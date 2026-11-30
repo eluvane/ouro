@@ -15,7 +15,10 @@ from scoped_host_exports import (
     _cstring, _declarations, _edit_export_table_spans, _literal_prefix_matches, _scoped_label,
     scoped_host_export_aliases, scoped_host_export_original,
 )
-from scoped_host_export_consumers import current_native_scoped_aliases, current_packed_scoped_aliases
+from scoped_host_export_consumers import (
+    FHS_REQUIRED, FLAT_FRONTEND_REQUIRED, N1_HOST_REQUIRED, _packed_routes, _require_consumers,
+    current_native_scoped_aliases, current_packed_scoped_aliases,
+)
 
 import bootstrap_compiler as bootstrap
 import native_tool_build as native
@@ -385,6 +388,22 @@ class ScopedHostExports(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             current_packed_scoped_aliases(original, UNITS, UNITS, UNITS[-1], SOURCES, "_pl")
 
+    def test_consumer_owners_follow_repository_import_closures(self):
+        import frontend_regen as frontend
+
+        packed = [(suffix, root) for _tag, suffix, root, _file in frontend.FRONTEND_TUS]
+        flat = {
+            "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+            "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
+        }
+        closures = frontend.collect_units_many([*(root for _suffix, root in packed), *flat])
+        for suffix, root in packed:
+            with self.subTest(root=root):
+                _packed_routes(suffix, root, closures[root])
+        for root, required in flat.items():
+            with self.subTest(root=root):
+                _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, closures[root])
+
     def test_frontend_emission_closes_scoped_exports_and_rechecks_the_cache(self):
         import frontend_regen as frontend
 
@@ -750,12 +769,27 @@ class ScopedHostExports(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     normalize(source(((name, 7),)), units=units, canonical=units, sources=sources, routes=route)
 
-    def test_frontend_link_lookups_have_packed_routes(self):
+    def test_frontend_link_lookups_have_routes_in_each_mode(self):
         runtime = (ROOT / "runtime/frontend_link.c").read_text(encoding="utf-8")
-        lookups = re.findall(r'\bFIND(?:_OPTIONAL)?\(\s*(\w+)\s*,\s*"(\w+)"\s*\)', runtime)
-        self.assertTrue(lookups)
-        routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
-        self.assertFalse({("_" + module, name) for module, name in lookups} - routes)
+        conditions = re.compile(
+            r"(?ms)^#(ifdef|ifndef) OURO_FE_FLAT_EXPORTS\n"
+            r"(.*?)(?:^#else\n(.*?))?^#endif\b")
+        lookup = re.compile(r'\bFIND(?:_OPTIONAL)?\(\s*(\w+)\s*,\s*"(\w+)"\s*\)')
+        flat_aliases = dict(re.findall(
+            r'if \(strcmp\(name, "(\w+)"\) == 0\)\s*return "(\w+)";', runtime))
+        packed_routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                active = conditions.sub(lambda branch: (
+                    branch[2] if (branch[1] == "ifdef") == flat else branch[3] or ""), runtime)
+                self.assertNotRegex(active, r"(?m)^#(?:if|ifdef|ifndef|elif|else|endif)\b")
+                lookups = lookup.findall(active)
+                self.assertTrue(lookups)
+                if flat:
+                    self.assertFalse({flat_aliases.get(name, name) for _module, name in lookups}
+                                     - FLAT_FRONTEND_REQUIRED)
+                else:
+                    self.assertFalse({("_" + module, name) for module, name in lookups} - packed_routes)
 
     def test_preflight_routes_bind_the_compiler_getters(self):
         owner, entry = "compiler/compiler.ouro", UNITS[-1]
@@ -816,7 +850,7 @@ class ScopedHostExports(unittest.TestCase):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
         self.assertEqual(len(aliases), 196)
         self.assertEqual(len(set(aliases)), 196)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 72)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 58)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
         self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
                          "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",

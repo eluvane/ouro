@@ -119,7 +119,23 @@ FHS_REQUIRED = frozenset((
 FLAT_FRONTEND_REQUIRED = frozenset(
     {"elaborate_surfaces": "driver_elaborate_surfaces", "elaborate_fuel": "elaborate"}.get(alias, alias)
     for _module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES
-)
+) | frozenset((
+    # Native callbacks live in the flat host cone, outside the split lowerer.
+    "codegen_block_selector",
+    "codegen_clear_dead_roots",
+    "codegen_live_instructions",
+    "lower_recheck_program_with",
+    "mir_check_declared_flow_with",
+    "mir_check_function_with",
+    "mir_count_data",
+    "mir_count_functions",
+    "mir_count_libraries",
+    "mir_live_facts",
+    "mir_live_roots",
+    "mir_predecessor_declared",
+    "mir_reachable_with",
+    "mir_spend",
+))
 MODULE_SCOPE_NAMES = frozenset((
     "module_members", "module_owned_exports", "module_shadow_exports", "module_unique_exports",
     "module_rewrite_unit_pure", "module_maps_for", "module_scope_maps", "module_bare_ctors",
