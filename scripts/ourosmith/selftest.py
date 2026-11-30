@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from local_scheduler import JOBS_ENV
 from ourosmith import ROOT, generator_hash
 from ourosmith.limits import RunResult, clean_env, run_limited
 from ourosmith.report import Report
@@ -347,8 +348,9 @@ class HarnessTests(unittest.TestCase):
     def test_analyzer_core_pool_uses_platform_memory_policy(self):
         import analyze_core_checks as checks
 
-        for platform, jobs, memory in (("nt", 10, 3072), ("posix", 1, 2944)):
-            with tempfile.TemporaryDirectory() as directory, \
+        for platform, budget, jobs, memory in (("nt", "20", 10, 3072), ("nt", "2", 2, 3072), ("posix", "20", 1, 2944)):
+            with self.subTest(platform=platform, budget=budget), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {JOBS_ENV: budget}), \
                  patch.object(checks, "os", SimpleNamespace(name=platform)), \
                  patch.object(checks, "command_environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
@@ -390,6 +392,7 @@ class HarnessTests(unittest.TestCase):
                 return RunResult("ok", 0, "CHECK_OK\n", "", 1, 2)
 
             with tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {JOBS_ENV: "2"}), \
                  patch.object(checks, "os", SimpleNamespace(name="nt", environ={})), \
                  patch.object(checks, "environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
@@ -440,6 +443,7 @@ class HarnessTests(unittest.TestCase):
                 return RunResult("ok", 0, "CHECK_OK\n", "", 1, 2)
 
             with tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {JOBS_ENV: "2"}), \
                  patch.object(checks, "os", SimpleNamespace(name="nt", environ={})), \
                  patch.object(checks, "environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \

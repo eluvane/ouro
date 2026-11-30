@@ -58,10 +58,10 @@ Import resolution bounds graph traversal with `resolve_imports_fuel`; the
 default budget is 256. Ordinary declarations are collected structurally and do
 not consume this graph budget. Exhaustion reports the next unit path rather
 than returning a partial closure.
-The resolver's `resolve_imports_with_sources` result attaches the owning
-canonical unit ID while that same DFS appends each local declaration. Its
-declaration projection and `resolve_imports_fuel` retain the existing order,
-cycle, missing-unit and exhaustion results.
+`resolve_imports_with_sources` gathers paths with the same graph traversal as
+the path-only resolver. For each path in reverse dependency order, it prepends
+the unit's declarations with their owning canonical unit ID.
+`resolve_imports_fuel` projects the same ordered declarations and graph failures.
 [Compiler checking](kernel_design.md) defines the complete declaration plan
 and import-closure checks.
 

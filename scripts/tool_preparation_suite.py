@@ -24,6 +24,7 @@ from unittest.mock import Mock, call, patch
 
 import frontend_regen as frontend
 import native_tool_build as native
+from native_tool_build import _tool_output_paths
 
 
 class CacheAccessContracts(unittest.TestCase):
@@ -1424,7 +1425,7 @@ class BuildContracts(unittest.TestCase):
                 outputs = {*names, "ouro-lint"}
                 self.emissions.clear()
                 with (patch.object(frontend, "import_targets", wraps=frontend.import_targets) as reads,
-                      patch.object(native, "_tool_output_paths", wraps=native._tool_output_paths) as paths,
+                      patch.object(native, "_tool_output_paths", wraps=_tool_output_paths) as paths,
                       patch.object(native.build, "cache_access", wraps=native.build.cache_access) as access):
                     self.args = native.build_requests(self.args)[0]
                     built = self.run_build()

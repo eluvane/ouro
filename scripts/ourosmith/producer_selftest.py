@@ -209,6 +209,7 @@ class ProducerTests(unittest.TestCase):
         entry = native.SMITH_ENTRY
         with self.verification_fixture(entry) as (root, compiler, executable, drift, parse):
             output = executable.rename(executable.with_suffix(".exe")) if os.name == "nt" else executable
+            installed_receipt = {"binary_sha256": digest(output)}
             args = argparse.Namespace(entry=entry, compiler=compiler, output=output, check=False, fuel=16000)
             cfg = ResolvedConfig({**DEFAULTS, "cache_enabled": True, "cache_dir": str(root / "cache")}, {})
             (root / (output.name + ".sources")).write_text(
@@ -218,7 +219,7 @@ class ProducerTests(unittest.TestCase):
                   patch.object(tool_build.build, "load_config", return_value=cfg),
                   patch.object(tool_build.build, "locate_cc", return_value=(str(compiler), None)),
                   patch.object(tool_build.build, "compiler_id", return_value="fixture"),
-                  patch.object(tool_build, "complete_tool", return_value={}) as installed,
+                  patch.object(tool_build, "complete_tool", return_value=installed_receipt) as installed,
                   contextlib.redirect_stdout(io.StringIO())):
                 report = tool_build.build_tool(args)
                 self.assertEqual(report["cache"], "installed-hit")
@@ -226,7 +227,7 @@ class ProducerTests(unittest.TestCase):
 
                 def change_after_capture(*_args, **_kwargs):
                     drift()
-                    return {}
+                    return installed_receipt
 
                 installed.side_effect = change_after_capture
                 with self.assertRaisesRegex(ValueError, "changed before completion"):

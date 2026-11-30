@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import ClassVar
 import unittest
 from unittest.mock import patch
 
@@ -1327,7 +1328,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
 
 class LookupCtorSourceControls(unittest.TestCase):
     units = ("compiler/pipeline_abi.ouro", "compiler/lower_env.ouro", "compiler/lower.ouro")
-    sources = {
+    sources: ClassVar[dict[str, str]] = {
         "compiler/pipeline_abi.ouro": "",
         "compiler/lower_env.ouro": "def lookup_ctor (name : Nat) : Nat := name;",
         "compiler/lower.ouro": "",

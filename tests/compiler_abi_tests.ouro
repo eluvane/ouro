@@ -328,15 +328,34 @@ def abi_resolver_diamond_order : Bool :=
          DAxiom 8 (ESort 0), DImport 3, DImport 2] [],
        mk_src_unit 2 [DAxiom 9 (ESort 0), DImport 4] [],
        mk_src_unit 3 [DImport 4, DAxiom 10 (ESort 0)] [],
-       mk_src_unit 4 [DAxiom 11 (ESort 0)] []] in
+       mk_src_unit 4 [DAxiom 11 (ESort 0)] [],
+       mk_src_unit 4 [DImport 99, DAxiom 12 (ESort 0)] []] in
+    let expected_names : List Nat := [11, 9, 10, 7, 8] in
+    let source_order (sources : List SourceDecl) : Bool :=
+        let owners : List Nat := map SourceDecl Nat (fun (item : SourceDecl) =>
+          match item with | SourceDeclOf owner _ =>
+            match owner with | Nothing => 0 | Just path => path end
+          end) sources in
+        andb (source_bytes_equal owners [4, 2, 3, 1, 1])
+          (abi_resolver_names (source_decl_values sources) expected_names) in
     andb (match resolve_imports units 1 with
       | RErr _ _ => False
-      | ROk ordered => abi_resolver_names ordered [11, 9, 10, 7, 8]
+      | ROk ordered => abi_resolver_names ordered expected_names
       end)
-      (match resolve_import_paths units 1 with
-       | RErr _ _ => False
-       | ROk paths => source_bytes_equal paths [4, 2, 3, 1]
-       end);
+      (andb
+        (match resolve_import_paths units 1 with
+        | RErr _ _ => False
+        | ROk paths => source_bytes_equal paths [4, 2, 3, 1]
+        end)
+        (andb (match resolve_imports_with_sources units 1 with
+          | RErr _ _ => False
+          | ROk sources => source_order sources
+          end)
+          (match run_with_sources resolve_imports_cap units
+              (SourceVisit (MkPair Nat (List Nat) 1 []) (SourceStOf [] [])) with
+          | RErr _ _ => False
+          | ROk state => match state with | SourceStOf _ sources => source_order sources end
+          end)));
 
 def abi_import_path_results_equal (left : ResolveResult (List Nat))
     (right : ResolveResult (List Nat)) : Bool :=
@@ -414,12 +433,17 @@ def abi_import_paths_cycles : Bool :=
          mk_src_unit 3 [DImport 2] []] 1 (RErr (List Nat) errCycle 2));
 
 def abi_import_paths_failure_order : Bool :=
-    andb (abi_import_paths_case
+    let missing_first : List SrcUnit :=
       [mk_src_unit 1 [DImport 3, DImport 2] [],
-       mk_src_unit 2 [DImport 1] []] 1 (RErr (List Nat) errMissing 3))
-      (abi_import_paths_case
-        [mk_src_unit 1 [DImport 2, DImport 3] [],
-         mk_src_unit 2 [DImport 1] []] 1 (RErr (List Nat) errCycle 1));
+       mk_src_unit 2 [DImport 1] []] in
+    let cycle_first : List SrcUnit :=
+      [mk_src_unit 1 [DImport 2, DImport 3] [],
+       mk_src_unit 2 [DImport 1] []] in
+    andb
+      (andb (abi_import_paths_case missing_first 1 (RErr (List Nat) errMissing 3))
+        (abi_resolver_failure resolve_imports_cap missing_first errMissing 3))
+      (andb (abi_import_paths_case cycle_first 1 (RErr (List Nat) errCycle 1))
+        (abi_resolver_failure resolve_imports_cap cycle_first errCycle 1));
 
 def abi_import_paths_fuel_boundaries : Bool :=
     let units : List SrcUnit :=

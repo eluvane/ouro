@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_aliases, scoped_host_export_original
 

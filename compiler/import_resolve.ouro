@@ -234,12 +234,46 @@ def run (fuel : Nat) (units : List SrcUnit) (mode : RMode) : ResolveResult St :=
     end
   end;
 
+-- Path-only callers retain the same graph steps without accumulating declarations.
+inductive ImportPathMode : Type :=
+  | ImportPathVisit : Nat -> List Nat -> List Nat -> ImportPathMode
+  | ImportPathImports : Nat -> List Decl -> List Nat -> List Nat -> ImportPathMode;
+
+def run_import_paths (fuel : Nat) (units : List SrcUnit) (mode : ImportPathMode)
+    : ResolveResult (List Nat) :=
+  let graph_mode : RMode := match mode with
+    | ImportPathVisit path stack imported => MVisit path stack (MkSt imported (Nil Decl))
+    | ImportPathImports path remaining stack imported =>
+        MImports path remaining (Nil Decl) stack (MkSt imported (Nil Decl))
+    end in
+  match resolve_import_graph (fun (acc : List Decl) (_ : List Decl) => acc) fuel units graph_mode with
+  | RErr code detail => RErr (List Nat) code detail
+  | ROk state => match state with | MkSt paths _ => ROk (List Nat) paths end
+  end;
+
 def resolve_imports_with_sources_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat)
     : ResolveResult (List SourceDecl) :=
-  match run_with_sources fuel units
-      (SourceVisit (MkPair Nat (List Nat) entry (Nil Nat)) (SourceStOf (Nil Nat) (Nil SourceDecl))) with
+  match run_import_paths fuel units (ImportPathVisit entry (Nil Nat) (Nil Nat)) with
   | RErr code detail => RErr (List SourceDecl) code detail
-  | ROk state => match state with | SourceStOf _ decls => ROk (List SourceDecl) decls end
+  | ROk paths =>
+      -- Paths are in reverse dependency order. Prepend each unit without
+      -- copying the declarations already collected.
+      (fix collect (remaining : List Nat) (sources : List SourceDecl)
+          : ResolveResult (List SourceDecl) :=
+        match remaining with
+        | Nil => ROk (List SourceDecl) sources
+        | Cons path rest => match findUnit path units with
+          | None => RErr (List SourceDecl) errMissing path
+          | Some decls =>
+              let owner : Maybe Nat := Just Nat path in
+              let reversed : List SourceDecl := foldl Decl (List SourceDecl)
+                (fun (locals : List SourceDecl) (decl : Decl) =>
+                  if isImport decl then locals
+                  else Cons SourceDecl (SourceDeclOf owner decl) locals)
+                (Nil SourceDecl) decls in
+              collect rest (rev_append SourceDecl reversed sources)
+          end
+        end) paths (Nil SourceDecl)
   end;
 
 -- @bound(nodes <= 69)
@@ -271,23 +305,6 @@ def resolve_imports (units : List SrcUnit) (entry : Nat) : ResolveResult (List D
 def resolve_imports_with_sources (units : List SrcUnit) (entry : Nat)
     : ResolveResult (List SourceDecl) :=
   resolve_imports_with_sources_fuel resolve_imports_cap units entry;
-
--- Path-only callers retain the same graph steps without accumulating declarations.
-inductive ImportPathMode : Type :=
-  | ImportPathVisit : Nat -> List Nat -> List Nat -> ImportPathMode
-  | ImportPathImports : Nat -> List Decl -> List Nat -> List Nat -> ImportPathMode;
-
-def run_import_paths (fuel : Nat) (units : List SrcUnit) (mode : ImportPathMode)
-    : ResolveResult (List Nat) :=
-  let graph_mode : RMode := match mode with
-    | ImportPathVisit path stack imported => MVisit path stack (MkSt imported (Nil Decl))
-    | ImportPathImports path remaining stack imported =>
-        MImports path remaining (Nil Decl) stack (MkSt imported (Nil Decl))
-    end in
-  match resolve_import_graph (fun (acc : List Decl) (_ : List Decl) => acc) fuel units graph_mode with
-  | RErr code detail => RErr (List Nat) code detail
-  | ROk state => match state with | MkSt paths _ => ROk (List Nat) paths end
-  end;
 
 def resolve_import_paths_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat)
     : ResolveResult (List Nat) :=

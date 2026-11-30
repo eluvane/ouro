@@ -780,7 +780,7 @@ class ScopedHostExports(unittest.TestCase):
         packed_routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
         for flat in (False, True):
             with self.subTest(flat=flat):
-                active = conditions.sub(lambda branch: (
+                active = conditions.sub(lambda branch, flat=flat: (
                     branch[2] if (branch[1] == "ifdef") == flat else branch[3] or ""), runtime)
                 self.assertNotRegex(active, r"(?m)^#(?:if|ifdef|ifndef|elif|else|endif)\b")
                 lookups = lookup.findall(active)

@@ -677,12 +677,15 @@ def test_frontend_compact_export_aliases() -> None:
             .replace("case 5: return ouro_sp_g4_d2();\n", f"case 5: return ouro_sp_g4_d2();\n{alias_values}"))
     frontend = ROOT / "driver_u.c"
     options = {"split_bytes": 1024, "piece_bytes": 512}
-    fallbacks = []
-    plans = gcs.frontend_shards(frontend, text, ROOT / "shards", "split", "fixture",
-                                fallbacks=fallbacks, **options)
-    assert not fallbacks, fallbacks
-    [exports] = [plan for plan in plans if plan.label == "split/frontend/sp/exports"]
-    assert exports.content.endswith(text[text.index("int ouro_export_count_sp"):].encode("utf-8"))
+    inline_aliases = (text.replace(f"\n{alias_names}", f"{alias_names}\n")
+                      .replace(f"\n{alias_values}", f"{alias_values}\n"))
+    for source in (text, inline_aliases):
+        fallbacks = []
+        plans = gcs.frontend_shards(frontend, source, ROOT / "shards", "split", "fixture",
+                                    fallbacks=fallbacks, **options)
+        assert not fallbacks, fallbacks
+        [exports] = [plan for plan in plans if plan.label == "split/frontend/sp/exports"]
+        assert exports.content.endswith(source[source.index("int ouro_export_count_sp"):].encode("utf-8"))
 
     broken_inputs = (
         (text.replace(alias_names, alias_names + "return 0;"), "unrecognized export line"),

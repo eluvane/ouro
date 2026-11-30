@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 FLAT_HOST_EXPORT_ROUTES = (
     ("canon_path", "canon_path", ("compiler/path.ouro",)),
     ("cg_load_inventory", "cg_load_inventory", ("tools/clippy/main.ouro",)),

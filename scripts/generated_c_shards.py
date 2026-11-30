@@ -266,17 +266,19 @@ def split_frontend_module(
     case = r"case [0-9]+:"
     name_return = r'return "(?:[^"\\]|\\.)*";'
     value_return = rf"return {getter}\(\);"
-    name_case = rf"{case} {name_return}"
-    value_case = rf"{case} {value_return}"
-    # Scoped aliases share the closing line of each export table.
+    name_aliases = rf"(?:{case}{name_return})*"
+    value_aliases = rf"(?:{case}{value_return})*"
+    name_case = rf"{case} {name_return}{name_aliases}"
+    value_case = rf"{case} {value_return}{value_aliases}"
+    # Scoped aliases can follow the last case or share the closing line.
     export_forms = (
         ("C", re.compile(rf"int ouro_export_count_{escaped}\(void\)\{{return [0-9]+;\}}")),
         ("N", re.compile(rf"const char \*ouro_export_name_{escaped}\(int i\)\{{switch\(i\)\{{(?:{name_case})?")),
         ("n", re.compile(name_case)),
-        ("E", re.compile(rf"(?:{case}{name_return})*\}}{name_return}\}}")),
+        ("E", re.compile(rf"{name_aliases}\}}{name_return}\}}")),
         ("V", re.compile(rf"ouro_v \*ouro_export_value_{escaped}\(int i\)\{{switch\(i\)\{{(?:{value_case})?")),
         ("v", re.compile(value_case)),
-        ("F", re.compile(rf"(?:{case}{value_return})*\}}return 0;\}}")),
+        ("F", re.compile(rf"{value_aliases}\}}return 0;\}}")),
         ("b", re.compile("")),
     )
     lines = frontend_lines(src, *span)
