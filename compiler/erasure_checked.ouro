@@ -322,30 +322,24 @@ def erasure_computed_argument (environment : CheckEnvironment) (scope : ErasureS
 def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment)
     (types : List Nat) (scope : ErasureScope) (binders : List BEntry)
     (argument : CoreTerm) : CheckResult CoreTerm :=
-    let needs_probe : Bool :=
-      if let CApp function _ := (argument : CoreTerm) then
-        -- Both predicates use the head of an application.
-        let head : CoreTerm :=
-          (fix find (term : CoreTerm) : CoreTerm :=
-            if let CApp inner _ := (term : CoreTerm) then find inner else term) function in
-        if is_type_arg_ctx_with types head binders then False
-        else erasure_computed_head environment scope head
-      else erasure_computed_argument environment scope argument in
-    match needs_probe with
-    | False => CheckOk CoreTerm argument
-    | True => check_bind CoreTerm CoreTerm
-        (erasure_infer_indexed fuel environment scope argument)
-        (fun (annotation : CoreTerm) => check_bind CoreTerm CoreTerm
-          (erasure_normal_indexed fuel environment scope annotation)
-          (fun (normal_type : CoreTerm) => match is_sort_ann normal_type with
-            | False => CheckOk CoreTerm argument
-            | True => check_bind CoreTerm CoreTerm
-                (erasure_normal_indexed fuel environment scope argument)
-                (fun (normal : CoreTerm) => match is_type_arg_ctx_with types normal binders with
-                  | True => CheckOk CoreTerm normal
-                  | False => CheckErr CoreTerm (CheckUnsupported 1)
-                  end)
-            end))
+    match is_type_arg_ctx_with types argument binders with
+    | True => CheckOk CoreTerm argument
+    | False => match erasure_computed_argument environment scope argument with
+        | False => CheckOk CoreTerm argument
+        | True => check_bind CoreTerm CoreTerm
+            (erasure_infer_indexed fuel environment scope argument)
+            (fun (annotation : CoreTerm) => check_bind CoreTerm CoreTerm
+              (erasure_normal_indexed fuel environment scope annotation)
+              (fun (normal_type : CoreTerm) => match is_sort_ann normal_type with
+                | False => CheckOk CoreTerm argument
+                | True => check_bind CoreTerm CoreTerm
+                    (erasure_normal_indexed fuel environment scope argument)
+                    (fun (normal : CoreTerm) => match is_type_arg_ctx_with types normal binders with
+                      | True => CheckOk CoreTerm normal
+                      | False => CheckErr CoreTerm (CheckUnsupported 1)
+                      end)
+                end))
+        end
     end;
 
 private def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
