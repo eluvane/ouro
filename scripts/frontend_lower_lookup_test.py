@@ -1326,20 +1326,31 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
 
 
 class LookupCtorSourceControls(unittest.TestCase):
+    units = ("compiler/pipeline_abi.ouro", "compiler/lower_env.ouro", "compiler/lower.ouro")
+    sources = {
+        "compiler/pipeline_abi.ouro": "",
+        "compiler/lower_env.ouro": "def lookup_ctor (name : Nat) : Nat := name;",
+        "compiler/lower.ouro": "",
+    }
+
+    def hook_ctor(self, text, module="_lo", *, installed=False):
+        return PACKER.hook_lower_ctor_lookup(
+            text, self.units, self.units, self.units[-1], self.sources, module, installed=installed)
+
     def test_raw_and_installed_contract(self):
         original = raw_source()
-        transformed = PACKER.hook_lower_ctor_lookup(original, "_lo")
+        transformed = self.hook_ctor(original)
         self.assertIn("ouro_c31=ouro_wrap_lower_ctor_lookup(ouro_clos(ouro_f31_,env));", transformed)
         with patch.object(PACKER, "_base_ver", wraps=_base_ver) as families:
-            self.assertEqual(PACKER.hook_lower_ctor_lookup(transformed, "_lo", installed=True), transformed)
+            self.assertEqual(self.hook_ctor(transformed, installed=True), transformed)
         self.assertEqual([call.args[0] for call in families.call_args_list].count("ouro_f31_"), 1)
         with self.assertRaisesRegex(RuntimeError, "^missing, malformed or duplicate lower ctor lookup cache$"):
-            PACKER.hook_lower_ctor_lookup(transformed + "nostatic ouro_v *ouro_c31;\n", "_lo", installed=True)
-        self.assertEqual(PACKER.hook_lower_ctor_lookup(original, "_co"), original)
+            self.hook_ctor(transformed + "nostatic ouro_v *ouro_c31;\n", installed=True)
+        self.assertEqual(self.hook_ctor(original, "_co"), original)
         with self.assertRaises(RuntimeError):
-            PACKER.hook_lower_ctor_lookup(transformed, "_lo")
+            self.hook_ctor(transformed)
         with self.assertRaises(RuntimeError):
-            PACKER.hook_lower_ctor_lookup(original, "_lo", installed=True)
+            self.hook_ctor(original, installed=True)
         self.assertIn("ouro_lo_c31=ouro_wrap_lower_ctor_lookup(ouro_clos(ouro_lo_f31_,env));",
                       PACKER.prefix_blob(transformed, "lo"))
         malformed = (
@@ -1362,7 +1373,7 @@ class LookupCtorSourceControls(unittest.TestCase):
         )
         for source in malformed:
             with self.subTest(source=source[-140:]), self.assertRaises(RuntimeError):
-                PACKER.hook_lower_ctor_lookup(source, "_lo")
+                self.hook_ctor(source)
         prototype = "ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw);\n"
         for source in (
             transformed.replace(prototype, ""),
@@ -1371,7 +1382,15 @@ class LookupCtorSourceControls(unittest.TestCase):
                                 "ouro_wrap_lower_ctor_lookup(ouro_clos(ouro_f0_31_,env))"),
         ):
             with self.assertRaises(RuntimeError):
-                PACKER.hook_lower_ctor_lookup(source, "_lo", installed=True)
+                self.hook_ctor(source, installed=True)
+
+    def test_scoped_ctor_lookup_checks_source_owner(self):
+        original = raw_source().replace('"lookup_ctor"', '"_ouro_m_1_lookup_ctor"')
+        transformed = self.hook_ctor(original)
+        self.assertIn("ouro_c31=ouro_wrap_lower_ctor_lookup(ouro_clos(ouro_f31_,env));", transformed)
+        self.assertEqual(self.hook_ctor(transformed, installed=True), transformed)
+        with self.assertRaisesRegex(RuntimeError, "wrong owner or ordinal lookup_ctor"):
+            self.hook_ctor(original.replace("_ouro_m_1_lookup_ctor", "_ouro_m_0_lookup_ctor"))
 
     def setup_repo(self, repo, capable=True):
         for name in ("scripts/frontend_regen.py", "scripts/selfhost_module_cache.py",
@@ -1574,10 +1593,11 @@ class LookupCtorSourceControls(unittest.TestCase):
                 binding = REGEN.lower_ctor_lookup_binding("lo", "_lo", "compiler/lower.ouro", closure, inputs)
                 self.assertTrue(binding["selected"])
                 calls = []
+                raw = raw_source().replace('"lookup_ctor"', '"_ouro_m_1_lookup_ctor"')
 
                 def emit_mock(_command, **kwargs):
                     calls.append(_command)
-                    kwargs["stdout"].write(raw_source().encode("utf-8"))
+                    kwargs["stdout"].write(raw.encode("utf-8"))
                     return SimpleNamespace(returncode=0)
 
                 options = dict(ouro1=seed, fuel="16000", work=work, cache_enabled=True,
@@ -1588,10 +1608,10 @@ class LookupCtorSourceControls(unittest.TestCase):
                     warm = REGEN.emit_one(**options)
                     self.assertEqual((cold.cache, warm.cache, len(calls)), ("miss", "hit", 1))
                     output = (work / "lo.c").read_text(encoding="utf-8")
-                    self.assertEqual(PACKER.hook_lower_ctor_lookup(output, "_lo", installed=True), output)
+                    self.assertEqual(self.hook_ctor(output, installed=True), output)
                     key = cold.key
                     cache = repo / "cache" / ("_lo_" + key + ".c")
-                    cache.write_text(raw_source(), encoding="utf-8")
+                    cache.write_text(raw, encoding="utf-8")
                     REGEN.record_cached_output(cache, key)
                     with self.assertRaises(RuntimeError):
                         REGEN.emit_one(**options)
@@ -1614,7 +1634,7 @@ class LookupCtorSourceControls(unittest.TestCase):
                 options["digests"] = old_inputs
                 with patch.object(REGEN.subprocess, "run", side_effect=emit_mock):
                     self.assertEqual(REGEN.emit_one(**options).cache, "miss")
-                self.assertEqual((work / "lo.c").read_text(encoding="utf-8"), raw_source())
+                self.assertEqual((work / "lo.c").read_text(encoding="utf-8"), raw)
 
     def test_source_shapes_and_historical_absence(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1655,7 +1675,7 @@ class LookupCtorSourceControls(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertEqual(source.read_text(encoding="utf-8"), raw_source())
             with self.assertRaises(RuntimeError):
-                PACKER.hook_lower_ctor_lookup(source.read_text(encoding="utf-8"), "_lo", installed=True)
+                self.hook_ctor(source.read_text(encoding="utf-8"), installed=True)
 
 
 class PureScopeSearchControls(unittest.TestCase):

@@ -790,9 +790,9 @@ def emit_one(
     source_name_compare = bindings["source_name_compare_scope"]
     elem = bindings["elem_scope"]
     arithmetic = bindings["prelude_arithmetic"]
-    lookup_sources = ({unit: read_required_text(ROOT / unit, "module lookup source") for unit in units}
-                      if module_lookup["selected"] or arithmetic["selected"] or source_name_compare["selected"]
-                      or elem["selected"] or local_lookup["selected"]
+    lookup_sources = ({unit: read_required_text(ROOT / unit, "scoped hook source") for unit in units}
+                      if lookup["selected"] or module_lookup["selected"] or arithmetic["selected"]
+                      or source_name_compare["selected"] or elem["selected"] or local_lookup["selected"]
                       else {})
     canonical_units = list(units)
 
@@ -833,7 +833,8 @@ def emit_one(
             static_index=packer.StaticSymbolIndex(cached_text) if scoped else static_index)
         if lookup["selected"]:
             packer.hook_lower_ctor_lookup(
-                original, mod, installed=True, static_index=static_index)
+                original, units, canonical_units, root, lookup_sources, mod,
+                installed=True, static_index=static_index)
         if module_lookup["selected"]:
             packer.hook_module_lookup(original,
                                       units, canonical_units, root, lookup_sources, mod, installed=True,
@@ -887,7 +888,7 @@ def emit_one(
         if pure_scopes and not scoped:
             text = packer.hook_module_pure_scopes(text, tuple(units), mod)
         if lookup["selected"]:
-            text = packer.hook_lower_ctor_lookup(text, mod)
+            text = packer.hook_lower_ctor_lookup(text, units, canonical_units, root, lookup_sources, mod)
         if module_lookup["selected"]:
             text = packer.hook_module_lookup(text, units, canonical_units, root, lookup_sources, mod)
         if local_lookup["selected"]:

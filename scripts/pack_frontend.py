@@ -1312,11 +1312,17 @@ def hook_module_pure_scopes(
 _LOWER_CTOR_LOOKUP_DECL = "ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw);\n"
 
 
-def hook_lower_ctor_lookup(text: str, module: str, *, installed: bool = False,
-                           static_index: StaticSymbolIndex | None = None) -> str:
+def hook_lower_ctor_lookup(text, units, canonical_units, entry, sources, module, *, installed=False,
+                           static_index: StaticSymbolIndex | None = None):
     if module != "_lo":
         return text
     static_index = StaticSymbolIndex.for_text(text, static_index)
+    routes = (("lookup_ctor", "lookup_ctor", ("compiler/lower_env.ouro",)),)
+    getters = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
+                                         export_index=static_index.exports)
+    getter = getters.get("lookup_ctor")
+    if getter is None:
+        raise RuntimeError("missing lower ctor lookup source owner")
 
     def unique(pattern: str, label: str, *, symbol: str | None = None):
         matches = (list(re.finditer(pattern, text)) if symbol is None
@@ -1325,37 +1331,7 @@ def hook_lower_ctor_lookup(text: str, module: str, *, installed: bool = False,
             raise RuntimeError("missing, malformed or duplicate lower ctor lookup " + label)
         return matches[0]
 
-    count = unique(
-        r"int ouro_export_count_lo\(void\)\{return ([0-9]+);\}", "export count",
-    ).group(1)
-    unique(r"\bouro_export_count_lo\s*\(void\)\s*\{", "count declaration")
-    names = unique(
-        r'const char \*ouro_export_name_lo\(int i\)\{switch\(i\)\{'
-        r'(?P<rows>(?:\s*case [0-9]+:\s*return "(?:[^"\\]|\\.)*";)*)\s*'
-        r'(?:\}\s*return "";\s*\}|default:\s*return "";\s*\}\s*\})',
-        "name table",
-    ).group("rows")
-    values = unique(
-        r"ouro_v \*ouro_export_value_lo\(int i\)\{switch\(i\)\{"
-        r"(?P<rows>(?:\s*case [0-9]+:\s*return ouro_g[0-9]+\(\);)*)\s*"
-        r"(?:\}\s*return 0;\s*\}|default:\s*return 0;\s*\}\s*\})",
-        "value table",
-    ).group("rows")
-    unique(r"\bouro_export_name_lo\s*\(int\s+i\)\s*\{", "name declaration")
-    unique(r"\bouro_export_value_lo\s*\(int\s+i\)\s*\{", "value declaration")
-    names = re.findall(r'case ([0-9]+):\s*return "((?:[^"\\]|\\.)*)";', names)
-    values = re.findall(r"case ([0-9]+):\s*return (ouro_g[0-9]+)\(\);", values)
-    indices = [str(index) for index in range(len(names))]
-    if (count != str(len(names)) or [row[0] for row in names] != indices
-            or [row[0] for row in values] != indices):
-        raise RuntimeError("malformed lower ctor lookup export inventory")
-    selected = [index for index, label in names if label == "lookup_ctor"]
-    if len(selected) != 1:
-        raise RuntimeError("missing or duplicate lower ctor lookup export")
-    getter = dict(values)[selected[0]]
-    if sum(value == getter for _, value in values) != 1:
-        raise RuntimeError("aliased lower ctor lookup getter")
-    definition_counts = Counter(_base_ver(match[1])[0] for match in STATIC_DEF.finditer(text))
+    definition_counts = static_index.definition_counts
     if definition_counts[getter] != 1:
         raise RuntimeError("missing or duplicate lower ctor lookup getter family")
     gid = getter[len("ouro_g"):]
