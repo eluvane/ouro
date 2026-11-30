@@ -106,6 +106,21 @@ PASS checked erasure resolves type cases controlled by local data
 PASS checked erasure keeps repeated runtime lets without expansion
 PASS checked erasure drops repeated type lets without expansion
 PASS checked erasure bounds deferred type expansion
+PASS checked erase application drops its witness and continuation closure
+PASS checked erase application rejects runtime use of the witness
+PASS checked erase application rejects witness capture
+PASS checked erase application rejects a match on the witness
+PASS checked erase application requires an inline continuation
+PASS checked erase application rejects a transitive proof axiom
+PASS checked erase application rejects an unused partial application
+PASS checked named erasure projects dependent parameters and saturated calls
+PASS checked named erasure rejects a runtime match
+PASS checked named erasure rejects runtime closure capture
+PASS checked named erasure rejects aliases
+PASS checked named erasure rejects unused partial calls
+PASS checked named erasure rejects a transitive witness axiom
+PASS checked named erasure cannot serve as an unchecked C entry
+PASS checked named erasure cannot serve as an unchecked C eval root
 PASS path-only DFS matches full closure order across diamond and duplicate edges
 PASS path-only DFS keeps first duplicate unit lookup
 PASS path-only DFS does not visit unreachable missing or cyclic units

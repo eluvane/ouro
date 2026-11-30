@@ -120,6 +120,17 @@ static ouro_v *pair(ouro_v *a, ouro_v *b)
 	return ouro_ctor(0, 2, fields);
 }
 
+static ouro_v *keep_mir(ouro_v *mir, ouro_v **worker)
+{
+	ouro_v *kept;
+
+	if (*worker == 0)
+		return keep_reset(mir);
+	kept = keep_reset(pair(mir, *worker));
+	*worker = OURO_F(kept, 1);
+	return OURO_F(kept, 0);
+}
+
 
 static ouro_v *read_file_codes(const char *path)
 {
@@ -220,6 +231,23 @@ static void die_as_source(const char *phase, int source_tag, ouro_v *payload)
 	die_either(phase, left);
 }
 
+static void require_lower_result(const char *phase, ouro_v *result)
+{
+	if (result == 0 || (result->tag != 0 && result->tag != 1) ||
+	    result->n != 1 || OURO_F(result, 0) == 0) {
+		fprintf(stderr, "n1-host: %s returned an invalid lowering result\n", phase);
+		exit(2);
+	}
+}
+
+static ouro_v *require_parallel_worker_result(ouro_v *result)
+{
+	require_lower_result("parallel-worker", result);
+	if (result->tag == 0)
+		die_as_source("parallel-worker", 1, OURO_F(result, 0));
+	return OURO_F(result, 0);
+}
+
 static void die_codegen(const char *phase, ouro_v *r)
 {
 	ouro_v *payload;
@@ -294,7 +322,7 @@ static ouro_v *emit_mir(ouro_v *mir, ouro_v *worker)
 	r = ouro_apply(ouro_apply(find_export("mir_check_program"), compiler_limits()), mir);
 	if (r == 0 || r->tag != 1 || r->n != 1)
 		die_mir("mir-check", r);
-	mir = keep_reset(mir);
+	mir = keep_mir(mir, &worker);
 	n1_timing("mir-check-end");
 	flow = ouro_nat(16777216UL);
 	n1_timing("gc-infer-start");
@@ -312,14 +340,12 @@ static ouro_v *emit_mir(ouro_v *mir, ouro_v *worker)
 	r = ouro_apply(ouro_apply(find_export("mir_gc_check"), mir), bodies);
 	if (r == 0 || r->tag != 1)
 		die_mir("gc-check", r);
-	mir = keep_reset(pair(mir, bodies));
-	mir = OURO_F(mir, 0);
+	mir = keep_mir(mir, &worker);
 	n1_timing("gc-check-end");
 	if (worker != 0) {
 		r = ouro_apply(ouro_apply(ouro_apply(find_export("managed_parallel_u32_validate_worker"),
 			compiler_limits()), worker), mir);
-		if (r == 0 || r->tag != 1 || r->n != 1)
-			die_either("parallel-worker", r);
+		require_parallel_worker_result(r);
 	}
 	n1_timing("mir-optimize-start");
 	r = ouro_apply(ouro_apply(find_export("codegen_optimize"), compiler_limits()), ouro_ctor(0, 1, &mir));
@@ -380,34 +406,20 @@ static ouro_v *keep_lower_output(ouro_v *value, ouro_v **fuel,
 	return OURO_F(kept, 0);
 }
 
-static void require_lower_result(const char *phase, ouro_v *result)
-{
-	if (result == 0 || (result->tag != 0 && result->tag != 1) ||
-	    result->n != 1 || OURO_F(result, 0) == 0) {
-		fprintf(stderr, "n1-host: %s returned an invalid lowering result\n", phase);
-		exit(2);
-	}
-}
-
-/* The worker ID carries the final MIR check across the lowering reset. */
 static ouro_v *keep_managed_mir(ouro_v *parts, ouro_v **worker)
 {
 	ouro_v *result = ouro_apply(find_export("managed_parallel_u32_worker"), OURO_F(parts, 0));
-	ouro_v *selected;
+	ouro_v *selected = require_parallel_worker_result(result);
 
-	require_lower_result("parallel-worker", result);
-	if (result->tag != 1)
-		die_either("parallel-worker", result);
-	selected = OURO_F(result, 0);
 	if (selected->tag == 0 && selected->n == 0) {
 		*worker = 0;
 	} else if (selected->tag == 1 && selected->n == 1 && OURO_F(selected, 0) != 0) {
-		*worker = ouro_clone_perm(OURO_F(selected, 0));
+		*worker = OURO_F(selected, 0);
 	} else {
 		fprintf(stderr, "n1-host: parallel-worker returned an invalid worker ID\n");
 		exit(2);
 	}
-	return keep_reset(OURO_F(parts, 2));
+	return keep_mir(OURO_F(parts, 2), worker);
 }
 
 /* The stack is a host-owned List of list segments. Concat nodes retain their

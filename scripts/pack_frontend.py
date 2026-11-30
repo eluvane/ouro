@@ -1816,15 +1816,23 @@ def _ctor_field_spans(
     return fields, end + 1
 
 
+_CTOR_FIELD_PREFIX_LIMIT = len("ouro_app(ouro_err(5)") + 1
+_CTOR_FIELD_WHITESPACE = re.compile(r"\s")
+
+
 def _compact_field_prefix(src: str, start: int, end: int) -> str:
     # Erasure predicates need a short prefix; one extra non-space character
     # distinguishes a complete dummy constructor from a longer expression.
+    if 0 <= start <= end <= len(src):
+        raw_prefix = src[start:min(end, start + _CTOR_FIELD_PREFIX_LIMIT)]
+        if not _CTOR_FIELD_WHITESPACE.search(raw_prefix):
+            return raw_prefix
     prefix: list[str] = []
     for index in range(start, end):
         char = src[index]
         if not char.isspace():
             prefix.append(char)
-            if len(prefix) == len("ouro_app(ouro_err(5)") + 1:
+            if len(prefix) == _CTOR_FIELD_PREFIX_LIMIT:
                 break
     return "".join(prefix)
 
@@ -2106,6 +2114,17 @@ def _ctor_span_checks() -> list[tuple[str, bool]]:
     ]
     checks = [(name, strip_ctor_type_fields(src, flag) == (expected, count))
               for name, src, flag, expected, count in cases]
+    type_app = "ouro_app(ouro_err(5)"
+    prefix_source = "x" + type_app + "\udcff" + "tail"
+    spaced_prefix_source = "x" + "\u2003".join(type_app) + "\udcff" + "tail"
+    checks.extend((
+        ("constructor prefix stops at the field boundary",
+         _compact_field_prefix(prefix_source, 1, 1 + len(type_app)) == type_app),
+        ("constructor prefix retains one extra character",
+         _compact_field_prefix(prefix_source, 1, len(prefix_source)) == type_app + "\udcff"),
+        ("constructor prefix compacts Unicode whitespace to the same limit",
+         _compact_field_prefix(spaced_prefix_source, 1, len(spaced_prefix_source)) == type_app + "\udcff"),
+    ))
     clean = "ouro_nat(7)"
     levels = 96
     for _ in range(levels):

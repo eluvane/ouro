@@ -666,6 +666,39 @@ def test_frontend_module_split(tmp: Path) -> None:
         assert whole["split/frontend/sp"].read_bytes() == expected, reason
 
 
+def test_frontend_compact_export_aliases() -> None:
+    import generated_c_shards as gcs
+
+    alias_names = 'case 6:return "offset-fast";case 7:return "seven-alias";'
+    alias_values = "case 6:return ouro_sp_g4_d2();case 7:return ouro_sp_g1();"
+    text = (SPLIT_FRONTEND.replace("PAD", "(void)0")
+            .replace("count_sp(void){return 6;}", "count_sp(void){return 8;}")
+            .replace('case 5: return "offset-alias";\n', f'case 5: return "offset-alias";\n{alias_names}')
+            .replace("case 5: return ouro_sp_g4_d2();\n", f"case 5: return ouro_sp_g4_d2();\n{alias_values}"))
+    frontend = ROOT / "driver_u.c"
+    options = {"split_bytes": 1024, "piece_bytes": 512}
+    fallbacks = []
+    plans = gcs.frontend_shards(frontend, text, ROOT / "shards", "split", "fixture",
+                                fallbacks=fallbacks, **options)
+    assert not fallbacks, fallbacks
+    [exports] = [plan for plan in plans if plan.label == "split/frontend/sp/exports"]
+    assert exports.content.endswith(text[text.index("int ouro_export_count_sp"):].encode("utf-8"))
+
+    broken_inputs = (
+        (text.replace(alias_names, alias_names + "return 0;"), "unrecognized export line"),
+        (text.replace(alias_values, alias_values + "return 0;"), "unrecognized export line"),
+        (text.replace("case 6:return ouro_sp_g4_d2();", "case 6:return ouro_sp_g9();"),
+         "unresolved reference ouro_sp_g9"),
+    )
+    for broken, reason in broken_inputs:
+        fallbacks = []
+        plans = gcs.frontend_shards(frontend, broken, ROOT / "shards", "split", "fixture",
+                                    fallbacks=fallbacks, **options)
+        [failure] = fallbacks
+        assert failure["module"] == "sp" and failure["reason"].startswith(reason), failure
+        assert [plan.label for plan in plans] == ["split/frontend/sm", "split/frontend/sp"]
+
+
 def test_generated_c_exact_write(tmp: Path) -> None:
     from generated_c_shards import write_text_if_changed
 
@@ -768,6 +801,7 @@ def main() -> int:
         test_frontend_module_split(Path(d))
         test_generated_c_exact_write(Path(d))
         test_shard_plan_reuses_payload_bytes(Path(d))
+    test_frontend_compact_export_aliases()
     test_backend_cluster_memory_shape()
     test_generated_c_source_snapshot()
     test_backend_cluster_output_bytes()
