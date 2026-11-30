@@ -300,13 +300,14 @@ class HarnessTests(unittest.TestCase):
         calls = []
 
         def execute(argv, *, timeout_s, **_kwargs):
-            phase = ("check" if "check" in argv else "emit-c" if argv[0] == "compiler" else
+            phase = ("check-emit-c" if "--emit-c" in argv else "check" if "check" in argv else
                      "native-compile" if any(arg.endswith("/surface/native_compile.py") for arg in argv) else "native-run")
             calls.append((phase, timeout_s))
             duration = (901 if preparation_hanging else 61) if phase != "native-run" else 21 if hanging else 1
             status = "timeout" if duration > timeout_s else "ok"
-            stdout = "CHECK_OK\n" if phase == "check" else expected if phase == "native-run" else ""
-            return RunResult(status, 0 if status == "ok" else 1, stdout, "", duration, 64)
+            stdout = ({"check": "CHECK_OK\n", "check-emit-c": "/* checked source */\n", "native-run": expected}).get(phase, "")
+            stderr = "CHECK_OK\n" if phase == "check-emit-c" and status == "ok" else ""
+            return RunResult(status, 0 if status == "ok" else 1, stdout, stderr, duration, 64)
 
         work = ROOT / "_build/smith/selftest"
         work.mkdir(parents=True, exist_ok=True)
@@ -321,7 +322,7 @@ class HarnessTests(unittest.TestCase):
                 calls.clear()
                 hanging = False
                 run_checks(runner, Path(directory))
-                self.assertEqual(calls, [("check", 900), ("emit-c", 900), ("native-compile", 900), ("native-run", 20)])
+                self.assertEqual(calls, [("check-emit-c", 900), ("native-compile", 900), ("native-run", 20)])
                 self.assertEqual(runner.timeout, 20)
                 with self.assertRaises(StepFailure) as ordinary:
                     runner.check(Path(directory) / "main.ouro", artifact=False)
@@ -335,35 +336,29 @@ class HarnessTests(unittest.TestCase):
                     run_checks(runner, Path(directory))
                 self.assertEqual((preparation.exception.prop, preparation.exception.classification), ("check", "timeout"))
                 preparation_hanging = False
+            calls.clear()
+            runner.cc = None
+            with self.assertRaises(StepFailure) as unavailable:
+                analyzer_checks(runner, Path(directory))
+            self.assertEqual((unavailable.exception.prop, unavailable.exception.classification),
+                             ("native-compile", "oracle-unavailable"))
+            self.assertEqual(calls, [("check", 900)])
 
     def test_analyzer_core_pool_uses_platform_memory_policy(self):
         import analyze_core_checks as checks
 
-        for platform, ceiling, budget, jobs, memory in (
-            ("nt", 20, 3072, 10, 3072), ("nt", 2, 3072, 2, 3072),
-            ("posix", 2, 6015, 1, 2944), ("posix", 2, 6016, 2, 2944),
-        ):
+        for platform, jobs, memory in (("nt", 10, 3072), ("posix", 1, 2944)):
             with tempfile.TemporaryDirectory() as directory, \
-                 patch.dict(os.environ, {checks.JOBS_ENV: str(ceiling)}), \
                  patch.object(checks, "os", SimpleNamespace(name=platform)), \
-                 patch.object(checks, "sys", SimpleNamespace(platform="linux")), \
-                 patch.object(checks, "available_memory_mib", return_value=budget), \
-                 patch.object(checks, "command_environment", return_value={"OURO_C_BUILD_DIR": directory}), \
+                 patch.object(checks, "command_environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
                  patch.object(checks, "run_limited", return_value=RunResult("ok", 0, "CHECK_OK\n", "", 0, 0)) as execute, \
                  contextlib.redirect_stdout(io.StringIO()):
-                for name in ("ouro1", "ouro-collect"):
-                    (Path(directory) / name).touch()
                 report = checks.run_checks([f"file-{n}.ouro" for n in range(12)], Path(directory), 99)
                 self.assertTrue(report["pass"])
                 self.assertEqual(report["jobs"], jobs)
                 self.assertEqual(report["wrapper_launches"], 12)
                 self.assertTrue(all(call.kwargs["memory_mb"] == memory for call in execute.call_args_list))
-                if platform == "posix" and jobs == 2:
-                    self.assertNotIn("OURO_PREPARED_COLLECTOR", execute.call_args_list[0].kwargs["env"])
-                    for call in execute.call_args_list[1:]:
-                        self.assertEqual(call.kwargs["env"]["OURO_PREPARED_COLLECTOR"],
-                                         (Path(directory) / "ouro-collect").as_posix())
 
     def test_analyzer_core_pool_orders_results_and_preserves_failures(self):
         import threading
@@ -1138,20 +1133,6 @@ class HarnessTests(unittest.TestCase):
                     self.assertIn(target[0], clang)
                     self.assertIn("-analyzer-disable-checker=unix.Stream,unix.Errno", clang)
 
-    def test_c_static_gcc_codegen_timeout_is_scoped_and_overridable(self):
-        import c_static_analysis_suite as gate
-
-        for extra, codegen_timeout, other_timeout in (([], 300.0, 180.0), (["--timeout-seconds", "12"], 12.0, 12.0)):
-            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory, \
-                 patch.object(gate, "find_tool", side_effect=("gcc", None)), \
-                 patch.object(gate, "tool_version", return_value="test"), \
-                 patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run:
-                gate.run_suite(gate.parser().parse_args(["--out", directory, *extra]))
-                timeouts = {call.args[0][-3]: call.kwargs["timeout"] for call in run.call_args_list
-                            if "-fanalyzer" in call.args[0]}
-                self.assertEqual(timeouts.pop("runtime/frontend_codegen_selftest.c"), codegen_timeout)
-                self.assertEqual(set(timeouts.values()), {other_timeout})
-
     def test_msvc_environment_is_local_and_fail_closed(self):
         import c_static_analysis_suite as gate
 
@@ -1425,43 +1406,6 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual((root / "crypto.golden").read_bytes(), expected)
             self.assertEqual(len(expected), 7215)
 
-    def test_hosted_crypto_checks_and_replays_all_rows_in_batches(self):
-        from ourosmith.surface.library import crypto, run_family
-        from ourosmith.surface.run import SurfaceRunner
-
-        scratch = ROOT / "_build/smith/selftest"
-        scratch.mkdir(parents=True, exist_ok=True)
-        rows = list(crypto(1))
-        batches = ["".join(value + "\n" for _, value in rows[start:start + 53]) for start in (0, 53, 106)]
-        with tempfile.TemporaryDirectory(dir=scratch) as directory, \
-             patch("ourosmith.surface.run.binary", return_value=Path("unused")), \
-             patch("ourosmith.surface.run.environment", return_value={}), \
-             patch("frontend_regen.collect_units", return_value=["main.ouro"]):
-            root = Path(directory)
-            runner = SurfaceRunner(report(), root, [1], shrink_budget=0)
-            runner.seed = 1
-            saved = None
-            for _ in range(2):
-                with patch.object(runner, "accepts") as check, \
-                     patch.object(runner, "compile_native", return_value=root / "main.exe") as compile_native, \
-                     patch.object(runner, "command", side_effect=[
-                         RunResult("ok", 0, output, "", 0, 0) for output in batches
-                     ]) as command:
-                    run_family(runner, root, "crypto", saved=saved)
-                check.assert_called_once()
-                compile_native.assert_called_once()
-                self.assertEqual([request.args for request in command.call_args_list], [
-                    ([root / "main.exe", str(number)], root, "native-run") for number in range(3)
-                ])
-                self.assertEqual(runner.input["expected_batches"], batches)
-                self.assertEqual(runner.input["expected_stdout"], "".join(batches))
-                source = runner.input["source"]
-                self.assertEqual([line.strip() for line in source.splitlines() if line.lstrip().startswith("println ")],
-                                 [f"println observed{index};" for index in range(159)])
-                if saved is not None:
-                    self.assertEqual(runner.input, saved)
-                saved = runner.input
-
     def test_native_other_library_fixture_source_shape_is_unchanged(self):
         from ourosmith.native_inputs import prepare_library
         from ourosmith.surface.library import FAMILIES
@@ -1490,15 +1434,13 @@ class HarnessTests(unittest.TestCase):
              patch("ourosmith.surface.run.environment", return_value={}):
             runner = SurfaceRunner(report(), ROOT / "_build/smith/selftest/saved-stdlib", [1], shrink_budget=0)
         value = {"recipe": "stdlib_strings", "seed": 1, "source": 'def main : IO Unit := println "saved";\n', "expected_stdout": "saved\n"}
-        observed = []
-        with patch.object(runner, "accepts", side_effect=lambda path, **_kw: observed.append(path.read_text())), \
-             patch.object(runner, "native", return_value=RunResult("ok", 0, "saved\n", "", 0, 0)), \
+        with patch.object(runner, "native", return_value=RunResult("ok", 0, "saved\n", "", 0, 0)) as native, \
              patch.dict("ourosmith.surface.library.FAMILIES", {"strings": (lambda _seed: self.fail("saved replay invoked the generator"), ("std/text.ouro",))}):
             runner.replay_input(value)
-        self.assertTrue(observed[0].endswith(value["source"]))
+        self.assertTrue(native.call_args.args[0].read_text(encoding="utf-8").endswith(value["source"]))
+        self.assertTrue(native.call_args.kwargs["check_source"])
         self.assertFalse(runner.report.findings)
-        with patch.object(runner, "accepts"), \
-             patch.object(runner, "native", return_value=RunResult("ok", 0, "regenerated\n", "", 0, 0)):
+        with patch.object(runner, "native", return_value=RunResult("ok", 0, "regenerated\n", "", 0, 0)):
             runner.replay_input(value)
         self.assertEqual(runner.report.findings[-1].expected, "saved\n")
 
@@ -1854,19 +1796,16 @@ class LimitTests(unittest.TestCase):
             state = Path(f"/proc/{pid}/status").read_text()
         except (FileNotFoundError, ProcessLookupError):
             return
-        self.assertRegex(state, r"(?m)^State:[ \t]+[XZ](?:[ \t]|$)")
+        self.assertIn("State:\tZ", state)
 
     def test_posix_process_observation_handles_reaping(self):
         for error in (FileNotFoundError(), ProcessLookupError()):
             with self.subTest(error=type(error).__name__), patch.object(Path, "read_text", autospec=True, side_effect=error) as read:
                 self.assert_posix_process_exited(123)
                 read.assert_called_once_with(Path("/proc/123/status"))
-        for state in ("Z (zombie)", "X (dead)"):
-            with self.subTest(state=state), patch.object(
-                Path, "read_text", autospec=True, return_value=f"State:\t{state}\n"
-            ) as read:
-                self.assert_posix_process_exited(123)
-                read.assert_called_once_with(Path("/proc/123/status"))
+        with patch.object(Path, "read_text", autospec=True, return_value="State:\tZ (zombie)\n") as read:
+            self.assert_posix_process_exited(123)
+            read.assert_called_once_with(Path("/proc/123/status"))
         with patch.object(Path, "read_text", autospec=True, return_value="State:\tS (sleeping)\n"), self.assertRaises(AssertionError):
             self.assert_posix_process_exited(123)
         with patch.object(Path, "read_text", autospec=True, side_effect=PermissionError()), self.assertRaises(PermissionError):

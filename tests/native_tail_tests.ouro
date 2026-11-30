@@ -1,5 +1,6 @@
 import "native_tail_fixtures.ouro",
-  "native_mir_validation_tests.ouro";
+  "native_mir_validation_tests.ouro",
+  "../compiler/native/mir_tail_loop.ouro";
 
 def tail_continuation_test (name : String) (value : Nat) (instructions : List MirInstruction)
     (blocks : List MirBlock) (term : MirTerminator) (expected : Bool) : Test :=
@@ -16,8 +17,9 @@ def tail_suffix_test (name : String) (instructions : List MirInstruction) (retur
 def tail_reject_instruction (name : String) (instruction : MirInstruction) : Test :=
     tail_suffix_test name ([instruction] : List MirInstruction) 1 False;
 
-def tail_call_count (name : String) (program : MirProgram) (symbol : Nat) (expected : Nat) : Test :=
-    match codegen_program mir_default_limits program with
+def tail_image_call_count (name : String) (result : Either NativeCodegenError NativeImage)
+    (symbol : Nat) (expected : Nat) : Test :=
+    match result with
     | Left _ => test_fail name "whole checked codegen rejected fixture"
     | Right image => match image with | NativeImageOf _ frames =>
       match find NativeFrameInfo (fun (frame : NativeFrameInfo) => match frame with
@@ -25,6 +27,9 @@ def tail_call_count (name : String) (program : MirProgram) (symbol : Nat) (expec
       | Nothing => test_fail name "missing function frame"
       | Just frame => match frame with | NativeFrameAt _ _ _ calls =>
         assert_true(name, eq_nat(length NativeCallSite calls, expected)) end end end end;
+
+def tail_call_count (name : String) (program : MirProgram) (symbol : Nat) (expected : Nat) : Test :=
+    tail_image_call_count name (codegen_program mir_default_limits program) symbol expected;
 
 def tail_named_count (name : String) (expected : Nat) : Test :=
     match tail_fixture_named name with
@@ -58,7 +63,65 @@ def tail_void_program : MirProgram := MirProgramDef ([
 
 def tail_valid_call : MirInstruction := MirCall(MirMayGc, Just Nat 0, MirDirect 3, [] : List MirValue);
 
-def tail_tests : List Test := [
+def tail_loop_block (blocks : List MirBlock) (label : Nat) : Maybe MirBlock :=
+    find MirBlock (fun (block : MirBlock) => eq_nat label (mir_block_id block)) blocks;
+
+def tail_loop_jumps_to (blocks : List MirBlock) (label : Nat) (entry : Nat) : Bool :=
+    match tail_loop_block blocks label with
+    | Nothing => False
+    | Just block => match block with | MirBlockDef _ _ term => match term with
+      | MirJump target => eq_nat target entry
+      | MirBranch _ _ _ => False | MirReturn _ => False | MirTrap => False end end end;
+
+def tail_loop_has_call (block : MirBlock) : Bool :=
+    match block with | MirBlockDef _ instructions _ =>
+      any MirInstruction (fun (instruction : MirInstruction) => match instruction with
+        | MirCall _ _ _ _ => True
+        | MirMove _ _ => False | MirBinaryOp _ _ _ _ => False | MirCompare _ _ _ _ => False
+        | MirConvert _ _ _ => False | MirLoad _ _ _ => False | MirStore _ _ _ => False
+        | MirLoadAt _ _ _ => False | MirStoreAt _ _ _ => False | MirAddress _ _ => False
+        | MirPointerAdd _ _ _ => False | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end)
+        instructions end;
+
+def tail_loop_candidate (program : MirProgram) : Either MirError (Maybe MirProgram) :=
+    match mir_validate mir_default_limits program with
+    | Left error => Left MirError (Maybe MirProgram) error
+    | Right checked => mir_tail_loop_program mir_default_limits checked end;
+
+def tail_loop_shape_test : Test :=
+    let name : String := "tail loop keeps shared return and existing entry edge" in
+    match tail_loop_candidate (tail_loop_swap (mir_fixture_nat MirU32 1) 211) with
+    | Left _ => test_fail name "tail loop rejected input"
+    | Right candidate => match candidate with
+      | Nothing => test_fail name "no loop candidate"
+      | Just program => match mir_validate mir_default_limits program with
+      | Left _ => test_fail name "candidate failed MIR validation"
+      | Right checked => match checked with | MirChecked verified => match verified with
+        | MirProgramDef functions _ _ _ => match mir_find_function 2 functions with
+        | Nothing => test_fail name "worker missing"
+        | Just worker => match worker with | MirFunctionDef _ _ args locals _ entry blocks =>
+          assert_true name (all Bool (fun (condition : Bool) => condition)
+            ([eq_nat entry 40, eq_nat (length MirLocal args) 5, eq_nat (length MirLocal locals) 6,
+              pe_bytes_equal (map MirBlock Nat mir_block_id blocks) ([40, 11, 13, 5, 7, 60] : List Nat),
+              tail_loop_jumps_to blocks 13 entry, tail_loop_jumps_to blocks 5 entry,
+              tail_loop_jumps_to blocks 7 60, notb (any MirBlock tail_loop_has_call blocks)] : List Bool))
+        end end end end end end end;
+
+def tail_loop_unchanged (name : String) (program : MirProgram) : Test :=
+    match tail_loop_candidate program with
+    | Left _ => test_fail name "invalid fallback fixture"
+    | Right candidate => match candidate with
+      | Nothing => assert_true name True
+      | Just _ => test_fail name "unexpected loop candidate" end end;
+
+def tail_loop_baseline_test : Test :=
+    let name : String := "tail loop five-argument baseline keeps its call" in
+    match mir_validate mir_default_limits (tail_loop_swap (mir_fixture_nat MirU32 1) 211) with
+    | Left _ => test_fail name "invalid baseline fixture"
+    | Right checked => match checked with | MirChecked verified =>
+      tail_image_call_count name (codegen_checked verified) 2 1 end end;
+
+def tail_tests : List Test := ([
     tail_suffix_test "tail terminal return" ([] : List MirInstruction) 1 True,
     tail_suffix_test "tail returned local must match" ([] : List MirInstruction) 2 False,
     tail_suffix_test "tail self copy" ([MirMove(1, MirUse 1)] : List MirInstruction) 1 True,
@@ -102,6 +165,18 @@ def tail_tests : List Test := [
     tail_named_count "shuffle_direct" 0, tail_named_count "shuffle_indirect" 0,
     tail_named_count "u8_join" 0, tail_named_count "u32_max" 0,
     tail_named_count "five_args" 1, tail_named_count "post_store" 1,
+    tail_loop_shape_test,
+    tail_loop_baseline_test,
+    tail_named_count "self_swap_zero" 0, tail_named_count "self_swap_one" 0, tail_named_count "self_swap_million" 0,
+    tail_loop_unchanged "tail loop preserves conservative MayGc self call" (tail_recursive_with_effect MirMayGc False),
+    tail_loop_unchanged "tail loop preserves indirect self call" (tail_recursive True),
+    tail_loop_unchanged "tail loop preserves other direct call" (tail_shuffle False),
+    tail_loop_unchanged "tail loop preserves function with managed locals"
+      (tail_loop_swap_program (tail_loop_swap_worker MirNoGc ([MirLocalDef 99 MirManagedPtr] : List MirLocal)
+        (MirMove 92 (MirUse 90))) (mir_fixture_nat MirU32 1) 211),
+    tail_loop_unchanged "tail loop preserves arithmetic after self call"
+      (tail_loop_swap_program (tail_loop_swap_worker MirNoGc ([] : List MirLocal)
+        (MirBinaryOp 92 MirAdd (MirUse 90) (mir_fixture_nat MirU32 1))) (mir_fixture_nat MirU32 1) 212),
     tail_call_count "tail zero-argument call removes return PC"
       (tail_bad_program([tail_valid_call] : List MirInstruction, Just MirType MirU32, tail_return 0)) 2 0,
     tail_call_count "tail no-result call keeps return PC" tail_void_program 1 1,
@@ -128,7 +203,7 @@ def tail_tests : List Test := [
     tail_checked_reject "tail checked indirect pointer type" (MirTypeMismatch 0)
       (tail_bad_program ([MirCall MirMayGc (Just Nat 0)
         (MirIndirect(MirSignatureOf([] : List MirType, Just MirType MirU32), mir_fixture_nat MirU32 0)) ([] : List MirValue)] : List MirInstruction)
-        (Just MirType MirU32) (tail_return 0))];
+        (Just MirType MirU32) (tail_return 0))] : List Test);
 
 -- @entry main
 def main : IO Unit := test_run tail_tests

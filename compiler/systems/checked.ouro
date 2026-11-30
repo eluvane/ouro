@@ -1,0 +1,353 @@
+import "buffer_core.ouro";
+
+inductive SysLoanKind : Type :=
+  | SysShared : SysLoanKind
+  | SysExclusive : SysLoanKind;
+
+inductive SysAccess : Type :=
+  | SysLoad : Nat -> SysAccess
+  | SysStore : Nat -> SystemsBufferScalar -> SysAccess;
+
+-- Binding numbers are consecutive from zero and stay spent after scope exit.
+inductive SysOp : Type :=
+  | SysWithBuffer : Nat -> SystemsBufferLayout -> Nat -> List SysOp -> SysOp
+  | SysWithLoan : SysLoanKind -> Nat -> Nat -> List SysOp -> SysOp
+  | SysMove : Nat -> Nat -> SysOp
+  | SysAccessBuffer : Nat -> SysAccess -> SysOp
+  | SysDefer : Nat -> Nat -> List SysAccess -> SysOp
+  | SysRunOnce : Nat -> Nat -> SysOp
+  | SysDrop : Nat -> SysOp
+  | SysRaise : Nat -> SysOp;
+
+inductive SystemsIssue : Type :=
+  | SysBindingOutOfSequence : Nat -> Nat -> SystemsIssue
+  | SysOwnerUnavailable : Nat -> SystemsIssue
+  | SysPermissionUnavailable : Nat -> SystemsIssue
+  | SysOwnerSuspended : Nat -> SystemsIssue
+  | SysLoanConflict : Nat -> Nat -> SystemsIssue
+  | SysSharedWrite : Nat -> SystemsIssue
+  | SysOnceUnavailable : Nat -> SystemsIssue
+  | SysInvalidExtent : Nat -> SystemsBufferIssue -> SystemsIssue
+  | SysInvalidAccess : Nat -> SystemsBufferIssue -> SystemsIssue
+  | SysLiveByteLimit : Nat -> SystemsIssue
+  | SysOperationLimit : SystemsIssue
+  | SysAfterExit : SystemsIssue;
+
+inductive SystemsDiagnostic : Type :=
+  | SystemsDiagnosticAt : Nat -> SystemsIssue -> SystemsDiagnostic;
+
+inductive SystemsInstruction : Type :=
+  | SysAllocate : Nat -> SystemsBufferLayout -> Nat -> SystemsInstruction
+  | SysExecuteAccess : Nat -> SystemsBufferInstruction -> SystemsInstruction
+  | SysRelease : Nat -> SystemsInstruction
+  | SysFail : Nat -> SystemsInstruction;
+
+private inductive CheckedSysData : Type :=
+  | CheckedSysOf : List SystemsInstruction -> CheckedSysData;
+
+-- Each run realizes a fresh reservation for each allocation identity.
+def Sys : Type := CheckedSysData;
+
+def systems_checked_code (program : Sys) : List SystemsInstruction :=
+    match program with | CheckedSysOf code => code end;
+
+private record SysStorage : Type where
+  identity : Nat;
+  layout : SystemsBufferLayout;
+  extent : Nat;
+  capacity : Nat;
+end;
+
+private inductive SysHolder : Type :=
+  | SysOwnedAt : Nat -> SysHolder
+  | SysDeferredAt : Nat -> Nat -> List SystemsInstruction -> SysHolder;
+
+private record SysLoan : Type where
+  kind : SysLoanKind;
+  name : Nat;
+end;
+
+private record SysBufferState : Type where
+  storage : SysStorage;
+  initialized : Nat;
+  holder : SysHolder;
+  loans : List SysLoan;
+end;
+
+private record SysCheckState : Type where
+  next_binding : Nat;
+  live_bytes : Nat;
+  buffers : List SysBufferState;
+  reversed : List SystemsInstruction;
+end;
+
+private inductive SysScope : Type :=
+  | SysTopScope : SysScope
+  | SysBufferScope : Nat -> List SysOp -> SysScope -> SysScope
+  | SysLoanScope : Nat -> Nat -> List SysOp -> SysScope -> SysScope;
+
+private record SysCheckedAccess : Type where
+  initialized : Nat;
+  instruction : SystemsInstruction;
+end;
+
+private record SysCheckedDeferred : Type where
+  next_position : Nat;
+  initialized : Nat;
+  reversed : List SystemsInstruction;
+end;
+
+private def SysCheckResult (A : Type) : Type := Either SystemsDiagnostic A;
+
+private def sys_reject (A : Type) (position : Nat) (issue : SystemsIssue) : SysCheckResult A :=
+    Left SystemsDiagnostic A (SystemsDiagnosticAt position issue);
+
+private def sys_finish (state : SysCheckState) : SysCheckResult Sys :=
+    Right SystemsDiagnostic Sys (CheckedSysOf (reverse_lin SystemsInstruction (SysCheckState_reversed state)));
+
+private def sys_identity (buffer : SysBufferState) : Nat :=
+    SysStorage_identity (SysBufferState_storage buffer);
+
+private def sys_is_owner (name : Nat) (buffer : SysBufferState) : Bool :=
+    match SysBufferState_holder buffer with
+    | SysOwnedAt owner => eq_nat name owner
+    | SysDeferredAt _ _ _ => False
+    end;
+
+private def sys_is_action (name : Nat) (buffer : SysBufferState) : Bool :=
+    match SysBufferState_holder buffer with
+    | SysOwnedAt _ => False
+    | SysDeferredAt action _ _ => eq_nat name action
+    end;
+
+private def sys_find_buffer (state : SysCheckState) (identity : Nat) : Maybe SysBufferState :=
+    find SysBufferState (fun (buffer : SysBufferState) => eq_nat identity (sys_identity buffer))
+      (SysCheckState_buffers state);
+
+private def sys_replace_buffer (replacement : SysBufferState) : List SysBufferState -> List SysBufferState :=
+    fix replace (buffers : List SysBufferState) : List SysBufferState :=
+      match buffers with
+      | Nil => []
+      | Cons buffer rest => if eq_nat (sys_identity replacement) (sys_identity buffer) then
+          Cons SysBufferState replacement rest
+        else Cons SysBufferState buffer (replace rest)
+      end;
+
+private def sys_update (state : SysCheckState) (next_binding : Nat) (buffer : SysBufferState)
+    (reversed : List SystemsInstruction) : SysCheckState :=
+    MkSysCheckState next_binding (SysCheckState_live_bytes state)
+      (sys_replace_buffer buffer (SysCheckState_buffers state)) reversed;
+
+private def sys_emit (state : SysCheckState) (instruction : SystemsInstruction) : SysCheckState :=
+    MkSysCheckState (SysCheckState_next_binding state) (SysCheckState_live_bytes state) (SysCheckState_buffers state)
+      (Cons SystemsInstruction instruction (SysCheckState_reversed state));
+
+private def sys_close_buffer (state : SysCheckState) (buffer : SysBufferState) : SysCheckState :=
+    let identity : Nat := sys_identity buffer in
+    MkSysCheckState (SysCheckState_next_binding state)
+      (sub (SysCheckState_live_bytes state) (SysStorage_capacity (SysBufferState_storage buffer)))
+      (filter SysBufferState (fun (candidate : SysBufferState) => neb_nat identity (sys_identity candidate))
+        (SysCheckState_buffers state))
+      (Cons SystemsInstruction (SysRelease identity) (SysCheckState_reversed state));
+
+private def sys_with_fresh (state : SysCheckState) (position : Nat) (name : Nat)
+    (next : Unit -> SysCheckResult Sys) : SysCheckResult Sys :=
+    let expected : Nat := SysCheckState_next_binding state in
+    if eq_nat name expected then next MkUnit
+    else sys_reject Sys position (SysBindingOutOfSequence expected name);
+
+private def sys_with_owner (state : SysCheckState) (position : Nat) (name : Nat) (allow_shared : Bool)
+    (next : SysBufferState -> SysCheckResult Sys) : SysCheckResult Sys :=
+    match find SysBufferState (sys_is_owner name) (SysCheckState_buffers state) with
+    | Nothing => sys_reject Sys position (SysOwnerUnavailable name)
+    | Just buffer => match SysBufferState_loans buffer with
+      | Nil => next buffer
+      | Cons active _ =>
+          let allowed : Bool := match SysLoan_kind active with
+            | SysShared => allow_shared
+            | SysExclusive => False
+            end in
+          if allowed then next buffer
+          else sys_reject Sys position (SysLoanConflict name (SysLoan_name active))
+      end
+    end;
+
+private def sys_find_loan (name : Nat) (buffer : SysBufferState) : Maybe SysLoan :=
+    find SysLoan (fun (loan : SysLoan) => eq_nat name (SysLoan_name loan)) (SysBufferState_loans buffer);
+
+private def sys_has_permission (name : Nat) (buffer : SysBufferState) : Bool :=
+    if sys_is_owner name buffer then True
+    else match sys_find_loan name buffer with | Nothing => False | Just _ => True end;
+
+private def sys_with_permission (state : SysCheckState) (position : Nat) (name : Nat) (access : SysAccess)
+    (next : SysBufferState -> SysCheckResult Sys) : SysCheckResult Sys :=
+    match find SysBufferState (sys_has_permission name) (SysCheckState_buffers state) with
+    | Nothing => sys_reject Sys position (SysPermissionUnavailable name)
+    | Just buffer => match sys_find_loan name buffer with
+      | Nothing =>
+          if nullb SysLoan (SysBufferState_loans buffer) then next buffer
+          else sys_reject Sys position (SysOwnerSuspended name)
+      | Just loan => match SysLoan_kind loan with
+        | SysExclusive => next buffer
+        | SysShared => match access with
+          | SysLoad _ => next buffer
+          | SysStore _ _ => sys_reject Sys position (SysSharedWrite name)
+          end
+        end
+      end
+    end;
+
+private def sys_check_access (storage : SysStorage) (initialized : Nat) (access : SysAccess)
+    : Either SystemsBufferIssue SysCheckedAccess :=
+    let layout : SystemsBufferLayout := SysStorage_layout storage in
+    let extent : Nat := SysStorage_extent storage in
+    let checked (index : Nat) (prefix : Nat) (instruction : Nat -> SystemsBufferInstruction)
+        : Either SystemsBufferIssue SysCheckedAccess :=
+      let offset : Nat := mul index (systems_buffer_stride layout) in
+      Right SystemsBufferIssue SysCheckedAccess
+        (MkSysCheckedAccess prefix (SysExecuteAccess (SysStorage_identity storage) (instruction offset))) in
+    match access with
+    | SysLoad index => match systems_buffer_check_read extent initialized index with
+      | Left issue => Left SystemsBufferIssue SysCheckedAccess issue
+      | Right _ => checked index initialized SystemsBufferLoadAt
+      end
+    | SysStore index value => match systems_buffer_check_write layout extent initialized index value with
+      | Left issue => Left SystemsBufferIssue SysCheckedAccess issue
+      | Right prefix => checked index prefix (fun (offset : Nat) => SystemsBufferStoreAt offset value)
+      end
+    end;
+
+private def sys_check_deferred (owner : Nat) (storage : SysStorage)
+    : List SysAccess -> Nat -> Nat -> List SystemsInstruction -> SysCheckResult SysCheckedDeferred :=
+    fix check (body : List SysAccess) (position : Nat) (initialized : Nat) (reversed : List SystemsInstruction)
+        : SysCheckResult SysCheckedDeferred :=
+      match body with
+      | Nil => Right SystemsDiagnostic SysCheckedDeferred (MkSysCheckedDeferred position initialized reversed)
+      | Cons access rest =>
+          if leb_nat position systems_buffer_max_operations then match sys_check_access storage initialized access with
+            | Left issue => sys_reject SysCheckedDeferred position (SysInvalidAccess owner issue)
+            | Right accepted => check rest (S position) (SysCheckedAccess_initialized accepted)
+                (Cons SystemsInstruction (SysCheckedAccess_instruction accepted) reversed)
+            end
+          else sys_reject SysCheckedDeferred position SysOperationLimit
+      end;
+
+private def sys_scope_pending : SysScope -> Bool :=
+    fix pending (scope : SysScope) : Bool :=
+      match scope with
+      | SysTopScope => False
+      | SysBufferScope _ rest outer => if nullb SysOp rest then pending outer else True
+      | SysLoanScope _ _ rest outer => if nullb SysOp rest then pending outer else True
+      end;
+
+private def sys_check : Nat -> List SysOp -> SysScope -> Nat -> SysCheckState -> SysCheckResult Sys :=
+    fix check (fuel : Nat) (operations : List SysOp) (scope : SysScope) (position : Nat) (state : SysCheckState)
+        : SysCheckResult Sys :=
+      match fuel with
+      | Z => sys_reject Sys position SysOperationLimit
+      | S remaining => match operations with
+        | Nil => match scope with
+          | SysTopScope => sys_finish state
+          | SysBufferScope identity rest outer => match sys_find_buffer state identity with
+            | Nothing => check remaining rest outer position state
+            | Just buffer => check remaining rest outer position (sys_close_buffer state buffer)
+            end
+          | SysLoanScope identity name rest outer => match sys_find_buffer state identity with
+            | Nothing => sys_reject Sys position (SysPermissionUnavailable name)
+            | Just buffer => match SysBufferState_loans buffer with
+              | Nil => sys_reject Sys position (SysPermissionUnavailable name)
+              | Cons active earlier =>
+                  if eq_nat name (SysLoan_name active) then
+                    let restored : SysBufferState := MkSysBufferState (SysBufferState_storage buffer)
+                      (SysBufferState_initialized buffer) (SysBufferState_holder buffer) earlier in
+                    check remaining rest outer position
+                      (sys_update state (SysCheckState_next_binding state) restored (SysCheckState_reversed state))
+                  else sys_reject Sys position (SysPermissionUnavailable name)
+              end
+            end
+          end
+        | Cons operation rest =>
+            if notb (leb_nat position systems_buffer_max_operations) then sys_reject Sys position SysOperationLimit
+            else
+              let next_position : Nat := S position in
+              let advance (next : SysCheckState) : SysCheckResult Sys := check remaining rest scope next_position next in
+              let code : List SystemsInstruction := SysCheckState_reversed state in
+              match operation with
+              | SysWithBuffer name layout count body => sys_with_fresh state position name (fun (_ : Unit) =>
+                  match systems_buffer_check_extent layout count with
+                  | Left issue => sys_reject Sys position (SysInvalidExtent name issue)
+                  | Right capacity =>
+                      let live_bytes : Nat := add (SysCheckState_live_bytes state) capacity in
+                      if leb_nat live_bytes systems_buffer_max_bytes then
+                        let buffer : SysBufferState := MkSysBufferState (MkSysStorage name layout count capacity)
+                          Z (SysOwnedAt name) [] in
+                        let next : SysCheckState := MkSysCheckState (S name) live_bytes
+                          (Cons SysBufferState buffer (SysCheckState_buffers state))
+                          (Cons SystemsInstruction (SysAllocate name layout capacity) code) in
+                        check remaining body (SysBufferScope name rest scope) next_position next
+                      else sys_reject Sys position (SysLiveByteLimit name)
+                  end)
+              | SysWithLoan kind owner loan body =>
+                  let allow_shared : Bool := match kind with | SysShared => True | SysExclusive => False end in
+                  sys_with_owner state position owner allow_shared (fun (buffer : SysBufferState) =>
+                    sys_with_fresh state position loan (fun (_ : Unit) =>
+                      let borrowed : SysBufferState := MkSysBufferState (SysBufferState_storage buffer)
+                        (SysBufferState_initialized buffer) (SysBufferState_holder buffer)
+                        (Cons SysLoan (MkSysLoan kind loan) (SysBufferState_loans buffer)) in
+                      check remaining body (SysLoanScope (sys_identity buffer) loan rest scope) next_position
+                        (sys_update state (S loan) borrowed code)))
+              | SysMove owner destination => sys_with_owner state position owner False (fun (buffer : SysBufferState) =>
+                  sys_with_fresh state position destination (fun (_ : Unit) =>
+                    let moved : SysBufferState := MkSysBufferState (SysBufferState_storage buffer)
+                      (SysBufferState_initialized buffer) (SysOwnedAt destination) [] in
+                    advance (sys_update state (S destination) moved code)))
+              | SysAccessBuffer name access =>
+                  sys_with_permission state position name access (fun (buffer : SysBufferState) =>
+                    let storage : SysStorage := SysBufferState_storage buffer in
+                    match sys_check_access storage (SysBufferState_initialized buffer) access with
+                    | Left issue => sys_reject Sys position (SysInvalidAccess name issue)
+                    | Right accepted =>
+                        let updated : SysBufferState := MkSysBufferState storage (SysCheckedAccess_initialized accepted)
+                          (SysBufferState_holder buffer) (SysBufferState_loans buffer) in
+                        advance (sys_update state (SysCheckState_next_binding state) updated
+                          (Cons SystemsInstruction (SysCheckedAccess_instruction accepted) code))
+                    end)
+              | SysDefer owner action body => sys_with_owner state position owner False (fun (buffer : SysBufferState) =>
+                  sys_with_fresh state position action (fun (_ : Unit) =>
+                    let storage : SysStorage := SysBufferState_storage buffer in
+                    let initialized : Nat := SysBufferState_initialized buffer in
+                    match sys_check_deferred owner storage body next_position initialized [] with
+                    | Left diagnostic => Left SystemsDiagnostic Sys diagnostic
+                    | Right accepted =>
+                        -- The action gets the new prefix only when it runs.
+                        let captured : SysBufferState := MkSysBufferState storage initialized
+                          (SysDeferredAt action (SysCheckedDeferred_initialized accepted) (SysCheckedDeferred_reversed accepted))
+                          [] in
+                        check remaining rest scope (SysCheckedDeferred_next_position accepted)
+                          (sys_update state (S action) captured code)
+                    end))
+              | SysRunOnce action destination =>
+                  match find SysBufferState (sys_is_action action) (SysCheckState_buffers state) with
+                  | Nothing => sys_reject Sys position (SysOnceUnavailable action)
+                  | Just buffer => match SysBufferState_holder buffer with
+                    | SysOwnedAt _ => sys_reject Sys position (SysOnceUnavailable action)
+                    | SysDeferredAt _ initialized deferred => sys_with_fresh state position destination (fun (_ : Unit) =>
+                        let restored : SysBufferState :=
+                          MkSysBufferState (SysBufferState_storage buffer) initialized (SysOwnedAt destination) [] in
+                        advance (sys_update state (S destination) restored (append SystemsInstruction deferred code)))
+                    end
+                  end
+              | SysDrop owner => sys_with_owner state position owner False (fun (buffer : SysBufferState) =>
+                  advance (sys_close_buffer state buffer))
+              | SysRaise reason =>
+                  if andb (nullb SysOp rest) (notb (sys_scope_pending scope)) then
+                    sys_finish (sys_emit state (SysFail reason))
+                  else sys_reject Sys next_position SysAfterExit
+              end
+        end
+      end;
+
+def systems_check (operations : List SysOp) : Either SystemsDiagnostic Sys :=
+    -- The source budget counts deferred accesses; each scope adds one close step.
+    sys_check (S (add systems_buffer_max_operations systems_buffer_max_operations)) operations SysTopScope 1
+      (MkSysCheckState Z Z [] []);

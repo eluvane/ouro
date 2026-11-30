@@ -87,6 +87,63 @@ def managed_arguments (compiler : ManagedCompiler) (step : ManagedStep) (scope :
               | ManagedFieldsOf values after => ManagedFieldsOf(Cons MirValue value values, after) end)
               (arguments rest next) end) end end;
 
+-- The probe recognizes a bounded fragment with no caller bindings.
+private def managed_noescape_closed : Nat -> List (Pair Nat CoreTerm) -> Bool :=
+  fix scan (fuel : Nat) (pending : List (Pair Nat CoreTerm)) : Bool :=
+    match pending with
+    | Nil => True
+    | Cons item rest => match fuel with
+      | Z => False
+      | S next => let (MkPair depth term) := item in
+        let push (level : Nat) (child : CoreTerm) : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) :=
+          Cons (Pair Nat CoreTerm) (MkPair Nat CoreTerm level child) in
+        match term with
+        | CRel index => if ltb_nat index depth then scan next rest else False
+        | CApp function argument => scan next (push depth function (push depth argument rest))
+        | CPi domain codomain => scan next (push depth domain (push (S depth) codomain rest))
+        | CLetIn value annotation body => scan next
+            (push depth value (push depth annotation (push (S depth) body rest)))
+        | CConst _ => scan next rest | CConstruct _ _ _ => scan next rest
+        | CInd _ => scan next rest | CSort _ => scan next rest | CStrBytes _ _ => scan next rest
+        | CLam _ _ => False | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False | CStrLit _ _ => False
+        end
+      end
+    end;
+
+private def managed_noescape_body (compiler : ManagedCompiler) (scope : ManagedScope)
+    (fuel : Nat) (head : CoreTerm) (arguments : List CoreTerm) : Maybe CoreTerm :=
+    (fix saturated (remaining : Nat) (depth : Nat) (function : CoreTerm) (args : List CoreTerm)
+        (annotations : List (Pair Nat CoreTerm)) : Maybe CoreTerm :=
+      match remaining with
+      | Z => Nothing CoreTerm
+      | S next => match args with
+        | Nil => if managed_noescape_closed remaining (Cons (Pair Nat CoreTerm)
+              (MkPair Nat CoreTerm depth function) annotations)
+            then Just CoreTerm function else Nothing CoreTerm
+        | Cons argument tail => if let CLam annotation body := (function : CoreTerm) then
+            if orb (is_sort_ann annotation) (managed_erased_argument compiler scope argument) then Nothing CoreTerm
+            else saturated next (S depth) body tail
+              (Cons (Pair Nat CoreTerm) (MkPair Nat CoreTerm depth annotation) annotations)
+          else Nothing CoreTerm
+        end
+      end) (minNat fuel 64) 0 head arguments [];
+
+def managed_noescape_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (head : CoreTerm) (arguments : List CoreTerm)
+    (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    match managed_noescape_body compiler scope fuel head arguments with
+    | Nothing => ordinary MkUnit
+    | Just body => lower_bind ManagedFields ManagedResult (managed_arguments compiler step scope arguments state)
+        (fun (evaluated : ManagedFields) => let (ManagedFieldsOf values after) := evaluated in
+          -- The operands were evaluated in the caller. Their MIR locals remain
+          -- visible to ordinary liveness at each intervening safepoint.
+          let bindings : ManagedScope := foldl MirValue ManagedScope
+            (fun (current : ManagedScope) (value : MirValue) => Cons (Maybe MirValue) (Just MirValue value) current)
+            ([] : List (Maybe MirValue)) values in
+          step bindings body after)
+    end;
+
 def managed_constructor_application (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (fuel : Nat) (family : Nat) (index : Nat) (parameters : Nat) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

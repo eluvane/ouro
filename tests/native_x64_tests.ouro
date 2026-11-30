@@ -106,6 +106,26 @@ def x64_test_vectors : List X64TestVector :=
     , X64Vector "return" X64Return ([195] : List Nat)
     , X64Vector "trap ud2" X64Trap ([15, 11] : List Nat)
     , X64Vector "syscall" X64Syscall ([15, 5] : List Nat)
+    , X64Vector "movdqu from unaligned address"
+        (X64MovdquLoad X64Xmm2 (X64Base X64Rax (x64_test_positive 1))) ([243, 15, 111, 80, 1] : List Nat)
+    , X64Vector "movdqu with extended base and index"
+        (X64MovdquLoad X64Xmm5 (X64Indexed X64R13 X64R12 X64Scale8 (x64_test_positive 128)))
+        ([243, 67, 15, 111, 172, 229, 128, 0, 0, 0] : List Nat)
+    , X64Vector("paddd xmm4 xmm5", X64Paddd X64Xmm4 X64Xmm5, [102, 15, 254, 229] : List Nat)
+    , X64Vector("pxor xmm0 xmm0", X64Pxor X64Xmm0 X64Xmm0, [102, 15, 239, 192] : List Nat)
+    , X64Vector("pshufd swaps lane pairs", X64Pshufd X64Xmm1 X64Xmm4 78, [102, 15, 112, 204, 78] : List Nat)
+    , X64Vector("pshufd maximum control byte", X64Pshufd X64Xmm1 X64Xmm4 255, [102, 15, 112, 204, 255] : List Nat)
+    , X64Vector("movd xmm3 r9d", X64MovToXmm X64Bits32 X64Xmm3 X64R9, [102, 65, 15, 110, 217] : List Nat)
+    , X64Vector("movd r15d xmm5", X64MovFromXmm X64Bits32 X64R15 X64Xmm5, [102, 65, 15, 126, 239] : List Nat)
+    , X64Vector("movq xmm1 rdx", X64MovToXmm X64Bits64 X64Xmm1 X64Rdx, [102, 72, 15, 110, 202] : List Nat)
+    , X64Vector("movq r8 xmm3", X64MovFromXmm X64Bits64 X64R8 X64Xmm3, [102, 73, 15, 126, 216] : List Nat)
+    , X64Vector("movsd xmm0 xmm3", X64Movsd X64Xmm0 X64Xmm3, [242, 15, 16, 195] : List Nat)
+    , X64Vector "movsd loads from a stack slot"
+        (X64MovsdLoad X64Xmm4 (X64Base X64Rsp (x64_test_positive 40))) ([242, 15, 16, 100, 36, 40] : List Nat)
+    , X64Vector "movsd stores with extended base and index"
+        (X64MovsdStore (X64Indexed X64R12 X64R15 X64Scale8 (x64_test_positive 128)) X64Xmm5)
+        ([242, 67, 15, 17, 172, 252, 128, 0, 0, 0] : List Nat)
+    , X64Vector("addsd xmm0 xmm2", X64Addsd X64Xmm0 X64Xmm2, [242, 15, 88, 194] : List Nat)
     ];
 
 def x64_test_vector (vector : X64TestVector) : Test :=
@@ -188,6 +208,8 @@ def x64_test_errors : List Test :=
     , x64_test_rejected "tail memory displacement overflow" (X64TailJumpIndirect (X64Base(X64R11, X64Forward (X64Bytes32 0 0 0 128)))) 2
     , x64_test_rejected "displacement invalid byte" (X64JumpRelative (X64Forward (X64Bytes32 256 0 0 0))) 1
     , x64_test_rejected "rsp cannot be SIB index" (X64Load X64Bits64 X64Rax (X64Indexed X64Rbx X64Rsp X64Scale1 x64_test_zero)) 3
+    , x64_test_rejected "movdqu rejects rsp as index"
+        (X64MovdquLoad X64Xmm0 (X64Indexed X64Rbx X64Rsp X64Scale4 x64_test_zero)) 3
     , x64_test_rejected "shift32 count32 rejected" (X64ShiftImm X64Bits32 X64ShiftLeft X64Rax 32) 4
     , x64_test_rejected "shift64 count64 rejected" (X64ShiftImm X64Bits64 X64ShiftRight X64Rax 64) 4
     , x64_test_rejected "shift count byte overflow rejected" (X64ShiftImm X64Bits64 X64ShiftArithmeticRight X64Rax 256) 4
@@ -201,6 +223,8 @@ def x64_test_errors : List Test :=
     , assert_true "syscall returns no prefix after an exact later operand failure"
         (x64_test_byte_failed_block [X64Syscall, X64MovImm32(X64Rax, X64Bytes32 256 0 0 0),
           X64ShiftImm X64Bits32 X64ShiftLeft X64Rax 32])
+    , assert_true "pshufd rejects a control byte above 255 and returns no prefix"
+        (x64_test_byte_failed_block [X64Pxor X64Xmm0 X64Xmm0, X64Pshufd X64Xmm1 X64Xmm0 256])
     ];
 
 -- --vectors prints the actual encoder bytes for independent disassembly. This

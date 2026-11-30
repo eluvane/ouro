@@ -203,7 +203,7 @@ source, missing worker result, or inconsistent count fails the bounded runner.
 | `complexity.ouro` / `bounds.ouro` / `minimal.ouro` | `complexity_metrics`, `bounds_metrics`, `minimal_issues` | `OURO-CX001`–`002`, `OURO-BND001`, `OURO-MIN001` | Cyclomatic and cognitive limits, `@bound(metric <= n)` claims, `@minimal` scoring. |
 | `duplication.ouro` | `analyze_duplication`, `alpha_eq`, `near_eq` | `OURO-DUP001`–`002` | Structural clone detection over all definitions of a unit with binder alpha-renaming and global-id preservation. |
 | `simplify.ouro` | `analyze_simplify` | `OURO-SIMP001`–`007` | Rewrite smells with the replacement in the finding: Bool match that returns or negates its scrutinee, arms sharing one body, eta-expanded lambda, `notb (notb e)`, `andb`/`orb` with a constant operand, arms that rebuild their own constructor. The definition of `notb` and lambdas that forward to the enclosing fix are exempt. |
-| `perf.ouro` | `analyze_perf` | `OURO-PERF001`–`005` | Cost smells of the extracted runtime: literal at or above `perf_literal_threshold` inside a fix body, `append`/`snoc`/`concat` on an accumulator parameter fed back into the recursion, `length` compared with 0/1 or scrutinised without reading the count, the same conversion of the same parameter twice on one path, `andb`/`orb` operand that nests control flow or a recursive call. |
+| `perf.ouro`, `perf_path.ouro`, `perf_tail.ouro`, `perf_work.ouro` | `analyze_perf`, `analyze_perf_for_audit` | `OURO-PERF001`–`007` | Cost smells include large literals or accumulator appends in recursion, `length` used for emptiness, repeated calls and conversions, strict Boolean operands containing control flow, and repeated measurement along recursion on a structural list tail. |
 | `naming.ouro` | `analyze_naming`, `nm_ctor_misspelt` | `OURO-NAME001`–`004` | Conventions the other cores depend on: a `_`-spelt binder that is read (shadowing-aware), one-character definition names, a capital initial on a value definition (type-level results are exempt), and lowercase or underscore constructors, anchored at the owning `inductive` line. |
 | `errors.ouro` | `analyze_errors` | `OURO-ERR001`–`003` | Declared `Either String` result (also under `IO`), a failure arm (`Left`, `Fail`) that drops its payload and returns the paired success constructor through lets, `do`, or `io_pure`, and `io_bind` over an `Either` whose result is bound to a discard. |
 
@@ -228,6 +228,132 @@ and `OURO-DUP002` stay in this analyzer. The matching Clippy proofs
 contracts, closed enums, or token identity, and they leave the syntactic
 cases above to these warnings. The two IDs use different suppression syntax.
 See [Quality](../../docs/quality.md).
+
+## Redundant-work audit
+
+`scripts/redundant_work_audit.py` inventories source and coordinates existing
+analyzer owners: the Python structural pass, GCC frontend diagnostics from the
+C suite, and current prebuilt Ouro drive/Clippy binaries. It does not build
+tools, install dependencies, contact the network, or replace compiler acceptance
+and strict quality gates. Run from the repository root with Python 3.10 or newer:
+
+```sh
+python3 scripts/redundant_work_audit.py --report-only
+python3 scripts/redundant_work_audit.py --fix-safe
+```
+
+Both modes write `_build/redundant-work/report.md` and `report.json`.
+
+The audit selects `--enable-redundant-work` in Drive. This mode extends
+`OURO-PERF004` to local bindings and enables `OURO-PERF006` for `length`
+scans on recurring structural list tails. `OURO-PERF007` uses the same
+evaluation paths as `OURO-PERF004`. It finds repeated direct calls with equal
+local binding identities and written literals. Local callees must be fully
+applied and have a body with a call or list construction. The rule skips
+projections and compositions of already classified cheap local calls. For an
+imported callee, the rule requires a use of the same call as a `match` subject or `if`
+condition in the definition. The rule skips explicitly ascribed calls,
+`if let` arms, and `??` fallbacks. Deferred bodies have separate evaluation paths. Local
+opens, `?` tokens, and explicit effects limit coverage. Verify inferred
+arguments, purity and cost before reusing the result. Clippy also reports matching `take`
+and `drop` prefixes as `OURO-CLIPPY-PERF-024`.
+The default is `--report-only`, which leaves source unchanged. `--fix-safe`
+requires Linux ownership/xattr/ACL support and applies only the literal-list
+certificate below. Other hosts can analyze and report; automatic replacement
+is refused. Tests and diagnostic fixtures are never automatically rewritten.
+
+The default scope includes every supported source file, including tests.
+Generated `compiler/stage0`, `_build`, `_cache`, `.git`, vendor/dependency trees,
+symlinks, and nested Git checkouts are excluded. Use repeatable `--scope`
+arguments for a narrower run.
+
+```sh
+python3 scripts/redundant_work_audit.py --report-only --scope scripts --scope runtime
+```
+
+### Coverage and evidence
+
+| Source | Existing owner | Limits |
+| --- | --- | --- |
+| Ouro | `OURO-PERF001`–`007` and Clippy `PERF`/`REDUNDANT` diagnostics. | Requires current native receipts. Drive retains its 40960-byte input bound. Imported witnesses support manual review. |
+| Python | `structural_quality_python_work.py`, exported through `structural_quality.py` and reused in the existing structural pass. | Intraprocedural AST evidence. Annotations and stable-looking names do not prove exact types, purity, or alias safety. |
+| C and headers | `c_static_analysis_suite.analyze_redundant_work`, using GCC JSON and existing per-source flags. | Host configuration only; no Clang AST or general alias/allocation analysis. Implementation headers can require an including translation unit. |
+| Shell, JavaScript, TypeScript, OCaml | Available local shell, Node, TypeScript, or OCaml parser. | Syntax coverage only, without redundant-work detection. JavaScript uses `node --jitless --check` without executing source. Missing parsers are recorded. |
+
+The Ouro adapter verifies the build owner's complete current source closure,
+ordered `.sources`, source/binary hashes, build key, platform and environment.
+Clippy also requires its structural companion. This binds findings to an
+artifact; it does not rerun compiler acceptance or attest the producer executable.
+Missing, stale or changed receipts make coverage incomplete. Default tool
+locations follow `OURO_C_BUILD_DIR`, `_build/c`, `_build/native` and
+`_build/native-analyze-candidate`. `--drive-bin` and `--clippy-bin` can select
+other existing repository-local binaries with matching receipts.
+
+### Additional rule IDs
+
+| Rule | Evidence | Confidence and action |
+| --- | --- | --- |
+| `STRUCT_PY_LOOP_INVARIANT_SCAN` | Stable-looking text scanning or normalization repeated inside a loop/comprehension. | `HIGH CONFIDENCE`; review types, effects, exceptions and empty paths before hoisting. |
+| `STRUCT_PY_PREFIX_RESCAN` | A prefix slice is processed repeatedly. | `HIGH CONFIDENCE`; consider incremental validated offsets or an index while preserving malformed-input failures. |
+| `STRUCT_PY_LOOP_CONTAINER_BUILD` | A collection is rebuilt for repeated membership checks. | `HIGH CONFIDENCE`; verify alias/mutation, equality and lifetime before reusing it. |
+| `STRUCT_PY_LITERAL_CONCAT` | Concatenation of exact list literals containing immutable scalar constants. | `PROVEN` under the value contract below; eligible for a positional edit. Calls, starred elements, comments and uncertain forms are excluded. |
+| `OURO-RW-C-001` | GCC `-Wduplicated-cond`. | `HIGH CONFIDENCE`; review repeated conditions and effects. |
+| `OURO-RW-C-002` | GCC `-Wduplicated-branches`. | `HIGH CONFIDENCE`; check whether condition evaluation remains required. |
+| `OURO-RW-C-003` | GCC `-Wlogical-op`. | `HIGH CONFIDENCE`; preserve short-circuit, volatile/atomic, error and safety behavior. |
+
+The Python work rules are informational in the structural gate; existing
+blocking severity is unchanged. C discovery removes `-Werror` only from its
+advisory invocation, leaving the strict suite intact. Compiler optimization
+may already remove the reported C work; a warning is not a measured speedup.
+
+The literal-concatenation contract preserves list type, element values, order
+and element references. Resource exhaustion, tracing temporary allocations and
+interpreter allocation identity are outside this equivalence claim. The fixer
+rederives the AST certificate from current bytes, validates the supplied edit,
+parses and compiles the candidate without executing it, and requires selected
+findings to disappear. It refuses overlapping edits, stale bytes, symlinks,
+hard links, read-only sources and unsupported metadata. Checked same-directory
+replacement preserves ownership, permissions and extended attributes, advances
+mtime, and retains recovery until verification. Comparison and rename are
+separate operations: an uncooperative editor can race between them. Observed
+unexpected concurrent bytes are preserved and recovery retained.
+
+### Reports, bounds and exit codes
+
+Each finding contains its original ID, source location, snippet, work description,
+evidence, before/after cost model, applicability, expected effect, proposed
+change, testing obligation, confidence and provenance. Same-rule/same-location
+duplicates are merged; conflicting evidence is rejected. Separate locations
+remain separate. Native definition anchors are labeled explicitly.
+
+The report distinguishes `PROVEN`, `HIGH CONFIDENCE`, `PROFILE REQUIRED` and
+`REJECTED`. Ordering uses production/test role, confidence and potential scaling.
+No numerical improvement is claimed without measurement. JSON also retains
+initial and remaining findings, verified automatic edits, exclusions, every
+source's status/hash, tool identity and incomplete operations. Inventory is
+not evidence of successful parsing or semantic analysis.
+
+Processing is sequential. Defaults are 20 seconds per operation, a 300-second
+dispatch budget, 768 MiB per worker, 2 MiB per source and captured output,
+20000 files, 5000 findings, and 16 MiB retained evidence. The corresponding
+options are `--timeout-seconds`, `--budget-seconds`, `--memory-mib`,
+`--max-source-bytes`, `--max-output-bytes`, `--max-files`, `--max-findings` and
+`--max-evidence-bytes`. Larger native workloads can require an explicit higher
+memory cap. Receipt verification has separate bounded input/time limits.
+POSIX uses address-space/CPU/file-size limits and process-group cleanup;
+Windows reuses the existing OuroSmith Job Object for memory and descendant
+lifetime. Captured output is bounded on both platforms. Linux tests do not
+establish native Windows execution.
+
+Exit `0` means complete declared coverage with no remaining findings; `1`
+means complete coverage with findings; `2` means an incomplete operation or
+invalid configuration. Missing tools, timeouts, parse failures, malformed
+protocols and mismatched completion counts cannot produce a clean audit.
+Successful syntax-only checks remain distinguished from redundant-work checks.
+
+See [focused adapter tests](../../docs/ci.md#redundant-work-adapters).
+Changes to `perf.ouro` still require the existing native precision suite and
+compiler acceptance; host protocol fixtures do not establish native correctness.
 
 ## Diagnostic contract
 

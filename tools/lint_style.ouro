@@ -37,25 +37,28 @@ def ls_emit_ok (f : QrFinding) : Bool :=
 def ls_print_findings : List QrFinding -> IO Unit :=
     qr_print_selected_findings "replacement" ls_emit_ok;
 
-def ls_scan_defs_style (mp : List (Pair String QrDiag)) (profile : String)
-    (path : String) (text : String) (lines : List String) (code_lines : List String)
-    (acc : List QrFinding) : List QrFinding :=
-    let has_syntax : Bool := if prim_string_contains text "[" then True
-      else prim_string_contains text ";;" in
-    if has_syntax then st_scan_definition_spans False mp profile path lines code_lines acc else acc;
-
 def ls_scan_proven (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (text : String) : Either ImportScanError (List QrFinding) :=
     let lines : List String := qt_split_lines text in
-    let code_lines : List String := qt_source_code_lines text in
+    let has_legacy_bind : Bool := prim_string_contains text "<-" in
+    let has_def_syntax : Bool := if prim_string_contains text "[" then True
+      else prim_string_contains text ";;" in
+    -- Masking preserves line breaks and replaces literal bytes with spaces.
+    -- Every marker seen by the line rules is already in the source.
+    let needs_code_lines : Bool := if orb has_legacy_bind has_def_syntax then True
+      else prim_string_contains text "open" in
+    let code_lines : List String := if needs_code_lines then qt_source_code_lines text else [] in
     let acc0 : List QrFinding := st_scan_literals mp profile path text lines [] in
-    let acc1 : List QrFinding := if prim_string_contains text "<-" then
+    let acc1 : List QrFinding := if has_legacy_bind then
         st_scan_lines mp profile path lines code_lines acc0
       else acc0 in
     match st_scan_imports mp profile path text lines code_lines acc1 with
     | Left error => Left ImportScanError (List QrFinding) error
-    | Right acc2 => Right ImportScanError (List QrFinding)
-        (qr_sort_findings (ls_scan_defs_style mp profile path text lines code_lines acc2))
+    | Right acc2 =>
+        let findings : List QrFinding := if has_def_syntax then
+            st_scan_definition_spans False mp profile path lines code_lines acc2
+          else acc2 in
+        Right ImportScanError (List QrFinding) (qr_sort_findings findings)
     end;
 
 inductive LsScanError : Type :=
@@ -181,21 +184,22 @@ def ls_load_map (root : String) : IO (Either String (List (Pair String QrDiag)))
 def ls_run (profile : String) (paths : List String) : IO Unit :=
     match paths with
     | Nil => ls_usage "style companion requires at least one path"
-    | Cons _ _ =>
+    | Cons path rest =>
         match! quality_repo_root with
         | Left e => ls_fail (quality_input_message e)
         | Right canonical =>
             match! ls_load_map canonical with
             | Left err => ls_fail (prim_string_concat "unreadable diagnostics inventory: " err)
             | Right mp =>
-                match! ls_scan_files mp profile paths [] with
+                let scan : IO (Either LsScanError (List QrFinding)) := match rest with
+                  | Nil => ls_scan_file mp profile path
+                  | Cons _ _ => ls_scan_files mp profile paths []
+                  end in
+                match! scan with
                 | Left e => ls_fail (ls_scan_error_message e)
                 | Right findings =>
                     do ls_print_findings findings;
-                       match filter QrFinding ls_emit_ok findings with
-                       | Nil => exit Z
-                       | Cons _ _ => exit (S Z)
-                       end
+                       if any QrFinding ls_emit_ok findings then exit (S Z) else exit Z
                 end
             end
         end

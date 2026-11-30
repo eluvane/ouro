@@ -37,6 +37,10 @@ class StepFailure(Exception):
         super().__init__(prop)
 
 
+def _checked_emit_accepted(stderr: str) -> bool:
+    return stderr.split("\n")[:-1].count("CHECK_OK") == 1
+
+
 class SurfaceRunner:
     def __init__(self, report: Report, work: Path, seeds: list[int], *, depth=4, timeout=20, memory_mb=1024, shrink_budget=40,
                  overrides=None, native_work=None, bound_tools_only=False, allocation=None, import_parser=None):
@@ -164,55 +168,42 @@ class SurfaceRunner:
         self.require(result.ok and "CHECK_OK" in result.stdout, "accepts-typed-source", "CHECK_OK and exit 0", self.output(result), "wrong-reject")
         return core
 
-    def compile_native(self, path: Path, *, units=(), io=False, compile_timeout=None):
-        from ourosmith.host import build_config
-
-        if self.cc is None:
-            raise StepFailure("native-compile", "installed C compiler", "unavailable", "oracle-unavailable")
-        emitted = path.with_suffix(".c")
+    def _emit_c(self, path: Path, units, check_source: bool, timeout) -> RunResult:
         args = [self.compiler, path, "999999"]
         for unit in units:
             args += ["--unit", unit]
         emit_env = {**self.env, "OURO_EMIT_IO_SHIMS": "1"}
-        source_root = self.overrides.get("source-root", ROOT).resolve()
-        paths = [(path.parent / unit).resolve() for unit in units]
-        crypto = io and source_root / "std/crypto.ouro" in paths
-        if crypto:
-            from frontend_regen import collect_units_many
-            from native_tool_build import emission_environment, hook_sha_compress
-            from pack_frontend import hook_prelude_arithmetic
-            from repo_support import decode_source_text, relative_path
-
-            captured = {}
-
-            def read_source(unit):
-                data = unit.read_bytes()
-                captured[unit.resolve()] = data
-                return data
-
-            entry = path.resolve().as_posix()
-            closure = collect_units_many([entry], parse_bytes=self.import_parser, read_source=read_source)[entry]
-            if [Path(unit).resolve() for unit in closure] != paths:
-                raise StepFailure("emit-c", "ordered source closure", closure)
-            labels = [relative_path(source_root, unit, resolve=False) for unit in paths]
-            if not path.resolve().is_relative_to(source_root):
-                # The binding rules require relative labels for every unit.
-                labels[-1] = "_build/smith/generated-entry.ouro"
-            sources = {label: decode_source_text(captured[unit]) for label, unit in zip(labels, paths, strict=True)}
-            emit_env.update(emission_environment())
-
-        result = self.command(args, path.parent, "emit-c", env=emit_env, timeout=compile_timeout)
-        self.require(result.ok, "emit-c", "exit 0", self.output(result))
-        generated = result.stdout
-        if crypto:
-            if any(unit.read_bytes() != data for unit, data in captured.items()):
-                raise StepFailure("emit-c", "unchanged source closure", "source changed during emission")
+        if check_source:
+            checked_args = [self.compiler, "check", *args[1:], "--emit-c"]
             try:
-                generated = hook_prelude_arithmetic(generated, labels, labels, labels[-1], sources)
-                generated = hook_sha_compress(generated, labels, labels, labels[-1], sources)
-            except RuntimeError as error:
-                raise StepFailure("emit-c", "source-owned crypto bindings", str(error)) from error
-        emitted.write_text(generated, encoding="utf-8")
+                result = self.command(checked_args, path.parent, "check-emit-c", env=emit_env, timeout=timeout)
+            except StepFailure as failure:
+                phase = "emit-c" if _checked_emit_accepted(failure.actual["stderr"]) else "check"
+                raise StepFailure(phase, failure.expected, failure.actual, failure.classification) from None
+            # The older CLI rejects unknown flags before reading source.
+            if (result.returncode == 2 and not result.stdout
+                    and result.stderr == "ouro1: unknown flag --emit-c\n"):
+                self.accepts(path, artifact=False, units=units, timeout=timeout)
+            else:
+                self.require(_checked_emit_accepted(result.stderr), "accepts-typed-source", "CHECK_OK",
+                             self.output(result), "wrong-reject")
+                return result
+        return self.command(args, path.parent, "emit-c", env=emit_env, timeout=timeout)
+
+    def native(self, path: Path, *, units=(), io=False, arguments=(), env=None, stdin=None, compile_timeout=None,
+               check_source=False):
+        from ourosmith.host import build_config
+
+        units = tuple(units)
+        if self.cc is None:
+            if check_source:
+                self.accepts(path, artifact=False, units=units, timeout=compile_timeout)
+            raise StepFailure("native-compile", "installed C compiler", "unavailable", "oracle-unavailable")
+        emitted = path.with_suffix(".c")
+        result = self._emit_c(path, units, check_source, compile_timeout)
+        self.require(result.ok and (not check_source or bool(result.stdout)), "emit-c",
+                     "exit 0 and C source" if check_source else "exit 0", self.output(result))
+        emitted.write_text(result.stdout, encoding="utf-8")
         exe = path.with_suffix(".exe")
         main = ROOT / "runtime/ouro_prog_main.c" if io else self.runtime_printer
         cache = [] if build_config().get_bool("cache_enabled") else ["--no-cache"]
@@ -221,10 +212,6 @@ class SurfaceRunner:
                                "--object-dir", self.native_work, "--report", path.with_suffix(".native-build.json"),
                                *cache], path.parent, "native-compile", timeout=compile_timeout)
         self.require(result.ok, "native-compile", "exit 0", self.output(result))
-        return exe
-
-    def native(self, path: Path, *, units=(), io=False, arguments=(), env=None, stdin=None, compile_timeout=None):
-        exe = self.compile_native(path, units=units, io=io, compile_timeout=compile_timeout)
         return self.command([exe, *arguments], path.parent, "native-run", env=env, stdin=stdin)
 
     def positive(self, expr: gen.Expr):

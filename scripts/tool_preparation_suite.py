@@ -1372,7 +1372,7 @@ class BuildContracts(unittest.TestCase):
                 self.assertEqual(target.with_name(filename).read_bytes(),
                                  self.args.output.with_name(filename).read_bytes())
 
-    def test_lint_companions_include_transitive_sources_and_validate_each_binary(self):
+    def write_lint_sources(self):
         self.stack.enter_context(patch.object(native, "embed_windows_manifest"))
         for entry in native.tool_roots("tools/lint.ouro"):
             if entry == "tools/lint.ouro":
@@ -1382,6 +1382,9 @@ class BuildContracts(unittest.TestCase):
             else:
                 self.write(entry, b"def value : Nat := 1;\n")
         self.args.entry = "tools/lint.ouro"
+
+    def test_lint_companions_include_transitive_sources_and_validate_each_binary(self):
+        self.write_lint_sources()
         built = self.run_build()
         self.assertEqual([units[-1] for units in self.emissions],
                          ["tools/lint_style.ouro", "tools/clippy/structural_main.ouro",
@@ -1402,6 +1405,63 @@ class BuildContracts(unittest.TestCase):
             self.assertFalse(self.run_build()["current"])
             self.assertEqual([call.args[4].stem for call in verify.call_args_list],
                              ["ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural"])
+
+    def test_lint_selection_prepares_only_requested_tools(self):
+        self.write_lint_sources()
+        cases = (
+            ("none", (), ()),
+            ("style", ("tools/lint_style.ouro",), ("ouro-lint-style",)),
+            ("semantic", ("tools/clippy/structural_main.ouro", "tools/clippy/main.ouro"),
+             ("ouro-clippy-structural", "ouro-clippy-grade-firewall")),
+        )
+        keys = set()
+        for selection, children, names in cases:
+            with self.subTest(selection=selection):
+                self.args.output = self.root / selection / "ouro-lint"
+                self.args.lint_companions = selection
+                self.args.check = False
+                entries = [*children, self.args.entry]
+                outputs = {*names, "ouro-lint"}
+                self.emissions.clear()
+                with (patch.object(frontend, "import_targets", wraps=frontend.import_targets) as reads,
+                      patch.object(native, "_tool_output_paths", wraps=native._tool_output_paths) as paths,
+                      patch.object(native.build, "cache_access", wraps=native.build.cache_access) as access):
+                    self.args = native.build_requests(self.args)[0]
+                    built = self.run_build()
+                    self.assertEqual(built["cache"], "miss")
+                    self.assertEqual(self.run_build()["cache"], "installed-hit")
+                    self.args.check = True
+                    self.assertTrue(self.run_build()["current"])
+                roots_read = {item.args[0] for item in reads.call_args_list if item.args[0].startswith("tools/")}
+                locks = {item.args[0].stem for item in access.call_args_list
+                         if item.kwargs.get("lock_suffix") == native.OUTPUT_LOCK_SUFFIX}
+                self.assertEqual(roots_read, set(entries))
+                self.assertEqual({item.args[0].stem for item in paths.call_args_list}, outputs)
+                self.assertEqual(locks, outputs)
+                self.assertEqual([units[-1] for units in self.emissions], entries)
+                self.assertEqual({path for path in built["inputs"]["sources"] if path.startswith("tools/")}, set(entries))
+                keys.add(built["key"])
+        self.assertEqual(len(keys), len(cases))
+
+    def test_lint_selection_checks_transitive_receipts_and_ignores_excluded_drift(self):
+        self.write_lint_sources()
+        self.args.lint_companions = "semantic"
+        self.run_build()
+        with self.assertRaisesRegex(ValueError, "prepared tool receipt differs"):
+            native.verify_published_tool(argparse.Namespace(**{**vars(self.args), "lint_companions": None}))
+        self.mutate(self.root / "tools/lint_style.ouro")
+        self.assertEqual(self.run_build()["cache"], "installed-hit")
+        self.args.check = True
+        self.assertTrue(self.run_build()["current"])
+        suffix = ".exe" if os.name == "nt" else ""
+        structural = self.args.output.with_name("ouro-clippy-structural" + suffix)
+        saved = structural.read_bytes()
+        structural.write_bytes(b"changed")
+        self.assertFalse(self.run_build()["current"])
+        structural.write_bytes(saved)
+        self.assertTrue(self.run_build()["current"])
+        self.mutate(self.root / "tools/clippy/structural_main.ouro")
+        self.assertFalse(self.run_build()["current"])
 
 
 class BatchContracts(unittest.TestCase):
@@ -1461,6 +1521,26 @@ class BatchContracts(unittest.TestCase):
         self.args.tool = [("a\0.ouro", "out")]
         with self.assertRaises(ValueError):
             native.build_requests(self.args)
+
+    def test_lint_selection_rejects_other_entries_and_preparation_modes(self):
+        output = str(self.root / "ouro-lint")
+        lint = ["tools/lint.ouro", output]
+        command = ["--compiler", str(self.args.compiler), "--lint-companions", "none"]
+        cases = (
+            (["tools/lint_style.ouro", output], "requires entry tools/lint.ouro"),
+            (["--tool", *lint], "requires a single positional lint build request"),
+            ([*lint, "--batch-report", str(self.root / "report.json")], "requires a single positional lint build request"),
+            ([*lint, "--verify-published"], "cannot be combined"),
+            ([*lint, "--prepared-companions", str(self.root)], "cannot be combined"),
+        )
+        with patch.object(native, "configure_native_stack") as configure:
+            for args, error in cases:
+                with self.subTest(args=args), redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as rejected:
+                        native.main([*command, *args])
+                    self.assertEqual(rejected.exception.code, 2)
+                    self.assertIn(error, stderr.getvalue())
+            configure.assert_not_called()
 
     def call_main(self, results, check=False):
         report = self.root / "report.json"

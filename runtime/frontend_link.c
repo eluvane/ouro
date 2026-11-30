@@ -56,13 +56,130 @@ static int lower_ctor_lookup_packed_name(ouro_v *value, unsigned long *name)
 	return ouro_nat_to_ulong(value, name);
 }
 
+enum {
+	LOWER_CONST_NAMES,
+	LOWER_IND_NAMES,
+	LOWER_CTOR_NAMES,
+	LOWER_DECL_TYPES,
+	LOWER_INDEX_COUNT,
+	LOWER_INDEX_PAGE_SIZE = 256,
+	LOWER_INDEX_PAGE_COUNT = 256,
+	LOWER_INDEX_LOOKUPS = 8
+};
+
+struct lower_name_index {
+	ouro_v *source;
+	ouro_v *cursor;
+	ouro_v *pending[128];
+	ouro_v ***pages;
+	unsigned int depth;
+	unsigned int lookups;
+	int unavailable;
+};
+
+static struct lower_name_index *lower_name_indexes;
+
+static int lower_index_next(struct lower_name_index *index, ouro_v **row)
+{
+	for (;;) {
+		ouro_v *node = index->cursor;
+		if (node == 0)
+			return -1;
+		if (node->tag == 0 && node->n == 0) {
+			if (index->depth == 0)
+				return 0;
+			index->cursor = index->pending[--index->depth];
+		} else if (node->tag == OURO_TAG_CAT && node->n == 2) {
+			if (index->depth == sizeof(index->pending) / sizeof(index->pending[0]))
+				return -1;
+			index->pending[index->depth++] = OURO_F(node, 1);
+			index->cursor = OURO_F(node, 0);
+		} else if (node->tag == 1 && node->n == 2) {
+			*row = OURO_F(node, 0);
+			index->cursor = OURO_F(node, 1);
+			return 1;
+		} else {
+			return -1;
+		}
+	}
+}
+
+static ouro_v **lower_index_slot(struct lower_name_index *index, unsigned long key, int create)
+{
+	unsigned long page = key / LOWER_INDEX_PAGE_SIZE;
+	if (page >= LOWER_INDEX_PAGE_COUNT)
+		return 0;
+	if (create && index->pages == 0)
+		index->pages = calloc(LOWER_INDEX_PAGE_COUNT, sizeof(*index->pages));
+	if (index->pages == 0)
+		return 0;
+	if (create && index->pages[page] == 0)
+		index->pages[page] = calloc(LOWER_INDEX_PAGE_SIZE, sizeof(**index->pages));
+	return index->pages[page] != 0 ? &index->pages[page][key % LOWER_INDEX_PAGE_SIZE] : 0;
+}
+
+static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **found)
+{
+	struct lower_name_index *index;
+	ouro_v **entry;
+	unsigned long wanted;
+	int fields = kind == LOWER_CTOR_NAMES ? 6 : kind == LOWER_DECL_TYPES ? 2 : 0;
+	if (lower_name_indexes == 0 || source == 0)
+		return 0;
+	index = &lower_name_indexes[kind];
+	if (source != index->source || index->unavailable ||
+	    !lower_ctor_lookup_packed_name(name, &wanted) ||
+	    wanted / LOWER_INDEX_PAGE_SIZE >= LOWER_INDEX_PAGE_COUNT)
+		return 0;
+	/* Small expressions do not amortize building the index. */
+	if (index->lookups < LOWER_INDEX_LOOKUPS) {
+		index->lookups++;
+		if (index->lookups < LOWER_INDEX_LOOKUPS)
+			return 0;
+	}
+	entry = lower_index_slot(index, wanted, 0);
+	if (entry != 0 && *entry != 0) {
+		*found = *entry;
+		return 1;
+	}
+	for (;;) {
+		ouro_v *row;
+		unsigned long key;
+		int step = lower_index_next(index, &row);
+		if (step == 0) {
+			*found = 0;
+			return 1;
+		}
+		if (step < 0 ||
+		    (fields != 0 && (row == 0 || row->tag != 0 || row->n != fields)) ||
+		    !lower_ctor_lookup_packed_name(fields != 0 ? OURO_F(row, 0) : row, &key)) {
+			index->unavailable = 1;
+			return 0;
+		}
+		entry = lower_index_slot(index, key, 1);
+		if (entry == 0) {
+			index->unavailable = 1;
+			return 0;
+		}
+		/* Earlier rows win when more than one declaration has this ID. */
+		if (*entry == 0)
+			*entry = row;
+		if (key == wanted) {
+			*found = *entry;
+			return 1;
+		}
+	}
+}
+
 static ouro_v *lower_ctor_lookup_list(ouro_env *env, ouro_v *original)
 {
 	ouro_v *raw = ouro_get(env, 1);
 	ouro_v *name = ouro_get(env, 0);
 	ouro_v *cursor = original;
 	unsigned long wanted, current;
-
+	ouro_v *indexed;
+	if (lower_index_lookup(LOWER_CTOR_NAMES, original, name, &indexed))
+		return indexed != 0 ? ouro_ctor(1, 1, &indexed) : ouro_ctor(0, 0, 0);
 	if (!lower_ctor_lookup_packed_name(name, &wanted))
 		return ouro_apply(ouro_apply(raw, name), original);
 	while (cursor != 0) {
@@ -100,7 +217,13 @@ static ouro_v *module_lookup_list(ouro_env *env, ouro_v *original)
 	ouro_v *name = ouro_get(env, 0);
 	ouro_v *cursor = original;
 	unsigned long wanted, current;
-
+	ouro_v *indexed;
+	if (lower_index_lookup(LOWER_DECL_TYPES, original, name, &indexed)) {
+		if (indexed == 0)
+			return ouro_ctor(0, 0, 0);
+		ouro_v *payload = OURO_F(indexed, 1);
+		return ouro_ctor(1, 1, &payload);
+	}
 	if (!lower_ctor_lookup_packed_name(name, &wanted))
 		return ouro_apply(ouro_apply(raw, name), original);
 	while (cursor != 0) {
@@ -344,15 +467,15 @@ ouro_v *ouro_fe_checked_c_shims(void)
 static ouro_v *emission_prepare_term(ouro_env *env, ouro_v *term)
 {
 	ouro_heap_context *scope = ouro_heap_context_enter();
-	ouro_v *result = ouro_apply(ouro_apply(ouro_apply(ouro_apply(
-		ouro_get(env, 3), ouro_get(env, 2)), ouro_get(env, 1)),
-		ouro_get(env, 0)), term);
+	ouro_v *result = ouro_apply(ouro_get(env, 0), term);
 	return ouro_heap_context_leave(scope, result);
 }
 
 static ouro_v *emission_prepare_types(ouro_env *env, ouro_v *types)
 {
-	return ouro_clos(emission_prepare_term, ouro_cons(types, env));
+	ouro_v *prepare = ouro_apply(ouro_apply(ouro_apply(
+		ouro_get(env, 2), ouro_get(env, 1)), ouro_get(env, 0)), types);
+	return ouro_clos(emission_prepare_term, ouro_cons(prepare, 0));
 }
 
 static ouro_v *emission_prepare_environment(ouro_env *env, ouro_v *environment)
@@ -1181,10 +1304,64 @@ static ouro_v *closed_parse_unit(void)
    call, after copying its data result into the caller heap. This seam is not
    recursively re-entered: recursion inside lower_expr_env2_with_cause stays
    in the generated lowerer. */
+#ifndef OURO_FE_FLAT_EXPORTS
+static void lower_index_free(struct lower_name_index *index)
+{
+	unsigned int i;
+	if (index->pages == 0)
+		return;
+	for (i = 0; i < LOWER_INDEX_PAGE_COUNT; i++)
+		free(index->pages[i]);
+	free(index->pages);
+}
+
+static int lower_mem_nat(ouro_v *name, ouro_v *source)
+{
+	ouro_v *row;
+	if (lower_index_lookup(LOWER_CONST_NAMES, source, name, &row) ||
+	    lower_index_lookup(LOWER_IND_NAMES, source, name, &row))
+		return row != 0;
+	return -1;
+}
+
+static ouro_v *indexed_lower_expr(ouro_env *env, ouro_v *expr)
+{
+	static const char *const projections[LOWER_INDEX_COUNT] = {
+		"env_constIds", "env_indIds", "env_ctors", "env_declTypes"
+	};
+	struct lower_name_index indexes[LOWER_INDEX_COUNT] = {0};
+	struct lower_name_index *previous = lower_name_indexes;
+	ouro_v *environment = ouro_get(env, 1);
+	ouro_mem_nat_probe previous_probe;
+	ouro_v *result;
+	int i;
+	/* The caller owns these immutable lists. Nested lowering may reuse phase
+	   addresses, so no index or list pointer survives this expression. */
+	for (i = 0; i < LOWER_INDEX_COUNT; i++) {
+		ouro_v *projection = FIND_OPTIONAL(lo, projections[i]);
+		if (projection != 0)
+			indexes[i].cursor = indexes[i].source = ouro_apply(projection, environment);
+	}
+	lower_name_indexes = indexes;
+	previous_probe = ouro_set_mem_nat_probe(lower_mem_nat);
+	result = ouro_apply(ouro_apply(ouro_apply(FIND(lo, "lower_expr_env2_with_cause"),
+		environment), ouro_get(env, 0)), expr);
+	ouro_set_mem_nat_probe(previous_probe);
+	lower_name_indexes = previous;
+	for (i = 0; i < LOWER_INDEX_COUNT; i++)
+		lower_index_free(&indexes[i]);
+	return result;
+}
+#endif
+
 static ouro_v *bounded_lower_expr(ouro_env *env, ouro_v *expr)
 {
+#ifndef OURO_FE_FLAT_EXPORTS
+	return check_profile_context_call(CHECK_PROFILE_LOWER, ouro_clos(indexed_lower_expr, env), 1, &expr);
+#else
 	return check_profile_context_call(CHECK_PROFILE_LOWER, FIND(lo, "lower_expr_env2_with_cause"), 3,
 		(ouro_v *[]){ouro_get(env, 1), ouro_get(env, 0), expr});
+#endif
 }
 
 static ouro_v *bounded_lower_expected(ouro_env *env, ouro_v *expected)
@@ -1389,13 +1566,23 @@ static ouro_v *bounded_check_declaration(void)
 		ouro_cons(FIND(fc, "check_indexed_declaration"), 0));
 }
 
-static ouro_v *closed_compile_decls_entry(const char *name, ouro_v **cache)
+static ouro_v *closed_compile_decls_entry(int packet_result)
 {
+	ouro_v **cache = packet_result ? &g_closed_compile_source_packet : &g_closed_compile_from_decls;
 	ouro_v *fn;
 	if (*cache != 0)
 		return *cache;
 	ouro_static_begin();
-	fn = FIND(pl, name);
+	/* The bounded lowerer derives IO hints from declaration types. */
+	if (packet_result) {
+		fn = FIND_OPTIONAL(pl, "compile_checked_from_decls_with_source_packet_using_decl_types");
+		if (fn == 0)
+			fn = FIND(pl, "compile_checked_from_decls_with_source_packet");
+	} else {
+		fn = FIND_OPTIONAL(pl, "compile_checked_from_decls_with_origin_using_decl_types");
+		if (fn == 0)
+			fn = FIND(pl, "compile_checked_from_decls_with_origin");
+	}
 	fn = ouro_apply(fn, FIND(ds, "desugar_file"));
 	fn = ouro_apply(fn, FIND(lr, "rewrite_declarations"));
 	fn = ouro_apply(fn, ouro_clos(bounded_lower_environment, 0));
@@ -1407,18 +1594,6 @@ static ouro_v *closed_compile_decls_entry(const char *name, ouro_v **cache)
 	*cache = fn;
 	ouro_static_end();
 	return fn;
-}
-
-static ouro_v *closed_compile_from_decls(void)
-{
-	return closed_compile_decls_entry("compile_checked_from_decls_with_origin",
-		&g_closed_compile_from_decls);
-}
-
-static ouro_v *closed_compile_source_packet(void)
-{
-	return closed_compile_decls_entry("compile_checked_from_decls_with_source_packet",
-		&g_closed_compile_source_packet);
 }
 
 static ouro_v *perm_nil(void)
@@ -1646,6 +1821,7 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 	ouro_v *selected = 0;
 	ouro_v *st2 = 0;
 	ouro_v *resolved = 0;
+	ouro_v *check_inputs;
 	ouro_v *module_plan = 0;
 	ouro_v *canonical_root = 0;
 	ouro_v *ds = 0;
@@ -1733,27 +1909,19 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 		fe_phase_done("frontend-after-resolve-error");
 		goto failed;
 	}
-	if (with_state) {
-		pair = ouro_clone_perm_deep(perm_pair(
-			perm_pair(OURO_F(resolved, 0), selected),
-			packet_result ? perm_pair(st2, slots) : st2));
-		ds = pair_fst(pair_fst(pair));
-		selected = pair_snd(pair_fst(pair));
-		st2 = pair_snd(pair);
-		if (packet_result) {
-			slots = pair_snd(st2);
-			st2 = pair_fst(st2);
-		}
-	} else {
-		ds = ouro_clone_perm_deep(OURO_F(resolved, 0));
-		selected = ouro_clone_perm_deep(selected);
-		st2 = ouro_clone_perm_deep(st2);
-	}
+	/* Keep names shared by declarations, selected IDs, and the intern state. */
+	check_inputs = ouro_clone_perm_deep(ouro_ctor(0, 4,
+		(ouro_v *[]){OURO_F(resolved, 0), selected, st2, slots}));
+	ds = OURO_F(check_inputs, 0);
+	selected = OURO_F(check_inputs, 1);
+	st2 = OURO_F(check_inputs, 2);
+	slots = OURO_F(check_inputs, 3);
 	ouro_perm_reset_bank(1);
 	fe_phase_done("frontend-after-resolve-imports");
 
-	fn = packet_result ? ouro_apply(closed_compile_source_packet(), slots)
-		: closed_compile_from_decls();
+	fn = closed_compile_decls_entry(packet_result);
+	if (packet_result)
+		fn = ouro_apply(fn, slots);
 	ouro_perm_select(1);
 	g_check_profile_intern = g_check_profile_clock == 0 ? 0 : st2;
 	r = ouro_apply(ouro_apply(ouro_apply(ouro_apply(fn, selected), fuel), st2), ds);
@@ -5326,12 +5494,19 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			return 0;
 		{
 			int op = OURO_F(ins, 1)->tag;
-			int rreg = (op == 8 || op == 9) ? 1 : 10;
+			int shift = op == 8 || op == 9;
+			int rreg = shift ? 1 : 10;
+			ouro_v *right = OURO_F(ins, 3);
 
+			/* Use the same literal shift selection in both producers. */
+			if (shift && right != 0 && right->tag == 1
+			    && right->n >= 2 && OURO_F(right, 0) != 0
+			    && OURO_F(right, 0)->tag == 1)
+				return 0;
 			if (cgn_slot(slots, id, &off, &ty) != 0)
 				return 0;
 			a = cgn_load_value(slots, 0, OURO_F(ins, 2));
-			b = cgn_load_value(slots, rreg, OURO_F(ins, 3));
+			b = cgn_load_value(slots, rreg, right);
 			if (a == 0 || b == 0)
 				return 0;
 			atoms = cgn_cat(a, b);
@@ -5513,7 +5688,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			} else if (target->tag == 0 && target->n >= 1
 				   && x64enc_dec_nat(OURO_F(target, 0), &id) == 0) {
 				local = cgn_has_function(program, id);
-				if (local < 0)
+				if (local < 0 || (!local && cgn_refresh_meta(program) != 0))
 					return 0;
 				call = cgn_one(ouro_ctor(local ? 4 : 5, 1, (ouro_v *[]){ ouro_nat(id) }));
 			} else {
@@ -5790,6 +5965,8 @@ typedef struct {
 	/* The generated export getters retain these callbacks for the image lifetime. */
 	ouro_v *annotate;
 	ouro_v *clear_roots;
+	/* This closure captures read counts for this function body only. */
+	ouro_v *select_block;
 } cgb_block_context;
 
 enum { CGB_BLOCK_INDEX_MIN = 16 };
@@ -5940,7 +6117,7 @@ static ouro_v *cgb_tail_call(ouro_v *program, cgn_frame_slots *slots,
 	} else if (target->tag == 0 && target->n >= 1
 		   && x64enc_dec_nat(OURO_F(target, 0), &id) == 0) {
 		local = cgn_has_function(program, id);
-		if (local < 0)
+		if (local < 0 || (!local && cgn_refresh_meta(program) != 0))
 			return 0;
 		a = cgn_cat(a, cgn_one(ouro_ctor(6, 2, (ouro_v *[]){
 			ouro_nat(id), cgn_unit(local ? 1 : 0) })));
@@ -6003,6 +6180,65 @@ static void cgb_release_blocks(cgb_block_context *blocks)
 	free(blocks->entries);
 }
 
+static int cgb_register_candidate(ouro_v *ins)
+{
+	ouro_v *op;
+
+	if (ins == 0)
+		return 0;
+	if (ins->tag == 0 && ins->n == 2)
+		return 1;
+	if ((ins->tag == 3 || ins->tag == 4 || ins->tag == 6) && ins->n == 3)
+		return 1;
+	if (ins->tag != 1 || ins->n != 4)
+		return 0;
+	op = OURO_F(ins, 1);
+	return op != 0 && op->n == 0 && op->tag <= 5;
+}
+
+/* The Ouro selector checks operands and uses before applying a rewrite. */
+static int cgb_may_select(ouro_v **instructions, int count, ouro_v *term)
+{
+	int i;
+	int run = 0;
+	ouro_v *last;
+
+	if (count == 0)
+		return 0;
+	last = instructions[count - 1];
+	if (last != 0 && last->tag == 2 && last->n == 4
+	    && term != 0 && term->tag == 1 && term->n == 3)
+		return 1;
+	for (i = 0; i < count; i++) {
+		ouro_v *load = i == 0 ? 0 : instructions[i - 1];
+		ouro_v *binary = instructions[i];
+
+		if (load != 0 && load->tag == 6 && load->n == 3
+		    && binary != 0 && binary->tag == 1 && binary->n == 4)
+			return 1;
+		run = cgb_register_candidate(binary) ? run + 1 : 0;
+		if (run == 3)
+			return 1;
+	}
+	return 0;
+}
+
+static ouro_v *cgb_select_block(ouro_v *program, ouro_v *slots, ouro_v *allocation,
+				ouro_v *facts, cgb_block_context *blocks, ouro_v *block)
+{
+	if (blocks->select_block == 0) {
+		ouro_v *select = FIND_OPTIONAL(lo, "codegen_block_selector");
+
+		if (select == 0)
+			return 0;
+		blocks->select_block = ouro_apply(ouro_apply(ouro_apply(ouro_apply(ouro_apply(
+			select, program), slots), allocation), facts), blocks->source);
+	}
+	if (blocks->select_block == 0)
+		return 0;
+	return ouro_apply(blocks->select_block, block);
+}
+
 static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *allocv,
 			      ouro_v *facts, cgb_block_context *blocks, ouro_v *block)
 {
@@ -6030,6 +6266,13 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 	if (blocks->entries == 0 && cgb_collect_blocks(blocks) != 0) {
 		free(insns);
 		return 0;
+	}
+	if (block->tag == 0 && block->n == 3 && cgb_may_select(insns, n, OURO_F(block, 2))) {
+		part = cgb_select_block(program, slots->source, allocv, facts, blocks, block);
+		if (part != 0) {
+			free(insns);
+			return part;
+		}
 	}
 	/* Without roots the callback adds an empty live set to every instruction. */
 	needs_annotations = slots->roots != CGN_ROOTS_SCALAR_FRAME || block->tag != 0

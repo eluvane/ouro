@@ -4,9 +4,11 @@
 -- Every list is length-prefixed and every natural ends with an ASCII space.
 -- The dump includes complete declarations, bindings, roles and emitted cores.
 import "checked_program.ouro",
+  "execution_erasure.ouro",
   "file_check_environment.ouro",
   "core_literals.ouro",
   "primitive_contracts.ouro",
+  "source_text.ouro",
   "../std/natx.ouro",
   "primitive_model.ouro",
   "file_check_model.ouro";
@@ -149,9 +151,9 @@ def checked_output_binding (emit : CoreTerm -> CompResult (List Nat))
          COk(List Nat, checked_output_execution mode), COk(List Nat, checked_output_gc gc),
          checked_output_optional emit specialization] : List (CompResult (List Nat)))
     | PrimitiveExternBinding external => match external with
-        | CheckedExternOf _ _ dll symbol signature gc => checked_output_tag 1
+        | CheckedExternOf _ abi dll symbol signature gc => checked_output_tag 1
             ([COk(List Nat, checked_output_number 0),
-             COk(List Nat, checked_output_number 0),
+             COk(List Nat, checked_output_number (primitive_abi_code abi)),
              COk(List Nat, checked_output_numbers dll), COk(List Nat, checked_output_numbers symbol),
              checked_output_abi emit signature, COk(List Nat, checked_output_gc gc)] : List (CompResult (List Nat)))
         end
@@ -279,6 +281,21 @@ def checked_program_type_globals_indexed
     checked_program_type_globals_using
       (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program;
 
+-- The C host reads program and eval entries without a checked call site.
+private def checked_c_erasure_entry (fuel : Nat) (environment : CheckEnvironment)
+    (names : List (Pair (List Nat) Nat)) (entry_name : List Nat) : CompResult Unit :=
+    let success : CompResult Unit := COk Unit MkUnit in
+    match source_lookup_id names entry_name with
+    | Nothing => success
+    | Just name => match execution_erasure_named_telescope environment fuel name with
+        | CheckErr failure => CErr Unit (ErrCode (add 40 (check_failure_code 1 failure)) name)
+        | CheckOk found => match found with
+            | Nothing => success
+            | Just _ => CErr Unit (ErrCode (add 40 (check_failure_code 1 (CheckUnsupported 26))) name)
+            end
+        end
+    end;
+
 -- The prepared bodies belong only to emission. The original declarations,
 -- bindings and cores remain the checked program's acceptance and dump inputs.
 def checked_program_emission_cores_indexed
@@ -286,15 +303,23 @@ def checked_program_emission_cores_indexed
     (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (program : CheckedProgram) : CompResult (List (Pair Nat CoreTerm)) :=
     let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
-    literal_bind (List Nat) (List (Pair Nat CoreTerm))
-      (checked_program_type_globals_using
-        (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program)
+    let (MkIntern names _ _ _) := checked_program_intern program in
+    let host_entry : List Nat -> CompResult Unit := checked_c_erasure_entry fuel environment names in
+    let entries : CompResult Unit :=
+      literal_bind Unit Unit (host_entry [109, 97, 105, 110])
+        (fun (_ : Unit) => host_entry [95, 95, 111, 117, 114, 111, 95, 101, 118, 97, 108]) in
+    let types_result : CompResult (List Nat) :=
+      literal_bind Unit (List Nat) entries
+        (fun (_ : Unit) => checked_program_type_globals_using
+          (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program) in
+    literal_bind (List Nat) (List (Pair Nat CoreTerm)) types_result
       (fun (types : List Nat) =>
+        let prepare_body : CoreTerm -> CheckResult CoreTerm := prepare fuel environment types in
         (fix visit (rest : List (Pair Nat CoreTerm)) : CompResult (List (Pair Nat CoreTerm)) :=
           match rest with
           | Nil => COk(List (Pair Nat CoreTerm), Nil (Pair Nat CoreTerm))
           | Cons pair tail => match pair with | MkPair name body =>
-              match prepare fuel environment types body with
+              match prepare_body body with
               | CheckErr failure => CErr(List (Pair Nat CoreTerm),
                   ErrCode(add 40 (check_failure_code 1 failure), name))
               | CheckOk prepared => literal_map (List (Pair Nat CoreTerm)) (List (Pair Nat CoreTerm))
@@ -400,6 +425,10 @@ def checked_c_binding_key (binding : PrimitiveBinding) : List Nat :=
         | PrimitiveStringOperation operation => append Nat
             checked_c_string_key_prefix
             (primitive_string_op_name operation)
+        | PrimitiveStringSumU32 => primitive_key id
+        | PrimitiveErasedApply => Nil Nat
+        | PrimitiveErasedFunction => Nil Nat
+        | PrimitiveParallelU32Start => primitive_key id
         | PrimitiveU8Type => primitive_key id | PrimitiveU32Type => primitive_key id
         | PrimitiveU64Type => primitive_key id | PrimitiveI32Type => primitive_key id
         | PrimitiveUSizeType => primitive_key id | PrimitiveRawPtrType => primitive_key id
@@ -452,8 +481,12 @@ def checked_program_c_shims (program : CheckedProgram) : List (Pair Nat (List Na
       match rest with
       | Nil => ([] : List (Pair(Nat, List Nat)))
       | Cons entry tail => match entry with
-          | MkBoundEntry name _ binding => Cons (Pair(Nat, List Nat))
-              (MkPair(Nat, List Nat, name, checked_c_binding_key binding)) (collect tail)
+          | MkBoundEntry name _ binding =>
+              let key : List Nat := checked_c_binding_key binding in
+              match key with
+              | Nil => collect tail
+              | Cons _ _ => Cons (Pair(Nat, List Nat)) (MkPair(Nat, List Nat, name, key)) (collect tail)
+              end
           | MkEntry _ _ _ => collect tail | MkIndEntry _ _ => collect tail | MkRoleEntry _ => collect tail
           end
       end) (checked_program_entries program);

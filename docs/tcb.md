@@ -113,12 +113,13 @@ The checker has a deliberately small, pure dependency closure:
 
 | Responsibility | Modules |
 | --- | --- |
-| Data and terms | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `compiler/base.ouro`, `compiler/core.ouro`, `compiler/file_check_model.ouro` |
+| Data and terms | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `std/natx.ouro`, `std/listx.ouro`, `compiler/base.ouro`, `compiler/core.ouro`, `compiler/file_check_model.ouro` |
 | Primitive contracts | `compiler/primitive_model.ouro`, `compiler/primitive_contracts.ouro`, `compiler/primitive_registry_base.ouro`, `compiler/primitive_registry.ouro`, `compiler/primitive_check.ouro`, `compiler/primitive_roles.ouro` |
 | String reduction | `compiler/string_nf_bytes.ouro`, `compiler/string_nf_values.ouro`, `compiler/string_nf_eval.ouro` |
 | Environment and resource accounting | `compiler/file_check_environment.ouro`, `compiler/file_check_work.ouro` |
 | Declaration checking | `compiler/file_elab_core.ouro`, `compiler/file_elab_lookup.ouro`, `compiler/file_check_result.ouro`, `compiler/file_elab_positive.ouro`, `compiler/file_elab_term.ouro`, `compiler/file_elab_infer.ouro`, `compiler/file_elab.ouro` |
 | Dependent refinement and constructors | `compiler/file_refine_scope.ouro`, `compiler/file_refine_case.ouro`, `compiler/file_refine.ouro`, `compiler/constructor_closures.ouro` |
+| Execution relevance and proof provenance | `compiler/execution_erasure.ouro`, `compiler/proof_dependencies.ouro` |
 
 These modules may import only modules in this list. They contain no host
 intrinsics, externs, axioms, or effect operations. Checked primitive declarations
@@ -152,6 +153,20 @@ This view never replaces checked declarations or diagnostic snapshots. Resource,
 reduction and unsupported residual type-computation failures stop emission.
 The C adapter isolates preparation temporaries per accepted body and retains
 the typed result before releasing that body's temporary arena.
+
+Executable erasure uses the checked `ouro.erased.apply` and
+`ouro.erased.function` identities. Source acceptance and native replay
+check all reached bodies. A relevance walk rejects runtime occurrences of
+erased binders, including through nested lambdas and fixpoints. A bounded
+dependency walk inspects the original checked witness, its declared type,
+and their transitive checked signatures and bodies. It includes inductive
+constructor types and intrinsic specializations. It rejects axioms,
+externs, runtime actions, erasure markers and unbound references. Both walks
+fail on resource exhaustion. The emission view leaves the accepted logical
+terms intact and uses type-erased binders to preserve local indices. Calls
+to a named erased telescope must provide checked witnesses for its marked
+slots. The projected call retains the original order of the other operands.
+[Checked execution erasure](syntax.md#checked-execution-erasure)
 
 The static gate restricts references to `CheckedProgramOf` in compiler sources
 to those four modules. References to `DeclarationsOk` are restricted to
@@ -318,11 +333,13 @@ and output hashes. This boundary limits retained work between
 saturated calls. It does not bound the peak storage of one traversal, reclaim
 caller recursion frames or establish native acceptance.
 
-The C-host tool builder places the canonical `std/crypto.ouro::sha_compress`
-in the existing pure binary allocation scope. Each call returns the complete
-hash state before releasing the temporary message schedule and round values.
-The builder resolves the original source-owned getter and verifies the wrapper
-after emission. The SHA-256 algorithm and its inputs stay in Ouro.
+The C-host tool builder scopes `std/crypto.ouro::sha_compress` and its private
+`sha_compress_words` worker. Streaming updates call the word worker directly.
+Each scope returns the complete hash state before releasing the temporary
+message schedule and round values. The builder resolves the original
+source-owned getter and verifies the installed wrapper. Only the in-place
+hook resolves the private getter. Export aliases require public declarations.
+The SHA-256 algorithm and its inputs stay in Ouro.
 
 ### Native lowering and PE validation
 
@@ -435,11 +452,26 @@ diagnostics and exit status are independent of that progress setting.
 
 ### Arithmetic and collection bindings
 
-Native Nat multiplication, division and remainder specialization requires
-complete checked Core templates, exact source dependencies, and registered Nat
-and Bool shapes. Machine conversions guard the optimized operand ranges;
-zero divisors and wider values call the captured original body. This is an
-execution optimization: checker reduction and program acceptance are unchanged.
+The `ouro.string.sum_u32_le` identity checks `String -> Nat -> Nat -> Maybe U32`
+and remains opaque to conversion. Both execution paths reject a start beyond
+the backing byte length, a count beyond the complete remaining words, and a
+misaligned nonempty start. The native path validates the String descriptor and
+its payload length, then retains the String as the owner of each indexed MIR
+load. The sum loop makes no element loads on rejection or for an empty range.
+A successful sum uses wrapping `U32` arithmetic and boxes the result after the
+reads.
+
+Native Nat multiplication specialization requires a complete checked Core
+body that matches its template, an exact checked addition dependency, and the
+registered Nat shape. Machine conversions guard both operands. Wider values
+call the captured original body. This execution optimization preserves checker
+reduction and program acceptance.
+
+The native quotient and remainder specialization checks exact repeated-
+subtraction Core bodies, their subtraction and comparison dependencies, and
+the registered Nat and Bool shapes. Unsigned division requires two valid
+`U64` operands and a nonzero divisor. The original checked body handles
+wide operands and zero divisors.
 
 The transitional C runtime's existing Nat arithmetic bindings use compact
 small values and arbitrary-length 32-bit limbs for larger naturals. Addition,
@@ -537,6 +569,31 @@ truncation and close results remain runtime assumptions. The write guard
 inspects the opened final component before truncation. File scopes track raw
 pages and handles separately from managed roots; process-terminal managed
 heap exhaustion is handled by the shared allocator, outside local cleanup.
+
+The Win64 buffer executor accepts a closed operation plan. A pure verifier
+checks its layout, ownership, loans, initialized prefix, and exit before
+allocation. Only the module that verifies the plan can construct the checked
+image wrapper. The executor derives addresses from its own allocation and the
+checked offsets. Existing raw range checks still apply. Only scalar reads or
+a typed failure cross its public result boundary.
+[Checked buffer plans](architecture.md#checked-buffer-plans)
+
+The structured `Sys` executor extends this boundary to multiple private
+allocations. The checker validates fresh binding order, lexical rights,
+deferred ownership and each checked access. Only the verifier can construct
+a `Sys` value. The executor realizes storage for each run and returns
+scalar reads or an error after raw cleanup. Failed OS release is terminal.
+[Structured buffer programs](architecture.md#structured-buffer-programs)
+
+The parallel U32 launch intrinsic is private to its checked runtime source
+unit. Source resolution records the binding identity before checking, and
+native replay requires that record and the matching worker and import
+contracts. The backend validates that the selected worker can run without
+the managed heap. The runtime owns its descriptor and input lifetime until
+join. Shared inputs reside on read-only pages. A path identifies the runtime
+source unit within a build. The build's source and artifact checks still
+determine which runtime implementation was compiled.
+[Parallel reduction](architecture.md#windows-parallel-u32-reduction)
 
 The additional closed `ouro.fs.read_file_status` identity uses the existing
 String, Runtime, Nat and Pair roles; it adds no Core reduction rule or raw
@@ -702,6 +759,19 @@ acceptance nor whole-analyzer evidence. The runtime contract covers checked
 directory validation and terminal cleanup limits.
 [Bounded capture with a child directory](effects_design.md#bounded-capture-with-a-child-directory)
 
+The Windows launch adapter lays out command text, its cursor and startup
+storage in one owned page allocation. Each field has a fixed range and the
+cursor and startup fields are eight-byte aligned. The allocation ends after
+launch and process-information transfer. The job and its handles keep their
+separate lifetimes.
+
+The two-process adapter starts each child in its own job with inherited
+standard handles. The joins share one finite timeout after both starts.
+Cleanup closes both job handles before reaping the direct children. It relies
+on the same Windows termination and handle guarantees as foreground launch.
+Descendant termination relies on job kill-on-close.
+[Windows process pairs](architecture.md#windows-io-and-platform-adapters)
+
 ### Managed heap observations
 
 The closed `ouro.managed.allocated_requested_bytes` identity has append-only
@@ -725,6 +795,12 @@ currently allocated managed-object requested bytes, including headers and
 unswept objects. OS heap overhead, raw storage, frames, context/descriptor
 storage and static data are excluded; reachability, RSS, process peak commit
 and cumulative allocation are different quantities.
+
+The sample describes the physical heap of the selected build. Internal
+allocation optimizations may change the sample, including results that
+branch on it. Optimizations preserve the sequence of observations and
+other effects. Explicit allocation failures, allocator callbacks and
+defined traps retain their contracts.
 
 The transitional C adapter returns typed `Nothing`, never a zero measurement.
 The C structural-worker hook continues to report its existing arena bytes;

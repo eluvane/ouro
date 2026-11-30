@@ -56,7 +56,6 @@ HOST_TOOLS = {
 LINT_PRODUCTION_SHARDS = 4
 LINT_STAGE_ENV = "OURO_CI_LINT_STAGE"
 LINT_SUBSHARD_ENV = "OURO_CI_LINT_SUBSHARD"
-PATH_OUTPUT_BUDGET = 32768
 
 
 @dataclass(frozen=True)
@@ -161,9 +160,12 @@ PR_FALLBACK_LINT_GROUPS = {
 }
 # The selection key hashes gate order even when the matrix groups change.
 ROUTED_PR_GROUPS = {**PR_GROUPS, **PR_FALLBACK_LINT_GROUPS}
+PR_LANGUAGE_TOOL_GATES = ("language-speed-simplicity", "fmt", "fix")
 PR_ISOLATED_TEST_GATES = ("runtime-io", "frontend-security")
 PULL_REQUEST_GROUPS = {
+    "checks-language-tools": PR_LANGUAGE_TOOL_GATES,
     **ROUTED_PR_GROUPS,
+    "checks": tuple(name for name in PR_GROUPS["checks"] if name not in PR_LANGUAGE_TOOL_GATES),
     "tests": tuple(name for name in PR_GROUPS["tests"] if name not in PR_ISOLATED_TEST_GATES),
     **{name: (name,) for name in PR_ISOLATED_TEST_GATES},
 }
@@ -886,7 +888,7 @@ def clippy_fixture_gates(path: str, *, parse_imports: ImportBytesParser | None =
         elif relative.startswith("runtime_imports/"):
             suites = {"lint-clippy": ["runtime_imports/runtime/" + name for name in ("valid", "unresolved", "missing")]}
         elif "/" not in relative:
-            suites = {"lint-clippy": ["proofs", "contracts", "resources", "lifetime", "precision", "process_status"],
+            suites = {"lint-clippy": ["laws", "process_status"],
                       "lint-fixtures": ["performance", "session", "session_wire"]}
         else:
             return None
@@ -945,6 +947,14 @@ def plan_paths(paths: Sequence[str]) -> PathSelection:
                    lint_sources=lint_sources)
 
 
+def plan_pull_request(paths: Sequence[str]) -> PathSelection:
+    selection = plan_paths(paths)
+    if selection.core and {"syntax-quality-firewall", "strict-quality-firewall"} <= set(selection.gates):
+        # The syntax suite runs the complete release scan and checks fresh reports.
+        return replace(selection, gates=tuple(name for name in selection.gates if name != "strict-quality-firewall"))
+    return selection
+
+
 def selection_matrix(
     selection: PathSelection, *, groups: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, list[dict[str, str]]]:
@@ -953,11 +963,10 @@ def selection_matrix(
         raise ValueError("portable validation requires the Linux syntax and kernel-hardening gates")
     if groups is None:
         groups = PULL_REQUEST_GROUPS
-    priority = {"checks": 0, "tests": 0, "smith": 0, **dict.fromkeys(PR_ISOLATED_TEST_GATES, 0),
+    priority = {"checks-language-tools": 0, "checks": 0, "tests": 0, "smith": 0, **dict.fromkeys(PR_ISOLATED_TEST_GATES, 0),
                 "checks-parity": 1, "checks-quality": 1,
-                f"compiler-{COMPILER_SHARDS}": 2,
-                **dict.fromkeys(("compiler-6", "compiler-8", "compiler-9", "compiler-13", "compiler-14"), 3)}
-    ordered = sorted(groups, key=lambda name: priority.get(name, 4 if name.startswith("compiler-") else 5))
+                f"compiler-{COMPILER_SHARDS}": 2}
+    ordered = sorted(groups, key=lambda name: priority.get(name, 3 if name.startswith("compiler-") else 4))
     return {"include": [{"group": group} for group in ordered if selected.intersection(groups[group])]}
 
 
@@ -969,7 +978,7 @@ def selection_from_json(value: str, *, full: bool = False) -> PathSelection:
         if paths:
             raise ValueError("a forced complete profile has no changed-path filter")
         return full_path_selection("complete validation requested")
-    return plan_paths(paths)
+    return plan_pull_request(paths)
 
 
 def selection_key(selection: PathSelection) -> str:
@@ -1018,9 +1027,9 @@ def write_github_output(path: Path, selection: PathSelection, matrix: dict[str, 
     compiler_groups = [group for group in planned
                        if group != "lint" and selected.intersection(groups[group]) - PR_COMPILER_FREE_GATES]
     with path.open("a", encoding="utf-8") as output:
-        for name in ("core", "docs", "kernel", "editor", "site", "host_compiler", "dependency", "portable"):
+        for name in ("core", "docs", "kernel", "editor", "site", "host_compiler", "portable"):
             output.write(f"{name}={bool_text(getattr(selection, name))}\n")
-        for gate in ("python-lint", "shell-lint", "structural-quality"):
+        for gate in ("python-lint", "shell-lint"):
             output.write(f"{gate.replace('-', '_')}={bool_text(gate in selection.gates)}\n")
         output.write(f"mode={selection.mode}\n")
         output.write("matrix=" + json.dumps(matrix, separators=(",", ":")) + "\n")
@@ -1033,16 +1042,16 @@ def run_path_selection(base: str, head: str, github_output: str, *, full: bool =
     paths, reason = (None, "complete validation requested") if full else changed_paths(base, head)
     # Set a conservative limit for GitHub's UTF-16 job output.
     # A larger path list selects the full plan to preserve coverage.
-    if paths is not None and len(json.dumps(paths)) > PATH_OUTPUT_BUDGET:
+    if paths is not None and len(json.dumps(paths)) > 32768:
         paths, reason = None, "changed path output would exceed the routing budget"
     groups = ROUTED_PR_GROUPS if full else PULL_REQUEST_GROUPS
     try:
         if full:
             selection = full_path_selection(reason)
         elif paths is None:
-            selection = replace(plan_paths([]), reason=reason)
+            selection = replace(plan_pull_request([]), reason=reason)
         else:
-            selection = plan_paths(paths)
+            selection = plan_pull_request(paths)
         matrix = selection_matrix(selection, groups=groups)
     except ValueError as exc:
         print(f"CI_PATHS: FAIL {exc}", file=sys.stderr)
@@ -1084,10 +1093,7 @@ def run_dependency_selection(base: str, head: str, pr_head: str, github_output: 
     workflow = manifests = True
     for revision in dict.fromkeys((head, pr_head)):
         paths, reason = changed_paths(base, revision)
-        oversized = paths is not None and len(json.dumps(paths)) > PATH_OUTPUT_BUDGET
-        if not paths or oversized:
-            if revision == head and oversized:
-                workflow = False
+        if not paths or len(json.dumps(paths)) > 32768:
             print("CI_DEPENDENCIES: complete review: " + (reason or "empty or oversized diff"))
             break
         normalized = [normalize_changed_path(path) for path in paths]
@@ -1096,9 +1102,7 @@ def run_dependency_selection(base: str, head: str, pr_head: str, github_output: 
             break
         diffs[revision] = normalized
     else:
-        merged_paths = diffs[head]
-        workflow = (workflow_scan_required(merged_paths)
-                    and "github-workflow-gate" not in classify_paths(merged_paths).gates)
+        workflow = workflow_scan_required(diffs[head])
         manifests = any(not DEPENDENCY_PATHS.isdisjoint(paths) for paths in diffs.values())
 
     records = f"dependency={bool_text(workflow)}\ndependency_manifests={bool_text(manifests)}\n"
@@ -1125,18 +1129,17 @@ def dependency_selection_contract_failures() -> list[str]:
     cases = (
         ("site", site, site, False, False),
         ("unrelated script", ["scripts/kernel_scale.py"], site, False, False),
-        ("merged workflow", [".github/workflows/ouro-pr.yml"], site, False, False),
+        ("merged workflow", [".github/workflows/ouro-pr.yml"], site, True, False),
         ("head-only workflow", site, [".github/workflows/ouro-pr.yml"], False, False),
-        ("wrapper", ["scripts/github_workflow_gate.py"], site, False, False),
-        ("build input", ["scripts/repo_support.py"], site, False, False),
-        ("imported tool module", ["tools/fix/lex.ouro"], site, False, False),
+        ("wrapper", ["scripts/github_workflow_gate.py"], site, True, False),
+        ("build input", ["scripts/repo_support.py"], site, True, False),
+        ("imported tool module", ["tools/fix/lex.ouro"], site, True, False),
         ("head-only manifest", site, manifest, False, True),
         ("merged manifest rename", [*manifest, "site/removed.json"], site, False, True),
         ("missing merge", None, site, True, True),
         ("missing head", site, None, True, True),
         ("empty", site, [], True, True),
-        ("oversized merge", ["x" * PATH_OUTPUT_BUDGET], site, False, True),
-        ("oversized head", site, ["x" * PATH_OUTPUT_BUDGET], True, True),
+        ("oversized", ["x" * 32769], site, True, True),
         ("invalid", site, ["../wrong"], True, True),
     )
     failures = []
@@ -1155,11 +1158,6 @@ def dependency_selection_contract_failures() -> list[str]:
     with patch("frontend_regen.collect_units_many", side_effect=ValueError("incomplete import closure")) as collect:
         if workflow_scan_required(site) or not workflow_scan_required(["std/json.ouro"]) or collect.call_count != 1:
             failures.append("unavailable workflow tool closure lost coverage or slowed a site-only change")
-    with (patch(__name__ + ".changed_paths", return_value=(site, "")),
-          patch(__name__ + ".workflow_scan_required", return_value=True),
-          contextlib.redirect_stdout(io.StringIO()) as output):
-        if run_dependency_selection(base, merged, source, "") or "dependency=true\n" not in output.getvalue():
-            failures.append("Dependencies skipped a policy scan the main CI did not route")
     with patch(__name__ + ".changed_paths", return_value=(site, "")) as diff, contextlib.redirect_stdout(io.StringIO()):
         if run_dependency_selection(base, merged, merged, "") or diff.call_count != 1:
             failures.append("identical dependency review revisions did not share one diff")
@@ -1615,9 +1613,8 @@ def pr_matrix_contract_failures(section: str) -> list[str]:
     ):
         failures.append("Linux PR matrix must consume every routed group except the standalone lint group")
     membership = "contains(fromJSON(needs.paths.outputs.compiler_groups), matrix.group)"
-    save_conditions = (" && (github.event_name == 'pull_request' || (github.event_name == 'push' &&"
-                       " (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')))"
-                       " && steps.ouro-cache.outputs.cache-hit != 'true'")
+    save_conditions = (" && github.event_name == 'push' && (github.ref == 'refs/heads/main' ||"
+                       " github.ref == 'refs/heads/master') && steps.ouro-cache.outputs.cache-hit != 'true'")
     for name in ("Restore cache", "Download host compiler", "Verify and install host compiler", "Save cache"):
         steps = re.findall(rf"^      - name: {name}\n(.*?)(?=^      - |\Z)", section, re.MULTILINE | re.DOTALL)
         conditions = [re.findall(r"^        if: (.*)$", step, re.MULTILINE) for step in steps]
@@ -1896,6 +1893,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
     failures.extend(preparation_contract_failures())
     failures.extend(routing_contract_failures())
     failures.extend(pr_compiler_group_contract_failures())
+    failures.extend(pr_checks_group_contract_failures())
     failures.extend(pr_test_group_contract_failures(all_gates))
     failures.extend(area_selection_contract_failures())
     failures.extend(dependency_selection_contract_failures())
@@ -1968,21 +1966,17 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
                 ):
                     if not pr_matrix_contract_failures(section.replace(original, replacement, 1)):
                         failures.append("PR matrix regression was accepted: " + original.strip())
-                selection = plan_paths(["compiler/lexer.ouro"])
+                selection = plan_pull_request(["compiler/lexer.ouro"])
                 planned = [row["group"] for row in selection_matrix(selection)["include"]]
-                expected_groups = {*groups, "runtime-io", "frontend-security"}
+                expected_groups = {*groups, "checks-language-tools", "runtime-io", "frontend-security"}
                 if len(planned) != len(expected_groups) or set(planned) != expected_groups:
                     failures.append("full PR routing omits or duplicates a group")
                 covered = [name for group in planned for name in PULL_REQUEST_GROUPS[group] if name in selection.gates]
                 if sorted(covered) != sorted(selection.gates):
                     failures.append("full PR routing omits or duplicates a gate")
-                if planned[:7] != ["checks", "tests", "smith", "runtime-io", "frontend-security",
-                                    "checks-parity", "checks-quality"]:
-                    failures.append("long PR groups must start before compiler shards")
-                if planned[7:8] != [f"compiler-{COMPILER_SHARDS}"]:
-                    failures.append("isolated source-spans shard must start before other compiler shards")
-                if planned[8:13] != ["compiler-6", "compiler-8", "compiler-9", "compiler-13", "compiler-14"]:
-                    failures.append("long compiler shards must be queued before ordinary shards")
+                if planned[:9] != ["checks-language-tools", "checks", "tests", "smith", "runtime-io",
+                                   "frontend-security", "checks-parity", "checks-quality", f"compiler-{COMPILER_SHARDS}"]:
+                    failures.append("long PR groups and the source-spans shard must be listed before ordinary shards")
                 for group, gate_name in (("checks", "python-syntax"), ("checker", "kernel-hardening")):
                     if not any(gate.name == gate_name and gate.blocking for gate in select_group(all_gates, "pr", group)):
                         failures.append("Linux portable validation lost its blocking " + gate_name + " gate in " + group)
@@ -2179,7 +2173,7 @@ def pr_compiler_group_contract_failures() -> list[str]:
     checks_only = {"include": [{"group": "checks"}]}
     mixed = {"include": [{"group": group} for group in ("checks", "smith", "analysis")]}
     full = selection_matrix(full_path_selection("test full route"), groups=ROUTED_PR_GROUPS)
-    fallback = selection_matrix(plan_paths([]), groups=PULL_REQUEST_GROUPS)
+    fallback = selection_matrix(plan_pull_request([]), groups=PULL_REQUEST_GROUPS)
     with tempfile.TemporaryDirectory(prefix="ci-compiler-routing-") as temporary:
         output = Path(temporary) / "github-output"
         for paths, forced, matrix, compiler_groups, compiler in (
@@ -2191,6 +2185,7 @@ def pr_compiler_group_contract_failures() -> list[str]:
         ):
             output.write_text("", encoding="utf-8")
             with (patch(__name__ + ".changed_paths", return_value=(paths, "test diff")),
+                  patch(__name__ + ".workflow_scan_required", side_effect=AssertionError("PR routing ran dependency review")),
                   patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
                   contextlib.redirect_stdout(io.StringIO())):
                 status = run_path_selection("a" * 40, "b" * 40, str(output), full=forced)
@@ -2218,6 +2213,65 @@ def pr_compiler_group_contract_failures() -> list[str]:
           patch(__name__ + ".affected_compiler_gates", return_value={"compiler-checking-2"})):
         if "compiler-checking-2" not in plan_paths(independent.paths).gates:
             failures.append("Compiler-free PR gate hid an imported fixture input")
+    return failures
+
+
+def pr_checks_group_contract_failures() -> list[str]:
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    failures = []
+    language_tools = ("language-speed-simplicity", "fmt", "fix")
+    strict = "strict-quality-firewall"
+    syntax = "syntax-quality-firewall"
+    checked_gates = {*language_tools, strict, syntax}
+    checked_groups = {"checks", "checks-language-tools", "checks-quality"}
+    cases = (
+        (None, False, {"checks-language-tools": language_tools, "checks": (), "checks-quality": (syntax,)}),
+        (None, True, {"checks": (*language_tools, strict), "checks-quality": (syntax,)}),
+        (["quality/fixtures/manifest.json"], False, {"checks": (), "checks-quality": (syntax,)}),
+        (["quality/strict_debt_manifest.json"], False, {"checks": (strict,)}),
+        (["quality/rejected_syntax.json"], False, {"checks-quality": (syntax,)}),
+        (["scripts/fix_suite.sh"], False, {"checks-language-tools": ("fix",), "checks": ()}),
+    )
+    with (tempfile.TemporaryDirectory(prefix="ouro-ci-checks-routing-") as temporary,
+          patch(__name__ + ".affected_compiler_gates", return_value=set()),
+          contextlib.redirect_stdout(io.StringIO())):
+        output = Path(temporary) / "outputs"
+        summary = Path(temporary) / "summary"
+        for paths, full, expected in cases:
+            output.write_text("", encoding="utf-8")
+            summary.write_text("", encoding="utf-8")
+            with (patch(__name__ + ".changed_paths", return_value=(paths, "test diff")),
+                  patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)})):
+                status = run_path_selection("a" * 40, "b" * 40, str(output), full=full)
+            if status:
+                failures.append(f"PR checks routing failed for {paths}, full={full}")
+                continue
+            values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            planned = [row["group"] for row in json.loads(values["matrix"])["include"] if row["group"] in checked_groups]
+            compiler_groups = [group for group in json.loads(values["compiler_groups"]) if group in checked_groups]
+            if planned != list(expected) or compiler_groups != list(expected):
+                failures.append(f"PR matrix lost required checks or compiler coverage for {paths}, full={full}")
+                continue
+            reported = dict(re.findall(r"^- \*\*([^*]+)\*\*: (.*)$", summary.read_text(encoding="utf-8"), re.MULTILINE))
+            options = ["--changed-paths-json", values["changed_paths"], "--selection-key", values["selection_key"]]
+            if full:
+                options.append("--full")
+            for group, names in expected.items():
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    status = main(["--profile", "pr", "--group", group, "--list", *options])
+                listed = tuple(line.split()[1] for line in printed.getvalue().splitlines() if line.startswith("BLOCKING "))
+                if status or tuple(name for name in listed if name in checked_gates) != names or reported.get(group) != ", ".join(listed):
+                    failures.append(f"PR {group} changed blocking checks or summary for {paths}, full={full}")
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        status = main(["--profile", "pr", "--group", "checks", "--list"])
+    listed = {line.split()[1] for line in printed.getvalue().splitlines() if line.startswith("BLOCKING ")}
+    if status or not {*language_tools, strict} <= listed:
+        failures.append("standalone PR checks lost blocking language tools or the strict firewall")
     return failures
 
 
@@ -2346,7 +2400,7 @@ def routing_contract_failures() -> list[str]:
         except ValueError:
             continue
         failures.append(f"malformed changed paths accepted: {invalid}")
-    if (set(selection_from_json("[]").gates) != full | PR_FALLBACK_LINT_GROUPS.keys()
+    if (set(selection_from_json("[]").gates) != (full | PR_FALLBACK_LINT_GROUPS.keys()) - {"strict-quality-firewall"}
             or set(selection_from_json("[]", full=True).gates) != full):
         failures.append("empty diff does not select complete validation")
     with patch(__name__ + ".affected_compiler_gates", side_effect=OSError("missing import")):
@@ -2359,12 +2413,12 @@ def routing_contract_failures() -> list[str]:
         compiler = {name for name in selected.gates if name.startswith("compiler-checking-")}
         if compiler != {"compiler-checking-3"}:
             failures.append("dependent compiler shard was omitted or expanded incorrectly")
-    selected = classify_paths(["tools/lsp.ouro"])
-    arguments = ["--profile", "pr", "--group", "analysis", "--changed-paths-json", '["tools/lsp.ouro"]',
-                 "--selection-key", selection_key(selected), "--list"]
     printed = io.StringIO()
-    with (patch(__name__ + ".plan_paths", return_value=selected),
+    with (patch(__name__ + ".plan_paths", return_value=classify_paths(["tools/lsp.ouro"])),
           contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO())):
+        selected = plan_pull_request(["tools/lsp.ouro"])
+        arguments = ["--profile", "pr", "--group", "analysis", "--changed-paths-json", '["tools/lsp.ouro"]',
+                     "--selection-key", selection_key(selected), "--list"]
         if (main(arguments) != 0 or "BLOCKING lsp " not in printed.getvalue()
                 or "BLOCKING memory-budget " not in printed.getvalue() or "c-static-analysis" in printed.getvalue()):
             failures.append("affected group did not filter its unrelated gates")
@@ -2710,6 +2764,9 @@ def area_selection_contract_failures() -> list[str]:
         clippy_cases = (
             (["tests/clippy_semantic/session_wire.ouro"], {"lint-fixtures"}),
             (["tests/clippy_semantic/cases.json"], {"lint-clippy"}),
+            (["tests/clippy_semantic/laws.ouro"], {"lint-clippy"}),
+            (["tests/clippy_semantic/result_laws.ouro"], {"lint-clippy"}),
+            (["tests/clippy_semantic/process_status.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/imported_contracts.ouro"], set(PR_LINT_PHASES)),
             (["tests/clippy_semantic/cases.json", "compiler/lexer.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/unknown-file.ouro"], set(PR_LINT_PHASES)),
@@ -2718,7 +2775,7 @@ def area_selection_contract_failures() -> list[str]:
             (["scripts/clippy_grade_firewall.py"], {"lint-clippy"}),
         )
         for files, phases in clippy_cases:
-            plan = plan_paths(files)
+            plan = plan_pull_request(files)
             if phases != set(plan.gates).intersection(PR_LINT_PHASES):
                 failures.append(f"Clippy fixtures lost canonical lint phase ownership: {files}")
             for phase in phases:
@@ -3067,7 +3124,7 @@ def lint_changed_contract_failures() -> list[str]:
     if "lint-changed" in full_path_selection("selftest").gates:
         failures.append("selection without changed paths requested lint-changed")
     with patch(__name__ + ".affected_compiler_gates", return_value=set()):
-        route = plan_paths(["tools/lsp.ouro"])
+        route = plan_pull_request(["tools/lsp.ouro"])
         if "lint-changed" not in route.gates:
             failures.append("changed production source did not select lint-changed")
         if "lint-changed" in plan_paths(["tests/compiler_retained_tests.ouro", "docs/ci.md"]).gates:
@@ -3092,7 +3149,7 @@ def lint_changed_contract_failures() -> list[str]:
         groups = {row["group"] for row in selection_matrix(fixture)["include"]}
         if "analyzer" not in groups or "analyzer-lint" in groups:
             failures.append("analyzer fixture did not isolate precision from changed production lint")
-        production = plan_paths(["tools/analyze/errors.ouro"])
+        production = plan_pull_request(["tools/analyze/errors.ouro"])
         groups = {row["group"] for row in selection_matrix(production)["include"]}
         if not {"analyzer", "analyzer-lint"} <= groups:
             failures.append("analyzer source lost one of its independent validation groups")
@@ -4229,11 +4286,6 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
             from ourosmith.native_inputs import MANIFEST_BATCH_MEMORY_MIB
 
             task = Task(gate.name, dependencies, memory_mib=MANIFEST_BATCH_MEMORY_MIB)
-        elif sys.platform == "linux" and gate.name == "analyze-precision":
-            from analyze_core_checks import POOL_CONTROLLER_MEMORY_MIB, POSIX_WORKER_MEMORY_MIB
-
-            task = Task(gate.name, dependencies, max_jobs=2,
-                        base_memory_mib=POOL_CONTROLLER_MEMORY_MIB, memory_mib=POSIX_WORKER_MEMORY_MIB)
         elif (hosted and jobs == 2 and memory_mib is not None and memory_mib >= 4096
               and ((profile == "kernel-extra" and gate.name == "ouro-smith-kernel")
                    or (profile == "pr" and group == "smith" and gate.name == "ouro-smith"

@@ -1,0 +1,96 @@
+import "buffer_test_support.ouro",
+  "../../compiler_startup_test_support.ouro",
+  "../../../std/collections.ouro";
+
+private def buffer_test_accept (plan : SystemsBufferPlan) : Bool :=
+    match systems_buffer_check plan with | Right _ => True | Left _ => False end;
+
+private def buffer_test_reject (plan : SystemsBufferPlan) (position : Nat) (issue : SystemsBufferIssue) : Bool :=
+    match systems_buffer_check plan with
+    | Right _ => False
+    | Left diagnostic => match diagnostic with
+      | SystemsBufferDiagnosticAt observed failure =>
+          andb (eq_nat observed position) (list_eq Nat eq_nat (buffer_test_issue issue) (buffer_test_issue failure))
+      end
+    end;
+
+private def buffer_test_case (label : String) (operations : List SystemsBufferOp) (position : Nat)
+    (issue : SystemsBufferIssue) : StartupTest :=
+    startup_test_assert label (buffer_test_reject (SystemsBufferPlanOf SystemsBufferU8 2 operations) position issue);
+
+private def buffer_test_moves : Nat -> Nat -> List SystemsBufferOp :=
+    fix moves (count : Nat) (owner : Nat) : List SystemsBufferOp :=
+      match count with
+      | Z => []
+      | S remaining => Cons SystemsBufferOp (SystemsBufferMove owner (S owner)) (moves remaining (S owner))
+      end;
+
+private def buffer_test_limits : List StartupTest :=
+    let word_limit : Nat := div_nat systems_buffer_max_bytes 4 in
+    let operation_limit : Nat := systems_buffer_max_operations in
+    [ startup_test_assert "buffer rejects a zero extent"
+        (buffer_test_reject (SystemsBufferPlanOf SystemsBufferU8 Z []) Z SystemsBufferEmptyExtent)
+    , startup_test_assert "buffer rejects an extent above the byte limit"
+        (buffer_test_reject (SystemsBufferPlanOf SystemsBufferU8 (S systems_buffer_max_bytes) []) Z SystemsBufferExtentLimit)
+    , startup_test_assert "word buffer accepts the exact byte limit"
+        (buffer_test_accept (SystemsBufferPlanOf SystemsBufferU32 word_limit []))
+    , startup_test_assert "word buffer rejects an extent above the byte limit"
+        (buffer_test_reject (SystemsBufferPlanOf SystemsBufferU32 (S word_limit) []) Z SystemsBufferExtentLimit)
+    , startup_test_assert "buffer accepts the exact plan limit"
+        (buffer_test_accept (SystemsBufferPlanOf SystemsBufferU8 1 (buffer_test_moves operation_limit Z)))
+    , startup_test_assert "buffer rejects a command above the plan limit"
+        (buffer_test_reject (SystemsBufferPlanOf SystemsBufferU8 1 (buffer_test_moves (S operation_limit) Z))
+          (S operation_limit) SystemsBufferOperationLimit)
+    ];
+
+private def buffer_test_permissions : List StartupTest :=
+    [ startup_test_assert "shared loans close in reverse order and restore the owner"
+        (buffer_test_accept (SystemsBufferPlanOf SystemsBufferU8 2
+          [SystemsBufferBorrowShared 0 1, SystemsBufferBorrowShared 0 2, SystemsBufferEndLoan 2,
+           SystemsBufferEndLoan 1, SystemsBufferMove 0 3, SystemsBufferDrop 3]))
+    , buffer_test_case "a move consumes the owner" [SystemsBufferMove 0 1, SystemsBufferMove 0 2]
+        2 (SystemsBufferOwnerUnavailable 0)
+    , buffer_test_case "a move invalidates access by the old owner" [SystemsBufferMove 0 1, SystemsBufferRead 0 0]
+        2 (SystemsBufferPermissionUnavailable 0)
+    , buffer_test_case "a destination cannot reuse a binding" [SystemsBufferMove 0 1, SystemsBufferMove 1 0]
+        2 (SystemsBufferBindingOutOfSequence 2 0)
+    , buffer_test_case "a shared loan suspends owner access" [SystemsBufferBorrowShared 0 1, SystemsBufferRead 0 0]
+        2 (SystemsBufferOwnerSuspended 0)
+    , buffer_test_case "an exclusive loan suspends owner access" [SystemsBufferBorrowExclusive 0 1, SystemsBufferRead 0 0]
+        2 (SystemsBufferOwnerSuspended 0)
+    , buffer_test_case "an exclusive loan conflicts with a shared loan"
+        [SystemsBufferBorrowShared 0 1, SystemsBufferBorrowExclusive 0 2] 2 (SystemsBufferLoanConflict 1)
+    , buffer_test_case "a shared loan conflicts with an exclusive loan"
+        [SystemsBufferBorrowExclusive 0 1, SystemsBufferBorrowShared 0 2] 2 (SystemsBufferLoanConflict 1)
+    , buffer_test_case "an open loan prevents moving the owner"
+        [SystemsBufferBorrowExclusive 0 1, SystemsBufferMove 0 2] 2 (SystemsBufferLoanConflict 1)
+    , buffer_test_case "an open loan prevents explicit drop"
+        [SystemsBufferBorrowShared 0 1, SystemsBufferDrop 0] 2 (SystemsBufferLoanConflict 1)
+    , buffer_test_case "nested shared loans close in reverse order"
+        [SystemsBufferBorrowShared 0 1, SystemsBufferBorrowShared 0 2, SystemsBufferEndLoan 1]
+        3 (SystemsBufferLoanCloseOrder 2 1)
+    , buffer_test_case "a closed loan cannot be used" [SystemsBufferBorrowExclusive 0 1, SystemsBufferEndLoan 1,
+        SystemsBufferRead 1 0] 3 (SystemsBufferPermissionUnavailable 1)
+    , buffer_test_case "a closed loan cannot be closed again"
+        [SystemsBufferBorrowShared 0 1, SystemsBufferEndLoan 1, SystemsBufferEndLoan 1]
+        3 (SystemsBufferLoanUnavailable 1)
+    , buffer_test_case "normal scope exit rejects an open loan" [SystemsBufferBorrowShared 0 1]
+        2 (SystemsBufferLoanStillOpen 1)
+    , buffer_test_case "an uninitialized slot rejects a read" [SystemsBufferRead 0 0]
+        1 (SystemsBufferUninitializedRead 0)
+    , buffer_test_case "a one-past slot rejects a read" [SystemsBufferRead 0 2]
+        1 (SystemsBufferIndexOutOfBounds 2)
+    , buffer_test_case "the plan cannot invoke an unavailable action" [SystemsBufferRunOnce 1 2]
+        1 (SystemsBufferActionUnavailable 1)
+    , buffer_test_case "a dropped owner cannot be used" [SystemsBufferDrop 0, SystemsBufferRead 0 0]
+        2 SystemsBufferAfterExit
+    , buffer_test_case "validation rejects a command after a recoverable exit"
+        [SystemsBufferRaise 5, SystemsBufferDrop 0] 2 SystemsBufferAfterExit
+    , startup_test_assert "a recoverable exit unwinds an open loan"
+        (buffer_test_accept (SystemsBufferPlanOf SystemsBufferU8 2
+          [SystemsBufferBorrowExclusive 0 1, SystemsBufferRaise 5]))
+    ];
+
+-- @entry main
+def main : IO Unit :=
+    startup_test_run (append StartupTest buffer_test_limits buffer_test_permissions);

@@ -1,0 +1,193 @@
+import "heap_requested_common.ouro",
+  "../../runtime/platform/windows_clock.ouro",
+  "../../runtime/platform/windows_stderr.ouro";
+
+-- The report starts with eight Win64 words. Each sample stores requested
+-- bytes before collection and elapsed counter ticks. One word is kept for IO.
+private def gc_policy_report_words (one : USize) : USize :=
+    let two : USize := usize_add one one in
+    let four : USize := usize_add two two in
+    let eight : USize := managed_word_offset one in
+    usize_shift_left one (raw_size_to_u32 (usize_add eight (usize_add four one)));
+
+private def gc_policy_clock (report : RawPtr U8) (word : USize) (frequency : Bool) : Runtime USize :=
+    let zero : USize := usize_sub word word in
+    do let! address := raw_add U8 report (managed_word_offset word);
+       let! cell := raw_cast U8 USize address;
+       let! status := match frequency with
+         | True => raw_windows_counter_frequency cell
+         | False => raw_windows_counter cell end;
+       managed_require (u32_equal status (raw_size_to_u32 zero)) word;
+       managed_load_size cell;
+
+private def gc_policy_graph_step (context : RawPtr U8) (descriptor : RawPtr U8)
+    (report : RawPtr U8) (index : USize) (one : USize) : Runtime USize :=
+    let zero : USize := usize_sub one one in
+    let two : USize := usize_add one one in
+    let four : USize := usize_add two two in
+    let six : USize := usize_add four two in
+    let seven : USize := usize_add six one in
+    let next : USize := usize_add index one in
+    do let! previous := managed_read_pointer report zero;
+       let! node := managed_allocate_raw context descriptor (managed_word_offset (managed_word_offset one));
+       managed_write_word node four next;
+       managed_write_word node six one;
+       managed_write_pointer node seven previous;
+       managed_write_pointer report zero node;
+       runtime_pure USize next;
+
+private def gc_policy_check_graph (graph : RawPtr U8) (nodes : USize) (report : RawPtr U8)
+    (one : USize) (running : U8) : Runtime Unit :=
+    let zero : USize := usize_sub one one in
+    let two : USize := usize_add one one in
+    let four : USize := usize_add two two in
+    let five : USize := usize_add four one in
+    let seven : USize := usize_add four (usize_add two one) in
+    do managed_write_word report five nodes;
+       let! _tail := runtime_loop (RawPtr U8) graph
+         (fun (node : RawPtr U8) => do let! empty := managed_pointer_is_null node;
+            runtime_pure U8 (match empty with | True => u8_sub running running | False => running end))
+         (fun (node : RawPtr U8) => do
+            let! remaining := managed_read_word report five;
+            let! value := managed_read_word node four;
+            managed_require (raw_bool_and (usize_less zero remaining) (usize_equal remaining value)) nodes;
+            let! checksum := managed_read_word report four;
+            managed_write_word report four (usize_add checksum value);
+            managed_write_word report five (usize_sub remaining one);
+            managed_read_pointer node seven);
+       let! remaining := managed_read_word report five;
+       managed_require (usize_equal remaining zero) nodes;
+
+private def gc_policy_record_collection (context : RawPtr U8) (report : RawPtr U8)
+    (live_bytes : USize) (one : USize) : Runtime Unit :=
+    let two : USize := usize_add one one in
+    let eight : USize := managed_word_offset one in
+    do let! collections := managed_read_word report two;
+       let sample : USize := usize_add eight (usize_add collections collections);
+       let ticks : USize := usize_add sample one;
+       managed_require (usize_less (usize_add ticks one) (gc_policy_report_words one)) collections;
+       let! requested := raw_managed_allocated_requested_bytes context;
+       managed_write_word report sample requested;
+       let! start := gc_policy_clock report ticks False;
+       gc_test_collect context requested;
+       let! finish := gc_policy_clock report ticks False;
+       managed_require (usize_less start finish) requested;
+       managed_write_word report ticks (usize_sub finish start);
+       let! retained := raw_managed_allocated_requested_bytes context;
+       managed_require (usize_equal retained live_bytes) requested;
+       managed_write_word report two (usize_add collections one);
+
+-- This raw fixture applies the generated allocation guard to its own context.
+private def gc_policy_pressure_step (context : RawPtr U8) (descriptor : RawPtr U8)
+    (report : RawPtr U8) (live_bytes : USize) (index : USize) (one : USize) : Runtime USize :=
+    let zero : USize := usize_sub one one in
+    let two : USize := usize_add one one in
+    let four : USize := usize_add two two in
+    let five : USize := usize_add four one in
+    let eight : USize := managed_word_offset one in
+    let mask : USize := usize_sub (managed_word_offset eight) one in
+    let bytes : USize := match usize_equal (usize_and index mask) zero with
+      | True => usize_shift_left one (raw_size_to_u32 (usize_add eight (usize_add four two)))
+      | False => managed_word_offset five end in
+    let charge : USize := usize_add bytes (usize_shift_left one (raw_size_to_u32 (usize_add eight four))) in
+    do let! budget := managed_read_word context (managed_collection_budget_word five);
+       match usize_less budget charge with
+       | True => gc_policy_record_collection context report live_bytes one
+       | False => runtime_pure Unit MkUnit end;
+       let! _discarded := managed_allocate_raw context descriptor bytes;
+       runtime_pure USize (usize_add index one);
+
+private def gc_policy_recover (context : RawPtr U8) (descriptor : RawPtr U8) (graph : RawPtr U8)
+    (requested : USize) (nodes : USize) (live_bytes : USize) (report : RawPtr U8)
+    (one : USize) (running : U8) : Runtime Unit :=
+    let zero : USize := usize_sub one one in
+    let two : USize := usize_add one one in
+    let four : USize := usize_add two two in
+    let five : USize := usize_add four one in
+    let eight : USize := managed_word_offset one in
+    let seven : USize := usize_sub eight one in
+    let enormous : USize := usize_shift_left one (raw_size_to_u32 (usize_sub(managed_word_offset eight, one))) in
+    do let! budget := managed_read_word context (managed_collection_budget_word five);
+       let! rejected := managed_try_allocate_raw context descriptor enormous;
+       let! null := managed_pointer_is_null rejected;
+       managed_require null requested;
+       gc_budget_expect context budget requested;
+       heap_requested_expect context requested;
+       gc_test_collect context requested;
+       gc_test_counts context nodes live_bytes requested;
+       heap_requested_expect context live_bytes;
+       gc_test_allocation context graph True requested;
+       gc_policy_check_graph graph nodes report one running;
+       gc_test_root context zero (raw_null U8) requested;
+       gc_test_collect context requested;
+       heap_requested_expect context zero;
+       gc_test_allocation context graph False requested;
+       let bytes : USize := managed_word_offset five;
+       let! fresh := managed_allocate_raw context descriptor bytes;
+       heap_requested_expect context bytes;
+       gc_test_collect context requested;
+       let! empty := raw_managed_allocated_requested_bytes context;
+       managed_require (usize_equal empty zero) requested;
+       managed_write_word report seven empty;
+       gc_test_allocation context fresh False requested;
+
+private def gc_policy_run (context : RawPtr U8) (report : RawPtr U8) (one : USize)
+    (running : U8) : Runtime U32 :=
+    let zero : USize := usize_sub one one in
+    let two : USize := usize_add one one in
+    let four : USize := usize_add two two in
+    let five : USize := usize_add four one in
+    let six : USize := usize_add four two in
+    let eight : USize := managed_word_offset one in
+    let nodes : USize := usize_add (managed_word_offset eight) (managed_word_offset eight) in
+    let live_bytes : USize := managed_word_offset (managed_word_offset nodes) in
+    let iterations : USize := usize_shift_left one (raw_size_to_u32 (usize_add eight eight)) in
+    do let! constructor := raw_add U8 context (managed_word_offset (managed_word_offset four));
+       let! scalar := raw_add U8 context (managed_word_offset (usize_add(managed_word_offset four, five)));
+       let! built := runtime_loop USize zero
+         (fun (index : USize) => runtime_pure U8 (match usize_less index nodes with
+           | True => running | False => u8_sub running running end))
+         (fun (index : USize) => gc_policy_graph_step context constructor report index one);
+       managed_require (usize_equal built nodes) built;
+       let! graph := managed_read_pointer report zero;
+       gc_test_root context zero graph nodes;
+       gc_test_collect context nodes;
+       heap_requested_expect context live_bytes;
+       let! _frequency := gc_policy_clock report zero True;
+       let! start := gc_policy_clock report one False;
+       let! allocations := runtime_loop USize zero
+         (fun (index : USize) => runtime_pure U8 (match usize_less index iterations with
+           | True => running | False => u8_sub running running end))
+         (fun (index : USize) => gc_policy_pressure_step context scalar report live_bytes index one);
+       let! finish := gc_policy_clock report one False;
+       managed_require (raw_bool_and (usize_equal allocations iterations) (usize_less start finish)) nodes;
+       managed_write_word report one (usize_sub finish start);
+       let! requested := raw_managed_allocated_requested_bytes context;
+       managed_write_word report (usize_add two one) requested;
+       managed_write_word report six allocations;
+       gc_policy_recover context scalar graph requested nodes live_bytes report one running;
+       managed_write_word report five live_bytes;
+       let! collections := managed_read_word report two;
+       managed_require (usize_less zero collections) nodes;
+       let bytes : USize := managed_word_offset (usize_add eight (usize_add collections collections));
+       let! scratch := raw_add U8 report bytes;
+       let! counter := raw_cast U8 U32 scratch;
+       let! written := raw_windows_stdout report bytes counter;
+       managed_require written nodes;
+       let! report_released := raw_pages_release report;
+       managed_require report_released nodes;
+       gc_test_finish context nodes;
+
+def main : Runtime U32 :=
+    do let! context := gc_test_context;
+       let! anchor := raw_to_bits U8 context;
+       let one : USize := managed_one anchor;
+       let eight : USize := managed_word_offset one;
+       let bytes : USize := managed_word_offset (gc_policy_report_words one);
+       let! report := raw_pages_allocate bytes eight;
+       let! absent := managed_pointer_is_null report;
+       managed_require (raw_bool_not absent) anchor;
+       match u8_from_nat 1 with
+       | Just running => gc_policy_run context report one running
+       | Nothing => do managed_panic anchor;
+                       runtime_pure U32 (raw_size_to_u32 (usize_sub one one)) end;

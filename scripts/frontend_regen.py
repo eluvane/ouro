@@ -774,10 +774,13 @@ def emit_one(
     digests: Mapping[str, FileDigest],
     historical_bridge: bool = False,
     close_exports: bool = False,
+    parse_bytes: ImportBytesParser | None = None,
 ) -> TuReport:
     t = Timer()
+    if parse_bytes is None:
+        parse_bytes = SMC.cached_import_parser()
     bindings = _tu_scope_bindings(root, units, digests, historical_bridge=historical_bridge,
-                                  parse_bytes=SMC.cached_import_parser())
+                                  parse_bytes=parse_bytes)
     inputs = _tu_key_inputs(tag, mod, root, units, digests, fuel, historical_bridge=historical_bridge,
                             close_exports=close_exports)
     key = hash_json({**inputs, **bindings})
@@ -993,7 +996,6 @@ def regenerate(
             ROOT / "scripts/pack_frontend.py",
         ),
     )
-    del parse_bytes
     phases.append({"name": "module_cache", "elapsed_s": round(module_timer.elapsed(), 6)})
     manifest = work / "frontend-regeneration.json"
     final_cache = cache_root / "gen/frontend-final" / f"driver_{signature}.c"
@@ -1114,6 +1116,7 @@ def regenerate(
                 digests=digests,
                 historical_bridge=historical_bridge,
                 close_exports=True,
+                parse_bytes=parse_bytes,
             )
     else:
         scheduled = sorted(specs, key=lambda spec:
@@ -1135,12 +1138,14 @@ def regenerate(
                     digests=digests,
                     historical_bridge=historical_bridge,
                     close_exports=True,
+                    parse_bytes=parse_bytes,
                 ): tag
                 for tag, mod, root, file_name in scheduled
             }
             for fut in concurrent.futures.as_completed(futs):
                 tag = futs[fut]
                 reports_by_tag[tag] = fut.result()
+    del parse_bytes
     unit_reports = [reports_by_tag[tag] for tag, _mod, _root, _file in specs]
     phases.append({"name": "emit_tus", "elapsed_s": round(emit_timer.elapsed(), 6)})
     for r in unit_reports:

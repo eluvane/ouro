@@ -85,6 +85,44 @@ produce a `coil:` diagnostic and exit 1; completed child exit codes, including
 259, are preserved. Process cancellation uses the inherited-process runtime's
 owned-job cleanup contract.
 
+### Named programs
+
+Declare independent entry files in the project's `Ouro.seal`.
+
+```text
+seal 1
+
+programs {
+  quick = "src/quick.ouro"
+  report = "src/report.ouro"
+}
+```
+
+Run from the directory containing `Ouro.seal`. Use quoted relative `.ouro`
+paths with forward slashes. Each entry file declares the imports for its own
+program.
+
+```sh
+coil check --program quick
+coil build --program report --out out/report.exe
+coil run --program report --format csv
+```
+
+Use `sh /path/to/ouro/scripts/coil.sh` in place of `coil` with the hosted
+launcher. The tool selects the entry before it collects imports. It checks every
+import and declaration reached from that entry, including types and proofs.
+Source files reachable only from other entries can be absent.
+
+Relative output paths start at the project directory. The default build and
+run outputs are `_build/native/<name>.exe` and
+`_build/native/run/<name>.exe`. Run passes everything after the name to the
+program.
+
+Use an aliased import and [`open Alias in expr`](syntax.md#import-aliases) to limit where
+unqualified names are visible inside a file.
+
+### Native tool dispatch
+
 `coil fmt` locates the fixed `ouro-fmt.exe` beside its loaded Windows image and
 passes every following argument unchanged. The formatter owns option validation
 and diagnostics. It inherits stdin, stdout, stderr, current directory and
@@ -315,6 +353,11 @@ and style checks use per-file processes. The semantic worker handles batches
 in bounded sessions. Directory discovery has no file-size cutoff, and a
 failed child process or memory exhaustion fails the command.
 [Semantic session lifetime](clippy_grade_firewall.md#session-lifetime-boundary)
+
+An explicit `--family` selection in the hosted launcher prepares only the
+workers that the selected families need. Semantic lint also prepares its
+structural worker. Runs with all families and prepared CI runs use the complete
+bundle.
 
 `lint --shard N/M` partitions the completed, deduplicated native inventory
 in its stable order: shard 1 receives the first file, shard 2 the second, and

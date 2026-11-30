@@ -1,0 +1,107 @@
+import "../compiler/file_elab.ouro",
+  "../compiler/proof_dependencies.ouro",
+  "compiler_startup_test_support.ouro";
+
+private def proof_test_unit : CoreTerm := CInd 1;
+private def proof_test_unit_value : CoreTerm := CConstruct 1 0 0;
+private def proof_test_assumed_type : CoreTerm := CLetIn (CConst 0) proof_test_unit proof_test_unit;
+private def proof_test_word : CoreTerm := CConst 30;
+private def proof_test_runtime : CoreTerm := CConst 31;
+
+private def proof_test_declarations : List FileItem :=
+    [ FInd (MkIndDecl 1 [] [] 0 [MkCtor 2 proof_test_unit])
+    , FAxiom 0 proof_test_unit
+    , FDef 3 proof_test_unit (CConst 0)
+    , FDef 4 proof_test_unit (CConst 3)
+    , FDef 5 proof_test_unit proof_test_unit_value
+    , FDef 6 proof_test_unit
+        (CLetIn (CConst 5) proof_test_unit (CLetIn (CConst 5) proof_test_unit (CRel 0)))
+    , FDef 7 proof_test_assumed_type proof_test_unit_value
+    , FInd (MkIndDecl 8 [] [] 0 [MkCtor 9 (CPi proof_test_assumed_type (CInd 8))])
+    , FIntrinsic 30 (CSort 0) (primitive_key PrimitiveU32Type) (Nothing CoreTerm)
+    , FIntrinsic 31 (CPi (CSort 0) (CSort 0)) (primitive_key PrimitiveRuntimeType) (Nothing CoreTerm)
+    , FIntrinsic 32 (CPi (CSort 0) (CPi (CRel 0) (CApp proof_test_runtime (CRel 1))))
+        (primitive_key PrimitiveRuntimePure) (Nothing CoreTerm)
+    , FIntrinsic 33 (CPi proof_test_word (CPi proof_test_word proof_test_word))
+        (primitive_key (PrimitiveWordOperation PrimitiveWordU32 PrimitiveAddWrap)) (Nothing CoreTerm)
+    , FExtern 34 (CApp proof_test_runtime proof_test_word)
+        (ExternRequestOf (prim_string_to_char_codes "windows-x86_64") (prim_string_to_char_codes "win64")
+          (prim_string_to_char_codes "kernel32.dll") (prim_string_to_char_codes "GetCurrentProcessId")
+          False PrimitiveMayGc)
+    , FIntrinsic 35 (CPi (CSort 0) (CPi (CSort 0) (CPi (CPi (CRel 1) (CRel 1)) (CPi (CRel 2) (CRel 2)))))
+        (primitive_key PrimitiveErasedApply) (Nothing CoreTerm)
+    , FInd (MkIndDecl 40 [MkParam 41 (CSort 0)] [CRel 0] 0
+        [MkCtor 42 (CPi (CSort 0) (CPi (CRel 0) (CApp (CApp (CInd 40) (CRel 1)) (CRel 0))))])
+    ];
+
+private def proof_test_axiom (result : Either StrictProofFailure (List Nat)) : Bool :=
+    if let Left failure := result then
+      if let StrictProofAxiom name := failure then eqNat name 0 else False
+    else False;
+
+private def proof_test_dependencies (result : Either StrictProofFailure (List Nat))
+    (expected : List Nat) : Bool :=
+    if let Right names := result then eqList names expected else False;
+
+private def proof_test_rejects_execution (result : Either StrictProofFailure (List Nat)) (expected : Nat) : Bool :=
+    if let Left failure := result then
+      if let StrictProofRuntime name := failure then eqNat name expected else False
+    else False;
+
+private def proof_test_check_failure (result : Either StrictProofFailure (List Nat))
+    (matches : CheckFailure -> Bool) : Bool :=
+    if let Left failure := result then
+      if let StrictProofCheckFailure fault := failure then matches fault else False
+    else False;
+
+private def proof_test_stop_after_root (ordinal : Nat) : CheckDirective :=
+    if eqNat ordinal 1 then CheckStop else CheckContinue;
+
+def compiler_proof_dependency_laws : List StartupTest :=
+    match check_declarations CheckExactCore keep_checking fuel1k proof_test_declarations with
+    | DeclarationsErr name phase failure =>
+        [StartupTestOf "strict proof fixture declarations" False
+          (prim_string_concat (prim_string_of_nat name)
+            (prim_string_concat " code="
+              (prim_string_of_nat (declaration_failure_code CheckExactCore phase failure))))]
+    | DeclarationsOk entries =>
+        let environment : CheckEnvironment := check_environment_from_entries entries in
+        let inspect : CoreTerm -> Either StrictProofFailure (List Nat) :=
+          check_strict_proof_dependencies 100 environment in
+        [ startup_test_assert "strict proof rejects a direct axiom" (proof_test_axiom (inspect (CConst 0)))
+        , startup_test_assert "strict proof rejects a transitive body axiom" (proof_test_axiom (inspect (CConst 4)))
+        , startup_test_assert "strict proof rejects an axiom in an exact declaration type"
+            (proof_test_axiom (inspect (CConst 7)))
+        , startup_test_assert "strict proof checks constructor types"
+            (proof_test_axiom (inspect (CConstruct 8 0 0)))
+        , startup_test_assert "strict proof ignores unrelated axioms and visits shared dependencies once"
+            (proof_test_dependencies (inspect (CConst 6)) [6, 1, 5])
+        , startup_test_assert "strict proof checks binders in a family telescope"
+            (proof_test_dependencies (inspect (CInd 40)) [40])
+        , startup_test_assert "strict proof permits checked pure primitive contracts"
+            (proof_test_dependencies (inspect (CConst 33)) [33, 30])
+        , startup_test_assert "strict proof rejects a runtime primitive"
+            (proof_test_rejects_execution (inspect (CConst 32)) 32)
+        , startup_test_assert "strict proof rejects the execution-only erasure marker"
+            (proof_test_rejects_execution (inspect (CConst 35)) 35)
+        , startup_test_assert "strict proof rejects an extern"
+            (if let Left failure := (inspect (CConst 34)) then
+               if let StrictProofExtern name := failure then eqNat name 34 else False
+             else False)
+        , startup_test_assert "strict proof rejects a local without a checked origin"
+            (proof_test_check_failure (inspect (CRel 0))
+              (fun (failure : CheckFailure) =>
+                if let CheckMalformedCore fault := failure then
+                  if let CheckUnboundVariable index := fault then eqNat index 0 else False
+                else False))
+        , startup_test_assert "strict proof cancels during dependency traversal"
+            (proof_test_check_failure
+              (check_strict_proof_dependencies_with proof_test_stop_after_root 100 environment (CConst 4))
+              (fun (failure : CheckFailure) => if let CheckCancelled := failure then True else False))
+        , startup_test_assert "strict proof shares its work budget across dependencies"
+            (proof_test_check_failure (check_strict_proof_dependencies 1 environment (CConst 4))
+              (fun (failure : CheckFailure) => if let CheckResourceLimit := failure then True else False))
+        , startup_test_assert "strict proof accepts a finished traversal at the budget boundary"
+            (proof_test_dependencies (check_strict_proof_dependencies 1 environment (CSort 0)) [])
+        ]
+    end;

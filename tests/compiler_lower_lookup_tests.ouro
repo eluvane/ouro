@@ -55,5 +55,34 @@ def lower_lookup_tests : List Test :=
           [MkPair Nat Surface packed_wide first, MkPair Nat Surface wide second]))
     ];
 
+def lower_lookup_ctor_type_order : Bool :=
+    let constructors : List CtorInfo :=
+      [ MkCtorInfo 10 9 1 0 0 0, MkCtorInfo 11 8 0 0 0 0
+      , MkCtorInfo 12 8 1 0 0 0, MkCtorInfo 13 8 1 0 0 0 ] in
+    let hints : List (Pair Nat Surface) :=
+      [ MkPair Nat Surface 10 (SSort 10), MkPair Nat Surface 11 (SSort 11)
+      , MkPair Nat Surface 13 (SSort 13) ] in
+    let env : LowerEnv := MkLowerEnv [] [] constructors empty_special_ids [] hints [] in
+    andb (lower_lookup_is_sort 11 (lookup_ctor_type env 8 0))
+      (lower_lookup_is_missing (lookup_ctor_type env 8 1));
+
+def lower_lookup_surface_tests : List Test :=
+    let signature : Surface := SPi 1 (SSort 0) (SPi 1 (SVar 1) (SVar 1)) in
+    let hints : List (Pair Nat Surface) :=
+      [MkPair Nat Surface 7 signature] in
+    let env : LowerEnv := MkLowerEnv [7] [] [] empty_special_ids [] hints [] in
+    let expected : Surface -> Maybe Surface := surface_argument_expected env [] in
+    let partial : Surface := SApp (SConst 7) (SSort 3) in
+    let arrow : Surface := SPi 2 (SSort 4) (SSort 0) in
+    [ assert_true "constructor type hint keeps the first matching family and position"
+        lower_lookup_ctor_type_order
+    , assert_true "application hint substitutes a dependent domain before its binder shadows"
+        (lower_lookup_is_sort 3 (expected partial))
+    , assert_true "application hint projects the parameter substituted for the result"
+        (lower_lookup_is_sort 4 (expected (SApp partial arrow)))
+    , assert_true "application hint refuses a lambda substituted for the result type"
+        (lower_lookup_is_missing (expected (SApp partial (SLam 2 (SSort 5) (SHole 0)))))
+    ];
+
 -- @entry main
-def main : IO Unit := test_run lower_lookup_tests;
+def main : IO Unit := test_run (append Test lower_lookup_tests lower_lookup_surface_tests);

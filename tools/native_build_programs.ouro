@@ -1,0 +1,66 @@
+import "pkg/seal.ouro",
+  "../std/fs.ouro";
+
+inductive NativeBuildProgramError : Type :=
+  | NativeBuildProgramRead : FsError -> NativeBuildProgramError
+  | NativeBuildProgramMalformed : NativeBuildProgramError
+  | NativeBuildProgramUnknown : String -> NativeBuildProgramError
+  | NativeBuildProgramInvalidPath : String -> NativeBuildProgramError;
+
+def native_build_program_error_message (error : NativeBuildProgramError) : String :=
+    match error with
+    | NativeBuildProgramRead cause => fs_error_message cause
+    | NativeBuildProgramMalformed => "Ouro.seal: invalid seal"
+    | NativeBuildProgramUnknown name => str_concat "Ouro.seal: unknown program: " name
+    | NativeBuildProgramInvalidPath name =>
+        str_cat3 "Ouro.seal: programs." name " must be a quoted relative .ouro file path with forward slashes"
+    end;
+
+private def native_build_program_char_ok (code : Nat) : Bool :=
+    notb (orb(is_cntrl code, orb(eq_nat code ch_colon, eq_nat code ch_bslash)));
+
+private def native_build_program_segment_ok (segment : String) : Bool :=
+    notb (orb(str_null segment, orb(str_eq segment ".", str_eq segment "..")));
+
+private def native_build_program_path_ok (path : String) : Bool :=
+    let parts : List String := str_split path ch_slash in
+    andb (str_ends path ".ouro")
+      (andb (notb (str_eq (last String path parts) ".ouro"))
+        (andb (all Nat native_build_program_char_ok (str_codes path))
+          (all String native_build_program_segment_ok parts)));
+
+private def native_build_program_field_invalid (field : Pair String SealVal) : Bool :=
+    let (MkPair _ value) := field in
+    match value with
+    -- A bare seal identifier cannot contain the required .ouro suffix.
+    | SealStr path => notb (native_build_program_path_ok path)
+    | SealNat _ => True
+    | SealBool _ => True
+    end;
+
+def native_build_program_from_seal (name : String) (text : String)
+    : Either NativeBuildProgramError String :=
+    match seal_parse text with
+    | Nothing => Left NativeBuildProgramError String NativeBuildProgramMalformed
+    | Just seal =>
+        let fields : List (Pair String SealVal) := seal_block_named seal "programs" in
+        match find (Pair String SealVal) native_build_program_field_invalid fields with
+        | Just field =>
+            Left NativeBuildProgramError String (NativeBuildProgramInvalidPath (fst String SealVal field))
+        | Nothing => match seal_field fields name with
+          | Nothing => Left NativeBuildProgramError String (NativeBuildProgramUnknown name)
+          | Just value => match value with
+            | SealStr path => Right NativeBuildProgramError String path
+            | SealNat _ => Left NativeBuildProgramError String (NativeBuildProgramInvalidPath name)
+            | SealBool _ => Left NativeBuildProgramError String (NativeBuildProgramInvalidPath name)
+            end
+          end
+        end
+    end;
+
+def native_build_resolve_program (name : String) : IO (Either NativeBuildProgramError String) :=
+    match! fs_read_checked "Ouro.seal" with
+    | Left cause => io_pure (Either NativeBuildProgramError String)
+        (Left NativeBuildProgramError String (NativeBuildProgramRead cause))
+    | Right text => io_pure (Either NativeBuildProgramError String) (native_build_program_from_seal name text)
+    end;

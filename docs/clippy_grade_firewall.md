@@ -146,6 +146,7 @@ produce Clippy diagnostics. Existing lint duplicate-import checks remain.
 | `OURO-CLIPPY-MAINT-007` | `deny` | Two nontrivial declarations have identical tokens apart from their own names and trivia, retaining signatures, binders, callees and literal values. |
 | `OURO-CLIPPY-PERF-001` | `deny` | Repeated registered pure conversion, parse or normalization with identical value identities. |
 | `OURO-CLIPPY-PERF-002` | `deny` | Repeated identical registered pure traversal, including callback and all argument identities. |
+| `OURO-CLIPPY-PERF-024` | `warn` | Canonical `take` and `drop` scan the same list prefix with identical type, count, and list identities in one branch and effect epoch. |
 | `OURO-CLIPPY-LOGIC-001` | `deny` | Registered reflexive Nat/String equality compares one semantic value with itself. |
 | `OURO-CLIPPY-LOGIC-002` | `deny` | Registered strict Nat ordering compares one semantic value with itself. |
 | `OURO-CLIPPY-REDUNDANT-008` | `deny` | A resolved Nat arithmetic operation has a proven neutral operand and returns its other argument unchanged. |

@@ -1,5 +1,11 @@
 /* Exercise C host writes, private scratch files, JSON string decoding and
    isolated process capture. */
+#ifndef _WIN32
+#define _DEFAULT_SOURCE 1
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 #include "ouro_io.h"
 #include "ouro_rt.h"
 
@@ -20,6 +26,7 @@
 #include <windows.h>
 #define ouro_test_getpid _getpid
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #define ouro_test_getpid getpid
 #endif
@@ -195,9 +202,29 @@ static int runtime_operations_check(void)
 	result = ouro_apply(ouro_io_prim_req("ouro.u64.from_nat.checked"), ouro_str("invalid Nat"));
 	if (result->tag != 0 || result->n != 0)
 		return fail("malformed checked U64 conversion accepted");
+	result = ouro_apply(ouro_io_prim_req("ouro.usize.from_nat.checked"), value);
+	if (result->tag != 1 || result->n != 1 ||
+	    !ouro_nat_to_u64(OURO_F(result, 0), &wide) || wide != UINT64_MAX)
+		return fail("checked USize maximum");
+	result = ouro_apply(ouro_io_prim_req("ouro.usize.from_nat.checked"), successor);
+	if (result->tag != 0 || result->n != 0)
+		return fail("checked USize overflow accepted");
 	result = ouro_apply(ouro_apply(ouro_io_prim_req("ouro.u8.sub.wrap"), ouro_nat(0)), ouro_nat(1));
 	if (result->tag != OURO_TAG_NAT || result->n != 255)
 		return fail("U8 subtraction must wrap");
+	value = ouro_nat_u64(UINT32_MAX);
+	result = ouro_apply(ouro_apply(ouro_io_prim_req("ouro.u32.add.wrap"), value), ouro_nat(1));
+	if (!ouro_nat_to_u64(result, &wide) || wide != 0)
+		return fail("U32 addition must wrap at the word limit");
+	result = ouro_apply(ouro_apply(ouro_io_prim_req("ouro.u32.add.wrap"), ouro_nat(INT32_MAX)), ouro_nat(1));
+	if (!ouro_nat_to_u64(result, &wide) || wide != UINT64_C(2147483648))
+		return fail("U32 addition must preserve the high bit");
+	result = ouro_apply(ouro_apply(ouro_io_prim_req("ouro.u32.sub.wrap"), ouro_nat(0)), ouro_nat(1));
+	if (!ouro_nat_to_u64(result, &wide) || wide != UINT32_MAX)
+		return fail("U32 subtraction must wrap at zero");
+	result = ouro_apply(ouro_io_prim_req("ouro.u32.to_nat.bits"), value);
+	if (!ouro_nat_to_u64(result, &wide) || wide != UINT32_MAX)
+		return fail("U32 to Nat conversion lost the high bit");
 	loop_tests = 0;
 	loop_steps = 0;
 	action = loop_action(3);
@@ -467,6 +494,178 @@ static ouro_v *string_slice(ouro_v *text, unsigned long start, unsigned long cou
 {
 	ouro_v *slice = ouro_apply(ouro_io_prim_req("prim_string_slice"), text);
 	return ouro_apply(ouro_apply(slice, ouro_nat(start)), ouro_nat(count));
+}
+
+static int string_sum_u32_boundary_cases(ouro_v *sum, unsigned char *end)
+{
+	const uint32_t words[] = {
+		UINT32_C(0x12345678), UINT32_MAX, UINT32_C(0x80000000), 1U,
+		UINT32_C(0x30201000), UINT32_C(0x99775533), 0U, UINT32_C(0xABCDEF01),
+		UINT32_C(0xFFFFFFFE), UINT32_C(0x01000000)
+	};
+	size_t word_count = sizeof words / sizeof words[0];
+	size_t trailing;
+
+	for (trailing = 0; trailing < 4U; trailing++) {
+		size_t length = word_count * 4U + trailing;
+		unsigned char *bytes = end - length;
+		ouro_v source = { .tag = OURO_TAG_BYTES, .n = (int)length, .u.s = (const char *)bytes };
+		ouro_v *sum_source = ouro_apply(sum, &source);
+		uint32_t expected = 0;
+		size_t count;
+		size_t i;
+
+		for (i = 0; i < word_count; i++) {
+			unsigned int byte;
+			for (byte = 0; byte < 4U; byte++)
+				bytes[i * 4U + byte] = (unsigned char)(words[i] >> (byte * 8U));
+		}
+		memset(end - trailing, 0xA7, trailing);
+		for (count = 0; count <= word_count; count++) {
+			size_t first = word_count - count;
+			ouro_v *worker = ouro_apply(sum_source, ouro_nat((unsigned long)(first * 4U)));
+			ouro_v *result = ouro_apply(worker, ouro_nat((unsigned long)count));
+			uint64_t actual;
+
+			if (count != 0)
+				expected += words[first];
+			if (result->tag != 1 || result->n != 1 ||
+			    !ouro_nat_to_u64(OURO_F(result, 0), &actual) || actual != expected)
+				return fail("String sum at a guard page");
+			result = ouro_apply(worker, ouro_nat((unsigned long)(count + 1U)));
+			if (result->tag != 0 || result->n != 0)
+				return fail("String sum accepted an extent into a guard page");
+		}
+	}
+	return 0;
+}
+
+static int string_sum_u32_guarded_check(ouro_v *sum)
+{
+	unsigned char *pages;
+	size_t page_size;
+	int result;
+#ifdef _WIN32
+	SYSTEM_INFO info;
+	GetSystemInfo(&info);
+	page_size = info.dwPageSize;
+	pages = VirtualAlloc(0, 2U * page_size, MEM_RESERVE, PAGE_NOACCESS);
+	if (pages == 0)
+		return fail("reserve String sum guard page");
+	if (VirtualAlloc(pages, page_size, MEM_COMMIT, PAGE_READWRITE) == 0)
+		result = fail("commit String sum data page");
+	else
+		result = string_sum_u32_boundary_cases(sum, pages + page_size);
+	if (!VirtualFree(pages, 0, MEM_RELEASE))
+		return fail("release String sum guard page");
+#else
+	long system_page_size = sysconf(_SC_PAGESIZE);
+	if (system_page_size <= 0)
+		return fail("read page size for String sum guard page");
+	page_size = (size_t)system_page_size;
+	pages = mmap(0, 2U * page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (pages == MAP_FAILED)
+		return fail("map String sum guard page");
+	if (mprotect(pages, page_size, PROT_READ | PROT_WRITE) != 0)
+		result = fail("protect String sum data page");
+	else
+		result = string_sum_u32_boundary_cases(sum, pages + page_size);
+	if (munmap(pages, 2U * page_size) != 0)
+		return fail("unmap String sum guard page");
+#endif
+	return result;
+}
+
+static int string_sum_u32_check(void)
+{
+	const unsigned char bytes[] = {
+		90, 0, 0, 0, 0, 1, 0, 0, 0, 255, 255, 255, 255,
+		120, 86, 52, 18, 0, 0, 0, 128, 90
+	};
+	const struct {
+		uint64_t start;
+		uint64_t count;
+		int tag;
+		uint32_t sum;
+	} cases[] = {
+		{ 0, 0, 1, 0 }, { 0, 1, 1, 0 }, { 0, 2, 1, 1 },
+		{ 0, 3, 1, 0 }, { 0, 4, 1, UINT32_C(0x12345678) },
+		{ 0, 5, 1, UINT32_C(0x92345678) }, { 8, 1, 1, UINT32_MAX },
+		{ 16, 1, 1, UINT32_C(0x80000000) }, { 21, 0, 1, 0 },
+		{ 1, 0, 1, 0 }, { 1, 1, 0, 0 }, { 20, 1, 0, 0 },
+		{ 22, 0, 0, 0 }, { 0, 6, 0, 0 },
+		{ UINT64_MAX, 0, 0, 0 }, { 0, UINT64_MAX / 4U + 1U, 0, 0 },
+	};
+	ouro_v *sum = ouro_io_prim_req("ouro.string.sum_u32_le");
+	ouro_v *sources[] = { ouro_packed_suffix(ouro_packed(bytes, sizeof bytes), 1),
+			      ouro_bytes(bytes + 1, sizeof bytes - 1U), 0 };
+	ouro_v *chunks[] = { ouro_packed(bytes + 1, 14), ouro_packed(bytes + 15, sizeof bytes - 15U) };
+	ouro_v *max = ouro_nat_u64(UINT64_MAX);
+	ouro_v *too_large = ouro_ctor(1, 1, &max);
+	ouro_v *result;
+	uint64_t actual;
+	size_t i;
+	size_t j;
+	unsigned long long before;
+	unsigned long long result_bytes;
+	ouro_v *count;
+	ouro_v *large;
+	unsigned char many[4096];
+
+	sources[2] = ouro_ctor(OURO_TAG_CAT, 2, chunks);
+	for (i = 0; i < sizeof sources / sizeof sources[0]; i++) {
+		ouro_v *sum_source = ouro_apply(sum, sources[i]);
+		for (j = 0; j < sizeof cases / sizeof cases[0]; j++) {
+			result = ouro_apply(ouro_apply(sum_source, ouro_nat_u64(cases[j].start)),
+					    ouro_nat_u64(cases[j].count));
+			if (result->tag != cases[j].tag || result->n != cases[j].tag ||
+			    (result->tag == 1 && (!ouro_nat_to_u64(OURO_F(result, 0), &actual) ||
+						 actual != cases[j].sum)))
+				return fail("checked little-endian String sum");
+		}
+		result = ouro_apply(ouro_apply(sum_source, too_large), ouro_nat(0));
+		if (result->tag != 0 || result->n != 0)
+			return fail("String sum accepted an unrepresentable start");
+		result = ouro_apply(ouro_apply(sum_source, ouro_nat(0)), too_large);
+		if (result->tag != 0 || result->n != 0)
+			return fail("String sum accepted an unrepresentable count");
+	}
+	result = ouro_apply(ouro_apply(ouro_apply(sum, ouro_nat(0)), ouro_nat(0)), ouro_nat(0));
+	if (result->tag != 0 || result->n != 0)
+		return fail("String sum accepted a malformed source");
+	result = ouro_apply(ouro_apply(ouro_apply(sum, sources[0]), ouro_nat(0)), ouro_str("1"));
+	if (result->tag != 0 || result->n != 0)
+		return fail("String sum accepted a malformed count");
+	chunks[1] = ouro_nat(1);
+	result = ouro_apply(ouro_apply(ouro_apply(sum, ouro_ctor(OURO_TAG_CAT, 2, chunks)), ouro_nat(0)),
+			    ouro_nat(1));
+	if (result->tag != 0 || result->n != 0)
+		return fail("String sum accepted part of a malformed concat");
+	result = ouro_apply(ouro_apply(ouro_apply(sum, ouro_str("ABCD")), ouro_nat(0)), ouro_nat(1));
+	if (result->tag != 1 || result->n != 1 ||
+	    !ouro_nat_to_u64(OURO_F(result, 0), &actual) || actual != UINT32_C(0x44434241))
+		return fail("String sum of native text");
+	if (!host_bytes_eq(sources[0], (const char *)bytes + 1, sizeof bytes - 1U))
+		return fail("String sum changed the input bytes");
+
+	memset(many, 255, sizeof many);
+	large = ouro_apply(ouro_apply(sum, ouro_packed(many, sizeof many)), ouro_nat(0));
+	count = ouro_nat(1);
+	before = ouro_heap_total_alloc_bytes();
+	result = ouro_apply(large, count);
+	result_bytes = ouro_heap_total_alloc_bytes() - before;
+	if (result->tag != 1 || result->n != 1 ||
+	    !ouro_nat_to_u64(OURO_F(result, 0), &actual) || actual != UINT32_MAX)
+		return fail("String sum of one maximum word");
+	count = ouro_nat(sizeof many / 4U);
+	before = ouro_heap_total_alloc_bytes();
+	result = ouro_apply(large, count);
+	if (result->tag != 1 || result->n != 1 ||
+	    !ouro_nat_to_u64(OURO_F(result, 0), &actual) || actual != UINT32_MAX - sizeof many / 4U + 1U)
+		return fail("String sum of repeated maximum words");
+	if (ouro_heap_total_alloc_bytes() - before != result_bytes)
+		return fail("String sum allocations increased with word count");
+	return string_sum_u32_guarded_check(sum);
 }
 
 static ouro_v *slice_tail(ouro_env *env, ouro_v *tail)
@@ -1689,7 +1888,7 @@ int main(int argc, char **argv)
 		return binary_string_concat_check();
 	if (argc == 2 && strcmp(argv[1], "--string-operations-only") == 0)
 		return binary_string_equality_check() || binary_string_concat_check() ||
-		       binary_string_operations_check() || string_text_search_check() ||
+		       binary_string_operations_check() || string_sum_u32_check() || string_text_search_check() ||
 		       string_segments_check() || string_replace_check() || packed_string_conversion_check() ||
 		       json_string_primitive_check();
 	if (argc >= 2 && strcmp(argv[1], "--host-arguments") == 0) {
@@ -1862,6 +2061,11 @@ int main(int argc, char **argv)
 		(void)ouro_apply(w, ouro_nat(1));
 		return fail("invalid U8 subtraction returned");
 	}
+	if (argc == 2 && strcmp(argv[1], "--invalid-u32") == 0) {
+		w = ouro_apply(ouro_io_prim_req("ouro.u32.add.wrap"), ouro_nat_u64(UINT64_C(4294967296)));
+		(void)ouro_apply(w, ouro_nat(0));
+		return fail("invalid U32 addition returned");
+	}
 	if (argc == 2 && strcmp(argv[1], "--invalid-loop") == 0) {
 		w = ouro_apply(ouro_io_prim_req("ouro.runtime.loop"), ouro_nat(0));
 		w = ouro_apply(w, ouro_clos(invalid_loop_condition, 0));
@@ -1915,6 +2119,8 @@ int main(int argc, char **argv)
 	if (binary_string_concat_check() != 0)
 		return 1;
 	if (binary_string_operations_check() != 0)
+		return 1;
+	if (string_sum_u32_check() != 0)
 		return 1;
 	if (string_text_search_check() != 0)
 		return 1;

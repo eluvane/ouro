@@ -1,0 +1,349 @@
+import "../compiler/systems/checked.ouro",
+  "platform/windows_x64.ouro",
+  "raw_buffer.ouro";
+
+private intrinsic systems_buffer_u8_to_nat : U8 -> Nat := "ouro.u8.to_nat.bits";
+private intrinsic systems_buffer_u32_to_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
+
+inductive SystemsBufferRunError : Type :=
+  | SystemsBufferInvalidPlan : SystemsBufferDiagnostic -> SystemsBufferRunError
+  | SystemsBufferNativeSizeRejected : SystemsBufferRunError
+  | SystemsBufferAllocationFailed : SystemsBufferRunError
+  | SystemsBufferStoreRejected : Nat -> SystemsBufferRunError
+  | SystemsBufferLoadRejected : Nat -> SystemsBufferRunError
+  | SystemsBufferExecutionIncomplete : SystemsBufferRunError
+  | SystemsBufferRaised : Nat -> SystemsBufferRunError
+  | SystemsBufferReleaseFailed : SystemsBufferRunError;
+
+def SystemsBufferResult : Type := Either SystemsBufferRunError (List Nat);
+
+private inductive BufferExecution : Type :=
+  | BufferExecutionPending : List SystemsBufferInstruction -> List Nat -> BufferExecution
+  | BufferExecutionFailed : SystemsBufferRunError -> BufferExecution;
+
+private def buffer_run_error (error : SystemsBufferRunError) : Runtime SystemsBufferResult :=
+    runtime_pure SystemsBufferResult (Left SystemsBufferRunError (List Nat) error);
+
+private def buffer_run_store (base : RawPtr U8) (capacity : USize) (offset : USize)
+    (scalar : SystemsBufferScalar) : Runtime Bool :=
+    match scalar with
+    | SystemsBufferByte value => raw_buffer_write base capacity offset value
+    | SystemsBufferWord value => raw_buffer_write_u32 base capacity offset value
+    end;
+
+private def buffer_load_scalar (base : RawPtr U8) (capacity : USize) (offset : USize)
+    (width : USize) (layout : SystemsBufferLayout) : Runtime (Maybe SystemsBufferScalar) :=
+    -- The reservation and each checked offset are aligned to width.
+    runtime_bind Bool (Maybe SystemsBufferScalar) (raw_buffer_range base capacity offset width) (fun (valid : Bool) =>
+      match valid with
+      | False => runtime_pure (Maybe SystemsBufferScalar) (Nothing SystemsBufferScalar)
+      | True => match layout with
+        | SystemsBufferU8 =>
+            runtime_bind (RawPtr U8) (Maybe SystemsBufferScalar) (raw_add U8 base offset) (fun (cell : RawPtr U8) =>
+              runtime_bind U8 (Maybe SystemsBufferScalar) (raw_load_u8 cell) (fun (value : U8) =>
+                runtime_pure (Maybe SystemsBufferScalar) (Just SystemsBufferScalar (SystemsBufferByte value))))
+        | SystemsBufferU32 =>
+            runtime_bind U32 (Maybe SystemsBufferScalar) (raw_load_word_at base offset) (fun (value : U32) =>
+              runtime_pure (Maybe SystemsBufferScalar) (Just SystemsBufferScalar (SystemsBufferWord value)))
+        end
+      end);
+
+private def buffer_scalar_to_nat (scalar : SystemsBufferScalar) : Nat :=
+    match scalar with
+    | SystemsBufferByte value => systems_buffer_u8_to_nat value
+    | SystemsBufferWord value => systems_buffer_u32_to_nat value
+    end;
+
+private def buffer_run_instruction (base : RawPtr U8) (capacity : USize) (width : USize)
+    (layout : SystemsBufferLayout) (pending : List SystemsBufferInstruction) (reversed : List Nat)
+    (instruction : SystemsBufferInstruction) : Runtime BufferExecution :=
+    let byte_offset : Nat := match instruction with
+      | SystemsBufferStoreAt offset _ => offset
+      | SystemsBufferLoadAt offset => offset
+      end in
+    match usize_from_nat byte_offset with
+    | Nothing => runtime_pure BufferExecution (BufferExecutionFailed SystemsBufferNativeSizeRejected)
+    | Just offset => match instruction with
+      | SystemsBufferStoreAt _ scalar =>
+          runtime_bind Bool BufferExecution (buffer_run_store base capacity offset scalar) (fun (stored : Bool) =>
+            runtime_pure BufferExecution (match stored with
+              | False => BufferExecutionFailed (SystemsBufferStoreRejected byte_offset)
+              | True => BufferExecutionPending pending reversed
+              end))
+      | SystemsBufferLoadAt _ =>
+          runtime_bind (Maybe SystemsBufferScalar) BufferExecution (buffer_load_scalar base capacity offset width layout)
+            (fun (loaded : Maybe SystemsBufferScalar) => runtime_pure BufferExecution (match loaded with
+              | Nothing => BufferExecutionFailed (SystemsBufferLoadRejected byte_offset)
+              | Just value => BufferExecutionPending pending (Cons Nat (buffer_scalar_to_nat value) reversed)
+              end))
+      end
+    end;
+
+private def buffer_run_next (base : RawPtr U8) (capacity : USize) (width : USize)
+    (layout : SystemsBufferLayout) (state : BufferExecution) : Runtime BufferExecution :=
+    match state with
+    | BufferExecutionFailed _ => runtime_pure BufferExecution state
+    | BufferExecutionPending pending reversed => match pending with
+      | Nil => runtime_pure BufferExecution state
+      | Cons instruction rest => buffer_run_instruction base capacity width layout rest reversed instruction
+      end
+    end;
+
+private def buffer_run_more (one : U8) (state : BufferExecution) : Runtime U8 :=
+    let zero : U8 := u8_sub one one in
+    runtime_pure U8 (match state with
+      | BufferExecutionFailed _ => zero
+      | BufferExecutionPending pending _ => match pending with | Nil => zero | Cons _ _ => one end
+      end);
+
+private def buffer_run_finish (failure : Maybe Nat) (state : BufferExecution) : Runtime SystemsBufferResult :=
+    match state with
+    | BufferExecutionFailed error => buffer_run_error error
+    | BufferExecutionPending pending reversed => match pending with
+      | Cons _ _ => buffer_run_error SystemsBufferExecutionIncomplete
+      | Nil => match failure with
+        | Just reason => buffer_run_error (SystemsBufferRaised reason)
+        | Nothing => runtime_pure SystemsBufferResult (Right SystemsBufferRunError (List Nat) (reverse_lin Nat reversed))
+        end
+      end
+    end;
+
+private def buffer_run_body (base : RawPtr U8) (capacity : USize) (width : USize) (one : U8)
+    (image : SystemsBufferImage) : Runtime SystemsBufferResult :=
+    match image with
+    | MkSystemsBufferImage _ layout instructions failure =>
+        let initial : BufferExecution := BufferExecutionPending instructions [] in
+        runtime_bind BufferExecution SystemsBufferResult
+          (runtime_loop BufferExecution initial (buffer_run_more one) (buffer_run_next base capacity width layout))
+          (buffer_run_finish failure)
+    end;
+
+private def buffer_release_pages (base : RawPtr U8) (one : U8) : Runtime Bool :=
+    -- Release failure preserves ownership. Terminate before returning a result.
+    runtime_bind Bool Bool (raw_pages_release base) (fun (released : Bool) =>
+      match released with
+      | True => runtime_pure Bool True
+      | False => runtime_bind Unit Bool (raw_windows_panic_code (u8_to_u32 one))
+          (fun (_ : Unit) => runtime_pure Bool False)
+      end);
+
+private def buffer_take_pages (capacity : USize) (width : USize) : Runtime (Maybe (RawPtr U8)) :=
+    runtime_bind (RawPtr U8) (Maybe (RawPtr U8)) (raw_pages_allocate capacity width) (fun (base : RawPtr U8) =>
+      runtime_bind USize (Maybe (RawPtr U8)) (raw_to_bits U8 base) (fun (bits : USize) =>
+        runtime_pure (Maybe (RawPtr U8)) (if usize_equal bits (usize_sub bits bits)
+          then Nothing (RawPtr U8) else Just (RawPtr U8) base)));
+
+private def buffer_run_release (base : RawPtr U8) (one : U8) (result : SystemsBufferResult)
+    : Runtime SystemsBufferResult :=
+    runtime_bind Bool SystemsBufferResult (buffer_release_pages base one) (fun (released : Bool) =>
+      match released with
+      | True => runtime_pure SystemsBufferResult result
+      | False => buffer_run_error SystemsBufferReleaseFailed
+      end);
+
+private def buffer_run_allocate (image : SystemsBufferImage) (capacity : USize) (width : USize) (one : U8)
+    : Runtime SystemsBufferResult :=
+    runtime_bind (Maybe (RawPtr U8)) SystemsBufferResult (buffer_take_pages capacity width)
+      (fun (allocation : Maybe (RawPtr U8)) =>
+        match allocation with
+        | Nothing => buffer_run_error SystemsBufferAllocationFailed
+        | Just base => runtime_bind SystemsBufferResult SystemsBufferResult
+            (buffer_run_body base capacity width one image) (buffer_run_release base one)
+        end);
+
+private def buffer_run_checked (checked : CheckedSystemsBuffer) : Runtime SystemsBufferResult :=
+    let image : SystemsBufferImage := systems_buffer_checked_image checked in
+    match image with | MkSystemsBufferImage byte_capacity layout _ _ =>
+      match usize_from_nat byte_capacity with
+        | Nothing => buffer_run_error SystemsBufferNativeSizeRejected
+        | Just capacity => match usize_from_nat (systems_buffer_stride layout) with
+          | Nothing => buffer_run_error SystemsBufferNativeSizeRejected
+          | Just width => match u8_from_nat 1 with
+            | Nothing => buffer_run_error SystemsBufferNativeSizeRejected
+            | Just one => buffer_run_allocate image capacity width one
+            end
+          end
+      end
+    end;
+
+def systems_buffer_run_windows (plan : SystemsBufferPlan) : Runtime SystemsBufferResult :=
+    match systems_buffer_check plan with
+    | Left diagnostic => buffer_run_error (SystemsBufferInvalidPlan diagnostic)
+    | Right checked => buffer_run_checked checked
+    end;
+
+inductive SystemsRunError : Type :=
+  | SystemsNativeSizeRejected : Nat -> SystemsRunError
+  | SystemsAllocationFailed : Nat -> SystemsRunError
+  | SystemsReservationUnavailable : Nat -> SystemsRunError
+  | SystemsStoreRejected : Nat -> Nat -> SystemsRunError
+  | SystemsLoadRejected : Nat -> Nat -> SystemsRunError
+  | SystemsExecutionIncomplete : SystemsRunError
+  | SystemsRaised : Nat -> SystemsRunError
+  | SystemsReleaseFailed : Nat -> SystemsRunError;
+
+def SystemsResult : Type := Either SystemsRunError (List SystemsBufferScalar);
+
+private record SysReservation : Type where
+  identity : Nat;
+  layout : SystemsBufferLayout;
+  capacity : USize;
+  width : USize;
+  base : RawPtr U8;
+end;
+
+private inductive SysExecution : Type :=
+  | SysRunning : List SystemsInstruction -> List SysReservation -> List SystemsBufferScalar -> SysExecution
+  | SysRunFailed : SystemsRunError -> List SysReservation -> SysExecution
+  | SysReleaseStopped : Nat -> SysExecution;
+
+private inductive SysCleanup : Type :=
+  | SysCleanupPending : List SysReservation -> SysCleanup
+  | SysCleanupStopped : Nat -> SysCleanup;
+
+private def systems_run_error (error : SystemsRunError) : Runtime SystemsResult :=
+    runtime_pure SystemsResult (Left SystemsRunError (List SystemsBufferScalar) error);
+
+private def systems_run_failed (error : SystemsRunError) (live : List SysReservation) : Runtime SysExecution :=
+    runtime_pure SysExecution (SysRunFailed error live);
+
+private def systems_run_allocate (identity : Nat) (layout : SystemsBufferLayout) (byte_count : Nat)
+    (pending : List SystemsInstruction) (live : List SysReservation) (reversed : List SystemsBufferScalar)
+    : Runtime SysExecution :=
+    let rejected : Runtime SysExecution := systems_run_failed (SystemsNativeSizeRejected identity) live in
+    match usize_from_nat byte_count with
+    | Nothing => rejected
+    | Just capacity => match usize_from_nat (systems_buffer_stride layout) with
+      | Nothing => rejected
+      | Just width => runtime_bind (Maybe (RawPtr U8)) SysExecution (buffer_take_pages capacity width)
+          (fun (allocation : Maybe (RawPtr U8)) =>
+            match allocation with
+            | Nothing => systems_run_failed (SystemsAllocationFailed identity) live
+            | Just base =>
+                let reservation : SysReservation := MkSysReservation identity layout capacity width base in
+                runtime_pure SysExecution (SysRunning pending (Cons SysReservation reservation live) reversed)
+            end)
+      end
+    end;
+
+private def systems_run_access (reservation : SysReservation) (access : SystemsBufferInstruction)
+    (pending : List SystemsInstruction) (live : List SysReservation) (reversed : List SystemsBufferScalar)
+    : Runtime SysExecution :=
+    let identity : Nat := SysReservation_identity reservation in
+    let base : RawPtr U8 := SysReservation_base reservation in
+    let capacity : USize := SysReservation_capacity reservation in
+    let byte_offset : Nat := match access with
+      | SystemsBufferStoreAt offset _ => offset
+      | SystemsBufferLoadAt offset => offset
+      end in
+    match usize_from_nat byte_offset with
+    | Nothing => systems_run_failed (SystemsNativeSizeRejected identity) live
+    | Just offset => match access with
+      | SystemsBufferStoreAt _ value =>
+          runtime_bind Bool SysExecution (buffer_run_store base capacity offset value) (fun (stored : Bool) =>
+            match stored with
+            | False => systems_run_failed (SystemsStoreRejected identity byte_offset) live
+            | True => runtime_pure SysExecution (SysRunning pending live reversed)
+            end)
+      | SystemsBufferLoadAt _ =>
+          let load : Runtime (Maybe SystemsBufferScalar) :=
+            buffer_load_scalar base capacity offset (SysReservation_width reservation) (SysReservation_layout reservation) in
+          runtime_bind (Maybe SystemsBufferScalar) SysExecution load (fun (loaded : Maybe SystemsBufferScalar) =>
+            match loaded with
+            | Nothing => systems_run_failed (SystemsLoadRejected identity byte_offset) live
+            | Just value => runtime_pure SysExecution (SysRunning pending live (Cons SystemsBufferScalar value reversed))
+            end)
+      end
+    end;
+
+private def systems_run_step (one : U8) (pending : List SystemsInstruction) (live : List SysReservation)
+    (reversed : List SystemsBufferScalar) (instruction : SystemsInstruction) : Runtime SysExecution :=
+    let locate (identity : Nat) : Maybe SysReservation :=
+      find SysReservation (fun (reservation : SysReservation) => eq_nat identity (SysReservation_identity reservation)) live in
+    match instruction with
+    | SysAllocate identity layout byte_count => systems_run_allocate identity layout byte_count pending live reversed
+    | SysExecuteAccess identity access => match locate identity with
+      | Nothing => systems_run_failed (SystemsReservationUnavailable identity) live
+      | Just reservation => systems_run_access reservation access pending live reversed
+      end
+    | SysRelease identity => match locate identity with
+      | Nothing => systems_run_failed (SystemsReservationUnavailable identity) live
+      | Just reservation => runtime_bind Bool SysExecution (buffer_release_pages (SysReservation_base reservation) one)
+          (fun (released : Bool) => match released with
+            | False => runtime_pure SysExecution (SysReleaseStopped identity)
+            | True =>
+                let remaining : List SysReservation := filter SysReservation
+                  (fun (candidate : SysReservation) => neb_nat identity (SysReservation_identity candidate)) live in
+                runtime_pure SysExecution (SysRunning pending remaining reversed)
+            end)
+      end
+    | SysFail reason => systems_run_failed (SystemsRaised reason) live
+    end;
+
+private def systems_run_next (one : U8) (state : SysExecution) : Runtime SysExecution :=
+    match state with
+    | SysRunning pending live reversed => match pending with
+      | Nil => runtime_pure SysExecution state
+      | Cons instruction rest => systems_run_step one rest live reversed instruction
+      end
+    | SysRunFailed _ _ => runtime_pure SysExecution state
+    | SysReleaseStopped _ => runtime_pure SysExecution state
+    end;
+
+private def systems_run_more (one : U8) (state : SysExecution) : Runtime U8 :=
+    let zero : U8 := u8_sub one one in
+    runtime_pure U8 (match state with
+      | SysRunning pending _ _ => if nullb SystemsInstruction pending then zero else one
+      | SysRunFailed _ _ => zero
+      | SysReleaseStopped _ => zero
+      end);
+
+private def systems_cleanup_next (one : U8) (state : SysCleanup) : Runtime SysCleanup :=
+    -- The live list holds the remaining bases in reverse allocation order.
+    match state with
+    | SysCleanupStopped _ => runtime_pure SysCleanup state
+    | SysCleanupPending live => match live with
+      | Nil => runtime_pure SysCleanup state
+      | Cons reservation rest =>
+          runtime_bind Bool SysCleanup (buffer_release_pages (SysReservation_base reservation) one)
+            (fun (released : Bool) => runtime_pure SysCleanup
+              (if released then SysCleanupPending rest else SysCleanupStopped (SysReservation_identity reservation)))
+      end
+    end;
+
+private def systems_cleanup_more (one : U8) (state : SysCleanup) : Runtime U8 :=
+    let zero : U8 := u8_sub one one in
+    runtime_pure U8 (match state with
+      | SysCleanupStopped _ => zero
+      | SysCleanupPending live => if nullb SysReservation live then zero else one
+      end);
+
+private def systems_unwind (one : U8) (error : SystemsRunError) (live : List SysReservation) : Runtime SystemsResult :=
+    runtime_bind SysCleanup SystemsResult
+      (runtime_loop SysCleanup (SysCleanupPending live) (systems_cleanup_more one) (systems_cleanup_next one))
+      (fun (state : SysCleanup) => match state with
+        | SysCleanupStopped identity => systems_run_error (SystemsReleaseFailed identity)
+        | SysCleanupPending remaining => match remaining with
+          | Nil => systems_run_error error
+          | Cons _ _ => systems_run_error SystemsExecutionIncomplete
+          end
+        end);
+
+private def systems_run_finish (one : U8) (state : SysExecution) : Runtime SystemsResult :=
+    match state with
+    | SysReleaseStopped identity => systems_run_error (SystemsReleaseFailed identity)
+    | SysRunFailed error live => systems_unwind one error live
+    | SysRunning pending live reversed =>
+        if andb (nullb SystemsInstruction pending) (nullb SysReservation live) then
+          runtime_pure SystemsResult (Right SystemsRunError (List SystemsBufferScalar) (reverse_lin SystemsBufferScalar reversed))
+        else systems_unwind one SystemsExecutionIncomplete live
+    end;
+
+def systems_run_windows (program : Sys) : Runtime SystemsResult :=
+    match u8_from_nat 1 with
+    | Nothing => systems_run_error SystemsExecutionIncomplete
+    | Just one =>
+        let initial : SysExecution := SysRunning (systems_checked_code program) [] [] in
+        runtime_bind SysExecution SystemsResult
+          (runtime_loop SysExecution initial (systems_run_more one) (systems_run_next one)) (systems_run_finish one)
+    end;

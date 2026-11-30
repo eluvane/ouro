@@ -163,6 +163,10 @@ ouro_v *ouro_err(int code);
    a compiler module without quadratic Peano append. */
 ouro_v *ouro_fast(const char *name);
 
+/* Return -1 to use the ordinary traversal for an unsupported input. */
+typedef int (*ouro_mem_nat_probe)(ouro_v *name, ouro_v *list);
+ouro_mem_nat_probe ouro_set_mem_nat_probe(ouro_mem_nat_probe probe);
+
 /* Render constructor N as {t:N,a:[...]}. */
 void ouro_show(ouro_v *v);
 void ouro_show_line(ouro_v *v);

@@ -1,6 +1,11 @@
 -- Accepted checked-Core cases exercise the shared C/native emission view.
 import "../compiler/erasure_checked.ouro",
-  "../compiler/extract.ouro";
+  "../compiler/checked_program_output.ouro",
+  "../compiler/driver.ouro",
+  "../compiler/extract.ouro",
+  "../compiler/lexer.ouro",
+  "../std/listx.ouro",
+  "../std/string_prims.ouro";
 
 def erasure_case_fuel : Nat := 2000;
 
@@ -79,8 +84,8 @@ def erasure_case_type_application (argument : CoreTerm) : Bool :=
       (match erasure_case_prepare term with
        | CheckErr _ => False
        | CheckOk prepared =>
-         if let JApp function argument := (extract_term_with erasure_case_types prepared : JsIR) then
-           andb(erasure_case_global_ir 203 function, erasure_case_one_ir argument)
+         if let JApp function extracted_argument := (extract_term_with erasure_case_types prepared : JsIR) then
+           andb(erasure_case_global_ir 203 function, erasure_case_one_ir extracted_argument)
          else False
        end);
 
@@ -250,3 +255,149 @@ def erasure_case_expansion_exhausted : Bool :=
       end) 20 base in
     match erasure_normal_indexed erasure_case_fuel erasure_case_environment scope (CRel 0) with
     | CheckErr failure => eqNat(check_failure_code 1 failure, 4) | CheckOk _ => False end;
+
+private def erasure_apply_prefix : String :=
+    "inductive Number : Type := | Zero : Number | Next : Number -> Number; intrinsic apply_erased : (Proof : Type) -> (Result : Type) -> (Proof -> Result) -> Proof -> Result := \"ouro.erased.apply\";\n";
+
+private def erasure_apply_compile (declarations : String) : CompResult CheckedProgram :=
+    compile_checked_source erasure_case_fuel (prim_string_to_char_codes (prim_string_concat erasure_apply_prefix declarations));
+
+def erasure_apply_reduces_to_constant : Bool :=
+    match erasure_apply_compile
+      "def result : Number := apply_erased Number Number (fun (_proof : Number) => Next Zero) Zero;" with
+    | CErr _ => False
+    | COk program => match checked_program_cores program with
+      | Cons entry rest => let (MkPair _ original) := entry in
+          match erasure_prepare_closed_indexed erasure_case_fuel
+              (check_environment_from_entries (checked_program_entries program)) (Nil Nat) original with
+          | CheckErr _ => False
+          | CheckOk prepared =>
+              if let JCtor family ordinal fields := (extract_term prepared : JsIR) then
+                match fields with
+                | Cons field tail => if let JCtor owner zero operands := (field : JsIR) then
+                    all Bool (fun (valid : Bool) => valid)
+                      [eqNat ordinal 1, eqNat owner family, eqNat zero 0, nullb JsIR operands,
+                       nullb JsIR tail, nullb (Pair Nat CoreTerm) rest]
+                  else False
+                | Nil => False
+                end
+              else False
+          end
+      | Nil => False
+      end
+    end;
+
+private def erasure_apply_rejected (declarations : String) : Bool :=
+    match erasure_apply_compile declarations with
+    | COk _ => False
+    | CErr failure => if let ErrCode code _ := (failure : CompError) then eqNat code 47 else False
+    end;
+
+def erasure_apply_rejects_runtime_use : Bool :=
+    erasure_apply_rejected "def result : Number := apply_erased Number Number (fun (proof : Number) => proof) Zero;";
+
+def erasure_apply_rejects_runtime_capture : Bool :=
+    erasure_apply_rejected "def capture : Number -> Number := apply_erased Number (Number -> Number) (fun (proof : Number) => fun (_input : Number) => proof) Zero;";
+
+def erasure_apply_rejects_runtime_match : Bool :=
+    erasure_apply_rejected "def result : Number := apply_erased Number Number (fun (proof : Number) => match proof with | Zero => Zero | Next _ => Next Zero end) Zero;";
+
+def erasure_apply_rejects_non_inline_body : Bool :=
+    erasure_apply_rejected "def discard (_proof : Number) : Number := Zero; def result : Number := apply_erased Number Number discard Zero;";
+
+def erasure_apply_rejects_transitive_axiom : Bool :=
+    erasure_apply_rejected "axiom assumption : Number; def witness : Number := assumption; def result : Number := apply_erased Number Number (fun (_proof : Number) => Zero) witness;";
+
+def erasure_apply_rejects_unused_partial : Bool :=
+    erasure_apply_rejected "-- @entry result\ndef partial : Number -> Number := apply_erased Number Number (fun (_proof : Number) => Zero); def result : Number := Zero;";
+
+private def erasure_telescope_prefix : String :=
+    prim_string_concat erasure_apply_prefix
+      "intrinsic erased_function : (Proof : Type) -> (Result : Proof -> Type) -> ((proof : Proof) -> Result proof) -> (proof : Proof) -> Result proof := \"ouro.erased.function\";\n";
+
+private def erasure_telescope_compile (declarations : String) : CompResult CheckedProgram :=
+    compile_checked_source erasure_case_fuel
+      (prim_string_to_char_codes (prim_string_concat erasure_telescope_prefix declarations));
+
+private def erasure_telescope_get (program : CheckedProgram) (name : String) : Nat :=
+    let (MkPair identifier _) := intern_ident (checked_program_intern program) (prim_string_to_char_codes name) in
+    identifier;
+
+private def erasure_telescope_ir (environment : CheckEnvironment) (name : Nat) : JsIR :=
+    match check_environment_const name environment with
+    | Nothing => JErr 0
+    | Just body => match erasure_prepare_closed_indexed erasure_case_fuel environment (Nil Nat) body with
+        | CheckOk prepared => extract_term prepared
+        | CheckErr _ => JErr 0
+        end
+    end;
+
+def erasure_telescope_projects_dependent_parameters : Bool :=
+    match erasure_telescope_compile (prim_string_concat
+      "inductive Indexed : Number -> Type := | IndexedZero : Indexed Zero; def constant : Number -> Indexed Zero := erased_function Number (fun (_proof : Number) => Indexed Zero) (fun (_proof : Number) => IndexedZero);"
+      (prim_string_concat
+        "def keep : (first : Number) -> Indexed first -> Number -> Indexed first := erased_function Number (fun (first : Number) => Indexed first -> Number -> Indexed first) (fun (first : Number) (value : Indexed first) => erased_function Number (fun (_last : Number) => Indexed first) (fun (_last : Number) => value));"
+        "def result : Indexed Zero := keep Zero (constant (Next Zero)) (Next (Next Zero));")) with
+    | CErr _ => False
+    | COk program =>
+        let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+        let constant : Nat := erasure_telescope_get program "constant" in
+        let keep : Nat := erasure_telescope_get program "keep" in
+        let result : Nat := erasure_telescope_get program "result" in
+        let indexed : Nat := erasure_telescope_get program "Indexed" in
+        let no_slot : Bool := if let JCtor family ordinal fields := (erasure_telescope_ir environment constant : JsIR) then
+          andb (eqNat family indexed) (andb (eqNat ordinal 0) (eqNat (length JsIR fields) 0))
+          else False in
+        andb no_slot
+          (andb (erasure_case_identity_lambda (erasure_telescope_ir environment keep))
+            (if let JApp head argument := (erasure_telescope_ir environment result : JsIR) then
+              andb (erasure_case_global_ir keep head) (erasure_case_global_ir constant argument)
+             else False))
+    end;
+
+private def erasure_telescope_rejected (declarations : String) : Bool :=
+    match erasure_telescope_compile declarations with
+    | COk _ => False
+    | CErr failure => if let ErrCode code _ := (failure : CompError) then eqNat code 47 else False
+    end;
+
+private def erasure_telescope_keep : String :=
+    "def keep : Number -> Number -> Number := erased_function Number (fun (_proof : Number) => Number -> Number) (fun (_proof : Number) (value : Number) => value);\n";
+
+def erasure_telescope_rejects_runtime_use : Bool :=
+    erasure_telescope_rejected
+      "def bad : Number -> Number := erased_function Number (fun (_proof : Number) => Number) (fun (proof : Number) => match proof with | Zero => Zero | Next _ => Next Zero end);";
+
+def erasure_telescope_rejects_capture : Bool :=
+    erasure_telescope_rejected (prim_string_concat
+      "def invoke (fn : Number -> Number) : Number := fn Zero; "
+      "def bad : Number -> Number := erased_function Number (fun (_proof : Number) => Number) (fun (proof : Number) => invoke (fun (_input : Number) => proof));");
+
+def erasure_telescope_rejects_alias : Bool :=
+    erasure_telescope_rejected (prim_string_concat erasure_telescope_keep
+      "def alias_keep : Number -> Number -> Number := keep;");
+
+def erasure_telescope_rejects_partial : Bool :=
+    erasure_telescope_rejected (prim_string_concat erasure_telescope_keep
+      "-- @entry result\ndef partial : Number -> Number := keep Zero; def result : Number := Zero;");
+
+def erasure_telescope_rejects_axiom : Bool :=
+    erasure_telescope_rejected (prim_string_concat erasure_telescope_keep
+      "axiom assumption : Number; def witness : Number := assumption; def result : Number := keep witness Zero;");
+
+private def erasure_telescope_rejects_c_host_root (entry : String) : Bool :=
+    match erasure_telescope_compile (prim_string_concat (prim_string_concat "def " entry)
+      " : Number -> Number := erased_function Number (fun (_proof : Number) => Number) (fun (_proof : Number) => Zero);") with
+    | CErr _ => False
+    | COk program => match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+      | COk _ => False
+      | CErr failure => if let ErrCode code name := (failure : CompError) then
+          andb (eqNat code 47) (eqNat name (erasure_telescope_get program entry))
+        else False
+      end
+    end;
+
+def erasure_telescope_rejects_c_entry : Bool := erasure_telescope_rejects_c_host_root "main";
+
+def erasure_telescope_rejects_c_eval : Bool := erasure_telescope_rejects_c_host_root "__ouro_eval";

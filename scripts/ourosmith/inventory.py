@@ -65,7 +65,8 @@ PrimitiveArgv PrimitiveEnvGet PrimitiveTimeNow PrimitiveStdinReadLine PrimitiveS
 PrimitiveFileRead PrimitiveFileWrite PrimitiveFileKind PrimitiveFileExists PrimitiveFileIsDirectory
 PrimitiveFileRealpath PrimitiveDirectoryList PrimitiveDirectoryListable PrimitiveDirectoryCreate
 PrimitivePathRemove PrimitiveFileCopy PrimitiveFileRename PrimitiveFileReplace PrimitiveFileTemp PrimitiveFileTempIn
-PrimitiveProcessCapture PrimitiveProcessInherit PrimitiveHttpPost""".split():
+PrimitiveProcessCapture PrimitiveProcessInherit PrimitiveHttpPost PrimitiveStringSumU32 PrimitiveErasedApply
+PrimitiveErasedFunction PrimitiveParallelU32Start""".split():
     EXTERNAL[_name] = "compiler_primitive_registry_tests"
 for _name in """PrimitiveStringByteAt PrimitiveStringStarts PrimitiveStringEnds PrimitiveStringContains
 PrimitiveStringIndex PrimitiveStringSplit PrimitiveStringReplace PrimitiveStringLessEqual PrimitiveStringTokens""".split():

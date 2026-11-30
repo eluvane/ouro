@@ -1,0 +1,161 @@
+import "mir_flow.ouro",
+  "mir_model.ouro",
+  "pe_model.ouro",
+  "x64.ouro";
+
+private inductive MirGuardComparison : Type :=
+  | MirGuardComparisonOf : Nat -> MirValue -> MirValue -> MirGuardComparison;
+
+-- Limit the cost of predecessor scans in larger functions.
+private def mir_guard_block_limit : Nat := 32;
+
+private def mir_guard_order (operation : MirComparison) : Maybe Nat :=
+    match operation with
+    | MirLess => Just Nat 0 | MirLessEqual => Just Nat 1
+    | MirGreater => Just Nat 2 | MirGreaterEqual => Just Nat 3
+    | MirEqual => Nothing Nat | MirNotEqual => Nothing Nat end;
+
+private def mir_guard_comparison (condition : Nat) : List MirInstruction -> Maybe MirGuardComparison :=
+  fix last_guard (instructions : List MirInstruction) : Maybe MirGuardComparison :=
+    match instructions with
+    | Nil => Nothing MirGuardComparison
+    | Cons instruction rest => match rest with
+      | Cons _ _ => last_guard rest
+      | Nil => if let MirCompare dest operation left right := instruction then
+          if eq_nat dest condition then
+            mapMaybe Nat MirGuardComparison (fun (order : Nat) => MirGuardComparisonOf order left right)
+              (mir_guard_order operation)
+          else Nothing MirGuardComparison
+        else Nothing MirGuardComparison end end;
+
+private def mir_guard_value_equal (left : MirValue) (right : MirValue) : Bool :=
+    match left, right with
+    | MirUse left_id, MirUse right_id => eq_nat left_id right_id
+    | MirBits left_type left_word, MirBits right_type right_word =>
+      if mir_type_equal left_type right_type then
+        match x64_word64_bytes left_word, x64_word64_bytes right_word with
+        | Right left_bytes, Right right_bytes => pe_bytes_equal left_bytes right_bytes
+        | Left _, Right _ => False | Left _, Left _ => False | Right _, Left _ => False end
+      else False
+    | MirUse _, MirBits _ _ => False | MirBits _ _, MirUse _ => False end;
+
+private def mir_guard_equal (first : MirGuardComparison) (second : MirGuardComparison) : Bool :=
+    let (MirGuardComparisonOf first_order first_left first_right) := first in
+    let (MirGuardComparisonOf second_order second_left second_right) := second in
+    andb (eq_nat first_order second_order)
+      (andb(mir_guard_value_equal first_left second_left, mir_guard_value_equal first_right second_right));
+
+private def mir_guard_preserves_local (comparison : MirGuardComparison) (dest : Nat) : Bool :=
+    let preserves (operand : MirValue) : Bool := match operand with
+      | MirUse id => notb (eq_nat id dest) | MirBits _ _ => True end in
+    let (MirGuardComparisonOf _ left right) := comparison in
+    andb(preserves left, preserves right);
+
+private def mir_guard_preserves (comparison : MirGuardComparison) (instructions : List MirInstruction) : Bool :=
+    all MirInstruction (fun (instruction : MirInstruction) => match instruction with
+      | MirMove dest _ => mir_guard_preserves_local comparison dest
+      | MirBinaryOp dest _ _ _ => mir_guard_preserves_local comparison dest
+      | MirCompare dest _ _ _ => mir_guard_preserves_local comparison dest
+      | MirConvert dest _ _ => mir_guard_preserves_local comparison dest
+      | MirLoad _ _ _ => False | MirStore _ _ _ => False
+      | MirLoadAt _ _ _ => False | MirStoreAt _ _ _ => False
+      | MirAddress _ _ => False | MirPointerAdd _ _ _ => False
+      | MirCall _ _ _ _ => False | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end)
+      instructions;
+
+private def mir_guard_unique_predecessor (target : Nat) (blocks : List MirBlock) : Maybe MirBlock :=
+    (fix find_predecessor (remaining : List MirBlock) (found : Maybe MirBlock) : Maybe MirBlock :=
+      match remaining with
+      | Nil => found
+      | Cons block rest => if mir_has target (mir_successors block) then
+          match found with
+          | Nothing => find_predecessor rest (Just MirBlock block)
+          | Just _ => Nothing MirBlock end
+        else find_predecessor rest found end) blocks (Nothing MirBlock);
+
+private def mir_guard_matching_branch (comparison : MirGuardComparison) (condition : MirValue)
+    (instructions : List MirInstruction) : Bool :=
+    if let MirUse local := condition then
+      if mir_guard_preserves_local comparison local then
+        match mir_guard_comparison local instructions with
+        | Nothing => False | Just earlier => mir_guard_equal comparison earlier end
+      else False
+    else False;
+
+private def mir_guard_path (entry : Nat) (blocks : List MirBlock) (comparison : MirGuardComparison)
+    : Nat -> Nat -> Maybe Bool :=
+  -- A function starts at entry before any backedge. Require one incoming edge at each step.
+  fix follow (fuel : Nat) (target : Nat) : Maybe Bool :=
+    match fuel with
+    | Z => Nothing Bool
+    | S next => if eq_nat entry target then Nothing Bool else
+      match mir_guard_unique_predecessor target blocks with
+      | Nothing => Nothing Bool
+      | Just block => let (MirBlockDef id instructions term) := block in
+        match term with
+        | MirJump _ => if mir_guard_preserves comparison instructions then follow next id else Nothing Bool
+        | MirBranch condition yes no =>
+          if eq_nat yes no then Nothing Bool else
+            if mir_guard_matching_branch comparison condition instructions then Just Bool (eq_nat target yes)
+            else Nothing Bool
+        | MirReturn _ => Nothing Bool | MirTrap => Nothing Bool end end end;
+
+private def mir_guard_rewrite_block (entry : Nat) (blocks : List MirBlock) (block : MirBlock) : Maybe MirBlock :=
+    let (MirBlockDef id instructions term) := block in
+    match term with
+    | MirBranch value yes no => match value with
+      | MirBits _ _ => Nothing MirBlock
+      | MirUse condition =>
+        match mir_guard_comparison condition instructions with
+        | Nothing => Nothing MirBlock
+        | Just comparison => match mir_guard_path entry blocks comparison mir_guard_block_limit id with
+          | Nothing => Nothing MirBlock
+          | Just result =>
+            let reversed_prefix : List MirInstruction := drop MirInstruction 1 (reverse_lin MirInstruction instructions) in
+            if mir_guard_preserves comparison reversed_prefix then
+              let flag : Nat := if result then 1 else 0 in
+              let target : Nat := if result then yes else no in
+              let literal : MirValue := MirBits MirU8 (X64Words64 (pe_word32 flag) (pe_word32 0)) in
+              let updated : List MirInstruction := rev_append MirInstruction reversed_prefix
+                (singleton MirInstruction (MirMove condition literal)) in
+              Just MirBlock (MirBlockDef id updated (MirJump target))
+            else Nothing MirBlock end end end
+    | MirJump _ => Nothing MirBlock | MirReturn _ => Nothing MirBlock | MirTrap => Nothing MirBlock end;
+
+private def mir_guard_rewrite_blocks (entry : Nat) (blocks : List MirBlock) : Maybe (List MirBlock) :=
+    (fix rewrite (remaining : List MirBlock) (reversed : List MirBlock) (changed : Bool)
+        : Maybe (List MirBlock) :=
+      match remaining with
+      | Nil => if changed then Just (List MirBlock) (reverse_lin MirBlock reversed) else Nothing (List MirBlock)
+      | Cons block rest => match mir_guard_rewrite_block entry blocks block with
+        | Nothing => rewrite rest (Cons MirBlock block reversed) changed
+        | Just updated => rewrite rest (Cons MirBlock updated reversed) True end end)
+      blocks ([] : List MirBlock) False;
+
+private def mir_guard_rewrite_function (flow : Nat) (function : MirFunction) : Either MirError (Maybe MirFunction) :=
+    let (MirFunctionDef id name parameters locals result entry blocks) := function in
+    -- Removing an edge can lengthen paths. Allow one reachability round per block.
+    let maximum : Nat := minNat flow mir_guard_block_limit in
+    if nullb MirBlock (drop MirBlock maximum blocks) then
+      match mir_guard_rewrite_blocks entry blocks with
+      | Nothing => Right MirError (Maybe MirFunction) (Nothing MirFunction)
+      | Just rewritten => mapRight MirError (List MirBlock) (Maybe MirFunction)
+          (fun (kept : List MirBlock) => Just MirFunction (MirFunctionDef id name parameters locals result entry kept))
+          (mir_reachable_blocks flow entry rewritten) end
+    else Right MirError (Maybe MirFunction) (Nothing MirFunction);
+
+def mir_dominating_guards_program (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError (Maybe MirProgram) :=
+    match limits, checked with | MirLimitsWith _ _ flow, MirChecked program =>
+      match program with | MirProgramDef functions objects libraries entry =>
+        (fix rewrite (remaining : List MirFunction) (reversed : List MirFunction) (changed : Bool)
+            : Either MirError (Maybe MirProgram) :=
+          match remaining with
+          | Nil => Right MirError (Maybe MirProgram) (match changed with
+            | False => Nothing MirProgram
+            | True => Just MirProgram (MirProgramDef (reverse_lin MirFunction reversed) objects libraries entry) end)
+          | Cons function rest => match mir_guard_rewrite_function flow function with
+            | Left error => Left MirError (Maybe MirProgram) error
+            | Right update => match update with
+              | Nothing => rewrite rest (Cons MirFunction function reversed) changed
+              | Just optimized => rewrite rest (Cons MirFunction optimized reversed) True end end end)
+          functions ([] : List MirFunction) False end end;

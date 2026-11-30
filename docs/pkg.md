@@ -92,7 +92,8 @@ registry {
 
 The package tool reads `project`, `deps`, and `registry` while preserving
 other blocks. See [Build configuration](build.md#configuration) for `build`
-and `cache` and [Trusted computing base](tcb.md) for `trust`.
+and `cache`, [Trusted computing base](tcb.md) for `trust`, and
+[Named programs](tooling.md#named-programs) for `programs`.
 
 Supported ranges include `*`, exact versions, `^x.y.z`, `~x.y.z`, and the
 ordinary comparison operators. Relative registry paths resolve from the

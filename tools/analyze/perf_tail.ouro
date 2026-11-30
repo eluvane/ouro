@@ -1,0 +1,171 @@
+import "../../std/listx.ouro", "ast.ouro";
+
+-- A measurement is mandatory. A descent only needs one path.
+private inductive PerfTailPath : Type :=
+  | MkPerfTailPath : Bool -> Bool -> PerfTailPath;
+
+private def perf_tail_empty : PerfTailPath := MkPerfTailPath False False;
+
+private def perf_tail_sequence (first : PerfTailPath) (second : PerfTailPath) : PerfTailPath :=
+  let (MkPerfTailPath first_measured first_call) := first in
+  let (MkPerfTailPath second_measured second_call) := second in
+  MkPerfTailPath (orb first_measured second_measured) (orb first_call second_call);
+
+private def perf_tail_alternatives (first : PerfTailPath) (second : PerfTailPath) : PerfTailPath :=
+  let (MkPerfTailPath first_measured first_call) := first in
+  let (MkPerfTailPath second_measured second_call) := second in
+  MkPerfTailPath (andb first_measured second_measured) (orb first_call second_call);
+
+private def perf_tail_evaluate (descend : Ast -> PerfTailPath)
+    (terms : List Ast) (initial : PerfTailPath) : PerfTailPath :=
+  foldl Ast PerfTailPath
+    (fun (path : PerfTailPath) (term : Ast) => perf_tail_sequence path (descend term))
+    initial terms;
+
+-- Keep the callee expression. A partial application in this spine is not a separate call.
+private def perf_tail_spine (root : Ast) : Pair Ast (List Ast) :=
+  (fix collect (term : Ast) (args : List Ast) : Pair Ast (List Ast) :=
+    if let AApp callee argument := term then collect callee (Cons Ast argument args)
+    else if let AAscribe value _ := term then collect value args
+    else MkPair Ast (List Ast) term args) root (Nil Ast);
+
+private def perf_tail_pattern (binders : List Nat) : Nat :=
+  if let Cons first rest := binders then
+    if let Cons tail suffix := rest then
+      if andb (nullb Nat suffix) (notb (eq_nat first tail)) then tail else Z
+    else Z
+  else Z;
+
+-- Analyze a nonempty iteration. Shadowing the parameter removes the Cons fact.
+private def perf_tail_path (length_head : Nat) (cons_head : Nat) (recursive : Nat)
+    (parameter : Nat) (slot : Nat) (arity : Nat) (fuel : Nat) (body : Ast) : Bool :=
+  let (MkPerfTailPath measures calls) :=
+    (fix walk (remaining : Nat) (bound : List Nat) (tails : List Nat)
+        (node : Ast) : PerfTailPath :=
+      match remaining with
+      | Z => perf_tail_empty
+      | S next =>
+          let descend (child : Ast) : PerfTailPath := walk next bound tails child in
+          let visible (name : Nat) : Bool := notb (mem Nat eq_nat name bound) in
+          let is_parameter (term : Ast) : Bool :=
+            andb (visible parameter) (eq_nat (ast_var_or_zero term) parameter) in
+          let in_scope (names : List Nat) (tail : Nat) (child : Ast) : PerfTailPath :=
+            let kept : List Nat :=
+              filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id names)) tails in
+            let known : List Nat :=
+              match tail with
+              | Z => kept
+              | S _ => Cons Nat tail kept
+              end in
+            walk next (append Nat names bound) known child in
+          let cons_path (names : List Nat) (arm : Ast) : PerfTailPath :=
+            match perf_tail_pattern names with
+            | Z => perf_tail_empty
+            | S tail => in_scope names (S tail) arm
+            end in
+          match node with
+          | AApp _ _ =>
+              let (MkPair callee args) := perf_tail_spine node in
+              let callee_id : Nat := ast_var_or_zero callee in
+              let evaluated : PerfTailPath := perf_tail_evaluate descend args (descend callee) in
+              if andb (eq_nat callee_id length_head) (visible length_head) then
+                let measured : Bool :=
+                  andb (eq_nat (length Ast args) 2)
+                    (is_parameter (nth Ast ANoBinder 1 args)) in
+                perf_tail_sequence evaluated (MkPerfTailPath measured False)
+              else if andb (eq_nat callee_id recursive) (visible recursive) then
+                let tail : Nat := ast_var_or_zero (nth Ast ANoBinder slot args) in
+                let calls : Bool :=
+                  andb (eq_nat (length Ast args) arity) (mem Nat eq_nat tail tails) in
+                perf_tail_sequence evaluated (MkPerfTailPath False calls)
+              else evaluated
+          | ALet id _ value after =>
+              perf_tail_sequence (descend value) (in_scope [id] Z after)
+          | AAscribe value _ => descend value
+          | AMatch subject branches =>
+              let evaluated : PerfTailPath := descend subject in
+              let selected : PerfTailPath := match ast_arms branches with
+                | Nothing => perf_tail_empty
+                | Just arms =>
+                    if andb (is_parameter subject) (visible cons_head) then
+                      let cons_arms : List AstArm :=
+                        filter AstArm (fun (arm : AstArm) => eq_nat (ast_arm_ctor arm) cons_head) arms in
+                      match cons_arms with
+                      | Nil => perf_tail_empty
+                      | Cons arm rest =>
+                          if nullb AstArm rest then
+                            cons_path (ast_arm_binders arm) (ast_arm_body arm)
+                          else perf_tail_empty
+                      end
+                    else
+                      match arms with
+                      | Nil => perf_tail_empty
+                      | Cons first rest =>
+                          let inspect (arm : AstArm) : PerfTailPath :=
+                            in_scope (ast_arm_binders arm) Z (ast_arm_body arm) in
+                          foldl AstArm PerfTailPath
+                            (fun (path : PerfTailPath) (arm : AstArm) =>
+                              perf_tail_alternatives path (inspect arm))
+                            (inspect first) rest
+                      end
+                end in
+              perf_tail_sequence evaluated selected
+          | AIf condition yes no =>
+              perf_tail_sequence (descend condition) (perf_tail_alternatives (descend yes) (descend no))
+          | AIfLet ctor names subject yes no =>
+              let selected : PerfTailPath :=
+                if andb (is_parameter subject)
+                    (andb (eq_nat ctor cons_head) (visible cons_head)) then cons_path names yes
+                else perf_tail_alternatives (in_scope names Z yes) (descend no) in
+              perf_tail_sequence (descend subject) selected
+          | AList elems => perf_tail_evaluate descend elems perf_tail_empty
+          | AListSpread elems tail =>
+              perf_tail_sequence (perf_tail_evaluate descend elems perf_tail_empty) (descend tail)
+          | AVar _ => perf_tail_empty
+          | AHole _ => perf_tail_empty
+          | ASort _ => perf_tail_empty
+          | ANatLit _ => perf_tail_empty
+          | ARange _ _ _ => perf_tail_empty
+          | AStr _ => perf_tail_empty
+          | ALam _ _ _ => perf_tail_empty
+          | APi _ _ _ => perf_tail_empty
+          | ABinder _ _ _ => perf_tail_empty
+          | ANoBinder => perf_tail_empty
+          | AFix _ _ _ _ => perf_tail_empty
+          | ABranch _ _ _ _ => perf_tail_empty
+          | ANoBranch => perf_tail_empty
+          | ACoalesce _ _ => perf_tail_empty
+          | APerform _ _ => perf_tail_empty
+          | AHandle _ _ => perf_tail_empty
+          | AClause _ _ _ _ => perf_tail_empty
+          | ANoClause => perf_tail_empty
+          | ADo _ => perf_tail_empty
+          | ANamedCall _ _ => perf_tail_empty
+          end
+      end) fuel (Nil Nat) (Nil Nat) body in
+  andb measures calls;
+
+def perf_remeasured_tail (length_head : Nat) (cons_head : Nat) (outer_bound : List Nat)
+    (recursive : Nat) (binders : Ast) (body : Ast) : Maybe Nat :=
+  let parameters : List Nat := ast_binder_ids binders in
+  let bound : List Nat := append Nat parameters (Cons Nat recursive outer_bound) in
+  if any Nat (fun (id : Nat) => orb (eq_nat id Z) (mem Nat eq_nat id bound))
+      [length_head, cons_head] then Nothing Nat
+  else if orb (eq_nat recursive Z) (mem Nat eq_nat recursive parameters) then Nothing Nat
+  else
+    let fuel : Nat := ast_size body in
+    if ast_exists_with_fuel
+        (fun (node : Ast) => if let AVar id := node then eq_nat id length_head else False)
+        fuel body then
+      let arity : Nat := length Nat parameters in
+      (fix find_parameter (remaining : List Nat) (slot : Nat) : Maybe Nat :=
+        match remaining with
+        | Nil => Nothing Nat
+        | Cons parameter rest =>
+            if orb (eq_nat parameter Z) (mem Nat eq_nat parameter rest) then
+              find_parameter rest (S slot)
+            else if perf_tail_path length_head cons_head recursive parameter slot arity fuel body then
+              Just Nat parameter
+            else find_parameter rest (S slot)
+        end) parameters Z
+    else Nothing Nat;

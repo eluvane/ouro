@@ -134,10 +134,11 @@ static void intern_push(struct intern_name **tab, int *n, int *cap,
 	(*n)++;
 }
 
-static void walk_ids(ouro_v *xs, struct intern_name **tab, int *n, int *cap)
+static int walk_ids(ouro_v *xs, struct intern_name **tab, int *n, int *cap)
 {
 	ouro_v *stack[256];
 	int sp = 0;
+	int descending = 1;
 	stack[sp++] = xs;
 	while (sp > 0) {
 		ouro_v *cur = stack[--sp];
@@ -154,33 +155,50 @@ static void walk_ids(ouro_v *xs, struct intern_name **tab, int *n, int *cap)
 		if (cur->tag == 1 && cur->n == 2) {
 			ouro_v *p = OURO_F(cur, 0);
 			if (p != 0 && p->n >= 2) {
+				unsigned long id;
 				codes_to_buf(OURO_F(p, 0), buf, MAX_NAME);
-				intern_push(tab, n, cap, as_nat(OURO_F(p, 1)), buf);
+				id = as_nat(OURO_F(p, 1));
+				if (*n > 0 && (*tab)[*n - 1].id < id)
+					descending = 0;
+				intern_push(tab, n, cap, id, buf);
 			}
 			stack[sp++] = OURO_F(cur, 1);
 		}
 	}
+	return descending;
 }
 
-static void recover_names_from_intern(ouro_v *st, struct intern_name **tab,
-				      int *nn)
+static int recover_names_from_intern(ouro_v *st, struct intern_name **tab,
+				    int *nn)
 {
 	int cap = 0;
 	*tab = 0;
 	*nn = 0;
 	if (st == 0 || st->n < 1)
-		return;
-	walk_ids(OURO_F(st, 0), tab, nn, &cap);
+		return 1;
+	return walk_ids(OURO_F(st, 0), tab, nn, &cap);
 }
 
-static const char *lookup_name(struct intern_name *tab, int n, unsigned long id)
+static const char *lookup_name(const struct intern_name *tab, int n,
+			       unsigned long id, int descending)
 {
-	int i;
-	for (i = 0; i < n; i++) {
-		if (tab[i].id == id)
-			return tab[i].s;
+	int first = 0;
+
+	/* Interning prepends increasing IDs. Find the first match for duplicate IDs. */
+	if (descending) {
+		int end = n;
+		while (first < end) {
+			int middle = first + (end - first) / 2;
+			if (tab[middle].id > id)
+				first = middle + 1;
+			else
+				end = middle;
+		}
+	} else {
+		while (first < n && tab[first].id != id)
+			first++;
 	}
-	return 0;
+	return first < n && tab[first].id == id ? tab[first].s : 0;
 }
 
 struct core_body {
@@ -441,13 +459,22 @@ static char *checked_shim_key(ouro_v *bindings, unsigned long id,
 	return 0;
 }
 
+static int shim_id_order(const void *left, const void *right)
+{
+	unsigned long left_id = *(const unsigned long *)left;
+	unsigned long right_id = *(const unsigned long *)right;
+	return (left_id > right_id) - (left_id < right_id);
+}
+
 static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 			       ouro_v *type_ids, ouro_v *bindings)
 {
 	struct shim_entry *names;
 	struct shim_entry *strs = 0;
+	unsigned long *sorted_body_ids = 0;
 	int nnames = 0;
 	int nstrs = 0;
+	int names_descending = 1;
 	int i;
 	int j;
 	if (st == 0 || st->n < 1)
@@ -463,16 +490,27 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 	names = collect_alist(OURO_F(st, 0), &nnames);
 	if (st->n >= 3)
 		strs = collect_alist(OURO_F(st, 2), &nstrs);
+	if (nids > 0 && nnames > 0)
+		sorted_body_ids = malloc((size_t)nids * sizeof *sorted_body_ids);
 
+	/* Preserve the original scan order if the string base wraps. */
 	g_str_base = 1;
 	for (i = 0; i < nnames; i++) {
 		if (names[i].id >= g_str_base)
 			g_str_base = names[i].id + 1;
+		if (i > 0 && names[i - 1].id < names[i].id)
+			names_descending = 0;
 	}
 	for (i = 0; i < nids; i++) {
-		if (as_nat(ids[i]) >= g_str_base)
-			g_str_base = as_nat(ids[i]) + 1;
+		unsigned long id = as_nat(ids[i]);
+		if (id >= g_str_base)
+			g_str_base = id + 1;
+		if (sorted_body_ids != 0)
+			sorted_body_ids[i] = id;
 	}
+	if (sorted_body_ids != 0)
+		qsort(sorted_body_ids, (size_t)nids, sizeof *sorted_body_ids,
+		      shim_id_order);
 
 	fputs("ouro_v *ouro_io_prim_req(const char *name);\n", stdout);
 	fputs("ouro_v *ouro_io_type_stub(const char *name);\n", stdout);
@@ -482,13 +520,22 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 		char *checked_key;
 		const char *key;
 		const char *maker;
-		for (j = 0; j < nids && !skip; j++) {
-			if (as_nat(ids[j]) == names[i].id)
-				skip = 1;
+		if (sorted_body_ids != 0) {
+			skip = bsearch(&names[i].id, sorted_body_ids, (size_t)nids,
+				       sizeof *sorted_body_ids, shim_id_order) != 0;
+		} else {
+			for (j = 0; j < nids && !skip; j++) {
+				if (as_nat(ids[j]) == names[i].id)
+					skip = 1;
+			}
 		}
-		for (j = 0; j < i && !skip; j++) {
-			if (names[j].id == names[i].id)
-				skip = 1;
+		if (names_descending) {
+			skip = skip || (i > 0 && names[i - 1].id == names[i].id);
+		} else {
+			for (j = 0; j < i && !skip; j++) {
+				if (names[j].id == names[i].id)
+					skip = 1;
+			}
 		}
 		if (skip)
 			continue;
@@ -516,6 +563,7 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 		shim_emit_c_string(strs[i].bytes, strs[i].len);
 		printf(");return ouro_c%lu;}\n", id);
 	}
+	free(sorted_body_ids);
 	free_alist(names, nnames);
 	free_alist(strs, nstrs);
 }
@@ -761,6 +809,27 @@ static int valid_module_suffix(const char *suffix)
 	return 1;
 }
 
+static int write_check_marker(void)
+{
+	int ok;
+#ifdef _WIN32
+	int previous_mode;
+
+	/* The acceptance marker uses LF on every host. */
+	if (fflush(stderr) != 0)
+		return 0;
+	previous_mode = _setmode(_fileno(stderr), _O_BINARY);
+	if (previous_mode == -1)
+		return 0;
+#endif
+	ok = fputs("CHECK_OK\n", stderr) != EOF && fflush(stderr) == 0;
+#ifdef _WIN32
+	if (_setmode(_fileno(stderr), previous_mode) == -1)
+		ok = 0;
+#endif
+	return ok;
+}
+
 int main(int argc, char **argv)
 {
 	ouro_v *fe;
@@ -768,6 +837,7 @@ int main(int argc, char **argv)
 	ouro_v *cores;
 	unsigned long fuel = 600UL;
 	int check_only = 0;
+	int emit_c = 0;
 	const char *file = 0;
 	const char *mod = "";
 	const char *checked_out = 0;
@@ -796,6 +866,8 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--emit-checked-program") == 0 &&
 			   i + 1 < argc) {
 			checked_out = argv[++i];
+		} else if (strcmp(argv[i], "--emit-c") == 0) {
+			emit_c = 1;
 		} else if (argv[i][0] == '-') {
 			fprintf(stderr, "ouro1: unknown flag %s\n", argv[i]);
 			return 2;
@@ -807,12 +879,17 @@ int main(int argc, char **argv)
 	}
 
 	if (file == 0) {
-		fputs("usage: ouro1 [check] <file.ouro> [fuel] [--module SUF] [--unit PATH]... [--emit-checked-program FILE]\n",
+		fputs("usage: ouro1 [check] <file.ouro> [fuel] [--module SUF] [--unit PATH]..."
+		      " [--emit-checked-program FILE] [--emit-c]\n",
 		      stderr);
 		return 2;
 	}
 	if (checked_out != 0 && !check_only) {
 		fputs("ouro1: --emit-checked-program requires check\n", stderr);
+		return 2;
+	}
+	if (emit_c && !check_only) {
+		fputs("ouro1: --emit-c requires check\n", stderr);
 		return 2;
 	}
 	if (!valid_module_suffix(mod)) {
@@ -885,17 +962,19 @@ int main(int argc, char **argv)
 	if (!check_only)
 		fprintf(stderr, "ouro1: compiled ok\n");
 
-	if (check_only) {
-		if (checked_out != 0) {
-			if (write_checked_program(checked_out, fuel) != 0)
-				return 1;
-		}
+	if (checked_out != 0 && write_checked_program(checked_out, fuel) != 0)
+		return 1;
+	if (check_only && !emit_c) {
 		ouro_gc_push_root(&res);
 		ouro_gc_collect();
 		ouro_heap_report("check-ok-after-gc");
 		ouro_gc_pop_roots(1);
 		fputs("CHECK_OK\n", stdout);
 		return 0;
+	}
+	if (emit_c && !write_check_marker()) {
+		fputs("ouro1: cannot write checked C acceptance\n", stderr);
+		return 1;
 	}
 
 	{
@@ -929,6 +1008,7 @@ int main(int argc, char **argv)
 		struct intern_name *tab = 0;
 		int backend_failed = 0;
 		int ntab = 0;
+		int names_descending;
 
 		/* Retain checked metadata before dropping the frontend phase. */
 		metadata = ouro_fe_checked_type_globals(ouro_nat(fuel));
@@ -950,7 +1030,8 @@ int main(int argc, char **argv)
 		   backend constants are not built on a spent bump bank. */
 		if (getenv("OURO_EMIT_IO_SHIMS") != 0 && ouro_fe_last_intern() != 0)
 			intern_perm = ouro_clone_perm(ouro_fe_last_intern());
-		recover_names_from_intern(ouro_fe_last_intern(), &tab, &ntab);
+		names_descending = recover_names_from_intern(
+			ouro_fe_last_intern(), &tab, &ntab);
 		metadata = ouro_fe_checked_emission_cores(ouro_nat(fuel));
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked erasure preparation failed\n", stderr);
@@ -1108,7 +1189,8 @@ int main(int argc, char **argv)
 
 		ouro_heap_mark();
 		for (i = 0; i < n; i++) {
-			const char *nm = lookup_name(tab, ntab, as_nat(ids[i]));
+			const char *nm = lookup_name(tab, ntab, as_nat(ids[i]),
+						     names_descending);
 			bodies[i].name = nm;
 			/* Leave scoped operations for the source-owner binding pass. */
 			if (nm != 0 && is_fast(nm) &&
@@ -1190,6 +1272,10 @@ int main(int argc, char **argv)
 		if (g_typearg_drops > 0)
 			fprintf(stderr, "EXTRACT_TYPEARG count=%lu\n",
 				g_typearg_drops);
+	}
+	if (emit_c && (fflush(stdout) != 0 || ferror(stdout))) {
+		fputs("ouro1: cannot finish checked C output\n", stderr);
+		return 1;
 	}
 	return 0;
 }

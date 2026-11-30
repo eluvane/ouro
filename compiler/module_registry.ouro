@@ -1,4 +1,6 @@
-import "module_registry_base.ouro";
+import "module_registry_base.ouro",
+  "pipeline_support.ouro",
+  "module_parallel_worker.ouro";
 
 inductive ModuleResolvedUnits : Type :=
   | ModuleResolvedUnitsOf : Pair (List SrcUnit) InternState ->
@@ -73,18 +75,7 @@ def module_has_reached_selection (reached : List Nat)
 
 def module_alias_target (alias : List Nat)
     : List (Pair (List Nat) Nat) -> Maybe Nat :=
-  fix go (bindings : List (Pair (List Nat) Nat)) : Maybe Nat :=
-    match bindings with
-    | Nil => Nothing Nat
-    | Cons item rest =>
-        match item with
-        | MkPair name target =>
-            match source_bytes_equal name alias with
-            | True => Just Nat target
-            | False => go rest
-            end
-        end
-    end;
+  module_find_alias_target alias;
 
 def module_open_members (current : Nat) (target : Nat)
     (st : InternState) (rules : List ModuleRule)
@@ -172,25 +163,7 @@ def module_source_opens (st : InternState)
 
 def module_split_marker (name : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
-  (fix go (bytes : List Nat) (prefix : List Nat)
-      : Maybe (Pair (List Nat) (List Nat)) :=
-    match bytes with
-    | Nil => Nothing (Pair(List Nat, List Nat))
-    | Cons c rest =>
-        match eqNat c 64 with
-        | True =>
-            match prefix with
-            | Nil => Nothing (Pair(List Nat, List Nat))
-            | Cons _ _ =>
-                match rest with
-                | Nil => Nothing (Pair(List Nat, List Nat))
-                | Cons _ _ => Just (Pair(List Nat, List Nat))
-                    (MkPair(List Nat, List Nat, reverse Nat prefix, rest))
-                end
-            end
-        | False => go rest (Cons Nat c prefix)
-        end
-    end) name (Nil Nat);
+  module_split_alias_marker name;
 
 -- A declaration in the current file wins over imported short names. Multiple
 -- distinct imported owners with the same short spelling are ambiguous.
@@ -293,21 +266,7 @@ def module_field_decision (units : List SrcUnit)
     (st : InternState) (owner : Nat) (atom : List Nat)
     (members : List ModuleMember) (isolate : Bool) : ModuleDecision :=
   match module_split_marker atom with
-  | Just parts => match parts with
-    | MkPair alias member =>
-        match module_alias_target alias (module_aliases_for owner all_aliases) with
-        | Nothing => ModuleAbsent
-        | Just target =>
-            match module_edge_allows target member
-                (module_rules_for owner all_aliases) with
-            | False => ModuleAbsent
-            | True => match module_public_member_bytes st target member members with
-              | Nothing => ModuleAbsent
-              | Just symbol => ModuleFound symbol
-              end
-            end
-        end
-    end
+  | Just parts => module_qualified_decision all_aliases st owner parts members
   | Nothing => match module_ident_id st atom with
     | Nothing => ModuleAbsent
     | Just short => match isolate with
@@ -416,19 +375,16 @@ private def module_merge_common_names (common : List Nat) (exported : List Nat)
 def module_scope_maps (owner : Nat) (names : List Nat)
     (members : List ModuleMember)
     (exports : List (Pair Nat Nat)) : ModuleMaps :=
+  let heads : List (Pair Nat Nat) := module_heads owner names members in
   let local_index : SourceNameIndex :=
-    (fix collect (rows : List ModuleMember) (index : SourceNameIndex)
+    (fix collect (rows : List (Pair Nat Nat)) (index : SourceNameIndex)
         : SourceNameIndex :=
       match rows with
       | Nil => index
       | Cons item rest => match item with
-        | MkModuleMember path short symbol _ =>
-            match eqNat path owner with
-            | True => collect rest (source_name_index_insert [short] symbol index)
-            | False => collect rest index
-            end
+        | MkPair short symbol => collect rest (source_name_index_insert [short] symbol index)
         end
-      end) members SourceNameIndexEmpty in
+      end) heads SourceNameIndexEmpty in
   let exports_from : List (Pair Nat Nat) -> SourceNameIndex -> SourceNameIndex ->
       Pair SourceNameIndex SourceNameIndex :=
     fix collect (rows : List (Pair Nat Nat)) (symbols : SourceNameIndex)
@@ -451,8 +407,7 @@ def module_scope_maps (owner : Nat) (names : List Nat)
       (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat))
       (cached : Maybe (Pair SourceNameIndex SourceNameIndex)) : ModuleMaps :=
     match remaining with
-    | Nil => MkModuleMaps (module_heads owner names members)
-        refs errors
+    | Nil => MkModuleMaps heads refs errors
     | Cons short rest =>
         let key : List Nat := [short] in
         match source_name_index_lookup key local_index with
@@ -1034,7 +989,17 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
     end
     end) units st (Nothing (List Nat));
 
-def module_resolve_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units : List SrcUnit)
+def module_rewrite_units (fuel : Nat) (units : List SrcUnit)
+    (reached : List Nat) (aliases : List ModuleAliasUnit)
+    (members : List ModuleMember) (conflicts : List Nat)
+    (markers : List (Pair (List Nat) Nat)) (marker_ids : List Nat)
+    (scope_cache : List ModuleExports) (st : InternState) (isolate : Bool)
+    : ResolveResult (Pair (List SrcUnit) InternState) :=
+  module_resolved_units_project
+    (module_rewrite_units_with_metadata False fuel units reached aliases members conflicts
+      markers marker_ids scope_cache st isolate);
+
+private def module_resolve_units_unmarked (retain_slots : Bool) (fuel : Nat) (units : List SrcUnit)
     (alias_files : List (Pair (List Nat) ImpReg))
     (root : Nat) (st : InternState)
     : ResolveResult ModuleResolvedUnits :=
@@ -1108,6 +1073,19 @@ def module_resolve_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
   end
   end
   end;
+
+def module_resolve_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units : List SrcUnit)
+    (alias_files : List (Pair (List Nat) ImpReg))
+    (root : Nat) (st : InternState) : ResolveResult ModuleResolvedUnits :=
+  match module_resolve_units_unmarked retain_slots fuel units alias_files root st with
+  | RErr code detail => RErr ModuleResolvedUnits code detail
+  | ROk resolved => match resolved with | ModuleResolvedUnitsOf state slots =>
+      match state with | MkPair rewritten interned =>
+        match module_parallel_worker_resolve rewritten interned with
+        | RErr code detail => RErr ModuleResolvedUnits code detail
+        | ROk marked => ROk ModuleResolvedUnits
+            (ModuleResolvedUnitsOf (MkPair (List SrcUnit) InternState rewritten marked) slots)
+        end end end end;
 
 def module_resolve_units_with_slots (fuel : Nat) (units : List SrcUnit)
     (alias_files : List (Pair (List Nat) ImpReg))

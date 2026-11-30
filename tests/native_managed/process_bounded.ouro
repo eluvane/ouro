@@ -52,6 +52,35 @@ def capture_probe_success (result : Either ProcessCaptureError ProcessCaptureRes
            file_expect (str_eq(proc_stderr child, file_binary));
            file_expect (ltb_nat(0, process_capture_peak_bytes captured)) end;
 
+private def capture_probe_os_status (expected : Nat) (result : Either ProcessCaptureError ProcessCaptureResult) : IO Unit :=
+    match result with
+    | Left error => if let ProcessCaptureOsError code := error then file_expect (eq_nat code expected) else exit 91
+    | Right _ => exit 91 end;
+
+private def capture_probe_scratch_step (program : String) (limits : ProcessCaptureLimits)
+    (index : USize) : Runtime USize :=
+    do let! missing := process_run_captured_bounded limits "./__ouro_absent_bounded_5f79d__.exe" [];
+       capture_probe_os_status 2 missing;
+       let! success := process_run_captured_bounded limits program ["--child-binary"];
+       capture_probe_success success;
+       runtime_pure USize (usize_add index (raw_process_one index));
+
+private def capture_probe_scratch_recovery (program : String) : IO Unit :=
+    let limits : ProcessCaptureLimits := capture_probe_limit (mul 20 250) 7 7 in
+    let long_argument : String := file_double 14 "x" in
+    do let! oversized := process_run_captured_bounded limits program [long_argument, long_argument];
+       capture_probe_os_status 206 oversized;
+       match usize_from_nat 32 with | Nothing => exit 91 | Just count =>
+         match u8_from_nat 1 with | Nothing => exit 91 | Just running =>
+           runtime_bind USize Unit
+             (runtime_loop USize (usize_sub count count)
+               (fun (index : USize) => match usize_less index count with
+                 | True => runtime_pure U8 running
+                 | False => runtime_pure U8 (u8_sub running running) end)
+               (capture_probe_scratch_step program limits))
+             (fun (_completed : USize) => capture_probe_pass "scratch-recovery")
+         end end;
+
 def capture_probe_record (path : String) : IO Unit :=
     runtime_bind U32 Unit capture_probe_pid (fun (pid : U32) => prim_fs_write_file(path, show_nat (nat_u32_to_nat pid)));
 
@@ -258,5 +287,7 @@ def capture_probe_at_mode (program : String) (mode : String) (arguments : List S
 def main : IO Unit :=
     do let! words := argv;
        match words with | Cons program rest => match rest with
-         | Cons mode arguments => capture_probe_at_mode program mode arguments
+         | Cons mode arguments => match str_eq mode "--scratch-recovery" with
+           | True => capture_probe_scratch_recovery program
+           | False => capture_probe_at_mode program mode arguments end
          | Nil => exit 91 end | Nil => exit 91 end

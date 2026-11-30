@@ -61,8 +61,9 @@ def native_analyze_root_path_valid (path : String) : Bool :=
         else leb_nat (if native_analyze_root_extended_unc parts then 4 else 2) (length String parts)
       else if path_has_drive normalized then process_directory_valid (str_replace normalized "/" "\\")
       else str_starts normalized "/" in
-    andb(absolute, andb(process_directory_utf8_valid (str_codes normalized),
-      andb(notb(elem Nat eq_nat 0 (str_codes normalized)),
+    let normalized_codes : List Nat := str_codes normalized in
+    andb(absolute, andb(process_directory_utf8_valid normalized_codes,
+      andb(notb(elem Nat eq_nat 0 normalized_codes),
         andb(notb(orb(str_starts body "/", str_contains body "//")),
           all String (fun (part : String) => notb(orb(str_eq part ".", str_eq part ".."))) parts))));
 
@@ -157,14 +158,16 @@ def native_analyze_root_parent_checked (current : String) (seen : List String) (
     let key : String := native_analyze_root_key canonical in
     if notb(native_analyze_root_path_valid canonical) then
       Left NativeAnalyzeRootError String (NativeAnalyzeRootCanonical canonical)
-    else if orb(str_eq key (native_analyze_root_key current),
-        any String (fun (path : String) => str_eq key (native_analyze_root_key path)) seen) then
-      Left NativeAnalyzeRootError String (NativeAnalyzeRootCycle canonical)
-    -- A skipped directory could contain the nearest project marker.
-    else if notb(andb(path_under key (native_analyze_root_key current),
-        eq_nat (S (length String (path_split canonical))) (length String (path_split current)))) then
-      Left NativeAnalyzeRootError String (NativeAnalyzeRootParent current canonical)
-    else Right NativeAnalyzeRootError String canonical;
+    else
+      let current_key : String := native_analyze_root_key current in
+      if orb(str_eq key current_key,
+          any String (fun (path : String) => str_eq key (native_analyze_root_key path)) seen) then
+        Left NativeAnalyzeRootError String (NativeAnalyzeRootCycle canonical)
+      -- A skipped directory could contain the nearest project marker.
+      else if notb(andb(path_under key current_key,
+          eq_nat (S (length String (path_split canonical))) (length String (path_split current)))) then
+        Left NativeAnalyzeRootError String (NativeAnalyzeRootParent current canonical)
+      else Right NativeAnalyzeRootError String canonical;
 
 def native_analyze_root_parent (directory : String) : IO (Either NativeAnalyzeRootError String) :=
     native_analyze_root_directory (native_analyze_root_parent_path directory);
@@ -370,6 +373,11 @@ def native_analyze_has_suppression (text : String) : Bool :=
             | Cons byte rest => seek remaining rest (eq_nat byte 10)
             end
       end) (str_len text) (str_codes text) True;
+
+def native_analyze_source_facts (source : NativeAnalyzeSource) : NativeAnalyzeSourceFacts :=
+    NativeAnalyzeSourceFactsOf (native_analyze_source_rel source)
+      (str_len (native_analyze_source_text source))
+      (native_analyze_has_suppression (native_analyze_source_text source));
 
 def native_analyze_should_batch_sources (flags : List String) (files : List NativeAnalyzeSource) : Bool :=
     native_analyze_should_batch_by NativeAnalyzeSource flags native_analyze_source_rel

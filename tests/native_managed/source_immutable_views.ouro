@@ -1,0 +1,186 @@
+import "source_values.ouro",
+  "../../runtime/immutable_views.ouro",
+  "../../std/listx.ouro";
+
+private intrinsic immutable_view_probe_size_to_nat : USize -> Nat := "ouro.usize.to_nat.bits";
+private intrinsic immutable_view_probe_word_or : U32 -> U32 -> U32 := "ouro.u32.or";
+-- Another declaration of the key must still check the range.
+private intrinsic immutable_view_probe_raw_sum : String -> Nat -> Nat -> Maybe U32 := "ouro.string.sum_u32_le";
+
+private def immutable_view_probe_all (checks : List Bool) : Bool :=
+    all Bool (fun (valid : Bool) => valid) checks;
+
+private def immutable_view_probe_absent (Element : Type) (result : Maybe Element) : Bool :=
+    match result with | Nothing => True | Just _ => False end;
+
+private def immutable_view_probe_byte (expected : Nat) (result : Maybe U8) : Bool :=
+    match u8_from_nat expected with
+    | Nothing => False
+    | Just wanted => match result with | Nothing => False | Just value => u8_equal wanted value end
+    end;
+
+private def immutable_view_probe_append_byte (shift : U32) (prefix : Maybe U32) (byte : Nat) : Maybe U32 :=
+    match prefix with
+    | Nothing => Nothing U32
+    | Just high =>
+        match u32_from_nat byte with
+        | Nothing => Nothing U32
+        | Just low => Just U32 (immutable_view_probe_word_or (u32_shift_left high shift) low)
+        end
+    end;
+
+-- Byte-sized inputs keep Nat literal expansion bounded.
+private def immutable_view_probe_pack_word (high : Nat) (upper : Nat) (lower : Nat) (low : Nat) : Maybe U32 :=
+    match u32_from_nat 8 with
+    | Nothing => Nothing U32
+    | Just shift =>
+        let high_half : Maybe U32 := immutable_view_probe_append_byte shift (u32_from_nat high) upper in
+        let first_three : Maybe U32 := immutable_view_probe_append_byte shift high_half lower in
+        immutable_view_probe_append_byte shift first_three low
+    end;
+
+private def immutable_view_probe_word (expected : Maybe U32) (result : Maybe U32) : Bool :=
+    match expected with
+    | Nothing => False
+    | Just wanted => match result with | Nothing => False | Just value => u32_equal wanted value end
+    end;
+
+private def immutable_view_probe_indirect_sum (sum_range : String -> Nat -> Nat -> Maybe U32)
+    (source : String) (byte_start : Nat) (count : Nat) : Maybe U32 :=
+    let sum_source : Nat -> Nat -> Maybe U32 := sum_range source in
+    let sum_from : Nat -> Maybe U32 := sum_source byte_start in
+    sum_from count;
+
+private def immutable_view_probe_bounds (View : Type) (result : Either ImmutableViewError View) : Bool :=
+    match result with
+    | Right _ => False
+    | Left error => match error with
+      | ImmutableViewOutOfBounds => True
+      | ImmutableViewUnrepresentableLength => False
+      | ImmutableViewMisaligned => False
+      end
+    end;
+
+private def immutable_view_probe_bytes (source : String) (wide : Nat) : Bool :=
+    match immutable_u8_view source 1 3 with
+    | Left _ => False
+    | Right view => immutable_view_probe_all
+        [eq_nat 3 (immutable_u8_view_count view),
+         immutable_view_probe_byte 0 (immutable_u8_view_read view 0),
+         immutable_view_probe_byte 255 (immutable_u8_view_read view 1),
+         immutable_view_probe_byte 128 (immutable_u8_view_read view 2),
+         immutable_view_probe_absent U8 (immutable_u8_view_read view 3),
+         immutable_view_probe_absent U8 (immutable_u8_view_read view wide)]
+    end;
+
+private def immutable_view_probe_words (source : String) (wide : Nat) : Bool :=
+    match immutable_u32_view source 4 2 with
+    | Left _ => False
+    | Right view =>
+        let retained : String := prim_string_concat "retained" (prim_string_of_nat (prim_string_length source)) in
+        let first_sum : Maybe U32 := immutable_u32_view_sum view in
+        let checksum : Maybe U32 := immutable_view_probe_pack_word 0x00 0xA3 0x45 0x68 in
+        immutable_view_probe_all
+          [eq_nat 2 (immutable_u32_view_count view),
+           immutable_view_probe_word checksum first_sum,
+           immutable_view_probe_word (immutable_view_probe_pack_word 0xFF 0x80 0x00 0x01)
+             (immutable_u32_view_read view 0),
+           immutable_view_probe_word (immutable_view_probe_pack_word 0x01 0x23 0x45 0x67)
+             (immutable_u32_view_read view 1),
+           immutable_view_probe_absent U32 (immutable_u32_view_read view 2),
+           immutable_view_probe_absent U32 (immutable_u32_view_read view wide),
+           immutable_view_probe_word checksum (immutable_u32_view_sum view),
+           prim_string_eq retained "retained13"]
+    end;
+
+private def immutable_view_probe_sum_case (source : String) (count : Nat) (expected : Maybe U32) : Bool :=
+    match immutable_u32_view source 0 count with
+    | Left _ => False
+    | Right view => immutable_view_probe_word expected (immutable_u32_view_sum view)
+    end;
+
+private def immutable_view_probe_sums : Bool :=
+    let source : String := prim_string_of_char_codes
+      [0, 0, 0, 0, 255, 255, 255, 255, 1, 0, 0, 0, 255, 255, 255, 255, 120, 86, 52, 18] in
+    let zero : Maybe U32 := u32_from_nat 0 in
+    let maximum : Maybe U32 := immutable_view_probe_pack_word 0xFF 0xFF 0xFF 0xFF in
+    let checksum : Maybe U32 := immutable_view_probe_pack_word 0x12 0x34 0x56 0x77 in
+    immutable_view_probe_all
+      [immutable_view_probe_sum_case source 0 zero,
+       immutable_view_probe_sum_case source 1 zero,
+       immutable_view_probe_sum_case source 2 maximum,
+       immutable_view_probe_sum_case source 3 zero,
+       immutable_view_probe_sum_case source 4 maximum,
+       immutable_view_probe_sum_case source 5 checksum,
+       immutable_view_probe_word (u32_from_nat 1)
+         (immutable_view_probe_indirect_sum immutable_view_probe_raw_sum source 8 1)];
+
+private def immutable_view_probe_empty_u8 (source : String) (byte_start : Nat) : Bool :=
+    match immutable_u8_view source byte_start 0 with
+    | Left _ => False
+    | Right view => andb (eq_nat 0 (immutable_u8_view_count view))
+        (immutable_view_probe_absent U8 (immutable_u8_view_read view 0))
+    end;
+
+private def immutable_view_probe_empty_u32 (source : String) (byte_start : Nat) : Bool :=
+    match immutable_u32_view source byte_start 0 with
+    | Left _ => False
+    | Right view => immutable_view_probe_all
+        [eq_nat 0 (immutable_u32_view_count view),
+         immutable_view_probe_absent U32 (immutable_u32_view_read view 0),
+         immutable_view_probe_word (u32_from_nat 0) (immutable_u32_view_sum view)]
+    end;
+
+private def immutable_view_probe_misaligned (source : String) : Bool :=
+    match immutable_u32_view source 1 1 with
+    | Right _ => False
+    | Left error => match error with
+      | ImmutableViewMisaligned => True
+      | ImmutableViewOutOfBounds => False
+      | ImmutableViewUnrepresentableLength => False
+      end
+    end;
+
+private def immutable_view_probe (source : String) (wide : Nat) (overflow_count : Nat) : Bool :=
+    immutable_view_probe_all
+      [immutable_view_probe_bytes source wide,
+       immutable_view_probe_words source wide,
+       immutable_view_probe_sums,
+       immutable_view_probe_empty_u8 "" 0,
+       immutable_view_probe_empty_u8 source 13,
+       immutable_view_probe_empty_u32 "" 0,
+       immutable_view_probe_empty_u32 source 13,
+       immutable_view_probe_misaligned source,
+       immutable_view_probe_bounds ImmutableU8View (immutable_u8_view source 12 2),
+       immutable_view_probe_bounds ImmutableU8View (immutable_u8_view source wide 0),
+       immutable_view_probe_bounds ImmutableU8View (immutable_u8_view source 0 wide),
+       immutable_view_probe_bounds ImmutableU32View (immutable_u32_view source 13 1),
+       immutable_view_probe_bounds ImmutableU32View (immutable_u32_view source 14 0),
+       immutable_view_probe_bounds ImmutableU32View (immutable_u32_view source 4 3),
+       immutable_view_probe_bounds ImmutableU32View (immutable_u32_view source wide 1),
+       immutable_view_probe_bounds ImmutableU32View (immutable_u32_view source 0 wide),
+       immutable_view_probe_bounds ImmutableU32View (immutable_u32_view source 0 overflow_count),
+       immutable_view_probe_word (u32_from_nat 0) (immutable_view_probe_raw_sum source 13 0),
+       immutable_view_probe_absent U32 (immutable_view_probe_raw_sum source 1 1),
+       immutable_view_probe_absent U32 (immutable_view_probe_raw_sum source 4 3),
+       immutable_view_probe_absent U32 (immutable_view_probe_raw_sum source 14 0),
+       immutable_view_probe_absent U32 (immutable_view_probe_raw_sum source wide 1),
+       immutable_view_probe_absent U32 (immutable_view_probe_raw_sum source 0 wide),
+       immutable_view_probe_absent U32 (immutable_view_probe_raw_sum source 0 overflow_count)];
+
+private def immutable_view_probe_check (zero : U32) : Bool :=
+    match usize_from_nat 1 with
+    | Nothing => False
+    | Just one => match u32_from_nat 62 with
+      | Nothing => False
+      | Just shift =>
+          let wide : Nat := S (immutable_view_probe_size_to_nat (usize_sub (raw_u32_to_size zero) one)) in
+          let overflow_count : Nat := immutable_view_probe_size_to_nat (usize_shift_left one shift) in
+          let source : String := prim_string_of_char_codes [16, 0, 255, 128, 1, 0, 128, 255, 103, 69, 35, 1, 170] in
+          immutable_view_probe source wide overflow_count
+      end
+    end;
+
+def main : Runtime U32 :=
+    runtime_bind U32 U32 source_zero (fun (zero : U32) =>
+      runtime_pure(U32, source_answer zero (immutable_view_probe_check zero)));

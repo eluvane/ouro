@@ -1,0 +1,136 @@
+import "../compiler/native/codegen_ops.ouro",
+  "../compiler/native/codegen_model.ouro",
+  "../compiler/native/mir_model.ouro",
+  "../std/test.ouro";
+
+private def register_test_bits (value : Nat) : MirValue :=
+    MirBits MirU32 (X64Words64 (pe_word32 value) codegen_zero);
+
+private def register_test_slots : List CodegenSlot :=
+    map Nat CodegenSlot (fun (id : Nat) => CodegenSlotAt id MirU32 (add 32 (mul 8 id))) [0,1,2,3,4,5,6,7,8];
+
+private def register_test_stack (address : X64Address) (offset : Nat) : Bool :=
+    if let X64Base base displacement := (address : X64Address) then
+      andb (eq_nat (x64_register_code base) (x64_register_code X64Rsp))
+        (if let X64Forward word := (displacement : X64Displacement) then
+          match x64_word32_bytes word with | Left _ => False
+          | Right bytes => pe_bytes_equal bytes (pe_le32 offset) end
+        else False)
+    else False;
+
+private def register_test_store (offset : Nat) (source : X64Register) (atom : CodegenAtom) : Bool :=
+    if let CodegenInstruction instruction := (atom : CodegenAtom) then
+      if let X64Store width address reg := (instruction : X64Instruction) then
+        andb (eq_nat (x64_width_bit width) 8)
+          (andb (register_test_stack address offset) (eq_nat (x64_register_code source) (x64_register_code reg)))
+      else False
+    else False;
+
+private def register_test_load (offset : Nat) (atom : CodegenAtom) : Bool :=
+    if let CodegenInstruction instruction := (atom : CodegenAtom) then
+      if let X64Load width _ address := (instruction : X64Instruction) then
+        andb (eq_nat (x64_width_bit width) 8) (register_test_stack address offset)
+      else False
+    else False;
+
+private def register_test_slot_access (offset : Nat) (atom : CodegenAtom) : Bool :=
+    orb (register_test_load offset atom)
+      (orb (register_test_store offset X64Rax atom)
+        (orb (register_test_store offset X64R8 atom) (register_test_store offset X64R9 atom)));
+
+private def register_test_instruction (expected : X64Instruction) (atom : CodegenAtom) : Bool :=
+    if let CodegenInstruction actual := (atom : CodegenAtom) then
+      match x64_encode expected, x64_encode actual with
+      | Right first, Right second => pe_bytes_equal first second
+      | Left _, Left _ => False | Left _, Right _ => False | Right _, Left _ => False end
+    else False;
+
+private def register_test_use (instructions : List MirInstruction) (result : Nat) : MirBlock :=
+    MirBlockDef 0 instructions (MirReturn (Just MirValue (MirUse result)));
+
+private def register_test_atoms (name : String) (slots : List CodegenSlot) (block : MirBlock)
+    (successors : List MirBlock) (holds : List CodegenAtom -> Bool) : Test :=
+    match codegen_block (MirProgramDef [] [] [] 1) slots 104 [] (Cons MirBlock block successors) block with
+    | Left _ => test_fail name "codegen rejected the block"
+    | Right atoms => assert_true name (holds atoms) end;
+
+private def register_test_chain : Test :=
+    register_test_atoms "Scalar live ranges share two registers through repeated reads and writes" register_test_slots
+      (register_test_use [
+        MirBinaryOp 2 MirAdd (MirUse 0) (MirUse 1),
+        MirBinaryOp 3 MirXor (MirUse 2) (MirUse 0),
+        MirBinaryOp 4 MirSub (MirUse 2) (MirUse 3),
+        MirBinaryOp 4 MirAdd (MirUse 4) (MirUse 4)] 4) []
+      (fun (atoms : List CodegenAtom) =>
+        andb (any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Subtract X64R8 X64R9)) atoms)
+          (andb (any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Add X64R8 X64R8)) atoms)
+            (notb (any Nat (fun (offset : Nat) => any CodegenAtom (register_test_slot_access offset) atoms)
+              [48,56,64]))));
+
+private def register_test_right_alias : Test :=
+    register_test_atoms "Reusing a right operand register does not clobber subtraction" register_test_slots
+      (register_test_use [
+        MirMove 1 (register_test_bits 10),
+        MirBinaryOp 2 MirSub (register_test_bits 17) (MirUse 1),
+        MirBinaryOp 3 MirMul (MirUse 2) (MirUse 2)] 3) []
+      (fun (atoms : List CodegenAtom) =>
+        andb (any CodegenAtom (register_test_instruction (X64ArithmeticReg X64Bits32 X64Subtract X64Rax X64R8)) atoms)
+          (notb (any Nat (fun (offset : Nat) => any CodegenAtom (register_test_slot_access offset) atoms) [40,48,56])));
+
+private def register_test_pressure : Test :=
+    register_test_atoms "A third simultaneous scalar range uses its stack slot" register_test_slots
+      (register_test_use [
+        MirMove 2 (MirUse 0), MirMove 3 (MirUse 1),
+        MirBinaryOp 4 MirXor (MirUse 2) (MirUse 3),
+        MirBinaryOp 5 MirSub (MirUse 4) (MirUse 2),
+        MirBinaryOp 6 MirAdd (MirUse 5) (MirUse 3)] 6) []
+      (fun (atoms : List CodegenAtom) =>
+        andb (any CodegenAtom (register_test_store 64 X64Rax) atoms)
+          (andb (any CodegenAtom (register_test_load 64) atoms)
+            (notb (any Nat (fun (offset : Nat) => any CodegenAtom (register_test_slot_access offset) atoms) [48,56]))));
+
+private def register_test_edge : Test :=
+    let block : MirBlock := MirBlockDef 0 [
+      MirMove 0 (register_test_bits 20), MirBinaryOp 0 MirAdd (MirUse 0) (MirUse 0),
+      MirBinaryOp 1 MirAdd (MirUse 0) (register_test_bits 2)] (MirJump 1) in
+    register_test_atoms "A successor can reload a redefined scalar" register_test_slots block
+      [MirBlockDef 1 [] (MirReturn (Just MirValue (MirUse 0)))]
+      (fun (atoms : List CodegenAtom) => any CodegenAtom (register_test_store 32 X64R8) atoms);
+
+private def register_test_window : Test :=
+    register_test_atoms "A read past the bounded register window retains its stack slot" register_test_slots
+      (register_test_use [
+        MirMove 0 (register_test_bits 17),
+        MirMove 1 (register_test_bits 1), MirMove 1 (register_test_bits 2),
+        MirMove 1 (register_test_bits 3), MirMove 1 (register_test_bits 4),
+        MirMove 1 (register_test_bits 5), MirMove 1 (register_test_bits 6),
+        MirMove 1 (register_test_bits 7), MirMove 2 (MirUse 0)] 2) []
+      (fun (atoms : List CodegenAtom) =>
+        andb (any CodegenAtom (register_test_store 32 X64Rax) atoms) (any CodegenAtom (register_test_load 32) atoms));
+
+private def register_test_gc (name : String) (first : MirInstruction) (scalar : X64Register) : Test :=
+    let slots : List CodegenSlot := [CodegenSlotAt 0 MirManagedPtr 32, CodegenSlotAt 1 MirManagedPtr 40,
+      CodegenSlotAt 2 MirU32 48, CodegenSlotAt 3 MirU32 56, CodegenSlotAt 4 MirU32 64] in
+    let block : MirBlock := register_test_use [first,
+      MirBinaryOp 3 MirAdd (MirUse 2) (register_test_bits 22),
+      MirBinaryOp 4 MirXor (MirUse 3) (register_test_bits 0),
+      MirCall MirMayGc (Nothing Nat) (MirDirect 99) [MirUse 0, MirUse 4]] 3 in
+    register_test_atoms name slots block []
+      (fun (atoms : List CodegenAtom) =>
+        let before_call : CodegenAtom -> Bool := fun (atom : CodegenAtom) =>
+          if let CodegenImportCall _ := atom then False else True in
+        let before : List CodegenAtom := take_while CodegenAtom before_call atoms in
+        let after : List CodegenAtom := drop_while CodegenAtom before_call atoms in
+        andb (any CodegenAtom (register_test_store 56 scalar) before)
+          (andb (any CodegenAtom (register_test_store 40 X64Rax) before)
+            (andb (any CodegenAtom (register_test_load 32) before)
+              (andb (notb (any CodegenAtom (register_test_store 32 X64Rax) before))
+                (any CodegenAtom (register_test_load 56) after)))));
+
+def native_codegen_register_tests : List Test :=
+    [register_test_chain, register_test_right_alias, register_test_pressure, register_test_edge,
+      register_test_window,
+      register_test_gc "A scalar register spills before MayGc while only the dead root is cleared"
+        (MirMove 2 (register_test_bits 20)) X64R8,
+      register_test_gc "The stack fallback retains the same MayGc root placement"
+        (MirBinaryOp 2 MirDiv (register_test_bits 40) (register_test_bits 2)) X64Rax];

@@ -53,10 +53,10 @@ def mir_count_externs : List MirExtern -> Nat -> Either MirError Nat :=
   fix mir_count_externs (externs : List MirExtern) (fuel : Nat) : Either MirError Nat :=
     match externs with | Nil => Right MirError Nat fuel | Cons external rest =>
       match fuel with | Z => Left MirError Nat MirResourceExhausted | S next =>
-        match external with | MirExternDef _ _ name signature => match signature with | MirSignatureOf args _ =>
-          match mir_spend Nat next name with | Left err => Left MirError Nat err | Right a =>
+        match mir_extern_signature external with | MirSignatureOf args _ =>
+          match mir_spend Nat next (mir_extern_name external) with | Left err => Left MirError Nat err | Right a =>
           match mir_spend MirType a args with | Left err => Left MirError Nat err
-          | Right b => mir_count_externs rest b end end end end end end;
+          | Right b => mir_count_externs rest b end end end end end;
 
 def mir_count_libraries : List MirLibrary -> Nat -> Either MirError Nat :=
   fix mir_count_libraries (libraries : List MirLibrary) (fuel : Nat) : Either MirError Nat :=
@@ -136,6 +136,16 @@ def mir_check_data (object : MirData) : Either MirError Unit :=
       mir_require (andb(notb (nullb Nat bytes), all Nat (fun (byte : Nat) => ltb_nat byte native_byte_base) bytes))
         (MirInvalidData id) end;
 
+private def mir_check_extern_signature (external : MirExtern) : Either MirError Unit :=
+    match external with
+    | MirExternDef _ _ _ _ => Right MirError Unit MkUnit
+    | MirExternBinary64Def _ id _ signature => match signature with | MirSignatureOf args result =>
+        mir_require (andb (notb (nullb MirType args))
+          (andb (leb_nat (length MirType args) 4)
+            (andb (all MirType (mir_type_equal MirU64) args)
+              (match result with | Just ty => mir_type_equal MirU64 ty | Nothing => False end))))
+          (MirInvalidCall id) end end;
+
 def mir_check_libraries : List MirLibrary -> Either MirError Unit :=
   fix mir_check_libraries (libraries : List MirLibrary) : Either MirError Unit :=
     match libraries with | Nil => Right MirError Unit MkUnit | Cons library rest =>
@@ -144,19 +154,21 @@ def mir_check_libraries : List MirLibrary -> Either MirError Unit :=
           mir_require (notb (any MirLibrary (fun (other : MirLibrary) => match other with
             | MirLibraryDef other_name _ => pe_library_equal name other_name end) rest)) (MirInvalidName 0),
           -- A matching earlier name would have failed its own check.
-          (fix check_names (pending : List MirExtern) : Either MirError Unit :=
+          (fix check_externs (pending : List MirExtern) : Either MirError Unit :=
             match pending with
             | Nil => Right MirError Unit MkUnit
-            | Cons external tail => match external with | MirExternDef _ id label _ =>
+            | Cons external tail =>
+              let id : Nat := mir_extern_id external in
+              let label : List Nat := mir_extern_name external in
               match pe_name_valid label with
               | False => Left MirError Unit (MirInvalidName id)
               | True =>
-                match find MirExtern (fun (other : MirExtern) => match other with
-                  | MirExternDef _ _ other_label _ => pe_bytes_equal label other_label end) tail with
-                | Nothing => check_names tail
+                match find MirExtern (fun (other : MirExtern) => pe_bytes_equal label (mir_extern_name other)) tail with
+                | Nothing => match mir_check_extern_signature external with
+                  | Left err => Left MirError Unit err | Right _ => check_externs tail end
                 | Just _ => Left MirError Unit (MirInvalidName id)
                 end
-              end end
+              end
             end) externs,
           mir_check_libraries rest] : List (Either MirError Unit)) end end;
 

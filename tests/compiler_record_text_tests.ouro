@@ -1,7 +1,6 @@
 -- Byte-scanner boundaries and record emission must survive structural checks.
 
 import "../std/test.ouro",
-  "../std/string.ouro",
   "../compiler/preprocess_record.ouro",
   "compiler_record_destructure_text.ouro";
 
@@ -481,6 +480,26 @@ def record_test_scanners : List Test :=
         "r#\"address.city := Z, address.zip := Z\"#|, next"
     , assert_eq "assignment scan keeps a final single byte"
         (record_test_split (take_until_coloneq (str_codes ":"))) ":|"
+    , assert_true "record expansion preserves nested headers and a truncated final binder"
+        (let broken : List Nat := str_codes "def broken (arg : Nat" in
+         let suffix : List Nat := append Nat (str_codes
+           "\r\ndef keep (arg : (Nat)) (second : Nat -- )\r\n) : Nat := S second;\r\n") broken in
+         let generated : String := concat
+           "\ninductive Tiny : Type  :=\n  |  MkTiny : Nat -> Tiny;\n"
+           "def Tiny_value (p : Tiny) : Nat := match p with | MkTiny value => value end;\n" in
+         let (MkRecOwnerScope aliases _) := empty_rec_owner_scope in
+         let misses_binder : Bool := match parse_def_header empty_rec_reg [] aliases broken with
+           | NoHead => True
+           | MkHead _ _ _ _ _ => False
+           end in
+         match record_test_preprocess empty_rec_reg
+             (append Nat (str_codes "record Tiny : Type where value : Nat; end;") suffix) with
+         | MkPair _ result => match result with
+           | PrepErr _ _ => False
+           | PrepOk output => andb(misses_binder,
+               source_bytes_equal output (append Nat (str_codes generated) suffix))
+           end
+         end)
     , assert_eq "absent word delimiter returns the complete ordinary prefix"
         (record_test_split (take_until_word(w_end, str_codes "x"))) "x|"
     , assert_eq "brace scan ignores quoted and commented closing braces"
@@ -542,6 +561,14 @@ def record_test_scanners : List Test :=
         (record_test_nested_overlap "address := home, address.city := Z")
     , assert_true "nested update rejects child then parent"
         (record_test_nested_overlap "address.city := Z, address := home")
+    , assert_eq "source prefix uses the tail length"
+        (str_of_codes (source_prefix_before_tail (str_codes "abcd") (str_codes "xy"))) "ab"
+    , assert_eq "source prefix is empty for an equal-length tail"
+        (str_of_codes (source_prefix_before_tail (str_codes "ab") (str_codes "xy"))) ""
+    , assert_eq "source prefix preserves the source for a longer tail"
+        (str_of_codes (source_prefix_before_tail (str_codes "ab") (str_codes "xyz"))) "ab"
+    , assert_eq "source prefix preserves the source for an empty tail"
+        (str_of_codes (source_prefix_before_tail (str_codes "ab") (Nil Nat))) "ab"
     , assert_eq "local delimiter skips nested let-in before the outer in"
         (match take_local_boundary (str_codes
             "let inner : Address := home in inner in item.city") with

@@ -1,0 +1,50 @@
+import "source_file_values.ouro";
+import "source_u32_worker_helpers.ouro" as Wrap;
+
+intrinsic worker_bit_or : U32 -> U32 -> U32 := "ouro.u32.or";
+
+private def worker_maximum (byte : U32) (eight : U32) : U32 :=
+    let half : U32 := worker_bit_or byte (u32_shift_left byte eight) in
+    worker_bit_or half (u32_shift_left (u32_shift_left half eight) eight);
+
+private def wrapping_add_sub (left : U32) (right : U32) (offset : U32) : U32 :=
+    let sum : U32 := Wrap.worker_add left right in
+    Wrap.worker_subtract sum offset;
+
+private def wrapping_result (left : U32) (right : U32) (offset : U32) (expected : U32) : Bool :=
+    let partial : U32 -> U32 -> U32 := wrapping_add_sub left in
+    let managed : U32 := partial right offset in
+    andb (u32_equal managed expected) (u32_equal (wrapping_add_sub left right offset) expected);
+
+-- The final string and its header exceed the collector's 1 MiB minimum budget.
+private def worker_pressure_layers : Nat := 20;
+
+private def worker_allocating_argument (value : U32) (fallback : U32) : U32 :=
+    if prim_string_eq (file_double worker_pressure_layers "x") "" then fallback else value;
+
+private def wrapping_after_collection (zero : U32) (one : U32) (maximum : U32) : Bool :=
+    let partial : U32 -> U32 -> U32 := wrapping_add_sub maximum in
+    let managed : U32 := partial one zero in
+    let worker : U32 := wrapping_add_sub maximum (worker_allocating_argument one zero) zero in
+    let noise : String := file_double worker_pressure_layers "x" in
+    andb (notb (prim_string_eq noise ""))
+      (andb (u32_equal worker zero) (u32_equal managed zero));
+
+def main : IO Unit :=
+    if let Just zero := (u32_from_nat 0 : Maybe U32) then
+      if let Just one := (u32_from_nat 1 : Maybe U32) then
+        if let Just byte := (u32_from_nat 255 : Maybe U32) then
+          if let Just eight := (u32_from_nat 8 : Maybe U32) then
+            let maximum : U32 := worker_maximum byte eight in
+            if andb (wrapping_result maximum one zero zero)
+                (andb (wrapping_result zero zero one maximum)
+                  (andb (wrapping_result maximum one one maximum)
+                    (andb (wrapping_result maximum maximum maximum maximum)
+                      (wrapping_after_collection zero one maximum)))) then
+              do println "U32_WORKER";
+                 exit 42
+            else exit 91
+          else exit 91
+        else exit 91
+      else exit 91
+    else exit 91;

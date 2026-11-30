@@ -305,6 +305,35 @@ class ScopedHostExports(unittest.TestCase):
                             RuntimeError, "^missing, malformed or duplicate installed sha_compress getter$"):
                         native.hook_emission_scopes(text, units, installed=True)
 
+    def test_crypto_stream_scope_keeps_worker_private(self):
+        owner, entry = "std/crypto.ouro", "tools/entry.ouro"
+        units = [owner, entry]
+        definitions = {
+            owner: "def sha_compress (x : Nat) (y : Nat) : Nat := add x y;\n"
+                   "private def sha_compress_words (x : Nat) (y : Nat) : Nat := add x y;\n",
+            entry: "def sha_compress_words (x : Nat) (y : Nat) : Nat := sub x y;\n",
+        }
+        original = source((("_ouro_m_0_sha_compress", 7), ("_ouro_m_0_sha_compress_words", 8),
+                           ("sha_compress_words", 9)), arities={7: 2, 8: 2, 9: 2})
+        with patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)):
+            installed = native.hook_emission_scopes(original, units)
+            for getter in (7, 8):
+                self.assertIn(f"ouro_c{getter}=ouro_wrap_quality_pure(ouro_clos(ouro_f{getter}_,env));", installed)
+            self.assertIn("ouro_c9=ouro_clos(ouro_f9_,env);", installed)
+            self.assertEqual(native.hook_emission_scopes(installed, units, installed=True), installed)
+            unwrapped = installed.replace("ouro_wrap_quality_pure(ouro_clos(ouro_f8_,env))", "ouro_clos(ouro_f8_,env)")
+            with self.assertRaisesRegex(RuntimeError, "^missing, malformed or duplicate installed sha_compress_words getter$"):
+                native.hook_emission_scopes(unwrapped, units, installed=True)
+        route = (("sha_compress_words", "sha_compress_words", (owner,)),)
+        with self.assertRaisesRegex(RuntimeError, "^missing, private or unsupported source declaration sha_compress_words"):
+            exports.scoped_host_export_aliases(original, units, units, entry, definitions, route)
+        definitions[owner] = definitions[owner].replace("private def", "def")
+        with (
+            patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)),
+            self.assertRaisesRegex(RuntimeError, "^missing or non-private source declaration sha_compress_words"),
+        ):
+            native.hook_emission_scopes(original, units)
+
     def test_exact_append_and_identity(self):
         for module, default in (("", False), ("_pl", True)):
             with self.subTest(module=module):
@@ -750,13 +779,47 @@ class ScopedHostExports(unittest.TestCase):
                     self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
                 self.assertEqual(normalize(installed, installed=True, **options), installed)
 
+    def test_decl_type_routes_bind_the_pipeline_support_getters(self):
+        owner, homonym, entry = "compiler/pipeline_support.ouro", "tests/homonym.ouro", UNITS[-1]
+        names = ("compile_checked_from_decls_with_origin_using_decl_types",
+                 "compile_checked_from_decls_with_source_packet_using_decl_types")
+        units = (owner, homonym, entry)
+        sources = {
+            owner: (ROOT / owner).read_text(encoding="utf-8"),
+            homonym: "".join(f"def {name} : Nat := Z;\n" for name in names),
+            entry: SOURCES[entry],
+        }
+        rows = tuple((f"_ouro_m_{ordinal}_{name}", getter)
+                     for ordinal, start in ((0, 7), (1, 17))
+                     for getter, name in enumerate(names, start))
+        packed = tuple((alias, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+                       if module == "_pl")
+        for module, inventory in (("", FLAT_HOST_EXPORT_ROUTES), ("_pl", packed)):
+            with self.subTest(module=module):
+                routes = tuple(route for route in inventory if route[0] in names)
+                self.assertEqual(routes, tuple((name, name, (owner,)) for name in names))
+                original = source(rows + (("main", 2),), module)
+                options = {"units": units, "canonical": units, "sources": sources,
+                           "routes": routes, "module": module}
+                installed = normalize(original, **options)
+                self.assertEqual(normalize(installed, installed=True, **options), installed)
+                for getter, name in enumerate(names, 7):
+                    match = re.search(rf'case (\d+):return "{name}";', installed)
+                    self.assertIsNotNone(match)
+                    alias = f"case {match[1]}:return ouro_g{getter}();"
+                    self.assertIn(alias, installed)
+                    wrong_owner = installed.replace(alias, f"case {match[1]}:return ouro_g{getter + 10}();")
+                    with self.assertRaisesRegex(RuntimeError, "^conflicting installed alias getter$"):
+                        normalize(wrong_owner, installed=True, **options)
+
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 190)
-        self.assertEqual(len(set(aliases)), 190)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 69)
+        self.assertEqual(len(aliases), 196)
+        self.assertEqual(len(set(aliases)), 196)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 72)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
-        self.assertTrue({"compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
+        self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
+                         "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
                          "module_resolve_units", "module_resolve_units_with_slots", "live_runtime_calls",
                          "live_runtime_reclaim", "lower_expr_env2", "compile_program"}.issubset(aliases))
         for name, _wrapper, owners in native.HOST_HOOKS:
@@ -809,20 +872,22 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_native_emit_failure_never_publishes_partial_output(self):
         original = source((("_ouro_m_0_target", 7), ("main", 2)))
+        original_uniquify = packer.uniquify
         for late in (False, True):
             with self.subTest(late=late), tempfile.TemporaryDirectory() as folder:
                 output = Path(folder) / "accepted.c"
                 output.write_bytes(b"previous complete output\n")
                 events = []
 
-                def run(argv, *, recorded=events, **kwargs):
-                    if "stdout" in kwargs:
-                        recorded.append("compiler")
-                        kwargs["stdout"].write(original.encode())
-                    else:
-                        recorded.append("uniquify")
-                        self.assertIn("--uniquify-only", argv)
+                def run_compiler(argv, *, stdout, recorded=events, **_kwargs):
+                    recorded.append("compiler")
+                    stdout.write(original.encode())
                     return subprocess.CompletedProcess(argv, 0)
+
+                def uniquify(generated, *, recorded=events):
+                    recorded.append("uniquify")
+                    self.assertEqual(generated, original)
+                    return original_uniquify(generated)
 
                 def aliases(text, units, canonical_units, entry, sources, *, recorded=events, delayed=late, **_kwargs):
                     recorded.append("aliases")
@@ -840,7 +905,8 @@ class ScopedHostExports(unittest.TestCase):
                 with patch.object(native, "ROOT", ROOT), \
                      patch.object(native.frontend, "collect_units_many", side_effect=closure) as collector, \
                      patch.object(native.frontend, "ouro1_cmd", return_value=["synthetic-seed"]), \
-                     patch.object(native.subprocess, "run", side_effect=run), \
+                     patch.object(native.subprocess, "run", side_effect=run_compiler), \
+                     patch.object(native.packer, "uniquify", side_effect=uniquify), \
                      patch.object(native, "current_native_scoped_aliases", side_effect=aliases), \
                      patch.object(native, "hook_compile_checked_units", side_effect=hook):
                     with self.assertRaises(RuntimeError):
@@ -1026,18 +1092,20 @@ class FlatIntegration(unittest.TestCase):
         text = source(FLAT_ROWS) if text is None else text
         sources = FLAT_SOURCES if sources is None else sources
         events = []
+        original_uniquify = packer.uniquify
         original_hook = native.hook_compile_checked_units
 
-        def run(argv, **kwargs):
-            if "stdout" in kwargs:
-                events.append("compiler")
-                self.assertEqual(kwargs["cwd"], ROOT)
-                self.assertEqual(kwargs["env"]["OURO_EMIT_IO_SHIMS"], "1")
-                kwargs["stdout"].write(text.encode())
-            else:
-                events.append("uniquify")
-                self.assertIn("--uniquify-only", argv)
+        def run_compiler(argv, *, stdout, cwd, env, **_kwargs):
+            events.append("compiler")
+            self.assertEqual(cwd, ROOT)
+            self.assertEqual(env["OURO_EMIT_IO_SHIMS"], "1")
+            stdout.write(text.encode())
             return subprocess.CompletedProcess(argv, 0)
+
+        def uniquify(generated):
+            events.append("uniquify")
+            self.assertEqual(generated, text)
+            return original_uniquify(generated)
 
         def aliases(*args, **kwargs):
             events.append("aliases")
@@ -1060,7 +1128,8 @@ class FlatIntegration(unittest.TestCase):
             with patch.object(native, "ROOT", ROOT), \
                  patch.object(native.frontend, "collect_units_many", side_effect=closure) as collector, \
                  patch.object(native.frontend, "ouro1_cmd", return_value=["synthetic-seed"]), \
-                 patch.object(native.subprocess, "run", side_effect=run), \
+                 patch.object(native.subprocess, "run", side_effect=run_compiler), \
+                 patch.object(native.packer, "uniquify", side_effect=uniquify), \
                  patch.object(native, "current_native_scoped_aliases", side_effect=aliases), \
                  patch.object(native, "hook_compile_checked_units", side_effect=hook):
                 try:

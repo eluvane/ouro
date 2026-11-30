@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import concurrent.futures
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import errno
 import io
 import itertools
@@ -1744,23 +1744,6 @@ class BootstrapCompilerTests(unittest.TestCase):
                     self.assertLess(steps.index(export), steps.index(attest))
                     self.assertLess(steps.index(attest), steps.index(publish))
 
-    def test_pr_verified_caches_save_after_their_gates(self):
-        workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
-        for job, gate, save in (
-            ("host-compiler", "Export compiler with bootstrap evidence", "Save compiler and bootstrap evidence"),
-            ("quick-firewall", "Run checks", "Save cache"),
-            ("kernel-validation", "Run additional compiler checks", "Save cache"),
-            ("portable-kernel-smoke", "Run checks", "Save portable cache and bootstrap evidence"),
-        ):
-            with self.subTest(job=job):
-                section = ci_gate.workflow_job(workflow, job)
-                self.assertLess(section.index(f"- name: {gate}\n"), section.index(f"- name: {save}\n"))
-                step = section.split(f"- name: {save}\n", 1)[1].split("\n      - name: ", 1)[0]
-                self.assertIn("github.event_name == 'pull_request'", step)
-                self.assertIn("uses: actions/cache/save@", step)
-                self.assertIn("outputs.cache-hit != 'true'", step)
-                self.assertNotIn("always()", step)
-
     def test_compiler_export_pins_history_only_from_the_checked_report(self):
         output, selected, archive = self.compiler_artifact_fixture()
         receipt_path = output.with_name("ouro1.bootstrap.json")
@@ -1819,10 +1802,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 replacement.replace(archive)
             return open_archive(*args, **kwargs)
 
-        capture_limit = len(payloads[receipt])
-        receipt_modes = ((capture_limit, False, [True]), (0, False, [False, True]),
-                         (capture_limit, True, [True, False, True]))
-        spool_modes = ((len(archive_data), 0), (1, 1))
+        receipt_modes = ((None, False, [True]), (0, False, [False, True]), (None, True, [True, False, True]))
+        spool_modes = ((None, 0), (1, 1))
         rollover = tempfile.SpooledTemporaryFile.rollover
         for spool_mode, receipt_mode in itertools.product(spool_modes, receipt_modes):
             spool_limit, expected_rollovers = spool_mode
@@ -1841,8 +1822,11 @@ class BootstrapCompilerTests(unittest.TestCase):
                 replacement.write_bytes(replacement_data)
                 for path in payloads:
                     path.unlink()
-                with (patch.object(ci_gate, "_COMPILER_ARCHIVE_SPOOL_LIMIT", spool_limit),
-                      patch.object(ci_gate, "_COMPILER_RECEIPT_CAPTURE_LIMIT", receipt_limit),
+                spool_override = (nullcontext() if spool_limit is None
+                                  else patch.object(ci_gate, "_COMPILER_ARCHIVE_SPOOL_LIMIT", spool_limit))
+                receipt_override = (nullcontext() if receipt_limit is None
+                                    else patch.object(ci_gate, "_COMPILER_RECEIPT_CAPTURE_LIMIT", receipt_limit))
+                with (spool_override, receipt_override,
                       patch.object(tempfile.SpooledTemporaryFile, "rollover", autospec=True, side_effect=rollover) as roll,
                       patch.object(tarfile, "open", side_effect=replace_archive),
                       patch.object(tarfile.TarFile, "extractfile", count_receipt_read)):

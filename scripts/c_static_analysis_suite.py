@@ -47,7 +47,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="_build/c_static_analysis")
     p.add_argument("--gcc", default=os.environ.get("OURO_GCC", ""))
     p.add_argument("--clang", default=os.environ.get("OURO_CLANG", ""))
-    p.add_argument("--timeout-seconds", type=float, help="Override the time limit for each check.")
+    p.add_argument("--timeout-seconds", type=float, default=180.0)
     return p
 
 
@@ -108,13 +108,11 @@ def run_check(
     engine: str,
     command: Sequence[str],
     expectation: str,
-    timeout: Optional[float],
+    timeout: float,
     cwd: Path = ROOT,
     markers: Sequence[str] = (),
     env: Optional[dict[str, str]] = None,
 ) -> bool:
-    if timeout is None:
-        timeout = 180.0
     log = out / "logs" / f"{name}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     command_list = list(command)
@@ -188,6 +186,27 @@ def source_cflags(source: Path) -> tuple[str, ...]:
     if rel(source) == "runtime/module_pure_scope_selftest.c":
         return ("-DOURO_MODULE_PURE_SCOPES=1",)
     return ()
+
+
+def analyze_redundant_work(source: Path, root: Path = ROOT, *,
+                           timeout_seconds: float = 20.0,
+                           max_output_bytes: int = 1024 * 1024,
+                           memory_mib: int = 768) -> dict[str, object]:
+    """Run advisory frontend redundancy checks without invoking the strict suite."""
+    from c_redundant_work import analyze_source
+
+    source = source if source.is_absolute() else root / source
+    gcc = find_tool(os.environ.get("OURO_GCC", ""), "gcc")
+    flags = [flag for flag in COMMON_FLAGS if flag != "-Werror"]
+    try:
+        relative = source.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        relative = None
+    if relative is not None:
+        flags.extend(source_cflags(ROOT / relative))
+    return analyze_source(source, root, gcc=gcc, flags=flags,
+                          timeout_seconds=timeout_seconds, max_output_bytes=max_output_bytes,
+                          memory_mib=memory_mib)
 
 
 def gcc_command(gcc: str, source: Path, obj: Path) -> list[str]:
@@ -356,9 +375,6 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
             timeout=args.timeout_seconds,
         )
         for source in sources:
-            timeout = args.timeout_seconds
-            if timeout is None and source.name == "frontend_codegen_selftest.c":
-                timeout = 300.0
             run_check(
                 checks,
                 out=out,
@@ -366,7 +382,7 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, object], int]:
                 engine="gcc-fanalyzer",
                 command=gcc_command(gcc, source, out / "objects" / "gcc" / f"{source.stem}.o"),
                 expectation="pass",
-                timeout=timeout,
+                timeout=args.timeout_seconds,
             )
 
     if gcc is not None and os.name == "nt":

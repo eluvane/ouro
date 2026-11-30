@@ -58,16 +58,20 @@ def lower_loop_callback (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment)
 def lower_loop_flow (fuel : Nat) (step : LowerStep) (sig : CheckEnvironment) (environment : List LowerBinding)
     (typ : LowerType) (condition_type : LowerType) (condition : CoreTerm) (advance : CoreTerm)
     (cell : Maybe MirValue) (expected : LowerType) (state : LowerState) : Either NativeLowerError LowerResult :=
+    let call : CoreTerm -> LowerType -> LowerState -> Either NativeLowerError LowerResult :=
+      fun (callback : CoreTerm) (result : LowerType) (current : LowerState) =>
+        if let CConst _ := (callback : CoreTerm) then
+          step (Cons LowerBinding (LowerScalarBinding typ cell) environment)
+            (CApp callback (CRel 0)) result current
+        else lower_loop_callback fuel step sig environment callback typ cell result current in
     lower_bind LowerLoopBlocks LowerResult (lower_loop_blocks state)
       (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish ready =>
         lower_bind LowerResult LowerResult
-          (lower_loop_callback fuel step sig environment condition typ cell condition_type
-            (lower_switch_block header (MirJump header) ready))
+          (call condition condition_type (lower_switch_block header (MirJump header) ready))
           (fun (tested : LowerResult) => match tested with | LowerResultOf _ test after_test => match test with
             | Nothing => Left NativeLowerError LowerResult (LowerInvalidCall 0)
             | Just flag => lower_bind LowerResult LowerResult
-                (lower_loop_callback fuel step sig environment advance typ cell expected
-                  (lower_switch_block body (MirBranch flag body finish) after_test))
+                (call advance expected (lower_switch_block body (MirBranch flag body finish) after_test))
                 (fun (advanced : LowerResult) => match advanced with | LowerResultOf _ value after_step =>
                   lower_map LowerState LowerResult (fun (updated : LowerState) =>
                     LowerResultOf expected cell (lower_switch_block finish (MirJump header) updated))

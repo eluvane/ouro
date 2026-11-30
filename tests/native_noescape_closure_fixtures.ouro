@@ -1,0 +1,110 @@
+import "../compiler/native/managed_terms.ouro",
+  "../compiler/native/mir_live.ouro",
+  "compiler_startup_test_support.ouro",
+  "native_nat_test_support.ouro";
+
+private def noescape_fixture_source : String :=
+    "inductive Cell : Type := | Leaf : Cell | Join : Cell -> Cell -> Cell;
+     def first_cell : Cell := Leaf;
+     def second_cell : Cell := Join Leaf Leaf;
+     def saturated_call : Cell :=
+       (fun (left : Cell) (right : Cell) => Join right left) first_cell second_cell;
+     def caller_bindings : Cell :=
+       let left : Cell := first_cell in let right : Cell := second_cell in
+       (fun (left : Cell) (right : Cell) => let saved : Cell := right in Join saved left) left right;
+     def ordinary_call : Cell :=
+       let callback : Cell -> Cell -> Cell := fun (left : Cell) (right : Cell) => Join right left in
+       callback first_cell second_cell;
+     def partial_call : Cell -> Cell := (fun (left : Cell) (right : Cell) => Join right left) first_cell;
+     def capturing_call : Cell :=
+       let saved : Cell := first_cell in (fun (value : Cell) => Join saved value) second_cell;
+     def erased_call : Cell := (fun (Kind : Type) (value : Kind) => value) Cell first_cell;";
+
+private def noescape_fixture_fuel : Nat := mul 100 160;
+
+private def noescape_fixture_functions (compiler : ManagedCompiler) (name : String) : Maybe (List MirFunction) :=
+    match compiler_test_name (managed_compiler_program compiler) name with
+    | Nothing => Nothing (List MirFunction)
+    | Just id =>
+        let initial : ManagedState := ManagedStateOf 100 [] [] [] [] (lower_empty_state 0) NativeOriginsDisabled in
+        match managed_global_function compiler noescape_fixture_fuel id initial with
+        | Left _ => Nothing (List MirFunction)
+        | Right after => let (ManagedStateOf _ functions _ _ _ _ _) := after in Just (List MirFunction) functions
+        end
+    end;
+
+private def noescape_fixture_instructions (function : MirFunction) : List MirInstruction :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    concat_map MirBlock MirInstruction (fun (block : MirBlock) =>
+      let (MirBlockDef _ instructions _) := block in instructions) blocks;
+
+private def noescape_fixture_allocation (instruction : MirInstruction) : List Nat :=
+    if let MirManagedAlloc _ _ _ descriptor _ := (instruction : MirInstruction) then [descriptor] else [];
+
+private def noescape_fixture_boxes (compiler : ManagedCompiler) (name : String) (expected : List Nat) : Bool :=
+    match noescape_fixture_functions compiler name with
+    | Nothing => False
+    | Just functions =>
+        let instructions : List MirInstruction := concat_map MirFunction MirInstruction noescape_fixture_instructions functions in
+        let allocs : List Nat := concat_map MirInstruction Nat noescape_fixture_allocation instructions in
+        let boxes : List Nat := filter Nat (fun (descriptor : Nat) =>
+          orb (eqNat descriptor (managed_descriptor compiler 2)) (eqNat descriptor (managed_descriptor compiler 3))) allocs in
+        pe_bytes_equal boxes expected
+    end;
+
+private def noescape_fixture_trace (event : Pair MirInstruction (List Nat)) : List Nat :=
+    let (MkPair instruction live) := event in
+    if let MirCall _ result target args := (instruction : MirInstruction) then
+      if mir_live_safepoint instruction then
+        match result with
+        | Nothing => [0]
+        | Just local => match target with
+          | MirDirect symbol => [symbol, local, length MirValue args, length Nat live, count_if Nat (eqNat 0) live]
+          | MirIndirect _ _ => [0]
+          end
+        end
+      else [0]
+    else if let MirManagedAlloc local _ _ descriptor _ := (instruction : MirInstruction) then
+      [descriptor, local, length Nat live, count_if Nat (eqNat 0) live, count_if Nat (eqNat 1) live]
+    else [];
+
+private def noescape_fixture_fields (instruction : MirInstruction) : List Nat :=
+    if let MirStore _ _ value := (instruction : MirInstruction) then
+      if let MirUse local := (value : MirValue) then [local] else []
+    else [];
+
+private def noescape_fixture_order (compiler : ManagedCompiler) (name : String) : Bool :=
+    let program : CheckedProgram := managed_compiler_program compiler in
+    let ordered (first : Nat) (second : Nat) (functions : List MirFunction) : Bool :=
+      match functions with
+      | Nil => False
+      | Cons function rest =>
+          let instructions : List MirInstruction := noescape_fixture_instructions function in
+          let (MkPair _ trace) := mir_live_instructions (mir_live_roots function) instructions [2] in
+          andb (nullb MirFunction rest)
+            (andb (pe_bytes_equal (concat_map (Pair MirInstruction (List Nat)) Nat noescape_fixture_trace trace)
+              [managed_global_symbol compiler first, 0, 0, 0, 0,
+               managed_global_symbol compiler second, 1, 0, 1, 1,
+               managed_descriptor compiler 1, 2, 2, 1, 1])
+              (pe_bytes_equal (concat_map MirInstruction Nat noescape_fixture_fields instructions) [1, 0]))
+      end in
+    match noescape_fixture_functions compiler name with
+    | Nothing => False
+    | Just functions => match compiler_test_name program "first_cell", compiler_test_name program "second_cell" with
+      | Just first, Just second => ordered first second functions
+      | Nothing, Nothing => False | Nothing, Just _ => False | Just _, Nothing => False
+      end
+    end;
+
+def native_noescape_closure_tests (_ : Unit) : List StartupTest :=
+    match compile_checked_source (noescape_fixture_fuel, prim_string_to_char_codes noescape_fixture_source) with
+    | CErr _ => [startup_test_assert "checked noescape closure fixture" False]
+    | COk program =>
+        let compiler : ManagedCompiler := nat_test_compiler program in
+        [startup_test_assert "literal call roots ordered operands without allocating closures" (noescape_fixture_order compiler "saturated_call"),
+         startup_test_assert "literal operands resolve in caller scope and retain binder order" (noescape_fixture_order compiler "caller_bindings"),
+         startup_test_assert "ordinary indirect application retains both closure stages" (noescape_fixture_boxes compiler "ordinary_call" [2,3,2,3]),
+         startup_test_assert "partial literal application retains both closure stages" (noescape_fixture_boxes compiler "partial_call" [2,3,2,3]),
+         startup_test_assert "literal with caller capture uses a closure environment" (noescape_fixture_boxes compiler "capturing_call" [2,3]),
+         startup_test_assert "type-erased argument retains ordinary application" (noescape_fixture_boxes compiler "erased_call" [2,3])]
+    end;

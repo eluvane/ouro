@@ -8,6 +8,7 @@ import "../../../tools/analyze/unit.ouro",
   "../../../tools/analyze/errors.ouro",
   "../../../tools/analyze/finding.ouro",
   "../../../tools/analyze/taint.ouro",
+  "../../../std/collections.ouro",
   "assertions.ouro";
 
 def precision_host_opaque_decls (source : String) (expected : List String) : Bool :=
@@ -16,6 +17,13 @@ def precision_host_opaque_decls (source : String) (expected : List String) : Boo
     | MkAnalysisUnit st _ _ _ defs =>
         precision_strings (map UnitDef String
           (fun (decl : UnitDef) => unit_name(st, unit_def_name decl)) defs) expected
+    end;
+
+private def precision_host_match_profile (source : String) (expected : Bool) : Bool :=
+    let (MkPair unit profile) := unit_of_source_with_profile True source in
+    match unit with
+    | UnitRejected _ => False
+    | MkAnalysisUnit _ _ _ _ _ => if expected then profile else notb profile
     end;
 
 def precision_host_marked_notes : Bool :=
@@ -76,6 +84,23 @@ def precision_host_inductive_lines : Bool :=
             prim_string_concat (unit_name st name) (prim_string_of_nat line)) (types_lines types) in
         precision_strings observed ["First1", "Middle2", "Inline0", "Later3", "Middle2"]
     end;
+
+def precision_host_indexed_constructors : Bool :=
+    let sort : Expr := ESort Z in
+    let pi_arity : Expr := EPi Z sort sort in
+    let wrapped (arity : Expr) : Expr :=
+      ESpan 1 2 (EOpen 3 (EEffectRow (EBranch [] sort arity) [])) in
+    let family (arity : Expr) (ctors : List Nat) : Decl :=
+      DInductive 1 [] arity
+        (map Nat (Pair Nat Expr) (fun (ctor : Nat) => MkPair Nat Expr ctor sort) ctors) Z in
+    list_eq Nat eq_nat (unit_dependent_ctors
+      [ family pi_arity [4, 5]
+      , family (wrapped pi_arity) [6, 7]
+      , family sort [8]
+      , family (wrapped sort) [9]
+      , family (EAscribe pi_arity sort) [10]
+      , family (EBranch [11] pi_arity pi_arity) [12]
+      ]) [4, 5, 6, 7];
 
 def precision_host_finding_text : Bool :=
     precision_strings
@@ -379,6 +404,7 @@ def precision_host_cases : List (Pair String Bool) :=
     , MkPair String Bool "host/parsed-policy-keeps-id-and-mark-order" precision_host_unit_policy
     , MkPair String Bool "host/definition-lines-use-first-source-spelling" precision_host_definition_lines
     , MkPair String Bool "host/inductive-lines-use-first-source-spelling" precision_host_inductive_lines
+    , MkPair String Bool "host/indexed-constructors-use-adapted-arity-head" precision_host_indexed_constructors
     , MkPair String Bool "host/finding-text-preserves-exact-rendering" precision_host_finding_text
     , MkPair String Bool "host/finding-order-keeps-last-copy-and-ties" precision_host_finding_order
     , MkPair String Bool "host/finding-order-keeps-bytes-after-nul" precision_host_binary_findings
@@ -409,6 +435,17 @@ def precision_host_cases : List (Pair String Bool) :=
         (precision_host_opaque_decls
           "import \"a.ouro\" as A; def selected : Type := open A in Shared;"
           ["selected"])
+    , MkPair String Bool "PERF007/host/scoped-open-blocks-profile"
+        (precision_host_match_profile
+          "import \"a.ouro\" as A; def selected (x : Nat) : Nat := open A in scan x;" False)
+    , MkPair String Bool "PERF007/host/hole-blocks-profile"
+        (precision_host_match_profile "def example : Nat := ?;" False)
+    , MkPair String Bool "PERF007/host/discards-do-not-block-profile"
+        (precision_host_match_profile
+          "def example (items : List Nat) : List Nat := match items with | Nil => items | Cons _ _ => items end;"
+          True)
+    , MkPair String Bool "PERF007/host/string-does-not-block-profile"
+        (precision_host_match_profile "def example : String := \"open ?\";" True)
     , MkPair String Bool "host/raw-module-marker-rejected"
         (match unit_of_source "def wrong : Type := A@Shared;" with
          | UnitRejected _ => True

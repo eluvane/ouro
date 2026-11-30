@@ -1,0 +1,152 @@
+import "../../runtime/managed.ouro",
+  "../../runtime/platform/windows_parallel_reduce.ouro",
+  "../../runtime/platform/windows_thread_worker.ouro",
+  "../../runtime/platform/windows_process_base.ouro",
+  "../../runtime/platform/windows_stderr.ouro",
+  "../../std/natx.ouro",
+  "../../std/string_prims.ouro";
+
+private intrinsic parallel_probe_u32_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
+private intrinsic parallel_probe_write : String -> Runtime Unit := "ouro.runtime.stdout.write";
+
+private extern parallel_probe_handle_count : RawPtr U8 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetProcessHandleCount" "nogc";
+
+private extern parallel_probe_heap_count : U32 -> RawPtr U8 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetProcessHeaps" "nogc";
+
+private def parallel_probe_unit : Runtime Unit := runtime_pure Unit MkUnit;
+
+private def parallel_probe_fail (phase : Nat) : Runtime Unit :=
+    match u32_from_nat (add (mul 9 10) phase) with
+    | Just code => raw_windows_panic_code code
+    | Nothing => do let! id := parallel_thread_current_id; raw_windows_panic_code id
+    end;
+
+private def parallel_probe_check (phase : Nat) (condition : Bool) : Runtime Unit :=
+    if condition then parallel_probe_unit else parallel_probe_fail phase;
+
+private def parallel_probe_line (contents : String) : Runtime Unit :=
+    parallel_probe_write (prim_string_concat contents "\n");
+
+private def parallel_probe_nonzero (value : U32) : Bool :=
+    notb (u32_equal value (u32_sub value value));
+
+private def parallel_probe_input : String :=
+    prim_string_of_char_codes [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+
+private def parallel_probe_other : String := prim_string_of_char_codes [4, 0, 0, 0];
+
+private def parallel_probe_overflow : String :=
+    let maximum : Nat := sub (mul 16 16) 1 in
+    prim_string_of_char_codes [maximum, maximum, maximum, maximum, 1, 0, 0, 0];
+
+private def parallel_probe_totals (result : ParallelU32Result) (first_sum : Nat) (second_sum : Nat)
+    (report : Bool) : Runtime Unit :=
+    match result with
+    | Left _ => parallel_probe_fail 1
+    | Right totals => match totals with | MkPair first second =>
+        match first, second with | ParallelU32TotalOf first_value first_id, ParallelU32TotalOf second_value second_id =>
+          do let! current_id := parallel_thread_current_id;
+             parallel_probe_check 2 (andb (eq_nat (parallel_probe_u32_nat first_value) first_sum)
+               (eq_nat (parallel_probe_u32_nat second_value) second_sum));
+             parallel_probe_check 3 (notb (orb (u32_equal current_id first_id)
+               (orb (u32_equal current_id second_id) (u32_equal first_id second_id))));
+             if report then
+               let controller : String := prim_string_of_nat (parallel_probe_u32_nat current_id) in
+               let first_text : String := prim_string_of_nat (parallel_probe_u32_nat first_id) in
+               let second_text : String := prim_string_of_nat (parallel_probe_u32_nat second_id) in
+               let pair : String := prim_string_concat first_text (prim_string_concat " " second_text) in
+               parallel_probe_line (prim_string_concat "workers " (prim_string_concat controller (prim_string_concat " " pair)))
+             else parallel_probe_unit
+        end end
+    end;
+
+private def parallel_probe_expect_overflow (result : ParallelU32Result) : Runtime Unit :=
+    match result with
+    | Left error => if let ParallelU32Overflow worker := (error : ParallelU32Error) then
+        match worker with | ParallelU32First => parallel_probe_fail 4 | ParallelU32Second => parallel_probe_unit end
+      else parallel_probe_fail 4
+    | Right _ => parallel_probe_fail 4 end;
+
+private def parallel_probe_invalid (result : ParallelU32Result) (wanted : ParallelU32Worker) : Runtime Unit :=
+    match result with
+    | Left error => if let ParallelU32InvalidExtent worker := (error : ParallelU32Error) then
+        match (worker : ParallelU32Worker), wanted with
+        | ParallelU32First, ParallelU32First => parallel_probe_unit
+        | ParallelU32Second, ParallelU32Second => parallel_probe_unit
+        | ParallelU32First, ParallelU32Second => parallel_probe_fail 5
+        | ParallelU32Second, ParallelU32First => parallel_probe_fail 5 end
+      else parallel_probe_fail 5
+    | Right _ => parallel_probe_fail 5 end;
+
+private def parallel_probe_counts (cell : RawPtr U32) (one : USize) : Runtime (Pair U32 U32) :=
+    do let! self := windows_current_process;
+       let! checked := parallel_probe_handle_count self cell;
+       parallel_probe_check 6 (parallel_probe_nonzero checked);
+       let! handles := raw_load_u32 cell;
+       let! heaps := parallel_probe_heap_count (raw_size_to_u32 (usize_sub one one)) (raw_null U8);
+       parallel_probe_check 7 (andb (parallel_probe_nonzero handles) (parallel_probe_nonzero heaps));
+       runtime_pure (Pair U32 U32) (MkPair U32 U32 handles heaps);
+
+private def parallel_probe_same_counts (before : Pair U32 U32) (after : Pair U32 U32) : Bool :=
+    match (before : Pair U32 U32), (after : Pair U32 U32) with
+    | MkPair handles heaps, MkPair final_handles final_heaps =>
+      andb (u32_equal handles final_handles) (u32_equal heaps final_heaps) end;
+
+private def parallel_probe_repeat (source : String) : Nat -> Runtime Unit :=
+  fix repeat (remaining : Nat) : Runtime Unit :=
+    match remaining with
+    | Z => parallel_probe_unit
+    | S next => do let! failed := parallel_u32_sum_owned_windows source parallel_probe_overflow;
+                   parallel_probe_expect_overflow failed;
+                   let! recovered := parallel_u32_sum_owned_windows source parallel_probe_other;
+                   parallel_probe_totals recovered 6 4 False;
+                   repeat next
+    end;
+
+private def parallel_probe_cases (source : String) : Runtime Unit :=
+    do let! shared := parallel_u32_sum_shared_windows source (ParallelU32RangeOf 0 2) (ParallelU32RangeOf 4 2);
+       parallel_probe_totals shared 3 5 True;
+       let! owned := parallel_u32_sum_owned_windows source parallel_probe_other;
+       parallel_probe_totals owned 6 4 True;
+       let! empty := parallel_u32_sum_shared_windows "" (ParallelU32RangeOf 0 0) (ParallelU32RangeOf 0 0);
+       parallel_probe_totals empty 0 0 False;
+       let! lower_bound := parallel_u32_sum_shared_windows source (ParallelU32RangeOf 2 1) (ParallelU32RangeOf 4 1);
+       parallel_probe_invalid lower_bound ParallelU32First;
+       let! upper_bound := parallel_u32_sum_shared_windows source (ParallelU32RangeOf 0 3) (ParallelU32RangeOf 12 1);
+       parallel_probe_invalid upper_bound ParallelU32Second;
+       let! odd_bytes := parallel_u32_sum_owned_windows "odd" parallel_probe_other;
+       parallel_probe_invalid odd_bytes ParallelU32First;
+       parallel_probe_repeat source (mul 4 8);
+
+private def parallel_probe_launch_failure (source : String) : Runtime Unit :=
+    do let! failed := parallel_u32_sum_owned_windows source "";
+       (match (failed : ParallelU32Result) with
+       | Left error => if let ParallelU32LaunchFailed worker := (error : ParallelU32Error) then
+           match worker with | ParallelU32First => parallel_probe_fail 8 | ParallelU32Second => parallel_probe_unit end
+         else parallel_probe_fail 8
+       | Right _ => parallel_probe_fail 8 end);
+       let! recovered := parallel_u32_sum_owned_windows source parallel_probe_other;
+       parallel_probe_totals recovered 6 4 True;
+
+private def parallel_probe_run (mode : String) (one : USize) : Runtime Unit :=
+    do let! owner := raw_pages_allocate (raw_times_eight one) one;
+       let! owner_bits := raw_to_bits U8 owner;
+       parallel_probe_check 9 (notb (usize_equal owner_bits (usize_sub one one)));
+       let! cell := raw_cast U8 U32 owner;
+       let retained : String := prim_string_concat "parent root " mode;
+       let source : String := parallel_probe_input;
+       let! warm := parallel_u32_sum_owned_windows source parallel_probe_other;
+       parallel_probe_totals warm 6 4 False;
+       let! before := parallel_probe_counts cell one;
+       (if prim_string_eq mode "accept" then parallel_probe_cases source else parallel_probe_launch_failure source);
+       let! after := parallel_probe_counts cell one;
+       parallel_probe_check 10 (parallel_probe_same_counts before after);
+       parallel_probe_check 11 (prim_string_eq retained (prim_string_concat "parent root " mode));
+       let! released := raw_pages_release owner;
+       parallel_probe_check 12 released;
+       parallel_probe_line mode;
+
+def main : Runtime Unit :=
+    match usize_from_nat 1 with | Just one => parallel_probe_run "accept" one | Nothing => parallel_probe_fail 0 end;

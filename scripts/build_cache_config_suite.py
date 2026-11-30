@@ -300,12 +300,33 @@ def test_seal_parse() -> None:
     import ouro_seal
 
     ouro_seal.self_check()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "Ouro.seal"
+        header = 'seal 1\n\nprograms {\n  quick = "src/каталог name.ouro"\n'
+        path.write_text(header + '  report = "missing.ouro"\n}\n', encoding="utf-8")
+        assert ouro_seal.load_program_source(path, "quick") == path.parent / "src/каталог name.ouro"
+        try:
+            ouro_seal.load_program_source(path, "unknown")
+        except SystemExit as error:
+            assert "unknown program unknown" in str(error)
+        else:
+            raise AssertionError("unknown program accepted")
+        for invalid in ('true', '"file.txt"', '"/main.ouro"', '"I:/main.ouro"', '"src\\main.ouro"',
+                        '"src//main.ouro"', '"src/./main.ouro"', '"src/../main.ouro"', '"src/.ouro"',
+                        '"src/\tmain.ouro"', '"src/\x7fmain.ouro"'):
+            path.write_text(header + f"  report = {invalid}\n}}\n", encoding="utf-8")
+            try:
+                ouro_seal.load_program_source(path, "quick")
+            except SystemExit as error:
+                assert "programs.report requires a relative .ouro path" in str(error)
+            else:
+                raise AssertionError(f"invalid program path accepted: {invalid!r}")
 
 
 def test_host_stack_link_flags() -> None:
     for system, platform, expected in (
         ("nt", "win32", ["-Wl,--stack,2147483648"]),
-        ("posix", "darwin", ["-Wl,-stack_size,0x10000000"]),
+        ("posix", "darwin", ["-Wl,-stack_size,0x8000000"]),
         ("posix", "linux", []),
     ):
         with patch.object(build_driver.os, "name", system), patch.object(build_driver.sys, "platform", platform):
@@ -2048,8 +2069,7 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
     for label, worker, words, expected_jobs, expected_opt in (
             ("default-worker", True, [], 1, "O0"),
             ("six-worker", True, ["--jobs", "6", "--opt-level", "O1"], 6, "O1"),
-            ("default-suite", False, [], 1, "O0"),
-            ("public-suite", False, ["--jobs", "6", "--opt-level", "O1"], 6, "O1")):
+            ("public-suite", False, ["--jobs", "6", "--opt-level", "O1"], 1, "O1")):
         output = root / label
         command = [*common, "--out", str(output), *words, *(["--worker"] if worker else [])]
         with patch.object(host, "configure_native_stack"), \
@@ -3613,13 +3633,9 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
                            probe_timeout=30, config=None)
     before = {"inputs": {"compiler_sha256": host.sha256_file(compiler)}}
     captured = []
-    workers = min(2, host.build.bounded_jobs(6)) if host.sys.platform == "linux" else 1
 
     def text_run(command, **options):
         assert options["env"]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
-        assert options["timeout_s"] == 900 and options["memory_mb"] == 3072
-        assert command[command.index("--jobs") + 1] == str(workers)
-        assert pin.call_count == (1 if workers == 1 else 0)
         work = Path(command[command.index("--out") + 1])
         host.write_json_atomic(work / "build.json", {})
         (work / "backend.gen.c").write_bytes(b"synthetic generated input")
@@ -3627,7 +3643,6 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
 
     def byte_run(command, **options):
         captured.append(dict(options["env"]))
-        pin.assert_called_once()
         assert options["timeout_s"] == 30 and options["memory_mb"] == 3072
         assert options["cwd"] == root and host.os.environ["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
         return RunBytesResult("ok", 0, b"A\0\xff", b"", 0, 0, command)
@@ -3655,7 +3670,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
     hosted = ("OURO_TEST_CHECK", "OURO_TEST_BUILD", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER", "OURO_HOSTED_FMT")
     with patch.dict(host.os.environ, {"OURO_TOOLCHAIN_PROTOCOL": "parent value", "PATH": "parent path",
                                      **dict.fromkeys(hosted, "parent hosted command")}), \
-            patch.object(host, "pin_one_cpu", return_value=[0]) as pin, patch.object(host, "snapshot", return_value=before), \
+            patch.object(host, "pin_one_cpu", return_value=0), patch.object(host, "snapshot", return_value=before), \
             patch.object(host, "require_snapshot"), patch.object(host, "verify_artifacts"), \
             patch.object(host, "probe_cases", return_value=[]), patch.object(host, "run_limited", side_effect=text_run), \
             patch.object(host, "run_limited_bytes", side_effect=byte_run), \
@@ -3668,7 +3683,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
             patch.object(host.direct_async, "run_section", return_value={"status": "unavailable"}), \
             patch.object(host.direct_fs_replace, "run_native_section", return_value={"status": "unavailable"}), \
             patch.object(host.direct_fs_read, "run_native_section", return_value={"status": "unavailable"}):
-        assert host.run_suite(args, SimpleNamespace(values={"opt_level": "O1", "jobs": 6}), []) == 0
+        assert host.run_suite(args, SimpleNamespace(values={"opt_level": "O1"}), []) == 0
         assert fs_create.call_args.kwargs["parse_bytes"] is process.call_args.kwargs["parse_bytes"]
     assert captured[0]["OURO_TOOLCHAIN_PROTOCOL"] == "owned 雪" and captured[1]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
     assert {key: value for key, value in captured[0].items() if key != "OURO_TOOLCHAIN_PROTOCOL"} == {
@@ -4960,13 +4975,18 @@ def test_native_emit_phases(tmp: Path) -> None:
         units[1]: 'import "dependency.ouro";\ndef main : Nat := dependency;\n',
     }
     prior = b"previous backend\n"
-    emitted = b"int fixture_main(void){return 0;}\n"
-    packed = emitted + b"/* uniquified */\n"
+    emitted = ("/* Ω */\r\n"
+               "static ouro_v *ouro_f1_(void){return 0;}\r"
+               "static ouro_v *ouro_f1_(void){return 0;}\r\n").encode()
+    packed = ("/* Ω */\n"
+              "static ouro_v *ouro_f1_(void){return 0;}\n"
+              "static ouro_v *ouro_f1__d2(void){return 0;}\n").encode()
     hooked = packed + b"/* hooked */\n"
+    uniquify_source = native.packer.uniquify
     complete = [(name, state) for name in ("compiler", "uniquify", "hooks", "publish")
                 for state in ("start", "done")]
     for mode, event_count in (("success", 8), ("quiet", 0), ("compiler", 1),
-                              ("uniquify", 3), ("aliases", 5), ("hooks", 5)):
+                              ("encoding", 3), ("uniquify", 3), ("aliases", 5), ("hooks", 5)):
         work = tmp / ("native-emit-phases-" + mode)
         work.mkdir()
         source_root = work / "sources"
@@ -5000,23 +5020,19 @@ def test_native_emit_phases(tmp: Path) -> None:
             expected = hooked if name == "publish" and elapsed is not None else prior
             assert _generated.read_bytes() == expected, "phase callback preceded acceptance/publication"
 
-        def process(argv, *, _mode=mode, _work=work, _compiler_argv=compiler_argv, **options):
+        def process(argv, *, _mode=mode, _compiler_argv=compiler_argv, **options):
             assert options["cwd"] == native.ROOT
-            if "stdout" in options:
-                assert argv == _compiler_argv and options["check"] is False
-                assert options["env"]["OURO_EMIT_IO_SHIMS"] == "1"
-                options["stdout"].write(emitted)
-                if _mode == "compiler":
-                    options["stderr"].write(b"fixture compiler failure\n")
-                return subprocess.CompletedProcess(argv, 1 if _mode == "compiler" else 0)
-            assert argv[:3] == [sys.executable, str(native.ROOT / "scripts/pack_frontend.py"),
-                                "--uniquify-only"] and options["check"] is True
-            temporary = Path(argv[3])
-            assert temporary.parent == _work and temporary.read_bytes() == emitted
-            temporary.write_bytes(packed)
+            assert argv == _compiler_argv and options["check"] is False
+            assert options["env"]["OURO_EMIT_IO_SHIMS"] == "1"
+            options["stdout"].write(b"\xff\n" if _mode == "encoding" else emitted)
+            if _mode == "compiler":
+                options["stderr"].write(b"fixture compiler failure\n")
+            return subprocess.CompletedProcess(argv, 1 if _mode == "compiler" else 0)
+
+        def uniquify(text, *, _mode=mode):
             if _mode == "uniquify":
-                raise subprocess.CalledProcessError(2, argv)
-            return subprocess.CompletedProcess(argv, 0)
+                raise RuntimeError("fixture uniquify failure")
+            return uniquify_source(text)
 
         def hook(temporary, observed_units, *, source_text, _generated=generated, _mode=mode):
             assert observed_units == units and source_text == packed.decode()
@@ -5041,6 +5057,7 @@ def test_native_emit_phases(tmp: Path) -> None:
              patch.object(native, "current_native_scoped_aliases", side_effect=alias) as aliases, \
              patch.object(native.frontend, "ouro1_cmd", return_value=["fixture-compiler"]), \
              patch.object(native.subprocess, "run", side_effect=process) as commands, \
+             patch.object(native.packer, "uniquify", side_effect=uniquify) as pack, \
              patch.object(native, "hook_compile_checked_units", side_effect=hook) as hooks, \
              patch.object(native.os, "replace", wraps=native.os.replace) as publish, \
              redirect_stdout(stdout), redirect_stderr(stderr):
@@ -5049,33 +5066,36 @@ def test_native_emit_phases(tmp: Path) -> None:
                     native.emit(work / "compiler", units, 321, generated)
                 else:
                     native.emit(work / "compiler", units, 321, generated, phase_callback=phase, parse_bytes=parse_bytes)
-            except (RuntimeError, subprocess.CalledProcessError) as error:
+            except (RuntimeError, UnicodeDecodeError) as error:
                 if mode == "compiler":
                     assert isinstance(error, RuntimeError) and "emit failed rc=1" in str(error)
                     assert "fixture compiler failure" in str(error)
+                elif mode == "encoding":
+                    assert isinstance(error, UnicodeDecodeError)
                 elif mode == "uniquify":
-                    assert isinstance(error, subprocess.CalledProcessError) and error.returncode == 2
+                    assert isinstance(error, RuntimeError) and str(error) == "fixture uniquify failure"
                 elif mode == "aliases":
                     assert isinstance(error, RuntimeError) and str(error) == "fixture alias failure"
                 else:
                     assert mode == "hooks" and str(error) == "fixture hook failure"
             else:
                 assert mode in ("success", "quiet"), "failed emission stage was accepted"
-            assert commands.call_count == (1 if mode == "compiler" else 2)
-            if mode in ("compiler", "uniquify"):
+            commands.assert_called_once()
+            assert pack.call_count == (0 if mode in ("compiler", "encoding") else 1)
+            if mode in ("compiler", "encoding", "uniquify"):
                 assert source_reads == [], source_reads
                 aliases.assert_not_called()
             else:
                 assert source_reads == list(reversed(units)), source_reads
                 aliases.assert_called_once()
-            assert hooks.call_count == (0 if mode in ("compiler", "uniquify", "aliases") else 1)
+            assert hooks.call_count == (0 if mode in ("compiler", "encoding", "uniquify", "aliases") else 1)
             assert publish.call_count == (1 if mode in ("success", "quiet") else 0)
         assert events == complete[:event_count]
         assert stdout.getvalue() == stderr.getvalue() == "", "native emit lost its default-quiet contract"
         assert generated.read_bytes() == (hooked if mode in ("success", "quiet") else prior)
         assert not list(work.glob("emit.*.c")), "failed or published emission retained a temporary backend"
-        expected_opens = ["wb", "rb", "wb", "r", "wb"]
-        assert temporary_opens == expected_opens[:{"compiler": 1, "uniquify": 3, "aliases": 4}.get(mode, 5)]
+        expected_opens = ["wb", "r", "wb"]
+        assert temporary_opens == expected_opens[:{"compiler": 1, "encoding": 2, "uniquify": 2, "aliases": 2}.get(mode, 3)]
 
 
 def test_windows_quality_manifest_protocol(tmp: Path) -> None:
@@ -5565,6 +5585,7 @@ def test_runtime_io_host_selection(tmp: Path) -> None:
         '        fputs("capture-err", stderr);\n'
         '        return 0;\n'
         '    }\n'
+        '    if (argc == 2 && strcmp(argv[1], "--invalid-u32") == 0) return 70;\n'
         '    if (argc != 1) return 1;\n'
         '    puts("OURO_IO_SELFTEST: PASS");\n'
         '    return 0;\n'

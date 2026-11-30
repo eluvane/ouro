@@ -9,7 +9,8 @@ import "../compiler/native/diagnostics.ouro",
   "../compiler/native/mir_model.ouro",
   "../compiler/pipeline_abi.ouro",
   "../compiler/checked_program.ouro",
-  "../std/process.ouro";
+  "../std/process.ouro",
+  "native_build_programs.ouro";
 
 def native_build_usage : String :=
     "usage: ouro-native-build ROOT.ouro OUT.exe [UNIT.ouro ...]";
@@ -111,20 +112,36 @@ def coil_check_output (fuel : Nat) (artifact : Maybe String)
         end
     end;
 
+private def coil_check_file (source : String) (fuel : Nat) (artifact : Maybe String) : IO Unit :=
+    match! native_build_check_source source fuel with
+    | Left error => coil_build_fail error
+    | Right program => coil_check_output fuel artifact program
+    end;
+
+private def coil_build (request : NativeBuildRequest) : IO Unit :=
+    match! native_build_compile_checked request with
+    | Left error => coil_build_fail error
+    | Right _ => println (native_build_request_out request)
+    end;
+
+private def coil_with_program (name : String) (action : String -> IO Unit) : IO Unit :=
+    match! native_build_resolve_program name with
+    | Left error => coil_fail(1, native_build_program_error_message error)
+    | Right source => action source
+    end;
+
 def coil_execute (command : NativeCliCommand) : IO Unit :=
     match command with
     | NativeCliDoctor => native_build_doctor
-    | NativeCliCheck source fuel artifact =>
-        match! native_build_check_source source fuel with
-        | Left error => coil_build_fail error
-        | Right program => coil_check_output fuel artifact program
-        end
-    | NativeCliBuild request =>
-        match! native_build_compile_checked request with
-        | Left error => coil_build_fail error
-        | Right _ => println (native_build_request_out request)
-        end
+    | NativeCliCheck source fuel artifact => coil_check_file source fuel artifact
+    | NativeCliBuild request => coil_build request
     | NativeCliRun request arguments => coil_run request arguments
+    | NativeCliProgramCheck name fuel artifact => coil_with_program name
+        (fun (source : String) => coil_check_file source fuel artifact)
+    | NativeCliProgramBuild name output => coil_with_program name
+        (fun (source : String) => coil_build (native_build_positional_request source output))
+    | NativeCliProgramRun name output arguments => coil_with_program name
+        (fun (source : String) => coil_run (native_build_positional_request source output) arguments)
     end;
 
 def coil_dispatch_words (words : List String) : IO Unit :=

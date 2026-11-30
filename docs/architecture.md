@@ -138,6 +138,15 @@ a garbage-collected native heap.
 encoding, and PE32+ writing. Ouro modules under `runtime/` and
 `runtime/platform/` provide the raw and managed runtime.
 
+After validation, the backend can reuse a dominating comparison when the
+same operands reach a repeated branch without modification. It can also
+replace a checked scalar self-tail call with a loop backedge. Changed MIR
+passes the same validation as its input. Register reuse is local to the
+block and materializes required values before leaving the sequence.
+The dense U32 sum selector consumes complete SSE2 groups and retains the
+scalar loop for the tail and for unrecognized shapes.
+[Execution contracts](rfc/0005-performance-execution-contracts.md)
+
 ### Windows heap and liveness
 
 The managed heap uses exact, non-moving mark-and-sweep collection with typed
@@ -201,16 +210,35 @@ The registered `Nat` representation stores variable-length unsigned limbs;
 successor, predecessor, machine-word conversions, and decimal rendering retain
 values beyond 64 bits. Native addition with either operand zero and subtraction
 of zero reuse the unchanged immutable operand after validating both inputs.
+The managed lowerer recognizes the closed binary encoding of checked `Nat`
+literals from 256 through the maximum `U64`. It emits one packed `Nat` value.
+A different term, a wider literal, or an exhausted recognition budget uses
+ordinary lowering. [Binary literal lowering](../compiler/native/lower_binary_nat.ouro)
 Machine-word arithmetic keeps its separate width and overflow contracts.
 Exact checked Nat addition, subtraction, equality, and comparison bodies can
-select operations over complete limb values. Other bodies keep ordinary
-lowering. Display names do not authorize this specialization.
-Exact checked multiplication, division and remainder bodies also have bounded
-machine-word execution paths. Multiplication requires two U32 operands and
-returns the full U64 product. Division and remainder require U64 operands.
-Zero divisors and values outside those ranges execute the original checked
-source body. Recognition includes the exact addition, subtraction, comparison
-and Boolean dependencies used by that body.
+select operations over complete limb values. Selection is independent of
+display names.
+Multiplication has a bounded machine-word path when the checked body and its
+addition dependency match their Core templates. If both operands fit in `U32`,
+the path returns the full `U64` product as a `Nat`. Exact repeated-subtraction
+quotient and remainder bodies and dependencies can select unsigned `U64`
+division when both operands fit and the divisor is nonzero. Every guard miss
+uses the original checked body. The `std/natx.ouro` division projections use
+ordinary managed lowering.
+
+A saturated call to a checked function with two to four `U32` parameters
+can use a scalar worker when the body stays within the bounded wrapping
+add/sub grammar. It can expand saturated calls to eligible checked definitions,
+including definitions from imports. One node budget covers the caller and
+the expanded bodies. The call bridges the existing boxed arguments and result.
+The worker introduces no intermediate managed allocations. Other callers
+use ordinary managed application. [U32 workers](../compiler/native/managed_u32_worker.ouro)
+
+The Win64 selector can keep a comparison in flags for the next branch and
+an indexed word in a volatile register for the next add or XOR. Selection
+requires exactly one read of the temporary in the function and leaves the
+existing frame, unwind information and GC root placement in force.
+[Win64 instruction selection](../compiler/native/codegen.ouro)
 
 Strings store an explicit byte length, preserving NUL and
 non-UTF-8 bytes through access, slicing, search, replacement, splitting, and
@@ -262,6 +290,13 @@ working directory, and standard handles. It uses an explicit inheritance list;
 capture uses temporary files, with wait, direct-child cancellation, and close
 operations that retain ownership when closing fails.
 
+`process_run_pair_inherited` accepts two `CommandSpec` values and a finite
+positive timeout in milliseconds. It starts both in Windows jobs before
+joining, and returns typed setup, timeout or wait errors, or the two exit
+codes in submission order. Both processes inherit the caller's standard
+streams, current directory and environment. The OS determines stream
+interleaving. [Windows process pairs](../runtime/platform/windows_parallel.ouro)
+
 Native fixtures exercise these operations through the Windows loader,
 including collector reclamation across calls and loops. Coverage remains
 narrower than the general compiler and toolchain surface. Native compiler
@@ -287,6 +322,53 @@ The proposed resource and memory rules have their own acceptance criteria.
 [Systems proposal](design.md#proposed-systems-foundation) ·
 [Decision record](rfc/README.md#systems-design-decisions)
 
+### Checked buffer plans
+
+`systems_buffer_check` validates a closed `SystemsBufferPlan` for one dense
+`U8` or `U32` buffer. The plan has at most 1,024 operations and 65,536 bytes
+of storage. It starts with owner zero. Operations use consecutive fresh
+bindings for moves, loans and deferred writes. Shared loans close in reverse
+order. An exclusive loan suspends its owner. A read requires a live permission
+and an initialized index. Writes can extend the initialized prefix by one
+element. A deferred write consumes the owner and can run once to restore it
+under a fresh binding.
+
+`systems_buffer_run_windows` checks the plan, allocates one raw buffer, and
+interprets the checked offsets. It returns scalar reads in order or a typed
+failure. Normal exit, explicit drop and a raised error release the same
+allocation. An OS release failure is terminal. Owners and loans are local to
+the plan. [Checked plan](../compiler/systems/buffer_core.ouro) ·
+[Win64 executor](../runtime/systems_buffer.ouro)
+
+### Structured buffer programs
+
+`systems_check` converts a list of `SysOp` operations to a checked `Sys`
+program. `SysWithBuffer` introduces a scoped U8 or U32 buffer. Buffers may
+coexist, and `SysWithLoan` gives a named shared or exclusive permission for
+the body of that loan. Moves and deferred one-shot actions consume their
+owners. Scalar reads and writes enforce bounds, width, initialization and
+the current permission. Names are assigned consecutively from zero.
+
+Each `systems_run_windows` call realizes new allocations. Normal scope
+exit, explicit drop, and recoverable failure release the applicable
+allocations. Scope exit releases owners held by unrun one-shot actions.
+Error cleanup releases live reservations newest first. The limits are 1,024 operations,
+including deferred accesses, and 65,536 bytes of simultaneously live buffer
+payload. The result can contain scalar reads or a typed error.
+[Checked `Sys`](../compiler/systems/checked.ouro) ·
+[Win64 executor](../runtime/systems_buffer.ouro)
+
+### Windows parallel U32 reduction
+
+`parallel_u32_sum_owned_windows` gives each of two workers a private copy of
+its dense little-endian input. `parallel_u32_sum_shared_windows` lets both
+workers read ranges of one immutable snapshot. Each worker computes a checked
+U32 sum and reports overflow. Each worker has a private descriptor and heap.
+Both workers signal readiness before the start event releases them. The caller
+joins every started worker before releasing raw storage. Results contain scalar
+totals and thread IDs. Setup and worker failures return typed errors after cleanup.
+[Parallel reduction](../runtime/platform/windows_parallel_reduce.ouro)
+
 ### Checked identities
 
 The declaration checker resolves an `intrinsic` by registry key, checks its
@@ -310,19 +392,40 @@ action construction can allocate, so the backend derives safepoints from MIR.
 
 ### Machine words
 
+`runtime/binary64.ouro` provides `binary64_add` over two `U64` encodings on
+managed Win64. It uses nearest-even rounding and gradual underflow. A NaN
+input or opposite infinities produce `0x7ff8000000000000`. Exact cancellation
+produces positive zero. Two negative zeros produce negative zero. The
+operation uses integer word bindings and the existing `U64` ABI.
+[Binary64 addition](../runtime/binary64.ouro)
+
+`win64-binary64` is an explicit foreign calling convention. It transfers
+one through four `U64` bit carriers through XMM0 through XMM3 and returns
+a bit carrier from XMM0. The checker requires `Runtime U64` as the result
+type. Floating-point rounding and exceptional results of a foreign call
+are determined by the callee.
+[Extern syntax](syntax.md#experimental-native-declarations)
+
 The `PrimitiveTypeOnly` keys `ouro.u8`, `ouro.u32`, `ouro.u64`, `ouro.i32`, and
 `ouro.usize` select 8, 32, 64, 32, and 64 bits in the current x86-64 slice. Only
 `I32` is signed. `W` below is one of these registered types, and `w` is its
 registry spelling. Source numeric literals produce mathematical `Nat` values.
 [Shared vocabulary](../runtime/native_types.ouro) ·
+[Checked machine arithmetic](../runtime/checked_words.ouro) ·
 [Signature templates](../compiler/primitive_registry_base.ouro) ·
 [Number syntax](syntax.md#numbers-and-strings)
 
+After MIR validation, x64 shifts with a literal count use a width-masked
+immediate count. A masked count of zero needs no shift instruction. Dynamic
+counts still use the count register. The signed right shift for `I32` and
+the unsigned shifts retain their existing result normalization.
+[x64 instruction selection](../compiler/native/codegen_ops.ouro)
+
 | Registry key and checked signature | Result and failure | Lowering and MIR |
 | --- | --- | --- |
-| `ouro.w.add.wrap`, `sub.wrap`, `mul.wrap`, `and`, `or`, `xor` use `W -> W -> W`. `shl`, `shr` use `W -> U32 -> W`. `eq`, `lt` use `W -> W -> Bool`. | Wrapping arithmetic keeps the low bits. Shifts mask their count by the width minus one. Right shift and less-than use signed semantics for `I32`. These keys have `PrimitiveNoGc` metadata. | `lower_binary` emits `MirBinaryOp` or `MirCompare`. Managed `managed_word_operation` unboxes inputs and represents the result as a managed value. The x64 encoder selects operand width, shift kind, and comparison condition. [Scalar lowering](../compiler/native/lower_ops.ouro) · [Managed words](../compiler/native/managed_word.ouro) · [x64 emission](../compiler/native/codegen_ops.ouro) |
-| `ouro.w.add.checked`, `sub.checked`, `mul.checked`, `div.checked`, `rem.checked` use `W -> W -> Maybe W`. | The registry checks the `Maybe` role and assigns `PrimitiveMayGc`. The checked contract calls for `Nothing` on overflow, a zero divisor, or `I32` minimum divided by `-1`. | Managed Windows implements checked `USize` addition with `MirBinaryOp MirAdd`, an unsigned comparison, and a `MirBranch` to build the registered `Maybe`. The remaining managed identities and all scalar checked arithmetic keys return `LowerUnsupportedPrimitive`. MIR `MirDiv` and `MirRem` have separate x64 trap guards. [Managed words](../compiler/native/managed_word.ouro) · [Scalar lowering](../compiler/native/lower_ops.ouro) · [Division trap cases](../tests/native_mir_tests.ouro) |
-| `ouro.convert.src.dst.narrow.wrap`, `zext`, `sext`, `reinterpret` use `Src -> Dst`. `ouro.convert.src.dst.checked` uses `Src -> Maybe Dst`. | The registry checks widths and signedness for truncation, extension, and equal-width reinterpretation. Checked conversions between distinct word types have `PrimitiveMayGc` metadata. The other modes have `PrimitiveNoGc` metadata. | `lower_conversion` emits `MirConvert` for unchecked modes. Managed Windows also implements checked `USize -> Maybe U32` with the `U32` upper bound and a branch to the registered `Maybe`. Remaining managed checked conversions and all scalar checked word conversions return `LowerUnsupportedPrimitive`. [Conversion rules](../compiler/primitive_contracts.ouro) · [Scalar lowering](../compiler/native/lower_ops.ouro) · [Managed words](../compiler/native/managed_word.ouro) |
+| `ouro.w.add.wrap`, `sub.wrap`, `mul.wrap`, `and`, `or`, `xor` use `W -> W -> W`. `shl`, `shr` use `W -> U32 -> W`. `eq`, `lt` use `W -> W -> Bool`. | Wrapping arithmetic keeps the low bits. Shifts mask their count by the width minus one. Right shift and less-than use signed semantics for `I32`. These keys have `PrimitiveNoGc` metadata. | Scalar lowering folds canonical bits for these keys and emits `MirBinaryOp` or `MirCompare` for dynamic operands. Managed lowering unboxes inputs and boxes the result. The C host also implements `U32` wrapping addition and subtraction. [Scalar lowering](../compiler/native/lower_ops.ouro) · [Managed words](../compiler/native/managed_word.ouro) · [C host runtime](../runtime/ouro_io.c) |
+| `ouro.w.add.checked`, `sub.checked`, `mul.checked`, `div.checked`, `rem.checked` use `W -> W -> Maybe W`. | The registry checks the `Maybe` role and assigns `PrimitiveMayGc`. The checked contract calls for `Nothing` on overflow, a zero divisor, or `I32` minimum divided by `-1`. | Managed Windows implements all five operations for the listed widths. It checks division and remainder before executing them. Multiplication widens narrower operands and checks the round trip. For 64-bit operands it checks the quotient bound before multiplying when the right operand exceeds one. The scalar path reports `LowerUnsupportedPrimitive` for these checked arithmetic keys. [Managed words](../compiler/native/managed_word.ouro) · [Scalar lowering](../compiler/native/lower_ops.ouro) · [Division trap cases](../tests/native_mir_tests.ouro) |
+| `ouro.convert.src.dst.narrow.wrap`, `zext`, `sext`, `reinterpret` use `Src -> Dst`. `ouro.convert.src.dst.checked` uses `Src -> Maybe Dst`. | The registry checks widths and signedness for truncation, extension, and equal-width reinterpretation. Checked conversions between distinct word types have `PrimitiveMayGc` metadata. The other modes have `PrimitiveNoGc` metadata. | Scalar `lower_conversion` folds canonical integer literals for unchecked modes and emits `MirConvert` for dynamic operands. Managed Windows also implements checked `USize -> Maybe U32` with the `U32` upper bound and a branch to the registered `Maybe`. Remaining managed checked conversions and all scalar checked word conversions return `LowerUnsupportedPrimitive`. [Conversion rules](../compiler/primitive_contracts.ouro) · [Scalar lowering](../compiler/native/lower_ops.ouro) · [Managed words](../compiler/native/managed_word.ouro) |
 | `ouro.w.from_nat.checked` uses `Nat -> Maybe W`. `ouro.w.to_nat.bits` uses `W -> Nat`. | Out-of-range `Nat` gives `Nothing`. Conversion back interprets `I32` as unsigned bits. Both keys have `PrimitiveMayGc` metadata. | `lower_from_nat` reduces a bounded constant `Nat` for local `Maybe` elimination with a typed `MirBits` payload. The scalar path supports only this constant conversion. Managed Windows supports both keys for dynamic values, using guards and a branch for `Maybe` and preserving all word bits on return to `Nat`. [Scalar constants](../compiler/native/lower_constants.ouro) · [Managed words](../compiler/native/managed_word.ouro) · [Managed `Nat`](../compiler/native/managed_nat.ouro) |
 
 ### Raw pointers, calls, and actions
@@ -355,8 +458,39 @@ Raw add, cast, bit conversion, load, and store have metadata
 `raw_buffer_range` checks that the range fits the supplied capacity. For a
 nonempty range, it rejects a null base or an address calculation that wraps.
 The caller owns the allocation and supplies its true capacity.
+`raw_buffer_write_u32` and `raw_buffer_read_u32` validate all four bytes and
+the alignment of the effective address before accessing memory. The read
+also validates its output address before it loads or stores. Its output
+may alias the source when it is a live, writable `U32`. A rejected access
+performs no load or store.
 [Raw buffer helpers](../runtime/raw_buffer.ouro) ·
 [Primitive effects](../compiler/primitive_contracts.ouro)
+
+In a scalar `Runtime.loop`, an immediate lambda is lowered in place. A
+named first-order callback goes through saturated direct-call lowering with
+the current loop state as its argument. Scalar `Runtime.bind` can also
+use a checked named continuation. It calls the continuation after the
+deferred action, with the action result as its argument.
+[Scalar loops](../compiler/native/lower_loop.ouro) ·
+[Scalar operations](../compiler/native/lower_ops.ouro) ·
+[Loop fixtures](../tests/native_lower_loop_fixtures.ouro)
+
+The Windows read-only views use existing immutable `String` byte storage.
+The constructor checks the represented length, byte start and element count.
+A nonempty `U32` view also requires a four-byte-aligned offset within the
+source. A nonempty view retains its source. Reads require an in-range element
+index and return `Maybe`. The view module defines the `String` byte format.
+`U32` reads decode little-endian bytes through the existing byte accessor.
+[Immutable views](../runtime/immutable_views.ouro)
+
+`immutable_u32_view_sum` sums the words modulo 2^32. It returns zero for an
+empty view. The sum primitive checks the actual backing String length, start,
+alignment and count before reading. The Windows loop loads one `U32` from the
+retained owner per iteration and keeps the offset and sum in scalar MIR locals.
+It has one loop condition. Boxing takes place after the loop. The C host uses
+explicit-length little-endian decoding with the same checked range contract.
+[Native sum lowering](../compiler/native/managed_string_sum.ouro) ·
+[Validation](research/optimization_contracts.md#measure-the-u32-sum)
 
 ### Layout and managed roots
 

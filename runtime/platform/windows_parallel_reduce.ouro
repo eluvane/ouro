@@ -1,0 +1,333 @@
+import "windows_thread_worker.ouro",
+  "windows_file.ouro",
+  "windows_heap.ouro",
+  "windows_process_base.ouro",
+  "../../std/natx.ouro",
+  "../../std/string_prims.ouro";
+
+private intrinsic parallel_u32_size_to_nat : USize -> Nat := "ouro.usize.to_nat.bits";
+
+private extern parallel_u32_protect : RawPtr U8 -> USize -> U32 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "VirtualProtect" "nogc";
+
+inductive ParallelU32Worker : Type :=
+  | ParallelU32First : ParallelU32Worker
+  | ParallelU32Second : ParallelU32Worker;
+
+inductive ParallelU32Error : Type :=
+  | ParallelU32InvalidExtent : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32HeapFailed : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32AllocationFailed : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32CopyFailed : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32SnapshotFailed : ParallelU32Error
+  | ParallelU32ProtectionFailed : ParallelU32Error
+  | ParallelU32EventFailed : Maybe ParallelU32Worker -> ParallelU32Error
+  | ParallelU32LaunchFailed : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32ReadyFailed : ParallelU32Worker -> U32 -> ParallelU32Error
+  | ParallelU32ExitQueryFailed : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32Overflow : ParallelU32Worker -> ParallelU32Error
+  | ParallelU32WorkerFailed : ParallelU32Worker -> U32 -> ParallelU32Error
+  | ParallelU32InvalidThreadIds : ParallelU32Error
+  | ParallelU32ConstantsFailed : ParallelU32Error;
+
+-- The fields are the sum and the Win64 thread ID.
+inductive ParallelU32Total : Type :=
+  | ParallelU32TotalOf : U32 -> U32 -> ParallelU32Total;
+
+def ParallelU32Totals : Type := Pair ParallelU32Total ParallelU32Total;
+def ParallelU32Result : Type := Either ParallelU32Error ParallelU32Totals;
+
+-- The fields are a byte offset and a count of 32-bit words.
+inductive ParallelU32Range : Type :=
+  | ParallelU32RangeOf : Nat -> Nat -> ParallelU32Range;
+
+private inductive ParallelU32Input : Type :=
+  | ParallelU32Transfer : String -> USize -> ParallelU32Input
+  | ParallelU32Share : RawPtr U8 -> USize -> ParallelU32Input;
+
+private def parallel_u32_error (error : ParallelU32Error) : Runtime ParallelU32Result :=
+    runtime_pure ParallelU32Result (Left ParallelU32Error ParallelU32Totals error);
+
+private def parallel_u32_zero (status : U32) : Bool := u32_equal status (u32_sub status status);
+
+private def parallel_u32_null (pointer : RawPtr U8) : Runtime Bool :=
+    do let! bits := raw_to_bits U8 pointer;
+       runtime_pure Bool (usize_equal bits (usize_sub bits bits));
+
+private def parallel_u32_require (success : Bool) (phase : Nat) (one : USize) : Runtime Unit :=
+    if success then runtime_pure Unit MkUnit
+    else match u32_from_nat (add (mul 8 10) phase) with
+      | Just failure => raw_windows_panic_code failure
+      | Nothing => raw_windows_panic_code (raw_size_to_u32 one)
+    end;
+
+private def parallel_u32_close (owned_handle : RawPtr U8) (one : USize) : Runtime Unit :=
+    runtime_bind U32 Unit (raw_windows_file_close owned_handle)
+      (fun (status : U32) => parallel_u32_require (parallel_u32_zero status) 2 one);
+
+private def parallel_u32_with_event (worker : Maybe ParallelU32Worker) (one : USize)
+    (body : RawPtr U8 -> Runtime ParallelU32Result) : Runtime ParallelU32Result :=
+    do let! event := parallel_thread_event one;
+       let! missing := parallel_u32_null event;
+       if missing then parallel_u32_error (ParallelU32EventFailed worker)
+       else do let! result := body event;
+               parallel_u32_close event one;
+               runtime_pure ParallelU32Result result;
+
+private def parallel_u32_with_heap (worker : ParallelU32Worker) (input : ParallelU32Input) (one : USize)
+    (body : RawPtr U8 -> Runtime ParallelU32Result) : Runtime ParallelU32Result :=
+    let header : USize := parallel_thread_descriptor_bytes one in
+    let payload : USize := match input with
+      | ParallelU32Transfer _ bytes => bytes
+      | ParallelU32Share _ _ => usize_sub one one
+      end in
+    let capacity : USize := usize_add header payload in
+    if usize_less capacity payload then parallel_u32_error (ParallelU32InvalidExtent worker)
+    else do let! heap := raw_heap_create one;
+            let! missing := parallel_u32_null heap;
+            if missing then parallel_u32_error (ParallelU32HeapFailed worker)
+            else do let! descriptor := raw_heap_allocate heap capacity;
+                    let! empty := parallel_u32_null descriptor;
+                    let! result := (if empty then parallel_u32_error (ParallelU32AllocationFailed worker)
+                      else do let! computed := body descriptor;
+                              let! freed := raw_heap_release heap descriptor;
+                              parallel_u32_require freed 3 one;
+                              runtime_pure ParallelU32Result computed);
+                    let! destroyed := raw_heap_destroy heap;
+                    parallel_u32_require destroyed 4 one;
+                    runtime_pure ParallelU32Result result;
+
+private def parallel_u32_copy_step (source : String) (target : RawPtr U8) (bytes : USize)
+    (one : USize) (offset : USize) : Runtime USize :=
+    match u8_from_nat (prim_string_byte_at source (parallel_u32_size_to_nat offset)) with
+    | Nothing => runtime_pure USize (usize_add bytes one)
+    | Just value => do let! cell := raw_add U8 target offset;
+                       raw_store_u8 cell value;
+                       runtime_pure USize (usize_add offset one)
+    end;
+
+private def parallel_u32_copy (source : String) (target : RawPtr U8) (bytes : USize)
+    (one : USize) (more : U8) : Runtime Bool :=
+    do let! copied := runtime_loop USize (usize_sub one one)
+         (fun (offset : USize) => runtime_pure U8 (if usize_less offset bytes then more else u8_sub more more))
+         (parallel_u32_copy_step source target bytes one);
+       runtime_pure Bool (usize_equal copied bytes);
+
+private def parallel_u32_describe (descriptor : RawPtr U8) (source : RawPtr U8) (bytes : USize)
+    (ready : RawPtr U8) (hold : RawPtr U8) (one : USize) : Runtime Bool :=
+    do let! ready_bits := raw_to_bits U8 ready;
+       let! hold_bits := raw_to_bits U8 hold;
+       let! source_bits := raw_to_bits U8 source;
+       raw_store_size_at descriptor (usize_sub one one) ready_bits;
+       raw_store_size_at descriptor (parallel_thread_hold_offset one) hold_bits;
+       raw_store_size_at descriptor (parallel_thread_data_offset one) source_bits;
+       raw_store_size_at descriptor (parallel_thread_length_offset one) bytes;
+       runtime_pure Bool True;
+
+private def parallel_u32_stage (input : ParallelU32Input) (descriptor : RawPtr U8)
+    (ready : RawPtr U8) (hold : RawPtr U8) (one : USize) (more : U8) : Runtime Bool :=
+    match input with
+    | ParallelU32Share data bytes => parallel_u32_describe descriptor data bytes ready hold one
+    | ParallelU32Transfer source bytes =>
+        do let! target := raw_add U8 descriptor (parallel_thread_descriptor_bytes one);
+           let! copied := parallel_u32_copy source target bytes one more;
+           if copied then parallel_u32_describe descriptor target bytes ready hold one
+           else runtime_pure Bool False
+    end;
+
+private def parallel_u32_unblock (hold : RawPtr U8) (one : USize) : Runtime Unit :=
+    do let! released := parallel_thread_set_event hold;
+       parallel_u32_require (raw_bool_not (parallel_u32_zero released)) 5 one;
+
+private def parallel_u32_join (thread : RawPtr U8) (one : USize) : Runtime Unit :=
+    do let! status := windows_wait_process thread (parallel_thread_infinite one);
+       parallel_u32_require (parallel_u32_zero status) 6 one;
+
+private def parallel_u32_ready (first : RawPtr U8) (second : RawPtr U8) (timeout : U32)
+    : Runtime (Maybe ParallelU32Error) :=
+    do let! first_status := windows_wait_process first timeout;
+       if parallel_u32_zero first_status then
+         do let! second_status := windows_wait_process second timeout;
+            runtime_pure (Maybe ParallelU32Error) (if parallel_u32_zero second_status then Nothing ParallelU32Error
+                else Just ParallelU32Error (ParallelU32ReadyFailed ParallelU32Second second_status))
+       else runtime_pure (Maybe ParallelU32Error) (Just ParallelU32Error (ParallelU32ReadyFailed ParallelU32First first_status));
+
+private def parallel_u32_read_one (worker : ParallelU32Worker) (thread : RawPtr U8) (descriptor : RawPtr U8)
+    (one : USize) : Runtime (Either ParallelU32Error ParallelU32Total) :=
+    let failure : ParallelU32Error -> Either ParallelU32Error ParallelU32Total := Left ParallelU32Error ParallelU32Total in
+    do let! slot := raw_add U8 descriptor (parallel_thread_exit_offset one);
+       let! cell := raw_cast U8 U32 slot;
+       let! queried := parallel_thread_exit_code thread cell;
+       if parallel_u32_zero queried then
+         runtime_pure (Either ParallelU32Error ParallelU32Total) (failure (ParallelU32ExitQueryFailed worker))
+       else do let! status := raw_load_u32 cell;
+               if parallel_u32_zero status then
+                 do let! sum := raw_load_word_at descriptor (parallel_thread_total_offset one);
+                    let! id := raw_load_word_at descriptor (parallel_thread_id_offset one);
+                    runtime_pure (Either ParallelU32Error ParallelU32Total)
+                      (Right ParallelU32Error ParallelU32Total (ParallelU32TotalOf sum id))
+               else runtime_pure (Either ParallelU32Error ParallelU32Total)
+                 (failure (if u32_equal status (raw_size_to_u32 one) then ParallelU32Overflow worker
+                   else ParallelU32WorkerFailed worker status));
+
+private def parallel_u32_read_both (first_thread : RawPtr U8) (second_thread : RawPtr U8)
+    (first_descriptor : RawPtr U8) (second_descriptor : RawPtr U8) (one : USize) : Runtime ParallelU32Result :=
+    match! parallel_u32_read_one ParallelU32First first_thread first_descriptor one with
+       | Left error => parallel_u32_error error
+       | Right first => match! parallel_u32_read_one ParallelU32Second second_thread second_descriptor one with
+         | Left error => parallel_u32_error error
+         | Right second => match first, second with | ParallelU32TotalOf _ first_id, ParallelU32TotalOf _ second_id =>
+               if orb (parallel_u32_zero first_id) (orb (parallel_u32_zero second_id) (u32_equal first_id second_id)) then
+                 parallel_u32_error ParallelU32InvalidThreadIds
+               else runtime_pure ParallelU32Result (Right ParallelU32Error ParallelU32Totals
+                  (MkPair ParallelU32Total ParallelU32Total first second))
+           end
+         end
+       end;
+
+private def parallel_u32_complete (first_thread : RawPtr U8) (second_thread : RawPtr U8)
+    (first_ready : RawPtr U8) (second_ready : RawPtr U8) (hold : RawPtr U8)
+    (first_descriptor : RawPtr U8) (second_descriptor : RawPtr U8) (one : USize) (timeout : U32)
+    : Runtime ParallelU32Result :=
+    -- Both workers announce readiness before the common event releases them.
+    -- Release and join even if startup fails. A failed join cannot return.
+    do let! readiness := parallel_u32_ready first_ready second_ready timeout;
+       parallel_u32_unblock hold one;
+       parallel_u32_join first_thread one;
+       parallel_u32_join second_thread one;
+       let! result := match readiness with
+         | Just error => parallel_u32_error error
+         | Nothing => parallel_u32_read_both first_thread second_thread first_descriptor second_descriptor one
+         end;
+       parallel_u32_close second_thread one;
+       parallel_u32_close first_thread one;
+       runtime_pure ParallelU32Result result;
+
+private def parallel_u32_launch_both (first_descriptor : RawPtr U8) (second_descriptor : RawPtr U8)
+    (first_ready : RawPtr U8) (second_ready : RawPtr U8) (hold : RawPtr U8) (one : USize) (timeout : U32)
+    : Runtime ParallelU32Result :=
+    do let! first := parallel_thread_launch first_descriptor;
+       let! failed := parallel_u32_null first;
+       if failed then parallel_u32_error (ParallelU32LaunchFailed ParallelU32First)
+       else do let! second := parallel_thread_launch second_descriptor;
+               let! failed_second := parallel_u32_null second;
+               if failed_second then
+                 do parallel_u32_unblock hold one;
+                    parallel_u32_join first one;
+                    parallel_u32_close first one;
+                    parallel_u32_error (ParallelU32LaunchFailed ParallelU32Second)
+               else parallel_u32_complete first second first_ready second_ready hold first_descriptor second_descriptor one timeout;
+
+private def parallel_u32_stage_both (first : ParallelU32Input) (second : ParallelU32Input)
+    (first_descriptor : RawPtr U8) (second_descriptor : RawPtr U8) (hold : RawPtr U8)
+    (one : USize) (more : U8) (timeout : U32) : Runtime ParallelU32Result :=
+    parallel_u32_with_event (Just ParallelU32Worker ParallelU32First) one (fun (first_ready : RawPtr U8) =>
+      parallel_u32_with_event (Just ParallelU32Worker ParallelU32Second) one (fun (second_ready : RawPtr U8) =>
+        do let! staged_first := parallel_u32_stage first first_descriptor first_ready hold one more;
+           if staged_first then
+             do let! staged_second := parallel_u32_stage second second_descriptor second_ready hold one more;
+                if staged_second then
+                  parallel_u32_launch_both first_descriptor second_descriptor first_ready second_ready hold one timeout
+                else parallel_u32_error (ParallelU32CopyFailed ParallelU32Second)
+           else parallel_u32_error (ParallelU32CopyFailed ParallelU32First)));
+
+private def parallel_u32_freeze (snapshot : Maybe (Pair (RawPtr U8) USize))
+    (scratch : RawPtr U8) (one : USize) : Runtime Bool :=
+    match snapshot with
+    | Nothing => runtime_pure Bool True
+    | Just pair => match pair with | MkPair source bytes =>
+        -- The old protection slot stays writable outside the shared pages.
+        do let! output := raw_add U8 scratch (parallel_thread_exit_offset one);
+           let! cell := raw_cast U8 U32 output;
+           let! protected := parallel_u32_protect source bytes (raw_size_to_u32 (usize_add one one)) cell;
+           runtime_pure Bool (raw_bool_not (parallel_u32_zero protected))
+      end
+    end;
+
+private def parallel_u32_run (first : ParallelU32Input) (second : ParallelU32Input)
+    (snapshot : Maybe (Pair (RawPtr U8) USize)) (one : USize) (more : U8) (timeout : U32) : Runtime ParallelU32Result :=
+    parallel_u32_with_heap ParallelU32First first one (fun (first_descriptor : RawPtr U8) =>
+      parallel_u32_with_heap ParallelU32Second second one (fun (second_descriptor : RawPtr U8) =>
+        do let! frozen := parallel_u32_freeze snapshot first_descriptor one;
+           if frozen then parallel_u32_with_event (Nothing ParallelU32Worker) one (fun (hold : RawPtr U8) =>
+             parallel_u32_stage_both first second first_descriptor second_descriptor hold one more timeout)
+           else parallel_u32_error ParallelU32ProtectionFailed));
+
+private def parallel_u32_whole (source : String) : Maybe USize :=
+    let bytes : Nat := prim_string_length source in
+    if eq_nat (mod_nat bytes 4) 0 then usize_from_nat bytes else Nothing USize;
+
+private def parallel_u32_with_constants (body : USize -> U8 -> U32 -> Runtime ParallelU32Result)
+    : Runtime ParallelU32Result :=
+    match usize_from_nat 1, u8_from_nat 1 with
+    | Just one, Just more => match u32_from_nat (mul 5 (mul 10 (mul 10 10))) with
+      | Just timeout => body one more timeout
+      | Nothing => parallel_u32_error ParallelU32ConstantsFailed end
+    | Just _, Nothing => parallel_u32_error ParallelU32ConstantsFailed
+    | Nothing, Just _ => parallel_u32_error ParallelU32ConstantsFailed
+    | Nothing, Nothing => parallel_u32_error ParallelU32ConstantsFailed
+    end;
+
+-- Each worker owns its copy from launch through join. The caller retains both
+-- immutable Strings, and results preserve input order.
+def parallel_u32_sum_owned_windows (first : String) (second : String) : Runtime ParallelU32Result :=
+    match parallel_u32_whole first, parallel_u32_whole second with
+    | Nothing, Nothing => parallel_u32_error (ParallelU32InvalidExtent ParallelU32First)
+    | Nothing, Just _ => parallel_u32_error (ParallelU32InvalidExtent ParallelU32First)
+    | Just _, Nothing => parallel_u32_error (ParallelU32InvalidExtent ParallelU32Second)
+    | Just first_bytes, Just second_bytes =>
+        parallel_u32_with_constants (fun (one : USize) (more : U8) (timeout : U32) =>
+          parallel_u32_run (ParallelU32Transfer first first_bytes)
+            (ParallelU32Transfer second second_bytes) (Nothing (Pair (RawPtr U8) USize)) one more timeout
+        )
+    end;
+
+private def parallel_u32_shared_extent (source_bytes : Nat) (range : ParallelU32Range)
+    : Maybe (Pair USize USize) :=
+    match range with | ParallelU32RangeOf start words =>
+      if andb (eq_nat (mod_nat start 4) 0) (leb_nat start source_bytes) then
+        if leb_nat words (div_nat (sub source_bytes start) 4) then
+          match usize_from_nat start, usize_from_nat (mul words 4) with
+          | Just offset, Just bytes => Just (Pair USize USize) (MkPair USize USize offset bytes)
+          | Just _, Nothing => Nothing (Pair USize USize)
+          | Nothing, Just _ => Nothing (Pair USize USize)
+          | Nothing, Nothing => Nothing (Pair USize USize)
+          end
+        else Nothing (Pair USize USize)
+      else Nothing (Pair USize USize) end;
+
+private def parallel_u32_shared_run (source : String) (bytes : USize)
+    (first : Pair USize USize) (second : Pair USize USize) (one : USize) (more : U8) (timeout : U32)
+    : Runtime ParallelU32Result :=
+    let capacity : USize := if usize_equal bytes (usize_sub one one) then one else bytes in
+    do let! snapshot := raw_pages_allocate capacity (raw_times_eight one);
+       let! missing := parallel_u32_null snapshot;
+       if missing then parallel_u32_error ParallelU32SnapshotFailed
+       else do let! copied := parallel_u32_copy source snapshot bytes one more;
+               let! result := (if copied then match first, second with
+                 | MkPair first_start first_bytes, MkPair second_start second_bytes =>
+                     do let! first_base := raw_add U8 snapshot first_start;
+                        let! second_base := raw_add U8 snapshot second_start;
+                        parallel_u32_run (ParallelU32Share first_base first_bytes) (ParallelU32Share second_base second_bytes)
+                          (Just (Pair (RawPtr U8) USize) (MkPair (RawPtr U8) USize snapshot capacity)) one more timeout
+                 end else parallel_u32_error ParallelU32SnapshotFailed);
+               let! released := raw_pages_release snapshot;
+               parallel_u32_require released 7 one;
+               runtime_pure ParallelU32Result result;
+
+-- The two aligned ranges may overlap. Workers read the same frozen snapshot
+-- until both joins complete. Empty ranges perform no reads.
+def parallel_u32_sum_shared_windows (source : String) (first : ParallelU32Range)
+    (second : ParallelU32Range) : Runtime ParallelU32Result :=
+    let size : Nat := prim_string_length source in
+    match parallel_u32_shared_extent size first, parallel_u32_shared_extent size second with
+    | Nothing, Nothing => parallel_u32_error (ParallelU32InvalidExtent ParallelU32First)
+    | Nothing, Just _ => parallel_u32_error (ParallelU32InvalidExtent ParallelU32First)
+    | Just _, Nothing => parallel_u32_error (ParallelU32InvalidExtent ParallelU32Second)
+    | Just first_extent, Just second_extent =>
+        match usize_from_nat size with
+        | Just bytes => parallel_u32_with_constants (fun (one : USize) (more : U8) (timeout : U32) =>
+            parallel_u32_shared_run source bytes first_extent second_extent one more timeout)
+        | Nothing => parallel_u32_error ParallelU32SnapshotFailed
+        end
+    end;

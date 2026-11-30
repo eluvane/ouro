@@ -1400,7 +1400,7 @@ def hook_lower_ctor_lookup(text: str, module: str, *, installed: bool = False,
     replacement = match.group().replace(f"{cache}={raw};",
                                        f"{cache}=ouro_wrap_lower_ctor_lookup({raw});", 1)
     return replace_spans(text, [(match.start(), match.end(), replacement),
-                                 (include.end(), include.end(), _LOWER_CTOR_LOOKUP_DECL)])
+                                (include.end(), include.end(), _LOWER_CTOR_LOOKUP_DECL)])
 
 
 def replace_spans(src: str, replacements: list[tuple[int, int, str]]) -> str:

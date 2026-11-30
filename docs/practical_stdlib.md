@@ -201,7 +201,8 @@ returns `Sha256StreamByteLimitExceeded` with the attempted total. Invalid
 state shape returns `Sha256StreamInvalidState`; use
 `sha256_stream_error_code` or `sha256_stream_error_message` to report it.
 
-Only each 64-byte block and the bounded final padding become byte lists.
+Update reads complete 64-byte blocks directly from the input strings and packs
+16 big-endian words per block. Finalization builds a bounded byte list for padding.
 This API does not read files or bound the caller's chunk allocation, cumulative
 allocations or runtime heap. Existing `sha256` and `hmac_sha256` retain their
 whole-input APIs.

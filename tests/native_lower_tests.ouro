@@ -593,12 +593,259 @@ def lower_test_range_role_forged_bound : Bool :=
         lower_test_rejected CheckedProgram 2 (lower_recheck_program lower_fixture_fuel forged)
     end;
 
+private def lower_test_literal_bytes (typ : MirType) (value : MirValue) (bytes : List Nat) : Bool :=
+    match value with
+    | MirUse _ => False
+    | MirBits actual bits => andb (mir_type_equal actual typ)
+        (match x64_word64_bytes bits with | Left _ => False | Right encoded => pe_bytes_equal encoded bytes end) end;
+
 def lower_test_nat_bytes (word : PrimitiveWord) (value : LowerNatValue) (bytes : List Nat) : Bool :=
-    match lower_nat_word word value with | Nothing => False | Just result => match result with
-      | MirUse _ => False | MirBits typ bits => andb (mir_type_equal(typ, lower_word word))
-          (match x64_word64_bytes bits with | Left _ => False | Right actual => pe_bytes_equal actual bytes end) end end;
+    match lower_nat_word word value with | Nothing => False
+    | Just result => lower_test_literal_bytes (lower_word word) result bytes end;
 
 def lower_test_max_byte : Nat := sub(mul 16 16, 1);
+
+private def lower_test_source_main (source : String) (test : CheckedProgram -> MirFunction -> Bool) : Bool :=
+    match native_lower_source lower_fixture_fuel mir_default_limits lower_fixture_main
+        (prim_string_to_char_codes source) with
+    | Left _ => False
+    | Right lowered => let (NativeLoweredOf checked _ mir) := lowered in
+      let (MirProgramDef functions _ _ _) := mir in
+      lower_test_named checked "main" (fun (id : Nat) => match mir_find_function id functions with
+        | Nothing => False
+        | Just function => test checked function end) end;
+
+private def lower_test_folded_source (source : String) (bytes : List Nat)
+    (test : CheckedProgram -> List MirLocal -> List MirInstruction -> Bool) : Bool :=
+    lower_test_source_main source (fun (checked : CheckedProgram) (function : MirFunction) =>
+      let (MirFunctionDef _ _ _ locals _ _ blocks) := function in
+      match blocks with | Nil => False | Cons block rest =>
+        let (MirBlockDef _ instructions terminator) := block in
+        andb (nullb MirBlock rest)
+          (andb (test checked locals instructions)
+            (if let MirReturn value := (terminator : MirTerminator) then
+               match value with | Nothing => False
+               | Just literal => lower_test_literal_bytes MirU32 literal bytes end
+             else False)) end);
+
+private def lower_test_empty_fold (_ : CheckedProgram) (locals : List MirLocal)
+    (instructions : List MirInstruction) : Bool :=
+    andb (nullb MirLocal locals) (nullb MirInstruction instructions);
+
+private def lower_test_retained_fold_call (checked : CheckedProgram) (locals : List MirLocal)
+    (instructions : List MirInstruction) : Bool :=
+    lower_test_named checked "identity" (fun (id : Nat) =>
+      match instructions with | Nil => False | Cons instruction rest =>
+        andb (andb (eq_nat (length MirLocal locals) 1) (nullb MirInstruction rest))
+          (if let MirCall _ _ target _ := (instruction : MirInstruction) then
+             if let MirDirect callee := (target : MirCallTarget) then eq_nat callee id else False
+           else False) end);
+
+private def lower_test_calls_in_order (checked : CheckedProgram) : List MirInstruction -> List String -> Bool :=
+  fix scan (instructions : List MirInstruction) (names : List String) : Bool :=
+    match instructions with
+    | Nil => nullb String names
+    | Cons instruction rest =>
+      if let MirCall _ _ target _ := (instruction : MirInstruction) then
+        match target with
+        | MirIndirect _ _ => False
+        | MirDirect callee => match names with
+          | Nil => False
+          | Cons name remaining =>
+            andb (lower_test_named checked name (fun (id : Nat) => eq_nat id callee)) (scan rest remaining) end end
+      else scan rest names end;
+
+private def lower_test_named_bind_calls : Bool :=
+    lower_test_source_main lower_fixture_named_bind (fun (checked : CheckedProgram) (function : MirFunction) =>
+      let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+      match blocks with | Nil => False | Cons block rest =>
+        let (MirBlockDef _ instructions _) := block in
+        andb (nullb MirBlock rest)
+          (lower_test_calls_in_order checked instructions
+            ["pid", "set_error", "get_error", "increment", "continue_named", "increment", "continue_named", "get_error"]) end);
+
+private def lower_test_convert_local (sig : CheckEnvironment) (source : PrimitiveWord) (dest : PrimitiveWord)
+    (operation : PrimitiveConversion) (bits : X64Word64) : Either NativeLowerError LowerResult :=
+    let fuel : Nat := lower_fixture_fuel in
+    lower_bind LowerType LowerResult (lower_word_type fuel sig source) (fun (argument : LowerType) =>
+      lower_bind LowerType LowerResult (lower_word_type fuel sig dest) (fun (result : LowerType) =>
+        let bindings : List LowerBinding :=
+          [LowerScalarBinding argument (Just MirValue (MirBits (lower_word source) bits))] in
+        lower_conversion fuel (lower_expression sig ([] : List LowerContract) fuel) sig bindings
+          source dest operation ([CRel 0] : List CoreTerm) result (lower_empty_state 0)));
+
+private def lower_test_folded_value (typ : MirType) (bytes : List Nat)
+    (result : Either NativeLowerError LowerResult) : Bool :=
+    match result with
+    | Left _ => False
+    | Right lowered => let (LowerResultOf _ value state) := lowered in
+      let (LowerStateOf _ locals instructions _) := state in
+      andb (andb (nullb MirLocal locals) (nullb MirInstruction instructions))
+        (match value with | Nothing => False
+         | Just literal => lower_test_literal_bytes typ literal bytes end) end;
+
+private def lower_test_convert_bits (sig : CheckEnvironment) (source : PrimitiveWord) (dest : PrimitiveWord)
+    (operation : PrimitiveConversion) (bits : X64Word64) (bytes : List Nat) : Bool :=
+    lower_test_folded_value (lower_word dest) bytes (lower_test_convert_local sig source dest operation bits);
+
+private def lower_test_conversion_boundaries : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let high : Nat := lower_test_max_byte in
+      let max_word : X64Word32 := X64Bytes32 high high high high in
+      let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+      all Bool (fun (passed : Bool) => passed) ([
+        lower_test_convert_bits sig PrimitiveWordU64 PrimitiveWordU32 PrimitiveNarrowWrap
+          (X64Words64 max_word (X64Bytes32 1 2 3 4)) [high, high, high, high, 0, 0, 0, 0],
+        lower_test_convert_bits sig PrimitiveWordU32 PrimitiveWordU64 PrimitiveZeroExtend
+          (X64Words64 max_word zero) [high, high, high, high, 0, 0, 0, 0],
+        lower_test_convert_bits sig PrimitiveWordI32 PrimitiveWordU64 PrimitiveSignExtend
+          (X64Words64 (X64Bytes32 0 0 0 128) zero) [0, 0, 0, 128, high, high, high, high],
+        lower_test_convert_bits sig PrimitiveWordI32 PrimitiveWordUSize PrimitiveSignExtend
+          (X64Words64 (X64Bytes32 high high high 127) zero) [high, high, high, 127, 0, 0, 0, 0],
+        lower_test_convert_bits sig PrimitiveWordU64 PrimitiveWordUSize PrimitiveReinterpret
+          (X64Words64 zero max_word) [0, 0, 0, 0, high, high, high, high]] : List Bool));
+
+private def lower_test_conversion_invalid_literal : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let invalid : X64Word64 := X64Words64(X64Bytes32 42 0 0 0, X64Bytes32 1 0 0 0) in
+      match lower_test_convert_local sig PrimitiveWordU32 PrimitiveWordU8 PrimitiveNarrowWrap invalid with
+      | Left _ => False
+      | Right lowered => let (LowerResultOf _ _ state) := lowered in
+        let (LowerStateOf _ _ instructions _) := state in
+        match instructions with | Nil => False | Cons instruction rest =>
+          andb (nullb MirInstruction rest)
+            (if let MirConvert _ _ value := (instruction : MirInstruction) then
+               match mir_type_of_value ([] : List MirLocal) value with
+               | Right _ => False
+               | Left error => if let MirInvalidLiteral := (error : MirError) then True else False end
+             else False) end end);
+
+private def lower_test_binary_values (sig : CheckEnvironment) (word : PrimitiveWord) (operation : PrimitiveWordOp)
+    (result : Either NativeLowerError LowerType) (left : MirValue) (right : MirValue)
+    : Either NativeLowerError LowerResult :=
+    let operands : List MirValue := [left, right] in
+    let step : LowerStep := fun (_ : List LowerBinding) (term : CoreTerm) (typ : LowerType) (state : LowerState) =>
+      if let CRel index := (term : CoreTerm) then match compiler_nth MirValue operands index with
+        | Nothing => Left NativeLowerError LowerResult (LowerInvalidCall index)
+        | Just value => Right NativeLowerError LowerResult (LowerResultOf typ (Just MirValue value) state) end
+      else Left NativeLowerError LowerResult (LowerInvalidCall 0) in
+    lower_bind LowerType LowerResult result (fun (expected : LowerType) =>
+      lower_binary lower_fixture_fuel step sig ([] : List LowerBinding) word operation
+        ([CRel 0, CRel 1] : List CoreTerm) expected (lower_empty_state 0));
+
+private def lower_test_word_fold (sig : CheckEnvironment) (word : PrimitiveWord) (operation : PrimitiveWordOp)
+    (left : X64Word64) (right : MirValue) (bytes : List Nat) : Bool :=
+    let typ : MirType := lower_word word in
+    lower_test_folded_value typ bytes (lower_test_binary_values sig word operation
+      (lower_word_type lower_fixture_fuel sig word) (MirBits typ left) right);
+
+private def lower_test_compare_fold (sig : CheckEnvironment) (word : PrimitiveWord) (operation : PrimitiveWordOp)
+    (left : X64Word64) (right : X64Word64) (expected : Nat) : Bool :=
+    let typ : MirType := lower_word word in
+    lower_test_folded_value MirU8 [expected, 0, 0, 0, 0, 0, 0, 0]
+      (lower_test_binary_values sig word operation (lower_boolean_type lower_fixture_fuel sig)
+        (MirBits typ left) (MirBits typ right));
+
+private def lower_test_word_arithmetic_boundaries : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let high : Nat := lower_test_max_byte in
+      let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+      let one : X64Word64 := X64Words64 (X64Bytes32 1 0 0 0) zero in
+      all Bool (fun (passed : Bool) => passed) ([
+        lower_test_word_fold sig PrimitiveWordU8 PrimitiveAddWrap
+          (X64Words64 (X64Bytes32 high 0 0 0) zero) (MirBits MirU8 one) [0, 0, 0, 0, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordI32 PrimitiveAddWrap
+          (X64Words64 (X64Bytes32 high high high 127) zero) (MirBits MirI32 one) [0, 0, 0, 128, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordU64 PrimitiveAddWrap
+          (X64Words64 (X64Bytes32 high high high high) zero) (MirBits MirU64 one) [0, 0, 0, 0, 1, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordUSize PrimitiveSubWrap lower_zero (MirBits MirUSize one)
+          [high, high, high, high, high, high, high, high]] : List Bool));
+
+private def lower_test_word_multiply_boundaries : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let high : Nat := lower_test_max_byte in
+      let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+      let max_chunk : X64Word32 := X64Bytes32 high high high high in
+      let max_byte : X64Word64 := X64Words64 (X64Bytes32 high 0 0 0) zero in
+      let max_size : X64Word64 := X64Words64 max_chunk max_chunk in
+      let two : X64Word64 := X64Words64 (X64Bytes32 2 0 0 0) zero in
+      all Bool (fun (passed : Bool) => passed) ([
+        lower_test_word_fold sig PrimitiveWordU8 PrimitiveMulWrap max_byte (MirBits MirU8 max_byte) [1, 0, 0, 0, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordI32 PrimitiveMulWrap
+          (X64Words64 (X64Bytes32 0 0 0 128) zero) (MirBits MirI32 (X64Words64 max_chunk zero)) [0, 0, 0, 128, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordU64 PrimitiveMulWrap (X64Words64 max_chunk zero) (MirBits MirU64 two)
+          [254, high, high, high, 1, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordUSize PrimitiveMulWrap max_size (MirBits MirUSize max_size)
+          [1, 0, 0, 0, 0, 0, 0, 0]] : List Bool));
+
+private def lower_test_word_logic_boundaries : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+      let left : X64Word64 := X64Words64 (X64Bytes32 170 15 0 128) (X64Bytes32 1 2 3 4) in
+      let right : MirValue := MirBits MirU64 (X64Words64 (X64Bytes32 85 60 7 128) (X64Bytes32 0 2 4 4)) in
+      let signed_min : X64Word64 := X64Words64 (X64Bytes32 0 0 0 128) zero in
+      all Bool (fun (passed : Bool) => passed) ([
+        lower_test_word_fold sig PrimitiveWordU64 PrimitiveBitAnd left right [0, 12, 0, 128, 0, 2, 0, 4],
+        lower_test_word_fold sig PrimitiveWordU64 PrimitiveBitOr left right [255, 63, 7, 128, 1, 2, 7, 4],
+        lower_test_word_fold sig PrimitiveWordU64 PrimitiveBitXor left right [255, 51, 7, 0, 1, 0, 7, 0],
+        lower_test_compare_fold sig PrimitiveWordU64 PrimitiveWordEqual left left 1,
+        lower_test_compare_fold sig PrimitiveWordU64 PrimitiveWordEqual left lower_zero 0,
+        lower_test_compare_fold sig PrimitiveWordU64 PrimitiveWordLess
+          (X64Words64 (X64Bytes32 255 255 255 255) zero) (X64Words64 zero (X64Bytes32 1 0 0 0)) 1,
+        lower_test_compare_fold sig PrimitiveWordU32 PrimitiveWordLess signed_min lower_zero 0,
+        lower_test_compare_fold sig PrimitiveWordI32 PrimitiveWordLess signed_min lower_zero 1,
+        lower_test_compare_fold sig PrimitiveWordI32 PrimitiveWordLess lower_zero signed_min 0,
+        lower_test_compare_fold sig PrimitiveWordI32 PrimitiveWordLess signed_min
+          (X64Words64 (X64Bytes32 255 255 255 255) zero) 1] : List Bool));
+
+private def lower_test_word_shift_boundaries : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let zero : X64Word32 := X64Bytes32 0 0 0 0 in
+      let nine : MirValue := MirBits MirU32 (X64Words64 (X64Bytes32 9 1 2 3) zero) in
+      let high_bit : X64Word64 := X64Words64 (X64Bytes32 0 0 0 128) zero in
+      all Bool (fun (passed : Bool) => passed) ([
+        lower_test_word_fold sig PrimitiveWordU8 PrimitiveShiftLeft (X64Words64 (X64Bytes32 1 0 0 0) zero)
+          nine [2, 0, 0, 0, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordI32 PrimitiveShiftRight high_bit nine [0, 0, 192, 255, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordU32 PrimitiveShiftRight high_bit nine [0, 0, 64, 0, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordU32 PrimitiveShiftRight high_bit
+          (MirBits MirU32 (X64Words64 (X64Bytes32 32 1 2 3) zero)) [0, 0, 0, 128, 0, 0, 0, 0],
+        lower_test_word_fold sig PrimitiveWordU64 PrimitiveShiftLeft high_bit nine [0, 0, 0, 0, 0, 1, 0, 0],
+        lower_test_word_fold sig PrimitiveWordUSize PrimitiveShiftRight
+          (X64Words64 zero (X64Bytes32 0 0 0 128)) nine [0, 0, 0, 0, 0, 0, 64, 0]] : List Bool));
+
+private def lower_test_binary_rejection (reject : MirError -> Bool)
+    (result : Either NativeLowerError LowerResult) : Bool :=
+    match result with
+    | Left _ => False
+    | Right lowered => let (LowerResultOf _ _ state) := lowered in
+      let (LowerStateOf _ locals instructions _) := state in
+      match instructions with | Nil => False | Cons instruction rest =>
+        andb (nullb MirInstruction rest)
+          (if let MirBinaryOp id operation left right := (instruction : MirInstruction) then
+             match mir_check_binary locals id operation left right with
+             | Right _ => False
+             | Left error => reject error end
+           else False) end end;
+
+private def lower_test_binary_invalid_operands : Bool :=
+    lower_test_constant_program (fun (program : CheckedProgram) =>
+      let sig : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+      let result : Either NativeLowerError LowerType := lower_word_type lower_fixture_fuel sig PrimitiveWordU8 in
+      let zero : MirValue := MirBits MirU8 lower_zero in
+      let malformed : MirValue := MirBits MirU8 (X64Words64 (X64Bytes32 42 1 0 0) (X64Bytes32 0 0 0 0)) in
+      andb (lower_test_binary_rejection
+        (fun (error : MirError) => if let MirInvalidLiteral := (error : MirError) then True else False)
+        (lower_test_binary_values sig PrimitiveWordU8 PrimitiveBitAnd result zero malformed))
+        (lower_test_binary_rejection
+          (fun (error : MirError) => if let MirTypeMismatch id := (error : MirError) then eq_nat id 0 else False)
+          (lower_test_binary_values sig PrimitiveWordU8 PrimitiveShiftLeft result zero zero)));
 
 def lower_test_nat_carry : Bool :=
     let largest : LowerNatValue := LowerNatBits(X64Words64(X64Bytes32 lower_test_max_byte lower_test_max_byte lower_test_max_byte lower_test_max_byte, X64Bytes32 lower_test_max_byte lower_test_max_byte lower_test_max_byte lower_test_max_byte), False) in
@@ -623,6 +870,20 @@ def lower_constant_tests : List LowerTest :=
      LowerTestOf("from_nat GC metadata remains MayGc", fun (_ : Unit) => lower_test_constant_metadata False),
      LowerTestOf("from_nat execution metadata remains pure", fun (_ : Unit) => lower_test_constant_metadata True),
      LowerTestOf("Nat constant fuel exhaustion remains an error", fun (_ : Unit) => lower_test_nat_fuel),
+     LowerTestOf("Scalar conversions fold across a local binding", fun (_ : Unit) =>
+       lower_test_folded_source lower_constant_conversions [42, 0, 0, 0, 0, 0, 0, 0] lower_test_empty_fold),
+     LowerTestOf("Scalar conversion literals preserve width and signed bits", fun (_ : Unit) => lower_test_conversion_boundaries),
+     LowerTestOf("Scalar conversion retains a malformed operand for MIR checking", fun (_ : Unit) => lower_test_conversion_invalid_literal),
+     LowerTestOf("Scalar word arithmetic folds across local bindings", fun (_ : Unit) =>
+       lower_test_folded_source lower_constant_arithmetic [130, 0, 0, 0, 0, 0, 0, 0] lower_test_empty_fold),
+     LowerTestOf("Scalar word folding retains calls emitted by operands", fun (_ : Unit) =>
+       lower_test_folded_source lower_constant_arithmetic_call [84, 0, 0, 0, 0, 0, 0, 0] lower_test_retained_fold_call),
+     LowerTestOf("Scalar word arithmetic folds with modular carries and borrows", fun (_ : Unit) => lower_test_word_arithmetic_boundaries),
+     LowerTestOf("Scalar word multiplication folds with modular carries", fun (_ : Unit) => lower_test_word_multiply_boundaries),
+     LowerTestOf("Scalar word bitwise operations and comparisons use the word representation", fun (_ : Unit) => lower_test_word_logic_boundaries),
+     LowerTestOf("Scalar word shifts fold with width masking and signed extension", fun (_ : Unit) => lower_test_word_shift_boundaries),
+     LowerTestOf("Scalar word folding preserves MIR operand diagnostics", fun (_ : Unit) => lower_test_binary_invalid_operands),
+     LowerTestOf("Named Runtime bind keeps deferred actions and their call order", fun (_ : Unit) => lower_test_named_bind_calls),
      LowerTestOf "U8 maximum retains all payload bits" (fun (_ : Unit) => lower_test_nat_bytes PrimitiveWordU8
        (LowerNatBits(X64Words64(X64Bytes32 lower_test_max_byte 0 0 0, X64Bytes32 0 0 0 0), False)) ([lower_test_max_byte, 0, 0, 0, 0, 0, 0, 0] : List Nat)),
      LowerTestOf "U8 one above maximum produces Nothing" (fun (_ : Unit) => notb (lower_nat_fits PrimitiveWordU8

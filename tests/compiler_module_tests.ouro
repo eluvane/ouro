@@ -77,6 +77,15 @@ def module_universe_batch (level : Nat) : Bool :=
             else False))
     end;
 
+private def module_constructor_failure (typ : CoreTerm) (expected : CheckFailure -> Bool) : Bool :=
+    let declaration : IndDecl := MkIndDecl 80 [] [] 0
+      [MkCtor 81 (CPi(CSort 0, CInd 80)), MkCtor 82 typ] in
+    match module_exact [FInd declaration] with
+    | DeclarationsOk _ => False
+    | DeclarationsErr name phase failure =>
+        andb (eqNat name 80) (andb (eqNat (compiler_test_phase_nat phase) 3) (expected failure))
+    end;
+
 def module_laws : List ModuleLaw :=
     [ MkModuleLaw("empty module succeeds", module_ok(0, module_exact []))
     , MkModuleLaw "ordered definitions retain the complete environment"
@@ -132,6 +141,22 @@ def module_laws : List ModuleLaw :=
     , MkModuleLaw("universe batch rejects later member at level 0", module_universe_batch 0)
     , MkModuleLaw("universe batch rejects later member at level 1", module_universe_batch 1)
     , MkModuleLaw("universe batch rejects later member at level 2", module_universe_batch 2)
+    , MkModuleLaw "earlier constructor sort can exceed the universe ceiling"
+        (module_constructor_failure (CInd 80) (fun (failure : CheckFailure) =>
+          if let CheckTypeFailure fault := (failure : CheckFailure) then
+            if let CheckUniverseBound := (fault : CheckTypeFault) then True else False
+          else False))
+    , MkModuleLaw "later constructor type error precedes the universe ceiling"
+        (module_constructor_failure (CConst 77) (fun (failure : CheckFailure) =>
+          if let CheckMalformedCore fault := (failure : CheckFailure) then
+            if let CheckUnboundGlobal missing := (fault : CheckCoreFault) then eqNat missing 77 else False
+          else False))
+    , MkModuleLaw "constructor positivity precedes the universe ceiling"
+        (module_constructor_failure (CPi(CPi(CInd 80, CInd 80), CInd 80))
+          (fun (failure : CheckFailure) =>
+            if let CheckTypeFailure fault := (failure : CheckFailure) then
+              if let CheckNonPositive := (fault : CheckTypeFault) then True else False
+            else False))
     , MkModuleLaw "universe batch accepts both members within the ceiling"
         (module_ok(2, module_exact [module_universe_item 60 1 0, module_universe_item 80 1 0]))
     ];

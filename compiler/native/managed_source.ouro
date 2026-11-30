@@ -23,6 +23,7 @@ import "managed_terms.ouro",
   "managed_heap_observer.ouro",
   "managed_fs_kind.ouro",
   "managed_fs_mutations.ouro",
+  "managed_parallel_u32.ouro",
   "lower_types.ouro",
   "pe_model.ouro";
 
@@ -39,7 +40,9 @@ def managed_validate_parts (limits : MirLimits) (parts : ManagedProgramParts)
     match parts with | ManagedProgramOf checked contracts mir =>
       match mir_annotate_calls limits mir with
       | Left error => Left NativeLowerError NativeLoweredProgram (LowerMirFailure error)
-      | Right annotated => Right NativeLowerError NativeLoweredProgram (NativeLoweredOf checked contracts annotated) end end;
+      | Right annotated => lower_map Unit NativeLoweredProgram
+          (fun (_ : Unit) => NativeLoweredOf checked contracts annotated)
+          (managed_parallel_u32_validate limits checked annotated) end end;
 
 def managed_core_globals : Nat -> CoreTerm -> Either NativeLowerError (List Nat) :=
   fix references (fuel : Nat) (term : CoreTerm) : Either NativeLowerError (List Nat) :=
@@ -139,12 +142,13 @@ def managed_raw_contracts (compiler : ManagedCompiler) (fuel : Nat) : Either Nat
         lower_bind (List Nat) (List LowerContract) (managed_process_roots compiler fuel) (fun (processes : List Nat) =>
         lower_bind (List Nat) (List LowerContract) (managed_http_roots compiler fuel) (fun (http : List Nat) =>
         lower_bind (List Nat) (List LowerContract) (managed_heap_observer_roots compiler fuel) (fun (heap_observer : List Nat) =>
+        lower_bind (List Nat) (List LowerContract) (managed_parallel_u32_roots compiler fuel) (fun (parallel : List Nat) =>
         lower_bind (List Nat) (List LowerContract)
           (managed_raw_reachable_indexed (managed_compiler_environment compiler) fuel fuel
-            (append Nat http (append Nat processes (append Nat temporary
+            (append Nat (append Nat parallel http) (append Nat processes (append Nat temporary
               (append(Nat, append Nat realpaths directories, append(Nat, append Nat copies renames, append Nat mutations (append Nat kinds (append Nat files (append Nat stdin (append Nat startup (append Nat clock (append Nat stdio (append(Nat, [allocator, collector, release, exit] : List Nat, append Nat (managed_extern_ids entries) heap_observer)))))))))))))) ([] : List Nat))
           (fun (ids : List Nat) => lower_collect_contracts_indexed (managed_compiler_environment compiler) fuel
-            (managed_raw_entries (reverse Entry entries) ids))))))))))))))))) end;
+            (managed_raw_entries (reverse Entry entries) ids)))))))))))))))))) end;
 
 -- Runtime Unit is the ordinary effectful program entry. It exits with zero
 -- after the action and heap cleanup; the existing U32 entries retain their code.

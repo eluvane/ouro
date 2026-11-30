@@ -4,18 +4,22 @@
 
 -- @entry analyze_perf
 
-import "../../compiler/source_text.ouro",
+import "../../compiler/source_name_index.ouro",
+  "../../compiler/source_text.ouro",
   "../../std/data.ouro",
   "../../std/listx.ouro",
   "../../std/natx.ouro",
-  "ast.ouro";
+  "ast.ouro",
+  "perf_work.ouro",
+  "perf_path.ouro",
+  "perf_tail.ouro";
 
--- length, Z, S, comparison heads, append heads, conversion heads, strict
+-- length, Z, S, comparison heads, append heads, conversion arities, strict
 -- boolean operators, constructors the unit declares; a missing name is Z or
 -- absent from its list.
 inductive PerfIds : Type :=
-  | MkPerfIds : Nat -> Nat -> Nat -> List Nat -> List Nat -> List Nat -> List Nat
-      -> List Nat -> PerfIds;
+  | MkPerfIds : Nat -> Nat -> Nat -> List Nat -> List Nat -> List (Pair Nat Nat)
+      -> List Nat -> List Nat -> PerfIds;
 
 def perf_length (i : PerfIds) : Nat :=
     match i with | MkPerfIds n _ _ _ _ _ _ _ => n end;
@@ -32,7 +36,7 @@ def perf_compares (i : PerfIds) : List Nat :=
 def perf_appends (i : PerfIds) : List Nat :=
     match i with | MkPerfIds _ _ _ _ ap _ _ _ => ap end;
 
-def perf_convs (i : PerfIds) : List Nat :=
+def perf_convs (i : PerfIds) : List (Pair Nat Nat) :=
     match i with | MkPerfIds _ _ _ _ _ cv _ _ => cv end;
 
 def perf_bool_ops (i : PerfIds) : List Nat :=
@@ -44,14 +48,16 @@ def perf_ctors (i : PerfIds) : List Nat :=
 -- literal rebuilt inside a fix body (fix, value); append on a parameter fed
 -- back into the recursion (fix, head, parameter); length compared with a
 -- constant (Z) or scrutinised (S Z); the same conversion of the same
--- parameter on one path (head, parameter, count); strict boolean operator
+-- binding on one path (head, value, count); strict boolean operator
 -- whose operand nests control flow or a recursive call (operator).
 inductive PerfIssue : Type :=
   | ILiteralInLoop : Nat -> Nat -> PerfIssue
   | IAccumulatorAppend : Nat -> Nat -> Nat -> PerfIssue
   | ILengthCompare : Nat -> PerfIssue
   | IRepeatedConversion : Nat -> Nat -> Nat -> PerfIssue
-  | IStrictBoolOperand : Nat -> PerfIssue;
+  | IStrictBoolOperand : Nat -> PerfIssue
+  | IRepeatedTailLength : Nat -> Nat -> PerfIssue
+  | IRepeatedCall : Nat -> Nat -> PerfIssue;
 
 def perf_inil : List PerfIssue := [];
 
@@ -293,243 +299,390 @@ def perf_strict_operand (ids : PerfIds) (recs : List Nat) (a : Ast) : List PerfI
       end
     else perf_inil;
 
--- head, argument variables.
-inductive PerfKey : Type :=
-  | MkPerfKey : Nat -> List Nat -> PerfKey;
+private inductive PerfCallEvidence : Type :=
+  | PerfConversion : PerfCallEvidence
+  | PerfLocalCall : PerfCallEvidence
+  | PerfImportedCall : Bool -> PerfCallEvidence;
 
-def perf_key_head (k : PerfKey) : Nat := match k with | MkPerfKey h _ => h end;
+private def perf_is_conversion (evidence : PerfCallEvidence) : Bool :=
+    if let PerfConversion := evidence then True else False;
 
-def perf_key_args (k : PerfKey) : List Nat := match k with | MkPerfKey _ vs => vs end;
+private def perf_call_observed (evidence : PerfCallEvidence) : Bool :=
+    if let PerfImportedCall observed := evidence then observed else True;
 
-def perf_key_eq (a : PerfKey) (b : PerfKey) : Bool :=
-    andb (eq_nat(perf_key_head a, perf_key_head b))
-      (source_bytes_equal(perf_key_args a, perf_key_args b));
+private inductive PerfKey : Type :=
+  | MkPerfKey : List Nat -> Nat -> Nat -> Bool -> PerfCallEvidence -> PerfKey;
 
-def perf_all_vars : List Ast -> Maybe (List Nat) :=
-  fix perf_all_vars (xs : List Ast) : Maybe (List Nat) :=
-    match xs with
-    | Nil => Just(List Nat, Nil Nat)
-    | Cons x rest =>
-        match ast_var_or_zero x with
-        | Z => Nothing (List Nat)
-        | S v =>
-            match perf_all_vars rest with
-            | Nothing => Nothing (List Nat)
-            | Just vs => Just(List Nat, Cons Nat (S v) vs)
-            end
+private inductive PerfBinding : Type :=
+  | PerfTrackedBinding : Nat -> Nat -> PerfBinding
+  | PerfUntrackedBinding : Nat -> PerfBinding;
+
+private def PerfBindings : Type := List (Pair Nat PerfBinding);
+
+private inductive PerfScope : Type :=
+  | MkPerfScope : PerfBindings -> Pair Nat Nat -> Maybe (List Nat) -> PerfScope;
+
+private inductive PerfSites : Type :=
+  | MkPerfSites : Nat -> List PerfKey -> PerfSites;
+
+private def perf_binding_ordinal (binding : PerfBinding) : Nat :=
+    match binding with
+    | PerfTrackedBinding ordinal _ => ordinal
+    | PerfUntrackedBinding ordinal => ordinal
+    end;
+
+private def perf_eval_if (scope : PerfScope) (condition : Ast)
+    (yes : PerfEval) (no : PerfEval) : PerfEval :=
+    let (MkPerfScope bindings _ _) := scope in
+    match lookup Nat PerfBinding eq_nat (ast_var_or_zero condition) bindings with
+    | Nothing => perf_eval_branch PerfEither yes no
+    | Just binding => perf_eval_branch (PerfGuard (perf_binding_ordinal binding)) yes no
+    end;
+
+private def perf_bind (track : Bool) (level : Nat)
+    : List Nat -> PerfSites -> PerfBindings -> Pair PerfSites PerfBindings :=
+  fix bind (names : List Nat) (sites : PerfSites) (bindings : PerfBindings)
+      : Pair PerfSites PerfBindings :=
+    match names with
+    | Nil => MkPair PerfSites PerfBindings sites bindings
+    | Cons name rest =>
+        match name with
+        | Z => bind rest sites bindings
+        | S _ =>
+            let (MkPerfSites next keys) := sites in
+            let binding : PerfBinding := if track then PerfTrackedBinding next level
+              else PerfUntrackedBinding next in
+            bind rest (MkPerfSites (S next) keys)
+              (Cons (Pair Nat PerfBinding) (MkPair Nat PerfBinding name binding) bindings)
         end
     end;
 
--- Conversion spines over bare variables that are parameters of the definition
--- or capitalised type names.
-def perf_key_of (ids : PerfIds) (ctor_like : List Nat) (params : List Nat) (a : Ast)
-    : List PerfKey :=
-    if perf_head_in(perf_convs ids, a) then
-      match perf_all_vars (ast_args a) with
-      | Nothing => Nil PerfKey
-      | Just vs =>
-          if
-            all Nat (fun (v : Nat) =>
-              orb(mem Nat eq_nat v params, mem Nat eq_nat v ctor_like)) vs then
-            if any Nat (fun (v : Nat) => mem Nat eq_nat v params) vs then
-              [MkPerfKey(perf_head_of a, vs)]
-            else Nil PerfKey
-          else Nil PerfKey
+private def perf_key_for (ctor_like : List Nat) (scope : PerfScope) (callee : Nat)
+    (evidence : PerfCallEvidence) (args : List Ast) : Maybe PerfKey :=
+    let (MkPerfScope bindings loop_context _) := scope in
+    let (MkPair loop_level recursive) := loop_context in
+    let conversion : Bool := perf_is_conversion evidence in
+    -- A literal can share its numeric ID with a local binding or a string.
+    let typed_key (tag : Nat) (value : Nat) (ordinal : Nat) (rest : List Nat) : List Nat :=
+      Cons Nat tag (Cons Nat value (Cons Nat ordinal rest)) in
+    let name_key (name : Nat) (ordinal : Nat) (rest : List Nat) : List Nat :=
+      if conversion then Cons Nat name (Cons Nat ordinal rest) else typed_key Z name ordinal rest in
+    (fix resolve (remaining : List Ast) (rev : List Nat) (last_name : Nat)
+        (bound_level : Maybe Nat) : Maybe PerfKey :=
+      match remaining with
+      | Nil =>
+          match bound_level with
+          | Nothing => Nothing PerfKey
+          | Just level =>
+              let captured : Bool := andb conversion (andb (ltb_nat level loop_level) (ltb_nat Z recursive)) in
+              let kind : Nat := if conversion then Z else S Z in
+              Just PerfKey (MkPerfKey (Cons Nat callee (Cons Nat kind rev)) last_name level captured evidence)
+          end
+      | Cons arg rest =>
+          if (if conversion then True else ast_is tag_var arg) then
+            let name : Nat := ast_var_or_zero arg in
+            if eq_nat name Z then Nothing PerfKey
+            else match lookup Nat PerfBinding eq_nat name bindings with
+              | Nothing => if mem Nat eq_nat name ctor_like then
+                  let witness : Nat := if conversion then name else last_name in
+                  resolve rest (name_key name Z rev) witness bound_level
+                else Nothing PerfKey
+              | Just binding => match binding with
+                | PerfUntrackedBinding _ => Nothing PerfKey
+                | PerfTrackedBinding ordinal level =>
+                    resolve rest (name_key name ordinal rev) name
+                      (Just Nat (maxNat level (fromMaybe Nat Z bound_level)))
+                end
+              end
+          else if let ANatLit value := arg then
+            resolve rest (typed_key 1 value Z rev) last_name bound_level
+          else if let AStr literal := arg then
+            resolve rest (typed_key 2 literal Z rev) last_name bound_level
+          else Nothing PerfKey
+      end) args [] Z (Nothing Nat);
+
+private def perf_is_recursion (scope : PerfScope) (callee : Nat) : Bool :=
+    let (MkPerfScope bindings loop_context _) := scope in
+    let (MkPair _ recursive) := loop_context in
+    match recursive with
+    | Z => False
+    | S _ => match lookup Nat PerfBinding eq_nat callee bindings with
+      | Nothing => False
+      | Just binding => eq_nat (perf_binding_ordinal binding) recursive
       end
-    else Nil PerfKey;
+    end;
 
-def perf_keys (ids : PerfIds) (ctor_like : List Nat) (params : List Nat) : Ast -> List PerfKey :=
-  fun (root : Ast) =>
-    (fix perf_keys (fuel : Nat) (a : Ast) : List PerfKey :=
-      match fuel with
-      | Z => Nil PerfKey
-      | S remaining =>
-          let descend (child : Ast) : List PerfKey := perf_keys remaining child in
-          -- Record the maximal conversion spine, not its type-only prefixes.
-          let children : List Ast :=
-            if perf_head_in(perf_convs ids, a) then ast_args a else ast_children a in
-          append PerfKey (perf_key_of ids ctor_like params a)
-            (concat_map Ast PerfKey descend children)
-      end) (ast_size root) root;
-
-def perf_matches_key (k : PerfKey) (a : Ast) : Bool :=
-    if ast_is(tag_app, ast_peel_ascribe a) then
-      if eq_nat(perf_head_of a, perf_key_head k) then
-        match perf_all_vars (ast_args a) with
-        | Nothing => False
-        | Just vs => source_bytes_equal(vs, perf_key_args k)
+private def perf_profile_evidence (definitions : Maybe SourceNameIndex) (ctor_like : List Nat)
+    (name : Nat) (args : List Ast) (observed : Bool) : Maybe PerfCallEvidence :=
+    if mem Nat eq_nat name ctor_like then Nothing PerfCallEvidence
+    else match definitions with
+      | Nothing => Nothing PerfCallEvidence
+      | Just index => match source_name_index_lookup [name] index with
+        | Nothing => Just PerfCallEvidence (PerfImportedCall observed)
+        | Just arity => if eq_nat (length Ast args) arity then Just PerfCallEvidence PerfLocalCall
+          else Nothing PerfCallEvidence
         end
-      else False
-    else False;
-
--- Occurrences of a key on the heaviest evaluation path, and on the heaviest
--- path that also calls the enclosing fix when one does.
-inductive PerfPath : Type :=
-  | MkPerfPath : Nat -> Maybe Nat -> PerfPath;
-
-def perf_path_total (p : PerfPath) : Nat :=
-    match p with | MkPerfPath n _ => n end;
-
-def perf_path_rec (p : PerfPath) : Maybe Nat :=
-    match p with | MkPerfPath _ r => r end;
-
-def perf_path_zero : PerfPath := MkPerfPath(Z, Nothing Nat);
-
-def perf_path_hit : PerfPath := MkPerfPath(S Z, Nothing Nat);
-
-def perf_path_shift (n : Nat) (r : Maybe Nat) : Maybe Nat :=
-    match r with
-    | Nothing => Nothing Nat
-    | Just x => Just(Nat, add x n)
-    end;
-
-def perf_path_max_rec (a : Maybe Nat) (b : Maybe Nat) : Maybe Nat :=
-    match a with
-    | Nothing => b
-    | Just x =>
-        match b with
-        | Nothing => Just Nat x
-        | Just y => Just(Nat, maxNat x y)
-        end
-    end;
-
--- `a` then `b` on one path.
-def perf_path_seq (a : PerfPath) (b : PerfPath) : PerfPath :=
-    let (MkPerfPath ta ra) := a in
-    let (MkPerfPath tb rb) := b in
-    MkPerfPath (add ta tb)
-      (perf_path_max_rec(perf_path_shift tb ra, perf_path_shift ta rb));
-
--- `a` or `b`: arms are alternatives.
-def perf_path_alt (a : PerfPath) (b : PerfPath) : PerfPath :=
-    let (MkPerfPath ta ra) := a in
-    let (MkPerfPath tb rb) := b in
-    MkPerfPath(maxNat ta tb, perf_path_max_rec ra rb);
-
-def perf_path_seq_all : List PerfPath -> PerfPath :=
-  fix go (ps : List PerfPath) : PerfPath :=
-    match ps with
-    | Nil => perf_path_zero
-    | Cons p rest => perf_path_seq(p, go rest)
-    end;
-
--- The path through this node calls the enclosing fix.
-def perf_path_recur (p : PerfPath) : PerfPath :=
-    MkPerfPath(perf_path_total p, Just(Nat, perf_path_total p));
-
--- A fix whose parameters do not include the converted variable converts the
--- same value on every round, so an occurrence on a path that recurs counts
--- twice; one in an arm that ends the loop runs once. The fix is opaque to
--- the recursion of an enclosing one.
-def perf_path_loop (k : PerfKey) (binders : Ast) (inner : PerfPath) : PerfPath :=
-    if
-      any Nat (fun (v : Nat) => mem Nat eq_nat v (ast_binder_ids binders))
-      (perf_key_args k) then
-      MkPerfPath(perf_path_total inner, Nothing Nat)
-    else
-      match perf_path_rec inner with
-      | Nothing => MkPerfPath(perf_path_total inner, Nothing Nat)
-      | Just rc => MkPerfPath(maxNat(perf_path_total inner, add rc rc), Nothing Nat)
       end;
 
--- r: the enclosing fix, Z outside any.
-def perf_path (k : PerfKey) : Nat -> Ast -> PerfPath :=
-  fun (callee : Nat) (root : Ast) =>
-    (fix perf_path (fuel : Nat) (r : Nat) (a : Ast) : PerfPath :=
-      match fuel with
-      | Z => perf_path_zero
-      | S remaining =>
-          let descend (next_r : Nat) (child : Ast) : PerfPath := perf_path remaining next_r child in
-          if perf_matches_key k a then perf_path_hit
-          else
-            match a with
-            | ABranch _ _ body rest => perf_path_alt(descend r body, descend r rest)
-            | AClause _ _ body rest => perf_path_alt(descend r body, descend r rest)
-            | AFix name binders _ body => perf_path_loop k binders (descend name body)
-            | AVar _ => perf_path_zero
-            | AHole _ => perf_path_zero
-            | ASort _ => perf_path_zero
-            | ANatLit _ => perf_path_zero
-            | ARange _ _ _ => perf_path_zero
-            | AStr _ => perf_path_zero
-            | AApp _ _ =>
-                let spine : PerfPath :=
-                  perf_path_seq_all (map(Ast, PerfPath, descend r, ast_children a)) in
-                match r with
-                | Z => spine
-                | S _ =>
-                    if ast_head_is r a then perf_path_recur spine else spine
-                end
-            | ALam _ _ body => descend r body
-            | APi _ _ _ => perf_path_zero
-            | ALet _ _ v body => perf_path_seq(descend r v, descend r body)
-            | AAscribe e _ => descend r e
-            | ABinder _ _ _ => perf_path_zero
-            | ANoBinder => perf_path_zero
-            | ANoBranch => perf_path_zero
-            | AMatch scrut branches => perf_path_seq(descend r scrut, descend r branches)
-            | AIf condition yes no =>
-                perf_path_seq (descend r condition)
-                  (perf_path_alt (descend r yes) (descend r no))
-            | AIfLet _ _ subject yes no =>
-                perf_path_seq (descend r subject)
-                  (perf_path_alt (descend r yes) (descend r no))
-            | ACoalesce operand fallback => perf_path_seq(descend r operand, descend r fallback)
-            | APerform _ args => perf_path_seq_all (map Ast PerfPath (descend r) args)
-            | AHandle inner cls => perf_path_seq(descend r inner, descend r cls)
-            | ANoClause => perf_path_zero
-            | ADo xs => perf_path_seq_all (map Ast PerfPath (descend r) xs)
-            | AList xs => perf_path_seq_all (map Ast PerfPath (descend r) xs)
-            | AListSpread _ _ => perf_path_seq_all (map Ast PerfPath (descend r) (ast_children a))
-            | ANamedCall _ _ => perf_path_seq_all (map Ast PerfPath (descend r) (ast_children a))
-            end
-      end) (ast_size root) callee root;
-
-def perf_last_nat (d : Nat) : List Nat -> Nat :=
-  fix perf_last_nat (xs : List Nat) : Nat :=
-    match xs with
-    | Nil => d
-    | Cons x rest =>
-        match rest with
-        | Nil => x
-        | Cons _ _ => perf_last_nat rest
-        end
+private def perf_profile_choice (ctor_like : List Nat) (bindings : PerfBindings)
+    (active : Maybe (List Nat)) (subject : Ast) : Maybe (List Nat) :=
+    match active with
+    | Nothing => active
+    | Just tested =>
+        if orb (perf_literal_subject subject) (mem Nat eq_nat (perf_head_of subject) ctor_like) then
+          Nothing (List Nat)
+        else match lookup Nat PerfBinding eq_nat (ast_var_or_zero subject) bindings with
+          | Nothing => active
+          | Just binding =>
+              let ordinal : Nat := perf_binding_ordinal binding in
+              -- The path count treats constructor choices independently.
+              if mem Nat eq_nat ordinal tested then Nothing (List Nat)
+              else Just (List Nat) (Cons Nat ordinal tested)
+          end
     end;
 
--- A key that occurs once repeats only through a fix that does not rebind its
--- variables: an inner fix, or the root fix when the key is over the leading
--- parameters rather than the telescope. root_binders is Nil without a root
--- fix.
-def perf_may_repeat (root_fix : Bool) (root_binders : List Nat) (inner_fix : Bool)
-    (k : PerfKey) : Bool :=
-    if inner_fix then True
-    else
-      if root_fix then
-        notb (any(Nat, fun (v : Nat) => mem Nat eq_nat v root_binders, perf_key_args k))
-      else False;
+private def perf_prepare (include_locals : Bool) (ids : PerfIds) (ctor_like : List Nat)
+    (definitions : Maybe SourceNameIndex) (params : List Nat) (root_fuel : Nat) (root : Ast)
+    : Pair PerfSites PerfEval :=
+    let conversions : List (Pair Nat Nat) := perf_convs ids in
+    let (MkPair initial outer) :=
+      perf_bind True Z params (MkPerfSites (S Z) (Nil PerfKey))
+        (Nil (Pair Nat PerfBinding)) in
+    let profile : Maybe (List Nat) := match definitions with
+      | Nothing => Nothing (List Nat)
+      | Just _ => Just (List Nat) []
+      end in
+    (fix prepare (fuel : Nat) (scope : PerfScope) (rows : Bool) (applied : Nat) (observed : Bool)
+        (sites : PerfSites) (node : Ast)
+        : Pair PerfSites PerfEval :=
+      match fuel with
+      | Z => MkPair PerfSites PerfEval sites PerfEmpty
+      | S remaining =>
+          let (MkPerfScope bindings loop_context active) := scope in
+          let profile_calls : Bool := match active with | Nothing => False | Just _ => True end in
+          let (MkPair level _) := loop_context in
+          let term (state : PerfSites) (child : Ast) : Pair PerfSites PerfEval :=
+            prepare remaining scope False Z False state child in
+          let terms : List Ast -> PerfSites -> Pair PerfSites PerfEval :=
+            fix collect (children : List Ast) (state : PerfSites) : Pair PerfSites PerfEval :=
+              match children with
+              | Nil => MkPair PerfSites PerfEval state PerfEmpty
+              | Cons child rest =>
+                  let (MkPair next first) := term state child in
+                  let (MkPair final second) := collect rest next in
+                  MkPair PerfSites PerfEval final (perf_eval_seq first second)
+              end in
+          let scoped (calls : Maybe (List Nat)) (names : List Nat)
+              (state : PerfSites) (body : Ast) : Pair PerfSites PerfEval :=
+            let (MkPair next inner) := perf_bind include_locals level names state bindings in
+            prepare remaining (MkPerfScope inner loop_context calls) False Z False next body in
+          let alternatives (calls : Maybe (List Nat)) (join : PerfEval -> PerfEval -> PerfEval) (names : List Nat)
+              (body : Ast) (rest : Ast) (in_rows : Bool) (state : PerfSites) : Pair PerfSites PerfEval :=
+            let (MkPair next yes) := scoped calls names state body in
+            let (MkPair final no) :=
+              prepare remaining (MkPerfScope bindings loop_context calls) in_rows Z False next rest in
+            MkPair PerfSites PerfEval final (join yes no) in
+          let either : PerfEval -> PerfEval -> PerfEval := perf_eval_branch PerfEither in
+          let empty : Pair PerfSites PerfEval := MkPair PerfSites PerfEval sites PerfEmpty in
+          match node with
+          | AApp _ _ =>
+              let (MkPair head args) := perf_call_spine node [] in
+              let callee : Ast := ast_peel_ascribe head in
+              if let AVar name := (callee : Ast) then
+                  let evidence : Maybe PerfCallEvidence := match lookup Nat Nat eq_nat name conversions with
+                    | Just arity => if eq_nat (length Ast args) arity then Just PerfCallEvidence PerfConversion
+                      else Nothing PerfCallEvidence
+                    | Nothing => if profile_calls then
+                        if ast_is tag_var head then perf_profile_evidence definitions ctor_like name args observed
+                        else Nothing PerfCallEvidence
+                      else Nothing PerfCallEvidence
+                    end in
+                  let key : Maybe PerfKey := match evidence with
+                    | Nothing => Nothing PerfKey
+                    | Just evidence => match lookup Nat PerfBinding eq_nat name bindings with
+                      | Just _ => Nothing PerfKey
+                      | Nothing => perf_key_for ctor_like scope name evidence args
+                      end
+                    end in
+                  match key with
+                  | Just found =>
+                      let (MkPerfSites next keys) := sites in
+                      let (MkPerfKey code _ _ _ _) := found in
+                      MkPair PerfSites PerfEval (MkPerfSites next (Cons PerfKey found keys)) (PerfHit code)
+                  | Nothing =>
+                      let (MkPair next eval) := terms args sites in
+                      MkPair PerfSites PerfEval next (if perf_is_recursion scope name then
+                        perf_eval_seq eval PerfRecur else eval)
+                  end
+              else
+                let arity : Nat := if orb (ast_is tag_lam callee) (ast_is tag_fix callee) then
+                    length Ast args else Z in
+                let (MkPair next callee_eval) := prepare remaining scope False arity False sites callee in
+                let (MkPair final arg_eval) := terms args next in
+                MkPair PerfSites PerfEval final (perf_eval_seq arg_eval callee_eval)
+          | ALet name annotation value body =>
+              -- The adapter encodes a wildcard match row as a zero-binder let.
+              if andb rows (eq_nat name Z) then alternatives active either [] value body True sites
+              else
+                let (MkPair next initializer) :=
+                  if andb profile_calls (ast_is tag_sort (ast_peel_ascribe annotation)) then
+                    prepare remaining (MkPerfScope bindings loop_context (Nothing (List Nat))) False Z False sites value
+                  else term sites value in
+                let (MkPair final eval) := scoped active [name] next body in
+                MkPair PerfSites PerfEval final (perf_eval_seq initializer eval)
+          | ALam name _ body =>
+              let (MkPair next inner) := perf_bind include_locals level [name] sites bindings in
+              match applied with
+              | Z =>
+                  let (MkPair final eval) :=
+                    prepare remaining (MkPerfScope inner (MkPair Nat Nat level Z) active) False Z False next body in
+                  MkPair PerfSites PerfEval final (perf_eval_defer eval)
+              | S rest => prepare remaining (MkPerfScope inner loop_context active) False rest False next body
+              end
+          | AFix name binders _ body =>
+              let loop_level : Nat := S level in
+              let (MkPerfSites ordinal _) := sites in
+              let loop_params : List Nat := ast_binder_ids binders in
+              -- The definition's root telescope also belongs to the parameter-only mode.
+              let track_params : Bool := if include_locals then True else eq_nat fuel root_fuel in
+              let (MkPair next inner) :=
+                perf_bind track_params loop_level (Cons Nat name loop_params) sites bindings in
+              let loop : Nat := if eq_nat name Z then Z else ordinal in
+              let (MkPair final eval) :=
+                prepare remaining (MkPerfScope inner (MkPair Nat Nat loop_level loop) active) False Z False next body in
+              if let PerfEmpty := (eval : PerfEval) then MkPair PerfSites PerfEval final PerfEmpty
+              else
+                let loop_eval : PerfEval := PerfLoop loop_level eval in
+                let invoked : Bool := match applied with
+                  | Z => False
+                  | S _ => leb_nat (length Nat loop_params) applied
+                  end in
+                MkPair PerfSites PerfEval final (if invoked then loop_eval else PerfDeferred loop_eval)
+          | AMatch subject branches =>
+              let (MkPair next subject_eval) := prepare remaining scope False Z True sites subject in
+              let calls : Maybe (List Nat) := perf_profile_choice ctor_like bindings active subject in
+              let (MkPair final branch_eval) :=
+                prepare remaining (MkPerfScope bindings loop_context calls) True Z False next branches in
+              MkPair PerfSites PerfEval final (perf_eval_seq subject_eval branch_eval)
+          | ABranch ctor names body rest =>
+              let calls : Maybe (List Nat) := if profile_calls then
+                  if mem Nat eq_nat ctor ctor_like then match lookup Nat PerfBinding eq_nat ctor bindings with
+                    | Nothing => active
+                    | Just _ => Nothing (List Nat)
+                    end
+                  else Nothing (List Nat)
+                else active in
+              alternatives calls either names body rest True sites
+          | AClause _ names body rest => alternatives (Nothing (List Nat)) either names body rest False sites
+          | AIf condition yes no =>
+              let (MkPair next condition_eval) := prepare remaining scope False Z True sites condition in
+              let calls : Maybe (List Nat) := perf_profile_choice ctor_like bindings active condition in
+              let (MkPair final branch_eval) :=
+                alternatives calls (perf_eval_if scope condition) [] yes no False next in
+              MkPair PerfSites PerfEval final (perf_eval_seq condition_eval branch_eval)
+          | AIfLet _ names subject yes no =>
+              let (MkPair next subject_eval) := term sites subject in
+              let (MkPair final branch_eval) :=
+                alternatives (Nothing (List Nat)) either names yes no False next in
+              MkPair PerfSites PerfEval final (perf_eval_seq subject_eval branch_eval)
+          | AHandle inner clauses =>
+              let (MkPair next inner_eval) := term sites inner in
+              let (MkPair final clause_eval) :=
+                prepare remaining (MkPerfScope bindings (MkPair Nat Nat level Z) (Nothing (List Nat))) False Z False next clauses in
+              MkPair PerfSites PerfEval final (perf_eval_seq inner_eval (perf_eval_defer clause_eval))
+          | ANamedCall callee _ =>
+              let (MkPair next eval) := terms (ast_children node) sites in
+              MkPair PerfSites PerfEval next (if perf_is_recursion scope (ast_var_or_zero callee) then
+                perf_eval_seq eval PerfRecur else eval)
+          | AAscribe value _ =>
+              prepare remaining (MkPerfScope bindings loop_context (Nothing (List Nat))) rows applied False sites value
+          | ACoalesce operand fallback =>
+              -- The fallback runs only when the operand returns Nothing.
+              let (MkPair next operand_eval) := term sites operand in
+              let (MkPair final fallback_eval) :=
+                prepare remaining (MkPerfScope bindings (MkPair Nat Nat level Z) (Nothing (List Nat))) False Z False next fallback in
+              MkPair PerfSites PerfEval final (perf_eval_seq operand_eval (perf_eval_defer fallback_eval))
+          | APerform _ args => terms args sites
+          | ADo statements => terms statements sites
+          | AList elements => terms elements sites
+          | AListSpread _ _ => terms (ast_children node) sites
+          | APi _ _ _ => empty
+          | ABinder _ _ _ => empty
+          | AVar _ => empty
+          | AHole _ => empty
+          | ASort _ => empty
+          | ANatLit _ => empty
+          | AStr _ => empty
+          | ARange _ _ _ => empty
+          | ANoBinder => empty
+          | ANoBranch => empty
+          | ANoClause => empty
+          end
+      end) root_fuel (MkPerfScope outer (MkPair Nat Nat Z Z) profile) False Z False initial root;
 
--- Distinct keys worth a path walk: those with a second occurrence, and those
--- a loop can repeat. The walk is the expensive part, so the rest are skipped.
-def perf_repeated_keys (core : Ast) (keys : List PerfKey) : List PerfKey :=
-    let root_fix : Bool := ast_is tag_fix core in
-    let root_binders : List Nat := ast_binder_ids core in
-    let inner_fix : Bool := ast_exists(ast_is tag_fix, ast_core_body core) in
-    filter PerfKey
-      (fun (k : PerfKey) =>
-        if leb_nat(perf_two, length(PerfKey, filter PerfKey (perf_key_eq k) keys)) then True
-        else perf_may_repeat root_fix root_binders inner_fix k)
-      (nub PerfKey perf_key_eq keys);
+-- Keep the first site order. Only a repeated or loop-captured site needs
+-- a path walk.
+private def perf_repeated_keys (keys : List PerfKey) : List PerfKey :=
+    let (MkPair reversed repeated) :=
+      (fix collect (remaining : List PerfKey) (seen : SourceNameIndex) (ready : SourceNameIndex)
+          (first : List PerfKey) : Pair (List PerfKey) SourceNameIndex :=
+        match remaining with
+        | Nil => MkPair (List PerfKey) SourceNameIndex first ready
+        | Cons key more => let (MkPerfKey code _ _ captured evidence) := key in
+            let observed : Bool := perf_call_observed evidence in
+            match source_name_index_lookup code seen with
+            | Just prior => collect more seen
+                (if orb observed (notb (eq_nat prior Z)) then source_name_index_insert code Z ready else ready)
+                first
+            | Nothing => collect more (source_name_index_insert code (if observed then S Z else Z) seen)
+                (if captured then source_name_index_insert code Z ready else ready)
+                (Cons PerfKey key first)
+            end
+        end) (reverse_lin PerfKey keys) SourceNameIndexEmpty SourceNameIndexEmpty [] in
+    filter PerfKey (fun (key : PerfKey) =>
+      let (MkPerfKey code _ _ _ _) := key in
+      match source_name_index_lookup code repeated with
+      | Nothing => False
+      | Just _ => True
+      end) (reverse_lin PerfKey reversed);
+
+private def perf_call_issues (include_locals : Bool)
+    (ids : PerfIds) (ctor_like : List Nat) (definitions : Maybe SourceNameIndex) (params : List Nat)
+    (core : Ast) : List PerfIssue :=
+    let conversions : Bool := notb (nullb (Pair Nat Nat) (perf_convs ids)) in
+    if orb conversions (match definitions with | Nothing => False | Just _ => True end) then
+        let fuel : Nat := ast_size core in
+        let (MkPair sites eval) := perf_prepare include_locals ids ctor_like definitions params fuel core in
+        let (MkPerfSites _ keys) := sites in
+        let repeated : List PerfKey := perf_repeated_keys keys in
+        let review : Bool := match definitions with
+          | Nothing => False
+          | Just _ => if any PerfKey
+              (fun (key : PerfKey) => let (MkPerfKey _ _ _ _ evidence) := key in notb (perf_is_conversion evidence))
+              repeated then notb (perf_profile_has_effects fuel core) else False
+          end in
+        foldr PerfKey (List PerfIssue) (fun (key : PerfKey) (rest : List PerfIssue) =>
+          let (MkPerfKey code name level _ evidence) := key in
+          let conversion : Bool := perf_is_conversion evidence in
+          if orb conversion review then
+            let count : Nat := perf_path_count code level conversion eval in
+            if leb_nat perf_two count then
+              let callee : Nat := head Nat Z code in
+              let issue : PerfIssue := if conversion then IRepeatedConversion callee name count
+                else IRepeatedCall callee count in
+              Cons PerfIssue issue rest
+            else rest
+          else rest) perf_inil repeated
+    else perf_inil;
+
+def perf_conversion_issues_with_locals (include_locals : Bool)
+    (ids : PerfIds) (ctor_like : List Nat) (params : List Nat)
+    (core : Ast) : List PerfIssue :=
+    perf_call_issues include_locals ids ctor_like (Nothing SourceNameIndex) params core;
 
 def perf_conversion_issues (ids : PerfIds) (ctor_like : List Nat) (params : List Nat)
     (core : Ast) : List PerfIssue :=
-    concat_map PerfKey PerfIssue
-      (fun (k : PerfKey) =>
-        let n : Nat := perf_path_total (perf_path k Z core) in
-        if leb_nat perf_two n then
-          perf_one (IRepeatedConversion (perf_key_head k)
-            (perf_last_nat(Z, perf_key_args k)) n)
-        else perf_inil)
-      (perf_repeated_keys(core, perf_keys ids ctor_like params core));
+    perf_conversion_issues_with_locals True ids ctor_like params core;
 
 -- Leading parameter lambdas and the root fix telescope.
 -- Bytes and ASCII codes are rebuilt as small Peano chains; naming each one
@@ -546,7 +699,7 @@ def perf_literal_issue (thresh : Nat) (recs : List Nat) (n : Nat) : List PerfIss
 
 -- Value-position walk with the enclosing fixes innermost first. Types and
 -- annotations are skipped: literals there are erased, not rebuilt.
-def perf_walk (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat)
+private def perf_walk (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (cons_head : Nat)
     (initial_bound : List Nat) : List Nat -> Ast -> List PerfIssue :=
   fun (initial_recs : List Nat) (root : Ast) =>
     (fix perf_walk (fuel : Nat) (recs : List Nat) (bound : List Nat)
@@ -576,9 +729,17 @@ def perf_walk (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat)
           | ABinder _ _ _ => perf_inil
           | ANoBinder => perf_inil
           | AFix r binders _ body =>
+              let repeated_length : List PerfIssue :=
+                match cons_head with
+                | Z => perf_inil
+                | S _ => match perf_remeasured_tail (perf_length ids) cons_head bound r binders body with
+                  | Nothing => perf_inil
+                  | Just parameter => perf_one (IRepeatedTailLength r parameter)
+                  end
+                end in
               perf_append (perf_accum_issues ids ctor_like r binders body)
-                (descend (Cons Nat r recs)
-                  (append Nat (ast_binder_ids binders) (Cons Nat r bound)) body)
+                (perf_append repeated_length (descend (Cons Nat r recs)
+                  (append Nat (ast_binder_ids binders) (Cons Nat r bound)) body))
           | ABranch _ names body rest =>
               let locals : List Nat :=
                 filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) names in
@@ -625,7 +786,8 @@ def perf_root (a : Ast) : Ast :=
 
 -- thresh: smallest literal reported inside a fix body. A definition whose
 -- whole body is a literal names that literal and is the fix for the smell.
-def analyze_perf (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (a : Ast)
+def analyze_perf_for_audit (audit : Bool) (ids : PerfIds) (ctor_like : List Nat)
+    (thresh : Nat) (cons_head : Nat) (definitions : Maybe SourceNameIndex) (a : Ast)
     : List PerfIssue :=
     if ast_is(tag_nat, ast_core_body a) then perf_inil
     else
@@ -635,5 +797,13 @@ def analyze_perf (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (a : Ast)
         | Z => ast_params a
         | S recursive => Cons Nat (S recursive) (ast_params a)
         end in
-      perf_append (perf_walk ids ctor_like thresh bound (Nil Nat) root)
-        (perf_conversion_issues ids ctor_like (ast_params a) root);
+      let profile : Maybe SourceNameIndex := match definitions with
+        | Nothing => definitions
+        | Just _ => if perf_profile_type_only a then Nothing SourceNameIndex else definitions
+        end in
+      perf_append (perf_walk ids ctor_like thresh cons_head bound (Nil Nat) root)
+        (perf_call_issues audit ids ctor_like profile (ast_params a) root);
+
+def analyze_perf (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (a : Ast)
+    : List PerfIssue :=
+    analyze_perf_for_audit False ids ctor_like thresh Z (Nothing SourceNameIndex) a;

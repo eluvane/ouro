@@ -215,11 +215,8 @@ def scale_index_reserved_rejected : Bool :=
         end
     end;
 
-def scale_inductive_ctor_conflict : Bool :=
-    let sig : CheckEnvironment := check_environment_cons
-      (MkEntry 12 (CSort 0) (Nothing CoreTerm)) check_environment_empty in
-    let decl : IndDecl := MkIndDecl 10 [] [] 0
-      ([MkCtor 11 property_nat, MkCtor 12 (CRel 99)] : List Ctor) in
+def scale_inductive_ctor_conflict (sig : CheckEnvironment) (constructors : List Ctor) : Bool :=
+    let decl : IndDecl := MkIndDecl 10 [] [] 0 constructors in
     match check_ind_decl_indexed property_fuel sig decl with
     | CheckOk _ => False
     | CheckErr direct =>
@@ -310,8 +307,7 @@ def scale_builder_boundaries : List Nat -> Bool :=
 
 -- @entry main
 def main : IO Unit :=
-    -- Run the assertions outside the C export's static allocation scope.
-    do io_unit; test_run
+    test_run
       [ assert_true "400 open substitutions equal repeated single-binder substitution"
           (scale_substitution_samples(mul 20 20, 1))
       , assert_true "all Core forms preserve binder annotations and case/fix scope"
@@ -334,7 +330,20 @@ def main : IO Unit :=
       , assert_true "persistent environment retains zero and large numeric IDs" scale_index_boundary_keys
       , assert_true "type projection preserves shadowing, bound entries and reservations" scale_index_type_projection
       , assert_true "incremental checker rejects a reserved constructor name exactly" scale_index_reserved_rejected
-      , assert_true "constructor name conflicts precede malformed constructor types" scale_inductive_ctor_conflict
+      , assert_true "constructor name conflicts precede malformed constructor types"
+          (scale_inductive_ctor_conflict
+            (check_environment_cons (MkEntry 12 (CSort 0) (Nothing CoreTerm)) check_environment_empty)
+            ([MkCtor 11 property_nat, MkCtor 12 (CRel 99)] : List Ctor))
+      , assert_true "constructor cannot reuse its family name"
+          (scale_inductive_ctor_conflict check_environment_empty [MkCtor 10 property_nat])
+      , assert_true "constructor cannot reuse an earlier constructor reservation"
+          (scale_inductive_ctor_conflict
+            (check_environment_cons (MkIndEntry 20 (MkIndDecl 20 [] [] 0 [MkCtor 12 property_bool]))
+              check_environment_empty)
+            [MkCtor 12 property_nat])
+      , assert_true "duplicate constructor names precede malformed earlier constructor types"
+          (scale_inductive_ctor_conflict check_environment_empty
+            [MkCtor 11 (CRel 99), MkCtor 12 property_nat, MkCtor 11 property_nat])
       , assert_true "index accepts a deep raw Peano name and a packed lookup" scale_index_raw_natural
       , assert_true "input work admits an empty zero budget and rejects one missing unit" scale_work_empty
       , assert_true "input work counts Pi and lambda annotations"

@@ -160,14 +160,24 @@ def refine_telescope_tail (fuel : Nat) (sig : CheckEnvironment)
             end)
     end;
 
-def refine_branch
+private inductive RefineBranchExpectation : Type :=
+  | RefineBranchInfer : RefineBranchExpectation
+  | RefineBranchUseTelescope : RefineBranchExpectation
+  | RefineBranchExpected : CoreTerm -> RefineBranchExpectation;
+
+private def refine_branch_with_expectation
     (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment)
-    : Nat -> RefineScope -> Maybe CoreTerm -> CoreTerm -> CoreTerm -> CheckResult CoreTerm :=
-  fix branch (arity : Nat) (ctx : RefineScope) (result : Maybe CoreTerm)
+    : Nat -> RefineScope -> RefineBranchExpectation -> CoreTerm -> CoreTerm -> CheckResult CoreTerm :=
+  fix branch (arity : Nat) (ctx : RefineScope) (expectation : RefineBranchExpectation)
       (telescope : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm :=
     match arity with
-    | Z => refine ctx result body
+    | Z =>
+        match expectation with
+        | RefineBranchInfer => refine ctx (Nothing CoreTerm) body
+        | RefineBranchUseTelescope => refine ctx (Just CoreTerm telescope) body
+        | RefineBranchExpected expected => refine ctx (Just CoreTerm expected) body
+        end
     | S remaining =>
         check_bind PiParts CoreTerm (refine_scope_pi_indexed fuel sig ctx telescope)
           (fun (parts : PiParts) =>
@@ -176,22 +186,34 @@ def refine_branch
               (fun (inner : CoreTerm) =>
                 match parts with
                 | MkPi domain codomain =>
-                    let inner_result : CheckResult (Maybe CoreTerm) :=
-                      match result with
-                      | Nothing => CheckOk(Maybe CoreTerm, Nothing CoreTerm)
-                      | Just expected =>
-                          check_map PiParts (Maybe CoreTerm)
+                    let inner_expectation : CheckResult RefineBranchExpectation :=
+                      match expectation with
+                      | RefineBranchInfer => CheckOk RefineBranchExpectation expectation
+                      | RefineBranchUseTelescope => CheckOk RefineBranchExpectation expectation
+                      | RefineBranchExpected expected =>
+                          check_map PiParts RefineBranchExpectation
                             (fun (expected_parts : PiParts) =>
                               match expected_parts with
-                              | MkPi _ cod => Just CoreTerm cod
+                              | MkPi _ cod => RefineBranchExpected cod
                               end) (refine_scope_pi_indexed fuel sig ctx expected)
                       end in
-                    check_bind (Maybe CoreTerm) CoreTerm inner_result
-                      (fun (expected_body : Maybe CoreTerm) =>
+                    check_bind RefineBranchExpectation CoreTerm inner_expectation
+                      (fun (expected_body : RefineBranchExpectation) =>
                         check_map CoreTerm CoreTerm (fun (refined : CoreTerm) => CLam domain refined)
                           (branch remaining (refine_scope_assume ctx domain) expected_body codomain inner))
                 end))
     end;
+
+def refine_branch
+    (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+    (fuel : Nat) (sig : CheckEnvironment) (arity : Nat) (ctx : RefineScope)
+    (result : Maybe CoreTerm) (telescope : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm :=
+    let expectation : RefineBranchExpectation :=
+      match result with
+      | Nothing => RefineBranchInfer
+      | Just expected => RefineBranchExpected expected
+      end in
+    refine_branch_with_expectation refine fuel sig arity ctx expectation telescope body;
 
 def refine_case_result
     (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
@@ -247,7 +269,7 @@ def refine_case_branches
               (infer_branch_expected_checked fuel sig ind nparams nindices args predicate index arity ctor)
               (fun (expected : CoreTerm) =>
                 check_bind CoreTerm (List CoreTerm)
-                  (refine_branch refine fuel sig arity ctx (Just CoreTerm expected) expected body)
+                  (refine_branch_with_expectation refine fuel sig arity ctx RefineBranchUseTelescope expected body)
                   (fun (refined : CoreTerm) =>
                     check_map (List CoreTerm) (List CoreTerm)
                       (fun (tail : List CoreTerm) => Cons CoreTerm refined tail)

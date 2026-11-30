@@ -1,0 +1,113 @@
+import "source_values.ouro",
+  "../../runtime/systems_buffer.ouro",
+  "../../std/collections.ouro";
+
+private inductive SysNativeProbe : Type :=
+  | SysNativePending : Nat -> SysNativeProbe
+  | SysNativeFailed : Nat -> SysNativeProbe;
+
+private def sys_native_byte_extent : Nat := div_nat systems_buffer_max_bytes 2;
+
+private def sys_native_word_extent : Nat := div_nat sys_native_byte_extent (systems_buffer_stride SystemsBufferU32);
+
+private def sys_native_scalar_equal (left : SystemsBufferScalar) (right : SystemsBufferScalar) : Bool :=
+    match left, right with
+    | SystemsBufferByte byte, SystemsBufferByte other_byte => u8_equal byte other_byte
+    | SystemsBufferWord word, SystemsBufferWord other_word => u32_equal word other_word
+    | SystemsBufferByte _, SystemsBufferWord _ => False
+    | SystemsBufferWord _, SystemsBufferByte _ => False
+    end;
+
+private def sys_native_success (byte : SystemsBufferScalar) (word : SystemsBufferScalar)
+    (replacement : SystemsBufferScalar) : List SysOp :=
+    singleton SysOp (SysWithBuffer 0 SystemsBufferU8 sys_native_byte_extent
+      [ SysAccessBuffer 0 (SysStore 0 byte)
+      , SysWithBuffer 1 SystemsBufferU32 sys_native_word_extent
+          [ SysWithLoan SysExclusive 1 2 [SysAccessBuffer 2 (SysStore 0 replacement), SysAccessBuffer 2 (SysStore 1 word)]
+          , SysWithLoan SysShared 0 3 (singleton SysOp (SysAccessBuffer 3 (SysLoad 0)))
+          , SysMove 1 4
+          , SysDefer 4 5 [SysLoad 1, SysStore 1 replacement, SysLoad 1]
+          , SysRunOnce 5 6
+          , SysAccessBuffer 6 (SysLoad 0)
+          , SysDrop 6
+          ]
+      , SysDefer 0 7 (singleton SysAccess (SysLoad 0))
+      ]);
+
+private def sys_native_error (byte : SystemsBufferScalar) (word : SystemsBufferScalar) : List SysOp :=
+    singleton SysOp (SysWithBuffer 0 SystemsBufferU8 sys_native_byte_extent
+      [ SysAccessBuffer 0 (SysStore 0 byte)
+      , SysDefer 0 1 (singleton SysAccess (SysLoad 0))
+      , SysWithBuffer 2 SystemsBufferU32 sys_native_word_extent
+          (singleton SysOp (SysWithLoan SysExclusive 2 3 [SysAccessBuffer 3 (SysStore 0 word), SysRaise 71]))
+      ]);
+
+private def sys_native_step (success : Runtime SystemsResult) (raised : Runtime SystemsResult)
+    (expected : List SystemsBufferScalar) (state : SysNativeProbe) : Runtime SysNativeProbe :=
+    match state with
+    | SysNativeFailed _ => runtime_pure SysNativeProbe state
+    | SysNativePending count => match count with
+      | Z => runtime_pure SysNativeProbe state
+      | S remaining => runtime_bind SystemsResult SysNativeProbe success (fun (actual : SystemsResult) =>
+          match actual with
+          | Left _ => runtime_pure SysNativeProbe (SysNativeFailed 13)
+          | Right observed =>
+              if list_eq SystemsBufferScalar sys_native_scalar_equal expected observed then
+                runtime_bind SystemsResult SysNativeProbe raised
+                  (fun (failed : SystemsResult) => match failed with
+                    | Right _ => runtime_pure SysNativeProbe (SysNativeFailed 14)
+                    | Left error => runtime_pure SysNativeProbe
+                        (if let SystemsRaised code := (error : SystemsRunError) then
+                          if eq_nat code 71 then SysNativePending remaining else SysNativeFailed 15
+                         else SysNativeFailed 16)
+                    end)
+              else runtime_pure SysNativeProbe (SysNativeFailed 17)
+          end)
+      end
+    end;
+
+private def sys_native_more (one : U8) (state : SysNativeProbe) : Runtime U8 :=
+    let zero : U8 := u8_sub one one in
+    runtime_pure U8 (match state with
+      | SysNativeFailed _ => zero
+      | SysNativePending count => if eq_nat count Z then zero else one
+      end);
+
+private def sys_native_status (fallback : U32) (code : Nat) : Runtime U32 :=
+    runtime_pure U32 (match u32_from_nat code with | Nothing => fallback | Just value => value end);
+
+private def sys_native_run (fallback : U32) (one : U8) (byte : SystemsBufferScalar) (word : SystemsBufferScalar)
+    (replacement : SystemsBufferScalar) : Runtime U32 :=
+    match systems_check (sys_native_success byte word replacement) with
+    | Left _ => sys_native_status fallback 11
+    | Right good => match systems_check (sys_native_error byte word) with
+      | Left _ => sys_native_status fallback 12
+      | Right bad =>
+          let expected : List SystemsBufferScalar := [byte, word, replacement, replacement] in
+          let initial : SysNativeProbe := SysNativePending (div_nat systems_buffer_max_operations 2) in
+          let step : SysNativeProbe -> Runtime SysNativeProbe :=
+            sys_native_step (systems_run_windows good) (systems_run_windows bad) expected in
+          runtime_bind SysNativeProbe U32 (runtime_loop SysNativeProbe initial (sys_native_more one) step)
+            (fun (state : SysNativeProbe) => match state with
+              | SysNativeFailed code => sys_native_status fallback code
+              | SysNativePending remaining => sys_native_status fallback (if eq_nat remaining Z then 42 else 18)
+              end)
+      end
+    end;
+
+private def sys_native_probe (fallback : U32) : Runtime U32 :=
+    match u8_from_nat 1 with
+    | Nothing => sys_native_status fallback 9
+    | Just one => match u8_from_nat 255 with
+      | Nothing => sys_native_status fallback 9
+      | Just byte => match u32_from_nat 1 with
+        | Nothing => sys_native_status fallback 10
+        | Just word_one =>
+            let word : U32 := source_twenty_one fallback in
+            let maximum : U32 := u32_sub fallback word_one in
+            sys_native_run fallback one (SystemsBufferByte byte) (SystemsBufferWord word) (SystemsBufferWord maximum)
+        end
+      end
+    end;
+
+def main : Runtime U32 := runtime_bind U32 U32 source_zero sys_native_probe;

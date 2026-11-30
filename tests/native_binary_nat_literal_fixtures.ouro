@@ -1,0 +1,90 @@
+import "../compiler/native/lower_binary_nat.ouro",
+  "../compiler/native/managed_terms.ouro",
+  "compiler_startup_test_support.ouro",
+  "native_nat_test_support.ouro";
+
+private def binary_nat_literal_fixture : String :=
+    "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\"; def first_large : Nat := 256; def max_u32 : Nat := 4294967295; def above_u32 : Nat := 4294967296; def max_u64 : Nat := 18446744073709551615; def above_u64 : Nat := 18446744073709551616;";
+
+private def binary_nat_literal_fuel : Nat := mul 100 160;
+
+private def binary_nat_literal_read (entries : List Entry) (body : CoreTerm) : Maybe X64Word64 :=
+    if let CApp function argument := (body : CoreTerm) then
+      lower_binary_nat_literal entries binary_nat_literal_fuel function argument
+    else Nothing X64Word64;
+
+private def binary_nat_literal_bytes_match (program : CheckedProgram) (name : String) (expected : List Nat) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program name (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
+      match binary_nat_literal_read (checked_program_entries program) body with
+      | Nothing => False
+      | Just word => match x64_word64_bytes word with
+        | Left _ => False
+        | Right bytes => pe_bytes_equal bytes expected end end);
+
+private def binary_nat_literal_not_recognized (result : Maybe X64Word64) : Bool :=
+    match result with | Nothing => True | Just _ => False end;
+
+private def binary_nat_literal_wider (program : CheckedProgram) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program "above_u64" (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
+      binary_nat_literal_not_recognized (binary_nat_literal_read (checked_program_entries program) body));
+
+private def binary_nat_literal_unregistered (program : CheckedProgram) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program "first_large" (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
+      binary_nat_literal_not_recognized (binary_nat_literal_read ([] : List Entry) body));
+
+private def binary_nat_literal_near_shape (program : CheckedProgram) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program "first_large" (fun (_ : Nat) (typ : CoreTerm) (body : CoreTerm) =>
+      if let CApp function argument := (body : CoreTerm) then
+        if let CApp _ previous := (function : CoreTerm) then
+          let once : CoreTerm := CLam (CPi typ typ) (CLam typ (CApp (CRel 1) (CRel 0))) in
+          let changed : CoreTerm := CApp (CApp once previous) argument in
+          let entries : List Entry := checked_program_entries program in
+          match check_term_checked binary_nat_literal_fuel entries ([] : List CoreTerm) changed typ with
+          | CheckErr _ => False
+          | CheckOk _ => binary_nat_literal_not_recognized (binary_nat_literal_read entries changed) end
+        else False
+      else False);
+
+private def binary_nat_literal_budget (program : CheckedProgram) : Bool :=
+    nat_test_with_body binary_nat_literal_fuel program "first_large" (fun (_ : Nat) (_ : CoreTerm) (body : CoreTerm) =>
+      if let CApp function argument := (body : CoreTerm) then
+        binary_nat_literal_not_recognized (lower_binary_nat_literal (checked_program_entries program) 1 function argument)
+      else False);
+
+private def binary_nat_literal_one_allocation (compiler : ManagedCompiler) (function : MirFunction) : Bool :=
+    match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
+      let allocations : List Nat := concat_map MirBlock Nat (fun (block : MirBlock) =>
+        match block with | MirBlockDef _ instructions _ =>
+          concat_map MirInstruction Nat (fun (instruction : MirInstruction) =>
+            if let MirManagedAlloc _ _ _ descriptor _ := (instruction : MirInstruction) then [descriptor]
+            else []) instructions end) blocks in
+      pe_bytes_equal allocations [managed_descriptor compiler 8]
+    end;
+
+private def binary_nat_literal_managed (program : CheckedProgram) : Bool :=
+    match compiler_test_name program "above_u32" with
+    | Nothing => False
+    | Just id =>
+      let compiler : ManagedCompiler := nat_test_compiler program in
+      let state : ManagedState := ManagedStateOf 100 [] [] [] [] (lower_empty_state 0) NativeOriginsDisabled in
+      match managed_global_function compiler binary_nat_literal_fuel id state with
+      | Left _ => False
+      | Right after => match after with | ManagedStateOf _ functions _ _ _ _ _ =>
+        andb (eqNat (length MirFunction functions) 1)
+          (any MirFunction (binary_nat_literal_one_allocation compiler) functions) end end
+    end;
+
+def native_binary_nat_literal_tests (_ : Unit) : List StartupTest :=
+    match compile_checked_source (binary_nat_literal_fuel, prim_string_to_char_codes binary_nat_literal_fixture) with
+    | CErr _ => [startup_test_assert "checked binary Nat fixture" False]
+    | COk program =>
+      [startup_test_assert "first binary literal" (binary_nat_literal_bytes_match program "first_large" [0,1,0,0,0,0,0,0]),
+       startup_test_assert "maximum U32" (binary_nat_literal_bytes_match program "max_u32" [255,255,255,255,0,0,0,0]),
+       startup_test_assert "nonzero high limb with zero low limb" (binary_nat_literal_bytes_match program "above_u32" [0,0,0,0,1,0,0,0]),
+       startup_test_assert "maximum U64" (binary_nat_literal_bytes_match program "max_u64" [255,255,255,255,255,255,255,255]),
+       startup_test_assert "wider literal falls back" (binary_nat_literal_wider program),
+       startup_test_assert "unregistered family falls back" (binary_nat_literal_unregistered program),
+       startup_test_assert "checked near shape falls back" (binary_nat_literal_near_shape program),
+       startup_test_assert "exhausted probe falls back" (binary_nat_literal_budget program),
+       startup_test_assert "checked managed literal allocates one Nat and no closures" (binary_nat_literal_managed program)]
+    end;

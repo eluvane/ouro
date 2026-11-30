@@ -73,12 +73,16 @@ def git_blob(data: bytes) -> str:
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data, usedforsecurity=False).hexdigest()
 
 
-def write_json_atomic(path: Path, data: Any) -> None:
-    """Write sorted, newline-terminated JSON through an atomic replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{time.time_ns()}")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+def write_json_atomic(path: Path, data: Any, *additional_paths: Path) -> None:
+    """Write sorted, newline-terminated JSON with an atomic replace per path."""
+    text = None
+    for output in (path, *additional_paths):
+        output.parent.mkdir(parents=True, exist_ok=True)
+        tmp = output.with_name(f"{output.name}.tmp.{os.getpid()}.{time.time_ns()}")
+        if text is None:
+            text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, output)
 
 
 def write_json_atomic_compact(path: Path, data: Any) -> None:

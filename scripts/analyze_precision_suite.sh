@@ -265,6 +265,7 @@ set -- tools/analyze/architecture.ouro \
 	tools/analyze/runtime_contracts.ouro \
 	tools/analyze/contracts.ouro \
 	tools/analyze/simplify.ouro \
+	tools/analyze/perf_tail.ouro \
 	tools/analyze/perf.ouro \
 	tools/analyze/naming.ouro \
 	tools/analyze/errors.ouro \
@@ -905,9 +906,10 @@ golden_codes simplify_bad \
 	analyze --enable-simplify --scope "$FIX/simplify_bad"
 golden_ok simplify_good analyze --enable-simplify --scope "$FIX/simplify_good"
 
-golden_codes perf_bad "OURO-PERF001 OURO-PERF002 OURO-PERF003 OURO-PERF004 OURO-PERF005" \
-	analyze --enable-perf --scope "$FIX/perf_bad"
-golden_ok perf_good analyze --enable-perf --scope "$FIX/perf_good"
+golden_codes perf_bad "OURO-PERF001 OURO-PERF002 OURO-PERF003 OURO-PERF004 OURO-PERF005 OURO-PERF006 OURO-PERF007" \
+	analyze --enable-redundant-work --scope "$FIX/perf_bad"
+golden_ok perf_good analyze --enable-redundant-work --scope "$FIX/perf_good"
+expect_ok repeated_match_call_requires_audit analyze --enable-perf --scope "$FIX/perf_bad/repeated_match_call.ouro"
 
 golden_codes naming_bad "OURO-NAME001 OURO-NAME003 OURO-NAME004" \
 	analyze --enable-naming --scope "$FIX/naming_bad"

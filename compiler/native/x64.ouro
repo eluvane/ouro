@@ -1,4 +1,4 @@
--- Typed x86-64 encoding for the native backend's integer subset.
+-- Typed x86-64 encoding for the native backend.
 -- Intel SDM volume 2, instruction format chapter and instruction tables:
 -- https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
 -- Nat fields describe encoding bits, byte values, and immediate operands.
@@ -25,6 +25,15 @@ inductive X64Register : Type :=
   | X64R13 : X64Register
   | X64R14 : X64Register
   | X64R15 : X64Register;
+
+-- The Win64 backend uses only volatile XMM registers to avoid unwind saves.
+inductive X64XmmRegister : Type :=
+  | X64Xmm0 : X64XmmRegister
+  | X64Xmm1 : X64XmmRegister
+  | X64Xmm2 : X64XmmRegister
+  | X64Xmm3 : X64XmmRegister
+  | X64Xmm4 : X64XmmRegister
+  | X64Xmm5 : X64XmmRegister;
 
 inductive X64Width : Type :=
   | X64Bits32 : X64Width
@@ -100,6 +109,7 @@ inductive X64Condition : Type :=
 -- zero divisors/quotient overflow when language semantics require a typed error.
 -- ShiftCL uses the hardware's masked count; immediate shifts reject masked
 -- counts so an accidental 32/64 is never silently changed into zero.
+-- Append instructions to preserve the constructor tags used by the C host.
 inductive X64Instruction : Type :=
   | X64MovImm32 : X64Register -> X64Word32 -> X64Instruction
   | X64MovImm64 : X64Register -> X64Word64 -> X64Instruction
@@ -129,7 +139,17 @@ inductive X64Instruction : Type :=
   | X64Trap : X64Instruction
   | X64TailJumpIndirect : X64Address -> X64Instruction
   -- The caller owns OS arguments, RCX/R11 clobbers and result handling.
-  | X64Syscall : X64Instruction;
+  | X64Syscall : X64Instruction
+  | X64MovdquLoad : X64XmmRegister -> X64Address -> X64Instruction
+  | X64Paddd : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64Pxor : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64Pshufd : X64XmmRegister -> X64XmmRegister -> Nat -> X64Instruction
+  | X64MovToXmm : X64Width -> X64XmmRegister -> X64Register -> X64Instruction
+  | X64MovFromXmm : X64Width -> X64Register -> X64XmmRegister -> X64Instruction
+  | X64Movsd : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64MovsdLoad : X64XmmRegister -> X64Address -> X64Instruction
+  | X64MovsdStore : X64Address -> X64XmmRegister -> X64Instruction
+  | X64Addsd : X64XmmRegister -> X64XmmRegister -> X64Instruction;
 
 inductive X64EncodeError : Type :=
   | X64ByteOutOfRange : Nat -> X64EncodeError
@@ -159,6 +179,12 @@ def x64_register_high (reg : X64Register) : Nat :=
     | X64Rsp => 0 | X64Rbp => 0 | X64Rsi => 0 | X64Rdi => 0
     | X64R8 => 1 | X64R9 => 1 | X64R10 => 1 | X64R11 => 1
     | X64R12 => 1 | X64R13 => 1 | X64R14 => 1 | X64R15 => 1
+    end;
+
+private def x64_xmm_register_code (reg : X64XmmRegister) : Nat :=
+    match reg with
+    | X64Xmm0 => 0 | X64Xmm1 => 1 | X64Xmm2 => 2
+    | X64Xmm3 => 3 | X64Xmm4 => 4 | X64Xmm5 => 5
     end;
 
 def x64_width_bit (width : X64Width) : Nat :=
@@ -296,10 +322,13 @@ def x64_address_bytes (reg_field : Nat) (address : X64Address) : Either X64Encod
         (x64_displacement_bytes disp)
     end;
 
+private def x64_register_modrm (reg_field : Nat) (base_field : Nat) : Nat :=
+    add(192, add(mul 8 reg_field, base_field));
+
 def x64_operand_bytes (reg_field : Nat) (operand : X64Operand) : Either X64EncodeError X64AddressEncoding :=
     match operand with
     | X64RegisterOperand reg => Right X64EncodeError X64AddressEncoding
-        (X64EncodedAddress(0, x64_register_high reg, [add(192, add(mul 8 reg_field, x64_register_low reg))] : List Nat))
+        (X64EncodedAddress(0, x64_register_high reg, [x64_register_modrm reg_field (x64_register_low reg)] : List Nat))
     | X64MemoryOperand address => x64_address_bytes reg_field address
     end;
 
@@ -317,6 +346,17 @@ def x64_modrm_instruction (width : X64Width) (opcodes : List Nat)
 def x64_register_instruction (width : X64Width) (opcodes : List Nat)
     (reg : X64Register) (operand : X64Operand) : Either X64EncodeError (List Nat) :=
     x64_modrm_instruction width opcodes (x64_register_low reg) (x64_register_high reg) operand;
+
+-- The mandatory prefix precedes any REX byte.
+private def x64_sse_modrm (width : X64Width) (prefix : Nat) (opcode : Nat)
+    (reg : X64XmmRegister) (operand : X64Operand) : Either X64EncodeError (List Nat) :=
+    mapRight X64EncodeError (List Nat) (List Nat) (Cons Nat prefix)
+      (x64_modrm_instruction width ([15, opcode] : List Nat) (x64_xmm_register_code reg) 0 operand);
+
+private def x64_sse_registers (prefix : Nat) (opcode : Nat)
+    (dest : X64XmmRegister) (source : X64XmmRegister) : Either X64EncodeError (List Nat) :=
+    Right X64EncodeError (List Nat) ([prefix, 15, opcode,
+      x64_register_modrm (x64_xmm_register_code dest) (x64_xmm_register_code source)] : List Nat);
 
 def x64_arithmetic_group (operation : X64Arithmetic) : Nat :=
     match operation with
@@ -417,6 +457,17 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
     | X64Return => Right(X64EncodeError, List Nat, [195] : List Nat)
     | X64Trap => Right(X64EncodeError, List Nat, [15, 11] : List Nat)
     | X64Syscall => Right(X64EncodeError, List Nat, [15, 5] : List Nat)
+    | X64MovdquLoad dest address => x64_sse_modrm X64Bits32 243 111 dest (X64MemoryOperand address)
+    | X64Paddd dest source => x64_sse_registers 102 254 dest source
+    | X64Pxor dest source => x64_sse_registers 102 239 dest source
+    | X64Pshufd dest source control => x64_with_immediate
+        (x64_sse_registers 102 112 dest source) (x64_validate_bytes ([control] : List Nat))
+    | X64MovToXmm width dest source => x64_sse_modrm width 102 110 dest (X64RegisterOperand source)
+    | X64MovFromXmm width dest source => x64_sse_modrm width 102 126 source (X64RegisterOperand dest)
+    | X64Movsd dest source => x64_sse_registers 242 16 dest source
+    | X64MovsdLoad dest address => x64_sse_modrm X64Bits32 242 16 dest (X64MemoryOperand address)
+    | X64MovsdStore address source => x64_sse_modrm X64Bits32 242 17 source (X64MemoryOperand address)
+    | X64Addsd dest source => x64_sse_registers 242 88 dest source
     end;
 
 -- Encoding a block fails as a whole; callers never receive a successful prefix

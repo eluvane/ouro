@@ -279,7 +279,7 @@ static void die_mir(const char *phase, ouro_v *result)
 	die_codegen(phase, ouro_ctor(0, 1, &wrapped));
 }
 
-static ouro_v *emit_mir(ouro_v *mir)
+static ouro_v *emit_mir(ouro_v *mir, ouro_v *worker)
 {
 	ouro_v *flow;
 	ouro_v *r;
@@ -315,6 +315,18 @@ static ouro_v *emit_mir(ouro_v *mir)
 	mir = keep_reset(pair(mir, bodies));
 	mir = OURO_F(mir, 0);
 	n1_timing("gc-check-end");
+	if (worker != 0) {
+		r = ouro_apply(ouro_apply(ouro_apply(find_export("managed_parallel_u32_validate_worker"),
+			compiler_limits()), worker), mir);
+		if (r == 0 || r->tag != 1 || r->n != 1)
+			die_either("parallel-worker", r);
+	}
+	n1_timing("mir-optimize-start");
+	r = ouro_apply(ouro_apply(find_export("codegen_optimize"), compiler_limits()), ouro_ctor(0, 1, &mir));
+	if (r == 0 || r->tag != 1 || r->n != 1)
+		die_mir("mir-optimize", r);
+	mir = keep_reset(OURO_F(r, 0));
+	n1_timing("mir-optimize-end");
 	n1_timing("codegen-start");
 	fprintf(stderr, "n1-host: codegen live=%llu\n", ouro_heap_live_bytes());
 	r = ouro_apply(find_export("codegen_checked"), mir);
@@ -368,13 +380,6 @@ static ouro_v *keep_lower_output(ouro_v *value, ouro_v **fuel,
 	return OURO_F(kept, 0);
 }
 
-/* Only the MIR is used after managed lowering. Keep the complete MIR
-   before dropping the lowering banks and clearing their cached pointers. */
-static ouro_v *keep_managed_mir(ouro_v *parts)
-{
-	return keep_reset(OURO_F(parts, 2));
-}
-
 static void require_lower_result(const char *phase, ouro_v *result)
 {
 	if (result == 0 || (result->tag != 0 && result->tag != 1) ||
@@ -382,6 +387,27 @@ static void require_lower_result(const char *phase, ouro_v *result)
 		fprintf(stderr, "n1-host: %s returned an invalid lowering result\n", phase);
 		exit(2);
 	}
+}
+
+/* The worker ID carries the final MIR check across the lowering reset. */
+static ouro_v *keep_managed_mir(ouro_v *parts, ouro_v **worker)
+{
+	ouro_v *result = ouro_apply(find_export("managed_parallel_u32_worker"), OURO_F(parts, 0));
+	ouro_v *selected;
+
+	require_lower_result("parallel-worker", result);
+	if (result->tag != 1)
+		die_either("parallel-worker", result);
+	selected = OURO_F(result, 0);
+	if (selected->tag == 0 && selected->n == 0) {
+		*worker = 0;
+	} else if (selected->tag == 1 && selected->n == 1 && OURO_F(selected, 0) != 0) {
+		*worker = ouro_clone_perm(OURO_F(selected, 0));
+	} else {
+		fprintf(stderr, "n1-host: parallel-worker returned an invalid worker ID\n");
+		exit(2);
+	}
+	return keep_reset(OURO_F(parts, 2));
 }
 
 /* The stack is a host-owned List of list segments. Concat nodes retain their
@@ -587,15 +613,16 @@ int main(int argc, char **argv)
 			die_either("lower", result);
 		n1_timing("scalar-lower-end");
 		/* NativeLoweredOf checked contracts mir */
-		image = emit_mir(OURO_F(OURO_F(result, 0), 2));
+		image = emit_mir(OURO_F(OURO_F(result, 0), 2), 0);
 	} else {
-		ouro_v *mir = keep_managed_mir(OURO_F(result, 0));
+		ouro_v *worker;
+		ouro_v *mir = keep_managed_mir(OURO_F(result, 0), &worker);
 
 		fprintf(stderr, "n1-host: BUILD_OK live=%llu\n",
 			ouro_heap_live_bytes());
 		/* emit_mir checks the entire program before GC annotation or
 		   instruction encoding. */
-		image = emit_mir(mir);
+		image = emit_mir(mir, worker);
 	}
 	fprintf(stderr, "n1-host: LOWER_OK live=%llu\n", ouro_heap_live_bytes());
 	ouro_heap_report("n1-after-lower");

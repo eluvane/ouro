@@ -1,0 +1,56 @@
+import "../../std/fs.ouro";
+import "../../std/cli.ouro" as Cli exposing (cli_usage);
+import "../../runtime/immutable_views.ouro" as Views exposing
+  (immutable_u32_view, immutable_u32_view_sum, ImmutableViewUnrepresentableLength,
+   ImmutableViewOutOfBounds, ImmutableViewMisaligned);
+
+private intrinsic sum_u32_to_nat : U32 -> Nat := "ouro.u32.to_nat.bits";
+
+private def sum_u32_fail (path : String) (reason : String) : IO Unit :=
+    do eprintln (str_cat3 path ": " reason);
+       exit 1
+
+private def sum_u32_file_bytes (path : String) (source : String) : IO Unit :=
+    let (MkPair count remainder) := divmod_nat (prim_string_length source) 4 in
+    match remainder with
+    | S _ => sum_u32_fail path "file length must be a multiple of four bytes"
+    | Z =>
+        match immutable_u32_view source 0 count with
+        | Left error =>
+            match error with
+            | ImmutableViewUnrepresentableLength => sum_u32_fail path "file length is out of range"
+            | ImmutableViewOutOfBounds => sum_u32_fail path "U32 view is out of bounds"
+            | ImmutableViewMisaligned => sum_u32_fail path "U32 view is misaligned"
+            end
+        | Right view =>
+            match immutable_u32_view_sum view with
+            | Nothing => sum_u32_fail path "U32 sum rejected the view"
+            | Just checksum => println (prim_string_of_nat (sum_u32_to_nat checksum))
+            end
+        end
+    end;
+
+private def sum_u32_file (path : String) : IO Unit :=
+    do let! loaded := fs_read_checked path;
+       match loaded with
+       | Left error =>
+           do eprintln (fs_error_message error);
+              exit 1
+       | Right source => sum_u32_file_bytes path source
+       end
+
+private def sum_u32_usage : IO Unit :=
+    do eprintln (cli_usage "sum-u32" "INPUT_PATH");
+       exit 2
+
+-- @entry main
+def main : IO Unit :=
+    do let! arguments := argv;
+       match tail String arguments with
+       | Nil => sum_u32_usage
+       | Cons path rest =>
+           match rest with
+           | Nil => sum_u32_file path
+           | Cons _ _ => sum_u32_usage
+           end
+       end

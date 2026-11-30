@@ -850,9 +850,11 @@ def check_style_grouped_imports() -> Check:
     repeated = OUT / "style-repeated-alias.ouro"
     repeated.write_bytes(('--- é\r\nimport "a.ouro" as lower;\r\n'
                           'import "b.ouro" as lower;\r\nimport "a.ouro" as Other;\r\n').encode())
+    open_only = OUT / "style-open-only.ouro"
+    open_only.write_text("open Names;\n", encoding="utf-8")
     fixtures = ROOT / "quality/fixtures"
     for path, expected in ((fixtures / "good/grouped_imports.ouro", 0),
-                           (fixtures / "bad/grouped_imports.ouro", 1), (malformed, 1), (repeated, 1)):
+                           (fixtures / "bad/grouped_imports.ouro", 1), (malformed, 1), (repeated, 1), (open_only, 1)):
         result = run_limited([str(native), "--profile", "release", "--single-file", str(path)],
                              cwd=ROOT, env=strict_quality.native_env(), timeout_s=60, memory_mb=3072)
         if result.returncode != expected:
@@ -878,6 +880,11 @@ def check_style_grouped_imports() -> Check:
             if witnesses != ['  witness: import "a.ouro" as lower;', '  witness: import "b.ouro" as lower;',
                              '  witness: import "b.ouro" as lower;', '  witness: import "a.ouro" as Other;']:
                 raise AssertionError(f"style grouped imports changed source witnesses: {witnesses}")
+        elif path == open_only:
+            lines = result.stdout.splitlines()
+            if (len(lines) != 3 or ":1:1: deny[OURO-LINT044] " not in lines[0]
+                    or not lines[1].startswith("  replacement: ") or lines[2] != "  witness: open Names;"):
+                raise AssertionError(f"style open-only diagnostic changed: {result.stdout}")
         elif expected == 1:
             locations = [(4, 3, "OURO-LINT037"), (5, 3, "OURO-LINT037"),
                          (6, 24, "OURO-LINT043"), (8, 28, "OURO-LINT043")]
@@ -886,7 +893,7 @@ def check_style_grouped_imports() -> Check:
                     raise AssertionError(f"style grouped import diagnostic lost {line}:{column}:{code}")
             if result.stdout.count(": deny[") != len(locations):
                 raise AssertionError("style grouped import fixture emitted unexpected extra findings")
-    return Check("style-grouped-imports", "pass", "clean/duplicate/malformed native CLI cases")
+    return Check("style-grouped-imports", "pass", "clean/duplicate/malformed/open-only native CLI cases")
 
 
 def check_release_firewall() -> Check:

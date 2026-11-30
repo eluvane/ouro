@@ -79,7 +79,7 @@ REJECTIONS = (
 MODES = ("basic", "stdin", "reuse", "deferred", "timeout", "stdout-cap", "stderr-cap",
          "negative73", "missing", "invalid", "oversized",
          "cwd", "cwd-reuse", "cwd-deferred", "cwd-invalid", "cwd-missing", "cwd-timeout",
-         "cwd-stdout-cap", "cwd-stderr-cap", "cwd-oversized",
+         "cwd-stdout-cap", "cwd-stderr-cap", "cwd-oversized", "scratch-recovery",
          "tree-timeout", "hard-terminate", "cwd-tree-timeout", "cwd-hard-terminate")
 IMPORTS = {API: ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
            CAPTURE: ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
@@ -144,6 +144,7 @@ def verify_api_result(result):
 
 CLI_ENTRIES = ("tools/coil.ouro", "tests/native_managed/cli_route_child.ouro", "tests/native_cli_args_tests.ouro")
 CLI_NAMES = ("coil.exe", "cli-route-child.exe", "native_cli_args_tests.exe")
+CLI_LAW_COUNT = 132
 CLI_SIBLINGS = {"lsp": "ouro-lsp.exe", "pkg": "ouro-pkg.exe", "fmt": "ouro-fmt.exe", "test": "ouro-test.exe"}
 CLI_OVERRIDES = {"lsp": ("OURO_TEST_CHECK", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER", "OURO_HOSTED_FMT"),
                  "pkg": ("OURO_TEST_CHECK", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER")}
@@ -280,7 +281,8 @@ def cli_cases():
 def cli_law_names():
     text = (ROOT / CLI_ENTRIES[2]).read_text(encoding="utf-8")
     names = re.findall(r'MkPair String Bool "(native-cli-args/[^"\n]+)"', text)
-    require(len(names) == 127 and len(set(names)) == 127, "public CLI must retain all 127 ordered laws")
+    require(len(names) == len(set(names)) == CLI_LAW_COUNT,
+            f"public CLI must retain all {CLI_LAW_COUNT} ordered laws")
     return names
 
 
@@ -590,7 +592,8 @@ def run_cli_section(producer, work, run, build_timeout, probe_timeout, verify_in
             spec["images"][entry] = {"path": logical, "image": inspect_image(output, IMPORTS[API]), "emission": emission}
             unchanged()
         laws = run("public-cli-laws", [str(ROOT / spec["images"][CLI_ENTRIES[2]]["path"])], probe_timeout)
-        expected = "".join("PRECISION_OK " + name + "\n" for name in spec["law_names"]) + "PRECISION_SUITE native-cli-args rows=127\n"
+        expected = ("".join("PRECISION_OK " + name + "\n" for name in spec["law_names"])
+                    + f"PRECISION_SUITE native-cli-args rows={CLI_LAW_COUNT}\n")
         require(laws.ok and laws.stdout == expected and laws.stderr == "", "public CLI retained/new laws differ")
         report["laws"] = asdict(laws)
         spec_path = directory / "spec.json"

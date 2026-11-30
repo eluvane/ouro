@@ -379,6 +379,13 @@ remain intact through parsing so the declaration checker can report an
 unsupported value. Missing or extra fields, unquoted metadata, and a missing
 final `;` are parse errors. Variadic extern syntax is not supported.
 
+The experimental `win64-binary64` convention passes one to four `U64`
+bit patterns in the Win64 floating-point argument registers. The result
+uses the floating-point return register and has type `Runtime U64`. The
+foreign function determines its numeric behavior. Use `win64` for ordinary
+integer `U64` arguments and returns.
+[Binary64 contracts](architecture.md#machine-words)
+
 Both forms use the same declaration parser in roots and imports. Their
 signatures and intrinsic specializations retain references for facts and lint;
 the analysis unit treats them as opaque declarations without body ASTs.
@@ -410,6 +417,46 @@ The standard library and raw runtime use the same registered data types.
 retain their standard-library surface. Native managed `main` can return `U32`,
 `Runtime U32`, or `IO Unit`. A pure Unit value is not a native entry action.
 Runtime loops and effects do not unfold during type conversion.
+
+### Checked execution erasure
+
+`runtime/checked_erasure.ouro` exports the experimental `apply_erased`
+marker. Pass both types, an inline lambda and a closed witness.
+
+```ouro
+import "runtime/checked_erasure.ouro", "std/prelude.ouro";
+
+def answer : Nat := apply_erased Nat Nat (fun (_witness : Nat) => 42) Z;
+```
+
+The erased parameter can occur in type annotations. A runtime read, including
+a match or a read inside a nested closure, is rejected. The checker also
+rejects partial applications and indirect continuations in executable terms.
+It checks the witness and its type dependencies before emission. An axiom,
+extern, runtime action or another erasure marker in that dependency closure
+causes rejection. Accepted C and managed Win64 emission skips the witness and
+the inline call. Ordinary definitions keep the same conversion rules.
+
+Use `erased_function` in the leading telescope of a named definition to
+erase a proof parameter. Its result family can depend on the proof. Each
+direct call supplies the logical arguments in order, including the proof.
+Calls must reach every parameter in the declared execution telescope.
+Erased parameter types and witnesses must be closed.
+
+```ouro
+import "runtime/checked_erasure.ouro", "std/prelude.ouro";
+
+def keep_word : Nat -> (proof : Nat) -> Nat :=
+    fun (word : Nat) => erased_function Nat (fun (_proof : Nat) => Nat)
+      (fun (_proof : Nat) => word);
+
+def answer : Nat := keep_word 42 Z;
+```
+
+Only the retained arguments are evaluated at runtime. Bare references and
+partial calls to a function with a marked telescope are rejected. An entry
+point cannot require erased arguments from the host.
+[Execution checking](tcb.md#checked-values)
 
 ## Numbers and strings
 
@@ -529,11 +576,12 @@ accepting Core. Missing entries, unresolved literal IDs, and bytes outside
 embedded NUL; lengths and slice offsets count bytes, so UTF-8 characters can
 occupy more than one position.
 
-Type conversion evaluates registered pure String intrinsics on concrete
-arguments. Their checked bindings select the operation, and `representation`
-bindings select its Nat, Bool, List, and Maybe results. Transparent aliases keep
-those identities. Ordinary axioms, externs, and Runtime operations stay neutral
-during conversion.
+Type conversion evaluates String intrinsics with reduction rules when their
+arguments are concrete. The checked binding selects the operation, and
+`representation` bindings select its Nat, Bool, List, and Maybe results.
+Transparent aliases keep those identities. The read-only word sum
+`ouro.string.sum_u32_le` stays neutral during conversion, as do ordinary axioms,
+externs, and Runtime operations.
 
 The [runtime contract](effects_design.md#runtime-surface) covers host IO and
 embedded-NUL limits.

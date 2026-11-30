@@ -52,6 +52,11 @@ with tempfile.TemporaryDirectory(prefix="ouro-io-selftest-") as directory:
                              capture_output=True, timeout=10)
     if (streams.returncode, streams.stdout, streams.stderr) != (0, b"capture-out", b"capture-err"):
         raise SystemExit("OURO_IO_SELFTEST: FAIL text streams changed bytes or exit status")
+    invalid_word = subprocess.run([str(program), "--invalid-u32"], cwd=directory,
+                                  capture_output=True, timeout=10)
+    if invalid_word.returncode != 70:
+        raise SystemExit("OURO_IO_SELFTEST: FAIL malformed U32 payload returned " +
+                         str(invalid_word.returncode))
     raise SystemExit(subprocess.run([str(program)], cwd=directory).returncode)
 ' "$IO_SELFTEST" >"$OUT/io-selftest.out" 2>"$OUT/io-selftest.err"; then
 	cat "$OUT/io-selftest.out" >&2

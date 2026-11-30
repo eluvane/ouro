@@ -24,20 +24,17 @@ def st_scan_old_do (mp : List (Pair String QrDiag)) (profile : String)
 def st_scan_lines (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)
     (acc : List QrFinding) : List QrFinding :=
-    (fix go (fuel : Nat) (xs : List String) (codes : List String)
+    (fix go (xs : List String) (codes : List String)
         (n : Nat) (out : List QrFinding)
         : List QrFinding :=
-      match fuel with
-      | Z => out
-      | S fuel2 => match xs with
+      match xs with
+      | Nil => out
+      | Cons raw rest => match codes with
         | Nil => out
-        | Cons raw rest => match codes with
-          | Nil => out
-          | Cons code remaining => go fuel2 rest remaining (add n 1)
-              (st_scan_old_do mp profile path n raw code out)
-          end
+        | Cons code remaining => go rest remaining (add n 1)
+            (st_scan_old_do mp profile path n raw code out)
         end
-      end) (add(length String lines, 1)) lines code_lines 1 acc;
+      end) lines code_lines 1 acc;
 
 def st_seen_get (xs : List (Pair String Nat)) (k : String) : Maybe Nat :=
     lookup String Nat prim_string_eq k xs;
@@ -45,33 +42,29 @@ def st_seen_get (xs : List (Pair String Nat)) (k : String) : Maybe Nat :=
 def st_scan_opens (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)
     (acc : List QrFinding) : List QrFinding :=
-    (fix go (fuel : Nat) (xs : List String) (codes : List String) (n : Nat)
+    (fix go (xs : List String) (codes : List String) (n : Nat)
         (out : List QrFinding) : List QrFinding :=
-      match fuel with
-      | Z => out
-      | S fuel2 => match xs with
+      match xs with
+      | Nil => out
+      | Cons raw rest => match codes with
         | Nil => out
-        | Cons raw rest => match codes with
-          | Nil => out
-          | Cons code_line remaining =>
-            let code : String := qt_strip (qt_code_before_comment code_line) in
-            match st_open_alias code with
-            | Nothing => go fuel2 rest remaining (add n 1) out
-            | Just name =>
-                let col : Nat := match qt_find raw "open" with
-                  | Nothing => 1
-                  | Just i => add i 1
-                  end in
-                go fuel2 rest remaining (add n 1)
-                  (st_add out (qr_mk_finding mp profile "OURO-LINT044"
-                    (st_place path n col)
-                    (qt_cat3 "top-level open of alias '" name
-                      "' leaks names across the file")
-                    (qt_strip raw)))
-            end
+        | Cons code_line remaining =>
+          match st_open_alias code_line with
+          | Nothing => go rest remaining (add n 1) out
+          | Just name =>
+              let col : Nat := match qt_find raw "open" with
+                | Nothing => 1
+                | Just i => add i 1
+                end in
+              go rest remaining (add n 1)
+                (st_add out (qr_mk_finding mp profile "OURO-LINT044"
+                  (st_place path n col)
+                  (qt_cat3 "top-level open of alias '" name
+                    "' leaks names across the file")
+                  (qt_strip raw)))
           end
         end
-      end) (add(length String lines, 1)) lines code_lines 1 acc;
+      end) lines code_lines 1 acc;
 
 def st_import_failure (path : String) (line : Nat) (col : Nat) : String :=
     prim_string_concat

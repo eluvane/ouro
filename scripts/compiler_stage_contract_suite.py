@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that callers cannot fabricate prepared stage inputs."""
+"""Check that callers cannot fabricate checked inputs."""
 from __future__ import annotations
 
 import argparse
@@ -53,15 +53,26 @@ CASES = (
     ),
 )
 
+IMMUTABLE_INDEX_CASES = (
+    ("immutable-index-private-constructor", 95, "",
+     "tests/native_managed/reject/source_immutable_index_constructor.ouro"),
+    ("indexed-view-private-constructor", 95, "",
+     "tests/native_managed/reject/source_immutable_index_view_constructor.ouro"),
+    ("immutable-index-extent-mismatch", 41, "read_with_wrong_extent",
+     "tests/native_managed/reject/source_immutable_index_extent.ouro"),
+)
+
 
 def check_cases(compiler: Path) -> None:
     output = ROOT / "_build"
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="compiler-stage-contracts-", dir=output) as temporary:
+        cases = []
         for name, code, declaration, source in CASES:
             fixture = Path(temporary) / f"{name}.ouro"
             fixture.write_text(source, encoding="utf-8")
-            entry = fixture.relative_to(ROOT).as_posix()
+            cases.append((name, code, declaration, fixture.relative_to(ROOT).as_posix()))
+        for name, code, declaration, entry in (*cases, *IMMUTABLE_INDEX_CASES):
             command = [*ouro1_cmd(compiler), "check", entry, "60000"]
             for unit in collect_units(entry):
                 command.extend(("--unit", unit))

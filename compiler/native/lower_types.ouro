@@ -16,6 +16,7 @@ import "lower_boundary.ouro",
   "../file_check_environment.ouro",
   "../primitive_registry.ouro",
   "../primitive_registry_base.ouro",
+  "../execution_erasure.ouro",
   "../file_elab_core.ouro";
 
 def lower_from_primitive (A : Type) (typ : CoreTerm) (value : Either PrimitiveError A)
@@ -120,6 +121,14 @@ def lower_make_contract_indexed (fuel : Nat) (sig : CheckEnvironment) (id : Nat)
 
 def lower_collect_contracts_indexed (sig : CheckEnvironment)
     : Nat -> List Entry -> Either NativeLowerError (List LowerContract) :=
+  let markers : List Nat := execution_erasure_markers PrimitiveErasedFunction (check_environment_entries sig) in
+  let classify (fuel : Nat) (id : Nat) (typ : CoreTerm) : Either NativeLowerError (Maybe LowerContract) :=
+    lower_bind CoreTerm (Maybe LowerContract) (lower_normalize fuel sig typ)
+      (fun (normal : CoreTerm) => match core_sort_level normal with
+        | Just _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract)
+        | Nothing => lower_map LowerContract (Maybe LowerContract)
+            (fun (contract : LowerContract) => Just LowerContract contract)
+            (lower_make_contract_indexed fuel sig id normal (Nothing PrimitiveBinding)) end) in
   fix collect (fuel : Nat) (pending : List Entry) : Either NativeLowerError (List LowerContract) :=
     match fuel with | Z => Left NativeLowerError (List LowerContract) LowerResourceExhausted
     | S next => match pending with | Nil => Right(NativeLowerError, List LowerContract, [] : List LowerContract)
@@ -127,11 +136,14 @@ def lower_collect_contracts_indexed (sig : CheckEnvironment)
         let current : Either NativeLowerError (Maybe LowerContract) := match entry with
           | MkEntry id typ body => match body with
             | Nothing => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract)
-            | Just _ => lower_bind CoreTerm (Maybe LowerContract) (lower_normalize next sig typ)
-                (fun (normal : CoreTerm) => match core_sort_level normal with
-                  | Just _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract)
-                  | Nothing => lower_map LowerContract (Maybe LowerContract) (fun (contract : LowerContract) => Just LowerContract contract)
-                      (lower_make_contract_indexed next sig id normal (Nothing PrimitiveBinding)) end) end
+            | Just value => match markers with
+              | Nil => classify next id typ
+              | Cons _ _ => lower_bind (Maybe ExecutionErasureTelescope) (Maybe LowerContract)
+                  (lower_check (Maybe ExecutionErasureTelescope) id
+                    (execution_erasure_telescope (fun (name : Nat) => memNat name markers) next value))
+                  (fun (telescope : Maybe ExecutionErasureTelescope) => match telescope with
+                    | Just _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract)
+                    | Nothing => classify next id typ end) end end
           | MkBoundEntry id typ binding => match binding with
             | PrimitiveIntrinsicBinding _ _ _ _ => Right(NativeLowerError, Maybe LowerContract, Nothing LowerContract)
             | PrimitiveExternBinding _ => lower_map LowerContract (Maybe LowerContract)

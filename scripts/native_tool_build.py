@@ -38,6 +38,12 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.native-tool-build.v1"
+LINT_ENTRY = "tools/lint.ouro"
+LINT_COMPANIONS = {
+    "none": (),
+    "style": (("tools/lint_style.ouro", "ouro-lint-style"),),
+    "semantic": (("tools/clippy/main.ouro", "ouro-clippy-grade-firewall"),),
+}
 # Match the memory estimates in the CI and Smith native-tool allocations.
 C_BUILD_BASE_MEMORY_MIB = 2560
 C_WORKER_MEMORY_MIB = 512
@@ -64,7 +70,7 @@ EMIT_MODES = {"OURO_EMIT_IO_SHIMS": "1", "OURO_EMIT_SCOPED_ARITHMETIC": "1"}
 # Transitional C-host quality commands accept UTF-8 paths, including argv.
 # Keep this build metadata local to these tools, outside compiler/runtime seeds.
 WINDOWS_UTF8_ENTRIES = frozenset((
-    "tools/lint.ouro", "tools/lint_style.ouro", "tools/analyze/main.ouro", "tools/analyze/drive_main.ouro",
+    LINT_ENTRY, "tools/lint_style.ouro", "tools/analyze/main.ouro", "tools/analyze/drive_main.ouro",
     "tools/fmt.ouro", "tools/fix/main.ouro", "tools/fix/check_main.ouro",
     "tools/clippy/main.ouro", "tools/clippy/structural_main.ouro",
     "tools/quality/inventory.ouro",
@@ -174,18 +180,23 @@ HOST_HOOKS = (
 def tool_companions(entry: str) -> tuple[tuple[str, str], ...]:
     if entry in ("tools/fix/main.ouro", "tools/fmt.ouro"):
         return (("tools/fix/check_main.ouro", "ouro-fix-check"),)
-    if entry == "tools/lint.ouro":
-        return (("tools/lint_style.ouro", "ouro-lint-style"),
-                ("tools/clippy/main.ouro", "ouro-clippy-grade-firewall"))
+    if entry == LINT_ENTRY:
+        return LINT_COMPANIONS["style"] + LINT_COMPANIONS["semantic"]
     if entry == "tools/clippy/main.ouro":
         return (("tools/clippy/structural_main.ouro", "ouro-clippy-structural"),)
     return ()
 
 
-def tool_roots(entry: str) -> list[str]:
+def _selected_companions(entry: str, lint_companions: str | None) -> tuple[tuple[str, str], ...]:
+    if entry == LINT_ENTRY and lint_companions is not None:
+        return LINT_COMPANIONS[lint_companions]
+    return tool_companions(entry)
+
+
+def tool_roots(entry: str, *, lint_companions: str | None = None) -> list[str]:
     roots = [entry]
     for root in roots:
-        for companion, _name in tool_companions(root):
+        for companion, _name in _selected_companions(root, lint_companions):
             if companion not in roots:
                 roots.append(companion)
     return roots
@@ -193,13 +204,14 @@ def tool_roots(entry: str) -> list[str]:
 
 def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig, *,
                 parse_bytes: frontend.ImportBytesParser | None = None,
-                read_source: frontend.SourceBytesReader | None = None) -> tuple[list[str], dict]:
+                read_source: frontend.SourceBytesReader | None = None,
+                lint_companions: str | None = None) -> tuple[list[str], dict]:
     # Shell callers resolve inputs against their own cwd. Repository inputs
     # keep one relative identity in content keys and portable source manifests.
     source = Path(os.path.normpath(entry.replace("\\", "/")))
     if source.is_absolute() and source.is_relative_to(ROOT):
         source = source.relative_to(ROOT)
-    roots = tool_roots(source.as_posix())
+    roots = tool_roots(source.as_posix(), lint_companions=lint_companions)
 
     def read_compiler_inputs() -> dict:
         cc, location = build.locate_cc(cfg)
@@ -524,14 +536,6 @@ def hook_compile_checked_units(generated: Path, units: list[str] | tuple[str, ..
         generated.write_text(text, encoding="utf-8")
 
 
-def hook_sha_compress(text, units, canonical_units, entry, sources, *, installed=False, export_index=None):
-    bindings = packer.scoped_host_export_getters(
-        text, units, canonical_units, entry, sources,
-        (("sha_compress", "sha_compress", ("std/crypto.ouro",)),), export_index=export_index)
-    return hook_named_getter(text, "sha_compress", "ouro_wrap_quality_pure",
-                             installed=installed, scoped_getter=bindings["sha_compress"])
-
-
 def hook_emission_scopes(text: str, units: list[str], *, installed: bool = False,
                          parse_bytes: frontend.ImportBytesParser | None = None) -> str:
     entry = units[-1]
@@ -557,9 +561,20 @@ def hook_emission_scopes(text: str, units: list[str], *, installed: bool = False
         original = hook(original, units, canonical_units, entry, sources,
                         installed=installed, static_index=static_index)
     # Each compression block retains its hash state and releases its scratch values.
-    if "std/crypto.ouro" in units:
-        original = hook_sha_compress(original, units, canonical_units, entry, sources,
-                                     installed=installed, export_index=export_index)
+    crypto = "std/crypto.ouro"
+    if crypto in units:
+        bindings = packer.scoped_host_export_getters(
+            original, units, canonical_units, entry, sources,
+            (("sha_compress", "sha_compress", (crypto,)),),
+            export_index=export_index)
+        if "sha_compress_words" in export_index.declarations_for(crypto, sources[crypto]):
+            bindings.update(packer.scoped_host_export_getters(
+                original, units, canonical_units, entry, sources,
+                (("sha_compress_words", "sha_compress_words", (crypto,)),),
+                export_index=export_index, private_getters=True))
+        for name, getter in bindings.items():
+            original = hook_named_getter(original, name, "ouro_wrap_quality_pure",
+                                         installed=installed, scoped_getter=getter)
     capable = ((packer.MODULE_LOOKUP_OWNER in units or packer.LOWER_LOCAL_LOOKUP_OWNER in units)
                and frontend.module_lookup_capability((ROOT / "runtime/frontend_link.c").read_text(encoding="utf-8")))
     if packer.MODULE_LOOKUP_OWNER in units and capable:
@@ -594,14 +609,16 @@ def verify_emission_hooks(generated: Path, units: list[str], *,
 def prepare_emission(compiler: Path, units: list[str], fuel: int, generated: Path,
                      cfg: build.ResolvedConfig, inputs: dict, *, cache_enabled: bool,
                      parse_bytes: frontend.ImportBytesParser | None = None,
-                     phase_callback: Callable[[str, float | None], None] | None = None) -> str:
+                     lint_companions: str | None = None) -> str:
     # Final tool inputs retain their public schema. Emission also binds closure
     # order, which a sorted input-map hash does not preserve.
     key = hash_json({"kind": "ouro.native-tool-emission.v1", "inputs": inputs, "units": units,
                      "config": cfg.values, "environment": emission_environment()})
 
     def unchanged() -> None:
-        if (tool_inputs(inputs["entry"], compiler, fuel, cfg, parse_bytes=parse_bytes) != (units, inputs)
+        latest = tool_inputs(inputs["entry"], compiler, fuel, cfg, parse_bytes=parse_bytes,
+                             lint_companions=lint_companions)
+        if (latest != (units, inputs)
                 or key != hash_json({"kind": "ouro.native-tool-emission.v1", "inputs": inputs, "units": units,
                                     "config": cfg.values, "environment": emission_environment()})):
             raise ValueError("tool source/compiler/runtime/build configuration changed during emission")
@@ -620,8 +637,7 @@ def prepare_emission(compiler: Path, units: list[str], fuel: int, generated: Pat
     # Reuse import parsing between the installer and its check. Both still read
     # the source independently and the caller's input parser cannot supply it.
     canonical_imports = cached_import_parser()
-    timing = {"phase_callback": phase_callback} if phase_callback is not None else {}
-    emit(compiler, units, fuel, generated, parse_bytes=canonical_imports, **timing)
+    emit(compiler, units, fuel, generated, parse_bytes=canonical_imports)
     unchanged()
     generated_hash = sha256_file(generated)
     verify_emission_hooks(generated, units, parse_bytes=canonical_imports)
@@ -678,12 +694,11 @@ def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
             raise RuntimeError(f"emit failed rc={result.returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
         finish_phase("compiler", started)
         started = start_phase("uniquify")
-        subprocess.run([sys.executable, str(ROOT / "scripts/pack_frontend.py"), "--uniquify-only", str(temporary)],
-                       cwd=ROOT, check=True)
+        text = packer.uniquify(temporary.read_text(encoding="utf-8"))
         finish_phase("uniquify", started)
         started = start_phase("hooks")
-        aliased = hook_emission_scopes(temporary.read_text(encoding="utf-8"), units, parse_bytes=parse_bytes)
-        hook_compile_checked_units(temporary, units, source_text=aliased)
+        text = hook_emission_scopes(text, units, parse_bytes=parse_bytes)
+        hook_compile_checked_units(temporary, units, source_text=text)
         finish_phase("hooks", started)
         started = start_phase("publish")
         os.replace(temporary, generated)
@@ -940,10 +955,11 @@ def _tool_output_files(logical: Path, executable: Path) -> tuple[Path, ...]:
             executable.with_name(f".{executable.name}{OUTPUT_LOCK_SUFFIX}"))
 
 
-def _tool_outputs(entry: str, destination: Path) -> list[tuple[str, Path, Path]]:
+def _tool_outputs(entry: str, destination: Path, *,
+                  lint_companions: str | None = None) -> list[tuple[str, Path, Path]]:
     logical, output = _tool_output_paths(destination)
     outputs = [(entry, logical, output)]
-    for companion_entry, name in tool_companions(entry):
+    for companion_entry, name in _selected_companions(entry, lint_companions):
         outputs.extend(_tool_outputs(companion_entry, output.parent / name))
     return outputs
 
@@ -973,10 +989,15 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         raise ValueError(f"compiler unavailable: {compiler}")
     companion_proofs = getattr(args, "prepared_companions", None)
     isolated = companion_proofs is not None
-    if parse_bytes is None and (not args.check or tool_companions(args.entry)):
+    lint_companions = getattr(args, "lint_companions", None)
+    if parse_bytes is None and (not args.check or _selected_companions(args.entry, lint_companions)):
         parse_bytes = cached_import_parser()
-    units, inputs = tool_inputs(args.entry, compiler, args.fuel, cfg, parse_bytes=parse_bytes)
-    phases = {"inputs": round(time.perf_counter() - started, 6)}
+
+    def read_inputs() -> tuple[list[str], dict]:
+        return tool_inputs(args.entry, compiler, args.fuel, cfg, parse_bytes=parse_bytes,
+                           lint_companions=lint_companions)
+
+    units, inputs = read_inputs()
     process_manifest = WINDOWS_UTF8_MANIFEST if os.name == "nt" and units[-1] in WINDOWS_UTF8_ENTRIES else None
     if process_manifest and sys.getwindowsversion().build < 18362:
         raise ValueError("Windows quality tools require Windows 10 version 1903 or later for UTF-8 argv")
@@ -1010,7 +1031,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
 
     with ExitStack() as locks:
         if locked_outputs is None and not args.check:
-            destinations = _tool_outputs(units[-1], logical_output)
+            destinations = _tool_outputs(units[-1], logical_output, lint_companions=lint_companions)
             owners: dict[Path, tuple[str, Path]] = {}
             locked_outputs = set()
             for entry, logical, executable in destinations:
@@ -1039,12 +1060,12 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         installed = installed_tool() if args.check else None
         current = installed is not None
         cache_changed = False
-        for companion in tool_companions(units[-1]):
+        for companion in _selected_companions(units[-1], lint_companions):
             # Validate companion source, compiler, configuration, and binary identity
             # even when OURO_REUSE_EXISTING_COMPANION is set.
             companion_args = argparse.Namespace(**{**vars(args), "entry": companion[0],
                                                   "output": output.parent / companion[1],
-                                                  "check": args.check or isolated})
+                                                  "check": args.check or isolated, "lint_companions": None})
             companion_report, companion_changed = _build_tool(companion_args, cfg, parse_bytes=parse_bytes,
                                                                locked_outputs=locked_outputs)
             cache_changed = cache_changed or companion_changed
@@ -1088,23 +1109,14 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 if report["cache"] == "miss":
                     metadata.unlink(missing_ok=True)
                     generated = directory / "tool.gen.c"
-
-                    def time_emission(phase, seconds):
-                        if seconds is not None:
-                            phases["emit_" + phase] = round(seconds, 6)
-
-                    prepared = time.perf_counter()
                     report["emission_cache"] = prepare_emission(
                         compiler, units, args.fuel, generated, cfg, inputs, cache_enabled=enabled,
-                        parse_bytes=parse_bytes, phase_callback=time_emission)
-                    phases["emission_preparation"] = round(time.perf_counter() - prepared, 6)
+                        parse_bytes=parse_bytes, lint_companions=lint_companions)
                     generated_hash = sha256_file(generated)
-                    partitioned = time.perf_counter()
                     shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
                         frontend_c=None, backend_c=generated, out_dir=directory / "generated-c-shards",
                         label_prefix="native-tool", cache_enabled=enabled, backend_group_size=SHARD_GROUP_SIZE,
                         backend_export_suffix="", report_path=directory / "generated-c-shards-report.json")
-                    phases["c_sharding"] = round(time.perf_counter() - partitioned, 6)
                     if generated_hash != sha256_file(generated):
                         raise ValueError("generated tool changed during sharding")
                     linked = directory / "tool.link.exe" if process_manifest else binary
@@ -1129,7 +1141,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                     if not build_artifacts_current(directory, cfg, inputs, report, binary, isolated=isolated,
                                                    parse_bytes=parse_bytes):
                         raise ValueError("generated tool/shard/object/dependency/link evidence differs after build")
-                if tool_inputs(args.entry, compiler, args.fuel, cfg, parse_bytes=parse_bytes)[1] != inputs:
+                if read_inputs()[1] != inputs:
                     raise ValueError("tool source/compiler/runtime/build configuration changed during preparation")
                 if report["cache"] == "miss":
                     write_json_atomic(metadata, report)
@@ -1144,12 +1156,11 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
         newest = max((ROOT / name).stat().st_mtime_ns for name in inputs["sources"])
         if output.stat().st_mtime_ns < newest:
             os.utime(output, ns=(output.stat().st_atime_ns, newest))
-        if tool_inputs(args.entry, compiler, args.fuel, cfg, parse_bytes=parse_bytes)[1] != inputs:
+        if read_inputs()[1] != inputs:
             raise ValueError("tool source/compiler/runtime/build configuration changed before completion")
         if sha256_file(output) != report["binary_sha256"]:
             raise ValueError(f"published tool binary changed before completion: {output}")
         report["elapsed_s"] = round(time.perf_counter() - started, 6)
-        report["preparation_seconds"] = phases
         write_json_atomic(receipt, report)
     print(f"BUILD_TOOL_CACHE: {report['cache']} key={key} elapsed_s={report['elapsed_s']}")
     print(f"BUILD_TOOL: OK {output}")
@@ -1192,6 +1203,12 @@ def build_requests(args: argparse.Namespace) -> list[argparse.Namespace]:
     Tools remain sequential and each uses the ordinary fail-closed builder.
     """
     pairs = args.tool
+    lint_companions = getattr(args, "lint_companions", None)
+    if lint_companions is not None:
+        if pairs or args.batch_report is not None:
+            raise ValueError("--lint-companions requires a single positional lint build request")
+        if getattr(args, "verify_published", False) or getattr(args, "prepared_companions", None) is not None:
+            raise ValueError("--lint-companions cannot be combined with --verify-published or --prepared-companions")
     if pairs:
         if args.entry is not None or args.output is not None:
             raise ValueError("use either ENTRY OUTPUT or repeated --tool ENTRY OUTPUT")
@@ -1210,7 +1227,7 @@ def build_requests(args: argparse.Namespace) -> list[argparse.Namespace]:
             if key in owners and owners[key] != identity:
                 raise ValueError(f"conflicting tool output or receipt: {path}")
             owners[key] = identity
-        for companion in tool_companions(entry):
+        for companion in _selected_companions(entry, lint_companions):
             claim(companion[0], executable.parent / companion[1])
         return identity
 
@@ -1220,6 +1237,8 @@ def build_requests(args: argparse.Namespace) -> list[argparse.Namespace]:
         source = Path(os.path.normpath(entry.replace("\\", "/")))
         if source.is_absolute() and source.is_relative_to(ROOT):
             source = source.relative_to(ROOT)
+        if lint_companions is not None and source.as_posix() != LINT_ENTRY:
+            raise ValueError(f"--lint-companions requires entry {LINT_ENTRY}")
         destination = Path(output).resolve()
         identity = claim(source.as_posix(), destination)
         requests.setdefault(identity, argparse.Namespace(**{
@@ -1241,6 +1260,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tool", nargs=2, action="append", metavar=("ENTRY", "OUTPUT"),
                         help="prepare several tools in one process; repeat for each tool")
     parser.add_argument("--batch-report", type=Path, help="write preparation results as JSON")
+    parser.add_argument("--lint-companions", choices=LINT_COMPANIONS,
+                        help="select companions for a single tools/lint.ouro build or check")
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--fuel", type=int, default=60000)
     check = parser.add_mutually_exclusive_group()

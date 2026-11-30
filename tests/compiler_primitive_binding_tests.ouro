@@ -1,6 +1,7 @@
 -- Explicit primitive declarations share the ordinary checked environment.
 import "../compiler/file_elab.ouro",
   "../compiler/file_elab_lookup.ouro",
+  "compiler_binding_surface.ouro",
   "../std/io.ouro";
 
 inductive BindingLaw : Type := | BindingLawOf : String -> Bool -> BindingLaw;
@@ -94,6 +95,80 @@ def binding_opaque : Bool :=
            | NormalizeExhausted => False | NormalizeMalformed _ => False end)
     end;
 
+def binding_string_sum_base : List FileItem :=
+    append FileItem compiler_binding_nat_base
+      [FIntrinsic(112, CSort 0, primitive_key PrimitiveU32Type, Nothing CoreTerm),
+       FInd (MkIndDecl 114 ([MkParam(115, CSort 0)] : List Param) ([] : List CoreTerm) 0
+         ([MkCtor(116, CPi(CSort 0, CApp(CInd 114, CRel 0))),
+           MkCtor(117, CPi(CSort 0, CPi(CRel 0, CApp(CInd 114, CRel 1))))] : List Ctor)),
+       FRepresentation(114, prim_string_to_char_codes "ouro.maybe")];
+
+def binding_string_sum_type (word : CoreTerm) : CoreTerm :=
+    CPi(CConst 100, CPi(CInd 102, CPi(CInd 102, CApp(CInd 114, word))));
+
+def binding_string_sum (word : CoreTerm) : FileItem :=
+    FIntrinsic(118, binding_string_sum_type word, primitive_key PrimitiveStringSumU32, Nothing CoreTerm);
+
+def binding_string_sum_checked : DeclarationResult :=
+    compiler_binding_check_last binding_string_sum_base (binding_string_sum (CConst 112));
+
+def binding_string_sum_metadata : Bool :=
+    match binding_string_sum_checked with
+    | DeclarationsErr _ _ _ => False
+    | DeclarationsOk entries => any Entry (fun (entry : Entry) =>
+        if let MkBoundEntry name _ metadata := entry then
+          if let PrimitiveIntrinsicBinding PrimitiveStringSumU32 PrimitivePureValue PrimitiveMayGc Nothing := metadata then
+            eqNat name 118
+          else False
+        else False) entries
+    end;
+
+def binding_string_sum_opaque : Bool :=
+    match binding_string_sum_checked with
+    | DeclarationsErr _ _ _ => False
+    | DeclarationsOk entries =>
+        let zero : CoreTerm := CConstruct 102 0 0 in
+        let one : CoreTerm := CApp(CConstruct 102 1 0, zero) in
+        let bytes : CoreTerm := CStrBytes([1, 0, 0, 0] : List Nat, 100) in
+        let call : CoreTerm := CApp(CApp(CApp(CConst 118, bytes), zero), one) in
+        match normalize_checked 100 entries call with
+        | Normalized normal => check_bool (check_from_normalize(Bool, eqTerm_checked 100 call normal))
+        | NormalizeExhausted => False | NormalizeMalformed _ => False
+        end
+    end;
+
+private def binding_erased_apply (result : CoreTerm) : FileItem :=
+    FIntrinsic 119 (CPi(CSort 0, CPi(CSort 0, CPi(CPi(CRel 1, CRel 1), CPi(CRel 2, result)))))
+      (prim_string_to_char_codes "ouro.erased.apply") (Nothing CoreTerm);
+
+private def binding_erased_apply_checked : DeclarationResult :=
+    binding_check ([binding_erased_apply (CRel 2)] : List FileItem);
+
+private def binding_erased_apply_metadata : Bool :=
+    match binding_erased_apply_checked with
+    | DeclarationsErr _ _ _ => False
+    | DeclarationsOk entries => any Entry (fun (entry : Entry) =>
+        if let MkBoundEntry name _ metadata := entry then
+          if let PrimitiveIntrinsicBinding PrimitiveErasedApply PrimitivePureValue PrimitiveMayGc Nothing := metadata then
+            eqNat name 119
+          else False
+        else False) entries
+    end;
+
+private def binding_erased_apply_opaque : Bool :=
+    let natural : CoreTerm := CInd 102 in
+    let zero : CoreTerm := CConstruct 102 0 0 in
+    let call : CoreTerm := CApp(CApp(CApp(CApp(CConst 119, natural), natural), CLam(natural, zero)), zero) in
+    let base : List FileItem := append FileItem compiler_binding_nat_base ([binding_erased_apply (CRel 2)] : List FileItem) in
+    match compiler_binding_check_last base (FDef(120, natural, call)) with
+    | DeclarationsErr _ _ _ => False
+    | DeclarationsOk entries =>
+        match normalize_checked 100 entries (CConst 120) with
+        | Normalized normal => check_bool (check_from_normalize(Bool, eqTerm_checked 100 call normal))
+        | NormalizeExhausted => False | NormalizeMalformed _ => False
+        end
+    end;
+
 def binding_extern_metadata : Bool :=
     match binding_check ([binding_u32, binding_runtime, binding_pid] : List FileItem) with
     | DeclarationsErr _ _ _ => False
@@ -168,6 +243,22 @@ def binding_specialization_metadata (name : Nat) (id : PrimitiveId) (expected : 
 def binding_laws : List BindingLaw :=
     [ BindingLawOf "registered type and operation retain native metadata" binding_native_metadata
     , BindingLawOf "pure native operations remain opaque during conversion" binding_opaque
+    , BindingLawOf "String sum records pure execution with managed result allocation" binding_string_sum_metadata
+    , BindingLawOf "String sum over literal bytes remains opaque during conversion" binding_string_sum_opaque
+    , BindingLawOf "String sum rejects a Maybe Nat result"
+        (binding_test_declaration_rejected 118 2
+          (compiler_binding_check_last binding_string_sum_base (binding_string_sum (CInd 102))))
+    , BindingLawOf "String sum uses its checked key for C calls"
+        (binding_test_declaration_shim 118 (Just String "ouro.string.sum_u32_le") binding_string_sum_checked)
+    , BindingLawOf "a String sum axiom gets no C binding"
+        (binding_test_declaration_shim 118 (Nothing String)
+          (compiler_binding_check_last binding_string_sum_base (FAxiom(118, binding_string_sum_type (CConst 112)))))
+    , BindingLawOf "erased application records pure MayGc metadata" binding_erased_apply_metadata
+    , BindingLawOf "erased application remains opaque during conversion" binding_erased_apply_opaque
+    , BindingLawOf "erased application rejects a witness type as the result"
+        (binding_rejected 119 2 ([binding_erased_apply (CRel 3)] : List FileItem))
+    , BindingLawOf "erased application has no C runtime binding"
+        (binding_test_declaration_shim 119 (Nothing String) binding_erased_apply_checked)
     , BindingLawOf "extern preserves symbol scalar ABI and GC contract" binding_extern_metadata
     , BindingLawOf "ordinary definitions may call a checked operation"
         (binding_ok 4 ([binding_u32, binding_add, FAxiom(104, CConst 100),

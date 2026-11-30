@@ -615,13 +615,36 @@ def filter_definition_cores (names : List Nat)
         end
     end;
 
+private def definition_core_names_match : List Nat -> List (Pair Nat CoreTerm) -> Bool :=
+  fix matches (names : List Nat) (cores : List (Pair Nat CoreTerm)) : Bool :=
+    match names with
+    | Nil => match cores with | Nil => True | Cons _ _ => False end
+    | Cons name rest =>
+        match cores with
+        | Nil => False
+        | Cons core tail =>
+            let (MkPair actual _) := core in
+            match eqNat name actual with
+            | True => matches rest tail
+            | False => False
+            end
+        end
+    end;
+
 def build_check_plan_with_annotations
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (fuel : Nat) (env : LowerEnv) (st : InternState) (decls : List Decl)
   (cores : List (Pair Nat CoreTerm)) (annotations : Maybe (List (Pair Nat Surface))) : CheckPlan :=
+    let names : List Nat := definition_names decls in
+    -- Alignment proves that the membership filter would keep every body in order.
+    let definition_cores : List (Pair Nat CoreTerm) :=
+      match definition_core_names_match names cores with
+      | True => cores
+      | False => filter_definition_cores names cores
+      end in
     match build_definitions_with_annotations lower_expr_env2 elaborate fuel env st decls
-      (filter_definition_cores(definition_names decls, cores)) annotations with
+      definition_cores annotations with
     | DefinitionBuildErr detail => CheckPlanErr detail
     | DefinitionBuildOk items remaining =>
         match remaining with

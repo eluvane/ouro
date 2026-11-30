@@ -72,8 +72,9 @@ python3 scripts/ci_gate.py --profile pr --group checks
 The group names are `checks`, `checks-parity`, `checks-quality`, `analysis`, `checker`, `analyzer`,
 `analyzer-lint`, `lint`,
 `tests`, `smith`, `samples-1`, `samples-2`, and `compiler-1` through
-`compiler-16`. Substitute the selected name after `--group`. A routed PR can
-also select the `lint-fixtures` and `lint-clippy` groups described below.
+`compiler-16`. Substitute the selected name after `--group`. The routed PR
+matrix can also select `checks-language-tools`, `lint-fixtures`, and
+`lint-clippy` as described below.
 
 `--group` supports PR, nightly, manual, kernel, stage-loop, docs, and kernel-extra profiles.
 `--list-groups` prints the selected profile's complete group list as JSON;
@@ -162,10 +163,17 @@ production shards retain the complete source inventory and deny verdicts. Each
 uses `--phase=production --shard=N/4`; the native lint owner completes and
 deduplicates the inventory before selecting every fourth file in its stable
 order. All families run for each selected file, including the prepared package
-snapshot and explicit bench source. Clippy
-retains all four compiler checks and grade fixtures. The registry rejects missing,
-duplicated, reordered or recombined phases and production shards. `--group lint`
-on these profiles runs all required groups in order; `--group lint-production`
+snapshot and explicit bench source. Clippy requires all four compiler checks
+and the expected grade fixture verdicts. The `proofs`, `contracts`,
+`resources`, `lifetime`, and `precision` laws share one executable. The
+`process_status` laws use a separate executable. Each law group runs in its
+own process. `LINT_SUITE_TIMING` rows in `gate.log` record each compiler check
+and the grade suite, plus tool preparation in `--phase=clippy`. Detailed grade
+suite times are in `clippy_grade/timings.json` under the lint suite output
+directory.
+The registry rejects missing, duplicated, reordered or recombined phases and
+production shards. `--group lint` on these profiles runs all required groups
+in order. `--group lint-production`
 schedules the four production shards in isolated checkouts under the same CPU
 and memory budget. For a local run with the shared prepared toolchain, each
 shard installs its package snapshot once. Workers then process disjoint parts
@@ -276,10 +284,8 @@ direct-PE test runner and its `coil.exe` sibling:
 
 This root includes the hash laws from `tests/native_crypto_hash_laws.ouro` and
 embedded NUL cases. The shared compiler fixture catalog registers the bounded
-stream state and error laws. Runtime IO checks 159 SHA-256, HMAC and stream
-observations against exact golden output on the C host. OuroSmith checks those
-observations in three ordered runs of one checked executable, each with the
-standard runtime timeout.
+stream state and error laws. Runtime IO checks a separate set of 159 SHA-256,
+HMAC and stream observations against their exact golden output on the C host.
 
 ### Hosted profile composition
 
@@ -356,6 +362,16 @@ a NUL-delimited local Git diff with rename detection disabled, so both names
 of a renamed file contribute. Missing revisions, Git errors, timeouts,
 oversized output and empty or invalid diffs select the complete pull request
 matrix plus the four production lint shards, `lint-fixtures`, and `lint-clippy`.
+
+For `pull_request` runs, `checks-language-tools` runs the selected
+`language-speed-simplicity`, `fmt`, and `fix` gates in registry order in one
+checkout so they can reuse prepared tools. The other selected `checks` gates
+run in a separate job. If the selection calls for `strict-quality-firewall`
+and `syntax-quality-firewall`, the required `checks-quality` job runs the full
+release scan once as part of `syntax-quality-firewall`. A strict-only
+selection runs `strict-quality-firewall` in `checks`. Local runs without path
+routing, explicit `--full` runs, and other profiles use their registered
+groups and run separate release scans when both quality gates are selected.
 
 The pull request matrix runs `runtime-io` and `frontend-security` in separate
 jobs when selected, including when the diff requires the complete matrix.
@@ -528,9 +544,8 @@ profile. User-test and stage-loop gates remain separate.
 
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
-shard manifest and shard contents for all six host images. Linux uses up to two C
-build workers within the assigned CPU slots. Other hosts use one build worker.
-The build uses `O0` and a 3 GiB/900-second limit. All host probes run on one CPU.
+shard manifest and shard contents for all six host images, using one worker,
+`O0`, and the existing 3 GiB/900-second build budget. All 60 host probes remain required.
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be
 assigned to the last unfinished phase without inferring it from compiler trace.
@@ -641,7 +656,7 @@ checks their signaled state before closing the outer supervising Job.
 Memory events, timeouts, malformed verdicts, changed inputs, and missing
 images fail; `ENFORCEMENT_GAP` cannot count as an expected child failure.
 The same required Windows owner also emits the current public `coil` entry,
-all 127 CLI argument laws, and a source-owned sibling transport fixture. Its
+all 132 CLI argument laws, and a source-owned sibling transport fixture. Its
 33 public-route cases cover `lsp` and `pkg`, retained `fmt` and `test`, literal
 arguments, inherited binary streams/cwd/environment, present-empty hosted
 selectors, refusal priority, missing siblings and completed DWORD statuses.
@@ -751,15 +766,32 @@ fixtures prove both false-positive behavior and nonzero deny behavior before
 the gate scans every handwritten `runtime/*.c` file. The generated
 `compiler/stage0/` tree remains under stage-loop and generated-artifact policy
 and is not treated as handwritten analyzer input. Reports and per-check logs are
-written under `_build/c_static_analysis/`. Checks have 180 seconds by default.
-GCC gets 300 seconds for `frontend_codegen_selftest.c`, which includes
-`frontend_link.c` and its test callers. Use `--timeout-seconds` to set one limit
-for all checks. Clang's version-dependent
+written under `_build/c_static_analysis/`. Clang's version-dependent
 `unix.Stream` and `unix.Errno` state models are excluded when present because
 they flag ordinary checked `fread`/`ftell` flows; compiler diagnostics and the
 core, bounds, security, allocation, and lifetime checkers remain blocking.
 On Windows, the gate also fault-injects the bounded capture reader's allocation:
 empty output must succeed normally and return an OS error when allocation fails.
+
+### Redundant-work adapters
+
+Run the focused offline host tests without building the Ouro toolchain:
+
+```sh
+python3 -B scripts/structural_quality_python_work_suite.py
+python3 -B scripts/c_redundant_work_test.py
+python3 -B scripts/redundant_work_ouro_test.py
+python3 -B scripts/redundant_work_support_test.py
+python3 -B scripts/redundant_work_fix_test.py
+python3 -B scripts/redundant_work_audit_test.py
+```
+
+The C fixtures require GCC; an unavailable compiler does not establish C
+coverage. Ouro adapter tests verify receipts, protocols and failure handling
+with controlled fixtures. Native rule changes still require the existing
+analyzer precision suite and compiler acceptance. See the
+[audit reference](../tools/analyze/README.md#redundant-work-audit) for scope,
+reports, resource bounds and exit codes.
 
 ### Host Python lint
 
@@ -883,7 +915,7 @@ The `manual` profile sets up Ruff and ShellCheck in its `checks` group.
 Select `task=frontend-security` in Manual for the canonical frontend-security
 suite alone on Ubuntu and Windows. The diagnostic task reuses compiler
 verification, toolchains, cache controls, and the 120-minute job limit; all
-frontend host limits, all host probes, and Windows direct PE checks remain required.
+frontend host limits, 60 probes, and Windows direct PE checks remain required.
 Its result does not certify a complete profile. The default `validate` task
 still selects every group in the chosen profile.
 
@@ -917,16 +949,14 @@ can publish only on `main`, after a push or manual dispatch.
 
 The stable `Dependencies / Review` job starts for pull requests and merge
 groups. It selects dependency review for changes to `Ouro.seal` or either npm
-project's manifest or lockfile. For pull requests, the selector checks the
-tested merge and PR head diffs against the base for these changes. The pinned
+project's manifest or lockfile. It selects the native workflow-policy scan for
+changes to workflow definitions, its launchers, or inputs needed to build or
+run the scanner. For pull requests, the selector checks the tested merge and
+PR head diffs against the base for manifest and lockfile changes. The pinned
 dependency-review action compares the PR head with the base. The selector uses
-the tested merge diff to determine whether workflow definitions, launchers, or
-scanner inputs need the native workflow-policy scan. `Review` runs required
-scans outside the main CI plan. The scanner reads the current checkout. For
-merge groups, the selector and dependency-review action use the group base and
-head. An empty, invalid or unavailable diff selects both `Review` checks, as
-does an oversized PR head diff. An oversized tested merge diff selects
-dependency review and uses the complete CI plan for workflow policy.
+the tested merge diff for workflow policy, and the scanner reads the current
+checkout. For merge groups, the selector and dependency-review action use the
+group base and head. An empty, invalid or unavailable diff selects both checks.
 
 The nightly and manual profiles also run `analyze-production`
 (`python3 scripts/analyze_production_suite.py`), which sweeps the production
@@ -986,8 +1016,6 @@ checks group, nightly, manual, and stage-loop profiles. Run
 `python3 scripts/strict_quality_firewall.py --structural`; its report under
 `_build/quality/structural-quality.json` must be complete, well formed, and
 contain zero unclassified blocking findings. There is no existing-debt baseline.
-On pull requests that select `structural-quality`, Paths runs the scan before
-compiler preparation.
 See [structural quality](quality.md#repository-structural-gate) for precision,
 generated boundaries, and intentional classifications.
 
@@ -1034,7 +1062,8 @@ previous journal in its output directory.
 ## Caches
 
 Hosted and local caches may accelerate C objects, native tool binaries,
-frontend regeneration, self-hosted modules, and generated-C shards.
+frontend regeneration, self-hosted modules, and generated-C shards. Pull requests use restore-only
+cache policy; trusted branch or scheduled workflows may save accelerator state.
 
 CI, `Dependencies / Review`, Nightly, Release, and standalone Lint restore the
 compiler cache by the same exact key. It includes the runner OS, architecture,
@@ -1049,22 +1078,11 @@ identity in its macOS cache key and retains the suite cache prefix fallbacks.
 `Host compiler exact cache lookup hit=true` and `Portable compiler exact cache
 lookup hit=true` record cache action lookup results. The build driver's
 `BOOTSTRAP: current compiler unchanged; checked successor reused` records
-verified reuse.
-
-On an exact miss, `Host compiler` and `Portable (macos-latest)` save verified
-compiler evidence for pull requests and pushes to `main` or `master`. GitHub
-scopes pull request cache writes to the PR's merge ref. Successful
-compiler-consuming matrix jobs and `Compiler kernel` save suite caches on an
-exact miss in those same scopes. Portable saves its suite cache with its
-compiler evidence. The `runtime-io` and `frontend-security` groups try their
-own keys first and can fall back to the `tests` suite cache. `Compiler kernel`
-tries its own suite cache prefix first.
-
-Nightly saves compiler evidence on a miss during scheduled runs or manual
-dispatch on `main` or `master`. `Dependencies / Review` restores it for workflow
-scans. Release restores it for the validation compiler job when an exact entry
-is available in the run's cache scope. Standalone Lint uses a restore-only
-policy.
+verified reuse. CI saves the compiler cache on a miss during a push to `main`
+or `master`. Nightly saves it on a miss during a scheduled run or manual
+dispatch on either branch. `Dependencies / Review` restores it for workflow scans.
+Release restores it for the validation compiler job when an exact entry is
+available in the run's cache scope. Standalone Lint uses a restore-only policy.
 
 Nightly prepares one compiler in `Host compiler` and publishes it in a
 workflow-local artifact. Each matrix job downloads the artifact and verifies
@@ -1084,6 +1102,10 @@ historical input key, and producing run. The archive digest must match evidence
 from a successful first CI attempt on a push to `main` or `master` in the same
 repository. An unavailable digest or a mismatch triggers a build from the
 pinned inputs.
+
+The pull request `runtime-io` and `frontend-security` jobs restore the existing
+`tests` suite cache. Kernel tries its own suite cache prefix first. Only trusted
+branch pushes save PR suite caches.
 
 Restored data is followed by the relevant parity, hash, regeneration, or
 compiler-checking validation. Cache state does not establish program acceptance

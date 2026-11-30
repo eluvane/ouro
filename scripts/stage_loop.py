@@ -184,8 +184,7 @@ def load_json(path: Path) -> Optional[object]:
 
 
 def write_status(cfg: StageConfig, data: dict) -> None:
-    write_json_atomic(cfg.result, data)
-    write_json_atomic(cfg.status_pub, data)
+    write_json_atomic(cfg.result, data, cfg.status_pub)
     print(f"STAGE_LOOP: wrote {cfg.result}")
 
 

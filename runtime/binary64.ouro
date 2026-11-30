@@ -1,0 +1,119 @@
+import "../std/types.ouro";
+import "native_types.ouro" as Word exposing
+  (U32, U64, u32_from_nat, u32_equal, u32_less, u32_sub, u32_to_u64, u64_to_u32);
+
+private intrinsic binary64_word_add : U64 -> U64 -> U64 := "ouro.u64.add.wrap";
+private intrinsic binary64_word_sub : U64 -> U64 -> U64 := "ouro.u64.sub.wrap";
+private intrinsic binary64_word_and : U64 -> U64 -> U64 := "ouro.u64.and";
+private intrinsic binary64_word_or : U64 -> U64 -> U64 := "ouro.u64.or";
+private intrinsic binary64_word_xor : U64 -> U64 -> U64 := "ouro.u64.xor";
+private intrinsic binary64_word_equal : U64 -> U64 -> Bool := "ouro.u64.eq";
+private intrinsic binary64_word_less : U64 -> U64 -> Bool := "ouro.u64.lt";
+private intrinsic binary64_word_shl : U64 -> U32 -> U64 := "ouro.u64.shl";
+private intrinsic binary64_word_shr : U64 -> U32 -> U64 := "ouro.u64.shr";
+private intrinsic binary64_count_add : U32 -> U32 -> U32 := "ouro.u32.add.wrap";
+private intrinsic binary64_count_shr : U32 -> U32 -> U32 := "ouro.u32.shr";
+
+-- All callers use literal counts that fit in U32.
+private def binary64_count (literal : Nat) (zero : U32) : U32 :=
+    match u32_from_nat literal with | Just value => value | Nothing => zero end;
+
+-- The low bit records any nonzero bits lost during alignment.
+private def binary64_shift_sticky (value : U64) (distance : U32) (one : U32) : U64 :=
+    let zero : U32 := u32_sub one one in
+    if u32_less distance (binary64_count 64 zero) then
+      let shifted : U64 := binary64_word_shr value distance in
+      if binary64_word_equal (binary64_word_shl shifted distance) value then shifted
+      else binary64_word_or shifted (u32_to_u64 one)
+    else if binary64_word_equal value (u32_to_u64 zero) then value
+    else u32_to_u64 one;
+
+-- Find the largest left shift that keeps the leading bit below the ceiling
+-- and leaves the effective exponent at least one.
+private def binary64_normalizing_shift (significand : U64) (ceiling : U64) (limit : U32) (one : U32)
+    : Nat -> U32 -> U32 -> U32 :=
+    fix search (remaining : Nat) (step : U32) (distance : U32) : U32 :=
+      match remaining with
+      | Z => distance
+      | S rest =>
+          let candidate : U32 := binary64_count_add distance step in
+          let next : U32 :=
+              if u32_less limit candidate then distance
+              else if binary64_word_less significand (binary64_word_shr ceiling candidate) then candidate
+              else distance in
+          search rest (binary64_count_shr step one) next
+      end;
+
+private def binary64_pack (significand : U64) (exponent : U32) (sign : U64)
+    (infinity : U64) (fraction_width : U32) (extra_width : U32) (one : U32) : U64 :=
+    let truncated : U64 := binary64_word_shr significand extra_width in
+    -- With three rounding bits, bias 3 rounds a tie down and bias 4 rounds it up.
+    let bias : U64 := binary64_word_add (u32_to_u64 extra_width) (binary64_word_and truncated (u32_to_u64 one)) in
+    let rounded : U64 := binary64_word_shr (binary64_word_add significand bias) extra_width in
+    -- The hidden bit supplies the last exponent unit. A rounding carry adds one more.
+    let exponent_bits : U64 := binary64_word_shl (u32_to_u64 (u32_sub exponent one)) fraction_width in
+    let magnitude : U64 := binary64_word_add exponent_bits rounded in
+    if binary64_word_less infinity magnitude then binary64_word_or sign infinity
+    else binary64_word_or sign magnitude;
+
+-- Subnormals share the effective exponent of the smallest normal numbers.
+private def binary64_effective_exponent (exponent : U32) (zero : U32) (one : U32) : U32 :=
+    if u32_equal exponent zero then one else exponent;
+
+private def binary64_significand (magnitude : U64) (exponent : U32) (normal_bit : U64) (one : U32) : U64 :=
+    let fraction : U64 := binary64_word_and magnitude (binary64_word_sub normal_bit (u32_to_u64 one)) in
+    if u32_equal exponent (u32_sub one one) then fraction else binary64_word_or fraction normal_bit;
+
+private def binary64_add_finite (large : U64) (small : U64) (sign : U64) (same_sign : Bool)
+    (infinity : U64) (fraction_width : U32) (one : U32) : U64 :=
+    let zero : U32 := u32_sub one one in
+    let extra_width : U32 := binary64_count 3 zero in
+    let normal_bit : U64 := binary64_word_shl (u32_to_u64 one) fraction_width in
+    let ceiling : U64 := binary64_word_shl normal_bit (binary64_count_add extra_width one) in
+    let large_exponent : U32 := u64_to_u32 (binary64_word_shr large fraction_width) in
+    let small_exponent : U32 := u64_to_u32 (binary64_word_shr small fraction_width) in
+    let exponent : U32 := binary64_effective_exponent large_exponent zero one in
+    let distance : U32 := u32_sub exponent (binary64_effective_exponent small_exponent zero one) in
+    let lhs : U64 := binary64_word_shl (binary64_significand large large_exponent normal_bit one) extra_width in
+    let rhs : U64 := binary64_shift_sticky
+        (binary64_word_shl (binary64_significand small small_exponent normal_bit one) extra_width) distance one in
+    if same_sign then
+      let total : U64 := binary64_word_add lhs rhs in
+      if binary64_word_less total ceiling then binary64_pack total exponent sign infinity fraction_width extra_width one
+      else binary64_pack (binary64_shift_sticky total one one) (binary64_count_add exponent one)
+          sign infinity fraction_width extra_width one
+    else if binary64_word_equal lhs rhs then u32_to_u64 zero
+    else
+      let difference : U64 := binary64_word_sub lhs rhs in
+      let shift : U32 := binary64_normalizing_shift difference ceiling (u32_sub exponent one) one
+          6 (binary64_count 32 zero) zero in
+      binary64_pack (binary64_word_shl difference shift) (u32_sub exponent shift)
+        sign infinity fraction_width extra_width one;
+
+private def binary64_add_ordered (large_bits : U64) (small_bits : U64) (large : U64) (small : U64)
+    (fraction_width : U32) (one : U32) : U64 :=
+    let exponent_max : U32 := binary64_count 2047 (u32_sub one one) in
+    let infinity : U64 := binary64_word_shl (u32_to_u64 exponent_max) fraction_width in
+    let quiet_bit : U64 := binary64_word_shl (u32_to_u64 one) (u32_sub fraction_width one) in
+    let quiet_nan : U64 := binary64_word_or infinity quiet_bit in
+    let sign : U64 := binary64_word_xor large_bits large in
+    let same_sign : Bool := binary64_word_equal sign (binary64_word_xor small_bits small) in
+    if binary64_word_less infinity large then quiet_nan
+    else if binary64_word_equal large infinity then
+      if same_sign then large_bits
+      else if binary64_word_equal small infinity then quiet_nan else large_bits
+    else binary64_add_finite large small sign same_sign infinity fraction_width one;
+
+-- Windows x86-64 binary64 addition over U64 encodings, with nearest-even rounding
+-- and gradual underflow. NaN inputs and opposite infinities return 0x7ff8000000000000.
+-- Exact cancellation returns +0. Adding two -0 values returns -0.
+def binary64_add (left_bits : U64) (right_bits : U64) : U64 :=
+    let zero : U32 := u64_to_u32 (binary64_word_sub left_bits left_bits) in
+    let one : U32 := binary64_count 1 zero in
+    let fraction_width : U32 := binary64_count 52 zero in
+    let sign_mask : U64 := binary64_word_shl (u32_to_u64 one) (binary64_count 63 zero) in
+    let magnitude_mask : U64 := binary64_word_sub sign_mask (u32_to_u64 one) in
+    let left : U64 := binary64_word_and left_bits magnitude_mask in
+    let right : U64 := binary64_word_and right_bits magnitude_mask in
+    if binary64_word_less left right then binary64_add_ordered right_bits left_bits right left fraction_width one
+    else binary64_add_ordered left_bits right_bits left right fraction_width one;

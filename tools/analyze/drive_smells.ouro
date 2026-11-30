@@ -7,12 +7,14 @@ import "../../std/data.ouro",
   "../../std/natx.ouro",
   "../../std/string_prims.ouro",
   "../../compiler/pipeline_abi.ouro",
+  "../../compiler/source_name_index.ouro",
   "unit.ouro",
   "finding.ouro",
   "drive_env.ouro",
   "policy_ids.ouro",
   "simplify.ouro",
   "perf.ouro",
+  "perf_work.ouro",
   "naming.ouro",
   "errors.ouro";
 
@@ -29,10 +31,15 @@ def perf_compare_names : List String :=
 def perf_append_names : List String :=
   [ "append", "snoc", "concat", "str_concat", "prim_string_concat" ];
 
--- Conversions that allocate a structure proportional to their argument.
-def perf_conversion_names : List String :=
-  [ "prim_string_to_char_codes", "prim_string_of_char_codes", "str_codes"
-  , "ncodes", "length", "reverse" ];
+-- Saturated conversions scan or copy a structure proportional to an argument.
+def perf_conversion_names : List (Pair String Nat) :=
+  [ MkPair String Nat "prim_string_to_char_codes" 1
+  , MkPair String Nat "prim_string_of_char_codes" 1
+  , MkPair String Nat "str_codes" 1
+  , MkPair String Nat "ncodes" 1
+  , MkPair String Nat "length" 2
+  , MkPair String Nat "reverse" 2
+  ];
 
 def errh_failure_success_names : List (Pair String String) :=
   [ MkPair String String "Left" "Right", MkPair String String "Fail" "Ok" ];
@@ -81,6 +88,14 @@ def perf_finding (e : DriveEnv) (d : DriveDefInfo) (i : PerfIssue) : Finding :=
     | IStrictBoolOperand op =>
         finding_at "OURO-PERF005" d
           (drive_cat(env_name e op, " operand nests control flow or a recursive call"))
+    | IRepeatedTailLength recursive value =>
+        finding_at "OURO-PERF006" d
+          (drive_cat3 "length of " (env_name e value)
+            (drive_cat(" repeated along a recursive list path in ", env_name e recursive)))
+    | IRepeatedCall callee count =>
+        finding_at "OURO-PERF007" d
+          (drive_cat3 (env_name e callee) " with the same written arguments occurs "
+            (drive_cat (drive_nat count) " times on one path"))
     end;
 
 def name_finding (e : DriveEnv) (d : DriveDefInfo) (i : NameIssue) : Finding :=
@@ -116,9 +131,17 @@ def simp_ids_of (e : DriveEnv) : SimpIds :=
 
 def perf_ids_of (e : DriveEnv) : PerfIds :=
     let st : InternState := env_intern e in
+    let conversions : List (Pair Nat Nat) :=
+      concat_map (Pair String Nat) (Pair Nat Nat)
+        (fun (item : Pair String Nat) =>
+          let (MkPair name arity) := item in
+          match unit_id_of st name with
+          | Z => []
+          | S id => [MkPair Nat Nat (S id) arity]
+          end) perf_conversion_names in
     MkPerfIds (unit_id_of st "length") (unit_id_of st "Z") (unit_id_of st "S")
       (unit_ids_of st perf_compare_names) (unit_ids_of st perf_append_names)
-      (unit_ids_of st perf_conversion_names)
+      conversions
       (unit_ids_of(st, ["andb", "orb"] : List String))
       (map(Pair Nat Nat, Nat, fst Nat Nat, env_ctors e));
 
@@ -154,6 +177,32 @@ def perf_findings (e : DriveEnv) : DriveDefInfo -> List Finding :=
     fun (d : DriveDefInfo) =>
       map PerfIssue Finding (perf_finding e d)
         (analyze_perf(ids, env_ctor_like e, perf_literal_threshold, info_ast d));
+
+def redundant_work_findings (profile : Bool) (e : DriveEnv) (defs : List UnitDef) : DriveDefInfo -> List Finding :=
+    let ids : PerfIds := perf_ids_of e in
+    let cons_head : Nat := unit_id_of (env_intern e) "Cons" in
+    let local_length : Bool := any UnitDef
+      (fun (d : UnitDef) => eq_nat(unit_def_name d, perf_length ids)) defs in
+    let local_ctor (name : Nat) : Bool := any (Pair Nat Nat)
+      (fun (ctor : Pair Nat Nat) => eq_nat(fst Nat Nat ctor, name)) (env_ctors e) in
+    let list_cons : Nat := if local_ctor cons_head then Z else cons_head in
+    let tail_cons : Nat := if local_length then Z else list_cons in
+    -- Local calls can use cheap definitions already seen in source order.
+    let definitions : Maybe SourceNameIndex := if profile then
+        let (MkPair work _) := foldl UnitDef (Pair SourceNameIndex SourceNameIndex)
+          (fun (state : Pair SourceNameIndex SourceNameIndex) (d : UnitDef) =>
+            let (MkPair work cheap) := state in
+            let key : List Nat := [unit_def_name d] in
+            let (MkPair arity cheap_arity) := perf_profile_definition cheap (unit_def_ast d) in
+            let next : SourceNameIndex := if eq_nat cheap_arity Z then cheap
+              else source_name_index_insert key cheap_arity cheap in
+            MkPair SourceNameIndex SourceNameIndex (source_name_index_insert key arity work) next)
+          (MkPair SourceNameIndex SourceNameIndex SourceNameIndexEmpty SourceNameIndexEmpty) defs in
+        Just SourceNameIndex work
+      else Nothing SourceNameIndex in
+    fun (d : DriveDefInfo) =>
+      map PerfIssue Finding (perf_finding e d)
+        (analyze_perf_for_audit True ids (env_ctor_like e) perf_literal_threshold tail_cons definitions (info_ast d));
 
 -- Identity elimination and its demos keep the type-theory spelling.
 def nm_conventional_def (name : String) : Bool :=

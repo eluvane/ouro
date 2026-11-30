@@ -27,6 +27,7 @@ usage() {
 		"  coil build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" \
 		"  coil build [--profile dev|release]" \
 		"  coil run FILE.ouro" \
+		"  coil build|check|run --program NAME ..." \
 		"  coil cache status|clean" \
 		"  coil config show" \
 		"  coil init [--name NAME] [--registry DIR]" \

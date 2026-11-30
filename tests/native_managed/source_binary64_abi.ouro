@@ -1,0 +1,43 @@
+import "../../std/io.ouro";
+import "source_binary64.ouro" as Harness exposing (binary64_test_main, binary64_test_parse);
+
+private extern binary64_abi_add : U64 -> U64 -> IO U64 :=
+    "windows-x86_64" "win64-binary64" "ouro_binary64_probe.dll" "ouro_binary64_add" "nogc";
+
+private extern binary64_abi_ordered : U64 -> U64 -> U64 -> U64 -> IO U64 :=
+    "windows-x86_64" "win64-binary64" "ouro_binary64_probe.dll" "ouro_binary64_ordered" "nogc";
+
+private extern binary64_abi_echo : U64 -> IO U64 :=
+    "windows-x86_64" "win64-binary64" "ouro_binary64_probe.dll" "ouro_binary64_echo" "maygc";
+
+private extern binary64_integer_echo : U64 -> IO U64 :=
+    "windows-x86_64" "win64" "ouro_binary64_probe.dll" "ouro_binary64_integer_echo" "nogc";
+
+private intrinsic binary64_abi_equal : U64 -> U64 -> Bool := "ouro.u64.eq";
+
+private def binary64_abi_mismatch : IO Unit :=
+    do eprintln "binary64: ABI probe failed";
+       exit 3;
+
+private def binary64_abi_probe (payload : U64) (first : U64) (second : U64) (third : U64) : IO Unit :=
+    do let! ordered := binary64_abi_ordered first second third payload;
+       let! echoed := binary64_abi_echo payload;
+       let! integer := binary64_integer_echo payload;
+       if andb (binary64_abi_equal ordered payload)
+            (andb (binary64_abi_equal echoed payload) (binary64_abi_equal integer payload)) then io_unit
+       else binary64_abi_mismatch;
+
+private def binary64_abi_check : IO Unit :=
+    if let Just payload := binary64_test_parse "7ff00000abcdef01" then
+      if let Just first := u32_from_nat 1 then
+        if let Just second := u32_from_nat 2 then
+          if let Just third := u32_from_nat 3 then
+            binary64_abi_probe payload (u32_to_u64 first) (u32_to_u64 second) (u32_to_u64 third)
+          else binary64_abi_mismatch
+        else binary64_abi_mismatch
+      else binary64_abi_mismatch
+    else binary64_abi_mismatch;
+
+def main : IO Unit :=
+    do binary64_abi_check;
+       binary64_test_main binary64_abi_add;

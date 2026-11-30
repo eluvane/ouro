@@ -17,11 +17,9 @@ def native_cli_test_diagnostic (words : List String) (code : String) (message : 
     end;
 
 def native_cli_test_artifact (actual : Maybe String) (expected : Maybe String) : Bool :=
-    match actual, expected with
-    | Nothing, Nothing => True
-    | Just output, Just other => str_eq output other
-    | Nothing, Just _ => False
-    | Just _, Nothing => False
+    match actual with
+    | Nothing => match expected with | Nothing => True | Just _ => False end
+    | Just output => match expected with | Nothing => False | Just other => str_eq output other end
     end;
 
 def native_cli_test_check (words : List String) (source : String) (fuel : Nat)
@@ -58,6 +56,14 @@ def native_cli_test_run (words : List String) (source : String) (output : String
                 (andb (str_eq(native_build_request_target request, "x86_64-windows"))
                   (andb (str_eq(native_build_request_entry request, "main"))
                     (eq_nat(native_build_request_fuel request, mul 200 1000)))))))
+      else False
+    end;
+
+private def native_cli_test_program_build (words : List String) (output : String) : Bool :=
+    match native_cli_parse words with
+    | Left _ => False
+    | Right command => if let NativeCliProgramBuild name actual := (command : NativeCliCommand) then
+        andb(str_eq name "demo-app", str_eq actual output)
       else False
     end;
 
@@ -128,9 +134,7 @@ def native_cli_args_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-cli-args/doctor"
         (match native_cli_parse (["doctor"] : List String) with
          | Left _ => False
-         | Right command => match (command : NativeCliCommand) with
-           | NativeCliDoctor => True | NativeCliCheck _ _ _ => False
-           | NativeCliBuild _ => False | NativeCliRun _ _ => False end
+         | Right command => if let NativeCliDoctor := (command : NativeCliCommand) then True else False
          end)
     , MkPair String Bool "native-cli-args/check-default"
         (native_cli_test_check (["check", "src/main.ouro"] : List String)
@@ -155,6 +159,34 @@ def native_cli_args_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-cli-args/run-not-silently-captured"
         (native_cli_test_run (["run", "main.ouro"] : List String)
           "main.ouro" "_build/native/run/main.exe" (Nil String))
+    , MkPair String Bool "native-cli-args/program-check-budget-artifact"
+        (match native_cli_parse ["check", "--program", "demo-app", "17", "--emit-checked-program", "out dir/check.dump"] with
+         | Left _ => False
+         | Right command => if let NativeCliProgramCheck name budget output := (command : NativeCliCommand) then
+             andb(str_eq name "demo-app", andb(eq_nat budget 17,
+               native_cli_test_artifact output (Just String "out dir/check.dump")))
+           else False
+         end)
+    , MkPair String Bool "native-cli-args/program-build-output"
+        (andb (native_cli_test_program_build ["build", "--program", "demo-app"] "_build/native/demo-app.exe")
+          (native_cli_test_program_build ["build", "--program", "demo-app", "--out", "out dir/demo.exe"] "out dir/demo.exe"))
+    , MkPair String Bool "native-cli-args/program-run-literal-argv"
+        (let argv : List String := ["--", "", "--out", "path with space", "--program", "other"] in
+         match native_cli_parse (append String ["run", "--program", "demo-app"] argv) with
+         | Left _ => False
+         | Right command => if let NativeCliProgramRun name output actual := (command : NativeCliCommand) then
+             andb(str_eq name "demo-app", andb(str_eq output "_build/native/run/demo-app.exe", list_eq String str_eq actual argv))
+           else False
+         end)
+    , MkPair String Bool "native-cli-args/program-selector-leading-only"
+        (andb (native_cli_test_error ["build", "--out", "out.exe", "--program", "demo-app"] "unknown-option")
+          (andb (native_cli_test_error ["build", "--program", "demo-app", "main.ouro"] "unexpected-argument")
+            (native_cli_test_run ["run", "main.ouro", "--program", "demo-app"] "main.ouro"
+              "_build/native/run/main.exe" ["--program", "demo-app"])))
+    , MkPair String Bool "native-cli-args/program-selector-rejects-invalid-values"
+        (andb (native_cli_test_error ["check", "--program"] "missing-value")
+          (andb (native_cli_test_error ["run", "--program", ""] "missing-value")
+            (native_cli_test_error ["build", "--program", "demo.ouro"] "invalid-program")))
     , MkPair String Bool "native-cli-args/legacy-command"
         (native_cli_test_error(["legacy-c", "main.ouro"] : List String, "unknown-command"))
     , MkPair String Bool "native-cli-args/doctor-extra"

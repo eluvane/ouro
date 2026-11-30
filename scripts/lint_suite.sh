@@ -72,13 +72,35 @@ if [ "$phase" = all ] || [ "$phase" = fixtures ]; then
 	"$PYTHON" "$ROOT/tests/clippy_semantic/session_protocol.py" --selftest
 fi
 
+clippy_timing_start() {
+	clippy_started_at=$(date +%s 2>/dev/null) || clippy_started_at=
+}
+
+clippy_timing_finish() {
+	clippy_finished_at=$(date +%s 2>/dev/null) || clippy_finished_at=
+	clippy_elapsed_s=unavailable
+	case "$clippy_started_at:$clippy_finished_at" in
+	:*|*:|*:*:*|*[!0-9:]*) ;;
+	*)
+		if [ "$clippy_finished_at" -ge "$clippy_started_at" ]; then
+			clippy_elapsed_s=$((clippy_finished_at - clippy_started_at))
+		fi
+		;;
+	esac
+	printf 'LINT_SUITE_TIMING %s rc=%s elapsed_s=%s\n' "$1" "$2" "$clippy_elapsed_s" >&2 || :
+}
+
 BIN="${OURO_C_BUILD_DIR:-_build/c}/ouro-lint"
 compiler="${BIN%/*}/ouro1"
 # The builder checks the complete source/compiler/build receipt. A short mtime
 # list misses changes to imports and build-owned Windows process metadata.
 if [ "$phase" = clippy ]; then
+	clippy_timing_start
+	clippy_prepare_status=0
 	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/clippy/main.ouro \
-		"${OURO_C_BUILD_DIR:-_build/c}/ouro-clippy-grade-firewall"
+		"${OURO_C_BUILD_DIR:-_build/c}/ouro-clippy-grade-firewall" || clippy_prepare_status=$?
+	clippy_timing_finish clippy-prepare "$clippy_prepare_status"
+	[ "$clippy_prepare_status" -eq 0 ] || exit "$clippy_prepare_status"
 elif [ "${OURO_CI_PREPARED_LINT:-}" != 1 ]; then
 	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/lint.ouro "$BIN"
 fi
@@ -301,7 +323,7 @@ fi
 "$semantic_perf" >"$out/semantic-performance.out" 2>"$out/semantic-performance.err"
 cat "$out/semantic-performance.out"
 test ! -s "$out/semantic-performance.err"
-test "$(grep -c '^PASS ' "$out/semantic-performance.out")" -eq 19
+test "$(grep -c '^PASS ' "$out/semantic-performance.out")" -eq 11
 if grep -q '^FAIL ' "$out/semantic-performance.out"; then
 	exit 1
 fi
@@ -328,7 +350,7 @@ if [ -x "${semantic_wire}.exe" ]; then
 fi
 "$semantic_wire" >"$out/session-wire-laws.out" 2>"$out/session-wire-laws.err"
 test ! -s "$out/session-wire-laws.err"
-test "$(grep -c '^PASS ' "$out/session-wire-laws.out")" -eq 28
+test "$(grep -c '^PASS ' "$out/session-wire-laws.out")" -eq 25
 if grep -q '^FAIL ' "$out/session-wire-laws.out"; then
 	exit 1
 fi
@@ -487,11 +509,13 @@ for clippy_unit in \
 	tools/clippy/structural_main.ouro \
 	tools/clippy/main.ouro; do
 	clippy_stem=$(basename "$clippy_unit" .ouro)
+	clippy_timing_start
 	set +e
 	sh "$ROOT/scripts/ouro1.sh" check "$clippy_unit" 60000 \
 		>"$out/clippy-check-$clippy_stem.out" 2>"$out/clippy-check-$clippy_stem.err"
 	clippy_check_status=$?
 	set -e
+	clippy_timing_finish "clippy-check-$clippy_stem" "$clippy_check_status"
 	if [ "$clippy_check_status" -ne 0 ] ||
 		! grep -Fx CHECK_OK "$out/clippy-check-$clippy_stem.out" >/dev/null ||
 		grep -q CHECK_FAIL "$out/clippy-check-$clippy_stem.out"; then
@@ -503,7 +527,11 @@ for clippy_unit in \
 done
 
 echo "=== clippy-grade deny firewall fixtures ==="
-"$PYTHON" "$ROOT/scripts/clippy_grade_suite.py" --out "$out/clippy_grade"
+clippy_timing_start
+clippy_grade_status=0
+"$PYTHON" "$ROOT/scripts/clippy_grade_suite.py" --out "$out/clippy_grade" || clippy_grade_status=$?
+clippy_timing_finish clippy-grade "$clippy_grade_status"
+[ "$clippy_grade_status" -eq 0 ] || exit "$clippy_grade_status"
 fi
 
 if [ "$phase" = all ]; then

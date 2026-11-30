@@ -28,14 +28,14 @@ def tail_context_bytes : List Nat := pe_zeros (add(mul 4 256, 208));
 
 def tail_million : MirValue := mir_fixture_u32 (X64Bytes32 64 66 15 0);
 
-def tail_recursive (indirect : Bool) : MirProgram :=
+def tail_recursive_with_effect (gc : MirGc) (indirect : Bool) : MirProgram :=
     let recurse : List MirInstruction := append MirInstruction
       ([MirBinaryOp(21, MirSub, MirUse 20, mir_fixture_nat MirU32 1)] : List MirInstruction)
       (match indirect with
-        | False => [MirCall(MirMayGc, Just Nat 23, MirDirect 2, [MirUse 21] : List MirValue)]
-        | True => [MirAddress 24 2, MirCall MirMayGc (Just Nat 23)
+        | False => ([MirCall(gc, Just Nat 23, MirDirect 2, [MirUse 21] : List MirValue)] : List MirInstruction)
+        | True => ([MirAddress 24 2, MirCall MirMayGc (Just Nat 23)
             (MirIndirect(MirSignatureOf([MirU32] : List MirType, Just MirType MirU32), MirUse 24))
-            ([MirUse 21] : List MirValue)] end) in
+            ([MirUse 21] : List MirValue)] : List MirInstruction) end) in
     MirProgramDef ([
       mir_fixture_assert_function
         ([MirLocalDef 10 MirU32, MirLocalDef 11 MirRawPtr, MirLocalDef 12 MirRawPtr,
@@ -60,6 +60,40 @@ def tail_recursive (indirect : Bool) : MirProgram :=
           MirBlockDef 2 recurse (tail_return 23)] : List MirBlock)] : List MirFunction)
       ([MirDataDef 300 True tail_context_bytes, MirDataDef 301 True tail_context_bytes] : List MirData)
       ([mir_fixture_kernel ([tail_capture] : List MirExtern)] : List MirLibrary) 1;
+
+def tail_recursive (indirect : Bool) : MirProgram :=
+    tail_recursive_with_effect MirNoGc indirect;
+
+def tail_loop_swap_worker (gc : MirGc) (extra_locals : List MirLocal)
+    (suffix : MirInstruction) : MirFunction :=
+    MirFunctionDef 2 ([115, 119, 97, 112] : List Nat)
+      ([MirLocalDef 20 MirU32, MirLocalDef 2 MirU32, MirLocalDef 31 MirU32,
+        MirLocalDef 1 MirU8, MirLocalDef 43 MirU32] : List MirLocal)
+      (append MirLocal ([MirLocalDef 80 MirU8, MirLocalDef 81 MirU32, MirLocalDef 90 MirU32,
+        MirLocalDef 91 MirU32, MirLocalDef 92 MirU32] : List MirLocal) extra_locals)
+      (Just MirType MirU32) 40
+      ([MirBlockDef 40 ([MirCompare(80, MirEqual, MirUse 20, mir_fixture_nat MirU32 0)] : List MirInstruction)
+          (MirBranch (MirUse 80) 7 11),
+        MirBlockDef(11, [] : List MirInstruction, MirBranch (MirUse 1) 13 5),
+        MirBlockDef(13, [MirMove(1, mir_fixture_nat MirU8 0)] : List MirInstruction, MirJump 40),
+        MirBlockDef 5 ([MirBinaryOp(81, MirSub, MirUse 20, mir_fixture_nat MirU32 1),
+          MirCall(gc, Just Nat 90, MirDirect 2, [MirUse 81, MirUse 31, MirUse 2, MirUse 1, MirUse 2] : List MirValue),
+          suffix] : List MirInstruction) (MirJump 50),
+        MirBlockDef(50, [MirMove(91, MirUse 92)] : List MirInstruction, MirJump 60),
+        MirBlockDef 7 ([MirBinaryOp(90, MirMul, MirUse 2, mir_fixture_nat MirU32 100),
+          MirBinaryOp(91, MirMul, MirUse 31, mir_fixture_nat MirU32 10),
+          MirBinaryOp(91, MirAdd, MirUse 90, MirUse 91),
+          MirBinaryOp(91, MirAdd, MirUse 91, MirUse 43)] : List MirInstruction) (MirJump 60),
+        MirBlockDef(60, [] : List MirInstruction, tail_return 91)] : List MirBlock);
+
+def tail_loop_swap_program (worker : MirFunction) (count : MirValue) (expected : Nat) : MirProgram :=
+    tail_program MirU32 worker ([] : List MirFunction)
+      ([count, mir_fixture_nat MirU32 1, mir_fixture_nat MirU32 2,
+        mir_fixture_nat MirU8 1, mir_fixture_nat MirU32 4] : List MirValue)
+      (mir_fixture_nat MirU32 expected);
+
+def tail_loop_swap (count : MirValue) (expected : Nat) : MirProgram :=
+    tail_loop_swap_program (tail_loop_swap_worker MirNoGc ([] : List MirLocal) (MirMove 92 (MirUse 90))) count expected;
 
 def tail_four_args : List MirLocal :=
     [MirLocalDef 0 MirU32, MirLocalDef 1 MirU32, MirLocalDef 2 MirU32, MirLocalDef 3 MirU32];
@@ -129,7 +163,8 @@ def tail_effect : MirProgram := MirProgramDef ([
     ([mir_fixture_kernel ([] : List MirExtern)] : List MirLibrary) 1;
 
 def tail_fixture_names : List String :=
-    ["million_direct", "million_indirect", "shuffle_direct", "shuffle_indirect", "u8_join", "u32_max", "five_args", "post_store"];
+    (["million_direct", "million_indirect", "shuffle_direct", "shuffle_indirect", "u8_join", "u32_max",
+      "five_args", "post_store", "self_swap_zero", "self_swap_one", "self_swap_million"] : List String);
 
 def tail_fixture_named (name : String) : Maybe MirProgram :=
     match prim_string_eq name "million_direct" with | True => Just(MirProgram, tail_recursive False) | False =>
@@ -140,5 +175,11 @@ def tail_fixture_named (name : String) : Maybe MirProgram :=
     match prim_string_eq name "u32_max" with | True => Just MirProgram
       (tail_aliases MirU32 False (mir_fixture_u32 (X64Bytes32 255 255 255 255))) | False =>
     match prim_string_eq name "five_args" with | True => Just MirProgram tail_five | False =>
-    match prim_string_eq name "post_store" with | True => Just MirProgram tail_effect | False => Nothing MirProgram
-    end end end end end end end end;
+    match prim_string_eq name "post_store" with | True => Just MirProgram tail_effect | False =>
+    match prim_string_eq name "self_swap_zero" with
+      | True => Just MirProgram (tail_loop_swap (mir_fixture_nat MirU32 0) 124) | False =>
+    match prim_string_eq name "self_swap_one" with
+      | True => Just MirProgram (tail_loop_swap (mir_fixture_nat MirU32 1) 211) | False =>
+    match prim_string_eq name "self_swap_million" with
+      | True => Just MirProgram (tail_loop_swap tail_million 122) | False => Nothing MirProgram
+    end end end end end end end end end end end;

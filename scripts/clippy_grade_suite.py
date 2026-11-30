@@ -9,16 +9,45 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, ParamSpec, Sequence, TypeVar
 
-from repo_support import bind_relative_path, read_json_value
+from repo_support import Timer, bind_relative_path, read_json_value, write_json_atomic
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=True)
 MANIFEST = ROOT / "quality" / "fixtures" / "clippy_grade" / "manifest.json"
 FIREWALL = ROOT / "scripts" / "clippy_grade_firewall.py"
+
+
+PhaseArgs = ParamSpec("PhaseArgs")
+PhaseResult = TypeVar("PhaseResult")
+
+
+class PhaseTimings:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.report: dict[str, Any] = {"kind": "ouro.clippy-grade-timings.v1", "phases": []}
+
+    def run(self, phase: str, operation: Callable[PhaseArgs, PhaseResult], /,
+            *args: PhaseArgs.args, **kwargs: PhaseArgs.kwargs) -> PhaseResult:
+        row: dict[str, Any] = {"phase": phase, "status": "running", "started_at_unix_s": time.time()}
+        self.report["phases"].append(row)
+        write_json_atomic(self.path, self.report)
+        timer = Timer()
+        status = "failed"
+        try:
+            result = operation(*args, **kwargs)
+            status = "completed"
+            return result
+        finally:
+            row.update(status=status, elapsed_s=round(timer.elapsed(), 6), finished_at_unix_s=time.time())
+            write_json_atomic(self.path, self.report)
 
 
 def materialize_fixtures(manifest: dict[str, Any], work: Path) -> tuple[Path, Path, dict[str, set[str]]]:
@@ -557,7 +586,7 @@ def semantic_alias_cases(out: Path, worker: Optional[Path] = None) -> list[str]:
         ])
 
 
-def semantic_law_cases(out: Path) -> list[str]:
+def semantic_law_cases(out: Path, timings: PhaseTimings) -> list[str]:
     """Native proof/contract/resource laws; host code only launches and reports."""
     from clippy_grade_firewall import _native_env
     from ourosmith.host import prepare_entry
@@ -582,13 +611,18 @@ def semantic_law_cases(out: Path) -> list[str]:
 
     failures: list[str] = []
     rows: list[dict[str, Any]] = []
+    laws = timings.run("prepare-laws", prepare_entry, "tests/clippy_semantic/laws.ouro", "ouro-clippy-laws")
     for name in ("proofs", "contracts", "resources", "lifetime", "precision", "process_status"):
         entry = "tests/clippy_semantic/" + name + ".ouro"
-        executable = prepare_entry(entry, "ouro-clippy-laws-" + name)
+        executable = laws
+        options = ["--suite", name]
         groups = [""]
-        if name == "proofs":
-            listing = run_limited([str(executable), "--list-groups"], cwd=ROOT, env=_native_env(),
-                                  timeout_s=180, memory_mb=2048)
+        if name == "process_status":
+            executable = timings.run("prepare-process-status", prepare_entry, entry, "ouro-clippy-laws-process_status")
+            options = []
+        elif name == "proofs":
+            listing = timings.run("list-proof-groups", run_limited, [str(executable), "--list-groups"],
+                                  cwd=ROOT, env=_native_env(), timeout_s=180, memory_mb=2048)
             groups = listing.stdout.splitlines()
             listing_failed = (not listing.ok or listing.stderr or not groups or len(groups) != len(set(groups))
                               or any(not group or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in group)
@@ -600,7 +634,7 @@ def semantic_law_cases(out: Path) -> list[str]:
                 continue
         for group in groups:
             label = name + ("-" + group if group else "")
-            command = [str(executable), "--group", group] if group else [str(executable)]
+            command = [str(executable), "--group", group] if group else [str(executable), *options]
             result = run_limited(command, cwd=ROOT, env=_native_env(), timeout_s=180, memory_mb=2048)
             passed = result.ok and not result.stderr and "PASS " in result.stdout and "FAIL " not in result.stdout
             rows.append({"entry": entry, "group": group, **retain_run(label + "-laws", result, passed)})
@@ -624,24 +658,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not out.is_absolute():
         out = ROOT / out
     out.mkdir(parents=True, exist_ok=True)
+    timings = PhaseTimings(out / "timings.json")
 
     if args.laws_only:
         if args.precision_only or args.runtime_imports_only or args.worker is not None:
             ap.error("--laws-only cannot be combined with --precision-only, --runtime-imports-only or --worker")
-        failures = semantic_law_cases(out)
+        failures = timings.run("semantic-laws", semantic_law_cases, out, timings)
         for failure in failures:
             print("CLIPPY_LAWS_FAIL " + failure, file=sys.stderr)
         return 1 if failures else 0
     if args.runtime_imports_only:
         if args.precision_only:
             ap.error("--runtime-imports-only cannot be combined with --precision-only")
-        failures = semantic_runtime_import_cases(out, args.worker)
+        failures = timings.run("runtime-imports", semantic_runtime_import_cases, out, args.worker)
         for failure in failures:
             print("CLIPPY_RUNTIME_IMPORTS_FAIL " + failure, file=sys.stderr)
         return 1 if failures else 0
     if args.precision_only:
-        failures = semantic_precision_cases(out, args.worker)
-        failures.extend(semantic_alias_cases(out, args.worker or
+        failures = timings.run("semantic-precision", semantic_precision_cases, out, args.worker)
+        failures.extend(timings.run("alias-scope", semantic_alias_cases, out, args.worker or
             ROOT / "_build/c" / ("ouro-clippy-structural" + (".exe" if os.name == "nt" else ""))))
         for failure in failures:
             print("CLIPPY_PRECISION_FAIL " + failure, file=sys.stderr)
@@ -650,13 +685,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--worker requires --precision-only or --runtime-imports-only")
 
     try:
-        manifest = load_manifest(MANIFEST)
+        manifest = timings.run("load-manifest", load_manifest, MANIFEST)
     except ValueError as exc:
         print(f"CLIPPY_GRADE_SUITE: FAIL {exc}", file=sys.stderr)
         return 1
-    bad_root, good_root, expected_bad = materialize_fixtures(manifest, out / "fixtures")
-    failures = structural_fact_cases(out)
-    failures.extend(semantic_law_cases(out))
+    bad_root, good_root, expected_bad = timings.run("materialize-fixtures", materialize_fixtures, manifest, out / "fixtures")
+    failures = timings.run("structural-facts", structural_fact_cases, out)
+    failures.extend(timings.run("semantic-laws", semantic_law_cases, out, timings))
     worker = None
     fail_closed_failures = None
     if os.environ.get("OURO_CI_GATE_NAME") in {"lint", "lint-clippy"}:
@@ -665,27 +700,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         build_log = out / "semantic-precision" / "build.log"
         build_log.parent.mkdir(parents=True, exist_ok=True)
         with build_log.open("w", encoding="utf-8") as log:
-            reporter = prepare_entry("tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
+            reporter = timings.run("prepare-firewall-companion", prepare_entry,
+                                   "tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
             worker = binary("ouro-clippy-structural", directory=reporter.parent)
             log.write(f"Prepared {worker} as a companion of {reporter}\n")
-        fail_closed_failures = fail_closed_cases(out, reporter)
-    failures.extend(semantic_precision_cases(out, worker))
+        fail_closed_failures = timings.run("fail-closed", fail_closed_cases, out, reporter)
+    failures.extend(timings.run("semantic-precision", semantic_precision_cases, out, worker))
     worker = worker or ROOT / "_build/c" / ("ouro-clippy-structural" + (".exe" if os.name == "nt" else ""))
-    failures.extend(semantic_alias_cases(out, worker))
-    failures.extend(semantic_runtime_import_cases(out, worker))
-    failures.extend(suppression_policy_cases(out))
-    failures.extend(frontend_policy_cases(out))
-    failures.extend(source_policy_cases(out))
-    failures.extend(fail_closed_cases(out) if fail_closed_failures is None else fail_closed_failures)
+    failures.extend(timings.run("alias-scope", semantic_alias_cases, out, worker))
+    failures.extend(timings.run("runtime-imports", semantic_runtime_import_cases, out, worker))
+    failures.extend(timings.run("suppression-policy", suppression_policy_cases, out))
+    failures.extend(timings.run("frontend-policy", frontend_policy_cases, out))
+    failures.extend(timings.run("source-policy", source_policy_cases, out))
+    failures.extend(timings.run("fail-closed", fail_closed_cases, out) if fail_closed_failures is None else fail_closed_failures)
 
-    validate = subprocess.run([sys.executable, str(FIREWALL), "--validate-rules"], cwd=ROOT, text=True, capture_output=True, check=False)
+    validate = timings.run("validate-rules", subprocess.run, [sys.executable, str(FIREWALL), "--validate-rules"],
+                           cwd=ROOT, text=True, capture_output=True, check=False)
     (out / "validate.stdout").write_text(validate.stdout, encoding="utf-8")
     (out / "validate.stderr").write_text(validate.stderr, encoding="utf-8")
     if validate.returncode != 0:
         failures.append("rule inventory validation failed")
 
     bad_report = out / "bad.json"
-    bad_proc = run_firewall(bad_root, bad_report, source_root=bad_root.parent)
+    bad_proc = timings.run("bad-fixtures", run_firewall, bad_root, bad_report, source_root=bad_root.parent)
     (out / "bad.stdout").write_text(bad_proc.stdout, encoding="utf-8")
     (out / "bad.stderr").write_text(bad_proc.stderr, encoding="utf-8")
     if bad_proc.returncode != 1 or bad_proc.stderr:
@@ -702,7 +739,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             failures.append(f"bad fixture missing {missing}: {path} found={sorted(found)}")
 
     good_report = out / "good.json"
-    good_proc = run_firewall(good_root, good_report, source_root=good_root.parent)
+    good_proc = timings.run("good-fixtures", run_firewall, good_root, good_report, source_root=good_root.parent)
     (out / "good.stdout").write_text(good_proc.stdout, encoding="utf-8")
     (out / "good.stderr").write_text(good_proc.stderr, encoding="utf-8")
     try:
@@ -718,7 +755,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     smoke_bad = next(iter(expected_bad))
     smoke_report = out / "warn_only_smoke.json"
-    smoke = run_firewall(ROOT / smoke_bad, smoke_report, profile="project", warn_only=True, source_root=bad_root.parent)
+    smoke = timings.run("warn-only-smoke", run_firewall, ROOT / smoke_bad, smoke_report,
+                        profile="project", warn_only=True, source_root=bad_root.parent)
     (out / "warn_only_smoke.stdout").write_text(smoke.stdout, encoding="utf-8")
     (out / "warn_only_smoke.stderr").write_text(smoke.stderr, encoding="utf-8")
     try:

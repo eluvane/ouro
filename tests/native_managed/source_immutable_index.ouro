@@ -1,0 +1,94 @@
+import "source_values.ouro",
+  "../../runtime/immutable_views.ouro",
+  "../../std/listx.ouro",
+  "../../std/string_prims.ouro";
+
+private intrinsic immutable_index_probe_size_to_nat : USize -> Nat := "ouro.usize.to_nat.bits";
+
+private def immutable_index_probe_read (extent : Nat) (view : IndexedU32View extent)
+    (index : Index extent) (expected : U32) : Bool :=
+    match immutable_u32_view_read_index extent view index with
+    | Nothing => False
+    | Just value => u32_equal value expected
+    end;
+
+private def immutable_index_probe_windows (source : String) (position : Nat) (last_word : U32)
+    (earlier_word : U32) : Bool :=
+    match checked_index 2 position with
+    | Nothing => False
+    | Just index =>
+        match immutable_u32_indexed_view source 4 2 with
+        | Left _ => False
+        | Right later =>
+            match immutable_u32_indexed_view source 0 2 with
+            | Left _ => False
+            | Right earlier => andb (immutable_index_probe_read 2 later index last_word)
+                (immutable_index_probe_read 2 earlier index earlier_word)
+            end
+        end
+    end;
+
+private def immutable_index_probe_absent (extent : Nat) (position : Nat) : Bool :=
+    match checked_index extent position with | Nothing => True | Just _ => False end;
+
+private def immutable_index_probe_empty (source : String) (byte_start : Nat) : Bool :=
+    match immutable_u32_indexed_view source byte_start 0 with | Left _ => False | Right _ => True end;
+
+private def immutable_index_probe_misaligned (source : String) : Bool :=
+    match immutable_u32_indexed_view source 1 1 with
+    | Right _ => False
+    | Left error => match error with
+      | ImmutableViewMisaligned => True
+      | ImmutableViewOutOfBounds => False
+      | ImmutableViewUnrepresentableLength => False
+      end
+    end;
+
+private def immutable_index_probe_out_of_bounds (source : String) (byte_start : Nat) (extent : Nat) : Bool :=
+    match immutable_u32_indexed_view source byte_start extent with
+    | Right _ => False
+    | Left error => match error with
+      | ImmutableViewMisaligned => False
+      | ImmutableViewOutOfBounds => True
+      | ImmutableViewUnrepresentableLength => False
+      end
+    end;
+
+private def immutable_index_probe (zero : U32) (one : U32) (word_shift : U32) (extent_shift : U32) : Bool :=
+    let zero_size : USize := raw_u32_to_size zero in
+    let one_size : USize := raw_u32_to_size one in
+    let wide : Nat := S (immutable_index_probe_size_to_nat (usize_sub zero_size one_size)) in
+    let overflow_count : Nat := immutable_index_probe_size_to_nat (usize_shift_left one_size extent_shift) in
+    let position : Nat := S (immutable_index_probe_size_to_nat zero_size) in
+    let source : String := prim_string_of_char_codes [6, 0, 0, 0, 42, 0, 0, 0, 1, 0, 0, 128, 170] in
+    let last_word : U32 := source_add (u32_shift_left one word_shift) one in
+    all Bool (fun (valid : Bool) => valid)
+      [immutable_index_probe_windows source position last_word (source_forty_two zero),
+       immutable_index_probe_absent 2 2,
+       immutable_index_probe_absent 0 0,
+       immutable_index_probe_absent 2 wide,
+       immutable_index_probe_absent wide 0,
+       immutable_index_probe_empty "" 0,
+       immutable_index_probe_empty source 13,
+       immutable_index_probe_misaligned source,
+       immutable_index_probe_out_of_bounds source 4 3,
+       immutable_index_probe_out_of_bounds source 14 0,
+       immutable_index_probe_out_of_bounds source wide 0,
+       immutable_index_probe_out_of_bounds source 0 wide,
+       immutable_index_probe_out_of_bounds source 0 overflow_count];
+
+private def immutable_index_probe_check (zero : U32) : Bool :=
+    match u32_from_nat 1 with
+    | Nothing => False
+    | Just one => match u32_from_nat 31 with
+      | Nothing => False
+      | Just word_shift => match u32_from_nat 62 with
+        | Nothing => False
+        | Just extent_shift => immutable_index_probe zero one word_shift extent_shift
+        end
+      end
+    end;
+
+def main : Runtime U32 :=
+    runtime_bind U32 U32 source_zero (fun (zero : U32) =>
+      runtime_pure U32 (source_answer zero (immutable_index_probe_check zero)));

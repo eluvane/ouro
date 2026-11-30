@@ -229,25 +229,28 @@ def import_paths (original : String) : Col :=
                     (str_slice(candidate, add newline 1, str_len candidate)) paths
                 end
               | False => match str_starts candidate "'" with
-                | True => match source_char_boundary
-                    (collect_identifier_before src index) (str_codes candidate) with
-                  | True => scan remaining
-                      (str_of_codes (source_skip_literal (str_codes candidate))) paths
-                  | False => match source_take_ident (str_codes candidate) with
-                    | MkPair _ tail => scan remaining (str_of_codes tail) paths
+                | True =>
+                    let previous_ident : Bool := collect_identifier_before src index in
+                    let candidate_bytes : List Nat := str_codes candidate in
+                    match source_char_boundary previous_ident candidate_bytes with
+                    | True => scan remaining
+                        (str_of_codes (source_skip_literal candidate_bytes)) paths
+                    | False => match source_take_ident candidate_bytes with
+                      | MkPair _ tail => scan remaining (str_of_codes tail) paths
+                      end
                     end
-                  end
                 | False => match orb(str_starts candidate "\"",
                     str_starts candidate "r#\"") with
                   | True =>
-                      match source_is_multiline_start (str_codes candidate) with
-                      | True => match source_take_multiline (str_codes candidate) with
+                      let candidate_bytes : List Nat := str_codes candidate in
+                      match source_is_multiline_start candidate_bytes with
+                      | True => match source_take_multiline candidate_bytes with
                         | Nothing => ColErr "collect_units: malformed import string"
                         | Just parsed => match parsed with
                           | MkPair _ tail => scan remaining (str_of_codes tail) paths
                           end
                         end
-                      | False => match collect_take_literal fuel (str_codes candidate) with
+                      | False => match collect_take_literal fuel candidate_bytes with
                         | StrErr => ColErr "collect_units: malformed import string"
                         | StrOk _ tail => scan remaining (str_of_codes tail) paths
                         end
@@ -382,6 +385,15 @@ private def collect_read_source
   | Right source => io_pure (Either String String) (Right String String source)
   end;
 
+def collect_file_with_reader
+  (reader : String -> IO (Either CollectReadError String))
+  (walk : List String -> List String -> String -> IO Col)
+  (seen : List String) (vis : List String) (path : String) : IO Col :=
+  match! collect_read_source reader path with
+  | Left error => io_pure (Col, ColErr error)
+  | Right source => collect_after walk seen vis path source
+  end;
+
 private def collect_visit (State : Type)
   (reader : String -> IO (Either CollectReadError String))
   (contains : State -> String -> Bool) (record_unit : State -> String -> String -> State)
@@ -452,6 +464,15 @@ def collect_snapshot_with_reader (reader : String -> IO (Either CollectReadError
         io_pure (Either String CollectSnapshot)
           (Right String CollectSnapshot (MkCollectSnapshot root (reverse_lin (Pair String String) files)))
     end
+  end;
+
+def collect_capture_with_reader (reader : String -> IO (Either CollectReadError String))
+  (fuel : Nat) (root : String) : IO (Either String (List (Pair String String))) :=
+  match! collect_snapshot_with_reader reader fuel root with
+  | Left error => io_pure (Either String (List (Pair String String)))
+      (Left String (List (Pair String String)) error)
+  | Right snapshot => io_pure (Either String (List (Pair String String)))
+      (Right String (List (Pair String String)) (collect_snapshot_files snapshot))
   end;
 
 def collect_walk : Nat -> List String -> List String -> String -> IO Col :=

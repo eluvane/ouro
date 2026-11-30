@@ -1,0 +1,63 @@
+import "lower_types.ouro",
+  "x64.ouro",
+  "../core.ouro",
+  "../file_check_model.ouro",
+  "../file_elab_core.ouro",
+  "../primitive_model.ouro";
+
+private def lower_binary_nat_digits (family : Nat) (fuel : Nat) (term : CoreTerm) : Maybe (List Bool) :=
+    -- These closed digit lambdas match compiler/lower_nat.ouro. Equality
+    -- only compares their bounded syntax and does not reduce the candidate.
+    let natural : CoreTerm := CInd family in
+    let identity : CoreTerm := CLam natural (CRel 0) in
+    let twice : CoreTerm := CApp (CRel 1) (CApp (CRel 1) (CRel 0)) in
+    let digit (body : CoreTerm) : CoreTerm := CLam (CPi natural natural) (CLam natural body) in
+    let even : CoreTerm := digit twice in
+    let odd : CoreTerm := digit (CApp (CConstruct family 1 0) twice) in
+    let miss : Maybe (List Bool) := Nothing (List Bool) in
+    (fix decode (remaining : Nat) (budget : Nat) (current : CoreTerm) (highest : Bool)
+        : Maybe (List Bool) :=
+      match budget with
+      | Z => miss
+      | S next => if let CApp operator previous := (current : CoreTerm) then
+        match remaining with
+        | Z => miss
+        | S width =>
+          let push (bit : Bool) : Maybe (List Bool) :=
+            mapMaybe (List Bool) (List Bool) (Cons Bool bit) (decode width next previous bit) in
+          if eqTerm 8 even operator then push False
+          else if eqTerm 8 odd operator then push True
+          else miss
+        end
+        else if andb (andb highest (ltb_nat remaining (sub 64 8))) (eqTerm 8 identity current) then
+          Just (List Bool) ([] : List Bool)
+        else miss
+      end) 64 fuel term False;
+
+private def lower_binary_nat_bytes : List Bool -> Nat -> Nat -> List Nat :=
+  fix pack (bits : List Bool) (place : Nat) (byte : Nat) : List Nat :=
+    match bits with
+    | Nil => if eqNat place 1 then [] else [byte]
+    | Cons bit rest =>
+      let value : Nat := if bit then add byte place else byte in
+      if eqNat place 128 then Cons Nat value (pack rest 1 0)
+      else pack rest (add place place) value
+    end;
+
+private def lower_binary_nat_word (bits : List Bool) : X64Word64 :=
+    let bytes : List Nat := lower_binary_nat_bytes bits 1 0 in
+    let byte (index : Nat) : Nat := compiler_nth_nat index bytes in
+    X64Words64 (X64Bytes32 (byte 0) (byte 1) (byte 2) (byte 3))
+      (X64Bytes32 (byte 4) (byte 5) (byte 6) (byte 7));
+
+def lower_binary_nat_literal (entries : List Entry) (fuel : Nat) (function : CoreTerm) (argument : CoreTerm)
+    : Maybe X64Word64 :=
+    let miss : Maybe X64Word64 := Nothing X64Word64 in
+    if let CApp _ _ := (function : CoreTerm) then
+      if let CConstruct family index parameters := (argument : CoreTerm) then
+        if andb (andb (eqNat index 0) (eqNat parameters 0)) (lower_is_role entries (CInd family) PrimitiveNatRole) then
+          mapMaybe (List Bool) X64Word64 lower_binary_nat_word
+            (lower_binary_nat_digits family fuel function)
+        else miss
+      else miss
+    else miss;

@@ -1004,15 +1004,11 @@ static unsigned long cell_size(const ouro_v *v)
 	return size;
 }
 
-static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
+static ouro_v *clone_copy_value(ouro_v *v, clone_tab *tab, int skip_cur_perm)
 {
 	ouro_v *out;
 	void *seen;
 	int i;
-	if (v == 0)
-		return 0;
-	if (clone_share_val(v, skip_cur_perm))
-		return v;
 	seen = clone_tab_get(tab, v);
 	if (seen != 0)
 		return (ouro_v *)seen;
@@ -1064,6 +1060,15 @@ static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
 	return out;
 }
 
+static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
+{
+	if (v == 0)
+		return 0;
+	if (clone_share_val(v, skip_cur_perm))
+		return v;
+	return clone_copy_value(v, tab, skip_cur_perm);
+}
+
 static ouro_v *clone_mode(ouro_v *v, int skip_cur_perm, void *(*allocate)(unsigned long),
 	clone_scratch *scratch)
 {
@@ -1077,7 +1082,7 @@ static ouro_v *clone_mode(ouro_v *v, int skip_cur_perm, void *(*allocate)(unsign
 		clone_tab_init_scoped(&tab, scratch, allocate);
 	else if (!clone_tab_init(&tab, CLONE_CHUNK_SIZE, allocate))
 		ouro_oom("clone-tab", CLONE_CHUNK_SIZE);
-	out = clone_perm_rec(v, &tab, skip_cur_perm);
+	out = clone_copy_value(v, &tab, skip_cur_perm);
 	clone_tab_free(&tab);
 	return out;
 }
@@ -2283,8 +2288,22 @@ static ouro_v *nat_cmp(ouro_v *n, ouro_v *m)
 	return nullary(order < 0 ? 0 : order == 0 ? 1 : 2);
 }
 
+static ouro_mem_nat_probe mem_nat_probe;
+
+ouro_mem_nat_probe ouro_set_mem_nat_probe(ouro_mem_nat_probe probe)
+{
+	ouro_mem_nat_probe previous = mem_nat_probe;
+	mem_nat_probe = probe;
+	return previous;
+}
+
 static ouro_v *mem_nat(ouro_v *x, ouro_v *xs)
 {
+	if (mem_nat_probe != 0) {
+		int present = mem_nat_probe(x, xs);
+		if (present >= 0)
+			return present ? b_true() : b_false();
+	}
 	for (;;) {
 		ouro_v *head = 0;
 		ouro_v *tail = 0;

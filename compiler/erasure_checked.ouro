@@ -1,6 +1,8 @@
 -- Derive an emission-only Core view from checked declarations. Local values
 -- stay transparent to these probes; the accepted program is never replaced.
-import "erasure.ouro",
+import "../std/listx.ouro",
+  "erasure.ouro",
+  "execution_erasure.ouro",
   "file_refine_scope.ouro",
   "file_check_result.ouro";
 
@@ -320,27 +322,34 @@ def erasure_computed_argument (environment : CheckEnvironment) (scope : ErasureS
 def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment)
     (types : List Nat) (scope : ErasureScope) (binders : List BEntry)
     (argument : CoreTerm) : CheckResult CoreTerm :=
-    match is_type_arg_ctx_with types argument binders with
-    | True => CheckOk CoreTerm argument
-    | False => match erasure_computed_argument environment scope argument with
-        | False => CheckOk CoreTerm argument
-        | True => check_bind CoreTerm CoreTerm
-            (erasure_infer_indexed fuel environment scope argument)
-            (fun (annotation : CoreTerm) => check_bind CoreTerm CoreTerm
-              (erasure_normal_indexed fuel environment scope annotation)
-              (fun (normal_type : CoreTerm) => match is_sort_ann normal_type with
-                | False => CheckOk CoreTerm argument
-                | True => check_bind CoreTerm CoreTerm
-                    (erasure_normal_indexed fuel environment scope argument)
-                    (fun (normal : CoreTerm) => match is_type_arg_ctx_with types normal binders with
-                      | True => CheckOk CoreTerm normal
-                      | False => CheckErr CoreTerm (CheckUnsupported 1)
-                      end)
-                end))
-        end
+    let needs_probe : Bool :=
+      if let CApp function _ := (argument : CoreTerm) then
+        -- Both predicates use the head of an application.
+        let head : CoreTerm :=
+          (fix find (term : CoreTerm) : CoreTerm :=
+            if let CApp inner _ := (term : CoreTerm) then find inner else term) function in
+        if is_type_arg_ctx_with types head binders then False
+        else erasure_computed_head environment scope head
+      else erasure_computed_argument environment scope argument in
+    match needs_probe with
+    | False => CheckOk CoreTerm argument
+    | True => check_bind CoreTerm CoreTerm
+        (erasure_infer_indexed fuel environment scope argument)
+        (fun (annotation : CoreTerm) => check_bind CoreTerm CoreTerm
+          (erasure_normal_indexed fuel environment scope annotation)
+          (fun (normal_type : CoreTerm) => match is_sort_ann normal_type with
+            | False => CheckOk CoreTerm argument
+            | True => check_bind CoreTerm CoreTerm
+                (erasure_normal_indexed fuel environment scope argument)
+                (fun (normal : CoreTerm) => match is_type_arg_ctx_with types normal binders with
+                  | True => CheckOk CoreTerm normal
+                  | False => CheckErr CoreTerm (CheckUnsupported 1)
+                  end)
+            end))
     end;
 
-def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
+private def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
+    (named_erasure : Bool)
     : Nat -> ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
   fix prepare (fuel : Nat) (scope : ErasureScope) (binders : List BEntry)
       (term : CoreTerm) : CheckResult CoreTerm :=
@@ -354,6 +363,8 @@ def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
             : CheckResult CoreTerm :=
           prepare next (erasure_scope_assume scope original)
             (Cons BEntry (MkB 0 (is_sort_ann normal)) binders) body in
+        let prepare_argument (argument : CoreTerm) : CheckResult CoreTerm :=
+          check_bind CoreTerm CoreTerm (erasure_argument_indexed next environment types scope binders argument) child in
         match term with
         | CRel _ => CheckOk CoreTerm term | CSort _ => CheckOk CoreTerm term
         | CConst _ => CheckOk CoreTerm term | CInd _ => CheckOk CoreTerm term
@@ -363,12 +374,32 @@ def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
         | CLam typ body => check_bind CoreTerm CoreTerm (annotation typ)
             (fun (normal : CoreTerm) => check_map(CoreTerm, CoreTerm,
               fun (prepared : CoreTerm) => CLam normal prepared, assume typ normal body))
-        | CApp function argument => check_bind CoreTerm CoreTerm
-            (erasure_argument_indexed next environment types scope binders argument)
-            (fun (normal : CoreTerm) => check_bind CoreTerm CoreTerm (child function)
-              (fun (prepared_function : CoreTerm) => check_map(CoreTerm, CoreTerm,
-                fun (prepared_argument : CoreTerm) => CApp prepared_function prepared_argument,
-                child normal)))
+        | CApp function argument => match execution_erasure_site (execution_erasure_marker environment) term with
+            | Nothing =>
+                let ordinary (_ : Unit) : CheckResult CoreTerm :=
+                  check_bind CoreTerm CoreTerm (erasure_argument_indexed next environment types scope binders argument)
+                    (fun (normal : CoreTerm) => check_bind CoreTerm CoreTerm (child function)
+                      (fun (head : CoreTerm) => check_map CoreTerm CoreTerm (CApp head) (child normal))) in
+                if named_erasure then
+                  check_bind (Maybe (Pair Nat (List CoreTerm))) CoreTerm
+                    (execution_erasure_named_call next environment term)
+                    (fun (found : Maybe (Pair Nat (List CoreTerm))) => match found with
+                      | Nothing => ordinary MkUnit
+                      | Just call => let (MkPair name arguments) := call in
+                          (fix apply (rest : List CoreTerm) (head : CoreTerm) : CheckResult CoreTerm :=
+                            match rest with
+                            | Nil => CheckOk CoreTerm head
+                            | Cons value tail => check_bind CoreTerm CoreTerm (prepare_argument value)
+                                (fun (prepared : CoreTerm) => apply tail (CApp head prepared))
+                            end) arguments (CConst name)
+                      end)
+                else ordinary MkUnit
+            | Just site => check_bind (Pair CoreTerm CoreTerm) CoreTerm
+                (execution_erasure_body next environment site)
+                (fun (erased : Pair CoreTerm CoreTerm) => let (MkPair original body) := erased in
+                  check_map CoreTerm CoreTerm (fun (prepared : CoreTerm) => CLetIn (CSort 0) (CSort 0) prepared)
+                    (assume original (CSort 0) body))
+            end
         | CLetIn value typ body => check_bind CoreTerm CoreTerm (annotation typ)
             (fun (normal : CoreTerm) => check_bind CoreTerm CoreTerm (child value)
               (fun (prepared_value : CoreTerm) => check_map(CoreTerm, CoreTerm,
@@ -392,7 +423,43 @@ def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
         end
     end;
 
+private def erasure_prepare_telescope
+    (prepare : ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm)
+    (annotation : ErasureScope -> CoreTerm -> CheckResult CoreTerm)
+    (parameters : List ExecutionErasureParameter) (body : CoreTerm)
+    : ErasureScope -> List BEntry -> CheckResult CoreTerm :=
+    (fix visit (rest : List ExecutionErasureParameter) (scope : ErasureScope) (binders : List BEntry)
+        : CheckResult CoreTerm :=
+      match rest with
+      | Nil => prepare scope binders body
+      | Cons parameter tail =>
+          let keep (original : CoreTerm) (normal : CoreTerm) : CheckResult CoreTerm :=
+            check_map CoreTerm CoreTerm (CLam normal)
+              (visit tail (erasure_scope_assume scope original)
+                (Cons BEntry (MkB 0 (is_sort_ann normal)) binders)) in
+          match parameter with
+          | ExecutionKeptParameter original => check_bind CoreTerm CoreTerm (annotation scope original) (keep original)
+          -- Type probes need the original annotation. Extraction sees the sort and skips the slot.
+          | ExecutionErasedParameter _ original => keep original (CSort 0)
+          end
+      end) parameters;
+
 def erasure_prepare_closed_indexed (fuel : Nat) (environment : CheckEnvironment)
-    (types : List Nat) (term : CoreTerm) : CheckResult CoreTerm :=
-    erasure_prepare_indexed environment types fuel
-      (MkErasureScope (refine_scope_from_context (Nil CoreTerm)) (Nil (Maybe CoreTerm))) (Nil BEntry) term;
+    (types : List Nat) : CoreTerm -> CheckResult CoreTerm :=
+    let markers : List Nat := execution_erasure_markers PrimitiveErasedFunction (check_environment_entries environment) in
+    let named_erasure : Bool := notb (nullb Nat markers) in
+    let prepare : ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
+      erasure_prepare_indexed environment types named_erasure fuel in
+    let scope : ErasureScope :=
+      MkErasureScope (refine_scope_from_context (Nil CoreTerm)) (Nil (Maybe CoreTerm)) in
+    fun (term : CoreTerm) =>
+      if named_erasure then
+        check_bind (Maybe ExecutionErasureTelescope) CoreTerm
+          (execution_erasure_telescope (fun (name : Nat) => memNat name markers) fuel term)
+          (fun (found : Maybe ExecutionErasureTelescope) => match found with
+            | Nothing => prepare scope (Nil BEntry) term
+            | Just telescope => let (ExecutionErasureTelescopeOf parameters body) := telescope in
+                erasure_prepare_telescope prepare (erasure_annotation_indexed fuel environment)
+                  parameters body scope (Nil BEntry)
+            end)
+      else prepare scope (Nil BEntry) term;

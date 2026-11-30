@@ -80,13 +80,17 @@ def mir_conversion_valid (conversion : MirConversion) (source : MirType) (dest :
     | MirRawToBits => andb(mir_type_equal source MirRawPtr, mir_type_equal dest MirUSize)
     | MirRawFromBits => andb(mir_type_equal source MirUSize, mir_type_equal dest MirRawPtr) end;
 
-def mir_symbol_exists (program : MirProgram) (id : Nat) : Bool :=
+def mir_check_symbol_address (program : MirProgram) (local : Nat) (id : Nat) : Either MirError Unit :=
     match program with | MirProgramDef functions objects libraries _ =>
       match any MirFunction (fun (function : MirFunction) => eq_nat(id, mir_function_id function)) functions with
-      | True => True | False =>
+      | True => Right MirError Unit MkUnit | False =>
         match any MirData (fun (object : MirData) => eq_nat(id, mir_data_id object)) objects with
-        | True => True | False =>
-          match mir_find_extern id libraries with | Nothing => False | Just _ => True end end end end;
+        | True => Right MirError Unit MkUnit | False =>
+          match mir_find_extern id libraries with
+          | Nothing => Left MirError Unit (MirUnknownSymbol id)
+          -- Indirect calls have an integer or pointer signature.
+          | Just external => mir_require (notb (mir_extern_binary64 external)) (MirInvalidAddress local)
+          end end end end;
 
 def mir_check_binary (locals : List MirLocal) (id : Nat) (operation : MirBinary)
     (left : MirValue) (right : MirValue) : Either MirError Unit :=
@@ -165,7 +169,7 @@ def mir_check_instruction (program : MirProgram) (locals : List MirLocal) (funct
     | MirAddress id symbol => match mir_type_of_local locals id with
       | Left err => Left MirError Unit err | Right ty =>
         mir_checks ([mir_require(mir_type_equal ty MirRawPtr, MirInvalidAddress id),
-          mir_require(mir_symbol_exists program symbol, MirUnknownSymbol symbol)] : List (Either MirError Unit)) end
+          mir_check_symbol_address program id symbol] : List (Either MirError Unit)) end
     | MirPointerAdd id address offset => match mir_type_of_local locals id with
       | Left err => Left MirError Unit err | Right ty =>
         mir_checks ([mir_require(mir_type_equal ty MirRawPtr, MirInvalidAddress id),

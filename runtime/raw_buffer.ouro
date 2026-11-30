@@ -45,6 +45,59 @@ def raw_buffer_read (base : RawPtr U8) (capacity : USize) (index : USize) (outpu
                   runtime_bind Unit Bool (raw_store_u8 output value)
                     (fun (_unused : Unit) => runtime_pure Bool True))) end) end) end;
 
+private def raw_buffer_u32_range (base : RawPtr U8) (capacity : USize) (index : USize)
+    (width : USize) (mask : USize) : Runtime Bool :=
+    runtime_bind Bool Bool (raw_buffer_range base capacity index width) (fun (valid : Bool) =>
+      match valid with
+      | False => runtime_pure Bool False
+      | True => runtime_bind USize Bool (raw_to_bits U8 base) (fun (bits : USize) =>
+          let address : USize := usize_add bits index in
+          runtime_pure(Bool, usize_equal(usize_and address mask, usize_sub index index)))
+      end);
+
+-- The index is in bytes. Alignment applies to the effective address.
+-- A rejected write leaves storage unchanged.
+def raw_buffer_write_u32 (base : RawPtr U8) (capacity : USize) (index : USize) (value : U32)
+    : Runtime Bool :=
+    match usize_from_nat 1 with
+    | Nothing => runtime_pure Bool False
+    | Just one =>
+        let two : USize := usize_add one one in
+        let width : USize := usize_add two two in
+        let mask : USize := usize_sub width one in
+        runtime_bind Bool Bool (raw_buffer_u32_range base capacity index width mask) (fun (valid : Bool) =>
+          match valid with
+          | False => runtime_pure Bool False
+          | True => runtime_bind Unit Bool (raw_store_word_at base index value)
+              (fun (_stored : Unit) => runtime_pure Bool True)
+          end)
+    end;
+
+-- Output must name a live writable U32. It may alias the source.
+-- Both ranges must pass validation before any access.
+def raw_buffer_read_u32 (base : RawPtr U8) (capacity : USize) (index : USize) (output : RawPtr U32)
+    : Runtime Bool :=
+    match usize_from_nat 1 with
+    | Nothing => runtime_pure Bool False
+    | Just one =>
+        let zero : USize := usize_sub one one in
+        let two : USize := usize_add one one in
+        let width : USize := usize_add two two in
+        let mask : USize := usize_sub width one in
+        runtime_bind Bool Bool (raw_buffer_u32_range base capacity index width mask) (fun (readable : Bool) =>
+          match readable with
+          | False => runtime_pure Bool False
+          | True => runtime_bind (RawPtr U8) Bool (raw_cast U32 U8 output) (fun (bytes : RawPtr U8) =>
+              runtime_bind Bool Bool (raw_buffer_u32_range bytes width zero width mask) (fun (writable : Bool) =>
+                match writable with
+                | False => runtime_pure Bool False
+                | True => runtime_bind U32 Bool (raw_load_word_at base index) (fun (value : U32) =>
+                    runtime_bind Unit Bool (raw_store_u32 output value)
+                      (fun (_stored : Unit) => runtime_pure Bool True))
+                end))
+          end)
+    end;
+
 -- Fill exactly capacity bytes. An empty fill succeeds without touching base.
 def raw_buffer_fill (base : RawPtr U8) (capacity : USize) (value : U8) : Runtime Bool :=
     let zero : USize := usize_sub capacity capacity in

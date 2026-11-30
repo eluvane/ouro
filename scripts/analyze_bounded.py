@@ -50,6 +50,7 @@ DRIVE_FLAGS = {
     "--enable-trust",
     "--enable-simplify",
     "--enable-perf",
+    "--enable-redundant-work",
     "--enable-naming",
     "--enable-errors",
     "--enable-light",
