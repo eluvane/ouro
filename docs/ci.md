@@ -1129,8 +1129,10 @@ previous journal in its output directory.
 ## Caches
 
 Hosted and local caches may accelerate C objects, native tool binaries,
-frontend regeneration, self-hosted modules, and generated-C shards. Pull requests use restore-only
-cache policy; trusted branch or scheduled workflows may save accelerator state.
+frontend regeneration, self-hosted modules, and generated-C shards. A pull
+request can read eligible caches from its base branch. CI also reuses compiler
+and native tool artifacts from earlier runs of the same repository's pull
+request. Each run produces fresh results for its selected checks.
 
 The host compiler cache key includes the runner OS, architecture and the
 bootstrap driver's full current input identity, including the host C compiler
@@ -1139,15 +1141,27 @@ The cache holds the compiler, `ouro1.bootstrap.json`, the completion report,
 the input manifest, and the P1/P2 generated C referenced by the receipt. The
 build driver verifies the evidence before reusing the compiler. It builds a
 current compiler when reuse is unavailable. Portable uses the same input
-identity in its macOS cache key and retains the suite cache prefix fallbacks.
+identity in its macOS cache key.
 
-`Host compiler exact cache lookup hit=true` and `Portable compiler exact cache
-lookup hit=true` record cache action lookup results. The build driver's
-`BOOTSTRAP: current compiler unchanged; checked successor reused` records
-verified reuse. CI saves the compiler cache on a miss during a push to `main`
-or `master`. Consumers of a workflow-local compiler artifact verify its
-SHA-256, current inputs, binary, host toolchain and bootstrap evidence. Linux
-PR suite caches restore `_cache/ouro` separately from the compiler.
+Pushes to `main` and `master` may restore or save the branch's compiler cache.
+On a pull request, Linux, macOS and Windows look for an artifact from a
+successful compiler job in a previous attempt or run. The job must belong to
+the same pull request and use matching build policy and input keys. CI reads
+the artifact by its GitHub ID, verifies the archive and payload digests, and
+checks the compiler receipt and P1/P2 evidence against the current checkout.
+Missing evidence triggers a build. The build driver reports verified reuse as
+`BOOTSTRAP: current compiler unchanged; checked successor reused`.
+
+The same provenance checks apply to `ouro-test`, `ouro-collect`, `ouro-repo-gate`,
+the analyzer driver and the linter. The receiving job checks the native build
+receipt, source inputs, compiler and host ABI. A change to a Linux runner's
+image build can still use a linked tool for the same OS, architecture and libc.
+The artifact records the image and linker used to build it. Selected consumers
+run their own gates with these tools. CI retains PR build artifacts for 30 days.
+
+Editor and Site save npm package downloads under `~/.npm/_cacache` in the same
+pull request's merge-ref cache. Each job keys downloads by its own lockfile
+and runner OS. Each run executes `npm ci` and validates the editor or site.
 
 In public repositories, CI's `Host compiler` and `Portable` jobs can restore
 the historical cache into the runner's
@@ -1164,8 +1178,8 @@ repository. An unavailable digest or a mismatch triggers a build from the
 pinned inputs.
 
 The pull request `runtime-io` and `frontend-security` jobs restore the existing
-`tests` suite cache. Kernel tries its own suite cache prefix first. Only trusted
-branch pushes save PR suite caches.
+`tests` suite cache under `_cache/ouro`. Kernel tries its own suite cache prefix
+first. Only trusted branch pushes save these whole-directory caches.
 
 Restored data is followed by the relevant parity, hash, regeneration, or
 compiler-checking validation. Cache state does not establish program acceptance

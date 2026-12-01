@@ -134,6 +134,9 @@ jobs:
     if: ${{ needs.paths.outputs.host_compiler == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha256: ${{ steps.bundle.outputs.sha256 }}
       artifact: ${{ steps.bundle.outputs.artifact }}
@@ -150,6 +153,7 @@ jobs:
 
       - name: Restore compiler and bootstrap evidence
         id: compiler-cache
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -161,9 +165,18 @@ jobs:
             _build/bootstrap/*/out/p2/*.c
           key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
 
+      - name: Restore exact PR compiler
+        id: pr-compiler-cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number) && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        uses: ./.github/actions/pr-compiler-cache
+        with:
+          mode: restore
+          key: ${{ steps.inputs.outputs.key }}
+          historical-key: ${{ steps.inputs.outputs.historical_key }}
+
       - name: Restore historical bootstrap stages
         id: historical-cache
-        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' && steps.pr-compiler-cache.outputs.verified != 'true' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bootstrap-historical/${{ steps.inputs.outputs.historical_key }}.zip
@@ -180,7 +193,7 @@ jobs:
 
       - name: Build and verify host compiler
         env:
-          COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit }}
+          COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit == 'true' || steps.pr-compiler-cache.outputs.verified == 'true' }}
           OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}
         run: |
           printf 'Host compiler exact cache lookup hit=%s\n' "${COMPILER_CACHE_HIT:-false}"
@@ -247,6 +260,16 @@ jobs:
             _build/bootstrap/**/*.log
           if-no-files-found: ignore
           retention-days: 14
+
+
+      - name: Seal PR compiler ${{ steps.inputs.outputs.key }} ${{ steps.inputs.outputs.historical_key }} ${{ steps.bundle.outputs.sha256 }}
+        if: ${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}
+        uses: ./.github/actions/pr-compiler-cache
+        with:
+          mode: save
+          key: ${{ steps.inputs.outputs.key }}
+          historical-key: ${{ steps.inputs.outputs.historical_key }}
+          compiler-sha256: ${{ steps.bundle.outputs.sha256 }}
 
   fast-host:
     name: Fast (${{ matrix.group }})
@@ -327,6 +350,9 @@ jobs:
     if: ${{ needs.paths.outputs.prepare_test == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     outputs:
       artifact: ${{ steps.tools.outputs.artifact }}
       sha256: ${{ steps.tools.outputs.sha256 }}
@@ -344,12 +370,19 @@ jobs:
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
           compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
 
+      - name: Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}
+        if: ${{ steps.tools.outputs.cache-published == 'true' }}
+        run: 'true'
+
   prepare-collector:
     name: Prepare collector
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.prepare_collector == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     outputs:
       artifact: ${{ steps.tools.outputs.artifact }}
       sha256: ${{ steps.tools.outputs.sha256 }}
@@ -367,12 +400,19 @@ jobs:
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
           compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
 
+      - name: Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}
+        if: ${{ steps.tools.outputs.cache-published == 'true' }}
+        run: 'true'
+
   prepare-repo-gate:
     name: Prepare repo-gate
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.prepare_repo_gate == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
     outputs:
       artifact: ${{ steps.tools.outputs.artifact }}
       sha256: ${{ steps.tools.outputs.sha256 }}
@@ -390,8 +430,15 @@ jobs:
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
           compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
 
+      - name: Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}
+        if: ${{ steps.tools.outputs.cache-published == 'true' }}
+        run: 'true'
+
   quick-firewall:
     name: PR (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.direct_required == 'true' }}
     runs-on: ubuntu-latest
@@ -406,6 +453,7 @@ jobs:
           persist-credentials: false
 
       - name: Run compiler validation
+        id: compiler
         uses: ./.github/actions/pr-compiler-group
         with:
           row: ${{ toJSON(matrix) }}
@@ -417,8 +465,19 @@ jobs:
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
           compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
 
+      - name: Prepared tool cache ${{ steps.compiler.outputs.analyzer-key }} ${{ steps.compiler.outputs.analyzer-sha256 }}
+        if: ${{ steps.compiler.outputs.analyzer-key != '' && steps.compiler.outputs.analyzer-sha256 != '' }}
+        run: 'true'
+
+      - name: Prepared tool cache ${{ steps.compiler.outputs.lint-key }} ${{ steps.compiler.outputs.lint-sha256 }}
+        if: ${{ steps.compiler.outputs.lint-key != '' && steps.compiler.outputs.lint-sha256 != '' }}
+        run: 'true'
+
   prepared-validation:
     name: Prepared PR (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
     needs: [ paths, host-compiler, prepare-test, prepare-collector, prepare-repo-gate ]
     if: >-
       ${{ !cancelled() && needs.paths.result == 'success' && needs.host-compiler.result == 'success' &&
@@ -438,6 +497,7 @@ jobs:
           persist-credentials: false
 
       - name: Run compiler validation
+        id: compiler
         uses: ./.github/actions/pr-compiler-group
         with:
           row: ${{ toJSON(matrix) }}
@@ -451,6 +511,14 @@ jobs:
           prepared-test: ${{ toJSON(needs.prepare-test.outputs) }}
           prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
           prepared-repo-gate: ${{ toJSON(needs.prepare-repo-gate.outputs) }}
+
+      - name: Prepared tool cache ${{ steps.compiler.outputs.analyzer-key }} ${{ steps.compiler.outputs.analyzer-sha256 }}
+        if: ${{ steps.compiler.outputs.analyzer-key != '' && steps.compiler.outputs.analyzer-sha256 != '' }}
+        run: 'true'
+
+      - name: Prepared tool cache ${{ steps.compiler.outputs.lint-key }} ${{ steps.compiler.outputs.lint-sha256 }}
+        if: ${{ steps.compiler.outputs.lint-key != '' && steps.compiler.outputs.lint-sha256 != '' }}
+        run: 'true'
 
   kernel-validation:
     name: Compiler kernel
@@ -671,7 +739,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Restore PR npm downloads
+        id: pr-npm-downloads
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm/_cacache
+          key: ouro-editor-pr-npm-${{ runner.os }}-${{ hashFiles('editors/vscode/package-lock.json') }}
+          restore-keys: ouro-editor-pr-npm-${{ runner.os }}-
+
       - name: Restore npm cache
+        if: ${{ steps.pr-npm-downloads.outputs.cache-matched-key == '' }}
         id: editor-npm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -683,6 +761,13 @@ jobs:
       - name: Install dependencies
         working-directory: editors/vscode
         run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Save PR npm downloads
+        if: ${{ steps.pr-npm-downloads.outputs.cache-primary-key != '' && steps.pr-npm-downloads.outputs.cache-hit != 'true' && steps.editor-npm-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm/_cacache
+          key: ${{ steps.pr-npm-downloads.outputs.cache-primary-key }}
 
       - name: Save npm cache
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.editor-npm-cache.outputs.cache-hit != 'true' }}
@@ -707,7 +792,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Restore PR npm downloads
+        id: pr-npm-downloads
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm/_cacache
+          key: ouro-site-pr-npm-${{ runner.os }}-${{ hashFiles('site/package-lock.json') }}
+          restore-keys: ouro-site-pr-npm-${{ runner.os }}-
+
       - name: Restore npm cache
+        if: ${{ steps.pr-npm-downloads.outputs.cache-matched-key == '' }}
+        id: site-npm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
@@ -717,6 +813,13 @@ jobs:
 
       - name: Check and build site
         run: npm --prefix site run build:ci
+
+      - name: Save PR npm downloads
+        if: ${{ steps.pr-npm-downloads.outputs.cache-primary-key != '' && steps.pr-npm-downloads.outputs.cache-hit != 'true' && steps.site-npm-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm/_cacache
+          key: ${{ steps.pr-npm-downloads.outputs.cache-primary-key }}
 
       - name: Record site build result
         run: |
@@ -747,6 +850,9 @@ jobs:
     if: ${{ needs.paths.outputs.windows == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -770,6 +876,7 @@ jobs:
 
       - name: Restore Windows compiler and bootstrap evidence
         id: compiler-cache
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -781,8 +888,24 @@ jobs:
             _build/bootstrap/*/out/p2/*.c
           key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
 
+      - name: Restore exact PR compiler
+        id: pr-compiler-cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number) && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        uses: ./.github/actions/pr-compiler-cache
+        with:
+          mode: restore
+          key: ${{ steps.inputs.outputs.key }}
+          historical-key: ${{ steps.inputs.outputs.historical_key }}
+
       - name: Build and verify Windows compiler
+        env:
+          COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit == 'true' || steps.pr-compiler-cache.outputs.verified == 'true' }}
         run: python scripts/ouro_build.py build --verbosity quiet
+
+      - name: Export PR compiler
+        id: pr-bundle
+        if: ${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}
+        run: python scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
 
       - name: Run Windows ABI and runtime checks
         env:
@@ -818,6 +941,16 @@ jobs:
             _build/ci/windows-targeted/run.*/*.log
             _build/ci/windows-targeted/run.*/*.build.json
 
+
+      - name: Seal PR compiler ${{ steps.inputs.outputs.key }} ${{ steps.inputs.outputs.historical_key }} ${{ steps.pr-bundle.outputs.sha256 }}
+        if: ${{ steps.pr-bundle.outcome == 'success' }}
+        uses: ./.github/actions/pr-compiler-cache
+        with:
+          mode: save
+          key: ${{ steps.inputs.outputs.key }}
+          historical-key: ${{ steps.inputs.outputs.historical_key }}
+          compiler-sha256: ${{ steps.pr-bundle.outputs.sha256 }}
+
   portable-kernel-smoke:
     name: Portable (macos-latest)
     needs: paths
@@ -826,6 +959,7 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -838,6 +972,7 @@ jobs:
 
       - name: Restore portable compiler and bootstrap evidence
         id: compiler-cache
+        if: ${{ github.event_name != 'pull_request' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -848,14 +983,19 @@ jobs:
             _build/bootstrap/*/out/p1/*.c
             _build/bootstrap/*/out/p2/*.c
           key: ouro-pr-portable-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
-          restore-keys: |
-            ouro-pr-portable-${{ runner.os }}-
-            ouro-pr-checks-${{ runner.os }}-
-            ouro-pr-${{ runner.os }}-
+
+      - name: Restore exact PR compiler
+        id: pr-compiler-cache
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number) && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        uses: ./.github/actions/pr-compiler-cache
+        with:
+          mode: restore
+          key: ${{ steps.inputs.outputs.key }}
+          historical-key: ${{ steps.inputs.outputs.historical_key }}
 
       - name: Restore portable historical bootstrap stages
         id: historical-cache
-        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' && steps.pr-compiler-cache.outputs.verified != 'true' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bootstrap-historical/${{ steps.inputs.outputs.historical_key }}.zip
@@ -874,7 +1014,7 @@ jobs:
         id: portable-checks
         env:
           COMPILER_KEY: ${{ steps.inputs.outputs.key }}
-          COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit }}
+          COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit == 'true' || steps.pr-compiler-cache.outputs.verified == 'true' }}
           OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}
         run: |
           if [[ $COMPILER_KEY =~ ^[0-9a-f]{64}$ ]]; then
@@ -892,7 +1032,14 @@ jobs:
           python3 -m py_compile scripts/kernel_scale.py scripts/kernel_profile.py scripts/kernel_hardening_suite.py scripts/github_workflow_gate.py scripts/generated_artifact_drift_check.py scripts/cache_parity_suite.py scripts/ci_gate.py scripts/strict_quality_firewall.py
           printf 'Portable compiler exact cache lookup hit=%s\n' "${COMPILER_CACHE_HIT:-false}"
           python3 scripts/ouro_build.py build --verbosity normal
-          python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler
+
+      - name: Export PR compiler
+        id: pr-bundle
+        if: ${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}
+        run: python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
+
+      - name: Run portable kernel hardening
+        run: python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler
 
       - name: Save portable cache and bootstrap evidence
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.compiler-cache.outputs.cache-hit != 'true' }}
@@ -950,3 +1097,12 @@ jobs:
             _build/**/*.stdout
             _build/**/*.stderr
             ${{ steps.portable-checks.outputs.report_exclusions }}
+
+      - name: Seal PR compiler ${{ steps.inputs.outputs.key }} ${{ steps.inputs.outputs.historical_key }} ${{ steps.pr-bundle.outputs.sha256 }}
+        if: ${{ steps.pr-bundle.outcome == 'success' }}
+        uses: ./.github/actions/pr-compiler-cache
+        with:
+          mode: save
+          key: ${{ steps.inputs.outputs.key }}
+          historical-key: ${{ steps.inputs.outputs.historical_key }}
+          compiler-sha256: ${{ steps.pr-bundle.outputs.sha256 }}

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from textwrap import indent
 from unittest.mock import patch
 
 from ci_plan import coverage_jobs
@@ -75,8 +76,136 @@ def hosted_policy_scheduler_failures(ci) -> list[str]:
     return failures
 
 
+def hosted_pr_cache_contract_failures(ci) -> list[str]:
+    try:
+        workflow = (ci.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        action = (ci.ROOT / ".github/actions/pr-compiler-cache/action.yml").read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"cannot read the PR compiler cache contract: {error}"]
+
+    field = ci.workflow_field
+    uses = "./.github/actions/pr-compiler-cache"
+    key = "${{ steps.inputs.outputs.key }}"
+    history = "${{ steps.inputs.outputs.historical_key }}"
+    scope = ("${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id"
+             " && github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number)"
+             " && steps.compiler-cache.outputs.cache-hit != 'true' }}")
+    miss = "${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}"
+
+    def check_callers(content):
+        issues = []
+        if content.count("\n        uses: " + uses + "\n") != 6:
+            issues.append("only the three PR compiler jobs may restore and publish this cache")
+        for job_name, bundle in (("host-compiler", "bundle"), ("portable-kernel-smoke", "pr-bundle"),
+                                 ("windows-validation", "pr-bundle")):
+            job = ci.workflow_job(content, job_name)
+            restore = ci.workflow_step(job, "Restore exact PR compiler")
+            digest = "${{ steps." + bundle + ".outputs.sha256 }}"
+            seal = ci.workflow_step(job, f"Seal PR compiler {key} {history} {digest}")
+            if (set(field(job, "permissions", 4).splitlines()) != {"contents: read", "actions: read"}
+                    or field(restore, "if", 8) != scope or field(restore, "id", 8) != "pr-compiler-cache"
+                    or field(seal, "if", 8) != (miss if bundle == "bundle" else "${{ steps.pr-bundle.outcome == 'success' }}")
+                    or field(seal, "compiler-sha256", 10) != digest):
+                issues.append(f"{job_name}: PR cache restore or publication lost its producer scope")
+            for step, mode in ((restore, "restore"), (seal, "save")):
+                if (field(step, "uses", 8) != uses or field(step, "mode", 10) != mode
+                        or field(step, "key", 10) != key or field(step, "historical-key", 10) != history):
+                    issues.append(f"{job_name}: {mode} must bind both compiler keys to the local action")
+            if bundle == "pr-bundle" and field(ci.workflow_step(job, "Export PR compiler"), "if", 8) != miss:
+                issues.append(f"{job_name}: PR compiler export must require a scoped cache miss")
+        for family in ("test", "collector", "repo-gate"):
+            job = ci.workflow_job(content, "prepare-" + family)
+            prepare = ci.workflow_action_step(job, "./.github/actions/prepare-tools")
+            seal = ci.workflow_step(job, "Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}")
+            if (field(job, "name", 4) != "Prepare " + family or field(prepare, "id", 8) != "tools"
+                    or field(seal, "if", 8) != "${{ steps.tools.outputs.cache-published == 'true' }}"):
+                issues.append(f"{family}: the producer must seal its tool input key and digest only after cache publication")
+        return issues
+
+    def check_action(content):
+        issues = []
+        runs = field(content, "runs", 0)
+        steps = indent(field(runs, "steps", 0) + "\n", "      ")
+        outputs = field(field(content, "outputs", 0), "verified", 0)
+        if field(runs, "using", 0) != "composite" or field(outputs, "value", 0) != "${{ steps.imported.outputs.verified || 'false' }}":
+            issues.append("the PR cache may report a hit only after verified import")
+        lines = steps.splitlines()
+        transports = [line.strip() for line in lines if line.startswith("        uses:")]
+        if (len(transports) != 1 or not transports[0].startswith("uses: actions/upload-artifact@")
+                or sum(line.startswith("        run:") for line in lines) != 3
+                or any(line.lstrip().startswith(("restore-keys:", "pattern:")) for line in lines)):
+            issues.append("only the verified artifact lookup may download a prior compiler")
+        cli = "${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_pr_compiler_cache.py "
+        for name, step_id, operation, guard, digest in (
+            ("Find a completed compiler producer", "origin", "lookup", "${{ inputs.mode == 'restore' }}", ""),
+            ("Verify the compiler archive", "imported", "import", "${{ steps.origin.outputs.sha256 != '' }}", "${{ steps.origin.outputs.sha256 }}"),
+            ("Stage the checked compiler export", "staged", "stage", "${{ inputs.mode == 'save' }}", "${{ inputs.compiler-sha256 }}"),
+        ):
+            step = ci.workflow_step(steps, name)
+            if (field(step, "id", 8) != step_id or field(step, "run", 8) != cli + operation + ' >> "$GITHUB_OUTPUT"' or field(step, "if", 8) != guard
+                    or field(step, "PR_COMPILER_KEY", 10) != "${{ inputs.key }}"
+                    or field(step, "PR_HISTORICAL_KEY", 10) != "${{ inputs.historical-key }}"
+                    or field(step, "OURO_CACHE_READ_TOKEN", 10) != ("${{ github.token }}" if operation == "lookup" else "")
+                    or field(step, "PR_COMPILER_SHA256", 10) != digest):
+                issues.append(f"PR compiler cache {operation} must use its sealed inputs and expected digest")
+        marker = ci.workflow_step(steps, "Publish the compiler cache marker")
+        if (not field(marker, "uses", 8).startswith("actions/upload-artifact@")
+                or field(marker, "if", 8) != "${{ steps.staged.outputs.marker != '' }}"
+                or field(marker, "name", 10) != "${{ steps.staged.outputs.marker }}"
+                or field(marker, "path", 10) != "${{ steps.staged.outputs.payload }}"
+                or field(marker, "if-no-files-found", 10) != "error"):
+            issues.append("the compiler cache must publish the marker from its checked export")
+        return issues
+
+    def check_npm(content):
+        issues = []
+        same_repo = "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}"
+        for job_name in ("site", "editor"):
+            job = ci.workflow_job(content, job_name)
+            restore = ci.workflow_step(job, "Restore PR npm downloads")
+            save = ci.workflow_step(job, "Save PR npm downloads")
+            save_guard = ("${{ steps.pr-npm-downloads.outputs.cache-primary-key != '' && steps.pr-npm-downloads.outputs.cache-hit != 'true'"
+                          " && steps." + job_name + "-npm-cache.outputs.cache-hit != 'true' }}")
+            if (field(restore, "id", 8) != "pr-npm-downloads" or field(restore, "if", 8) != same_repo or field(save, "if", 8) != save_guard
+                    or field(save, "key", 10) != "${{ steps.pr-npm-downloads.outputs.cache-primary-key }}"
+                    or any(field(step, "path", 10) != "~/.npm/_cacache" for step in (restore, save))):
+                issues.append(f"{job_name}: only same-repository pull requests may restore and save npm downloads")
+        editor = ci.workflow_job(content, "editor")
+        for name, command in (("Install dependencies", "npm ci --prefer-offline --no-audit --no-fund"), ("Test", "npm test")):
+            step = ci.workflow_step(editor, name)
+            if field(step, "if", 8) or field(step, "run", 8) != command or field(step, "working-directory", 8) != "editors/vscode":
+                issues.append(f"editor must always run {command} in its package")
+        return issues
+
+    issues = ci.workflow_regression_failures(check_callers, workflow, (
+        ("host-compiler", "github.event.pull_request.head.repo.id == github.event.repository.id && ", ""),
+        ("portable-kernel-smoke", "compiler-sha256: ${{ steps.pr-bundle.outputs.sha256 }}", "compiler-sha256: ${{ github.sha }}"),
+        ("windows-validation", "steps.pr-bundle.outcome == 'success'", "always()"),
+        ("prepare-collector", "steps.tools.outputs.cache-published == 'true'", "steps.tools.outcome == 'success'"),
+        ("prepare-repo-gate", "Prepared tool cache ${{ steps.tools.outputs.input-key }}", "Prepared tool cache ${{ inputs.family }}"),
+    ))
+    issues.extend(ci.workflow_regression_failures(check_action, action, (
+        ("", "steps.imported.outputs.verified || 'false'", "steps.origin.outputs.sha256 != ''"),
+        ("", "PR_COMPILER_SHA256: ${{ steps.origin.outputs.sha256 }}", "PR_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}"),
+        ("", "    - name: Verify the compiler archive\n", "    - name: Restore by prefix\n      uses: actions/cache/restore@"
+         + "a" * 40 + "\n      with:\n        restore-keys: ouro-pr-compiler-\n    - name: Verify the compiler archive\n"),
+        ("", "    - name: Verify the compiler archive\n", "    - name: Unchecked restore\n      shell: bash\n"
+         "      run: echo unverified\n    - name: Verify the compiler archive\n"),
+        ("", "scripts/ci_pr_compiler_cache.py stage", "scripts/ci_pr_compiler_cache.py lookup"),
+        ("", "name: ${{ steps.staged.outputs.marker }}", "name: ${{ github.sha }}"),
+        ("", "path: ${{ steps.staged.outputs.payload }}", "path: _build/ci/**"),
+    )))
+    issues.extend(ci.workflow_regression_failures(check_npm, workflow, (
+        ("editor", "github.event.pull_request.head.repo.full_name == github.repository", "true"),
+        ("site", "path: ~/.npm/_cacache", "path: ~/.npm"),
+        ("editor", "        run: npm test", "        if: false\n        run: npm test"),
+    )))
+    return issues
+
+
 def hosted_plan_contract_failures(ci) -> list[str]:
     failures = hosted_policy_scheduler_failures(ci)
+    failures.extend(hosted_pr_cache_contract_failures(ci))
     base, tested, source = (digit * 40 for digit in "123")
     fast_inventory = [gate for names in ci.FAST_HOST_GROUPS.values() for gate in names]
     if len(fast_inventory) != len(set(fast_inventory)) or set(fast_inventory) != ci.PR_COMPILER_FREE_GATES:

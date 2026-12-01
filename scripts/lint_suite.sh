@@ -102,13 +102,27 @@ clippy_timing_finish() {
 
 BIN="${OURO_C_BUILD_DIR:-_build/c}/ouro-lint"
 compiler="${BIN%/*}/ouro1"
+suite_lint=0
+if [ -n "${OURO_PR_LINT_TOOLS:-}" ] && [ -z "${OURO1_COMPILER:-}" ] && [ "${OURO_CACHE:-}" != 0 ] &&
+	[ "$(CDPATH='' cd "${BIN%/*}" 2>/dev/null && pwd -P)" = "$OURO_PR_LINT_TOOLS" ]; then
+	suite_lint=1
+fi
+
+prepare_lint_tool() {
+	if [ "$suite_lint" = 1 ]; then
+		"$PYTHON" "$ROOT/scripts/native_tool_build.py" "$1" "$2" --compiler "$compiler" --verify-published
+	else
+		OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" "$1" "$2"
+	fi
+}
+
 # The builder checks the complete source/compiler/build receipt. A short mtime
 # list misses changes to imports and build-owned Windows process metadata.
 if [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 	clippy_timing_start
 	lint_prepare_start=$(quality_clock_ms)
 	clippy_prepare_status=0
-	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/clippy/main.ouro \
+	prepare_lint_tool tools/clippy/main.ouro \
 		"${OURO_C_BUILD_DIR:-_build/c}/ouro-clippy-grade-firewall" || clippy_prepare_status=$?
 	clippy_timing_finish clippy-prepare "$clippy_prepare_status"
 	quality_timing_finish lint prepare clippy-reporter "$clippy_prepare_status" "$lint_prepare_start"
@@ -116,7 +130,7 @@ if [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 elif [ "${OURO_CI_PREPARED_LINT:-}" != 1 ]; then
 	lint_prepare_start=$(quality_clock_ms)
 	lint_prepare_status=0
-	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/lint.ouro "$BIN" || lint_prepare_status=$?
+	prepare_lint_tool tools/lint.ouro "$BIN" || lint_prepare_status=$?
 	quality_timing_finish lint prepare lint-bundle "$lint_prepare_status" "$lint_prepare_start"
 	[ "$lint_prepare_status" -eq 0 ] || exit "$lint_prepare_status"
 fi
@@ -124,7 +138,7 @@ fi
 lint_launcher_prepared=${OURO_CI_PREPARED_LINT:-0}
 # The normal launcher check needs cache artifacts. Reuse the published receipt
 # when the suite and the launcher select the same compiler and build directory.
-if [ "${OURO_CACHE:-}" = 0 ] && [ -n "${OURO_C_BUILD_DIR:-}" ] && [ -z "${OURO1_COMPILER:-}" ]; then
+if [ "$suite_lint" = 1 ] || { [ "${OURO_CACHE:-}" = 0 ] && [ -n "${OURO_C_BUILD_DIR:-}" ] && [ -z "${OURO1_COMPILER:-}" ]; }; then
 	lint_launcher_prepared=1
 fi
 
@@ -152,7 +166,7 @@ if [ "$phase" = all ] || [ "$phase" = fixtures ]; then
 # Batch tool preparation uses the bootstrap compiler and validates each
 # binary against its complete content receipt.
 set --
-if [ "${OURO_CACHE:-}" = 0 ]; then
+if [ "${OURO_CACHE:-}" = 0 ] || [ "$suite_lint" = 1 ]; then
 	# The lint build already published this worker as a transitive companion.
 	"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/clippy/structural_main.ouro "$session_worker" \
 		--compiler "$compiler" --verify-published

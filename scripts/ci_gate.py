@@ -1387,6 +1387,8 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         "analyzer_families": list(selection.analyzer_families), "analyzer_cores": list(selection.analyzer_cores),
         "policy_digest": policy_digest(ROOT, (
             ".github/workflows/ouro-pr.yml", ".github/actions/prepare-tools/action.yml", ".github/actions/pr-compiler-group/action.yml",
+            ".github/actions/pr-compiler-cache/action.yml", "scripts/ci_pr_compiler_cache.py", "scripts/ci_historical_cache.py",
+            "scripts/ci_pr_tool_cache.py", "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
             "scripts/ci_gate.py", "scripts/bootstrap_compiler.py", "scripts/frontend_regen.py", "scripts/native_tool_build.py",
             "scripts/ci_plan.py", "scripts/ci_results.py", "scripts/ci_sample_paths.py", "scripts/ci_prepared_tools.py",
             "scripts/ci_policy_receipt.py", "scripts/quality_shadow.py", "scripts/kernel_scale.py", *HOST_INVENTORIES,
@@ -1730,6 +1732,11 @@ HOST_SUITE_GATES = {
     "scripts/c_static_analysis_suite.py": ("c-static-analysis", "smith-selftest"),
     "scripts/ci_historical_cache.py": ("build-cache-config",),
     "scripts/ci_historical_cache_test.py": ("build-cache-config",),
+    "scripts/ci_pr_compiler_cache.py": ("build-cache-config",),
+    "scripts/ci_pr_compiler_cache_test.py": ("build-cache-config",),
+    "scripts/ci_pr_tool_cache.py": ("ci-runner-selftest",),
+    "scripts/ci_pr_tool_cache_test.py": ("ci-runner-selftest",),
+    "scripts/ci_suite_cache_test.py": ("ci-runner-selftest",),
     "scripts/clippy_grade_firewall.py": ("lint-clippy", "fix"),
     "scripts/clippy_grade_suite.py": ("lint-clippy",),
     "scripts/compiler_shards_test.py": ("ci-runner-selftest",),
@@ -2620,7 +2627,9 @@ def hosted_workflow_selftest_failures() -> list[str]:
     )))
     failures.extend(workflow_regression_failures(pr_compiler_action_contract_failures, compiler_action, (
         ("", "steps.checks.outcome == 'success' && 'error'", "steps.checks.outcome == 'success' && 'warn'"),
-        ("", "contains(fromJSON(inputs.row).gates, 'analyze-precision-affected')", "contains(fromJSON(inputs.row).gates, 'lint-changed-fast')"),
+        ("", "               contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||\n"
+             "               contains(fromJSON(inputs.row).gates, 'lint-clippy')",
+             "               contains(fromJSON(inputs.row).gates, 'lint-clippy')"),
         ("", "        selection_options=()\n", "        exit 0\n        selection_options=()\n"),
         ("", '--changed-paths-json "$CHANGED_PATHS"', "--changed-paths-json $CHANGED_PATHS"),
         ("", "    - name: Verify and install host compiler\n", "    - name: Verify and install host compiler\n      if: false\n"),
@@ -2697,7 +2706,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         )))
     for args in (
         ["scripts/ci_full.py", "--self-test"], ["scripts/ci_full_health_test.py"],
-        ["scripts/ci_results_test.py"], ["scripts/ci_prepared_tools_test.py"],
+        ["scripts/ci_results_test.py"], ["scripts/ci_prepared_tools_test.py"], ["scripts/ci_pr_tool_cache_test.py"],
+        ["scripts/ci_suite_cache_test.py"],
         ["scripts/release_admission.py", "--self-test"], ["scripts/local_scheduler_test.py"], ["scripts/ci_timing_report_test.py"],
         ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
     ):

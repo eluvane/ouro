@@ -94,6 +94,7 @@ class AnalyzerContractTests(unittest.TestCase):
 
     def test_affected_suite_executes_selected_cases_and_refuses_incomplete_facts(self):
         from ourosmith.host import shell
+        from ourosmith.limits import clean_env
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -134,9 +135,11 @@ class AnalyzerContractTests(unittest.TestCase):
             for name in expected.keys() - {"facts_dump_ok", "native_incomplete_facts", "precision_run_host"}:
                 shutil.copyfile(self.scripts.parent / "tests/analyze/golden" / (name + ".txt"), goldens / (name + ".txt"))
             report_path = root / "shadow.json"
-            env = dict(os.environ, PYTHON=Path(sys.executable).as_posix(), OURO_CI_SHADOW_REPORT=report_path.as_posix(),
+            sh = shell()
+            env = dict(clean_env(), PATH=str(sh.parent) + os.pathsep + os.environ.get("PATH", ""),
+                       PYTHON=Path(sys.executable).as_posix(), OURO_CI_SHADOW_REPORT=report_path.as_posix(),
                        OURO_CI_GATE_NAME="analyze-precision-affected", OURO_C_BUILD_DIR="_build/c", OUT_DIR="_build/out")
-            command = [str(shell()), "scripts/analyze_precision_suite.sh", "--profile=contracts", "--family=errors",
+            command = [str(sh), "scripts/analyze_precision_suite.sh", "--profile=contracts", "--family=errors",
                        "--family=errors", "--core=host", "--core=host"]
             result = subprocess.run(command, cwd=root, env={**env, "REJECTED": "1"}, capture_output=True, timeout=90)
             self.assertEqual(0, result.returncode, result.stderr)

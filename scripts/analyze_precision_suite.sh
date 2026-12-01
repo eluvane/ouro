@@ -377,8 +377,14 @@ export OURO_C_BUILD_DIR
 for tool in main:ouro-analyze drive_main:ouro-analyze-drive bounded_report_main:ouro-analyze-report; do
 	entry=${tool%:*}
 	program=${tool#*:}
-	prepare_case "build_$program" env OURO_BUILD_TOOL_MODE=native sh scripts/build_tool.sh \
-		"tools/analyze/$entry.ouro" "$OURO_C_BUILD_DIR/$program"
+	if [ "$entry" = drive_main ] && [ -n "${OURO_PR_ANALYZER_DRIVE:-}" ] && [ -z "${OURO1_COMPILER:-}" ] &&
+		[ "${OURO_CACHE:-}" != 0 ] && [ "$(CDPATH='' cd "$OURO_C_BUILD_DIR" && pwd -P)" = "$OURO_PR_ANALYZER_DRIVE" ]; then
+		prepare_case "build_$program" "$PYTHON" scripts/native_tool_build.py "tools/analyze/$entry.ouro" \
+			"$OURO_C_BUILD_DIR/$program" --compiler "$OURO_C_BUILD_DIR/ouro1" --verify-published
+	else
+		prepare_case "build_$program" env OURO_BUILD_TOOL_MODE=native sh scripts/build_tool.sh \
+			"tools/analyze/$entry.ouro" "$OURO_C_BUILD_DIR/$program"
+	fi
 	[ "$st" -eq 0 ] || fail_case "build_$program" "native build failed, exit=$st"
 done
 analyze_dir=$(CDPATH='' cd "$OURO_C_BUILD_DIR" && pwd)

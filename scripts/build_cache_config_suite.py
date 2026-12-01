@@ -6230,13 +6230,14 @@ def main() -> int:
     import bootstrap_compiler_test
     import bootstrap_inputs_test
     import ci_historical_cache_test
+    import ci_pr_compiler_cache_test
     import frontend_arithmetic_test
     import frontend_lower_lookup_test
     import scoped_host_exports_test
     import test_selfhost_bootstrap_evidence
 
     contracts = unittest.TestSuite()
-    for module in (frontend_arithmetic_test, frontend_lower_lookup_test, scoped_host_exports_test):
+    for module in (ci_pr_compiler_cache_test, frontend_arithmetic_test, frontend_lower_lookup_test, scoped_host_exports_test):
         contracts.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
     trace = StringIO()
     result = unittest.TextTestRunner(stream=trace).run(contracts)

@@ -1,0 +1,104 @@
+"""Verify PR-only tool preparation and native consumer entry points."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import ci_gate
+import ci_prepared_tools as prepared
+from ourosmith.host import shell
+from ourosmith.limits import clean_env
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SuiteCacheTests(unittest.TestCase):
+    def test_only_matching_gates_use_the_pretest_packet(self):
+        action = (ROOT / ".github/actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        known = {gate.name for gate in ci_gate.gates()} | ci_gate.SCOPED_PR_GATES
+        cases = (("analyzer", "analyzer-drive", "analyzer"), ("lint", "lint", "lint-fixtures"))
+        jobs = {"analyzer": ["analyze-precision-affected"], "lint-fixtures": ["lint-fixtures"], "checks-language-tools": ["fix"]}
+        self.assertTrue(set(prepared.CACHE_TOOLS).isdisjoint(prepared.prepared_families(jobs)))
+        checkout = action[:action.index("    - name: Download host compiler")]
+        self.assertIn("id: checkout-inputs", checkout)
+        self.assertIn("SUITE_HASH: ${{ hashFiles('Ouro.seal', 'scripts/**'", checkout)
+        self.assertIn('echo "sha256=$SUITE_HASH" >> "$GITHUB_OUTPUT"', checkout)
+        restore = action.split("    - name: Restore cache", 1)[1].split("\n    - name:", 1)[0]
+        self.assertIn("key: ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-${{ steps.checkout-inputs.outputs.sha256 }}", restore)
+        for key, family, producer in cases:
+            with self.subTest(family=family):
+                before, after = action.index("    - name: Prepare or restore " + family), action.index("    - name: Install verified " + family)
+                self.assertLess(action.index("    - name: Verify and install host compiler"), before)
+                self.assertLess(before, after)
+                self.assertLess(after, action.index("    - name: Restore cache"))
+                self.assertLess(after, action.index("    - name: Run checks"))
+                setup = action[before:after]
+                self.assertIn("github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository", setup)
+                self.assertIn("vars.OURO_CI_PREPARED_TOOLS != 'disabled'", setup)
+                self.assertIn(f"fromJSON(inputs.row).group == '{producer}' && 'suite-producer' || 'suite-consumer'", setup)
+                gates = set(re.findall(r"contains\(fromJSON\(inputs.row\).gates, '([^']+)'\)", setup))
+                if "startsWith(fromJSON(inputs.row).group, 'lint-production-')" in setup:
+                    gates.update(gate for gate in known if gate.startswith("lint-production-"))
+                self.assertEqual(gates, {gate for gate in known if prepared.consumes(family, gate)})
+                install = action[after:].split("\n    - name:", 1)[0]
+                self.assertIn("if: ${{ steps." + key + "-cache.outputs.sha256 != '' }}", install)
+                self.assertIn(f"import --family {family} --archive _build/ci/prepared/{family}.zip", install)
+                self.assertIn(' --sha256 "$TOOL_SHA256" --gates-json "$GATES"', install)
+                self.assertIn("steps." + key + "-cache.outputs.cache-published == 'true' && steps." + key + "-cache.outputs.input-key", action)
+                for job_id in ("quick-firewall", "prepared-validation"):
+                    job = ci_gate.workflow_job(workflow, job_id)
+                    seal = "Prepared tool cache ${{ steps.compiler.outputs." + key + "-key }} ${{ steps.compiler.outputs." + key + "-sha256 }}"
+                    self.assertIn("actions: read", job)
+                    self.assertLess(job.index("      - name: Run compiler validation"), job.index(seal))
+                    self.assertIn("steps.compiler.outputs." + key + "-key != '' && steps.compiler.outputs." + key + "-sha256 != ''", job)
+
+    def test_native_launchers_reject_a_bad_receipt_and_build_on_a_cold_miss(self):
+        sh = shell()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (root / "_build/c").mkdir(parents=True)
+            for name in ("lint_suite.sh", "analyze_precision_suite.sh"):
+                shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+            (scripts / "python.sh").write_text("", encoding="utf-8")
+            (scripts / "quality_shadow.py").write_text("", encoding="utf-8")
+            (scripts / "quality_timing.sh").write_text(
+                "quality_clock_ms() { echo 0; }\nquality_timing_finish() { :; }\nquality_shadow_init() { :; }\n",
+                encoding="utf-8")
+            (scripts / "build_tool.sh").write_text(
+                'printf "build %s\\n" "$1" >> trace\n[ "$1" = tools/analyze/main.ouro ] || exit 42\n', encoding="utf-8")
+            (scripts / "native_tool_build.py").write_text(
+                "from pathlib import Path\nimport sys\nwith Path('trace').open('a') as log:\n"
+                "    print('verify', sys.argv[1], sys.argv[-1], file=log)\nraise SystemExit(43)\n", encoding="utf-8")
+            for program, flag, entry, phase in (
+                ("lint_suite.sh", "OURO_PR_LINT_TOOLS", "tools/clippy/main.ouro", "--phase=clippy"),
+                ("analyze_precision_suite.sh", "OURO_PR_ANALYZER_DRIVE", "tools/analyze/drive_main.ouro", "--profile=contracts"),
+            ):
+                for path, expected in (("", "build"), ("/other/checkout", "build"), ("current", "verify")):
+                    with self.subTest(entry=entry, path=path):
+                        trace = root / "trace"
+                        trace.unlink(missing_ok=True)
+                        env = clean_env()
+                        env.update(PYTHON=Path(sys.executable).as_posix(), OURO_C_BUILD_DIR="_build/c", OURO_CACHE="1",
+                                   PATH=str(sh.parent) + os.pathsep + os.environ.get("PATH", ""), **{flag: path})
+                        command = f'if [ "${flag}" = current ]; then export {flag}="$(pwd -P)/_build/c"; fi\nsh scripts/{program} {phase}'
+                        result = subprocess.run([sh, "-c", command], cwd=root, env=env,
+                                                capture_output=True, text=True, timeout=15, check=False)
+                        self.assertEqual(result.returncode, (43 if expected == "verify" else 42) if program == "lint_suite.sh" else 1,
+                                         result.stderr)
+                        calls = trace.read_text(encoding="utf-8").splitlines()
+                        prefix = ["build tools/analyze/main.ouro"] if program == "analyze_precision_suite.sh" else []
+                        self.assertEqual(calls, [*prefix, f"{expected} {entry}" + (" --verify-published" if expected == "verify" else "")])
+
+
+if __name__ == "__main__":
+    unittest.main()

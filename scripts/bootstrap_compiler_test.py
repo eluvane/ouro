@@ -2331,7 +2331,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         prefix = "ouro-bootstrap-historical-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.historical_key }}-"
         key = "key: " + prefix + "${{ github.run_id }}-${{ github.run_attempt }}"
         public = "github.event.repository.visibility == 'public'"
-        miss = "steps.compiler-cache.outputs.cache-hit != 'true'"
+        miss = "steps.compiler-cache.outputs.cache-hit != 'true' && steps.pr-compiler-cache.outputs.verified != 'true'"
         matched = "steps.historical-cache.outputs.cache-matched-key != ''"
         restored = "steps.historical-cache.outcome == 'success'"
         protected = "github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
@@ -2348,8 +2348,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 self.assertEqual(len(historical), 2)
                 restore = historical[0]
                 self.assertIn("uses: actions/cache/restore@", restore)
-                restore_if = "if: ${{ " + public + " && " + miss + " }}"
-                self.assertTrue({path, key, restore_if} <= {line.strip() for line in restore.splitlines()})
+                self.assertTrue({path, key} <= {line.strip() for line in restore.splitlines()})
+                self.assertEqual(ci_gate.workflow_field(restore, "if", 8), "${{ " + public + " && " + miss + " }}")
                 self.assertEqual(restore.split("restore-keys: |", 1)[1].strip(), prefix)
                 verify = next(step for step in steps if "scripts/ci_historical_cache.py verify" in step)
                 build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
@@ -2364,7 +2364,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                 self.assertIn("key: ${{ steps.historical-cache.outputs.cache-primary-key }}", save)
                 attest = next(step for step in steps if "scripts/ci_historical_cache.py attest" in step)
                 publish = next(step for step in steps if "bootstrap-historical/attestation.txt" in step)
-                export = next(step for step in steps if "--compiler-artifact export" in step)
+                export = next(step for step in steps if "id: bundle" in step and "--compiler-artifact export" in step)
                 writer = protected
                 prepare = "if: ${{ " + protected + " && github.run_attempt == '1' && " + restored + " }}"
                 if job == "portable-kernel-smoke":
@@ -2376,8 +2376,11 @@ class BootstrapCompilerTests(unittest.TestCase):
                     self.assertIn("key: ouro-pr-portable-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}",
                                   exact)
                     self.assertIn("python3 -m py_compile ", build_step)
-                    self.assertIn("python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler", build_step)
+                    hardening = next(step for step in steps if "python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler" in step)
                     self.assertNotIn("        if:", build_step)
+                    self.assertNotIn("        if:", hardening)
+                    self.assertLessEqual(steps.index(build_step), steps.index(hardening))
+                    self.assertLess(steps.index(hardening), steps.index(export))
                 else:
                     self.assertIn(prepare, attest)
                 self.assertIn("HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}", attest)
@@ -2390,6 +2393,55 @@ class BootstrapCompilerTests(unittest.TestCase):
                 self.assertLess(steps.index(build_step), steps.index(export))
                 self.assertLess(steps.index(export), steps.index(attest))
                 self.assertLess(steps.index(attest), steps.index(publish))
+
+    def test_pr_compiler_cache_keeps_native_host_checks_blocking(self):
+        workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        action = "uses: ./.github/actions/pr-compiler-cache"
+        source_repo = "github.event.pull_request.head.repo.id == github.event.repository.id"
+        merge_ref = "github.ref == format('refs/pull/{0}/merge', github.event.pull_request.number)"
+        eligible = ("${{ github.event_name == 'pull_request' && " + source_repo + " && " + merge_ref
+                    + " && steps.compiler-cache.outputs.cache-hit != 'true' }}")
+
+        def verify(job, native_check):
+            steps = job.split("      - name: ")[1:]
+            cached = [step for step in steps if action in step]
+            self.assertEqual(len(cached), 2)
+            restore, seal = cached
+            self.assertEqual(ci_gate.workflow_field(restore, "if", 8), eligible, "PR cache scope")
+            self.assertEqual(ci_gate.workflow_field(restore, "mode", 10), "restore")
+            self.assertEqual(ci_gate.workflow_field(seal, "mode", 10), "save")
+            trusted_cache = next(step for step in steps if "id: compiler-cache\n" in step)
+            self.assertFalse(ci_gate.workflow_field(trusted_cache, "restore-keys", 10))
+            build = next(step for step in steps if "scripts/ouro_build.py build" in step)
+            export = next(step for step in steps if "id: pr-bundle\n" in step)
+            smoke = next(step for step in steps if native_check in step)
+            self.assertFalse(ci_gate.workflow_field(build, "if", 8))
+            self.assertFalse(ci_gate.workflow_field(smoke, "if", 8))
+            self.assertLess(steps.index(restore), steps.index(build))
+            self.assertIn("--compiler-artifact export", export)
+            self.assertEqual(ci_gate.workflow_field(export, "if", 8),
+                             "${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}")
+            self.assertLess(steps.index(build), steps.index(export))
+            self.assertLess(steps.index(export), steps.index(smoke))
+            self.assertLess(steps.index(smoke), steps.index(seal), "native validation must precede the seal")
+            self.assertEqual(ci_gate.workflow_field(seal, "if", 8), "${{ steps.pr-bundle.outcome == 'success' }}")
+            self.assertEqual(ci_gate.workflow_field(seal, "compiler-sha256", 10), "${{ steps.pr-bundle.outputs.sha256 }}")
+            self.assertEqual(steps[-1], seal)
+
+        for name, command in (("portable-kernel-smoke", "scripts/kernel_hardening_suite.py --out _build/portable_compiler"),
+                              ("windows-validation", "sh scripts/windows_targeted.sh")):
+            with self.subTest(job=name):
+                job = ci_gate.workflow_job(workflow, name)
+                verify(job, command)
+                header, *steps = job.split("      - name: ")
+                restore = next(step for step in steps if action in step and "mode: restore" in step)
+                with self.assertRaisesRegex(AssertionError, "PR cache scope"):
+                    verify(job.replace(restore, restore.replace(source_repo, "true")), command)
+                smoke = next(i for i, step in enumerate(steps) if command in step)
+                seal = next(i for i, step in enumerate(steps) if action in step and "mode: save" in step)
+                steps.insert(smoke, steps.pop(seal))
+                with self.assertRaisesRegex(AssertionError, "native validation must precede the seal"):
+                    verify("      - name: ".join([header, *steps]), command)
 
     def test_compiler_export_pins_history_only_from_the_checked_report(self):
         output, selected, archive = self.compiler_artifact_fixture()

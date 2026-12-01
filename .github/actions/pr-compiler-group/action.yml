@@ -34,23 +34,30 @@ inputs:
   prepared-repo-gate:
     description: Repository policy tool producer artifact name and SHA-256 as JSON
     default: '{}'
+outputs:
+  analyzer-key:
+    description: Current input key of the published analyzer-drive packet
+    value: ${{ steps.analyzer-cache.outputs.cache-published == 'true' && steps.analyzer-cache.outputs.input-key || '' }}
+  analyzer-sha256:
+    description: Verified SHA-256 of the analyzer-drive packet
+    value: ${{ steps.analyzer-cache.outputs.sha256 }}
+  lint-key:
+    description: Current input key of the published lint packet
+    value: ${{ steps.lint-cache.outputs.cache-published == 'true' && steps.lint-cache.outputs.input-key || '' }}
+  lint-sha256:
+    description: Verified SHA-256 of the lint packet
+    value: ${{ steps.lint-cache.outputs.sha256 }}
 runs:
   using: composite
   steps:
-    - name: Restore cache
-      id: ouro-cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      env:
-        SUITE_CACHE_GROUP: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && 'tests' || fromJSON(inputs.row).group }}
-      with:
-        path: _cache/ouro
-        key: ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
-        restore-keys: |
-          ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-
-
-    - name: Show host toolchain
+    - name: Inspect toolchain and checkout inputs
+      id: checkout-inputs
       shell: bash
+      env:
+        SUITE_HASH: ${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
       run: |
+        test -n "$SUITE_HASH"
+        echo "sha256=$SUITE_HASH" >> "$GITHUB_OUTPUT"
         python3 --version
         cc --version || true
 
@@ -110,6 +117,63 @@ runs:
         GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
       shell: bash
       run: python3 scripts/ci_prepared_tools.py import --family repo-gate --archive _build/ci/prepared/repo-gate.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
+    - name: Prepare or restore analyzer-drive
+      id: analyzer-cache
+      if: >-
+        ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+           vars.OURO_CI_PREPARED_TOOLS != 'disabled' &&
+           (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
+            contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
+            contains(fromJSON(inputs.row).gates, 'fix')) }}
+      uses: ./.github/actions/prepare-tools
+      with:
+        family: analyzer-drive
+        compiler-sha256: ${{ inputs.compiler-sha256 }}
+        mode: ${{ fromJSON(inputs.row).group == 'analyzer' && 'suite-producer' || 'suite-consumer' }}
+
+    - name: Install verified analyzer-drive
+      if: ${{ steps.analyzer-cache.outputs.sha256 != '' }}
+      shell: bash
+      env:
+        TOOL_SHA256: ${{ steps.analyzer-cache.outputs.sha256 }}
+        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
+      run: python3 scripts/ci_prepared_tools.py import --family analyzer-drive --archive _build/ci/prepared/analyzer-drive.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
+    - name: Prepare or restore lint
+      id: lint-cache
+      if: >-
+        ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+           vars.OURO_CI_PREPARED_TOOLS != 'disabled' &&
+           (contains(fromJSON(inputs.row).gates, 'lint-fixtures') ||
+            contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
+            contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts') ||
+            contains(fromJSON(inputs.row).gates, 'fix') ||
+            startsWith(fromJSON(inputs.row).group, 'lint-production-')) }}
+      uses: ./.github/actions/prepare-tools
+      with:
+        family: lint
+        compiler-sha256: ${{ inputs.compiler-sha256 }}
+        mode: ${{ fromJSON(inputs.row).group == 'lint-fixtures' && 'suite-producer' || 'suite-consumer' }}
+
+    - name: Install verified lint
+      if: ${{ steps.lint-cache.outputs.sha256 != '' }}
+      shell: bash
+      env:
+        TOOL_SHA256: ${{ steps.lint-cache.outputs.sha256 }}
+        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
+      run: python3 scripts/ci_prepared_tools.py import --family lint --archive _build/ci/prepared/lint.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
+    - name: Restore cache
+      id: ouro-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      env:
+        SUITE_CACHE_GROUP: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && 'tests' || fromJSON(inputs.row).group }}
+      with:
+        path: _cache/ouro
+        key: ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-${{ steps.checkout-inputs.outputs.sha256 }}
+        restore-keys: |
+          ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-
 
     - name: Verify Linux portable build
       if: ${{ fromJSON(inputs.row).group == 'checker' && inputs.portable == 'true' }}
