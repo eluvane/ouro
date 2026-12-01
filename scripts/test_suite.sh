@@ -240,7 +240,10 @@ if [ "$SUITE_MODE" = compiler-checking ]; then
 		fi
 		run_suite "$PYTHON" "$ROOT/scripts/compiler_shards.py" "$@"
 	fi
-	if [ -z "$NATIVE_TOOLS" ] && [ "${OURO_CI_COMPILER_SHARD_PREWARM:-}" = 1 ] && [ "$#" -eq 1 ]; then
+	if [ -z "$NATIVE_TOOLS" ] && [ "$#" -eq 1 ] && {
+		[ "${GITHUB_ACTIONS:-}" = true ] || [ -n "${OURO_CI_PLAN_DIGEST:-}" ] ||
+			[ "${OURO_CI_COMPILER_SHARD_PREWARM:-}" = 1 ]
+	}; then
 		case "$1" in
 		--shard=*)
 			run_suite "$PYTHON" "$ROOT/scripts/compiler_shards.py" --runner "$SUITE" --out "$OUT" --prewarm-shard="${1#--shard=}"

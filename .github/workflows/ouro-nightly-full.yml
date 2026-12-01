@@ -1,15 +1,59 @@
-name: Nightly
+name: Full
 
 on:
   schedule:
     - cron: '17 2 * * *'
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Immutable caller commit to validate
+        required: true
+        type: string
+    outputs:
+      tested_sha:
+        description: Validated commit
+        value: ${{ jobs.full-validation.outputs.tested_sha }}
+      manifest_sha256:
+        description: SHA-256 of the completed coverage manifest
+        value: ${{ jobs.full-validation.outputs.manifest_sha256 }}
+      complete:
+        description: Every required job, gate and fixture passed
+        value: ${{ jobs.full-validation.outputs.complete }}
   workflow_dispatch:
+    inputs:
+      task:
+        description: Validation or a focused diagnostic
+        type: choice
+        default: validate
+        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api]
+      profile:
+        description: Gate registry for validation
+        type: choice
+        default: nightly
+        options: [nightly, manual, kernel, stage-loop]
+      family:
+        description: All groups, one profile group, lint or lint-production
+        type: string
+        default: all
+      platform:
+        description: Validation platforms
+        type: choice
+        default: both
+        options: [both, linux, windows]
+      disable_cache:
+        description: Build one cold compiler per OS and start suites without restored caches
+        type: boolean
+        default: false
+      independent_bootstrap:
+        description: Build a separate cold compiler in each validation group
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ouro-nightly-full-${{ github.ref }}
+  group: ouro-full-${{ github.workflow }}-${{ github.ref }}-${{ inputs.source_sha || (github.event_name == 'schedule' && github.sha) || github.run_id }}
   cancel-in-progress: false
 
 defaults:
@@ -28,24 +72,91 @@ env:
   OURO_STAGE_MAX: "3"
 
 jobs:
-  host-compiler:
-    name: Host compiler
+  groups:
+    name: Select Full or diagnostics
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 5
     outputs:
-      sha256: ${{ steps.bundle.outputs.sha256 }}
-      artifact: ${{ steps.bundle.outputs.artifact }}
+      tested_sha: ${{ steps.select.outputs.tested_sha }}
+      task: ${{ steps.select.outputs.task }}
+      profile: ${{ steps.select.outputs.profile }}
+      groups: ${{ steps.select.outputs.groups }}
+      platforms: ${{ steps.select.outputs.platforms }}
+      full: ${{ steps.select.outputs.full }}
+      docker: ${{ steps.select.outputs.docker }}
+    steps:
+      - name: Checkout caller revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Resolve immutable commit and validation inventory
+        id: select
+        env:
+          FULL_INPUTS: ${{ toJSON(inputs) }}
+        run: python3 scripts/ci_full.py --select
+
+      - name: Capture the source for Clippy diagnostics
+        id: clippy-source
+        if: >-
+          ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha &&
+          (inputs.family == 'lint-clippy' || inputs.family == 'lint' || startsWith(inputs.task, 'clippy-')) }}
+        run: git archive --format=tar.gz --output="$RUNNER_TEMP/ouro-clippy-source.tar.gz" HEAD
+
+      - name: Upload the checked-out Clippy source
+        if: ${{ steps.clippy-source.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: clippy-source-${{ steps.select.outputs.tested_sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ouro-clippy-source.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  host-compiler:
+    name: Host compiler (${{ matrix.os }})
+    needs: groups
+    if: ${{ needs.groups.outputs.task != 'api' && !inputs.independent_bootstrap }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.groups.outputs.platforms) }}
+    outputs:
+      key_Linux: ${{ steps.producer.outputs.key_Linux }}
+      key_Windows: ${{ steps.producer.outputs.key_Windows }}
+      sha256_Linux: ${{ steps.producer.outputs.sha256_Linux }}
+      sha256_Windows: ${{ steps.producer.outputs.sha256_Windows }}
+      artifact_Linux: ${{ steps.producer.outputs.artifact_Linux }}
+      artifact_Windows: ${{ steps.producer.outputs.artifact_Windows }}
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Set up validation Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install Windows gcc
+        if: ${{ runner.os == 'Windows' }}
+        run: bash scripts/ci_windows_gcc.sh install
+
+      - name: Verify Windows gcc
+        if: ${{ runner.os == 'Windows' }}
+        run: bash scripts/ci_windows_gcc.sh verify
 
       - name: Identify compiler inputs
         id: inputs
-        run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
+        run: python scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
 
       - name: Restore compiler and bootstrap evidence
+        if: ${{ !inputs.disable_cache }}
         id: compiler-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -58,20 +169,31 @@ jobs:
             _build/bootstrap/*/out/p2/*.c
           key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
 
+      - name: Disable build caches
+        if: ${{ inputs.disable_cache }}
+        run: echo "OURO_CACHE=0" >> "$GITHUB_ENV"
+
       - name: Build and verify host compiler
-        run: python3 scripts/ouro_build.py build --verbosity quiet
+        run: python scripts/ouro_build.py build --verbosity quiet
 
       - name: Export compiler with bootstrap evidence
         id: bundle
+        run: python scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
+
+      - name: Bind producer outputs to this OS and attempt
+        id: producer
+        env:
+          COMPILER_KEY: ${{ steps.inputs.outputs.key }}
+          COMPILER_SHA256: ${{ steps.bundle.outputs.sha256 }}
         run: |
-          python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
-          echo "artifact=nightly-host-compiler-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+          printf 'key_%s=%s\nsha256_%s=%s\nartifact_%s=%s\n' \
+            "$RUNNER_OS" "$COMPILER_KEY" "$RUNNER_OS" "$COMPILER_SHA256" "$RUNNER_OS" \
+            "full-host-compiler-$RUNNER_OS-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Save compiler and bootstrap evidence
         if: >-
-          ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
-          steps.compiler-cache.outputs.cache-hit != 'true' }}
+          ${{ !inputs.disable_cache && !inputs.source_sha && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.compiler-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -86,7 +208,7 @@ jobs:
       - name: Upload verified compiler
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ steps.bundle.outputs.artifact }}
+          name: full-host-compiler-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: _build/ci/host-compiler.tar.gz
           compression-level: 0
           if-no-files-found: error
@@ -96,176 +218,434 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: nightly-host-compiler-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          name: full-host-compiler-reports-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             _build/bootstrap/**/*.json
             _build/bootstrap/**/*.log
           if-no-files-found: ignore
           retention-days: 30
 
-  validation:
-    name: ${{ matrix.label }}
-    needs: host-compiler
+  manifest:
+    name: Full coverage manifest
+    needs: [groups, host-compiler]
+    if: ${{ needs.groups.outputs.full == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      digest: ${{ steps.plan.outputs.digest }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Bind gates and fixtures to the verified compilers
+        id: plan
+        env:
+          FULL_PRODUCER: ${{ toJSON(needs.host-compiler.outputs) }}
+        run: |
+          python3 scripts/ci_full.py --manifest
+          echo "artifact=full-manifest-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Full manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: _build/ci/full-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+  validation:
+    name: ${{ needs.groups.outputs.profile }} (${{ matrix.group }}, ${{ matrix.os }})
+    needs: [groups, host-compiler, manifest]
+    if: >-
+      ${{ !cancelled() && needs.groups.result == 'success' && needs.groups.outputs.task != 'api' &&
+      (needs.host-compiler.result == 'success' || (inputs.independent_bootstrap && needs.host-compiler.result == 'skipped')) &&
+      (needs.manifest.result == 'success' || (needs.groups.outputs.full == 'false' && needs.manifest.result == 'skipped')) }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - group: checks
-            label: Checks
-          - group: language-speed-simplicity
-            label: Language speed and simplicity
-          - group: fix
-            label: Autofix
-          - group: checks-parity
-            label: Checks parity
-          - group: checks-quality
-            label: Checks quality
-          - group: analysis
-            label: Analysis
-          - group: analyzer
-            label: Analyzer
-          - group: lint-fixtures
-            label: Lint fixtures
-          - group: lint-production-1
-            label: Lint production (1/4)
-          - group: lint-production-2
-            label: Lint production (2/4)
-          - group: lint-production-3
-            label: Lint production (3/4)
-          - group: lint-production-4
-            label: Lint production (4/4)
-          - group: lint-clippy
-            label: Lint Clippy
-          - group: tests
-            label: Tests
-          - group: samples-1
-            label: Samples (1/2)
-          - group: samples-2
-            label: Samples (2/2)
-          - group: kernel
-            label: Kernel
-          - group: smith-selftest
-            label: Smith harness self-test
-          - group: trust
-            label: Stage-loop and OuroSmith
-          - group: compiler-1
-            label: Compiler (1/16)
-          - group: compiler-2
-            label: Compiler (2/16)
-          - group: compiler-3
-            label: Compiler (3/16)
-          - group: compiler-4
-            label: Compiler (4/16)
-          - group: compiler-5
-            label: Compiler (5/16)
-          - group: compiler-6
-            label: Compiler (6/16)
-          - group: compiler-7
-            label: Compiler (7/16)
-          - group: compiler-8
-            label: Compiler (8/16)
-          - group: compiler-9
-            label: Compiler (9/16)
-          - group: compiler-10
-            label: Compiler (10/16)
-          - group: compiler-11
-            label: Compiler (11/16)
-          - group: compiler-12
-            label: Compiler (12/16)
-          - group: compiler-13
-            label: Compiler (13/16)
-          - group: compiler-14
-            label: Compiler (14/16)
-          - group: compiler-15
-            label: Compiler (15/16)
-          - group: compiler-16
-            label: Compiler (16/16)
+        group: ${{ fromJSON(needs.groups.outputs.groups) }}
+        os: ${{ fromJSON(needs.groups.outputs.platforms) }}
     permissions:
       contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Set up validation Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Install Windows gcc
+        if: ${{ runner.os == 'Windows' }}
+        run: bash scripts/ci_windows_gcc.sh install
+
+      - name: Verify Windows gcc
+        if: ${{ runner.os == 'Windows' }}
+        run: bash scripts/ci_windows_gcc.sh verify
+
       - name: Restore cache
+        if: ${{ !inputs.disable_cache && !inputs.independent_bootstrap }}
         id: ouro-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            _cache/ouro
-            _build/c
-            _build/stage_loop
-          key: ouro-nightly-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
+          path: _cache/ouro
+          key: ouro-full-${{ runner.os }}-${{ runner.arch }}-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
           restore-keys: |
-            ouro-nightly-${{ matrix.group }}-${{ runner.os }}-
+            ouro-full-${{ runner.os }}-${{ runner.arch }}-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-
 
-      - name: Install check-only tools
-        if: ${{ matrix.group == 'checks' }}
+      - name: Disable independent bootstrap caches
+        if: ${{ inputs.independent_bootstrap }}
+        run: echo "OURO_CACHE=0" >> "$GITHUB_ENV"
+
+      - name: Show toolchain
         run: |
-          python3 --version
-          python3 -m pip install --disable-pip-version-check --quiet ruff==0.15.21
+          python --version
+          "${CC:-cc}" --version
+
+      - name: Install check tools
+        if: ${{ (needs.groups.outputs.profile == 'nightly' || needs.groups.outputs.profile == 'manual') && matrix.group == 'checks' }}
+        run: |
+          python -m pip install --disable-pip-version-check --quiet ruff==0.15.21
           if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y shellcheck
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              choco install shellcheck --yes --no-progress
+            else
+              sudo apt-get update
+              sudo apt-get install -y shellcheck
+            fi
           fi
           shellcheck --version
-          cc --version || true
 
       - name: Download host compiler
+        if: ${{ !inputs.independent_bootstrap }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ needs.host-compiler.outputs.artifact }}
+          name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
           path: _build/ci
 
       - name: Verify and install host compiler
+        if: ${{ !inputs.independent_bootstrap }}
         env:
-          COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+          COMPILER_SHA256: ${{ needs.host-compiler.outputs[format('sha256_{0}', runner.os)] }}
+        run: python scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
 
-      - name: Run checks
-        run: python3 scripts/ci_gate.py --profile nightly --group "${{ matrix.group }}" --out "_build/ci/nightly-${{ matrix.group }}"
+      - name: Build host compiler without cache
+        if: ${{ inputs.independent_bootstrap }}
+        run: python scripts/ouro_build.py build --verbosity quiet
+
+      - name: Run profile
+        if: ${{ needs.groups.outputs.task == 'validate' }}
+        id: gates
+        env:
+          PROFILE: ${{ needs.groups.outputs.profile }}
+          GROUP: ${{ matrix.group }}
+          FULL: ${{ needs.groups.outputs.full }}
+          PLAN_DIGEST: ${{ needs.manifest.outputs.digest }}
+          COMPILER_SHA256: ${{ needs.host-compiler.outputs[format('sha256_{0}', runner.os)] }}
+        run: |
+          if [ "$FULL" = true ]; then
+            export OURO_CI_PLAN_DIGEST="$PLAN_DIGEST"
+            export OURO_CI_RESULT_JOB="${RUNNER_OS,,}-$GROUP"
+            export OURO_CI_COMPILER_SHA256="$COMPILER_SHA256"
+            echo "job=$OURO_CI_RESULT_JOB" >> "$GITHUB_OUTPUT"
+          fi
+          python scripts/ci_gate.py --profile "$PROFILE" --group "$GROUP" --out _build/ci/full-group
+
+      - name: Run frontend-security diagnostics
+        if: ${{ needs.groups.outputs.task == 'frontend-security' }}
+        env:
+          FRONTEND_SECURITY_OUT: _build/frontend_security
+        run: sh scripts/frontend_security_suite.sh
+
+      - name: Run Clippy semantic laws
+        if: ${{ needs.groups.outputs.task == 'clippy-laws' }}
+        run: python scripts/clippy_grade_suite.py --laws-only --out _build/quality/clippy-laws
+
+      - name: Run Clippy semantic identity fixtures
+        if: ${{ needs.groups.outputs.task == 'clippy-precision' }}
+        run: python scripts/clippy_grade_suite.py --precision-only --out _build/quality/clippy-precision
+
+      - name: Run kernel Smith corpus
+        if: ${{ needs.groups.outputs.task == 'smith-kernel' }}
+        run: python scripts/ouro_smith.py --profile kernel --out _build/ci/smith-kernel
+
+      - name: Upload required gate and fixture results
+        if: ${{ needs.groups.outputs.full == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: full-result-${{ github.run_attempt }}-${{ steps.gates.outputs.job }}
+          path: _build/ci/full-group/ci-summary.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Save cache
-        if: ${{ github.event_name != 'pull_request' && steps.ouro-cache.outputs.cache-hit != 'true' }}
+        if: >-
+          ${{ !inputs.disable_cache && !inputs.independent_bootstrap && !inputs.source_sha &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.ouro-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            _cache/ouro
-            _build/c
-            _build/stage_loop
+          path: _cache/ouro
           key: ${{ steps.ouro-cache.outputs.cache-primary-key }}
 
       - name: Upload reports
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: nightly-${{ matrix.group }}
+          name: full-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-${{ runner.os }}-${{ github.run_attempt }}
           if-no-files-found: ignore
           retention-days: 30
           path: |
             _build/**/*.json
             _build/**/*.log
             _build/**/*.out
+            _build/**/*.stdout
+            _build/**/*.stderr
             _build/**/*.txt
             _build/**/*.err
             _build/**/*.sarif
             _build/**/*.md
             _build/**/gate.log
 
-  full-validation:
-    name: Full
-    needs: [host-compiler, validation]
-    if: always()
+  api-generation:
+    name: Generate API review patch
+    needs: groups
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && inputs.task == 'api' && needs.groups.outputs.task == 'api' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
-      - name: Require every validation group
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Identify compiler inputs
+        id: inputs
+        run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
+      - name: Restore compiler and bootstrap evidence
+        if: ${{ !inputs.disable_cache && !inputs.independent_bootstrap }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            _build/c/ouro1
+            _build/c/ouro1.bootstrap.json
+            _build/bootstrap/*/report.json
+            _build/bootstrap/*/inputs.json
+            _build/bootstrap/*/out/p1/*.c
+            _build/bootstrap/*/out/p2/*.c
+          key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
+      - name: Disable API generation cache
+        if: ${{ inputs.disable_cache || inputs.independent_bootstrap }}
+        run: echo "OURO_CACHE=0" >> "$GITHUB_ENV"
+      - name: Generate and verify API artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p _build/ci/api-generation
+          cc --version
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          git status --porcelain > _build/ci/api-generation/initial-status.txt
+          test ! -s _build/ci/api-generation/initial-status.txt
+          git rev-parse HEAD > _build/ci/api-generation/source-commit.txt
+          sha256sum scripts/api_baseline_regen.py scripts/doc_suite.sh tools/doc.ouro tools/doc/model.ouro tools/doc/selftest.ouro std/collections.ouro > _build/ci/api-generation/source-hashes.txt
+          python3 scripts/ouro_build.py build --verbosity quiet 2>&1 | tee _build/ci/api-generation/build.log
+          python3 scripts/api_baseline_regen.py 2>&1 | tee _build/ci/api-generation/baseline-regen.log
+          sh scripts/doc_suite.sh --regen 2>&1 | tee _build/ci/api-generation/doc-regen.log
+          python3 scripts/api_baseline_regen.py --check 2>&1 | tee _build/ci/api-generation/baseline-check.log
+          sh scripts/doc_suite.sh 2>&1 | tee _build/ci/api-generation/doc-check.log
+          git ls-files --others --exclude-standard > _build/ci/api-generation/untracked-paths.txt
+          if [ -s _build/ci/api-generation/untracked-paths.txt ]; then
+            echo "API generation produced untracked files; review them before exporting a patch" >&2
+            exit 1
+          fi
+          git diff --name-only > _build/ci/api-generation/changed-paths.txt
+          while IFS= read -r path; do
+            case "$path" in
+              quality/api_surface.tsv|docs/api/*.md) ;;
+              *) echo "API generation changed an unexpected path: $path" >&2; exit 1 ;;
+            esac
+          done < _build/ci/api-generation/changed-paths.txt
+          git diff --check
+          git diff --binary --full-index -- quality/api_surface.tsv docs/api > _build/ci/api-generation/api.patch
+          sha256sum _build/ci/api-generation/api.patch > _build/ci/api-generation/patch.sha256
+      - name: Upload verified API patch
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: api-review-patch-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            _build/ci/api-generation/api.patch
+            _build/ci/api-generation/patch.sha256
+            _build/ci/api-generation/source-commit.txt
+            _build/ci/api-generation/source-hashes.txt
+      - name: Upload API generation reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: api-generation-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            _build/ci/api-generation/*.log
+            _build/ci/api-generation/*.txt
+            _build/api_baseline
+            _build/doc_suite
+            _build/bootstrap/**/*.json
+            _build/bootstrap/**/*.log
+
+  docker-site-editor:
+    name: Docker (site and editor)
+    needs: groups
+    if: ${{ needs.groups.outputs.docker == 'true' }}
+    outputs:
+      artifact: ${{ steps.proof.outputs.artifact }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Run site and editor in pinned Docker image
+        run: |
+          set -euo pipefail
+          out=_build/docker-site-editor
+          mkdir -p "$out"
+          image=mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+          commit=$(git rev-parse HEAD)
+          started=$SECONDS
+          source_hashes() {
+            git ls-files -z -- site editors/vscode quality/biome.json | xargs -0 sha256sum
+          }
+          source_hashes > "$out/source-before.sha256"
+          finish() {
+            status=$?
+            source_hashes > "$out/source-after.sha256" || status=1
+            cmp "$out/source-before.sha256" "$out/source-after.sha256" || status=1
+            printf 'returncode=%s\nsource_commit=%s\nelapsed_s=%s\n' "$status" "$commit" "$((SECONDS - started))" > "$out/result.txt"
+            trap - EXIT
+            exit "$status"
+          }
+          trap finish EXIT
+          cat > "$out/run-checks.sh" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /work/site /work/editors/vscode /work/quality
+          cp /quality/biome.json /work/quality/biome.json
+          cd /site
+          tar --exclude=node_modules --exclude=dist -cf - . | tar -xf - -C /work/site
+          cd /editor
+          tar --exclude=node_modules --exclude=out -cf - . | tar -xf - -C /work/editors/vscode
+          node --version
+          npm --version
+          cd /work/site
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run lint
+          npm test
+          npm run build
+          cd /work/editors/vscode
+          npm ci --prefer-offline --no-audit --no-fund
+          npm test
+          printf 'DOCKER_WORKFLOWS: PASS\n'
+          BASH
+          printf 'image=%s\nplatform=linux/amd64\nsource_commit=%s\n' "$image" "$commit" > "$out/provenance.txt"
+          docker pull --platform linux/amd64 "$image" 2>&1 | tee "$out/pull.log"
+          docker image inspect "$image" > "$out/image-inspect.json"
+          command=(docker run --rm --pull never --platform linux/amd64 --cpus 2 --memory 3g
+            --mount "type=bind,source=$PWD/site,target=/site,readonly"
+            --mount "type=bind,source=$PWD/editors/vscode,target=/editor,readonly"
+            --mount "type=bind,source=$PWD/quality,target=/quality,readonly"
+            --mount "type=bind,source=$PWD/$out/run-checks.sh,target=/run-checks.sh,readonly"
+            "$image" bash /run-checks.sh)
+          printf '%q ' "${command[@]}" > "$out/command.txt"
+          printf '\n' >> "$out/command.txt"
+          "${command[@]}" 2>&1 | tee "$out/run.log"
+          test "$(tail -n 1 "$out/run.log")" = 'DOCKER_WORKFLOWS: PASS'
+
+      - name: Identify Docker report
+        id: proof
+        run: echo "artifact=full-docker-site-editor-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Docker reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: full-docker-site-editor-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
+          path: _build/docker-site-editor
+
+  full-validation:
+    name: Full
+    needs: [groups, host-compiler, manifest, validation, docker-site-editor]
+    if: >-
+      ${{ always() && (needs.groups.result != 'success' || needs.groups.outputs.full != 'false' ||
+      inputs.source_sha || github.event_name == 'schedule' ||
+      (inputs.task == 'validate' && inputs.profile == 'nightly' && inputs.platform == 'both' &&
+      inputs.family == 'all' && !inputs.independent_bootstrap)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      complete: ${{ steps.verify.outputs.complete }}
+      tested_sha: ${{ steps.verify.outputs.tested_sha }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
+    steps:
+      - name: Require completed Full jobs
         env:
-          COMPILER_RESULT: ${{ needs.host-compiler.result }}
-          VALIDATION_RESULT: ${{ needs.validation.result }}
-        run: test "$COMPILER_RESULT" = success && test "$VALIDATION_RESULT" = success
+          SELECTION: ${{ needs.groups.result }}
+          COMPILERS: ${{ needs.host-compiler.result }}
+          MANIFEST: ${{ needs.manifest.result }}
+          VALIDATION: ${{ needs.validation.result }}
+          DOCKER: ${{ needs.docker-site-editor.result }}
+        run: |
+          test "$SELECTION" = success
+          test "$COMPILERS" = success
+          test "$MANIFEST" = success
+          test "$VALIDATION" = success
+          test "$DOCKER" = success
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download required manifest
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.manifest.outputs.artifact }}
+          path: _build/ci
+
+      - name: Download completed group results
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: full-result-*
+          path: _build/ci/full-results
+
+      - name: Download Docker result
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.docker-site-editor.outputs.artifact }}
+          path: _build/ci/full-docker
+
+      - name: Require exact coverage for both platforms
+        id: verify
+        env:
+          FULL_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_full.py --verify

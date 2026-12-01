@@ -326,7 +326,7 @@ def _native_gate_string_rows(value: Any, keys: Sequence[str]) -> bool:
     )
 
 
-def _native_gate_report_errors(
+def native_gate_report_errors(
     data: Any, *, profile: str, native_returncode: int
 ) -> list[str]:
     if not isinstance(data, dict):
@@ -498,7 +498,7 @@ def run_native_repo_gate(
     if read_error is not None:
         errors = [f"native report unavailable or malformed: {read_error}"]
     else:
-        errors = _native_gate_report_errors(
+        errors = native_gate_report_errors(
             data, profile=profile, native_returncode=native_returncode
         )
 

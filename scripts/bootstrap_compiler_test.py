@@ -32,6 +32,7 @@ import native_tool_build as native
 import ouro_build as build
 from frontend_regen import _emit_units
 from local_scheduler import JOBS_ENV, MEMORY_ENV, Allocation
+from local_scheduler_test import scheduler_host
 from ourosmith.limits import RunBytesResult, RunResult
 from repo_support import hash_json, sha256_file, write_json_atomic
 from scoped_host_exports import _read_export_tables
@@ -62,6 +63,9 @@ class BootstrapCompilerTests(unittest.TestCase):
         memory_patch = patch("repo_support.available_memory_mb", return_value=None)
         memory_patch.start()
         self.addCleanup(memory_patch.stop)
+        cgroup_patch = patch("local_scheduler.cgroup_memory_mib", return_value=None)
+        cgroup_patch.start()
+        self.addCleanup(cgroup_patch.stop)
         # The fixtures set their own budgets independently of the CI runner.
         scheduler_env = patch.dict(os.environ)
         scheduler_env.start()
@@ -264,19 +268,33 @@ class BootstrapCompilerTests(unittest.TestCase):
 
     def test_historical_hit_after_current_edit_preserves_complete_successor_work(self):
         cache = self.root / "historical-cache"
+        cold_timing = bootstrap.build_timing()
         with patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
             first = self.historical_fixture("cold")
-            cold = bootstrap.chain(self.work, first, build, historical_cache=cache)
+            cold = bootstrap.chain(self.work, first, build, historical_cache=cache, timing=cold_timing)
         self.assertTrue(cold["pass"])
         packet = cache / (bootstrap.historical_key(first["selected"], 1) + ".zip")
         digest = sha256_file(packet)
         self.assertEqual(cold["historical_cache"]["key"], packet.stem)
         self.assertEqual(cold["historical_cache"]["sha256"], digest)
+        cold_prefix = cold_timing["historical"]
+        self.assertEqual(cold_prefix["input_key"], bootstrap.historical_key(first["selected"], 1))
+        self.assertFalse({"outer_cache_hit", "build_s", "stage_span_s"} & cold.keys())
+        self.assertEqual((cold_prefix["cache"], cold_prefix["reason"]), ("miss", "packet_missing_or_nonregular"))
+        self.assertEqual((cold_prefix["saved_bytes"], cold_prefix["restored_bytes"]), (packet.stat().st_size, 0))
+        self.assertGreater(cold_prefix["stage_span_s"], 0)
         for attempt, edit in (("edited-source", {"current": "edited current source"}),
                               ("edited-abi-helper", {"abi_helper_source": "edited ABI build helper"})):
             with self.subTest(attempt=attempt), patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
                 changed = self.historical_fixture(attempt, **edit)
-                warm = bootstrap.chain(self.work, changed, build, historical_cache=cache, historical_sha256=digest)
+                timing = bootstrap.build_timing()
+                warm = bootstrap.chain(self.work, changed, build, historical_cache=cache, historical_sha256=digest, timing=timing)
+                prefix = timing["historical"]
+                self.assertEqual((prefix["cache"], prefix["source"], prefix["reason"]), ("hit", "verified_runner_packet", "verified"))
+                self.assertEqual((prefix["input_key"], prefix["packet_sha256"]), (packet.stem, digest))
+                self.assertEqual((prefix["saved_bytes"], prefix["restored_bytes"]), (0, packet.stat().st_size))
+                self.assertEqual(prefix["stage_span_s"], 0.0)
+                self.assertGreater(timing["current"]["stage_span_s"], 0)
                 self.assertNotEqual(first["key"], changed["key"])
                 self.assertTrue(warm["pass"])
                 self.assertEqual(warm["historical_cache"]["key"], packet.stem)
@@ -399,10 +417,13 @@ class BootstrapCompilerTests(unittest.TestCase):
         packet = self.root / ("a" * 64 + ".zip")
         packet.write_bytes(b"untrusted contents")
         with patch.object(zipfile, "ZipFile", side_effect=AssertionError("parsed an unverified archive")):
-            for digest in ("", "bad checksum", "f" * 64):
+            for digest, reason in (("", "missing_origin_pin"), ("bad checksum", "invalid_origin_pin"), ("f" * 64, "packet_digest_mismatch")):
                 with self.subTest(digest=digest):
+                    observation = bootstrap.build_timing()["historical"]
                     self.assertIsNone(bootstrap_historical.restore(packet, self.work, {}, bootstrap.historical_key,
-                                                                  expected_sha256=digest))
+                                                                  expected_sha256=digest, timing=observation))
+                    self.assertEqual(observation["reason"], reason)
+                    self.assertEqual(observation["restored_bytes"], 0)
         self.assertFalse((self.work / "out").exists())
 
     def test_ensure_current_compiler_selects_local_or_verified_runner_historical_cache(self):
@@ -467,7 +488,7 @@ class BootstrapCompilerTests(unittest.TestCase):
             write_json_atomic(work / "report.json", report)
             return report
 
-        def prepare(checkout, source="one", readme="old", *, local_ci=False, **overrides):
+        def prepare(checkout, source="one", readme="old", *, local_ci=False, timing=None, **overrides):
             checkout.mkdir(parents=True, exist_ok=True)
             (checkout / "compiler.ouro").write_text(source, encoding="utf-8")
             (checkout / "README.md").write_text(readme, encoding="utf-8")
@@ -483,7 +504,7 @@ class BootstrapCompilerTests(unittest.TestCase):
             cfg = build.ResolvedConfig({**build.DEFAULTS, "build_dir": str(directory),
                                        "c_build_dir": str(directory / "c"), "verbosity": "quiet", **overrides}, {})
             with patch.dict(os.environ, {bootstrap.LOCAL_CACHE_ENV: "1" if local_ci else ""}):
-                result = bootstrap.ensure_current_compiler(cfg, build, checkout)
+                result = bootstrap.ensure_current_compiler(cfg, build, checkout, timing=timing)
             output = directory / "c/ouro1"
             receipt = output.with_name("ouro1.bootstrap.json")
             expected = selected(checkout, cfg, build, compact_sources=False)
@@ -540,14 +561,18 @@ class BootstrapCompilerTests(unittest.TestCase):
             source = checkout_build / "c/ouro1"
             receipt = source.with_name("ouro1.bootstrap.json")
             original = receipt.read_bytes()
-            restored = prepare(first, readme="new", local_ci=True, reproducible=True)
+            default_timing = bootstrap.build_timing()
+            restored = prepare(first, readme="new", local_ci=True, reproducible=True, timing=default_timing)
             self.assertEqual(restored["cache"], "hit")
+            self.assertEqual((default_timing["current"]["source"], default_timing["build_s"]), ("default_checkout", 0.0))
             self.assertEqual(restored["binary_sha256"], installed["binary_sha256"])
             self.assertEqual(receipt.read_bytes(), original)
             self.assertEqual(sha256_file(source), installed["binary_sha256"])
             source.unlink()
-            reused = prepare(second, local_ci=True, reproducible=True)
+            shared_timing = bootstrap.build_timing()
+            reused = prepare(second, local_ci=True, reproducible=True, timing=shared_timing)
             self.assertEqual(reused["cache"], "hit")
+            self.assertEqual((shared_timing["current"]["source"], shared_timing["build_s"]), ("shared_local", 0.0))
             self.assertEqual(reused["binary_sha256"], installed["binary_sha256"])
             self.assertEqual(histories, [checkout_build / "bootstrap-historical"])
 
@@ -738,6 +763,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertEqual(prepared, [digest])
         self.assertNotEqual(digest, sha256_file(packet))
 
+    @scheduler_host(20)
     def test_bootstrap_workers_respect_positive_configuration(self):
         for requested, expected in ((1, 1), (2, 2), (10, 10), (19, 19)):
             with self.subTest(jobs=requested):
@@ -748,6 +774,8 @@ class BootstrapCompilerTests(unittest.TestCase):
         with patch.dict(os.environ, {JOBS_ENV: "1"}), patch.object(build.os, "cpu_count", return_value=20):
             self.assertEqual(bootstrap.bootstrap_workers({"jobs": 20}, build), 1)
             self.assertEqual(bootstrap.bootstrap_workers({"jobs": "auto"}, build), 1)
+        with scheduler_host(3):
+            self.assertEqual(bootstrap.bootstrap_workers({"jobs": 19}, build), 3)
         for invalid in (0, -1, True, False, 1.5, "2", None):
             with self.subTest(jobs=invalid), self.assertRaisesRegex(RuntimeError, "positive integer"):
                 bootstrap.bootstrap_workers({"jobs": invalid}, build)
@@ -763,7 +791,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 snapshot = self.fixture()
                 snapshot["config"]["jobs"] = requested
                 write_json_atomic(self.work / "inputs.json", snapshot)
-                with patch.object(build.os, "cpu_count", return_value=8), \
+                cpus = 8 if requested == "auto" else 20
+                with scheduler_host(cpus), patch.object(build.os, "cpu_count", return_value=cpus), \
                      patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
                     report = bootstrap.chain(self.work, snapshot, build)
                 self.assertTrue(report["pass"])
@@ -1044,6 +1073,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertEqual(memory, 12800)
         self.assertIsNone(note)
 
+    @scheduler_host(20)
     def test_parallel_bootstrap_preserves_failure_barriers(self):
         failures = {}
         for jobs, mode in itertools.product((1, 20), ("root", "generated-c", "abi", "negative", "timeout", "tampered-input")):
@@ -1088,6 +1118,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         write_json_atomic(self.work / "inputs.json", snapshot)
         return snapshot
 
+    @scheduler_host(2)
     def test_stages_generate_after_checks_and_share_budget_with_abi(self):
         snapshot = self.overlapped_fixture()
         binaries = {phase: str(self.work / "out" / phase / "ouro1") for phase in ("bridge", "p1", "p2")}
@@ -1142,6 +1173,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                            max(ends(lambda argv: argv[0] == binaries["p1"] and argv[1] == "check")
                                + ends(lambda argv: "abi-build" in argv)))
 
+    @scheduler_host(2)
     def test_p2_active_frontend_queue_takes_the_abi_slot_after_laws(self):
         snapshot = self.overlapped_fixture()
         snapshot["memory_budget_mib"] = 7168
@@ -1208,6 +1240,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertLess(p2["frontend_slot_released_s"], commands["frontend"]["finished_s"])
         self.assertEqual(commands["frontend"]["workers"], 1)
 
+    @scheduler_host(2)
     def test_p2_abi_law_failure_closes_the_frontend_slot_before_join(self):
         snapshot = self.overlapped_fixture()
         snapshot["memory_budget_mib"] = 7168
@@ -1240,6 +1273,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertFalse(p2["pass"])
         self.assertFalse((self.work / "out/p2/ouro1").exists())
 
+    @scheduler_host(2)
     def test_check_failure_does_not_start_generation(self):
         snapshot = self.overlapped_fixture()
         self.rejected_root = snapshot["selected"]["roots"][-1]
@@ -1282,12 +1316,12 @@ class BootstrapCompilerTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
 
-        for index, (requested, expected, cpus) in enumerate(((1, 1, 8), (2, 2, 8), (10, 10, 8),
+        for index, (requested, expected, cpus) in enumerate(((1, 1, 8), (2, 2, 8), (10, 8, 8),
                                                            (19, 19, 20), ("auto", 20, 20), ("auto", 1, 1))):
             self.work = self.root / ("dispatch-" + str(index))
             self.work.mkdir()
             snapshot = self.fixture()
-            with patch.object(build.os, "cpu_count", return_value=cpus):
+            with scheduler_host(cpus), patch.object(build.os, "cpu_count", return_value=cpus):
                 snapshot["config"]["jobs"] = bootstrap.bootstrap_workers({"jobs": requested}, build)
             write_json_atomic(self.work / "inputs.json", snapshot)
             for action, phase in (("c0", "c0"), ("frontend", "bridge"), ("frontend", "p1"),
@@ -1306,7 +1340,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                                                     BootstrapAbiEmission=native.BootstrapAbiEmission)
                     args = SimpleNamespace(snapshot=self.work / "inputs.json", phase=phase, action=action,
                                            producer=self.root / "producer", checked_c_sha256="1" * 64, producer_sha256="2" * 64)
-                    with patch.object(build.os, "cpu_count", side_effect=AssertionError("worker re-resolved auto jobs")), \
+                    with scheduler_host(cpus), patch.object(build.os, "cpu_count", side_effect=AssertionError("worker re-resolved auto jobs")), \
                          patch.dict("sys.modules", {"ouro_build": build, "stage_loop": stage, "native_tool_build": native_worker}), \
                          patch.object(bootstrap, "ROOT", worker_root), \
                          patch.object(bootstrap.threading, "stack_size"), \
@@ -1336,6 +1370,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                     self.assertFalse(values["cache_enabled"])
                     self.assertEqual(values["ccache"], "disabled")
 
+    @scheduler_host(20)
     def test_c0_worker_sets_stack_before_parallel_linux_build(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -1612,7 +1647,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                 cfg.values["jobs"] = requested
                 work = self.work / (form + "-" + str(index))
                 work.mkdir()
-                with patch.object(build.os, "cpu_count", return_value=cpus), \
+                with scheduler_host(cpus), patch.object(build.os, "cpu_count", return_value=cpus), \
                      patch("repo_support.available_memory_mb", return_value=available):
                     snapshot = bootstrap.freeze(root, work, selected, cfg)
                 self.assertEqual(snapshot["config"]["jobs"], expected_workers)
@@ -1923,6 +1958,24 @@ class BootstrapCompilerTests(unittest.TestCase):
             build.main(["build", "--compact-sources", "--verbosity", "quiet"])
         self.assertEqual(ensure.call_args.kwargs, {"compact_sources": True})
 
+    def test_build_writes_only_this_invocations_timing_on_success_and_failure(self):
+        destination = self.work / "build-timing.json"
+        args = ["build", "--bootstrap-report", str(destination), "--verbosity", "quiet"]
+        secret_path = str(self.root / "private-toolchain")
+        with (patch.object(build, "cache_build_access", return_value=nullcontext()), patch.object(build, "trim_cache"),
+              patch.object(bootstrap, "ensure_current_compiler") as ensure,
+              patch.dict(os.environ, {"COMPILER_CACHE_HIT": "false"})):
+            self.assertEqual(build.main(args), 0)
+            report = json.loads(destination.read_bytes())
+            self.assertEqual((report["kind"], report["status"], report["outer_cache_hit"]), ("ouro.compiler-build-timing.v1", "ok", False))
+            self.assertEqual(report, ensure.call_args.kwargs["timing"])
+            ensure.side_effect = RuntimeError(secret_path)
+            with self.assertRaises(SystemExit) as failure:
+                build.main(args)
+            self.assertEqual(str(failure.exception), secret_path)
+            self.assertNotIn(secret_path, destination.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(destination.read_bytes())["status"], "failed")
+
     def test_last_current_root_rejection_stops_before_p1_emission(self):
         snapshot = self.fixture()
         self.rejected_root = snapshot["selected"]["roots"][-1]
@@ -2176,9 +2229,16 @@ class BootstrapCompilerTests(unittest.TestCase):
               patch.object(bootstrap, "local_bootstrap_cache", return_value=None),
               patch.object(bootstrap, "build_current_compiler", side_effect=RuntimeError("fixture requires rebuild")) as rebuild,
               patch.object(Path, "open", autospec=True, side_effect=Path.open) as reads):
-            result = bootstrap.ensure_current_compiler(cfg, build, self.root)
+            timing = bootstrap.build_timing()
+            result = bootstrap.ensure_current_compiler(cfg, build, self.root, timing=timing)
             self.assertEqual(result, {"cache": "hit", "binary": str(output),
                                       "binary_sha256": receipt["binary_sha256"]})
+            current = timing["current"]
+            self.assertEqual((current["cache"], current["source"], current["reason"]), ("hit", "installed", "verified"))
+            self.assertEqual((current["input_key"], current["binary_sha256"]), (receipt["key"], receipt["binary_sha256"]))
+            self.assertEqual((timing["historical"]["cache"], timing["historical"]["reason"]), ("not_checked", "current_reused"))
+            self.assertEqual((timing["build_s"], current["stage_span_s"]), (0, 0))
+            self.assertGreater(current["verification_s"], 0)
             self.assertEqual([call.args[0] for call in reads.call_args_list if call.args[0] in checked], checked)
             rebuild.assert_not_called()
             report = work / "report.json"
@@ -2186,8 +2246,10 @@ class BootstrapCompilerTests(unittest.TestCase):
             report.write_bytes(original.replace(b"\n", b"\r", 1))
             self.assertEqual(json.loads(report.read_bytes()), json.loads(original))
             with self.assertRaisesRegex(RuntimeError, "fixture requires rebuild"):
-                bootstrap.ensure_current_compiler(cfg, build, self.root)
+                invalid = bootstrap.build_timing()
+                bootstrap.ensure_current_compiler(cfg, build, self.root, timing=invalid)
             rebuild.assert_called_once()
+            self.assertEqual((invalid["current"]["cache"], invalid["current"]["reason"]), ("miss", "evidence_invalid"))
 
             report.write_bytes(original)
             rebuild.reset_mock()
@@ -2237,6 +2299,7 @@ class BootstrapCompilerTests(unittest.TestCase):
         ci_gate.export_compiler(self.root, output, snapshot["selected"], archive)
         return output, snapshot["selected"], archive
 
+    @scheduler_host(2)
     def test_compiler_artifact_key_and_export_use_memory_limited_workers(self):
         snapshot = self.historical_fixture("hosted-cache-key")
         selected = snapshot["selected"]
@@ -2272,61 +2335,61 @@ class BootstrapCompilerTests(unittest.TestCase):
         matched = "steps.historical-cache.outputs.cache-matched-key != ''"
         restored = "steps.historical-cache.outcome == 'success'"
         protected = "github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
-        for workflow, job, restore_condition, verify_condition, count in (
-            ("ouro-pr", "host-compiler", miss, restored + " && " + matched, 2),
-            ("ouro-pr", "portable-kernel-smoke", miss, restored + " && " + matched, 2),
-            ("dependency-review", "dependency-review", "steps.changes.outputs.dependency != 'false' && " + miss, matched, 1),
-        ):
-            content = (directory / (workflow + ".yml")).read_text(encoding="utf-8")
+        content = (directory / "ouro-pr.yml").read_text(encoding="utf-8")
+        review = ci_gate.workflow_job(content, "dependency-review")
+        self.assertIn("uses: actions/dependency-review-action@", review)
+        self.assertEqual(ci_gate.workflow_needs(review), {"paths"})
+        for operation in ("actions/cache/", "--compiler-artifact", "scripts/ouro_build.py"):
+            self.assertNotIn(operation, review)
+        for job in ("host-compiler", "portable-kernel-smoke"):
             steps = ci_gate.workflow_job(content, job).split("      - name: ")
             historical = [step for step in steps if "bootstrap-historical" in step and "uses: actions/cache/" in step]
-            with self.subTest(workflow=workflow):
-                self.assertEqual(len(historical), count)
+            with self.subTest(job=job):
+                self.assertEqual(len(historical), 2)
                 restore = historical[0]
                 self.assertIn("uses: actions/cache/restore@", restore)
-                restore_if = "if: ${{ " + public + " && " + restore_condition + " }}"
+                restore_if = "if: ${{ " + public + " && " + miss + " }}"
                 self.assertTrue({path, key, restore_if} <= {line.strip() for line in restore.splitlines()})
                 self.assertEqual(restore.split("restore-keys: |", 1)[1].strip(), prefix)
                 verify = next(step for step in steps if "scripts/ci_historical_cache.py verify" in step)
                 build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
-                self.assertIn("if: ${{ " + verify_condition + " }}", {line.strip() for line in verify.splitlines()})
+                self.assertIn("if: ${{ " + restored + " && " + matched + " }}", {line.strip() for line in verify.splitlines()})
                 self.assertIn("HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}", verify)
                 self.assertIn("OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}", build_step)
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build_step))
-                if count == 2:
-                    save = historical[1]
-                    self.assertIn("uses: actions/cache/save@", save)
-                    self.assertIn(path, save)
-                    self.assertIn("key: ${{ steps.historical-cache.outputs.cache-primary-key }}", save)
-                    attest = next(step for step in steps if "scripts/ci_historical_cache.py attest" in step)
-                    publish = next(step for step in steps if "bootstrap-historical/attestation.txt" in step)
-                    export = next(step for step in steps if "--compiler-artifact export" in step)
-                    writer = protected
-                    prepare = "if: ${{ " + protected + " && github.run_attempt == '1' && " + restored + " }}"
-                    if job == "portable-kernel-smoke":
-                        writer = public + " && " + protected
-                        self.assertIn("if: ${{ " + writer + " && github.run_attempt == '1' && " + restored + " }}", export)
-                        self.assertIn(' --artifact "$RUNNER_TEMP/portable-compiler.tar.gz"', export)
-                        self.assertIn("if: ${{ steps.bundle.outcome == 'success' }}", attest)
-                        exact = next(step for step in steps if "id: compiler-cache" in step)
-                        self.assertIn("key: ouro-pr-portable-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}",
-                                      exact)
-                        self.assertIn("python3 -m py_compile ", build_step)
-                        self.assertIn("python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler", build_step)
-                        self.assertNotIn("        if:", build_step)
-                    else:
-                        self.assertIn(prepare, attest)
-                    self.assertIn("HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}", attest)
-                    self.assertIn("BUILT_HISTORICAL_SHA256: ${{ steps.bundle.outputs.historical_sha256 }}", attest)
-                    publish_if = "if: ${{ " + writer + " && steps.historical-evidence.outputs.name != ''"
-                    self.assertIn(publish_if + " && steps.historical-evidence.outputs.sha256 != "
-                                  "steps.historical-origin.outputs.verified_sha256 }}", save)
-                    self.assertIn(publish_if + " }}", publish)
-                    self.assertIn("name: ${{ steps.historical-evidence.outputs.name }}", publish)
-                    self.assertLess(steps.index(build_step), steps.index(export))
-                    self.assertLess(steps.index(export), steps.index(attest))
-                    self.assertLess(steps.index(attest), steps.index(publish))
+                save = historical[1]
+                self.assertIn("uses: actions/cache/save@", save)
+                self.assertIn(path, save)
+                self.assertIn("key: ${{ steps.historical-cache.outputs.cache-primary-key }}", save)
+                attest = next(step for step in steps if "scripts/ci_historical_cache.py attest" in step)
+                publish = next(step for step in steps if "bootstrap-historical/attestation.txt" in step)
+                export = next(step for step in steps if "--compiler-artifact export" in step)
+                writer = protected
+                prepare = "if: ${{ " + protected + " && github.run_attempt == '1' && " + restored + " }}"
+                if job == "portable-kernel-smoke":
+                    writer = public + " && " + protected
+                    self.assertIn("if: ${{ " + writer + " && github.run_attempt == '1' && " + restored + " }}", export)
+                    self.assertIn(' --artifact "$RUNNER_TEMP/portable-compiler.tar.gz"', export)
+                    self.assertIn("if: ${{ steps.bundle.outcome == 'success' }}", attest)
+                    exact = next(step for step in steps if "id: compiler-cache" in step)
+                    self.assertIn("key: ouro-pr-portable-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}",
+                                  exact)
+                    self.assertIn("python3 -m py_compile ", build_step)
+                    self.assertIn("python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler", build_step)
+                    self.assertNotIn("        if:", build_step)
+                else:
+                    self.assertIn(prepare, attest)
+                self.assertIn("HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}", attest)
+                self.assertIn("BUILT_HISTORICAL_SHA256: ${{ steps.bundle.outputs.historical_sha256 }}", attest)
+                publish_if = "if: ${{ " + writer + " && steps.historical-evidence.outputs.name != ''"
+                self.assertIn(publish_if + " && steps.historical-evidence.outputs.sha256 != "
+                              "steps.historical-origin.outputs.verified_sha256 }}", save)
+                self.assertIn(publish_if + " }}", publish)
+                self.assertIn("name: ${{ steps.historical-evidence.outputs.name }}", publish)
+                self.assertLess(steps.index(build_step), steps.index(export))
+                self.assertLess(steps.index(export), steps.index(attest))
+                self.assertLess(steps.index(attest), steps.index(publish))
 
     def test_compiler_export_pins_history_only_from_the_checked_report(self):
         output, selected, archive = self.compiler_artifact_fixture()

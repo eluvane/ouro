@@ -4,6 +4,7 @@ import "report.ouro",
   "paths.ouro",
   "policy_types.ouro",
   "workflow_surface.ouro",
+  "workflow_fixtures.ouro",
   "../ci_gate/host_bound.ouro",
   "../native_build_args.ouro",
   "../../std/fs.ouro",
@@ -253,98 +254,25 @@ def parity_action_line_issues (path : String) (line : String) (issues : List Gat
     end;
 
 
-def workflow_selftest_good : String :=
-    "name: Good\non:\n  push:\npermissions:\n  contents: read\nconcurrency:\n  group: good\njobs:\n  check:\n    permissions:\n      contents: read\n    steps:\n      - name: Check\n        uses: ./local-action\n";
-
-
-def workflow_selftest_comment_bypass : String :=
-    "name: Bypass\non:\n  \"pull_request_target\":\npermissions:\n  contents:    write\nconcurrency:\n  group: bypass\njobs:\n  pwn:\n    permissions:\n      contents:    write\n    steps:\n      - run: echo pwn\n        continue-on-error: yes\n# contents: read\n# actions/upload-artifact\n";
-
-
-def workflow_selftest_duplicate : String :=
-    "name: Duplicate\non:\n  push:\npermissions:\n  contents: read\n  contents: read\nconcurrency:\n  group: duplicate\njobs:\n  check:\n    permissions:\n      contents: read\n";
-
-
-def workflow_selftest_merge : String :=
-    "name: Merge\non:\n  push:\npermissions: &safe\n  contents: read\nconcurrency:\n  group: merge\njobs:\n  check:\n    permissions:\n      <<: *safe\n";
-
-
-def workflow_selftest_flow_trigger : String :=
-    "name: Flow\non: { pull_request_target: {} }\npermissions:\n  contents: read\nconcurrency:\n  group: flow\njobs:\n  check:\n    permissions:\n      contents: read\n";
-
-
-def workflow_selftest_unrelated_release : String :=
-    "name: Release\non:\n  push:\npermissions:\n  contents: read\nconcurrency:\n  group: release\njobs:\n  unsafe:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  publish-draft-release:\n    if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}\n    permissions:\n      contents: write\n    steps:\n      - run: |\n          gh release create \"$GITHUB_REF_NAME\" \\\n            --draft\n";
-
-
-def workflow_selftest_snapshot : String :=
-    "name: Release\non:\n  schedule:\n    - cron: '17 3 * * *'\npermissions:\n  contents: read\nconcurrency:\n  group: release\njobs:\n  publish-snapshot-release:\n    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only)) }}\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n      - run: |\n          tag=\"snapshot-test\"\n          gh release create \"$tag\" \\\n            --latest=false \\\n            --notes-file notes.md\n";
-
-
-def workflow_selftest_unrelated_snapshot : String :=
-    "name: Release\non:\n  push:\npermissions:\n  contents: read\nconcurrency:\n  group: release\njobs:\n  unsafe:\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  publish-snapshot-release:\n    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot)) }}\n    permissions:\n      contents: write\n    steps:\n      - run: |\n          tag=\"snapshot-test\"\n          gh release create \"$tag\" \\\n            --latest=false \\\n            --notes-file notes.md\n";
-
-
-def workflow_selftest_unrelated_pages : String :=
-    "name: Pages\non:\n  push:\npermissions:\n  contents: read\nconcurrency:\n  group: pages\njobs:\n  unsafe:\n    permissions:\n      pages: write\n    steps:\n      - uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  publish-pages:\n    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}\n    permissions:\n      pages: write\n    steps:\n      - uses: actions/deploy-pages@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
-
-
-def workflow_selftest_require_reject (label : String) (path : String)
-    (text : String) (issues : List GateIssue) : List GateIssue :=
-    match nullb(GateIssue, wf_policy_issues_for_text path text) with
-    | True => issue_add
-        (str_concat "workflow self-test accepted " label) "selftest" issues
-    | False => issues
-    end;
-
-
 def parity_workflow_self_tests_check (_root : String) : IO GateCheck :=
     let bad_action : List GateIssue := parity_action_line_issues "selftest" "uses: actions/checkout@v7 # v7.0.1" (Nil GateIssue) in
     let good_action : List GateIssue := parity_action_line_issues "selftest" "uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v7.0.1" (Nil GateIssue) in
     let issues0 : List GateIssue :=
-      match nullb GateIssue bad_action with
-      | True => [ gate_issue "workflow self-test accepted moving action tag" "selftest" ]
-      | False => Nil GateIssue
-      end in
+      if nullb GateIssue bad_action then [gate_issue "workflow self-test accepted moving action tag" "selftest"] else [] in
     let issues1 : List GateIssue :=
-      match nullb GateIssue good_action with
-      | True => issues0
-      | False => issue_add "workflow self-test rejected full-SHA action with version comment" "selftest" issues0
-      end in
-    let issues2 : List GateIssue :=
-      match nullb GateIssue
-              (wf_policy_issues_for_text "dependency-review.yml" workflow_selftest_good) with
-      | True => issues1
-      | False => issue_add "workflow self-test rejected safe structured workflow" "selftest" issues1
-      end in
-    let issues3 : List GateIssue :=
-      workflow_selftest_require_reject "comment-only policy markers"
-        "ouro-pr.yml" workflow_selftest_comment_bypass issues2 in
-    let issues4 : List GateIssue :=
-      workflow_selftest_require_reject "duplicate mapping keys"
-        "dependency-review.yml" workflow_selftest_duplicate issues3 in
-    let issues5 : List GateIssue :=
-      workflow_selftest_require_reject "YAML merge and alias"
-        "dependency-review.yml" workflow_selftest_merge issues4 in
-    let issues6 : List GateIssue :=
-      workflow_selftest_require_reject "flow-map privileged trigger"
-        "dependency-review.yml" workflow_selftest_flow_trigger issues5 in
-    let issues7 : List GateIssue :=
-      workflow_selftest_require_reject "unguarded write job with guarded release markers"
-        "ouro-release.yml" workflow_selftest_unrelated_release issues6 in
-    let issues8 : List GateIssue :=
-      workflow_selftest_require_reject "unguarded write job with guarded pages markers"
-        "ouro-pages.yml" workflow_selftest_unrelated_pages issues7 in
-    let issues9 : List GateIssue :=
-      workflow_selftest_require_reject "unguarded write job with guarded snapshot markers"
-        "ouro-release.yml" workflow_selftest_unrelated_snapshot issues8 in
-    let issues10 : List GateIssue :=
-      match nullb GateIssue
-              (wf_policy_issues_for_text "ouro-release.yml" workflow_selftest_snapshot) with
-      | True => issues9
-      | False => issue_add "workflow self-test rejected guarded snapshot publication" "selftest" issues9
-      end in
-    io_pure(GateCheck, gate_check "workflow-policy-selftests" issues10);
+      if nullb GateIssue good_action then issues0 else
+        issue_add "workflow self-test rejected full-SHA action with version comment" "selftest" issues0 in
+    let issues2 : List GateIssue := workflow_selftest_expect_issue "fixture.yml" workflow_selftest_comment_bypass
+      "unsupported quoted or complex YAML key" "quoted trigger" issues1 in
+    let issues3 : List GateIssue := workflow_selftest_expect_issue "fixture.yml" workflow_selftest_duplicate
+      "duplicate YAML mapping key" "duplicate permissions" issues2 in
+    let issues4 : List GateIssue := workflow_selftest_expect_issue "fixture.yml" workflow_selftest_merge
+      "YAML aliases, merges, tags, and flow mappings are not allowed" "merged permissions" issues3 in
+    let issues5 : List GateIssue := workflow_selftest_expect_issue "fixture.yml" workflow_selftest_flow_trigger
+      "workflow mapping must use block form: on" "flow-map trigger" issues4 in
+    let issues6 : List GateIssue := workflow_selftest_expect_issue "ouro-pages.yml" workflow_selftest_unrelated_pages
+      "write permission is allowed only" "unguarded Pages job" issues5 in
+    io_pure GateCheck (gate_check "workflow-policy-selftests" (workflow_selftest_routes issues6));
 
 
 def control_allowed_migration (value : String) : Bool :=

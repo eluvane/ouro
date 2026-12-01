@@ -1,0 +1,179 @@
+name: Run compiler validation
+description: Verify the selected build inputs and run one planned Linux compiler group.
+inputs:
+  row:
+    description: Matrix row with the group, gates and selected tool families
+    required: true
+  changed-paths:
+    description: JSON list of paths used to reproduce the selection
+    required: true
+  selection-key:
+    description: Digest of the routing decision
+    required: true
+  full:
+    description: Whether to force complete validation when reproducing the route
+    required: true
+  portable:
+    description: Whether to verify the Linux portable compiler build
+    required: true
+  plan-digest:
+    description: Digest of the validation plan
+    required: true
+  compiler-artifact:
+    description: Host compiler artifact from this run
+    required: true
+  compiler-sha256:
+    description: Host compiler SHA-256 from the producer
+    required: true
+  prepared-test:
+    description: Test producer artifact name and SHA-256 as JSON
+    default: '{}'
+  prepared-collector:
+    description: Collector producer artifact name and SHA-256 as JSON
+    default: '{}'
+  prepared-repo-gate:
+    description: Repository policy tool producer artifact name and SHA-256 as JSON
+    default: '{}'
+runs:
+  using: composite
+  steps:
+    - name: Restore cache
+      id: ouro-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      env:
+        SUITE_CACHE_GROUP: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && 'tests' || fromJSON(inputs.row).group }}
+      with:
+        path: _cache/ouro
+        key: ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
+        restore-keys: |
+          ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-
+
+    - name: Show host toolchain
+      shell: bash
+      run: |
+        python3 --version
+        cc --version || true
+
+    - name: Download host compiler
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ inputs.compiler-artifact }}
+        path: _build/ci
+
+    - name: Verify and install host compiler
+      env:
+        COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+      shell: bash
+      run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+
+    - name: Download prepared test
+      if: ${{ fromJSON(inputs.row).test }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ fromJSON(inputs.prepared-test).artifact }}
+        path: _build/ci/prepared
+
+    - name: Verify and install prepared test
+      if: ${{ fromJSON(inputs.row).test }}
+      env:
+        TOOL_SHA256: ${{ fromJSON(inputs.prepared-test).sha256 }}
+        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
+      shell: bash
+      run: python3 scripts/ci_prepared_tools.py import --family test --archive _build/ci/prepared/test.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
+    - name: Download prepared collector
+      if: ${{ fromJSON(inputs.row).collector }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ fromJSON(inputs.prepared-collector).artifact }}
+        path: _build/ci/prepared
+
+    - name: Verify and install prepared collector
+      if: ${{ fromJSON(inputs.row).collector }}
+      env:
+        TOOL_SHA256: ${{ fromJSON(inputs.prepared-collector).sha256 }}
+        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
+      shell: bash
+      run: python3 scripts/ci_prepared_tools.py import --family collector --archive _build/ci/prepared/collector.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
+    - name: Download prepared repo-gate
+      if: ${{ fromJSON(inputs.row).repo_gate }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ fromJSON(inputs.prepared-repo-gate).artifact }}
+        path: _build/ci/prepared
+
+    - name: Verify and install prepared repo-gate
+      if: ${{ fromJSON(inputs.row).repo_gate }}
+      env:
+        TOOL_SHA256: ${{ fromJSON(inputs.prepared-repo-gate).sha256 }}
+        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
+      shell: bash
+      run: python3 scripts/ci_prepared_tools.py import --family repo-gate --archive _build/ci/prepared/repo-gate.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
+    - name: Verify Linux portable build
+      if: ${{ fromJSON(inputs.row).group == 'checker' && inputs.portable == 'true' }}
+      shell: bash
+      run: python3 scripts/ouro_build.py build --verbosity quiet
+
+    - name: Run checks
+      env:
+        CHANGED_PATHS: ${{ inputs.changed-paths }}
+        SELECTION_KEY: ${{ inputs.selection-key }}
+        FULL: ${{ inputs.full }}
+        CI_GROUP: ${{ fromJSON(inputs.row).group }}
+        OURO_CI_PLAN_DIGEST: ${{ inputs.plan-digest }}
+        OURO_CI_RESULT_JOB: ${{ fromJSON(inputs.row).group }}
+        OURO_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+        OURO_CI_SHADOW_REPORT: ${{ (contains(fromJSON(inputs.row).gates, 'analyze-precision') || contains(fromJSON(inputs.row).gates, 'lint-clippy')) && format('{0}/_build/ci/shadow-{1}/contracts-shadow.json', github.workspace, fromJSON(inputs.row).group) || '' }}
+      shell: bash
+      run: |
+        selection_options=()
+        if [ "$FULL" = true ]; then
+          selection_options=(--full)
+        fi
+        python3 scripts/ci_gate.py --profile pr --group "$CI_GROUP" --hosted-plan --changed-paths-json "$CHANGED_PATHS" --selection-key "$SELECTION_KEY" "${selection_options[@]}" --fail-fast --out "_build/ci/pr-$CI_GROUP"
+
+    - name: Upload gate result
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ci-result-${{ github.run_attempt }}-${{ fromJSON(inputs.row).group }}
+        path: _build/ci/pr-${{ fromJSON(inputs.row).group }}/ci-summary.json
+        if-no-files-found: error
+        retention-days: 30
+
+    - name: Upload observed quality contracts
+      if: ${{ always() && (contains(fromJSON(inputs.row).gates, 'analyze-precision') || contains(fromJSON(inputs.row).gates, 'lint-clippy')) }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ci-shadow-${{ github.run_attempt }}-${{ fromJSON(inputs.row).group }}
+        path: _build/ci/shadow-${{ fromJSON(inputs.row).group }}/contracts-shadow.json
+        if-no-files-found: warn
+        retention-days: 30
+
+    - name: Save cache
+      if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.ouro-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: _cache/ouro
+        key: ${{ steps.ouro-cache.outputs.cache-primary-key }}
+
+    - name: Upload reports
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ fromJSON(inputs.row).group }}-${{ runner.os }}-${{ github.run_attempt }}
+        if-no-files-found: ignore
+        retention-days: 14
+        path: |
+          _build/**/*.json
+          _build/**/*.log
+          _build/**/*.out
+          _build/**/*.txt
+          _build/**/*.err
+          _build/**/*.stdout
+          _build/**/*.stderr
+          _build/**/*.sarif
+          _build/**/*.md
+          _build/**/gate.log

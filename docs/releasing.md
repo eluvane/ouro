@@ -111,16 +111,23 @@ compression implementations.
 
 ## GitHub release
 
-Release validation defaults to the complete `pr` profile used by ordinary CI
-on `main`, with the same manual-only lint exclusion. It does not select only
-checks affected by the latest commit. Extended `manual`, `kernel`, and
-`stage-loop` profiles remain available through the dispatch `run_profile` input.
-Each toolchain archive job builds a compiler with compact sources on its target
-host and runs alongside validation. After validation succeeds, the metadata job
-verifies the shared validation compiler, runs the project gate, and writes the
-release manifest. Assembly waits for both the metadata job and the toolchain matrix,
-verifies the archive inventory, and writes `SHA256SUMS` before uploading the
-release files. Draft and snapshot publication depend on successful assembly.
+Release resolves the tag or event ref to one commit. It passes that SHA to
+[Full](../.github/workflows/ouro-nightly-full.yml) and to all five toolchain
+jobs. Assembly requires Full to succeed with `complete=true`, the same
+`tested_sha` and a SHA-256 digest of its coverage manifest.
+
+Each toolchain job verifies its compact-source bootstrap receipt and the
+contents of both archives against its checkout, compiler and wrappers. From
+the extracted ZIP prefix it runs the packaged compiler on positive and negative
+inputs, emits C through the packaged CLI, links against the packaged runtime
+and checks the executable's output. Its `platform-admission.json` records the
+source SHA, bootstrap key, compiler digest and both archive digests.
+
+Assembly checks all five platform reports and rehashes the ten archives before
+writing the release manifest and `SHA256SUMS`. The manifest's `validation`
+field identifies the Full result and its `toolchains` field records the
+platform results. Only `Publish` has repository write access. It verifies
+the downloaded checksum file and its contents before creating a draft or snapshot.
 
 The [release workflow](../.github/workflows/ouro-release.yml) runs on release
 tags, a daily schedule, and manual dispatch. Scheduled runs check the date
@@ -149,8 +156,8 @@ The snapshot tag points to the workflow's source
 commit, matching its built archives. The snapshot keeps the current project
 version and does not mark the release as latest. Its title is `Snapshot YYYY-MM-DD`;
 the notes contain one comparison link, or a commit-history link for the first snapshot.
-Intervals without new commits publish nothing. Dispatch callers must replace
-the former `weekly_snapshot` input with `snapshot`.
+Intervals without new commits publish nothing. Manual dispatch accepts
+`package_only` and `snapshot`. Use the Full workflow for diagnostic profiles.
 
 Check whether a UTC date is scheduled without building or publishing:
 

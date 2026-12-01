@@ -1,0 +1,67 @@
+"""Canonical inputs and coverage for hosted CI manifests."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from typing import TYPE_CHECKING
+
+from repo_support import hash_json, sha256_file
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
+    from pathlib import Path
+
+
+def json_object(text: str) -> dict:
+    def unique_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    value = json.loads(text, object_pairs_hook=unique_keys)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def checked_commit(root: Path, event_sha: str) -> str:
+    if not re.fullmatch(r"[a-f0-9]{40}", event_sha):
+        raise ValueError("expected the full GitHub event SHA")
+    # An annotated release tag can name a tag object. Compare the commits on both sides.
+    commits = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{commit}", event_sha + "^{commit}"], cwd=root, text=True, timeout=30,
+    ).splitlines()
+    if len(commits) != 2 or commits[0] != commits[1] or not re.fullmatch(r"[a-f0-9]{40}", commits[0]):
+        raise ValueError("checked-out commit differs from the event commit")
+    return commits[0]
+
+
+def positive_id(value: str | int) -> str:
+    if not re.fullmatch(r"[1-9][0-9]*", str(value)):
+        raise ValueError("expected a positive GitHub run or attempt number")
+    return str(value)
+
+
+def policy_digest(root: Path, paths: Iterable[str]) -> str:
+    return hash_json({path: sha256_file(root / path) for path in sorted(set(paths))})
+
+
+def coverage_jobs(gate_owners: Mapping[str, Sequence[str]],
+                  fixtures: Mapping[str, Sequence[str]]) -> dict[str, dict[str, list[str]]]:
+    jobs = {}
+    for job, gate_ids in gate_owners.items():
+        if len(set(gate_ids)) != len(gate_ids):
+            raise ValueError(f"{job}: duplicate gate in CI plan")
+        selected = []
+        for gate in gate_ids:
+            if gate.startswith("compiler-checking-") and not fixtures.get(gate):
+                raise ValueError(f"{job}: missing fixture inventory for {gate}")
+            selected.extend(fixtures.get(gate, ()))
+        if len(set(selected)) != len(selected):
+            raise ValueError(f"{job}: duplicate fixture in CI plan")
+        jobs[job] = {"gate_ids": sorted(gate_ids), "fixture_ids": selected}
+    return jobs

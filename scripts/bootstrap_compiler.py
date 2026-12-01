@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
+from contextlib import contextmanager
 from functools import cache
 import json
 import os
@@ -26,7 +27,7 @@ import bootstrap_inputs
 import compact_source
 import frontend_regen as frontend
 import repo_support
-from local_scheduler import MEMORY_ENV, Allocation, positive_integer
+from local_scheduler import MEMORY_ENV, Allocation, available_memory_mib, positive_integer
 from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, run_limited_bytes
 from pack_frontend import hook_prelude_arithmetic
 from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
@@ -161,6 +162,28 @@ def fail(message: str):
 
 def c_toolchain_environment() -> dict[str, str]:
     return {name: value for name in C_TOOLCHAIN_ENV_KEYS if (value := os.environ.get(name)) is not None}
+
+
+def build_timing() -> dict:
+    """Keep invocation diagnostics separate from the verified bootstrap evidence."""
+    observation = {"cache": "not_checked", "source": None, "reason": "not_started",
+                   "input_key": None, "verification_s": 0.0, "stage_span_s": None}
+    return {"kind": "ouro.compiler-build-timing.v1", "status": "failed", "build_s": 0.0,
+            "outer_cache_hit": {"true": True, "false": False, "": False}.get(os.environ.get("COMPILER_CACHE_HIT")),
+            "current": {**observation, "binary_sha256": None},
+            "historical": {**observation, "packet_sha256": None, "restored_bytes": 0, "saved_bytes": 0}}
+
+
+@contextmanager
+def measure_build_time(row: dict | None, field: str):
+    if row is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        row[field] += time.perf_counter() - started
 
 
 def current_inputs(root: Path, cfg, build, *, compact_sources: bool = False) -> dict:
@@ -432,11 +455,11 @@ def bootstrap_workers(config: dict, build) -> int:
 
 def allocated_memory() -> int | None:
     value = os.environ.get(MEMORY_ENV)
-    if value is None:
-        return None
-    memory = positive_integer(value, MEMORY_ENV)
-    if memory < MEMORY_MIB:
+    if value is not None and positive_integer(value, MEMORY_ENV) < MEMORY_MIB:
         fail(f"{MEMORY_ENV} must allow at least {MEMORY_MIB} MiB")
+    memory = available_memory_mib(minimum_mib=MEMORY_MIB, only_if_limited=True)
+    if memory is not None and memory < MEMORY_MIB:
+        fail(f"bootstrap requires {MEMORY_MIB} MiB, effective memory budget is {memory} MiB")
     return memory
 
 
@@ -504,7 +527,8 @@ def command_concurrency(phases: list[dict]) -> dict[str, int]:
     return {"peak_commands": peak_commands, "peak_allocated_workers": peak_workers}
 
 
-def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = None, historical_sha256: str | None = None) -> dict:
+def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = None, historical_sha256: str | None = None,
+          timing: dict | None = None) -> dict:
     workers = bootstrap_workers(snapshot["config"], build)
     requested = snapshot.get("requested_workers", workers)
     budget = snapshot["memory_budget_mib"] if "memory_budget_mib" in snapshot else allocated_memory()
@@ -600,7 +624,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         for key, name in build.ENV_MAP.items():
             value = values[key]
             env[name] = ("1" if value else "0") if isinstance(value, bool) else str(value)
-        env.update(allocation.environment(), PYTHONDONTWRITEBYTECODE="1", OURO1_CHECK_FUEL=FUEL)
+        env.update(allocation.environment(env), PYTHONDONTWRITEBYTECODE="1", OURO1_CHECK_FUEL=FUEL)
         if stdin_fd is not None:
             from native_tool_build import emission_environment
 
@@ -764,12 +788,20 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         configure_native_stack()
         packet = None
         historical = None
+        prefix = timing["historical"] if timing is not None else None
+        if prefix is not None and (historical_cache is None or not snapshot["config"]["cache_enabled"]):
+            prefix.update(cache="miss", source="bootstrap",
+                          reason="cache_unavailable" if snapshot["config"]["cache_enabled"] else "cache_disabled")
         if historical_cache is not None and snapshot["config"]["cache_enabled"]:
-            host = bootstrap_historical.host_identity()
-            if snapshot.get("historical_host", host) != host:
-                fail("historical C toolchain changed after freezing")
-            packet = historical_cache / (historical_key(selected, workers, host=host) + ".zip")
-            historical = bootstrap_historical.restore(packet, work, snapshot, historical_key, expected_sha256=historical_sha256)
+            with measure_build_time(prefix, "verification_s"):
+                host = bootstrap_historical.host_identity()
+                if snapshot.get("historical_host", host) != host:
+                    fail("historical C toolchain changed after freezing")
+                packet = historical_cache / (historical_key(selected, workers, host=host) + ".zip")
+                if prefix is not None:
+                    prefix["input_key"] = packet.stem
+                historical = bootstrap_historical.restore(packet, work, snapshot, historical_key, expected_sha256=historical_sha256,
+                                                           timing=prefix)
             if historical:
                 report["historical_cache"] = historical
         historical_phases = bootstrap_historical.historical_phases(snapshot)
@@ -855,6 +887,13 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         report["changed_inputs"] = changed_inputs(work, snapshot)
         report["pass"] = bool(report["pass"] and not report["changed_inputs"])
         save()
+        if timing is not None:
+            # Restored producers have command clocks from a different invocation.
+            for name in ("historical", "current"):
+                rows = [command for row in report["phases"] if (row["phase"] in {"p1", "p2"}) == (name == "current")
+                        for command in (*row["commands"], *row.get("discarded_commands", []))]
+                if rows:
+                    timing[name]["stage_span_s"] = max(row["finished_s"] for row in rows) - min(row["started_s"] for row in rows)
     if not report["pass"]:
         fail("frozen inputs changed during bootstrap")
     if packet is not None and historical is None:
@@ -863,7 +902,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                     or sha256_file(Path(selected["cc_executable"])) != selected["cc_sha256"]
                     or c_toolchain_environment() != selected["environment"]):
                 fail("historical C toolchain changed before publication")
-            digest = bootstrap_historical.publish(packet, work, report)
+            digest = bootstrap_historical.publish(packet, work, report, timing=prefix)
             report["historical_cache"] = {"key": packet.stem, "sha256": digest}
             save()
         except OSError as error:
@@ -1013,14 +1052,18 @@ def copy_verified_compiler(root: Path, selected: dict, *, source: Path, source_b
 
 
 def build_current_compiler(cfg, build, root: Path, selected: dict, *, historical_cache: Path | None,
-                           historical_sha256: str | None) -> dict:
+                           historical_sha256: str | None, timing: dict | None = None) -> dict:
     output = cfg.path("c_build_dir") / "ouro1"
     receipt = output.with_name("ouro1.bootstrap.json")
     directory = cfg.path("build_dir") / "bootstrap"
     directory.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=hash_json(selected)[:12] + "-", dir=directory))
+    key = hash_json(selected)
+    if timing is not None:
+        timing["current"]["input_key"] = key
+    work = Path(tempfile.mkdtemp(prefix=key[:12] + "-", dir=directory))
     snapshot = freeze(root, work, selected, cfg)
-    report = chain(work, snapshot, build, historical_cache=historical_cache, historical_sha256=historical_sha256)
+    options = {"timing": timing} if timing is not None else {}
+    report = chain(work, snapshot, build, historical_cache=historical_cache, historical_sha256=historical_sha256, **options)
     verify_current_inputs(root, selected)
     binary = work / report["binary"]
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -1040,19 +1083,53 @@ def build_current_compiler(cfg, build, root: Path, selected: dict, *, historical
     return result
 
 
-def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: bool = False) -> dict:
-    manifest, _contents = bootstrap_inputs.read_bundle(root)
-    bootstrap_inputs.verify_stage0(root, manifest)
-    selected = current_inputs(root, cfg, build, compact_sources=compact_sources)
-    build_dir = cfg.path("build_dir")
-    output = cfg.path("c_build_dir") / "ouro1"
-    receipt = output.with_name("ouro1.bootstrap.json")
-    cache_enabled = cfg.get_bool("cache_enabled")
-    installed_digest = (_installed_compiler_digest(output, read_json_object_or_none(receipt), selected, source_root=root)
-                        if cache_enabled else None)
+def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: bool = False, timing: dict | None = None) -> dict:
+    current = timing["current"] if timing is not None else None
+    if current is not None:
+        current["reason"] = "input_verification_incomplete"
+    with measure_build_time(current, "verification_s"):
+        manifest, _contents = bootstrap_inputs.read_bundle(root)
+        bootstrap_inputs.verify_stage0(root, manifest)
+        selected = current_inputs(root, cfg, build, compact_sources=compact_sources)
+        build_dir = cfg.path("build_dir")
+        output = cfg.path("c_build_dir") / "ouro1"
+        receipt = output.with_name("ouro1.bootstrap.json")
+        cache_enabled = cfg.get_bool("cache_enabled")
+        record = read_json_object_or_none(receipt) if cache_enabled else None
+        installed_digest = _installed_compiler_digest(output, record, selected, source_root=root) if cache_enabled else None
+
+    def hit(source, key, digest):
+        if timing is not None:
+            current.update(cache="hit", source=source, reason="verified", input_key=key,
+                           binary_sha256=digest, stage_span_s=0.0)
+            timing["historical"]["reason"] = "current_reused"
+        return {"cache": "hit", "binary": str(output), "binary_sha256": digest}
+
+    def rebuild(cache, pin):
+        options = {"timing": timing} if timing is not None else {}
+        if current is not None:
+            current["source"] = "bootstrap"
+        with measure_build_time(timing, "build_s"):
+            result = build_current_compiler(cfg, build, root, selected, historical_cache=cache, historical_sha256=pin, **options)
+        if current is not None:
+            current["binary_sha256"] = result["binary_sha256"]
+        return result
+
     if installed_digest is not None:
         build.log(cfg, "BOOTSTRAP: current compiler unchanged; checked successor reused")
-        return {"cache": "hit", "binary": str(output), "binary_sha256": installed_digest}
+        return hit("installed", record["key"], installed_digest)
+    if current is not None:
+        if not cache_enabled:
+            reason = "cache_disabled"
+        elif record is None:
+            reason = "receipt_missing_or_unreadable"
+        elif record.get("kind") != KIND:
+            reason = "receipt_kind_mismatch"
+        elif record.get("selected") != selected:
+            reason = "inputs_changed"
+        else:
+            reason = "evidence_invalid"
+        current.update(cache="miss", reason=reason)
     shared = local_bootstrap_cache(root) if cache_enabled else None
     if shared is not None:
         if build_dir != root / "_build" or output.parent != build_dir / "c":
@@ -1064,25 +1141,27 @@ def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: b
             fail("shared bootstrap cache entries must use regular checkout paths")
         cached = entry / "c/ouro1"
         with build.cache_access(entry, exclusive=True):
-            restored = copy_verified_compiler(root, selected, source=cached, source_build=entry,
-                                              output=output, output_build=build_dir)
+            with measure_build_time(current, "verification_s"):
+                restored = copy_verified_compiler(root, selected, source=cached, source_build=entry,
+                                                  output=output, output_build=build_dir)
             if restored is not None:
                 build.log(cfg, "BOOTSTRAP: checked successor restored from shared local cache")
-                return {"cache": "hit", "binary": str(output), "binary_sha256": restored["binary_sha256"]}
+                return hit("shared_local", restored["key"], restored["binary_sha256"])
             checkout_build = shared.parent
-            restored = copy_verified_compiler(root, selected, source=checkout_build / "c/ouro1",
-                                              source_build=checkout_build, output=output, output_build=build_dir,
-                                              optional_source=True)
+            with measure_build_time(current, "verification_s"):
+                restored = copy_verified_compiler(root, selected, source=checkout_build / "c/ouro1",
+                                                  source_build=checkout_build, output=output, output_build=build_dir,
+                                                  optional_source=True)
             if restored is None:
-                result = build_current_compiler(cfg, build, root, selected,
-                                                historical_cache=historical_cache, historical_sha256=None)
+                result = rebuild(historical_cache, None)
             else:
                 build.log(cfg, "BOOTSTRAP: checked successor restored from the default checkout build")
-                result = {"cache": "hit", "binary": str(output), "binary_sha256": restored["binary_sha256"]}
+                result = hit("default_checkout", restored["key"], restored["binary_sha256"])
             try:
-                if copy_verified_compiler(root, selected, source=output, source_build=build_dir,
-                                          output=cached, output_build=entry) is None:
-                    fail("new compiler evidence differs before shared cache publication")
+                with measure_build_time(current, "verification_s"):
+                    if copy_verified_compiler(root, selected, source=output, source_build=build_dir,
+                                              output=cached, output_build=entry) is None:
+                        fail("new compiler evidence differs before shared cache publication")
             except OSError as error:
                 build.log(cfg, f"BOOTSTRAP: shared local cache publication failed: {error}")
             return result
@@ -1096,8 +1175,7 @@ def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: b
             if runner_temp.is_absolute() and not runner_temp.resolve().is_relative_to(root.resolve()):
                 historical_cache = runner_temp / "bootstrap-historical"
                 historical_sha256 = os.environ.get("OURO_BOOTSTRAP_HISTORY_SHA256", "")
-    return build_current_compiler(cfg, build, root, selected, historical_cache=historical_cache,
-                                  historical_sha256=historical_sha256)
+    return rebuild(historical_cache, historical_sha256)
 
 
 def worker(args) -> None:

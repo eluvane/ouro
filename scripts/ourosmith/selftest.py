@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from local_scheduler import JOBS_ENV
+from local_scheduler_test import scheduler_host
 from ourosmith import ROOT, generator_hash
 from ourosmith.limits import RunResult, clean_env, run_limited, run_limited_bytes
 from ourosmith.report import Report
@@ -832,6 +833,7 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual(check.call_count, 1)
                     self.assertNotIn("saved", check.call_args.kwargs)
 
+    @scheduler_host(2)
     def test_parallel_surface_results_preserve_order_and_failures(self):
         import threading
         from ourosmith.surface.run import StepFailure, SurfaceRunner
@@ -876,6 +878,7 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "worker failed"):
                 runner.seed_report((1, 1))
 
+    @scheduler_host(2)
     def test_parallel_recipes_isolate_work_and_preserve_failures(self):
         import threading
         from ourosmith.surface.run import StepFailure, SurfaceRunner
@@ -948,6 +951,7 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting surface report section"):
             runner.merge_seed(conflict)
 
+    @scheduler_host(2)
     def test_eval_pair_keeps_child_budgets_and_detects_same_wrong_output(self):
         from threading import Barrier
         from ourosmith.surface import parity
@@ -2058,7 +2062,8 @@ class LimitTests(unittest.TestCase):
     def test_worker_count_respects_runner_cpu_capacity(self):
         from ourosmith.host import job_count
 
-        with patch.dict(os.environ, {"OURO_JOBS": "10"}), \
+        with patch.dict(os.environ, {"OURO_JOBS": "10", JOBS_ENV: "10"}), \
+             patch("local_scheduler.cgroup_cpu_slots", return_value=None), patch.object(os, "cpu_count", return_value=10), \
              patch("ourosmith.host.os.sched_getaffinity", return_value={0, 1}, create=True):
             self.assertEqual(job_count(), 2)
             with patch.dict(os.environ, {"OURO_JOBS": "1"}):

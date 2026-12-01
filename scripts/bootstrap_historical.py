@@ -103,16 +103,22 @@ def verified_origin(receipt, original, report, snapshot, key, key_for) -> tuple:
     return tuple(phases[:-2])
 
 
-def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha256: str | None = None) -> dict | None:
+def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha256: str | None = None,
+            timing: dict | None = None) -> dict | None:
+    def miss(reason: str) -> None:
+        if timing is not None:
+            timing.update(cache="miss", source="bootstrap", reason=reason)
+
     if expected_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", expected_sha256):
-        return None
+        return miss("missing_origin_pin" if not expected_sha256 else "invalid_origin_pin")
     try:
         if packet.is_symlink() or packet.parent.is_symlink() or not packet.is_file():
-            return None
+            return miss("packet_missing_or_nonregular")
     except OSError:
-        return None
+        return miss("packet_unreadable")
     if (work / "out").exists():
-        return None
+        return miss("existing_output")
+    reason = "packet_unreadable"
     try:
         with ExitStack() as stack:
             source = stack.enter_context(packet.open("rb"))
@@ -121,8 +127,10 @@ def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha25
             verified = stack.enter_context(tempfile.TemporaryFile(dir=staged))
             packet_sha256 = copy_hash(source, verified)
             if expected_sha256 is not None and packet_sha256 != expected_sha256:
-                return None
+                return miss("packet_digest_mismatch")
+            packet_bytes = verified.tell() if timing is not None else 0
             verified.seek(0)
+            reason = "archive_invalid"
             archive = stack.enter_context(zipfile.ZipFile(verified))
             members = archive.infolist()
             payloads = payload_names(snapshot)
@@ -131,29 +139,35 @@ def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha25
                            or info.flag_bits & 1 or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
                            for info in members)
                     or any(archive.getinfo(name).file_size > 16 * 1024 * 1024 for name in METADATA)):
-                return None
+                return miss(reason)
             receipt_data, inputs_data, report_data = (archive.read(name) for name in METADATA)
             receipt, original, report = (json.loads(data) for data in (receipt_data, inputs_data, report_data))
             if receipt["report_sha256"] != sha256_bytes(report_data) or report["inputs_sha256"] != sha256_bytes(inputs_data):
-                return None
+                return miss("evidence_digest_mismatch")
+            reason = "provenance_invalid"
             phases = verified_origin(receipt, original, report, snapshot, packet.stem, key_for)
+            reason = "payload_invalid"
             for name, expected in zip(payloads, payload_hashes(phases), strict=True):
                 target = staged / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(name) as source, target.open("xb") as output:
                     if copy_hash(source, output) != expected:
-                        return None
+                        return miss("payload_digest_mismatch")
                 if name.endswith("/ouro1"):
                     if target.stat().st_size <= 4096:
-                        return None
+                        return miss("incomplete_producer")
                     target.chmod(0o755)
+            reason = "restore_failed"
             (staged / "out").rename(work / "out")
-            return {**receipt, "sha256": packet_sha256, "phases": list(phases)}
+        if timing is not None:
+            timing.update(cache="hit", source="verified_runner_packet" if expected_sha256 is not None else "local_packet",
+                          reason="verified", packet_sha256=packet_sha256, restored_bytes=packet_bytes, stage_span_s=0.0)
+        return {**receipt, "sha256": packet_sha256, "phases": list(phases)}
     except (OSError, EOFError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile):
-        return None
+        return miss(reason)
 
 
-def publish(packet: Path, work: Path, report: dict) -> str:
+def publish(packet: Path, work: Path, report: dict, *, timing: dict | None = None) -> str:
     if packet.parent.is_symlink():
         raise OSError("historical bootstrap cache path is a symlink")
     packet.parent.mkdir(parents=True, exist_ok=True)
@@ -166,22 +180,26 @@ def publish(packet: Path, work: Path, report: dict) -> str:
     phases = report["phases"][:-2]
     hold = tempfile.NamedTemporaryFile(dir=packet.parent, suffix=".tmp", delete=False)
     try:
-        with hold, zipfile.ZipFile(hold, "w") as archive:
-            archive.writestr(zipfile.ZipInfo("receipt.json"), json.dumps(receipt, sort_keys=True))
-            archive.writestr(zipfile.ZipInfo("inputs.json"), inputs_data)
-            archive.writestr(zipfile.ZipInfo("report.json"), report_data)
-            for name, expected in zip(payload_names(snapshot), payload_hashes(phases), strict=True):
-                path = work / name
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("historical bootstrap output missing before publication: " + name)
-                with path.open("rb") as source, archive.open(name, "w") as destination:
-                    actual = copy_hash(source, destination)
-                if actual != expected:
-                    raise ValueError("historical bootstrap output changed before publication: " + name)
+        with hold:
+            with zipfile.ZipFile(hold, "w") as archive:
+                archive.writestr(zipfile.ZipInfo("receipt.json"), json.dumps(receipt, sort_keys=True))
+                archive.writestr(zipfile.ZipInfo("inputs.json"), inputs_data)
+                archive.writestr(zipfile.ZipInfo("report.json"), report_data)
+                for name, expected in zip(payload_names(snapshot), payload_hashes(phases), strict=True):
+                    path = work / name
+                    if path.is_symlink() or not path.is_file():
+                        raise ValueError("historical bootstrap output missing before publication: " + name)
+                    with path.open("rb") as source, archive.open(name, "w") as destination:
+                        actual = copy_hash(source, destination)
+                    if actual != expected:
+                        raise ValueError("historical bootstrap output changed before publication: " + name)
+            packet_bytes = hold.tell() if timing is not None else 0
         packet_sha256 = sha256_file(Path(hold.name))
         for attempt in range(4):
             try:
                 os.replace(hold.name, packet)
+                if timing is not None:
+                    timing["saved_bytes"] = packet_bytes
                 break
             except PermissionError as error:
                 if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 3:
@@ -193,6 +211,8 @@ def publish(packet: Path, work: Path, report: dict) -> str:
                 except (FileNotFoundError, PermissionError):
                     pass
                 time.sleep(0.025 * (attempt + 1))
+        if timing is not None:
+            timing["packet_sha256"] = packet_sha256
         return packet_sha256
     finally:
         Path(hold.name).unlink(missing_ok=True)

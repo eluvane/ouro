@@ -1,0 +1,214 @@
+"""Exercise hosted plan selection without running the selected gates."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from ci_plan import coverage_jobs
+from repo_support import hash_json
+
+
+def hosted_policy_scheduler_failures(ci) -> list[str]:
+    failures = []
+    gates = {gate.name: gate for gate in ci.gates()}
+    parent = "host-bound-inventory"
+    selected = [gates[name] for name in ("github-workflow-gate", "config-show", "github-project-gate", parent, "docs-examples")]
+    with TemporaryDirectory() as temporary, patch.dict(os.environ, {"GITHUB_ACTIONS": "true", ci.ci_results.PLAN_ENV: "b" * 64}):
+        root = Path(temporary).resolve()
+        report = root / ci.HOST_BOUND_POLICY_REPORT
+        report.parent.mkdir(parents=True)
+        ordered, destinations = ci.hosted_policy_receipts(selected, "checks")
+        for directory in destinations.values():
+            (root / directory).mkdir(parents=True)
+        for mode in ("success", "failed process", "missing report", "failed child"):
+            observed = []
+            report.write_bytes(b"old")
+            for directory in destinations.values():
+                (root / directory / "repo-gate.json").write_bytes(b"old")
+
+            def probe(gate, *, workspace, mode=mode, observed=observed, capture_native_policy=False, **_kwargs):
+                observed.append(gate.name)
+                ok = True
+                evidence = {}
+                if gate.name == parent:
+                    if report.exists() or any((root / directory / "repo-gate.json").exists() for directory in destinations.values()):
+                        failures.append("previous policy evidence survived until the producer command")
+                    if mode != "missing report":
+                        report.write_bytes(b"fresh")
+                    ok = mode != "failed process"
+                    if ok and capture_native_policy:
+                        try:
+                            evidence["native_policy_sha256"] = ci.native_policy_report_digest(workspace)
+                        except OSError:
+                            ok = False
+                elif gate.name in destinations:
+                    digest = gate.cmd[gate.cmd.index("--sha256") + 1]
+                    expected = ci.sha256_bytes(b"fresh") if mode in {"success", "failed child"} else ""
+                    if (workspace != root or gate.cmd[1] != "scripts/ci_policy_receipt.py" or digest != expected
+                            or gate.cmd[gate.cmd.index("--plan-digest") + 1] != "b" * 64):
+                        failures.append("policy receipt did not use this checkout's successful parent")
+                    ok = bool(digest) and not (mode == "failed child" and gate.name == "github-project-gate")
+                return {"name": gate.name, "returncode": 0 if ok else 1, "blocking": True, "status": "pass" if ok else "fail", **evidence}
+
+            with (patch.object(ci, "ROOT", root), patch.object(ci, "run_gate", side_effect=probe),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                results, _ = ci.schedule_gates(selected, out=root / "reports", profile="pr", group="checks",
+                                               jobs=1, fail_fast=False)
+            expected_failed = {parent, *destinations} if mode in {"failed process", "missing report"} else set()
+            if mode == "failed child":
+                expected_failed.add("github-project-gate")
+            if (observed != [gate.name for gate in ordered] or not observed or observed[0] != parent
+                    or {name for name, row in results.items() if row["status"] != "pass"} != expected_failed):
+                failures.append("host-bound co-selection lost ordering, failure, or unrelated coverage")
+        if ci.hosted_policy_receipts(selected, None)[1] or ci.hosted_policy_receipts([gates["github-workflow-gate"]], "checks")[1]:
+            failures.append("a different workspace or absent host-bound gate supplied reusable evidence")
+        with patch.dict(os.environ, {ci.ci_results.PLAN_ENV: ""}):
+            if ci.hosted_policy_receipts(selected, "checks")[1]:
+                failures.append("a standalone policy gate consumed hosted evidence")
+    return failures
+
+
+def hosted_plan_contract_failures(ci) -> list[str]:
+    failures = hosted_policy_scheduler_failures(ci)
+    base, tested, source = (digit * 40 for digit in "123")
+    fast_inventory = [gate for names in ci.FAST_HOST_GROUPS.values() for gate in names]
+    if len(fast_inventory) != len(set(fast_inventory)) or set(fast_inventory) != ci.PR_COMPILER_FREE_GATES:
+        failures.append("Fast groups must partition all gates independent of the shared host compiler")
+    cases = (
+        (["docs/getting_started.md"], {"fast-host", "docs"}, False),
+        (["site/package-lock.json"], {"fast-host"}, True),
+        (["quality/ruff.toml"], {"fast-host"}, False),
+    )
+    with (patch.object(ci, "compiler_input_key", return_value="b" * 64),
+          patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "enabled"})):
+        for paths, required, review in cases:
+            selected = ci.hosted_pr_selection(paths)
+            plan, outputs = ci.hosted_plan(selected, base, tested, pr_head=source, dependency_review=review)
+            if (plan["tested_sha"] != tested or plan["base_sha"] != base or plan["pr_head_sha"] != source
+                    or plan["selection_key"] != outputs["selection_key"] or hash_json(plan) != outputs["plan_digest"]):
+                failures.append("plan digest or revisions differ for " + paths[0])
+            gate_jobs = {job for job, evidence in plan["jobs"].items() if evidence["gate_ids"]}
+            if gate_jobs != required or plan["selected_gate_ids"].count("ci-runner-selftest") != 1:
+                failures.append("incorrect gate owners for " + paths[0])
+            if ("dependency-review" in plan["jobs"]) != review or outputs["dependency_manifests"] != review:
+                failures.append("incorrect dependency review status for " + paths[0])
+            if outputs["compiler_matrix"]["include"] or any(plan["prepared_consumers"].values()):
+                failures.append("small host or documentation plan requested a compiler matrix or unused tools")
+            if selected.docs and ("api-baseline-drift" not in plan["jobs"]["fast-host"]["gate_ids"]
+                                  or "api-baseline-drift" in plan["jobs"]["docs"]["gate_ids"]):
+                failures.append("docs-only API drift must run once before the compiler")
+        for paths in ([], ["unclassified/input"], [".github/workflows/ouro-pr.yml"], ["scripts/ci_gate.py"]):
+            with patch.object(ci, "affected_compiler_gates", return_value=set()):
+                selected = ci.hosted_pr_selection(paths)
+                plan, outputs = ci.hosted_plan(selected, base, tested, pr_head=source, dependency_review=True)
+                worker = ci.hosted_pr_selection(paths, full=outputs["full"])
+            if outputs["full"] != (not paths) or not outputs["windows"] or ci.hosted_selection_key(worker) != plan["selection_key"]:
+                failures.append(f"expanded plan or consumer disagreement for {paths}")
+            required = {
+                *(name for names in ci.PR_GROUPS.values() for name in names if name not in ci.PATH_INPUT_GATES),
+                *(ci.PR_LINT_PHASES if paths else ci.PR_FALLBACK_LINT_GROUPS),
+                *(name for names in ci.PR_TRUST_GROUPS.values() for name in names),
+                "ouro-smith-kernel",
+            } - {"lint", "strict-quality-firewall", "cache-parity-module"}
+            gates = [name for job in plan["jobs"].values() for name in job["gate_ids"]]
+            fixture_ids = ci.compiler_fixture_roots(ci.ROOT)
+            if sorted(gates) != sorted(required) or plan["selected_fixture_ids"] != sorted(fixture_ids):
+                failures.append(f"expanded plan lost or duplicated gates or compiler fixtures for {paths}")
+            if any(plan["jobs"][f"compiler-{index}"]["fixture_ids"] != ci.compiler_shard_entries(fixture_ids, index)
+                   for index in range(1, ci.COMPILER_SHARDS + 1)):
+                failures.append("a planned shard differs from its ordered native fixture inventory")
+            if any(not names for names in plan["prepared_consumers"].values()):
+                failures.append("expanded plan lost a shared tool producer")
+            for lane, prepared in (("direct_matrix", False), ("prepared_matrix", True)):
+                rows = outputs[lane]["include"]
+                if not rows or any(any(row[key] for key in ("test", "collector", "repo_gate")) != prepared for row in rows):
+                    failures.append(f"{lane} must include exactly the groups with matching shared tool demand")
+        for mode in ("disabled", "invalid"):
+            with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": mode}):
+                try:
+                    rollback, routed = ci.hosted_plan(selected, base, tested, pr_head=source, dependency_review=True)
+                except ValueError:
+                    if mode == "disabled":
+                        failures.append("explicit prepared-tools rollback failed")
+                    continue
+            if (mode != "disabled" or rollback["prepared_tools_mode"] != mode
+                    or any(rollback["prepared_consumers"].values()) or routed["prepared_required"]
+                    or any(job.startswith("prepare-") for job in rollback["jobs"]) or hash_json(rollback) == hash_json(plan)
+                    or any(rollback[field] != plan[field] for field in ("selected_gate_ids", "selected_fixture_ids"))):
+                failures.append("prepared-tools mode accepted an invalid setting or changed required coverage")
+        with (patch.object(ci, "plan_pull_request", return_value=ci.PathSelection(
+                "changed", True, False, False, False, ("tool-input.ouro",), gates=("structural-quality",))),
+              patch.object(ci, "workflow_scan_required", return_value=True)):
+            selected = ci.hosted_pr_selection(["tool-input.ouro"])
+            owners = ci.hosted_gate_owners(selected)
+            if "github-workflow-gate" not in owners.get("checks", ()) or not selected.host_compiler:
+                failures.append("changed native workflow tool closure did not schedule its verified gate")
+    for path in ("compiler/ast.ouro", "samples/bench/core_suite.ouro"):
+        changed = ci.hosted_pr_selection(["scripts/ci_gate.py", path])
+        complete = ci.hosted_pr_selection(["scripts/ci_gate.py", path], full=True)
+        shards = {name for name in ci.PR_FALLBACK_LINT_GROUPS if name.startswith("lint-production-")}
+        if (changed.lint_sources != (path,) or "lint-changed" not in changed.gates or not shards.isdisjoint(changed.gates)
+                or not shards.issubset(complete.gates) or "lint-changed" in complete.gates or complete.lint_sources):
+            failures.append("explicit full and known production inputs must each run a single production lint selection")
+    for revisions, expected_paths, complete, review in (
+        (([".github/workflows/ouro-pr.yml"], [".github/workflows/ouro-pr.yml"]), [".github/workflows/ouro-pr.yml"], False, False),
+        ((["site/src/a.ts"], ["site/package.json"]), ["site/src/a.ts"], False, True),
+        ((["site/src/a.ts"], []), ["site/src/a.ts"], True, True),
+        ((["site/src/a.ts"], None), ["site/src/a.ts"], True, True),
+        ((None,), [], True, True),
+        ((["x" * 32769],), [], True, True),
+    ):
+        with patch.object(ci, "changed_paths", side_effect=[(paths, "") for paths in revisions]) as diff:
+            paths, reason, manifests = ci.hosted_diff(base, tested, source)
+        if (paths != expected_paths or bool(reason) != complete or manifests != review
+                or [call.args for call in diff.call_args_list] != [(base, tested), (base, source)][:len(revisions)]):
+            failures.append("CI lost the tested merge or original source dependency diff")
+    for pr_head, expected_review in ((tested, True), (None, False)):
+        with patch.object(ci, "changed_paths", return_value=(["site/package.json"], "")) as diff:
+            paths, reason, review = ci.hosted_diff(base, tested, pr_head)
+            if paths != ["site/package.json"] or reason or review != expected_review or diff.call_count != 1:
+                failures.append("push or synthetic group did not use its exact base-to-head diff")
+    with (TemporaryDirectory() as temp, patch.object(ci, "compiler_input_key", return_value="b" * 64),
+          patch("ci_plan.checked_commit", return_value=tested), patch.object(ci, "contains_integration_base", return_value=True),
+          patch.dict(os.environ, {"GITHUB_ACTIONS": "false", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_STEP_SUMMARY": ""}),
+          redirect_stdout(StringIO())):
+        manifest = Path(temp) / "plan.json"
+        for revisions, review in (([[".github/workflows/ouro-pr.yml"]] * 2, False),
+                                  ([[".github/workflows/ouro-pr.yml"], ["site/package.json"]], True), ([None], True)):
+            with patch.object(ci, "changed_paths", side_effect=[(paths, "") for paths in revisions]):
+                status = ci.run_hosted_plan(base, tested, "", manifest, pr_head=source)
+            plan = json.loads(manifest.read_text(encoding="utf-8"))
+            if (status or plan["selection_flags"]["dependency_manifests"] != review
+                    or ("dependency-review" in plan["jobs"]) != review or "github-workflow-gate" not in plan["selected_gate_ids"]):
+                failures.append("expanded native workflow checks and dependency manifest review must use independent scopes")
+        with (patch.object(ci, "changed_paths", return_value=(["site/src/a.ts"], "")),
+              patch.object(ci, "contains_integration_base", return_value=False)):
+            status = ci.run_hosted_plan(base, tested, "", manifest, pr_head=source)
+            plan = json.loads(manifest.read_text(encoding="utf-8"))
+            if status or not plan["selection_flags"]["full"] or not plan["selection_flags"]["dependency_manifests"]:
+                failures.append("unverified merge base narrowed the integration plan")
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "merge_group"}), redirect_stderr(StringIO()):
+            if ci.run_hosted_plan(base, tested, "", Path(temp) / "wrong-sha", pr_head=source) == 0:
+                failures.append("a different synthetic merge group head was accepted")
+    selected = ci.hosted_pr_selection(["quality/ruff.toml"])
+    args = ["--profile", "pr", "--group", "fast-host", "--hosted-plan", "--changed-paths-json",
+            json.dumps(list(selected.paths)), "--selection-key", ci.hosted_selection_key(selected), "--list"]
+    printed = StringIO()
+    with redirect_stdout(printed):
+        if ci.main(args):
+            failures.append("hosted Fast worker rejected its own plan")
+    if [line.split()[1] for line in printed.getvalue().splitlines()] != ["python-lint", "ci-runner-selftest"]:
+        failures.append("Fast worker did not run exactly the selected gates")
+    for owners, fixtures in (({"job": ["one", "one"]}, {}), ({"job": ["compiler-checking-1"]}, {}),
+                             ({"job": ["compiler-checking-1"]}, {"compiler-checking-1": ["same", "same"]})):
+        try:
+            coverage_jobs(owners, fixtures)
+        except ValueError:
+            continue
+        failures.append("invalid gate or fixture ownership passed plan validation")
+    return failures

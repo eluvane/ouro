@@ -8,16 +8,6 @@ on:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      run_profile:
-        description: Local CI profile to run before packaging
-        required: true
-        type: choice
-        default: pr
-        options:
-          - pr
-          - manual
-          - kernel
-          - stage-loop
       package_only:
         description: Build release package but do not publish a GitHub Release
         required: true
@@ -41,281 +31,49 @@ defaults:
     shell: bash
 
 jobs:
-  groups:
-    name: Select groups
+  candidate:
+    name: Resolve release candidate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      matrix: ${{ steps.groups.outputs.matrix }}
-      due: ${{ steps.cadence.outputs.due }}
+      sha: ${{ steps.candidate.outputs.sha }}
+      due: ${{ steps.candidate.outputs.due }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check snapshot cadence
-        id: cadence
+
+      - name: Resolve source and snapshot cadence
+        id: candidate
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          sha=$(git rev-parse --verify "$GITHUB_SHA^{commit}")
+          test "$(git rev-parse HEAD)" = "$sha"
           due=true
           if [ "$EVENT_NAME" = schedule ]; then
             due=$(python3 scripts/release_package.py --snapshot-due)
           fi
-          echo "due=$due" >> "$GITHUB_OUTPUT"
-      - name: Select complete profile inventory
-        id: groups
-        env:
-          PROFILE: ${{ inputs.run_profile || 'pr' }}
-        run: |
-          if [ "$PROFILE" = pr ]; then
-            python3 scripts/ci_gate.py --select-paths --full \
-              --base "$GITHUB_SHA" --head "$GITHUB_SHA" --github-output "$GITHUB_OUTPUT"
-          else
-            matrix=$(python3 scripts/ci_gate.py --profile "$PROFILE" --list-groups |
-              python3 -c 'import json, sys; print(json.dumps({"include": [{"group": group} for group in json.load(sys.stdin)]}))')
-            echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          fi
+          case "$due" in
+            true|false) ;;
+            *) echo "invalid snapshot cadence: $due" >&2; exit 1 ;;
+          esac
+          printf 'sha=%s\ndue=%s\n' "$sha" "$due" >> "$GITHUB_OUTPUT"
 
-  host-compiler:
-    name: Host compiler
-    needs: groups
-    if: ${{ needs.groups.outputs.due == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    env:
-      OURO_CI: "1"
-      OURO_REPRODUCIBLE: "1"
-      OURO_PACK_STRICT: "1"
-      OURO_JOBS: "10"
-      OURO_CACHE_DIR: _cache/ouro
-      OURO_BUILD_DIR: _build
-      OURO_C_BUILD_DIR: _build/c
-      OURO_CCACHE: disabled
-      OURO_STAGE_MAX: "3"
-    outputs:
-      sha256: ${{ steps.bundle.outputs.sha256 }}
-      artifact: ${{ steps.bundle.outputs.artifact }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Identify compiler inputs
-        id: inputs
-        run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"
-
-      - name: Restore compiler and bootstrap evidence
-        id: compiler-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            _build/c/ouro1
-            _build/c/ouro1.bootstrap.json
-            _build/bootstrap/*/report.json
-            _build/bootstrap/*/inputs.json
-            _build/bootstrap/*/out/p1/*.c
-            _build/bootstrap/*/out/p2/*.c
-          key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}
-
-      - name: Build and verify host compiler
-        env:
-          COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit }}
-        run: |
-          printf 'Host compiler exact cache lookup hit=%s\n' "${COMPILER_CACHE_HIT:-false}"
-          python3 scripts/ouro_build.py build --verbosity normal
-
-      - name: Export compiler with bootstrap evidence
-        id: bundle
-        run: |
-          python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"
-          echo "artifact=release-host-compiler-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload verified compiler
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ${{ steps.bundle.outputs.artifact }}
-          path: _build/ci/host-compiler.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload bootstrap reports
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-host-compiler-reports-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            _build/bootstrap/**/*.json
-            _build/bootstrap/**/*.log
-          if-no-files-found: ignore
-          retention-days: 30
-
-  release-validation:
-    name: Validate (${{ matrix.group }})
-    needs: [groups, host-compiler]
-    if: ${{ needs.groups.outputs.due == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        group: ${{ fromJSON(needs.groups.outputs.matrix).include.*.group }}
-        exclude:
-          - group: lint
-    permissions:
-      contents: read
-    env:
-      OURO_CI: "1"
-      OURO_REPRODUCIBLE: "1"
-      OURO_PACK_STRICT: "1"
-      OURO_JOBS: "10"
-      OURO_CACHE_DIR: _cache/ouro
-      OURO_BUILD_DIR: _build
-      OURO_C_BUILD_DIR: _build/c
-      OURO_CCACHE: disabled
-      OURO_STAGE_MAX: "3"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install check tools
-        run: |
-          python3 -m pip install --disable-pip-version-check --quiet ruff==0.15.21
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y shellcheck
-          fi
-          shellcheck --version
-
-      - name: Download host compiler
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.host-compiler.outputs.artifact }}
-          path: _build/ci
-
-      - name: Verify and install host compiler
-        env:
-          COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
-
-      - name: Run checks
-        env:
-          PROFILE: ${{ inputs.run_profile || 'pr' }}
-          GROUP: ${{ matrix.group }}
-        run: python3 scripts/ci_gate.py --profile "$PROFILE" --group "$GROUP" --out "_build/ci/release-$PROFILE-$GROUP"
-
-      - name: Upload validation reports
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-validation-${{ matrix.group }}-${{ github.run_id }}
-          if-no-files-found: error
-          retention-days: 30
-          path: |
-            _build/**/*.json
-            _build/**/*.log
-            _build/**/*.out
-            _build/**/*.txt
-            _build/**/*.err
-            _build/**/*.sarif
-            _build/**/*.md
-            _build/**/gate.log
-
-  release-gates-and-package:
-    name: Build
-    needs: [host-compiler, release-validation]
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    env:
-      OURO_CI: "1"
-      OURO_REPRODUCIBLE: "1"
-      OURO_PACK_STRICT: "1"
-      OURO_JOBS: "10"
-      OURO_CACHE_DIR: _cache/ouro
-      OURO_BUILD_DIR: _build
-      OURO_C_BUILD_DIR: _build/c
-      OURO_CCACHE: disabled
-      OURO_STAGE_MAX: "3"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Show context
-        run: |
-          python3 --version
-          python3 -m pip install --disable-pip-version-check --quiet ruff==0.15.21
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y shellcheck
-          fi
-          shellcheck --version
-          cc --version || true
-          git --no-pager log -1 --oneline || true
-          git status --short
-
-      - name: Download host compiler
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.host-compiler.outputs.artifact }}
-          path: _build/ci
-
-      - name: Verify and install host compiler
-        env:
-          COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}
-        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
-
-      - name: Check project
-        run: python3 scripts/github_project_gate.py --work _build/github_project_gate
-
-      - name: Build package metadata
-        run: |
-          args=(--out _build/release)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            args+=(--expect-tag "$GITHUB_REF_NAME")
-          fi
-          python3 scripts/release_package.py "${args[@]}"
-
-      - name: Upload release metadata
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-meta-${{ github.run_id }}
-          if-no-files-found: error
-          retention-days: 30
-          path: |
-            _build/release/ouro-*-release-manifest.json
-
-      - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-logs-${{ github.run_id }}
-          if-no-files-found: error
-          retention-days: 30
-          path: |
-            _build/**/*.json
-            _build/**/*.log
-            _build/**/*.out
-            _build/**/*.txt
-            _build/**/*.err
-            _build/**/*.sarif
-            _build/**/*.md
-            _build/**/gate.log
+  full:
+    name: Full release validation
+    needs: candidate
+    if: ${{ needs.candidate.outputs.due == 'true' }}
+    uses: ./.github/workflows/ouro-nightly-full.yml
+    with:
+      source_sha: ${{ needs.candidate.outputs.sha }}
 
   toolchain:
-    name: Toolchain
-    needs: groups
-    if: ${{ needs.groups.outputs.due == 'true' }}
+    name: Toolchain (${{ matrix.platform }})
+    needs: candidate
+    if: ${{ needs.candidate.outputs.due == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -335,6 +93,8 @@ jobs:
           - os: windows-latest
             platform: windows
     env:
+      SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+      PLATFORM: ${{ matrix.platform }}
       OURO_CI: "1"
       OURO_REPRODUCIBLE: "1"
       OURO_PACK_STRICT: "1"
@@ -347,6 +107,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.candidate.outputs.sha }}
           persist-credentials: false
 
       - name: Set up packaging Python
@@ -356,37 +117,13 @@ jobs:
 
       - name: Install Windows gcc
         if: ${{ runner.os == 'Windows' }}
-        run: |
-          set -euo pipefail
-          choco install mingw --version 16.1.0 --yes --no-progress
-          gcc_bin=/c/ProgramData/mingw64/mingw64/bin
-          if [ ! -x "$gcc_bin/gcc.exe" ]; then
-            echo "Windows toolchain: pinned MinGW gcc is missing" >&2
-            exit 1
-          fi
-          cygpath -w "$gcc_bin" >> "$GITHUB_PATH"
-          echo "CC=gcc" >> "$GITHUB_ENV"
+        run: bash scripts/ci_windows_gcc.sh install
+
       - name: Verify Windows gcc
         if: ${{ runner.os == 'Windows' }}
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          import shutil
-          import subprocess
+        run: bash scripts/ci_windows_gcc.sh verify
 
-          expected = Path("C:/ProgramData/mingw64/mingw64/bin/gcc.exe").resolve()
-          selected = shutil.which(os.environ["CC"])
-          if selected is None or Path(selected).resolve() != expected:
-              raise SystemExit("Windows toolchain: native Python selected a different gcc")
-          version = subprocess.check_output([selected, "-dumpfullversion", "-dumpversion"],
-                                            text=True, timeout=10).strip()
-          if version != "16.1.0":
-              raise SystemExit("Windows toolchain: pinned gcc version differs: " + version)
-          print(f"WINDOWS_GCC: PASS {expected} {version}")
-          PY
-
-      - name: Build host compiler
+      - name: Build and verify compact toolchain archives
         run: |
           set -euo pipefail
           python -m venv _build/release-venv
@@ -409,15 +146,17 @@ jobs:
           fi
           "$PYTHON" scripts/release_package.py \
             --toolchain \
-            --platform "${{ matrix.platform }}" \
+            --platform "$PLATFORM" \
             --compiler "$compiler" \
             --out _build/release
+          "$PYTHON" scripts/release_admission.py --verify-platform "$PLATFORM" \
+            --source-sha "$SOURCE_SHA" --compiler "$compiler" --out _build/release
 
       - name: Upload bootstrap evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bootstrap-evidence-${{ matrix.platform }}
+          name: bootstrap-evidence-${{ matrix.platform }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30
           path: |
@@ -429,84 +168,122 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: toolchain-${{ matrix.platform }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 30
           path: |
             _build/release/ouro-*-${{ matrix.platform }}.tar.zst
             _build/release/ouro-*-${{ matrix.platform }}.zip
+            _build/release/platform-admission.json
 
   assemble-release-files:
-    name: Assemble
+    name: Admit and assemble
+    needs: [candidate, full, toolchain]
+    if: ${{ always() && needs.candidate.outputs.due == 'true' }}
     runs-on: ubuntu-latest
-    needs:
-      - release-gates-and-package
-      - toolchain
     timeout-minutes: 15
-    permissions:
-      contents: read
+    outputs:
+      artifact: ${{ steps.seal.outputs.artifact }}
+      checksums_sha256: ${{ steps.seal.outputs.checksums_sha256 }}
+    env:
+      SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
+      FULL_RESULT: ${{ needs.full.result }}
+      TESTED_SHA: ${{ needs.full.outputs.tested_sha }}
+      MANIFEST_SHA256: ${{ needs.full.outputs.manifest_sha256 }}
+      FULL_COMPLETE: ${{ needs.full.outputs.complete }}
+      TOOLCHAIN_RESULT: ${{ needs.toolchain.result }}
     steps:
+      - name: Require Full and platform jobs
+        run: test "$FULL_RESULT" = success && test "$TOOLCHAIN_RESULT" = success
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.candidate.outputs.sha }}
           persist-credentials: false
 
-      - name: Download metadata
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: release-meta-${{ github.run_id }}
-          path: _build/gh_release
+      - name: Build package metadata
+        run: |
+          args=(--check --out _build/release_metadata)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=(--expect-tag "$GITHUB_REF_NAME")
+          fi
+          python3 scripts/release_package.py "${args[@]}"
 
-      - name: Download toolchains
+      - name: Download platform packages and admissions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: toolchain-*
-          path: _build/gh_release
-          merge-multiple: true
+          path: _build/release_inputs
+
+      - name: Verify Full and platform admissions
+        run: |
+          python3 scripts/release_admission.py --assemble --source-sha "$SOURCE_SHA" \
+            --full-result "$FULL_RESULT" --tested-sha "$TESTED_SHA" \
+            --manifest-sha256 "$MANIFEST_SHA256" --complete "$FULL_COMPLETE" \
+            --metadata _build/release_metadata --packages _build/release_inputs --out _build/gh_release
 
       - name: Verify archives and checksums
-        run: python3 scripts/release_package.py --verify-dir --checksums-only --out _build/gh_release
+        id: seal
+        run: |
+          python3 scripts/release_package.py --verify-dir --checksums-only --out _build/gh_release
+          sha=$(sha256sum _build/gh_release/SHA256SUMS)
+          printf 'checksums_sha256=%s\nartifact=release-files-%s-%s\n' "${sha%% *}" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Upload assembled release files
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-files-${{ github.run_id }}
+          name: ${{ steps.seal.outputs.artifact }}
           if-no-files-found: error
           retention-days: 30
           path: _build/gh_release/*
 
-  publish-draft-release:
+  publish:
     name: Publish
     runs-on: ubuntu-latest
-    needs:
-      - assemble-release-files
-    if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
+    needs: [candidate, assemble-release-files]
+    if: ${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      SOURCE_SHA: ${{ needs.candidate.outputs.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: release-files-${{ github.run_id }}
+          name: ${{ needs.assemble-release-files.outputs.artifact }}
           path: _build/release_bundle
 
+      - name: Verify release checksums
+        working-directory: _build/release_bundle
+        env:
+          CHECKSUMS_SHA256: ${{ needs.assemble-release-files.outputs.checksums_sha256 }}
+        run: |
+          printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum --strict --check
+          sha256sum --strict --check SHA256SUMS
+
       - name: Publish draft release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          find _build/release_bundle -type f | sort
-          test -f _build/release_bundle/SHA256SUMS
-          mapfile -t archives < <(find _build/release_bundle -maxdepth 1 -type f \( -name 'ouro-*.tar.zst' -o -name 'ouro-*.zip' \) | sort)
-          test "${#archives[@]}" -eq 10
-          version_tags="$(git tag --merged "$GITHUB_SHA" --sort=-version:refname --list 'v*')"
+          refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' ls-remote --tags origin "$GITHUB_REF" "$GITHUB_REF^{}")
+          remote_sha=$(awk '/\^\{\}$/ {peeled=$1; next} {tag=$1} END {print peeled ? peeled : tag}' <<< "$refs")
+          if [ "$remote_sha" != "$SOURCE_SHA" ]; then
+            echo "release tag no longer points to the validated source" >&2
+            exit 1
+          fi
+          version_tags="$(git tag --merged "$SOURCE_SHA" --sort=-version:refname --list 'v*')"
           previous_tag=""
           while IFS= read -r version_tag; do
             if [[ "$version_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$version_tag" != "$GITHUB_REF_NAME" ]; then
@@ -518,48 +295,32 @@ jobs:
           if [ -n "$previous_tag" ]; then
             notes_args+=(--notes-start-tag "$previous_tag")
           fi
+          assets=(_build/release_bundle/SHA256SUMS)
+          while read -r _ name; do
+            assets+=("_build/release_bundle/$name")
+          done < _build/release_bundle/SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
-            "${archives[@]}" \
-            _build/release_bundle/ouro-*-release-manifest.json \
-            _build/release_bundle/SHA256SUMS \
+            "${assets[@]}" \
             --draft \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
             "${notes_args[@]}"
 
-  publish-snapshot-release:
-    name: Snapshot
-    runs-on: ubuntu-latest
-    needs:
-      - assemble-release-files
-    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only)) }}
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: release-files-${{ github.run_id }}
-          path: _build/release_bundle
-
       - name: Publish snapshot
+        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only)) }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          find _build/release_bundle -type f | sort
-          test -f _build/release_bundle/SHA256SUMS
-          mapfile -t archives < <(find _build/release_bundle -maxdepth 1 -type f \( -name 'ouro-*.tar.zst' -o -name 'ouro-*.zip' \) | sort)
-          test "${#archives[@]}" -eq 10
           snapshot_date="$(date -u +%Y-%m-%d)"
           tag="snapshot-${snapshot_date//-/}"
+          ref="refs/tags/$tag"
+          refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' ls-remote --tags origin "$ref" "$ref^{}")
+          remote_sha=$(awk '/\^\{\}$/ {peeled=$1; next} {tag=$1} END {print peeled ? peeled : tag}' <<< "$refs")
+          if [ -n "$remote_sha" ] && [ "$remote_sha" != "$SOURCE_SHA" ]; then
+            echo "snapshot tag already points to a different source" >&2
+            exit 1
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             printf 'snapshot already published: %s\n' "$tag"
             exit 0
@@ -568,27 +329,31 @@ jobs:
           notes="_build/snapshot-notes.md"
           mkdir -p _build
           if [ -n "$prev" ]; then
-            git fetch origin "refs/tags/${prev}:refs/tags/${prev}"
-            if [ "$(git rev-list --count "${prev}..HEAD")" = "0" ]; then
+            previous_sha=$(git rev-parse --verify "refs/tags/$prev^{commit}")
+            count=$(git rev-list --count "$previous_sha..$SOURCE_SHA")
+            if [ "$count" = "0" ]; then
               printf 'no commits since %s\n' "$prev"
               exit 0
             fi
             notes_label=Changes
-            notes_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_SHA"
+            notes_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$SOURCE_SHA"
           else
-            if [ "$(git rev-list --count --since='3 days ago' HEAD)" = "0" ]; then
+            count=$(git rev-list --count --since='3 days ago' "$SOURCE_SHA")
+            if [ "$count" = "0" ]; then
               printf 'no commits in the last 3 days\n'
               exit 0
             fi
             notes_label=Commits
-            notes_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commits/$GITHUB_SHA"
+            notes_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commits/$SOURCE_SHA"
           fi
           printf '[%s](%s)\n' "$notes_label" "$notes_url" > "$notes"
+          assets=(_build/release_bundle/SHA256SUMS)
+          while read -r _ name; do
+            assets+=("_build/release_bundle/$name")
+          done < _build/release_bundle/SHA256SUMS
           gh release create "$tag" \
-            "${archives[@]}" \
-            _build/release_bundle/ouro-*-release-manifest.json \
-            _build/release_bundle/SHA256SUMS \
-            --target "$GITHUB_SHA" \
+            "${assets[@]}" \
+            --target "$SOURCE_SHA" \
             --latest=false \
             --title "Snapshot $snapshot_date" \
             --notes-file "$notes"

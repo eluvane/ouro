@@ -6,37 +6,75 @@ set -eu
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-OUT_DIR="${OUT_DIR:-_build/analyze_precision}"
-mkdir -p "$OUT_DIR"
-OUT_DIR=$(CDPATH='' cd "$OUT_DIR" && pwd)
-GOLDEN_DIR="tests/analyze/golden"
-
 REGEN=0
+profile=
 for arg in "$@"; do
 	case "$arg" in
 	--regen) REGEN=1 ;;
+	--profile=contracts|--profile=extended)
+		[ -z "$profile" ] || { echo "ANALYZE_SUITE_FAIL multiple profiles" >&2; exit 2; }
+		profile=${arg#--profile=}
+		;;
 	*)
-		echo "usage: sh scripts/analyze_precision_suite.sh [--regen]" >&2
+		echo "usage: sh scripts/analyze_precision_suite.sh [--profile=contracts|extended] [--regen]" >&2
 		exit 2
 		;;
 	esac
 done
+profile=${profile:-extended}
+if [ "$profile" = contracts ]; then
+	OUT_DIR="${OUT_DIR:-_build/analyze_precision-contracts}"
+else
+	OUT_DIR="${OUT_DIR:-_build/analyze_precision}"
+fi
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(CDPATH='' cd "$OUT_DIR" && pwd)
+GOLDEN_DIR="tests/analyze/golden"
+FIX="tests/analyze"
+# shellcheck source=scripts/python.sh
+. "$ROOT/scripts/python.sh"
+[ -n "${PYTHON:-}" ] || { echo "ANALYZE_SUITE_FAIL no working Python" >&2; exit 127; }
+# shellcheck source=scripts/quality_timing.sh
+. "$ROOT/scripts/quality_timing.sh"
+quality_shadow_report=
+quality_shadow_case=
+if [ "${OURO_CI_GATE_NAME:-analyze-precision}" = analyze-precision ]; then
+	quality_shadow_init analyze-precision "$profile"
+	if [ -n "$quality_shadow_report" ] && [ "$REGEN" -eq 1 ]; then
+		echo "ANALYZE_SUITE_FAIL shadow evidence requires golden comparison" >&2
+		exit 2
+	fi
+fi
 
 # run NAME CMD...: stdout to $OUT_DIR/NAME.out, stderr to NAME.err, status in $st.
 # Native binaries on Windows hosts emit CRLF; goldens are LF.
-run_case() {
-	name=$1
-	shift
+timed_case() {
+	case_phase=$1
+	name=$2
+	shift 2
+	case_started_ms=$(quality_clock_ms)
 	set +e
 	"$@" >"$OUT_DIR/$name.raw" 2>"$OUT_DIR/$name.err"
 	st=$?
 	set -e
+	quality_timing_finish analyze-precision "$case_phase" "$name" "$st" "$case_started_ms"
 	tr -d '\r' <"$OUT_DIR/$name.raw" >"$OUT_DIR/$name.out"
+}
+
+run_case() {
+	timed_case run "$@"
+}
+
+prepare_case() {
+	timed_case prepare "$@"
 }
 
 fail_case() {
 	name=$1
 	shift
+	if [ -n "$quality_shadow_case" ]; then
+		quality_shadow_observe "$quality_shadow_case" failed "$st"
+	fi
 	cat "$OUT_DIR/$name.out" >&2
 	cat "$OUT_DIR/$name.err" >&2
 	echo "ANALYZE_SUITE_FAIL $name $*" >&2
@@ -57,8 +95,7 @@ check_golden() {
 	fi
 	if ! diff -u "$golden" "$OUT_DIR/$name.out" >"$OUT_DIR/$name.diff"; then
 		cat "$OUT_DIR/$name.diff" >&2
-		echo "ANALYZE_SUITE_FAIL $name output differs from $golden" >&2
-		exit 1
+		fail_case "$name" "output differs from $golden"
 	fi
 }
 
@@ -97,6 +134,47 @@ golden_codes() {
 	expect_codes "$@"
 	check_golden "$1"
 }
+
+analyze() {
+	sh scripts/ouro1.sh analyze --strict --include-fixtures "$@"
+}
+
+check_contract_case() {
+	expected_status=$1
+	shift
+	quality_shadow_case=$2
+	"$@"
+	[ "$st" -eq "$expected_status" ] || fail_case "$quality_shadow_case" "expected exit $expected_status, exit=$st"
+	quality_shadow_observe "$quality_shadow_case" passed "$st"
+	quality_shadow_case=
+}
+
+check_policy_contracts() {
+	check_contract_case 1 golden_codes contracts_bad \
+		"OURO-CTR001 OURO-CTR002 OURO-CTR003 OURO-CTR004 OURO-CTR005 OURO-CTR006 OURO-CTR007 OURO-CTR008" \
+		analyze --enable-contracts --scope "$FIX/contracts_bad"
+	check_contract_case 0 golden_ok contracts_good analyze --enable-contracts --scope "$FIX/contracts_good"
+	check_contract_case 1 golden_codes trust_bad "OURO-TRUST001 OURO-TRUST002 OURO-TRUST003 OURO-TRUST004 OURO-TRUST005" \
+		analyze --enable-trust --scope "$FIX/trust_bad"
+	check_contract_case 0 golden_ok trust_good analyze --enable-trust --scope "$FIX/trust_good"
+}
+
+if [ "$profile" = contracts ]; then
+	for tool in main:ouro-analyze drive_main:ouro-analyze-drive bounded_report_main:ouro-analyze-report; do
+		entry=${tool%:*}
+		program=${tool#*:}
+		prepare_case "build_$program" env OURO_BUILD_TOOL_MODE=native sh scripts/build_tool.sh \
+			"tools/analyze/$entry.ouro" "${OURO_C_BUILD_DIR:-_build/c}/$program"
+		[ "$st" -eq 0 ] || fail_case "build_$program" "native build failed, exit=$st"
+	done
+	OURO_ANALYZE_PREPARED_REPORT_SHA256=$("$PYTHON" -c \
+		'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text("utf-8"))["binary_sha256"])' \
+		"${OURO_C_BUILD_DIR:-_build/c}/ouro-analyze-report.build.json")
+	export OURO_ANALYZE_PREPARED_REPORT_SHA256
+	check_policy_contracts
+	echo "ANALYZE_SUITE_OK profile=contracts out=$OUT_DIR"
+	exit 0
+fi
 
 # Host-bound argv/verdict checks use stand-in processes, not stand-in analysis.
 # They run before the separate, mandatory native-core and end-to-end checks.
@@ -283,9 +361,6 @@ set -- tools/analyze/architecture.ouro \
 	tests/analyze/precision/deadcode_patterns.ouro \
 	tests/analyze/precision/architecture.ouro \
 	tests/analyze/precision/imports.ouro
-# shellcheck source=scripts/python.sh
-. "$ROOT/scripts/python.sh"
-[ -n "${PYTHON:-}" ] || { echo "ANALYZE_SUITE_FAIL no working Python" >&2; exit 127; }
 "$PYTHON" "$ROOT/scripts/analyze_bounded.py" --self-test
 "$PYTHON" "$ROOT/scripts/analyze_core_checks.py" --out "$OUT_DIR/core" "$@"
 
@@ -295,7 +370,7 @@ check_native_drive_args() (
 	native_dir=$(mktemp -d "$OUT_DIR/native-drive-argv.XXXXXX")
 	native_dir=$(CDPATH='' cd "$native_dir" && pwd)
 	native_bin="$native_dir/ouro-analyze-drive"
-	run_case native_argv_build env OURO_BUILD_TOOL_MODE=native \
+	prepare_case native_argv_build env OURO_BUILD_TOOL_MODE=native \
 		sh scripts/build_tool.sh tools/analyze/drive_main.ouro "$native_bin"
 	[ "$st" -eq 0 ] || fail_case native_argv_build "native drive build failed, exit=$st"
 	[ -x "$native_bin" ] || fail_case native_argv_build "native drive binary is missing"
@@ -469,7 +544,7 @@ check_native_drive_args
 check_native_base_inputs() (
 	native_dir=$(mktemp -d "$OUT_DIR/native-base-input.XXXXXX")
 	native_bin="$native_dir/ouro-analyze"
-	run_case native_base_build env OURO_BUILD_TOOL_MODE=native \
+	prepare_case native_base_build env OURO_BUILD_TOOL_MODE=native \
 		sh scripts/build_tool.sh tools/analyze/main.ouro "$native_bin"
 	[ "$st" -eq 0 ] || fail_case native_base_build "native base build failed, exit=$st"
 	[ -x "$native_bin" ] || fail_case native_base_build "native base binary is missing"
@@ -558,7 +633,7 @@ check_native_base_inputs
 # The deadcode root exercises the host fact extractors through their native ABI.
 for precision_core in absint lint format_fix host style kernel_mirror frontend_helpers deadcode_patterns architecture imports bounded_report; do
 	precision_bin="$OUT_DIR/precision-$precision_core"
-	run_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
+	prepare_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
 		sh scripts/build_tool.sh "tests/analyze/precision/$precision_core.ouro" "$precision_bin"
 	[ "$st" -eq 0 ] || fail_case "precision_build_$precision_core" "native build failed, exit=$st"
 	run_case "precision_run_$precision_core" "$precision_bin"
@@ -723,6 +798,23 @@ initial = ({"key": "initial-key", "binary_sha256": "initial-image"},
 replacement = ({"key": "replacement-key", "binary_sha256": "replacement-image"},
                ["tools/analyze/bounded_report_main.ouro", "std/jsonx.ouro"],
                {"entry": "replacement-source", "std/jsonx.ouro": "replacement-json"})
+for prepared_digest, published_key, accepted_receipt in (
+    ("initial-image", "initial-key", True),
+    ("other-image", "initial-key", False),
+    ("initial-image", "other-key", False),
+):
+    with patch.dict(bounded._DRIVE_REPORT_CACHE, clear=True), \
+         patch.dict(bounded.os.environ, {"OURO_ANALYZE_PREPARED_REPORT_SHA256": prepared_digest}), \
+         patch("ourosmith.host.prepare_entry", side_effect=AssertionError("unexpected rebuild")), \
+         patch("ourosmith.host.binary", return_value=Path("ouro-analyze-report")), \
+         patch("ourosmith.host.compiler_path", return_value=Path("compiler")), \
+         patch("native_tool_build.verify_published_tool", return_value={"key": published_key}) as verify, \
+         patch("ourosmith.native.receipt_for", return_value=initial):
+        try:
+            assert bounded._drive_report_binary() == Path("ouro-analyze-report") and accepted_receipt
+        except ValueError as error:
+            assert not accepted_receipt and str(error) == "report provider differs from the prepared receipt"
+        assert verify.call_count == 1
 accepted = json.dumps({"kind": "ouro.analyze-bounded-report-response.v1",
                        "banner": request["banners"][0], "families": None, "error": ""})
 for phase, receipts in (("before", [initial, replacement]),
@@ -780,14 +872,9 @@ with patch.object(bounded, "requested_drive_families", return_value="dataflow"),
     report_run.assert_called_once()
 assert out.getvalue() == malformed
 assert err.getvalue() == f"ANALYZE_FAIL: {files[0]}: {message}\n"
-print("ANALYZE_REPORT_PROVIDER_SUITE rows=56")
+print("ANALYZE_REPORT_PROVIDER_SUITE rows=59")
 PY
 
-
-analyze() {
-	sh scripts/ouro1.sh analyze --strict --include-fixtures "$@"
-}
-FIX="tests/analyze"
 
 # The production tree carries counts that move with every source change, so
 # it is an expectation, not a golden.
@@ -892,14 +979,7 @@ expect_codes runtime_taint_bad "OURO-TAINT001" \
 	analyze --enable-taint --scope "$FIX/runtime_taint_bad"
 expect_ok runtime_taint_good analyze --enable-taint --scope "$FIX/runtime_wrappers_good"
 
-golden_codes contracts_bad \
-	"OURO-CTR001 OURO-CTR002 OURO-CTR003 OURO-CTR004 OURO-CTR005 OURO-CTR006 OURO-CTR007 OURO-CTR008" \
-	analyze --enable-contracts --scope "$FIX/contracts_bad"
-golden_ok contracts_good analyze --enable-contracts --scope "$FIX/contracts_good"
-
-golden_codes trust_bad "OURO-TRUST001 OURO-TRUST002 OURO-TRUST003 OURO-TRUST004 OURO-TRUST005" \
-	analyze --enable-trust --scope "$FIX/trust_bad"
-golden_ok trust_good analyze --enable-trust --scope "$FIX/trust_good"
+check_policy_contracts
 
 golden_codes simplify_bad \
 	"OURO-SIMP001 OURO-SIMP002 OURO-SIMP003 OURO-SIMP004 OURO-SIMP005 OURO-SIMP006 OURO-SIMP007" \
@@ -967,7 +1047,7 @@ for style_tool in fix fmt; do
 	fix) style_root=tools/fix/main.ouro ;;
 	fmt) style_root=tools/fmt.ouro ;;
 	esac
-	run_case "style_build_$style_tool" env OURO_BUILD_TOOL_MODE=native \
+	prepare_case "style_build_$style_tool" env OURO_BUILD_TOOL_MODE=native \
 		sh scripts/build_tool.sh "$style_root" "$OUT_DIR/style-$style_tool"
 	[ "$st" -eq 0 ] || fail_case "style_build_$style_tool" "native tool build failed, exit=$st"
 done

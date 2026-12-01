@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import ouro_build as build_driver
 from local_scheduler import JOBS_ENV, MEMORY_ENV
+from local_scheduler_test import scheduler_host
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -344,6 +345,7 @@ def test_c_ccache_disabled_skips_discovery() -> None:
         discover.assert_called_once_with("ccache")
 
 
+@scheduler_host(2)
 def test_c_ccache_discovery_is_per_build(tmp: Path) -> None:
     cc = tmp / "ccache-cc.py"
     write_fake_cc(cc)
@@ -2053,6 +2055,7 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
         locate.assert_not_called()
 
 
+@scheduler_host(6)
 @patch.dict(os.environ, {JOBS_ENV: "6"})
 def test_frontend_host_worker_jobs(tmp: Path) -> None:
     """Resolved worker scheduling must agree with its bound configuration."""

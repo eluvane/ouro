@@ -20,6 +20,7 @@ from repo_support import bind_relative_path, parse_json_value, write_json_atomic
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT)
 REPORT_KIND = "ouro.github-settings-apply.v1"
+GITHUB_ACTIONS_APP_ID = 15368
 
 LABELS = (
     ("needs/triage", "d4c5f9", "New issues and PRs awaiting maintainer classification."),
@@ -193,14 +194,8 @@ def try_branch_protection(repo: str) -> dict[str, Any]:
     body = {
         "required_status_checks": {
             "strict": True,
-            "contexts": [
-                "Paths",
-                # This aggregate requires every selected PR, docs, portable
-                # and compiler job. Matrix contexts do not exist on docs-only PRs.
-                "Kernel",
-                "Editor",
-                "Review",
-            ],
+            "contexts": [],
+            "checks": [{"context": "Kernel", "app_id": GITHUB_ACTIONS_APP_ID}],
         },
         "enforce_admins": True,
         "required_pull_request_reviews": {

@@ -5,33 +5,34 @@
 set -eu
 phase=all
 shard=
+usage='usage: lint_suite.sh [--phase=all|fixtures|production|clippy|contracts] [--shard=1/4|2/4|3/4|4/4]'
 case "$#" in
 0) ;;
 1)
 	case "$1" in
-	--phase=all|--phase=fixtures|--phase=production|--phase=clippy) phase=${1#--phase=} ;;
+	--phase=all|--phase=fixtures|--phase=production|--phase=clippy|--phase=contracts) phase=${1#--phase=} ;;
 	*)
-		printf '%s\n' 'usage: lint_suite.sh [--phase=all|fixtures|production|clippy] [--shard=1/4|2/4|3/4|4/4]' >&2
+		printf '%s\n' "$usage" >&2
 		exit 2
 		;;
 	esac
 	;;
 2)
 	if [ "$1" != --phase=production ]; then
-		printf '%s\n' 'usage: lint_suite.sh [--phase=all|fixtures|production|clippy] [--shard=1/4|2/4|3/4|4/4]' >&2
+		printf '%s\n' "$usage" >&2
 		exit 2
 	fi
 	phase=production
 	case "$2" in
 	--shard=1/4|--shard=2/4|--shard=3/4|--shard=4/4) shard=${2#--shard=} ;;
 	*)
-		printf '%s\n' 'usage: lint_suite.sh [--phase=all|fixtures|production|clippy] [--shard=1/4|2/4|3/4|4/4]' >&2
+		printf '%s\n' "$usage" >&2
 		exit 2
 		;;
 	esac
 	;;
 *)
-	printf '%s\n' 'usage: lint_suite.sh [--phase=all|fixtures|production|clippy] [--shard=1/4|2/4|3/4|4/4]' >&2
+	printf '%s\n' "$usage" >&2
 	exit 2
 	;;
 esac
@@ -44,6 +45,14 @@ if [ -z "${PYTHON:-}" ]; then
 	echo "LINT_SUITE: FAIL no working Python" >&2
 	exit 127
 fi
+# shellcheck source=scripts/quality_timing.sh
+. "$ROOT/scripts/quality_timing.sh"
+quality_shadow_report=
+case "$phase:${OURO_CI_GATE_NAME:-lint-clippy}" in
+all:lint-clippy|clippy:lint-clippy|contracts:lint-clippy)
+	quality_shadow_init lint "$phase"
+	;;
+esac
 if [ "$phase" != production ]; then
 	unset OURO_CI_PREPARED_LINT
 fi
@@ -67,6 +76,7 @@ setup|worker)
 esac
 
 if [ "$phase" = all ] || [ "$phase" = fixtures ]; then
+	"$PYTHON" "$ROOT/scripts/quality_shadow_test.py"
 	"$PYTHON" "$ROOT/scripts/tool_preparation_suite.py"
 	"$PYTHON" "$ROOT/scripts/bench_suite.py" --quality-selftest
 	"$PYTHON" "$ROOT/tests/clippy_semantic/session_protocol.py" --selftest
@@ -94,15 +104,21 @@ BIN="${OURO_C_BUILD_DIR:-_build/c}/ouro-lint"
 compiler="${BIN%/*}/ouro1"
 # The builder checks the complete source/compiler/build receipt. A short mtime
 # list misses changes to imports and build-owned Windows process metadata.
-if [ "$phase" = clippy ]; then
+if [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 	clippy_timing_start
+	lint_prepare_start=$(quality_clock_ms)
 	clippy_prepare_status=0
 	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/clippy/main.ouro \
 		"${OURO_C_BUILD_DIR:-_build/c}/ouro-clippy-grade-firewall" || clippy_prepare_status=$?
 	clippy_timing_finish clippy-prepare "$clippy_prepare_status"
+	quality_timing_finish lint prepare clippy-reporter "$clippy_prepare_status" "$lint_prepare_start"
 	[ "$clippy_prepare_status" -eq 0 ] || exit "$clippy_prepare_status"
 elif [ "${OURO_CI_PREPARED_LINT:-}" != 1 ]; then
-	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/lint.ouro "$BIN"
+	lint_prepare_start=$(quality_clock_ms)
+	lint_prepare_status=0
+	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/lint.ouro "$BIN" || lint_prepare_status=$?
+	quality_timing_finish lint prepare lint-bundle "$lint_prepare_status" "$lint_prepare_start"
+	[ "$lint_prepare_status" -eq 0 ] || exit "$lint_prepare_status"
 fi
 
 lint_launcher_prepared=${OURO_CI_PREPARED_LINT:-0}
@@ -116,7 +132,11 @@ run_suite_lint() {
 	OURO_CI_PREPARED_LINT="$lint_launcher_prepared" sh "$ROOT/scripts/ouro1.sh" lint "$@"
 }
 
-out="${LINT_SUITE_OUT:-$ROOT/_build/tmp/lint_suite}"
+if [ "$phase" = contracts ]; then
+	out="${LINT_SUITE_OUT:-$ROOT/_build/tmp/lint_suite-contracts}"
+else
+	out="${LINT_SUITE_OUT:-$ROOT/_build/tmp/lint_suite}"
+fi
 if [ "$lint_stage" != worker ]; then
 	mkdir -p "$out"
 fi
@@ -495,7 +515,39 @@ else
 	set -- std compiler tools "$@" \
 		"$production/samples/pkg" samples/bench/core_suite.ouro
 fi
-run_suite_lint --deny "$@"
+production_started=$(quality_clock_ms)
+production_status=0
+run_suite_lint --deny "$@" || production_status=$?
+quality_timing_finish lint run "production-${shard:-all}" "$production_status" "$production_started"
+[ "$production_status" -eq 0 ] || exit "$production_status"
+fi
+
+if [ "$phase" = all ] || [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
+	for fixture in distinct ambiguous; do
+		source_path="tests/clippy_semantic/lsp_declarations/$fixture.ouro"
+		result="$out/lsp-declarations-$fixture"
+		started=$(quality_clock_ms)
+		status=0
+		"$PYTHON" "$ROOT/scripts/clippy_grade_firewall.py" --profile strict --lint-companion \
+			--scope "$source_path" >"$result.out" 2>"$result.err" || status=$?
+		quality_timing_finish lint run "lsp-declarations-$fixture" "$status" "$started"
+		if [ "$fixture" = distinct ]; then
+			if [ "$status" -eq 0 ] && [ ! -s "$result.out" ] && [ ! -s "$result.err" ]; then
+				quality_shadow_observe "lsp-declarations-$fixture" passed "$status"
+				continue
+			fi
+		elif [ "$status" -eq 1 ] && [ ! -s "$result.err" ] &&
+			[ "$(grep -Ec ': [a-z]+\[OURO-' "$result.out")" -eq 1 ] &&
+			grep -F "$source_path:1:1: fatal[OURO-CLIPPY-FRONTEND-001]" "$result.out" |
+			grep -F 'ambiguous or unsorted semantic declarations' >/dev/null; then
+			quality_shadow_observe "lsp-declarations-$fixture" passed "$status"
+			continue
+		fi
+		quality_shadow_observe "lsp-declarations-$fixture" failed "$status"
+		cat "$result.out" "$result.err" >&2
+		echo "LINT_SUITE: FAIL LSP declaration fixture $source_path exit=$status" >&2
+		exit 1
+	done
 fi
 
 if [ "$phase" = all ] || [ "$phase" = clippy ]; then

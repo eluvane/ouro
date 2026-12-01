@@ -1056,6 +1056,8 @@ class BuildContracts(unittest.TestCase):
         check(True)
 
     def test_native_compile_jobs_follow_config_and_memory_budget(self):
+        from local_scheduler_test import scheduler_host
+
         self.enabled = False
         cases = (
             ("auto", None, {}, 16000, 20),
@@ -1073,7 +1075,7 @@ class BuildContracts(unittest.TestCase):
         )
         for project_jobs, cli_jobs, env, memory, expected in cases:
             with (self.subTest(project=project_jobs, cli=cli_jobs, env=env, memory=memory),
-                  patch.dict(os.environ, env, clear=True),
+                  scheduler_host(20), patch.dict(os.environ, env, clear=True),
                   patch.object(os, "cpu_count", return_value=20),
                   patch("local_scheduler.available_memory_mb", return_value=memory)):
                 self.args.config = self.write("Ouro.seal", f"seal 1\nbuild {{\n  jobs = {project_jobs}\n}}\n".encode())

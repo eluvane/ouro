@@ -1,6 +1,8 @@
 -- Structural traversals retain workflow, path and Markdown gate behavior.
 import "../tools/repo_gate/checks.ouro",
   "../tools/repo_gate/parity_closure.ouro",
+  "../tools/repo_gate/workflow_fixtures.ouro",
+  "../tools/repo_gate/workflow_parse.ouro",
   "../std/test.ouro";
 
 def repo_recursion_text (name : String) (source : String) (expected : String) : Test :=
@@ -15,6 +17,25 @@ def repo_recursion_invalid_quote (name : String) (source : String) : Test :=
 
 def repo_recursion_reasons (issues : List GateIssue) : String :=
     str_join("\n", map GateIssue String issue_reason issues);
+
+def repo_release_step_policy : Test :=
+    let write : String := "write permission is allowed only" in
+    let edits : List WorkflowFixtureEdit :=
+      [ MkWorkflowFixtureEdit "[candidate, assemble-release-files]" "[candidate, full]" "jobs/publish/needs must require"
+      , MkWorkflowFixtureEdit "  publish:\n" "  publish-draft-release:\n" write
+      , MkWorkflowFixtureEdit "if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}" "if: ${{ github.event_name == 'push' }}" write
+      , MkWorkflowFixtureEdit "if: ${{ github.ref == 'refs/heads/main'" "if: ${{ github.ref != 'refs/heads/main'" write
+      , MkWorkflowFixtureEdit "--draft \\" "--draft\n          echo fixture" write
+      , MkWorkflowFixtureEdit "--verify-tag" "--verify-tag \\\n            --draft=false" write
+      , MkWorkflowFixtureEdit "--target \"$SOURCE_SHA\"" "--target main" write
+      , MkWorkflowFixtureEdit "--latest=false" "--latest" write
+      , MkWorkflowFixtureEdit "--notes-file \"$notes\"" "--title snapshot" write
+      , MkWorkflowFixtureEdit "persist-credentials: false" "persist-credentials: true" write
+      , MkWorkflowFixtureEdit "outputs.checksums_sha256" "outputs.other_checksum" write
+      , MkWorkflowFixtureEdit "sha256sum --strict --check SHA256SUMS" "echo fixture" write
+      ] in
+    assert_eq "release write access follows the authorized run, command and source"
+      (repo_recursion_reasons (workflow_selftest_edits "ouro-release.yml" workflow_selftest_release edits [])) "";
 
 def repo_workflow_read_error : IO Test :=
     let path : String := "tests/missing-workflow-policy.yml" in
@@ -50,7 +71,25 @@ def repo_recursion_pure_tests : List Test :=
     let block : WorkflowDoc := workflow_parse "sample.yml"
       "run: |\n  echo '# keep'\nnext: value" in
     let plain : String := str_of_codes ([195, 169, 0, 92, 32] : List Nat) in
-    [ repo_recursion_text "empty comment scan" "" ""
+    let action : String := ".github/actions/prepare-tools" in
+    let references : List (Pair String String) := [MkPair String String "ouro-pr.yml" action] in
+    let absent : String := "local action must resolve to one checked manifest: .github/actions/prepare-tools" in
+    [ repo_release_step_policy
+    , assert_eq "workflow inventory includes every YAML name in the workflow directory"
+        (str_join "," (filter String workflow_path_keep
+          [".github/workflows/quality-bootstrap.yml", ".github/workflows/check.yaml",
+           ".github/workflows/check.txt", "quality/check.yml"]))
+        ".github/workflows/quality-bootstrap.yml,.github/workflows/check.yaml"
+    , assert_true "checked composite action resolves" (nullb GateIssue
+        (workflow_action_reference_issues [str_concat action "/action.yml"] references))
+    , assert_eq "missing composite action blocks its caller"
+        (repo_recursion_reasons (workflow_action_reference_issues [] references)) absent
+    , assert_eq "ambiguous composite manifests block their caller"
+        (repo_recursion_reasons (workflow_action_reference_issues
+          [str_concat action "/action.yml", str_concat action "/action.yaml"] references)) absent
+    , assert_true "local action references stay inside the checked directory"
+        (notb (workflow_local_action "./.github/actions/../actions/prepare-tools"))
+    , repo_recursion_text "empty comment scan" "" ""
     , repo_recursion_text "plain workflow scalar retains UTF-8 bytes and NUL" plain plain
     , repo_recursion_invalid_quote "unterminated quote after NUL is rejected" (str_concat plain "'")
     , assert_true "workflow tab after NUL is detected" (workflow_line_has_tab (str_concat plain "\t"))

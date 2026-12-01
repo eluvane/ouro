@@ -898,16 +898,31 @@ def configured_env(cfg: ResolvedConfig) -> Dict[str, str]:
 def run_build(args: argparse.Namespace) -> None:
     import bootstrap_compiler
 
-    cfg = load_config(args)
+    report_path = getattr(args, "bootstrap_report", None)
+    timing = bootstrap_compiler.build_timing() if report_path is not None else None
+    options = {"timing": timing} if timing is not None else {}
     start = time.perf_counter()
     try:
-        with cache_build_access(cfg):
-            bootstrap_compiler.ensure_current_compiler(cfg, sys.modules[__name__], ROOT,
-                                                      compact_sources=getattr(args, "compact_sources", False))
-    except (OSError, RuntimeError, ValueError) as error:
-        raise SystemExit(str(error)) from error
-    trim_cache(cfg)
-    elapsed = time.perf_counter() - start
+        cfg = load_config(args)
+        try:
+            with cache_build_access(cfg):
+                bootstrap_compiler.ensure_current_compiler(cfg, sys.modules[__name__], ROOT,
+                                                          compact_sources=getattr(args, "compact_sources", False), **options)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SystemExit(str(error)) from error
+        trim_cache(cfg)
+        if timing is not None:
+            timing["status"] = "ok"
+    finally:
+        elapsed = time.perf_counter() - start
+        if timing is not None:
+            timing["elapsed_s"] = elapsed
+            try:
+                write_json_atomic(report_path, timing)
+            except OSError as report_error:
+                if timing["status"] == "ok":
+                    raise
+                print(f"BUILD: cannot write timing report {report_path}: {report_error}", file=sys.stderr)
     log(cfg, f"BUILD: OK elapsed={elapsed:.3f}s")
 
 
@@ -1137,6 +1152,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     build = sub.add_parser("build", help="build the current compiler from verified bootstrap inputs")
     add_common(build)
     build.add_argument("--compact-sources", action="store_true", help="emit the final stage from a checked compact source copy")
+    build.add_argument("--bootstrap-report", type=Path, help="write this invocation's compiler cache decisions and timings as JSON")
     build.set_defaults(func=run_build)
 
     rebuild = sub.add_parser("rebuild", help="remove build artifacts, keep caches, then build")

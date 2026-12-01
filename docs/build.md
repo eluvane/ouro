@@ -280,10 +280,13 @@ eviction of an entry, automatic cleanup reports it and tries other entries.
 The transitional compiler bootstrap runs C0, bridge, bridge2, P1, and P2
 in order. Inside each stage, C builds and split frontend generation use the
 configured worker count. `--jobs 19` requests at most nineteen workers for
-each parallel step. `auto` resolves the host CPU count once and freezes that
-request. Before
-each parallel step, bootstrap caps the request to currently available physical
-memory and fits within any allocation from the local scheduler. It reserves
+each parallel step. The driver caps the request at 20 workers and applies the
+parent slot limit, CPU count, process affinity and whole-CPU Linux cgroup quota.
+Bootstrap freezes this request. Before each parallel step, it also checks
+available memory. On Linux it uses the smallest remaining allowance across
+the process's cgroup and its ancestors. Standalone scheduling reserves up to
+1024 MiB of headroom. A parent allocation already includes this reserve. A
+hard budget below 3072 MiB fails the bootstrap. The planner reserves
 512 MiB per additional C worker and 1 GiB per additional frontend worker.
 Concurrent source checks use a shared Windows job budget. On POSIX each check
 reserves its full 3 GiB allowance. The frontend retains memory-aware pool
@@ -470,6 +473,20 @@ and complete C comparison under the configured build directory's `bootstrap/`
 tree. Failed checks or code generation preserve the installed compiler;
 `rebuild` explicitly removes the configured C output directory first. Neither command
 updates committed stage0 artifacts.
+
+Record cache decisions and timings for a build with `--bootstrap-report`.
+
+```sh
+python3 scripts/ouro_build.py build --bootstrap-report _build/bootstrap/build-timing.json
+```
+
+The report records the outer cache lookup separately from the verified
+current compiler and historical stages. It includes the source and reason
+for reuse or rebuilding, verification time, observed stage spans and
+historical packet bytes restored or saved. A verified current compiler hit
+has a zero current-stage span. An unobserved span is `null`.
+The bootstrap receipts and stage reports carry the acceptance evidence.
+See [CI timing reports](ci.md#performance-evidence) to inspect a saved run.
 
 The public compiler rejects a `--module` suffix unless it is empty or matches
 `_[A-Za-z0-9_]+`; the suffix is C symbol metadata, not arbitrary source text.

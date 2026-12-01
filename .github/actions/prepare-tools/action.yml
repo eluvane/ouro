@@ -1,0 +1,45 @@
+name: Prepare native tool
+description: Build and verify one native tool family for consumers of this run.
+inputs:
+  family:
+    description: Selected native tool family
+    required: true
+  compiler-artifact:
+    description: Host compiler artifact from this run
+    required: true
+  compiler-sha256:
+    description: Host compiler SHA-256 from the producer
+    required: true
+outputs:
+  artifact:
+    description: Prepared tool artifact from this producer attempt
+    value: ${{ steps.bundle.outputs.artifact }}
+  sha256:
+    description: SHA-256 of the prepared tool archive
+    value: ${{ steps.bundle.outputs.sha256 }}
+runs:
+  using: composite
+  steps:
+    - name: Download host compiler
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ inputs.compiler-artifact }}
+        path: _build/ci
+    - name: Verify and install host compiler
+      shell: bash
+      env:
+        COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+      run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+    - name: Build and verify native tool
+      id: bundle
+      shell: bash
+      env:
+        FAMILY: ${{ inputs.family }}
+      run: python3 scripts/ci_prepared_tools.py export --family "$FAMILY" --archive "_build/ci/prepared/$FAMILY.zip" --github-output "$GITHUB_OUTPUT"
+    - name: Upload prepared tool
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.bundle.outputs.artifact }}
+        path: _build/ci/prepared/${{ inputs.family }}.zip
+        if-no-files-found: error
+        retention-days: 30

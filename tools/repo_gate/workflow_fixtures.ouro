@@ -1,0 +1,152 @@
+import "workflow_surface.ouro",
+  "report.ouro",
+  "../../std/listx.ouro",
+  "../../std/stringx.ouro";
+
+
+def workflow_selftest_good : String :=
+    str_unlines
+      [ "name: Fixture", "on:", "  push:", "permissions:", "  contents: read"
+      , "concurrency:", "  group: fixture", "jobs:", "  check:", "    runs-on: ubuntu-latest"
+      , "    steps:", "      - name: Check", "        uses: ./.github/actions/prepare-tools"
+      , "      - name: Report", "        uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      , "        with:", "          path: report.json", "" ];
+
+
+def workflow_selftest_comment_bypass : String :=
+    "name: Bypass\non:\n  \"pull_request_target\":\npermissions:\n  contents:    write\nconcurrency:\n  group: bypass\njobs:\n  pwn:\n    permissions:\n      contents:    write\n    steps:\n      - run: echo pwn\n        continue-on-error: yes\n# contents: read\n# actions/upload-artifact\n";
+
+
+def workflow_selftest_duplicate : String :=
+    "name: Duplicate\non:\n  push:\npermissions:\n  contents: read\n  contents: read\nconcurrency:\n  group: duplicate\njobs:\n  check:\n    permissions:\n      contents: read\n";
+
+
+def workflow_selftest_merge : String :=
+    "name: Merge\non:\n  push:\npermissions: &safe\n  contents: read\nconcurrency:\n  group: merge\njobs:\n  check:\n    permissions:\n      <<: *safe\n";
+
+
+def workflow_selftest_flow_trigger : String :=
+    "name: Flow\non: { pull_request_target: {} }\npermissions:\n  contents: read\nconcurrency:\n  group: flow\njobs:\n  check:\n    permissions:\n      contents: read\n";
+
+
+def workflow_selftest_ci : String :=
+    str_concat (str_replace workflow_selftest_good "  push:" "  pull_request:\n  merge_group:")
+      (str_unlines
+        [ "  dependency-review:", "    runs-on: ubuntu-latest", "    permissions:"
+        , "      contents: read", "      pull-requests: read", "    steps:"
+        , "      - name: Review", "        uses: actions/dependency-review-action@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        , "        with:", "          fail-on-severity: moderate" ]);
+
+
+def workflow_selftest_full : String :=
+    let events : String := str_unlines
+      [ "  schedule:", "    - cron: '17 2 * * *'", "  workflow_dispatch:", "  workflow_call:"
+      , "    inputs:", "      source_sha:", "        type: string", "        required: true" ] in
+    str_concat (str_replace workflow_selftest_good "  push:" events)
+      (str_unlines
+        [ "  validation:", "    runs-on: ubuntu-latest", "    steps:", "      - run: echo validation"
+        , "  full-validation:", "    needs: validation", "    runs-on: ubuntu-latest", "    steps:"
+        , "      - run: echo full-validation" ]);
+
+
+def workflow_selftest_composite : String :=
+    str_unlines
+      [ "name: Prepared tool", "runs:", "  using: composite", "  steps:"
+      , "    - name: Download", "      uses: actions/download-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      , "    - name: Verify", "      shell: bash", "      run: echo verify" ];
+
+
+def workflow_selftest_release : String :=
+    let events : String := str_unlines
+      [ "  push:", "    tags: [ 'v*' ]", "  schedule:", "    - cron: '17 3 * * *'", "  workflow_dispatch:"
+      , "    inputs:", "      snapshot:", "        type: boolean", "      package_only:", "        type: boolean" ] in
+    str_concat (str_replace workflow_selftest_good "  push:" events)
+      (str_unlines
+        [ "  candidate:", "    runs-on: ubuntu-latest", "    outputs:"
+        , "      sha: ${{ github.sha }}", "      due: 'true'", "    steps:", "      - run: echo candidate"
+        , "  full:", "    needs: candidate", "    if: ${{ needs.candidate.outputs.due == 'true' }}"
+        , "    uses: ./.github/workflows/ouro-nightly-full.yml", "    with:", "      source_sha: ${{ needs.candidate.outputs.sha }}"
+        , "  toolchain:", "    needs: candidate", "    if: ${{ needs.candidate.outputs.due == 'true' }}"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo toolchain"
+        , "  assemble-release-files:", "    needs:", "      - toolchain", "      - candidate", "      - full"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo assembly"
+        , "  publish:", "    needs: [candidate, assemble-release-files]", "    runs-on: ubuntu-latest"
+        , "    if: ${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}"
+        , "    permissions:", "      contents: write", "    env:", "      SOURCE_SHA: ${{ needs.candidate.outputs.sha }}"
+        , "    steps:", "      - name: Checkout", "        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        , "        with:", "          ref: ${{ needs.candidate.outputs.sha }}", "          persist-credentials: false"
+        , "      - name: Download artifacts", "        uses: actions/download-artifact@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        , "        with:", "          name: ${{ needs.assemble-release-files.outputs.artifact }}", "          path: _build/release_bundle"
+        , "      - name: Verify release checksums", "        working-directory: _build/release_bundle"
+        , "        env:", "          CHECKSUMS_SHA256: ${{ needs.assemble-release-files.outputs.checksums_sha256 }}"
+        , "        run: |", "          printf '%s  SHA256SUMS\\n' \"$CHECKSUMS_SHA256\" | sha256sum --strict --check"
+        , "          sha256sum --strict --check SHA256SUMS"
+        , "      - name: Publish draft release", "        if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}"
+        , "        run: |", "          gh release create \"$GITHUB_REF_NAME\" \\", "            --draft \\", "            --verify-tag"
+        , "      - name: Publish snapshot"
+        , "        if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only)) }}"
+        , "        run: |", "          tag=\"snapshot-test\"", "          gh release create \"$tag\" \\"
+        , "            --target \"$SOURCE_SHA\" \\", "            --latest=false \\", "            --notes-file \"$notes\"" ]);
+
+
+def workflow_selftest_unrelated_pages : String :=
+    "name: Pages\non:\n  push:\npermissions:\n  contents: read\nconcurrency:\n  group: pages\njobs:\n  unsafe:\n    permissions:\n      pages: write\n    steps:\n      - uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  publish-pages:\n    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}\n    permissions:\n      pages: write\n    steps:\n      - uses: actions/deploy-pages@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+
+
+def workflow_selftest_expect_issue (path : String) (source : String) (expected : String) (label : String)
+    (issues : List GateIssue) : List GateIssue :=
+    let observed : List GateIssue := wf_policy_issues_for_text path source in
+    if any GateIssue (fun (item : GateIssue) => str_starts (issue_reason item) expected) observed then issues
+    else issue_add (str_cat4 "workflow self-test missed " expected " for " label) path issues;
+
+
+inductive WorkflowFixtureEdit : Type :=
+  | MkWorkflowFixtureEdit : String -> String -> String -> WorkflowFixtureEdit;
+
+
+def workflow_selftest_edits (path : String) (source : String) (edits : List WorkflowFixtureEdit)
+    (issues : List GateIssue) : List GateIssue :=
+    let clean : List GateIssue := wf_policy_issues_for_text path source in
+    let initial : List GateIssue :=
+      if nullb GateIssue clean then issues else
+        issue_add (str_concat "workflow self-test rejected valid route: " (str_join ", " (map GateIssue String issue_reason clean))) path issues in
+    foldl WorkflowFixtureEdit (List GateIssue)
+      (fun (acc : List GateIssue) (edit : WorkflowFixtureEdit) =>
+        let (MkWorkflowFixtureEdit before after reason) := edit in
+        let changed : String := str_replace source before after in
+        if str_eq changed source then issue_add (str_concat "workflow self-test fixture lacks: " before) path acc
+        else workflow_selftest_expect_issue path changed reason before acc)
+      initial edits;
+
+
+def workflow_selftest_release_edits : List WorkflowFixtureEdit :=
+    let write : String := "write permission is allowed only" in
+    [ MkWorkflowFixtureEdit "./.github/workflows/ouro-nightly-full.yml" "./.github/workflows/ouro-pr.yml" "unsupported reusable workflow call"
+    , MkWorkflowFixtureEdit "source_sha: ${{ needs.candidate.outputs.sha }}" "source_sha: ${{ github.ref }}" "required workflow field jobs/full/with/source_sha"
+    , MkWorkflowFixtureEdit "      - full\n" "      - toolchain\n" "jobs/assemble-release-files/needs must require"
+    , MkWorkflowFixtureEdit "  candidate:\n" "  extra:\n    permissions:\n      contents: write\n  candidate:\n" write
+    , MkWorkflowFixtureEdit "inputs.snapshot && !inputs.package_only" "inputs.snapshot" write
+    , MkWorkflowFixtureEdit "--draft \\" "--draft=false \\" write
+    ];
+
+
+def workflow_selftest_routes (issues : List GateIssue) : List GateIssue :=
+    let safe : List GateIssue := workflow_selftest_edits "fixture.yml" workflow_selftest_good
+      [ MkWorkflowFixtureEdit "actions/upload-artifact@" "actions/checkout@" "missing report artifact upload" ] issues in
+    let ci : List GateIssue := workflow_selftest_edits "ouro-pr.yml" workflow_selftest_ci
+      [ MkWorkflowFixtureEdit "  merge_group:" "  push:" "missing required workflow mapping: on/merge_group"
+      , MkWorkflowFixtureEdit "dependency-review-action@" "checkout@" "CI must run dependency review"
+      , MkWorkflowFixtureEdit "fail-on-severity: moderate" "fail-on-severity: high" "CI must run dependency review"
+      , MkWorkflowFixtureEdit "pull-requests: read" "pull-requests: none" "required workflow field jobs/dependency-review"
+      ] safe in
+    let full : List GateIssue := workflow_selftest_edits "ouro-nightly-full.yml" workflow_selftest_full
+      [ MkWorkflowFixtureEdit "  workflow_dispatch:" "  push:" "missing required workflow mapping: on/workflow_dispatch"
+      , MkWorkflowFixtureEdit "required: true" "required: false" "required workflow field on/workflow_call/inputs/source_sha/required"
+      ] ci in
+    let composite : List GateIssue := workflow_selftest_edits ".github/actions/fixture/action.yml" workflow_selftest_composite
+      [ MkWorkflowFixtureEdit "using: composite" "using: node20" "required workflow field runs/using"
+      , MkWorkflowFixtureEdit "actions/download-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          "actions/download-artifact@v8" "external action is not pinned"
+      , MkWorkflowFixtureEdit "      shell: bash" "      continue-on-error: true\n      shell: bash" "masked failing check"
+      ] full in
+    workflow_selftest_edits "ouro-release.yml" workflow_selftest_release workflow_selftest_release_edits composite;
