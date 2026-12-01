@@ -159,10 +159,10 @@ def lsp_scratch (root : String) : IO String :=
             else io_pure String ""
        else io_pure String "")
 
-private def lsp_publish_diagnostic_rows (uri : String) (version : Maybe Nat)
+private def lsp_publish_diagnostic_rows (uri : String) (version : Maybe LspVersion)
     (rows : List Json) : IO Unit :=
     lsp_send (rpc_notify "textDocument/publishDiagnostics"
-      (publish_params uri rows (mapMaybe Nat Json lsp_version_json version)));
+      (publish_params uri rows (mapMaybe LspVersion Json lsp_version_json version)));
 
 private def lsp_run_checker (path : String) : IO (Either NativeSiblingError ProcResult) :=
     native_sibling_run lsp_check_process_limits "coil.exe" (native_sibling_check_args path);
@@ -172,7 +172,7 @@ private def lsp_publish_checked (publish : List Json -> IO Unit) (path : String)
     publish (lsp_diagnostics_utf16 text (lsp_process_diagnostics path result));
 
 def lsp_clear (uri : String) : IO Unit :=
-    lsp_publish_diagnostic_rows uri (Nothing Nat) (Nil Json);
+    lsp_publish_diagnostic_rows uri (Nothing LspVersion) (Nil Json);
 
 private def lsp_snapshot_document_limit : Nat := 512;
 
@@ -572,7 +572,7 @@ def lsp_word_of (st : Lsp) (msg : Json) : String :=
     word_at (lsp_text(st, lsp_doc_uri params)) (lsp_pos_line params)
       (lsp_pos_char params);
 
-def lsp_store_document (st : Lsp) (uri : String) (text : String) (version : Maybe Nat)
+def lsp_store_document (st : Lsp) (uri : String) (text : String) (version : Maybe LspVersion)
     : IO (Pair Lsp Bool) :=
     match! lsp_document_path(lsp_root st, uri) with
     | Nothing =>
@@ -613,13 +613,13 @@ def on_did_open (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
 def on_did_change (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
     let params : Json := rpc_params msg in
     let uri : String := lsp_doc_uri params in
-    let version : Maybe Nat := lsp_version_from_json
+    let version : Maybe LspVersion := lsp_version_from_json
       (json_field (json_field params "textDocument") "version") in
     let newer : Bool := match lsp_document_version st uri with
       | Nothing => True
       | Just previous => match version with
         | Nothing => False
-        | Just current => ltb_nat previous current
+        | Just current => lsp_version_lt previous current
         end
       end in
     let changes : List Json := json_items (json_field params "contentChanges") in

@@ -3,6 +3,13 @@ import "lsp_model.ouro",
   "../std/json_types.ouro",
   "native_sibling_model.ouro",
   "../std/process.ouro";
+import "../std/char.ouro" as Chars exposing (ch_zero);
+import "../std/listx.ouro" as Lists exposing (drop_while, nullb);
+import "../std/natx.ouro" as NatOrder exposing (eq_nat, leb_nat, ltb_nat);
+import "../std/string.ouro" as Strings exposing
+  (str_len, str_eq, str_concat, str_codes, str_of_codes, str_null, str_starts, str_trim, str_lines);
+import "../std/stringx.ouro" as StringExtra exposing (str_drop, str_lt);
+import "../std/text.ouro" as Text exposing (str_is_digits);
 
 def lsp_check_process_limits : ProcessCaptureLimits := native_sibling_limits (mul(30, mul 10 100));
 
@@ -48,37 +55,47 @@ def lsp_process_diagnostics (path : String) (result : Either NativeSiblingError 
     | Right process => lsp_process_checked_diagnostics path process
     end;
 
--- Bias signed LSP integers into Nat order for stale-version checks.
-private def lsp_version_bias : Nat := 2147483648;
-
-def lsp_version_from_json (value : Json) : Maybe Nat :=
+def lsp_version_from_json (value : Json) : Maybe LspVersion :=
     match value with
     | JNum encoded =>
         let negative : Bool := str_starts encoded "-" in
-        let digits : String := if negative then str_drop encoded 1 else encoded in
-        if leb_nat (str_len digits) 10 then
-          match parse_nat digits with
-          | Nothing => Nothing Nat
-          | Just magnitude =>
-              if negative then
-                if leb_nat magnitude lsp_version_bias then Just Nat (sub lsp_version_bias magnitude)
-                else Nothing Nat
-              else
-                if ltb_nat magnitude lsp_version_bias then Just Nat (add lsp_version_bias magnitude)
-                else Nothing Nat
-          end
-        else Nothing Nat
-    | JNull => Nothing Nat
-    | JBool _ => Nothing Nat
-    | JStr _ => Nothing Nat
-    | JArr _ => Nothing Nat
-    | JObj _ => Nothing Nat
+        if leb_nat (str_len encoded) (if negative then 11 else 10) then
+          let digits : String := if negative then str_drop encoded 1 else encoded in
+          let limit : String := if negative then "2147483648" else "2147483647" in
+          if str_is_digits digits then
+            if andb (eq_nat (str_len digits) 10) (str_lt limit digits) then Nothing LspVersion
+            else
+              let magnitude : String :=
+                str_of_codes (drop_while Nat (eq_nat ch_zero) (str_codes digits)) in
+              if str_null magnitude then Just LspVersion (LspVersionOf False "0")
+              else Just LspVersion (LspVersionOf negative magnitude)
+          else Nothing LspVersion
+        else Nothing LspVersion
+    | JNull => Nothing LspVersion
+    | JBool _ => Nothing LspVersion
+    | JStr _ => Nothing LspVersion
+    | JArr _ => Nothing LspVersion
+    | JObj _ => Nothing LspVersion
     end;
 
-def lsp_version_json (version : Nat) : Json :=
-    JNum (if ltb_nat version lsp_version_bias then
-      str_concat "-" (prim_string_of_nat (sub lsp_version_bias version))
-      else prim_string_of_nat (sub version lsp_version_bias));
+private def lsp_version_magnitude_lt (left : String) (right : String) : Bool :=
+    let left_width : Nat := str_len left in
+    let right_width : Nat := str_len right in
+    if eq_nat left_width right_width then str_lt left right else ltb_nat left_width right_width;
+
+def lsp_version_lt (left : LspVersion) (right : LspVersion) : Bool :=
+    let (LspVersionOf left_negative left_digits) := left in
+    let (LspVersionOf right_negative right_digits) := right in
+    match left_negative, right_negative with
+    | True, True => lsp_version_magnitude_lt right_digits left_digits
+    | True, False => True
+    | False, True => False
+    | False, False => lsp_version_magnitude_lt left_digits right_digits
+    end;
+
+def lsp_version_json (version : LspVersion) : Json :=
+    let (LspVersionOf negative digits) := version in
+    JNum (if negative then str_concat "-" digits else digits);
 
 -- Half-open original and rewritten byte intervals in source order.
 inductive LspImportRewrite : Type :=

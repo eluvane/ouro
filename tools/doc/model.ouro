@@ -7,32 +7,32 @@ import "../../std/stringx.ouro",
 
 -- kind ("def"), name, signature up to `:=`, doc lines, 1-based source line.
 -- The line is what the editor integration jumps to; rendering ignores it.
-inductive Decl : Type :=
-  | MkDecl : String -> String -> String -> List String -> Nat -> Decl;
+inductive DocDecl : Type :=
+  | MkDecl : String -> String -> String -> List String -> Nat -> DocDecl;
 
-def decl_kind (d : Decl) : String :=
+def decl_kind (d : DocDecl) : String :=
     let (MkDecl k _ _ _ _) := d in
     k;
 
-def decl_name (d : Decl) : String :=
+def decl_name (d : DocDecl) : String :=
     let (MkDecl _ n _ _ _) := d in
     n;
 
-def decl_sig (d : Decl) : String :=
+def decl_sig (d : DocDecl) : String :=
     let (MkDecl _ _ s _ _) := d in
     s;
 
-def decl_docs (d : Decl) : List String :=
+def decl_docs (d : DocDecl) : List String :=
     let (MkDecl _ _ _ ds _) := d in
     ds;
 
-def decl_line (d : Decl) : Nat :=
+def decl_line (d : DocDecl) : Nat :=
     let (MkDecl _ _ _ _ n) := d in
     n;
 
 -- module path, module-level doc lines, declarations in source order.
 inductive ModDoc : Type :=
-  | MkModDoc : String -> List String -> List Decl -> ModDoc;
+  | MkModDoc : String -> List String -> List DocDecl -> ModDoc;
 
 def mod_path (m : ModDoc) : String :=
     let (MkModDoc p _ _) := m in
@@ -42,7 +42,7 @@ def mod_docs (m : ModDoc) : List String :=
     let (MkModDoc _ ds _) := m in
     ds;
 
-def mod_decls (m : ModDoc) : List Decl :=
+def mod_decls (m : ModDoc) : List DocDecl :=
     let (MkModDoc _ _ xs) := m in
     xs;
 
@@ -113,7 +113,7 @@ def doc_sig_of (line : String) : String :=
 -- The scanner keeps pending comments, the module header, declarations in
 -- reverse source order, and the number of the next line.
 inductive Scan : Type :=
-  | MkScan : List String -> Maybe (List String) -> List Decl -> Nat -> Scan;
+  | MkScan : List String -> Maybe (List String) -> List DocDecl -> Nat -> Scan;
 
 def scan_pending (s : Scan) : List String :=
     let (MkScan p _ _ _) := s in
@@ -123,12 +123,12 @@ def scan_header (s : Scan) : Maybe (List String) :=
     let (MkScan _ h _ _) := s in
     h;
 
-def scan_decls_reversed (s : Scan) : List Decl :=
+def scan_decls_reversed (s : Scan) : List DocDecl :=
     let (MkScan _ _ ds _) := s in
     ds;
 
-def scan_decls (s : Scan) : List Decl :=
-    reverse_lin Decl (scan_decls_reversed s);
+def scan_decls (s : Scan) : List DocDecl :=
+    reverse_lin DocDecl (scan_decls_reversed s);
 
 -- 1-based number of the line about to be scanned.
 def scan_at (s : Scan) : Nat :=
@@ -136,7 +136,7 @@ def scan_at (s : Scan) : Nat :=
     n;
 
 def scan_empty : Scan :=
-    MkScan(Nil String, Nothing (List String), Nil Decl, S Z);
+    MkScan(Nil String, Nothing (List String), Nil DocDecl, S Z);
 
 def scan_add_doc (s : Scan) (text : String) : Scan :=
     MkScan (snoc String (scan_pending s) text) (scan_header s) (scan_decls_reversed s)
@@ -212,7 +212,7 @@ def scan_decl_line (s : Scan) (line : String) (kind : String)
         doc_signature_tail remaining first
       else first in
     MkScan (Nil String) (scan_header s)
-      (Cons Decl (MkDecl kind (doc_name_of line kind) signature (scan_pending s) (scan_at s))
+      (Cons DocDecl (MkDecl kind (doc_name_of line kind) signature (scan_pending s) (scan_at s))
         (scan_decls_reversed s)) (S (scan_at s));
 
 def scan_line (s : Scan) (line : String) (remaining : List String) : Scan :=
@@ -238,7 +238,7 @@ def doc_module (path : String) (text : String) : ModDoc :=
 
 -- Rendering. One file per module, one section per declaration, signatures in
 -- fenced blocks so the Markdown stays readable in a plain editor too.
-def doc_section (d : Decl) : String :=
+def doc_section (d : DocDecl) : String :=
     let head : String := str_cat4("## ", decl_kind d, " ", decl_name d) in
     let body : String :=
       str_cat3 "```ouro" (str_concat("\n", decl_sig d))
@@ -253,9 +253,9 @@ def doc_render (m : ModDoc) : String :=
     let intro : String :=
       if str_null prose then head else str_cat3 head "\n\n" prose in
     str_cat4 intro "\n\n"
-      (str_cat3 "Declarations: " (prim_string_of_nat (length(Decl, mod_decls m))) ".")
+      (str_cat3 "Declarations: " (prim_string_of_nat (length(DocDecl, mod_decls m))) ".")
       (str_cat3 "\n\n"
-        (str_join("\n\n", map Decl String doc_section (mod_decls m))) "\n");
+        (str_join("\n\n", map DocDecl String doc_section (mod_decls m))) "\n");
 
 -- Output paths: the module path with separators folded into underscores, so
 -- std/gate/share.ouro and std/share.ouro cannot collide.
@@ -269,7 +269,7 @@ def doc_index_name : String := "README.md";
 def doc_index_row (m : ModDoc) : String :=
     let link : String :=
       str_cat4("- [", mod_path m, "](", str_concat(doc_out_name (mod_path m), ")")) in
-    let count : Nat := length Decl (mod_decls m) in
+    let count : Nat := length DocDecl (mod_decls m) in
     str_cat4 link " — " (prim_string_of_nat count)
       (if eq_nat count 1 then " declaration" else " declarations");
 

@@ -10,7 +10,7 @@ import "doc/model.ouro",
   "../compiler/source_text.ouro";
 
 inductive Sym : Type :=
-  | MkSym : String -> Decl -> Sym;
+  | MkSym : String -> DocDecl -> Sym;
 
 -- Import spellings are resolved against the current filesystem on every request.
 inductive LspModuleIndex : Type :=
@@ -22,11 +22,14 @@ inductive LspIndexMode : Type :=
   | LspIndexRemember : LspIndexMode
   | LspIndexDocument : String -> LspIndexMode;
 
+inductive LspVersion : Type :=
+  | LspVersionOf : Bool -> String -> LspVersion;
+
 -- Documents the client has open, their aggregate byte size, the canonical
 -- workspace root, the shutdown flag, the navigation cache, and document versions.
 -- The root is never taken from an untrusted document URI.
 inductive Lsp : Type :=
-  | MkLsp : Map (Maybe String) -> Nat -> String -> Bool -> List LspModuleIndex -> Map Nat -> Lsp;
+  | MkLsp : Map (Maybe String) -> Nat -> String -> Bool -> List LspModuleIndex -> Map LspVersion -> Lsp;
 
 def lsp_docs (s : Lsp) : Map (Maybe String) :=
     let (MkLsp d _ _ _ _ _) := s in
@@ -48,16 +51,16 @@ def lsp_navigation_cache (s : Lsp) : List LspModuleIndex :=
     let (MkLsp _ _ _ _ cache _) := s in
     cache;
 
-private def lsp_versions (s : Lsp) : Map Nat :=
+private def lsp_versions (s : Lsp) : Map LspVersion :=
     let (MkLsp _ _ _ _ _ versions) := s in versions;
 
-def lsp_document_version (s : Lsp) (uri : String) : Maybe Nat :=
-    map_get Nat uri (lsp_versions s);
+def lsp_document_version (s : Lsp) (uri : String) : Maybe LspVersion :=
+    map_get LspVersion uri (lsp_versions s);
 
-private def lsp_set_version (s : Lsp) (uri : String) (version : Maybe Nat) : Map Nat :=
+private def lsp_set_version (s : Lsp) (uri : String) (version : Maybe LspVersion) : Map LspVersion :=
     match version with
-    | Nothing => map_delete Nat uri (lsp_versions s)
-    | Just current => map_insert Nat uri current (lsp_versions s)
+    | Nothing => map_delete LspVersion uri (lsp_versions s)
+    | Just current => map_insert LspVersion uri current (lsp_versions s)
     end;
 
 def lsp_document_source (s : Lsp) (uri : String) : Maybe String :=
@@ -69,7 +72,7 @@ def lsp_text (s : Lsp) (uri : String) : String :=
 def lsp_with_navigation_cache (s : Lsp) (cache : List LspModuleIndex) : Lsp :=
     MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, lsp_down s, cache, lsp_versions s);
 
-def lsp_empty : Lsp := MkLsp (map_empty (Maybe String)) Z "" False [] (map_empty Nat);
+def lsp_empty : Lsp := MkLsp (map_empty (Maybe String)) Z "" False [] (map_empty LspVersion);
 
 def lsp_with_root (s : Lsp) (root : String) : Lsp :=
     MkLsp(lsp_docs s, lsp_docs_bytes s, root, lsp_down s, [], lsp_versions s);
@@ -82,7 +85,7 @@ def lsp_max_document_bytes : Nat := mul(mul 64 8, lsp_kib);
 
 def lsp_max_open_bytes : Nat := mul 4 lsp_max_document_bytes;
 
-def lsp_put_checked (s : Lsp) (uri : String) (text : String) (version : Maybe Nat) : Maybe Lsp :=
+def lsp_put_checked (s : Lsp) (uri : String) (text : String) (version : Maybe LspVersion) : Maybe Lsp :=
     let old : String := lsp_text s uri in
     let total : Nat :=
       add(sub(lsp_docs_bytes s, str_len old), str_len text) in
@@ -94,7 +97,7 @@ def lsp_put_checked (s : Lsp) (uri : String) (text : String) (version : Maybe Na
           (lsp_root s) (lsp_down s) (lsp_navigation_cache s) (lsp_set_version s uri version))
     else Nothing Lsp;
 
-def lsp_reject_document (s : Lsp) (uri : String) (version : Maybe Nat) : Lsp :=
+def lsp_reject_document (s : Lsp) (uri : String) (version : Maybe LspVersion) : Lsp :=
     MkLsp (map_insert (Maybe String) uri (Nothing String) (lsp_docs s))
       (sub (lsp_docs_bytes s) (str_len (lsp_text s uri))) (lsp_root s) (lsp_down s) []
       (lsp_set_version s uri version);
@@ -103,7 +106,7 @@ def lsp_drop (s : Lsp) (uri : String) : Lsp :=
     let old : String := lsp_text s uri in
     MkLsp (map_delete (Maybe String) uri (lsp_docs s))
       (sub(lsp_docs_bytes s, str_len old)) (lsp_root s) (lsp_down s) []
-      (lsp_set_version s uri (Nothing Nat));
+      (lsp_set_version s uri (Nothing LspVersion));
 
 def lsp_shutdown (s : Lsp) : Lsp :=
     MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, True, [], lsp_versions s);
@@ -189,12 +192,12 @@ def sym_path (s : Sym) : String :=
     let (MkSym p _) := s in
     p;
 
-def sym_decl (s : Sym) : Decl :=
+def sym_decl (s : Sym) : DocDecl :=
     let (MkSym _ d) := s in
     d;
 
 def syms_of_module (path : String) (text : String) : List Sym :=
-    map Decl Sym (fun (d : Decl) => MkSym path d)
+    map DocDecl Sym (fun (d : DocDecl) => MkSym path d)
       (mod_decls (doc_module path text));
 
 def sym_find (name : String) (syms : List Sym) : Maybe Sym :=
@@ -210,7 +213,7 @@ def lsp_symbols_from_groups (newest_first : List (List Sym)) : List Sym :=
 
 -- Hover value: the signature in a fenced block, then the doc comment.
 def hover_markup (s : Sym) : String :=
-    let d : Decl := sym_decl s in
+    let d : DocDecl := sym_decl s in
     let code : String :=
       str_cat4("```ouro", "\n", decl_sig d, str_concat "\n" "```") in
     let prose : String := str_join(" ", decl_docs d) in
@@ -242,7 +245,7 @@ def completion_matches (prefix : String) (s : Sym) : Bool :=
     str_starts(decl_name (sym_decl s), prefix);
 
 def completion_item (s : Sym) : Json :=
-    let d : Decl := sym_decl s in
+    let d : DocDecl := sym_decl s in
     let fields : List (Pair String Json) :=
       [ MkPair String Json "label" (JStr (decl_name d))
       , MkPair String Json "kind" (json_num (completion_kind_num (decl_kind d)))
@@ -510,7 +513,7 @@ def completion_result (text : String) (line : Nat) (col : Nat)
         JArr (append Json constructors ordinary)
     end;
 
-def location_at_uri (uri : String) (d : Decl) : Json :=
+def location_at_uri (uri : String) (d : DocDecl) : Json :=
     let line : Nat := sub(decl_line d, S Z) in
     let fields : List (Pair String Json) :=
       [ MkPair String Json "uri" (JStr uri)
@@ -521,7 +524,7 @@ def location_result (s : Sym) : Json :=
     location_at_uri (path_to_uri (sym_path s)) (sym_decl s);
 
 -- SymbolInformation-shaped so document and workspace symbol share one item.
-def symbol_item_at_uri (uri : String) (d : Decl) : Json :=
+def symbol_item_at_uri (uri : String) (d : DocDecl) : Json :=
     let fields : List (Pair String Json) :=
       [ MkPair String Json "name" (JStr (decl_name d))
       , MkPair String Json "kind" (json_num (completion_kind_num (decl_kind d)))
@@ -881,7 +884,7 @@ private def lsp_module_cache_fits (source_weight : Nat) (symbols : List Sym)
         match rows with
         | Nil => True
         | Cons symbol rest =>
-            let d : Decl := sym_decl symbol in
+            let d : DocDecl := sym_decl symbol in
             let header : Nat := add(str_len (decl_kind d), str_len (decl_name d)) in
             let body : Nat := add(str_len (decl_sig d), lsp_cache_text_weight (decl_docs d)) in
             fits rest (add(weight, add(lsp_module_cache_symbol_weight, add header body)))

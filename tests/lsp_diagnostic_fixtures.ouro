@@ -59,15 +59,31 @@ def sibling_test_lsp_decoded_widths : Bool :=
              end))));
 
 def sibling_test_lsp_versions : Bool :=
-    let version_valid (text : String) : Bool :=
+    let version_json_is (text : String) (expected : String) : Bool :=
       match lsp_version_from_json (JNum text) with
       | Nothing => False
-      | Just key => str_eq (json_print (lsp_version_json key)) text
+      | Just key => str_eq (json_print (lsp_version_json key)) expected
       end in
     let version_invalid (value : Json) : Bool :=
       match lsp_version_from_json value with
       | Nothing => True
       | Just _ => False
       end in
-    andb (all String version_valid ["-2147483648", "-1", "0", "2147483647"])
-      (all Json version_invalid [JNull, JNum "-2147483649", JNum "2147483648", JNum "1.5"]);
+    let versions_increase (earlier : String) (later : String) : Bool :=
+      match lsp_version_from_json (JNum earlier), lsp_version_from_json (JNum later) with
+      | Just first, Just second =>
+          andb (lsp_version_lt first second)
+            (andb (notb (lsp_version_lt second first)) (notb (lsp_version_lt first first)))
+      | Nothing, Nothing => False
+      | Nothing, Just _ => False
+      | Just _, Nothing => False
+      end in
+    andb (all String (fun (text : String) => version_json_is text text)
+      ["-2147483648", "-1", "0", "1", "2147483647"])
+      (andb (version_json_is "-0" "0")
+        (andb (version_json_is "0001" "1")
+          (andb (all Json version_invalid
+            [JNull, JStr "1", JNum "", JNum "-", JNum "-2147483649", JNum "2147483648",
+             JNum "1.5", JNum "1e0", JNum "00000000001"])
+            (andb (versions_increase "-2147483648" "-1")
+              (andb (versions_increase "-1" "0") (versions_increase "2" "10"))))));
