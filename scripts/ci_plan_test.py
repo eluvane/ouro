@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from ci_plan import coverage_jobs
+from local_scheduler_test import scheduler_host
 from repo_support import hash_json
 
 
@@ -18,7 +19,8 @@ def hosted_policy_scheduler_failures(ci) -> list[str]:
     gates = {gate.name: gate for gate in ci.gates()}
     parent = "host-bound-inventory"
     selected = [gates[name] for name in ("github-workflow-gate", "config-show", "github-project-gate", parent, "docs-examples")]
-    with TemporaryDirectory() as temporary, patch.dict(os.environ, {"GITHUB_ACTIONS": "true", ci.ci_results.PLAN_ENV: "b" * 64}):
+    with (scheduler_host(1), TemporaryDirectory() as temporary, patch.object(ci, "available_memory_mib", return_value=3072),
+          patch.dict(os.environ, {"GITHUB_ACTIONS": "true", ci.ci_results.PLAN_ENV: "b" * 64})):
         root = Path(temporary).resolve()
         report = root / ci.HOST_BOUND_POLICY_REPORT
         report.parent.mkdir(parents=True)
@@ -83,6 +85,7 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         (["docs/getting_started.md"], {"fast-host", "docs"}, False),
         (["site/package-lock.json"], {"fast-host"}, True),
         (["quality/ruff.toml"], {"fast-host"}, False),
+        (["scripts/ourosmith/producer_selftest.py"], {"fast-host", "host-smith"}, False),
     )
     with (patch.object(ci, "compiler_input_key", return_value="b" * 64),
           patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "enabled"})):
@@ -107,14 +110,18 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                 selected = ci.hosted_pr_selection(paths)
                 plan, outputs = ci.hosted_plan(selected, base, tested, pr_head=source, dependency_review=True)
                 worker = ci.hosted_pr_selection(paths, full=outputs["full"])
-            if outputs["full"] != (not paths) or not outputs["windows"] or ci.hosted_selection_key(worker) != plan["selection_key"]:
+            complete = not paths or paths == ["unclassified/input"]
+            if outputs["full"] != complete or not outputs["windows"] or ci.hosted_selection_key(worker) != plan["selection_key"]:
                 failures.append(f"expanded plan or consumer disagreement for {paths}")
             required = {
                 *(name for names in ci.PR_GROUPS.values() for name in names if name not in ci.PATH_INPUT_GATES),
-                *(ci.PR_LINT_PHASES if paths else ci.PR_FALLBACK_LINT_GROUPS),
                 *(name for names in ci.PR_TRUST_GROUPS.values() for name in names),
                 "ouro-smith-kernel",
             } - {"lint", "strict-quality-firewall", "cache-parity-module"}
+            if complete:
+                required.update(ci.PR_FALLBACK_LINT_GROUPS)
+            else:
+                required.difference_update({"analyze-precision", "compiler-scale", "compiler-depth"})
             gates = [name for job in plan["jobs"].values() for name in job["gate_ids"]]
             fixture_ids = ci.compiler_fixture_roots(ci.ROOT)
             if sorted(gates) != sorted(required) or plan["selected_fixture_ids"] != sorted(fixture_ids):
@@ -142,9 +149,9 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                     or any(rollback[field] != plan[field] for field in ("selected_gate_ids", "selected_fixture_ids"))):
                 failures.append("prepared-tools mode accepted an invalid setting or changed required coverage")
         with (patch.object(ci, "plan_pull_request", return_value=ci.PathSelection(
-                "changed", True, False, False, False, ("tool-input.ouro",), gates=("structural-quality",))),
+                "changed", True, False, False, False, ("tools/lines.ouro",), gates=("structural-quality",))),
               patch.object(ci, "workflow_scan_required", return_value=True)):
-            selected = ci.hosted_pr_selection(["tool-input.ouro"])
+            selected = ci.hosted_pr_selection(["tools/lines.ouro"])
             owners = ci.hosted_gate_owners(selected)
             if "github-workflow-gate" not in owners.get("checks", ()) or not selected.host_compiler:
                 failures.append("changed native workflow tool closure did not schedule its verified gate")
@@ -152,9 +159,10 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         changed = ci.hosted_pr_selection(["scripts/ci_gate.py", path])
         complete = ci.hosted_pr_selection(["scripts/ci_gate.py", path], full=True)
         shards = {name for name in ci.PR_FALLBACK_LINT_GROUPS if name.startswith("lint-production-")}
-        if (changed.lint_sources != (path,) or "lint-changed" not in changed.gates or not shards.isdisjoint(changed.gates)
-                or not shards.issubset(complete.gates) or "lint-changed" in complete.gates or complete.lint_sources):
+        if (changed.lint_sources != (path,) or "lint-changed-fast" not in changed.gates or not shards.isdisjoint(changed.gates)
+                or not shards.issubset(complete.gates) or "lint-changed-fast" in complete.gates or complete.lint_sources):
             failures.append("explicit full and known production inputs must each run a single production lint selection")
+    failures.extend(hosted_quality_contract_failures(ci))
     for revisions, expected_paths, complete, review in (
         (([".github/workflows/ouro-pr.yml"], [".github/workflows/ouro-pr.yml"]), [".github/workflows/ouro-pr.yml"], False, False),
         ((["site/src/a.ts"], ["site/package.json"]), ["site/src/a.ts"], False, True),
@@ -211,4 +219,55 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         except ValueError:
             continue
         failures.append("invalid gate or fixture ownership passed plan validation")
+    return failures
+
+
+def hosted_quality_contract_failures(ci) -> list[str]:
+    from ci_plan import SCOPED_PR_GATES
+
+    failures = []
+    production = {name for name in ci.PR_FALLBACK_LINT_GROUPS if name.startswith("lint-production-")}
+    extended = {"analyze-precision", "compiler-scale", "compiler-depth", *ci.PR_FALLBACK_LINT_GROUPS}
+    fast = {"lint-changed-fast", "compiler-depth-contracts"}
+    strict = {"lint-semantic-contracts", "analyze-precision-affected"}
+    for paths, expected, families, cores in (
+        (["tools/pkg/model.ouro"], fast, (), ()),
+        (["tools/analyze/errors.ouro"], fast | strict, ("errors",), ()),
+        (["tests/analyze/precision/imports.ouro"], {"compiler-depth-contracts", *strict}, ("all",), ("imports",)),
+        (["tools/doc/model.ouro"], fast | {"lint-semantic-contracts"}, (), ()),
+        (["quality/clippy_grade_rules.json"], {"compiler-depth-contracts", "lint-clippy"}, (), ()),
+        (["README.md"], set(), (), ()),
+    ):
+        selected = ci.hosted_pr_selection(paths)
+        with patch.object(ci, "compiler_input_key", return_value="a" * 64):
+            plan, outputs = ci.hosted_plan(selected, "1" * 40, "2" * 40, pr_head="3" * 40, dependency_review=False)
+        if (set(selected.gates).intersection(SCOPED_PR_GATES | extended) != expected or selected.analyzer_families != families
+                or selected.analyzer_cores != cores or plan["analyzer_families"] != list(families) or plan["analyzer_cores"] != list(cores)):
+            failures.append(f"incorrect production lint, analyzer or compiler scope for {paths}")
+        planned = {name: argv for job in plan["jobs"].values() for name, argv in job.get("planned_commands", {}).items()}
+        if planned.keys() != expected.intersection(SCOPED_PR_GATES):
+            failures.append(f"missing active PR commands for {paths}")
+        if "lint-changed-fast" in expected and planned.get("lint-changed-fast") != [
+            "sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--family", "style", "--", *paths,
+        ]:
+            failures.append(f"fast production lint changed its families or sources for {paths}")
+        if "analyze-precision-affected" in expected:
+            if planned.get("analyze-precision-affected") != ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts",
+                                                            *(f"--family={family}" for family in families), *(f"--core={core}" for core in cores)]:
+                failures.append(f"affected precision changed its CLI for {paths}")
+            printed = StringIO()
+            with redirect_stdout(printed):
+                status = ci.main(["--profile", "pr", "--group", "analyzer", "--hosted-plan", "--changed-paths-json",
+                                  json.dumps(paths), "--selection-key", outputs["selection_key"], "--list"])
+            if status or printed.getvalue().split()[2:] != planned["analyze-precision-affected"]:
+                failures.append(f"hosted analyzer worker differs from the plan for {paths}")
+    for paths in (["new-feature/unknown"], ["tools/removed-module.ouro", "tools/pkg/model.ouro"]):
+        selected = ci.hosted_pr_selection(paths)
+        if (not selected.complete or not extended <= set(selected.gates)
+                or not SCOPED_PR_GATES.isdisjoint(selected.gates) or selected.lint_sources):
+            failures.append(f"unclassified or removed source narrowed the full fallback for {paths}")
+    with patch("frontend_regen.collect_units_many", side_effect=ValueError("broken import")):
+        selected = ci.hosted_pr_selection(["compiler/ast.ouro"])
+    if not selected.complete or not production <= set(selected.gates):
+        failures.append("an unreadable dependency graph narrowed the full fallback")
     return failures

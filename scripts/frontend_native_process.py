@@ -21,7 +21,7 @@ import sys
 import time
 
 from frontend_regen import ImportBytesParser, SourceBytesReader, capture_unit_inputs
-from repo_support import sha256_file, write_json_atomic
+from repo_support import require, sha256_file, write_json_atomic
 from selfhost_module_cache import cached_import_parser
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,11 +84,6 @@ MODES = ("basic", "stdin", "reuse", "deferred", "timeout", "stdout-cap", "stderr
 IMPORTS = {API: ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
            CAPTURE: ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
            DENIED: ("kernel32.dll",)}
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def rejection_entry(name):

@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
 def configure_native_stack() -> None:
     """Match OuroSmith's native stack reserve without raising the hard cap.
 

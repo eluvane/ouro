@@ -46,17 +46,21 @@ def fixture_plan(root: Path) -> dict[str, list[str]]:
             for index in range(1, COMPILER_SHARDS + 1)}
 
 
-def balanced_fixture_order(inventory: Sequence[str], costs: dict[str, int],
-                           dependencies: dict[str, set[str]]) -> list[str]:
+def _balanced_fixture_shards(inventory: Sequence[str], costs: dict[str, int],
+                             dependencies: dict[str, set[str]], shard_count: int) -> list[list[str]]:
     from ci_gate import compiler_shard_entries
 
-    compiler_shard_entries(inventory, COMPILER_SHARDS)
-    regular, isolated = inventory[:-1], inventory[-1]
-    if (len(regular) < COMPILER_SHARDS - 1 or len(inventory) != len(set(inventory))
+    isolated = compiler_shard_entries(inventory, COMPILER_SHARDS)
+    regular = inventory[:-1]
+    regular_count = shard_count - 1
+    if (not 1 <= regular_count <= len(regular) or len(inventory) != len(set(inventory))
             or set(inventory) != costs.keys() or set(inventory) != dependencies.keys()
             or any(type(cost) is not int or cost <= 0 for cost in costs.values())):
         raise ValueError("fixture costs must cover each current compiler fixture exactly once")
-    previous = [compiler_shard_entries(inventory, index) for index in range(1, COMPILER_SHARDS)]
+    if shard_count == COMPILER_SHARDS:
+        previous = [compiler_shard_entries(inventory, index) for index in range(1, COMPILER_SHARDS)]
+    else:
+        previous = [list(regular[index::regular_count]) for index in range(regular_count)]
     capacities = [len(shard) for shard in previous]
     shards: list[list[str]] = [[] for _ in capacities]
     loads = [0] * len(shards)
@@ -72,9 +76,15 @@ def balanced_fixture_order(inventory: Sequence[str], costs: dict[str, int],
     previous_loads = [sum(costs[path] for path in shard) for shard in previous]
     previous_imports = sum(len(set().union(*(dependencies[path] for path in shard))) for shard in previous)
     if (sorted(loads, reverse=True), sum(map(len, shared))) >= (sorted(previous_loads, reverse=True), previous_imports):
-        return list(inventory)
+        return [*previous, isolated]
+    return [*shards, isolated]
+
+
+def balanced_fixture_order(inventory: Sequence[str], costs: dict[str, int],
+                           dependencies: dict[str, set[str]]) -> list[str]:
+    *regular, isolated = _balanced_fixture_shards(inventory, costs, dependencies, COMPILER_SHARDS)
     # The native selector takes every fifteenth regular row from the committed inventory.
-    return [shard[slot] for slot in range(max(capacities)) for shard in shards if slot < len(shard)] + [isolated]
+    return [shard[slot] for slot in range(max(map(len, regular))) for shard in regular if slot < len(shard)] + isolated
 
 
 def _timing_candidates(out: Path) -> Iterator[tuple[int, str, Path]]:
@@ -120,8 +130,8 @@ def _fixture_costs(shard: dict, expected: list[str], path: Path) -> dict[str, in
     return costs
 
 
-def rebalance_from_reports(root: Path, paths: Sequence[Path], *, update_inventory: bool) -> dict[str, list[str]]:
-    from ci_gate import compiler_fixture_rows, compiler_shard_entries
+def _measured_fixtures(root: Path, paths: Sequence[Path]) -> tuple[list[str], dict[str, int], dict[str, set[str]]]:
+    from ci_gate import compiler_fixture_rows
     from ci_results import checked_commit
     from selfhost_module_cache import quoted_import_targets
 
@@ -167,6 +177,31 @@ def rebalance_from_reports(root: Path, paths: Sequence[Path], *, update_inventor
         raise ValueError(f"missing compiler shard reports: {', '.join(sorted(remaining))}")
     dependencies = {entry: set(quoted_import_targets((root / entry).read_text(encoding="utf-8"), entry))
                     for entry in inventory}
+    return inventory, costs, dependencies
+
+
+def compare_shard_counts(root: Path, paths: Sequence[Path]) -> dict:
+    from ci_gate import compiler_shard_entries
+
+    inventory, costs, dependencies = _measured_fixtures(root, paths)
+
+    def layout(shards: list[list[str]]) -> dict:
+        groups = [{"fixture_ids": entries, "fixture_work_ns": sum(costs[entry] for entry in entries)}
+                  for entries in shards]
+        return {"shard_count": len(shards), "max_shard_fixture_work_ns": max(group["fixture_work_ns"] for group in groups),
+                "shards": groups}
+
+    registered = [compiler_shard_entries(inventory, index) for index in range(1, COMPILER_SHARDS + 1)]
+    return {"kind": "ouro.compiler-shard-work-model.v1", "fixture_count": len(inventory),
+            "total_fixture_work_ns": sum(costs.values()), "registered": layout(registered),
+            "balanced": [layout(_balanced_fixture_shards(inventory, costs, dependencies, count))
+                         for count in (8, 12, COMPILER_SHARDS)]}
+
+
+def rebalance_from_reports(root: Path, paths: Sequence[Path], *, update_inventory: bool) -> dict[str, list[str]]:
+    from ci_gate import compiler_shard_entries
+
+    inventory, costs, dependencies = _measured_fixtures(root, paths)
     ordered = balanced_fixture_order(inventory, costs, dependencies)
     if update_inventory:
         catalog = root / "tools/test/suites.ouro"
@@ -594,6 +629,8 @@ def main() -> int:
     modes.add_argument("--fixture-plan", action="store_true", help="print the repository's fixed fixture assignment")
     modes.add_argument("--balance-reports", type=Path, nargs="+", metavar="REPORT",
                        help="balance from a full local shards.json or all sixteen hosted shard.json reports")
+    modes.add_argument("--compare-shards", type=Path, nargs="+", metavar="REPORT",
+                       help="compare measured fixture work for 8, 12 and 16 shards using the same reports")
     parser.add_argument("--update-inventory", action="store_true",
                         help="write the balanced order to the native fixture inventory")
     parser.add_argument("--out", type=Path)
@@ -613,8 +650,12 @@ def main() -> int:
         parser.error("--prewarm-shard cannot be combined with --verify-with, --native, --suite-probe-failure, or --jobs")
     try:
         if args.runner is None:
-            plan = (rebalance_from_reports(ROOT, args.balance_reports, update_inventory=args.update_inventory)
-                    if args.balance_reports else fixture_plan(ROOT))
+            if args.compare_shards:
+                plan = compare_shard_counts(ROOT, args.compare_shards)
+            elif args.balance_reports:
+                plan = rebalance_from_reports(ROOT, args.balance_reports, update_inventory=args.update_inventory)
+            else:
+                plan = fixture_plan(ROOT)
             print(json.dumps(plan, indent=2))
             return 0
         requested = DEFAULT_JOBS

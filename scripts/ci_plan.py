@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 from repo_support import hash_json, sha256_file
@@ -11,6 +12,29 @@ from repo_support import hash_json, sha256_file
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
+
+
+SCOPED_PR_GATES = frozenset({
+    "lint-changed-fast", "lint-semantic-contracts", "analyze-precision-affected",
+    "compiler-depth-contracts",
+})
+
+
+def planned_command(command: Sequence[str]) -> list[str]:
+    return ["python" if command[0] == sys.executable else command[0], *command[1:]]
+
+
+def scoped_commands(gate_ids: Iterable[str], lint_sources: Sequence[str], analyzer_families: Sequence[str],
+                    analyzer_cores: Sequence[str] = ()) -> dict[str, list[str]]:
+    commands = {
+        "lint-changed-fast": ["sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--family", "style", "--", *lint_sources],
+        "lint-semantic-contracts": ["sh", "scripts/lint_suite.sh", "--phase=contracts"],
+        "analyze-precision-affected": ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts",
+                                       *(f"--family={family}" for family in analyzer_families), *(f"--core={core}" for core in analyzer_cores)],
+        "compiler-depth-contracts": ["python", "scripts/kernel_scale.py", "--profile", "depth", "--scope", "contracts",
+                                     "--out", "_build/kernel_scale/depth-contracts"],
+    }
+    return {name: commands[name] for name in gate_ids if name in SCOPED_PR_GATES}
 
 
 def json_object(text: str) -> dict:

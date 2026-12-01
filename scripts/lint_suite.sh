@@ -49,7 +49,7 @@ fi
 . "$ROOT/scripts/quality_timing.sh"
 quality_shadow_report=
 case "$phase:${OURO_CI_GATE_NAME:-lint-clippy}" in
-all:lint-clippy|clippy:lint-clippy|contracts:lint-clippy)
+all:lint-clippy|clippy:lint-clippy|contracts:lint-clippy|contracts:lint-semantic-contracts)
 	quality_shadow_init lint "$phase"
 	;;
 esac
@@ -76,7 +76,7 @@ setup|worker)
 esac
 
 if [ "$phase" = all ] || [ "$phase" = fixtures ]; then
-	"$PYTHON" "$ROOT/scripts/quality_shadow_test.py"
+	"$PYTHON" "$ROOT/scripts/quality_shadow_test.py" QualityShadowTests
 	"$PYTHON" "$ROOT/scripts/tool_preparation_suite.py"
 	"$PYTHON" "$ROOT/scripts/bench_suite.py" --quality-selftest
 	"$PYTHON" "$ROOT/tests/clippy_semantic/session_protocol.py" --selftest
@@ -523,31 +523,40 @@ quality_timing_finish lint run "production-${shard:-all}" "$production_status" "
 fi
 
 if [ "$phase" = all ] || [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
-	for fixture in distinct ambiguous; do
-		source_path="tests/clippy_semantic/lsp_declarations/$fixture.ouro"
-		result="$out/lsp-declarations-$fixture"
+	check_semantic_fixture() {
+		fixture=$1
+		source_path="tests/clippy_semantic/$2.ouro"
+		diagnostic=${3:-}
+		detail=${4:-}
+		result="$out/$fixture"
 		started=$(quality_clock_ms)
 		status=0
 		"$PYTHON" "$ROOT/scripts/clippy_grade_firewall.py" --profile strict --lint-companion \
 			--scope "$source_path" >"$result.out" 2>"$result.err" || status=$?
-		quality_timing_finish lint run "lsp-declarations-$fixture" "$status" "$started"
-		if [ "$fixture" = distinct ]; then
+		quality_timing_finish lint run "$fixture" "$status" "$started"
+		if [ -z "$diagnostic" ]; then
 			if [ "$status" -eq 0 ] && [ ! -s "$result.out" ] && [ ! -s "$result.err" ]; then
-				quality_shadow_observe "lsp-declarations-$fixture" passed "$status"
-				continue
+				quality_shadow_observe "$fixture" passed "$status"
+				return
 			fi
 		elif [ "$status" -eq 1 ] && [ ! -s "$result.err" ] &&
 			[ "$(grep -Ec ': [a-z]+\[OURO-' "$result.out")" -eq 1 ] &&
-			grep -F "$source_path:1:1: fatal[OURO-CLIPPY-FRONTEND-001]" "$result.out" |
-			grep -F 'ambiguous or unsorted semantic declarations' >/dev/null; then
-			quality_shadow_observe "lsp-declarations-$fixture" passed "$status"
-			continue
+			grep -F "$source_path:" "$result.out" | grep -F "$diagnostic" | grep -F "$detail" >/dev/null; then
+			quality_shadow_observe "$fixture" passed "$status"
+			return
 		fi
-		quality_shadow_observe "lsp-declarations-$fixture" failed "$status"
+		quality_shadow_observe "$fixture" failed "$status"
 		cat "$result.out" "$result.err" >&2
-		echo "LINT_SUITE: FAIL LSP declaration fixture $source_path exit=$status" >&2
+		echo "LINT_SUITE: FAIL semantic fixture $source_path exit=$status" >&2
 		exit 1
-	done
+	}
+	check_semantic_fixture lsp-declarations-distinct lsp_declarations/distinct
+	check_semantic_fixture lsp-declarations-ambiguous lsp_declarations/ambiguous \
+		':1:1: fatal[OURO-CLIPPY-FRONTEND-001]' 'ambiguous or unsorted semantic declarations'
+	check_semantic_fixture pure-parse-match fixtures/pure-parse-match
+	check_semantic_fixture pure-parse-nat-discard fixtures/pure-parse-nat-discard ': deny[OURO-CLIPPY-ERROR-004]'
+	check_semantic_fixture unresolved-callee fixtures/unresolved-callee \
+		':1:1: fatal[OURO-CLIPPY-FRONTEND-001]' 'unresolved executable declaration: no_such_function'
 fi
 
 if [ "$phase" = all ] || [ "$phase" = clippy ]; then

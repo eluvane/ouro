@@ -77,6 +77,69 @@ class TimingReportTest(unittest.TestCase):
         result = timing.github_timing(self.run, self.pages, self.plan)
         self.assertEqual(result["critical_path"]["job_ids"], [10, 12, 13])
 
+    def comparison_run(self, run_id, finish, cache, attempt=1, *, event="workflow_dispatch", gate_report=None):
+        run = {**self.run, "id": run_id, "run_attempt": attempt, "repository": {"id": 80}, "workflow_id": 12,
+               "event": event, "conclusion": "success"}
+        jobs = [{**job, "run_id": run_id, "run_attempt": attempt, "conclusion": "success"} for job in self.rows]
+        jobs[-1]["completed_at"] = at(finish)
+        result = timing.github_timing(run, {"total_count": len(jobs), "jobs": jobs}, gate_report=gate_report)
+        result["supplied_labels"] = {"change_class": "compiler", "cache_state": cache}
+        return result
+
+    def test_comparison_uses_whole_attempts_and_reports_signed_deltas(self):
+        before = self.comparison_run(20, 43, "cold")
+        after = self.comparison_run(21, 42, "warm")
+        comparison = timing.compare_runs(before, after)
+        self.assertEqual((comparison["before"]["run_id"], comparison["after"]["cache_state"]), (20, "warm"))
+        self.assertEqual(comparison["after_minus_before"], {"wall_s": -1, "admission_s": 0, "runner_minutes": -0.016667})
+        retry = timing.compare_runs(before, self.comparison_run(20, 42, "warm", attempt=2))
+        self.assertEqual(retry["after_minus_before"], {"wall_s": None, "admission_s": None, "runner_minutes": -0.016667})
+        self.assertTrue(retry["diagnostics"])
+
+    def test_comparison_checks_workflow_outcome_class_and_cache_context(self):
+        before = self.comparison_run(20, 43, "cold")
+        after = self.comparison_run(21, 42, "warm")
+        for field, value, reason in (("workflow_id", 13, "workflow_id"), ("event", "push", "event"),
+                                     ("conclusion", "failure", "conclusion"), ("head_sha", "b" * 40, "cross-cache"),
+                                     ("total_count", 8, "complete job inventories"), ("run_id", 20, "distinct")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
+                timing.compare_runs(before, {**after, field: value})
+        with self.assertRaisesRegex(ValueError, "change_class"):
+            timing.compare_runs(before, {**after, "supplied_labels": {"change_class": "docs", "cache_state": "warm"}})
+        with self.assertRaisesRegex(ValueError, "known cache state"):
+            timing.compare_runs(before, {**after, "supplied_labels": {"change_class": "compiler", "cache_state": "unknown"}})
+        after["jobs"][0]["name"] = "Other job"
+        with self.assertRaisesRegex(ValueError, "cross-cache"):
+            timing.compare_runs(before, after)
+        after["supplied_labels"]["cache_state"] = "cold"
+        self.assertIn("job names or outcomes differ", timing.compare_runs(before, after)["diagnostics"][0])
+
+    def test_pr_cache_comparison_requires_the_tested_merge_and_plan_from_each_attempt(self):
+        source = self.identity["head_sha"]
+        merge = "b" * 40
+        gate = {"kind": "ouro.ci-gate-report.v1", "job_id": "fast-host", "tested_sha": merge, "plan_digest": "d" * 64,
+                "build_identity": {"run_id": "20", "run_attempt": "1", "compiler_sha256": None}}
+        other_gate = {**gate, "build_identity": {**gate["build_identity"], "run_id": "21"}}
+        before = self.comparison_run(20, 43, "cold", event="pull_request", gate_report=gate)
+        after = self.comparison_run(21, 42, "warm", event="pull_request", gate_report=other_gate)
+        result = timing.compare_runs(before, after)
+        self.assertEqual((result["before"]["head_sha"], result["before"]["tested_sha"], result["after_minus_before"]["wall_s"]), (source, merge, -1))
+        missing = {**after, "gate_report_identity": None, "tested_sha": merge}
+        with self.assertRaisesRegex(ValueError, "requires --gate-report"):
+            timing.compare_runs(before, missing)
+        for field, value, reason in (("tested_sha", "c" * 40, "tested checkout SHAs"), ("plan_digest", "e" * 64, "plan digests")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
+                timing.compare_runs(before, {**after, "gate_report_identity": {**other_gate, field: value}})
+        same_cache = {**after, "supplied_labels": before["supplied_labels"], "gate_report_identity": {**other_gate, "tested_sha": "c" * 40}}
+        self.assertIn("The tested checkout SHAs differ.", timing.compare_runs(before, same_cache)["diagnostics"])
+        self.assertIsNone(timing.compare_runs(before, {**same_cache, "gate_report_identity": None})["after"]["tested_sha"])
+        with self.assertRaisesRegex(ValueError, "build_identity differs"):
+            timing.compare_runs(before, {**after, "gate_report_identity": gate})
+        for bad, reason in ((gate, "build_identity differs"), ({**other_gate, "plan_digest": None}, "plan_digest"),
+                            ({**other_gate, "build_identity": {"run_id": "21", "run_attempt": "2"}}, "build_identity differs")):
+            with self.subTest(gate=bad), self.assertRaisesRegex(ValueError, reason):
+                self.comparison_run(21, 42, "warm", event="pull_request", gate_report=bad)
+
     def test_skipped_and_cancelled_jobs_preserve_their_observed_outcome(self):
         page = {"total_count": 1, "jobs": [{**self.rows[0], "conclusion": "skipped", "started_at": None}]}
         skipped = timing.github_timing(self.run, page)
@@ -126,8 +189,13 @@ class TimingReportTest(unittest.TestCase):
                              phase("p1", (6, 15), (10, 20)), phase("p2", (21, 27))]}
         result = timing.bootstrap_timing(report)
         self.assertEqual((result["observed_prefix_span_s"], result["observed_current_span_s"], result["elapsed_s"]), (4, 21, 28))
+        self.assertEqual(result["exclusive_phases_s"], {"historical_stage_window": 4, "current_stage_window": 21, "unattributed_bootstrap": 3})
         self.assertIsNone(result["phases"][0]["span_s"])
         self.assertEqual(result["phases"][2]["span_s"], 14)
+        report["phases"][-1]["discarded_commands"] = [{"started_s": 25, "finished_s": 28}]
+        self.assertEqual(timing.bootstrap_timing(report)["exclusive_phases_s"]["current_stage_window"], 22)
+        with self.assertRaisesRegex(ValueError, "windows overlap"):
+            timing.bootstrap_timing({**report, "phases": [phase("bridge", (1, 8)), phase("p1", (7, 9))]})
         report["phases"][2]["commands"][0]["finished_s"] = None
         self.assertIsNone(timing.bootstrap_timing(report)["observed_current_span_s"])
 
@@ -141,6 +209,20 @@ class TimingReportTest(unittest.TestCase):
         self.assertEqual((result["historical"]["restored_bytes"], result["historical"]["verification_s"]), (100, 2))
         self.assertIsNone(result["outer_cache_hit"])
         self.assertIsNone(result["historical"]["stage_span_s"])
+
+    def test_compiler_phases_partition_observed_wall_time_on_build_and_cache_hit(self):
+        report = {"kind": "ouro.compiler-build-timing.v1", "elapsed_s": 30, "build_s": 25,
+                  "current": {"verification_s": 4, "stage_span_s": 12}, "historical": {"verification_s": 1, "stage_span_s": 8}}
+        self.assertEqual(timing.bootstrap_timing(report)["exclusive_phases_s"],
+                         {"current_verification": 4, "historical_verification": 1, "historical_stage_window": 8,
+                          "current_stage_window": 12, "unattributed_bootstrap": 4, "unattributed_outside_bootstrap": 1})
+        report.update(elapsed_s=5, build_s=0, current={"cache": "hit", "verification_s": 4, "stage_span_s": 0},
+                      historical={"cache": "not_checked", "verification_s": 0, "stage_span_s": None})
+        phases = timing.bootstrap_timing(report)["exclusive_phases_s"]
+        self.assertEqual((phases["historical_stage_window"], phases["unattributed_bootstrap"], phases["unattributed_outside_bootstrap"]), (None, 0, 1))
+        self.assertIsNone(timing.bootstrap_timing({**report, "build_s": None})["exclusive_phases_s"])
+        with self.assertRaisesRegex(ValueError, "exceed their containing"):
+            timing.bootstrap_timing({**report, "elapsed_s": 3})
 
 
 if __name__ == "__main__":

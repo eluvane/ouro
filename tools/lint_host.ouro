@@ -564,15 +564,24 @@ def keep_body_warn (ty_used : List Nat) (w : Warning) : Bool :=
     if let WUnused n := w then notb (elem Nat eqNat n ty_used)
     else True;
 
+private def lint_filter_body_warnings (type_ast : Ast) : List Warning -> List Warning :=
+  fix walk (warnings : List Warning) : List Warning :=
+    match warnings with
+    | Nil => wnil
+    | Cons warning rest =>
+        if let WUnused _ := warning then
+          filter Warning (keep_body_warn (used_pi_ids type_ast)) warnings
+        else wcons warning (walk rest)
+    end;
+
 def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat)
     (d : Decl) : List Warning :=
     match d with
     | DDef _ ty body _ _ =>
         let type_ast : Ast := adapt ty in
-        let ty_used : List Nat := used_pi_ids type_ast in
         append Warning
           (filter(Warning, keep_type_warn st, lintCtx type_ast scope ctx False))
-          (filter(Warning, keep_body_warn ty_used, lint_one scope ctx body))
+          (lint_filter_body_warnings type_ast (lint_one scope ctx body))
     | DAxiom _ ty => lint_one scope ctx ty
     | DInductive n ps ty cs _ =>
         let pctx : List Nat :=

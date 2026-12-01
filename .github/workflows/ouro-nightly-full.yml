@@ -25,7 +25,7 @@ on:
         description: Validation or a focused diagnostic
         type: choice
         default: validate
-        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api]
+        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api, bootstrap-workers]
       profile:
         description: Gate registry for validation
         type: choice
@@ -116,7 +116,7 @@ jobs:
   host-compiler:
     name: Host compiler (${{ matrix.os }})
     needs: groups
-    if: ${{ needs.groups.outputs.task != 'api' && !inputs.independent_bootstrap }}
+    if: ${{ needs.groups.outputs.groups != '[]' && !inputs.independent_bootstrap }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -261,7 +261,7 @@ jobs:
     name: ${{ needs.groups.outputs.profile }} (${{ matrix.group }}, ${{ matrix.os }})
     needs: [groups, host-compiler, manifest]
     if: >-
-      ${{ !cancelled() && needs.groups.result == 'success' && needs.groups.outputs.task != 'api' &&
+      ${{ !cancelled() && needs.groups.result == 'success' && needs.groups.outputs.groups != '[]' &&
       (needs.host-compiler.result == 'success' || (inputs.independent_bootstrap && needs.host-compiler.result == 'skipped')) &&
       (needs.manifest.result == 'success' || (needs.groups.outputs.full == 'false' && needs.manifest.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
@@ -399,6 +399,7 @@ jobs:
 
       - name: Upload reports
         if: always()
+        id: reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: full-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-${{ runner.os }}-${{ github.run_attempt }}
@@ -415,6 +416,67 @@ jobs:
             _build/**/*.sarif
             _build/**/*.md
             _build/**/gate.log
+
+      - name: Report failed validation gates
+        if: ${{ failure() }}
+        env:
+          CHECK_GROUP: ${{ matrix.group }}
+          REPORT_ARTIFACT: ${{ steps.reports.outputs.artifact-url }}
+        run: python scripts/ci_full_health.py incident --report _build/ci/full-group/ci-summary.json
+
+  bootstrap-workers:
+    name: Cold bootstrap (${{ matrix.workers }} workers)
+    needs: groups
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && needs.groups.outputs.task == 'bootstrap-workers' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [2, 4]
+    env:
+      OURO_JOBS: ${{ matrix.workers }}
+      OURO_CACHE: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Measure cold bootstrap
+        run: python3 scripts/ci_bootstrap_workers.py run "$OURO_JOBS"
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bootstrap-workers-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.workers }}
+          path: |
+            _build/bootstrap/sample.json
+            _build/bootstrap/build-timing.json
+            _build/bootstrap/*/report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  bootstrap-comparison:
+    name: Compare cold bootstrap workers
+    needs: bootstrap-workers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download this attempt's measurements
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bootstrap-workers-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: _build/ci
+      - name: Compare both verified builds
+        run: |
+          prefix="_build/ci/bootstrap-workers-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python3 scripts/ci_bootstrap_workers.py compare "$prefix-2" "$prefix-4"
 
   api-generation:
     name: Generate API review patch
@@ -606,6 +668,12 @@ jobs:
       tested_sha: ${{ steps.verify.outputs.tested_sha }}
       manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Require completed Full jobs
         env:
           SELECTION: ${{ needs.groups.result }}
@@ -619,12 +687,6 @@ jobs:
           test "$MANIFEST" = success
           test "$VALIDATION" = success
           test "$DOCKER" = success
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
 
       - name: Download required manifest
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -649,3 +711,9 @@ jobs:
         env:
           FULL_NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_full.py --verify
+
+      - name: Report incomplete Full
+        if: ${{ failure() || cancelled() }}
+        env:
+          FULL_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_full_health.py incident

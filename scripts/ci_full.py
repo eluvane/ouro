@@ -21,7 +21,7 @@ FULL_JOBS = ("groups", "host-compiler", "manifest", "validation", "docker-site-e
 POLICY_FILES = (
     ".github/workflows/ouro-nightly-full.yml", "scripts/ci_full.py", "scripts/ci_gate.py",
     "scripts/ci_plan.py", "scripts/ci_policy_receipt.py", "scripts/ci_results.py", "scripts/ci_windows_gcc.sh",
-    "scripts/compiler_shards.py", "scripts/test_suite.sh",
+    "scripts/compiler_shards.py", "scripts/kernel_scale.py", "scripts/test_suite.sh",
 )
 
 
@@ -29,6 +29,8 @@ def event_inputs(raw: str, event: str) -> dict:
     if event == "schedule" and raw.strip() in {"", "null"}:
         return {}
     inputs = json_object(raw)
+    if inputs.get("task") == "bootstrap-workers" and event != "workflow_dispatch":
+        raise ValueError("bootstrap-workers requires a manual dispatch")
     if event not in {"schedule", "workflow_dispatch"} and "source_sha" not in inputs:
         raise ValueError("the calling workflow must supply its source commit")
     return inputs
@@ -58,6 +60,8 @@ def selection(inputs: dict, tested_sha: str) -> dict:
             raise ValueError(f"{profile}: unknown validation family {family!r}")
         if not groups:
             raise ValueError(f"{profile}: family {family!r} selected no validation groups")
+    elif task == "bootstrap-workers" and family == "all" and platform != "windows":
+        groups, platform = [], "linux"
     elif task in {"frontend-security", "clippy-laws", "clippy-precision", "smith-kernel", "api"} and family == "all":
         groups = [] if task == "api" else [task]
     else:

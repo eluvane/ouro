@@ -3,16 +3,21 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from ci_full import FULL_JOBS, ROOT, full_manifest, verify_full
+import ci_bootstrap_workers as workers
+from ci_full import FULL_JOBS, ROOT, event_inputs, full_manifest, selection, verify_full
+import ci_gate
 import ci_policy_receipt
 from ci_results import REPORT_KIND
 from compiler_shards import fixture_plan
-from repo_support import hash_json
+import kernel_scale
+from repo_support import hash_json, sha256_file, write_json_atomic
 
 
 class FullAdmissionTests(unittest.TestCase):
@@ -34,6 +39,7 @@ class FullAdmissionTests(unittest.TestCase):
         cls.reference_needs["host-compiler"]["outputs"] = producer
         cls.reference_needs["manifest"]["outputs"] = {"digest": cls.digest}
         cls.reference_needs["docker-site-editor"]["outputs"] = {"artifact": "full-docker-site-editor-17-1"}
+        registry_commands = {registered.name: registered.cmd for registered in ci_gate.gates()}
         for job, coverage in cls.reference_plan["jobs"].items():
             if not coverage["gate_ids"]:
                 continue
@@ -44,11 +50,19 @@ class FullAdmissionTests(unittest.TestCase):
                 "build_identity": {"run_id": "17", "run_attempt": "1",
                                    "compiler_sha256": cls.reference_plan["compiler_sha256"][platform]},
                 "pass": True, "not_run": [], "informational_skips": [], "blocking_failures": [], "preparation": [],
-                "gates": [{"name": gate, "blocking": True, "status": "pass", "returncode": 0,
+                "gates": [{"name": gate, "blocking": True, "status": "pass", "returncode": 0, "command": registry_commands[gate],
                            "fixture_ids": coverage["fixture_ids"] if gate.startswith("compiler-checking-") else []}
                           for gate in coverage["gate_ids"]],
             }
             rows = {row["name"]: row for row in report["gates"]}
+            for profile in ("scale", "depth"):
+                gate = "compiler-" + profile
+                if gate in rows:
+                    python = r"C:\hosted\python.exe" if platform == "windows" else "/opt/hosted/python"
+                    report["runner_python"] = python
+                    rows[gate]["command"] = [python, "scripts/kernel_scale.py", "--profile", profile, "--out", f"_build/kernel_scale/{profile}"]
+                    rows[gate]["kernel_scale_scope"] = {"kind": kernel_scale.REPORT_KIND, "profile": profile, "scope": "full",
+                                                      "cases": [list(case) for case in kernel_scale.expected_cases(profile)], "report_sha256": "5" * 64}
             children = rows.keys() & ci_policy_receipt.PROFILES.keys()
             if "host-bound-inventory" in rows and children:
                 parent = "5" * 64
@@ -144,8 +158,145 @@ class FullAdmissionTests(unittest.TestCase):
             self.verify()
 
 
+class BootstrapWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}))
+        self.sha = "a" * 40
+        self.selected = {"fixture": "compiler inputs"}
+        self.key = hash_json(self.selected)
+        self.binary = "c" * 64
+        self.dirs = [self.root / str(n) for n in workers.WORKERS]
+        for directory, count in zip(self.dirs, workers.WORKERS, strict=True):
+            stages = ["c0", "bridge", "bridge2", "p1", "p2"]
+            phases = [{"phase": stage, "pass": True, "commands": [
+                {"label": "frontend", "status": "ok", "returncode": 0, "started_s": i, "finished_s": i + 0.9}]} for i, stage in enumerate(stages)]
+            probes = ["accept-" + Path(entry).stem for entry in workers.bootstrap.ACCEPTANCE_ROOTS]
+            phases[-1]["commands"].extend({"label": name, "status": "ok", "returncode": int(name == "behavior-bad"),
+                                          "started_s": 4.1, "finished_s": 4.8} for name in (*probes, "abi-laws", "behavior-good", "behavior-bad"))
+            chain = {"kind": workers.bootstrap.KIND, "pass": True, "changed_inputs": [], "workers": count, "requested_workers": count,
+                     "peak_allocated_workers": count, "key": self.key, "binary_sha256": self.binary, "elapsed_s": 5.0, "phases": phases,
+                     "complete_generated_c_comparison": {name: {"p1_sha256": "d" * 64, "p2_sha256": "d" * 64}
+                                                         for name in ("driver_u.c", "backend_u.c")}}
+            cold = {"cache": "miss", "reason": "cache_disabled", "source": "bootstrap", "stage_span_s": 2.0, "verification_s": 0.05}
+            timing = {"kind": "ouro.compiler-build-timing.v1", "status": "ok", "elapsed_s": 6.0 if count == 2 else 5.7, "build_s": 5.4,
+                      "outer_cache_hit": False, "current": {**cold, "input_key": self.key, "binary_sha256": self.binary}, "historical": cold}
+            write_json_atomic(directory / "chain/report.json", chain)
+            write_json_atomic(directory / "build-timing.json", timing)
+            sample = {"kind": workers.KIND, "status": "verified", "tested_sha": self.sha, "run_id": "17", "run_attempt": "3",
+                      "workers": count, "available_workers": count, "phases": stages, "input_key": self.key, "historical_key": str(count) * 64,
+                      "host": {"image": "20260101", "image_os": "ubuntu24"}, "arch": "X64", "cpu_capacity": 4, "cpu_model": "fixture CPU",
+                      "resources": {"returncode": 0, "measurement": {"proc_tree_peak_kb": 4096, "terminated_for_budget": False}},
+                      "report_sha256": sha256_file(directory / "chain/report.json"), "timing_sha256": sha256_file(directory / "build-timing.json")}
+            write_json_atomic(directory / "sample.json", sample)
+
+    def test_pair_and_manual_routing(self):
+        output = workers.compare(*self.dirs)
+        for expected in ("| 2 | 6.00 |", "| 4 | 5.70 |", "-0.30 s", self.sha):
+            self.assertIn(expected, output)
+        for platform in ("both", "linux"):
+            plan = selection({"task": "bootstrap-workers", "platform": platform}, self.sha)
+            self.assertEqual((plan["full"], plan["docker"], plan["groups"], plan["platforms"]), (False, False, [], ["ubuntu-latest"]))
+        for inputs in ({"source_sha": self.sha}, {"family": "trust"}, {"platform": "windows"}):
+            with self.subTest(inputs=inputs), self.assertRaises(ValueError):
+                selection({"task": "bootstrap-workers", **inputs}, self.sha)
+        with self.assertRaises(ValueError):
+            event_inputs('{"task":"bootstrap-workers"}', "schedule")
+
+    def test_mismatched_sha_attempt_host_workers_and_cache(self):
+        directory = self.dirs[1]
+        sample_path = directory / "sample.json"
+        sample = workers.read_result(sample_path)
+        for change in ({"tested_sha": "0" * 40}, {"run_id": "18"}, {"run_attempt": "2"}, {"workers": 2}, {"available_workers": 2},
+                       {"input_key": "0" * 64}, {"historical_key": "2" * 64}, {"cpu_capacity": 2}, {"cpu_model": "different"}, {"host": {"image": "other"}},
+                       {"report_sha256": "0" * 64}, {"timing_sha256": "0" * 64}, {"status": "incomplete"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                write_json_atomic(sample_path, {**sample, **change})
+                workers.compare(*self.dirs)
+        write_json_atomic(sample_path, sample)
+        timing_path = directory / "build-timing.json"
+        timing = workers.read_result(timing_path)
+        for changes in ({"outer_cache_hit": True}, {"status": "failed"}, {"current": {**timing["current"], "cache": "hit"}},
+                        {"historical": {**timing["historical"], "reason": "verified"}}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                write_json_atomic(timing_path, {**timing, **changes})
+                write_json_atomic(sample_path, {**sample, "timing_sha256": sha256_file(timing_path)})
+                workers.compare(*self.dirs)
+
+    def test_missing_probes_wrong_effective_counts_and_c_drift(self):
+        directory = self.dirs[1]
+        sample = workers.read_result(directory / "sample.json")
+        path = directory / "chain/report.json"
+        chain = workers.read_result(path)
+        incomplete = deepcopy(chain["phases"])
+        incomplete[-1]["commands"].pop()
+        different = {name: {"p1_sha256": "e" * 64, "p2_sha256": "e" * 64} for name in chain["complete_generated_c_comparison"]}
+        for changes in ({"peak_allocated_workers": 2}, {"workers": 2}, {"requested_workers": 2}, {"pass": False},
+                        {"phases": incomplete}, {"phases": chain["phases"][1:]}, {"complete_generated_c_comparison": different}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                write_json_atomic(path, {**chain, **changes})
+                write_json_atomic(directory / "sample.json", {**sample, "report_sha256": sha256_file(path)})
+                workers.compare(*self.dirs)
+        path.unlink()
+        with self.assertRaises(ValueError):
+            workers.compare(*self.dirs)
+
+    def test_capped_runner_fails_before_build(self):
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
+               "GITHUB_SHA": self.sha, "GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "3"}
+        with (patch.dict(os.environ, env), patch.object(workers.sys, "platform", "linux"), patch.object(workers, "ROOT", self.root),
+              patch.object(workers, "checked_commit", return_value=self.sha), patch.object(workers, "cpu_capacity", return_value=2),
+              patch.object(workers, "host_identity", return_value={"image": "20260101", "image_os": "ubuntu24"}),
+              patch.object(workers.ouro_build, "load_config", return_value=SimpleNamespace(values={"jobs": 4})),
+              patch.object(workers.bootstrap, "bootstrap_worker_plan", return_value=(2, 2, None, None)),
+              patch.object(workers, "run_measured") as build):
+            with self.assertRaisesRegex(ValueError, "requested 4 workers but this runner grants 2"):
+                workers.run(4)
+            build.assert_not_called()
+        self.assertEqual(workers.read_result(self.root / "_build/bootstrap/sample.json")["status"], "incomplete")
+
+    def test_record_uses_verified_compiler_and_current_hosted_attempt(self):
+        count = 2
+        source = self.dirs[0]
+        out = self.root / "_build/bootstrap"
+        work = out / "chain"
+        usage = workers.read_result(source / "sample.json")["resources"]
+        host = {"image": "20260101", "image_os": "ubuntu24"}
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
+               "GITHUB_SHA": self.sha, "GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "3"}
+
+        def fake_build(command, **kwargs):
+            self.assertEqual(command[1:], ["scripts/ouro_build.py", "build", "--jobs", "2", "--no-cache", "--bootstrap-report", str(out / "build-timing.json")])
+            self.assertEqual((kwargs["cwd"], kwargs["budget_kb"]), (self.root, None))
+            write_json_atomic(work / "report.json", workers.read_result(source / "chain/report.json"))
+            write_json_atomic(work / "inputs.json", {"roots": {"bridge2": "historical/bridge2"}})
+            write_json_atomic(out / "build-timing.json", workers.read_result(source / "build-timing.json"))
+            write_json_atomic(self.root / "_build/c/ouro1.bootstrap.json", {"work": str(work), "report_sha256": sha256_file(work / "report.json")})
+            return usage
+
+        with (patch.dict(os.environ, env), patch.object(workers.sys, "platform", "linux"), patch.object(workers, "ROOT", self.root),
+              patch.object(workers, "checked_commit", return_value=self.sha), patch.object(workers, "cpu_capacity", return_value=4),
+              patch.object(workers, "host_identity", return_value=host), patch.object(workers, "linux_cpu_model", return_value="fixture CPU"),
+              patch.object(workers.ouro_build, "load_config", return_value=SimpleNamespace(values={"jobs": count})),
+              patch.object(workers.bootstrap, "bootstrap_worker_plan", return_value=(count, count, None, None)),
+              patch.object(workers.bootstrap, "current_inputs", return_value=self.selected),
+              patch.object(workers.bootstrap, "historical_key", return_value="2" * 64) as key,
+              patch.object(workers.bootstrap, "installed_current", return_value=True) as verified,
+              patch.object(workers, "run_measured", side_effect=fake_build)):
+            workers.run(count)
+            self.assertIn("-0.30 s", workers.compare(out, self.dirs[1]))
+            key.assert_called_once_with(self.selected, count, host=host)
+            for other in ({"GITHUB_RUN_ID": "18"}, {"GITHUB_RUN_ATTEMPT": "4"}):
+                with patch.dict(os.environ, other), self.assertRaisesRegex(ValueError, "this checkout and run attempt"):
+                    workers.compare(out, self.dirs[1])
+            verified.return_value = False
+            with self.assertRaisesRegex(ValueError, "failed verification"):
+                workers.run(count)
+            self.assertEqual(workers.read_result(out / "sample.json")["status"], "incomplete")
+
+
 def evidence_tests() -> None:
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(FullAdmissionTests)
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (FullAdmissionTests, BootstrapWorkerTests))
     if not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful():
         raise ValueError("Full admission self-tests failed")
 

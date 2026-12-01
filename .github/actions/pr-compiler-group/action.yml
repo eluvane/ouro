@@ -117,6 +117,7 @@ runs:
       run: python3 scripts/ouro_build.py build --verbosity quiet
 
     - name: Run checks
+      id: checks
       env:
         CHANGED_PATHS: ${{ inputs.changed-paths }}
         SELECTION_KEY: ${{ inputs.selection-key }}
@@ -125,7 +126,12 @@ runs:
         OURO_CI_PLAN_DIGEST: ${{ inputs.plan-digest }}
         OURO_CI_RESULT_JOB: ${{ fromJSON(inputs.row).group }}
         OURO_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
-        OURO_CI_SHADOW_REPORT: ${{ (contains(fromJSON(inputs.row).gates, 'analyze-precision') || contains(fromJSON(inputs.row).gates, 'lint-clippy')) && format('{0}/_build/ci/shadow-{1}/contracts-shadow.json', github.workspace, fromJSON(inputs.row).group) || '' }}
+        OURO_CI_SHADOW_REPORT: >-
+          ${{ (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
+               contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
+               contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
+               contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts')) &&
+              format('{0}/_build/ci/shadow-{1}/contracts-shadow.json', github.workspace, fromJSON(inputs.row).group) || '' }}
       shell: bash
       run: |
         selection_options=()
@@ -144,12 +150,16 @@ runs:
         retention-days: 30
 
     - name: Upload observed quality contracts
-      if: ${{ always() && (contains(fromJSON(inputs.row).gates, 'analyze-precision') || contains(fromJSON(inputs.row).gates, 'lint-clippy')) }}
+      if: >-
+        ${{ always() && (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
+                        contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
+                        contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
+                        contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts')) }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: ci-shadow-${{ github.run_attempt }}-${{ fromJSON(inputs.row).group }}
         path: _build/ci/shadow-${{ fromJSON(inputs.row).group }}/contracts-shadow.json
-        if-no-files-found: warn
+        if-no-files-found: ${{ steps.checks.outcome == 'success' && 'error' || 'warn' }}
         retention-days: 30
 
     - name: Save cache
@@ -177,3 +187,4 @@ runs:
           _build/**/*.sarif
           _build/**/*.md
           _build/**/gate.log
+          !_build/ci/shadow-*/contracts-shadow.json

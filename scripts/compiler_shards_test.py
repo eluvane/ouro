@@ -79,9 +79,38 @@ class CompilerShardTests(unittest.TestCase):
             with patch("ci_results.checked_commit") as revision:
                 candidate = balance(root, reports, update_inventory=False)
                 self.assertEqual(candidate, balance(root, list(reversed(reports)), update_inventory=False))
+                with (patch.object(compiler_shards, "ROOT", root),
+                      patch.object(sys, "argv", ["compiler_shards.py", "--compare-shards", *map(str, reports)]),
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(compiler_shards.main(), 0)
+                    modeled = json.loads(output.getvalue())
+                registered = modeled["registered"]
+                self.assertEqual([group["fixture_ids"] for group in registered["shards"]], list(original.values()))
+                self.assertEqual([item["shard_count"] for item in modeled["balanced"]], [8, 12, 16])
+                self.assertEqual([group["fixture_ids"] for group in modeled["balanced"][-1]["shards"]],
+                                 list(candidate.values()))
+                self.assertEqual(modeled["fixture_count"], len(rows))
+                self.assertEqual(modeled["total_fixture_work_ns"], len(heavy) * 610 + (len(rows) - len(heavy)) * 11)
+                for item in [registered, *modeled["balanced"]]:
+                    groups = item["shards"]
+                    self.assertEqual(len(groups), item["shard_count"])
+                    self.assertEqual(groups[-1]["fixture_ids"], ["tests/source_span_tests.ouro"])
+                    self.assertCountEqual([entry for group in groups for entry in group["fixture_ids"]], list(by_path))
+                    work = [sum(610 if path in heavy else 11 for path in group["fixture_ids"]) for group in groups]
+                    self.assertEqual([group["fixture_work_ns"] for group in groups], work)
+                    self.assertEqual(max(work), item["max_shard_fixture_work_ns"])
+                    self.assertEqual(sum(work), modeled["total_fixture_work_ns"])
+                with self.assertRaisesRegex(ValueError, "missing compiler shard"):
+                    compiler_shards.compare_shard_counts(root, reports[:-1])
+                with (patch.object(sys, "argv", ["compiler_shards.py", "--compare-shards", str(local),
+                                                "--update-inventory"]), contextlib.redirect_stderr(io.StringIO()),
+                      self.assertRaises(SystemExit) as denied):
+                    compiler_shards.main()
+                self.assertEqual(denied.exception.code, 2)
                 with patch.object(compiler_shards, "CheckoutSnapshot") as snapshot:
                     snapshot.return_value.content_key.return_value = "7" * 64
                     self.assertEqual(candidate, balance(root, [local], update_inventory=False))
+                    self.assertEqual(modeled, compiler_shards.compare_shard_counts(root, [local]))
                     snapshot.return_value.content_key.return_value = "8" * 64
                     with self.assertRaisesRegex(ValueError, "stale"):
                         balance(root, [local], update_inventory=True)

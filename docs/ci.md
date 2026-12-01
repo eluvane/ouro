@@ -74,8 +74,8 @@ The group names are `checks`, `checks-parity`, `checks-quality`, `analysis`, `ch
 `analyzer-lint`, `lint`,
 `tests`, `smith`, `samples-1`, `samples-2`, and `compiler-1` through
 `compiler-16`. Substitute the selected name after `--group`. The routed PR
-matrix can also select `checks-language-tools`, `lint-fixtures`, and
-`lint-clippy` as described below.
+matrix can also select `checks-language-tools`, `lint-contracts` and the
+fixture or production lint groups described below.
 
 `--group` supports PR, nightly, manual, kernel, stage-loop, docs, and kernel-extra profiles.
 `--list-groups` prints the selected profile's complete group list as JSON.
@@ -132,25 +132,34 @@ separate local checkouts. The hosted group inventory and nightly stage-to-Smith
 dependency retain their existing order.
 The runner rejects a group
 inventory that omits, duplicates, or invents a gate; its self-test also checks
-complete matrix coverage and the affected-path routing contracts. The
-`analysis` group owns memory budgets, C analysis, and LSP; `checker` owns
-hardening, scale, and depth. In PR validation, `analyzer` owns analyzer
-precision and `analyzer-lint` owns `lint-changed`. They run in separate jobs,
-each with a 120-minute limit. On a PR, `lint-changed` runs
-`ouro1 lint --deny` over the changed `.ouro` files that the complete suite's
-production sweep would select from `std/`, `compiler/`, `tools/`, and
-`samples/`. It reads the directory and file exclusions from
-`tools/lint_worker.ouro` and `tools/quality/source.ouro`; the package sample
-stays with the complete suite because it needs a vendored snapshot. Findings
-that a change causes in unchanged files are covered by Full. Without a routing
-plan, `lint-changed` is reported as skipped.
+complete matrix coverage and the affected-path routing contracts. `analysis`
+owns memory budgets, C analysis and LSP. `checker` owns hardening, scale and
+depth. With a known PR diff, `analyzer-lint` runs `lint-changed-fast` on
+changed `.ouro` files from the production inventory. For a change confined to
+`tools/analyze/errors.ouro`, CI runs these lint and precision commands.
 
-Changes to mapped semantic fixtures, grade manifests and their launchers select
-the `lint-fixtures` or `lint-clippy` group that consumes them. Shared fixtures,
-the lint driver and Clippy implementation changes select both. Each group runs its
-canonical `scripts/lint_suite.sh` phase. The same rule applies when other
-changed paths require broad validation. An unclassified semantic fixture or
-an unavailable PR diff selects both phases.
+```sh
+sh scripts/ouro1.sh lint --deny --family language --family style -- tools/analyze/errors.ouro
+sh scripts/lint_suite.sh --phase=contracts
+sh scripts/analyze_precision_suite.sh --profile=contracts --family=errors
+```
+
+Changes to analyzer rules or their inputs select blocking positive and
+negative fixtures in `analyzer` (`analyze-precision-affected`). Shared analyzer
+code or facts select `--family=all`. The gate adds the native precision suites
+whose inputs changed. For example, changes to shared analyzer code and the
+frontend helpers, host, imports and style suite roots select the following command.
+
+```sh
+sh scripts/analyze_precision_suite.sh --profile=contracts --family=all \
+  --core=frontend_helpers --core=host --core=imports --core=style
+```
+
+The `lint-semantic-contracts` gate in `lint-contracts` accepts distinct
+declaration types and rejects the ambiguous declaration with its required
+diagnostic. Changes to a lint rule or fixture also select its owning
+`lint-fixtures` or `lint-clippy` phase. `lint-clippy` covers the declaration
+pair when selected.
 
 The complete Full profile schedules `lint-fixtures`, `lint-production-1`
 through `lint-production-4`, and
@@ -186,16 +195,13 @@ complete unsharded production sweep.
 The local PR `lint` group and `sh scripts/lint_suite.sh` without arguments run
 the complete suite.
 
-For a shadow comparison of lint or analyzer precision, run
-`sh scripts/lint_suite.sh --phase=contracts` and
-`sh scripts/analyze_precision_suite.sh --profile=contracts`. The lint
-contracts include acceptance of distinct declaration types and rejection of
-an ambiguous unqualified declaration. The precision contracts exercise the
-positive and negative trust and contract diagnostics. Hosted `lint-clippy`
-and `analyze-precision` record these cases during their full runs and upload
-`contracts-shadow.json` as `ci-shadow-<attempt>-<group>`. In the gate log,
-`QUALITY_TIMING` records the suite, preparation or execution phase, case,
-exit status and elapsed milliseconds.
+Affected precision always checks positive and negative contracts and trust
+cases, a fact dump and rejection of an incomplete native unit alongside the
+selected rule families. Full runs extended precision and the repository-wide
+production lint and analyzer sweeps. Hosted lint and precision contract runs
+upload `contracts-shadow.json` as `ci-shadow-<attempt>-<group>`. The gate
+log's `QUALITY_TIMING` rows record the suite, preparation or execution phase,
+case, exit status and elapsed milliseconds.
 
 Local `ergonomics` and `imports` use one CPU slot and 3072 MiB per manifest
 batch. Invalid or missing reports fail the suite. Each batch uses its own
@@ -321,6 +327,8 @@ minimum is 3072 MiB. Child processes keep their existing limits.
 `Paths` writes `_build/ci/plan.json` and uploads it as
 `ci-plan-<run-id>-<attempt>`. The plan identifies the tested commit, selected
 jobs, gates and compiler fixtures, and records the reasons for omitted work.
+For each scoped check, its job's `planned_commands` entry contains the exact
+argument list. For `lint-changed-fast` this includes every selected production file.
 Fast groups run the CI routing self-test and selected host checks independently
 of the shared compiler. Groups in `quick-firewall` can start as soon as
 `Host compiler` is ready. For each of `test`, `collector` and `repo-gate`,
@@ -355,12 +363,12 @@ and the exact gate and fixture IDs reported for each group. A missing,
 duplicate, failed, cancelled or skipped required result blocks the aggregate.
 On a partial rerun, the verifier selects the latest available group report
 within that run and checks its attempt, plan and compiler identity.
+On a failed push to `main`, the `Kernel` summary identifies failed gates and
+their logs when matching reports are available.
 
-The recommended required check is `Kernel` from GitHub Actions. Its name is
-stable across path selections and merge groups. Changing the live branch
-ruleset requires separate maintainer approval. Keep the existing required
-check active until the replacement protects the same branches and rejects an
-incomplete run.
+The `main protection` ruleset (ID `22976202`) requires `Kernel` from GitHub
+Actions (app ID `15368`). Branches must be up to date before merging. The
+merge queue is disabled. CI also accepts `merge_group` events.
 
 Changes confined to root Markdown or ordinary Markdown under `docs/` use the
 `docs` profile. This runs workflow and project policy, API baseline drift,
@@ -369,7 +377,7 @@ Fast group checks the API baseline and the Docs job runs the other gates.
 The same profile covers the generated API index and pages matching a current standard-library
 module. The documentation suite compares their contents with the generator's
 output. Unknown API pages, the stage0 hash manifest and trust or build design
-documents keep full PR validation. CI and release documents have the additional
+documents expand PR validation. CI and release documents have the additional
 checks below. Mixed changes combine the selected checks.
 
 ```sh
@@ -382,12 +390,13 @@ python3 scripts/ci_gate.py --profile docs --out _build/ci/docs
 group, it uses the group's base and tested SHA. A push to `main` or `master`
 uses the event's `before` and tested SHA. A NUL-delimited Git diff with rename
 detection disabled includes both names of a renamed file. Missing revisions, Git errors, timeouts,
-oversized output and empty or invalid diffs select the complete pull request
-matrix plus the four production lint shards, `lint-fixtures`, and `lint-clippy`.
-An explicit `--full` also runs all four production shards. With an exact diff,
-changes to CI, bootstrap or trust inputs select the critical trust checks and
-both lint fixture phases. `lint-changed` checks the affected production files.
-When all four production shards run, they cover those files once.
+oversized output and empty or invalid diffs select the complete PR fallback.
+An unreadable dependency needed to select code contracts or an explicit
+`--full` selects the same coverage, including all four production
+lint shards, `lint-fixtures`, `lint-clippy` and extended analyzer precision.
+With an exact diff, CI, bootstrap and trust inputs can expand trust validation
+while changed production files still receive language and style lint.
+Affected analyzer and lint rules select their blocking fixtures.
 
 For a shadow comparison, use a checkout at the exact tested commit and the
 same PR base and source head for both plans. These commands produce planning
@@ -440,7 +449,7 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 
 | Changed area | Additional checks |
 | --- | --- |
-| Formatter, fixer and analyzer implementations | Formatter, fixer, analyzer precision, memory budgets, LSP and integration tests |
+| Formatter, fixer and analyzer implementations | Formatter, fixer, affected analyzer precision, memory budgets, LSP and integration tests |
 | Package manager | Package suite, user tests, memory budgets and release packaging |
 | LSP implementation | LSP protocol, memory budgets and OuroSmith |
 | Documentation generator | Documentation, memory budgets and OuroSmith. The shared document model also selects LSP. |
@@ -462,11 +471,11 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 Mapped tool implementations run the syntax and strict quality firewalls,
 structural quality and documentation examples. Each implementation also runs
 the integration suites that exercise it. Changed production Ouro sources select
-`lint-changed`. A change confined to `.shellcheckrc` selects ShellCheck,
+`lint-changed-fast` on a known diff. A change confined to `.shellcheckrc` selects ShellCheck,
 and a change confined to `quality/ruff.toml` selects Ruff.
-For unclassified inputs the planner selects the complete PR inventory and
-portable checks. Shared compiler, runtime and standard-library inputs also
-select kernel-extra.
+For unclassified paths in a known diff the planner expands trust and portable
+checks. Shared compiler, runtime and standard-library inputs also select
+kernel-extra.
 
 Edits to `README.md` in `samples/demo`, `samples/examples`, `samples/tutorial`,
 `samples/scientific`, or `samples/bioinformatics` select `docs-examples` and
@@ -582,13 +591,17 @@ revision and plan.
 ```sh
 python3 scripts/compiler_shards.py --fixture-plan
 python3 scripts/compiler_shards.py --balance-reports "$SHARDS_JSON"
+python3 scripts/compiler_shards.py --compare-shards "$SHARDS_JSON"
 ```
 
 The candidate balances measured preparation and execution time. For equal
 loads it prefers fixtures with shared imports. It retains each shard's
 capacity and the dedicated `source_spans` shard. Review the proposed
-assignment before updating the registered inventory. Incomplete timings
-cannot support a new assignment.
+assignment before updating the registered inventory. `--compare-shards` uses
+the same fixture timings for the registered layout and balanced layouts of 8,
+12 and 16 shards. Compare `max_shard_fixture_work_ns` to see the largest sum
+of fixture preparation and execution work in each layout. Queue time, runner
+setup and overlap during prewarming require separate measurements.
 
 The command uses the configured bootstrap in `OURO_C_BUILD_DIR`, runs builds
 with one worker, and writes logs under `_build/compiler_check_suite` (or
@@ -786,8 +799,12 @@ different measurement and is not reused as an executable baseline.
 `kernel_profile.py --baseline-out` records an explicitly requested baseline;
 it never updates the blocking budgets.
 
-The required `compiler-scale` and `compiler-depth` gates preserve the former
-large-input and public checked-API contracts through Ouro probes:
+For ordinary production-source changes, `checker` runs `compiler-depth-contracts`
+with `scripts/kernel_scale.py --profile depth --scope contracts`. One build
+checks all 15 depth operations at depth 2 and rejects a free de Bruijn index
+with failure code 6 and process exit 1. Changes to a probe or its compiler
+or runtime inputs select the corresponding full scale or depth gate. Each
+full command uses its executable for both small and large inputs.
 
 ```sh
 python3 scripts/kernel_scale.py --profile scale --out _build/kernel_scale/scale
@@ -800,8 +817,8 @@ run, including declaration IDs and dependency-edge coverage. Depth covers all
 rejection must be the exact typed resource outcome; a crash, timeout, or host
 memory termination cannot satisfy it. The host verifies complete ordered
 protocols, current source and producer hashes, executable receipts, and limits.
-These gates are blocking in the PR `checker` group, the nightly and manual
-`kernel` groups, and the standalone `kernel` profile. The standalone profile
+The full gates are required in nightly and manual `kernel` groups and the
+standalone `kernel` profile. The standalone profile
 runs the canonical compiler suites and the generated Core profile.
 
 ### Handwritten C host analysis
@@ -951,6 +968,13 @@ compiler keys and archive digests to the planned gates and fixtures. The
 aggregate checks each group report and the Docker source hashes. A successful
 complete run returns `tested_sha`, `manifest_sha256` and `complete=true`.
 
+At 03:17 UTC, the scheduled Release workflow independently checks Full on the
+default branch. `Scheduled Full health` reports the last completed run and
+any newer queued or running attempt. It fails if the last completed run failed
+or was cancelled, if proof for its exact SHA and attempt is missing, or if the
+verified event was scheduled over 48 hours ago. The summary links the run and
+its jobs. Each release candidate requires its own Full result.
+
 For diagnostics, select a profile (`nightly`, `manual`, `kernel` or
 `stage-loop`), a named group or lint family, and `linux`, `windows` or
 `both`. For example, `task=validate`, `profile=nightly`, `family=lint`
@@ -961,6 +985,15 @@ cold compiler per selected OS and disables Actions cache restore and save.
 Each group can reuse the verified compiler from its OS producer.
 `independent_bootstrap=true` builds a separate cold compiler in each group.
 Focused and independent runs produce diagnostic evidence.
+
+For a cold worker-count comparison, dispatch `task=bootstrap-workers` with
+`family=all` and `platform=linux` or `both`. It requests 2 and 4 workers on
+separate fresh Linux runners at the same commit, with caching disabled. The
+comparison requires both allocations and matching generated C. It reports
+build wall time, historical and P1/P2 spans, and sampled peak process-tree RSS.
+To inspect a completed pair offline, unpack `bootstrap-workers-<run-id>-<attempt>-2`
+and `bootstrap-workers-<run-id>-<attempt>-4` into `DIR_TWO` and `DIR_FOUR`, then run
+`python3 scripts/ci_bootstrap_workers.py compare "$DIR_TWO" "$DIR_FOUR"`.
 
 `Editor` validates `editors/vscode/`. Its npm manifest and lockfile also select
 the repository version and release packaging checks. `Site` validates `site/`
@@ -992,8 +1025,8 @@ The nightly and manual profiles also run `analyze-production`
 (`python3 scripts/analyze_production_suite.py`), which sweeps the production
 scopes with the structured analyzer and fails on any finding from the promoted
 `--enable-strict` family set or on a frontend rejection that
-`quality/analyze_production.json` does not list; the PR profile keeps the
-fixture-based `analyze-precision` gate.
+`quality/analyze_production.json` does not list. Both profiles also run extended
+`analyze-precision`.
 
 Validation jobs have read-only permissions. Release grants write access to
 its guarded `Publish` job. The Pages
@@ -1162,14 +1195,19 @@ profiles still prepare every required text and test tool.
 
 Use `scripts/ci_timing_report.py` to read saved evidence. Set `RUN_JSON`
 to a saved GitHub Actions run-attempt response and `JOBS_JSON` to the jobs
-response or an array of all jobs pages from that attempt. These commands
-read local files and print JSON.
+response or an array of all jobs pages from that attempt. For the cold/warm
+PR example, use the matching run and jobs responses and a downloaded group
+`ci-summary.json` from each attempt.
 
 ```sh
-python3 scripts/ci_timing_report.py --run "$RUN_JSON" --jobs "$JOBS_JSON"
+python3 scripts/ci_timing_report.py --run "$RUN_JSON" --jobs "$JOBS_JSON" \
+  --gate-report "$COLD_GATE_REPORT" --change-class compiler --cache-state cold > before.json
+python3 scripts/ci_timing_report.py --run "$WARM_RUN_JSON" --jobs "$WARM_JOBS_JSON" \
+  --gate-report "$WARM_GATE_REPORT" --change-class compiler --cache-state warm > after.json
+python3 scripts/ci_timing_report.py --compare before.json after.json
 python3 scripts/ci_timing_report.py --gate _build/ci/pr/ci-summary.json
 python3 scripts/ci_timing_report.py --bootstrap "$BOOTSTRAP_REPORT"
-python3 scripts/ci_timing_report.py --quality-log _build/ci/pr-lint-clippy/lint-clippy/gate.log
+python3 scripts/ci_timing_report.py --quality-log _build/ci/pr-lint-contracts/lint-semantic-contracts/gate.log
 ```
 
 The Actions report separates wall time, time before job creation, per-job
@@ -1178,12 +1216,19 @@ runner minutes. Add `--needs "$NEEDS_JSON"` to identify the observed critical
 path. The file identifies the same run ID, attempt and head SHA and maps
 each GitHub job ID to its prerequisite IDs. Missing timestamps, missing jobs
 or an incomplete dependency graph leave the affected measures unavailable.
-For comparisons, label a run with `--change-class` and `--cache-state`
-(`warm`, `cold`, `mixed` or `unknown`). These labels come from the caller.
-Compare equivalent inputs and outcomes. `--bootstrap` accepts a bootstrap
-report or a compiler `build-timing.json`. Phase spans can include concurrent
-commands. The quality report records `raw_rc` as `1` for the expected rejection
-of the ambiguous declaration. The gate also checks its diagnostic.
+Use two completed attempts from the same repository, workflow, event, change
+class and conclusion. Supply each attempt's observed cache state (`warm`,
+`cold` or `mixed`). To compare different cache states, both attempts must
+share the head SHA, job names and outcomes. For a PR, `--gate-report` binds
+each attempt to the tested merge SHA and plan digest, which must also match.
+`after_minus_before` gives the change in admission time, wall time and runner
+minutes. Different timing
+origins on a retry leave admission and wall deltas unavailable.
+`--bootstrap` accepts a bootstrap `report.json` or a compiler `build-timing.json`.
+Its `exclusive_phases_s` partitions elapsed time into observed stage windows,
+verification where measured, and the remaining time. The quality report
+records `raw_rc` as `1` for the expected rejection of the ambiguous declaration.
+The gate also checks its diagnostic.
 
 Use the local timing runner for small command latency work:
 

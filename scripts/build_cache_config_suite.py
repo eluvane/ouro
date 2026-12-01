@@ -5709,16 +5709,17 @@ def test_prepared_lint_host_selection(tmp: Path) -> None:
     assert options[4:6] == ["--tool", "tools/pkg/main.ouro"], options
     assert Path(options[6]).resolve() == out / "ouro-pkg" and options[7:] == ["--verify-published"], options
     wrapper = ["sh", "scripts/ouro1.sh", "lint", "--deny", "src.ouro"]
-    env["OURO_CI_GATE_NAME"] = "lint-changed"
-    for verify_status, expected_exit in ((23, 23), (0, 25)):
+    for gate, verify_status, expected_exit in (("lint-changed", 23, 23), ("lint-changed", 0, 25),
+                                                ("lint-changed-fast", 23, 23), ("lint-changed-fast", 0, 25)):
+        env["OURO_CI_GATE_NAME"] = gate
         env["VERIFY_STATUS"] = str(verify_status)
         result = subprocess.run(wrapper, cwd=repo, env=env, text=True, capture_output=True, timeout=15, check=False)
         assert result.returncode == expected_exit and "build-requested" not in result.stderr, result
-        timings = re.findall(r"^QUALITY_TIMING suite=lint-changed phase=(\w+) case=lint rc=(\d+) elapsed_ms=\d+$",
+        timings = re.findall(r"^QUALITY_TIMING suite=(\S+) phase=(\w+) case=lint rc=(\d+) elapsed_ms=\d+$",
                              result.stderr, re.MULTILINE)
-        expected_timings = [("prepare", str(verify_status))]
+        expected_timings = [(gate, "prepare", str(verify_status))]
         if verify_status == 0:
-            expected_timings.append(("run", str(expected_exit)))
+            expected_timings.append((gate, "run", str(expected_exit)))
         assert timings == expected_timings, result
         options = json.loads(verification.read_text())
         assert options[0] == "tools/lint.ouro" and Path(options[1]).resolve() == bin_dir / "ouro-lint", options
@@ -5804,10 +5805,16 @@ def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
         'if len(sys.argv) != 6 or sys.argv[1:5] != ["--profile", "strict", "--lint-companion", "--scope"]:\n'
         '    raise SystemExit(2)\n'
         'source = sys.argv[5]\n'
-        'if source == "tests/clippy_semantic/lsp_declarations/distinct.ouro":\n'
+        'if source in {"tests/clippy_semantic/lsp_declarations/distinct.ouro", "tests/clippy_semantic/fixtures/pure-parse-match.ouro"}:\n'
         '    raise SystemExit(0)\n'
         'if source == "tests/clippy_semantic/lsp_declarations/ambiguous.ouro":\n'
         '    print(source + ":1:1: fatal[OURO-CLIPPY-FRONTEND-001] ambiguous or unsorted semantic declarations")\n'
+        '    raise SystemExit(1)\n'
+        'if source == "tests/clippy_semantic/fixtures/pure-parse-nat-discard.ouro":\n'
+        '    print(source + ":4:5: deny[OURO-CLIPPY-ERROR-004] ignored pure parse result")\n'
+        '    raise SystemExit(1)\n'
+        'if source == "tests/clippy_semantic/fixtures/unresolved-callee.ouro":\n'
+        '    print(source + ":1:1: fatal[OURO-CLIPPY-FRONTEND-001] unresolved executable declaration: no_such_function")\n'
         '    raise SystemExit(1)\n'
         'raise SystemExit(2)\n', encoding="utf-8")
     directory = Path("_build/clippy-tools")
@@ -5822,6 +5829,7 @@ def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
     assert observation["status"] == "passed", observation
     assert {case: row["actual_exit_code"] for case, row in observation["cases"].items()} == {
         "lsp-declarations-distinct": 0, "lsp-declarations-ambiguous": 1,
+        "pure-parse-match": 0, "pure-parse-nat-discard": 1, "unresolved-callee": 1,
     }, observation
     assert (repo / "builds.log").read_text(encoding="utf-8").splitlines() == [
         "tools/clippy/main.ouro", (directory / "ouro-clippy-grade-firewall").as_posix(),

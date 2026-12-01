@@ -628,6 +628,35 @@ jobs:
           JOB_RESULTS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_results.py verify --plan _build/ci/plan.json --reports _build/ci/results --digest "$PLAN_DIGEST" --tested-sha "$GITHUB_SHA" --needs-env JOB_RESULTS
 
+      - name: Report main validation failure
+        if: ${{ (failure() || cancelled()) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          CHECK_GROUP: Kernel
+          PLAN_DIGEST: ${{ needs.paths.outputs.plan_digest }}
+          FULL_NEEDS: >-
+            {"paths":{"result":"${{ needs.paths.result }}"},
+             "fast-host":{"result":"${{ needs.fast-host.result }}"},
+             "dependency-review":{"result":"${{ needs.dependency-review.result }}"},
+             "host-compiler":{"result":"${{ needs.host-compiler.result }}"},
+             "prepare-test":{"result":"${{ needs.prepare-test.result }}"},
+             "prepare-collector":{"result":"${{ needs.prepare-collector.result }}"},
+             "prepare-repo-gate":{"result":"${{ needs.prepare-repo-gate.result }}"},
+             "quick-firewall":{"result":"${{ needs.quick-firewall.result }}"},
+             "prepared-validation":{"result":"${{ needs.prepared-validation.result }}"},
+             "kernel-validation":{"result":"${{ needs.kernel-validation.result }}"},
+             "docs":{"result":"${{ needs.docs.result }}"},
+             "portable-kernel-smoke":{"result":"${{ needs.portable-kernel-smoke.result }}"},
+             "windows-validation":{"result":"${{ needs.windows-validation.result }}"},
+             "editor":{"result":"${{ needs.editor.result }}"},
+             "site":{"result":"${{ needs.site.result }}"}}
+        run: |
+          if [ -f scripts/ci_full_health.py ]; then
+            python3 scripts/ci_full_health.py incident --reports _build/ci/results
+          else
+            printf 'Kernel validation failed or was interrupted for event commit %s. The incident reporter is missing from the checkout. [Run logs](%s/%s/actions/runs/%s).\n' \
+              "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   editor:
     name: Editor
     needs: paths
