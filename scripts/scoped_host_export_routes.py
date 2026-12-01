@@ -1,3 +1,21 @@
+BACKEND_EXPORT_ROUTES = (
+    ("extract_term_with", "extract_term_with", ("compiler/extract.ouro",)),
+    ("emit_global", "emit_global", ("compiler/print_c.ouro",)),
+    ("emit_fwd", "emit_fwd", ("compiler/print_c.ouro",)),
+    ("emit_export_names", "emit_export_names", ("compiler/print_c.ouro",)),
+    ("emit_export_vals", "emit_export_vals", ("compiler/print_c.ouro",)),
+    ("c_hdr", "c_hdr", ("compiler/print_c.ouro",)),
+    ("c_exp_count_open", "c_exp_count_open", ("compiler/print_c.ouro",)),
+    ("c_exp_count_sig", "c_exp_count_sig", ("compiler/print_c.ouro",)),
+    ("c_exp_count_end", "c_exp_count_end", ("compiler/print_c.ouro",)),
+    ("c_exp_name_open", "c_exp_name_open", ("compiler/print_c.ouro",)),
+    ("c_exp_sw_sig", "c_exp_sw_sig", ("compiler/print_c.ouro",)),
+    ("c_exp_name_end", "c_exp_name_end", ("compiler/print_c.ouro",)),
+    ("c_exp_val_open", "c_exp_val_open", ("compiler/print_c.ouro",)),
+    ("c_exp_val_end", "c_exp_val_end", ("compiler/print_c.ouro",)),
+)
+
+
 FLAT_HOST_EXPORT_ROUTES = (
     ("canon_path", "canon_path", ("compiler/path.ouro",)),
     ("cg_load_inventory", "cg_load_inventory", ("tools/clippy/main.ouro",)),

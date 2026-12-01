@@ -6,13 +6,15 @@ import re
 import tempfile
 import unittest
 from collections import Counter
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
 import scoped_host_exports as exports
 from scoped_host_exports import (
-    _cstring, _declarations, _edit_export_table_spans, _literal_prefix_matches, _scoped_label,
+    _cstring, _declarations, _edit_export_table_spans, _literal_prefix_matches, _read_export_tables, _scoped_label,
     scoped_host_export_aliases, scoped_host_export_original,
 )
 from scoped_host_export_consumers import (
@@ -66,6 +68,31 @@ def source(rows, module="", arities=None, default=False):
     parts.append(f"ouro_v *ouro_export_value{module}(int i){{switch(i){{" + values
                  + ("default:return 0;}}\n" if default else "}return 0;}\n"))
     return "".join(parts)
+
+
+@cache
+def bootstrap_backend_lookups():
+    runtime = (ROOT / "runtime/bootstrap.c").read_text(encoding="utf-8")
+    names = re.findall(r'\bfind_in\("(\w+)",\s*ouro_export_count_be\(\),\s*'
+                       r'ouro_export_name_be,\s*ouro_export_value_be\)', runtime)
+    sources = ("compiler/extract.ouro", "compiler/print_c.ouro")
+    declarations = {owner: _declarations((ROOT / owner).read_text(encoding="utf-8")) for owner in sources}
+    return tuple((name, next(owner for owner in sources if declarations[owner].get(name) == "public")) for name in names)
+
+
+def bootstrap_backend_sources():
+    lookups = bootstrap_backend_lookups()
+    sources = {owner: "".join(f"def {name} : Nat := Z;\n" for name, source in lookups if source == owner)
+               for owner in ("compiler/extract.ouro", "compiler/print_c.ouro")}
+    sources["compiler/backend.ouro"] = 'import "extract.ouro", "print_c.ouro";\ndef pieces_to_c : Nat := Z;\n'
+    return sources
+
+
+def bootstrap_backend_fixture(units, *, scoped):
+    rows = [(f"_ouro_m_{units.index(owner)}_{name}" if scoped else name, index)
+            for index, (name, owner) in enumerate(bootstrap_backend_lookups(), 1)]
+    rows.append(("pieces_to_c", len(rows) + 1))
+    return source(rows, "_be")
 
 
 def normalize(text, *, units=UNITS, canonical=UNITS, sources=SOURCES,
@@ -469,6 +496,84 @@ class ScopedHostExports(unittest.TestCase):
         for root, required in flat.items():
             with self.subTest(root=root):
                 _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, closures[root])
+
+    def test_stage_loop_backend_closes_the_c_driver_lookups_before_publication(self):
+        import stage_loop
+
+        entry = "compiler/backend.ouro"
+        units = stage_loop.freg.collect_units_many([entry])[entry]
+        lookups = bootstrap_backend_lookups()
+        self.assertIn(("extract_term_with", "compiler/extract.ouro"), lookups)
+        self.assertIn(("emit_export_vals", "compiler/print_c.ouro"), lookups)
+        raw = bootstrap_backend_fixture(units, scoped=True)
+        raw_tables = _read_export_tables(raw, "_be")
+        self.assertFalse({name for name, _owner in lookups} & raw_tables.labels.keys())
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            seed = work / "seed"
+            seed.write_bytes(b"compiler fixture")
+            cfg = SimpleNamespace(cache_root=work / "cache", cache_enabled=True, fuel="200000", env={})
+            out, err = work / "backend_u.c", work / "backend.err"
+
+            def run(argv, **kwargs):
+                if "--uniquify-only" in argv:
+                    packer.uniquify_file(argv[-1])
+                else:
+                    self.assertEqual(argv, [str(seed), "--module", "_be", entry, cfg.fuel,
+                                            *(arg for unit in units for arg in ("--unit", unit))])
+                    kwargs["stdout"].write(raw.encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (patch.object(stage_loop.freg, "ouro1_cmd", return_value=[str(seed)]),
+                  patch.object(stage_loop.SMC, "materialize_module_artifacts", return_value={}),
+                  patch.object(stage_loop.subprocess, "run", side_effect=run) as invoked):
+                miss = stage_loop.emit_backend(seed, out, err, cfg, 1)
+                self.assertEqual(miss["cache"], "miss")
+                published = out.read_text(encoding="utf-8")
+                installed = _read_export_tables(published, "_be")
+                for name, owner in lookups:
+                    self.assertIn(name, installed.labels, f"ouro1: no export named {name}")
+                    qualified = f"_ouro_m_{units.index(owner)}_{name}"
+                    expected = raw_tables.getters[raw_tables.labels[qualified]]
+                    self.assertEqual(installed.getters[installed.labels[name]], expected, name)
+                self.assertEqual({name: installed.getters[installed.labels[name]] for name in raw_tables.labels},
+                                 {name: raw_tables.getters[index] for name, index in raw_tables.labels.items()})
+
+                invoked.reset_mock()
+                hit = stage_loop.emit_backend(seed, out, err, cfg, 2)
+                self.assertEqual(hit["cache"], "hit")
+                self.assertEqual(out.read_text(encoding="utf-8"), published)
+                invoked.assert_not_called()
+
+                cache = cfg.cache_root / "gen/backend" / f"backend_{miss['key']}.c"
+                index = installed.labels["extract_term_with"]
+                getter = installed.getters[index]
+                wrong = installed.getters[installed.labels["emit_global"]]
+                corrupt = published.replace(f"case {index}:return {getter}();", f"case {index}:return {wrong}();")
+                self.assertNotEqual(corrupt, published)
+                for text, issue in ((raw, "missing installed export alias"), (corrupt, "conflicting installed alias getter")):
+                    with self.subTest(issue=issue):
+                        cache.write_text(text, encoding="utf-8", newline="\n")
+                        stage_loop.freg.record_cached_output(cache, miss["key"])
+                        with self.assertRaisesRegex(RuntimeError, issue):
+                            stage_loop.emit_backend(seed, out, err, cfg, 2)
+                        self.assertEqual(out.read_text(encoding="utf-8"), published)
+                        invoked.assert_not_called()
+
+    def test_legacy_stage0_backend_keeps_its_plain_getters(self):
+        import frontend_regen as frontend
+        from scoped_host_export_consumers import current_backend_scoped_aliases
+
+        entry = "compiler/backend.ouro"
+        units = frontend.collect_units_many([entry])[entry]
+        sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
+        raw = (ROOT / "compiler/stage0/backend_u.c").read_text(encoding="utf-8")
+        tables = _read_export_tables(raw, "_be")
+        for name, _owner in bootstrap_backend_lookups():
+            self.assertIn(name, tables.labels)
+        self.assertIs(current_backend_scoped_aliases(raw, units, units, sources), raw)
+        self.assertIs(current_backend_scoped_aliases(raw, units, units, sources, installed=True), raw)
 
     def test_frontend_emission_closes_scoped_exports_and_rechecks_the_cache(self):
         import frontend_regen as frontend

@@ -32,6 +32,8 @@ import ouro_build as build
 from local_scheduler import JOBS_ENV, MEMORY_ENV, Allocation
 from ourosmith.limits import RunBytesResult, RunResult
 from repo_support import hash_json, sha256_file, write_json_atomic
+from scoped_host_exports import _read_export_tables
+from scoped_host_exports_test import bootstrap_backend_fixture, bootstrap_backend_lookups, bootstrap_backend_sources
 
 
 class BootstrapCompilerTests(unittest.TestCase):
@@ -52,6 +54,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                            "ouro1: CErr tag=0 n=1\nouro1: CErr code=41 det=82\n")
         self.abi_c = '#include "ouro_rt.h"\r\n/* UTF-8 C: café */\r\n'
         self.abi_c_stderr = "CHECK_OK\nouro1: walking cores\r\n"
+        self.scoped_backend = False
         self.bad_returncode = 1
         self.bad_status = "ok"
         memory_patch = patch("repo_support.available_memory_mb", return_value=None)
@@ -68,17 +71,24 @@ class BootstrapCompilerTests(unittest.TestCase):
             os.environ.pop(name, None)
 
     def fixture(self, *, compact_sources=False):
-        roots = [f"compiler/source-{index}.ouro" for index in range(14)] + ["compiler/backend.ouro"]
+        backend = "compiler/backend.ouro"
+        roots = [f"compiler/source-{index}.ouro" for index in range(14)] + [backend]
         graph = {name: [name] for name in [*roots, *bootstrap.ACCEPTANCE_ROOTS]}
+        backend_sources = bootstrap_backend_sources()
+        backend_units = list(backend_sources)
+        graph[backend] = backend_units
         roles = ["historical/c0", "historical/bridge", "o"] + (["compact"] if compact_sources else [])
         for role in roles:
-            for name in {*graph, "scripts/bootstrap_compiler.py"}:
+            for name in {*graph, *backend_units, "scripts/bootstrap_compiler.py"}:
                 path = self.work / role / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("owned " + role + "/" + name, encoding="utf-8")
+                path.write_text(backend_sources.get(name, "owned " + role + "/" + name), encoding="utf-8")
         cc = self.root / "host-compiler-fixture"
         cc.write_bytes(b"fixed host compiler fixture")
-        selected = {"roots": roots, "unit_graph": graph, "environment": bootstrap.c_toolchain_environment(), "sources": {},
+        original = self.work / "o"
+        sources = {path.relative_to(original).as_posix(): sha256_file(path)
+                   for path in original.rglob("*") if path.is_file()}
+        selected = {"roots": roots, "unit_graph": graph, "environment": bootstrap.c_toolchain_environment(), "sources": sources,
                     "source_form": compact_source.KIND if compact_sources else "original",
                     "cc_executable": str(cc), "cc_sha256": sha256_file(cc)}
         snapshot = {"kind": bootstrap.KIND + ".inputs", "key": hash_json(selected), "selected": selected,
@@ -138,7 +148,9 @@ class BootstrapCompilerTests(unittest.TestCase):
             elif action == "abi-build":
                 (out / ("abi.exe" if os.name == "nt" else "abi")).write_bytes(b"host law fixture")
         elif "--module" in argv:
-            stdout = '#include "ouro_rt.h"\nint ouro_export_count_be(void) { return 0; }\n'
+            scoped = self.scoped_backend and cwd in (self.work / "o", self.work / "compact")
+            units = [argv[index + 1] for index, arg in enumerate(argv[:-1]) if arg == "--unit"]
+            stdout = bootstrap_backend_fixture(units, scoped=scoped)
         elif len(argv) == 1:
             stdout = self.abi_stdout
         elif argv[1] == "check":
@@ -151,12 +163,24 @@ class BootstrapCompilerTests(unittest.TestCase):
             elif argv[-1] == "--emit-c-after-checks":
                 self.assertEqual(source, bootstrap.ABI_ROOT)
                 self.assertEqual({name: env[name] for name in native.EMIT_MODES}, native.EMIT_MODES)
+                if self.scoped_backend:
+                    return self.checked_backend_emission(argv)
                 stdout, stderr = self.abi_c, self.abi_c_stderr
             else:
                 stdout = "CHECK_OK\n"
         else:
             self.fail(f"unexpected host fixture command: {argv}")
         return RunResult(status, code, stdout, stderr, 0.01, 1.0, list(argv))
+
+    def checked_backend_emission(self, argv, **_options):
+        seed = Path(argv[0])
+        self.assertEqual(seed, self.work / "out/p1/ouro1")
+        table = _read_export_tables(seed.with_name("backend_u.c").read_text(encoding="utf-8"), "_be")
+        for index, (name, _owner) in enumerate(bootstrap_backend_lookups(), 1):
+            if name not in table.labels:
+                return RunResult("ok", 2, "", f"CHECK_OK\nouro1: no export named {name}\n", 0.01, 1.0, list(argv))
+            self.assertEqual(table.getters[table.labels[name]], f"ouro_g{index}", name)
+        return RunResult("ok", 0, self.abi_c, self.abi_c_stderr, 0.01, 1.0, list(argv))
 
     def historical_fixture(self, attempt, *, current="original", abi_helper_source="original ABI build helper",
                            enabled=True, bridge2=False):
@@ -403,9 +427,14 @@ class BootstrapCompilerTests(unittest.TestCase):
         cc = self.root / "fake-cc"
         cc.write_bytes(b"C compiler fixture")
 
+        backend_sources = bootstrap_backend_sources()
+        backend_units = list(backend_sources)
+        backend_c = bootstrap_backend_fixture(backend_units, scoped=False)
+
         def selected(root, cfg, _build, *, compact_sources):
             self.assertFalse(compact_sources)
-            return {"sources": {"compiler.ouro": sha256_file(root / "compiler.ouro")},
+            return {"sources": {name: sha256_file(root / name) for name in ("compiler.ouro", *backend_units)},
+                    "unit_graph": {"compiler/backend.ouro": backend_units},
                     "cc_executable": str(cc), "cc_sha256": sha256_file(cc), "stage0": {},
                     "archive_sha256": sha256_file(root / inputs.ARCHIVE),
                     "manifest_sha256": sha256_file(root / inputs.MANIFEST),
@@ -423,7 +452,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                 for phase in ("p1", "p2"):
                     path = work / "out" / phase / name
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(name, encoding="utf-8")
+                    path.write_text(backend_c if name == "backend_u.c" else name, encoding="utf-8")
                 digest = sha256_file(path)
                 comparison[name] = {"p1_sha256": digest, "p2_sha256": digest}
             binary = work / "out/p2/ouro1"
@@ -439,6 +468,10 @@ class BootstrapCompilerTests(unittest.TestCase):
             checkout.mkdir(parents=True, exist_ok=True)
             (checkout / "compiler.ouro").write_text(source, encoding="utf-8")
             (checkout / "README.md").write_text(readme, encoding="utf-8")
+            for name, text in backend_sources.items():
+                path = checkout / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
             for name in (inputs.ARCHIVE, inputs.MANIFEST):
                 path = checkout / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -451,7 +484,7 @@ class BootstrapCompilerTests(unittest.TestCase):
             output = directory / "c/ouro1"
             receipt = output.with_name("ouro1.bootstrap.json")
             expected = selected(checkout, cfg, build, compact_sources=False)
-            self.assertTrue(bootstrap.installed_current(output, receipt, expected))
+            self.assertTrue(bootstrap.installed_current(output, receipt, expected, source_root=checkout))
             self.assertEqual(Path(json.loads(receipt.read_text(encoding="utf-8"))["work"]).parent,
                              directory / "bootstrap")
             return result
@@ -487,7 +520,8 @@ class BootstrapCompilerTests(unittest.TestCase):
             (work / "out/p1/driver_u.c").write_bytes(b"tampered C evidence")
             rebuilt = prepare("tampered", "two", "new")
             self.assertNotEqual(rebuilt["binary_sha256"], changed["binary_sha256"])
-            self.assertTrue(bootstrap.installed_current(cached, cache_receipt, rebuilt["selected"]))
+            self.assertTrue(bootstrap.installed_current(cached, cache_receipt, rebuilt["selected"],
+                                                        source_root=self.root / "_build/ci-tampered/source"))
             uncached = prepare("disabled", "two", "new", cache_enabled=False)
             self.assertNotEqual(uncached["binary_sha256"], rebuilt["binary_sha256"])
             self.assertEqual(sha256_file(cached), rebuilt["binary_sha256"])
@@ -542,7 +576,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                         outside = work.parent.parent / "outside"
                         shutil.copytree(work, outside)
                         write_json_atomic(receipt, {**installed, "work": str(outside)})
-                        self.assertTrue(bootstrap.installed_current(output, receipt, installed["selected"]))
+                        self.assertTrue(bootstrap.installed_current(output, receipt, installed["selected"],
+                                                                    source_root=checkout))
                     env = {"SOURCE_DATE_EPOCH": "0"} if cause == "environment" else {}
                     if cause == "hosted":
                         env["GITHUB_ACTIONS"] = "true"
@@ -1146,7 +1181,11 @@ class BootstrapCompilerTests(unittest.TestCase):
             for action, phase in (("c0", "c0"), ("frontend", "bridge"), ("frontend", "p1"),
                                   ("frontend", "p2"), ("link", "p1"), ("abi-build", "p2")):
                 with self.subTest(jobs=requested, action=action):
-                    (self.work / "out" / phase).mkdir(parents=True, exist_ok=True)
+                    out = self.work / "out" / phase
+                    out.mkdir(parents=True, exist_ok=True)
+                    if action == "link":
+                        units = snapshot["selected"]["unit_graph"]["compiler/backend.ouro"]
+                        (out / "backend_u.c").write_text(bootstrap_backend_fixture(units, scoped=False), encoding="utf-8")
                     worker_root = (self.work / snapshot["roots"][phase]).resolve()
                     stage = SimpleNamespace(build_config=Mock(return_value=SimpleNamespace()),
                                             build_stage_binary=Mock(return_value={}))
@@ -1546,6 +1585,40 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertEqual([argv for argv, _root in self.events if len(argv) > 2 and argv[2] == bootstrap.ABI_ROOT],
                          [checked["argv"]])
 
+    def test_checked_c_abi_uses_the_fresh_p1_scoped_backend(self):
+        from types import SimpleNamespace
+
+        from ourosmith.report import Report
+        from ourosmith.surface.run import SurfaceRunner
+
+        self.scoped_backend = True
+        snapshot = self.fixture()
+        with patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
+            report = bootstrap.chain(self.work, snapshot, build)
+        self.assertTrue(report["pass"])
+        p1 = self.work / "out/p1/ouro1"
+        self.assertEqual([argv[0] for argv, _root in self.events if argv[-1] == "--emit-c-after-checks"],
+                         [str(p1)])
+        source = self.root / "entry.ouro"
+        source.write_text("def main : Nat := Z;\n", encoding="utf-8")
+        self.abi_c = self.abi_c.replace("\r\n", "\n")
+        surface_report = Report(profile="pr", generator_hash="fixture", seeds=[1], command="checked-emit")
+
+        def run_surface(argv, **options):
+            if argv[-1] == "--emit-c":
+                return self.checked_backend_emission(argv, **options)
+            return RunResult("ok", 0, "", "", 0.01, 1.0, list(argv))
+
+        with (patch("ourosmith.surface.run.environment", return_value={}),
+              patch("ourosmith.surface.run.available_memory_mib", return_value=None),
+              patch("ourosmith.host.build_config", return_value=SimpleNamespace(get_bool=lambda _key: False)),
+              patch("ourosmith.surface.run.run_limited", side_effect=run_surface) as command):
+            surface = SurfaceRunner(surface_report, self.root / "surface", [1], overrides={"ouro1": p1})
+            surface.cc = "fixture-cc"
+            surface.native(source, units=(source,), check_source=True)
+        self.assertEqual(command.call_args_list[0].args[0][-1], "--emit-c")
+        self.assertEqual(source.with_suffix(".c").read_text(encoding="utf-8"), self.abi_c)
+
     def test_abi_check_rejects_incomplete_or_dirty_checked_c_protocol(self):
         strict_failure = "strict check did not return clean CHECK_OK for .*compiler_abi_tests"
         cases = (("missing-marker", self.abi_c, "", 0, strict_failure),
@@ -1904,8 +1977,10 @@ class BootstrapCompilerTests(unittest.TestCase):
                                  fields.get("pass") is True)
 
     def test_installed_cache_hit_reuses_checked_digest_and_reads_all_evidence(self):
+        self.scoped_backend = True
         output, selected, _archive = self.compiler_artifact_fixture()
-        receipt = json.loads(output.with_name("ouro1.bootstrap.json").read_bytes())
+        receipt_path = output.with_name("ouro1.bootstrap.json")
+        receipt = json.loads(receipt_path.read_bytes())
         work = Path(receipt["work"])
         checked = [work / "report.json", output, work / "inputs.json"]
         checked.extend(work / "out" / phase / name for name in ("backend_u.c", "driver_u.c")
@@ -1931,6 +2006,7 @@ class BootstrapCompilerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "fixture requires rebuild"):
                 bootstrap.ensure_current_compiler(cfg, build, self.root)
             rebuild.assert_called_once()
+
             report.write_bytes(original)
             rebuild.reset_mock()
             evidence = work / "out/p2/backend_u.c"
@@ -1941,6 +2017,17 @@ class BootstrapCompilerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "fixture requires rebuild"):
                 bootstrap.ensure_current_compiler(cfg, build, self.root)
             rebuild.assert_called_once()
+
+        changed = data.replace(b'return "extract_term_with";', b'return "wrong_export";', 1)
+        self.assertNotEqual(changed, data)
+        for phase in ("p1", "p2"):
+            (work / "out" / phase / "backend_u.c").write_bytes(changed)
+        digest = sha256_file(evidence)
+        report_data = json.loads(report.read_bytes())
+        report_data["complete_generated_c_comparison"]["backend_u.c"] = {"p1_sha256": digest, "p2_sha256": digest}
+        write_json_atomic(report, report_data)
+        write_json_atomic(receipt_path, {**receipt, "report_sha256": sha256_file(report)})
+        self.assertFalse(bootstrap.installed_current(output, receipt_path, selected))
 
     def test_frontend_flag_is_rejected_without_touching_stage0_or_entering_build(self):
         before = {name: (build.ROOT / name).read_bytes() for name in inputs.STAGE0}

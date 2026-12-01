@@ -28,6 +28,8 @@ import repo_support
 from local_scheduler import MEMORY_ENV, Allocation, positive_integer
 from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, run_limited_bytes
 from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
+from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
+from selfhost_module_cache import quoted_import_targets
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.current-c-bootstrap.v1"
@@ -159,7 +161,7 @@ def c_toolchain_environment() -> dict[str, str]:
 
 
 def current_inputs(root: Path, cfg, build, *, compact_sources: bool = False) -> dict:
-    roots = [source for _tag, _module, source, _file in frontend.FRONTEND_TUS] + ["compiler/backend.ouro"]
+    roots = [source for _tag, _module, source, _file in frontend.FRONTEND_TUS] + [BACKEND_ROOT]
     graph, captured = frontend.capture_unit_inputs([*roots, *ACCEPTANCE_ROOTS], source_root=root)
     if len(roots) != 15 or any(not units or units[-1] != source for source, units in graph.items()):
         fail("incomplete current source graph")
@@ -219,6 +221,26 @@ def stage_graph(snapshot: dict, phase: str) -> dict:
     if phase == "bridge2":
         return snapshot["bridge2_graph"]
     return snapshot["selected"]["unit_graph"]
+
+
+def _checked_backend_exports(text: str, units: list[str], root: Path, digests: dict[str, str], *,
+                             prefix: str = "", installed: bool = False) -> str:
+    sources = {}
+
+    def capture(data: bytes, name: str) -> list[str]:
+        if repo_support.sha256_bytes(data) != digests.get(prefix + name):
+            raise ValueError(f"backend export source changed: {name}")
+        source = repo_support.decode_source_text(data)
+        sources[name] = source
+        return quoted_import_targets(source, name)
+
+    try:
+        if not text.startswith('#include "ouro_rt.h"'):
+            raise ValueError("missing backend C header")
+        canonical = frontend.collect_units_many([BACKEND_ROOT], parse_bytes=capture, source_root=root)
+        return current_backend_scoped_aliases(text, units, canonical[BACKEND_ROOT], sources, installed=installed)
+    except (RuntimeError, SystemExit, ValueError) as error:
+        raise RuntimeError(f"BOOTSTRAP: FAIL backend export validation: {error}") from error
 
 
 def freeze(root: Path, work: Path, selected: dict, cfg) -> dict:
@@ -640,15 +662,20 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             steps = [worker("frontend", root, producer, allocation=produce_allocation(), shared_job=shared)]
             if not steps[-1][0].ok or stop.is_set():
                 return steps, False
-            args = [part for unit in graph["compiler/backend.ouro"] for part in ("--unit", unit)]
+            units = graph[BACKEND_ROOT]
+            args = [part for unit in units for part in ("--unit", unit)]
             say(f"BOOTSTRAP: {phase}/backend")
-            steps.append(execute("backend", [str(producer), "--module", "_be", "compiler/backend.ouro", FUEL, *args],
+            steps.append(execute("backend", [str(producer), "--module", "_be", BACKEND_ROOT, FUEL, *args],
                                  root, shared_job=shared))
             result = steps[-1][0]
             exported = result.stdout.startswith('#include "ouro_rt.h"') and "ouro_export_count_be" in result.stdout
             if not result.ok or not exported or stop.is_set():
                 return steps, exported
-            (out / "backend_u.c").write_text(result.stdout, encoding="utf-8", newline="\n")
+            text = result.stdout
+            if phase in {"p1", "p2"}:
+                text = _checked_backend_exports(text, units, root, snapshot["inputs"],
+                                                prefix=snapshot["roots"][phase] + "/")
+            (out / "backend_u.c").write_text(text, encoding="utf-8", newline="\n")
             steps.append(worker("link", root, allocation=produce_allocation(), shared_job=shared))
             return steps, exported
 
@@ -802,7 +829,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
     return report
 
 
-def _installed_compiler_digest(binary: Path, data: dict | None, selected: dict) -> str | None:
+def _installed_compiler_digest(binary: Path, data: dict | None, selected: dict, *,
+                               source_root: Path | None = None) -> str | None:
     if data is None or data.get("kind") != KIND or data.get("key") != hash_json(selected) or data.get("selected") != selected:
         return None
     try:
@@ -810,23 +838,39 @@ def _installed_compiler_digest(binary: Path, data: dict | None, selected: dict) 
         report_bytes = (work / "report.json").read_bytes()
         report = json.loads(report_bytes.decode("utf-8"))
         comparison = report.get("complete_generated_c_comparison") if isinstance(report, dict) else None
-        if (binary.is_file() and binary.stat().st_size > 4096 and sha256_file(binary) == data["binary_sha256"]
+        if not (binary.is_file() and binary.stat().st_size > 4096 and sha256_file(binary) == data["binary_sha256"]
                 and isinstance(report, dict) and report.get("kind") == KIND
                 and report.get("pass") is True and report.get("key") == data["key"]
                 and report.get("binary_sha256") == data["binary_sha256"]
                 and repo_support.sha256_bytes(report_bytes) == data["report_sha256"]
                 and sha256_file(work / "inputs.json") == report["inputs_sha256"]
-                and isinstance(comparison, dict) and comparison.keys() == {"driver_u.c", "backend_u.c"}
-                and all(sha256_file(work / "out/p1" / name) == row["p1_sha256"] == row["p2_sha256"] == sha256_file(work / "out/p2" / name)
-                        for name, row in comparison.items())):
-            return data["binary_sha256"]
-    except (OSError, KeyError, TypeError, ValueError):
+                and isinstance(comparison, dict) and comparison.keys() == {"driver_u.c", "backend_u.c"}):
+            return None
+        backend: bytes
+        for name, row in comparison.items():
+            if sha256_file(work / "out/p1" / name) != row["p1_sha256"] or row["p1_sha256"] != row["p2_sha256"]:
+                return None
+            artifact = work / "out/p2" / name
+            if name == "backend_u.c":
+                backend = artifact.read_bytes()
+                actual_digest = repo_support.sha256_bytes(backend)
+            else:
+                actual_digest = sha256_file(artifact)
+            if actual_digest != row["p2_sha256"]:
+                return None
+        original = work / "o"
+        # Transported evidence uses the checkout's hash-pinned source files for owner checks.
+        root = original if original.is_dir() else (ROOT if source_root is None else source_root)
+        _checked_backend_exports(repo_support.decode_source_text(backend), selected["unit_graph"][BACKEND_ROOT],
+                                 root, selected["sources"], installed=True)
+        return data["binary_sha256"]
+    except (OSError, KeyError, RuntimeError, TypeError, ValueError):
         return None
-    return None
 
 
-def installed_current(binary: Path, receipt: Path, selected: dict) -> bool:
-    return _installed_compiler_digest(binary, read_json_object_or_none(receipt), selected) is not None
+def installed_current(binary: Path, receipt: Path, selected: dict, *, source_root: Path | None = None) -> bool:
+    return _installed_compiler_digest(binary, read_json_object_or_none(receipt), selected,
+                                      source_root=source_root) is not None
 
 
 def local_bootstrap_cache(root: Path) -> Path | None:
@@ -865,7 +909,7 @@ def copy_verified_compiler(root: Path, selected: dict, *, source: Path, source_b
             return None
     except (OSError, RuntimeError, ValueError):
         return None
-    if _installed_compiler_digest(source, record, selected) is None:
+    if _installed_compiler_digest(source, record, selected, source_root=root) is None:
         return None
     evidence = output_build / "bootstrap"
     if evidence.resolve() != evidence or output.parent.resolve() != output.parent:
@@ -895,7 +939,7 @@ def copy_verified_compiler(root: Path, selected: dict, *, source: Path, source_b
                     return None
             write_json_atomic(receipt, result)
             # The default checkout can replace its compiler or evidence during the copy.
-            if not installed_current(binary, receipt, selected):
+            if not installed_current(binary, receipt, selected, source_root=root):
                 return None
             verify_current_inputs(root, selected)
             # The receipt is the publication point. A partial copy cannot certify another binary.
@@ -957,7 +1001,7 @@ def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: b
     output = cfg.path("c_build_dir") / "ouro1"
     receipt = output.with_name("ouro1.bootstrap.json")
     cache_enabled = cfg.get_bool("cache_enabled")
-    installed_digest = (_installed_compiler_digest(output, read_json_object_or_none(receipt), selected)
+    installed_digest = (_installed_compiler_digest(output, read_json_object_or_none(receipt), selected, source_root=root)
                         if cache_enabled else None)
     if installed_digest is not None:
         build.log(cfg, "BOOTSTRAP: current compiler unchanged; checked successor reused")
@@ -1045,6 +1089,10 @@ def worker(args) -> None:
             cache_root=out / "k", cache_enabled=False, report_path=out / "frontend.json", jobs=workers,
             historical_bridge=args.phase == "bridge")
     elif args.action == "link":
+        if args.phase in {"p1", "p2"}:
+            text = (out / "backend_u.c").read_text(encoding="utf-8")
+            _checked_backend_exports(text, graph[BACKEND_ROOT], ROOT, snapshot["inputs"],
+                                     prefix=snapshot["roots"][args.phase] + "/", installed=True)
         config = stage_loop.build_config(argparse.Namespace(promote=False))
         config.build_cfg = cfg
         config.work, config.cache_enabled = out / "b/stage_loop", False

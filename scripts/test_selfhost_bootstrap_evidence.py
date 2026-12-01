@@ -23,6 +23,8 @@ def native_fixture(root: Path) -> dict:
     import bootstrap_inputs
     from frontend_regen import FRONTEND_TUS
     from native_tool_build import BUILD_INPUTS, RUNTIME, tool_roots
+    from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
+    from scoped_host_exports_test import bootstrap_backend_fixture, bootstrap_backend_sources
 
     def write(name, data=b"fixture\n"):
         path = root / name
@@ -33,11 +35,16 @@ def native_fixture(root: Path) -> dict:
     def inventory(names):
         return {name: evidence.sha256_file(root / name) for name in sorted(names)}
 
-    roots = [source for _tag, _module, source, _file in FRONTEND_TUS] + ["compiler/backend.ouro"]
+    roots = [source for _tag, _module, source, _file in FRONTEND_TUS] + [BACKEND_ROOT]
     for name in {*roots, *bootstrap.ACCEPTANCE_ROOTS, *bootstrap.HELPERS, *bootstrap.RUNTIME,
                  *bootstrap_inputs.STAGE0, bootstrap_inputs.ARCHIVE, bootstrap_inputs.MANIFEST,
                  *BUILD_INPUTS, *RUNTIME}:
         write(name)
+    backend_sources = bootstrap_backend_sources()
+    for name, source in backend_sources.items():
+        data = source.encode("utf-8")
+        write(name, data)
+        write("_build/seed-work/o/" + name, data)
     write("compiler/native_wire.ouro")
     write(evidence.NATIVE_ENTRY, b'import "../compiler/native_wire.ouro";\n')
     units = evidence.native_units(root, evidence.NATIVE_ENTRY)
@@ -54,10 +61,13 @@ def native_fixture(root: Path) -> dict:
                 "archive_sha256": evidence.sha256_file(root / bootstrap_inputs.ARCHIVE),
                 "manifest_sha256": evidence.sha256_file(root / bootstrap_inputs.MANIFEST)}
     work = root / "_build/seed-work"
+    backend_units = graph[BACKEND_ROOT]
+    backend = current_backend_scoped_aliases(bootstrap_backend_fixture(backend_units, scoped=True),
+                                             backend_units, backend_units, backend_sources).encode("utf-8")
     comparison = {}
-    for name in ("driver_u.c", "backend_u.c"):
-        ref = write("_build/seed-work/out/p1/" + name)
-        write("_build/seed-work/out/p2/" + name)
+    for name, data in (("driver_u.c", b"fixture\n"), ("backend_u.c", backend)):
+        ref = write("_build/seed-work/out/p1/" + name, data)
+        write("_build/seed-work/out/p2/" + name, data)
         comparison[name] = {"p1_sha256": ref["sha256"], "p2_sha256": ref["sha256"]}
     write("_build/seed-work/inputs.json", json.dumps(selected).encode())
     seed_report = {"kind": bootstrap.KIND, "pass": True, "key": evidence.hash_json(selected),

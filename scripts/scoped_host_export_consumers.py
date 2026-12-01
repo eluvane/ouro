@@ -1,7 +1,9 @@
 from scoped_host_export_routes import (
-    FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES, PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
+    BACKEND_EXPORT_ROUTES, FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES, PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
 )
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_aliases, scoped_host_export_original
+
+BACKEND_ROOT = "compiler/backend.ouro"
 
 N1_HOST_REQUIRED = frozenset((
     "checked_program_intern",
@@ -163,6 +165,13 @@ def _require_consumers(routes, required, units):
     for alias in sorted(required):
         if sum(owner in units for owner in selected[alias]) != 1:
             raise RuntimeError(f"missing or ambiguous mandatory consumer owner {alias}")
+
+
+def current_backend_scoped_aliases(text, units, canonical_units, sources, *, installed=False):
+    required = frozenset(alias for alias, _name, _owners in BACKEND_EXPORT_ROUTES)
+    _require_consumers(BACKEND_EXPORT_ROUTES, required, units)
+    return scoped_host_export_aliases(text, units, canonical_units, BACKEND_ROOT, sources,
+                                      BACKEND_EXPORT_ROUTES, "_be", installed=installed)
 
 
 def current_native_scoped_aliases(text, units, canonical_units, entry, sources, *, installed=False,
