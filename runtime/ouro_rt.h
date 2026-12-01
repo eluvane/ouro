@@ -131,6 +131,9 @@ ouro_v *ouro_nat_decimal(ouro_v *value);
 ouro_v *ouro_bytes(const unsigned char *b, unsigned long len);
 /* One-cell packed byte string. The lexer matches it as List Nat. */
 ouro_v *ouro_packed(const unsigned char *b, unsigned long len);
+/* Copy both byte ranges. Return NULL for a null input or a sum above INT_MAX. */
+ouro_v *ouro_packed_concat(const char *left, unsigned long left_len,
+			   const char *right, unsigned long right_len);
 /* Borrow a NUL-terminated suffix of packed bytes. Start must be within the buffer or at its end. */
 ouro_v *ouro_packed_suffix(ouro_v *source, unsigned long start);
 ouro_v *ouro_string_codes(const char *s);

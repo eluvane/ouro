@@ -849,6 +849,32 @@ static ouro_v *nat_predecessor(ouro_env *env, ouro_v *value)
 	return value;
 }
 
+static void check_u64_nat_decimal(void)
+{
+	static const uint64_t values[] = {0, INT_MAX, (uint64_t)INT_MAX + 1U,
+					  UINT32_MAX, (uint64_t)UINT32_MAX + 1U, UINT64_MAX};
+	static const char maximum[] = "18446744073709551615";
+	unsigned long long before = ouro_heap_total_alloc_bytes();
+	unsigned long long string_bytes;
+	size_t i;
+	(void)ouro_str_copy_prefix(maximum, sizeof maximum - 1U);
+	string_bytes = ouro_heap_total_alloc_bytes() - before;
+	for (i = 0; i < sizeof values / sizeof values[0]; i++) {
+		char expected[sizeof maximum];
+		int length = snprintf(expected, sizeof expected, "%llu", (unsigned long long)values[i]);
+		ouro_v *value = ouro_nat_u64(values[i]);
+		ouro_v *text;
+		before = ouro_heap_total_alloc_bytes();
+		text = ouro_nat_decimal(value);
+		if (text == 0 || text->tag != OURO_TAG_STR || text->u.s == 0 ||
+		    text->n != length || strcmp(text->u.s, expected) != 0 ||
+		    ouro_heap_total_alloc_bytes() - before > string_bytes) {
+			fprintf(stderr, "rt_selftest: decimal text or allocation for %s\n", expected);
+			exit(1);
+		}
+	}
+}
+
 static void check_wide_naturals(void)
 {
 	unsigned int bits;
@@ -1350,6 +1376,7 @@ int main(int argc, char **argv)
 	check_perm_clone_multiple_blocks();
 	check_stack_clone_table_growth();
 	check_clone_since_mark();
+	check_u64_nat_decimal();
 	check_wide_naturals();
 	check_nat_subtraction();
 	check_case_arm_release();

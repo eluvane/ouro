@@ -1247,28 +1247,13 @@ static ouro_v *str_concat(ouro_env *env, ouro_v *b)
 	char *owned_b = 0;
 	const char *as = checked_string_input_bytes(env->v, &an, &owned_a);
 	const char *bs = checked_string_input_bytes(b, &bn, &owned_b);
-	char *out;
-	ouro_v *r;
-	if (as == 0 || bs == 0 || an > (unsigned long)INT_MAX ||
-	    bn > (unsigned long)INT_MAX - an) {
-		free(owned_a);
-		free(owned_b);
+	ouro_v *r = ouro_packed_concat(as, an, bs, bn);
+	free(owned_a);
+	free(owned_b);
+	if (r == 0) {
 		fputs("ouro run: string concatenation exceeds host capacity\n", stderr);
 		exit(70);
 	}
-	out = (char *)malloc(an + bn + 1UL);
-	if (out == 0) {
-		free(owned_a);
-		free(owned_b);
-		fputs("ouro run: string concatenation allocation failed\n", stderr);
-		exit(70);
-	}
-	memcpy(out, as, an);
-	memcpy(out + an, bs, bn);
-	r = ouro_packed((const unsigned char *)out, an + bn);
-	free(out);
-	free(owned_a);
-	free(owned_b);
 	return r;
 }
 

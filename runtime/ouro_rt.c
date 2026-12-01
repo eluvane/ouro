@@ -1430,15 +1430,35 @@ ouro_v *ouro_bytes(const unsigned char *b, unsigned long len)
 	return v;
 }
 
+static ouro_v *alloc_packed(unsigned long len, unsigned char **bytes)
+{
+	ouro_v *v = ouro_new(OURO_TAG_BYTES, (int)len);
+	*bytes = (unsigned char *)ouro_alloc(len + 1UL);
+	(*bytes)[len] = 0;
+	v->u.s = (const char *)*bytes;
+	return v;
+}
+
 ouro_v *ouro_packed(const unsigned char *b, unsigned long len)
 {
 	unsigned char *copy;
-	ouro_v *v = ouro_new(OURO_TAG_BYTES, (int)len);
-	copy = (unsigned char *)ouro_alloc(len + 1UL);
+	ouro_v *v = alloc_packed(len, &copy);
 	if (len > 0 && b != 0)
 		memcpy(copy, b, (size_t)len);
-	copy[len] = 0;
-	v->u.s = (const char *)copy;
+	return v;
+}
+
+ouro_v *ouro_packed_concat(const char *left, unsigned long left_len,
+			   const char *right, unsigned long right_len)
+{
+	unsigned char *bytes;
+	ouro_v *v;
+	if (left == 0 || right == 0 || left_len > (unsigned long)INT_MAX ||
+	    right_len > (unsigned long)INT_MAX - left_len)
+		return 0;
+	v = alloc_packed(left_len + right_len, &bytes);
+	memcpy(bytes, left, (size_t)left_len);
+	memcpy(bytes + left_len, right, (size_t)right_len);
 	return v;
 }
 
@@ -2256,8 +2276,9 @@ uint32_t ouro_nat_low32(ouro_v *value)
 ouro_v *ouro_nat_decimal(ouro_v *value)
 {
 	int count, i;
-	unsigned long length = 0, capacity;
-	uint32_t *words;
+	unsigned long length = 0, capacity, scratch_count;
+	uint32_t local_words[3];
+	uint32_t *words = local_words;
 	char *text;
 	value = nat_pack(value);
 	count = nat_limb_count(value);
@@ -2265,7 +2286,9 @@ ouro_v *ouro_nat_decimal(ouro_v *value)
 		ouro_oom("Nat decimal", (unsigned long)count);
 	capacity = (unsigned long)count * 10UL + 2UL;
 	text = (char *)ouro_alloc(capacity);
-	words = (uint32_t *)ouro_alloc(((unsigned long)count + 1UL) * sizeof(uint32_t));
+	scratch_count = (unsigned long)count + 1UL;
+	if (scratch_count > sizeof local_words / sizeof local_words[0])
+		words = (uint32_t *)ouro_alloc(scratch_count * sizeof *words);
 	for (i = 0; i < count; i++)
 		words[i] = nat_limb(value, i);
 	do {
@@ -2285,7 +2308,7 @@ ouro_v *ouro_nat_decimal(ouro_v *value)
 		text[length - 1UL - (unsigned long)i] = byte;
 	}
 	text[length] = 0;
-	return ouro_str(text);
+	return str_with_length(text, (int)length);
 }
 
 static int nat_compare_packed(ouro_v *left, ouro_v *right)

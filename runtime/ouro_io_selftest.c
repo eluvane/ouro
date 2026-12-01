@@ -510,6 +510,9 @@ static int binary_string_concat_check(void)
 	ouro_v *result;
 	int i;
 	int j;
+	if (ouro_packed_concat("", (unsigned long)INT_MAX + 1UL, "", 0) != 0 ||
+	    ouro_packed_concat("x", 1, "", (unsigned long)INT_MAX) != 0)
+		return fail("concatenation accepted an unrepresentable length");
 	left[0] = ouro_packed(first, sizeof first);
 	left[1] = ouro_bytes(first, sizeof first);
 	chunks[0] = ouro_packed(first, 1);
@@ -543,6 +546,7 @@ static int binary_string_concat_check(void)
 	{
 		unsigned char repeated[1024];
 		ouro_v *shared;
+		ouro_v *suffix;
 		for (i = 0; i < 512; i++)
 			repeated[i] = repeated[i + 512] = (unsigned char)i;
 		shared = ouro_packed(repeated, 512);
@@ -550,6 +554,14 @@ static int binary_string_concat_check(void)
 		if (!host_bytes_eq(result, (const char *)repeated, sizeof repeated)
 		    || !host_bytes_eq(shared, (const char *)repeated, 512))
 			return fail("concatenation changed shared packed bytes");
+		suffix = ouro_packed_suffix(shared, 1);
+		result = ouro_apply(ouro_apply(ouro_io_prim("prim_string_concat"), suffix), shared);
+		if (result == 0 || result->tag != OURO_TAG_BYTES ||
+		    result->u.s == suffix->u.s || result->u.s == shared->u.s ||
+		    !host_bytes_eq(result, (const char *)repeated + 1, sizeof repeated - 1U) ||
+		    result->u.s[sizeof repeated - 1U] != 0 ||
+		    !host_bytes_eq(shared, (const char *)repeated, 512))
+			return fail("concatenation of overlapping packed bytes");
 	}
 	return 0;
 }
