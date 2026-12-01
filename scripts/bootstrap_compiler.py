@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ import frontend_regen as frontend
 import repo_support
 from local_scheduler import MEMORY_ENV, Allocation, positive_integer
 from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, run_limited_bytes
+from pack_frontend import hook_prelude_arithmetic
 from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
 from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
 from selfhost_module_cache import quoted_import_targets
@@ -195,13 +197,14 @@ def historical_key(selected: dict, workers: int, *, host: dict | None = None) ->
                       "helpers": {name: selected["sources"][name] for name in HISTORICAL_HELPERS}})
 
 
-def copy_input(source: Path, destination: Path, expected: str) -> None:
+def copy_input(source: Path, destination: Path, expected: str, *additional_destinations: Path) -> None:
     data = source.read_bytes()
     if bootstrap_inputs.digest(data) != expected or sha256_file(source) != expected:
         fail("source changed while freezing " + str(source))
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb") as stream:
-        stream.write(data)
+    for path in (destination, *additional_destinations):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(data)
 
 
 def changed_inputs(work: Path, snapshot: dict) -> list[str]:
@@ -238,8 +241,11 @@ def _checked_backend_exports(text: str, units: list[str], root: Path, digests: d
     try:
         if not text.startswith('#include "ouro_rt.h"'):
             raise ValueError("missing backend C header")
-        canonical = frontend.collect_units_many([BACKEND_ROOT], parse_bytes=capture, source_root=root)
-        return current_backend_scoped_aliases(text, units, canonical[BACKEND_ROOT], sources, installed=installed)
+        canonical = frontend.collect_units_many([BACKEND_ROOT], parse_bytes=capture, source_root=root)[BACKEND_ROOT]
+        if not installed:
+            # Check the producer's own getters before driver aliases add duplicate getter IDs.
+            hook_prelude_arithmetic(text, units, canonical, BACKEND_ROOT, sources, "_be", installed=True)
+        return current_backend_scoped_aliases(text, units, canonical, sources, installed=installed)
     except (RuntimeError, SystemExit, ValueError) as error:
         raise RuntimeError(f"BOOTSTRAP: FAIL backend export validation: {error}") from error
 
@@ -261,12 +267,13 @@ def freeze(root: Path, work: Path, selected: dict, cfg) -> dict:
         historical_roots["bridge2"] = "historical/next/bridge2"
         extra["bridge2_graph"] = next_manifest["ordered_unit_graph"]
     original = work / "o"
-    for name, digest in selected["sources"].items():
-        copy_input(root / name, original / name, digest)
+    historical_destinations = {name: [] for name in selected["sources"]}
     for role in historical_roots.values():
         destination = work / role
         for name in HISTORICAL_HELPERS:
-            copy_input(root / name, destination / name, selected["sources"][name])
+            historical_destinations[name].append(destination / name)
+    for name, digest in selected["sources"].items():
+        copy_input(root / name, original / name, digest, *historical_destinations[name])
     for name, digest in selected["stage0"].items():
         copy_input(root / name, work / "historical/c0" / name, digest)
     # The historical source archive is never copied over the current sources.
@@ -337,8 +344,12 @@ def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *, em
     try:
         scheduled = list(enumerate(tasks))
         if jobs > 1:
+            @cache
+            def unit_size(root: Path, path: str) -> int:
+                return (root / path).stat().st_size
+
             scheduled.sort(key=lambda task:
-                sum((task[1][2] / path).stat().st_size for path in task[1][1][5::2]), reverse=True)
+                sum(unit_size(task[1][2], path) for path in task[1][1][5::2]), reverse=True)
         abi_index = len(tasks) - 1 if emit_abi else None
         if emit_abi:
             read_fd, write_fd = os.pipe()
@@ -528,6 +539,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
 
     def finish(result, row, *, negative=False):
         failure_label = row["label"]
+        failure_context = ""
         if isinstance(result, RunBytesResult):
             # The compiler writes the acceptance marker before any backend diagnostics.
             marker, newline, diagnostics = result.stderr.partition(b"\n")
@@ -536,8 +548,10 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             row["checked_c"] = (row["source_accepted"] and result.status == "ok" and result.returncode == 0
                                 and result.stdout.startswith(b'#include "ouro_rt.h"'))
             store_output(row, result)
-            if row["source_accepted"]:
+            if row["source_accepted"] and not row["checked_c"]:
                 failure_label = "abi-build"
+                failure_context = (f" in {row['label']} --emit-c-after-checks after CHECK_OK"
+                                   f" ({row['discarded_stdout_bytes']} stdout bytes discarded)")
             stderr = repo_support.decode_source_text(result.stderr, errors="replace")
             result = RunResult(result.status, result.returncode, "", stderr, result.elapsed_s,
                                result.peak_rss_mb, result.argv)
@@ -547,9 +561,9 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             for stream in (result.stdout, result.stderr):
                 if stream:
                     print(stream, end="" if stream.endswith("\n") else "\n", file=sys.stderr, flush=True)
-            fail(f"{phase}/{failure_label}: {result.classify()} exit={result.returncode}; see {out}")
+            fail(f"{phase}/{failure_label}: {result.classify()} exit={result.returncode}{failure_context}; see {out}")
         if row.get("source_accepted") and not row["checked_c"]:
-            fail(f"{phase}/abi-build: checked C emission produced invalid output; see {out}")
+            fail(f"{phase}/abi-build: checked C emission produced invalid output{failure_context}; see {out}")
         return result
 
     def say(message):

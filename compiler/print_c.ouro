@@ -1,5 +1,7 @@
 -- C emission targets the runtime ABI, not just text; JsIR tags must match extract.ouro and ouro_rt.h.
 -- Binders become top-level C functions because closures are represented by explicit environment cells.
+-- The bootstrap bridge binds prelude operations by their plain names. A
+-- private top-level declaration scopes every imported name in this backend.
 
 -- @entry print_c_module
 -- @entry print_c_module_named
@@ -265,14 +267,6 @@ def reshape_ctor_app (j : JsIR) : Maybe JsIR :=
         | JStrBytes _ => Nothing JsIR
         end) j;
 
--- Callee prefixes share the head of the enclosing application. Each argument
--- starts a separate spine.
-private def c_application_constructor (ordinary_head : Bool) (term : JsIR) : Maybe JsIR :=
-    match ordinary_head with
-    | True => Nothing JsIR
-    | False => reshape_ctor_app term
-    end;
-
 -- Both emission walks prepend the same index to the encoded parent path.
 -- The '_' preserves index boundaries without re-encoding the parent path.
 def prepend_c_path (index : Nat) (parent : List Nat) : List Nat :=
@@ -400,7 +394,9 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                                   c_arr_end))))))
                 end
             | JApp f a =>
-                match c_application_constructor ordinary_head j with
+                -- Callee prefixes share the outer head. Arguments start a new spine.
+                let constructor : Maybe JsIR := if ordinary_head then Nothing JsIR else reshape_ctor_app j in
+                match constructor with
                 | Just k => emit fuel' (EIr stack path k) False
                 | Nothing =>
                     append Nat c_app
@@ -519,7 +515,8 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                     (emit_fn path
                       (emit_work(big_fuel, EIr inner bpath body))))
             | JApp f a =>
-                match c_application_constructor ordinary_head j with
+                let constructor : Maybe JsIR := if ordinary_head then Nothing JsIR else reshape_ctor_app j in
+                match constructor with
                 | Just k => emit fuel' (DIr stack path k) False
                 | Nothing =>
                     append Nat
@@ -622,19 +619,16 @@ def lookup_name : List (Pair Nat (List Nat)) -> Nat -> List Nat :=
         end
     end;
 
-private def export_name_text (n : Nat) (codes : List Nat) : List Nat :=
-    match codes with
+def export_name (names : List (Pair Nat (List Nat))) (n : Nat) : List Nat :=
+    match lookup_name names n with
     | Nil => append(Nat, s1 99, showNat n)
     | Cons c cs => Cons Nat c cs
     end;
 
-def export_name (names : List (Pair Nat (List Nat))) (n : Nat) : List Nat :=
-    export_name_text n (lookup_name names n);
-
--- Every consumed ID is greater than the next candidate. At the end of that
--- run, lookup in the original table preserves the first match for duplicates.
-private def descending_export_names (id : Nat) (rest : List (Pair Nat (List Nat)))
-    : List (Pair Nat (List Nat)) :=
+def emit_export_names (names : List (Pair Nat (List Nat))) (rows : List (Pair Nat JsIR))
+    (start : Nat) : List Nat :=
+  -- Keep the first match for duplicates by falling back to the full table.
+  let descending_tail (id : Nat) (rest : List (Pair Nat (List Nat))) : List (Pair Nat (List Nat)) :=
     match rest with
     | Nil => rest
     | Cons entry _ => match entry with | MkPair next _ =>
@@ -642,10 +636,7 @@ private def descending_export_names (id : Nat) (rest : List (Pair Nat (List Nat)
         | True => rest
         | False => Nil (Pair Nat (List Nat))
         end end
-    end;
-
-def emit_export_names (names : List (Pair Nat (List Nat))) (rows : List (Pair Nat JsIR))
-    (start : Nat) : List Nat :=
+    end in
   (fix emit (pieces : List (Pair Nat JsIR)) (i : Nat) (pending : List (Pair Nat (List Nat))) : List Nat :=
     match pieces with
     | Nil => Nil Nat
@@ -659,7 +650,12 @@ def emit_export_names (names : List (Pair Nat (List Nat))) (rows : List (Pair Na
             | Nil => row (export_name names id) pending
             | Cons entry rest => match entry with | MkPair key codes =>
                 match eqNat id key with
-                | True => row (export_name_text id codes) (descending_export_names id rest)
+                | True =>
+                    let name : List Nat := match codes with
+                      | Nil => export_name (Nil (Pair Nat (List Nat))) id
+                      | Cons _ _ => codes
+                      end in
+                    row name (descending_tail id rest)
                 | False => row (export_name names id) (Nil (Pair Nat (List Nat)))
                 end end
             end

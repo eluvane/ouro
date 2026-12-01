@@ -793,9 +793,12 @@ class BootstrapCompilerTests(unittest.TestCase):
     def test_source_checks_overlap_and_report_in_source_order(self):
         snapshot = self.fixture()
         roots = snapshot["selected"]["roots"][:2]
-        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", roots,
-                                        snapshot["selected"]["unit_graph"])
-        (self.work / "o" / roots[1]).write_text("large input " * 1000)
+        source_root = self.work / "o"
+        shared = "std/prelude.ouro"
+        graph = {root: [shared, root] for root in roots}
+        tasks = bootstrap.source_checks(self.root / "producer", source_root, roots, graph)
+        (source_root / shared).write_text("shared input " * 1000)
+        (source_root / roots[1]).write_text("large input " * 100)
         ready = threading.Barrier(2, timeout=5)
         started, submitted, recorded = [], [], []
         lock = threading.Lock()
@@ -819,11 +822,18 @@ class BootstrapCompilerTests(unittest.TestCase):
             self.assertEqual(threading.get_ident(), main_thread)
             recorded.append(row["label"])
 
-        with patch.object(concurrent.futures.ThreadPoolExecutor, "submit", new=submit):
+        with (patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as size_reads,
+              patch.object(concurrent.futures.ThreadPoolExecutor, "submit", new=submit)):
             bootstrap.strict_roots(tasks, 2, 4096, invoke, record)
+        self.assertEqual([read.args[0] for read in size_reads.call_args_list].count(source_root / shared), 1)
         self.assertEqual(submitted[0], "check-01")
         self.assertEqual(set(started), {"check-00", "check-01"})
         self.assertEqual(recorded, ["check-00", "check-01"])
+
+        with (patch.object(Path, "stat", autospec=True, side_effect=FileNotFoundError(shared)) as missing,
+              self.assertRaises(FileNotFoundError)):
+            bootstrap.strict_roots(tasks, 2, 4096, invoke, record)
+        missing.assert_called_once_with(source_root / shared)
 
     def test_source_checks_reject_extra_output_before_recording_later_results(self):
         snapshot = self.fixture()
@@ -1519,6 +1529,56 @@ class BootstrapCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unterminated raw string"):
             compact_source.compact_source(b'def text : String := r#"unfinished";')
 
+    def test_freeze_shares_checked_helper_bytes_and_rechecks_after_copy(self):
+        helper = "Ouro.seal"
+        source = self.root / helper
+        data = b"pinned\r\n"
+        digest = inputs.digest(data)
+        for name in (inputs.ARCHIVE, inputs.MANIFEST, inputs.BRIDGE2_ARCHIVE, inputs.BRIDGE2_MANIFEST):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        selected = {"sources": {helper: digest}, "stage0": {}, "roots": [],
+                    "archive_sha256": digest, "manifest_sha256": digest,
+                    "bridge2": {inputs.BRIDGE2_ARCHIVE: digest, inputs.BRIDGE2_MANIFEST: digest}}
+        manifest = {"stage0": {}, "ordered_roots": [], "ordered_unit_graph": {}}
+        cfg = build.ResolvedConfig({**build.DEFAULTS, "jobs": 1, "cache_enabled": False}, {})
+        original_open = Path.open
+
+        def check_attempt(attempt, failure):
+            with self.subTest(attempt=attempt):
+                source.write_bytes(data)
+                work = self.work / attempt
+                work.mkdir()
+                roles = ("o", "historical/c0", "historical/bridge", "historical/next/bridge2")
+                copies = [work / role / helper for role in roles]
+                events = []
+
+                def observe_open(path, mode="r", *args, **kwargs):
+                    if path == source and mode == "rb":
+                        events.append("read")
+                    if mode == "xb" and path in copies:
+                        events.append(path)
+                        if path == copies[-1] and attempt == "partial":
+                            with original_open(path, "xb") as partial:
+                                partial.write(data[:1])
+                        if path == copies[-1] and attempt == "source-change":
+                            source.write_bytes(b"forged\r\n")
+                    return original_open(path, mode, *args, **kwargs)
+
+                with (patch.object(bootstrap, "HISTORICAL_HELPERS", (helper,)),
+                      patch.object(inputs, "unpack", return_value=manifest),
+                      patch.object(Path, "open", observe_open), failure):
+                    bootstrap.freeze(self.root, work, selected, cfg)
+                self.assertEqual(events, ["read", "read", *copies] + ([] if attempt == "partial" else ["read"]))
+                self.assertEqual([path.read_bytes() for path in copies],
+                                 [data] * 3 + [data[:1] if attempt == "partial" else data])
+                self.assertEqual((work / "inputs.json").exists(), attempt == "retry")
+
+        check_attempt("partial", self.assertRaises(FileExistsError))
+        check_attempt("source-change", self.assertRaisesRegex(RuntimeError, "current source changed"))
+        check_attempt("retry", nullcontext())
+
     def test_current_o_snapshot_is_independent_of_historical_projection(self):
         root = self.root / "repo"
         (root / "compiler/bootstrap").mkdir(parents=True)
@@ -1727,7 +1787,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                  ("dirty-check", self.abi_c, "bad check output\n" + self.abi_c_stderr, 0, strict_failure),
                  ("duplicate-marker", self.abi_c, self.abi_c_stderr + "CHECK_OK\n", 0, strict_failure),
                  ("missing-c", "", self.abi_c_stderr, 0, "p2/abi-build: checked C emission produced invalid output"),
-                 ("emission-failed", self.abi_c, self.abi_c_stderr, 1, "p2/abi-build: nonzero exit=1"))
+                 ("emission-failed", self.abi_c, self.abi_c_stderr, 1, "p2/abi-build: nonzero exit=1"),
+                 ("emission-crashed", self.abi_c, self.abi_c_stderr, -10, "p2/abi-build: crash exit=-10"))
         for mode, stdout, stderr, returncode, failure in cases:
             with self.subTest(mode=mode):
                 self.work = self.root / mode
@@ -1744,13 +1805,32 @@ class BootstrapCompilerTests(unittest.TestCase):
                      patch.object(bootstrap, "run_limited_bytes", side_effect=complete_checked_c), \
                      patch("sys.stderr", new_callable=io.StringIO), self.assertRaisesRegex(RuntimeError, failure):
                     bootstrap.chain(self.work, snapshot, build)
-                p2 = json.loads((self.work / "report.json").read_bytes())["phases"][-1]
+                report = json.loads((self.work / "report.json").read_bytes())
+                p2 = report["phases"][-1]
                 checked = p2["commands"][-1]
                 self.assertFalse(checked["checked_c"])
                 self.assertEqual(checked["source_accepted"], failure != strict_failure)
+                if checked["source_accepted"]:
+                    self.assertIn(f"{failure} in {bootstrap.ABI_CHECK_LABEL} --emit-c-after-checks after CHECK_OK"
+                                  f" ({len(raw.stdout)} stdout bytes discarded);", report["failure"])
                 self.assertEqual((self.work / checked["stdout"]).read_bytes(), b"")
                 self.assertFalse(p2["pass"])
                 self.assertFalse(any("worker" in argv and "p2" in argv for argv, _root in self.events))
+
+    def test_native_abi_build_failure_keeps_its_command_label(self):
+        snapshot = self.fixture()
+
+        def reject_build(argv, **options):
+            if "abi-build" in argv:
+                return RunResult("ok", 1, "", "C compiler failed\n", 0.01, 1.0, list(argv))
+            return self.fake_run(argv, **options)
+
+        with (patch.object(bootstrap, "run_limited", side_effect=reject_build),
+              patch("sys.stderr", new_callable=io.StringIO),
+              self.assertRaisesRegex(RuntimeError, "p2/abi-build: nonzero exit=1; see ")):
+            bootstrap.chain(self.work, snapshot, build)
+        p2 = json.loads((self.work / "report.json").read_bytes())["phases"][-1]
+        self.assertEqual(p2["commands"][-1]["label"], "abi-build")
 
     def test_abi_emission_requires_matching_bytes_producer_and_ordered_sources(self):
         capture = self.work / "checked.c"

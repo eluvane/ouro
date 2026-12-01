@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from repo_support import sha256_file
 from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
 import scoped_host_exports as exports
 from scoped_host_exports import (
@@ -574,6 +575,23 @@ class ScopedHostExports(unittest.TestCase):
             self.assertIn(name, tables.labels)
         self.assertIs(current_backend_scoped_aliases(raw, units, units, sources), raw)
         self.assertIs(current_backend_scoped_aliases(raw, units, units, sources, installed=True), raw)
+
+    def test_bootstrap_backend_requires_the_prelude_fast_getters_before_link(self):
+        import frontend_regen as frontend
+
+        entry = "compiler/backend.ouro"
+        units = frontend.collect_units_many([entry])[entry]
+        digests = {unit: sha256_file(ROOT / unit) for unit in units}
+        raw = (ROOT / "compiler/stage0/backend_u.c").read_text(encoding="utf-8")
+        self.assertIs(bootstrap._checked_backend_exports(raw, units, ROOT, digests), raw)
+
+        owner = units.index("std/prelude.ouro")
+        slow_mul = raw.replace('return "mul";', f'return "_ouro_m_{owner}_mul";', 1)
+        slow_mul = slow_mul.replace('ouro_fast("mul")', 'ouro_nat(0)', 1)
+        misbound_append = raw.replace('return "reverse";', f'return "_ouro_m_{owner}_append";', 1)
+        for name, text in (("mul", slow_mul), ("append", misbound_append)):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"fast value getter {name}$"):
+                bootstrap._checked_backend_exports(text, units, ROOT, digests)
 
     def test_frontend_emission_closes_scoped_exports_and_rechecks_the_cache(self):
         import frontend_regen as frontend
