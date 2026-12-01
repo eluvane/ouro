@@ -323,7 +323,7 @@ fi
 "$semantic_perf" >"$out/semantic-performance.out" 2>"$out/semantic-performance.err"
 cat "$out/semantic-performance.out"
 test ! -s "$out/semantic-performance.err"
-test "$(grep -c '^PASS ' "$out/semantic-performance.out")" -eq 19
+test "$(grep -c '^PASS ' "$out/semantic-performance.out")" -eq 20
 if grep -q '^FAIL ' "$out/semantic-performance.out"; then
 	exit 1
 fi
