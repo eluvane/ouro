@@ -1288,12 +1288,12 @@ def hook_module_pure_scopes(
             raw_header = f"static ouro_v *ouro_f{suffix}(ouro_env *env0,ouro_v *arg){{"
             unique(rf"\bstatic\s+ouro_v\s*\*\s*ouro_f{suffix}\s*\([^;{{]*\)\s*\{{",
                    f"{name} curry declaration {step + 1}", symbol=f"ouro_f{suffix}")
-            unique(re.escape(raw_header), f"{name} curry header {step + 1}", symbol=f"ouro_f{suffix}")
+            header_match = unique(re.escape(raw_header), f"{name} curry header {step + 1}", symbol=f"ouro_f{suffix}")
             partial = (re.escape(raw_header + "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
                        + rf"ouro_(?:clos|fix)\(ouro_f0_{suffix},env\);\}}")
             if step + 1 < arity:
                 unique(partial, f"{name} curry step {step + 1}", symbol=f"ouro_f{suffix}")
-            elif re.search(partial, text) is not None:
+            elif re.compile(partial).match(text, header_match.start()) is not None:
                 raise RuntimeError(f"extra module pure scope curry parameter {name}")
         if not installed:
             raw = match.group("raw")

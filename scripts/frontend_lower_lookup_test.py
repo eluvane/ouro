@@ -1755,6 +1755,8 @@ class PureScopeSearchControls(unittest.TestCase):
         curry_header = "static ouro_v *ouro_f31_(ouro_env *env0,ouro_v *arg){"
         partial = curry_header + "ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_clos(ouro_f0_31_,env);}\n"
         terminal = "static ouro_v *ouro_f0_0_0_0_0_0_31_(ouro_env *env0,ouro_v *arg){"
+        extra_step = (terminal + "ouro_env *env=ouro_cons(arg,env0);(void)env;"
+                      "return ouro_clos(ouro_f0_0_0_0_0_0_0_31_,env);}")
         getter = ("static ouro_v *ouro_g31(void){ouro_env *env=0;(void)env;"
                   "if(ouro_c31==0){ouro_static_begin();ouro_c31=ouro_clos(ouro_f31_,env);"
                   "ouro_static_end();}return ouro_c31;}\n")
@@ -1778,6 +1780,7 @@ class PureScopeSearchControls(unittest.TestCase):
                 (text.replace(curry_header, curry_header.replace("ouro_f31_", "ouro_f31__"), 1),
                  "module_members curry declaration 1"),
                 (text + "x" + partial, "module_members curry header 1"),
+                (text + "x" + extra_step, "module_members curry header 7"),
                 (text.replace("return ouro_clos(ouro_f0_31_,env);", "return arg;", 1),
                  "module_members curry step 1"),
             )
@@ -1788,8 +1791,7 @@ class PureScopeSearchControls(unittest.TestCase):
                     self.assertEqual(str(rejected.exception),
                                      "missing, malformed or duplicate module pure scope " + label)
             changed = text.replace(terminal + "ouro_env *env=ouro_cons(arg,env0);(void)env;return arg;}",
-                                   terminal + "ouro_env *env=ouro_cons(arg,env0);(void)env;"
-                                   "return ouro_clos(ouro_f0_0_0_0_0_0_0_31_,env);}", 1)
+                                   extra_step, 1)
             self.assertNotEqual(changed, text)
             with self.assertRaises(RuntimeError) as rejected:
                 PACKER.hook_module_pure_scopes(changed, (self.OWNER,), installed=verifying)
