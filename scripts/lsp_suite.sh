@@ -820,6 +820,8 @@ with log.open("wb") as stderr, subprocess.Popen(
         assert request(808, "textDocument/hover", position) is None
         send("textDocument/didClose", params)
         clean_diagnostics(version=None)
+        # The missing import leaves the second document's dependencies uncertain.
+        clean_diagnostics(second_uri)
         send("textDocument/didClose", {"textDocument": {"uri": second_uri}})
         clean_diagnostics(second_uri, version=None)
         assert request(809, "shutdown", {}) is None
