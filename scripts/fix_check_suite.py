@@ -74,14 +74,17 @@ def run_suite(fixer: Path, out: Path) -> None:
     env["PYTHON"] = env["PYTHON3"] = str(out / "python-unavailable")
     rows = []
 
-    def invoke(name, command, *, source=None, success=True, contains=""):
+    def invoke(name, command, *, source=None, success=True, contains="", worker_rejected=False):
         result = subprocess.run([str(part) for part in command], cwd=out, env=env,
                                 input=source, capture_output=True, timeout=150)
         text = (result.stdout + result.stderr).decode("utf-8", errors="strict")
         rows.append(dict(name=name, command=[str(part) for part in command], exit=result.returncode,
                          stdout=result.stdout.decode("utf-8"), stderr=result.stderr.decode("utf-8")))
         assert (result.returncode == 0) is success, rows[-1]
-        if not success:
+        if worker_rejected:
+            assert result.returncode == 1 and result.stderr, rows[-1]
+            assert result.stdout.replace(b"\r\n", b"\n") == b"ouro.fix-check.v1\trejected\n", rows[-1]
+        elif not success:
             assert not result.stdout and result.stderr, rows[-1]
         assert contains in text, rows[-1]
         print("FIX_CHECK_OK", name, flush=True)
@@ -172,8 +175,10 @@ def run_suite(fixer: Path, out: Path) -> None:
         assert result.stdout.decode().replace("\r\n", "\n") == f"ouro.fix-check.v1\t{len(expected.encode())}\t4\tcomplete\n"
         assert overlay_root.read_bytes() == disk_source.encode()
         bad = directory / "bad-candidate.ouro"
-        bad.write_text(UNIT + "def main : Unit := unknown;\n", encoding="utf-8", newline="")
-        invoke("worker-file-rejected", [worker, path, "file", bad], success=False)
+        bad_source = (UNIT + "def main : Unit := unknown;\n").encode()
+        bad.write_bytes(bad_source)
+        invoke("worker-file-rejected", [worker, path, "file", bad], success=False,
+               contains="fix check: compiler rejected source:", worker_rejected=True)
         invoke("worker-file-missing", [worker, path, "file", directory / "absent-candidate.ouro"], success=False)
         assert path.read_text(encoding="utf-8") == expected
         for name, size, content in (
@@ -181,10 +186,12 @@ def run_suite(fixer: Path, out: Path) -> None:
             ("worker-excess", len(expected.encode()) - 1, expected.encode()),
             ("worker-byte-budget", 8388609, b""),
             ("worker-invalid-count", "--write", b""),
-            ("worker-rejected-candidate", len(UNIT + "def main : Unit := unknown;\n"), (UNIT + "def main : Unit := unknown;\n").encode()),
         ):
             invoke(name, [worker, path, size], source=content, success=False)
             assert path.read_text(encoding="utf-8") == expected
+        invoke("worker-rejected-candidate", [worker, path, len(bad_source)], source=bad_source, success=False,
+               contains="fix check: compiler rejected source:", worker_rejected=True)
+        assert path.read_text(encoding="utf-8") == expected
         invoke("worker-extra-argument", [worker, path, "0", "extra"], success=False)
         invoke("worker-missing-root", [worker, directory / "absent.ouro", "0"], source=b"", success=False)
         invoke("worker-directory-root", [worker, directory, "0"], source=b"", success=False)
