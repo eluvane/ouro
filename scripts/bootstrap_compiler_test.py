@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tarfile
 import threading
@@ -29,6 +30,7 @@ import ci_gate
 import generated_artifact_drift_check as drift
 import native_tool_build as native
 import ouro_build as build
+from frontend_regen import _emit_units
 from local_scheduler import JOBS_ENV, MEMORY_ENV, Allocation
 from ourosmith.limits import RunBytesResult, RunResult
 from repo_support import hash_json, sha256_file, write_json_atomic
@@ -106,7 +108,8 @@ class BootstrapCompilerTests(unittest.TestCase):
         return RunBytesResult(result.status, result.returncode, result.stdout.encode(), result.stderr.encode(),
                               result.elapsed_s, result.peak_rss_mb, result.argv)
 
-    def fake_run(self, argv, *, cwd, env, timeout_s, memory_mb, shared_job=None):
+    def fake_run(self, argv, *, cwd, env, timeout_s, memory_mb, shared_job=None, stdin_fd=None):
+        self.assertEqual(stdin_fd is not None, env.get(bootstrap.FRONTEND_ABI_SLOT_ENV) == "1")
         if "--checked-c-sha256" in argv:
             self.assertGreater(timeout_s, 0)
             self.assertLess(timeout_s, bootstrap.TIMEOUT_S)
@@ -1090,6 +1093,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                 name = argv[argv.index("--phase") + 1] + "/" + argv[argv.index("--action") + 1]
                 if name in {"p2/frontend", "p2/abi-build"}:
                     self.assertEqual(options["env"]["OURO_JOBS"], "1")
+                    self.assertNotIn("stdin_fd", options)
                     paired_builds.wait()
             result = self.fake_run(argv, **options)
             with lock:
@@ -1127,6 +1131,104 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertGreater(min(begins(lambda argv: argv == [law])),
                            max(ends(lambda argv: argv[0] == binaries["p1"] and argv[1] == "check")
                                + ends(lambda argv: "abi-build" in argv)))
+
+    def test_p2_active_frontend_queue_takes_the_abi_slot_after_laws(self):
+        snapshot = self.overlapped_fixture()
+        snapshot["memory_budget_mib"] = 7168
+        write_json_atomic(self.work / "inputs.json", snapshot)
+        first_started, second_started = threading.Event(), threading.Event()
+        laws_returned = threading.Event()
+        lock, active, peaks = threading.Lock(), set(), []
+
+        @contextmanager
+        def operation(name):
+            argv = [sys.executable, "-c", "import sys\nsys.exit(sys.stdin.buffer.read(1) != b'1')"]
+            with subprocess.Popen(argv, stdin=subprocess.PIPE) as child:
+                self.assertIsNone(child.poll())
+                with lock:
+                    active.add(name)
+                    peaks.append(len(active))
+                try:
+                    yield
+                finally:
+                    try:
+                        child.communicate(b"1", timeout=5)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                    with lock:
+                        active.remove(name)
+                self.assertEqual(child.returncode, 0)
+
+        def emit(name):
+            with operation(name):
+                if name == "first":
+                    first_started.set()
+                    self.assertTrue(second_started.wait(5))
+                else:
+                    with lock:
+                        self.assertEqual(active, {"first", "second"})
+                    self.assertTrue(laws_returned.is_set())
+                    second_started.set()
+            return name
+
+        def observed(argv, **options):
+            if "stdin_fd" in options:
+                self.assertEqual(options["env"]["OURO_JOBS"], "2")
+                self.assertEqual(options["env"][MEMORY_ENV], "4096")
+                rows = _emit_units(["first", "second"], 2, emit, lambda: os.read(options["stdin_fd"], 1))
+                self.assertCountEqual(rows, ["first", "second"])
+            if "abi-build" in argv or len(argv) == 1:
+                with operation("abi"):
+                    self.assertTrue(first_started.wait(5))
+                    self.assertFalse(second_started.is_set())
+                    result = self.fake_run(argv, **options)
+                if len(argv) == 1:
+                    laws_returned.set()
+                return result
+            return self.fake_run(argv, **options)
+
+        with patch.object(bootstrap, "run_limited", side_effect=observed):
+            report = bootstrap.chain(self.work, snapshot, build)
+        self.assertEqual(max(peaks), 2)
+        self.assertEqual(report["peak_allocated_workers"], 2)
+        p2 = report["phases"][-1]
+        commands = {row["label"]: row for row in p2["commands"]}
+        self.assertLessEqual(commands["abi-laws"]["finished_s"], p2["frontend_slot_released_s"])
+        self.assertLess(p2["frontend_slot_released_s"], commands["frontend"]["finished_s"])
+        self.assertEqual(commands["frontend"]["workers"], 1)
+
+    def test_p2_abi_law_failure_closes_the_frontend_slot_before_join(self):
+        snapshot = self.overlapped_fixture()
+        snapshot["memory_budget_mib"] = 7168
+        write_json_atomic(self.work / "inputs.json", snapshot)
+        self.abi_stdout = "wrong ABI protocol\n"
+        reading, closed = threading.Event(), threading.Event()
+        tokens = []
+
+        def observed(argv, **options):
+            if "stdin_fd" in options:
+                def read_grant():
+                    reading.set()
+                    tokens.append(os.read(options["stdin_fd"], 1))
+                    closed.set()
+
+                reader = threading.Thread(target=read_grant, daemon=True)
+                reader.start()
+                self.assertTrue(closed.wait(5))
+                reader.join()
+                return RunResult("ok", 1, "", "frontend slot closed", 0.1, 0, list(argv))
+            if "abi-build" in argv:
+                self.assertTrue(reading.wait(5))
+            return self.fake_run(argv, **options)
+
+        with patch.object(bootstrap, "run_limited", side_effect=observed), self.assertRaisesRegex(RuntimeError, "ABI laws"):
+            bootstrap.chain(self.work, snapshot, build)
+        self.assertEqual(tokens, [b""])
+        p2 = json.loads((self.work / "report.json").read_text())["phases"][-1]
+        self.assertNotIn("frontend_slot_released_s", p2)
+        self.assertFalse(p2["pass"])
+        self.assertFalse((self.work / "out/p2/ouro1").exists())
 
     def test_check_failure_does_not_start_generation(self):
         snapshot = self.overlapped_fixture()

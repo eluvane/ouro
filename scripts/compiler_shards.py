@@ -243,6 +243,14 @@ def verify_prepared_runner(logical: Path, runner: Path, compiler: Path) -> None:
         raise ValueError("prepared test runner inputs differ from the current build configuration")
 
 
+def prewarm_fixture_order(names: list[str]) -> list[str]:
+    long_builds = {"native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"}
+    # Prioritize these cold builds only while they share a two-worker shard.
+    if long_builds.issubset(names):
+        return sorted(names, key=lambda name: name not in long_builds)
+    return names
+
+
 def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, str], logs: Path) -> None:
     from ci_gate import compiler_fixture_rows, compiler_shard_entries
     from native_tool_build import COMPILER_SHARD_C_WORKERS_ENV
@@ -275,7 +283,7 @@ def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, 
         (logs / f"{name}.stderr").write_bytes(result.stderr)
         return result.status != "ok" or result.returncode != 0
 
-    tasks = [Task(name, max_jobs=1, memory_mib=SHARD_MEMORY_MIB) for name in by_name]
+    tasks = [Task(name, max_jobs=1, memory_mib=SHARD_MEMORY_MIB) for name in prewarm_fixture_order(list(by_name))]
     results, stats = run_tasks(tasks, jobs=2, memory_mib=SHARD_PREWARM_MEMORY_MIB, run=build_fixture, stop=bool)
     write_json_atomic(logs / "prewarm.json", {
         "schedule": stats, "failed": [name for name in by_name if results.get(name) is True],

@@ -165,10 +165,10 @@ def _run_limited(
 def run_limited(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
-    stdin_text: Optional[str] = None, shared_job: Optional[str] = None,
+    stdin_text: Optional[str] = None, stdin_fd: int | None = None, shared_job: Optional[str] = None,
 ) -> RunResult:
     return cast("RunResult", _run_limited(argv, timeout_s=timeout_s, memory_mb=memory_mb,
-                                     cwd=cwd, env=env, stdin_text=stdin_text, shared_job=shared_job))
+                                     cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd, shared_job=shared_job))
 
 
 def run_limited_bytes(

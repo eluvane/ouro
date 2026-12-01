@@ -22,6 +22,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache, partial
 from pathlib import Path
+from stat import S_ISREG
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
@@ -1886,6 +1887,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
     failures.extend(scheduler_contract_failures())
     failures.extend(smith_allocation_contract_failures(all_gates))
     failures.extend(compiler_shard_allocation_contract_failures(all_gates))
+    failures.extend(compiler_fixture_progress_contract_failures())
     failures.extend(compiler_preparation_memory_contract_failures())
     failures.extend(setup_progress_contract_failures())
     for gate in ("compiler-scale", *sorted(LOCAL_SERIAL_BUILD_GATES)):
@@ -3501,6 +3503,26 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
     return failures
 
 
+def compiler_fixture_progress_contract_failures() -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="ci-fixture-progress-") as temporary:
+        out = Path(temporary)
+        (out / "prewarm-current").mkdir()
+        report = out / "prewarm-current/prewarm.json"
+        report.touch()
+        started_ns = report.stat().st_mtime_ns
+        for name in ("live.exe.build.json", "live.check", "live.build", "live.out", "suite.build", "cli-help.out"):
+            (out / name).touch()
+        stale_ns = started_ns - 2_000_000_000
+        os.utime(out / "live.out", ns=(stale_ns, stale_ns))
+        observed = compiler_fixture_progress(out, ["live"], started_ns)
+        if observed != "prewarm_report=1 build_receipts=live check_returned=live build_returned=live run_returned=":
+            return ["compiler heartbeat confused a stale run result with current phase reports"]
+        (out / "live.out").touch()
+        if not compiler_fixture_progress(out, ["live"], started_ns).endswith(" run_returned=live"):
+            return ["compiler heartbeat missed the returned fixture process"]
+    return []
+
+
 def compiler_preparation_memory_contract_failures() -> list[str]:
     from threading import Barrier
     from unittest.mock import patch
@@ -3935,6 +3957,24 @@ def env_for(gate: Gate, out: Path, workspace: Path, allocation: Allocation) -> d
     return env
 
 
+def compiler_fixture_progress(suite_out: Path, fixtures: Sequence[str], started_ns: int) -> str:
+    """The native suite writes each phase log after its child returns. Golden comparison follows .out."""
+    def written(path: Path) -> bool:
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return S_ISREG(info.st_mode) and info.st_mtime_ns >= started_ns
+
+    prewarm = any(written(path) for path in suite_out.glob("prewarm-*/prewarm.json"))
+    fields = [f"prewarm_report={int(prewarm)}"]
+    for label, suffix in (("build_receipts", ".exe.build.json"), ("check_returned", ".check"),
+                          ("build_returned", ".build"), ("run_returned", ".out")):
+        names = (name for name in fixtures if written(suite_out / (name + suffix)))
+        fields.append(f"{label}={','.join(names)}")
+    return " ".join(fields)
+
+
 def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) -> dict[str, Any]:
     started = time.perf_counter()
     gate_dir = out / gate.name
@@ -3942,6 +3982,14 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) 
     log = gate_dir / "gate.log"
     env = env_for(gate, out, workspace, allocation)
     measure_shard = gate.name.startswith("compiler-checking-")
+    fixture_names = []
+    if measure_shard:
+        try:
+            names = {path: name for name, path in compiler_fixture_rows(workspace)}
+            entries = compiler_shard_entries(list(names), int(gate.name.rsplit("-", 1)[1]))
+            fixture_names = [names[path] for path in entries]
+        except (OSError, ValueError):
+            pass
     peak_rss_kib = 0
     command = gate.cmd
     if command[0] == "sh" and shutil.which("sh") is None:
@@ -3952,10 +4000,11 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) 
         env["PATH"] = os.pathsep.join([str(executable.parent), env.get("PATH", "")])
     print(f"CI_GATE_START {gate.name} cmd={shlex.join(gate.cmd)}", flush=True)
     with log.open("w", encoding="utf-8") as f:
+        started_ns = time.time_ns()
         p = subprocess.Popen(command, cwd=workspace, env=env, text=True, stdout=f, stderr=subprocess.STDOUT)
         process_started = time.perf_counter()
         last_heartbeat = time.perf_counter()
-        last_fixture_progress: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        last_fixture_progress: str | None = None
         last_source_phase: str | None = None
         last_phase_check = started
         next_memory_sample = started
@@ -3980,16 +4029,17 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) 
                     last_source_phase = phase
                 last_phase_check = now
             if now - last_heartbeat >= 30.0:
-                print(f"CI_GATE_PROGRESS {gate.name} elapsed_s={now - started:.1f} log={rel(log)}", flush=True)
-                if gate.name.startswith("compiler-checking-"):
-                    suite_out = Path(env["TEST_SUITE_OUT"])
-                    built = tuple(sorted(path.name.removesuffix(".exe.build.json")
-                                         for path in suite_out.glob("*.exe.build.json")))
-                    completed = tuple(sorted(path.stem for path in suite_out.glob("*.out")
-                                             if not path.name.startswith("cli-")))
-                    progress = (built, completed)
+                memory = f" sampled_peak_tree_rss_mib={peak_rss_kib / 1024:.1f}" if peak_rss_kib else ""
+                print(f"CI_GATE_PROGRESS {gate.name} elapsed_s={now - started:.1f} log={rel(log)}{memory}", flush=True)
+                if measure_shard:
+                    progress = "reports=unavailable"
+                    if fixture_names:
+                        try:
+                            progress = compiler_fixture_progress(Path(env["TEST_SUITE_OUT"]), fixture_names, started_ns)
+                        except OSError:
+                            pass
                     if progress != last_fixture_progress:
-                        print(f"CI_GATE_FIXTURE_PROGRESS {gate.name} built={','.join(built)} completed={','.join(completed)}", flush=True)
+                        print(f"CI_GATE_FIXTURE_PROGRESS {gate.name} {progress}", flush=True)
                         last_fixture_progress = progress
                 last_heartbeat = now
             time.sleep(0.25)

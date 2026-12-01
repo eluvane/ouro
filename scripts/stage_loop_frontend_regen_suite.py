@@ -289,6 +289,21 @@ def test_frontend_final_and_tu_cache(tmp: Path) -> None:
     assert (repo / "_build/test_driver_parallel.c").read_bytes() == expected
     parallel_report = json.loads((repo / "_build/test_fe_parallel/frontend-regeneration.json").read_text())
     assert [row["tag"] for row in parallel_report["units"]] == [spec[0] for spec in frontend_regen.FRONTEND_TUS]
+    emitted = {row["tag"]: frontend_regen.TuReport(**row) for row in parallel_report["units"]}
+    deferred_work = repo / "_build/test_fe_deferred"
+    deferred_out = repo / "_build/test_driver_deferred.c"
+
+    def replay(*, work, tag, file_name, stdin, **_options):
+        assert stdin == subprocess.DEVNULL
+        shutil.copyfile(repo / "_build/test_fe_parallel" / file_name, work / file_name)
+        return emitted[tag]
+
+    with patch.object(frontend_regen, "ROOT", repo), patch.object(frontend_regen, "emit_one", side_effect=replay):
+        deferred_report = frontend_regen.regenerate(
+            ouro1=fake, fuel="16000", out_c=deferred_out, work=deferred_work, cache_root=repo / "_cache_test",
+            cache_enabled=False, report_path=None, jobs=2, wait_for_abi_slot=lambda: b"1")
+    assert deferred_out.read_bytes() == expected
+    assert deferred_report["units"] == parallel_report["units"]
     for index, arity in enumerate((7, 2, 2, 1)):
         gid = 900 + index
         assignment = f"ouro_pl_c{gid}=ouro_wrap_module_pure_scope(ouro_clos(ouro_pl_f{gid}_,env),{arity});"

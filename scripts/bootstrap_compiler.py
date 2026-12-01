@@ -41,6 +41,7 @@ MEMORY_RESERVE_MIB = 1024
 TIMEOUT_S = 900
 SINGLE_COMMAND = Allocation(1, MEMORY_MIB)
 LOCAL_CACHE_ENV = "OURO_CI_BOOTSTRAP_CACHE"
+FRONTEND_ABI_SLOT_ENV = "OURO_BOOTSTRAP_FRONTEND_ABI_SLOT"
 C_TOOLCHAIN_ENV_KEYS = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT",
                         "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")
 CURRENT_EVIDENCE = ("report.json", "inputs.json",
@@ -480,6 +481,9 @@ def command_concurrency(phases: list[dict]) -> dict[str, int]:
             if "started_s" in row and row["finished_s"] > row["started_s"]:
                 events.extend(((row["started_s"], 1, row["workers"]),
                                (row["finished_s"], -1, -row["workers"])))
+                release = phase.get("frontend_slot_released_s")
+                if row.get("wait_for_abi_slot") and release is not None and release < row["finished_s"]:
+                    events.extend(((max(release, row["started_s"]), 0, 1), (row["finished_s"], 0, -1)))
     peak_commands = peak_workers = active_commands = active_workers = 0
     for _when, commands, workers in sorted(events):
         active_commands += commands
@@ -560,7 +564,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             say("BOOTSTRAP: " + note)
         return Allocation(count, memory)
 
-    def execute(label, argv, root, *, allocation=SINGLE_COMMAND, shared_job=None, deadline_s=None, stdin_fd=None):
+    def execute(label, argv, root, *, allocation=SINGLE_COMMAND, shared_job=None, deadline_s=None, stdin_fd=None,
+                frontend_slot_fd=None):
         if changed_inputs(work, snapshot):
             fail("frozen bootstrap inputs changed before " + label)
         if sha256_file(Path(selected["cc_executable"])) != selected["cc_sha256"]:
@@ -587,6 +592,9 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
 
             env.update(emission_environment(env))
         options = {"shared_job": shared_job} if shared_job is not None else {}
+        if frontend_slot_fd is not None:
+            env[FRONTEND_ABI_SLOT_ENV] = "1"
+            options["stdin_fd"] = frontend_slot_fd
         command_started = time.perf_counter() - started
         timeout_s = TIMEOUT_S if deadline_s is None else deadline_s - command_started
         if timeout_s <= 0:
@@ -599,6 +607,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         row = {"label": label, "cwd": str(root), "workers": command_workers, "started_s": command_started,
                "finished_s": time.perf_counter() - started,
                "memory_mib": memory_mib, **dataclasses.asdict(captured)}
+        if frontend_slot_fd is not None:
+            row.update(workers=command_workers - 1, wait_for_abi_slot=True)
         if deadline_s is not None:
             row["timeout_s"] = timeout_s
         if stdin_fd is None:
@@ -609,7 +619,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         say(f"BOOTSTRAP: {phase}/{label}")
         return finish(*execute(label, argv, root, shared_job=shared_job), negative=negative)
 
-    def worker(action, root, producer=None, *, allocation=None, shared_job=None, checked_c_sha256=None, deadline_s=None):
+    def worker(action, root, producer=None, *, allocation=None, shared_job=None, checked_c_sha256=None, deadline_s=None,
+               frontend_slot_fd=None):
         jobs, memory = (requested, budget) if allocation is None else (allocation.jobs, allocation.memory_mib)
         limits = resources(jobs, WORKER_MEMORY_MIB if action == "frontend" else COMPILE_WORKER_MEMORY_MIB,
                            memory)
@@ -622,7 +633,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             argv.extend(["--checked-c-sha256", checked_c_sha256,
                          "--producer-sha256", report["phases"][-1]["producer_sha256"]])
         say(f"BOOTSTRAP: {phase}/{action}")
-        return execute(action, argv, root, allocation=limits, shared_job=shared_job, deadline_s=deadline_s)
+        return execute(action, argv, root, allocation=limits, shared_job=shared_job, deadline_s=deadline_s,
+                       frontend_slot_fd=frontend_slot_fd)
 
     def build_stage(root, producer, graph, checks):
         phase_row = report["phases"][-1]
@@ -643,6 +655,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         if allocations is not None:
             phase_row["concurrent_builds_memory_mib"] = parallel_memory
         stop, abi_done = threading.Event(), threading.Event()
+        slot_read = slot_write = None
         group = None
         if allocations is not None and os.name == "nt":
             from ourosmith.windows_job import Job
@@ -659,7 +672,10 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         def produce():
             if stop.is_set():
                 return [], False
-            steps = [worker("frontend", root, producer, allocation=produce_allocation(), shared_job=shared)]
+            frontend_allocation = (Allocation(allocations[1].jobs + 1, allocations[1].memory_mib)
+                                   if slot_read is not None else produce_allocation())
+            steps = [worker("frontend", root, producer, allocation=frontend_allocation, shared_job=shared,
+                            frontend_slot_fd=slot_read)]
             if not steps[-1][0].ok or stop.is_set():
                 return steps, False
             units = graph[BACKEND_ROOT]
@@ -679,10 +695,16 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             steps.append(worker("link", root, allocation=produce_allocation(), shared_job=shared))
             return steps, exported
 
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if allocations is not None else None
-        production = pool.submit(produce) if pool is not None else None
+        pool = production = None
         production_consumed = False
         try:
+            if allocations is not None:
+                frontend_lane = allocations[1]
+                # The Windows job memory limit is fixed when the frontend starts.
+                if frontend_lane.memory_mib >= MEMORY_MIB + frontend_lane.jobs * WORKER_MEMORY_MIB:
+                    slot_read, slot_write = os.pipe()
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                production = pool.submit(produce)
             if phase == "p2":
                 finish(*worker("abi-build", root, producer,
                                allocation=allocations[0] if allocations else None, shared_job=shared,
@@ -691,6 +713,10 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                 result = run("abi-laws", [str(law)], root, shared_job=shared)
                 if result.stderr or result.stdout != ABI_STDOUT:
                     fail("current P1 compiler ABI laws did not return the exact expected protocol")
+                if slot_write is not None:
+                    release = time.perf_counter() - started
+                    os.write(slot_write, b"1")
+                    phase_row["frontend_slot_released_s"] = release
                 abi_done.set()
             production_consumed = True
             steps, exported = production.result() if production else produce()
@@ -706,12 +732,19 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                 group.terminate()
             raise
         finally:
-            if pool is not None and production is not None:
-                pool.shutdown(wait=True, cancel_futures=True)
-                if not production_consumed and not production.cancelled() and production.exception() is None:
+            if slot_write is not None:
+                os.close(slot_write)
+            try:
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                if (production is not None and not production_consumed and not production.cancelled()
+                        and production.exception() is None):
                     phase_row["discarded_commands"] = [row for _result, row in production.result()[0]]
-            if group:
-                group.close()
+            finally:
+                if slot_read is not None:
+                    os.close(slot_read)
+                if group:
+                    group.close()
 
     try:
         configure_native_stack()
@@ -1084,10 +1117,16 @@ def worker(args) -> None:
         for source, units in frontend.iter_unit_closures(snapshot["selected"]["roots"]):
             if units != graph[source]:
                 fail("worker ordered source closure changed")
+        def read_abi_slot():
+            return os.read(sys.stdin.fileno(), 1)
+
+        deferred = os.environ.get(FRONTEND_ABI_SLOT_ENV) == "1"
+        if deferred and (args.phase != "p2" or workers < 2):
+            fail("deferred frontend slot requires parallel P2")
         # Only the pinned historical bridge uses its archived arithmetic bindings.
         frontend.regenerate(ouro1=args.producer, fuel=FUEL, out_c=out / "driver_u.c", work=out / "fe",
             cache_root=out / "k", cache_enabled=False, report_path=out / "frontend.json", jobs=workers,
-            historical_bridge=args.phase == "bridge")
+            historical_bridge=args.phase == "bridge", wait_for_abi_slot=read_abi_slot if deferred else None)
     elif args.action == "link":
         if args.phase in {"p1", "p2"}:
             text = (out / "backend_u.c").read_text(encoding="utf-8")

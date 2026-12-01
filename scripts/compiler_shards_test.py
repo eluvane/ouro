@@ -201,6 +201,18 @@ class CompilerShardTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 exercise(fault, expected_warmed)
 
+    def test_prewarm_dispatch_preserves_the_native_inventory(self):
+        names = ["native_source_debug", "native_codegen_phase", "compiler_module_names", "compiler_abi",
+                 "compiler_primitive_registry", "source_origin", "quality_jsonrpc"]
+        native_order = names.copy()
+        self.assertEqual(compiler_shards.prewarm_fixture_order(names), [
+            "native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin",
+            "compiler_module_names", "compiler_primitive_registry", "quality_jsonrpc"])
+        self.assertEqual(names, native_order)
+        for absent in ("native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"):
+            partial = [name for name in native_order if name != absent]
+            self.assertEqual(compiler_shards.prewarm_fixture_order(partial), partial)
+
     def test_prewarm_cli_rejects_modes_that_own_the_runner_or_verdict(self):
         for extra in (["--verify-with", "ouro1"], ["--native"], ["--suite-probe-failure"], ["--jobs=2"]):
             with (self.subTest(extra=extra),

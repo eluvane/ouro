@@ -299,7 +299,11 @@ source checks pass. The ABI builder verifies the resulting C digest, producer,
 fuel and ordered source hashes before compiling that C.
 The native ABI build and successor generation can run concurrently when the
 shared CPU and memory budget can fit both. ABI laws run after the checks
-and the ABI build. Report rows and the first reported failure keep the
+and the ABI build. If the frontend allocation has 1 GiB for another worker,
+the P2 frontend queue can take one CPU slot after the ABI
+laws pass. With two requested slots this requires at least 7168 MiB for the
+two lanes. A running translation unit continues while the next unit starts.
+Report rows and the first reported failure keep the
 serial order of checks, ABI build and laws, frontend, backend, and link. Stage
 barriers remain serial. Frontend tasks start with
 the largest source closures; C compilation starts with the largest input files.
@@ -317,8 +321,11 @@ check's limit inside that shared budget. Concurrent emission and ABI build
 share the phase allocation. The report's `requested_workers` field records the
 frozen request; `workers` and `parallel_memory_mib` record the initial selection.
 Command rows record `workers`, `memory_mib`, `started_s` and `finished_s`, with
-`shared_memory_mib` for parallel source checks. The bootstrap report includes
-elapsed time, peak concurrent commands and peak allocated worker slots.
+`shared_memory_mib` for parallel source checks. A frontend command with
+`wait_for_abi_slot` starts with its recorded worker count. Its phase records
+`frontend_slot_released_s` when the coordinator grants one more slot.
+The bootstrap report includes elapsed time, peak concurrent commands and peak
+allocated worker slots.
 POSIX retains the inherited 3 GiB address-space limit per process except on
 Darwin, which rejects finite `RLIMIT_AS`; it has no shared Windows Job budget.
 On Linux, parallel bootstrap reserves 8 MiB per Python worker thread stack.
