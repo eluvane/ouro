@@ -1,10 +1,13 @@
-import "collect_core.ouro",
-  "quality/json_surface.ouro",
-  "../std/fs.ouro",
+import "collect_core.ouro";
+import "quality/json_surface.ouro" as WorkspaceJson exposing
+  (gate_parse_json, gate_json_print, gate_jsonx_get_array, gate_jsonx_get_string);
+import "../std/fs.ouro",
   "../std/io.ouro",
+  "../std/json_types.ouro",
   "../std/map.ouro",
   "../std/pathx.ouro",
   "../std/text.ouro";
+import "../std/jsonx.ouro" as JsonAccess exposing (jsonx_as_object, jsonx_get);
 
 private def workspace_frame_limit : Nat := mul 16 (mul 1024 1024);
 private def workspace_document_limit : Nat := mul 512 1024;
@@ -26,7 +29,7 @@ private def workspace_path (root : String) (path : String) : Bool :=
         (andb (notb (str_eq root path)) (notb (str_contains (path_relative root path) ":"))))));
 
 private def workspace_two_fields (value : Json) : Bool :=
-  match jsonx_as_object value with
+  match JsonAccess.jsonx_as_object value with
   | Nothing => False
   | Just fields => match fields with
     | Nil => False
@@ -38,7 +41,8 @@ private def workspace_two_fields (value : Json) : Bool :=
   end;
 
 private def workspace_document_value (document : Json) : Maybe WorkspaceDocument :=
-  match jsonx_get document "text" with
+  let field : Maybe Json := JsonAccess.jsonx_get document "text" in
+  match field with
   | Nothing => Nothing WorkspaceDocument
   | Just value =>
       if let JStr text := value then Just WorkspaceDocument (WorkspaceText text)
@@ -56,14 +60,14 @@ private def workspace_documents (root : String) (documents : List Json)
       | Z => Left String (Map WorkspaceDocument) "too many workspace documents"
       | S remaining =>
           if workspace_two_fields document then
-            match gate_jsonx_get_string document "path" with
+            match WorkspaceJson.gate_jsonx_get_string document "path" with
             | Nothing => Left String (Map WorkspaceDocument) "expected workspace document path string"
             | Just path => match workspace_document_value document with
               | Nothing => Left String (Map WorkspaceDocument) "expected workspace document text string or null"
               | Just source =>
                   if notb (workspace_path root path) then
                     Left String (Map WorkspaceDocument) (str_concat "invalid workspace document path: "
-                      (gate_json_print (JStr path)))
+                      (WorkspaceJson.gate_json_print (JStr path)))
                   else if map_has WorkspaceDocument path files then
                     Left String (Map WorkspaceDocument) (str_concat "duplicate workspace document: " path)
                   else
@@ -83,15 +87,15 @@ private def workspace_documents (root : String) (documents : List Json)
     end) workspace_document_count documents Z (map_empty WorkspaceDocument);
 
 private def workspace_decode (root : String) (body : String) : Either String (Map WorkspaceDocument) :=
-  match gate_parse_json body with
+  match WorkspaceJson.gate_parse_json body with
   | Nothing => Left String (Map WorkspaceDocument) "invalid workspace snapshot JSON"
   | Just packet =>
       if workspace_two_fields packet then
-        match gate_jsonx_get_string packet "kind" with
+        match WorkspaceJson.gate_jsonx_get_string packet "kind" with
         | Nothing => Left String (Map WorkspaceDocument) "expected workspace snapshot kind"
         | Just kind =>
             if str_eq kind "ouro.lsp-workspace.v1" then
-              match gate_jsonx_get_array packet "documents" with
+              match WorkspaceJson.gate_jsonx_get_array packet "documents" with
               | Nothing => Left String (Map WorkspaceDocument) "expected workspace documents array"
               | Just documents => workspace_documents root documents
               end
@@ -143,7 +147,8 @@ private def workspace_check_edges (root : String) (path : String) (source : Stri
       match find String (fun (spelling : String) => notb (workspace_edge root path spelling)) imports with
       | Nothing => io_pure (Either CollectReadError String) (Right CollectReadError String source)
       | Just spelling => workspace_read_error path
-          (str_concat "unauthorized workspace import " (gate_json_print (JStr spelling)))
+          (str_concat "unauthorized workspace import "
+            (WorkspaceJson.gate_json_print (JStr spelling)))
       end
   end;
 
@@ -190,7 +195,7 @@ def native_build_workspace_capture (root : String) (entry : String) (body : Stri
   | Right files => match map_get WorkspaceDocument entry files with
     | Nothing => io_pure (Either String CollectSnapshot)
         (Left String CollectSnapshot (str_concat "workspace snapshot does not contain "
-          (gate_json_print (JStr entry))))
+          (WorkspaceJson.gate_json_print (JStr entry))))
     | Just document => match document with
       | WorkspaceUnavailable => io_pure (Either String CollectSnapshot)
           (Left String CollectSnapshot (str_concat "workspace entry is unavailable: " entry))
