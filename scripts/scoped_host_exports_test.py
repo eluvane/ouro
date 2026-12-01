@@ -26,6 +26,7 @@ from scoped_host_export_consumers import (
 import bootstrap_compiler as bootstrap
 import native_tool_build as native
 import pack_frontend as packer
+from bootstrap_compiler import _checked_backend_exports
 from pack_frontend import _static_symbol_matches, _static_symbol_starts
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -583,7 +584,7 @@ class ScopedHostExports(unittest.TestCase):
         units = frontend.collect_units_many([entry])[entry]
         digests = {unit: sha256_file(ROOT / unit) for unit in units}
         raw = (ROOT / "compiler/stage0/backend_u.c").read_text(encoding="utf-8")
-        self.assertIs(bootstrap._checked_backend_exports(raw, units, ROOT, digests), raw)
+        self.assertIs(_checked_backend_exports(raw, units, ROOT, digests), raw)
 
         owner = units.index("std/prelude.ouro")
         slow_mul = raw.replace('return "mul";', f'return "_ouro_m_{owner}_mul";', 1)
@@ -591,7 +592,7 @@ class ScopedHostExports(unittest.TestCase):
         misbound_append = raw.replace('return "reverse";', f'return "_ouro_m_{owner}_append";', 1)
         for name, text in (("mul", slow_mul), ("append", misbound_append)):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"fast value getter {name}$"):
-                bootstrap._checked_backend_exports(text, units, ROOT, digests)
+                _checked_backend_exports(text, units, ROOT, digests)
 
     def test_frontend_emission_closes_scoped_exports_and_rechecks_the_cache(self):
         import frontend_regen as frontend

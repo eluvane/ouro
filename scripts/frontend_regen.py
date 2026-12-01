@@ -1157,7 +1157,8 @@ def regenerate(
                            sum(digests[path].bytes for path in unit_graph[spec[2]]), reverse=True)
     deferred_slot = wait_for_abi_slot if jobs > initial_jobs else None
     reports_by_tag = {row.tag: row for row in _emit_units(scheduled, jobs, emit, deferred_slot)}
-    del parse_bytes
+    # Release the cached source bytes before packing the emitted units.
+    parse_bytes = None
     unit_reports = [reports_by_tag[tag] for tag, _mod, _root, _file in specs]
     phases.append({"name": "emit_tus", "elapsed_s": round(emit_timer.elapsed(), 6)})
     for r in unit_reports:
