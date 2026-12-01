@@ -134,6 +134,7 @@ def isolated_env() -> dict[str, str]:
         "OURO_CACHE_DIR",
         "OURO_CI_GATE_NAME",
         "OURO_CI_GATE_OUT",
+        "OURO_CI_SHADOW_REPORT",
     ):
         env.pop(key, None)
     return env
@@ -5665,12 +5666,19 @@ def test_runtime_io_host_selection(tmp: Path) -> None:
     assert arguments[-2:] == ["--fixtures=mock-fixtures", "--suite-probe-failure"], arguments
 
 
-def test_prepared_lint_host_selection(tmp: Path) -> None:
-    repo = tmp / "prepared-lint-host-selection"
+def copy_lint_suite_scripts(repo: Path) -> Path:
     scripts = repo / "scripts"
     scripts.mkdir(parents=True)
-    for name in ("lint_suite.sh", "ouro1.sh", "python.sh"):
+    for name in ("lint_suite.sh", "python.sh", "quality_timing.sh", "quality_shadow.py",
+                 "quality_shadow_test.py", "repo_support.py"):
         shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    return scripts
+
+
+def test_prepared_lint_host_selection(tmp: Path) -> None:
+    repo = tmp / "prepared-lint-host-selection"
+    scripts = copy_lint_suite_scripts(repo)
+    shutil.copyfile(ROOT / "scripts/ouro1.sh", scripts / "ouro1.sh")
     (scripts / "build_tool.sh").write_text('#!/bin/sh\necho build-requested >&2\nexit 24\n', encoding="utf-8")
     (scripts / "native_tool_build.py").write_text(
         'import json, os, sys\nfrom pathlib import Path\n'
@@ -5701,10 +5709,17 @@ def test_prepared_lint_host_selection(tmp: Path) -> None:
     assert options[4:6] == ["--tool", "tools/pkg/main.ouro"], options
     assert Path(options[6]).resolve() == out / "ouro-pkg" and options[7:] == ["--verify-published"], options
     wrapper = ["sh", "scripts/ouro1.sh", "lint", "--deny", "src.ouro"]
+    env["OURO_CI_GATE_NAME"] = "lint-changed"
     for verify_status, expected_exit in ((23, 23), (0, 25)):
         env["VERIFY_STATUS"] = str(verify_status)
         result = subprocess.run(wrapper, cwd=repo, env=env, text=True, capture_output=True, timeout=15, check=False)
         assert result.returncode == expected_exit and "build-requested" not in result.stderr, result
+        timings = re.findall(r"^QUALITY_TIMING suite=lint-changed phase=(\w+) case=lint rc=(\d+) elapsed_ms=\d+$",
+                             result.stderr, re.MULTILINE)
+        expected_timings = [("prepare", str(verify_status))]
+        if verify_status == 0:
+            expected_timings.append(("run", str(expected_exit)))
+        assert timings == expected_timings, result
         options = json.loads(verification.read_text())
         assert options[0] == "tools/lint.ouro" and Path(options[1]).resolve() == bin_dir / "ouro-lint", options
         assert options[2] == "--compiler" and Path(options[3]).resolve() == bin_dir / "ouro1", options
@@ -5718,10 +5733,7 @@ def test_prepared_lint_host_selection(tmp: Path) -> None:
 
 def test_uncached_lint_reuses_suite_preparation(tmp: Path) -> None:
     repo = tmp / "uncached-lint-preparation"
-    scripts = repo / "scripts"
-    scripts.mkdir(parents=True)
-    for name in ("lint_suite.sh", "python.sh"):
-        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    scripts = copy_lint_suite_scripts(repo)
     for directory in ("samples/pkg/app", "std", "runtime", "tests/clippy_semantic", "out"):
         (repo / directory).mkdir(parents=True)
     for name in ("scripts/tool_preparation_suite.py", "scripts/bench_suite.py", "tests/clippy_semantic/session_protocol.py"):
@@ -5780,23 +5792,37 @@ def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
     from ourosmith import host, limits
 
     repo = tmp / "uncached-clippy-preparation"
-    scripts = repo / "scripts"
-    scripts.mkdir(parents=True)
-    for name in ("lint_suite.sh", "python.sh"):
-        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    scripts = copy_lint_suite_scripts(repo)
     (scripts / "build_tool.sh").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > builds.log\n', encoding="utf-8")
     (scripts / "ouro1.sh").write_text(
         '#!/bin/sh\nprintf "%s\\n" "$*" >> checks.log\nprintf "CHECK_OK\\n"\n', encoding="utf-8")
     (scripts / "clippy_grade_suite.py").write_text(
         'import json, sys\nfrom pathlib import Path\n'
         'Path("grade-args.json").write_text(json.dumps(sys.argv[1:]))\n', encoding="utf-8")
+    (scripts / "clippy_grade_firewall.py").write_text(
+        'import sys\n'
+        'if len(sys.argv) != 6 or sys.argv[1:5] != ["--profile", "strict", "--lint-companion", "--scope"]:\n'
+        '    raise SystemExit(2)\n'
+        'source = sys.argv[5]\n'
+        'if source == "tests/clippy_semantic/lsp_declarations/distinct.ouro":\n'
+        '    raise SystemExit(0)\n'
+        'if source == "tests/clippy_semantic/lsp_declarations/ambiguous.ouro":\n'
+        '    print(source + ":1:1: fatal[OURO-CLIPPY-FRONTEND-001] ambiguous or unsorted semantic declarations")\n'
+        '    raise SystemExit(1)\n'
+        'raise SystemExit(2)\n', encoding="utf-8")
     directory = Path("_build/clippy-tools")
     env = isolated_env()
     env.update(PYTHON=sys.executable, OURO_CACHE="0", OURO_C_BUILD_DIR=directory.as_posix(),
-               OURO_CI_LINT_STAGE="", LINT_SUITE_OUT="out")
+               OURO_CI_LINT_STAGE="", LINT_SUITE_OUT="out",
+               OURO_CI_GATE_NAME="lint-clippy", OURO_CI_SHADOW_REPORT="out/contracts-shadow.json")
     result = subprocess.run(["sh", "scripts/lint_suite.sh", "--phase=clippy"], cwd=repo, env=env,
                             text=True, capture_output=True, timeout=15, check=False)
     assert result.returncode == 0, result
+    observation = json.loads((repo / "out/contracts-shadow.json").read_text(encoding="utf-8"))
+    assert observation["status"] == "passed", observation
+    assert {case: row["actual_exit_code"] for case, row in observation["cases"].items()} == {
+        "lsp-declarations-distinct": 0, "lsp-declarations-ambiguous": 1,
+    }, observation
     assert (repo / "builds.log").read_text(encoding="utf-8").splitlines() == [
         "tools/clippy/main.ouro", (directory / "ouro-clippy-grade-firewall").as_posix(),
     ]

@@ -2009,11 +2009,18 @@ def pr_gate_execution_failures(job: str, label: str, sources: dict[str, str]) ->
     lines = workflow_field(run, "run", 8).splitlines()
     if lines[:1] == ["set -euo pipefail"]:
         lines = lines[1:]
-    if workflow_field(run, "if", 8) or lines != [
+    expected = [
         "selection_options=()", 'if [ "$FULL" = true ]; then', "  selection_options=(--full)", "fi",
+    ]
+    fail_fast = " --fail-fast"
+    if label == "fast-host":
+        expected.extend(('if [ "$CI_GROUP" != fast-host ]; then', "  selection_options+=(--fail-fast)", "fi"))
+        fail_fast = ""
+    expected.append(
         'python3 scripts/ci_gate.py --profile pr --group "$CI_GROUP" --hosted-plan --changed-paths-json "$CHANGED_PATHS"'
-        ' --selection-key "$SELECTION_KEY" "${selection_options[@]}" --fail-fast --out "_build/ci/pr-$CI_GROUP"',
-    ]:
+        ' --selection-key "$SELECTION_KEY" "${selection_options[@]}"' + fail_fast + ' --out "_build/ci/pr-$CI_GROUP"'
+    )
+    if workflow_field(run, "if", 8) or lines != expected:
         failures.append(label + " must recompute its hosted selection and run all its blocking gates")
     group = "${{ " + sources["OURO_CI_RESULT_JOB"] + " }}"
     report = workflow_step(job, "Upload gate result")
@@ -2440,6 +2447,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
     failures.extend(workflow_regression_failures(pr_matrix_contract_failures, ci, (
         ("fast-host", "    needs: paths", "    needs: [paths, host-compiler]"),
         ("fast-host", "fromJSON(needs.paths.outputs.fast_matrix)", "fromJSON(needs.paths.outputs.direct_matrix)"),
+        ("fast-host", 'if [ "$CI_GROUP" != fast-host ]; then', 'if [ "$CI_GROUP" = fast-host ]; then'),
         ("quick-firewall", "fromJSON(needs.paths.outputs.direct_matrix)", "fromJSON(needs.paths.outputs.prepared_matrix)"),
         ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-test ]"),
         ("prepared-validation", "toJSON(needs.prepare-test.outputs)", "toJSON(needs.prepare-collector.outputs)"),
@@ -3749,13 +3757,16 @@ def summary_contract_failures() -> list[str]:
                                  subprocess.TimeoutExpired(gate.cmd, 1)):
                 summary.write_text('{"pass":true}\n', encoding="utf-8")
                 setup.write_text('{"phases":[]}\n', encoding="utf-8")
-                with patch(__name__ + ".run_gate", side_effect=interruption):
+                with (patch(__name__ + ".run_gate", side_effect=interruption),
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
                     try:
-                        main(args)
-                    except (OSError, KeyboardInterrupt, subprocess.TimeoutExpired):
-                        pass
+                        status = main(args)
+                    except (KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
+                        if exc is not interruption:
+                            raise
                     else:
-                        failures.append("interrupted gate completed an aggregate")
+                        if status != 1 or not isinstance(interruption, OSError) or str(interruption) not in errors.getvalue():
+                            failures.append("interrupted gate did not report its failure")
                 if summary.exists():
                     failures.append("interrupted gate retained a stale success summary")
                     summary.unlink()
@@ -3782,7 +3793,7 @@ def summary_contract_failures() -> list[str]:
             if report.get("pass") is not False or report.get("not_run") != ["later"]:
                 failures.append("fail-fast hid the unexecuted gate")
             smith = replace(gate, name="ouro-smith")
-            plan = full_path_selection("summary contract")
+            plan = replace(full_path_selection("summary contract"), gates=(smith.name,))
             routed = ["--group", "smith", "--changed-paths-json", "[]", "--selection-key", selection_key(plan)]
             annotation = "::error title=Blocking PR gate::ouro-smith"
             failed_smith = dict(failed_row, name=smith.name)
@@ -3809,6 +3820,23 @@ def summary_contract_failures() -> list[str]:
                             or report.get("pass") is not (status == 0)
                             or not lines or not lines[0].startswith("CI_GATE_SUMMARY ") or lines[1:] != expected):
                         failures.append(f"incorrect blocking PR annotation or summary on {hosted=}, {event=}, {fail_fast=}")
+            changes = [".shellcheckrc", "quality/ruff.toml"]
+            fast_plan = hosted_pr_selection(changes)
+            fast_rows = [dict(failed_row, name="python-lint"), dict(failed_row, name="shell-lint"),
+                         dict(row, name="ci-runner-selftest")]
+            fast_gates = [replace(gate, name=result["name"]) for result in fast_rows]
+            printed = io.StringIO()
+            with (patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}),
+                  patch(__name__ + ".gates", return_value=fast_gates), patch(__name__ + ".run_gate", side_effect=fast_rows),
+                  contextlib.redirect_stdout(printed)):
+                status = main([*args, "--group", "fast-host", "--hosted-plan", "--changed-paths-json", json.dumps(changes),
+                               "--selection-key", hosted_selection_key(fast_plan)])
+            report = json.loads(summary.read_text(encoding="utf-8"))
+            annotations = [line for line in printed.getvalue().splitlines() if line.startswith("::error")]
+            if (status != 1 or report.get("pass") is not False or report.get("not_run") != [] or report.get("gates") != fast_rows
+                    or report.get("blocking_failures") != fast_rows[:2]
+                    or annotations != [f"::error title=Blocking PR gate::{result['name']}" for result in fast_rows[:2]]):
+                failures.append("fast-host must run every selected gate and report each blocking failure")
             previous = summary.read_bytes()
             previous_setup = b'{"phases":[]}\n'
             setup.write_bytes(previous_setup)
@@ -3830,13 +3858,9 @@ def summary_contract_failures() -> list[str]:
             summary.rmdir()
             setup.unlink()
             setup.mkdir()
-            with patch(__name__ + ".run_gate") as run:
-                try:
-                    main(args)
-                except OSError:
-                    pass
-                else:
-                    failures.append("unremovable prior setup journal did not fail")
+            with patch(__name__ + ".run_gate") as run, contextlib.redirect_stderr(io.StringIO()) as errors:
+                if main(args) != 1 or "ci-setup.json" not in errors.getvalue():
+                    failures.append("unremovable prior setup journal did not return failure")
                 if run.called or not setup.is_dir() or summary.exists():
                     failures.append("setup cleanup failure started gates, removed a directory, or published success")
     return failures
@@ -4125,7 +4149,7 @@ def compiler_preparation_memory_contract_failures() -> list[str]:
 
 
 def setup_progress_contract_failures() -> list[str]:
-    from contextlib import nullcontext, redirect_stdout
+    from contextlib import nullcontext, redirect_stderr, redirect_stdout
     from io import StringIO
     from threading import Barrier
     from unittest.mock import patch
@@ -4207,17 +4231,13 @@ def setup_progress_contract_failures() -> list[str]:
                 rendezvous = Barrier(2, action=concurrent_copies)
                 gates_run.reset_mock()
                 printed = StringIO()
-                with redirect_stdout(printed):
-                    try:
-                        code = main(["--profile", profile, "--out", str(out), "--jobs", "2"])
-                    except ValueError as exc:
-                        if not fault or str(exc) != "malformed collector evidence":
-                            raise
-                        code = 1
+                with redirect_stdout(printed), redirect_stderr(StringIO()) as errors:
+                    code = main(["--profile", profile, "--out", str(out), "--jobs", "2"])
                 failed = [row for row in phases if row["status"] == "failed"]
                 lines = printed.getvalue().splitlines()
                 if fault:
-                    if (code != 1 or summary.exists() or lines or len(failed) != 1
+                    if (code != 1 or "malformed collector evidence" not in errors.getvalue()
+                            or summary.exists() or lines or len(failed) != 1
                             or failed[0].get("gate") != "parity"
                             or failed[0].get("evidence") != COLLECTOR_PREPARATION
                             or any(call.args[0].name == "parity" for call in gates_run.call_args_list)):
@@ -4231,12 +4251,10 @@ def setup_progress_contract_failures() -> list[str]:
                        or row["finished_s"] < row["started_s"] for row in phases):
                     failures.append("setup journal lost terminal phase timings")
             gates_run.reset_mock()
-            with patch(__name__ + ".write_json_atomic", side_effect=OSError("cannot publish setup journal")):
-                try:
-                    main(["--profile", profile, "--out", str(out), "--jobs", "2"])
-                except OSError:
-                    pass
-                else:
+            with (patch(__name__ + ".write_json_atomic", side_effect=OSError("cannot publish setup journal")),
+                  redirect_stderr(StringIO()) as errors):
+                code = main(["--profile", profile, "--out", str(out), "--jobs", "2"])
+                if code != 1 or "cannot publish setup journal" not in errors.getvalue():
                     failures.append("setup journal write failure did not fail the run")
             if gates_run.called or summary.exists():
                 failures.append("setup journal write failure started gates or published success")
@@ -5321,7 +5339,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"CI_GATE_SUMMARY profile={args.profile} group={args.group or 'all'} "
         f"pass={int(not failed)} gates={len(results)} report={rel(out / 'ci-summary.json')}"
     )
-    if (failed and args.fail_fast and args.changed_paths_json is not None
+    if (failed and (args.fail_fast or (args.hosted_plan and args.group == "fast-host")) and args.changed_paths_json is not None
             and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"):
         for failure in failures:

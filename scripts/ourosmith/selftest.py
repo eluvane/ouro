@@ -393,9 +393,11 @@ class HarnessTests(unittest.TestCase):
     def test_analyzer_core_pool_uses_platform_memory_policy(self):
         import analyze_core_checks as checks
 
-        for platform, budget, jobs, memory in (("nt", "20", 10, 3072), ("nt", "2", 2, 3072), ("posix", "20", 1, 2944)):
-            with self.subTest(platform=platform, budget=budget), tempfile.TemporaryDirectory() as directory, \
-                 patch.dict(os.environ, {JOBS_ENV: budget}), \
+        cases = (("nt", 20, "20", 10, 3072), ("nt", 20, "2", 2, 3072),
+                 ("nt", 4, "20", 4, 3072), ("posix", 20, "20", 1, 2944))
+        for platform, slots, budget, jobs, memory in cases:
+            with self.subTest(platform=platform, slots=slots, budget=budget), tempfile.TemporaryDirectory() as directory, \
+                 scheduler_host(slots), patch.dict(os.environ, {JOBS_ENV: budget}), \
                  patch.object(checks, "os", SimpleNamespace(name=platform)), \
                  patch.object(checks, "command_environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
@@ -1375,19 +1377,24 @@ class HarnessTests(unittest.TestCase):
         success = SimpleNamespace(ok=True, returncode=0, stdout="", stderr="", elapsed_s=0,
                                   classify=lambda: "ok")
         with (tempfile.TemporaryDirectory() as directory,
+              scheduler_host(8), patch.dict(os.environ, {"OURO_JOBS": "8"}),
+              patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
+              patch("local_scheduler.available_memory_mb", return_value=7168),
               patch.object(validation, "commands", return_value=[("ci", ["unused-command"])]),
               patch.object(validation, "begin", return_value={"source": source}),
               patch.object(validation, "source_state", return_value=source),
               patch.object(validation, "environment", return_value={}),
-              patch.object(validation, "job_count", return_value=8),
-              patch.object(validation, "available_memory_mib", return_value=6144),
               patch.object(validation, "run_limited", return_value=success) as launch,
               patch("ourosmith.evidence.validation_problems", return_value=[]),
               contextlib.redirect_stdout(io.StringIO())):
-            self.assertEqual(validation.run(SimpleNamespace(out=directory)), 0)
-        self.assertEqual(launch.call_args.kwargs["memory_mb"], 6144)
-        self.assertEqual(launch.call_args.kwargs["env"][MEMORY_ENV], "6144")
-        self.assertEqual(launch.call_args.kwargs["env"][JOBS_ENV], "8")
+            for parent, jobs, memory in (({}, 8, 6144), ({JOBS_ENV: "2", MEMORY_ENV: "3584"}, 2, 3584)):
+                with self.subTest(parent=parent), patch.dict(os.environ, parent):
+                    launch.reset_mock()
+                    self.assertEqual(validation.run(SimpleNamespace(out=directory)), 0)
+                    launch.assert_called_once()
+                    self.assertEqual(launch.call_args.kwargs["memory_mb"], memory)
+                    self.assertEqual(launch.call_args.kwargs["env"][MEMORY_ENV], str(memory))
+                    self.assertEqual(launch.call_args.kwargs["env"][JOBS_ENV], str(jobs))
 
     def test_legacy_consumer_path_boundaries(self):
         from ourosmith.migration import LEGACY_REFERENCE

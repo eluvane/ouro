@@ -208,8 +208,7 @@ host-inventory report. Failure to remove a report stops execution; a directory
 at a report path is never removed. Listing profiles does not change reports.
 PR and Full validation jobs allow 120 minutes for the complete group;
 per-program execution and memory limits remain separate. Independent PR matrix
-groups finish when a sibling fails. Each group retains its fail-fast command,
-and the aggregate requires every selected validation job to succeed. Fast
+groups finish when a sibling fails. The aggregate requires all selected jobs to succeed. Fast
 groups run directly on Linux while a plan that needs Ouro starts one `Host compiler`
 job. It restores or builds the compiler with its complete bootstrap evidence
 and publishes a workflow-local artifact. Each
@@ -502,10 +501,12 @@ Do not require individual dynamic matrix names in branch protection.
 
 The GitHub job summary lists selected groups and gates. Runner availability
 determines start times. Full creates a job for each selected group and OS.
-PR matrix jobs continue independently after a sibling failure. Each group
-stops at its first blocking failure and records unexecuted gates as `not_run`.
-On pull requests, routed `--fail-fast` runs emit GitHub error annotations for
-blocking failures after writing `ci-summary.json`. Full and ordinary local
+The hosted `fast-host` group finishes its selected compiler-free checks after a
+failure and records every blocking failure in `ci-summary.json`. Other routed
+PR matrix groups, including `host-cache`, `host-analysis` and `host-smith`, use
+`--fail-fast` and record unexecuted gates as `not_run`. On pull requests these
+groups and `fast-host` emit a GitHub error annotation for each blocking failure
+after writing the summary. Full and ordinary local
 profiles gather all failures. A new CI run can cancel an obsolete run on the
 same PR or ref. Full uses a separate concurrency group with cancellation disabled.
 The already-compressed PR compiler archive uploads with `compression-level: 0`

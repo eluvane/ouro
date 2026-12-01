@@ -627,6 +627,8 @@ class ProducerTests(unittest.TestCase):
 
     def test_tool_builds_use_explicit_producer_and_stable_scoped_paths(self):
         import ouro_build
+        from local_scheduler import Allocation
+        from local_scheduler_test import scheduler_host
 
         with self.fixture() as fixture:
             calls = []
@@ -658,16 +660,19 @@ class ProducerTests(unittest.TestCase):
 
             cfg = ouro_build.ResolvedConfig(
                 dict(ouro_build.DEFAULTS, build_dir=fixture.directory, cache_dir=fixture.directory / "cache"), {})
-            with patch.object(host, "build_config", return_value=cfg), \
-                 patch.object(host, "job_count", side_effect=(1, 20, 2, 1, 20)), \
-                 patch.object(host, "available_memory_mib", side_effect=(32768, 32768, 6144, 32768, 32768)), \
+
+            def prepare(phase, jobs, memory_mib):
+                with patch.dict(os.environ, Allocation(jobs, memory_mib).environment()), patch.object(host, "job_count", return_value=jobs):
+                    return host.prepare_tools(fixture.directory / phase, fixture.compiler)
+
+            with scheduler_host(20), patch.object(host, "build_config", return_value=cfg), \
                  patch.object(host, "build_command", side_effect=build):
-                first = host.prepare_tools(fixture.directory / "first", fixture.compiler)
-                second = host.prepare_tools(fixture.directory / "parallel", fixture.compiler)
-                hosted = host.prepare_tools(fixture.directory / "hosted", fixture.compiler)
+                first = prepare("first", 1, 32768)
+                second = prepare("parallel", 20, 32768)
+                hosted = prepare("hosted", 2, 6144)
                 for workers in (1, 20):
                     with self.assertRaisesRegex(ValueError, "ouro-fix-check: injected companion failure"):
-                        host.prepare_tools(fixture.directory / f"failure-{workers}", fixture.compiler)
+                        prepare(f"failure-{workers}", workers, 32768)
             self.assertEqual(first, second)
             self.assertEqual(first, hosted)
             self.assertGreater(len(scheduled), len(host.TOOLS))
