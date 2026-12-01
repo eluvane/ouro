@@ -58,6 +58,11 @@ log = os.environ.get("FAKE_OURO1_LOG", "fake_ouro1.log")
 with open(log, "a", encoding="utf-8") as f:
     f.write(f"{mod} {root}\n")
 units = [args[i + 1].replace("\\", "/") for i, token in enumerate(args[:-1]) if token == "--unit"]
+if mod == "_be":
+    from scoped_host_exports_test import bootstrap_backend_fixture
+
+    sys.stdout.write(bootstrap_backend_fixture(units, scoped=True))
+    raise SystemExit(0)
 definitions = []
 if "compiler/module_registry_base.ouro" in units:
     definitions.extend((("module_members", 7), ("module_owned_exports", 2),
