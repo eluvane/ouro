@@ -97,7 +97,6 @@ class TemporaryRepositoryTests(unittest.TestCase):
 
     def write(self, relative, content):
         path = self.root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         return path
 
@@ -112,7 +111,9 @@ class TemporaryRepositoryTests(unittest.TestCase):
         self.write("source.py", "value = 1\n")
         for relative in ("_build/generated.py", "_cache/generated.py", "vendor/vendor.py",
                          "node_modules/package/index.js", "compiler/stage0/generated.c", ".git/hooks/hook.py"):
+            (self.root / relative).parent.mkdir(parents=True)
             self.write(relative, "deliberately invalid fixture input\n")
+        (self.root / "other_checkout/nested").mkdir(parents=True)
         self.write("other_checkout/.git", "gitdir: metadata\n")
         self.write("other_checkout/nested/source.py", "values = [1] + [2]\n")
         alias = self.root / "alias.py"
@@ -290,6 +291,7 @@ class TemporaryRepositoryTests(unittest.TestCase):
         self.assertEqual((report["summary"]["initial_findings"], report["summary"]["applied_fixes"]), (0, 0))
 
     def test_fix_mode_preserves_intentional_test_fixtures(self):
+        (self.root / "tests/fixtures").mkdir(parents=True)
         path = self.write("tests/fixtures/intentional.py", "values = [1] + [2]\n")
         original = path.read_bytes()
         report, status = self.run_audit("--fix-safe")

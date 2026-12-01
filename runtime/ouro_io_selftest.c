@@ -435,6 +435,70 @@ static int binary_string_equality_check(void)
 	return 0;
 }
 
+static int binary_string_order_check(void)
+{
+	/* The bytes after the view prefix are in lexicographic order. */
+	const struct {
+		unsigned char prefixed[5];
+		unsigned long length;
+	} samples[] = {
+		{ { '!' }, 0 },
+		{ { '!', 'a', 0, 'a' }, 3 },
+		{ { '!', 'a', 0, 'a', 255 }, 4 },
+		{ { '!', 'a', 0, 'b' }, 3 },
+		{ { '!', 'a', 0, 255 }, 3 },
+		{ { '!', 'a', 'a' }, 2 },
+		{ { '!', 'a', 'b' }, 2 },
+		{ { '!', 'a', 'b', 0, 255 }, 4 },
+	};
+	ouro_v *values[sizeof samples / sizeof samples[0]][5];
+	ouro_v *le = ouro_io_prim_req("prim_string_le");
+	ouro_v *eq = ouro_io_prim_req("prim_string_eq");
+	size_t i, j, left, right;
+	for (i = 0; i < sizeof samples / sizeof samples[0]; i++) {
+		const unsigned char *bytes = samples[i].prefixed + 1;
+		unsigned long length = samples[i].length;
+		unsigned long split = length < 2 ? length : 2;
+		ouro_v *chunks[] = {
+			ouro_str_copy_prefix((const char *)bytes, split),
+			ouro_bytes(bytes + split, length - split),
+		};
+		values[i][0] = ouro_str_copy_prefix((const char *)bytes, length);
+		values[i][1] = ouro_packed(bytes, length);
+		values[i][2] = ouro_bytes(bytes, length);
+		values[i][3] = ouro_ctor(OURO_TAG_CAT, 2, chunks);
+		values[i][4] = ouro_packed_suffix(ouro_packed(samples[i].prefixed, length + 1), 1);
+	}
+	for (i = 0; i < sizeof values / sizeof values[0]; i++) {
+		for (left = 0; left < sizeof values[0] / sizeof values[0][0]; left++) {
+			ouro_v *less_equal = ouro_apply(le, values[i][left]);
+			ouro_v *equals = ouro_apply(eq, values[i][left]);
+			for (j = 0; j < sizeof values / sizeof values[0]; j++) {
+				for (right = 0; right < sizeof values[0] / sizeof values[0][0]; right++) {
+					ouro_v *ordered = ouro_apply(less_equal, values[j][right]);
+					ouro_v *equal = ouro_apply(equals, values[j][right]);
+					if (ordered == 0 || ordered->tag != (i <= j ? 0 : 1) || ordered->n != 0)
+						return fail("binary string byte order");
+					if (equal == 0 || equal->tag != (i == j ? 0 : 1) || equal->n != 0)
+						return fail("binary string equality across representations");
+				}
+			}
+		}
+	}
+	{
+		ouro_v *invalid_codes = ouro_ctor(1, 2, (ouro_v *[]){ouro_nat(256), values[0][2]});
+		ouro_v *invalid = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){values[1][0], invalid_codes});
+		ouro_v *invalid_right = ouro_apply(ouro_apply(le, values[0][0]), invalid);
+		ouro_v *invalid_left = ouro_apply(ouro_apply(le, invalid), values[7][0]);
+		ouro_v *equal = ouro_apply(ouro_apply(eq, invalid), invalid);
+		if (invalid_right == 0 || invalid_right->tag != 1 || invalid_right->n != 0 ||
+		    invalid_left == 0 || invalid_left->tag != 1 || invalid_left->n != 0 ||
+		    equal == 0 || equal->tag != 1 || equal->n != 0)
+			return fail("string comparison accepted a non-byte code");
+	}
+	return 0;
+}
+
 static int binary_string_concat_check(void)
 {
 	const unsigned char first[] = { 0, 255, 13 };
@@ -724,27 +788,33 @@ static int binary_string_operations_check(void)
 	const unsigned char missing[] = { 0, 128 };
 	const unsigned char overlapping[] = { 0, 255, 0, 255, 0, 255, 66 };
 	ouro_v *text = ouro_packed(payload, sizeof payload);
-	ouro_v *inputs[3];
+	ouro_v *contains = ouro_io_prim_req("prim_string_contains");
+	ouro_v *concat = ouro_io_prim_req("prim_string_concat");
+	ouro_v *length = ouro_io_prim_req("prim_string_length");
+	ouro_v *byte_at = ouro_io_prim_req("prim_string_byte_at");
+	ouro_v *to_codes = ouro_io_prim_req("prim_string_to_char_codes");
+	ouro_v *empty = ouro_str("");
+	ouro_v *text_needle = ouro_str_copy_prefix((const char *)needle, sizeof needle);
+	ouro_v *text_missing = ouro_str_copy_prefix((const char *)missing, sizeof missing);
+	ouro_v *inputs[5];
 	ouro_v *chunks[2];
 	ouro_v *branches[2];
 	ouro_v *tail;
 	size_t i;
-	ouro_v *result = ouro_apply(ouro_apply(ouro_io_prim("prim_string_contains"),
-		ouro_str("C:\\bin\\coil.exe")), ouro_packed(payload + 2, 1));
+	ouro_v *result = ouro_apply(ouro_apply(contains, ouro_str("C:\\bin\\coil.exe")),
+		ouro_packed(payload + 2, 1));
 	if (result == 0 || result->tag != 1 || result->n != 0)
 		return fail("string search confused NUL with an empty pattern");
-	result = ouro_apply(ouro_apply(ouro_io_prim("prim_string_contains"), text),
-		ouro_packed(needle, sizeof needle));
+	result = ouro_apply(ouro_apply(contains, text), ouro_packed(needle, sizeof needle));
 	if (result == 0 || result->tag != 0 || result->n != 0)
 		return fail("binary string search missed bytes after NUL");
-	result = ouro_apply(ouro_apply(ouro_io_prim("prim_string_contains"), text),
-		ouro_packed(missing, sizeof missing));
+	result = ouro_apply(ouro_apply(contains, text), ouro_packed(missing, sizeof missing));
 	if (result == 0 || result->tag != 1 || result->n != 0)
 		return fail("binary string search ignored bytes after NUL");
-	result = ouro_apply(ouro_apply(ouro_io_prim("prim_string_contains"), text), ouro_str(""));
+	result = ouro_apply(ouro_apply(contains, text), empty);
 	if (result == 0 || result->tag != 0 || result->n != 0)
 		return fail("empty string search pattern");
-	result = ouro_apply(ouro_apply(ouro_io_prim("prim_string_contains"),
+	result = ouro_apply(ouro_apply(contains,
 		ouro_packed(overlapping, sizeof overlapping)), ouro_packed(overlapping + 3, 4));
 	if (result == 0 || result->tag != 0 || result->n != 0)
 		return fail("binary string search missed an overlapping match at the end");
@@ -753,7 +823,31 @@ static int binary_string_operations_check(void)
 	chunks[0] = ouro_packed(payload, 3);
 	chunks[1] = ouro_bytes(payload + 3, sizeof payload - 3);
 	inputs[2] = ouro_ctor(OURO_TAG_CAT, 2, chunks);
+	inputs[3] = ouro_str_copy_prefix((const char *)payload, sizeof payload);
+	chunks[0] = ouro_str_copy_prefix((const char *)payload, 4);
+	chunks[1] = ouro_bytes(payload + 4, sizeof payload - 4);
+	inputs[4] = ouro_ctor(OURO_TAG_CAT, 2, chunks);
 	for (i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+		unsigned long number;
+		ouro_v *search = ouro_apply(contains, inputs[i]);
+		result = ouro_apply(search, text_needle);
+		if (result == 0 || result->tag != 0 || result->n != 0)
+			return fail("binary text needle did not match");
+		result = ouro_apply(search, text_missing);
+		if (result == 0 || result->tag != 1 || result->n != 0)
+			return fail("binary text needle ignored bytes after NUL");
+		result = ouro_apply(length, inputs[i]);
+		if (!ouro_nat_to_ulong(result, &number) || number != sizeof payload)
+			return fail("binary string length stopped at NUL");
+		result = ouro_apply(ouro_apply(byte_at, inputs[i]), ouro_nat(3));
+		if (!ouro_nat_to_ulong(result, &number) || number != 255UL)
+			return fail("binary string byte lookup missed a byte after NUL");
+		result = ouro_apply(ouro_apply(concat, inputs[i]), empty);
+		if (!host_bytes_eq(result, (const char *)payload, sizeof payload))
+			return fail("binary string concatenation lost bytes");
+		result = ouro_apply(to_codes, inputs[i]);
+		if (!host_bytes_eq(result, (const char *)payload, sizeof payload) || result->tag != OURO_TAG_BYTES)
+			return fail("binary string conversion lost bytes");
 		result = string_slice(inputs[i], 2, 3);
 		if (!host_bytes_eq(result, (const char *)payload + 2, 3) || result->tag != OURO_TAG_BYTES)
 			return fail("binary string slice dropped bytes");
@@ -797,8 +891,6 @@ static int string_text_search_check(void)
 		{ "prim_string_index", "b", 1, 1 },
 		{ "prim_string_index", "", 1, 0 },
 		{ "prim_string_index", "\xff", 0, -1 },
-		{ "prim_string_le", "ab", 0, -1 },
-		{ "prim_string_le", "aa", 1, -1 },
 	};
 	ouro_v *inputs[5];
 	ouro_v *chunks[2];
@@ -1429,7 +1521,7 @@ static int process_bounded_check(const char *executable)
 	ouro_v *result;
 #ifdef _WIN32
 	int iteration;
-	static const unsigned char binary[] = {65, 0, 255, 128, 10, 13, 90};
+	static const char binary[] = "A\0\377\200\n\rZ";
 	/* Deferred construction launches nothing, twice reusable. */
 	action = bounded_action("no-child-may-be-launched", 0,
 		bounded_request(ouro_str(""), 5000, 64, 1, 0, 0));
@@ -1551,6 +1643,7 @@ static int process_bounded_check(const char *executable)
 		static const unsigned char with_nul[] = {'a', 0, 'b'};
 		ouro_v *arguments[] = {
 			ouro_ctor(1, 2, (ouro_v *[]){ouro_packed(with_nul, sizeof with_nul), ouro_ctor(0, 0, 0)}),
+			ouro_ctor(1, 2, (ouro_v *[]){OURO_STR_LITERAL("--bounded-child73\0ignored"), ouro_ctor(0, 0, 0)}),
 			ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){string_list_one("--host-arguments"), ouro_ctor(77, 0, 0)})
 		};
 		size_t i;
@@ -1567,16 +1660,25 @@ static int process_bounded_check(const char *executable)
 		}
 	}
 	/* Binary stdin round-trips exactly, including interior NUL. */
-	action = bounded_action(executable, "--bounded-echo",
-		bounded_request(ouro_packed(binary, sizeof binary), 10000, 64, 1, 64, 0));
-	if (action == 0)
-		return fail("bounded capture stdin action");
-	result = ouro_apply(action, ouro_ctor(0, 0, 0));
-	if (!bounded_unpack(result, &kind, &detail, &peak, &out, &err) ||
-	    !bounded_nat_eq(kind, 0) || !bounded_nat_eq(detail, 0) ||
-	    !host_bytes_eq(out, (const char *)binary, sizeof binary) ||
-	    !host_bytes_eq(err, "", 0))
-		return fail("bounded capture stdin echo");
+	{
+		ouro_v *inputs[] = {
+			ouro_packed((const unsigned char *)binary, sizeof binary - 1U),
+			ouro_str_literal(binary, sizeof binary - 1U)
+		};
+		size_t i;
+		for (i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+			action = bounded_action(executable, "--bounded-echo",
+				bounded_request(inputs[i], 10000, 64, 1, 64, 0));
+			if (action == 0)
+				return fail("bounded capture stdin action");
+			result = ouro_apply(action, ouro_ctor(0, 0, 0));
+			if (!bounded_unpack(result, &kind, &detail, &peak, &out, &err) ||
+			    !bounded_nat_eq(kind, 0) || !bounded_nat_eq(detail, 0) ||
+			    !host_bytes_eq(out, binary, sizeof binary - 1U) ||
+			    !host_bytes_eq(err, "", 0))
+				return fail("bounded capture stdin echo");
+		}
+	}
 	/* Exit 73 stays a completed child status, not host failure. */
 	action = bounded_action(executable, "--bounded-child73",
 		bounded_request(ouro_str(""), 10000, 64, 1, 0, 0));
@@ -1776,15 +1878,18 @@ static int process_bounded_at_check(const char *executable)
 		}
 	}
 	{
+		ouro_v *nul_literal = OURO_STR_LITERAL("C:\\\0x");
 		ouro_v *invalid[] = {ouro_str(""), ouro_str("relative"), ouro_str("C:relative"),
-			ouro_packed(nul, sizeof nul), ouro_packed(invalid_utf8, sizeof invalid_utf8), program};
+			ouro_packed(nul, sizeof nul), nul_literal,
+			ouro_packed(invalid_utf8, sizeof invalid_utf8), program};
 		size_t index;
 		for (index = 0; index < sizeof invalid / sizeof invalid[0]; index++) {
 			action = bounded_at_action(program, arguments, invalid[index],
 				bounded_request(ouro_str(""), 10000, 64, 1, 0, 0));
 			result = ouro_apply(action, unit);
 			if (!bounded_unpack(result, &kind, &detail, &peak, &out, &err) ||
-			    !bounded_nat_eq(kind, 1) || bounded_nat_eq(detail, 0)) {
+			    !bounded_nat_eq(kind, 1) || bounded_nat_eq(detail, 0) ||
+			    (invalid[index] == nul_literal && !bounded_nat_eq(detail, 87))) {
 				status = fail("bounded cwd invalid or file directory became child success");
 				goto done;
 			}
@@ -1887,7 +1992,7 @@ int main(int argc, char **argv)
 	if (argc == 2 && strcmp(argv[1], "--string-concat-only") == 0)
 		return binary_string_concat_check();
 	if (argc == 2 && strcmp(argv[1], "--string-operations-only") == 0)
-		return binary_string_equality_check() || binary_string_concat_check() ||
+		return binary_string_equality_check() || binary_string_order_check() || binary_string_concat_check() ||
 		       binary_string_operations_check() || string_sum_u32_check() || string_text_search_check() ||
 		       string_segments_check() || string_replace_check() || packed_string_conversion_check() ||
 		       json_string_primitive_check();
@@ -2115,6 +2220,8 @@ int main(int argc, char **argv)
 	if (binary_file_roundtrip_check() != 0)
 		return 1;
 	if (binary_string_equality_check() != 0)
+		return 1;
+	if (binary_string_order_check() != 0)
 		return 1;
 	if (binary_string_concat_check() != 0)
 		return 1;

@@ -159,14 +159,27 @@ inductive SourceRMode : Type :=
   | SourceVisit : Pair Nat (List Nat) -> SourceSt -> SourceRMode
   | SourceImports : Nat -> List Decl -> List Decl -> List Nat -> SourceSt -> SourceRMode;
 
--- Ownership is attached when the same DFS appends a unit's local declarations.
+private def collect_source_locals (owner : Maybe Nat)
+    : List Decl -> List SourceDecl -> List SourceDecl :=
+  fix collect (decls : List Decl) (reversed : List SourceDecl) : List SourceDecl :=
+    match decls with
+    | Nil => reversed
+    | Cons decl rest => match isImport decl with
+      | True => collect rest reversed
+      | False => collect rest (Cons SourceDecl (SourceDeclOf owner decl) reversed)
+      end
+    end;
+
+-- The internal state holds new declarations in reverse order. A caller's
+-- ordered prefix stays outside the walk.
 -- @bound(nodes <= 279)
 -- @bound(depth <= 48)
 -- @bound(allocs <= 107)
 -- @bound(stack <= 24)
 -- @bound(steps <= 118)
 -- @bound(cyclo <= 48)
-def run_with_sources : Nat -> List SrcUnit -> SourceRMode -> ResolveResult SourceSt :=
+private def run_source_graph (collect_sources : Bool)
+    : Nat -> List SrcUnit -> SourceRMode -> ResolveResult SourceSt :=
   fix run (fuel : Nat) (units : List SrcUnit) (mode : SourceRMode) : ResolveResult SourceSt :=
     match fuel with
     | Z => match mode with
@@ -190,12 +203,12 @@ def run_with_sources : Nat -> List SrcUnit -> SourceRMode -> ResolveResult Sourc
             end end
         | SourceImports path remaining all_decls stack state => match remaining with
             | Nil => match state with
-                | SourceStOf imported acc => ROk SourceSt
+                | SourceStOf imported reversed => ROk SourceSt
                     (SourceStOf (Cons Nat path imported)
-                      (append SourceDecl acc
-                        (map Decl SourceDecl
-                          (fun (decl : Decl) => SourceDeclOf (Just Nat path) decl)
-                          (localsOf all_decls))))
+                      (match collect_sources with
+                       | True => collect_source_locals (Just Nat path) all_decls reversed
+                       | False => reversed
+                       end))
                 end
             | Cons decl rest => match importDeclPath decl with
                 | Some dependency => match run fuel' units
@@ -208,6 +221,39 @@ def run_with_sources : Nat -> List SrcUnit -> SourceRMode -> ResolveResult Sourc
             end
         end
     end;
+
+-- @bound(nodes <= 279)
+-- @bound(depth <= 48)
+-- @bound(allocs <= 107)
+-- @bound(stack <= 24)
+-- @bound(steps <= 118)
+-- @bound(cyclo <= 48)
+def run_with_sources (fuel : Nat) (units : List SrcUnit) (mode : SourceRMode)
+    : ResolveResult SourceSt :=
+  let initial : SourceSt := match mode with
+    | SourceVisit _ state => state
+    | SourceImports _ _ _ _ state => state
+    end in
+  match initial with
+  | SourceStOf imported prefix =>
+      let empty : SourceSt := SourceStOf imported [] in
+      let pending : SourceRMode := match mode with
+        | SourceVisit visiting _ => SourceVisit visiting empty
+        | SourceImports path remaining decls stack _ =>
+            SourceImports path remaining decls stack empty
+        end in
+      match run_source_graph True fuel units pending with
+      | RErr code detail => RErr SourceSt code detail
+      | ROk completed => match completed with
+        | SourceStOf paths reversed =>
+            let ordered : List SourceDecl := match reversed with
+              | Nil => prefix
+              | Cons _ _ => append SourceDecl prefix (reverse_lin SourceDecl reversed)
+              end in
+            ROk SourceSt (SourceStOf paths ordered)
+        end
+      end
+  end;
 
 def source_state_of (state : St) : SourceSt :=
   match state with
@@ -241,39 +287,25 @@ inductive ImportPathMode : Type :=
 
 def run_import_paths (fuel : Nat) (units : List SrcUnit) (mode : ImportPathMode)
     : ResolveResult (List Nat) :=
-  let graph_mode : RMode := match mode with
-    | ImportPathVisit path stack imported => MVisit path stack (MkSt imported (Nil Decl))
+  let graph_mode : SourceRMode := match mode with
+    | ImportPathVisit path stack imported =>
+        SourceVisit (MkPair Nat (List Nat) path stack) (SourceStOf imported (Nil SourceDecl))
     | ImportPathImports path remaining stack imported =>
-        MImports path remaining (Nil Decl) stack (MkSt imported (Nil Decl))
+        SourceImports path remaining (Nil Decl) stack (SourceStOf imported (Nil SourceDecl))
     end in
-  match resolve_import_graph (fun (acc : List Decl) (_ : List Decl) => acc) fuel units graph_mode with
+  match run_source_graph False fuel units graph_mode with
   | RErr code detail => RErr (List Nat) code detail
-  | ROk state => match state with | MkSt paths _ => ROk (List Nat) paths end
+  | ROk state => match state with | SourceStOf paths _ => ROk (List Nat) paths end
   end;
 
 def resolve_imports_with_sources_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat)
     : ResolveResult (List SourceDecl) :=
-  match run_import_paths fuel units (ImportPathVisit entry (Nil Nat) (Nil Nat)) with
+  match run_source_graph True fuel units
+      (SourceVisit (MkPair Nat (List Nat) entry (Nil Nat)) (SourceStOf (Nil Nat) (Nil SourceDecl))) with
   | RErr code detail => RErr (List SourceDecl) code detail
-  | ROk paths =>
-      -- Paths are in reverse dependency order. Prepend each unit without
-      -- copying the declarations already collected.
-      (fix collect (remaining : List Nat) (sources : List SourceDecl)
-          : ResolveResult (List SourceDecl) :=
-        match remaining with
-        | Nil => ROk (List SourceDecl) sources
-        | Cons path rest => match findUnit path units with
-          | None => RErr (List SourceDecl) errMissing path
-          | Some decls =>
-              let owner : Maybe Nat := Just Nat path in
-              let reversed : List SourceDecl := foldl Decl (List SourceDecl)
-                (fun (locals : List SourceDecl) (decl : Decl) =>
-                  if isImport decl then locals
-                  else Cons SourceDecl (SourceDeclOf owner decl) locals)
-                (Nil SourceDecl) decls in
-              collect rest (rev_append SourceDecl reversed sources)
-          end
-        end) paths (Nil SourceDecl)
+  | ROk state => match state with
+    | SourceStOf _ reversed => ROk (List SourceDecl) (reverse_lin SourceDecl reversed)
+    end
   end;
 
 -- @bound(nodes <= 69)

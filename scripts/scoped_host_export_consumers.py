@@ -1,4 +1,6 @@
-from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
+from scoped_host_export_routes import (
+    FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES, PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
+)
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_aliases, scoped_host_export_original
 
 N1_HOST_REQUIRED = frozenset((
@@ -117,7 +119,8 @@ FHS_REQUIRED = frozenset((
 
 FLAT_FRONTEND_REQUIRED = frozenset(
     {"elaborate_surfaces": "driver_elaborate_surfaces", "elaborate_fuel": "elaborate"}.get(alias, alias)
-    for _module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES
+    for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+    if (module, alias, name, owners) not in PACKED_ONLY_FRONTEND_EXPORT_ROUTES
 ) | frozenset((
     # Native callbacks live in the flat host cone, outside the split lowerer.
     "codegen_block_selector",

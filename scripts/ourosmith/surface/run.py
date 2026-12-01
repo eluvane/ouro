@@ -168,11 +168,10 @@ class SurfaceRunner:
         self.require(result.ok and "CHECK_OK" in result.stdout, "accepts-typed-source", "CHECK_OK and exit 0", self.output(result), "wrong-reject")
         return core
 
-    def _emit_c(self, path: Path, units, check_source: bool, timeout) -> RunResult:
+    def _emit_c(self, path: Path, units, check_source: bool, timeout, emit_env) -> RunResult:
         args = [self.compiler, path, "999999"]
         for unit in units:
             args += ["--unit", unit]
-        emit_env = {**self.env, "OURO_EMIT_IO_SHIMS": "1"}
         if check_source:
             checked_args = [self.compiler, "check", *args[1:], "--emit-c"]
             try:
@@ -199,11 +198,59 @@ class SurfaceRunner:
             if check_source:
                 self.accepts(path, artifact=False, units=units, timeout=compile_timeout)
             raise StepFailure("native-compile", "installed C compiler", "unavailable", "oracle-unavailable")
+        emit_env = {**self.env, "OURO_EMIT_IO_SHIMS": "1"}
+        source_root = self.overrides.get("source-root", ROOT).resolve()
+        paths = [(path.parent / unit).resolve() for unit in units]
+        crypto_owner = "std/crypto.ouro"
+        crypto = io and source_root / crypto_owner in paths
+        if crypto:
+            from frontend_regen import collect_units_many
+            from native_tool_build import emission_environment, hook_named_getter
+            from pack_frontend import hook_prelude_arithmetic, scoped_host_export_getters
+            from repo_support import decode_source_text, relative_path
+            from scoped_host_exports import ScopedExportIndex
+
+            captured = {}
+
+            def read_source(unit):
+                data = unit.read_bytes()
+                captured[unit.resolve()] = data
+                return data
+
+            entry = path.resolve().as_posix()
+            closure = collect_units_many([entry], parse_bytes=self.import_parser, read_source=read_source)[entry]
+            if [Path(unit).resolve() for unit in closure] != paths:
+                raise StepFailure("emit-c", "ordered source closure", closure)
+            labels = [relative_path(source_root, unit, resolve=False) for unit in paths]
+            if not path.resolve().is_relative_to(source_root):
+                labels[-1] = "_build/smith/generated-entry.ouro"
+            sources = {label: decode_source_text(captured[unit]) for label, unit in zip(labels, paths, strict=True)}
+            emit_env.update(emission_environment())
+
         emitted = path.with_suffix(".c")
-        result = self._emit_c(path, units, check_source, compile_timeout)
+        result = self._emit_c(path, units, check_source, compile_timeout, emit_env)
         self.require(result.ok and (not check_source or bool(result.stdout)), "emit-c",
                      "exit 0 and C source" if check_source else "exit 0", self.output(result))
-        emitted.write_text(result.stdout, encoding="utf-8")
+        generated = result.stdout
+        if crypto:
+            if any(unit.read_bytes() != data for unit, data in captured.items()):
+                raise StepFailure("emit-c", "unchanged source closure", "source changed during emission")
+            try:
+                generated = hook_prelude_arithmetic(generated, labels, labels, labels[-1], sources)
+                export_index = ScopedExportIndex()
+                bindings = scoped_host_export_getters(
+                    generated, labels, labels, labels[-1], sources,
+                    (("sha_compress", "sha_compress", (crypto_owner,)),), export_index=export_index)
+                if "sha_compress_words" in export_index.declarations_for(crypto_owner, sources[crypto_owner]):
+                    bindings.update(scoped_host_export_getters(
+                        generated, labels, labels, labels[-1], sources,
+                        (("sha_compress_words", "sha_compress_words", (crypto_owner,)),),
+                        export_index=export_index, private_getters=True))
+                for name, getter in bindings.items():
+                    generated = hook_named_getter(generated, name, "ouro_wrap_quality_pure", scoped_getter=getter)
+            except RuntimeError as error:
+                raise StepFailure("emit-c", "source-owned crypto bindings", str(error)) from error
+        emitted.write_text(generated, encoding="utf-8")
         exe = path.with_suffix(".exe")
         main = ROOT / "runtime/ouro_prog_main.c" if io else self.runtime_printer
         cache = [] if build_config().get_bool("cache_enabled") else ["--no-cache"]

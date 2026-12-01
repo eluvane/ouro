@@ -26,7 +26,7 @@ import compact_source
 import frontend_regen as frontend
 import repo_support
 from local_scheduler import MEMORY_ENV, Allocation, positive_integer
-from ourosmith.limits import clean_env, run_limited
+from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, run_limited_bytes
 from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,7 +58,9 @@ RUNTIME = (
     "runtime/bootstrap.c", "runtime/frontend_link.c", "runtime/ouro_rt.c", "runtime/ouro_rt.h",
     "runtime/ouro_host_values.h", "runtime/ouro_io.c", "runtime/ouro_io.h", "runtime/ouro_prog_main.c",
 )
-ACCEPTANCE_ROOTS = ("std/prelude.ouro", "std/data.ouro", "tools/collect.ouro", "tests/compiler_abi_tests.ouro")
+ABI_ROOT = "tests/compiler_abi_tests.ouro"
+ABI_CHECK_LABEL = "accept-" + Path(ABI_ROOT).stem
+ACCEPTANCE_ROOTS = ("std/prelude.ouro", "std/data.ouro", "tools/collect.ouro", ABI_ROOT)
 ABI_STDOUT = """PASS lexer/parser/resolver share declarations and intern state
 PASS closed checked parser retains private metadata and AST projection
 PASS private declaration metadata keeps its parsed member identity
@@ -299,39 +301,84 @@ def source_checks(producer: Path, root: Path, roots: list[str], graph: dict, *, 
     return tasks
 
 
-def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record) -> None:
+def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *, emit_abi: bool = False) -> dict | None:
+    if emit_abi and (not tasks or tasks[-1][0] != ABI_CHECK_LABEL or tasks[-1][3] != ABI_ROOT
+                     or tasks[-1][1][1:3] != ["check", ABI_ROOT]):
+        fail("checked ABI C requires the final compiler ABI source check")
     group_job = None
     if os.name == "nt" and jobs > 1:
         from ourosmith.windows_job import Job
         group_job = Job(memory_mib)
+    read_fd = write_fd = None
+    checked_c = None
     try:
         scheduled = list(enumerate(tasks))
         if jobs > 1:
             scheduled.sort(key=lambda task:
                 sum((task[1][2] / path).stat().st_size for path in task[1][1][5::2]), reverse=True)
+        abi_index = len(tasks) - 1 if emit_abi else None
+        if emit_abi:
+            read_fd, write_fd = os.pipe()
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {index: pool.submit(execute, label, argv, root,
-                allocation=SINGLE_COMMAND, shared_job=group_job.name if group_job else None)
-                for index, (label, argv, root, _source) in scheduled}
+            futures = {}
             try:
+                for index, (label, argv, root, _source) in scheduled:
+                    options = {}
+                    command = argv
+                    if index == abi_index:
+                        command = [*argv, "--emit-c-after-checks"]
+                        options["stdin_fd"] = read_fd
+                    futures[index] = pool.submit(execute, label, command, root, allocation=SINGLE_COMMAND,
+                        shared_job=group_job.name if group_job else None, **options)
                 # Source order keeps the first reported failure independent of completion order.
                 for index, (_label, _argv, _root, source) in enumerate(tasks):
+                    permitted = False
+                    if index == abi_index:
+                        if group_job and group_job.memory()[0]:
+                            fail("parallel source checks exceeded their shared memory limit")
+                        try:
+                            if not futures[index].done():
+                                os.write(write_fd, b"1")
+                                permitted = True
+                        except BrokenPipeError:
+                            pass
+                        os.close(write_fd)
+                        write_fd = None
                     result, row = futures[index].result()
                     row["shared_memory_mib"] = memory_mib if group_job else None
+                    if index == abi_index and result.status == "ok" and result.returncode == 0:
+                        # The writer is closed. An unread byte means the producer bypassed the barrier.
+                        if not permitted or os.read(read_fd, 1):
+                            fail("checked ABI C completed without source-check permission")
+                        if group_job and group_job.memory()[0]:
+                            fail("parallel source checks exceeded their shared memory limit")
                     record(result, row)
-                    if not result.ok or result.stdout != "CHECK_OK\n" or result.stderr:
+                    if index == abi_index:
+                        accepted = row["source_accepted"]
+                        checked_c = row
+                    else:
+                        accepted = result.ok and result.stdout == "CHECK_OK\n" and not result.stderr
+                    if not accepted:
                         fail("strict check did not return clean CHECK_OK for " + source)
                 if group_job and group_job.memory()[0]:
                     fail("parallel source checks exceeded their shared memory limit")
             except BaseException:
+                if write_fd is not None:
+                    os.close(write_fd)
+                    write_fd = None
                 for future in futures.values():
                     future.cancel()
                 if group_job:
                     group_job.terminate()
                 raise
     finally:
+        if write_fd is not None:
+            os.close(write_fd)
+        if read_fd is not None:
+            os.close(read_fd)
         if group_job:
             group_job.close()
+    return checked_c
 
 
 def compare_generated(first: Path, second: Path) -> dict:
@@ -438,14 +485,45 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         report.update(command_concurrency(report["phases"]))
         write_json_atomic(work / "report.json", report)
 
+    def store_output(row, result):
+        for stream in ("stdout", "stderr"):
+            path = out / (row["label"] + "." + stream)
+            content = getattr(result, stream)
+            if isinstance(content, bytes):
+                if stream == "stdout" and not row["checked_c"]:
+                    row["discarded_stdout_bytes"] = len(content)
+                    content = b""
+                path.write_bytes(content)
+                digest = repo_support.sha256_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8", newline="\n")
+                digest = sha256_file(path)
+            row[stream], row[stream + "_sha256"] = path.relative_to(work).as_posix(), digest
+
     def finish(result, row, *, negative=False):
+        failure_label = row["label"]
+        if isinstance(result, RunBytesResult):
+            # The compiler writes the acceptance marker before any backend diagnostics.
+            marker, newline, diagnostics = result.stderr.partition(b"\n")
+            row["source_accepted"] = (marker == b"CHECK_OK" and bool(newline)
+                                      and b"CHECK_OK" not in diagnostics.splitlines())
+            row["checked_c"] = (row["source_accepted"] and result.status == "ok" and result.returncode == 0
+                                and result.stdout.startswith(b'#include "ouro_rt.h"'))
+            store_output(row, result)
+            if row["source_accepted"]:
+                failure_label = "abi-build"
+            stderr = repo_support.decode_source_text(result.stderr, errors="replace")
+            result = RunResult(result.status, result.returncode, "", stderr, result.elapsed_s,
+                               result.peak_rss_mb, result.argv)
         report["phases"][-1]["commands"].append(row)
         save()
         if not result.ok and not (negative and result.status == "ok" and result.returncode == 1):
             for stream in (result.stdout, result.stderr):
                 if stream:
                     print(stream, end="" if stream.endswith("\n") else "\n", file=sys.stderr, flush=True)
-            fail(f"{phase}/{row['label']}: {result.classify()} exit={result.returncode}; see {out}")
+            fail(f"{phase}/{failure_label}: {result.classify()} exit={result.returncode}; see {out}")
+        if row.get("source_accepted") and not row["checked_c"]:
+            fail(f"{phase}/abi-build: checked C emission produced invalid output; see {out}")
         return result
 
     def say(message):
@@ -460,7 +538,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             say("BOOTSTRAP: " + note)
         return Allocation(count, memory)
 
-    def execute(label, argv, root, *, allocation=SINGLE_COMMAND, shared_job=None):
+    def execute(label, argv, root, *, allocation=SINGLE_COMMAND, shared_job=None, deadline_s=None, stdin_fd=None):
         if changed_inputs(work, snapshot):
             fail("frozen bootstrap inputs changed before " + label)
         if sha256_file(Path(selected["cc_executable"])) != selected["cc_sha256"]:
@@ -482,23 +560,34 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             value = values[key]
             env[name] = ("1" if value else "0") if isinstance(value, bool) else str(value)
         env.update(allocation.environment(), PYTHONDONTWRITEBYTECODE="1", OURO1_CHECK_FUEL=FUEL)
+        if stdin_fd is not None:
+            from native_tool_build import emission_environment
+
+            env.update(emission_environment(env))
         options = {"shared_job": shared_job} if shared_job is not None else {}
         command_started = time.perf_counter() - started
-        result = run_limited(argv, cwd=root, env=env, timeout_s=TIMEOUT_S, memory_mb=memory_mib, **options)
+        timeout_s = TIMEOUT_S if deadline_s is None else deadline_s - command_started
+        if timeout_s <= 0:
+            fail(f"{phase}/{label}: timeout before launch; see {out}")
+        if stdin_fd is not None:
+            captured = run_limited_bytes(argv, cwd=root, env=env, timeout_s=timeout_s, memory_mb=memory_mib,
+                                         stdin_fd=stdin_fd, **options)
+        else:
+            captured = run_limited(argv, cwd=root, env=env, timeout_s=timeout_s, memory_mb=memory_mib, **options)
         row = {"label": label, "cwd": str(root), "workers": command_workers, "started_s": command_started,
                "finished_s": time.perf_counter() - started,
-               "memory_mib": memory_mib, **dataclasses.asdict(result)}
-        for stream in ("stdout", "stderr"):
-            path = out / (label + "." + stream)
-            path.write_text(getattr(result, stream), encoding="utf-8", newline="\n")
-            row[stream], row[stream + "_sha256"] = path.relative_to(work).as_posix(), sha256_file(path)
-        return result, row
+               "memory_mib": memory_mib, **dataclasses.asdict(captured)}
+        if deadline_s is not None:
+            row["timeout_s"] = timeout_s
+        if stdin_fd is None:
+            store_output(row, captured)
+        return captured, row
 
     def run(label, argv, root, *, negative=False, shared_job=None):
         say(f"BOOTSTRAP: {phase}/{label}")
         return finish(*execute(label, argv, root, shared_job=shared_job), negative=negative)
 
-    def worker(action, root, producer=None, *, allocation=None, shared_job=None):
+    def worker(action, root, producer=None, *, allocation=None, shared_job=None, checked_c_sha256=None, deadline_s=None):
         jobs, memory = (requested, budget) if allocation is None else (allocation.jobs, allocation.memory_mib)
         limits = resources(jobs, WORKER_MEMORY_MIB if action == "frontend" else COMPILE_WORKER_MEMORY_MIB,
                            memory)
@@ -507,17 +596,21 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                 "--jobs", str(limits.jobs)]
         if producer is not None:
             argv.extend(["--producer", str(producer)])
+        if checked_c_sha256 is not None:
+            argv.extend(["--checked-c-sha256", checked_c_sha256,
+                         "--producer-sha256", report["phases"][-1]["producer_sha256"]])
         say(f"BOOTSTRAP: {phase}/{action}")
-        return execute(action, argv, root, allocation=limits, shared_job=shared_job)
+        return execute(action, argv, root, allocation=limits, shared_job=shared_job, deadline_s=deadline_s)
 
     def build_stage(root, producer, graph, checks):
         phase_row = report["phases"][-1]
+        checked_c = None
         if checks:
             # POSIX has no shared job to enforce the sum of concurrent checks.
             estimate = COMPILE_WORKER_MEMORY_MIB if os.name == "nt" else MEMORY_MIB
             limits = resources(min(requested, len(checks)), estimate, budget)
             say(f"BOOTSTRAP: {phase}/checks count={len(checks)} jobs={limits.jobs}")
-            strict_roots(checks, limits.jobs, limits.memory_mib, execute, finish)
+            checked_c = strict_roots(checks, limits.jobs, limits.memory_mib, execute, finish, emit_abi=phase == "p2")
             phase_row["all_current_roots_strictly_checked_before_use"] = True
             if root != work / "o":
                 phase_row["all_compact_roots_strictly_checked_before_use"] = True
@@ -565,7 +658,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         try:
             if phase == "p2":
                 finish(*worker("abi-build", root, producer,
-                               allocation=allocations[0] if allocations else None, shared_job=shared))
+                               allocation=allocations[0] if allocations else None, shared_job=shared,
+                               checked_c_sha256=checked_c["stdout_sha256"], deadline_s=checked_c["started_s"] + TIMEOUT_S))
                 law = out / ("abi.exe" if os.name == "nt" else "abi")
                 result = run("abi-laws", [str(law)], root, shared_job=shared)
                 if result.stderr or result.stdout != ABI_STDOUT:
@@ -959,12 +1053,18 @@ def worker(args) -> None:
     elif args.action == "abi-build":
         if args.phase != "p2":
             fail("ABI build requires current P2")
-        import native_tool_build
-        law_args = argparse.Namespace(entry="tests/compiler_abi_tests.ouro", output=out / "abi", compiler=args.producer,
+        from native_tool_build import BootstrapAbiEmission, _build_bootstrap_abi_tool
+
+        if not (args.checked_c_sha256 and args.producer_sha256):
+            fail("ABI build requires checked C and producer digests")
+        units = tuple((name, snapshot["inputs"][f"{snapshot['roots'][args.phase]}/{name}"]) for name in graph[ABI_ROOT])
+        checked_c = BootstrapAbiEmission(out / (ABI_CHECK_LABEL + ".stdout"), args.checked_c_sha256,
+                                         args.producer_sha256, units, int(FUEL))
+        law_args = argparse.Namespace(entry=ABI_ROOT, output=out / "abi", compiler=args.producer,
             fuel=int(FUEL), check=False, config=None, profile=None, opt_level="O0", jobs=workers, cc=values["cc"],
             ccache="disabled", cache_enabled=False, build_dir=str(out / "ab"), c_build_dir=str(out / "ac"),
             cache_dir=str(out / "ak"), reproducible=values["reproducible"], verbosity=values["verbosity"])
-        result = native_tool_build.build_tool(law_args)
+        result = _build_bootstrap_abi_tool(law_args, checked_c)
         write_json_atomic(out / "abi-build.json", result)
     else:
         fail("unknown bootstrap worker action")
@@ -978,6 +1078,8 @@ def main() -> int:
     internal.add_argument("--phase", choices=("c0", "bridge", "bridge2", "p1", "p2"), required=True)
     internal.add_argument("--action", choices=("c0", "frontend", "link", "abi-build"), required=True)
     internal.add_argument("--producer", type=Path)
+    internal.add_argument("--checked-c-sha256")
+    internal.add_argument("--producer-sha256")
     internal.add_argument("--jobs", type=int)
     args = parser.parse_args()
     try:

@@ -62,18 +62,22 @@ private def codegen_register_access (id : Nat) (terminal : Maybe MirTerminator)
           | Nothing => next tail
           | Just dest => match eq_nat id dest with | True => CodegenRegisterWrite | False => next tail end end end end;
 
-def codegen_register_starts (slots : List CodegenSlot) (terminal : Maybe MirTerminator)
+def codegen_register_starts_with (lookup_slot : CodegenSlotLookup) (terminal : Maybe MirTerminator)
     (span : List MirInstruction) : Bool :=
     match leb_nat 3 (length MirInstruction span) with | False => False | True =>
       match span with | Nil => False | Cons instruction tail => match mir_destination instruction with
         | Nothing => False
-        | Just dest => match codegen_slot dest slots with
+        | Just dest => match lookup_slot dest with
           | Left _ => False
           | Right slot => match slot with | CodegenSlotAt _ ty _ =>
             match mir_integer ty with | False => False | True =>
               match codegen_register_access dest terminal tail with
               | CodegenRegisterRead => True | CodegenRegisterWrite => False | CodegenRegisterAbsent => False end
             end end end end end end;
+
+def codegen_register_starts (slots : List CodegenSlot) (terminal : Maybe MirTerminator)
+    (span : List MirInstruction) : Bool :=
+    codegen_register_starts_with (codegen_slot_list slots) terminal span;
 
 def codegen_register_value (bindings : List CodegenRegisterBinding) (value : MirValue) : Maybe X64Register :=
     match value with | MirBits _ _ => Nothing X64Register | MirUse id =>
@@ -87,13 +91,17 @@ def codegen_register_value (bindings : List CodegenRegisterBinding) (value : Mir
 def codegen_register_same (left : X64Register) (right : X64Register) : Bool :=
     eq_nat (x64_register_code left) (x64_register_code right);
 
-def codegen_register_load (slots : List CodegenSlot) (bindings : List CodegenRegisterBinding)
+def codegen_register_load_with (lookup_slot : CodegenSlotLookup) (bindings : List CodegenRegisterBinding)
     (target : X64Register) (value : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
     match codegen_register_value bindings value with
-    | Nothing => codegen_load_value slots target value
+    | Nothing => codegen_load_value_with lookup_slot target value
     | Just source => codegen_ready (match codegen_register_same target source with
       | True => ([] : List CodegenAtom)
       | False => codegen_raw [X64Mov X64Bits64 target source] end) end;
+
+def codegen_register_load (slots : List CodegenSlot) (bindings : List CodegenRegisterBinding)
+    (target : X64Register) (value : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
+    codegen_register_load_with (codegen_slot_list slots) bindings target value;
 
 def codegen_register_spill (slot : CodegenSlot) (reg : X64Register) : List CodegenAtom :=
     match slot with | CodegenSlotAt _ _ offset =>

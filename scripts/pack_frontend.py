@@ -1312,8 +1312,8 @@ def hook_module_pure_scopes(
 _LOWER_CTOR_LOOKUP_DECL = "ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw);\n"
 
 
-def hook_lower_ctor_lookup(text, units, canonical_units, entry, sources, module, *, installed=False,
-                           static_index: StaticSymbolIndex | None = None):
+def hook_lower_ctor_lookup(text: str, units, canonical_units, entry, sources, module: str, *, installed: bool = False,
+                           static_index: StaticSymbolIndex | None = None) -> str:
     if module != "_lo":
         return text
     static_index = StaticSymbolIndex.for_text(text, static_index)

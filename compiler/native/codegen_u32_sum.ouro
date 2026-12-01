@@ -31,21 +31,21 @@ private def u32_sum_atoms (header : Nat) (owner : X64Address) (offset : X64Addre
         X64Store X64Bits64 loaded X64Rax, X64Store X64Bits64 offset X64Rdx] : List X64Instruction),
       ([CodegenMark scalar] : List CodegenAtom)] : List (List CodegenAtom));
 
-private def u32_sum_slot (slots : List CodegenSlot) (id : Nat) (expected : MirType) : Either Unit X64Address :=
-    match codegen_slot id slots with
+private def u32_sum_slot (lookup_slot : CodegenSlotLookup) (id : Nat) (expected : MirType) : Either Unit X64Address :=
+    match lookup_slot id with
     | Left _ => Left Unit X64Address MkUnit
     | Right slot => let (CodegenSlotAt _ actual displacement) := slot in
       if mir_type_equal actual expected then Right Unit X64Address (X64Base X64Rsp (codegen_disp displacement))
       else Left Unit X64Address MkUnit end;
 
-private def u32_sum_select_slots (slots : List CodegenSlot) (header : Nat)
+private def u32_sum_select_slots (lookup_slot : CodegenSlotLookup) (header : Nat)
     (owner : Nat) (offset : Nat) (limit : Nat) (total : Nat) (loaded : Nat) : List CodegenAtom :=
     let selected : Either Unit (List CodegenAtom) := let? (Left, Right) : Either Unit (List CodegenAtom) do
-      let owner_slot : X64Address := u32_sum_slot slots owner MirManagedPtr?;
-      let offset_slot : X64Address := u32_sum_slot slots offset MirUSize?;
-      let limit_slot : X64Address := u32_sum_slot slots limit MirUSize?;
-      let total_slot : X64Address := u32_sum_slot slots total MirU32?;
-      let loaded_slot : X64Address := u32_sum_slot slots loaded MirU32?;
+      let owner_slot : X64Address := u32_sum_slot lookup_slot owner MirManagedPtr?;
+      let offset_slot : X64Address := u32_sum_slot lookup_slot offset MirUSize?;
+      let limit_slot : X64Address := u32_sum_slot lookup_slot limit MirUSize?;
+      let total_slot : X64Address := u32_sum_slot lookup_slot total MirU32?;
+      let loaded_slot : X64Address := u32_sum_slot lookup_slot loaded MirU32?;
       Right Unit (List CodegenAtom) (u32_sum_atoms header owner_slot offset_slot limit_slot total_slot loaded_slot)?
     end in
     match selected with | Left _ => [] | Right atoms => atoms end;
@@ -63,7 +63,7 @@ private def u32_sum_uses (id : Nat) (value : MirValue) : Bool :=
 private def u32_sum_add (operation : MirBinary) : Bool :=
     if let MirAdd := operation then True else False;
 
-private def u32_sum_select_ops (slots : List CodegenSlot) (header : Nat) (offset : Nat) (limit : Nat)
+private def u32_sum_select_ops (lookup_slot : CodegenSlotLookup) (header : Nat) (offset : Nat) (limit : Nat)
     (load : MirInstruction) (accumulate : MirInstruction) (advance : MirInstruction) : List CodegenAtom :=
     let no_prefix : List CodegenAtom := Nil CodegenAtom in
     if let MirLoadAt loaded base load_offset := (load : MirInstruction) then
@@ -75,14 +75,14 @@ private def u32_sum_select_ops (slots : List CodegenSlot) (header : Nat) (offset
             let advances : Bool := andb (u32_sum_add step) (andb (eq_nat next_offset offset)
               (andb (u32_sum_uses offset prior_offset) (u32_sum_stride stride))) in
             if andb (u32_sum_uses offset load_offset) (andb adds_word advances)
-            then u32_sum_select_slots slots header owner offset limit total loaded
+            then u32_sum_select_slots lookup_slot header owner offset limit total loaded
             else no_prefix
           else no_prefix
         else no_prefix
       else no_prefix
     else no_prefix;
 
-private def u32_sum_select_body (slots : List CodegenSlot) (header : Nat) (offset : Nat) (limit : Nat)
+private def u32_sum_select_body (lookup_slot : CodegenSlotLookup) (header : Nat) (offset : Nat) (limit : Nat)
     (body : MirBlock) : List CodegenAtom :=
     let (MirBlockDef _ instructions term) := body in
     let no_prefix : List CodegenAtom := Nil CodegenAtom in
@@ -94,11 +94,11 @@ private def u32_sum_select_body (slots : List CodegenSlot) (header : Nat) (offse
         | Cons accumulate after_accumulate => match after_accumulate with
           | Nil => no_prefix
           | Cons advance rest => if andb (eq_nat backedge header) (nullb MirInstruction rest)
-            then u32_sum_select_ops slots header offset limit load accumulate advance
+            then u32_sum_select_ops lookup_slot header offset limit load accumulate advance
             else no_prefix end end end
     else no_prefix;
 
-private def u32_sum_select_test (slots : List CodegenSlot) (blocks : List MirBlock) (header : Nat) (body : Nat)
+private def u32_sum_select_test (lookup_slot : CodegenSlotLookup) (blocks : List MirBlock) (header : Nat) (body : Nat)
     (condition : MirValue) (test : MirInstruction) : List CodegenAtom :=
     let no_prefix : List CodegenAtom := Nil CodegenAtom in
     if let MirCompare flag operation left right := (test : MirInstruction) then
@@ -108,7 +108,7 @@ private def u32_sum_select_test (slots : List CodegenSlot) (blocks : List MirBlo
             if andb (u32_sum_uses flag condition) (notb (eq_nat offset limit)) then
               match find MirBlock (fun (candidate : MirBlock) => eq_nat body (mir_block_id candidate)) blocks with
               | Nothing => no_prefix
-              | Just candidate => u32_sum_select_body slots header offset limit candidate end
+              | Just candidate => u32_sum_select_body lookup_slot header offset limit candidate end
             else no_prefix
           else no_prefix
         else no_prefix
@@ -117,7 +117,7 @@ private def u32_sum_select_test (slots : List CodegenSlot) (blocks : List MirBlo
 
 -- Keep the scalar blocks on every edge. The prefix restores the last loaded
 -- word, the wrapping total, and the offset before running the original header.
-def codegen_u32_sum_prefix (slots : List CodegenSlot) (blocks : List MirBlock) (block : MirBlock)
+def codegen_u32_sum_prefix_with (lookup_slot : CodegenSlotLookup) (blocks : List MirBlock) (block : MirBlock)
     : List CodegenAtom :=
     let (MirBlockDef header instructions term) := block in
     let no_prefix : List CodegenAtom := Nil CodegenAtom in
@@ -128,6 +128,10 @@ def codegen_u32_sum_prefix (slots : List CodegenSlot) (blocks : List MirBlock) (
         let distinct : Bool := andb (notb (eq_nat header body))
           (andb (notb (eq_nat header finish)) (notb (eq_nat body finish))) in
         if andb (nullb MirInstruction rest) distinct
-        then u32_sum_select_test slots blocks header body condition comparison
+        then u32_sum_select_test lookup_slot blocks header body condition comparison
         else no_prefix end
     else no_prefix;
+
+def codegen_u32_sum_prefix (slots : List CodegenSlot) (blocks : List MirBlock) (block : MirBlock)
+    : List CodegenAtom :=
+    codegen_u32_sum_prefix_with (codegen_slot_list slots) blocks block;

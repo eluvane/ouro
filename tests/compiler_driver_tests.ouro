@@ -919,6 +919,36 @@ def driver_test_open_offsets : DriverLaw :=
                 expanded))
       end) "source";
 
+def driver_test_plain_import_offsets : DriverLaw :=
+  let prefix : List Nat := prim_string_to_char_codes (prim_string_concat
+    "import \"plain.ouro\" -- keep this comment\r\n;\r\n"
+    "import r#\"group.ouro\"#, \"child.ouro\",;\r\nimport \"dep.ouro\" ") in
+  let suffix : List Nat := prim_string_to_char_codes
+    ";\r\n-- Keep body trivia.\r\ndef chosen : Type := open D in Visible;\r\n" in
+  let original : List Nat := append Nat prefix (append Nat
+    (prim_string_to_char_codes "as D -- alias\r\n exposing (Visible)") suffix) in
+  let expected : List Nat := append Nat prefix (append Nat
+    (prim_string_to_char_codes "             \r\n                   ") suffix) in
+  let preserved : Bool := match preprocess_imports original with
+    | ImpErr _ _ => False
+    | ImpOk bytes => source_bytes_equal bytes expected
+    end in
+  let late_error : Bool :=
+    if let ImpOk bytes := (preprocess_imports (append Nat original [41]) : ImpPrep) then
+      let (MkLexSpanned lexed spans) := lex_spanned_import driver_test_fuel bytes empty_intern in
+      if let LexOk tokens _ := lexed then
+        if let PErr position :=
+            (driver_parse_file_visibility driver_test_fuel tokens Z : ParseResult ParsedFile) then
+          if let Just interval := (token_span_bytes spans position (S position) : Maybe (Pair Nat Nat)) then
+            let (MkPair first past) := interval in
+            andb (eqNat first (length Nat original)) (eqNat past (S first))
+          else False
+        else False
+      else False
+    else False in
+  MkDriverLaw "plain imports preserve prepared bytes and later error spans"
+    (andb preserved late_error) "source";
+
 def driver_test_open_current_owner : DriverLaw :=
   driver_test_check CheckedProgram "current file declaration precedes an opened import"
     (fun (program : CheckedProgram) =>
@@ -1373,6 +1403,7 @@ def driver_test_import_laws : List DriverLaw :=
     , driver_test_scoped_open
     , driver_test_source_guard_open
     , driver_test_open_offsets
+    , driver_test_plain_import_offsets
     , driver_test_open_current_owner
     , driver_test_error (List (Pair Nat CoreTerm))
         "an open does not leak past its expression" 96

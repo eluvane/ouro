@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from local_scheduler import JOBS_ENV
 from ourosmith import ROOT, generator_hash
-from ourosmith.limits import RunResult, clean_env, run_limited
+from ourosmith.limits import RunResult, clean_env, run_limited, run_limited_bytes
 from ourosmith.report import Report
 
 
@@ -344,6 +344,50 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual((unavailable.exception.prop, unavailable.exception.classification),
                              ("native-compile", "oracle-unavailable"))
             self.assertEqual(calls, [("check", 900)])
+
+    def test_crypto_scopes_follow_combined_checker_acceptance(self):
+        from ourosmith.surface.run import StepFailure, SurfaceRunner
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            crypto = root / "std/crypto.ouro"
+            crypto.parent.mkdir()
+            crypto.write_text("def sha_compress : Nat := 0;\nprivate def sha_compress_words : Nat := 0;\n",
+                              encoding="utf-8")
+            entry = root / "main.ouro"
+            entry.write_text('import "std/crypto.ouro";\n', encoding="utf-8")
+            runner = SurfaceRunner(report(), root, [1], overrides={"ouro1": Path("compiler"), "source-root": root})
+            runner.cc = "cc"
+            accepted = RunResult("ok", 0, "raw C\n", "CHECK_OK\n", 0, 0)
+            rejected = RunResult("ok", 0, accepted.stdout, "", 0, 0)
+            ran = RunResult("ok", 0, "expected\n", "", 0, 0)
+            with patch("ourosmith.surface.run.run_limited", side_effect=[rejected, accepted, ran, ran]) as execute, \
+                 patch("pack_frontend.hook_prelude_arithmetic", return_value="arithmetic C\n") as arithmetic, \
+                 patch("pack_frontend.scoped_host_export_getters", side_effect=[{"sha_compress": "ouro_g1"},
+                                                                                {"sha_compress_words": "ouro_g2"}]) as bindings, \
+                 patch("native_tool_build.hook_named_getter", side_effect=["sha C\n", "scoped C\n"]) as scope:
+                with self.assertRaises(StepFailure) as failure:
+                    runner.native(entry, units=(crypto, entry), io=True, check_source=True)
+                self.assertEqual(failure.exception.prop, "accepts-typed-source")
+                self.assertEqual(execute.call_count, 1)
+                arithmetic.assert_not_called()
+                scope.assert_not_called()
+
+                actual = runner.native(entry, units=(crypto, entry), io=True, check_source=True)
+                self.assertEqual(actual, ran)
+                self.assertEqual(execute.call_count, 4)
+                emit = execute.call_args_list[1]
+                self.assertEqual(emit.args[0][1], "check")
+                self.assertEqual(emit.args[0][-1], "--emit-c")
+                self.assertEqual(emit.kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
+                self.assertIn("/surface/native_compile.py", " ".join(execute.call_args_list[2].args[0]))
+                self.assertEqual(execute.call_args_list[3].args[0], [entry.with_suffix(".exe").as_posix()])
+                labels = ["std/crypto.ouro", "main.ouro"]
+                sources = {label: (root / label).read_text(encoding="utf-8") for label in labels}
+                arithmetic.assert_called_once_with(accepted.stdout, labels, labels, "main.ouro", sources)
+                self.assertEqual([call.args[1] for call in scope.call_args_list], ["sha_compress", "sha_compress_words"])
+                self.assertTrue(bindings.call_args_list[1].kwargs["private_getters"])
+                self.assertEqual(entry.with_suffix(".c").read_text(encoding="utf-8"), "scoped C\n")
 
     def test_analyzer_core_pool_uses_platform_memory_policy(self):
         import analyze_core_checks as checks
@@ -1664,6 +1708,14 @@ class HarnessTests(unittest.TestCase):
             for key in ("SMITH_FAKE_SECRET", "PYTHONPATH", "OURO1_COMPILER"):
                 self.assertNotIn(key, env)
 
+    def test_source_date_epoch_is_preserved_for_builds(self):
+        from ourosmith import host
+
+        with (patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "0"}),
+              patch.object(host, "shell", return_value=Path(sys.executable))):
+            self.assertEqual(host.environment(build=True).get("SOURCE_DATE_EPOCH"), "0")
+            self.assertNotIn("SOURCE_DATE_EPOCH", host.environment())
+
     def test_build_environment_preserves_visual_studio_discovery(self):
         from ourosmith import host
 
@@ -1907,6 +1959,51 @@ class LimitTests(unittest.TestCase):
         result = run_limited([sys.executable, "-c", "import sys; print(repr(sys.stdin.buffer.read()))"],
                              timeout_s=5, memory_mb=128, stdin_text=body)
         self.assertEqual(result.stdout.strip(), repr(body.encode()))
+
+    def test_stdin_fd_receives_delayed_bytes_and_eof(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        with contextlib.ExitStack() as stack:
+            group = None
+            if os.name == "nt":
+                from ourosmith.windows_job import Job
+
+                group = Job(256)
+                stack.callback(group.close)
+            shared_job = group.name if group is not None else None
+            ready = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "ready"
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            read_fd, write_fd = os.pipe()
+            reader = stack.enter_context(os.fdopen(read_fd, "rb"))
+            writer = stack.enter_context(os.fdopen(write_fd, "wb"))
+            child = ("import sys; from pathlib import Path; Path(sys.argv[1]).touch(); "
+                     "stream = sys.stdin.buffer; sys.stdout.buffer.write(stream.read(1) + b'|' + stream.read())")
+            pending = pool.submit(run_limited_bytes, [sys.executable, "-c", child, str(ready)],
+                                  timeout_s=8, memory_mb=128, stdin_fd=reader.fileno(), shared_job=shared_job)
+            deadline = time.monotonic() + 5
+            while not ready.is_file():
+                if pending.done():
+                    self.fail(f"limited child exited before reading stdin: {pending.result()}")
+                if time.monotonic() >= deadline:
+                    self.fail("limited child did not reach stdin")
+                time.sleep(0.01)
+            self.assertEqual(writer.write(b"1"), 1)
+            writer.close()
+            result = pending.result(timeout=9)
+            self.assertEqual((result.status, result.returncode, result.stdout), ("ok", 0, b"1|"), result)
+            self.assertEqual(reader.read(), b"")
+            if group is not None:
+                self.assertGreater(group.memory()[1], 0)
+
+    def test_stdin_fd_rejects_invalid_input_options(self):
+        cases = (({"stdin_fd": 0, "stdin_text": ""}, "mutually exclusive"),
+                 ({"stdin_fd": -1}, "nonnegative file descriptor"))
+        with patch("ourosmith.limits.subprocess.Popen") as spawn:
+            for options, message in cases:
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                    run_limited_bytes([sys.executable], timeout_s=2, memory_mb=128, **options)
+            spawn.assert_not_called()
 
     def test_memory(self):
         result = self.execute("x = bytearray(256 * 1024 * 1024)", memory=64)

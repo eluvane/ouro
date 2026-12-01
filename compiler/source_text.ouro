@@ -162,6 +162,17 @@ def source_take_string : Nat -> List Nat -> List Nat -> Maybe (Pair (List Nat) (
       end
     end;
 
+private def utf8_ascii_limit : Nat := 128;
+private def utf8_continuation_limit : Nat := 192;
+private def utf8_two_byte_lead_min : Nat := 194;
+private def utf8_three_byte_lead_min : Nat := 224;
+private def utf8_four_byte_lead_min : Nat := 240;
+private def utf8_four_byte_lead_max : Nat := 244;
+private def utf8_continuation_radix : Nat := 64;
+private def utf8_three_byte_scalar_min : Nat := mul 32 utf8_continuation_radix;
+private def utf8_four_byte_scalar_min : Nat :=
+  mul 16 (mul utf8_continuation_radix utf8_continuation_radix);
+
 -- Decode one canonical UTF-8 scalar, retaining the original byte tail.
 def source_scalar_cont : Nat -> List Nat -> Nat -> Nat -> Maybe (Pair Nat (List Nat)) :=
   fix go (remaining : Nat) (src : List Nat) (value : Nat) (minimum : Nat)
@@ -175,9 +186,10 @@ def source_scalar_cont : Nat -> List Nat -> Nat -> Nat -> Maybe (Pair Nat (List 
     | S left => match src with
       | Nil => Nothing (Pair Nat (List Nat))
       | Cons byte rest =>
-          match andb(leb_nat 128 byte, ltb_nat byte 192) with
+          match andb(leb_nat utf8_ascii_limit byte, ltb_nat byte utf8_continuation_limit) with
           | False => Nothing (Pair Nat (List Nat))
-          | True => go left rest (add(mul value 64, sub byte 128)) minimum
+          | True => go left rest
+              (add(mul value utf8_continuation_radix, sub byte utf8_ascii_limit)) minimum
           end
       end
     end;
@@ -186,22 +198,20 @@ def source_take_scalar (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
   match src with
   | Nil => Nothing (Pair Nat (List Nat))
   | Cons byte rest =>
-      match ltb_nat byte 128 with
-      | True => Just(Pair Nat (List Nat), MkPair Nat (List Nat) byte rest)
-      | False =>
-          match andb(leb_nat 194 byte, ltb_nat byte 224) with
-          | True => source_scalar_cont 1 rest (sub byte 192) 128
-          | False =>
-              match andb(leb_nat 224 byte, ltb_nat byte 240) with
-              | True => source_scalar_cont 2 rest (sub byte 224) (mul 32 64)
-              | False =>
-                  match andb(leb_nat 240 byte, leb_nat byte 244) with
-                  | True => source_scalar_cont 3 rest (sub byte 240) (mul 16 (mul 64 64))
-                  | False => Nothing (Pair Nat (List Nat))
-                  end
-              end
-          end
-      end
+      if ltb_nat byte utf8_ascii_limit then
+        Just(Pair Nat (List Nat), MkPair Nat (List Nat) byte rest)
+      else if ltb_nat byte utf8_three_byte_lead_min then
+        if leb_nat utf8_two_byte_lead_min byte then
+          source_scalar_cont 1 rest
+            (sub byte utf8_continuation_limit) utf8_ascii_limit
+        else Nothing (Pair Nat (List Nat))
+      else if ltb_nat byte utf8_four_byte_lead_min then
+        source_scalar_cont 2 rest
+          (sub byte utf8_three_byte_lead_min) utf8_three_byte_scalar_min
+      else if leb_nat byte utf8_four_byte_lead_max then
+        source_scalar_cont 3 rest
+          (sub byte utf8_four_byte_lead_min) utf8_four_byte_scalar_min
+      else Nothing (Pair Nat (List Nat))
   end;
 
 def source_scalar_only (src : List Nat) : Maybe Nat :=

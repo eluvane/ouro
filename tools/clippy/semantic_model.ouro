@@ -51,6 +51,17 @@ def cm_value_key (value : CmValue) : String :=
       (prim_string_concat ":" (prim_string_concat (prim_string_of_nat (cm_value_id value))
         (prim_string_concat ":" (prim_string_concat (prim_string_of_nat (cm_value_result value))
           (match cm_value_io value with | True => ":io" | False => ":value" end)))));
+
+-- Use the same identity fields as cm_value_key. Aliases may carry different
+-- taint and constant flags.
+def cm_value_identity_equal (left : CmValue) (right : CmValue) : Bool :=
+    if eq_nat(cm_value_kind left, cm_value_kind right) then
+      if eq_nat(cm_value_id left, cm_value_id right) then
+        andb(eq_nat(cm_value_result left, cm_value_result right),
+          compiler_bool_equal(cm_value_io left, cm_value_io right))
+      else False
+    else False;
+
 -- Only a proven io_pure preserves its payload. Replaying an opaque action
 -- produces a fresh value and, when checked, a separate observation obligation.
 def cm_unwrap_io (node : Nat) (value : CmValue) : CmValue :=
@@ -255,6 +266,16 @@ def cm_args_key (arguments : List CmValue) : String :=
       | Cons value rest => go rest (prim_string_concat out
           (prim_string_concat(";", cm_value_key value)))
       end) arguments "";
+
+def cm_args_identity_equal : List CmValue -> List CmValue -> Bool :=
+  fix equal (left : List CmValue) (right : List CmValue) : Bool :=
+    match left, right with
+    | Nil, Nil => True
+    | Nil, Cons _ _ => False
+    | Cons _ _, Nil => False
+    | Cons first rest, Cons other tail =>
+        if cm_value_identity_equal first other then equal rest tail else False
+    end;
 
 def cm_args_dynamic (arguments : List CmValue) : Bool :=
     any CmValue (fun (value : CmValue) => notb (cm_value_constant value)) arguments;

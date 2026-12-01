@@ -8,6 +8,8 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 #define MAX_UNITS 512
@@ -556,12 +558,14 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 	}
 	for (i = 0; i < nstrs; i++) {
 		unsigned long id = g_str_base + strs[i].id;
+		int has_nul = memchr(strs[i].bytes, 0, (size_t)strs[i].len) != 0;
 		printf("static ouro_v *ouro_c%lu;\n", id);
-		printf("static ouro_v *ouro_g%lu(void){if(ouro_c%lu==0)"
-		       "ouro_c%lu=ouro_str(",
-		       id, id, id);
+		printf("static ouro_v *ouro_g%lu(void){if(ouro_c%lu==0)%s"
+		       "ouro_c%lu=%s(",
+		       id, id, has_nul ? "{ouro_static_begin();" : "", id,
+		       has_nul ? "OURO_STR_LITERAL" : "ouro_str");
 		shim_emit_c_string(strs[i].bytes, strs[i].len);
-		printf(");return ouro_c%lu;}\n", id);
+		printf(");%sreturn ouro_c%lu;}\n", has_nul ? "ouro_static_end();}" : "", id);
 	}
 	free(sorted_body_ids);
 	free_alist(names, nnames);
@@ -830,6 +834,19 @@ static int write_check_marker(void)
 	return ok;
 }
 
+static int read_c_emission_release(void)
+{
+	unsigned char release = 0;
+#ifdef _WIN32
+	int fd = _fileno(stdin);
+	if (fd < 0 || _setmode(fd, _O_BINARY) == -1)
+		return 0;
+	return _read(fd, &release, 1) == 1 && release == '1';
+#else
+	return read(STDIN_FILENO, &release, 1) == 1 && release == '1';
+#endif
+}
+
 int main(int argc, char **argv)
 {
 	ouro_v *fe;
@@ -838,6 +855,7 @@ int main(int argc, char **argv)
 	unsigned long fuel = 600UL;
 	int check_only = 0;
 	int emit_c = 0;
+	int emit_c_after_checks = 0;
 	const char *file = 0;
 	const char *mod = "";
 	const char *checked_out = 0;
@@ -868,6 +886,9 @@ int main(int argc, char **argv)
 			checked_out = argv[++i];
 		} else if (strcmp(argv[i], "--emit-c") == 0) {
 			emit_c = 1;
+		} else if (strcmp(argv[i], "--emit-c-after-checks") == 0) {
+			emit_c = 1;
+			emit_c_after_checks = 1;
 		} else if (argv[i][0] == '-') {
 			fprintf(stderr, "ouro1: unknown flag %s\n", argv[i]);
 			return 2;
@@ -880,7 +901,7 @@ int main(int argc, char **argv)
 
 	if (file == 0) {
 		fputs("usage: ouro1 [check] <file.ouro> [fuel] [--module SUF] [--unit PATH]..."
-		      " [--emit-checked-program FILE] [--emit-c]\n",
+		      " [--emit-checked-program FILE] [--emit-c|--emit-c-after-checks]\n",
 		      stderr);
 		return 2;
 	}
@@ -889,7 +910,8 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	if (emit_c && !check_only) {
-		fputs("ouro1: --emit-c requires check\n", stderr);
+		fprintf(stderr, "ouro1: %s requires check\n",
+			emit_c_after_checks ? "--emit-c-after-checks" : "--emit-c");
 		return 2;
 	}
 	if (!valid_module_suffix(mod)) {
@@ -974,6 +996,10 @@ int main(int argc, char **argv)
 	}
 	if (emit_c && !write_check_marker()) {
 		fputs("ouro1: cannot write checked C acceptance\n", stderr);
+		return 1;
+	}
+	if (emit_c_after_checks && !read_c_emission_release()) {
+		fputs("ouro1: checked C emission requires byte '1' on stdin\n", stderr);
 		return 1;
 	}
 

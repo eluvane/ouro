@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=True)
 MANIFEST = ROOT / "quality" / "fixtures" / "clippy_grade" / "manifest.json"
 FIREWALL = ROOT / "scripts" / "clippy_grade_firewall.py"
+FIREWALL_ENTRY = "tools/clippy/main.ouro"
+FIREWALL_NAME = "ouro-clippy-grade-firewall"
 
 
 PhaseArgs = ParamSpec("PhaseArgs")
@@ -359,6 +361,26 @@ def frontend_policy_cases(out: Path) -> list[str]:
     return failures
 
 
+def prepare_firewall(prepared_dir: Path | None) -> Path:
+    from ourosmith.host import BUILD_TIMEOUT_S, binary, build_config, build_memory_mib, prepare_entry
+    from ourosmith.limits import run_limited
+
+    if prepared_dir is not None:
+        directory = build_config().path("c_build_dir").resolve()
+        # Firewall CLI invocations select their reporter from this directory.
+        if (ROOT / prepared_dir).resolve() == directory:
+            result = run_limited(
+                [sys.executable, str(ROOT / "scripts/native_tool_build.py"), FIREWALL_ENTRY,
+                 str(directory / FIREWALL_NAME), "--compiler", str(directory / "ouro1"), "--verify-published"],
+                cwd=ROOT, env=dict(os.environ), timeout_s=BUILD_TIMEOUT_S, memory_mb=build_memory_mib(),
+            )
+            if not result.ok:
+                raise ValueError(f"published Clippy firewall verification failed status={result.status} "
+                                 f"exit={result.returncode}\n{result.stdout}{result.stderr}")
+            return binary(FIREWALL_NAME, directory=directory)
+    return prepare_entry(FIREWALL_ENTRY, FIREWALL_NAME)
+
+
 def fail_closed_cases(out: Path, executable: Optional[Path] = None) -> list[str]:
     """Black-box native boundary tests; Python does not decide source semantics."""
     from clippy_grade_firewall import _native_env
@@ -367,7 +389,7 @@ def fail_closed_cases(out: Path, executable: Optional[Path] = None) -> list[str]
     if executable is None:
         from ourosmith.host import prepare_entry
 
-        executable = prepare_entry("tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
+        executable = prepare_entry(FIREWALL_ENTRY, FIREWALL_NAME)
     work = out / "fail-closed"
     work.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
@@ -659,7 +681,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--runtime-imports-only", action="store_true", help="run native runtime import-harvest regressions only")
     ap.add_argument("--laws-only", action="store_true", help="run native proof, contract, budget and precision laws")
     ap.add_argument("--worker", type=Path, help="use this already-built semantic worker for the focused suite")
+    ap.add_argument("--prepared-firewall-dir", type=Path, help="reuse the firewall published by the lint suite launcher")
     args = ap.parse_args(argv)
+    if args.prepared_firewall_dir is not None and (args.laws_only or args.runtime_imports_only or args.precision_only):
+        ap.error("--prepared-firewall-dir requires the full grade suite")
 
     out = Path(args.out)
     if not out.is_absolute():
@@ -701,15 +726,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     failures.extend(timings.run("semantic-laws", semantic_law_cases, out, timings, laws))
     worker = None
     fail_closed_failures = None
-    if os.environ.get("OURO_CI_GATE_NAME") in {"lint", "lint-clippy"}:
-        from ourosmith.host import binary, prepare_entry
+    if args.prepared_firewall_dir is not None or os.environ.get("OURO_CI_GATE_NAME") in {"lint", "lint-clippy"}:
+        from ourosmith.host import binary
 
         build_log = out / "semantic-precision" / "build.log"
         build_log.parent.mkdir(parents=True, exist_ok=True)
         with build_log.open("w", encoding="utf-8") as log:
-            reporter = timings.run("prepare-firewall-companion", prepare_entry,
-                                   "tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
-            worker = binary("ouro-clippy-structural", directory=reporter.parent)
+            try:
+                reporter = timings.run("prepare-firewall-companion", prepare_firewall, args.prepared_firewall_dir)
+                worker = binary("ouro-clippy-structural", directory=reporter.parent)
+            except (OSError, ValueError) as exc:
+                print(f"CLIPPY_GRADE_SUITE: FAIL {exc}", file=sys.stderr)
+                return 1
             log.write(f"Prepared {worker} as a companion of {reporter}\n")
         fail_closed_failures = timings.run("fail-closed", fail_closed_cases, out, reporter)
     failures.extend(timings.run("semantic-precision", semantic_precision_cases, out, worker))

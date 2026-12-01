@@ -101,6 +101,7 @@ ouro_heap_context *ouro_heap_context_enter(void);
 ouro_v *ouro_heap_context_leave(ouro_heap_context *context, ouro_v *survivor);
 void ouro_rt_warmup(void);
 
+/* Nullary constructors and short unary chains can share immutable cells. */
 ouro_v *ouro_ctor(int tag, int n, ouro_v **fields);
 ouro_v *ouro_clos(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 /* Self-referential closure: the value is pushed onto its own environment. */
@@ -108,6 +109,11 @@ ouro_v *ouro_fix(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 /* A branch without fields stays unevaluated until ouro_case selects it. */
 ouro_v *ouro_thunk(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 ouro_v *ouro_str(const char *s);
+/* Borrow a static C literal. len excludes its trailing terminator. */
+ouro_v *ouro_str_literal(const char *s, size_t len);
+/* Adjacent empty literals reject pointer arguments. */
+#define OURO_STR_LITERAL(text) \
+	ouro_str_literal("" text "", sizeof("" text "") - 1U)
 /* Copy and terminate a text prefix of len bytes with no embedded NUL. */
 ouro_v *ouro_str_copy_prefix(const char *s, unsigned long len);
 

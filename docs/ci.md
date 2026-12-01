@@ -164,8 +164,10 @@ uses `--phase=production --shard=N/4`; the native lint owner completes and
 deduplicates the inventory before selecting every fourth file in its stable
 order. All families run for each selected file, including the prepared package
 snapshot and explicit bench source. Clippy requires all four compiler checks
-and the expected grade fixture verdicts. The `proofs`, `contracts`,
-`resources`, `lifetime`, and `precision` laws share one executable. The
+and the expected grade fixture verdicts. The grade suite can reuse the
+firewall and structural worker built in the same tool directory after it
+verifies both receipts against the selected compiler and inputs. The `proofs`,
+`contracts`, `resources`, `lifetime`, and `precision` laws share one executable. The
 `process_status` laws use a separate executable. Each law group runs in its
 own process. `LINT_SUITE_TIMING` rows in `gate.log` record each compiler check
 and the grade suite, plus tool preparation in `--phase=clippy`. Detailed grade

@@ -292,26 +292,35 @@ def cg_s_closed_sort : Expr -> Bool :=
       if let ESort _ := (cg_s_peel_span_open term : Expr) then True else False;
 
 def cg_s_catalog (ds : List Decl) : CgSCatalog :=
-    let ambiguous : List Nat := cg_s_duplicate_ids
-      (quality_sort Nat leb_nat (concat_map Decl Nat cg_s_decl_ids ds)) in
-    let enums : List (Pair Nat (List Nat)) :=
+    -- Only a structurally eligible enum needs duplicate spelling checks.
+    let candidates : List (Pair Nat (List Nat)) :=
       concat_map Decl (Pair(Nat, List Nat)) (fun (d : Decl) =>
         if let DInductive n params kind ctors _ := (d : Decl) then
           match params with
           | Cons _ _ => Nil (Pair(Nat, List Nat))
-          | Nil => if
-              andb (andb(cg_s_closed_sort kind, notb (elem Nat eq_nat n ambiguous)))
-                (all (Pair Nat Expr) (fun (ctor : Pair Nat Expr) =>
-                  andb (cg_s_nullary_ctor n ctor)
-                    (notb (elem Nat eq_nat (fst Nat Expr ctor) ambiguous))) ctors) then
+          | Nil => if andb(cg_s_closed_sort kind, all (Pair Nat Expr) (cg_s_nullary_ctor n) ctors) then
               Cons (Pair(Nat, List Nat)) (MkPair Nat (List Nat) n
                 (map(Pair Nat Expr, Nat, fst Nat Expr, ctors)))
                 (Nil (Pair(Nat, List Nat)))
             else Nil (Pair(Nat, List Nat))
           end
         else Nil (Pair(Nat, List Nat))) ds in
-    MkCgSCatalog enums
-      (concat_map (Pair(Nat, List Nat)) (Pair Nat Nat)
-        (fun (p : Pair Nat (List Nat)) => let (MkPair name ctors) := p in
-          map Nat (Pair Nat Nat)
-            (fun (ctor : Nat) => MkPair Nat Nat ctor name) ctors) enums);
+    match candidates with
+    | Nil => MkCgSCatalog [] []
+    | Cons _ _ =>
+        let ambiguous : List Nat := cg_s_duplicate_ids
+          (quality_sort Nat leb_nat (concat_map Decl Nat cg_s_decl_ids ds)) in
+        let enums : List (Pair Nat (List Nat)) := match ambiguous with
+          | Nil => candidates
+          | Cons _ _ =>
+              let unique (id : Nat) : Bool := notb (elem Nat eq_nat id ambiguous) in
+              filter (Pair(Nat, List Nat)) (fun (p : Pair Nat (List Nat)) =>
+                let (MkPair name ctors) := p in
+                if unique name then all Nat unique ctors else False) candidates
+          end in
+        MkCgSCatalog enums
+          (concat_map (Pair(Nat, List Nat)) (Pair Nat Nat)
+            (fun (p : Pair Nat (List Nat)) => let (MkPair name ctors) := p in
+              map Nat (Pair Nat Nat)
+                (fun (ctor : Nat) => MkPair Nat Nat ctor name) ctors) enums)
+    end;

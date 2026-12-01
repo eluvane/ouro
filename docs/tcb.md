@@ -114,6 +114,7 @@ The checker has a deliberately small, pure dependency closure:
 | Responsibility | Modules |
 | --- | --- |
 | Data and terms | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `std/natx.ouro`, `std/listx.ouro`, `compiler/base.ouro`, `compiler/core.ouro`, `compiler/file_check_model.ouro` |
+| Surface elaboration | `compiler/surface_elaboration.ouro` |
 | Primitive contracts | `compiler/primitive_model.ouro`, `compiler/primitive_contracts.ouro`, `compiler/primitive_registry_base.ouro`, `compiler/primitive_registry.ouro`, `compiler/primitive_check.ouro`, `compiler/primitive_roles.ouro` |
 | String reduction | `compiler/string_nf_bytes.ouro`, `compiler/string_nf_values.ouro`, `compiler/string_nf_eval.ouro` |
 | Environment and resource accounting | `compiler/file_check_environment.ouro`, `compiler/file_check_work.ouro` |
@@ -276,6 +277,11 @@ beyond that bound, and every block in AddressSanitizer builds return to the C
 heap. Alignment overflow fails before allocation. Clone
 ownership, allocation counters, checker authority and native acceptance remain
 separate from this reserved-block policy.
+
+The C runtime shares chains of up to 255 unary tag-1 constructors rooted at
+the shared tag-0 nullary. It allocates the table on first use in the static
+bank. Each cell keeps its original tag, arity and child pointer, including
+when another inductive type uses the same constructor layout.
 
 Static cells are immutable and never released, so the runtime remembers the
 packed value of a successor chain rooted in the static bank. At most 1 MiB of

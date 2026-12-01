@@ -257,10 +257,49 @@ inductive RecAscription : Type :=
   | RecAscriptionOk : List Nat -> List Nat -> Pair Nat (List Nat) ->
       List Nat -> List Nat -> RecAscription;
 
+private def record_group_contents (fuel : Nat) (inside : List Nat)
+    : Pair (List Nat) (List Nat) :=
+  record_take_until (fun (_ : Bool) (byte : Nat) (_ : List Nat) => eqNat byte ch_rparen_p)
+    fuel inside;
+
+private def record_group_ascription (reg : RecReg) (current : List Nat)
+    (aliases : ImpReg) (before : List Nat) (content : List Nat) (tail : List Nat)
+    : RecAscription :=
+  -- The opening brace can follow a let prefix.
+  match any Nat (fun (byte : Nat) => eqNat byte ch_lbrace_p) content with
+  | False => RecAscriptionNone
+  | True =>
+      match take_until_char ch_colon_p content with
+      | MkPair value annotation =>
+          match annotation with
+          | Nil => RecAscriptionNone
+          | Cons _ ty =>
+              match matching_brace (skip_ws_p value) with
+              | Nothing => RecAscriptionNone
+              | Just braced =>
+                  match braced with
+                  | MkPair _ after_brace =>
+                      match skip_ws_p after_brace with
+                      | Cons _ _ => RecAscriptionNone
+                      | Nil =>
+                          match type_record_hint reg current aliases ty with
+                          | Nothing => RecAscriptionNone
+                          | Just ri =>
+                              RecAscriptionOk (append Nat before (n1p ch_lparen_p))
+                                value ri (append Nat annotation (n1p ch_rparen_p)) tail
+                          end
+                      end
+                  end
+              end
+          end
+      end
+  end;
+
 def parse_direct_record_ascription (reg : RecReg) (current : List Nat)
     (aliases : ImpReg) (input : List Nat)
     : RecAscription :=
   match skip_ws_p input with
+  | Nil => RecAscriptionNone
   | Cons opening _ =>
       match eqNat opening ch_lparen_p with
       | False => RecAscriptionNone
@@ -268,88 +307,50 @@ def parse_direct_record_ascription (reg : RecReg) (current : List Nat)
           match take_until_char ch_lparen_p input with
           | MkPair before opening_source =>
               match opening_source with
+              | Nil => RecAscriptionNone
               | Cons _ inside =>
-                  match take_until_char ch_rparen_p inside with
+                  match record_group_contents (length Nat inside) inside with
                   | MkPair content closing =>
                       match closing with
-                      | Cons paren _ =>
-                          match eqNat paren ch_rparen_p with
-                          | False => RecAscriptionNone
-                          | True =>
-                              match take_until_char ch_colon_p content with
-                              | MkPair value annotation =>
-                                  match annotation with
-                                  | Cons colon ty =>
-                                      match eqNat colon ch_colon_p with
-                                      | False => RecAscriptionNone
-                                      | True =>
-                                          match matching_brace (skip_ws_p value) with
-                                          | Nothing => RecAscriptionNone
-                                          | Just braced =>
-                                              match braced with
-                                              | MkPair _ after_brace =>
-                                                  match skip_ws_p after_brace with
-                                                  | Cons _ _ => RecAscriptionNone
-                                                  | Nil =>
-                                                      match type_record_hint reg current aliases ty with
-                                                      | Nothing => RecAscriptionNone
-                                                      | Just ri =>
-                                                          RecAscriptionOk
-                                                            (append Nat before (n1p ch_lparen_p))
-                                                            value ri
-                                                            (append Nat annotation (n1p ch_rparen_p))
-                                                            (source_drop_prefix (n1p ch_rparen_p) closing)
-                                                      end
-                                                  end
-                                              end
-                                          end
-                                      end
-                                  | Nil => RecAscriptionNone
-                                  end
-                              end
-                          end
                       | Nil => RecAscriptionNone
+                      | Cons _ tail => record_group_ascription reg current aliases before content tail
                       end
                   end
-              | Nil => RecAscriptionNone
               end
           end
       end
-  | Nil => RecAscriptionNone
+  end;
+
+private def is_grouped_local_body (content : List Nat) : Bool :=
+  match word_at w_let_p (skip_ws_p content) with
+  | False => False
+  | True =>
+      match take_until_char ch_comma_p content with
+      | MkPair _ after_comma =>
+          match after_comma with
+          | Nil => True
+          | Cons _ _ => False
+          end
+      end
   end;
 
 def grouped_local_body (input : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
   match input with
   | Nil => Nothing (Pair (List Nat) (List Nat))
-  | Cons opening rest =>
+  | Cons opening inside =>
       match eqNat opening ch_lparen_p with
       | False => Nothing (Pair (List Nat) (List Nat))
       | True =>
-          match take_until_char ch_rparen_p rest with
+          match record_group_contents (length Nat inside) inside with
           | MkPair content closing =>
               match closing with
               | Nil => Nothing (Pair (List Nat) (List Nat))
-              | Cons closer tail =>
-                  match eqNat closer ch_rparen_p with
+              | Cons _ tail =>
+                  match is_grouped_local_body content with
                   | False => Nothing (Pair (List Nat) (List Nat))
-                  | True =>
-                      match source_take_ident (skip_ws_p content) with
-                      | MkPair keyword _ =>
-                          match source_bytes_equal keyword w_let_p with
-                          | False => Nothing (Pair (List Nat) (List Nat))
-                          | True =>
-                              match take_until_char ch_comma_p content with
-                              | MkPair _ after_comma =>
-                                  match after_comma with
-                                  | Nil =>
-                                      Just (Pair (List Nat) (List Nat))
-                                        (MkPair (List Nat) (List Nat) content tail)
-                                  | Cons _ _ => Nothing (Pair (List Nat) (List Nat))
-                                  end
-                              end
-                          end
-                      end
+                  | True => Just (Pair (List Nat) (List Nat))
+                      (MkPair (List Nat) (List Nat) content tail)
                   end
               end
           end
@@ -596,36 +597,40 @@ def rewrite_expr (reg : RecReg) (env : RecEnv)
                       | False =>
                           match eqNat c ch_lparen_p with
                           | True =>
-                              match parse_direct_record_ascription reg current aliases xs with
-                              | RecAscriptionOk prefix value hint annotation tail =>
-                                  match rewrite_expr depth_left current_env
-                                          (Just (Pair Nat (List Nat)) hint) value with
-                                  | RwErr code => RwErr code
-                                  | RwOk rewritten _ =>
-                                      go scan_left tail False
-                                        (emit acc
-                                          (append Nat prefix
-                                            (append Nat rewritten annotation)))
-                                  end
-                              | RecAscriptionNone =>
-                                  match grouped_local_body xs with
-                                  | Nothing => go scan_left rest (source_is_ident_char c) (Cons Nat c acc)
-                                  | Just grouped =>
-                                      match grouped with
-                                      | MkPair content tail =>
-                                          let group_expected : Maybe (Pair Nat (List Nat)) :=
-                                            match skip_ws_p (reverse Nat acc) with
-                                            | Nil => expected
-                                            | Cons _ _ => Nothing (Pair Nat (List Nat))
-                                            end in
+                              -- Each outer step consumes at least one source byte.
+                              match record_group_contents scan_left rest with
+                              | MkPair content closing =>
+                                  match closing with
+                                  | Nil => go scan_left rest False (Cons Nat c acc)
+                                  | Cons _ tail =>
+                                      match record_group_ascription reg current aliases (Nil Nat) content tail with
+                                      | RecAscriptionOk prefix value hint annotation after_ascription =>
                                           match rewrite_expr depth_left current_env
-                                                group_expected content with
+                                                  (Just (Pair Nat (List Nat)) hint) value with
                                           | RwErr code => RwErr code
                                           | RwOk rewritten _ =>
-                                              let wrapped : List Nat :=
-                                                Cons Nat ch_lparen_p
-                                                  (append Nat rewritten (n1p ch_rparen_p)) in
-                                              go scan_left tail False (emit acc wrapped)
+                                              go scan_left after_ascription False
+                                                (emit acc (append Nat prefix
+                                                  (append Nat rewritten annotation)))
+                                          end
+                                      | RecAscriptionNone =>
+                                          match is_grouped_local_body content with
+                                          | False => go scan_left rest False (Cons Nat c acc)
+                                          | True =>
+                                              let group_expected : Maybe (Pair Nat (List Nat)) :=
+                                                match skip_ws_p (reverse Nat acc) with
+                                                | Nil => expected
+                                                | Cons _ _ => Nothing (Pair Nat (List Nat))
+                                                end in
+                                              match rewrite_expr depth_left current_env
+                                                    group_expected content with
+                                              | RwErr code => RwErr code
+                                              | RwOk rewritten _ =>
+                                                  let wrapped : List Nat :=
+                                                    Cons Nat c
+                                                      (append Nat rewritten (n1p ch_rparen_p)) in
+                                                  go scan_left tail False (emit acc wrapped)
+                                              end
                                           end
                                       end
                                   end

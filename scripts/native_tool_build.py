@@ -151,7 +151,7 @@ HOST_HOOKS = (
      ("compiler/native/managed_terms.ouro", "compiler/native/managed_terms_stdio.ouro")),
     ("mir_check_bounds", "ouro_wrap_mir_check_bounds", ("compiler/native/mir.ouro",)),
     ("mir_check_function", "ouro_wrap_mir_check_function", ("compiler/native/mir.ouro",)),
-    ("mir_check_instruction", "ouro_wrap_mir_check_instruction", ("compiler/native/mir_types.ouro",)),
+    ("mir_check_instruction_with", "ouro_wrap_mir_check_instruction", ("compiler/native/mir_types.ouro",)),
     ("mir_reachable", "ouro_wrap_mir_reachable", ("compiler/native/mir_flow.ouro",)),
     ("codegen_prepare_step", "ouro_wrap_codegen_prepare_step", ("compiler/native/codegen.ouro",)),
     ("x64_encode", "ouro_wrap_x64_encode", ("compiler/native/x64.ouro",)),
@@ -374,6 +374,20 @@ def verify_installed_getter(text: str, export_name: str, getter: str, replacemen
         raise RuntimeError(f"missing, malformed or duplicate installed {export_name} getter")
 
 
+def _named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
+    gid = getter[len("ouro_g"):]
+    head = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
+            f"if(ouro_c{gid}==0){{ouro_static_begin();ouro_c{gid}=")
+    closure = f"ouro_clos(ouro_f{gid}_,env)"
+    tail = f";ouro_static_end();}}return ouro_c{gid};}}"
+    if wrapper in {"ouro_wrap_quality_io", "ouro_wrap_quality_heap", "ouro_wrap_quality_pure"}:
+        # IO scopes must cover thunk execution.
+        declaration = '#include "ouro_quality_scope.h"\n'
+    else:
+        declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
+    return head + closure + tail, head + f"{wrapper}({closure})" + tail, declaration
+
+
 def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: bool = False,
                       _view: dict | None = None, scoped_getter: str | None = None) -> str:
     getter = scoped_getter
@@ -390,36 +404,55 @@ def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: b
         if value_match is None:
             raise RuntimeError(f"generated C has no {export_name} export value")
         getter = value_match.group(1)
-    gid = getter[len("ouro_g"):]
-    pattern = (
-        rf"static ouro_v \*{getter}\(void\)\{{"
-        rf"ouro_env \*env=0;\(void\)env;"
-        rf"if\(ouro_c{gid}==0\)\{{"
-        rf"ouro_static_begin\(\);ouro_c{gid}=ouro_clos\(ouro_f{gid}_,env\);"
-        rf"ouro_static_end\(\);}}return ouro_c{gid};}}"
-    )
-    replacement = (
-        f"static ouro_v *{getter}(void){{"
-        f"ouro_env *env=0;(void)env;"
-        f"if(ouro_c{gid}==0){{"
-        f"ouro_static_begin();"
-        f"ouro_c{gid}={wrapper}(ouro_clos(ouro_f{gid}_,env));"
-        f"ouro_static_end();}}return ouro_c{gid};}}"
-    )
-    # IO lifetimes must cover execution of the thunk, not its construction.
-    # This header is already part of the builder's hashed runtime inputs.
-    decl = ('#include "ouro_quality_scope.h"\n' if wrapper in {"ouro_wrap_quality_io", "ouro_wrap_quality_heap", "ouro_wrap_quality_pure"}
-            else f"ouro_v *{wrapper}(ouro_v *raw);\n")
+    raw, replacement, decl = _named_getter_parts(getter, wrapper)
     if installed:
         verify_installed_getter(text, export_name, getter, replacement, decl, _view=_view,
                                 scoped=scoped_getter is not None)
         return text
-    text, n = re.subn(pattern, replacement, text, count=1)
+    text, n = re.subn(re.escape(raw), replacement, text, count=1)
     if n != 1:
         raise RuntimeError(f"could not hook {export_name} getter {getter}")
     if decl not in text:
         text = text.replace('#include "ouro_rt.h"\n', '#include "ouro_rt.h"\n' + decl, 1)
     return text
+
+
+def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
+    view = installed_hook_view(text)
+    index = view["static_index"]
+    edits: list[tuple[int, int, str]] = []
+    last_end: dict[str, int] = {}
+    declarations: dict[str, None] = {}
+    for name, wrapper in hooks:
+        rows = view["names"].get(name)
+        if not rows:
+            raise RuntimeError(f"generated C has no {name} export name")
+        getters = view["values"].get(rows[0])
+        if not getters:
+            raise RuntimeError(f"generated C has no {name} export value")
+        getter = getters[0]
+        raw, replacement, decl = _named_getter_parts(getter, wrapper)
+        # Aliased exports consume successive raw bodies in hook order.
+        previous = last_end.get(getter, 0)
+        if getter.isascii():
+            start = next((pos for pos in index.starts.get(getter, ())
+                          if pos >= previous and text.startswith(raw, pos)), -1)
+        else:
+            start = text.find(raw, previous)
+        if start < 0:
+            raise RuntimeError(f"could not hook {name} getter {getter}")
+        end = start + len(raw)
+        last_end[getter] = end
+        edits.append((start, end, replacement))
+        declarations[decl] = None
+    include = '#include "ouro_rt.h"\n'
+    insertion = text.find(include)
+    if insertion >= 0:
+        insertion += len(include)
+        # Repeated insertions at the same include reverse declaration order.
+        added = "".join(decl for decl in reversed(declarations) if decl not in text)
+        edits.append((insertion, insertion, added))
+    return packer.replace_spans(text, edits)
 
 
 def _rewrite_checked_getter(text: str, match: re.Match[str], replacement: str, wrapper: str) -> str:
@@ -527,9 +560,13 @@ def hook_compile_checked_units(generated: Path, units: list[str] | tuple[str, ..
         text = hook_checked_units_getter(text, installed=installed, _view=view)
     if "compile_checked_units_with_source_packet" in exports or "compiler/driver.ouro" in sources:
         text = hook_checked_source_packet_getter(text, installed=installed, _view=view)
-    for name, wrapper, owners in HOST_HOOKS:
-        if name in exports or sources.intersection(owners):
+    hooks = [(name, wrapper) for name, wrapper, owners in HOST_HOOKS
+             if name in exports or sources.intersection(owners)]
+    if installed or len(hooks) == 1:
+        for name, wrapper in hooks:
             text = hook_named_getter(text, name, wrapper, installed=installed, _view=view)
+    elif hooks:
+        text = _install_named_getters(text, hooks)
     static_index = view["static_index"] if view is not None else None
     text = packer.hook_module_pure_scopes(text, tuple(sources), installed=installed, static_index=static_index)
     if not installed:
@@ -595,8 +632,9 @@ def hook_emission_scopes(text: str, units: list[str], *, installed: bool = False
                                          export_index=export_index)
 
 
-def emission_environment() -> dict[str, str]:
-    return {**EMIT_MODES, "WSLENV": (os.environ.get("WSLENV", "") + ":" + ":".join(EMIT_MODES)).lstrip(":")}
+def emission_environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    inherited = os.environ if env is None else env
+    return {**EMIT_MODES, "WSLENV": (inherited.get("WSLENV", "") + ":" + ":".join(EMIT_MODES)).lstrip(":")}
 
 
 def verify_emission_hooks(generated: Path, units: list[str], *,
@@ -606,10 +644,19 @@ def verify_emission_hooks(generated: Path, units: list[str], *,
     hook_compile_checked_units(generated, units, installed=True, source_text=text)
 
 
+class BootstrapAbiEmission(NamedTuple):
+    path: Path
+    sha256: str
+    producer_sha256: str
+    units: tuple[tuple[str, str], ...]
+    fuel: int
+
+
 def prepare_emission(compiler: Path, units: list[str], fuel: int, generated: Path,
                      cfg: build.ResolvedConfig, inputs: dict, *, cache_enabled: bool,
                      parse_bytes: frontend.ImportBytesParser | None = None,
-                     lint_companions: str | None = None) -> str:
+                     lint_companions: str | None = None,
+                     bootstrap_abi: BootstrapAbiEmission | None = None) -> str:
     # Final tool inputs retain their public schema. Emission also binds closure
     # order, which a sorted input-map hash does not preserve.
     key = hash_json({"kind": "ouro.native-tool-emission.v1", "inputs": inputs, "units": units,
@@ -624,6 +671,17 @@ def prepare_emission(compiler: Path, units: list[str], fuel: int, generated: Pat
             raise ValueError("tool source/compiler/runtime/build configuration changed during emission")
 
     unchanged()
+    checked_c = None
+    if bootstrap_abi is not None:
+        if (cache_enabled or units[-1] != "tests/compiler_abi_tests.ouro" or bootstrap_abi.fuel != fuel
+                or bootstrap_abi.units != tuple((unit, inputs["sources"][unit]) for unit in units)
+                or bootstrap_abi.producer_sha256 != inputs["compiler_sha256"]):
+            raise ValueError("checked bootstrap ABI C source closure, producer or build mode differs")
+        if bootstrap_abi.path.is_symlink():
+            raise ValueError("checked bootstrap ABI C is a symlink")
+        checked_c = bootstrap_abi.path.read_bytes()
+        if not checked_c or sha256_bytes(checked_c) != bootstrap_abi.sha256:
+            raise ValueError("checked bootstrap ABI C changed before use")
     if cache_enabled and frontend.cached_output_matches(generated, key):
         try:
             verify_emission_hooks(generated, units)
@@ -637,7 +695,8 @@ def prepare_emission(compiler: Path, units: list[str], fuel: int, generated: Pat
     # Reuse import parsing between the installer and its check. Both still read
     # the source independently and the caller's input parser cannot supply it.
     canonical_imports = cached_import_parser()
-    emit(compiler, units, fuel, generated, parse_bytes=canonical_imports)
+    options = {} if checked_c is None else {"_bootstrap_c": checked_c}
+    emit(compiler, units, fuel, generated, parse_bytes=canonical_imports, **options)
     unchanged()
     generated_hash = sha256_file(generated)
     verify_emission_hooks(generated, units, parse_bytes=canonical_imports)
@@ -668,14 +727,11 @@ def complete_binary(binary: Path, metadata: Path, key: str, *, inputs: dict | No
 
 def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
          phase_callback: Callable[[str, float | None], None] | None = None,
-         parse_bytes: frontend.ImportBytesParser | None = None) -> None:
+         parse_bytes: frontend.ImportBytesParser | None = None,
+         _bootstrap_c: bytes | None = None) -> None:
     token = f"{os.getpid()}.{time.time_ns()}"
     temporary = generated.with_name(f"emit.{token}.c")
     error_log = generated.with_name(f"emit.{token}.err")
-    argv = [*frontend.ouro1_cmd(compiler), units[-1], str(fuel)]
-    for unit in units:
-        argv.extend(("--unit", unit))
-    env = dict(os.environ, **emission_environment())
 
     def start_phase(name: str) -> float:
         if phase_callback is not None:
@@ -687,14 +743,20 @@ def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
             phase_callback(name, time.perf_counter() - started)
 
     try:
-        started = start_phase("compiler")
-        with temporary.open("wb") as output, error_log.open("wb") as errors:
-            result = subprocess.run(argv, cwd=ROOT, env=env, stdout=output, stderr=errors, check=False)
-        if result.returncode != 0 or temporary.stat().st_size == 0:
-            raise RuntimeError(f"emit failed rc={result.returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
-        finish_phase("compiler", started)
+        if _bootstrap_c is None:
+            argv = [*frontend.ouro1_cmd(compiler), units[-1], str(fuel)]
+            for unit in units:
+                argv.extend(("--unit", unit))
+            env = dict(os.environ, **emission_environment())
+            started = start_phase("compiler")
+            with temporary.open("wb") as output, error_log.open("wb") as errors:
+                result = subprocess.run(argv, cwd=ROOT, env=env, stdout=output, stderr=errors, check=False)
+            if result.returncode != 0 or temporary.stat().st_size == 0:
+                raise RuntimeError(f"emit failed rc={result.returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
+            finish_phase("compiler", started)
         started = start_phase("uniquify")
-        text = packer.uniquify(temporary.read_text(encoding="utf-8"))
+        text = temporary.read_text(encoding="utf-8") if _bootstrap_c is None else decode_source_text(_bootstrap_c)
+        text = packer.uniquify(text)
         finish_phase("uniquify", started)
         started = start_phase("hooks")
         text = hook_emission_scopes(text, units, parse_bytes=parse_bytes)
@@ -978,9 +1040,15 @@ def build_tool(args: argparse.Namespace, *, parse_bytes: frontend.ImportBytesPar
     return report
 
 
+def _build_bootstrap_abi_tool(args: argparse.Namespace, emission: BootstrapAbiEmission) -> dict:
+    report, _cache_changed = _build_tool(args, build.load_config(args), bootstrap_abi=emission)
+    return report
+
+
 def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 parse_bytes: frontend.ImportBytesParser | None = None,
-                locked_outputs: set[Path] | None = None) -> tuple[dict, bool]:
+                locked_outputs: set[Path] | None = None,
+                bootstrap_abi: BootstrapAbiEmission | None = None) -> tuple[dict, bool]:
     started = time.perf_counter()
     compiler = args.compiler.resolve()
     if os.name == "nt" and not compiler.is_file() and Path(str(compiler) + ".exe").is_file():
@@ -1007,6 +1075,8 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
     receipt = Path(str(logical_output) + ".build.json")
     manifest_text = "\n".join(inputs["sources"]) + "\n"
     enabled = cfg.get_bool("cache_enabled")
+    if bootstrap_abi is not None and (enabled or args.check or isolated or units[-1] != "tests/compiler_abi_tests.ouro"):
+        raise ValueError("checked bootstrap ABI C requires an uncached ABI build")
     cache_root = cfg.path("cache_dir") / "native-tools"
     if isolated:
         # The scheduler owns the output directory and its cache namespace.
@@ -1109,9 +1179,10 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                 if report["cache"] == "miss":
                     metadata.unlink(missing_ok=True)
                     generated = directory / "tool.gen.c"
+                    emission_options = {} if bootstrap_abi is None else {"bootstrap_abi": bootstrap_abi}
                     report["emission_cache"] = prepare_emission(
                         compiler, units, args.fuel, generated, cfg, inputs, cache_enabled=enabled,
-                        parse_bytes=parse_bytes, lint_companions=lint_companions)
+                        parse_bytes=parse_bytes, lint_companions=lint_companions, **emission_options)
                     generated_hash = sha256_file(generated)
                     shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
                         frontend_c=None, backend_c=generated, out_dir=directory / "generated-c-shards",

@@ -626,7 +626,7 @@ def module_qualified_ctors (units : List SrcUnit)
         end
     end) markers;
 
-def module_bare_ctors (units : List SrcUnit)
+private def module_bare_ctors_using (indexed : Maybe SourceNameIndex) (units : List SrcUnit)
     (members : List ModuleMember) (refs : List (Pair Nat Nat))
     (errors : List (Pair Nat Nat)) (names : List Nat) : List Nat :=
   let pairs_from (rows : List (Pair Nat Nat)) : SourceNameIndex :=
@@ -654,121 +654,153 @@ def module_bare_ctors (units : List SrcUnit)
           let symbol_for (name : Nat) : Nat :=
             match source_name_index_lookup [add name Z] ref_index with
             | Just symbol => symbol | Nothing => name end in
-          let wanted : SourceNameIndex :=
-            (fix collect (remaining : List Nat) (index : SourceNameIndex)
-                : SourceNameIndex :=
+          let select (ctor_symbols : SourceNameIndex) : List Nat :=
+            (fix go (remaining : List Nat) : List Nat :=
               match remaining with
-              | Nil => index
-              | Cons name rest => collect rest
-                  (source_name_index_insert [add (symbol_for name) Z] Z index)
-              end) eligible SourceNameIndexEmpty in
-          let first_members : List ModuleMember :=
-            (fix collect (rows : List ModuleMember) (seen : SourceNameIndex)
-                (selected : List ModuleMember) : List ModuleMember :=
-              match rows with
-              | Nil => selected
-              | Cons item rest => match item with
-                | MkModuleMember _ _ symbol _ =>
-                    let key : List Nat := [add symbol Z] in
-                    match source_name_index_lookup key wanted with
-                    | Nothing => collect rest seen selected
-                    | Just _ => match source_name_index_lookup key seen with
-                      | Just _ => collect rest seen selected
-                      | Nothing => collect rest
-                          (source_name_index_insert key Z seen)
-                          (Cons ModuleMember item selected)
-                      end
-                    end
-                end
-              end) members SourceNameIndexEmpty (Nil ModuleMember) in
-          match first_members with
-          | Nil => Nil Nat
-          | Cons _ _ =>
-              let owners : SourceNameIndex :=
-                (fix collect (rows : List ModuleMember) (index : SourceNameIndex)
-                    : SourceNameIndex :=
-                  match rows with
-                  | Nil => index
-                  | Cons item rest => match item with
-                    | MkModuleMember owner _ _ _ => collect rest
-                        (source_name_index_insert [add owner Z] Z index)
-                    end
-                  end) first_members SourceNameIndexEmpty in
-              let add_ctors (owner : Nat) (decls : List Decl)
-                  (index : SourceNameIndex) : SourceNameIndex :=
-                (fix collect (remaining : List Nat) (known : SourceNameIndex)
+              | Nil => Nil Nat
+              | Cons name rest =>
+                  let tail : List Nat := go rest in
+                  match source_name_index_lookup
+                      [add (symbol_for name) Z] ctor_symbols with
+                  | Just _ => Cons Nat name tail
+                  | Nothing => tail
+                  end
+              end) eligible in
+          match indexed with
+          | Just ctor_symbols => select ctor_symbols
+          | Nothing =>
+              let wanted : SourceNameIndex :=
+                (fix collect (remaining : List Nat) (index : SourceNameIndex)
                     : SourceNameIndex :=
                   match remaining with
-                  | Nil => known
-                  | Cons short rest => collect rest
-                      (source_name_index_insert [add owner Z, add short Z] Z known)
-                  end) (module_ctor_names decls) index in
-              let ctor_pairs : SourceNameIndex :=
-                (fix collect (rows : List SrcUnit) (seen : SourceNameIndex)
-                    (index : SourceNameIndex) : SourceNameIndex :=
-                  match rows with
                   | Nil => index
-                  | Cons unit rest => match unit with
-                    | MkSrcUnit owner _ =>
-                        let key : List Nat := [add owner Z] in
-                        match source_name_index_lookup key owners with
-                        | Nothing => collect rest seen index
+                  | Cons name rest => collect rest
+                      (source_name_index_insert [add (symbol_for name) Z] Z index)
+                  end) eligible SourceNameIndexEmpty in
+              let first_members : List ModuleMember :=
+                (fix collect (rows : List ModuleMember) (seen : SourceNameIndex)
+                    (selected : List ModuleMember) : List ModuleMember :=
+                  match rows with
+                  | Nil => selected
+                  | Cons item rest => match item with
+                    | MkModuleMember _ _ symbol _ =>
+                        let key : List Nat := [add symbol Z] in
+                        match source_name_index_lookup key wanted with
+                        | Nothing => collect rest seen selected
                         | Just _ => match source_name_index_lookup key seen with
-                          | Just _ => collect rest seen index
+                          | Just _ => collect rest seen selected
                           | Nothing => collect rest
                               (source_name_index_insert key Z seen)
-                              (add_ctors owner (src_unit_decls unit) index)
+                              (Cons ModuleMember item selected)
                           end
                         end
                     end
-                  end) units SourceNameIndexEmpty SourceNameIndexEmpty in
-              let ctor_symbols : SourceNameIndex :=
-                (fix collect (rows : List ModuleMember) (index : SourceNameIndex)
-                    : SourceNameIndex :=
-                  match rows with
-                  | Nil => index
-                  | Cons item rest => match item with
-                    | MkModuleMember owner short symbol _ =>
-                        match source_name_index_lookup
-                            [add owner Z, add short Z] ctor_pairs with
-                        | Nothing => collect rest index
-                        | Just _ => collect rest
-                            (source_name_index_insert [add symbol Z] Z index)
+                  end) members SourceNameIndexEmpty (Nil ModuleMember) in
+              match first_members with
+              | Nil => Nil Nat
+              | Cons _ _ =>
+                  let owners : SourceNameIndex :=
+                    (fix collect (rows : List ModuleMember) (index : SourceNameIndex)
+                        : SourceNameIndex :=
+                      match rows with
+                      | Nil => index
+                      | Cons item rest => match item with
+                        | MkModuleMember owner _ _ _ => collect rest
+                            (source_name_index_insert [add owner Z] Z index)
                         end
-                    end
-                  end) first_members SourceNameIndexEmpty in
-              (fix go (remaining : List Nat) : List Nat :=
-                match remaining with
-                | Nil => Nil Nat
-                | Cons name rest =>
-                    let tail : List Nat := go rest in
-                    match source_name_index_lookup
-                        [add (symbol_for name) Z] ctor_symbols with
-                    | Just _ => Cons Nat name tail
-                    | Nothing => tail
-                    end
-                end) eligible
+                      end) first_members SourceNameIndexEmpty in
+                  let add_ctors (owner : Nat) (decls : List Decl)
+                      (index : SourceNameIndex) : SourceNameIndex :=
+                    (fix collect (remaining : List Nat) (known : SourceNameIndex)
+                        : SourceNameIndex :=
+                      match remaining with
+                      | Nil => known
+                      | Cons short rest => collect rest
+                          (source_name_index_insert [add owner Z, add short Z] Z known)
+                      end) (module_ctor_names decls) index in
+                  let ctor_pairs : SourceNameIndex :=
+                    (fix collect (rows : List SrcUnit) (seen : SourceNameIndex)
+                        (index : SourceNameIndex) : SourceNameIndex :=
+                      match rows with
+                      | Nil => index
+                      | Cons unit rest => match unit with
+                        | MkSrcUnit owner _ =>
+                            let key : List Nat := [add owner Z] in
+                            match source_name_index_lookup key owners with
+                            | Nothing => collect rest seen index
+                            | Just _ => match source_name_index_lookup key seen with
+                              | Just _ => collect rest seen index
+                              | Nothing => collect rest
+                                  (source_name_index_insert key Z seen)
+                                  (add_ctors owner (src_unit_decls unit) index)
+                              end
+                            end
+                        end
+                      end) units SourceNameIndexEmpty SourceNameIndexEmpty in
+                  let ctor_symbols : SourceNameIndex :=
+                    (fix collect (rows : List ModuleMember) (index : SourceNameIndex)
+                        : SourceNameIndex :=
+                      match rows with
+                      | Nil => index
+                      | Cons item rest => match item with
+                        | MkModuleMember owner short symbol _ =>
+                            match source_name_index_lookup
+                                [add owner Z, add short Z] ctor_pairs with
+                            | Nothing => collect rest index
+                            | Just _ => collect rest
+                                (source_name_index_insert [add symbol Z] Z index)
+                            end
+                        end
+                      end) first_members SourceNameIndexEmpty in
+                  select ctor_symbols
+              end
           end
       end
   end;
 
--- Retained names are the unique list from module_all_names for these members.
+def module_bare_ctors (units : List SrcUnit)
+    (members : List ModuleMember) (refs : List (Pair Nat Nat))
+    (errors : List (Pair Nat Nat)) (names : List Nat) : List Nat :=
+  module_bare_ctors_using (Nothing SourceNameIndex) units members refs errors names;
+
+private def module_constructor_index (units : List SrcUnit) (members : List ModuleMember)
+    : SourceNameIndex :=
+  let symbols : List Nat := map ModuleMember Nat
+    (fun (member : ModuleMember) => match member with
+      | MkModuleMember _ _ symbol _ => symbol
+      end) members in
+  foldl Nat SourceNameIndex
+    (fun (index : SourceNameIndex) (symbol : Nat) => source_name_index_insert [add symbol Z] Z index)
+    SourceNameIndexEmpty (module_bare_ctors units members [] [] symbols);
+
+inductive ModuleCtorIndex : Type :=
+  | ModuleCtorIndexOnDemand : ModuleCtorIndex
+  | ModuleCtorIndexPending : ModuleCtorIndex
+  | ModuleCtorIndexReady : SourceNameIndex -> ModuleCtorIndex;
+
+def ModuleRewriteCache : Type := Pair (Maybe (List Nat)) ModuleCtorIndex;
+
+private def module_rewrite_initial_cache (constructors : ModuleCtorIndex) : ModuleRewriteCache :=
+  MkPair (Maybe (List Nat)) ModuleCtorIndex (Nothing (List Nat)) constructors;
+
+-- Reuse applies only to the units and members of the original rewrite batch.
 def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAliasUnit)
     (members : List ModuleMember) (conflicts : List Nat)
     (markers : List (Pair (List Nat) Nat))
     (scope_cache : List ModuleExports)
-    (st : InternState) (owner : Nat) (cache : Pair Bool (Maybe (List Nat)))
-    : ResolveResult (Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat))) :=
+    (st : InternState) (owner : Nat) (cache : Pair Bool ModuleRewriteCache)
+    : ResolveResult (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) :=
   match cache with
-  | MkPair isolate cached_names =>
+  | MkPair isolate retained =>
+  let (MkPair cached_names ctor_index) := retained in
   match resolve_import_paths units owner with
-  | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat))) code detail
+  | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) code detail
   | ROk visible =>
       let local_aliases : List (Pair (List Nat) Nat) :=
         module_aliases_for owner aliases in
       let rules : List ModuleRule := module_rules_for owner aliases in
       match module_validate_selected st members rules with
-      | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat))) code detail
+      | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) code detail
       | ROk _ =>
           let scoped : ResolveResult (List (Pair Nat Nat)) :=
             match isolate with
@@ -779,7 +811,7 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
               end
             end in
           match scoped with
-          | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat))) code detail
+          | RErr code detail => RErr (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) code detail
           | ROk exports =>
               let prepared_names : Pair (List Nat) (Maybe (List Nat)) :=
                 match isolate with
@@ -809,13 +841,25 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
                     | True => names
                     | False => module_visible_ctors units visible
                     end in
-                  ROk (Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat)))
-                    (MkPair (Pair ModuleMaps (List Nat)) (Maybe (List Nat))
+                  let next_index : ModuleCtorIndex := match ctor_index with
+                    | ModuleCtorIndexOnDemand => ctor_index
+                    | ModuleCtorIndexReady _ => ctor_index
+                    | ModuleCtorIndexPending => match candidates with
+                      | Nil => ctor_index
+                      | Cons _ _ => ModuleCtorIndexReady (module_constructor_index units members)
+                      end
+                    end in
+                  let bare : List Nat := match next_index with
+                    | ModuleCtorIndexOnDemand => module_bare_ctors units members refs errors candidates
+                    | ModuleCtorIndexReady index => module_bare_ctors_using
+                        (Just SourceNameIndex index) units members refs errors candidates
+                    | ModuleCtorIndexPending => Nil Nat
+                    end in
+                  ROk (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache)
+                    (MkPair (Pair ModuleMaps (List Nat)) ModuleRewriteCache
                     (MkPair ModuleMaps (List Nat) mapped
-                      (append Nat
-                        (module_bare_ctors units members refs errors candidates)
-                        (module_qualified_ctors units members refs markers)))
-                    next_names)
+                      (append Nat bare (module_qualified_ctors units members refs markers)))
+                    (MkPair (Maybe (List Nat)) ModuleCtorIndex next_names next_index))
               end
           end
       end
@@ -830,22 +874,22 @@ def module_maps_for (units : List SrcUnit) (aliases : List ModuleAliasUnit)
     (st : InternState) (owner : Nat) (isolate : Bool)
     : ResolveResult (Pair ModuleMaps (List Nat)) :=
   module_result_map
-    (Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat)))
+    (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache)
     (Pair ModuleMaps (List Nat))
-    (fun (result : Pair (Pair ModuleMaps (List Nat)) (Maybe (List Nat))) =>
+    (fun (result : Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) =>
       match result with | MkPair maps _ => maps end)
     (module_maps_for_cached_pure units aliases members conflicts markers scope_cache st owner
-      (MkPair Bool (Maybe (List Nat)) isolate (Nothing (List Nat))));
+      (MkPair Bool ModuleRewriteCache isolate (module_rewrite_initial_cache ModuleCtorIndexOnDemand)));
 
 def module_rewrite_unit_cached_pure
     (shared_names : Pair (Pair (Pair (List SrcUnit) (List ModuleAliasUnit))
       (Pair (Pair (List ModuleMember) (List Nat))
-        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) (Maybe (List Nat)))
+        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) ModuleRewriteCache)
     (fuel : Nat) (marker_ids : List Nat) (current : InternState)
     (isolate : Bool) (owner : Nat) (body : Pair (List Decl) (List Nat))
-    : ResolveResult (Pair (Pair SrcUnit InternState) (Maybe (List Nat))) :=
+    : ResolveResult (Pair (Pair SrcUnit InternState) ModuleRewriteCache) :=
   match shared_names with
-  | MkPair shared cached_names =>
+  | MkPair shared cache =>
   match shared with
   | MkPair unit_inputs scope_inputs => match unit_inputs with
     | MkPair units aliases => match scope_inputs with
@@ -855,14 +899,14 @@ def module_rewrite_unit_cached_pure
             | MkPair decls private_names =>
                 match module_maps_for_cached_pure units aliases members conflicts
                     markers scope_cache current owner
-                    (MkPair Bool (Maybe (List Nat)) isolate cached_names) with
-                | RErr code detail => RErr (Pair (Pair SrcUnit InternState) (Maybe (List Nat))) code detail
+                    (MkPair Bool ModuleRewriteCache isolate cache) with
+                | RErr code detail => RErr (Pair (Pair SrcUnit InternState) ModuleRewriteCache) code detail
                 | ROk cached_maps => match cached_maps with
-                  | MkPair scoped_maps next_names => match scoped_maps with
+                  | MkPair scoped_maps next_cache => match scoped_maps with
                   | MkPair maps constructors => match maps with
                     | MkModuleMaps heads refs errors =>
                         match module_binder_maps current marker_ids refs with
-                        | RErr code detail => RErr (Pair (Pair SrcUnit InternState) (Maybe (List Nat))) code detail
+                        | RErr code detail => RErr (Pair (Pair SrcUnit InternState) ModuleRewriteCache) code detail
                         | ROk allocation => match allocation with
                           | MkPair binders next_st =>
                               let opens : List ModuleOpen :=
@@ -876,12 +920,12 @@ def module_rewrite_unit_cached_pure
                                   heads refs errors opens marker_ids
                                   constructors binders pure_label decls with
                               | RErr code detail =>
-                                  RErr (Pair (Pair SrcUnit InternState) (Maybe (List Nat))) code detail
+                                  RErr (Pair (Pair SrcUnit InternState) ModuleRewriteCache) code detail
                               | ROk updated =>
-                                  ROk (Pair (Pair SrcUnit InternState) (Maybe (List Nat)))
-                                    (MkPair (Pair SrcUnit InternState) (Maybe (List Nat))
+                                  ROk (Pair (Pair SrcUnit InternState) ModuleRewriteCache)
+                                    (MkPair (Pair SrcUnit InternState) ModuleRewriteCache
                                       (MkPair SrcUnit InternState
-                                      (mk_src_unit owner updated private_names) next_st) next_names)
+                                      (mk_src_unit owner updated private_names) next_st) next_cache)
                               end
                           end
                         end
@@ -905,14 +949,15 @@ def module_rewrite_unit_pure
     (isolate : Bool) (owner : Nat) (body : Pair (List Decl) (List Nat))
     : ResolveResult (Pair SrcUnit InternState) :=
   module_result_map
-    (Pair (Pair SrcUnit InternState) (Maybe (List Nat)))
+    (Pair (Pair SrcUnit InternState) ModuleRewriteCache)
     (Pair SrcUnit InternState)
-    (fun (result : Pair (Pair SrcUnit InternState) (Maybe (List Nat))) =>
+    (fun (result : Pair (Pair SrcUnit InternState) ModuleRewriteCache) =>
       match result with | MkPair unit_state _ => unit_state end)
     (module_rewrite_unit_cached_pure
       (MkPair (Pair (Pair (List SrcUnit) (List ModuleAliasUnit))
       (Pair (Pair (List ModuleMember) (List Nat))
-        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) (Maybe (List Nat)) shared (Nothing (List Nat)))
+        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) ModuleRewriteCache shared
+        (module_rewrite_initial_cache ModuleCtorIndexOnDemand))
       fuel marker_ids current isolate owner body);
 
 def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units : List SrcUnit)
@@ -932,8 +977,18 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
         (Pair (List (Pair (List Nat) Nat)) (List ModuleExports))
         (MkPair (List ModuleMember) (List Nat) members conflicts)
         (MkPair (List (Pair (List Nat) Nat)) (List ModuleExports) markers scope_cache)) in
+  let ctor_index : ModuleCtorIndex :=
+    if andb(isolate, notb(eqNat fuel 0)) then
+      match reached with
+      | Nil => ModuleCtorIndexOnDemand
+      | Cons _ rest => match rest with
+          | Nil => ModuleCtorIndexOnDemand
+          | Cons _ _ => ModuleCtorIndexPending
+          end
+      end
+    else ModuleCtorIndexOnDemand in
   (fix go (remaining : List SrcUnit) (current : InternState)
-      (cached_names : Maybe (List Nat)) : ResolveResult ModuleResolvedUnits :=
+      (cache : ModuleRewriteCache) : ResolveResult ModuleResolvedUnits :=
     match remaining with
     | Nil => ROk ModuleResolvedUnits
         (ModuleResolvedUnitsOf (MkPair (List SrcUnit) InternState (Nil SrcUnit) current) [])
@@ -943,7 +998,7 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
             let decls : List Decl := src_unit_decls unit in
             match memNat owner reached with
             | False =>
-                match go rest current cached_names with
+                match go rest current cache with
                 | RErr code detail =>
                     RErr ModuleResolvedUnits code detail
                 | ROk tail => match tail with
@@ -958,13 +1013,13 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
                 match module_rewrite_unit_cached_pure
                     (MkPair (Pair (Pair (List SrcUnit) (List ModuleAliasUnit))
       (Pair (Pair (List ModuleMember) (List Nat))
-        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) (Maybe (List Nat)) shared cached_names)
+        (Pair (List (Pair (List Nat) Nat)) (List ModuleExports)))) ModuleRewriteCache shared cache)
                     fuel marker_ids current isolate owner body with
                 | RErr code detail => RErr ModuleResolvedUnits code detail
                 | ROk updated => match updated with
-                  | MkPair unit_state next_names => match unit_state with
+                  | MkPair unit_state next_cache => match unit_state with
                   | MkPair updated_unit next_st =>
-                      match go rest next_st next_names with
+                      match go rest next_st next_cache with
                       | RErr code detail => RErr ModuleResolvedUnits code detail
                       | ROk tail => match tail with
                         | ModuleResolvedUnitsOf result slots => match result with
@@ -987,17 +1042,7 @@ def module_rewrite_units_with_metadata (retain_slots : Bool) (fuel : Nat) (units
             end
         end
     end
-    end) units st (Nothing (List Nat));
-
-def module_rewrite_units (fuel : Nat) (units : List SrcUnit)
-    (reached : List Nat) (aliases : List ModuleAliasUnit)
-    (members : List ModuleMember) (conflicts : List Nat)
-    (markers : List (Pair (List Nat) Nat)) (marker_ids : List Nat)
-    (scope_cache : List ModuleExports) (st : InternState) (isolate : Bool)
-    : ResolveResult (Pair (List SrcUnit) InternState) :=
-  module_resolved_units_project
-    (module_rewrite_units_with_metadata False fuel units reached aliases members conflicts
-      markers marker_ids scope_cache st isolate);
+    end) units st (module_rewrite_initial_cache ctor_index);
 
 private def module_resolve_units_unmarked (retain_slots : Bool) (fuel : Nat) (units : List SrcUnit)
     (alias_files : List (Pair (List Nat) ImpReg))

@@ -172,6 +172,10 @@ def mir_check_libraries : List MirLibrary -> Either MirError Unit :=
             end) externs,
           mir_check_libraries rest] : List (Either MirError Unit)) end end;
 
+-- Block, instruction, and operand charges bound local lookups. A short
+-- check can keep the list lookup without indexing unused declarations.
+private def mir_linear_local_lookup_budget : Nat := 32;
+
 def mir_check_function_with
     (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
     (check_flow : Nat -> Nat -> List Nat -> List Nat -> List MirBlock -> Either MirError Unit)
@@ -184,7 +188,10 @@ def mir_check_function_with
         mir_unique(fun (key : Nat) => MirDuplicateLocal key, ids),
         mir_unique(fun (key : Nat) => MirDuplicateBlock key, block_ids),
         mir_require(mir_has entry block_ids, MirUnknownBlock entry),
-        run_unit (fun (_ : Unit) => mir_each MirBlock (mir_check_block_types program locals id result block_ids) blocks)]
+        run_unit (fun (_ : Unit) => match mir_count_blocks blocks mir_linear_local_lookup_budget with
+          | Right _ => mir_each MirBlock (mir_check_block_types program locals id result block_ids) blocks
+          | Left _ => mir_check_blocks_types_indexed program locals id result block_ids blocks
+          end)]
         : List (Either MirError Unit)) with
       | Left err => Left MirError Unit err
       | Right _ => check_flow flow entry (map MirLocal Nat mir_local_id args) ids blocks end end;

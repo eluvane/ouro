@@ -3949,8 +3949,14 @@ def test_native_suite_tools_protocol(tmp: Path) -> None:
     with patch.object(native.os, "name", "nt"):
         observed = native.observe(candidates, "lsp", receipt, False)
         assert observed["source_bound"] is False and observed["native_bootstrap"] is False
-        assert tuple(observed["images"]) == ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe")
+        assert tuple(observed["images"]) == ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe")
         assert native.observe(candidates, "lsp", receipt, True) == observed
+        worker = candidates / "ouro-native-build.exe"
+        worker.write_bytes(image + b"changed")
+        rejected(lambda: native.observe(candidates, "lsp", receipt, True))
+        worker.unlink()
+        rejected(lambda: native.snapshot(candidates, "lsp"))
+        worker.write_bytes(image)
         rejected(lambda: native.observe(candidates, "lsp", receipt, False))
         rejected(lambda: native.observe(candidates, "pkg", receipt, True))
         rejected(lambda: native.snapshot(work / "absent", "pkg"))
@@ -4170,7 +4176,7 @@ def test_native_tool_hooks(tmp: Path, _lookup_capability) -> None:
     reachability = hook(source(["mir_reachable"]), ["compiler/native/mir_flow.ouro"])
     assert "ouro_wrap_mir_reachable(ouro_clos(" in reachability
     assert "ouro_wrap_mir_check_function" not in reachability
-    instruction_types = hook(source(["mir_check_instruction"]), ["compiler/native/mir_types.ouro"])
+    instruction_types = hook(source(["mir_check_instruction_with"]), ["compiler/native/mir_types.ouro"])
     assert "ouro_wrap_mir_check_instruction(ouro_clos(" in instruction_types
     assert "ouro_wrap_mir_check_function" not in instruction_types
     liveness = hook(source(["mir_live_facts", "mir_live_summary_step"]),
@@ -4293,10 +4299,10 @@ def test_native_tool_hooks(tmp: Path, _lookup_capability) -> None:
              "check_module export value")
     rejected(source(["check_module"]).replace("ouro_c10=ouro_clos(ouro_f10_,env);", "ouro_c10=0;"), (),
              "could not hook check_module getter")
-    rejected(source(["mir_check_instruction"]).replace("case 0: return ouro_g10();", ""), (),
-             "mir_check_instruction export value")
-    rejected(source(["mir_check_instruction"]).replace("ouro_c10=ouro_clos(ouro_f10_,env);", "ouro_c10=0;"), (),
-             "could not hook mir_check_instruction getter")
+    rejected(source(["mir_check_instruction_with"]).replace("case 0: return ouro_g10();", ""), (),
+             "mir_check_instruction_with export value")
+    rejected(source(["mir_check_instruction_with"]).replace("ouro_c10=ouro_clos(ouro_f10_,env);", "ouro_c10=0;"), (),
+             "could not hook mir_check_instruction_with getter")
     rejected(source(["x64_encode"]).replace("case 0: return ouro_g10();", ""), (),
              "x64_encode export value")
     rejected(source(["x64_encode"]).replace("ouro_c10=ouro_clos(ouro_f10_,env);", "ouro_c10=0;"), (),
@@ -5766,6 +5772,71 @@ def test_uncached_lint_reuses_suite_preparation(tmp: Path) -> None:
             assert "tools/pkg/main.ouro" not in checks[0], checks
 
 
+def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
+    import clippy_grade_suite as grade
+    from ourosmith import host, limits
+
+    repo = tmp / "uncached-clippy-preparation"
+    scripts = repo / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("lint_suite.sh", "python.sh"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    (scripts / "build_tool.sh").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > builds.log\n', encoding="utf-8")
+    (scripts / "ouro1.sh").write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> checks.log\nprintf "CHECK_OK\\n"\n', encoding="utf-8")
+    (scripts / "clippy_grade_suite.py").write_text(
+        'import json, sys\nfrom pathlib import Path\n'
+        'Path("grade-args.json").write_text(json.dumps(sys.argv[1:]))\n', encoding="utf-8")
+    directory = Path("_build/clippy-tools")
+    env = isolated_env()
+    env.update(PYTHON=sys.executable, OURO_CACHE="0", OURO_C_BUILD_DIR=directory.as_posix(),
+               OURO_CI_LINT_STAGE="", LINT_SUITE_OUT="out")
+    result = subprocess.run(["sh", "scripts/lint_suite.sh", "--phase=clippy"], cwd=repo, env=env,
+                            text=True, capture_output=True, timeout=15, check=False)
+    assert result.returncode == 0, result
+    assert (repo / "builds.log").read_text(encoding="utf-8").splitlines() == [
+        "tools/clippy/main.ouro", (directory / "ouro-clippy-grade-firewall").as_posix(),
+    ]
+    assert (repo / "checks.log").read_text(encoding="utf-8").splitlines() == [
+        f"check tools/clippy/{name}.ouro 60000" for name in ("core", "scan", "structural_main", "main")
+    ]
+    args = json.loads((repo / "grade-args.json").read_text(encoding="utf-8"))
+    assert args[:1] == ["--out"] and Path(args[1]).resolve() == repo / "out/clippy_grade", args
+    assert args[2:] == ["--prepared-firewall-dir", directory.as_posix()], args
+
+    config = build_driver.ResolvedConfig({**build_driver.DEFAULTS, "c_build_dir": str(repo / directory)}, {})
+    executable = repo / directory / "ouro-clippy-grade-firewall"
+    with (patch.dict(os.environ, {"OURO_CACHE": "0", MEMORY_ENV: "2048"}),
+          patch.object(grade, "ROOT", repo), patch.object(host, "build_config", return_value=config),
+          patch.object(host, "binary", return_value=executable) as binary,
+          patch.object(host, "prepare_entry", return_value=executable) as prepare,
+          patch.object(limits, "run_limited", return_value=limits.RunResult("ok", 0, "", "", 0, 0)) as run):
+        assert grade.prepare_firewall(directory) == executable
+        assert run.call_args.args[0] == [sys.executable, str(scripts / "native_tool_build.py"),
+                                        "tools/clippy/main.ouro", str(executable),
+                                        "--compiler", str(repo / directory / "ouro1"), "--verify-published"]
+        assert run.call_args.kwargs["memory_mb"] == 2048 and run.call_args.kwargs["timeout_s"] == host.BUILD_TIMEOUT_S
+        prepare.assert_not_called()
+        binary.assert_called_once_with("ouro-clippy-grade-firewall", directory=repo / directory)
+
+        binary.reset_mock()
+        for error in ("prepared tool receipt differs", "prepared binary is shadowed", "missing companion receipt"):
+            run.return_value = limits.RunResult("ok", 1, "", error, 0, 0)
+            try:
+                grade.prepare_firewall(directory)
+            except ValueError as exc:
+                assert error in str(exc), exc
+            else:
+                raise AssertionError("invalid prepared firewall was accepted")
+        binary.assert_not_called()
+        prepare.assert_not_called()
+
+        run.reset_mock()
+        assert grade.prepare_firewall(Path("_build/other-c")) == executable
+        run.assert_not_called()
+        prepare.assert_called_once_with("tools/clippy/main.ouro", "ouro-clippy-grade-firewall")
+
+
 def test_memory_preparation_failure(tmp: Path) -> None:
     import memory_budget_suite as memory
     from ourosmith.limits import RunResult
@@ -6100,6 +6171,7 @@ def main() -> int:
         test_runtime_io_host_selection(tmp)
         test_prepared_lint_host_selection(tmp)
         test_uncached_lint_reuses_suite_preparation(tmp)
+        test_clippy_reuses_suite_preparation(tmp)
         test_source_replace_report_protocol(tmp)
         test_frontend_native_async_protocol(tmp)
         test_retired_toolchain_contract(tmp)

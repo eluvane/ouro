@@ -1311,7 +1311,8 @@ static void lower_index_free(struct lower_name_index *index)
 	if (index->pages == 0)
 		return;
 	for (i = 0; i < LOWER_INDEX_PAGE_COUNT; i++)
-		free(index->pages[i]);
+		if (index->pages[i] != 0)
+			free(index->pages[i]);
 	free(index->pages);
 }
 
@@ -1718,8 +1719,9 @@ static int unit_prepass_incremental(ouro_v *files, ouro_v **out_files,
 			free(in_items);
 			return 0;
 		}
-		/* Retain only the new phase nodes in the accumulated registry. */
-		reg = ouro_clone_perm(OURO_F(r, r->n - 3));
+		/* Only the next unit needs the registry. */
+		if (i != 0)
+			reg = ouro_clone_perm(OURO_F(r, r->n - 3));
 		aliases = ouro_clone_perm(OURO_F(r, r->n - 2));
 		expanded = ouro_clone_perm(OURO_F(r, r->n - 1));
 		prepared = perm_cons(perm_pair(path, expanded), prepared);

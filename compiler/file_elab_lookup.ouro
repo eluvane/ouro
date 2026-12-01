@@ -2,9 +2,10 @@
 -- Kept off file_elab_core.ouro so reduction and conversion stay under the size cap.
 
 import "base.ouro",
-  "file_check_model.ouro";
+  "file_check_model.ouro",
+  "surface_elaboration.ouro";
 
-def ltNat (n : Nat) (m : Nat) : Bool := compiler_le_nat(S n, m);
+def ltNat (n : Nat) (m : Nat) : Bool := compiler_lt_nat n m;
 
 def core_pred (n : Nat) : Nat := match n with | Z => Z | S n' => n' end;
 
@@ -258,20 +259,7 @@ def mk_app (f : CoreTerm) (args : List CoreTerm) : CoreTerm :=
         | Cons a xs' => mk_app(xs', CApp acc a)
         end) args f;
 
--- Missing name → large Rel (no alias of in-scope binder).
-def missing_chunk : Nat := 400;
-def missing_rel : Nat := add(missing_chunk, add missing_chunk missing_chunk);
-
-def core_lookup (name : Nat) : List Nat -> Nat :=
-    fix core_lookup (ctx : List Nat) : Nat :=
-      match ctx with
-      | Nil => missing_rel
-      | Cons y ys =>
-          match eqNat y name with
-          | True => Z
-          | False => S (core_lookup ys)
-          end
-      end;
+def core_lookup : Nat -> List Nat -> Nat := surface_lookup_index;
 
 -- Preflight: surface fits fuel (public API fails closed on exhaustion).
 def surface_fits : Nat -> Surface -> Bool :=
@@ -319,51 +307,6 @@ def surface_fits : Nat -> Surface -> Bool :=
         end
     end;
 
--- Totality sentinel (public API prechecks surface_fits).
-def elab_exhausted : CoreTerm := CRel missing_rel;
+def elab_exhausted : CoreTerm := surface_elaboration_failed_term;
 
-def elaborate : Nat -> Surface -> List Nat -> CoreTerm :=
-  fix elaborate (fuel : Nat) (s : Surface) (ctx : List Nat) : CoreTerm :=
-    match fuel with
-    | Z => elab_exhausted
-    | S fuel' =>
-        match s with
-        | SVar name => CRel (core_lookup name ctx)
-        | SSort u => CSort u
-        | SPi name dom cod =>
-            CPi (elaborate fuel' dom ctx)
-              (elaborate fuel' cod (Cons Nat name ctx))
-        | SLam name ann body =>
-            CLam (elaborate fuel' ann ctx)
-              (elaborate fuel' body (Cons Nat name ctx))
-        | SApp f a =>
-            CApp(elaborate fuel' f ctx, elaborate fuel' a ctx)
-        | SLet name v ty body =>
-            CLetIn (elaborate fuel' v ctx) (elaborate fuel' ty ctx)
-              (elaborate fuel' body (Cons Nat name ctx))
-        | SConst n => CConst n
-        | SInd n => CInd n
-        | SConstruct i j np => CConstruct i j np
-        | SCase ci p scrut bs =>
-            CCase ci (elaborate fuel' p ctx) (elaborate fuel' scrut ctx)
-              ((fix go (xs : List Surface) : List CoreTerm :=
-                  match xs with
-                  | Nil => Nil CoreTerm
-                  | Cons b xs' =>
-                      Cons(CoreTerm, elaborate fuel' b ctx, go xs')
-                  end) bs)
-        | SFix name rec_arg arity ty body =>
-            CFix name rec_arg arity (elaborate fuel' ty ctx)
-              (elaborate fuel' body (Cons Nat name ctx))
-        | SHole _ => elab_exhausted
-        | SEffectRow ty => elaborate fuel' ty ctx
-        | SPerform op args =>
-            (fix apply_args (xs : List Surface) (head : CoreTerm) : CoreTerm :=
-              match xs with
-              | Nil => head
-              | Cons arg rest =>
-                  apply_args(rest, CApp(head, elaborate fuel' arg ctx))
-              end) args (CConst op)
-        | SStr n ty => CStrLit n ty
-        end
-    end;
+def elaborate : Nat -> Surface -> List Nat -> CoreTerm := elaborate_surface_value;

@@ -9,7 +9,7 @@ def codegen_win64_binary64_target (program : MirProgram) (target : MirCallTarget
         match mir_find_extern id libraries with
         | Nothing => False | Just external => mir_extern_binary64 external end end end;
 
-private def codegen_win64_binary64_arguments (slots : List CodegenSlot) (symbol : Nat)
+private def codegen_win64_binary64_arguments (lookup_slot : CodegenSlotLookup) (symbol : Nat)
     : List X64XmmRegister -> List MirValue -> Either NativeCodegenError (List CodegenAtom) :=
   fix place (registers : List X64XmmRegister) (args : List MirValue)
       : Either NativeCodegenError (List CodegenAtom) :=
@@ -17,17 +17,21 @@ private def codegen_win64_binary64_arguments (slots : List CodegenSlot) (symbol 
     | Nil => codegen_ready ([] : List CodegenAtom)
     | Cons value rest => match registers with
       | Nil => Left NativeCodegenError (List CodegenAtom) (NativeMirError (MirInvalidCall symbol))
-      | Cons reg tail => codegen_parts ([codegen_load_value slots X64Rax value,
+      | Cons reg tail => codegen_parts ([codegen_load_value_with lookup_slot X64Rax value,
           codegen_ready (codegen_raw ([X64MovToXmm X64Bits64 reg X64Rax] : List X64Instruction)),
           place tail rest] : List (Either(NativeCodegenError, List CodegenAtom))) end end;
 
 -- The frame holds U64 carriers. MOVQ preserves the encoding across the ABI boundary.
-def codegen_win64_binary64_call (slots : List CodegenSlot) (block : Nat) (site : Nat)
+def codegen_win64_binary64_call_with (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
     (dest : Maybe Nat) (symbol : Nat) (args : List MirValue) : Either NativeCodegenError (List CodegenAtom) :=
     match dest with
     | Nothing => Left NativeCodegenError (List CodegenAtom) (NativeMirError (MirInvalidCall symbol))
-    | Just id => codegen_parts ([codegen_win64_binary64_arguments slots symbol
+    | Just id => codegen_parts ([codegen_win64_binary64_arguments lookup_slot symbol
           ([X64Xmm0, X64Xmm1, X64Xmm2, X64Xmm3] : List X64XmmRegister) args,
         codegen_ready ([CodegenImportCall symbol, CodegenBoundary block site,
           CodegenInstruction (X64MovFromXmm X64Bits64 X64Rax X64Xmm0)] : List CodegenAtom),
-        codegen_save slots id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom))) end;
+        codegen_save_with lookup_slot id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom))) end;
+
+def codegen_win64_binary64_call (slots : List CodegenSlot) (block : Nat) (site : Nat)
+    (dest : Maybe Nat) (symbol : Nat) (args : List MirValue) : Either NativeCodegenError (List CodegenAtom) :=
+    codegen_win64_binary64_call_with (codegen_slot_list slots) block site dest symbol args;

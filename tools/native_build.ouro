@@ -10,7 +10,8 @@ import "../compiler/native/diagnostics.ouro",
   "../compiler/pipeline_abi.ouro",
   "../compiler/checked_program.ouro",
   "../std/process.ouro",
-  "native_build_programs.ouro";
+  "native_build_programs.ouro",
+  "native_build_workspace.ouro";
 
 def native_build_usage : String :=
     "usage: ouro-native-build ROOT.ouro OUT.exe [UNIT.ouro ...]";
@@ -118,6 +119,19 @@ private def coil_check_file (source : String) (fuel : Nat) (artifact : Maybe Str
     | Right program => coil_check_output fuel artifact program
     end;
 
+private def coil_check_workspace (words : List String) : IO Unit :=
+    if eq_nat (length String words) 2 then
+      let source : String := nth String "" Z words in
+      let count : String := nth String "" 1 words in
+      match! native_build_workspace_read source count with
+      | Left error => coil_fail 1 (str_concat "workspace snapshot: " error)
+      | Right snapshot => match native_build_check_snapshot native_build_check_default_fuel snapshot with
+        | Left error => coil_build_fail error
+        | Right program => coil_check_output native_build_check_default_fuel (Nothing String) program
+        end
+      end
+    else coil_fail 2 "expected --workspace-snapshot-v1 ROOT_FILE BYTES";
+
 private def coil_build (request : NativeBuildRequest) : IO Unit :=
     match! native_build_compile_checked request with
     | Left error => coil_build_fail error
@@ -164,6 +178,8 @@ def main : IO Unit :=
         | Cons source more =>
             if native_build_str_eq source "--coil-dispatch" then coil_dispatch_words more
             else
+              if native_build_str_eq source "--workspace-snapshot-v1" then coil_check_workspace more
+              else
               if native_build_str_eq source "doctor" then native_build_doctor
               else
                 if native_build_str_eq source "legacy-c" then

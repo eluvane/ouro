@@ -1,0 +1,69 @@
+import "../tools/lsp_process_model.ouro";
+
+private def sibling_test_lsp_range (range : Json) (first : Nat) (last : Nat) : Bool :=
+    let start : Json := json_field range "start" in
+    let finish : Json := json_field range "end" in
+    andb (eq_nat(json_field_nat start "line" 99, 0))
+      (andb (eq_nat(json_field_nat finish "line" 99, 0))
+        (andb (eq_nat(json_field_nat start "character" 99, first))
+          (eq_nat(json_field_nat finish "character" 99, last))));
+
+def sibling_test_lsp_positioned (text : String) (column : Nat)
+    (first : Nat) (last : Nat) : Bool :=
+    let diagnostic : Json := lsp_diagnostic_utf16 (str_lines text)
+      (diag_of "OURO-POSITION" (JNum "1") 0 column "positioned error") in
+    andb (str_eq(json_field_str diagnostic "code" "", "OURO-POSITION"))
+      (andb (str_eq(json_field_str diagnostic "message" "", "positioned error"))
+        (sibling_test_lsp_range (json_field diagnostic "range") first last));
+
+private def sibling_test_lsp_rewrite (original : String) (rewritten : String)
+    (edits : List LspImportRewrite) (location : String) (expected : Json) : Bool :=
+    let output : String := str_cat3 "OURO-POSITION error /work/scratch:" location " positioned error\n" in
+    let rows : List Json := lsp_process_checked_diagnostics "/work/scratch" (MkProcResult 1 "" output) in
+    match lsp_rewritten_diagnostics original rewritten edits rows with
+    | Cons diagnostic Nil =>
+        andb (str_eq (json_field_str diagnostic "code" "") "OURO-POSITION")
+          (str_eq (json_print (json_field diagnostic "range")) (json_print expected))
+    | _ => False
+    end;
+
+def sibling_test_lsp_rewrite_group : Bool :=
+    let suffix : String := "; def broken : String := let text : String := \"雪😀\" in missing;\r\n" in
+    let original : String := str_concat "import \"a.ouro\", \"../long/../b.ouro\"" suffix in
+    let rewritten : String := str_concat "import \"../bucket/a.ouro\", \"../b.ouro\"" suffix in
+    let edits : List LspImportRewrite := [LspImportRewriteOf 7 15 7 25, LspImportRewriteOf 17 36 27 38] in
+    andb (sibling_test_lsp_rewrite original rewritten edits "1:98" (lsp_range 0 91 0 92))
+      (sibling_test_lsp_rewrite original rewritten edits "1:13" (lsp_range 0 7 0 15));
+
+def sibling_test_lsp_rewrite_multiline : Bool :=
+    let suffix : String := "; def broken : Nat := missing;\r\n" in
+    let original : String := str_concat "import r#\"before\r\nafter.ouro\"#" suffix in
+    let rewritten : String := str_concat "import \"unavailable.ouro\"" suffix in
+    sibling_test_lsp_rewrite original rewritten [LspImportRewriteOf 7 30 7 25]
+      "1:48" (lsp_range 1 34 1 35);
+
+def sibling_test_lsp_decoded_widths : Bool :=
+    let line : String := str_of_codes [127, 194, 128, 239, 191, 191, 240, 144, 128, 128, 255] in
+    andb (maybe Nat Bool False (eq_nat 6) (lsp_byte_column line 4))
+      (andb (maybe Nat Bool False (eq_nat 2) (lsp_utf16_column line 2 True))
+        (andb (maybe Nat Bool False (eq_nat 3) (lsp_utf16_column line 8 False))
+          (andb (maybe Nat Bool False (eq_nat 5) (lsp_utf16_column line 8 True))
+            (match lsp_byte_column line 6 with
+             | Just _ => False
+             | Nothing => match lsp_utf16_column line 11 False with
+               | Just _ => False | Nothing => True end
+             end))));
+
+def sibling_test_lsp_versions : Bool :=
+    let version_valid (text : String) : Bool :=
+      match lsp_version_from_json (JNum text) with
+      | Nothing => False
+      | Just key => str_eq (json_print (lsp_version_json key)) text
+      end in
+    let version_invalid (value : Json) : Bool :=
+      match lsp_version_from_json value with
+      | Nothing => True
+      | Just _ => False
+      end in
+    andb (all String version_valid ["-2147483648", "-1", "0", "2147483647"])
+      (all Json version_invalid [JNull, JNum "-2147483649", JNum "2147483648", JNum "1.5"]);

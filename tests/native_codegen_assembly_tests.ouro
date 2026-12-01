@@ -1,6 +1,7 @@
 -- Independent bytes and metadata for assembly caching and error order.
 import "../compiler/native/codegen_assembly.ouro",
   "../compiler/native/codegen_ops.ouro",
+  "../compiler/native/codegen.ouro",
   "../std/test.ouro",
   "native_call_site_words.ouro";
 
@@ -209,6 +210,46 @@ private def assembly_test_scratch : List Test :=
         [72,139,68,36,32,76,139,84,36,40,66,139,4,16,137,192,72,137,68,36,56,72,139,68,36,56,76,139,84,36,56,
           68,1,208,137,192,72,137,68,36,48,233,0,0,0,0,195,15,11] [] []];
 
+private def assembly_test_slot_body (left : Nat) (right : Nat) (temporary : Nat) (result : Nat)
+    : Either NativeCodegenError CodegenEncoded :=
+    let function : MirFunction := MirFunctionDef 1 [115] [MirLocalDef left MirU32, MirLocalDef right MirU32]
+      [MirLocalDef temporary MirU32, MirLocalDef result MirU32] (Just MirType MirU32) 0
+      [MirBlockDef 0 [MirBinaryOp temporary MirAdd (MirUse left) (MirUse right),
+        MirBinaryOp result MirXor (MirUse temporary) (MirUse right),
+        MirBinaryOp result MirAdd (MirUse result) (assembly_test_shift_count (pe_word32 1))]
+        (MirReturn (Just MirValue (MirUse result)))] in
+    let program : MirProgram := MirProgramDef [function] [] [] 1 in
+    let? (Left, Right) : Either NativeCodegenError CodegenEncoded do
+      let atoms : List CodegenAtom := codegen_body program function (codegen_frame function)?;
+      codegen_assemble atoms 0 0?
+    end;
+
+private def assembly_test_sparse_slots : Test :=
+    let name : String := "Sparse local IDs preserve frame order and selected bytes" in
+    match assembly_test_slot_body 0 1 2 3 with
+    | Left err => test_fail name (assembly_test_error_text err)
+    | Right expected => match expected with | CodegenEncodedParts bytes fixups calls =>
+        assembly_test_encoded name (assembly_test_slot_body 18446744073709551616 33 2 70000) bytes fixups calls end
+    end;
+
+private def assembly_test_first_slot : Test :=
+    let name : String := "Slot lookup retains the first original type and offset" in
+    let lookup_slot : CodegenSlotLookup := codegen_index_slots
+      [CodegenSlotAt 70000 MirU8 80, CodegenSlotAt 1 MirRawPtr 32, CodegenSlotAt 70000 MirU64 88] in
+    match lookup_slot 70000 with
+    | Left err => test_fail name (assembly_test_error_text err)
+    | Right slot => match slot with | CodegenSlotAt id ty offset => assert_true name
+        (andb (eq_nat id 70000) (andb (mir_type_equal ty MirU8) (eq_nat offset 80))) end
+    end;
+
+private def assembly_test_missing_slot : Test :=
+    let function : MirFunction := MirFunctionDef 1 [109] [] [] (Nothing MirType) 0
+      [MirBlockDef 0 [MirMove 70000 (MirUse 70001)] (MirReturn (Nothing MirValue))] in
+    let program : MirProgram := MirProgramDef [function] [] [] 1 in
+    assembly_test_error (List CodegenAtom) "Missing operand retains priority over missing destination"
+      (codegen_body program function (codegen_frame function)) "slot:70001";
+
 def native_codegen_assembly_tests : List Test :=
     concat_map (List Test) Test (fun (tests : List Test) => tests)
-      [assembly_test_positive, assembly_test_negative, assembly_test_shifts, assembly_test_scratch];
+      [assembly_test_positive, assembly_test_negative, assembly_test_shifts, assembly_test_scratch,
+        [assembly_test_sparse_slots, assembly_test_first_slot, assembly_test_missing_slot]];

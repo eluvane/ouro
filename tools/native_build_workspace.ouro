@@ -1,0 +1,238 @@
+import "collect_core.ouro",
+  "quality/json_surface.ouro",
+  "../std/fs.ouro",
+  "../std/io.ouro",
+  "../std/map.ouro",
+  "../std/pathx.ouro",
+  "../std/text.ouro";
+
+private def workspace_frame_limit : Nat := mul 16 (mul 1024 1024);
+private def workspace_document_limit : Nat := mul 512 1024;
+private def workspace_text_limit : Nat := mul 4 workspace_document_limit;
+private def workspace_document_count : Nat := 512;
+
+-- An unavailable open document still owns its path.
+private inductive WorkspaceDocument : Type :=
+  | WorkspaceText : String -> WorkspaceDocument
+  | WorkspaceUnavailable : WorkspaceDocument;
+
+private def workspace_path_bytes (path : String) : Bool :=
+  all Nat (fun (byte : Nat) => leb_nat 32 byte) (str_codes path);
+
+private def workspace_path (root : String) (path : String) : Bool :=
+  andb (path_is_abs path) (andb (workspace_path_bytes path)
+    (andb (str_eq path (collect_path_normalize path))
+      (andb (path_under root path)
+        (andb (notb (str_eq root path)) (notb (str_contains (path_relative root path) ":"))))));
+
+private def workspace_two_fields (value : Json) : Bool :=
+  match jsonx_as_object value with
+  | Nothing => False
+  | Just fields => match fields with
+    | Nil => False
+    | Cons _ rest => match rest with
+      | Nil => False
+      | Cons _ tail => nullb (Pair String Json) tail
+      end
+    end
+  end;
+
+private def workspace_document_value (document : Json) : Maybe WorkspaceDocument :=
+  match jsonx_get document "text" with
+  | Nothing => Nothing WorkspaceDocument
+  | Just value =>
+      if let JStr text := value then Just WorkspaceDocument (WorkspaceText text)
+      else if let JNull := value then Just WorkspaceDocument WorkspaceUnavailable
+      else Nothing WorkspaceDocument
+  end;
+
+private def workspace_documents (root : String) (documents : List Json)
+    : Either String (Map WorkspaceDocument) :=
+  (fix decode (fuel : Nat) (pending : List Json) (total : Nat) (files : Map WorkspaceDocument)
+      : Either String (Map WorkspaceDocument) :=
+    match pending with
+    | Nil => Right String (Map WorkspaceDocument) files
+    | Cons document rest => match fuel with
+      | Z => Left String (Map WorkspaceDocument) "too many workspace documents"
+      | S remaining =>
+          if workspace_two_fields document then
+            match gate_jsonx_get_string document "path" with
+            | Nothing => Left String (Map WorkspaceDocument) "expected workspace document path string"
+            | Just path => match workspace_document_value document with
+              | Nothing => Left String (Map WorkspaceDocument) "expected workspace document text string or null"
+              | Just source =>
+                  if notb (workspace_path root path) then
+                    Left String (Map WorkspaceDocument) (str_concat "invalid workspace document path: "
+                      (gate_json_print (JStr path)))
+                  else if map_has WorkspaceDocument path files then
+                    Left String (Map WorkspaceDocument) (str_concat "duplicate workspace document: " path)
+                  else
+                    let width : Nat := match source with
+                      | WorkspaceText text => str_len text
+                      | WorkspaceUnavailable => Z
+                      end in
+                    let next : Nat := add total width in
+                    if andb (leb_nat width workspace_document_limit) (leb_nat next workspace_text_limit) then
+                      decode remaining rest next (map_insert WorkspaceDocument path source files)
+                    else Left String (Map WorkspaceDocument)
+                      (str_concat "workspace text budget exhausted at " path)
+              end
+            end
+          else Left String (Map WorkspaceDocument) "expected exactly two workspace document fields"
+      end
+    end) workspace_document_count documents Z (map_empty WorkspaceDocument);
+
+private def workspace_decode (root : String) (body : String) : Either String (Map WorkspaceDocument) :=
+  match gate_parse_json body with
+  | Nothing => Left String (Map WorkspaceDocument) "invalid workspace snapshot JSON"
+  | Just packet =>
+      if workspace_two_fields packet then
+        match gate_jsonx_get_string packet "kind" with
+        | Nothing => Left String (Map WorkspaceDocument) "expected workspace snapshot kind"
+        | Just kind =>
+            if str_eq kind "ouro.lsp-workspace.v1" then
+              match gate_jsonx_get_array packet "documents" with
+              | Nothing => Left String (Map WorkspaceDocument) "expected workspace documents array"
+              | Just documents => workspace_documents root documents
+              end
+            else Left String (Map WorkspaceDocument) "unsupported workspace snapshot version"
+        end
+      else Left String (Map WorkspaceDocument) "expected exactly two workspace snapshot fields"
+  end;
+
+private def workspace_open_path (path : String) : IO Bool :=
+  do let! kind := prim_fs_kind path;
+     if eq_nat kind 1 then
+       do let! real := prim_fs_realpath path;
+          io_pure Bool (str_eq path (collect_path_normalize real))
+     else if eq_nat kind Z then
+       let directory : String := collect_path_resolve path "." in
+       do let! parent_kind := prim_fs_kind directory;
+          if eq_nat parent_kind 2 then
+            do let! parent := prim_fs_realpath directory;
+               io_pure Bool (andb (path_is_abs parent)
+                 (str_eq path (collect_path_normalize (fs_child parent (path_basename path)))))
+          else io_pure Bool False
+     else io_pure Bool False;
+
+private def workspace_authorize (paths : List String) : IO (Either String Unit) :=
+  (fix authorize (pending : List String) : IO (Either String Unit) :=
+    match pending with
+    | Nil => io_pure (Either String Unit) (Right String Unit MkUnit)
+    | Cons path rest =>
+        do let! allowed := workspace_open_path path;
+           if allowed then authorize rest
+           else io_pure (Either String Unit) (Left String Unit
+             (str_concat "workspace document is not a canonical file path: " path))
+    end) paths;
+
+private def workspace_edge (root : String) (owner : String) (spelling : String) : Bool :=
+  if orb (str_null spelling) (orb (path_is_abs spelling) (str_contains spelling ":")) then False
+  else andb (workspace_path_bytes spelling) (workspace_path root (collect_path_resolve owner spelling));
+
+private def workspace_read_error (path : String) (message : String) : IO (Either CollectReadError String) :=
+  io_pure (Either CollectReadError String)
+    (Left CollectReadError String (CollectReadFailure (FsOperationFailed message path)));
+
+private def workspace_check_edges (root : String) (path : String) (source : String)
+    : IO (Either CollectReadError String) :=
+  -- The collector passes normalized paths to its reader. Check raw spellings here.
+  match import_paths source with
+  | ColErr detail => workspace_read_error path detail
+  | ColOk imports =>
+      match find String (fun (spelling : String) => notb (workspace_edge root path spelling)) imports with
+      | Nothing => io_pure (Either CollectReadError String) (Right CollectReadError String source)
+      | Just spelling => workspace_read_error path
+          (str_concat "unauthorized workspace import " (gate_json_print (JStr spelling)))
+      end
+  end;
+
+private def workspace_read_document (root : String) (path : String) (document : WorkspaceDocument)
+    : IO (Either CollectReadError String) :=
+  match document with
+  | WorkspaceText text => workspace_check_edges root path text
+  | WorkspaceUnavailable => workspace_read_error path "open workspace document is unavailable"
+  end;
+
+private def workspace_read_closed (root : String) (files : Map WorkspaceDocument) (path : String)
+    : IO (Either CollectReadError String) :=
+  do let! kind := prim_fs_kind path;
+     if eq_nat kind 1 then
+       do let! actual := prim_fs_realpath path;
+          let real : String := collect_path_normalize actual in
+          if workspace_path root real then
+            match map_get WorkspaceDocument real files with
+            | Just document => workspace_read_document root path document
+            | Nothing => match! fs_read_checked real with
+              | Left error => io_pure (Either CollectReadError String)
+                  (Left CollectReadError String (CollectReadFailure error))
+              | Right text => workspace_check_edges root path text
+              end
+            end
+          else workspace_read_error path "source resolves outside OURO_ROOT"
+     else if eq_nat kind Z then
+       io_pure (Either CollectReadError String) (Left CollectReadError String CollectMissing)
+     else workspace_read_error path "expected a regular workspace source file";
+
+private def workspace_reader (root : String) (files : Map WorkspaceDocument) (path : String)
+    : IO (Either CollectReadError String) :=
+  if workspace_path root path then
+    match map_get WorkspaceDocument path files with
+    | Just document => workspace_read_document root path document
+    | Nothing => workspace_read_closed root files path
+    end
+  else workspace_read_error path "source is outside OURO_ROOT";
+
+def native_build_workspace_capture (root : String) (entry : String) (body : String)
+    : IO (Either String CollectSnapshot) :=
+  match workspace_decode root body with
+  | Left error => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot error)
+  | Right files => match map_get WorkspaceDocument entry files with
+    | Nothing => io_pure (Either String CollectSnapshot)
+        (Left String CollectSnapshot (str_concat "workspace snapshot does not contain "
+          (gate_json_print (JStr entry))))
+    | Just document => match document with
+      | WorkspaceUnavailable => io_pure (Either String CollectSnapshot)
+          (Left String CollectSnapshot (str_concat "workspace entry is unavailable: " entry))
+      | WorkspaceText _ => match! workspace_authorize (map_keys WorkspaceDocument files) with
+          | Left error => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot error)
+          | Right _ => collect_snapshot_with_reader (workspace_reader root files) collect_fuel entry
+          end
+      end
+    end
+  end;
+
+-- The sibling inherits the server's current directory.
+def native_build_workspace_resolve_root (path : String) : IO (Maybe String) :=
+  if andb (notb (str_null path)) (workspace_path_bytes path) then
+    do let! kind := prim_fs_kind path;
+       if eq_nat kind 2 then
+         do let! resolved := prim_fs_realpath path;
+            if path_is_abs resolved then
+              io_pure (Maybe String) (Just String (collect_path_normalize resolved))
+            else io_pure (Maybe String) (Nothing String)
+       else io_pure (Maybe String) (Nothing String)
+  else io_pure (Maybe String) (Nothing String);
+
+private def workspace_root : IO (Maybe String) :=
+  match! prim_env_get "OURO_ROOT" with
+  | Nothing => io_pure (Maybe String) (Nothing String)
+  | Just path => native_build_workspace_resolve_root path
+  end;
+
+def native_build_workspace_read (entry : String) (size : String) : IO (Either String CollectSnapshot) :=
+  match str_parse_nat size with
+  | Nothing => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot "invalid workspace byte count")
+  | Just expected =>
+      if andb (ltb_nat Z expected) (leb_nat expected workspace_frame_limit) then
+        match! workspace_root with
+        | Nothing => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot "invalid OURO_ROOT")
+        | Just root =>
+            -- An extra byte distinguishes an exact frame from a prefix.
+            do let! body := prim_stdin_read_bytes (S expected);
+               if eq_nat expected (str_len body) then native_build_workspace_capture root entry body
+               else io_pure (Either String CollectSnapshot)
+                 (Left String CollectSnapshot "incomplete or excess workspace snapshot bytes")
+        end
+      else io_pure (Either String CollectSnapshot) (Left String CollectSnapshot "workspace frame byte budget exhausted")
+  end;

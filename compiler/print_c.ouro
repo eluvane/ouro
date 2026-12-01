@@ -268,7 +268,11 @@ def reshape_ctor_app (j : JsIR) : Maybe JsIR :=
 -- Both emission walks prepend the same index to the encoded parent path.
 -- The '_' preserves index boundaries without re-encoding the parent path.
 def prepend_c_path (index : Nat) (parent : List Nat) : List Nat :=
-    append Nat (showNat index) (Cons Nat 95 parent);
+    let tail : List Nat := Cons Nat 95 parent in
+    match index with
+    | Z => Cons Nat 48 tail
+    | S _ => showNat_go index index tail
+    end;
 
 def emit_fn (path : List Nat) (body : List Nat) : List Nat :=
     append Nat c_f_open
@@ -339,6 +343,14 @@ def c_escape_bytes : List Nat -> List Nat :=
     | Cons byte rest => append(Nat, c_escape_octet byte, escape rest)
     end;
 
+private def emit_string_literal (bytes : List Nat) : List Nat :=
+    let prefix : List Nat :=
+      match memNat 0 bytes with
+      | True => [79, 85, 82, 79, 95, 83, 84, 82, 95, 76, 73, 84, 69, 82, 65, 76, 40, 34]
+      | False => [111, 117, 114, 111, 95, 115, 116, 114, 40, 34]
+      end in
+    append Nat prefix (c_escape_bytes bytes);
+
 def emit_work : Nat -> EMode -> List Nat :=
   fix emit_work (fuel : Nat) (m : EMode) : List Nat :=
     match fuel with
@@ -354,9 +366,7 @@ def emit_work : Nat -> EMode -> List Nat :=
                 append Nat c_g_call (append Nat (showNat n) c_call_end)
             | JStr n =>
                 append Nat c_g_call (append Nat (showNat n) c_call_end)
-            | JStrBytes bytes =>
-                append Nat ([111, 117, 114, 111, 95, 115, 116, 114, 40, 34] : List Nat)
-                  (c_escape_bytes bytes)
+            | JStrBytes bytes => emit_string_literal bytes
             | JErr code =>
                 append Nat c_err (append Nat (showNat code) c_rparen)
             | JLam _n _body => emit_clos path

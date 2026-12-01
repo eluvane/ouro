@@ -322,22 +322,41 @@ def abi_resolver_large_import : Bool :=
         (append Nat imported_names root_names)
     end;
 
+def abi_resolver_owners : List SourceDecl -> List (Maybe Nat) -> Bool :=
+  fix check (decls : List SourceDecl) (owners : List (Maybe Nat)) : Bool :=
+    match decls, owners with
+    | Nil, Nil => True
+    | Cons decl rest, Cons expected tail =>
+        let (SourceDeclOf actual _) := decl in
+        let same : Bool := match actual, expected with
+          | Nothing, Nothing => True
+          | Nothing, Just _ => False
+          | Just _, Nothing => False
+          | Just owner, Just wanted => eqNat owner wanted
+          end in
+        andb same (check rest tail)
+    | Nil, Cons _ _ => False
+    | Cons _ _, Nil => False
+    end;
+
 def abi_resolver_diamond_order : Bool :=
     let units : List SrcUnit :=
       [mk_src_unit 1 [DAxiom 7 (ESort 0), DImport 2,
-         DAxiom 8 (ESort 0), DImport 3, DImport 2] [],
+         DAxiom 8 (ESort 0), DImport 3, DImport 2, DImport 5] [],
        mk_src_unit 2 [DAxiom 9 (ESort 0), DImport 4] [],
        mk_src_unit 3 [DImport 4, DAxiom 10 (ESort 0)] [],
        mk_src_unit 4 [DAxiom 11 (ESort 0)] [],
-       mk_src_unit 4 [DImport 99, DAxiom 12 (ESort 0)] []] in
+       mk_src_unit 4 [DImport 99, DAxiom 12 (ESort 0)] [],
+       mk_src_unit 5 [DImport 4] []] in
     let expected_names : List Nat := [11, 9, 10, 7, 8] in
-    let source_order (sources : List SourceDecl) : Bool :=
-        let owners : List Nat := map SourceDecl Nat (fun (item : SourceDecl) =>
-          match item with | SourceDeclOf owner _ =>
-            match owner with | Nothing => 0 | Just path => path end
-          end) sources in
-        andb (source_bytes_equal owners [4, 2, 3, 1, 1])
-          (abi_resolver_names (source_decl_values sources) expected_names) in
+    let expected_owners : List (Maybe Nat) := [Just Nat 4, Just Nat 2,
+      Just Nat 3, Just Nat 1, Just Nat 1] in
+    let source_order (sources : List SourceDecl) (names : List Nat)
+        (owners : List (Maybe Nat)) : Bool :=
+        andb (abi_resolver_names (source_decl_values sources) names)
+          (abi_resolver_owners sources owners) in
+    let mode : SourceRMode := SourceVisit (MkPair Nat (List Nat) 1 [])
+      (SourceStOf [5] [SourceDeclOf (Nothing Nat) (DAxiom 12 (ESort 0))]) in
     andb (match resolve_imports units 1 with
       | RErr _ _ => False
       | ROk ordered => abi_resolver_names ordered expected_names
@@ -345,17 +364,28 @@ def abi_resolver_diamond_order : Bool :=
       (andb
         (match resolve_import_paths units 1 with
         | RErr _ _ => False
-        | ROk paths => source_bytes_equal paths [4, 2, 3, 1]
+        | ROk paths => source_bytes_equal paths [4, 2, 3, 5, 1]
         end)
         (andb (match resolve_imports_with_sources units 1 with
           | RErr _ _ => False
-          | ROk sources => source_order sources
+          | ROk sources => source_order sources expected_names expected_owners
           end)
-          (match run_with_sources resolve_imports_cap units
-              (SourceVisit (MkPair Nat (List Nat) 1 []) (SourceStOf [] [])) with
-          | RErr _ _ => False
-          | ROk state => match state with | SourceStOf _ sources => source_order sources end
-          end)));
+          (andb
+            (match run_with_sources resolve_imports_cap units
+                (SourceVisit (MkPair Nat (List Nat) 1 []) (SourceStOf [] [])) with
+            | RErr _ _ => False
+            | ROk state => match state with
+              | SourceStOf _ sources => source_order sources expected_names expected_owners
+              end
+            end)
+            (match run_with_sources resolve_imports_cap units mode with
+            | RErr _ _ => False
+            | ROk state => match state with
+              | SourceStOf paths sources => andb (source_bytes_equal paths [1, 3, 2, 4, 5])
+                  (source_order sources (Cons Nat 12 expected_names)
+                    (Cons (Maybe Nat) (Nothing Nat) expected_owners))
+              end
+            end))));
 
 def abi_import_path_results_equal (left : ResolveResult (List Nat))
     (right : ResolveResult (List Nat)) : Bool :=

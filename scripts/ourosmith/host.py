@@ -82,7 +82,7 @@ def environment(*, jobs: int | None = None, build: bool = False, shell_path: Pat
     if build:
         env["PYTHON"] = Path(sys.executable).as_posix()
         for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
-                    "CC", "OURO_CACHE", "OURO_CCACHE"):
+                    "CC", "OURO_CACHE", "OURO_CCACHE", "SOURCE_DATE_EPOCH"):
             if key in os.environ:
                 env[key] = os.environ[key]
         for key, variable in (("build_dir", "OURO_BUILD_DIR"), ("c_build_dir", "OURO_C_BUILD_DIR"),

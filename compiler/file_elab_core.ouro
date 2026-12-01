@@ -140,6 +140,24 @@ def normalize_stuck_application (function : CoreTerm) (argument : CoreTerm)
     | CFix _ _ _ _ _ => Normalized(CoreTerm, CApp function argument)
     end;
 
+-- Keep the fuel boundary of app_spine_checked, including the terminal head.
+private def fix_argument_has_constructor_head : Nat -> CoreTerm -> NormalizeResult Bool :=
+  fix check_head (fuel : Nat) (term : CoreTerm) : NormalizeResult Bool :=
+    match fuel with
+    | Z => NormalizeExhausted Bool
+    | S remaining =>
+        match term with
+        | CApp function _ => check_head remaining function
+        | CConstruct _ _ _ => Normalized Bool True
+        | CRel _ => Normalized Bool False | CSort _ => Normalized Bool False
+        | CPi _ _ => Normalized Bool False | CLam _ _ => Normalized Bool False
+        | CLetIn _ _ _ => Normalized Bool False | CConst _ => Normalized Bool False
+        | CInd _ => Normalized Bool False | CCase _ _ _ _ => Normalized Bool False
+        | CFix _ _ _ _ _ => Normalized Bool False
+        | CStrBytes _ _ => Normalized Bool False | CStrLit _ _ => Normalized Bool False
+        end
+    end;
+
 def normalize_fix_application (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (name : Nat) (rec_arg : Nat) (arity : Nat)
     (annotation : CoreTerm) (body : CoreTerm) (arguments : List CoreTerm)
@@ -161,18 +179,15 @@ def normalize_fix_application (reduce : CoreTerm -> NormalizeResult CoreTerm)
     | Just structural =>
         normalize_bind CoreTerm CoreTerm (reduce structural)
           (fun (value : CoreTerm) =>
-            normalize_bind Spine CoreTerm (app_spine_checked fuel value)
-              (fun (spine : Spine) =>
-                match spine with
-                | MkSpine head _ =>
-                    match asCtorHead head with
-                    | NotCtor => Normalized CoreTerm stuck
-                    | YesCtor _ _ _ =>
-                        -- Arguments are already in the caller's scope. Lifting
-                        -- across the self binder and substituting cancel there.
-                        let self : CoreTerm := CFix name rec_arg arity annotation body in
-                        reduce (CApp(mk_app (subst self body) arguments, argument))
-                    end
+            normalize_bind Bool CoreTerm (fix_argument_has_constructor_head fuel value)
+              (fun (has_constructor_head : Bool) =>
+                match has_constructor_head with
+                | False => Normalized CoreTerm stuck
+                | True =>
+                    -- Arguments are already in the caller's scope. Lifting
+                    -- across the self binder and substituting cancel there.
+                    let self : CoreTerm := CFix name rec_arg arity annotation body in
+                    reduce (CApp(mk_app (subst self body) arguments, argument))
                 end))
     end;
 
@@ -399,91 +414,46 @@ def whnf_checked_worker (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) 
     | False => whnf_deferred fuel sig Z (Nil CoreTerm) term
     end;
 
+private def normalize_callback_work (reduce : CoreTerm -> NormalizeResult CoreTerm)
+    (remaining : Nat) (term : CoreTerm) : NormalizeWork CoreTerm :=
+    normalize_work_keep CoreTerm remaining (reduce term);
+
 def normalize_pair (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (build : CoreTerm -> CoreTerm -> CoreTerm) (first : CoreTerm) (second : CoreTerm)
     : NormalizeResult CoreTerm :=
-    normalize_bind CoreTerm CoreTerm (reduce first)
-      (fun (left : CoreTerm) =>
-        normalize_bind CoreTerm CoreTerm (reduce second)
-          (fun (right : CoreTerm) => Normalized(CoreTerm, build left right)));
+    normalize_work_finish CoreTerm (normalize_pair_work (normalize_callback_work reduce) Z build first second);
 
 def normalize_terms (reduce : CoreTerm -> NormalizeResult CoreTerm)
-    : Nat -> List CoreTerm -> NormalizeResult (List CoreTerm) :=
-    fix normalize_terms (fuel : Nat) (terms : List CoreTerm)
-        : NormalizeResult (List CoreTerm) :=
-      match fuel with
-      | Z => NormalizeExhausted (List CoreTerm)
-      | S fuel' =>
-          match terms with
-          | Nil => Normalized(List CoreTerm, Nil CoreTerm)
-          | Cons branch rest =>
-              normalize_bind CoreTerm (List CoreTerm) (reduce branch)
-                (fun (head : CoreTerm) =>
-                  normalize_bind (List CoreTerm) (List CoreTerm)
-                    (normalize_terms fuel' rest)
-                    (fun (tail : List CoreTerm) =>
-                      Normalized(List CoreTerm, Cons CoreTerm head tail)))
-          end
-      end;
+    (fuel : Nat) (terms : List CoreTerm) : NormalizeResult (List CoreTerm) :=
+    normalize_work_finish (List CoreTerm) (normalize_terms_work (normalize_callback_work reduce) fuel Z terms);
 
--- Normalize a neutral application spine once, rather than normalizing each
--- growing function prefix again. The head was already exposed by WHNF.
 def normalize_spine_form (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (term : CoreTerm) : NormalizeResult CoreTerm :=
-    normalize_bind Spine CoreTerm (app_spine_checked fuel term)
-      (fun (spine : Spine) =>
-        match spine with
-        | MkSpine head arguments =>
-            normalize_bind CoreTerm CoreTerm (reduce head)
-              (fun (function : CoreTerm) =>
-                normalize_bind (List CoreTerm) CoreTerm (normalize_terms reduce fuel arguments)
-                  (fun (normalized : List CoreTerm) =>
-                    Normalized(CoreTerm, mk_app function normalized)))
-        end);
+    normalize_work_finish CoreTerm (normalize_spine_form_work (normalize_callback_work reduce) fuel Z term);
 
 def normalize_form (reduce : CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (term : CoreTerm) : NormalizeResult CoreTerm :=
-    match term with
-    | CPi domain codomain =>
-        normalize_pair reduce
-          (fun (left : CoreTerm) (right : CoreTerm) => CPi left right) domain codomain
-    | CLam annotation body =>
-        normalize_pair reduce
-          (fun (left : CoreTerm) (right : CoreTerm) => CLam left right) annotation body
-    | CApp _ _ => normalize_spine_form reduce fuel term
-    | CFix name rec_arg arity annotation body =>
-        normalize_pair reduce
-          (fun (left : CoreTerm) (right : CoreTerm) => CFix name rec_arg arity left right)
-          annotation body
-    | CCase info motive scrutinee branches =>
-        normalize_bind CoreTerm CoreTerm (reduce motive)
-          (fun (predicate : CoreTerm) =>
-            normalize_bind CoreTerm CoreTerm (reduce scrutinee)
-              (fun (value : CoreTerm) =>
-                normalize_bind (List CoreTerm) CoreTerm (normalize_terms reduce fuel branches)
-                  (fun (normalized : List CoreTerm) =>
-                    Normalized(CoreTerm, CCase info predicate value normalized))))
-    | CLetIn _ _ _ => NormalizeMalformed CoreTerm NormalizeUnreducedHead
-    | CRel _ => Normalized CoreTerm term
-    | CSort _ => Normalized CoreTerm term
-    | CConst _ => Normalized CoreTerm term
-    | CInd _ => Normalized CoreTerm term
-    | CConstruct _ _ _ => Normalized CoreTerm term
-    | CStrBytes _ _ => Normalized CoreTerm term
-    | CStrLit _ _ => NormalizeMalformed CoreTerm NormalizeUnresolvedLiteral
+    normalize_work_finish CoreTerm (normalize_form_work (normalize_callback_work reduce) fuel Z term);
+
+-- Spend one unit per full-normalization visit before reducing the head.
+-- Head reduction and list walks keep their depth fuel checks.
+private def normalize_checked_work : Nat -> CheckEnvironment -> Nat -> CoreTerm -> NormalizeWork CoreTerm :=
+  fix normalize (fuel : Nat) (sig : CheckEnvironment) (remaining : Nat) (term : CoreTerm)
+      : NormalizeWork CoreTerm :=
+    match fuel with
+    | Z => NormalizeExhausted (Pair Nat CoreTerm)
+    | S fuel' => match remaining with
+      | Z => NormalizeExhausted (Pair Nat CoreTerm)
+      | S work' =>
+          normalize_bind CoreTerm (Pair Nat CoreTerm) (whnf_checked_worker fuel sig term)
+            (fun (head : CoreTerm) =>
+              normalize_form_work
+                (fun (left : Nat) (next : CoreTerm) => normalize fuel' sig left next) fuel' work' head)
+      end
     end;
 
-def normalize_checked_worker : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm :=
-  fix normalize_checked_worker (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm)
-      : NormalizeResult CoreTerm :=
-    match fuel with
-    | Z => NormalizeExhausted CoreTerm
-    | S fuel' =>
-        normalize_bind CoreTerm CoreTerm (whnf_checked_worker fuel sig term)
-          (fun (head : CoreTerm) =>
-            normalize_form
-              (fun (next : CoreTerm) => normalize_checked_worker fuel' sig next) fuel' head)
-    end;
+def normalize_checked_worker (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) : NormalizeResult CoreTerm :=
+    normalize_work_finish CoreTerm (normalize_checked_work fuel sig checker_input_work_limit term);
 
 -- encode is kept for debugging/preflight consumers.
 def encodeCaseInfo (ci : CaseInfo) : List Nat :=
@@ -865,18 +835,29 @@ def conversion_normal_checked_worker (sig : CheckEnvironment)
         end
     end;
 
-def conv_checked_worker (fuel : Nat) (sig : CheckEnvironment) (t1 : CoreTerm) (t2 : CoreTerm)
+-- The initial normal forms share one work limit. Each eta normalization
+-- keeps the conversion worker's own depth fuel and normalization limit.
+private def conv_checked_work (fuel : Nat) (sig : CheckEnvironment) (remaining : Nat)
+    (t1 : CoreTerm) (t2 : CoreTerm)
     : NormalizeResult Bool :=
     normalize_bind Bool Bool (eqTerm_checked fuel t1 t2)
       (fun (equal : Bool) =>
         match equal with
         | True => Normalized Bool True
         | False =>
-            normalize_bind CoreTerm Bool (normalize_checked_worker fuel sig t1)
-              (fun (left : CoreTerm) =>
-                normalize_bind CoreTerm Bool (normalize_checked_worker fuel sig t2)
-                  (fun (right : CoreTerm) => conversion_normal_checked_worker sig fuel left right))
+            normalize_bind (Pair Nat CoreTerm) Bool (normalize_checked_work fuel sig remaining t1)
+              (fun (progress : Pair Nat CoreTerm) =>
+                match progress with
+                | MkPair after_left left =>
+                    normalize_bind CoreTerm Bool
+                      (normalize_work_finish CoreTerm (normalize_checked_work fuel sig after_left t2))
+                      (fun (right : CoreTerm) => conversion_normal_checked_worker sig fuel left right)
+                end)
         end);
+
+def conv_checked_worker (fuel : Nat) (sig : CheckEnvironment) (t1 : CoreTerm) (t2 : CoreTerm)
+    : NormalizeResult Bool :=
+    conv_checked_work fuel sig checker_input_work_limit t1 t2;
 
 
 
@@ -892,10 +873,21 @@ def normalize_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (term : Core
     check_input_normalize_guard CoreTerm ([CheckInputTerm term] : List CheckInputWork)
       (fun (_work : Unit) => normalize_checked_worker fuel sig term);
 
+def normalize_checked_limited_indexed (work : Nat) (fuel : Nat) (sig : CheckEnvironment)
+    (term : CoreTerm) : NormalizeResult CoreTerm :=
+    check_input_normalize_guard CoreTerm ([CheckInputTerm term] : List CheckInputWork)
+      (fun (_work : Unit) => normalize_work_finish CoreTerm
+        (normalize_checked_work fuel sig (minNat work checker_input_work_limit) term));
+
 def conv_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (left : CoreTerm) (right : CoreTerm)
     : NormalizeResult Bool :=
     check_input_normalize_guard Bool ([CheckInputTerm left, CheckInputTerm right] : List CheckInputWork)
       (fun (_work : Unit) => conv_checked_worker fuel sig left right);
+
+def conv_checked_limited_indexed (work : Nat) (fuel : Nat) (sig : CheckEnvironment)
+    (left : CoreTerm) (right : CoreTerm) : NormalizeResult Bool :=
+    check_input_normalize_guard Bool ([CheckInputTerm left, CheckInputTerm right] : List CheckInputWork)
+      (fun (_work : Unit) => conv_checked_work fuel sig (minNat work checker_input_work_limit) left right);
 
 def conversion_normal_checked_indexed (sig : CheckEnvironment) (fuel : Nat) (left : CoreTerm) (right : CoreTerm)
     : NormalizeResult Bool :=

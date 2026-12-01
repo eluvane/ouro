@@ -1,0 +1,136 @@
+import "codegen_model.ouro",
+  "codegen_roots.ouro",
+  "mir_model.ouro",
+  "x64.ouro",
+  "pe_model.ouro";
+
+def codegen_memory_load_to (ty : MirType) (dest : X64Register) (address : X64Address) : X64Instruction :=
+    match ty with
+    | MirU8 => X64Load8Zero dest address
+    | MirU32 => X64Load X64Bits32 dest address
+    | MirI32 => X64Load X64Bits32 dest address
+    | MirU64 => X64Load X64Bits64 dest address
+    | MirUSize => X64Load X64Bits64 dest address
+    | MirRawPtr => X64Load X64Bits64 dest address
+    | MirManagedPtr => X64Load X64Bits64 dest address end;
+
+def codegen_memory_store_instruction (ty : MirType) (address : X64Address) : X64Instruction :=
+    match ty with
+    | MirU8 => X64Store8 address X64Rax
+    | MirU32 => X64Store X64Bits32 address X64Rax
+    | MirI32 => X64Store X64Bits32 address X64Rax
+    | MirU64 => X64Store X64Bits64 address X64Rax
+    | MirUSize => X64Store X64Bits64 address X64Rax
+    | MirRawPtr => X64Store X64Bits64 address X64Rax
+    | MirManagedPtr => X64Store X64Bits64 address X64Rax end;
+
+def codegen_load_memory_with (lookup_slot : CodegenSlotLookup) (id : Nat) (address : MirValue) (disp : X64Displacement)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    match lookup_slot id with | Left err => Left NativeCodegenError (List CodegenAtom) err
+    | Right slot => match slot with | CodegenSlotAt _ ty _ =>
+      let instruction : X64Instruction := codegen_memory_load_to ty X64Rax (X64Base X64Rax disp) in
+      codegen_parts ([codegen_load_value_with lookup_slot X64Rax address,
+        codegen_ready (codegen_raw ([instruction] : List X64Instruction)), codegen_ready (codegen_save_slot slot X64Rax)]
+          : List (Either(NativeCodegenError, List CodegenAtom))) end end;
+
+def codegen_store_memory_with (lookup_slot : CodegenSlotLookup) (address : MirValue) (disp : X64Displacement) (value : MirValue)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    match codegen_value_type_with lookup_slot value with | Left err => Left NativeCodegenError (List CodegenAtom) err | Right ty =>
+      let instruction : X64Instruction := codegen_memory_store_instruction(ty, X64Base X64R10 disp) in
+      codegen_parts ([codegen_load_value_with lookup_slot X64R10 address, codegen_load_value_with lookup_slot X64Rax value,
+        codegen_ready (codegen_raw ([instruction] : List X64Instruction))] : List (Either(NativeCodegenError, List CodegenAtom))) end;
+
+def codegen_indexed_load_with (load : X64Register -> MirValue -> Either NativeCodegenError (List CodegenAtom))
+    (ty : MirType) (dest : X64Register)
+    (address : MirValue) (offset : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
+    -- The load reads R10 as an index before writing it as an operand.
+    let source : X64Address := X64Indexed X64Rax X64R10 X64Scale1 (codegen_disp 0) in
+    codegen_parts ([load X64Rax address, load X64R10 offset,
+      codegen_ready (codegen_raw [codegen_memory_load_to ty dest source])]
+        : List (Either(NativeCodegenError, List CodegenAtom)));
+
+def codegen_indexed_load_to (lookup_slot : CodegenSlotLookup) (ty : MirType) (dest : X64Register)
+    (address : MirValue) (offset : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
+    codegen_indexed_load_with (codegen_load_value_with lookup_slot) ty dest address offset;
+
+def codegen_load_indexed_memory_with (lookup_slot : CodegenSlotLookup) (id : Nat) (address : MirValue) (offset : MirValue)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    match lookup_slot id with | Left err => Left NativeCodegenError (List CodegenAtom) err
+    | Right slot => match slot with | CodegenSlotAt _ ty _ =>
+      codegen_parts ([codegen_indexed_load_to lookup_slot ty X64Rax address offset,
+        codegen_ready (codegen_save_slot slot X64Rax)]
+          : List (Either(NativeCodegenError, List CodegenAtom))) end end;
+
+def codegen_store_indexed_memory_with (lookup_slot : CodegenSlotLookup) (address : MirValue) (offset : MirValue)
+    (value : MirValue)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    match codegen_value_type_with lookup_slot value with | Left err => Left NativeCodegenError (List CodegenAtom) err | Right ty =>
+      let instruction : X64Instruction := codegen_memory_store_instruction(ty, X64Indexed X64R10 X64R11 X64Scale1 (codegen_disp 0)) in
+      codegen_parts ([codegen_load_value_with lookup_slot X64R10 address, codegen_load_value_with lookup_slot X64R11 offset,
+        codegen_load_value_with lookup_slot X64Rax value, codegen_ready (codegen_raw ([instruction] : List X64Instruction))]
+          : List (Either(NativeCodegenError, List CodegenAtom))) end;
+
+-- Only a registered, aligned, matching header becomes a managed local. Null,
+-- non-owner pointers and malformed allocator results trap before publication.
+-- Normal allocation failure is diagnosed by the raw Ouro allocator itself.
+def codegen_managed_check_atoms (condition : X64Condition) (block : Nat) (site : Nat) (step : Nat)
+    : List CodegenAtom :=
+    let valid : CodegenLabel := CodegenSiteLabel block site step in
+    ([CodegenJumpIf condition valid, CodegenInstruction X64Trap, CodegenMark valid] : List CodegenAtom);
+
+-- Registers are distinct volatile ABI arguments, excluding RAX/RSP/R10/R11.
+def codegen_managed_alloc_arguments_with (context_argument : X64Register)
+    (descriptor_argument : X64Register) (bytes_argument : X64Register)
+    (program : MirProgram) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
+    (id : Nat) (allocator : Nat) (collector : Nat) (descriptor : Nat) (bytes : MirValue)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    let page : Nat := mul 64 64 in
+    let collect : CodegenLabel := CodegenSiteLabel block site 7 in
+    let allocate : CodegenLabel := CodegenSiteLabel block site 8 in
+    codegen_parts ([
+      codegen_ready ([CodegenSymbolAddress(codegen_runtime_id program, False),
+        CodegenInstruction (X64Load X64Bits64 X64R10 (X64Base(X64Rax, codegen_disp (codegen_runtime_budget_offset program)))),
+        CodegenInstruction (X64ArithmeticImm32 X64Bits64 X64Compare X64R10 (pe_word32 page)),
+        CodegenJumpIf X64Below collect,
+        CodegenInstruction (X64ArithmeticImm32 X64Bits64 X64Subtract X64R10 (pe_word32 page))] : List CodegenAtom),
+      codegen_load_value_with lookup_slot X64Rax bytes,
+      codegen_ready ([CodegenInstruction (X64ArithmeticReg X64Bits64 X64Compare X64R10 X64Rax),
+        CodegenJumpIf X64Below collect, CodegenJump allocate, CodegenMark collect] : List CodegenAtom),
+      codegen_ready ([CodegenSymbolAddress(codegen_runtime_id program, False),
+        CodegenInstruction (X64Mov X64Bits64 context_argument X64Rax), CodegenDirectCall collector,
+        CodegenBoundary block site,
+        CodegenInstruction (X64ArithmeticImm32 X64Bits32 X64Compare X64Rax (pe_word32 1))] : List CodegenAtom),
+      codegen_ready (codegen_managed_check_atoms X64Equal block site 6),
+      codegen_ready ([CodegenMark allocate, CodegenSymbolAddress(codegen_runtime_id program, False),
+        CodegenInstruction (X64Mov X64Bits64 context_argument X64Rax), CodegenSymbolAddress descriptor False,
+        CodegenInstruction (X64Mov X64Bits64 descriptor_argument X64Rax)] : List CodegenAtom),
+      codegen_load_value_with lookup_slot bytes_argument bytes,
+      codegen_ready ([CodegenDirectCall allocator, CodegenBoundary block site,
+        CodegenInstruction (X64ArithmeticImm32 X64Bits64 X64Compare X64Rax codegen_zero)] : List CodegenAtom),
+      codegen_ready (codegen_managed_check_atoms X64NotEqual block site 0),
+      codegen_ready (codegen_raw ([X64Mov X64Bits64 X64R11 X64Rax,
+        X64ArithmeticImm32 X64Bits64 X64And X64Rax (pe_word32 7),
+        X64ArithmeticImm32 X64Bits64 X64Compare X64Rax codegen_zero] : List X64Instruction)),
+      codegen_ready (codegen_managed_check_atoms X64Equal block site 1),
+      codegen_ready ([CodegenSymbolAddress(codegen_runtime_id program, False),
+        CodegenInstruction (X64Load X64Bits64 X64R10 (X64Base(X64Rax, codegen_disp 0))),
+        CodegenInstruction (X64ArithmeticReg X64Bits64 X64Compare X64R10 X64R11)] : List CodegenAtom),
+      codegen_ready (codegen_managed_check_atoms X64Equal block site 2),
+      codegen_ready ([CodegenSymbolAddress descriptor False,
+        CodegenInstruction (X64Load X64Bits64 X64R10 (X64Base(X64R11, codegen_disp 0))),
+        CodegenInstruction (X64ArithmeticReg X64Bits64 X64Compare X64R10 X64Rax)] : List CodegenAtom),
+      codegen_ready (codegen_managed_check_atoms X64Equal block site 3),
+      codegen_load_value_with lookup_slot X64Rax bytes,
+      codegen_ready (codegen_raw ([X64Load X64Bits64 X64R10 (X64Base(X64R11, codegen_disp 8)),
+        X64ArithmeticReg X64Bits64 X64Compare X64R10 X64Rax] : List X64Instruction)),
+      codegen_ready (codegen_managed_check_atoms X64Equal block site 4),
+      codegen_ready (codegen_raw ([X64Load X64Bits64 X64R10 (X64Base(X64R11, codegen_disp 24)),
+        X64ArithmeticImm32 X64Bits64 X64Compare X64R10 codegen_zero] : List X64Instruction)),
+      codegen_ready (codegen_managed_check_atoms X64Equal block site 5),
+      codegen_save_with lookup_slot id X64R11] : List (Either(NativeCodegenError, List CodegenAtom)));
+
+def codegen_managed_alloc_with (program : MirProgram) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
+    (id : Nat) (allocator : Nat) (collector : Nat) (descriptor : Nat) (bytes : MirValue)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    codegen_managed_alloc_arguments_with X64Rcx X64Rdx X64R8
+      program lookup_slot block site id allocator collector descriptor bytes;

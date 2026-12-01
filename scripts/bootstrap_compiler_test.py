@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,9 +27,10 @@ import bootstrap_inputs as inputs
 import compact_source
 import ci_gate
 import generated_artifact_drift_check as drift
+import native_tool_build as native
 import ouro_build as build
 from local_scheduler import JOBS_ENV, MEMORY_ENV, Allocation
-from ourosmith.limits import RunResult
+from ourosmith.limits import RunBytesResult, RunResult
 from repo_support import hash_json, sha256_file, write_json_atomic
 
 
@@ -48,6 +50,8 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.bad_stdout = ""
         self.bad_stderr = ("bootstrap-bad.ouro: type mismatch in exact_index\nCHECK_FAIL: front end rejected the input\n"
                            "ouro1: CErr tag=0 n=1\nouro1: CErr code=41 det=82\n")
+        self.abi_c = '#include "ouro_rt.h"\r\n/* UTF-8 C: café */\r\n'
+        self.abi_c_stderr = "CHECK_OK\nouro1: walking cores\r\n"
         self.bad_returncode = 1
         self.bad_status = "ok"
         memory_patch = patch("repo_support.available_memory_mb", return_value=None)
@@ -57,6 +61,9 @@ class BootstrapCompilerTests(unittest.TestCase):
         scheduler_env = patch.dict(os.environ)
         scheduler_env.start()
         self.addCleanup(scheduler_env.stop)
+        bytes_patch = patch.object(bootstrap, "run_limited_bytes", side_effect=self.fake_run_bytes)
+        bytes_patch.start()
+        self.addCleanup(bytes_patch.stop)
         for name in (JOBS_ENV, MEMORY_ENV, *bootstrap.C_TOOLCHAIN_ENV_KEYS):
             os.environ.pop(name, None)
 
@@ -82,8 +89,19 @@ class BootstrapCompilerTests(unittest.TestCase):
         write_json_atomic(self.work / "inputs.json", snapshot)
         return snapshot
 
+    def fake_run_bytes(self, argv, *, stdin_fd, **options):
+        if os.read(stdin_fd, 1) != b"1":
+            return RunBytesResult("ok", 1, b"", b"CHECK_OK\nABI emission was not permitted\n", 0.01, 1.0, argv)
+        result = bootstrap.run_limited(argv, **options)
+        return RunBytesResult(result.status, result.returncode, result.stdout.encode(), result.stderr.encode(),
+                              result.elapsed_s, result.peak_rss_mb, result.argv)
+
     def fake_run(self, argv, *, cwd, env, timeout_s, memory_mb, shared_job=None):
-        self.assertEqual(timeout_s, bootstrap.TIMEOUT_S)
+        if "--checked-c-sha256" in argv:
+            self.assertGreater(timeout_s, 0)
+            self.assertLess(timeout_s, bootstrap.TIMEOUT_S)
+        else:
+            self.assertEqual(timeout_s, bootstrap.TIMEOUT_S)
         workers = int(argv[argv.index("--jobs") + 1]) if "worker" in argv else 1
         self.assertGreaterEqual(workers, 1)
         self.assertLessEqual(workers, self.expected_workers)
@@ -130,6 +148,10 @@ class BootstrapCompilerTests(unittest.TestCase):
                 code, status = self.bad_returncode, self.bad_status
             elif source == self.rejected_root and (self.rejected_source_form is None or cwd.name == self.rejected_source_form):
                 code, stderr = 1, "current root rejected\n"
+            elif argv[-1] == "--emit-c-after-checks":
+                self.assertEqual(source, bootstrap.ABI_ROOT)
+                self.assertEqual({name: env[name] for name in native.EMIT_MODES}, native.EMIT_MODES)
+                stdout, stderr = self.abi_c, self.abi_c_stderr
             else:
                 stdout = "CHECK_OK\n"
         else:
@@ -780,6 +802,184 @@ class BootstrapCompilerTests(unittest.TestCase):
                                    lambda _result, row: recorded.append(row["label"]))
         self.assertEqual(recorded, ["check-00"])
 
+    def test_abi_source_check_overlaps_but_emission_waits_for_acceptance(self):
+        snapshot = self.fixture()
+        roots = [snapshot["selected"]["roots"][0], bootstrap.ABI_ROOT]
+        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", roots,
+                                        snapshot["selected"]["unit_graph"], label="accept")
+
+        def check(jobs, early):
+            abi_ready, sibling_accepted = threading.Event(), threading.Event()
+            recorded = []
+
+            def invoke(label, argv, _root, *, stdin_fd=None, **_options):
+                if stdin_fd is None:
+                    if early:
+                        self.assertTrue(abi_ready.wait(5))
+                    return RunResult("ok", 0, "CHECK_OK\n", "", 0.01, 1.0, argv), {"label": label}
+                abi_ready.set()
+                if not early:
+                    self.assertTrue(sibling_accepted.wait(5))
+                self.assertEqual(os.read(stdin_fd, 1), b"1")
+                self.assertTrue(sibling_accepted.is_set())
+                self.assertEqual(os.read(stdin_fd, 1), b"")
+                return RunBytesResult("ok", 0, self.abi_c.encode(), self.abi_c_stderr.encode(), 0.01, 1.0, argv), {
+                    "label": label, "source_accepted": True}
+
+            def record(_result, row):
+                recorded.append(row["label"])
+                if row["label"] != bootstrap.ABI_CHECK_LABEL:
+                    sibling_accepted.set()
+
+            checked = bootstrap.strict_roots(tasks, jobs, 4096, invoke, record, emit_abi=True)
+            self.assertEqual(recorded, [task[0] for task in tasks])
+            self.assertEqual(checked["label"], bootstrap.ABI_CHECK_LABEL)
+
+        for jobs, early in ((1, False), (2, True), (2, False)):
+            with self.subTest(jobs=jobs, early=early):
+                check(jobs, early)
+
+    def test_rejected_sibling_closes_abi_permission_without_emission(self):
+        snapshot = self.fixture()
+        roots = [snapshot["selected"]["roots"][0], bootstrap.ABI_ROOT]
+        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", roots,
+                                        snapshot["selected"]["unit_graph"], label="accept")
+        abi_ready = threading.Event()
+        received, recorded = [], []
+
+        def invoke(label, argv, _root, *, stdin_fd=None, **_options):
+            if stdin_fd is None:
+                self.assertTrue(abi_ready.wait(5))
+                return RunResult("ok", 0, "unexpected output\n", "", 0.01, 1.0, argv), {"label": label}
+            abi_ready.set()
+            received.append(os.read(stdin_fd, 1))
+            return RunBytesResult("ok", 1, b"", b"CHECK_OK\nABI emission was not permitted\n", 0.01, 1.0, argv), {"label": label}
+
+        with self.assertRaisesRegex(RuntimeError, r"strict check .* compiler/source-0\.ouro"):
+            bootstrap.strict_roots(tasks, 2, 4096, invoke, lambda _result, row: recorded.append(row["label"]), emit_abi=True)
+        self.assertEqual(received, [b""])
+        self.assertEqual(recorded, [tasks[0][0]])
+
+    def test_checked_c_requires_the_final_abi_task_before_scheduling(self):
+        snapshot = self.fixture()
+        roots = [bootstrap.ABI_ROOT, snapshot["selected"]["roots"][0]]
+        swapped = bootstrap.source_checks(self.root / "producer", self.work / "o", roots,
+                                          snapshot["selected"]["unit_graph"], label="accept")
+        for tasks in ([], swapped):
+            with self.subTest(tasks=tasks), patch.object(bootstrap.os, "pipe") as permit, \
+                 self.assertRaisesRegex(RuntimeError, "requires the final compiler ABI source check"):
+                bootstrap.strict_roots(tasks, 2, 4096, None, None, emit_abi=True)
+            permit.assert_not_called()
+
+    def test_early_abi_completion_rejects_success_and_preserves_failure(self):
+        snapshot = self.fixture()
+        roots = [snapshot["selected"]["roots"][0], bootstrap.ABI_ROOT]
+        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", roots,
+                                        snapshot["selected"]["unit_graph"], label="accept")
+        submit = concurrent.futures.ThreadPoolExecutor.submit
+
+        def check(returncode):
+            abi_finished = threading.Event()
+            recorded = []
+
+            def observe_submit(pool, execute, label, *args, **options):
+                result = submit(pool, execute, label, *args, **options)
+                if label == bootstrap.ABI_CHECK_LABEL:
+                    result.add_done_callback(lambda _future: abi_finished.set())
+                return result
+
+            def invoke(label, argv, _root, *, stdin_fd=None, **_options):
+                if stdin_fd is None:
+                    self.assertTrue(abi_finished.wait(5))
+                    return RunResult("ok", 0, "CHECK_OK\n", "", 0.01, 1.0, argv), {"label": label}
+                stdout, stderr = (b"", b"rejected\n") if returncode else (self.abi_c.encode(), self.abi_c_stderr.encode())
+                return RunBytesResult("ok", returncode, stdout, stderr, 0.01, 1.0, argv), {
+                    "label": label, "source_accepted": returncode == 0}
+
+            def record(result, row):
+                recorded.append((row["label"], result.returncode))
+
+            failure = r"strict check .* tests/compiler_abi_tests\.ouro" if returncode else "without source-check permission"
+            with (patch.object(concurrent.futures.ThreadPoolExecutor, "submit", new=observe_submit),
+                  patch.object(bootstrap.os, "write", wraps=os.write) as permit,
+                  self.assertRaisesRegex(RuntimeError, failure)):
+                bootstrap.strict_roots(tasks, 2, 4096, invoke, record, emit_abi=True)
+            permit.assert_not_called()
+            expected = [(tasks[0][0], 0)]
+            if returncode:
+                expected.append((bootstrap.ABI_CHECK_LABEL, returncode))
+            self.assertEqual(recorded, expected)
+
+        for returncode in (0, 7):
+            with self.subTest(returncode=returncode):
+                check(returncode)
+
+    def test_completed_abi_command_must_consume_permission(self):
+        snapshot = self.fixture()
+        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", [bootstrap.ABI_ROOT],
+                                        snapshot["selected"]["unit_graph"], label="accept")
+        permit_written = threading.Event()
+
+        def send(fd, data, write=os.write):
+            result = write(fd, data)
+            permit_written.set()
+            return result
+
+        def invoke(label, argv, _root, **_options):
+            self.assertTrue(permit_written.wait(5))
+            return RunBytesResult("ok", 0, self.abi_c.encode(), self.abi_c_stderr.encode(), 0.01, 1.0, argv), {
+                "label": label, "source_accepted": True}
+
+        with patch.object(bootstrap.os, "write", side_effect=send), \
+             self.assertRaisesRegex(RuntimeError, "without source-check permission"):
+            bootstrap.strict_roots(tasks, 1, 4096, invoke, self.fail, emit_abi=True)
+
+    def test_closed_abi_permission_pipe_keeps_the_compiler_failure(self):
+        snapshot = self.fixture()
+        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", [bootstrap.ABI_ROOT],
+                                        snapshot["selected"]["unit_graph"], label="accept")
+        recorded = []
+
+        def invoke(label, argv, _root, *, stdin_fd, **_options):
+            self.assertEqual(os.read(stdin_fd, 1), b"")
+            return RunBytesResult("ok", 1, b"", b"rejected\n", 0.01, 1.0, argv), {
+                "label": label, "source_accepted": False}
+
+        def record(result, _row):
+            recorded.append(result.stderr)
+
+        with patch.object(bootstrap.os, "write", side_effect=BrokenPipeError), \
+             self.assertRaisesRegex(RuntimeError, r"strict check .* tests/compiler_abi_tests\.ouro"):
+            bootstrap.strict_roots(tasks, 1, 4096, invoke, record, emit_abi=True)
+        self.assertEqual(recorded, [b"rejected\n"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows shared Job memory")
+    def test_shared_memory_failure_closes_abi_permission(self):
+        from unittest.mock import Mock
+
+        snapshot = self.fixture()
+        roots = [snapshot["selected"]["roots"][0], bootstrap.ABI_ROOT]
+        tasks = bootstrap.source_checks(self.root / "producer", self.work / "o", roots,
+                                        snapshot["selected"]["unit_graph"], label="accept")
+        abi_ready = threading.Event()
+        received = []
+
+        def invoke(label, argv, _root, *, stdin_fd=None, **_options):
+            if stdin_fd is None:
+                self.assertTrue(abi_ready.wait(5))
+                return RunResult("ok", 0, "CHECK_OK\n", "", 0.01, 1.0, argv), {"label": label}
+            abi_ready.set()
+            received.append(os.read(stdin_fd, 1))
+            return RunBytesResult("ok", 1, b"", b"", 0.01, 1.0, argv), {"label": label}
+
+        job = Mock(memory=Mock(return_value=(True, 4096)))
+        with patch("ourosmith.windows_job.Job", return_value=job), \
+             self.assertRaisesRegex(RuntimeError, "parallel source checks exceeded their shared memory limit"):
+            bootstrap.strict_roots(tasks, 2, 4096, invoke, lambda *_args: None, emit_abi=True)
+        self.assertEqual(received, [b""])
+        job.terminate.assert_called_once()
+        job.close.assert_called_once()
+
     def test_bootstrap_resources_recover_parallelism_when_memory_returns(self):
         with patch("repo_support.available_memory_mb", side_effect=(8192, 32768)):
             limited = bootstrap.bootstrap_resources(19)
@@ -950,11 +1150,13 @@ class BootstrapCompilerTests(unittest.TestCase):
                     worker_root = (self.work / snapshot["roots"][phase]).resolve()
                     stage = SimpleNamespace(build_config=Mock(return_value=SimpleNamespace()),
                                             build_stage_binary=Mock(return_value={}))
-                    native = SimpleNamespace(build_tool=Mock(return_value={}))
+                    build_abi = Mock(return_value={})
+                    native_worker = SimpleNamespace(_build_bootstrap_abi_tool=build_abi,
+                                                    BootstrapAbiEmission=native.BootstrapAbiEmission)
                     args = SimpleNamespace(snapshot=self.work / "inputs.json", phase=phase, action=action,
-                                           producer=self.root / "producer")
+                                           producer=self.root / "producer", checked_c_sha256="1" * 64, producer_sha256="2" * 64)
                     with patch.object(build.os, "cpu_count", side_effect=AssertionError("worker re-resolved auto jobs")), \
-                         patch.dict("sys.modules", {"ouro_build": build, "stage_loop": stage, "native_tool_build": native}), \
+                         patch.dict("sys.modules", {"ouro_build": build, "stage_loop": stage, "native_tool_build": native_worker}), \
                          patch.object(bootstrap, "ROOT", worker_root), \
                          patch.object(bootstrap.threading, "stack_size"), \
                          patch.object(build, "build_c") as compile_c, \
@@ -974,7 +1176,11 @@ class BootstrapCompilerTests(unittest.TestCase):
                         self.assertFalse(config.cache_enabled)
                         values = config.build_cfg.values
                     else:
-                        values = vars(native.build_tool.call_args.args[0])
+                        law_args, evidence = build_abi.call_args.args
+                        values = vars(law_args)
+                        self.assertEqual(evidence, native.BootstrapAbiEmission(
+                            self.work / f"out/p2/{bootstrap.ABI_CHECK_LABEL}.stdout", "1" * 64, "2" * 64,
+                            ((bootstrap.ABI_ROOT, snapshot["inputs"][f"o/{bootstrap.ABI_ROOT}"]),), int(bootstrap.FUEL)))
                     self.assertEqual(values["jobs"], expected)
                     self.assertFalse(values["cache_enabled"])
                     self.assertEqual(values["ccache"], "disabled")
@@ -1303,6 +1509,8 @@ class BootstrapCompilerTests(unittest.TestCase):
             checked = {argv[2] for argv, root in self.events if len(argv) > 2 and argv[1] == "check"
                        and argv[0] == str(self.work / "out/p1/ouro1") and root == self.work / form}
             self.assertEqual(checked, expected)
+        checked_c = [(argv[2], root) for argv, root in self.events if argv[-1] == "--emit-c-after-checks"]
+        self.assertEqual(checked_c, [(bootstrap.ABI_ROOT, self.work / "compact")])
         emitted = [(argv, root) for argv, root in self.events if "worker" in argv and "p2" in argv
                    and any(action in argv for action in ("frontend", "abi-build", "link"))]
         self.assertEqual(len(emitted), 3)
@@ -1310,6 +1518,105 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertTrue(report["phases"][-1]["all_compact_roots_strictly_checked_before_use"])
         self.assertEqual(set(report["complete_generated_c_comparison"]), {"driver_u.c", "backend_u.c"})
         self.assertTrue(report["pass"])
+
+    def test_abi_checks_and_emits_the_frozen_closure_once(self):
+        snapshot = self.fixture()
+        units = ["std/prelude.ouro", "std/data.ouro", bootstrap.ABI_ROOT]
+        snapshot["selected"]["unit_graph"][bootstrap.ABI_ROOT] = units
+        write_json_atomic(self.work / "inputs.json", snapshot)
+        with patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
+            report = bootstrap.chain(self.work, snapshot, build)
+
+        p2 = report["phases"][-1]
+        commands = {command["label"]: command for command in p2["commands"]}
+        checked = commands[bootstrap.ABI_CHECK_LABEL]
+        self.assertEqual(checked["argv"], [p2["producer"], "check", bootstrap.ABI_ROOT, bootstrap.FUEL,
+                                         *(arg for unit in units for arg in ("--unit", unit)), "--emit-c-after-checks"])
+        self.assertTrue(checked["checked_c"])
+        self.assertEqual((self.work / checked["stdout"]).read_bytes(), self.abi_c.encode())
+        self.assertEqual((self.work / checked["stderr"]).read_bytes(), self.abi_c_stderr.encode())
+        abi_build = commands["abi-build"]
+        preceding = p2["commands"][:p2["commands"].index(checked)]
+        self.assertGreaterEqual(checked["started_s"], max(command["finished_s"] for command in preceding))
+        self.assertGreaterEqual(abi_build["started_s"], checked["finished_s"])
+        self.assertAlmostEqual(abi_build["timeout_s"] + abi_build["started_s"] - checked["started_s"], bootstrap.TIMEOUT_S)
+        abi_args = abi_build["argv"]
+        self.assertEqual(abi_args[abi_args.index("--checked-c-sha256") + 1], sha256_file(self.work / checked["stdout"]))
+        self.assertEqual(abi_args[abi_args.index("--producer-sha256") + 1], p2["producer_sha256"])
+        self.assertEqual([argv for argv, _root in self.events if len(argv) > 2 and argv[2] == bootstrap.ABI_ROOT],
+                         [checked["argv"]])
+
+    def test_abi_check_rejects_incomplete_or_dirty_checked_c_protocol(self):
+        strict_failure = "strict check did not return clean CHECK_OK for .*compiler_abi_tests"
+        cases = (("missing-marker", self.abi_c, "", 0, strict_failure),
+                 ("dirty-check", self.abi_c, "bad check output\n" + self.abi_c_stderr, 0, strict_failure),
+                 ("duplicate-marker", self.abi_c, self.abi_c_stderr + "CHECK_OK\n", 0, strict_failure),
+                 ("missing-c", "", self.abi_c_stderr, 0, "p2/abi-build: checked C emission produced invalid output"),
+                 ("emission-failed", self.abi_c, self.abi_c_stderr, 1, "p2/abi-build: nonzero exit=1"))
+        for mode, stdout, stderr, returncode, failure in cases:
+            with self.subTest(mode=mode):
+                self.work = self.root / mode
+                self.work.mkdir()
+                self.events = []
+                snapshot = self.fixture()
+                raw = RunBytesResult("ok", returncode, stdout.encode(), stderr.encode(), 0.01, 1.0, [])
+
+                def complete_checked_c(_argv, *, stdin_fd, result=raw, **_options):
+                    self.assertEqual(os.read(stdin_fd, 1), b"1")
+                    return result
+
+                with patch.object(bootstrap, "run_limited", side_effect=self.fake_run), \
+                     patch.object(bootstrap, "run_limited_bytes", side_effect=complete_checked_c), \
+                     patch("sys.stderr", new_callable=io.StringIO), self.assertRaisesRegex(RuntimeError, failure):
+                    bootstrap.chain(self.work, snapshot, build)
+                p2 = json.loads((self.work / "report.json").read_bytes())["phases"][-1]
+                checked = p2["commands"][-1]
+                self.assertFalse(checked["checked_c"])
+                self.assertEqual(checked["source_accepted"], failure != strict_failure)
+                self.assertEqual((self.work / checked["stdout"]).read_bytes(), b"")
+                self.assertFalse(p2["pass"])
+                self.assertFalse(any("worker" in argv and "p2" in argv for argv, _root in self.events))
+
+    def test_abi_emission_requires_matching_bytes_producer_and_ordered_sources(self):
+        capture = self.work / "checked.c"
+        capture.write_bytes(self.abi_c.encode())
+        units = ["std/prelude.ouro", bootstrap.ABI_ROOT]
+        entries = tuple((name, inputs.digest(name.encode())) for name in units)
+        producer = self.root / "producer"
+        producer_sha256 = inputs.digest(b"producer fixture")
+        evidence = native.BootstrapAbiEmission(capture, sha256_file(capture), producer_sha256, entries, int(bootstrap.FUEL))
+        selected = {"entry": bootstrap.ABI_ROOT, "compiler_sha256": producer_sha256, "sources": dict(entries)}
+        cfg = build.ResolvedConfig({**build.DEFAULTS, "cache_enabled": False}, {})
+        generated = self.work / "generated.c"
+
+        def emit_fixture(argv, *, stdout, **_options):
+            stdout.write(capture.read_bytes())
+            return subprocess.CompletedProcess(argv, 0)
+
+        def prepare(proof=None, *, enabled=False):
+            return native.prepare_emission(producer, units, int(bootstrap.FUEL), generated, cfg, selected,
+                                            cache_enabled=enabled, bootstrap_abi=proof)
+
+        with (patch.object(native, "tool_inputs", return_value=(units, selected)),
+              patch.object(native, "hook_emission_scopes", side_effect=lambda text, *_args, **_kwargs: text),
+              patch.object(native.subprocess, "run", side_effect=emit_fixture) as emit):
+            self.assertEqual(prepare(), "miss")
+            normal = generated.read_bytes()
+            self.assertEqual(prepare(evidence), "miss")
+            self.assertEqual(generated.read_bytes(), normal)
+            emit.assert_called_once()
+            for wrong in (evidence._replace(sha256="0" * 64), evidence._replace(producer_sha256="0" * 64),
+                          evidence._replace(units=tuple(reversed(entries))),
+                          evidence._replace(units=((units[0], "0" * 64), entries[-1])),
+                          evidence._replace(fuel=1)):
+                with self.subTest(evidence=wrong), self.assertRaisesRegex(ValueError, "checked bootstrap ABI C"):
+                    prepare(wrong)
+            with self.assertRaisesRegex(ValueError, "checked bootstrap ABI C"):
+                prepare(evidence, enabled=True)
+            capture.unlink()
+            with self.assertRaises(FileNotFoundError):
+                prepare(evidence)
+            emit.assert_called_once()
 
     def test_compact_source_rejection_stops_before_p2_emission(self):
         snapshot = self.fixture(compact_sources=True)
@@ -1320,6 +1627,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                 bootstrap.chain(self.work, snapshot, build)
         self.assertTrue((self.work / "out/p1/driver_u.c").exists())
         self.assertFalse((self.work / "out/p2/driver_u.c").exists())
+        self.assertFalse((self.work / f"out/p2/{bootstrap.ABI_CHECK_LABEL}.stdout").exists())
+        self.assertFalse(any(argv[-1] == "--emit-c-after-checks" for argv, _root in self.events))
 
     def test_compact_generated_c_mismatch_rejects_successor(self):
         snapshot = self.fixture(compact_sources=True)
@@ -1442,6 +1751,12 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertTrue((self.work / "out/p1/driver_u.c").exists())
         self.assertTrue((self.work / "out/p2/driver_u.c").exists())
         self.assertFalse(json.loads((self.work / "report.json").read_text())["pass"])
+
+    def test_abi_protocol_matches_ordered_source_laws(self):
+        source = (bootstrap.ROOT / bootstrap.ABI_ROOT).read_text(encoding="utf-8")
+        laws = source.split("def abi_laws", 1)[1].split("def abi_run", 1)[0]
+        names = re.findall(r'\bMkAbiLaw\s*\(?\s*"([^"]+)"', laws)
+        self.assertEqual(bootstrap.ABI_STDOUT, "".join(f"PASS {name}\n" for name in names) + "COMPILER_ABI: PASS\n")
 
     def test_abi_protocol_rejects_missing_extra_duplicate_and_reordered_laws(self):
         lines = bootstrap.ABI_STDOUT.splitlines(keepends=True)

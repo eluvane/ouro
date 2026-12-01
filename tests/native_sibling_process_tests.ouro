@@ -1,6 +1,6 @@
 -- Pure subprocess routing and LSP/package verdict regression laws.
 import "analyze/precision/assertions.ouro",
-  "../tools/lsp_process_model.ouro",
+  "lsp_diagnostic_fixtures.ouro",
   "../tools/ci_gate/native_host_bound_model.ouro",
   "../tools/repo_gate/report.ouro";
 
@@ -93,34 +93,6 @@ def sibling_test_symbol_uri_runs : Bool :=
             (items [empty, first, same, other, first, empty]))
       (str_eq (json_print (document_symbol_result "main #.ouro" syms))
         (items [first, same, other, first]));
-
-def sibling_test_lsp_range (range : Json) (first : Nat) (last : Nat) : Bool :=
-    let start : Json := json_field range "start" in
-    let finish : Json := json_field range "end" in
-    andb (eq_nat(json_field_nat start "line" 99, 0))
-      (andb (eq_nat(json_field_nat finish "line" 99, 0))
-        (andb (eq_nat(json_field_nat start "character" 99, first))
-          (eq_nat(json_field_nat finish "character" 99, last))));
-
-def sibling_test_lsp_positioned (text : String) (column : Nat)
-    (first : Nat) (last : Nat) : Bool :=
-    let diagnostic : Json := lsp_diagnostic_utf16 (str_lines text)
-      (diag_of "OURO-POSITION" (JNum "1") 0 column "positioned error") in
-    andb (str_eq(json_field_str diagnostic "code" "", "OURO-POSITION"))
-      (andb (str_eq(json_field_str diagnostic "message" "", "positioned error"))
-        (sibling_test_lsp_range (json_field diagnostic "range") first last));
-
-def sibling_test_lsp_decoded_widths : Bool :=
-    let line : String := str_of_codes [127, 194, 128, 239, 191, 191, 240, 144, 128, 128, 255] in
-    andb (maybe Nat Bool False (eq_nat 6) (lsp_byte_column line 4))
-      (andb (maybe Nat Bool False (eq_nat 2) (lsp_utf16_column line 2 True))
-        (andb (maybe Nat Bool False (eq_nat 3) (lsp_utf16_column line 8 False))
-          (andb (maybe Nat Bool False (eq_nat 5) (lsp_utf16_column line 8 True))
-            (match lsp_byte_column line 6 with
-             | Just _ => False
-             | Nothing => match lsp_utf16_column line 11 False with
-               | Just _ => False | Nothing => True end
-             end))));
 
 def sibling_test_lsp_completion (text : String) (column : Nat) : Bool :=
     let symbols : List Sym :=
@@ -379,21 +351,17 @@ def native_sibling_process_laws : List (Pair String Bool) :=
             (str_eq(word_in_line "f_2'.g" 5, "g"))))
     , MkPair String Bool "lsp/byte-column-past-line"
         (andb (str_null (word_in_line "target" 7)) (str_null (prefix_in_line "target" 7)))
-    , MkPair String Bool "lsp/prepare-rename-empty-line"
-        (str_eq(json_print (prepare_rename_result "" 0 0), "null"))
-    , MkPair String Bool "lsp/prepare-rename-inside-surrogate-pair"
-        (sibling_test_lsp_range (prepare_rename_result "ab😀c" 0 3) 0 2)
-    , MkPair String Bool "lsp/prepare-rename-past-line-clamps"
-        (sibling_test_lsp_range (prepare_rename_result "._2'" 0 99) 1 4)
-    , MkPair String Bool "lsp/prepare-rename-after-bmp"
-        (sibling_test_lsp_range (prepare_rename_result "\"雪\" target" 0 8) 4 10)
-    , MkPair String Bool "lsp/prepare-rename-after-non-bmp"
-        (sibling_test_lsp_range (prepare_rename_result "\"😀\" target" 0 8) 5 11)
-    , MkPair String Bool "lsp/prepare-rename-after-mixed-unicode"
-        (sibling_test_lsp_range (prepare_rename_result "\"雪😀\" target" 0 7) 6 12)
-    , MkPair String Bool "lsp/rename-whole-tokens-preserves-unicode-and-newlines"
-        (str_eq(rename_text "😀.f_2' + f_2'x\n(f_2')\n" "f_2'" "next",
-          "😀.next + f_2'x\n(next)\n"))
+    , MkPair String Bool "lsp/empty-line-has-no-word"
+        (str_null (word_at "" 0 0))
+    , MkPair String Bool "lsp/word-inside-surrogate-pair"
+        (andb (maybe Nat Bool False (eq_nat 2) (lsp_byte_column "ab😀c" 3))
+          (str_eq(word_at "ab😀c" 0 3, "ab")))
+    , MkPair String Bool "lsp/word-past-line-keeps-identifier-suffix"
+        (str_eq(word_at "._2'" 0 99, "_2'"))
+    , MkPair String Bool "lsp/word-after-mixed-unicode"
+        (str_eq(word_at "\"雪😀\" target" 0 7, "target"))
+    , MkPair String Bool "lsp/diagnostic-after-mixed-unicode"
+        (sibling_test_lsp_positioned "\"雪😀\" target" 10 6 7)
     , MkPair String Bool "lsp/completion-after-bmp"
         (sibling_test_lsp_completion "\"雪\" tar" 7)
     , MkPair String Bool "lsp/completion-after-non-bmp"
@@ -408,6 +376,11 @@ def native_sibling_process_laws : List (Pair String Bool) :=
         (sibling_test_lsp_positioned "\"雪\" target" 1 1 2)
     , MkPair String Bool "lsp/diagnostic-non-bmp-scalar-range"
         (sibling_test_lsp_positioned "\"😀\" target" 1 1 3)
+    , MkPair String Bool "lsp/rewritten-import-group-diagnostic-original-utf16-range"
+        sibling_test_lsp_rewrite_group
+    , MkPair String Bool "lsp/rewritten-multiline-import-diagnostic-original-line"
+        sibling_test_lsp_rewrite_multiline
+    , MkPair String Bool "lsp/document-version-integer-range" sibling_test_lsp_versions
     , MkPair String Bool "lsp/column-width-boundaries-and-invalid-tail" sibling_test_lsp_decoded_widths
     , MkPair String Bool "lsp/invalid-source-position-is-explicit"
         (str_eq(json_field_str (lsp_diagnostic_utf16 [str_of_codes [255]]

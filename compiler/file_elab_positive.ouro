@@ -373,69 +373,94 @@ def positive_prior_indexed (name : Nat) (earlier : CheckEnvironment)
     | Just _ => Nil PositiveFunctor
     end;
 
--- Signatures are newest-first. Each proof sees only the earlier tail and its
--- certificates, plus its own provisional covariance assumption. A negative proof
--- adds no certificate; resource and reduction errors propagate to the caller.
--- Nullary types cannot carry an argument occurrence and need no certificate.
-def positive_environment_state_checked
-    : Nat -> List Entry -> CheckResult (Pair CheckEnvironment (List PositiveFunctor)) :=
-    fix positive_environment_state_checked (fuel : Nat) (sig : List Entry)
-        : CheckResult (Pair CheckEnvironment (List PositiveFunctor)) :=
+private inductive PositiveReplay : Type :=
+  | PositiveReplayUnindexed : PositiveReplay
+  | PositiveReplayIndexed : CheckEnvironment -> List PositiveFunctor -> PositiveReplay;
+
+private def positive_entry_needs_index (entry : Entry) : Bool :=
+    match entry with
+    | MkEntry _ _ _ => False
+    | MkBoundEntry _ _ _ => False
+    | MkRoleEntry _ => False
+    | MkIndEntry _ declaration => match declaration with
+        | MkIndDecl _ parameters _ _ _ => match parameters with
+            | Nil => False | Cons _ _ => True end
+        end
+    end;
+
+private def positive_replay_entry (fuel : Nat) (entry : Entry)
+    (earlier : CheckEnvironment) (previous : List PositiveFunctor) : CheckResult PositiveReplay :=
+    check_map (List PositiveFunctor) PositiveReplay
+      (fun (known : List PositiveFunctor) => PositiveReplayIndexed (check_environment_cons entry earlier) known)
+      (match entry with
+       | MkEntry name _ _ => CheckOk(List PositiveFunctor, positive_prior_indexed name earlier previous)
+       | MkBoundEntry name _ _ => CheckOk(List PositiveFunctor, positive_prior_indexed name earlier previous)
+       | MkRoleEntry _ => CheckOk(List PositiveFunctor, previous)
+       | MkIndEntry name declaration =>
+           let known : List PositiveFunctor := positive_prior_indexed name earlier previous in
+           match declaration with
+           | MkIndDecl declared_name parameters _ _ _ => match parameters with
+               | Nil => CheckOk(List PositiveFunctor, known)
+               | Cons _ _ =>
+                   check_bind Bool (List PositiveFunctor)
+                     (check_and (CheckOk(Bool, eqNat name declared_name))
+                       (fun (_named : Unit) => positive_functor_checked_indexed fuel earlier known declaration))
+                     (fun (certified : Bool) => CheckOk (List PositiveFunctor)
+                       (match certified with
+                        | False => known
+                        | True => Cons PositiveFunctor (MkPositiveFunctor(name, length Param parameters)) known
+                        end))
+               end
+           end
+       end);
+
+-- A variance proof needs the index of its earlier tail. Carry that need down
+-- so the unwind can build the index and certificates together.
+private def positive_replay_checked : Nat -> Bool -> List Entry -> CheckResult PositiveReplay :=
+    fix replay (fuel : Nat) (need_index : Bool) (sig : List Entry) : CheckResult PositiveReplay :=
       match sig with
-      | Nil => CheckOk (Pair CheckEnvironment (List PositiveFunctor))
-          (MkPair CheckEnvironment (List PositiveFunctor)
-            check_environment_empty (Nil PositiveFunctor))
+      | Nil => CheckOk PositiveReplay (match need_index with
+          | False => PositiveReplayUnindexed
+          | True => PositiveReplayIndexed check_environment_empty (Nil PositiveFunctor)
+          end)
       | Cons entry earlier =>
           match fuel with
-          | Z => CheckErr (Pair CheckEnvironment (List PositiveFunctor)) CheckResourceLimit
+          | Z => CheckErr PositiveReplay CheckResourceLimit
           | S fuel' =>
-              check_bind (Pair CheckEnvironment (List PositiveFunctor)) (Pair CheckEnvironment (List PositiveFunctor))
-                (positive_environment_state_checked fuel' earlier)
-                (fun (state : Pair CheckEnvironment (List PositiveFunctor)) =>
+              let need_earlier_index : Bool := match need_index with
+                | True => True
+                | False => positive_entry_needs_index entry
+                end in
+              check_bind PositiveReplay PositiveReplay (replay fuel' need_earlier_index earlier)
+                (fun (state : PositiveReplay) =>
                   match state with
-                  | MkPair earlier_environment previous =>
-                    check_map (List PositiveFunctor) (Pair CheckEnvironment (List PositiveFunctor))
-                      (fun (known : List PositiveFunctor) =>
-                        MkPair CheckEnvironment (List PositiveFunctor)
-                          (check_environment_cons entry earlier_environment) known)
-                    (match entry with
-                      | MkEntry name _ _ =>
-                          CheckOk(List PositiveFunctor, positive_prior_indexed name earlier_environment previous)
-                      | MkBoundEntry name _ _ =>
-                          CheckOk(List PositiveFunctor, positive_prior_indexed name earlier_environment previous)
-                      | MkRoleEntry _ => CheckOk(List PositiveFunctor, previous)
-                      | MkIndEntry name declaration =>
-                          let known : List PositiveFunctor := positive_prior_indexed name earlier_environment previous in
-                          match declaration with
-                          | MkIndDecl declared_name parameters _ _ _ =>
-                              match parameters with
-                              | Nil => CheckOk(List PositiveFunctor, known)
-                              | Cons _ _ =>
-                                  check_bind Bool (List PositiveFunctor)
-                                    (check_and (CheckOk(Bool, eqNat name declared_name))
-                                      (fun (_named : Unit) =>
-                                        positive_functor_checked_indexed fuel' earlier_environment known declaration))
-                                    (fun (certified : Bool) =>
-                                      CheckOk (List PositiveFunctor)
-                                        (match certified with
-                                         | False => known
-                                         | True => Cons PositiveFunctor
-                                             (MkPositiveFunctor(name, length Param parameters)) known
-                                         end))
-                              end
-                          end
-                      end)
+                  | PositiveReplayUnindexed => CheckOk PositiveReplay state
+                  | PositiveReplayIndexed earlier_environment previous =>
+                      positive_replay_entry fuel' entry earlier_environment previous
                   end)
           end
       end;
 
+def positive_environment_state_checked
+    : Nat -> List Entry -> CheckResult (Pair CheckEnvironment (List PositiveFunctor)) :=
+    fun (fuel : Nat) (sig : List Entry) =>
+      check_map PositiveReplay (Pair CheckEnvironment (List PositiveFunctor))
+        (fun (state : PositiveReplay) => match state with
+          | PositiveReplayUnindexed => MkPair CheckEnvironment (List PositiveFunctor)
+              (check_environment_from_entries sig) (Nil PositiveFunctor)
+          | PositiveReplayIndexed environment known => MkPair CheckEnvironment (List PositiveFunctor) environment known
+          end)
+        (positive_replay_checked fuel True sig);
+
 def positive_environment_checked
     : Nat -> List Entry -> CheckResult (List PositiveFunctor) :=
     fun (fuel : Nat) (sig : List Entry) =>
-      check_map (Pair CheckEnvironment (List PositiveFunctor)) (List PositiveFunctor)
-        (fun (state : Pair CheckEnvironment (List PositiveFunctor)) =>
-          match state with | MkPair _ known => known end)
-        (positive_environment_state_checked fuel sig);
+      check_map PositiveReplay (List PositiveFunctor)
+        (fun (state : PositiveReplay) => match state with
+          | PositiveReplayUnindexed => Nil PositiveFunctor
+          | PositiveReplayIndexed _ known => known
+          end)
+        (positive_replay_checked fuel False sig);
 
 
 def positive_absent_checked (fuel : Nat) (sig : List Entry) (focus : PositiveFocus) (term : CoreTerm) : CheckResult Bool :=

@@ -292,9 +292,14 @@ throttling. `--jobs 1` retains serial execution.
 Independent source checks run in parallel, with one CPU slot per check. P2
 combines compiler and acceptance source checks in one group. The coordinator
 writes results in source order and waits for the checks before starting emission.
-After that barrier, the P2 ABI build and successor generation can use concurrent
-lanes when the shared CPU and memory budget can fit both. ABI laws run after the
-checks and the ABI build. Report rows and the first reported failure keep the
+For `tests/compiler_abi_tests.ouro`, P1 keeps the checked program in memory.
+After its own `CHECK_OK`, `--emit-c-after-checks` waits for the coordinator
+to send ASCII `1` on stdin. The coordinator releases it only after the other
+source checks pass. The ABI builder verifies the resulting C digest, producer,
+fuel and ordered source hashes before compiling that C.
+The native ABI build and successor generation can run concurrently when the
+shared CPU and memory budget can fit both. ABI laws run after the checks
+and the ABI build. Report rows and the first reported failure keep the
 serial order of checks, ABI build and laws, frontend, backend, and link. Stage
 barriers remain serial. Frontend tasks start with
 the largest source closures; C compilation starts with the largest input files.
@@ -304,11 +309,12 @@ the shard report's `frontend_split_fallbacks`.
 Packing, linker inputs and report rows keep their original order.
 
 Every source check and serial command retains its 3 GiB memory limit and
-900-second timeout. On Windows, each parallel step also has a shared
-process-tree commit limit of 3 GiB plus the planning estimate for each
-additional worker. Nested jobs retain the individual source-check limits
-inside that shared budget. Concurrent emission and ABI build share the phase
-allocation. The report's `requested_workers` field records the
+900-second timeout. The P2 ABI check, wait, emission and native build share
+one 900-second deadline from the start of the ABI check. On Windows, each
+parallel step also has a shared process-tree commit limit of 3 GiB plus the
+planning estimate for each additional worker. Nested jobs retain each source
+check's limit inside that shared budget. Concurrent emission and ABI build
+share the phase allocation. The report's `requested_workers` field records the
 frozen request; `workers` and `parallel_memory_mib` record the initial selection.
 Command rows record `workers`, `memory_mib`, `started_s` and `finished_s`, with
 `shared_memory_mib` for parallel source checks. The bootstrap report includes

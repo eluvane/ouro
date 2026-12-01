@@ -115,7 +115,7 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("mir_check_declared_flow_with", "mir_check_declared_flow_with", ("compiler/native/mir_flow.ouro",)),
     ("mir_check_function", "mir_check_function", ("compiler/native/mir.ouro",)),
     ("mir_check_function_with", "mir_check_function_with", ("compiler/native/mir.ouro",)),
-    ("mir_check_instruction", "mir_check_instruction", ("compiler/native/mir_types.ouro",)),
+    ("mir_check_instruction_with", "mir_check_instruction_with", ("compiler/native/mir_types.ouro",)),
     ("mir_check_program", "mir_check_program", ("compiler/native/mir.ouro",)),
     ("mir_count_data", "mir_count_data", ("compiler/native/mir.ouro",)),
     ("mir_count_functions", "mir_count_functions", ("compiler/native/mir.ouro",)),
@@ -199,6 +199,13 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("x64_encode", "x64_encode", ("compiler/native/x64.ouro",)),
 )
 
+PACKED_ONLY_FRONTEND_EXPORT_ROUTES = (
+    ("_lo", "env_constIds", "env_constIds", ("compiler/lower_env.ouro",)),
+    ("_lo", "env_indIds", "env_indIds", ("compiler/lower_env.ouro",)),
+    ("_lo", "env_ctors", "env_ctors", ("compiler/lower_env.ouro",)),
+    ("_lo", "env_declTypes", "env_declTypes", ("compiler/lower_env.ouro",)),
+)
+
 PACKED_FRONTEND_EXPORT_ROUTES = (
     ("_co", "compile_program_item_pure", "compile_program_item_pure", ("compiler/compiler.ouro",)),
     ("_co", "compile_program_with_location", "compile_program_with_location", ("compiler/compiler.ouro",)),
@@ -213,6 +220,7 @@ PACKED_FRONTEND_EXPORT_ROUTES = (
     ("_fc", "file_item_name", "file_item_name", ("compiler/file_elab.ouro",)),
     ("_fc", "whnf_checked_indexed", "whnf_checked_indexed", ("compiler/file_elab_core.ouro",)),
     ("_ir", "resolve_imports_with_sources", "resolve_imports_with_sources", ("compiler/import_resolve.ouro",)),
+    *PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
     ("_lo", "lower_expr_env2_with_cause", "lower_expr_env2_with_cause", ("compiler/lower.ouro",)),
     ("_lr", "rewrite_declarations", "rewrite_declarations", ("compiler/lower_rewrite.ouro",)),
     ("_lx", "empty_intern", "empty_intern", ("compiler/pipeline_abi.ouro",)),

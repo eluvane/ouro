@@ -143,6 +143,72 @@ class StaticSymbolMatches(unittest.TestCase):
         expected = Counter(re.sub(r"_d[0-9]+$", "", name) for name in reference.findall(text))
         self.assertEqual(list(packer.StaticSymbolIndex(text).definition_counts.items()), list(expected.items()))
 
+    def test_native_install_batches_named_getters_in_hook_order(self):
+        include = '#include "ouro_rt.h"\n'
+        import_decl = "ouro_v *ouro_wrap_import_token(ouro_v *raw);\n"
+        rows = (("compile_checked_units", 1), ("compile_checked_units_with_source_packet", 2),
+                ("compile_checked_source_extra", 70), ("compile_checked_source", 7),
+                ("compile_checked_source_with_origin", 8), ("cg_s_snapshot_request", 9),
+                ("next_import_token", "\u0663"), ("x64_encode", 10))
+        original = source(rows).replace(include, include + import_decl, 1)
+        checked = native.hook_checked_source_packet_getter(native.hook_checked_units_getter(original))
+        expected = checked
+        exports = dict(rows)
+        for name, wrapper, _owners in native.HOST_HOOKS:
+            if name in exports:
+                expected = native.hook_named_getter(expected, name, wrapper)
+        header = (include + "ouro_v *ouro_wrap_x64_encode(ouro_v *raw);\n"
+                  + '#include "ouro_quality_scope.h"\n'
+                  + "ouro_v *ouro_wrap_quality_parse(ouro_v *raw);\n"
+                  + "ouro_v *ouro_fe_compile_checked_units_with_source_packet_clos(void);\n"
+                  + "ouro_v *ouro_fe_compile_checked_units_clos(void);\n" + import_decl)
+        self.assertTrue(expected.startswith(header))
+        self.assertIn("ouro_c70=ouro_clos(ouro_f70_,env);", expected)
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "tool.gen.c"
+            with (patch.object(native, "installed_hook_view", wraps=native.installed_hook_view) as view,
+                  patch.object(packer, "_static_symbol_starts", wraps=_static_symbol_starts) as starts,
+                  patch.object(packer, "replace_spans", wraps=packer.replace_spans) as edits):
+                native.hook_compile_checked_units(generated, source_text=original)
+                view.assert_called_once_with(checked)
+                starts.assert_called_once()
+                self.assertEqual(edits.call_count, 3)
+                self.assertEqual(len(edits.call_args.args[1]), 6)
+            self.assertEqual(generated.read_text(encoding="utf-8"), expected)
+            native.hook_compile_checked_units(generated, installed=True)
+
+    def test_native_install_avoids_indexes_for_zero_or_one_named_getter(self):
+        cases = ((("main", 1),), (("main", 1), ("x64_encode", 2)))
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "tool.gen.c"
+            for rows in cases:
+                original = source(rows)
+                with (self.subTest(rows=rows),
+                      patch.object(native, "installed_hook_view", wraps=native.installed_hook_view) as view):
+                    native.hook_compile_checked_units(generated, source_text=original)
+                    view.assert_not_called()
+                expected = original if len(rows) == 1 else native.hook_named_getter(
+                    original, "x64_encode", "ouro_wrap_x64_encode")
+                self.assertEqual(generated.read_text(encoding="utf-8"), expected)
+
+    def test_native_install_preserves_first_match_and_error_order(self):
+        original = source((("compile_checked_source", 7), ("compile_checked_source", 8),
+                           ("next_import_token", 7)))
+        no_first_value = original.replace("case 0:return ouro_g7();", "case 0:return 0;", 1)
+        cases = (
+            (original, (), "^could not hook next_import_token getter ouro_g7$"),
+            (no_first_value, (), "^generated C has no compile_checked_source export value$"),
+            (source((("x64_encode", 9),)), ("compiler/lexer.ouro",),
+             "^generated C has no next_import_token export name$"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "tool.gen.c"
+            generated.write_text("previous output\n", encoding="utf-8")
+            for text, units, error in cases:
+                with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
+                    native.hook_compile_checked_units(generated, units, source_text=text)
+                self.assertEqual(generated.read_text(encoding="utf-8"), "previous output\n")
+
 
 class ExportDeclarationMatches(unittest.TestCase):
     def assert_match_parity(self, text, pattern, prefix):
@@ -775,6 +841,7 @@ class ScopedHostExports(unittest.TestCase):
             r"(?ms)^#(ifdef|ifndef) OURO_FE_FLAT_EXPORTS\n"
             r"(.*?)(?:^#else\n(.*?))?^#endif\b")
         lookup = re.compile(r'\bFIND(?:_OPTIONAL)?\(\s*(\w+)\s*,\s*"(\w+)"\s*\)')
+        lower_projections = re.compile(r'\bprojections\[LOWER_INDEX_COUNT\]\s*=\s*\{([^}]+)\}')
         flat_aliases = dict(re.findall(
             r'if \(strcmp\(name, "(\w+)"\) == 0\)\s*return "(\w+)";', runtime))
         packed_routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
@@ -784,6 +851,10 @@ class ScopedHostExports(unittest.TestCase):
                     branch[2] if (branch[1] == "ifdef") == flat else branch[3] or ""), runtime)
                 self.assertNotRegex(active, r"(?m)^#(?:if|ifdef|ifndef|elif|else|endif)\b")
                 lookups = lookup.findall(active)
+                projections = lower_projections.search(active)
+                if projections is not None:
+                    self.assertIn("FIND_OPTIONAL(lo, projections[i])", active)
+                    lookups.extend(("lo", name) for name in re.findall(r'"(\w+)"', projections[1]))
                 self.assertTrue(lookups)
                 if flat:
                     self.assertFalse({flat_aliases.get(name, name) for _module, name in lookups}
@@ -812,6 +883,25 @@ class ScopedHostExports(unittest.TestCase):
                     self.assertIsNotNone(match)
                     self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
                 self.assertEqual(normalize(installed, installed=True, **options), installed)
+
+    def test_lower_environment_routes_bind_the_lowerer_getters(self):
+        owner, homonym, entry = "compiler/lower_env.ouro", "tools/analyze/drive_env.ouro", "compiler/lower.ouro"
+        units = (owner, homonym, entry)
+        sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
+        names = ("env_constIds", "env_indIds", "env_ctors", "env_declTypes")
+        self.assertTrue(set(names).isdisjoint(FLAT_FRONTEND_REQUIRED))
+        self.assertTrue(set(names).isdisjoint(alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES))
+        rows = tuple((f"_ouro_m_0_{name}", getter) for getter, name in enumerate(names, 7))
+        original = source(rows + (("_ouro_m_1_env_ctors", 17), ("lower_expr_env2_with_cause", 20)), "_lo")
+        installed = current_packed_scoped_aliases(original, units, units, entry, sources, "_lo")
+        self.assertEqual(current_packed_scoped_aliases(installed, units, units, entry, sources, "_lo",
+                                                       installed=True), installed)
+        for getter, name in enumerate(names, 7):
+            match = re.search(rf'case (\d+):return "{name}";', installed)
+            self.assertIsNotNone(match)
+            self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
+        self.assertIn('case 4:return "_ouro_m_1_env_ctors";', installed)
+        self.assertIn("case 4:return ouro_g17();", installed)
 
     def test_decl_type_routes_bind_the_pipeline_support_getters(self):
         owner, homonym, entry = "compiler/pipeline_support.ouro", "tests/homonym.ouro", UNITS[-1]
@@ -850,7 +940,7 @@ class ScopedHostExports(unittest.TestCase):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
         self.assertEqual(len(aliases), 196)
         self.assertEqual(len(set(aliases)), 196)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 58)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 62)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
         self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
                          "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
