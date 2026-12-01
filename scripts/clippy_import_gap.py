@@ -10,11 +10,14 @@ repeated, or a match that dropped one or two constructors.
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tempfile
 from collections import defaultdict
+from fnmatch import fnmatch
 from functools import cache, lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -412,11 +415,15 @@ def module_facts(source: str) -> tuple[set[str], dict[str, tuple[str, ...]]]:
 
 def repo_sources(root: Path) -> list[str]:
     found: list[str] = []
-    for path in root.rglob("*.ouro"):
-        relative = path.relative_to(root).as_posix()
-        if relative.startswith(("compiler/stage0/", "_build/", "_cache/")) or "/_build/" in relative:
-            continue
-        found.append(relative)
+    for directory, children, files in os.walk(root, followlinks=False):
+        relative = Path(directory).relative_to(root)
+        children[:] = [
+            name for name in children if name != "_build"
+            and not (name == "_cache" and not relative.parts)
+            and not (name == "stage0" and relative.parts == ("compiler",))
+        ]
+        # Matching directories and links must still reach read_source for validation.
+        found.extend((relative / name).as_posix() for name in chain(children, files) if fnmatch(name, "*.ouro"))
     if not found:
         raise GapError("repository contains no Ouro sources")
     return sorted(found)
@@ -627,6 +634,36 @@ def self_test() -> int:
     from unittest.mock import patch
 
     failures: list[str] = []
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary) / "repo"
+        excluded = [root / name for name in ("_build", "_cache", "compiler/stage0", "src/_build")]
+        for directory in excluded:
+            directory.mkdir(parents=True)
+            (directory / "ignored.ouro").touch()
+        for relative in (".hidden/.name.ouro", "src/_cache/source.ouro", "compiler/stage0x/keep.ouro", "upper.OURO"):
+            source = root / relative
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.touch()
+        (root / "directory.ouro").mkdir()
+        outside = Path(temporary) / "external"
+        outside.mkdir()
+        (outside / "external.ouro").touch()
+        link = root / "link.ouro"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError as error:
+            # Windows error 1314 means the account cannot create a symbolic link.
+            if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+                raise
+        expected = sorted(path.relative_to(root).as_posix() for path in root.rglob("*.ouro")
+                          if not any(directory in path.parents for directory in excluded))
+        with patch.object(os, "scandir", wraps=os.scandir) as scanned:
+            actual = repo_sources(root)
+        if actual != expected:
+            failures.append("repository discovery changed glob matches or order: " + repr(actual))
+        visited = {Path(call.args[0]) for call in scanned.call_args_list}
+        if root not in visited or visited.intersection([*excluded, link]):
+            failures.append("repository discovery entered a pruned tree or followed a directory link")
     rules = {
         "keep": ("compiler/base.ouro",),
         "exact": ("std/process.ouro",),

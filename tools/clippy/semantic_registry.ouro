@@ -297,6 +297,10 @@ private def cm_contract_names (unit : ClippySemanticUnit) : SourceNameIndex :=
     let (MkIntern identifiers _ _ _) := cm_intern unit in
     source_name_index_from identifiers;
 
+private def cm_contract_strings (unit : ClippySemanticUnit) : SourceNameIndex :=
+    let (MkIntern _ _ strings _) := cm_intern unit in
+    source_name_index_from strings;
+
 private def cm_validate_contract_bindings_with_names (unit : ClippySemanticUnit)
     (names : SourceNameIndex) (rows : List CmContract) : Either QualityInputError Unit :=
     let intern : InternState := cm_intern unit in
@@ -330,9 +334,7 @@ def cm_validate_contract_bindings (unit : ClippySemanticUnit) (rows : List CmCon
 private inductive CmNumericContracts : Type :=
   | CmNumericContractsOf : SourceNameIndex -> List Nat -> CmNumericContracts;
 
-private def cm_bind_numeric_contracts (intern : InternState) (names : SourceNameIndex) : CmNumericContracts :=
-    let (MkIntern _ _ strings _) := intern in
-    let values : SourceNameIndex := source_name_index_from strings in
+private def cm_bind_numeric_contracts (names : SourceNameIndex) (values : SourceNameIndex) : CmNumericContracts :=
     let providers : List Nat := foldl String (List Nat)
       (fun (ids : List Nat) (path : String) => match cm_id_for_text values path with
         | Nothing => ids
@@ -592,10 +594,10 @@ def cm_seed_origin (fact : CsOriginFact) : CmApiIndex -> CmApiIndex :=
 -- does not load. Classify those as ordinary (0) instead of failing the
 -- selected file. Missing Either/IO proof on a skipped type is a skip
 -- bug; checked APIs live in std/ and stay harvestable.
-private def cm_build_api_tree_with_names (unit : ClippySemanticUnit) (names : SourceNameIndex)
-    : ScIndex -> Either QualityInputError CmApiIndex :=
+private def cm_build_api_tree_with_indexes (unit : ClippySemanticUnit) (names : SourceNameIndex)
+    (values : SourceNameIndex) : ScIndex -> Either QualityInputError CmApiIndex :=
   let intern : InternState := cm_intern unit in
-  let contracts : CmNumericContracts := cm_bind_numeric_contracts intern names in
+  let contracts : CmNumericContracts := cm_bind_numeric_contracts names values in
   let role_for (decl : ScDecl) : Nat := match cm_numeric_contract contracts decl with
     | Nothing => 0
     | Just selected => cm_contract_role selected
@@ -622,10 +624,10 @@ private def cm_build_api_tree_with_names (unit : ClippySemanticUnit) (names : So
       end
     end;
 
-private def cm_build_apis_with_names (unit : ClippySemanticUnit) (names : SourceNameIndex)
-    (index : ScIndex) : Either QualityInputError CmApiIndex :=
+private def cm_build_apis_with_indexes (unit : ClippySemanticUnit) (names : SourceNameIndex)
+    (values : SourceNameIndex) (index : ScIndex) : Either QualityInputError CmApiIndex :=
     let? (Left, Right) : Either QualityInputError CmApiIndex do
-      let apis : CmApiIndex := (cm_build_api_tree_with_names unit names index)?;
+      let apis : CmApiIndex := (cm_build_api_tree_with_indexes unit names values index)?;
       foldl CsOriginFact CmApiIndex
         (fun (table : CmApiIndex) (fact : CsOriginFact) => cm_seed_origin fact table)
         apis (cm_origins unit)
@@ -633,14 +635,22 @@ private def cm_build_apis_with_names (unit : ClippySemanticUnit) (names : Source
 
 def cm_build_apis (unit : ClippySemanticUnit) (index : ScIndex)
     : Either QualityInputError CmApiIndex :=
-    cm_build_apis_with_names unit (cm_contract_names unit) index;
+    cm_build_apis_with_indexes unit (cm_contract_names unit) (cm_contract_strings unit) index;
 
-def cm_build_checked_apis (unit : ClippySemanticUnit) : Either QualityInputError CmApiIndex :=
-    let names : SourceNameIndex := cm_contract_names unit in
+private def cm_checked_apis_with_names (unit : ClippySemanticUnit) (names : SourceNameIndex)
+    (strings : Unit -> SourceNameIndex) : Either QualityInputError CmApiIndex :=
     match cm_validate_contract_bindings_with_names unit names cm_contracts with
     | Left error => Left QualityInputError CmApiIndex error
-    | Right _ => cm_build_apis_with_names unit names (cm_index unit)
+    | Right _ => cm_build_apis_with_indexes unit names (strings MkUnit) (cm_index unit)
     end;
+
+def cm_build_checked_apis (unit : ClippySemanticUnit) : Either QualityInputError CmApiIndex :=
+    cm_checked_apis_with_names unit (cm_contract_names unit) (fun (_ : Unit) => cm_contract_strings unit);
+
+def cm_build_indexed_checked_apis (root : CmIndexedRoot) : Either QualityInputError CmApiIndex :=
+    let (CmIndexedRootOf unit indexed _) := root in
+    let (LexerInternOf _ names values) := indexed in
+    cm_checked_apis_with_names unit names (fun (_ : Unit) => values);
 
 def cm_api_lookup (name : Nat) : CmApiIndex -> Maybe CmApi :=
   fix go (index : CmApiIndex) : Maybe CmApi :=

@@ -582,13 +582,14 @@ private def cm_mark_loaded_file (id : Nat) (files : CmLoadedFiles) : CmLoadedFil
 -- Paths are repository-relative compiler canonical paths. The caller anchors
 -- disk reads to an already resolved repository root. Source text is retained
 -- only for the selected file, to give the reporting process that SAME snapshot.
-private def cm_load_pending_indexed (root : String) (entry : Nat) (canonical_entry : Maybe String)
+private def cm_load_pending_indexed (Output : Type)
+    (finish : ClippySemanticUnit -> LexerIntern -> CmParseCache -> Output)
+    (root : String) (entry : Nat) (canonical_entry : Maybe String)
     (retain_imports : Bool)
     : Nat -> Nat -> List Nat -> CmLoadedFiles
     -> LexerIntern -> List SrcUnit -> List ScDecl -> String -> List Decl
     -> CmParseCache -> List Nat -> List CsOriginFact -> ImpReg
-    -> IO (Either QualityInputError
-        (Pair ClippySemanticUnit (Pair InternState CmParseCache))) :=
+    -> IO (Either QualityInputError Output) :=
   let entry_path (intern : InternState) : String :=
     match canonical_entry with
     | Just path => path
@@ -598,51 +599,41 @@ private def cm_load_pending_indexed (root : String) (entry : Nat) (canonical_ent
     (indexed : LexerIntern) (units : List SrcUnit) (symbols : List ScDecl)
       (source : String) (root_decls : List Decl) (cache : CmParseCache)
       (keep : List Nat) (origins : List CsOriginFact) (root_aliases : ImpReg)
-      : IO (Either QualityInputError
-        (Pair ClippySemanticUnit (Pair InternState CmParseCache))) :=
+      : IO (Either QualityInputError Output) :=
     let intern : InternState := lexer_intern_state indexed in
     let (MkPair file_index file_count) := loaded in
     match pending with
-    | Nil => io_pure (Either QualityInputError
-        (Pair(ClippySemanticUnit, Pair InternState CmParseCache)))
+    | Nil => io_pure (Either QualityInputError Output)
         (match resolve_import_paths_fuel cm_import_graph_fuel units entry with
-         | RErr code detail => Left QualityInputError
-             (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+         | RErr code detail => Left QualityInputError Output
              (QualityInvalidInput (prim_string_concat "compiler import graph failed: "
                (prim_string_concat (prim_string_of_nat code)
                  (prim_string_concat(" at ", cm_string intern detail)))))
          | ROk _ => match sc_index_sorted (quality_sort ScDecl
              (fun (a : ScDecl) (b : ScDecl) => leb_nat(sc_decl_name a, sc_decl_name b)) symbols) with
-           | Left error => Left QualityInputError
-               (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+           | Left error => Left QualityInputError Output
                (QualityInvalidInput (sc_error_message error))
             | Right index =>
                 let path : List Nat := prim_string_to_char_codes (entry_path intern) in
                 let files : List (Pair (List Nat) ImpReg) :=
                   [MkPair (List Nat) ImpReg path root_aliases] in
                 match module_alias_units intern files with
-                | RErr code detail => Left QualityInputError
-                    (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+                | RErr code detail => Left QualityInputError Output
                     (QualityInvalidInput (prim_string_concat
                       "compiler import aliases failed: "
                       (prim_string_concat (prim_string_of_nat code)
                         (prim_string_concat(" at ", prim_string_of_nat detail)))))
                 | ROk aliases =>
                     let members : List ModuleMember := cm_qualified_members entry aliases symbols units in
-                    Right QualityInputError
-                      (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
-                      (MkPair ClippySemanticUnit (Pair InternState CmParseCache)
-                        (CmUnit intern entry source units symbols index root_decls
-                          file_count origins
-                          (CmResolvedImportsOf aliases members))
-                        (MkPair InternState CmParseCache intern cache))
+                    Right QualityInputError Output
+                      (finish (CmUnit intern entry source units symbols index root_decls
+                        file_count origins (CmResolvedImportsOf aliases members)) indexed cache)
                 end
            end
          end)
     | Cons id rest => match fuel with
-      | Z => io_pure (Either QualityInputError
-          (Pair(ClippySemanticUnit, Pair InternState CmParseCache)))
-          (Left QualityInputError (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+      | Z => io_pure (Either QualityInputError Output)
+          (Left QualityInputError Output
             (QualityInvalidInput "semantic source queue traversal exhausted"))
       | S remaining => match FileIndex.entry_index_lookup id file_index with
         | Just _ =>
@@ -650,9 +641,8 @@ private def cm_load_pending_indexed (root : String) (entry : Nat) (canonical_ent
             source root_decls cache keep origins root_aliases
         | Nothing =>
           match file_budget with
-          | Z => io_pure (Either QualityInputError
-              (Pair(ClippySemanticUnit, Pair InternState CmParseCache)))
-              (Left QualityInputError (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+          | Z => io_pure (Either QualityInputError Output)
+              (Left QualityInputError Output
                 (QualityInvalidInput "semantic source inventory exhausted"))
           | S files_remaining =>
               let path : String := cm_string intern id in
@@ -665,15 +655,13 @@ private def cm_load_pending_indexed (root : String) (entry : Nat) (canonical_ent
                   symbols source root_decls cache keep origins root_aliases
               else
                 match! quality_read_file (quality_child root path) with
-                | Left error => io_pure (Either QualityInputError
-                    (Pair(ClippySemanticUnit, Pair InternState CmParseCache)))
-                    (Left QualityInputError (Pair(ClippySemanticUnit, Pair InternState CmParseCache)) error)
+                | Left error => io_pure (Either QualityInputError Output)
+                    (Left QualityInputError Output error)
                 | Right text =>
                     if eq_nat id entry then
                       match cm_parse_indexed True text indexed with
-                      | Left error => io_pure (Either QualityInputError
-                          (Pair(ClippySemanticUnit, Pair InternState CmParseCache)))
-                          (Left QualityInputError (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+                      | Left error => io_pure (Either QualityInputError Output)
+                          (Left QualityInputError Output
                             (QualityInvalidInput (prim_string_concat path
                               (prim_string_concat(": ", quality_input_message error)))))
                       | Right parsed => let (MkPair decls metadata) := parsed in
@@ -700,9 +688,8 @@ private def cm_load_pending_indexed (root : String) (entry : Nat) (canonical_ent
                               harvest (MkPair LexerIntern CmParseCache updated cache))
                           (cm_load_file request indexed) in
                       match imported with
-                      | Left error => io_pure (Either QualityInputError
-                          (Pair(ClippySemanticUnit, Pair InternState CmParseCache)))
-                          (Left QualityInputError (Pair(ClippySemanticUnit, Pair InternState CmParseCache))
+                      | Left error => io_pure (Either QualityInputError Output)
+                          (Left QualityInputError Output
                             (QualityInvalidInput (prim_string_concat path
                               (prim_string_concat(": ", quality_input_message error)))))
                       | Right loaded_file => let (MkPair harvested next) := loaded_file in
@@ -722,6 +709,11 @@ private def cm_load_pending_indexed (root : String) (entry : Nat) (canonical_ent
       end
     end;
 
+private def cm_root_with_state (unit : ClippySemanticUnit) (indexed : LexerIntern) (cache : CmParseCache)
+    : Pair ClippySemanticUnit (Pair InternState CmParseCache) :=
+    MkPair ClippySemanticUnit (Pair InternState CmParseCache) unit
+      (MkPair InternState CmParseCache (lexer_intern_state indexed) cache);
+
 def cm_load_pending (root : String) (entry : Nat) (fuel : Nat) (file_budget : Nat)
     (pending : List Nat) (loaded : List Nat)
     : LexerIntern -> List SrcUnit -> List ScDecl -> String -> List Decl
@@ -730,17 +722,18 @@ def cm_load_pending (root : String) (entry : Nat) (fuel : Nat) (file_budget : Na
     let files : CmLoadedFiles := foldl Nat CmLoadedFiles
       (fun (state : CmLoadedFiles) (id : Nat) => cm_mark_loaded_file id state)
       cm_no_loaded_files loaded in
-    cm_load_pending_indexed root entry (Nothing String) True fuel file_budget pending files;
+    cm_load_pending_indexed (Pair ClippySemanticUnit (Pair InternState CmParseCache))
+      cm_root_with_state root entry (Nothing String) True fuel file_budget pending files;
 
-private def cm_load_root (retain_imports : Bool) (root : String) (relative : String)
-    (intern : InternState) (cache : CmParseCache)
-    : IO (Either QualityInputError
-        (Pair ClippySemanticUnit (Pair InternState CmParseCache))) :=
+private def cm_load_root (Output : Type)
+    (finish : ClippySemanticUnit -> LexerIntern -> CmParseCache -> Output)
+    (retain_imports : Bool) (root : String) (relative : String)
+    (intern : InternState) (cache : CmParseCache) : IO (Either QualityInputError Output) :=
     -- Keep derived indexes in this root's arena, outside the retained session state.
     let canonical : List Nat := load_canon_path (Nil Nat) (prim_string_to_char_codes relative) in
     let (MkPair entry next) := lexer_intern_string (lexer_intern_from intern) canonical in
     -- The path remains valid while import parsing adds strings to the intern table.
-    cm_load_pending_indexed root entry (Just String (prim_string_of_char_codes canonical))
+    cm_load_pending_indexed Output finish root entry (Just String (prim_string_of_char_codes canonical))
       retain_imports cm_load_queue_fuel cm_file_budget ([entry] : List Nat) cm_no_loaded_files
       next (Nil SrcUnit) (Nil ScDecl) "" (Nil Decl) cache
        (Nil Nat) (Nil CsOriginFact) empty_imp_reg;
@@ -749,14 +742,18 @@ def cm_load_cached (root : String) (relative : String) (intern : InternState)
     (cache : CmParseCache)
     : IO (Either QualityInputError
         (Pair ClippySemanticUnit (Pair InternState CmParseCache))) :=
-    cm_load_root True root relative intern cache;
+    cm_load_root (Pair ClippySemanticUnit (Pair InternState CmParseCache))
+      cm_root_with_state True root relative intern cache;
 
 def cm_load (root : String) (relative : String) : IO (Either QualityInputError ClippySemanticUnit) :=
     -- A root reads each canonical dependency at most once. The cache serves later roots.
-    do let! loaded := cm_load_root False root relative empty_intern cm_cache0;
-       io_pure (Either QualityInputError ClippySemanticUnit)
-         (match loaded with
-          | Left error => Left QualityInputError ClippySemanticUnit error
-          | Right pair => let (MkPair unit _) := pair in
-            Right QualityInputError ClippySemanticUnit unit
-          end)
+    cm_load_root ClippySemanticUnit
+      (fun (unit : ClippySemanticUnit) (_indexed : LexerIntern) (_cache : CmParseCache) => unit)
+      False root relative empty_intern cm_cache0;
+
+inductive CmIndexedRoot : Type :=
+  | CmIndexedRootOf : ClippySemanticUnit -> LexerIntern -> CmParseCache -> CmIndexedRoot;
+
+def cm_load_indexed_root (retain_imports : Bool) (root : String) (relative : String)
+    (intern : InternState) (cache : CmParseCache) : IO (Either QualityInputError CmIndexedRoot) :=
+    cm_load_root CmIndexedRoot CmIndexedRootOf retain_imports root relative intern cache;
