@@ -33,10 +33,15 @@ private def mir_reachable_ids_with
           let seen_index : EntryIndex := foldl Nat EntryIndex
             (fun (index : EntryIndex) (id : Nat) => entry_index_insert id EntryIndexReserved index)
             EntryIndexEmpty seen in
-          foldr MirBlock (List Nat) (fun (block : MirBlock) (ids : List Nat) =>
+          -- Only the new prefix needs deduplication. Keep the callback's original tail, including duplicates.
+          let added : List Nat := foldr MirBlock (List Nat) (fun (block : MirBlock) (ids : List Nat) =>
             match entry_index_lookup (mir_block_id block) seen_index with
             | Nothing => ids
-            | Just _ => mir_union (mir_successors block) ids end) seen blocks) in
+            | Just _ => foldr Nat (List Nat) (fun (target : Nat) (new_ids : List Nat) =>
+                match entry_index_lookup target seen_index with
+                | Just _ => new_ids | Nothing => mir_add target new_ids end) ids (mir_successors block)
+            end) ([] : List Nat) blocks in
+          foldr Nat (List Nat) (fun (id : Nat) (ids : List Nat) => Cons Nat id ids) seen added) in
         -- A monotone frontier converges when its length stays the same.
         -- Use list lengths because a callback can return repeated IDs.
         match eq_nat(length Nat reached, length Nat seen) with

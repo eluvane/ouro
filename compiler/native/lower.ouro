@@ -30,17 +30,29 @@ def lower_function_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckE
               (lower_expression sig contracts fuel captured term result
                 (lower_empty_state next)) end)) end;
 
-def lower_functions_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
+private def lower_functions_with_bodies (body_at : Nat -> Maybe CoreTerm) (fuel : Nat)
+    (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
     : List LowerContract -> Either NativeLowerError (List MirFunction) :=
   fix functions (pending : List LowerContract) : Either NativeLowerError (List MirFunction) :=
     match pending with | Nil => Right(NativeLowerError, List MirFunction, [] : List MirFunction)
     | Cons contract rest => match contract with | LowerContractOf id _ _ _ binding => match binding with
       | Just _ => functions rest
-      | Nothing => match lookup_const(id, checked_program_entries program) with
+      | Nothing => match body_at id with
         | Nothing => Left(NativeLowerError, List MirFunction, LowerUnknownGlobal id)
         | Just body => lower_bind MirFunction (List MirFunction) (lower_function_indexed fuel program sig contracts contract body)
             (fun (function : MirFunction) => lower_map (List MirFunction) (List MirFunction)
               (fun (more : List MirFunction) => Cons MirFunction function more) (functions rest)) end end end end;
+
+-- Raw callers may supply a separate typing environment. The program supplies the function bodies.
+def lower_functions_indexed (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment) (contracts : List LowerContract)
+    : List LowerContract -> Either NativeLowerError (List MirFunction) :=
+    lower_functions_with_bodies (fun (id : Nat) => lookup_const id (checked_program_entries program))
+      fuel program sig contracts;
+
+-- This path uses the index derived from this program's ordered entries.
+def lower_functions_from_environment (fuel : Nat) (program : CheckedProgram) (sig : CheckEnvironment)
+    (contracts : List LowerContract) : List LowerContract -> Either NativeLowerError (List MirFunction) :=
+    lower_functions_with_bodies (fun (id : Nat) => check_environment_const id sig) fuel program sig contracts;
 
 -- Compatibility boundaries reconstruct a canonical lookup index from input
 -- declarations; native acceptance continues to require lower_recheck_program.
@@ -51,7 +63,7 @@ def lower_function (fuel : Nat) (program : CheckedProgram) (contracts : List Low
 
 def lower_functions (fuel : Nat) (program : CheckedProgram) (contracts : List LowerContract)
     (pending : List LowerContract) : Either NativeLowerError (List MirFunction) :=
-    lower_functions_indexed fuel program (check_environment_from_entries (checked_program_entries program))
+    lower_functions_from_environment fuel program (check_environment_from_entries (checked_program_entries program))
       contracts pending;
 
 def lower_add_import (dll : List Nat) (external : MirExtern) : List MirLibrary -> List MirLibrary :=
@@ -176,7 +188,7 @@ private def lower_scalar_parts_rechecked (entry : Nat) (rechecked : NativeRechec
     let sig : CheckEnvironment := check_environment_from_entries entries in
     lower_bind (List LowerContract) LowerScalarParts (lower_collect_contracts_indexed sig fuel (reverse Entry entries))
       (fun (contracts : List LowerContract) => lower_bind Unit LowerScalarParts (lower_check_entry entry contracts)
-        (fun (_ : Unit) => lower_bind (List MirFunction) LowerScalarParts (lower_functions_indexed fuel program sig contracts contracts)
+        (fun (_ : Unit) => lower_bind (List MirFunction) LowerScalarParts (lower_functions_from_environment fuel program sig contracts contracts)
           (fun (functions : List MirFunction) => lower_map (List MirLibrary) LowerScalarParts
             (fun (libraries : List MirLibrary) => LowerScalarPartsOf program contracts functions libraries)
             (lower_libraries contracts))));

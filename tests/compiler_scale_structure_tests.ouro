@@ -113,7 +113,7 @@ def scale_index_role : PrimitiveRoleBinding :=
 def scale_index_raw : List Entry :=
     [ MkEntry(40, CSort 1, Just(CoreTerm, CSort 0))
     , MkIndEntry 10 (MkIndDecl 10 [] [] 0
-        ([MkCtor 40 property_nat, MkCtor 12 property_nat] : List Ctor))
+        ([MkCtor 40 property_nat, MkCtor 12 property_nat, MkCtor 74 property_nat] : List Ctor))
     , MkEntry(10, CSort 0, Just CoreTerm property_bool)
     , MkEntry(12, CSort 2, Nothing CoreTerm)
     , MkBoundEntry 60 property_function scale_index_binding
@@ -170,7 +170,7 @@ def scale_index_lookup_same (entries : List Entry) : Bool :=
                 (andb (match entry_name_exists name entries with
                     | True => check_environment_name_exists name environment
                     | False => notb (check_environment_name_exists name environment) end) (names rest))))
-      end) ([0, 10, 12, 40, 50, 60, 75, 99, 255] : List Nat);
+      end) ([0, 10, 12, 40, 50, 60, 74, 75, 99, 255] : List Nat);
 
 def scale_index_boundary_keys : Bool :=
     let large : Nat := w32_of_bytes 255 255 255 255 in
@@ -228,6 +228,20 @@ def scale_inductive_ctor_conflict (sig : CheckEnvironment) (constructors : List 
             | CheckDeclarationPlan => False | CheckDeclarationType => False | CheckDeclarationBody => False
             end
         end
+    end;
+
+private def scale_family_error_precedes_ctor_conflict : Bool :=
+    let declaration : IndDecl := MkIndDecl 10 [] [CConst 77] 0 [MkCtor 10 property_nat] in
+    match check_indexed_declaration CheckExactCore property_fuel check_environment_empty (FInd declaration) with
+    | IndexedDeclarationsOk _ => False
+    | IndexedDeclarationsErr name phase failure =>
+        if let CheckInductiveDeclaration := (phase : CheckPhase) then
+          if let CheckMalformedCore fault := (failure : CheckFailure) then
+            if let CheckUnboundGlobal unknown := (fault : CheckCoreFault) then
+              andb(eqNat name 10, eqNat unknown 77)
+            else False
+          else False
+        else False
     end;
 
 def scale_raw_natural : Nat -> Nat -> Nat := compiler_test_raw_successors;
@@ -330,6 +344,7 @@ def main : IO Unit :=
       , assert_true "persistent environment retains zero and large numeric IDs" scale_index_boundary_keys
       , assert_true "type projection preserves shadowing, bound entries and reservations" scale_index_type_projection
       , assert_true "incremental checker rejects a reserved constructor name exactly" scale_index_reserved_rejected
+      , assert_true "family type failure precedes a constructor name conflict" scale_family_error_precedes_ctor_conflict
       , assert_true "constructor name conflicts precede malformed constructor types"
           (scale_inductive_ctor_conflict
             (check_environment_cons (MkEntry 12 (CSort 0) (Nothing CoreTerm)) check_environment_empty)

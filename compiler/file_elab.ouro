@@ -69,26 +69,6 @@ def ind_family_type (decl : IndDecl) : CoreTerm :=
         mk_pis(params_types params, mk_pis(indices, CSort sort))
     end;
 
-def ctor_names_fresh_indexed (sig : CheckEnvironment) (ind : Nat) (ctors : List Ctor) : Bool :=
-  (fix fresh (remaining : List Ctor) (seen : EntryIndex) : Bool :=
-    match remaining with
-    | Nil => True
-    | Cons ctor rest =>
-        match ctor with
-        | MkCtor name _ =>
-            match orb(eqNat name ind, check_environment_name_exists name sig) with
-            | True => False
-            | False => match entry_index_lookup name seen with
-                | Just _ => False
-                | Nothing => match rest with
-                    | Nil => True
-                    | Cons _ _ => fresh rest (entry_index_insert name EntryIndexReserved seen)
-                    end
-                end
-            end
-        end
-    end) ctors EntryIndexEmpty;
-
 def ctor_sort_bounded_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (sort : Nat)
     : Nat -> List CoreTerm -> CoreTerm -> CheckResult Unit :=
   fix bounded (nparams : Nat) (ctx : List CoreTerm) (typ : CoreTerm) : CheckResult Unit :=
@@ -147,13 +127,12 @@ def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
     (decl : IndDecl) : CheckResult CheckEnvironment :=
     match decl with
     | MkIndDecl name params _ sort ctors =>
-        let with_ind : CheckEnvironment := check_environment_cons(MkIndEntry name decl, sig) in
-        let checked : CheckResult Unit := check_bind Unit Unit
+        check_bind Unit CheckEnvironment
           (is_type_checked_indexed fuel sig (ind_family_type decl))
           (fun (_family : Unit) =>
-            check_bind Unit Unit
-              (check_require(ctor_names_fresh_indexed sig name ctors, CheckMalformedCore (CheckDuplicateName name)))
-              (fun (_names : Unit) =>
+            match check_environment_extend_inductive sig decl with
+            | Nothing => CheckErr CheckEnvironment (CheckMalformedCore (CheckDuplicateName name))
+            | Just with_ind =>
                 -- Without uniform parameters, the ceiling applies to the full constructor type.
                 let constructor_sort : CheckResult (Maybe Nat) := match params with
                   | Nil => check_map Nat (Maybe Nat) (Just Nat)
@@ -161,7 +140,7 @@ def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
                   | Cons _ _ => check_map Unit (Maybe Nat) (fun (_checked : Unit) => Nothing Nat)
                       (ctor_types_checked_indexed fuel with_ind ctors)
                   end in
-                check_bind (Maybe Nat) Unit constructor_sort
+                let checked : CheckResult Unit := check_bind (Maybe Nat) Unit constructor_sort
                   (fun (maximum : Maybe Nat) =>
                     check_bind (List PositiveFunctor) Unit (positive_environment_checked(fuel, check_environment_entries sig))
                       (fun (known : List PositiveFunctor) =>
@@ -172,8 +151,9 @@ def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
                             | Just level =>
                                 check_require(compiler_le_nat level sort, CheckTypeFailure CheckUniverseBound)
                             | Nothing => ctor_universes_checked_indexed fuel with_ind (length Param params) sort ctors
-                            end))))) in
-        check_map Unit CheckEnvironment (fun (_checked : Unit) => with_ind) checked
+                            end))) in
+                check_map Unit CheckEnvironment (fun (_checked : Unit) => with_ind) checked
+            end)
     end;
 
 def check_ind_decl_indexed (fuel : Nat) (sig : CheckEnvironment) (decl : IndDecl) : CheckResult Unit :=

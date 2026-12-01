@@ -2195,16 +2195,41 @@ private def module_cached_name_order : Bool :=
 private def module_ctor_cache_fixture (cache : ModuleRewriteCache)
     : ResolveResult (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) :=
   let units : List SrcUnit :=
-    [mk_src_unit 1 [DInductive 20 [] (ESort 1) [MkPair Nat Expr 0 (EVar 20)] 0] [],
+    [mk_src_unit 1 [DImport 2, DImport 3,
+       DInductive 20 [] (ESort 1) [MkPair Nat Expr 0 (EVar 20)] 0] [],
+     mk_src_unit 2 [DInductive 22 [] (ESort 1)
+       [MkPair Nat Expr 8 (EVar 22), MkPair Nat Expr 9 (EVar 22)] 0] [],
      mk_src_unit 3 [] [],
      mk_src_unit 3 [DInductive 21 [] (ESort 1) [MkPair Nat Expr 10 (EVar 21)] 0] []] in
   let members : List ModuleMember :=
-    [MkModuleMember 1 0 70 True, MkModuleMember 3 10 100 True] in
-  module_maps_for_cached_pure units [] members [] []
-    [MkModuleExports 1 [MkPair Nat Nat 10 100]] empty_intern 1
+    [MkModuleMember 1 0 70 True, MkModuleMember 2 8 80 True, MkModuleMember 2 9 81 True,
+     MkModuleMember 3 10 100 True, MkModuleMember 2 8 100 True] in
+  let aliases : List ModuleAliasUnit := [MkModuleAliasUnit 1
+    [module_members_test_entry "Values" 2, module_members_test_entry "Other" 3]
+    [ModulePlain 2, ModulePlain 3]] in
+  let markers : List (Pair (List Nat) Nat) :=
+    [module_members_test_entry "Values@Second" 42, module_members_test_entry "Other@Later" 43,
+     module_members_test_entry "Values@Missing" 44, module_members_test_entry "Values@First" 41] in
+  let state : InternState := MkIntern
+    [module_members_test_entry "First" 8, module_members_test_entry "Second" 9,
+     module_members_test_entry "Later" 10] 101 [] 0 in
+  module_maps_for_cached_pure units aliases members [] markers
+    [MkModuleExports 1 [MkPair Nat Nat 10 100]] state 1
     (MkPair Bool ModuleRewriteCache True cache);
 
 private def module_ctor_cache_replay : Bool :=
+  let expected : List Nat := [0, 42, 41] in
+  let matches (retained : ModuleRewriteCache) : Bool :=
+    match module_ctor_cache_fixture retained with
+    | RErr _ _ => False
+    | ROk result =>
+        let (MkPair scoped _) := result in
+        let (MkPair maps constructors) := scoped in
+        let (MkModuleMaps _ refs errors) := maps in
+        andb(module_conflicts_equal constructors expected,
+          andb(module_collision_equal (module_lookup 43 refs) (Just Nat 100),
+            module_collision_equal (module_lookup 44 errors) (Just Nat 5)))
+    end in
   let initial : ModuleRewriteCache :=
     MkPair (Maybe (List Nat)) ModuleCtorIndex (Nothing (List Nat)) ModuleCtorIndexPending in
   match module_ctor_cache_fixture initial with
@@ -2214,14 +2239,9 @@ private def module_ctor_cache_replay : Bool :=
       let (MkPair _ constructors) := scoped in
       let (MkPair _ index) := cache in
       match index with
-      | ModuleCtorIndexReady _ => match module_ctor_cache_fixture cache with
-          | RErr _ _ => False
-          | ROk repeated =>
-              let (MkPair mapped _) := repeated in
-              let (MkPair _ repeated_constructors) := mapped in
-              andb(module_conflicts_equal constructors [0],
-                module_conflicts_equal repeated_constructors [0])
-          end
+      | ModuleCtorIndexReady _ => andb(module_conflicts_equal constructors expected,
+          andb(matches cache, matches (MkPair (Maybe (List Nat)) ModuleCtorIndex
+            (Nothing (List Nat)) ModuleCtorIndexOnDemand)))
       | ModuleCtorIndexOnDemand => False
       | ModuleCtorIndexPending => False
       end

@@ -605,8 +605,8 @@ def module_symbol_is_ctor (units : List SrcUnit)
       end
     end) members;
 
-def module_qualified_ctors (units : List SrcUnit)
-    (members : List ModuleMember) (refs : List (Pair Nat Nat))
+private def module_qualified_ctors_with (is_constructor : Nat -> Bool)
+    (refs : List (Pair Nat Nat))
     (markers : List (Pair (List Nat) Nat)) : List Nat :=
   (fix go (rows : List (Pair (List Nat) Nat)) : List Nat :=
     match rows with
@@ -618,13 +618,18 @@ def module_qualified_ctors (units : List SrcUnit)
             match module_lookup marker refs with
             | Nothing => tail
             | Just symbol =>
-                match module_symbol_is_ctor units members symbol with
+                match is_constructor symbol with
                 | True => Cons Nat marker tail
                 | False => tail
                 end
             end
         end
     end) markers;
+
+def module_qualified_ctors (units : List SrcUnit)
+    (members : List ModuleMember) (refs : List (Pair Nat Nat))
+    (markers : List (Pair (List Nat) Nat)) : List Nat :=
+  module_qualified_ctors_with (module_symbol_is_ctor units members) refs markers;
 
 private def module_bare_ctors_using (indexed : Maybe SourceNameIndex) (units : List SrcUnit)
     (members : List ModuleMember) (refs : List (Pair Nat Nat))
@@ -855,10 +860,16 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
                         (Just SourceNameIndex index) units members refs errors candidates
                     | ModuleCtorIndexPending => Nil Nat
                     end in
+                  let qualified : List Nat :=
+                    if let ModuleCtorIndexReady index := (next_index : ModuleCtorIndex) then
+                      module_qualified_ctors_with (fun (symbol : Nat) =>
+                        match source_name_index_lookup [add symbol Z] index with
+                        | Just _ => True | Nothing => False end) refs markers
+                    else module_qualified_ctors units members refs markers in
                   ROk (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache)
                     (MkPair (Pair ModuleMaps (List Nat)) ModuleRewriteCache
                     (MkPair ModuleMaps (List Nat) mapped
-                      (append Nat bare (module_qualified_ctors units members refs markers)))
+                      (append Nat bare qualified))
                     (MkPair (Maybe (List Nat)) ModuleCtorIndex next_names next_index))
               end
           end
