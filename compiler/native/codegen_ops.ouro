@@ -107,10 +107,6 @@ private def codegen_binary_with (lookup_slot : CodegenSlotLookup) (block : Nat) 
         | Just atoms => codegen_parts ([load_left, codegen_ready atoms, save]
             : List (Either(NativeCodegenError, List CodegenAtom))) end end end end;
 
-def codegen_binary (slots : List CodegenSlot) (block : Nat) (site : Nat) (id : Nat)
-    (operation : MirBinary) (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_binary_with (codegen_slot_list slots) block site id operation left right;
-
 private def codegen_compare_flags (lookup_slot : CodegenSlotLookup) (ty : MirType)
     (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
     codegen_parts ([codegen_load_value_with lookup_slot X64Rax left, codegen_load_value_with lookup_slot X64R10 right,
@@ -128,10 +124,6 @@ private def codegen_comparison_with (lookup_slot : CodegenSlotLookup) (block : N
           CodegenMark yes, CodegenInstruction (X64MovImm32(X64Rax, pe_word32 1)), CodegenMark finish] : List CodegenAtom),
         codegen_save_with lookup_slot id X64Rax] : List (Either(NativeCodegenError, List CodegenAtom))) end;
 
-def codegen_comparison (slots : List CodegenSlot) (block : Nat) (site : Nat) (id : Nat)
-    (operation : MirComparison) (left : MirValue) (right : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_comparison_with (codegen_slot_list slots) block site id operation left right;
-
 def codegen_argument_register (index : Nat) : X64Register :=
     match index with | Z => X64Rcx | S a => match a with | Z => X64Rdx | S b =>
       match b with | Z => X64R8 | S _ => X64R9 end end end;
@@ -145,9 +137,6 @@ private def codegen_arguments_with (lookup_slot : CodegenSlotLookup)
         | False => X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp (mul index 8))) X64Rax end in
       codegen_parts ([codegen_load_value_with lookup_slot X64Rax value, codegen_ready (codegen_raw ([place] : List X64Instruction)),
         place_arguments(rest, S index)] : List (Either(NativeCodegenError, List CodegenAtom))) end;
-
-def codegen_arguments (slots : List CodegenSlot) : List MirValue -> Nat -> Either NativeCodegenError (List CodegenAtom) :=
-    codegen_arguments_with (codegen_slot_list slots);
 
 private def codegen_call_with (program : MirProgram) (lookup_slot : CodegenSlotLookup) (block : Nat) (site : Nat)
     (dest : Maybe Nat) (target : MirCallTarget) (args : List MirValue) : Either NativeCodegenError (List CodegenAtom) :=
@@ -167,24 +156,6 @@ private def codegen_call_with (program : MirProgram) (lookup_slot : CodegenSlotL
           | True => codegen_win64_binary64_call_with lookup_slot block site dest id args
           | False => integer_call (codegen_ready [CodegenImportCall id]) end end end end;
 
-def codegen_call (program : MirProgram) (slots : List CodegenSlot) (block : Nat) (site : Nat)
-    (dest : Maybe Nat) (target : MirCallTarget) (args : List MirValue) : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_call_with program (codegen_slot_list slots) block site dest target args;
-
-def codegen_memory_load (ty : MirType) (address : X64Address) : X64Instruction :=
-    codegen_memory_load_to ty X64Rax address;
-
-def codegen_memory_store (ty : MirType) (address : X64Address) : X64Instruction :=
-    codegen_memory_store_instruction ty address;
-
-def codegen_load_memory (slots : List CodegenSlot) (id : Nat) (address : MirValue) (disp : X64Displacement)
-    : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_load_memory_with (codegen_slot_list slots) id address disp;
-
-def codegen_store_memory (slots : List CodegenSlot) (address : MirValue) (disp : X64Displacement) (value : MirValue)
-    : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_store_memory_with (codegen_slot_list slots) address disp value;
-
 def codegen_load_indexed_memory (slots : List CodegenSlot) (id : Nat) (address : MirValue) (offset : MirValue)
     : Either NativeCodegenError (List CodegenAtom) :=
     codegen_load_indexed_memory_with (codegen_slot_list slots) id address offset;
@@ -192,10 +163,6 @@ def codegen_load_indexed_memory (slots : List CodegenSlot) (id : Nat) (address :
 def codegen_store_indexed_memory (slots : List CodegenSlot) (address : MirValue) (offset : MirValue) (value : MirValue)
     : Either NativeCodegenError (List CodegenAtom) :=
     codegen_store_indexed_memory_with (codegen_slot_list slots) address offset value;
-
-def codegen_managed_check (condition : X64Condition) (block : Nat) (site : Nat) (step : Nat)
-    : List CodegenAtom :=
-    codegen_managed_check_atoms condition block site step;
 
 def codegen_managed_alloc_arguments (context_argument : X64Register)
     (descriptor_argument : X64Register) (bytes_argument : X64Register)
@@ -316,11 +283,6 @@ private def codegen_tail_call_with (program : MirProgram) (slots : List CodegenS
         X64ArithmeticImm32 X64Bits64 X64Add X64Rsp (pe_word32 allocation),
         X64TailJumpIndirect (X64Base(X64R11, codegen_disp 0))] : List X64Instruction))]
           : List (Either(NativeCodegenError, List CodegenAtom)));
-
-def codegen_tail_call (program : MirProgram) (slots : List CodegenSlot) (allocation : Nat)
-    (block : Nat) (site : Nat) (target : MirCallTarget) (args : List MirValue)
-    : Either NativeCodegenError (List CodegenAtom) :=
-    codegen_tail_call_with program slots (codegen_slot_list slots) allocation block site target args;
 
 private def codegen_count_read (counts : Pair EntryIndex EntryIndex) (value : MirValue)
     : Pair EntryIndex EntryIndex :=
@@ -551,6 +513,7 @@ def codegen_block_selector (program : MirProgram) (slots : List CodegenSlot) (al
     codegen_block_with_reads (codegen_instruction program slots) (codegen_slot_list slots)
       program slots allocation facts blocks (codegen_read_once blocks);
 
+-- ouro-structural: {"rule":"STRUCT_PASS_THROUGH_WRAPPER","category":"performance-specialization","related":["compiler/native/codegen_ops.ouro#codegen_block_selector"],"reason":"native_tool_build hooks this entry. The C host calls the selector directly to reuse per-function read counts without reentering the hook."}
 def codegen_block (program : MirProgram) (slots : List CodegenSlot) (allocation : Nat)
     (facts : List MirBlockFact) (blocks : List MirBlock) (block : MirBlock)
     : Either NativeCodegenError (List CodegenAtom) :=
