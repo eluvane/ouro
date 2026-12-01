@@ -167,6 +167,35 @@ class _WorkAnalyzer(ast.NodeVisitor):
         prefix = self.lines[line - 1].encode("utf-8")[:byte_column].decode("utf-8")
         return self.starts[line - 1] + len(prefix)
 
+    def _fstring_text_unchanged(self, node, start, end, replacement):
+        enclosing = None
+        parent = self.parents.get(node)
+        # An outer debug field can display the source of a nested f-string.
+        while parent is not None:
+            if isinstance(parent, ast.JoinedStr):
+                enclosing = parent
+            parent = self.parents.get(parent)
+        if enclosing is None:
+            return True
+        if replacement is None:
+            return False
+
+        left = self._offset(enclosing.lineno, enclosing.col_offset)
+        right = self._offset(enclosing.end_lineno, enclosing.end_col_offset)
+        if not left <= start < end <= right:
+            return False
+        candidate = self.source[left:start] + replacement + self.source[end:right]
+        try:
+            parsed = ast.parse("(" + candidate + ")", mode="eval").body
+        except (SyntaxError, RecursionError):
+            return False
+
+        def literal_parts(tree):
+            return [tuple(value.value for value in part.values if isinstance(value, ast.Constant))
+                    for part in ast.walk(tree) if isinstance(part, ast.JoinedStr)]
+
+        return literal_parts(enclosing) == literal_parts(parsed)
+
     def _record(self, rule, node, description, evidence, before, after, applicability, suggestion,
                 confidence="HIGH CONFIDENCE"):
         finding = {
@@ -365,6 +394,18 @@ class _WorkAnalyzer(ast.NodeVisitor):
         if lists < 2:
             self.generic_visit(node)
             return
+        start = self._offset(node.lineno, node.col_offset)
+        end = self._offset(node.end_lineno, node.end_col_offset)
+        has_comment = any(start <= self.starts[token.start[0] - 1] + token.start[1] < end for token in self.comments)
+        replacement = None if has_comment else "[" + ", ".join(
+            ast.get_source_segment(self.source, element) for element in elements) + "]"
+        preserves_text = self._fstring_text_unchanged(node, start, end, replacement)
+        applicability = [
+            "Only closed list displays of scalar constants are eligible; comments inside the edit span prevent automatic rewriting.",
+            "As with allocation-removing optimizations, resource-exhaustion and tracing/allocation-observer behavior are outside equivalence.",
+        ]
+        if not preserves_text:
+            applicability.append("An enclosing f-string may display the original expression spelling. Its literal text must be preserved.")
         finding = self._record("STRUCT_PY_LITERAL_CONCAT", node,
             "Concatenating private literal lists allocates temporary lists and copies references unnecessarily.",
             ["Every operand is an exact built-in list display containing only immutable literal constants.",
@@ -372,14 +413,11 @@ class _WorkAnalyzer(ast.NodeVisitor):
              "The replacement constructs one fresh list with the same elements in the same order."],
             "Literal-list allocations plus copying at each concatenation",
             "One fresh list allocation; each literal element is inserted once",
-            ["Only closed list displays of scalar constants are eligible; comments inside the edit span prevent automatic rewriting.",
-             "As with allocation-removing optimizations, resource-exhaustion and tracing/allocation-observer behavior are outside equivalence."],
-            "Combine the literal operands into one list display.", "PROVEN")
-        start = self._offset(node.lineno, node.col_offset)
-        end = self._offset(node.end_lineno, node.end_col_offset)
-        has_comment = any(start <= self.starts[token.start[0] - 1] + token.start[1] < end for token in self.comments)
-        if not has_comment:
-            replacement = "[" + ", ".join(ast.get_source_segment(self.source, element) for element in elements) + "]"
+            applicability,
+            "Combine the literal operands into one list display." if preserves_text
+            else "Preserve the f-string's visible text when considering a manual rewrite.",
+            "PROVEN" if preserves_text else "HIGH CONFIDENCE")
+        if preserves_text and replacement is not None:
             finding["safe_fix"] = {"start": start, "end": end, "expected": self.source[start:end],
                                    "replacement": replacement,
                                    "proof": "Closed exact list displays of immutable literal constants; one fresh result, same element identities and order, no observable intermediate references."}

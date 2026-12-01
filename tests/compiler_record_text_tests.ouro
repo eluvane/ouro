@@ -184,6 +184,25 @@ def record_test_update_lowering : Bool :=
             record_test_before (str_codes "rhs_flag") (str_codes "rhs_x") source)))
   end;
 
+def record_test_literal_match_value : Bool :=
+  let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
+    "def result : Point := { x := match True with | True => S Z | False => Z end, flag := True };") in
+  match result with
+  | PrepErr _ _ => False
+  | PrepOk output => source_bytes_equal output (str_codes
+      "def result : Point := MkPoint ( match True with | True => S Z | False => Z end) ( True );")
+  end;
+
+def record_test_grouped_match_update : Bool :=
+  let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
+    "def result (point : Point) : Point := { (match True with | True => point | False => point end) with x := S Z };") in
+  match result with
+  | PrepErr _ _ => False
+  | PrepOk output =>
+      andb (eqNat (record_test_count (str_codes "(match True with | True => point | False => point end)") output) 1)
+        (eqNat (record_test_count (str_codes "MkPoint") output) 1)
+  end;
+
 def record_test_has_type_grant (marker : List Nat) (owner : List Nat)
     (atom : List Nat) : List ImpRule -> Bool :=
   fix go (rules : List ImpRule) : Bool :=
@@ -524,6 +543,10 @@ def record_test_scanners : List Test :=
           "let { let count : Nat := Z; count }")))
     , assert_true "record update binds base once and RHS in source order"
         record_test_update_lowering
+    , assert_true "record literal keeps a match inside its assigned value"
+        record_test_literal_match_value
+    , assert_true "record update finds its separator after a grouped match base"
+        record_test_grouped_match_update
     , assert_true "record destructure binds an effectful subject once before accessors"
         destructure_test_lowering
     , assert_true "record destructure avoids an enclosing temporary name"

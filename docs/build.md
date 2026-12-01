@@ -552,7 +552,9 @@ The lint launcher keeps successful preparation output in its build log, preservi
 the empty stdout/stderr contract for a clean invocation; build failures print that log.
 
 Each installed tool has a `.sources` manifest and a `.build.json` receipt with
-its cache decision, input hashes, and elapsed time. `OURO_CACHE=0` or the
+its cache decision, input hashes, and elapsed time. `--batch-report PATH` writes
+JSON to a new path or replaces a previous preparation report, and rejects the
+`.ouro` suffix on the requested or resolved path. `OURO_CACHE=0` or the
 driver's `--no-cache` forces fresh emission, compilation, and linking. Native
 tool builds take the C worker count from `--jobs` or the resolved configuration.
 The local scheduler bounds this count by the CPU and memory it assigns. An

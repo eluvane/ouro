@@ -281,6 +281,38 @@ else
 	fi
 fi
 
+# A registry update can leave files with no source counterpart.
+EXTRA_REG="$OUT/extra-registry"
+EXTRA_PROJ="$OUT/proj-extra"
+mkdir -p "$EXTRA_REG/hello/a" "$EXTRA_PROJ"
+printf 'seal 1\n\nproject {\n  name = "hello"\n  version = "0.1.0"\n}\n\ndeps {\n}\n' \
+	>"$EXTRA_REG/hello/Ouro.seal"
+printf 'nested note\n' >"$EXTRA_REG/hello/a/notes.txt"
+printf 'sibling note\n' >"$EXTRA_REG/hello/a-notes.txt"
+printf 'old body\n' >"$EXTRA_REG/hello/body.txt"
+cd "$EXTRA_PROJ"
+"$PKG" init --name extra-app --registry "$EXTRA_REG" >"$OUT/extra.log" 2>&1
+"$PKG" add hello --range '^0.1.0' >>"$OUT/extra.log" 2>&1
+"$PKG" install >>"$OUT/extra.log" 2>&1
+cp Ouro.lock "$OUT/extra-before.lock"
+cp _ouro_pkgs/hello/body.txt "$OUT/extra-before-body.txt"
+mv "$EXTRA_REG/hello/a/notes.txt" "$OUT/extra-nested-note.txt"
+mv "$EXTRA_REG/hello/a-notes.txt" "$OUT/extra-sibling-note.txt"
+printf 'new body\n' >"$EXTRA_REG/hello/body.txt"
+if status "$PKG" update; then
+	bad update-extra-vendor-file "expected nonzero"
+elif grep -Fq 'extra vendored file: _ouro_pkgs/hello/a-notes.txt. Move it to a backup outside _ouro_pkgs and retry.' "$OUT/last.err" &&
+	! grep -Fq '_ouro_pkgs/hello/a/notes.txt' "$OUT/last.err" &&
+	cmp -s Ouro.lock "$OUT/extra-before.lock" &&
+	cmp -s _ouro_pkgs/hello/body.txt "$OUT/extra-before-body.txt" &&
+	cmp -s _ouro_pkgs/hello/a/notes.txt "$OUT/extra-nested-note.txt" &&
+	cmp -s _ouro_pkgs/hello/a-notes.txt "$OUT/extra-sibling-note.txt"; then
+	ok update-extra-vendor-file
+else
+	bad update-extra-vendor-file "wrong diagnostic or vendored files changed"
+	cat "$OUT/last.err" >&2
+fi
+
 # Package names are path segments, not paths. Reject traversal at both project
 # initialization and dependency mutation before a manifest or vendor path can
 # be created.

@@ -532,77 +532,73 @@ def source_multiline_without_final_break (reversed : List Nat) : List Nat :=
       end
   end;
 
--- The closing line's exact ASCII space/tab prefix is removed from every
--- nonempty content line. Interior line endings and all other bytes survive.
+private def source_multiline_open (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
+  if source_is_multiline_start src then
+    match source_drop_prefix source_multiline_prefix src with
+    | Nil => Nothing (Pair Nat (List Nat))
+    | Cons byte rest =>
+        if eq_nat byte source_ch_lf then Just(Pair Nat (List Nat), MkPair Nat (List Nat) 4 rest)
+        else if andb(eq_nat byte source_ch_cr, source_starts ([source_ch_lf] : List Nat) rest) then
+          Just(Pair Nat (List Nat), MkPair Nat (List Nat) 5 (source_drop_prefix ([source_ch_lf] : List Nat) rest))
+        else Nothing (Pair Nat (List Nat))
+    end
+  else Nothing (Pair Nat (List Nat));
+
+-- Byte extents include the delimiters, indentation, and final line break.
+-- Retain the original body alongside the dedented value for that projection.
+private def source_multiline_with (A : Type)
+    (emit : List Nat -> List Nat -> Nat -> List Nat -> A)
+    (bounded : Bool) (fuel : Nat) (src : List Nat) : Maybe A :=
+  let fits (width : Nat) (remaining : Nat) : Bool :=
+    if bounded then leb_nat width remaining else True in
+  match source_multiline_open src with
+  | Nothing => Nothing A
+  | Just opened => match opened with | MkPair opening body =>
+      if fits opening fuel then
+        (fix scan (xs : List Nat) (left : Nat) (reversed : List Nat) (at_line_start : Bool) : Maybe A :=
+          let close : Maybe (Pair (List Nat) (List Nat)) :=
+            if at_line_start then source_multiline_close xs else Nothing (Pair (List Nat) (List Nat)) in
+          match close with
+          | Just candidate => match candidate with | MkPair indent tail =>
+              let width : Nat := add (length Nat indent) 3 in
+              if fits width left then
+                match source_multiline_strip indent (reverse Nat (source_multiline_without_final_break reversed)) with
+                | Nothing => Nothing A
+                | Just content => Just A (emit content tail (add opening width) reversed)
+                end
+              else Nothing A
+            end
+          | Nothing => match left with
+              | Z => if bounded then Nothing A else match xs with
+                | Nil => Nothing A
+                | Cons byte rest => scan rest Z (Cons Nat byte reversed) (eq_nat byte source_ch_lf)
+                end
+              | S next => match xs with
+                | Nil => Nothing A
+                | Cons byte rest => scan rest next (Cons Nat byte reversed) (eq_nat byte source_ch_lf)
+                end
+              end
+          end) body (sub fuel opening) (Nil Nat) True
+      else Nothing A
+    end
+  end;
+
+private def source_multiline_value (content : List Nat) (tail : List Nat)
+    (_delimiters : Nat) (_body : List Nat) : Pair (List Nat) (List Nat) :=
+  MkPair (List Nat) (List Nat) content tail;
+
 def source_take_multiline_bounded (fuel : Nat) (src : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
-  match source_is_multiline_start src with
-  | False => Nothing (Pair (List Nat) (List Nat))
-  | True =>
-      let after_open : List Nat := source_drop_prefix source_multiline_prefix src in
-      let initial : Maybe (Pair Nat (List Nat)) :=
-        match after_open with
-        | Nil => Nothing (Pair Nat (List Nat))
-        | Cons c rest =>
-            match eq_nat c source_ch_lf with
-            | True => Just (Pair Nat (List Nat))
-                (MkPair Nat (List Nat) 4 rest)
-            | False => match andb(eq_nat c source_ch_cr,
-                source_starts ([source_ch_lf] : List Nat) rest) with
-              | True => Just (Pair Nat (List Nat))
-                  (MkPair Nat (List Nat) 5
-                    (source_drop_prefix ([source_ch_lf] : List Nat) rest))
-              | False => Nothing (Pair Nat (List Nat))
-              end
-            end
-        end in
-      match initial with
-      | Nothing => Nothing (Pair (List Nat) (List Nat))
-      | Just opened => match opened with
-        | MkPair used body_start =>
-            match leb_nat used fuel with
-            | False => Nothing (Pair (List Nat) (List Nat))
-            | True =>
-                (fix scan (remaining : Nat) (xs : List Nat)
-                    (reversed : List Nat) (at_line_start : Bool)
-                    : Maybe (Pair (List Nat) (List Nat)) :=
-                  let close : Maybe (Pair (List Nat) (List Nat)) :=
-                    match at_line_start with
-                    | True => source_multiline_close xs
-                    | False => Nothing (Pair (List Nat) (List Nat))
-                    end in
-                  match close with
-                  | Just candidate => match candidate with
-                    | MkPair indent tail =>
-                        match leb_nat (add (length Nat indent) 3) remaining with
-                        | False => Nothing (Pair (List Nat) (List Nat))
-                        | True =>
-                            match source_multiline_strip indent
-                                (reverse Nat
-                                  (source_multiline_without_final_break reversed)) with
-                            | Nothing => Nothing (Pair (List Nat) (List Nat))
-                            | Just content => Just (Pair (List Nat) (List Nat))
-                                (MkPair (List Nat) (List Nat) content tail)
-                            end
-                        end
-                    end
-                  | Nothing => match remaining with
-                    | Z => Nothing (Pair (List Nat) (List Nat))
-                    | S left => match xs with
-                      | Nil => Nothing (Pair (List Nat) (List Nat))
-                      | Cons c rest => scan left rest (Cons Nat c reversed)
-                          (eq_nat c source_ch_lf)
-                      end
-                    end
-                  end) (sub fuel used) body_start (Nil Nat) True
-            end
-        end
-      end
-  end;
+  source_multiline_with (Pair (List Nat) (List Nat)) source_multiline_value True fuel src;
 
 def source_take_multiline (src : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
-  source_take_multiline_bounded (length Nat src) src;
+  source_multiline_with (Pair (List Nat) (List Nat)) source_multiline_value False Z src;
+
+private def source_multiline_extent (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
+  source_multiline_with (Pair Nat (List Nat))
+    (fun (_content : List Nat) (tail : List Nat) (delimiters : Nat) (body : List Nat) =>
+      MkPair Nat (List Nat) (add delimiters (length Nat body)) tail) False Z src;
 
 -- Keep comment bytes and physical line breaks, but hide literal bytes before
 -- line-based policy scans. Each output byte keeps its source offset.
@@ -689,12 +685,11 @@ def source_mask_literals (src : List Nat) : List Nat :=
                       | True => scan remaining rest byte Z False True False
                           (Cons Nat byte acc)
                       | False => match source_is_multiline_start xs with
-                        | True => match source_take_multiline xs with
+                        | True => match source_multiline_extent xs with
                           | Nothing => SourceMaskDone (source_mask_reversed acc xs)
                           | Just parsed => match parsed with
-                            | MkPair _ tail =>
-                                let consumed : List Nat := take Nat
-                                  (sub (length Nat xs) (length Nat tail)) xs in
+                            | MkPair width tail =>
+                                let consumed : List Nat := take Nat width xs in
                                 scan remaining tail source_ch_double_quote
                                   Z False False False
                                   (source_mask_reversed acc consumed)
@@ -764,12 +759,13 @@ def source_skip_quote_pos : List Nat -> Nat -> Nat -> Pair (List Nat) Nat :=
     match andb(eq_nat quote source_ch_double_quote,
       source_starts ([source_ch_double_quote, source_ch_double_quote] : List Nat) xs) with
     | True =>
-        match source_take_multiline (Cons Nat source_ch_double_quote xs) with
+        match source_multiline_extent (Cons Nat source_ch_double_quote xs) with
         | Nothing => MkPair (List Nat) Nat (Nil Nat)
             (add pos (length Nat xs))
         | Just parsed => match parsed with
-          | MkPair _ tail => MkPair (List Nat) Nat tail
-              (add pos (sub (length Nat xs) (length Nat tail)))
+          | MkPair width tail =>
+              -- The caller has already counted the first quote.
+              MkPair (List Nat) Nat tail (add pos (sub width 1))
           end
         end
     | False =>
@@ -984,14 +980,13 @@ def source_copy_literal_at (previous_ident : Bool) (acc : List Nat) (src : List 
     : Maybe (Pair (List Nat) (List Nat)) :=
   match source_is_multiline_start src with
   | True =>
-      match source_take_multiline src with
+      match source_multiline_extent src with
       | Nothing => Just (Pair (List Nat) (List Nat))
           (MkPair (List Nat) (List Nat)
             (source_emit_reversed acc src) (Nil Nat))
       | Just parsed => match parsed with
-        | MkPair _ tail =>
-            let consumed : List Nat := take Nat
-              (sub (length Nat src) (length Nat tail)) src in
+        | MkPair width tail =>
+            let consumed : List Nat := take Nat width src in
             Just (Pair (List Nat) (List Nat))
               (MkPair (List Nat) (List Nat)
                 (source_emit_reversed acc consumed) tail)

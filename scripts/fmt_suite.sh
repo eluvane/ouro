@@ -67,6 +67,29 @@ argument_refusal worker-write --selftest-worker=clean --write
 argument_refusal mixed-workers --selftest-worker=clean --selftest-plan
 argument_refusal orphan-tree-flag --tree-failed "$OUT/arguments.ouro"
 argument_refusal orphan-probe-flag --selftest-probe-failure "$OUT/arguments.ouro"
+
+checker_dir="$OUT/formatter-checker"
+mkdir -p "$checker_dir"
+missing_import="$checker_dir/compiler rejected source.ouro"
+printf '%s\n' 'import "absent.ouro";' 'axiom Value : Type;  ' >"$checker_dir/missing.original"
+cp "$checker_dir/missing.original" "$missing_import"
+set +e
+"$FMT" --write "$missing_import" >"$checker_dir/missing.out" 2>"$checker_dir/missing.err"
+missing_status=$?
+set -e
+test "$missing_status" -eq 1
+test ! -s "$checker_dir/missing.out"
+grep -F 'collect_units: missing' "$checker_dir/missing.err" >/dev/null
+cmp "$checker_dir/missing.original" "$missing_import"
+
+rejected_snippet="$checker_dir/snippet.ouro"
+printf '%s\n' 'def snippet : Type :=unbound_value;' >"$rejected_snippet"
+printf '%s\n' 'def snippet : Type := unbound_value;' >"$checker_dir/snippet.expected"
+"$FMT" --write "$rejected_snippet" >"$checker_dir/snippet.out" 2>"$checker_dir/snippet.err"
+grep -F 'formatted ' "$checker_dir/snippet.out" >/dev/null
+test ! -s "$checker_dir/snippet.err"
+cmp "$checker_dir/snippet.expected" "$rejected_snippet"
+
 SOURCE_WRITE="$OUT/quality-source-write"
 if ! OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tests/quality_source_write_driver.ouro "$SOURCE_WRITE" >"$OUT/source-write.build" 2>&1; then
 	echo "FMT_SUITE: FAIL source transaction driver build" >&2

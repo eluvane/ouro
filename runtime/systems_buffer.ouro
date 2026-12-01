@@ -256,6 +256,16 @@ private def systems_run_access (reservation : SysReservation) (access : SystemsB
       end
     end;
 
+-- Each checked identity names at most one live reservation.
+private def systems_remove_reservation (identity : Nat) : List SysReservation -> List SysReservation :=
+    fix remove (live : List SysReservation) : List SysReservation :=
+      match live with
+      | Nil => []
+      | Cons reservation rest =>
+          if eq_nat identity (SysReservation_identity reservation) then rest
+          else Cons SysReservation reservation (remove rest)
+      end;
+
 private def systems_run_step (one : U8) (pending : List SystemsInstruction) (live : List SysReservation)
     (reversed : List SystemsBufferScalar) (instruction : SystemsInstruction) : Runtime SysExecution :=
     let locate (identity : Nat) : Maybe SysReservation :=
@@ -271,10 +281,8 @@ private def systems_run_step (one : U8) (pending : List SystemsInstruction) (liv
       | Just reservation => runtime_bind Bool SysExecution (buffer_release_pages (SysReservation_base reservation) one)
           (fun (released : Bool) => match released with
             | False => runtime_pure SysExecution (SysReleaseStopped identity)
-            | True =>
-                let remaining : List SysReservation := filter SysReservation
-                  (fun (candidate : SysReservation) => neb_nat identity (SysReservation_identity candidate)) live in
-                runtime_pure SysExecution (SysRunning pending remaining reversed)
+            | True => runtime_pure SysExecution
+                (SysRunning pending (systems_remove_reservation identity live) reversed)
             end)
       end
     | SysFail reason => systems_run_failed (SystemsRaised reason) live

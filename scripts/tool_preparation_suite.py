@@ -1511,6 +1511,101 @@ class BatchContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native.build_requests(self.args)
 
+    def test_report_rejects_ouro_paths_and_nonreports_before_writing(self):
+        entry = self.root / "a.ouro"
+        dependency = self.root / "dependency.ouro"
+        data = self.root / "dependency.data"
+        alias = self.root / "alias.json"
+        other = self.root / "other.json"
+        entry.write_text('import "dependency.ouro", "dependency.data";\n', encoding="utf-8")
+        dependency.write_bytes(b"def value : Nat := 1;\n")
+        data.write_bytes(b"def another : Nat := 2;\n")
+        alias.write_bytes(dependency.read_bytes())
+        other.write_text('{"status":"PASS","pass":true}', encoding="utf-8")
+        original = {path: path.read_bytes() for path in self.root.iterdir()}
+        commands = ["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"), "--check"]
+        resolve = Path.resolve
+        source = "batch report path has an .ouro suffix"
+        occupied = "batch report path is occupied by a non-report file"
+        cases = [(dependency, {}, source), (data, {}, occupied), (alias, {alias: dependency}, source),
+                 (alias, {dependency: alias}, occupied), (other, {}, occupied),
+                 (self.root / "absent.OURO", {}, source)]
+        if os.name == "nt":
+            cases.append((dependency.with_name("DEPENDENCY.OURO"), {}, source))
+        for report, links, diagnostic in cases:
+            def resolve_alias(path, *, links=links, **options):
+                return resolve(links.get(path, path), **options)
+
+            with (self.subTest(report=report, links=links), patch.object(native, "ROOT", self.root),
+                  patch.object(Path, "resolve", resolve_alias),
+                  patch.object(native, "configure_native_stack") as configure,
+                  patch.object(native, "build_tool", return_value={"current": True}) as build,
+                  redirect_stderr(io.StringIO()) as stderr):
+                with self.assertRaises(SystemExit) as error:
+                    native.main([*commands, "--batch-report", str(report)])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(diagnostic, stderr.getvalue())
+                configure.assert_not_called()
+                build.assert_not_called()
+                self.assertEqual({path: path.read_bytes() for path in self.root.iterdir()}, original)
+
+    def test_report_failure_does_not_write_an_input_created_during_the_check(self):
+        entry, report = self.root / "a.ouro", self.root / "dependency.data"
+        entry.write_text('import "dependency.data";\n', encoding="utf-8")
+        data = b"def value : Nat := 1;\n"
+
+        def fail(*_args, **_options):
+            self.assertFalse(report.exists())
+            report.write_bytes(data)
+            raise RuntimeError("fixture check failed")
+
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=fail), redirect_stderr(io.StringIO()) as stderr):
+            code = native.main(["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                                "--check", "--batch-report", str(report)])
+        self.assertEqual(code, 1)
+        self.assertEqual(report.read_bytes(), data)
+        self.assertEqual(set(self.root.iterdir()), {entry, report})
+        self.assertIn("fixture check failed", stderr.getvalue())
+        self.assertIn("batch report path is occupied by a non-report file", stderr.getvalue())
+
+    def test_new_report_does_not_create_a_missing_import(self):
+        entry, report = self.root / "a.ouro", self.root / "dependency.data"
+        entry.write_text('import "dependency.data";\n', encoding="utf-8")
+
+        def check(request, *, parse_bytes):
+            frontend.collect_units_many([request.entry], source_root=self.root, parse_bytes=parse_bytes)
+            return {"current": True}
+
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=check),
+              self.assertRaisesRegex(SystemExit, "missing dependency.data")):
+            native.main(["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                         "--check", "--batch-report", str(report)])
+        self.assertEqual(set(self.root.iterdir()), {entry})
+
+    def test_missing_import_invalidates_an_existing_pass_report(self):
+        entry, report = self.root / "a.ouro", self.root / "report.data"
+        entry.write_text("def value : Nat := 1;\n", encoding="utf-8")
+
+        def check(request, *, parse_bytes):
+            frontend.collect_units_many([request.entry], source_root=self.root, parse_bytes=parse_bytes)
+            return {"current": True}
+
+        command = ["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                   "--check", "--batch-report", str(report)]
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=check)):
+            self.assertEqual(native.main(command), 0)
+            self.assertTrue(json.loads(report.read_text(encoding="utf-8"))["pass"])
+            entry.write_text('import "missing.ouro";\n', encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "missing missing.ouro"):
+                native.main(command)
+        previous = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual((previous["status"], previous["pass"]), ("FAIL", False))
+        self.assertEqual(previous["error"], "FRONTEND_REGEN: FAIL missing missing.ouro")
+        self.assertEqual(set(self.root.iterdir()), {entry, report})
+
     def test_mixed_or_incomplete_cli_rejected(self):
         with self.assertRaises(ValueError):
             native.build_requests(self.args)
@@ -1543,13 +1638,17 @@ class BatchContracts(unittest.TestCase):
                     self.assertIn(error, stderr.getvalue())
             configure.assert_not_called()
 
-    def call_main(self, results, check=False):
+    def call_main(self, results, check=False, *, previous_report=True):
         report = self.root / "report.json"
-        report.write_text('{"status":"PASS","pass":true}', encoding="utf-8")
+        if previous_report:
+            native.write_json_atomic(report, {
+                "kind": native.BATCH_REPORT_KIND, "status": "PASS", "pass": True, "check_only": check,
+                "requested": 1, "completed": 1, "elapsed_s": 0.0, "tools": [{}], "error": None,
+            })
         observed = []
         def operation(_args, *, parse_bytes):
             self.assertTrue(callable(parse_bytes))
-            observed.append(json.loads(report.read_text(encoding="utf-8"))["status"])
+            observed.append(json.loads(report.read_text(encoding="utf-8"))["status"] if report.exists() else None)
             value = results[len(observed) - 1]
             if isinstance(value, Exception):
                 raise value
@@ -1565,6 +1664,32 @@ class BatchContracts(unittest.TestCase):
                 redirect_stderr(io.StringIO()):
             code = native.main(argv)
         return code, json.loads(report.read_text(encoding="utf-8")), observed, build.call_count
+
+    def test_fresh_batch_report_uses_only_the_actual_check_inputs(self):
+        entry, report = self.root / "a.ouro", self.root / "report.data"
+        entry.write_text("def value : Nat := 1;\n", encoding="utf-8")
+        started = []
+
+        def check(request, *, parse_bytes):
+            started.append(json.loads(report.read_text())["status"] if report.exists() else None)
+            frontend.collect_units_many([request.entry], source_root=self.root, parse_bytes=parse_bytes)
+            return {"current": True}
+
+        command = ["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                   "--check", "--batch-report", str(report)]
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=check),
+              patch.object(frontend, "import_targets", wraps=frontend.import_targets) as reads,
+              patch.object(native, "read_json_object_or_none", wraps=native.read_json_object_or_none) as report_reads):
+            self.assertEqual(native.main(command), 0)
+            self.assertEqual(reads.call_count, 1)
+            report_reads.assert_not_called()
+            self.assertEqual(json.loads(report.read_text())["status"], "PASS")
+            self.assertEqual(native.main(command), 0)
+            self.assertEqual(reads.call_count, 2)
+            self.assertEqual(report_reads.call_args_list, [call(report.resolve()), call(report.resolve())])
+            self.assertEqual(json.loads(report.read_text())["status"], "PASS")
+        self.assertEqual(started, [None, "RUNNING"])
 
     def test_batch_success_reports_each_tool(self):
         code, report, observed, count = self.call_main([{"cache": "installed-hit"}, {"cache": "hit"}])
@@ -1582,6 +1707,11 @@ class BatchContracts(unittest.TestCase):
         self.assertEqual(report["completed"], 0)
         self.assertEqual(observed, ["RUNNING"])
         self.assertEqual(count, 1)
+
+    def test_fresh_batch_reports_failure_when_the_path_is_safe(self):
+        code, report, observed, count = self.call_main([RuntimeError("failed"), {}], previous_report=False)
+        self.assertEqual((code, report["status"], report["error"], count), (1, "FAIL", "failed", 1))
+        self.assertEqual(observed, [None])
 
     def test_check_batch_evaluates_all_and_reports_stale(self):
         code, report, observed, count = self.call_main([{"current": False}, {"current": True}], check=True)

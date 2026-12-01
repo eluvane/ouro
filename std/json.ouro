@@ -415,6 +415,19 @@ def json_consume_digits (s : String) (start : Nat) : Nat :=
         end
       end) (sub (prim_string_length s) start) start;
 
+private def json_finish_number (s : String) (start : Nat) (after_mantissa : Nat)
+    (marker : Nat) : ParseR :=
+    if orb(eqNat marker 69, eqNat marker 101) then
+      let exponent_start : Nat := add 1 after_mantissa in
+      let sign : Nat := json_ch_at s exponent_start in
+      let digits_start : Nat :=
+        if orb(eqNat sign ch_plus, eqNat sign ch_minus) then add 1 exponent_start
+        else exponent_start in
+      let after_exponent : Nat := json_consume_digits s digits_start in
+      if eqNat after_exponent digits_start then PErr digits_start
+      else POk(JNum (prim_string_slice s start (sub after_exponent start)), after_exponent)
+    else POk(JNum (prim_string_slice s start (sub after_mantissa start)), after_mantissa);
+
 def parse_num (s : String) (i : Nat) : ParseR :=
     let after_sign : Nat :=
       match eqNat(json_ch_at s i, 45) with
@@ -435,15 +448,13 @@ def parse_num (s : String) (i : Nat) : ParseR :=
       | True => PErr after_int
       | False =>
         match eqNat delimiter 46 with
-        | False =>
-          POk(JNum (prim_string_slice s i (sub after_int i)), after_int)
+        | False => json_finish_number s i after_int delimiter
         | True =>
           let frac_start : Nat := S after_int in
           let after_frac : Nat := json_consume_digits s frac_start in
           match eqNat after_frac frac_start with
           | True => PErr frac_start
-          | False =>
-            POk(JNum (prim_string_slice s i (sub after_frac i)), after_frac)
+          | False => json_finish_number s i after_frac (json_ch_at s after_frac)
           end
         end
       end

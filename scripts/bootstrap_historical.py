@@ -106,7 +106,12 @@ def verified_origin(receipt, original, report, snapshot, key, key_for) -> tuple:
 def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha256: str | None = None) -> dict | None:
     if expected_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", expected_sha256):
         return None
-    if packet.is_symlink() or packet.parent.is_symlink() or not packet.is_file() or (work / "out").exists():
+    try:
+        if packet.is_symlink() or packet.parent.is_symlink() or not packet.is_file():
+            return None
+    except OSError:
+        return None
+    if (work / "out").exists():
         return None
     try:
         with ExitStack() as stack:

@@ -42,6 +42,19 @@ private def sys_native_error (byte : SystemsBufferScalar) (word : SystemsBufferS
           (singleton SysOp (SysWithLoan SysExclusive 2 3 [SysAccessBuffer 3 (SysStore 0 word), SysRaise 71]))
       ]);
 
+private def sys_native_release_older (byte : SystemsBufferScalar) : Runtime Bool :=
+    let operations : List SysOp := singleton SysOp (SysWithBuffer 0 SystemsBufferU8 1
+      (singleton SysOp (SysWithBuffer 1 SystemsBufferU8 1
+        [SysAccessBuffer 1 (SysStore 0 byte), SysDrop 0, SysAccessBuffer 1 (SysLoad 0)]))) in
+    match systems_check operations with
+    | Left _ => runtime_pure Bool False
+    | Right program => runtime_bind SystemsResult Bool (systems_run_windows program) (fun (result : SystemsResult) =>
+        runtime_pure Bool (match result with
+          | Left _ => False
+          | Right observed => list_eq SystemsBufferScalar sys_native_scalar_equal [byte] observed
+          end))
+    end;
+
 private def sys_native_step (success : Runtime SystemsResult) (raised : Runtime SystemsResult)
     (expected : List SystemsBufferScalar) (state : SysNativeProbe) : Runtime SysNativeProbe :=
     match state with
@@ -105,7 +118,10 @@ private def sys_native_probe (fallback : U32) : Runtime U32 :=
         | Just word_one =>
             let word : U32 := source_twenty_one fallback in
             let maximum : U32 := u32_sub fallback word_one in
-            sys_native_run fallback one (SystemsBufferByte byte) (SystemsBufferWord word) (SystemsBufferWord maximum)
+            let scalar : SystemsBufferScalar := SystemsBufferByte byte in
+            runtime_bind Bool U32 (sys_native_release_older scalar) (fun (released : Bool) =>
+              if released then sys_native_run fallback one scalar (SystemsBufferWord word) (SystemsBufferWord maximum)
+              else sys_native_status fallback 19)
         end
       end
     end;

@@ -380,26 +380,26 @@ def take_byte_string : Nat -> List Nat -> List Nat -> StrLex :=
       end
     end;
 
+-- Append new step results to preserve existing constructor tags.
 inductive Step : Type :=
   | StepTok : Token -> List Nat -> InternState -> Step
   | StepEof : InternState -> Step
-  | LexStepErr : InternState -> Step;
-
--- Lexing never turns an invalid or over-budget suffix into an ordinary EOF.
--- The three constructors intentionally keep malformed input and exhaustion
--- distinct for every caller that decides whether source is accepted.
+  | LexStepErr : InternState -> Step
+  | StepExhausted : InternState -> Step;
 
 -- Internal token traversal is shared by list and derived-index states.
 inductive LexerStep (State : Type) : Type :=
   | LexerToken : Token -> List Nat -> State -> LexerStep State
   | LexerEnd : State -> LexerStep State
-  | LexerMalformed : State -> LexerStep State;
+  | LexerMalformed : State -> LexerStep State
+  | LexerExhausted : State -> LexerStep State;
 
 def lexer_step_plain (step : LexerStep InternState) : Step :=
   match step with
   | LexerToken token tail state => StepTok token tail state
   | LexerEnd state => StepEof state
   | LexerMalformed state => LexStepErr state
+  | LexerExhausted state => StepExhausted state
   end;
 
 def lexer_tok_simple1 (State : Type) (c : Nat) (rest : List Nat) (st : State) : Maybe (LexerStep State) :=
@@ -467,9 +467,11 @@ def lexer_tok_hole (State : Type)
             | True =>
                 match take_ident(fuel', Cons Nat c2 rest2, Nil Nat) with
                 | MkPair name src' =>
-                    match intern_ident_fn st name with
-                    | MkPair id st' => LexerToken State (THole (Just Nat id)) src' st'
-                    end
+                    if source_word_end src' then
+                        match intern_ident_fn st name with
+                        | MkPair id st' => LexerToken State (THole (Just Nat id)) src' st'
+                        end
+                    else LexerExhausted State st
                 end
             end
         end
@@ -579,17 +581,19 @@ def lexer_tok_nat_or_ident (State : Type)
         | True =>
             match take_ident(fuel', Cons Nat c rest, Nil Nat) with
             | MkPair name src' =>
-                match classify_ident name with
-                | Just tok => LexerToken State tok src' st
-                | Nothing =>
-                    match try_type_token name with
+                if source_word_end src' then
+                    match classify_ident name with
                     | Just tok => LexerToken State tok src' st
                     | Nothing =>
-                        match intern_ident_fn st name with
-                        | MkPair id st' => LexerToken State (TIdent id) src' st'
+                        match try_type_token name with
+                        | Just tok => LexerToken State tok src' st
+                        | Nothing =>
+                            match intern_ident_fn st name with
+                            | MkPair id st' => LexerToken State (TIdent id) src' st'
+                            end
                         end
                     end
-                end
+                else LexerExhausted State st
             end
         end
     end;
@@ -599,19 +603,24 @@ def lexer_tok_import_ident (State : Type)
     (st : State) : LexerStep State :=
   match take_import_ident(fuel', Cons Nat c rest, Nil Nat) with
   | MkPair name src' =>
-      match source_bytes_equal name kw_chars_open with
-      | True => LexerToken State (TKeyword kwOpen) src' st
-      | False => match classify_ident name with
-      | Just tok => LexerToken State tok src' st
-      | Nothing =>
-          match try_type_token name with
+      let continuation : Bool := match src' with
+        | Nil => False
+        | Cons next _ =>
+            if source_is_ident_char next then True else eqNat next ch_at
+        end in
+      if continuation then LexerExhausted State st
+      else if source_bytes_equal name kw_chars_open then
+          LexerToken State (TKeyword kwOpen) src' st
+      else match classify_ident name with
           | Just tok => LexerToken State tok src' st
           | Nothing =>
-              match intern_ident_fn st name with
-              | MkPair id st' => LexerToken State (TIdent id) src' st'
+              match try_type_token name with
+              | Just tok => LexerToken State tok src' st
+              | Nothing =>
+                  match intern_ident_fn st name with
+                  | MkPair id st' => LexerToken State (TIdent id) src' st'
+                  end
               end
-          end
-      end
       end
   end;
 
@@ -775,6 +784,7 @@ def lex_go_with
         | StepEof st' =>
             LexOk(reverse_lin(Token, Cons Token TEof acc), st')
         | LexStepErr st' => LexMalformed st'
+        | StepExhausted st' => LexExhausted st'
         | StepTok tok src' st' =>
             lex_go fuel' src' st' (Cons Token tok acc)
         end
@@ -800,6 +810,7 @@ def lex_go_carried_with
     | S remaining => match step_token remaining tail indexed with
       | LexerEnd final => IndexedLexOk (reverse_lin Token (Cons Token TEof tokens)) final
       | LexerMalformed final => IndexedLexMalformed final
+      | LexerExhausted final => IndexedLexExhausted final
       | LexerToken token after final => go remaining after final (Cons Token token tokens)
       end
     end;

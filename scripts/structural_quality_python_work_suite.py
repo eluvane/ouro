@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import structural_quality as structural
 from bootstrap_compiler import HELPERS
+from redundant_work_fix import _candidate
 from structural_quality_python_work import PYTHON_WORK_RULES, _bound_names, python_redundant_work
 from syntax_quality_fix import NativeLiteralFacts, validate_literal_report
 
@@ -23,12 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _execute_literal_fixture(source, namespace):
     tree = ast.parse(source)
-    literal_nodes = (ast.Module, ast.Assign, ast.Name, ast.Store, ast.BinOp, ast.Add, ast.List, ast.Load, ast.Constant)
+    literal_nodes = (ast.Module, ast.Assign, ast.Name, ast.Store, ast.BinOp, ast.Add, ast.List, ast.Load,
+                     ast.Constant, ast.JoinedStr, ast.FormattedValue)
     if any(
         not isinstance(node, literal_nodes) or (isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Store))
         for node in ast.walk(tree)
     ):
-        raise AssertionError("expected only literal assignments and concatenation")
+        raise AssertionError("expected only literal assignments, concatenation or formatting")
     exec(compile(tree, "literal-fixture", "exec"), namespace)  # noqa: S102 - Only the checked literal fixture runs.
 
 
@@ -110,6 +112,37 @@ class PythonWorkPrecision(unittest.TestCase):
         namespace = {"__builtins__": {}, "list": None, "len": None}
         _execute_literal_fixture(candidate, namespace)
         self.assertEqual(namespace["values"], [1, 2, 3])
+
+    def test_literal_rewrite_preserves_debug_fstring_text(self):
+        for source, expected in (
+            ('value = f"{[1] + [2]=}"\n', "[1] + [2]=[1, 2]"),
+            ("value = f\"{f'{[1] + [2]}'=}\"\n", "f'{[1] + [2]}'='[1, 2]'"),
+        ):
+            with self.subTest(source=source):
+                finding, = python_redundant_work("fixture.py", source)
+                candidate, selected, after, _ = _candidate("fixture.py", source, [finding])
+                self.assertEqual(candidate, source)
+                self.assertEqual(selected, [])
+                self.assertEqual(after, [finding])
+                self.assertEqual(finding["confidence"], "HIGH CONFIDENCE")
+                self.assertNotIn("safe_fix", finding)
+                namespace = {}
+                _execute_literal_fixture(candidate, namespace)
+                self.assertEqual(namespace["value"], expected)
+
+    def test_literal_rewrite_keeps_ordinary_fstring_interpolation(self):
+        source = 'value = f"result={[1] + [2]}"\n'
+        finding, = python_redundant_work("fixture.py", source)
+        candidate, selected, after, _ = _candidate("fixture.py", source, [finding])
+        self.assertEqual(candidate, 'value = f"result={[1, 2]}"\n')
+        self.assertEqual(selected, [finding])
+        self.assertEqual(after, [])
+        self.assertEqual(finding["confidence"], "PROVEN")
+        original, changed = {}, {}
+        _execute_literal_fixture(source, original)
+        _execute_literal_fixture(candidate, changed)
+        self.assertEqual(original["value"], "result=[1, 2]")
+        self.assertEqual(changed["value"], original["value"])
 
     def test_nonconstant_operands_and_effects_are_never_autofixed(self):
         for source in ("values = [read()] + [1]\n", "values = [*items] + [1]\n",

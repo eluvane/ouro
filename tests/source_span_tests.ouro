@@ -806,12 +806,49 @@ def ss_lowfuel_numeric : Bool :=
       else False
     else False;
 
-def ss_character_state (st : InternState) : Bool :=
+def ss_identifier_state (st : InternState) (expected : List (Pair (List Nat) Nat))
+    (expected_next : Nat) : Bool :=
   match st with
   | MkIntern ids next_id strings next_string =>
-      andb (andb(nullb (Pair (List Nat) Nat) ids, eqNat next_id 1))
+      andb (andb(source_bytes_equal (ss_interned ids []) (ss_interned expected []),
+          eqNat next_id expected_next))
         (andb(nullb (Pair (List Nat) Nat) strings, eqNat next_string 0))
   end;
+
+def ss_character_state (st : InternState) : Bool := ss_identifier_state st [] 1;
+
+def ss_word_budget (lex : Nat -> List Nat -> LexResult)
+    (spanned : Nat -> List Nat -> InternState -> LexSpanned)
+    (text : String) (name : String) (expected : Token) (short_fuels : List Nat) : Bool :=
+  let codes : List Nat := prim_string_to_char_codes text in
+  let spelling : List Nat := prim_string_to_char_codes name in
+  let exact_fuel : Nat := add (length Nat spelling) 2 in
+  let lexed : LexSpanned := spanned exact_fuel codes empty_intern in
+  let exhausted (result : LexResult) : Bool :=
+    if let LexExhausted state := result then ss_identifier_state state [] 1 else False in
+  let complete (result : LexResult) : Bool :=
+    if let LexOk tokens state := result then
+      andb (source_bytes_equal (ss_tokens tokens []) (ss_tokens [expected, TEof] []))
+        (ss_identifier_state state [MkPair (List Nat) Nat spelling 1] 2)
+    else False in
+  andb (all Nat (fun (fuel : Nat) => andb (exhausted (lex fuel codes))
+      (exhausted (lex_spanned_result (spanned fuel codes empty_intern)))) short_fuels)
+    (andb (complete (lex exact_fuel codes))
+      (andb (complete (lex_spanned_result lexed))
+        (match token_span_bytes (lex_spanned_tokens lexed) 0 1 with
+        | Nothing => False
+        | Just offsets => match offsets with
+          | MkPair first past => andb (eqNat first 0) (eqNat past (length Nat codes))
+          end
+        end)));
+
+def ss_word_error_state : Bool :=
+  let prefix : List (Pair (List Nat) Nat) := [MkPair (List Nat) Nat [97] 1] in
+  if let LexExhausted partial := (lex_all 5 (prim_string_to_char_codes "a abc") : LexResult) then
+    if let LexMalformed malformed := (lex_all 5 (prim_string_to_char_codes "a@b") : LexResult) then
+      andb (ss_identifier_state partial prefix 2) (ss_identifier_state malformed prefix 2)
+    else False
+  else False;
 
 def ss_character_token (codes : List Nat) (expected : Nat) : Bool :=
   let source : List Nat := append Nat ([32, 9] : List Nat)
@@ -1057,6 +1094,13 @@ def ss_laws_rest : List (Pair String Bool) :=
            lex_spanned_result (lex_spanned 64 source state)))
            (ss_seeded_lexer_order (fun (state : InternState) =>
              lex_spanned_result (lex_spanned_import 64 source state))))
+     , MkPair String Bool "tokens/identifier-complete-at-fuel-boundary"
+         (ss_word_budget lex_all lex_spanned "abc" "abc" (TIdent 1) [4])
+     , MkPair String Bool "tokens/qualified-identifier-complete-at-fuel-boundary"
+         (ss_word_budget lex_all_import lex_spanned_import "a@b" "a@b" (TIdent 1) [3, 4])
+     , MkPair String Bool "tokens/named-hole-complete-at-fuel-boundary"
+         (ss_word_budget lex_all lex_spanned "?abc" "abc" (THole (Just Nat 1)) [4])
+     , MkPair String Bool "tokens/word-errors-keep-completed-interns" ss_word_error_state
     , MkPair String Bool "tokens/range-token-tags"
         (list_eq Nat eq_nat
           (ss_tokens ([TDotDot, TDotDotEq] : List Token) ([] : List Nat))

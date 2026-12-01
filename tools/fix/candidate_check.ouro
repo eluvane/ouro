@@ -1,5 +1,5 @@
--- Frontend workers are short-lived and bounded. Only the exact successful
--- completion protocol permits publication; empty stdout is not success.
+-- Distinguish compiler rejection from worker failure before deciding whether
+-- a formatter may publish. The fixer requires compiler acceptance.
 -- POSIX C-host bounded capture returns OS 120; file mode keeps the original
 -- root identity and uses checked process execution without changing C runtime.
 import "../../std/processx.ouro",
@@ -37,50 +37,77 @@ def fx_check_reply (source : String) (output : String) : Bool :=
 def fx_check_posix_unsupported (error : ProcessCaptureError) : Bool :=
     if let ProcessCaptureOsError code := error then eq_nat code 120 else False
 
-def fx_check_result (path : String) (source : String) (result : ProcResult)
-    : Either FsError Unit :=
+private inductive FxCheckResult : Type :=
+  | FxCheckAccepted : FxCheckResult
+  | FxCheckRejected : FsError -> FxCheckResult
+  | FxCheckFailed : FsError -> FxCheckResult;
+
+private def fx_check_decimal (field : String) : Bool :=
+    andb(str_is_digits field, orb(str_eq field "0", notb (eq_nat (str_head field) ch_zero)));
+
+private def fx_check_rejection_reply (output : String) : Bool :=
+    let prefix : String := "fix check: compiler rejected source:" in
+    match str_strip_prefix output prefix with
+    | Nothing => False
+    | Just fields => match str_split_first (str_chomp fields) ":" with
+      | Nothing => False
+      | Just pair => let (MkPair code detail) := pair in
+          let line : String := str_cat4 prefix code ":" detail in
+          -- Host string splitting can stop at NUL.
+          andb (andb(fx_check_decimal code, fx_check_decimal detail))
+            (orb(str_eq output (str_concat line "\n"), str_eq output (str_concat line "\r\n")))
+      end
+    end;
+
+private def fx_check_compiler_rejected (result : ProcResult) : Bool :=
+    if andb(eq_nat (proc_code result) 1, str_null (proc_stdout result)) then
+      fx_check_rejection_reply (proc_stderr result)
+    else False;
+
+private def fx_check_result (path : String) (source : String) (result : ProcResult)
+    : FxCheckResult :=
     if
       andb (proc_ok result)
         (andb(str_null (proc_stderr result), fx_check_reply(source, proc_stdout result))) then
-      Right FsError Unit MkUnit
+      FxCheckAccepted
     else
-      Left FsError Unit (FsOperationFailed
+      let error : FsError := FsOperationFailed
         (str_cat4 "fix refused: compiler check exit=" (prim_string_of_nat (proc_code result))
-          "; " (proc_stderr result)) path);
+          "; " (proc_stderr result)) path in
+      if fx_check_compiler_rejected result then FxCheckRejected error else FxCheckFailed error;
 
-def fx_check_worker_file (binary : String) (path : String) (source : String)
-    : IO (Either FsError Unit) :=
+private def fx_check_worker_error (path : String) (operation : String) : IO FxCheckResult :=
+    io_pure FxCheckResult
+      (FxCheckFailed (FsOperationFailed (str_concat "fix refused: " operation) path));
+
+private def fx_check_worker_file (binary : String) (path : String) (source : String)
+    : IO FxCheckResult :=
     do let! scratch := prim_fs_temp_file_in (native_build_dirname path);
        (if prim_string_eq scratch "" then
-         fs_err Unit (FsOperationFailed
-           "fix refused: compiler check scratch unavailable" path)
+         fx_check_worker_error path "compiler check scratch unavailable"
        else
          match! fs_write_checked scratch source with
          | Left error =>
              do fs_remove scratch;
-                fs_err Unit (FsOperationFailed
-                  (str_concat("fix refused: ", fs_error_message error)) path)
+                fx_check_worker_error path (fs_error_message error)
          | Right _ =>
-             do let! ran := process_run_spec_checked
-                  (command_spec binary [path, "file", scratch]);
+             do let! ran := process_run_expected_codes
+                  (command_spec binary [path, "file", scratch]) [0, 1];
                 fs_remove scratch;
                 match ran with
-                | Left error => fs_err Unit (FsOperationFailed
-                    (str_concat("fix refused: ", process_error_message error)) path)
-                | Right result => io_pure (Either FsError Unit)
-                    (fx_check_result path source result)
+                | Left error => fx_check_worker_error path (process_error_message error)
+                | Right result => io_pure FxCheckResult (fx_check_result path source result)
                 end
          end)
 
-def fx_check_worker (binary : String) (path : String) (source : String) : IO (Either FsError Unit) :=
+private def fx_check_worker (binary : String) (path : String) (source : String) : IO FxCheckResult :=
     match! process_run_spec_captured_bounded_with_input fx_check_limits
       (command_spec binary [path, prim_string_of_nat (str_len source)]) source with
     | Left error => if fx_check_posix_unsupported error then
         fx_check_worker_file binary path source
       else
-        fs_err Unit (FsOperationFailed
-          (str_concat("fix refused: ", process_capture_error_message error)) path)
-    | Right captured_result => io_pure (Either FsError Unit)
+        fx_check_worker_error path (process_capture_error_message error)
+    | Right captured_result => io_pure FxCheckResult
         (fx_check_result path source (process_capture_proc_result captured_result))
     end
 
@@ -95,29 +122,31 @@ def fx_check_executable : IO (Either FsError String) :=
                | Left error => Left FsError String error
                | Right _ => Right FsError String binary end)
 
-def fx_check_compiler_rejected (error : FsError) : Bool :=
-    str_contains(fs_error_message error, "compiler rejected source")
-
-private def fx_check_candidate_with (allow_original_error : FsError -> Bool)
+private def fx_check_candidate_with (allow_original_rejection : Bool)
     (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
     match! fx_check_executable with
     | Left error => fs_err Unit (FsOperationFailed
         (str_concat("fix refused: compiler worker unavailable: ", fs_error_message error)) path)
     | Right binary =>
         match! fx_check_worker binary path original with
-        | Left error => if allow_original_error error then fs_ok Unit MkUnit
+        | FxCheckRejected error => if allow_original_rejection then fs_ok Unit MkUnit
           else fs_err Unit error
-        | Right _ => if str_eq original candidate then fs_ok Unit MkUnit
-          else fx_check_worker binary path candidate
+        | FxCheckFailed error => fs_err Unit error
+        | FxCheckAccepted => if str_eq original candidate then fs_ok Unit MkUnit
+          else match! fx_check_worker binary path candidate with
+            | FxCheckAccepted => fs_ok Unit MkUnit
+            | FxCheckRejected error => fs_err Unit error
+            | FxCheckFailed error => fs_err Unit error
+            end
         end
     end
 
 def fx_check_candidate (path : String) (original : String) (candidate : String) : IO (Either FsError Unit) :=
-    fx_check_candidate_with (fun (_error : FsError) => False) path original candidate
+    fx_check_candidate_with False path original candidate
 
 -- Formatter writes may target editor snippets that are not closed units.
 -- If the original already typechecks, the candidate must typecheck too.
 -- Worker, protocol, and IO failures still refuse the write.
 def fmt_check_candidate (path : String) (original : String) (candidate : String)
     : IO (Either FsError Unit) :=
-    fx_check_candidate_with fx_check_compiler_rejected path original candidate
+    fx_check_candidate_with True path original candidate

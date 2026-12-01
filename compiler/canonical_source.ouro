@@ -185,12 +185,18 @@ def cs_is_ident_start (byte : Nat) : Bool :=
 def cs_is_ident_char (byte : Nat) : Bool :=
   orb(cs_is_ident_start byte, orb(cs_is_digit byte, eqNat byte 39));
 
-def cs_needs_separator (previous : Token) (next_bytes : List Nat) : Bool :=
+-- A following quote can turn b or "" into a literal opener.
+private def cs_needs_separator_after (previous : Token) (previous_bytes : List Nat)
+    (next_bytes : List Nat) : Bool :=
   match cs_first next_bytes with
   | Nothing => False
   | Just first =>
       match previous with
-      | TIdent _ => cs_is_ident_char first
+      | TIdent _ =>
+          match eqNat first source_ch_double_quote with
+          | True => source_bytes_equal previous_bytes [98]
+          | False => cs_is_ident_char first
+          end
       | TKeyword _ => cs_is_ident_char first
       | TType _ => cs_is_ident_char first
       | TNat _ => orb(cs_is_digit first, cs_is_ident_start first)
@@ -211,7 +217,11 @@ def cs_needs_separator (previous : Token) (next_bytes : List Nat) : Bool :=
       | TLparen => False
       | TRparen => False
       | TSemi => False
-      | TString _ => False
+      | TString _ =>
+          match eqNat first source_ch_double_quote with
+          | True => source_bytes_equal previous_bytes [source_ch_double_quote, source_ch_double_quote]
+          | False => False
+          end
       | TByteString _ => False
       | TComma => False
       | TBraceL => False
@@ -227,6 +237,9 @@ def cs_needs_separator (previous : Token) (next_bytes : List Nat) : Bool :=
       | TCoalesce => False
       end
   end;
+
+def cs_needs_separator (previous : Token) (next_bytes : List Nat) : Bool :=
+  cs_needs_separator_after previous (Nil Nat) next_bytes;
 
 def cs_is_eof (token : Token) : Bool :=
   match token with
@@ -263,8 +276,8 @@ def canonical_bytes_from
     (idents : List (Pair (List Nat) Nat))
     (strings : List (Pair (List Nat) Nat))
     (unit : CanonicalSourceUnit) : CanonicalBytesResult :=
-  (fix go (tokens : List Token) (previous : Maybe Token) (acc : List Nat)
-      : CanonicalBytesResult :=
+  (fix go (tokens : List Token) (previous : Maybe Token) (previous_bytes : List Nat)
+      (acc : List Nat) : CanonicalBytesResult :=
     match tokens with
     | Nil => CanonicalBytesOk (reverse Nat acc)
     | Cons token rest =>
@@ -278,15 +291,15 @@ def canonical_bytes_from
                   match previous with
                   | Nothing => acc
                   | Just prev =>
-                      match cs_needs_separator prev bytes with
+                      match cs_needs_separator_after prev previous_bytes bytes with
                       | True => Cons Nat 32 acc
                       | False => acc
                       end
                   end in
-                go(rest, Just Token token, source_emit_reversed acc1 bytes)
+                go(rest, Just Token token, bytes, source_emit_reversed acc1 bytes)
             end
         end
-    end) (canonical_tokens unit) (Nothing Token) (Nil Nat);
+    end) (canonical_tokens unit) (Nothing Token) (Nil Nat) (Nil Nat);
 
 def canonical_semantic_hash_from
     (idents : List (Pair (List Nat) Nat))

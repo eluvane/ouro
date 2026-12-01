@@ -289,6 +289,49 @@ let_case application-tail \
 	'def keep (step : Nat -> Nat) (value : Nat) : Nat := let result := step in result value;' \
 	'def keep (step : Nat -> Nat) (value : Nat) : Nat := let result := step in result value;'
 
+# Removing the duplicate import moves the review finding from line 3 to line 2.
+review_dir="$OUT/review-location"
+review_source="$review_dir/source.ouro"
+mkdir -p "$review_dir"
+printf '%s\n' 'inductive Nat : Type := | Z : Nat | S : Nat -> Nat;' >"$review_dir/nat.ouro"
+review_import='import "nat.ouro";'
+review_body='def keep (value : Nat) : Nat := let unused := 7 in value;'
+printf '%s\n' "$review_import" "$review_import" "$review_body" >"$review_dir/original"
+printf '%s\n' "$review_import" "$review_body" >"$review_dir/expected"
+cp "$review_dir/original" "$review_source"
+
+"$FIX" "$review_source" >"$review_dir/preview.out" 2>"$review_dir/preview.err"
+tr -d '\r' <"$review_dir/preview.out" >"$review_dir/preview.lf"
+cmp "$review_dir/expected" "$review_dir/preview.lf"
+cmp "$review_dir/original" "$review_source"
+review_status=0
+"$FIX" --check "$review_source" >"$review_dir/check.out" 2>"$review_dir/check.err" || review_status=$?
+test "$review_status" -eq 1
+test ! -s "$review_dir/check.out"
+grep -F 'source.ouro:2: dup-import:' "$review_dir/check.err" >/dev/null
+cmp "$review_dir/original" "$review_source"
+"$FIX" --write "$review_source" >"$review_dir/write.out" 2>"$review_dir/write.err"
+cmp "$review_dir/expected" "$review_source"
+grep -F 'source.ouro:2: dup-import:' "$review_dir/write.out" >/dev/null
+for mode in preview check write; do
+	grep -F 'source.ouro (candidate):2: dead-let:' "$review_dir/$mode.err" >/dev/null
+	if grep -F 'source.ouro:2: dead-let:' "$review_dir/$mode.err" >/dev/null; then
+		echo "FIX_SUITE: FAIL $mode reported a candidate line as a source line" >&2
+		exit 1
+	fi
+done
+
+review_status=0
+"$FIX" --check "$review_source" >"$review_dir/recheck.out" 2>"$review_dir/recheck.err" || review_status=$?
+test "$review_status" -eq 1
+test ! -s "$review_dir/recheck.out"
+grep -F 'source.ouro:2: dead-let:' "$review_dir/recheck.err" >/dev/null
+if grep -F 'source.ouro (candidate):2: dead-let:' "$review_dir/recheck.err" >/dev/null; then
+	echo 'FIX_SUITE: FAIL recheck reported a source line as a candidate line' >&2
+	exit 1
+fi
+cmp "$review_dir/expected" "$review_source"
+
 # Comments belong to the source, not to a disposable initializer. Preserve
 # the rationale and evaluation; an unproved binder rename stays review-only.
 comment_source="$OUT/let-comment.ouro"

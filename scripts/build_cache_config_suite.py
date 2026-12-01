@@ -5898,6 +5898,66 @@ def test_memory_preparation_outputs(tmp: Path) -> None:
         assert any(Path(call.args[0][3]) == tmp / case.cmd[3] for call in prepare.call_args_list)
 
 
+def test_memory_case_requires_current_watch_report(tmp: Path) -> None:
+    import memory_budget_suite as memory
+    from memory_watch import REPORT_KIND
+
+    out = tmp / "memory-case-report"
+    out.mkdir()
+    case = memory.Case("measured", "measured", ["command"], "Measured case", expected_returncode=(0, 1))
+    budgets = {"budgets": {case.budget_id: {"peak_rss_kb": 128}}}
+    json_path = out / "measured.json"
+    md_path = out / "measured.md"
+    previous_report = {
+        "kind": REPORT_KIND,
+        "label": case.label,
+        "command": case.cmd,
+        "returncode": 0,
+        "elapsed_s": 0.1,
+        "peak_rss_kb": 64,
+        "budget_kb": 128,
+        "budget_status": "pass",
+        "measurement": {"terminated_for_budget": False},
+    }
+    json_path.write_text(json.dumps(previous_report), encoding="utf-8")
+    md_path.write_text("previous report", encoding="utf-8")
+
+    def measure(json_text: str | None, markdown: str | None = None) -> dict:
+        def watch(argv, **_kwargs):
+            if json_text is not None:
+                Path(argv[argv.index("--json") + 1]).write_text(json_text, encoding="utf-8")
+            if markdown is not None:
+                Path(argv[argv.index("--markdown") + 1]).write_text(markdown, encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 1)
+
+        with patch.object(memory.subprocess, "run", side_effect=watch):
+            return memory.run_case(case, out=out, budgets=budgets, sample_interval=0.05)
+
+    result = measure(None)
+    assert result["suite_status"] == "fail" and result["returncode"] == 1
+    assert "cannot read memory_watch report" in result["measurement"]["note"]
+    assert json_path.name in result["measurement"]["note"]
+    assert not json_path.exists() and not md_path.exists()
+
+    for contents, reason in (
+        ("{", "line 1"),
+        ("[]", "is not a JSON object"),
+        (json.dumps({**previous_report, "peak_rss_kb": "64"}), "has invalid fields"),
+    ):
+        result = measure(contents)
+        assert result["suite_status"] == "fail" and result["memory_budget_met"] is False
+        assert reason in result["measurement"]["note"]
+
+    current_report = {**previous_report, "returncode": 1, "budget_status": "fail"}
+    result = measure(json.dumps(current_report), "current report")
+    assert result["suite_status"] == "pass" and result["returncode"] == 1
+    assert md_path.read_text(encoding="utf-8") == "current report"
+
+    terminated_report = {**current_report, "measurement": {"terminated_for_budget": True}}
+    result = measure(json.dumps(terminated_report))
+    assert result["suite_status"] == "fail" and result["memory_budget_met"] is False
+
+
 def test_source_replace_report_protocol(tmp: Path) -> None:
     from types import SimpleNamespace
 
@@ -6163,6 +6223,7 @@ def main() -> int:
         test_c_compile_priority_preserves_link_order(tmp)
         test_memory_preparation_failure(tmp)
         test_memory_preparation_outputs(tmp)
+        test_memory_case_requires_current_watch_report(tmp)
         test_collect_build_protocol(tmp)
         test_collected_unit_arguments(tmp)
         test_build_tool_caller_paths(tmp)

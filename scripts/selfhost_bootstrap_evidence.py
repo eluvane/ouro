@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import platform
 import re
@@ -28,7 +29,8 @@ SCHEMA_VERSION = 1
 REPORT_KIND = "ouro.selfhost-bootstrap-evidence.v1"
 DEFAULT_OUT = Path("_build/bootstrap/evidence.json")
 DEFAULT_WORK_DIR = Path("_build/bootstrap")
-DEFAULT_STAGE_LOOP_RESULT = Path("_build/stage_loop/result.json")
+STAGE_LOOP_RESULT = Path("stage_loop/result.json")
+DEFAULT_STAGE_LOOP_RESULT = Path("_build") / STAGE_LOOP_RESULT
 DEFAULT_STAGE_LOOP_COMMAND = "sh scripts/stage_loop.sh"
 DEFAULT_LOG_BYTES = 16 * 1024
 NATIVE_REPORT_KIND = "ouro.native-selfhost-evidence.v1"
@@ -80,23 +82,29 @@ def sha256_dir(path: Path) -> tuple[str, int, int, bool]:
 
 
 def excerpt(path: Path, limit: int) -> tuple[str, bool, int]:
+    marker = b"\n...<truncated>...\n"
     try:
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            size = stream.seek(0, io.SEEK_END)
+            if limit <= 0:
+                return "", size > 0, size
+            truncated = size > limit
+            if not truncated:
+                stream.seek(0)
+                clipped = stream.read(size)
+            elif limit <= len(marker):
+                clipped = marker[:limit]
+            else:
+                head = (limit - len(marker)) // 2
+                tail = limit - len(marker) - head
+                stream.seek(0)
+                prefix = stream.read(head)
+                stream.seek(size - tail)
+                clipped = prefix + marker + stream.read(tail)
     except OSError as exc:
         text = f"<unable to read log: {type(exc).__name__}: {exc}>".encode()
         return text[: max(0, limit)].decode(errors="replace"), False, 0
-    if limit <= 0:
-        return "", bool(data), len(data)
-    if len(data) <= limit:
-        return data.decode(errors="replace"), False, len(data)
-    marker = b"\n...<truncated>...\n"
-    if limit <= len(marker):
-        clipped = marker[:limit]
-    else:
-        head = (limit - len(marker)) // 2
-        tail = limit - len(marker) - head
-        clipped = data[:head] + marker + data[-tail:]
-    return clipped.decode(errors="replace"), True, len(data)
+    return clipped.decode(errors="replace"), truncated, size
 
 
 def safe_label(label: str) -> str:
@@ -296,22 +304,26 @@ def classify(path: str) -> str:
     return "bootstrap"
 
 
-def hash_artifact(root: Path, path: str | Path, *, group: str, required: bool) -> dict[str, Any]:
+def hash_artifact(root: Path, path: str | Path, *, group: str, required: bool,
+                  source_file: Path | None = None) -> dict[str, Any]:
     rel = repo_path(root, path)
-    actual = abs_path(root, rel)
+    actual = abs_path(root, rel) if source_file is None else source_file
     base = {"path": rel, "group": group, "required": required}
     if actual.is_file():
         return {**base, "kind": "file", "status": "present", "sha256": sha256_file(actual), "size_bytes": actual.stat().st_size}
-    if actual.is_dir():
+    if source_file is None and actual.is_dir():
         digest, count, total, truncated = sha256_dir(actual)
         return {**base, "kind": "directory", "status": "present", "sha256": digest, "size_bytes": total, "file_count": count, "truncated": truncated, "max_files_hashed": 512}
     return {**base, "kind": "missing", "status": "missing", "sha256": None, "size_bytes": None, "reason": "required artifact missing" if required else "optional artifact absent"}
 
 
 def discover_artifacts(root: Path, stage_loop_result: Optional[Mapping[str, Any]], result_path: Path, *, require_result: bool = True) -> list[dict[str, Any]]:
-    result_rel = repo_path(root, abs_path(root, result_path))
-    required = {result_rel} if require_result else set()
-    optional = {result_rel} if not require_result and abs_path(root, result_path).exists() else set()
+    result_file = abs_path(root, result_path)
+    result_rel = repo_path(root, result_file)
+    external_result = result_rel.startswith("<outside-repo>/")
+    include_result = require_result or result_file.exists()
+    required = {result_rel} if require_result and not external_result else set()
+    optional = {result_rel} if include_result and not require_result and not external_result else set()
     if stage_loop_result is not None:
         required.update(repo_path(root, p) for p in collect_paths(stage_loop_result))
     for candidate in (
@@ -324,6 +336,10 @@ def discover_artifacts(root: Path, stage_loop_result: Optional[Mapping[str, Any]
             optional.add(candidate)
     artifacts = [hash_artifact(root, p, group=classify(p), required=True) for p in sorted(required)]
     artifacts += [hash_artifact(root, p, group=classify(p), required=False) for p in sorted(optional - required)]
+    if external_result and include_result:
+        # Only the selected result uses its original path after redaction.
+        artifacts.append(hash_artifact(root, result_file, group=classify(result_rel), required=require_result,
+                                       source_file=result_file))
     return sorted(artifacts, key=lambda item: item["path"])
 
 
@@ -1022,7 +1038,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--out", default=None, help="path to write evidence JSON")
     parser.add_argument("--native-result", type=Path, help="validate native stage/behavior observations without executing commands")
     parser.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR), help="directory for logs and support files")
-    parser.add_argument("--stage-loop-result", default=str(DEFAULT_STAGE_LOOP_RESULT), help="stage-loop result JSON to read")
+    parser.add_argument("--stage-loop-result",
+                        help="stage-loop result JSON to read (default: stage_loop/result.json in the configured build directory)")
     parser.add_argument("--stage-loop-command", default=DEFAULT_STAGE_LOOP_COMMAND, help="command used to run the existing stage-loop")
     parser.add_argument("--test-command", action="append", default=[], help="optional semantic/diagnostic evidence command, optionally label::command")
     parser.add_argument("--timeout-seconds", type=float, default=None, help="optional timeout for each executed command")
@@ -1033,7 +1050,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out = abs_path(ROOT, args.out if args.out is not None else (DEFAULT_NATIVE_OUT if args.native_result is not None else DEFAULT_OUT))
     if args.native_result is not None:
         if (args.allow_partial or args.no_stage_loop or args.test_command
-                or args.stage_loop_result != str(DEFAULT_STAGE_LOOP_RESULT)
+                or args.stage_loop_result not in (None, str(DEFAULT_STAGE_LOOP_RESULT))
                 or args.stage_loop_command != DEFAULT_STAGE_LOOP_COMMAND):
             parser.error("--native-result cannot use C stage-loop execution or partial-success options")
         if not out.resolve().is_relative_to(ROOT.resolve()):
@@ -1058,11 +1075,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (OSError, ValueError, TypeError, RecursionError, RuntimeError) as exc:
             parser.error(f"refusing unsafe native evidence output: {exc}")
     else:
+        if args.stage_loop_result is None:
+            import ouro_build as build
+
+            result_path = build.load_config(argparse.Namespace()).path("build_dir") / STAGE_LOOP_RESULT
+        else:
+            result_path = Path(args.stage_loop_result)
         report, code = build_report(
             root=ROOT,
             out=out,
             work_dir=Path(args.work_dir),
-            stage_loop_result_path=Path(args.stage_loop_result),
+            stage_loop_result_path=result_path,
             run_stage_loop_flag=not args.no_stage_loop,
             stage_loop_command=shlex.split(args.stage_loop_command),
             test_commands=[parse_labelled_command(value, f"test-{idx + 1}") for idx, value in enumerate(args.test_command)],

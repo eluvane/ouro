@@ -132,9 +132,13 @@ See the [sample project and local registry](../samples/pkg/).
 `install`, `lock`, and `update` all resolve the dependency graph against the
 configured registry, copy direct and transitive dependencies into
 `_ouro_pkgs/<name>/`, and write `Ouro.lock` when resolution and copying
-succeed. Copies overwrite matching destination files. Files with no matching
-source remain in the vendor tree. A failed resolution or copy leaves any
-earlier writes in place, exits nonzero, and skips writing the lockfile.
+succeed. Copies overwrite matching destination files. If a vendored file has
+no matching registry file, the tool stops before copying that dependency and
+reports the first extra path in byte order. Move the file to a backup outside
+`_ouro_pkgs` and retry.
+
+A failed resolution, validation, or copy exits nonzero, leaves earlier writes
+in place, and skips writing the lockfile.
 
 For example, a module in the project's `src/` directory can import a
 vendored package by relative path.

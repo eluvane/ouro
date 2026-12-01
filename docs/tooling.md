@@ -302,6 +302,8 @@ Without a mode flag it prints the fixed text; `--check` exits `1` and lists the
 pending edits on stderr as `path:line: rule: message`; `--write` saves the file
 and prints the applied edits. Every rule is conservative: when a construct does
 not match the expected shape exactly, the fixer leaves it alone.
+When the candidate differs from the input, review locations use
+`path (candidate):line` to refer to the rewritten and formatted text.
 Unknown options, conflicting `--check`/`--write`, and mixed selftest/file modes
 exit `2` before reading or changing source files. Use `--` before a filename
 that starts with a dash.

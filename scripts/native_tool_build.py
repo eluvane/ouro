@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.native-tool-build.v1"
+BATCH_REPORT_KIND = "ouro.native-tool-prepare.v1"
 LINT_ENTRY = "tools/lint.ouro"
 LINT_COMPANIONS = {
     "none": (),
@@ -1324,6 +1325,25 @@ def build_requests(args: argparse.Namespace) -> list[argparse.Namespace]:
     return list(requests.values())
 
 
+def batch_report_exists(path: Path) -> bool:
+    resolved = path.resolve()
+    if ".ouro" in (path.suffix.casefold(), resolved.suffix.casefold()):
+        raise ValueError(f"batch report path has an .ouro suffix: {path}")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    if not resolved.is_file():
+        raise ValueError(f"batch report must name a regular file: {path}")
+    previous = read_json_object_or_none(resolved)
+    fields = {"kind", "status", "pass", "check_only", "requested", "completed", "elapsed_s", "tools", "error"}
+    if (previous is None or not fields <= previous.keys() or previous["kind"] != BATCH_REPORT_KIND
+            or previous["status"] not in ("RUNNING", "PASS", "STALE", "FAIL")
+            or previous["pass"] is not (previous["status"] == "PASS")):
+        raise ValueError(f"batch report path is occupied by a non-report file: {path}")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("entry", nargs="?")
@@ -1348,15 +1368,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args.compiler_shard_c_workers = _compiler_shard_c_workers() if getattr(args, "jobs", None) is None else None
         requests = build_requests(args)
-    except ValueError as exc:
+        previous_report = args.batch_report is not None and batch_report_exists(args.batch_report)
+    except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     started = time.perf_counter()
     results: list[dict] = []
 
-    def report(status: str, error: str | None = None) -> None:
+    def report(status: str, error: str | None = None, *, target_checked: bool = False) -> None:
         if args.batch_report is not None:
+            if not target_checked:
+                batch_report_exists(args.batch_report)
             write_json_atomic(args.batch_report, {
-                "kind": "ouro.native-tool-prepare.v1", "status": status,
+                "kind": BATCH_REPORT_KIND, "status": status,
                 "pass": status == "PASS", "check_only": args.check or args.verify_published,
                 "elapsed_s": round(time.perf_counter() - started, 6),
                 "requested": len(requests), "completed": len(results),
@@ -1364,8 +1387,9 @@ def main(argv: list[str] | None = None) -> int:
             })
 
     try:
-        # Invalidate an older successful report before any work can fail.
-        report("RUNNING")
+        # Clear an old PASS before checking imports. A new report could supply a missing import.
+        if previous_report:
+            report("RUNNING", target_checked=True)
         configure_native_stack()
         operation = verify_published_tool if args.verify_published else build_tool
         parse_bytes = cached_import_parser() if len(requests) > 1 else None
@@ -1374,11 +1398,14 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"entry": request.entry, "output": str(request.output), "result": result})
         current = not args.check or all(row["result"]["current"] for row in results)
         report("PASS" if current else "STALE")
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
-        try:
-            report("FAIL", str(exc))
-        except OSError as report_error:
-            print(f"BUILD_TOOL: FAIL report: {report_error}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, SystemExit) as exc:
+        if previous_report or not isinstance(exc, SystemExit):
+            try:
+                report("FAIL", str(exc))
+            except (OSError, ValueError, RuntimeError) as report_error:
+                print(f"BUILD_TOOL: FAIL report: {report_error}", file=sys.stderr)
+        if isinstance(exc, SystemExit):
+            raise
         print(f"BUILD_TOOL: FAIL {exc}", file=sys.stderr)
         return 1
     return int(not current)

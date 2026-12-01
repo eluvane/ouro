@@ -9,6 +9,7 @@ import "model.ouro",
   "../../std/pathx.ouro",
   "../native_sibling.ouro",
   "../../std/process.ouro";
+import "../quality/order.ouro" as PkgOrder;
 
 def pkg_usage : String :=
     "usage: ouro-pkg [--help] (init [--name N] [--registry D] | add NAME [--range R] | install | lock | remove NAME | update | list | verify)";
@@ -114,12 +115,15 @@ def remove_run (a : Args) (doc : SealDoc) (p : Pkg) : IO Unit :=
       do eprintln "remove: expected a valid package name";
                  exit 2);
 
+private def pkg_install_file_path (src_root : String) (dst_root : String) (path : String) : String :=
+    fs_child dst_root (path_relative src_root path);
+
 def install_file (src_root : String) (dst_root : String)
     (st : Either FsError Digest) (f : String) : IO (Either FsError Digest) :=
     match st with
     | Left e => fs_err Digest e
     | Right d =>
-        let dst : String := fs_child(dst_root, path_relative src_root f) in
+        let dst : String := pkg_install_file_path src_root dst_root f in
         match! fs_read_checked f with
         | Left e => fs_err Digest e
         | Right text =>
@@ -138,7 +142,7 @@ private def pkg_digest_walked
     | FsWalkComplete files =>
         io_fold String (Either FsError Digest)
           step (Right FsError Digest digest_empty)
-          (str_sort files)
+          (PkgOrder.quality_sort String str_le files)
     | FsWalkTruncated _ =>
         fs_err(Digest, FsOperationFailed("walk", fs_walk_message walked))
     | FsWalkUnreadable _ =>
@@ -151,9 +155,27 @@ def install_walked (src : String) (dst : String) (walked : FsWalkResult)
     : IO (Either FsError Digest) :=
     pkg_digest_walked (install_file src dst) walked;
 
-def install_tree (src : String) (dst : String) : IO (Either FsError Digest) :=
-    io_bind FsWalkResult (Either FsError Digest) (fs_walk_checked src)
-      (install_walked src dst)
+private def pkg_first_extra_file : List String -> List String -> Maybe String :=
+  fix find_extra (vendored : List String) (targets : List String) : Maybe String :=
+    match vendored with
+    | Nil => Nothing String
+    | Cons path rest =>
+        match drop_while String (fun (target : String) => str_lt target path) targets with
+        | Nil => Just String path
+        | Cons target more =>
+            if str_eq path target then find_extra rest more else Just String path
+        end
+    end;
+
+private def pkg_extra_vendor_file (src : String) (dst : String) (vendored : List String)
+    (walked : FsWalkResult) : Maybe String :=
+    match vendored, walked with
+    | Cons _ _, FsWalkComplete files =>
+        -- Depth-first walk order can differ from the order of full paths.
+        pkg_first_extra_file (PkgOrder.quality_sort String str_le vendored)
+          (PkgOrder.quality_sort String str_le (map String String (pkg_install_file_path src dst) files))
+    | _, _ => Nothing String
+    end;
 
 def resolve_loaded (name : String) (range : String)
     (loaded : Either FsError String) : IO Resolved :=
@@ -220,12 +242,19 @@ def vendor_digest (p : Pkg) (src_real : String)
     end;
 
 def vendor_destination (p : Pkg) (src_real : String)
-    (destination : Either String String) : IO (Either String Locked) :=
+    (destination : Either String PkgVendorInventory) : IO (Either String Locked) :=
     match destination with
     | Left msg => io_pure(Either String Locked, Left String Locked msg)
-    | Right dest =>
-        io_bind (Either FsError Digest) (Either String Locked)
-          (install_tree src_real dest) (vendor_digest p src_real)
+    | Right inventory =>
+        let (MkPair dest vendored) := inventory in
+        do let! walked := fs_walk_checked src_real;
+           match pkg_extra_vendor_file src_real dest vendored walked with
+           | Nothing => io_bind (Either FsError Digest) (Either String Locked)
+               (install_walked src_real dest walked) (vendor_digest p src_real)
+           | Just path => io_pure (Either String Locked)
+               (Left String Locked (str_cat3 "extra vendored file: " path
+                 ". Move it to a backup outside _ouro_pkgs and retry."))
+           end
     end;
 
 def vendor_source (p : Pkg) (source : Either String String)
@@ -233,7 +262,7 @@ def vendor_source (p : Pkg) (source : Either String String)
     match source with
     | Left msg => io_pure(Either String Locked, Left String Locked msg)
     | Right src_real =>
-        io_bind (Either String String) (Either String Locked)
+        io_bind (Either String PkgVendorInventory) (Either String Locked)
           (pkg_vendor_ready (pkg_name p)) (vendor_destination p src_real)
     end;
 
