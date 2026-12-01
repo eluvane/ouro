@@ -454,26 +454,36 @@ jobs:
           SITE_REQUIRED: ${{ needs.paths.outputs.site }}
           SITE_RESULT: ${{ needs.site.result }}
         run: |
-          test "$PATHS_RESULT" = success
+          failed=0
           require_result() {
             case "$1" in
-              true) test "$2" = success ;;
-              false) test "$2" = skipped ;;
-              *) return 1 ;;
+              true) expected=success ;;
+              false) expected=skipped ;;
+              *)
+                printf '::error::%s expected selection true or false, got "%s" (job result "%s")\n' "$3" "$1" "$2"
+                failed=1
+                return 0
+                ;;
             esac
+            if [ "$2" != "$expected" ]; then
+              printf '::error::%s expected %s, got "%s"\n' "$3" "$expected" "$2"
+              failed=1
+            fi
           }
-          require_result "$CORE_REQUIRED" "$PR_RESULT"
-          require_result "$PORTABLE_REQUIRED" "$PORTABLE_RESULT"
-          require_result "$KERNEL_REQUIRED" "$VALIDATION_RESULT"
-          require_result "$EDITOR_REQUIRED" "$EDITOR_RESULT"
-          require_result "$COMPILER_REQUIRED" "$COMPILER_RESULT"
+          require_result true "$PATHS_RESULT" Paths
+          require_result "$COMPILER_REQUIRED" "$COMPILER_RESULT" "Host compiler"
+          require_result "$PORTABLE_REQUIRED" "$PORTABLE_RESULT" "Portable (macos-latest)"
+          require_result "$CORE_REQUIRED" "$PR_RESULT" PR
+          require_result "$KERNEL_REQUIRED" "$VALIDATION_RESULT" "Compiler kernel"
+          require_result "$EDITOR_REQUIRED" "$EDITOR_RESULT" Editor
           if [ "$GITHUB_EVENT_NAME" = push ]; then SITE_REQUIRED=false; fi
-          require_result "$SITE_REQUIRED" "$SITE_RESULT"
+          require_result "$SITE_REQUIRED" "$SITE_RESULT" Site
           if [ "$CORE_REQUIRED" = false ]; then
-            require_result "$DOCS_CHANGED" "$DOCS_RESULT"
+            require_result "$DOCS_CHANGED" "$DOCS_RESULT" Docs
           else
-            require_result false "$DOCS_RESULT"
+            require_result false "$DOCS_RESULT" Docs
           fi
+          exit "$failed"
 
   editor:
     name: Editor
@@ -612,10 +622,23 @@ jobs:
         run: python3 scripts/ci_historical_cache.py verify >> "$GITHUB_OUTPUT"
 
       - name: Run checks
+        id: portable-checks
         env:
+          COMPILER_KEY: ${{ steps.inputs.outputs.key }}
           COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit }}
           OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}
         run: |
+          if [[ $COMPILER_KEY =~ ^[0-9a-f]{64}$ ]]; then
+            {
+              echo 'report_exclusions<<END'
+              for dir in _build/bootstrap/*/; do
+                if [[ $dir =~ /([0-9a-f]{12})-[a-z0-9_]+/$ ]] && [[ ${BASH_REMATCH[1]} != "${COMPILER_KEY:0:12}" ]]; then
+                  printf '!%s**\n' "$dir"
+                fi
+              done
+              echo 'END'
+            } >> "$GITHUB_OUTPUT"
+          fi
           python3 --version
           python3 -m py_compile scripts/kernel_scale.py scripts/kernel_profile.py scripts/kernel_hardening_suite.py scripts/github_workflow_gate.py scripts/generated_artifact_drift_check.py scripts/cache_parity_suite.py scripts/ci_gate.py scripts/strict_quality_firewall.py
           printf 'Portable compiler exact cache lookup hit=%s\n' "${COMPILER_CACHE_HIT:-false}"
@@ -677,3 +700,4 @@ jobs:
             _build/**/*.txt
             _build/**/*.stdout
             _build/**/*.stderr
+            ${{ steps.portable-checks.outputs.report_exclusions }}

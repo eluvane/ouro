@@ -1640,6 +1640,47 @@ def pr_matrix_contract_failures(section: str) -> list[str]:
     return failures
 
 
+def pr_kernel_result_failures(section: str) -> list[str]:
+    from ourosmith.limits import clean_env
+
+    step = next((step for step in section.split("      - name: ")
+                 if step.startswith("Require every selected validation job\n")), "")
+    script = re.search(r"^        run: \|\n((?:          [^\n]*\n|\n)+)", step, re.MULTILINE)
+    if script is None:
+        return ["Kernel is missing its validation step"]
+    environment = {
+        **clean_env(),
+        "LC_ALL": "C",
+        **dict.fromkeys(("CORE_REQUIRED", "COMPILER_REQUIRED", "PORTABLE_REQUIRED", "KERNEL_REQUIRED",
+                         "EDITOR_REQUIRED", "SITE_REQUIRED", "DOCS_CHANGED"), "true"),
+        **dict.fromkeys(("PATHS_RESULT", "COMPILER_RESULT", "PORTABLE_RESULT", "PR_RESULT",
+                         "VALIDATION_RESULT", "EDITOR_RESULT", "SITE_RESULT"), "success"),
+        "DOCS_RESULT": "skipped",
+        "GITHUB_EVENT_NAME": "pull_request",
+    }
+    failures = []
+    for name, changes, errors in (
+        ("successful route", {}, []),
+        ("failed dependencies", {"COMPILER_RESULT": "failure", "PORTABLE_RESULT": "failure",
+                                 "PR_RESULT": "skipped", "VALIDATION_RESULT": "skipped"},
+         ['Host compiler expected success, got "failure"', 'Portable (macos-latest) expected success, got "failure"',
+          'PR expected success, got "skipped"', 'Compiler kernel expected success, got "skipped"']),
+        ("invalid route", {"PATHS_RESULT": "cancelled", "EDITOR_REQUIRED": "", "SITE_REQUIRED": "false"},
+         ['Paths expected success, got "cancelled"',
+          'Editor expected selection true or false, got "" (job result "success")',
+          'Site expected skipped, got "success"']),
+    ):
+        try:
+            result = subprocess.run(["sh", "-ec", script[1]], env={**environment, **changes}, capture_output=True,
+                                    text=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return [f"cannot check Kernel result: {exc}"]
+        if (result.returncode != (1 if errors else 0) or result.stderr
+                or result.stdout.splitlines() != ["::error::" + message for message in errors]):
+            failures.append("Kernel returned incorrect status or diagnostics for " + name)
+    return failures
+
+
 def site_workflow_contract_failures(content: str, job: str) -> list[str]:
     section = workflow_job(content, job)
     before_jobs = content.split("\njobs:\n", 1)[0]
@@ -1986,6 +2027,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
                     "        run: python3 scripts/ouro_build.py build --verbosity quiet\n") not in section:
                     failures.append("Linux portable validation lost its compiler build in the checker group")
                 aggregate = workflow_job(content, "native-kernel-regressions")
+                failures.extend(pr_kernel_result_failures(aggregate))
                 for field in ("PR_RESULT: ${{ needs.quick-firewall.result }}", 'require_result "$CORE_REQUIRED" "$PR_RESULT"',
                               "PORTABLE_RESULT: ${{ needs.portable-kernel-smoke.result }}", 'require_result "$PORTABLE_REQUIRED" "$PORTABLE_RESULT"',
                               "COMPILER_RESULT: ${{ needs.host-compiler.result }}", 'require_result "$COMPILER_REQUIRED" "$COMPILER_RESULT"',
