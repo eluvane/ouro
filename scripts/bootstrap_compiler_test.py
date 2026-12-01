@@ -2656,10 +2656,13 @@ class BootstrapCompilerTests(unittest.TestCase):
         before = {path: path.read_bytes() for path in paths}
         for replacement in ("tampered", "generated-c", "metadata-only"):
             with self.subTest(replaced_evidence=replacement):
+                for path, contents in before.items():
+                    path.write_bytes(contents)
+
                 def change_reference(*_args, replaced_evidence=replacement):
                     backend = self.work / "out/p2/backend_u.c"
                     if replaced_evidence != "metadata-only":
-                        backend.write_bytes(b"reference changed during regeneration")
+                        backend.write_bytes(before[backend] + b"\n/* reference changed during regeneration */\n")
                     if replaced_evidence != "tampered":
                         evidence = json.loads(before[report_path])
                         if replaced_evidence == "generated-c":
@@ -2679,15 +2682,14 @@ class BootstrapCompilerTests(unittest.TestCase):
                 with patch.object(drift, "ROOT", self.root), patch.object(drift, "manifest_checks", return_value=([], [])), \
                      patch.object(build, "load_config", return_value=cfg), patch.object(inputs, "read_bundle", return_value=({}, {})), \
                      patch.object(inputs, "verify_stage0"), patch.object(bootstrap, "current_inputs", return_value=selected), \
-                     patch.object(drift, "frontend_regen_check", side_effect=change_reference):
+                     patch.object(drift, "frontend_regen_check", side_effect=change_reference) as regenerate:
                     self.assertEqual(drift.main(["--mode", "frontend", "--work", str(work)]), 1)
+                    regenerate.assert_called_once()
                 report = json.loads((work / "generated-artifact-drift.json").read_text())
                 self.assertFalse(report["pass"])
-                self.assertEqual(report["issues"][0]["reason"], "unverified current generated-artifact reference")
-                if replacement != "tampered":
-                    self.assertIn("evidence changed during regeneration", report["issues"][0]["error"])
-                for path in paths:
-                    path.write_bytes(before[path])
+                error = ("current compiler or complete P1/P2 evidence does not match current inputs"
+                         if replacement == "tampered" else "current compiler evidence changed during regeneration")
+                self.assertEqual(report["issues"], [{"reason": "unverified current generated-artifact reference", "error": error}])
 
     def test_missing_python_stops_shell_bootstrap_before_compilation(self):
         shell = shutil.which("sh")
