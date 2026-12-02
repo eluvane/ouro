@@ -2204,6 +2204,7 @@ def pr_matrix_contract_failures(content: str) -> list[str]:
             ("selection-key", "needs.paths.outputs.selection_key"), ("full", "needs.paths.outputs.full"),
             ("portable", "needs.paths.outputs.portable"), ("plan-digest", "needs.paths.outputs.plan_digest"),
             ("compiler-artifact", "needs.host-compiler.outputs.artifact"), ("compiler-sha256", "needs.host-compiler.outputs.sha256"),
+            ("prepared-tools-mode", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'"),
         ):
             if workflow_field(action, key, 10) != "${{ " + source + " }}":
                 failures.append(f"{job_id} must bind {key} to {source}")
@@ -2620,6 +2621,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("fast-host", 'if [ "$CI_GROUP" != fast-host ]; then', 'if [ "$CI_GROUP" = fast-host ]; then'),
         ("quick-firewall", "fromJSON(needs.paths.outputs.direct_matrix)", "fromJSON(needs.paths.outputs.prepared_matrix)"),
         ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-test ]"),
+        ("quick-firewall", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'", "'enabled'"),
         ("prepared-validation", "toJSON(needs.prepare-test.outputs)", "toJSON(needs.prepare-collector.outputs)"),
         ("prepared-validation", "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}", "compiler-sha256: ''"),
         ("fast-host", "      - name: Run checks\n", "      - name: Run checks\n        if: false\n"),

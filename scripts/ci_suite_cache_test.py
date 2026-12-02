@@ -42,7 +42,8 @@ class SuiteCacheTests(unittest.TestCase):
                 self.assertLess(after, action.index("    - name: Run checks"))
                 setup = action[before:after]
                 self.assertIn("github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository", setup)
-                self.assertIn("vars.OURO_CI_PREPARED_TOOLS != 'disabled'", setup)
+                self.assertIn("inputs.prepared-tools-mode == 'enabled'", setup)
+                self.assertNotIn("vars.", setup)
                 self.assertIn(f"fromJSON(inputs.row).group == '{producer}' && 'suite-producer' || 'suite-consumer'", setup)
                 gates = set(re.findall(r"contains\(fromJSON\(inputs.row\).gates, '([^']+)'\)", setup))
                 if "startsWith(fromJSON(inputs.row).group, 'lint-production-')" in setup:

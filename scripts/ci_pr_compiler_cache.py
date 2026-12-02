@@ -273,11 +273,11 @@ def restore_packet(marker: str, job_name: str | tuple[str, ...], step_prefix: st
                 raise ValueError("expected one live archive from this producer run")
             artifact = matches[0]
         download_member(ctx.repository, artifact, member, target, digest)
-        return f"{run_id}-{attempt}", digest
     except (OSError, EOFError, KeyError, ValueError, TypeError, RuntimeError, http.client.HTTPException,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"PR_CACHE: ignored unavailable or invalid artifact ({type(error).__name__})", file=sys.stderr)
         return None
+    return f"{run_id}-{attempt}", digest
 
 
 def packet() -> Path:

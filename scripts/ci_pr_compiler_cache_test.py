@@ -77,12 +77,16 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
                 for name, (mode, kind, sha) in self.tree_rows[tree_id].items()]
         return {"sha": tree_id, "truncated": False, "tree": rows}
 
+    def restore(self, job_name="Host compiler", prefix=None):
+        target = cache.packet()
+        with patch.object(cache, "download_member"):
+            return cache.restore_packet(self.marker, job_name, self.prefix if prefix is None else prefix, target.name, target)
+
     def lookup(self):
         def filtered(ignored):
             return {name: row for name, row in self.local.items() if name not in ignored}
         with patch.object(cache, "_read", side_effect=self.read), patch.object(cache, "_local_tree", side_effect=filtered):
-            info = cache._find_producer(self.marker, "Host compiler", self.prefix)
-            return (f"{info[1]}-{info[2]}", info[3]) if info else None
+            return self.restore()
 
     def invoke(self, action):
         output = io.StringIO()
@@ -97,7 +101,7 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
         self.assertIn("/repos/owner/repo/actions/runs/40/attempts/1/jobs?", self.calls[2])
         self.assertTrue(self.calls[0].endswith(f"name={self.marker}&per_page=4"))
         with patch.object(cache, "_read", return_value={"artifacts": []}) as read, patch.object(cache, "_local_tree") as tree:
-            self.assertIsNone(cache._find_producer(self.marker, "Host compiler", self.prefix))
+            self.assertIsNone(self.restore())
             read.assert_called_once()
             tree.assert_not_called()
 
@@ -114,7 +118,7 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
             with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
                 self.assertIsNone(self.lookup())
         with patch.object(cache, "_read", return_value={}):
-            self.assertIsNone(cache._find_producer(self.marker, "Host compiler", self.prefix))
+            self.assertIsNone(self.restore())
 
     def test_only_a_completed_earlier_attempt_can_supply_a_rerun(self):
         self.artifact["workflow_run"]["id"] = self.run["id"] = self.job["run_id"] = 50
@@ -148,7 +152,7 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
         self.job["name"] = "Prepare lint"
         self.stamp["name"] = "Prepared tool cache " + self.digest
         with patch.object(cache, "_read", side_effect=self.read), patch.object(cache, "_local_tree", return_value=self.local):
-            self.assertIsNone(cache._find_producer(self.marker, "Prepare lint", "Prepared tool cache "))
+            self.assertIsNone(self.restore("Prepare lint", "Prepared tool cache "))
 
     def test_unrelated_event_ref_workflow_or_fork_cannot_publish(self):
         for key, value in (("GITHUB_EVENT_NAME", "pull_request_target"), ("GITHUB_REF", "refs/heads/main"),
@@ -216,9 +220,9 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
                 blob = self.zip_data(files)
                 outer = hashlib.sha256(blob).hexdigest()
                 artifact = {**self.artifact, "size_in_bytes": len(blob), "digest": "sha256:" + outer}
-                def download(_repo, _id, _size, dest):
-                    dest.write(blob)
-                    return outer
+                def download(_repo, _id, _size, dest, payload=blob, digest=outer):
+                    dest.write(payload)
+                    return digest
                 with patch.object(cache, "_download", side_effect=download):
                     if valid:
                         cache.download_member("owner/repo", artifact, member, target, digest)
@@ -257,6 +261,9 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
 
     def test_only_api_receives_token_and_blob_bytes_are_bounded(self):
         location = "https://objects.example.net/file.zip?signature=temporary"
+        target = cache.packet()
+        blob = self.zip_data([(target.name, self.archive)])
+        artifact = {**self.artifact, "size_in_bytes": len(blob), "digest": "sha256:" + hashlib.sha256(blob).hexdigest()}
         api, storage = Mock(), Mock()
         api.getresponse.return_value.status = 302
         api.getresponse.return_value.getheader.return_value = location
@@ -264,16 +271,16 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
         response.status = 200
         with patch.dict(os.environ, {"OURO_CACHE_READ_TOKEN": "fixture"}), \
                 patch.object(cache.http.client, "HTTPSConnection", side_effect=[api, storage, api, storage]) as connect:
-            response.read.side_effect = [b"abc", b""]
-            output = io.BytesIO()
-            self.assertEqual(cache._download("owner/repo", 310, 3, output), hashlib.sha256(b"abc").hexdigest())
-            self.assertEqual(output.getvalue(), b"abc")
+            response.read.side_effect = [blob, b""]
+            cache.download_member("owner/repo", artifact, target.name, target, self.digest)
+            self.assertEqual(target.read_bytes(), self.archive)
             self.assertEqual([call.args[0] for call in connect.call_args_list], ["api.github.com", "objects.example.net"])
             self.assertEqual(api.request.call_args.kwargs["headers"]["Authorization"], "Bearer fixture")
             storage.request.assert_called_once_with("GET", "/file.zip?signature=temporary")
-            response.read.side_effect = [b"ab", b"cd"]
+            response.read.side_effect = [blob, b"x"]
             with self.assertRaisesRegex(ValueError, "size or time"):
-                cache._download("owner/repo", 310, 3, io.BytesIO())
+                cache.download_member("owner/repo", artifact, target.name, target, self.digest)
+            self.assertEqual(target.read_bytes(), self.archive)
 
 
 if __name__ == "__main__":
