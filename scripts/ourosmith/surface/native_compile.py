@@ -13,12 +13,12 @@ from contextlib import nullcontext
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def build_native(args: argparse.Namespace) -> dict:
+def build_native(args: argparse.Namespace, *, opt_level: str = "O1") -> dict:
     import ouro_build as build
     from repo_support import sha256_file, write_json_atomic
 
     cfg = build.load_config(argparse.Namespace(
-        cc=args.cc, profile="dev", opt_level="O1", reproducible=False,
+        cc=args.cc, profile="dev", opt_level=opt_level, reproducible=False,
         cache_enabled=args.cache, ccache="disabled", verbosity="quiet", jobs=1))
     cc, location = build.locate_cc(cfg)
     identity = json.loads(build.compiler_id(cc, location=location or str(Path(cc).resolve())))
@@ -69,10 +69,11 @@ def main() -> int:
     for name in ("main", "output", "object-dir", "report"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--cc", required=True)
+    parser.add_argument("--opt-level", choices=("O1", "O2"), default="O1")
     parser.add_argument("--no-cache", dest="cache", action="store_false", default=True)
     args = parser.parse_args()
     try:
-        build_native(args)
+        build_native(args, opt_level=args.opt_level)
     except (OSError, ValueError) as error:
         print(f"SURFACE_NATIVE_COMPILE: FAIL {args.generated}: {error}", file=sys.stderr)
         return 1

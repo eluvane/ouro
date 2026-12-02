@@ -381,8 +381,11 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(emit.args[0][1], "check")
                 self.assertEqual(emit.args[0][-1], "--emit-c")
                 self.assertEqual(emit.kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
-                self.assertIn("/surface/native_compile.py", " ".join(execute.call_args_list[2].args[0]))
+                compile_command = execute.call_args_list[2].args[0]
+                self.assertIn("/surface/native_compile.py", " ".join(compile_command))
+                self.assertEqual(compile_command[-2:], ["--opt-level", "O2"])
                 self.assertEqual(execute.call_args_list[3].args[0], [entry.with_suffix(".exe").as_posix()])
+                self.assertEqual(execute.call_args_list[3].kwargs["timeout_s"], 20)
                 labels = ["std/crypto.ouro", "main.ouro"]
                 sources = {label: (root / label).read_text(encoding="utf-8") for label in labels}
                 arithmetic.assert_called_once_with(accepted.stdout, labels, labels, "main.ouro", sources)

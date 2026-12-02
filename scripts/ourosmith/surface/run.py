@@ -254,10 +254,12 @@ class SurfaceRunner:
         exe = path.with_suffix(".exe")
         main = ROOT / "runtime/ouro_prog_main.c" if io else self.runtime_printer
         cache = [] if build_config().get_bool("cache_enabled") else ["--no-cache"]
+        # The SHA-256 vectors must finish within the same runtime deadline as other recipes.
+        optimization = ["--opt-level", "O2"] if crypto else []
         result = self.command([sys.executable, ROOT / "scripts/ourosmith/surface/native_compile.py", emitted,
                                "--cc", self.cc, "--main", main, "--output", exe,
                                "--object-dir", self.native_work, "--report", path.with_suffix(".native-build.json"),
-                               *cache], path.parent, "native-compile", timeout=compile_timeout)
+                               *cache, *optimization], path.parent, "native-compile", timeout=compile_timeout)
         self.require(result.ok, "native-compile", "exit 0", self.output(result))
         return self.command([exe, *arguments], path.parent, "native-run", env=env, stdin=stdin)
 
