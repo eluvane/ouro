@@ -33,6 +33,7 @@ env:
 jobs:
   paths:
     name: Paths
+    cache-mode: none
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -51,7 +52,16 @@ jobs:
       direct_required: ${{ steps.changes.outputs.direct_required }}
       direct_matrix: ${{ steps.changes.outputs.direct_matrix }}
       prepared_required: ${{ steps.changes.outputs.prepared_required }}
-      prepared_matrix: ${{ steps.changes.outputs.prepared_matrix }}
+      prepared_collector_required: ${{ steps.changes.outputs.prepared_collector_required }}
+      prepared_collector_matrix: ${{ steps.changes.outputs.prepared_collector_matrix }}
+      prepared_repo_gate_required: ${{ steps.changes.outputs.prepared_repo_gate_required }}
+      prepared_repo_gate_matrix: ${{ steps.changes.outputs.prepared_repo_gate_matrix }}
+      prepared_test_collector_required: ${{ steps.changes.outputs.prepared_test_collector_required }}
+      prepared_test_collector_matrix: ${{ steps.changes.outputs.prepared_test_collector_matrix }}
+      prepared_collector_repo_gate_required: ${{ steps.changes.outputs.prepared_collector_repo_gate_required }}
+      prepared_collector_repo_gate_matrix: ${{ steps.changes.outputs.prepared_collector_repo_gate_matrix }}
+      prepared_all_required: ${{ steps.changes.outputs.prepared_all_required }}
+      prepared_all_matrix: ${{ steps.changes.outputs.prepared_all_matrix }}
       python_lint: ${{ steps.changes.outputs.python_lint }}
       shell_lint: ${{ steps.changes.outputs.shell_lint }}
       portable: ${{ steps.changes.outputs.portable }}
@@ -98,16 +108,18 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Validate generated C packing before starting builds
-        if: ${{ steps.changes.outputs.host_compiler == 'true' }}
-        run: python3 scripts/pack_frontend.py --selftest
+      - parallel:
+          - name: Validate generated C packing before starting builds
+            if: ${{ steps.changes.outputs.host_compiler == 'true' }}
+            run: python3 scripts/pack_frontend.py --selftest
 
-      - name: Read Clippy stub-gap laws before starting builds
-        if: ${{ steps.changes.outputs.core == 'true' && steps.changes.outputs.host_compiler == 'true' }}
-        run: python3 scripts/clippy_import_gap.py --self-test
+          - name: Read Clippy stub-gap laws before starting builds
+            if: ${{ steps.changes.outputs.core == 'true' && steps.changes.outputs.host_compiler == 'true' }}
+            run: python3 scripts/clippy_import_gap.py --self-test
 
   dependency-review:
     name: Dependency review
+    cache-mode: none
     needs: paths
     if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.paths.outputs.dependency_manifests == 'true' }}
     runs-on: ubuntu-latest
@@ -146,6 +158,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
       - name: Identify compiler inputs
         id: inputs
@@ -273,6 +290,7 @@ jobs:
 
   fast-host:
     name: Fast (${{ matrix.group }})
+    cache-mode: none
     needs: paths
     if: ${{ needs.paths.outputs.fast_required == 'true' }}
     runs-on: ubuntu-latest
@@ -285,6 +303,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
       - name: Install Ruff
         if: ${{ matrix.group == 'fast-host' && needs.paths.outputs.python_lint == 'true' }}
@@ -346,6 +369,7 @@ jobs:
 
   prepare-test:
     name: Prepare test
+    cache-mode: none
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.prepare_test == 'true' }}
     runs-on: ubuntu-latest
@@ -362,6 +386,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
       - name: Prepare verified tools
         id: tools
         uses: ./.github/actions/prepare-tools
@@ -376,6 +405,7 @@ jobs:
 
   prepare-collector:
     name: Prepare collector
+    cache-mode: none
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.prepare_collector == 'true' }}
     runs-on: ubuntu-latest
@@ -392,6 +422,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
       - name: Prepare verified tools
         id: tools
         uses: ./.github/actions/prepare-tools
@@ -406,6 +441,7 @@ jobs:
 
   prepare-repo-gate:
     name: Prepare repo-gate
+    cache-mode: none
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.prepare_repo_gate == 'true' }}
     runs-on: ubuntu-latest
@@ -421,6 +457,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
       - name: Prepare verified tools
         id: tools
@@ -474,23 +515,156 @@ jobs:
         if: ${{ steps.compiler.outputs.lint-key != '' && steps.compiler.outputs.lint-sha256 != '' }}
         run: 'true'
 
-  prepared-validation:
-    name: Prepared PR (${{ matrix.group }})
+  prepared-collector:
+    name: Prepared collector (${{ matrix.group }})
     permissions:
       contents: read
       actions: read
-    needs: [ paths, host-compiler, prepare-test, prepare-collector, prepare-repo-gate ]
-    if: >-
-      ${{ !cancelled() && needs.paths.result == 'success' && needs.host-compiler.result == 'success' &&
-      needs.paths.outputs.prepared_required == 'true' &&
-      needs.prepare-test.result == (needs.paths.outputs.prepare_test == 'true' && 'success' || 'skipped') &&
-      needs.prepare-collector.result == (needs.paths.outputs.prepare_collector == 'true' && 'success' || 'skipped') &&
-      needs.prepare-repo-gate.result == (needs.paths.outputs.prepare_repo_gate == 'true' && 'success' || 'skipped') }}
+    needs: [ paths, host-compiler, prepare-collector ]
+    if: ${{ needs.paths.outputs.prepared_collector_required == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.paths.outputs.prepared_matrix) }}
+      matrix: ${{ fromJSON(needs.paths.outputs.prepared_collector_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
+
+      - name: Prepared tool cache ${{ steps.compiler.outputs.analyzer-key }} ${{ steps.compiler.outputs.analyzer-sha256 }}
+        if: ${{ steps.compiler.outputs.analyzer-key != '' && steps.compiler.outputs.analyzer-sha256 != '' }}
+        run: 'true'
+
+  prepared-repo-gate:
+    name: Prepared repo gate (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-repo-gate ]
+    if: ${{ needs.paths.outputs.prepared_repo_gate_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.paths.outputs.prepared_repo_gate_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-repo-gate: ${{ toJSON(needs.prepare-repo-gate.outputs) }}
+
+  prepared-test-collector:
+    name: Prepared test and collector (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-test, prepare-collector ]
+    if: ${{ needs.paths.outputs.prepared_test_collector_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.paths.outputs.prepared_test_collector_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-test: ${{ toJSON(needs.prepare-test.outputs) }}
+          prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
+
+  prepared-collector-repo-gate:
+    name: Prepared collector and repo gate (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-collector, prepare-repo-gate ]
+    if: ${{ needs.paths.outputs.prepared_collector_repo_gate_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.paths.outputs.prepared_collector_repo_gate_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
+          prepared-repo-gate: ${{ toJSON(needs.prepare-repo-gate.outputs) }}
+
+  prepared-all:
+    name: Prepared tools (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-test, prepare-collector, prepare-repo-gate ]
+    if: ${{ needs.paths.outputs.prepared_all_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.paths.outputs.prepared_all_matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -514,14 +688,6 @@ jobs:
           prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
           prepared-repo-gate: ${{ toJSON(needs.prepare-repo-gate.outputs) }}
 
-      - name: Prepared tool cache ${{ steps.compiler.outputs.analyzer-key }} ${{ steps.compiler.outputs.analyzer-sha256 }}
-        if: ${{ steps.compiler.outputs.analyzer-key != '' && steps.compiler.outputs.analyzer-sha256 != '' }}
-        run: 'true'
-
-      - name: Prepared tool cache ${{ steps.compiler.outputs.lint-key }} ${{ steps.compiler.outputs.lint-sha256 }}
-        if: ${{ steps.compiler.outputs.lint-key != '' && steps.compiler.outputs.lint-sha256 != '' }}
-        run: 'true'
-
   kernel-validation:
     name: Compiler kernel
     needs: [ paths, host-compiler ]
@@ -535,6 +701,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
       - name: Restore cache
         id: ouro-cache
@@ -596,6 +767,7 @@ jobs:
 
   docs:
     name: Docs
+    cache-mode: read
     needs: [ paths, host-compiler ]
     if: ${{ needs.paths.outputs.core != 'true' && needs.paths.outputs.docs == 'true' }}
     runs-on: ubuntu-latest
@@ -605,6 +777,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
       - name: Restore docs tools
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -664,7 +841,8 @@ jobs:
 
   native-kernel-regressions:
     name: Kernel
-    needs: [ paths, fast-host, dependency-review, host-compiler, prepare-test, prepare-collector, prepare-repo-gate, quick-firewall, prepared-validation, kernel-validation, docs, portable-kernel-smoke, windows-validation, editor, site ]
+    cache-mode: none
+    needs: [ paths, fast-host, dependency-review, host-compiler, prepare-test, prepare-collector, prepare-repo-gate, quick-firewall, prepared-collector, prepared-repo-gate, prepared-test-collector, prepared-collector-repo-gate, prepared-all, kernel-validation, docs, portable-kernel-smoke, windows-validation, editor, site ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -677,11 +855,13 @@ jobs:
           persist-credentials: false
 
       - name: Download validation plan
+        id: validation-plan
+        background: true
         if: ${{ needs.paths.result == 'success' && needs.paths.outputs.plan_artifact != '' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ needs.paths.outputs.plan_artifact }}
-          path: _build/ci
+          path: _build/ci/plan
 
       - name: Download gate results
         if: ${{ needs.paths.result == 'success' }}
@@ -691,12 +871,15 @@ jobs:
           path: _build/ci/results
           merge-multiple: false
 
+      - name: Wait for the validation plan
+        wait: validation-plan
+
       - name: Require every selected validation job
         if: ${{ always() }}
         env:
           PLAN_DIGEST: ${{ needs.paths.outputs.plan_digest }}
           JOB_RESULTS: ${{ toJSON(needs) }}
-        run: python3 scripts/ci_results.py verify --plan _build/ci/plan.json --reports _build/ci/results --digest "$PLAN_DIGEST" --tested-sha "$GITHUB_SHA" --needs-env JOB_RESULTS
+        run: python3 scripts/ci_results.py verify --plan _build/ci/plan/plan.json --reports _build/ci/results --digest "$PLAN_DIGEST" --tested-sha "$GITHUB_SHA" --needs-env JOB_RESULTS
 
       - name: Report main validation failure
         if: ${{ (failure() || cancelled()) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -712,7 +895,11 @@ jobs:
              "prepare-collector":{"result":"${{ needs.prepare-collector.result }}"},
              "prepare-repo-gate":{"result":"${{ needs.prepare-repo-gate.result }}"},
              "quick-firewall":{"result":"${{ needs.quick-firewall.result }}"},
-             "prepared-validation":{"result":"${{ needs.prepared-validation.result }}"},
+             "prepared-collector":{"result":"${{ needs.prepared-collector.result }}"},
+             "prepared-repo-gate":{"result":"${{ needs.prepared-repo-gate.result }}"},
+             "prepared-test-collector":{"result":"${{ needs.prepared-test-collector.result }}"},
+             "prepared-collector-repo-gate":{"result":"${{ needs.prepared-collector-repo-gate.result }}"},
+             "prepared-all":{"result":"${{ needs.prepared-all.result }}"},
              "kernel-validation":{"result":"${{ needs.kernel-validation.result }}"},
              "docs":{"result":"${{ needs.docs.result }}"},
              "portable-kernel-smoke":{"result":"${{ needs.portable-kernel-smoke.result }}"},
@@ -721,7 +908,7 @@ jobs:
              "site":{"result":"${{ needs.site.result }}"}}
         run: |
           if [ -f scripts/ci_full_health.py ]; then
-            python3 scripts/ci_full_health.py incident --reports _build/ci/results
+            python3 scripts/ci_full_health.py incident --reports _build/ci/results --plan _build/ci/plan/plan.json
           else
             printf 'Kernel validation failed or was interrupted for event commit %s. The incident reporter is missing from the checkout. [Run logs](%s/%s/actions/runs/%s).\n' \
               "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"

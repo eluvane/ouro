@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -158,6 +159,59 @@ class FullAdmissionTests(unittest.TestCase):
             self.verify()
 
 
+class FullTransferTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (ROOT / ".github/workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
+
+    def test_compiler_download_finishes_before_authenticated_import(self):
+        job = ci_gate.workflow_job(self.workflow, "validation")
+        steps = re.findall(r"^      - name: (.+)$", job, re.MULTILINE)
+        download = ci_gate.workflow_step(job, "Download host compiler")
+        self.assertRegex(ci_gate.workflow_field(download, "uses", 8), r"^actions/download-artifact@[a-f0-9]{40}(?: #.*)?$")
+        self.assertEqual(ci_gate.workflow_field(download, "with", 8),
+                         "name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}\npath: _build/ci")
+        self.assertEqual(ci_gate.workflow_field(download, "background", 8), "true")
+        start = steps.index("Download host compiler")
+        wait = steps.index("Wait for compiler download")
+        self.assertLess(steps.index("Checkout"), start)
+        for independent in ("Set up validation Python", "Restore cache", "Install check tools"):
+            self.assertLess(start, steps.index(independent))
+            self.assertLess(steps.index(independent), wait)
+        self.assertEqual(ci_gate.workflow_step(job, steps[wait]).strip(), "wait-all:")
+        self.assertEqual(steps[wait + 1], "Verify and install host compiler")
+
+    def test_aggregate_downloads_are_isolated_and_join_before_verification(self):
+        job = ci_gate.workflow_job(self.workflow, "full-validation")
+        marker = "\n      - parallel:\n"
+        self.assertEqual(job.count(marker), 1)
+        before, children = job.split(marker)
+        children, after = children.split("\n      - ", 1)
+        self.assertLess(before.index("- name: Require completed Full jobs"), before.index("- name: Download required manifest"))
+        self.assertTrue(after.startswith("name: Require exact coverage for both platforms\n"))
+        steps = "\n".join(line[4:] for line in children.splitlines())
+        expected = {"Download completed group results": "pattern: full-result-*\npath: _build/ci/full-results",
+                    "Download Docker result": "name: ${{ needs.docker-site-editor.outputs.artifact }}\npath: _build/ci/full-docker"}
+        self.assertCountEqual(re.findall(r"^      - (.+)$", steps, re.MULTILINE), ["name: " + name for name in expected])
+        for name, inputs in expected.items():
+            action = ci_gate.workflow_step(steps, name)
+            self.assertCountEqual(re.findall(r"^        ([a-z-]+):", action, re.MULTILINE), ("uses", "with"))
+            self.assertRegex(ci_gate.workflow_field(action, "uses", 8), r"^actions/download-artifact@[a-f0-9]{40}(?: #.*)?$")
+            self.assertEqual(ci_gate.workflow_field(action, "with", 8), inputs)
+
+    def test_shard_summary_runs_only_after_scheduled_full_verification(self):
+        job = ci_gate.workflow_job(self.workflow, "full-validation")
+        proof = ci_gate.workflow_step(job, "Require exact coverage for both platforms")
+        summary = ci_gate.workflow_step(job, "Report scheduled Linux shard measurements")
+        self.assertTrue(proof and job.index(proof) < job.index(summary))
+        self.assertEqual(ci_gate.workflow_field(summary, "if", 8),
+                         "${{ success() && github.event_name == 'schedule' && !inputs.source_sha }}")
+        command = ci_gate.workflow_field(summary, "run", 8).splitlines()
+        self.assertEqual(command[0], "if ! python3 scripts/compiler_shards.py --collect-results _build/ci/full-results"
+                                     " --out _build/ci/compiler-shard-profile.json; then")
+        self.assertIn('"$GITHUB_STEP_SUMMARY"', command[1])
+
+
 class BootstrapWorkerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -171,6 +225,9 @@ class BootstrapWorkerTests(unittest.TestCase):
             stages = ["c0", "bridge", "bridge2", "p1", "p2"]
             phases = [{"phase": stage, "pass": True, "commands": [
                 {"label": "frontend", "status": "ok", "returncode": 0, "started_s": i, "finished_s": i + 0.9}]} for i, stage in enumerate(stages)]
+            if count == 4:
+                phases[2]["commands"][0]["finished_s"] -= 0.2
+                phases[3]["commands"][0]["started_s"] += 0.1
             probes = ["accept-" + Path(entry).stem for entry in workers.bootstrap.ACCEPTANCE_ROOTS]
             phases[-1]["commands"].extend({"label": name, "status": "ok", "returncode": int(name == "behavior-bad"),
                                           "started_s": 4.1, "finished_s": 4.8} for name in (*probes, "abi-laws", "behavior-good", "behavior-bad"))
@@ -186,13 +243,13 @@ class BootstrapWorkerTests(unittest.TestCase):
             sample = {"kind": workers.KIND, "status": "verified", "tested_sha": self.sha, "run_id": "17", "run_attempt": "3",
                       "workers": count, "available_workers": count, "phases": stages, "input_key": self.key, "historical_key": str(count) * 64,
                       "host": {"image": "20260101", "image_os": "ubuntu24"}, "arch": "X64", "cpu_capacity": 4, "cpu_model": "fixture CPU",
-                      "resources": {"returncode": 0, "measurement": {"proc_tree_peak_kb": 4096, "terminated_for_budget": False}},
+                      "resources": {"returncode": 0, "measurement": {"proc_tree_peak_kb": 2048 * count, "terminated_for_budget": False}},
                       "report_sha256": sha256_file(directory / "chain/report.json"), "timing_sha256": sha256_file(directory / "build-timing.json")}
             write_json_atomic(directory / "sample.json", sample)
 
     def test_pair_and_manual_routing(self):
         output = workers.compare(*self.dirs)
-        for expected in ("| 2 | 6.00 |", "| 4 | 5.70 |", "-0.30 s", self.sha):
+        for expected in ("| 2 | 6.00 |", "| 4 | 5.70 |", "| 4 minus 2 | -0.30 s (-5.0%) | -0.20 | -0.10 | +4.0 |", self.sha):
             self.assertIn(expected, output)
         for platform in ("both", "linux"):
             plan = selection({"task": "bootstrap-workers", "platform": platform}, self.sha)
@@ -296,7 +353,7 @@ class BootstrapWorkerTests(unittest.TestCase):
 
 
 def evidence_tests() -> None:
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (FullAdmissionTests, BootstrapWorkerTests))
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (FullAdmissionTests, FullTransferTests, BootstrapWorkerTests))
     if not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful():
         raise ValueError("Full admission self-tests failed")
 

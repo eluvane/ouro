@@ -35,6 +35,14 @@ def job(source, *, name="Full", outcome="success", proof="success", age=21):
 
 
 class ScheduledFullHealthTests(unittest.TestCase):
+    def test_api_query_deadline(self):
+        with patch.object(health.subprocess, "run") as call:
+            call.return_value.returncode = 0
+            call.return_value.stdout = b"{}"
+            for options, deadline in (({}, 45), ({"timeout": 6}, 6)):
+                self.assertEqual(health.api("repos/example/ouro", **options), {})
+                self.assertEqual(call.call_args.kwargs["timeout"], deadline)
+
     def observe(self, runs, jobs):
         def query(path, *fields, pages=False):
             if "/workflows/" in path:
@@ -194,6 +202,17 @@ class MainIncidentTests(unittest.TestCase):
             self.assertIn(expected, value)
         for absent in ("lint", "doc-check", "attempt 3", self.digest):
             self.assertNotIn(absent, value)
+
+    def test_incident_cli_uses_the_explicit_downloaded_plan(self):
+        self.write_report("checker", 2)
+        nested = self.results.parent / "plan" / "plan.json"
+        nested.parent.mkdir()
+        for selected, sibling, expected in ((self.plan, {}, True), ({}, self.plan, False)):
+            nested.write_text(json.dumps(selected), encoding="utf-8")
+            self.plan_path.write_text(json.dumps(sibling), encoding="utf-8")
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(health.main(["incident", "--reports", str(self.results), "--plan", str(nested)]), 0)
+            self.assertEqual("kernel-hardening" in output.getvalue(), expected)
 
     def test_reject_foreign_or_inconsistent_report_without_changing_other_jobs(self):
         self.write_report("analysis", 2)

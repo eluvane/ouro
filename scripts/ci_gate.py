@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import ci_policy_receipt
 import ci_results
-from ci_plan import SCOPED_PR_GATES
+from ci_plan import PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, PR_WORKFLOW_JOBS, SCOPED_PR_GATES
 from ci_sample_paths import WORKFLOW_STDLIB_GOLDEN, sample_listing_contract_failures, sample_routes
 from compiler_shards import COMPILER_SHARDS, SHARD_MEMORY_MIB, SHARD_PREWARM_ENV, SHARD_PREWARM_MEMORY_MIB
 from local_scheduler import Allocation, CheckoutSnapshot, Task, available_memory_mib, bounded_jobs, configured_jobs, run_tasks
@@ -494,7 +494,7 @@ def is_smith_regression(path: str) -> bool:
 def workflow_scan_required(paths: Sequence[str]) -> bool:
     changed = set(paths)
     launchers = {
-        "Ouro.seal", "scripts/ci_gate.py", "scripts/github_workflow_gate.py", "scripts/ouro_repo_gate.sh",
+        "Ouro.seal", "scripts/ci_gate.py", "scripts/ci_pr_resources.py", "scripts/github_workflow_gate.py", "scripts/ouro_repo_gate.sh",
         "scripts/native_gate_launcher.sh", "scripts/bootstrap.sh",
     }
     if changed.intersection(launchers):
@@ -1298,7 +1298,7 @@ def contains_integration_base(base: str, tested: str) -> bool:
 
 def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str | None,
                 dependency_review: bool) -> tuple[dict, dict]:
-    from ci_plan import coverage_jobs, planned_command, policy_digest
+    from ci_plan import compiler_workflow_job, coverage_jobs, planned_command, policy_digest, pr_matrix_row
     from ci_prepared_tools import FAMILIES, prepared_families, prepared_tools_mode
     from compiler_shards import fixture_plan
 
@@ -1316,8 +1316,7 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
     scoped_commands = {gate.name: planned_command(gate.cmd) for gate in hosted_contract_gates(selection)}
     if set(scoped_commands) != SCOPED_PR_GATES.intersection(selection.gates):
         raise ValueError("the scoped PR gate registry differs from its command inventory")
-    fast = []
-    direct = []
+    matrices = {workflow: [] for workflow in PR_MATRIX_OUTPUTS}
     prepared = []
     for job, evidence in jobs.items():
         commands = {name: scoped_commands[name] for name in evidence["gate_ids"] if name in scoped_commands}
@@ -1325,21 +1324,22 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
             evidence["planned_commands"] = commands
         workflow = job
         if job in HOSTED_PR_GROUPS:
-            row = {"group": job, "gates": evidence["gate_ids"],
-                   **{family.replace("-", "_"): job in demand[family] for family in FAMILIES}}
+            row = pr_matrix_row(job, evidence["gate_ids"], demand)
+            workflow = compiler_workflow_job(job, demand)
             if job in FAST_HOST_GROUPS:
+                if workflow != "quick-firewall":
+                    raise ValueError(f"{job}: compiler-free group requires a prepared native tool")
                 workflow = "fast-host"
-                fast.append(row)
-            elif any(job in demand[family] for family in FAMILIES):
-                workflow = "prepared-validation"
+            matrices[workflow].append(row)
+            if workflow in PREPARED_JOB_FAMILIES:
                 prepared.append(row)
-            else:
-                workflow = "quick-firewall"
-                direct.append(row)
+        elif any(job in groups for groups in demand.values()):
+            raise ValueError(f"{job}: prepared tool consumer has no routed matrix")
         evidence["workflow_job"] = workflow
         evidence["compiler_required"] = (
-            workflow in {"quick-firewall", "prepared-validation", "docs", "kernel-validation"} or job.startswith("prepare-")
+            workflow in PREPARED_JOB_FAMILIES or workflow in {"quick-firewall", "docs", "kernel-validation"} or job.startswith("prepare-")
         )
+    fast, direct = matrices["fast-host"], matrices["quick-firewall"]
     selected_gates = [gate for job in jobs.values() for gate in job["gate_ids"]]
     selected_fixtures = [fixture for job in jobs.values() for fixture in job["fixture_ids"]]
     if len(set(selected_gates)) != len(selected_gates) or len(set(selected_fixtures)) != len(selected_fixtures):
@@ -1375,6 +1375,7 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         "full": selection.complete, "dependency_manifests": dependency_review,
         "fast_required": bool(fast), "compiler_matrix_required": bool(direct or prepared),
         "direct_required": bool(direct), "prepared_required": bool(prepared),
+        **{job.replace("-", "_") + "_required": bool(matrices[job]) for job in PREPARED_JOB_FAMILIES},
         "python_lint": "python-lint" in selected_gates, "shell_lint": "shell-lint" in selected_gates,
         **{f"prepare_{family.replace('-', '_')}": bool(demand[family]) for family in FAMILIES},
     }
@@ -1388,7 +1389,7 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         "policy_digest": policy_digest(ROOT, (
             ".github/workflows/ouro-pr.yml", ".github/actions/prepare-tools/action.yml", ".github/actions/pr-compiler-group/action.yml",
             ".github/actions/pr-compiler-cache/action.yml", "scripts/ci_pr_compiler_cache.py", "scripts/ci_historical_cache.py",
-            "scripts/ci_pr_tool_cache.py", "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
+            "scripts/ci_pr_tool_cache.py", "scripts/ci_pr_resources.py", "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
             "scripts/ci_gate.py", "scripts/bootstrap_compiler.py", "scripts/frontend_regen.py", "scripts/native_tool_build.py",
             "scripts/ci_plan.py", "scripts/ci_results.py", "scripts/ci_sample_paths.py", "scripts/ci_prepared_tools.py",
             "scripts/ci_policy_receipt.py", "scripts/quality_shadow.py", "scripts/kernel_scale.py", *HOST_INVENTORIES,
@@ -1399,13 +1400,13 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         "compiler_input_key": compiler_input_key() if selection.host_compiler else None,
         "selected_gate_ids": sorted(selected_gates), "selected_fixture_ids": sorted(selected_fixtures),
         "jobs": jobs, "required_jobs": sorted(jobs), "prepared_tools_mode": mode, "prepared_consumers": demand,
-        "workflow_jobs": sorted({*special, "docs", "kernel-validation", "fast-host", "quick-firewall", "prepared-validation"}),
+        "workflow_jobs": sorted(PR_WORKFLOW_JOBS),
         "not_applicable_jobs": {job: reason for job, reason in omitted_jobs.items() if job not in jobs},
         "not_applicable_gates": omitted_gates,
     }
     outputs = {
-        **flags, "mode": plan["profile"], "fast_matrix": {"include": fast},
-        "direct_matrix": {"include": direct}, "prepared_matrix": {"include": prepared},
+        **flags, "mode": plan["profile"], "prepared_matrix": {"include": prepared},
+        **{output: {"include": matrices[job]} for job, output in PR_MATRIX_OUTPUTS.items()},
         "compiler_matrix": {"include": [*direct, *prepared]}, "matrix": {"include": [*fast, *direct, *prepared]},
         "compiler_groups": [row["group"] for row in [*direct, *prepared]],
         "changed_paths": list(selection.paths), "selection_key": plan["selection_key"], "plan_digest": hash_json(plan),
@@ -1765,6 +1766,8 @@ HOST_SUITE_GATES = {
     "scripts/kernel_profile_test.py": ("kernel-hardening",),
     "scripts/kernel_scale_test.py": ("kernel-hardening",),
     "scripts/language_speed_simplicity_suite.py": ("language-speed-simplicity",),
+    "scripts/lint_shard_timing.py": ("ci-runner-selftest",),
+    "scripts/lint_shard_timing_test.py": ("ci-runner-selftest",),
     "scripts/lsp_suite.sh": ("lsp", "build-cache-config"),
     "scripts/memory_budget_suite.py": ("build-cache-config", "memory-budget"),
     "scripts/pkg_suite.sh": ("pkg", "build-cache-config"),
@@ -2059,7 +2062,7 @@ def workflow_regression_failures(check: Callable[[str], list[str]], content: str
     return failures
 
 
-def workflow_permissions_contract_failures(content: str, *, publisher: str = "") -> list[str]:
+def workflow_permissions_contract_failures(content: str, *, publisher: str = "", attestor: str = "") -> list[str]:
     header, _, jobs = content.partition("\njobs:\n")
     if workflow_field(header, "permissions", 0) != "contents: read":
         return ["workflow defaults must grant only contents: read"]
@@ -2074,6 +2077,9 @@ def workflow_permissions_contract_failures(content: str, *, publisher: str = "")
         if name == publisher:
             if permissions != "contents: write":
                 failures.append(f"{name} must request only contents: write")
+        elif name == attestor:
+            if sorted(permissions.splitlines()) != ["attestations: write", "contents: read", "id-token: write"]:
+                failures.append(f"{name} must request only release provenance permissions")
         elif permissions and any(not re.fullmatch(r"[a-z-]+: (?:read|none)", line)
                                  for line in permissions.splitlines()):
             failures.append(f"{name} must inherit or request only read permissions")
@@ -2181,20 +2187,19 @@ def pr_matrix_contract_failures(content: str) -> list[str]:
     failures = []
     paths = workflow_job(content, "paths")
     fast = workflow_job(content, "fast-host")
-    producers = {"prepare-test", "prepare-collector", "prepare-repo-gate"}
-    for job_id, prefix, needs in (
-        ("fast-host", "fast", {"paths"}), ("quick-firewall", "direct", {"paths", "host-compiler"}),
-        ("prepared-validation", "prepared", {"paths", "host-compiler", *producers}),
-    ):
+    producers = {f"prepare-{family}" for family in PREPARED_JOB_FAMILIES["prepared-all"]}
+    for job_id, matrix in PR_MATRIX_OUTPUTS.items():
         job = workflow_job(content, job_id)
-        matrix, flag = prefix + "_matrix", prefix + "_required"
+        flag = matrix.removesuffix("_matrix") + "_required"
+        families = PREPARED_JOB_FAMILIES.get(job_id, ())
+        needs = {"paths"} if job_id == "fast-host" else {"paths", "host-compiler", *(f"prepare-{family}" for family in families)}
         for key in (matrix, flag):
             if workflow_field(paths, key, 6) != "${{ steps.changes.outputs." + key + " }}":
                 failures.append("Paths failed to export " + key)
         condition = workflow_field(job, "if", 4)
         if (workflow_needs(job) != needs or workflow_field(job, "runs-on", 4) != "ubuntu-latest"
                 or workflow_field(job, "matrix", 6) != "${{ fromJSON(needs.paths.outputs." + matrix + ") }}"
-                or workflow_field(job, "fail-fast", 6) != "false" or f"needs.paths.outputs.{flag} == 'true'" not in condition):
+                or workflow_field(job, "fail-fast", 6) != "false" or condition != "${{ needs.paths.outputs." + flag + " == 'true' }}"):
             failures.append(f"{job_id} must run its entire routed matrix with only its required producers")
         if job_id == "fast-host":
             continue
@@ -2213,13 +2218,11 @@ def pr_matrix_contract_failures(content: str) -> list[str]:
         for producer in sorted(producers):
             family = producer.removeprefix("prepare-")
             supplied = workflow_field(action, "prepared-" + family, 10)
-            selected = "needs.paths.outputs.prepare_" + family.replace("-", "_")
-            if job_id == "prepared-validation":
-                if (supplied != "${{ toJSON(needs." + producer + ".outputs) }}"
-                        or f"needs.{producer}.result == ({selected} == 'true' && 'success' || 'skipped')" not in condition):
+            if family in families:
+                if supplied != "${{ toJSON(needs." + producer + ".outputs) }}":
                     failures.append(f"{job_id} must require the planned {producer} result and artifact")
             elif supplied:
-                failures.append(f"direct compiler workers must not consume {producer}")
+                failures.append(f"{job_id} must not consume the unselected {producer}")
     for producer in sorted(producers):
         family = producer.removeprefix("prepare-")
         job = workflow_job(content, producer)
@@ -2328,12 +2331,9 @@ def pr_kernel_result_failures(content: str) -> list[str]:
     kernel_id = "native-kernel-regressions"
     job = workflow_job(content, kernel_id)
     jobs = set(re.findall(r"^  ([a-z0-9-]+):$", content.partition("\njobs:\n")[2], re.MULTILINE))
-    required = {"paths", "host-compiler", "fast-host", "dependency-review", "quick-firewall", "kernel-validation",
-                "prepared-validation", "docs", "editor", "site", "portable-kernel-smoke", "windows-validation",
-                "prepare-test", "prepare-collector", "prepare-repo-gate"}
     failures = []
     if (workflow_field(job, "name", 4) != "Kernel" or workflow_field(job, "if", 4) != "${{ always() }}"
-            or workflow_needs(job) != jobs - {kernel_id} or not required <= workflow_needs(job)):
+            or workflow_needs(job) != jobs - {kernel_id} or workflow_needs(job) != PR_WORKFLOW_JOBS):
         failures.append("Kernel must always inspect every CI branch on the tested checkout")
     windows = workflow_job(content, "windows-validation")
     smoke = workflow_step(windows, "Run Windows ABI and runtime checks")
@@ -2353,21 +2353,25 @@ def pr_kernel_result_failures(content: str) -> list[str]:
             or workflow_field(incident, "CHECK_GROUP", 10) != "Kernel"
             or workflow_field(incident, "PLAN_DIGEST", 10) != "${{ needs.paths.outputs.plan_digest }}"
             or incident_needs != {name: {"result": "${{ needs." + name + ".result }}"} for name in workflow_needs(job)}
-            or "python3 scripts/ci_full_health.py incident --reports _build/ci/results" not in
+            or "python3 scripts/ci_full_health.py incident --reports _build/ci/results --plan _build/ci/plan/plan.json" not in
             [line.strip() for line in workflow_field(incident, "run", 8).splitlines()]
             or job.find(incident) < job.find(checked)):
         failures.append("a failed main push must report terminal job states and verified gate results")
     if (workflow_field(checked, "if", 8) not in {"always()", "${{ always() }}"}
             or workflow_field(checked, "PLAN_DIGEST", 10) != "${{ needs.paths.outputs.plan_digest }}"
             or workflow_field(checked, "JOB_RESULTS", 10) != "${{ toJSON(needs) }}"
-            or workflow_field(checked, "run", 8) != 'python3 scripts/ci_results.py verify --plan _build/ci/plan.json'
+            or workflow_field(checked, "run", 8) != 'python3 scripts/ci_results.py verify --plan _build/ci/plan/plan.json'
             ' --reports _build/ci/results --digest "$PLAN_DIGEST" --tested-sha "$GITHUB_SHA" --needs-env JOB_RESULTS'):
         failures.append("Kernel must verify the exact plan, checkout, job results and individual gate reports")
     plan = workflow_step(job, "Download validation plan")
     results = workflow_step(job, "Download gate results")
-    if (workflow_field(plan, "name", 10) != "${{ needs.paths.outputs.plan_artifact }}"
-            or workflow_field(plan, "path", 10) != "_build/ci" or workflow_field(results, "path", 10) != "_build/ci/results"
-            or workflow_field(results, "pattern", 10) != "ci-result-*" or workflow_field(results, "merge-multiple", 10) == "true"
+    wait = workflow_step(job, "Wait for the validation plan")
+    if (workflow_field(plan, "id", 8) != "validation-plan" or workflow_field(plan, "background", 8) != "true"
+            or workflow_field(plan, "name", 10) != "${{ needs.paths.outputs.plan_artifact }}"
+            or workflow_field(plan, "path", 10) != "_build/ci/plan" or workflow_field(results, "path", 10) != "_build/ci/results"
+            or workflow_field(results, "pattern", 10) != "ci-result-*" or workflow_field(results, "merge-multiple", 10) != "false"
+            or workflow_field(wait, "wait", 8) != "validation-plan" or workflow_field(wait, "if", 8)
+            or not job.find(plan) < job.find(results) < job.find(wait) < job.find(checked)
             or any(workflow_field(step, key, 10) for key in ("run-id", "repository", "github-token") for step in (plan, results))):
         failures.append("Kernel must download isolated plan and result artifacts from its own run")
     return failures
@@ -2467,7 +2471,7 @@ def full_workflow_contract_failures(content: str) -> list[str]:
 
 
 def release_workflow_contract_failures(content: str) -> list[str]:
-    failures = workflow_permissions_contract_failures(content, publisher="publish")
+    failures = workflow_permissions_contract_failures(content, publisher="publish", attestor="attest")
     candidate = workflow_job(content, "candidate")
     resolve = workflow_step(candidate, "Resolve source and snapshot cadence")
     source = "${{ needs.candidate.outputs.sha }}"
@@ -2519,12 +2523,45 @@ def release_workflow_contract_failures(content: str) -> list[str]:
             or command != 'python3 scripts/release_admission.py --assemble --source-sha "$SOURCE_SHA"'
             ' --full-result "$FULL_RESULT" --tested-sha "$TESTED_SHA" --manifest-sha256 "$MANIFEST_SHA256"'
             ' --complete "$FULL_COMPLETE" --metadata _build/release_metadata --packages _build/release_inputs --out _build/gh_release'
-            or workflow_field(checksums, "if", 8) or workflow_field(checksums, "run", 8).splitlines()[:1]
-            != ["python3 scripts/release_package.py --verify-dir --checksums-only --out _build/gh_release"]):
+            or workflow_field(checksums, "if", 8) or workflow_field(checksums, "id", 8) != "seal"
+            or workflow_field(checksums, "run", 8).splitlines() != [
+                "python3 scripts/release_package.py --verify-dir --checksums-only --out _build/gh_release",
+                "sha=$(sha256sum _build/gh_release/SHA256SUMS)",
+                r'''printf 'checksums_sha256=%s\nartifact=release-files-%s-%s\n' "${sha%% *}" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"''',
+                "encoded=$(base64 --wrap=0 _build/gh_release/SHA256SUMS)",
+                r'''printf 'checksums_base64=%s\n' "$encoded" >> "$GITHUB_OUTPUT"''',
+            ] or any(workflow_field(assemble, key, 6) != "${{ steps.seal.outputs." + key + " }}"
+                     for key in ("artifact", "checksums_sha256", "checksums_base64"))):
         failures.append("Release must require successful Full and platform jobs and seal the admitted package set")
+    attest = workflow_job(content, "attest")
+    subjects = workflow_step(attest, "Verify attestation subjects")
+    signer = workflow_step(attest, "Attest release archives")
+    receipt = workflow_step(attest, "Require uploaded attestation")
     publish = workflow_job(content, "publish")
+    publish_if = ("${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || "
+                  "(github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || "
+                  "(github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}")
+    if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != publish_if
+            or workflow_field(attest, "runs-on", 4) != "ubuntu-latest"
+            or re.findall(r"^      - (.*)$", attest, re.MULTILINE) != [
+                "name: Verify attestation subjects", "name: Attest release archives", "name: Require uploaded attestation",
+            ] or any(workflow_field(step, "if", 8) for step in (subjects, signer, receipt))
+            or any(workflow_field(subjects, key.upper(), 10) != "${{ needs.assemble-release-files.outputs." + key + " }}"
+                   for key in ("checksums_base64", "checksums_sha256"))
+            or workflow_field(subjects, "run", 8).splitlines() != [
+                "set -euo pipefail", """printf '%s' "$CHECKSUMS_BASE64" | base64 --decode > SHA256SUMS""",
+                r"""printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum --strict --check""",
+                r"sed -nE '/^[0-9a-f]{64}  ouro-[[:alnum:]._-]+\.(tar\.zst|zip)$/p' SHA256SUMS > archive-SHA256SUMS",
+                'if [ "$(wc -l < archive-SHA256SUMS)" -ne 10 ]; then',
+                "  echo 'release attestation requires ten admitted archives' >&2", "  exit 1", "fi",
+            ] or workflow_field(signer, "id", 8) != "provenance"
+            or workflow_field(signer, "uses", 8).split(" #", 1)[0] != "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
+            or workflow_field(signer, "with", 8) != "subject-checksums: archive-SHA256SUMS"
+            or workflow_field(receipt, "ATTESTATION_ID", 10) != "${{ steps.provenance.outputs.attestation-id }}"
+            or workflow_field(receipt, "run", 8) != 'test -n "$ATTESTATION_ID"'):
+        failures.append("Release must attest all ten sealed archives and require an uploaded attestation before publication")
     seal = workflow_step(publish, "Verify release checksums")
-    if (workflow_needs(publish) != {"candidate", "assemble-release-files"}
+    if (workflow_needs(publish) != {"candidate", "assemble-release-files", "attest"} or workflow_field(publish, "if", 4) != publish_if
             or workflow_field(workflow_step(publish, "Checkout"), "ref", 10) != source
             or workflow_field(workflow_step(publish, "Download artifacts"), "name", 10)
             != "${{ needs.assemble-release-files.outputs.artifact }}"
@@ -2622,8 +2659,12 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("quick-firewall", "fromJSON(needs.paths.outputs.direct_matrix)", "fromJSON(needs.paths.outputs.prepared_matrix)"),
         ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-test ]"),
         ("quick-firewall", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'", "'enabled'"),
-        ("prepared-validation", "toJSON(needs.prepare-test.outputs)", "toJSON(needs.prepare-collector.outputs)"),
-        ("prepared-validation", "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}", "compiler-sha256: ''"),
+        ("prepared-all", "toJSON(needs.prepare-test.outputs)", "toJSON(needs.prepare-collector.outputs)"),
+        ("prepared-test-collector", "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}", "compiler-sha256: ''"),
+        ("prepared-repo-gate", "needs: [ paths, host-compiler, prepare-repo-gate ]",
+                              "needs: [ paths, host-compiler, prepare-repo-gate, prepare-collector ]"),
+        ("prepared-collector-repo-gate", "fromJSON(needs.paths.outputs.prepared_collector_repo_gate_matrix)",
+                                        "fromJSON(needs.paths.outputs.prepared_repo_gate_matrix)"),
         ("fast-host", "      - name: Run checks\n", "      - name: Run checks\n        if: false\n"),
         ("fast-host", "SELECTION_KEY: ${{ needs.paths.outputs.selection_key }}", "SELECTION_KEY: ${{ github.sha }}"),
     )))
@@ -2654,6 +2695,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("native-kernel-regressions", "toJSON(needs)", "toJSON(needs.paths)"),
         ("native-kernel-regressions", "--tested-sha \"$GITHUB_SHA\"", "--tested-sha \"$GITHUB_REF\""),
         ("native-kernel-regressions", "merge-multiple: false", "merge-multiple: true"),
+        ("native-kernel-regressions", "wait: validation-plan", "wait: gate-results"),
+        ("native-kernel-regressions", "path: _build/ci/plan\n", "path: _build/ci/results\n"),
     )))
     failures.extend(workflow_regression_failures(full_workflow_contract_failures, full, (
         ("", "  workflow_call:\n", "  pull_request:\n"),
@@ -2690,7 +2733,17 @@ def hosted_workflow_selftest_failures() -> list[str]:
          "      - name: Verify Full and platform admissions\n        if: false\n"),
         ("assemble-release-files", "--verify-dir --checksums-only", "--check"),
         ("toolchain", "      contents: read", "      contents: write"),
-        ("publish", "needs: [candidate, assemble-release-files]", "needs: [candidate]"),
+        ("assemble-release-files", "base64 --wrap=0 _build/gh_release/SHA256SUMS", "base64 --wrap=0 unchecked"),
+        ("attest", "needs: assemble-release-files", "needs: candidate"),
+        ("attest", " && !inputs.package_only", ""),
+        ("attest", "      contents: read", "      contents: write"),
+        ("attest", "sha256sum --strict --check", "true"),
+        ("attest", "-ne 10", "-lt 1"),
+        ("attest", "subject-checksums: archive-SHA256SUMS", "subject-checksums: SHA256SUMS"),
+        ("attest", "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6", "actions/attest@v4"),
+        ("attest", "test -n \"$ATTESTATION_ID\"", "true"),
+        ("attest", "    steps:\n", "    steps:\n      - uses: actions/checkout@v7\n"),
+        ("publish", "needs: [candidate, assemble-release-files, attest]", "needs: [candidate, assemble-release-files]"),
         ("publish", "needs.assemble-release-files.outputs.checksums_sha256", "github.sha"),
     )))
     for content, jobs in ((ci, ("windows-validation",)), (full, ("host-compiler", "validation")), (release, ("toolchain",))):
@@ -2711,7 +2764,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ["scripts/ci_results_test.py"], ["scripts/ci_prepared_tools_test.py"], ["scripts/ci_pr_tool_cache_test.py"],
         ["scripts/ci_suite_cache_test.py"],
         ["scripts/release_admission.py", "--self-test"], ["scripts/local_scheduler_test.py"], ["scripts/ci_timing_report_test.py"],
-        ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
+        ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
     ):
         try:
             result = subprocess.run([sys.executable, "-B", *args], cwd=ROOT, capture_output=True, text=True,
@@ -4208,7 +4261,10 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (15, "pr", True, 2, 16384, {}, prewarm),
             (16, "pr", True, 2, 16384, {}, serial),
             (1, "pr", True, 1, 16384, {}, serial),
-            (1, "pr", True, 3, 16384, {}, serial),
+            (1, "pr", True, 3, 3583, {}, serial),
+            (1, "pr", True, 3, 3584, {}, parallel),
+            (1, "pr", True, 4, 16384, {}, prewarm),
+            (16, "pr", True, 4, 16384, {}, serial),
             (1, "pr", False, 2, 16384, {}, serial),
             (1, "pr", True, 2, 16384, {"GITHUB_ACTIONS": "false"}, serial),
             (1, "pr", True, 2, 16384, {"GITHUB_EVENT_NAME": "push"}, serial),
@@ -4760,6 +4816,7 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
     log = gate_dir / "gate.log"
     env = env_for(gate, out, workspace, allocation)
     measure_shard = gate.name.startswith("compiler-checking-")
+    measure_memory = measure_shard or (gate.name.startswith("lint-production-") and env.get(LINT_STAGE_ENV) != "setup")
     quality_cases = gate.name in ci_results.QUALITY_CASE_GATES and bool(os.environ.get(ci_results.PLAN_ENV))
     if quality_cases:
         ci_results.quality_report_path(workspace, gate.name, os.environ).unlink(missing_ok=True)
@@ -4804,7 +4861,7 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
         next_memory_sample = started
         while p.poll() is None:
             now = time.perf_counter()
-            if measure_shard and now >= next_memory_sample:
+            if measure_memory and now >= next_memory_sample:
                 from memory_watch import tree_rss_kb
 
                 try:
@@ -4858,9 +4915,11 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
             rc = 1
     if rc == 0 and shard_report is not None:
         try:
-            gate_evidence["fixture_ids"] = ci_results.completed_fixtures(
+            profile = ci_results.completed_fixture_report(
                 shard_report, gate.name, entries, hash_json(fixture_rows), env,
             )
+            gate_evidence["fixture_ids"] = profile["completed_fixture_ids"]
+            gate_evidence["compiler_shard_profile"] = profile
         except (OSError, ValueError) as exc:
             with log.open("a", encoding="utf-8") as stream:
                 stream.write(f"CI_GATE: FAIL {gate.name} fixture evidence: {exc}\n")
@@ -4907,8 +4966,9 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
         "jobs": allocation.jobs,
         "memory_mib": allocation.memory_mib,
         **({"process_started_s": process_started, "process_finished_s": process_finished} if LINT_STAGE_ENV in env else {}),
+        **({"lint_subshard": env[LINT_SUBSHARD_ENV]} if LINT_SUBSHARD_ENV in env else {}),
         **({"sampled_peak_rss_mib": round(peak_rss_kib / 1024, 3) if peak_rss_kib else None}
-           if measure_shard else {}),
+           if measure_memory else {}),
         "log": rel(log),
         "command": command if gate.name in SCOPED_PR_GATES else gate.cmd,
     }
@@ -5149,7 +5209,7 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
     memory_mib = available_memory_mib()
     parallel_c_gate = None
     if (routed_pr and hosted and profile == "pr" and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-            and os.environ.get("RUNNER_OS") == "Linux" and jobs == 2
+            and os.environ.get("RUNNER_OS") == "Linux" and jobs >= 2
             and group and group.startswith("compiler-") and group != f"compiler-{COMPILER_SHARDS}"
             and memory_mib is not None and memory_mib >= COMPILER_SHARD_C_MEMORY_MIB):
         parallel_c_gate = "compiler-checking-" + group.removeprefix("compiler-")

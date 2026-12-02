@@ -190,6 +190,24 @@ of its inventory using private scratch directories. Each worker reserves one
 CPU slot and 3072 MiB. The four gate reports include the worker results, and
 the scheduler reports peak worker concurrency. Both aliases are excluded from
 the hosted matrix inventory.
+
+To compare assignments across the four production lint shards, collect one
+local worker summary on Linux or Windows. Three available CPU slots and
+9216 MiB allow more than one subshard per group.
+
+```sh
+python3 scripts/ci_gate.py --profile manual --group lint-production --jobs 4
+python3 scripts/lint_shard_timing.py _build/ci/manual/lint-production/ci-summary.json
+```
+
+The offline proposal lists the original native `--shard` and worker
+`OURO_CI_LINT_SUBSHARD` for each assignment. It requires successful results,
+process intervals and sampled process-tree RSS for every subshard of the same
+run. The model sums sequential worker time within each group. It proposes a
+change only if the longest modeled group gets shorter and the sum of the four
+groups' sampled memory peaks does not rise. Review the native selectors before
+changing the CI assignment.
+
 `lint_suite.sh` without arguments or with `--phase=production` retains the
 complete unsharded production sweep.
 The local PR `lint` group and `sh scripts/lint_suite.sh` without arguments run
@@ -332,9 +350,16 @@ argument list. For `lint-changed-fast` this includes every selected production f
 Fast groups run the CI routing self-test and selected host checks independently
 of the shared compiler. Groups in `quick-firewall` can start as soon as
 `Host compiler` is ready. For each of `test`, `collector` and `repo-gate`,
-two or more consumer groups select one producer. Groups in
-`prepared-validation` verify each requested archive digest, host, compiler
-receipt and tool inputs before installation.
+two or more consumer groups select one producer. Each prepared validation job
+waits only for the producers in its plan. A group that needs `test` and
+`collector` can start even when `repo-gate` is still running. Before installing
+each tool, the job verifies its archive digest, host, compiler receipt and inputs.
+
+Linux PR compiler jobs choose a worker count from the available CPU and memory
+before computing cache keys or running tools. They keep each gate's own worker
+and memory limits. The automatic budget allows up to four workers. Set the
+repository variable `OURO_PR_JOBS` to a smaller positive count for a comparison
+or rollback. The selected count is part of the bootstrap cache identity.
 
 When portable checks are selected, `fast-host` checks Python syntax on Linux.
 `PR (checker)` verifies the imported compiler with the build driver and runs
@@ -359,7 +384,7 @@ inputs select all sixteen compiler shards, as do unclassified changes.
 
 The `Kernel` check runs after all CI branches, including failed ones. It
 matches the plan digest and tested SHA, the expected GitHub job results,
-and the exact gate and fixture IDs reported for each group. A missing,
+and the exact job, gate and fixture IDs reported for each group. A missing,
 duplicate, failed, cancelled or skipped required result blocks the aggregate.
 On a partial rerun, the verifier selects the latest available group report
 within that run and checks its attempt, plan and compiler identity.
@@ -594,14 +619,26 @@ python3 scripts/compiler_shards.py --balance-reports "$SHARDS_JSON"
 python3 scripts/compiler_shards.py --compare-shards "$SHARDS_JSON"
 ```
 
-The candidate balances measured preparation and execution time. For equal
-loads it prefers fixtures with shared imports. It retains each shard's
-capacity and the dedicated `source_spans` shard. Review the proposed
-assignment before updating the registered inventory. `--compare-shards` uses
-the same fixture timings for the registered layout and balanced layouts of 8,
-12 and 16 shards. Compare `max_shard_fixture_work_ns` to see the largest sum
-of fixture preparation and execution work in each layout. Queue time, runner
-setup and overlap during prewarming require separate measurements.
+The candidate balances measured preparation and execution time and uses
+per-fixture peak RSS samples when coverage is complete. For equal loads it
+prefers fixtures with shared imports. It retains each shard's capacity and the
+dedicated `source_spans` shard. Review the candidate before updating the native
+inventory. `--compare-shards` uses one cohort for the registered layout and
+balanced layouts of 8, 12 and 16 shards. The p95 and maximum sum fixture work
+within a shard. The two-worker RSS estimate sums its two largest sampled peaks.
+Queue time, runner setup and overlap during prewarming require separate
+measurements.
+
+Scheduled Full summarizes the current and candidate layout after exact coverage
+passes. To reproduce the comparison, extract the individual result receipts
+from one hosted CI or Full attempt into `RESULTS_DIR` and run the following
+commands on the tested revision. Collection requires all sixteen Linux shard
+receipts from the same attempt.
+
+```sh
+python3 scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out profile.json
+python3 scripts/compiler_shards.py --compare-shards profile.json
+```
 
 The command uses the configured bootstrap in `OURO_C_BUILD_DIR`, runs builds
 with one worker, and writes logs under `_build/compiler_check_suite` (or
@@ -973,7 +1010,9 @@ default branch. `Scheduled Full health` reports the last completed run and
 any newer queued or running attempt. It fails if the last completed run failed
 or was cancelled, if proof for its exact SHA and attempt is missing, or if the
 verified event was scheduled over 48 hours ago. The summary links the run and
-its jobs. Each release candidate requires its own Full result.
+its jobs. It also reports recent CI times on the default branch and compares
+completed push attempts when their job sets and definitions match. Each release
+candidate requires its own Full result.
 
 For diagnostics, select a profile (`nightly`, `manual`, `kernel` or
 `stage-loop`), a named group or lint family, and `linux`, `windows` or
@@ -1028,8 +1067,9 @@ scopes with the structured analyzer and fails on any finding from the promoted
 `quality/analyze_production.json` does not list. Both profiles also run extended
 `analyze-precision`.
 
-Validation jobs have read-only permissions. Release grants write access to
-its guarded `Publish` job. The Pages
+Validation jobs have read-only permissions. Release grants `contents: write` to
+its guarded `Publish` job. The guarded `Attest release archives` job receives
+`id-token: write` and `attestations: write`. The Pages
 publish job requests `pages` and `id-token` write on `main`. The workflow
 policy rejects `pull_request_target` and requires full commit SHAs for external
 actions.
@@ -1133,6 +1173,11 @@ frontend regeneration, self-hosted modules, and generated-C shards. A pull
 request can read eligible caches from its base branch. CI also reuses compiler
 and native tool artifacts from earlier runs of the same repository's pull
 request. Each run produces fresh results for its selected checks.
+
+Artifact-only jobs disable Actions cache access with `cache-mode: none`.
+Restore-only jobs use `cache-mode: read`. Jobs that populate eligible caches
+keep GitHub's event-specific access and the existing save conditions. Release
+limits its reusable Full validation to reads.
 
 The host compiler cache key includes the runner OS, architecture and the
 bootstrap driver's full current input identity, including the host C compiler

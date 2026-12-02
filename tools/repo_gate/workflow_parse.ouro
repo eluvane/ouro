@@ -1,5 +1,6 @@
 import "report.ouro",
   "../../std/listx.ouro",
+  "../../std/collections.ouro",
   "../../std/pathx.ouro",
   "../../std/stringx.ouro",
   "../../std/text.ouro",
@@ -147,7 +148,7 @@ def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
     (initial_escaped : Bool) (initial_boundary : Bool) (initial_codes : List Nat)
     : Maybe (List Nat) :=
   (fix go (codes : List Nat) (single : Bool) (double : Bool) (escaped : Bool)
-      (boundary : Bool) : Maybe (List Nat) :=
+      (boundary : Bool) (after_word : Bool) : Maybe (List Nat) :=
     match codes with
     | Nil =>
         match orb single double with
@@ -157,28 +158,28 @@ def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
     | Cons c rest =>
         match escaped with
         | True =>
-            match go rest single double False (is_ws c) with
+            match go rest single double False (is_ws c) (is_alnum c) with
             | Nothing => Nothing (List Nat)
             | Just tail => Just(List Nat, Cons Nat c tail)
             end
         | False =>
             match andb(double, eq_nat c ch_bslash) with
             | True =>
-                match go rest single double True False with
+                match go rest single double True False False with
                 | Nothing => Nothing (List Nat)
                 | Just tail => Just(List Nat, Cons Nat c tail)
                 end
             | False =>
-                match andb(notb double, eq_nat c ch_squote) with
+                match andb (notb double) (andb (eq_nat c ch_squote) (orb single (notb after_word))) with
                 | True =>
-                    match go rest (notb single) double False False with
+                    match go rest (notb single) double False False False with
                     | Nothing => Nothing (List Nat)
                     | Just tail => Just(List Nat, Cons Nat c tail)
                     end
                 | False =>
                     match andb(notb single, eq_nat c ch_quote) with
                     | True =>
-                        match go rest single (notb double) False False with
+                        match go rest single (notb double) False False False with
                         | Nothing => Nothing (List Nat)
                         | Just tail => Just(List Nat, Cons Nat c tail)
                         end
@@ -187,7 +188,7 @@ def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
                                 (andb(boundary, eq_nat c ch_hash)) with
                         | True => Just(List Nat, Nil Nat)
                         | False =>
-                            match go rest single double False (is_ws c) with
+                            match go rest single double False (is_ws c) (is_alnum c) with
                             | Nothing => Nothing (List Nat)
                             | Just tail => Just(List Nat, Cons Nat c tail)
                             end
@@ -196,7 +197,7 @@ def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
                 end
             end
         end
-    end) initial_codes initial_single initial_double initial_escaped initial_boundary;
+    end) initial_codes initial_single initial_double initial_escaped initial_boundary False;
 
 
 def workflow_strip_comment (line : String) : Maybe String :=
@@ -303,8 +304,12 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
           match sequence with
           | True =>
               match str_null value with
-              | True => Cons WorkflowFrame
-                  (MkWorkflowFrame indent field_path) parents
+              | True =>
+                  -- The key starts two columns after the list marker. A sibling field belongs to the item.
+                  if elem String str_eq key ["parallel", "wait"] then
+                    Cons WorkflowFrame (MkWorkflowFrame (add indent 2) field_path)
+                      (Cons WorkflowFrame (MkWorkflowFrame indent item_path) parents)
+                  else Cons WorkflowFrame (MkWorkflowFrame indent field_path) parents
               | False => Cons WorkflowFrame
                   (MkWorkflowFrame indent item_path) parents
               end
@@ -317,7 +322,7 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
           end in
         let next_block : WorkflowBlock :=
           match workflow_block_scalar value with
-          | True => WorkflowInBlock indent field_path
+          | True => WorkflowInBlock (if sequence then add indent 2 else indent) field_path
           | False => WorkflowNoBlock
           end in
         MkWorkflowParseState next_frames
@@ -462,3 +467,20 @@ def workflow_step_field (steps : String) (key : String) (entry : WorkflowEntry) 
         | False => False
         end
     end;
+
+
+def workflow_step_paths (entries : List WorkflowEntry) (steps : String) : List String :=
+    dedup_adjacent String str_eq (filter_map WorkflowEntry String
+      (fun (entry : WorkflowEntry) =>
+        if workflow_step_field steps (workflow_entry_key entry) entry
+        then Just String (path_dirname (workflow_entry_path entry)) else Nothing String)
+      entries);
+
+
+def workflow_run_lines (entries : List WorkflowEntry) (run : String) : List String :=
+    filter_map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+      match entry with
+      | WorkflowBody path line => if str_eq path run then Just String line else Nothing String
+      | WorkflowField _ _ _ => Nothing String
+      | WorkflowSequenceItem _ _ => Nothing String
+      end) entries;

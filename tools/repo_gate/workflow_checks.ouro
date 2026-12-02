@@ -1,6 +1,8 @@
 -- Fail-closed GitHub workflow authorization and action inventory.
 
 import "workflow_parse.ouro",
+  "workflow_async.ouro",
+  "workflow_attestation.ouro",
   "report.ouro",
   "paths.ouro",
   "../../std/fs.ouro",
@@ -166,11 +168,12 @@ def workflow_dangerous_entry_issues (path : String) (entry : WorkflowEntry)
 
 def workflow_dangerous_issues_for_doc (path : String) (doc : WorkflowDoc)
     (issues : List GateIssue) : List GateIssue :=
+    let entries : List WorkflowEntry := workflow_doc_entries doc in
     foldl WorkflowEntry (List GateIssue)
       (fun (acc : List GateIssue) (entry : WorkflowEntry) =>
-        workflow_dangerous_entry_issues path entry acc)
+        workflow_async_entry_issues path entries entry (workflow_dangerous_entry_issues path entry acc))
       (append GateIssue issues (workflow_doc_issues doc))
-      (workflow_doc_entries doc);
+      entries;
 
 
 def workflow_dangerous_issues_for_text (path : String) (text : String)
@@ -190,16 +193,9 @@ def workflow_condition (condition : String) : String :=
     str_cat3 "${{ " condition " }}";
 
 
-def workflow_run_lines (entries : List WorkflowEntry) (run : String) : List String :=
-    map WorkflowEntry String workflow_entry_value
-      (filter WorkflowEntry
-        (fun (entry : WorkflowEntry) =>
-          match entry with
-          | WorkflowField _ _ _ => False
-          | WorkflowSequenceItem _ _ => False
-          | WorkflowBody path _ => str_eq path run
-          end)
-        entries);
+def workflow_publication_condition : String :=
+    workflow_condition (str_join ""
+      ["(", workflow_tag_condition, ") || (", workflow_snapshot_condition, ")"]);
 
 
 -- Flags belong to the final continued command in this run.
@@ -285,10 +281,8 @@ def workflow_publish_setup_action (entries : List WorkflowEntry) (entry : Workfl
 
 def release_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
     let entries : List WorkflowEntry := workflow_doc_entries doc in
-    let allowed : String := workflow_condition (str_join ""
-      ["(", workflow_tag_condition, ") || (", workflow_snapshot_condition, ")"]) in
     match andb (str_eq (path_basename path) "ouro-release.yml")
-            (workflow_field_equals entries "jobs/publish/if" allowed) with
+            (workflow_field_equals entries "jobs/publish/if" workflow_publication_condition) with
     | False => False
     | True =>
         let steps : String := "jobs/publish/steps" in
@@ -296,10 +290,11 @@ def release_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
         let actions : List WorkflowEntry := filter WorkflowEntry (workflow_step_field steps "uses") entries in
         let names : List String := map WorkflowEntry String (fun (entry : WorkflowEntry) =>
           str_before (workflow_scalar_unquote (workflow_entry_value entry)) "@") actions in
-        andb (list_eq String str_eq names ["actions/checkout", "actions/download-artifact"])
-          (andb (all WorkflowEntry (workflow_publish_setup_action entries) actions)
-            (list_eq String str_eq (map WorkflowEntry String (workflow_publish_run_mode entries) runs)
-              ["verify", "draft", "snapshot"]))
+        let setup : Bool := andb (list_eq String str_eq names ["actions/checkout", "actions/download-artifact"])
+          (all WorkflowEntry (workflow_publish_setup_action entries) actions) in
+        let modes : List String := map WorkflowEntry String (workflow_publish_run_mode entries) runs in
+        andb (workflow_synchronous_steps entries steps)
+          (andb setup (list_eq String str_eq modes ["verify", "draft", "snapshot"]))
     end;
 
 
@@ -326,7 +321,8 @@ def pages_deploy_action (entries : List WorkflowEntry) : Bool :=
 def pages_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
     let entries : List WorkflowEntry := workflow_doc_entries doc in
     andb (str_eq(path_basename path, "ouro-pages.yml"))
-      (andb(pages_deploy_guarded entries, pages_deploy_action entries));
+      (andb (workflow_synchronous_steps entries "jobs/publish-pages/steps")
+        (andb(pages_deploy_guarded entries, pages_deploy_action entries)));
 
 
 def pages_write_path (entry_path : String) : Bool :=
@@ -339,7 +335,7 @@ def workflow_permission_path (path : String) : Bool :=
       (str_contains path "/permissions/");
 
 
-def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc)
+def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc) (attested : Bool)
     (entry : WorkflowEntry) (issues : List GateIssue) : List GateIssue :=
     match workflow_entry_is_field entry with
     | False => issues
@@ -359,15 +355,15 @@ def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc)
         | True =>
             match str_eq value "write" with
             | True =>
-                match orb
-                        (andb
-                          (str_eq entry_path "jobs/publish/permissions/contents")
-                          (release_write_allowed_doc path doc))
-                        (andb (pages_write_path entry_path)
-                          (pages_write_allowed_doc path doc)) with
+                let allowed : Bool :=
+                  if str_eq entry_path "jobs/publish/permissions/contents" then release_write_allowed_doc path doc
+                  else if pages_write_path entry_path then pages_write_allowed_doc path doc
+                  else andb attested (elem String str_eq entry_path
+                    ["jobs/attest/permissions/id-token", "jobs/attest/permissions/attestations"]) in
+                match allowed with
                 | True => issues0
                 | False => workflow_issue_add
-                    "write permission is allowed only for guarded release publication or the guarded pages publish job"
+                    "write permission is allowed only for guarded release publication, release attestation, or Pages publication"
                     path issues0
                 end
             | False =>
@@ -447,13 +443,15 @@ def workflow_release_route_issues (path : String) (entries : List WorkflowEntry)
       [ MkPair String String "jobs/full/uses" workflow_full_callee
       , MkPair String String "jobs/full/if" due, MkPair String String "jobs/toolchain/if" due
       , MkPair String String "jobs/full/with/source_sha" sha
+      , MkPair String String "jobs/assemble-release-files/outputs/checksums_base64" "${{ steps.seal.outputs.checksums_base64 }}"
+      , MkPair String String "jobs/assemble-release-files/outputs/checksums_sha256" "${{ steps.seal.outputs.checksums_sha256 }}"
       , MkPair String String "jobs/publish/env/SOURCE_SHA" sha
       ] issues in
     let dependencies : List (Pair String (List String)) :=
       [ MkPair String (List String) "jobs/full/needs" ["candidate"]
       , MkPair String (List String) "jobs/toolchain/needs" ["candidate"]
       , MkPair String (List String) "jobs/assemble-release-files/needs" ["candidate", "full", "toolchain"]
-      , MkPair String (List String) "jobs/publish/needs" ["candidate", "assemble-release-files"]
+      , MkPair String (List String) "jobs/publish/needs" ["candidate", "assemble-release-files", "attest"]
       ] in
     foldl (Pair String (List String)) (List GateIssue)
       (fun (acc : List GateIssue) (row : Pair String (List String)) =>
@@ -482,6 +480,8 @@ def workflow_permission_issues_for_doc (path : String) (doc : WorkflowDoc)
     (issues : List GateIssue) : List GateIssue :=
     let entries : List WorkflowEntry := workflow_doc_entries doc in
     let composite : Bool := workflow_composite_path path in
+    let release : Bool := str_eq (path_basename path) "ouro-release.yml" in
+    let attested : Bool := if release then workflow_attestation_allowed entries workflow_publication_condition else False in
     let parsed : List GateIssue := append GateIssue issues (workflow_doc_issues doc) in
     let issues0 : List GateIssue :=
       if composite then
@@ -494,9 +494,12 @@ def workflow_permission_issues_for_doc (path : String) (doc : WorkflowDoc)
     let issues1 : List GateIssue :=
       foldl WorkflowEntry (List GateIssue)
         (fun (acc : List GateIssue) (entry : WorkflowEntry) =>
-          workflow_permission_entry_issues path doc entry acc)
+          workflow_permission_entry_issues path doc attested entry acc)
         issues0 entries in
-    let routed : List GateIssue := workflow_route_issues path entries issues1 in
+    let checked : List GateIssue := if andb release (notb attested) then
+      workflow_issue_add "release attestation must verify sealed archive checksums, sign them, and require the uploaded receipt under the publication guard" path issues1
+      else issues1 in
+    let routed : List GateIssue := workflow_route_issues path entries checked in
     match orb composite (workflow_has_upload_action entries) with
     | True => routed
     | False => workflow_issue_add "missing report artifact upload" path routed

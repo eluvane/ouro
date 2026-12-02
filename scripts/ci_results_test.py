@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import ci_gate
+from ci_plan import PR_MATRIX_OUTPUTS, PR_WORKFLOW_JOBS, pr_matrix_row
 import ci_policy_receipt
 import ci_results
 from compiler_shards import FIXTURE_REPORT_KIND
@@ -25,6 +26,8 @@ class HostedResultTests(unittest.TestCase):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.gate = "compiler-checking-1"
         self.fixture = "tests/fixture.ouro"
+        self.inventory = {self.gate: [self.fixture], "compiler-checking-2": ["tests/other.ouro"]}
+        self.enterContext(patch("compiler_shards.fixture_plan", return_value=self.inventory))
         self.group = "compiler-1"
         self.sha = "a" * 40
         self.key = "b" * 64
@@ -41,21 +44,23 @@ class HostedResultTests(unittest.TestCase):
             "compiler_input_key": self.key, "selected_gate_ids": [self.gate], "selected_fixture_ids": [self.fixture],
             "required_jobs": list(jobs), "jobs": jobs, "selection_flags": flags,
             "prepared_tools_mode": "enabled", "prepared_consumers": {family: [] for family in ci_results.FAMILIES},
-            "workflow_jobs": ["paths", "host-compiler", "quick-firewall", "site"],
+            "workflow_jobs": sorted(PR_WORKFLOW_JOBS),
             "not_applicable_jobs": {"site": "no site changes"}, "not_applicable_gates": {"fmt": "no formatter changes"},
         }
         self.digest = hash_json(self.plan)
-        self.needs = {
+        self.needs = {name: {"result": "skipped"} for name in PR_WORKFLOW_JOBS}
+        self.needs.update({
             "paths": {"result": "success", "outputs": {
                 "plan_digest": self.digest, "selection_key": self.plan["selection_key"], "compiler_input_key": self.key,
                 **{name: json.dumps(value) for name, value in flags.items()},
             }},
             "host-compiler": {"result": "success", "outputs": {"key": self.key, "sha256": self.archive}},
-            "quick-firewall": {"result": "success"}, "site": {"result": "skipped"},
-        }
+            "quick-firewall": {"result": "success"},
+        })
+        self.publish_matrices(self.plan, self.needs)
         self.row = {"name": self.gate, "blocking": True, "returncode": 0, "status": "pass", "fixture_ids": [self.fixture]}
         self.report = {
-            "kind": ci_results.REPORT_KIND, "job_id": self.group, "group": self.group, "profile": "pr",
+            "kind": ci_results.REPORT_KIND, "job_id": self.group, "workflow_job": "quick-firewall", "group": self.group, "profile": "pr",
             "tested_sha": self.sha, "plan_digest": self.digest,
             "build_identity": {"run_id": "234", "run_attempt": "1", "compiler_sha256": self.archive},
             "pass": True, "not_run": [], "blocking_failures": [], "informational_skips": [], "preparation": [], "gates": [self.row],
@@ -65,6 +70,12 @@ class HostedResultTests(unittest.TestCase):
         directory = self.directory / f"ci-result-{attempt}-{group or self.group}"
         directory.mkdir(exist_ok=True)
         (directory / "ci-summary.json").write_text(json.dumps(report), encoding="utf-8")
+
+    def publish_matrices(self, plan, needs):
+        for owner, output in PR_MATRIX_OUTPUTS.items():
+            rows = [pr_matrix_row(name, job["gate_ids"], plan["prepared_consumers"]) for name, job in plan["jobs"].items()
+                    if job["workflow_job"] == owner]
+            needs["paths"]["outputs"][output] = json.dumps({"include": rows})
 
     def verify(self, *, plan=None, needs=None, attempt=1, digest=None):
         ci_results.verify_plan(self.plan if plan is None else plan, self.needs if needs is None else needs,
@@ -117,18 +128,22 @@ class HostedResultTests(unittest.TestCase):
 
     def test_quality_commands_in_the_manifest_match_its_scope(self):
         gate = "analyze-precision-affected"
+        group = "analyzer"
         command = ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts", "--family=trust",
                    "--family=errors", "--core=frontend_helpers"]
         row = dict(self.row, name=gate, fixture_ids=[], command=command, quality_cases=self.quality_report(gate, command))
         plan = dict(deepcopy(self.plan), selected_gate_ids=[gate], selected_fixture_ids=[], analyzer_families=["trust", "errors"],
                     analyzer_cores=["frontend_helpers"], lint_sources=[])
-        job = plan["jobs"][self.group]
+        job = plan["jobs"].pop(self.group)
+        plan["jobs"][group] = job
+        plan["required_jobs"] = list(plan["jobs"])
         job.update(gate_ids=[gate], fixture_ids=[], planned_commands={gate: command})
         def verify(candidate, result):
             digest = hash_json(candidate)
             needs = deepcopy(self.needs)
             needs["paths"]["outputs"]["plan_digest"] = digest
-            self.record(dict(self.report, plan_digest=digest, gates=[result]))
+            self.publish_matrices(candidate, needs)
+            self.record(dict(self.report, job_id=group, group=group, plan_digest=digest, gates=[result]), group=group)
             self.verify(plan=candidate, needs=needs, digest=digest)
 
         verify(plan, row)
@@ -138,7 +153,7 @@ class HostedResultTests(unittest.TestCase):
                 verify({**plan, key: values}, row)
         for truncated in (command[:-1], [*command[:-2], command[-1]]):
             changed = deepcopy(plan)
-            changed["jobs"][self.group]["planned_commands"][gate] = truncated
+            changed["jobs"][group]["planned_commands"][gate] = truncated
             with self.subTest(command=truncated), self.assertRaisesRegex(ValueError, "selected quality scope"):
                 verify(changed, dict(row, command=truncated))
 
@@ -283,6 +298,113 @@ class HostedResultTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "site"):
                 self.verify(needs=needs)
 
+    def test_paths_matrices_require_exact_groups_gates_and_tool_flags(self):
+        self.record(self.report)
+        row = json.loads(self.needs["paths"]["outputs"]["direct_matrix"])["include"][0]
+        for owner, matrix in (
+            ("direct_matrix", {"include": []}), ("direct_matrix", {"include": [row, row]}),
+            ("prepared_collector_matrix", {"include": [row]}), ("direct_matrix", {"include": [dict(row, group="compiler-2")]}),
+            ("direct_matrix", {"include": [dict(row, gates=[])]}), ("direct_matrix", {"include": [dict(row, collector=True)]}),
+            ("direct_matrix", {"include": [dict(row, test=0)]}), ("direct_matrix", {"include": [row], "extra": ["other"]}),
+        ):
+            needs = deepcopy(self.needs)
+            needs["paths"]["outputs"][owner] = json.dumps(matrix)
+            with self.subTest(owner=owner, matrix=matrix), self.assertRaisesRegex(ValueError, owner):
+                self.verify(needs=needs)
+        for owner in PR_MATRIX_OUTPUTS:
+            needs = deepcopy(self.needs)
+            del needs["paths"]["outputs"][PR_MATRIX_OUTPUTS[owner]]
+            with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "publish"):
+                self.verify(needs=needs)
+        plan, needs = deepcopy(self.plan), deepcopy(self.needs)
+        plan["workflow_jobs"].remove("prepared-all")
+        del needs["prepared-all"]
+        digest = hash_json(plan)
+        needs["paths"]["outputs"]["plan_digest"] = digest
+        with self.assertRaisesRegex(ValueError, "registered PR workflow jobs"):
+            self.verify(plan=plan, needs=needs, digest=digest)
+
+    def test_plan_and_report_cannot_move_a_group_to_another_matrix(self):
+        plan = deepcopy(self.plan)
+        owner = "prepared-collector"
+        plan["jobs"][self.group]["workflow_job"] = owner
+        plan["selection_flags"].update(direct_required=False, prepared_required=True, prepared_collector_required=True)
+        digest = hash_json(plan)
+        needs = deepcopy(self.needs)
+        needs["quick-firewall"]["result"] = "skipped"
+        needs[owner]["result"] = "success"
+        needs["paths"]["outputs"].update(plan_digest=digest, **{k: json.dumps(v) for k, v in plan["selection_flags"].items()})
+        self.publish_matrices(plan, needs)
+        self.record(dict(self.report, workflow_job=owner, plan_digest=digest))
+        with self.assertRaisesRegex(ValueError, "expected workflow job quick-firewall"):
+            self.verify(plan=plan, needs=needs, digest=digest)
+
+    def test_mixed_matrices_verify_only_their_own_producers(self):
+        archives = {family: str(index) * 64 for index, family in enumerate(ci_results.FAMILIES, start=1)}
+        gates = ("python-syntax", "fmt", "parity", "github-project-gate", "test", "compiler-boundary",
+                 "compiler-checking-1", "compiler-checking-2")
+        for with_pkg, checks_owner in ((False, "prepared-repo-gate"), (True, "prepared-collector-repo-gate")):
+            selected = ci_gate.PathSelection("pr", True, False, False, False, (), reason="matrix contract",
+                                             gates=(*gates, "pkg") if with_pkg else gates)
+            with patch.object(ci_gate, "compiler_input_key", return_value=self.key), patch("ci_plan.policy_digest", return_value=self.key), \
+                    patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "enabled"}):
+                plan, outputs = ci_gate.hosted_plan(selected, "d" * 40, self.sha, pr_head=None, dependency_review=False)
+            expected = {"fast-host": "fast-host", "checks-language-tools": "quick-firewall", "checks-parity": "prepared-collector",
+                        "checks": checks_owner, "tests": "prepared-all", "compiler-1": "prepared-test-collector",
+                        "compiler-2": "prepared-test-collector"}
+            self.assertEqual({name: row["workflow_job"] for name, row in plan["jobs"].items() if row["gate_ids"]}, expected)
+            digest = hash_json(plan)
+            needs = {name: {"result": "success" if name in {*expected.values(), "paths", "host-compiler"} else "skipped"}
+                     for name in PR_WORKFLOW_JOBS}
+            needs["paths"]["outputs"] = {name: value if isinstance(value, str) else json.dumps(value) for name, value in outputs.items()}
+            needs["host-compiler"] = self.needs["host-compiler"]
+            for family, archive in archives.items():
+                needs["prepare-" + family] = {"result": "success", "outputs": {"sha256": archive}}
+            reports = {}
+            for group, owner in expected.items():
+                job = plan["jobs"][group]
+                tool_hashes = {family: archives[family] for family, consumers in plan["prepared_consumers"].items() if group in consumers}
+                build = dict(self.report["build_identity"], compiler_sha256=self.archive if job["compiler_required"] else None)
+                if tool_hashes:
+                    build["prepared_tools"] = tool_hashes
+                rows = [dict(self.row, name=name, fixture_ids=self.inventory.get(name, []))
+                        for name in ci_results.registered_commands() if name in job["gate_ids"]]
+                reports[group] = dict(self.report, job_id=group, workflow_job=owner, group=group, plan_digest=digest,
+                                      gates=rows, build_identity=build)
+                self.record(reports[group], group=group)
+            with self.subTest(checks_owner=checks_owner):
+                self.verify(plan=plan, needs=needs, digest=digest, attempt=2)
+            for owner in ci_results.PREPARED_JOB_FAMILIES:
+                status = "skipped" if owner in expected.values() else "success"
+                with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "GitHub result"):
+                    self.verify(plan=plan, needs={**needs, owner: {"result": status}}, digest=digest)
+            for group, change in (
+                ("checks-parity", {"workflow_job": "prepared-all"}),
+                ("tests", {"gates": list(reversed(reports["tests"]["gates"]))}),
+                ("checks-parity", {"build_identity": {**reports["checks-parity"]["build_identity"], "prepared_tools": archives}}),
+            ):
+                self.record({**reports[group], **change}, group=group)
+                with self.subTest(group=group, field=next(iter(change))), self.assertRaises(ValueError):
+                    self.verify(plan=plan, needs=needs, digest=digest, attempt=2)
+                self.record(reports[group], group=group)
+
+    def test_plan_and_result_preserve_native_shard_order(self):
+        native = [self.fixture, "tests/second.ouro"]
+        self.inventory[self.gate] = native
+        plan = deepcopy(self.plan)
+        plan["selected_fixture_ids"] = sorted(native)
+        for planned, observed in ((native, native), (native, native[::-1]), (native[::-1], native[::-1])):
+            plan["jobs"][self.group]["fixture_ids"] = planned
+            digest = hash_json(plan)
+            needs = deepcopy(self.needs)
+            needs["paths"]["outputs"]["plan_digest"] = digest
+            self.record(dict(self.report, plan_digest=digest, gates=[dict(self.row, fixture_ids=observed)]))
+            if planned == observed == native:
+                self.verify(plan=plan, needs=needs, digest=digest)
+            else:
+                with self.subTest(planned=planned, observed=observed), self.assertRaisesRegex(ValueError, "order"):
+                    self.verify(plan=plan, needs=needs, digest=digest)
+
     def test_projected_policy_requires_the_current_parent_and_plan(self):
         digest = "d" * 64
         job = "checks"
@@ -317,28 +439,29 @@ class HostedResultTests(unittest.TestCase):
     def test_rerun_checks_prepared_archives(self):
         plan = deepcopy(self.plan)
         needs = deepcopy(self.needs)
-        plan["jobs"][self.group]["workflow_job"] = "prepared-validation"
+        owner = "prepared-test-collector"
+        plan["jobs"][self.group]["workflow_job"] = owner
         second = "compiler-2"
         plan["jobs"][second] = dict(plan["jobs"][self.group], gate_ids=["compiler-checking-2"], fixture_ids=["tests/other.ouro"])
         plan["selected_gate_ids"].append("compiler-checking-2")
         plan["selected_fixture_ids"].append("tests/other.ouro")
-        plan["workflow_jobs"].append("prepared-validation")
         needs["quick-firewall"]["result"] = "skipped"
-        needs["prepared-validation"] = {"result": "success"}
+        needs[owner] = {"result": "success"}
         tools = {"test": "1" * 64, "collector": "2" * 64}
         for family, archive in tools.items():
             producer = f"prepare-{family}"
             plan["jobs"][producer] = dict(plan["jobs"]["host-compiler"], workflow_job=producer, compiler_required=True)
-            plan["workflow_jobs"].append(producer)
             plan["prepared_consumers"][family] = [self.group, second]
             needs[producer] = {"result": "success", "outputs": {"sha256": archive}}
         plan["required_jobs"] = list(plan["jobs"])
-        plan["selection_flags"].update(direct_required=False, prepared_required=True, prepare_test=True, prepare_collector=True)
+        plan["selection_flags"].update(direct_required=False, prepared_required=True, prepared_test_collector_required=True,
+                                       prepare_test=True, prepare_collector=True)
         digest = hash_json(plan)
         needs["paths"]["outputs"].update(plan_digest=digest, **{k: json.dumps(v) for k, v in plan["selection_flags"].items()})
+        self.publish_matrices(plan, needs)
         for group in (self.group, second):
             entry = plan["jobs"][group]
-            self.record(dict(self.report, job_id=group, group=group, plan_digest=digest,
+            self.record(dict(self.report, job_id=group, workflow_job=owner, group=group, plan_digest=digest,
                              gates=[dict(self.row, name=entry["gate_ids"][0], fixture_ids=entry["fixture_ids"])],
                              build_identity=dict(self.report["build_identity"], prepared_tools=tools)), group=group)
         self.verify(plan=plan, needs=needs, digest=digest, attempt=2)
@@ -349,10 +472,14 @@ class HostedResultTests(unittest.TestCase):
     def test_result_uses_the_checked_out_commit(self):
         env = {ci_results.JOB_ENV: self.group, ci_results.PLAN_ENV: self.digest, ci_results.COMPILER_ENV: self.archive,
                ci_results.VERIFIED_COMPILER_ENV: self.archive,
-               "GITHUB_SHA": "f" * 40, "GITHUB_RUN_ID": "234", "GITHUB_RUN_ATTEMPT": "1"}
+               "GITHUB_SHA": "f" * 40, "GITHUB_JOB": "quick-firewall", "GITHUB_RUN_ID": "234", "GITHUB_RUN_ATTEMPT": "1"}
         with (patch.dict(os.environ, env, clear=True), patch("ci_plan.subprocess.check_output") as rev_parse):
             rev_parse.return_value = f"{self.sha}\n{self.sha}\n"
-            self.assertEqual(ci_results.report_identity(self.directory)["tested_sha"], self.sha)
+            identity = ci_results.report_identity(self.directory)
+            self.assertEqual(identity["tested_sha"], self.sha)
+            self.assertEqual(identity["workflow_job"], "quick-firewall")
+            with patch.dict(os.environ, {"GITHUB_JOB": ""}), self.assertRaisesRegex(ValueError, "workflow job ID"):
+                ci_results.report_identity(self.directory)
             with patch.dict(os.environ, {ci_results.VERIFIED_COMPILER_ENV: ""}), self.assertRaisesRegex(ValueError, "import"):
                 ci_results.report_identity(self.directory)
             rev_parse.return_value = f"{self.sha}\n{'e' * 40}\n"
@@ -390,6 +517,7 @@ class HostedResultTests(unittest.TestCase):
         self.verify(attempt=2)
         for fields in ({"pass": False}, {"not_run": [self.gate]}, {"blocking_failures": [self.row]},
                        {"informational_skips": [self.gate]}, {"group": "other"}, {"profile": "nightly"},
+                       {"workflow_job": "prepared-collector"}, {"workflow_job": None},
                        {"job_id": "other"}, {"tested_sha": "f" * 40}, {"plan_digest": "4" * 64},
                        {"build_identity": dict(self.report["build_identity"], run_id="235")},
                        {"build_identity": dict(self.report["build_identity"], compiler_sha256="e" * 64)}):
@@ -431,6 +559,7 @@ class HostedResultTests(unittest.TestCase):
                   "run_id": "234", "run_attempt": "1", "revision": self.sha, "plan_digest": self.digest}
         shard.write_text(json.dumps(result), encoding="utf-8")
         self.assertEqual(ci_results.completed_fixtures(shard, self.gate, paths, inventory, env), paths)
+        self.assertEqual(ci_results.completed_fixture_report(shard, self.gate, paths, inventory, env), result)
         for changed in ({"status": "failed"}, {"gate": "other"}, {"completed_fixture_ids": []},
                         {"completed_fixture_ids": paths * 2}, {"fixture_ids": ["tests/other.ouro"]},
                         {"run_attempt": "2"}, {"revision": "0" * 40}, {"inventory_sha256": "0" * 64}):

@@ -141,6 +141,59 @@ class CompilerShardTests(unittest.TestCase):
             updated = catalog.read_text(encoding="utf-8")
             self.assertTrue(all(literal in updated for literal in literals))
 
+    def test_collect_exact_linux_cohort_and_report_p95_and_memory(self):
+        from ci_gate import compiler_fixture_rows
+        from ci_results import REPORT_KIND
+
+        root = compiler_shards.ROOT
+        rows = compiler_fixture_rows(root)
+        plan = compiler_shards.fixture_plan(root)
+        digest = hash_json(rows)
+        with tempfile.TemporaryDirectory() as temporary, patch("ci_results.checked_commit"), patch.dict(os.environ, {}, clear=True):
+            directory = Path(temporary) / "receipts"
+            directory.mkdir()
+            profile = directory.parent / "profile.json"
+            self.assertIn("0/16", compiler_shards.collect_results(root, directory, profile))
+            self.assertFalse(profile.exists())
+            for index, (gate, entries) in enumerate(plan.items(), 1):
+                owner = f"linux-compiler-{index}"
+                receipt_dir = directory / ("full-result-1-" + owner)
+                receipt_dir.mkdir()
+                costs = [{"fixture": fixture, "prepare_ns": (8 if index in (1, 2, 3) else 1) * 10**9,
+                          "run_ns": 10**9, "sampled_peak_rss_kib": (2500 if index == 1 and slot < 2 else 100) * 1024}
+                         for slot, fixture in enumerate(entries)]
+                shard = {"kind": compiler_shards.FIXTURE_REPORT_KIND, "gate": gate, "status": "pass", "returncode": 0,
+                         "run_id": "10", "run_attempt": "1", "revision": "a" * 40, "plan_digest": "b" * 64,
+                         "inventory_sha256": digest, "fixture_ids": entries, "completed_fixture_ids": entries, "fixture_costs": costs}
+                receipt = {"kind": REPORT_KIND, "job_id": owner, "pass": True, "not_run": [], "blocking_failures": [],
+                           "tested_sha": shard["revision"], "plan_digest": shard["plan_digest"],
+                           "build_identity": {"run_id": "10", "run_attempt": "1", "compiler_sha256": "c" * 64},
+                           "gates": [{"name": gate, "blocking": True, "returncode": 0, "status": "pass",
+                                      "fixture_ids": entries, "compiler_shard_profile": shard}]}
+                first = receipt_dir / "ci-summary.json"
+                first.write_text(json.dumps(receipt), encoding="utf-8")
+            (directory / "full-result-1-windows-compiler-1").mkdir()
+            self.assertIn("Modeled p95", compiler_shards.collect_results(root, directory, profile))
+            result = json.loads(profile.read_bytes())
+            model = compiler_shards.compare_shard_counts(root, [profile])
+            self.assertEqual(model, result["model"])
+            before, after = model["registered"], model["balanced"][-1]
+            self.assertEqual(model["measured_rss_fixtures"], len(rows))
+            for layout in (before, after):
+                work = sorted(shard["fixture_work_ns"] for shard in layout["shards"])
+                self.assertEqual(layout["p95_shard_fixture_work_ns"], (3 * work[-2] + work[-1]) // 4)
+            for metric in ("p95_shard_fixture_work_ns", "max_shard_fixture_work_ns", "max_prewarm_pair_sampled_rss_kib"):
+                self.assertLess(after[metric], before[metric])
+            (directory / "full-result-2-linux-compiler-1").mkdir()
+            new_output = directory.parent / "rerun.json"
+            self.assertIn("1/16", compiler_shards.collect_results(root, directory, new_output))
+            self.assertFalse(new_output.exists())
+            with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "1"}):
+                mutated = {**receipt["build_identity"], "compiler_sha256": "0" * 64}
+                first.write_text(json.dumps({**receipt, "build_identity": mutated}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "origins differ"):
+                    compiler_shards.collect_results(root, directory, new_output)
+
     def test_equal_costs_prefer_shared_imports_and_keep_an_equivalent_inventory(self):
         entries = [*(f"tests/fixture_{i:02}.ouro" for i in range(30)), "tests/source_span_tests.ouro"]
         costs = dict.fromkeys(entries, 10)
@@ -172,9 +225,33 @@ class CompilerShardTests(unittest.TestCase):
             ])
             self.assertEqual((phases["prewarm_s"], phases["prepare_s"], phases["run_s"], phases["native_suite_s"]),
                              (6, 12, 3, 10))
+            profiled = compiler_shards.fixture_metrics(
+                root, root, index, **options, prewarm_rss={"first.ouro": 700},
+                rss_samples=[(2 * base, 3 * base, 600), (4 * base, 6 * base, 9000), (6 * base, 7 * base, 450)])
+            self.assertEqual([row["sampled_peak_rss_kib"] for row in profiled["fixture_costs"]], [700, 450])
             stale = compiler_shards.fixture_metrics(root, root, index, **{**options, "started_ns": 5 * base})
             self.assertIsNone(stale["fixture_costs"])
             self.assertIn("stale", stale["timing_error"])
+
+    def test_bounded_worker_observer_keeps_the_exit_status_and_bytes(self):
+        from ourosmith.limits import run_limited_bytes
+
+        lifetime = []
+
+        @contextlib.contextmanager
+        def observe(pid):
+            self.assertGreater(pid, 0)
+            lifetime.append("started")
+            try:
+                yield
+            finally:
+                lifetime.append("finished")
+
+        result = run_limited_bytes(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'observed'); sys.exit(7)"],
+            timeout_s=10, memory_mb=512, observe_process=observe)
+        self.assertEqual((result.status, result.returncode, result.stdout), ("ok", 7, b"observed"))
+        self.assertEqual(lifetime, ["started", "finished"])
 
     def test_completed_fixture_ids_require_exact_native_stdout_and_exit(self):
         rows = [(f"fixture_{i}", f"tests/fixture_{i}.ouro") for i in range(16)]
@@ -339,7 +416,7 @@ class CompilerShardTests(unittest.TestCase):
                     self.assertCountEqual(built, names if expected_warmed else ())
                     return SimpleNamespace(returncode=0 if expected_warmed else -9)
 
-                def build(argv, *, cwd, env, timeout_s, memory_mb):
+                def build(argv, *, cwd, env, timeout_s, memory_mb, observe_process):
                     self.assertTrue(state["locked"])
                     self.assertEqual(cwd, root)
                     name = Path(argv[3]).stem
@@ -349,6 +426,7 @@ class CompilerShardTests(unittest.TestCase):
                                       env["OURO_FRONTEND_JOBS"], env["RAYON_NUM_THREADS"], memory_mb),
                                      ("1", "3072", "1", "1", "1", SHARD_MEMORY_MIB))
                     self.assertEqual(timeout_s, SHARD_PREWARM_TIMEOUT_S)
+                    self.assertTrue(callable(observe_process))
                     self.assertNotIn(COMPILER_SHARD_C_WORKERS_ENV, env)
                     self.assertNotIn(SHARD_PREWARM_ENV, env)
                     built.append(name)
@@ -363,7 +441,7 @@ class CompilerShardTests(unittest.TestCase):
                     result = launch(argv, cwd=cwd, env=env)
                     lines = [*(f"COMPILER_CHECK_OK {name}-run" for name in names),
                              f"COMPILER_CHECK_SUITE: PASS rows={len(names)} out={out.as_posix()}"]
-                    yield SimpleNamespace(stdout=io.BytesIO(("\n".join(lines) + "\n").encode()),
+                    yield SimpleNamespace(pid=os.getpid(), stdout=io.BytesIO(("\n".join(lines) + "\n").encode()),
                                           wait=lambda: result.returncode)
 
                 with (patch.dict(os.environ, env, clear=True), patch.object(compiler_shards, "ROOT", root),
@@ -537,6 +615,7 @@ class CompilerShardTests(unittest.TestCase):
                 active = min(jobs, memory // SHARD_MEMORY_MIB, COMPILER_SHARDS)
                 barrier = Barrier(active) if active > 1 else None
 
+                @contextlib.contextmanager
                 def run(command, *, cwd, env, stdout, stderr):
                     shard = int(command[3].split("=", 1)[1].split("/", 1)[0])
                     self.assertEqual(env["OURO_JOBS"], "1")
@@ -553,10 +632,11 @@ class CompilerShardTests(unittest.TestCase):
                         barrier.wait(timeout=10)
                     if inject_failure and shard == 2:
                         stderr.write(b"COMPILER_CHECK_FAIL case_2-run exit=1 want=0\n")
-                        return subprocess.CompletedProcess(command, 1)
-                    stdout.write((expected[shard - 1] + "\nCOMPILER_CHECK_SUITE: PASS rows=1 out="
-                                  + env["OURO_TEST_SUITE_DISPLAY_OUT"] + "\n").encode())
-                    return subprocess.CompletedProcess(command, 0)
+                        yield SimpleNamespace(pid=os.getpid(), wait=lambda: 1)
+                    else:
+                        stdout.write((expected[shard - 1] + "\nCOMPILER_CHECK_SUITE: PASS rows=1 out="
+                                      + env["OURO_TEST_SUITE_DISPLAY_OUT"] + "\n").encode())
+                        yield SimpleNamespace(pid=os.getpid(), wait=lambda: 0)
 
                 stdout = io.StringIO()
                 stderr_bytes = io.BytesIO()
@@ -565,7 +645,7 @@ class CompilerShardTests(unittest.TestCase):
                     with (contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
                           patch.object(compiler_shards, "ROOT", root),
                           patch.object(compiler_shards, "CheckoutSnapshot") as snapshot,
-                          patch.object(compiler_shards.subprocess, "run", side_effect=run),
+                          patch.object(compiler_shards.subprocess, "Popen", side_effect=run),
                           patch.object(compiler_shards, "run_tasks", wraps=compiler_shards.run_tasks) as schedule,
                           patch.dict(os.environ, {MEMORY_ENV: str(memory)})):
                         snapshot.return_value.copy_to.side_effect = lambda path: path.mkdir()

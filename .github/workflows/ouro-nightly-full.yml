@@ -76,6 +76,7 @@ jobs:
     name: Select Full or diagnostics
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     outputs:
       tested_sha: ${{ steps.select.outputs.tested_sha }}
       task: ${{ steps.select.outputs.task }}
@@ -231,6 +232,7 @@ jobs:
     if: ${{ needs.groups.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     outputs:
       digest: ${{ steps.plan.outputs.digest }}
       artifact: ${{ steps.plan.outputs.artifact }}
@@ -280,6 +282,14 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Download host compiler
+        if: ${{ !inputs.independent_bootstrap }}
+        background: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
+          path: _build/ci
+
       - name: Set up validation Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -325,12 +335,8 @@ jobs:
           fi
           shellcheck --version
 
-      - name: Download host compiler
-        if: ${{ !inputs.independent_bootstrap }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
-          path: _build/ci
+      - name: Wait for compiler download
+        wait-all:
 
       - name: Verify and install host compiler
         if: ${{ !inputs.independent_bootstrap }}
@@ -430,6 +436,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && needs.groups.outputs.task == 'bootstrap-workers' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    cache-mode: none
     strategy:
       fail-fast: false
       matrix:
@@ -462,6 +469,7 @@ jobs:
     needs: bootstrap-workers
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -484,6 +492,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && inputs.task == 'api' && needs.groups.outputs.task == 'api' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    cache-mode: read
     permissions:
       contents: read
     steps:
@@ -575,6 +584,7 @@ jobs:
       artifact: ${{ steps.proof.outputs.artifact }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    cache-mode: none
     permissions:
       contents: read
     steps:
@@ -663,6 +673,7 @@ jobs:
       inputs.family == 'all' && !inputs.independent_bootstrap)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    cache-mode: none
     outputs:
       complete: ${{ steps.verify.outputs.complete }}
       tested_sha: ${{ steps.verify.outputs.tested_sha }}
@@ -694,23 +705,31 @@ jobs:
           name: ${{ needs.manifest.outputs.artifact }}
           path: _build/ci
 
-      - name: Download completed group results
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: full-result-*
-          path: _build/ci/full-results
+      - parallel:
+          - name: Download completed group results
+            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+            with:
+              pattern: full-result-*
+              path: _build/ci/full-results
 
-      - name: Download Docker result
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.docker-site-editor.outputs.artifact }}
-          path: _build/ci/full-docker
+          - name: Download Docker result
+            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+            with:
+              name: ${{ needs.docker-site-editor.outputs.artifact }}
+              path: _build/ci/full-docker
 
       - name: Require exact coverage for both platforms
         id: verify
         env:
           FULL_NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_full.py --verify
+
+      - name: Report scheduled Linux shard measurements
+        if: ${{ success() && github.event_name == 'schedule' && !inputs.source_sha }}
+        run: |
+          if ! python3 scripts/compiler_shards.py --collect-results _build/ci/full-results --out _build/ci/compiler-shard-profile.json; then
+            echo 'Linux compiler shard timing could not be collected. See this step for the diagnostic.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Report incomplete Full
         if: ${{ failure() || cancelled() }}

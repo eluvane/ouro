@@ -19,6 +19,41 @@ SCOPED_PR_GATES = frozenset({
     "compiler-depth-contracts",
 })
 
+# Every group that consumes the test runner also consumes its collector.
+PREPARED_JOB_FAMILIES = {
+    "prepared-collector": ("collector",),
+    "prepared-repo-gate": ("repo-gate",),
+    "prepared-test-collector": ("test", "collector"),
+    "prepared-collector-repo-gate": ("collector", "repo-gate"),
+    "prepared-all": ("test", "collector", "repo-gate"),
+}
+PR_MATRIX_OUTPUTS = {
+    "fast-host": "fast_matrix", "quick-firewall": "direct_matrix",
+    **{job: job.replace("-", "_") + "_matrix" for job in PREPARED_JOB_FAMILIES},
+}
+PR_WORKFLOW_JOBS = frozenset({
+    "paths", "host-compiler", "dependency-review", "docs", "kernel-validation", "site", "editor",
+    "portable-kernel-smoke", "windows-validation", *PR_MATRIX_OUTPUTS,
+    *(f"prepare-{family}" for family in PREPARED_JOB_FAMILIES["prepared-all"]),
+})
+
+
+def compiler_workflow_job(group: str, demand: Mapping[str, Sequence[str]]) -> str:
+    if demand.keys() != set(PREPARED_JOB_FAMILIES["prepared-all"]):
+        raise ValueError(f"{group}: invalid prepared tool family inventory")
+    families = {family for family, groups in demand.items() if group in groups}
+    if not families:
+        return "quick-firewall"
+    for job, required in PREPARED_JOB_FAMILIES.items():
+        if families == set(required):
+            return job
+    raise ValueError(f"{group}: unsupported prepared tool combination {sorted(families)}")
+
+
+def pr_matrix_row(group: str, gate_ids: Sequence[str], demand: Mapping[str, Sequence[str]]) -> dict:
+    return {"group": group, "gates": list(gate_ids),
+            **{family.replace("-", "_"): group in groups for family, groups in demand.items()}}
+
 
 def planned_command(command: Sequence[str]) -> list[str]:
     return ["python" if command[0] == sys.executable else command[0], *command[1:]]

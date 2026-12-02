@@ -56,6 +56,44 @@ def workflow_selftest_composite : String :=
       , "    - name: Verify", "      shell: bash", "      run: echo verify" ];
 
 
+def workflow_selftest_attestation : String :=
+    str_unlines
+      [ "  attest:"
+      , "    name: Attest release archives"
+      , "    needs: assemble-release-files"
+      , "    if: ${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}"
+      , "    runs-on: ubuntu-latest"
+      , "    timeout-minutes: 5"
+      , "    permissions:"
+      , "      contents: read"
+      , "      id-token: write"
+      , "      attestations: write"
+      , "    steps:"
+      , "      - name: Verify attestation subjects"
+      , "        env:"
+      , "          CHECKSUMS_BASE64: ${{ needs.assemble-release-files.outputs.checksums_base64 }}"
+      , "          CHECKSUMS_SHA256: ${{ needs.assemble-release-files.outputs.checksums_sha256 }}"
+      , "        run: |"
+      , "          set -euo pipefail"
+      , "          printf '%s' \"$CHECKSUMS_BASE64\" | base64 --decode > SHA256SUMS"
+      , "          printf '%s  SHA256SUMS\\n' \"$CHECKSUMS_SHA256\" | sha256sum --strict --check"
+      , "          sed -nE '/^[0-9a-f]{64}  ouro-[[:alnum:]._-]+\\.(tar\\.zst|zip)$/p' SHA256SUMS > archive-SHA256SUMS"
+      , "          if [ \"$(wc -l < archive-SHA256SUMS)\" -ne 10 ]; then"
+      , "            echo 'release attestation requires ten admitted archives' >&2"
+      , "            exit 1"
+      , "          fi"
+      , "      - name: Attest release archives"
+      , "        id: provenance"
+      , "        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2"
+      , "        with:"
+      , "          subject-checksums: archive-SHA256SUMS"
+      , "      - name: Require uploaded attestation"
+      , "        env:"
+      , "          ATTESTATION_ID: ${{ steps.provenance.outputs.attestation-id }}"
+      , "        run: test -n \"$ATTESTATION_ID\""
+      ];
+
+
 def workflow_selftest_release : String :=
     let events : String := str_unlines
       [ "  push:", "    tags: [ 'v*' ]", "  schedule:", "    - cron: '17 3 * * *'", "  workflow_dispatch:"
@@ -69,8 +107,12 @@ def workflow_selftest_release : String :=
         , "  toolchain:", "    needs: candidate", "    if: ${{ needs.candidate.outputs.due == 'true' }}"
         , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo toolchain"
         , "  assemble-release-files:", "    needs:", "      - toolchain", "      - candidate", "      - full"
-        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo assembly"
-        , "  publish:", "    needs: [candidate, assemble-release-files]", "    runs-on: ubuntu-latest"
+        , "    runs-on: ubuntu-latest", "    outputs:"
+        , "      checksums_sha256: ${{ steps.seal.outputs.checksums_sha256 }}"
+        , "      checksums_base64: ${{ steps.seal.outputs.checksums_base64 }}"
+        , "    steps:", "      - run: echo assembly"
+        , workflow_selftest_attestation
+        , "  publish:", "    needs: [candidate, assemble-release-files, attest]", "    runs-on: ubuntu-latest"
         , "    if: ${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}"
         , "    permissions:", "      contents: write", "    env:", "      SOURCE_SHA: ${{ needs.candidate.outputs.sha }}"
         , "    steps:", "      - name: Checkout", "        uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -127,6 +169,9 @@ def workflow_selftest_release_edits : List WorkflowFixtureEdit :=
     , MkWorkflowFixtureEdit "  candidate:\n" "  extra:\n    permissions:\n      contents: write\n  candidate:\n" write
     , MkWorkflowFixtureEdit "inputs.snapshot && !inputs.package_only" "inputs.snapshot" write
     , MkWorkflowFixtureEdit "--draft \\" "--draft=false \\" write
+    , MkWorkflowFixtureEdit "      attestations: write" "      attestations: read" "release attestation must"
+    , MkWorkflowFixtureEdit "subject-checksums: archive-SHA256SUMS" "subject-path: archive-SHA256SUMS" write
+    , MkWorkflowFixtureEdit "      - name: Checkout" "      - parallel:\n          - run: echo fixture\n      - name: Checkout" write
     ];
 
 

@@ -206,6 +206,7 @@ def hosted_pr_cache_contract_failures(ci) -> list[str]:
 def hosted_plan_contract_failures(ci) -> list[str]:
     failures = hosted_policy_scheduler_failures(ci)
     failures.extend(hosted_pr_cache_contract_failures(ci))
+    failures.extend(prepared_group_contract_failures(ci))
     base, tested, source = (digit * 40 for digit in "123")
     fast_inventory = [gate for names in ci.FAST_HOST_GROUPS.values() for gate in names]
     if len(fast_inventory) != len(set(fast_inventory)) or set(fast_inventory) != ci.PR_COMPILER_FREE_GATES:
@@ -234,7 +235,13 @@ def hosted_plan_contract_failures(ci) -> list[str]:
             if selected.docs and ("api-baseline-drift" not in plan["jobs"]["fast-host"]["gate_ids"]
                                   or "api-baseline-drift" in plan["jobs"]["docs"]["gate_ids"]):
                 failures.append("docs-only API drift must run once before the compiler")
-        for paths in ([], ["unclassified/input"], [".github/workflows/ouro-pr.yml"], ["scripts/ci_gate.py"]):
+        for path in ("scripts/lint_shard_timing.py", "scripts/lint_shard_timing_test.py"):
+            selection = ci.hosted_pr_selection([path])
+            if selection.expanded or set(selection.gates) != {
+                    "ci-runner-selftest", "host-bound-inventory", "structural-quality", "python-syntax", "python-lint"}:
+                failures.append(f"lint timing changes must select their host inventory and self-test: {path}")
+        for paths in ([], ["unclassified/input"], [".github/workflows/ouro-pr.yml"], ["scripts/ci_gate.py"],
+                      ["scripts/ci_pr_resources.py"]):
             with patch.object(ci, "affected_compiler_gates", return_value=set()):
                 selected = ci.hosted_pr_selection(paths)
                 plan, outputs = ci.hosted_plan(selected, base, tested, pr_head=source, dependency_review=True)
@@ -348,6 +355,57 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         except ValueError:
             continue
         failures.append("invalid gate or fixture ownership passed plan validation")
+    return failures
+
+
+def prepared_group_contract_failures(ci) -> list[str]:
+    from ci_plan import PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, compiler_workflow_job
+    from ci_prepared_tools import FAMILIES, consumes
+
+    failures = []
+    gates = {gate for names in ci.HOSTED_PR_GROUPS.values() for gate in names}
+    if any(consumes("test", gate) and not consumes("collector", gate) for gate in gates):
+        failures.append("a test runner consumer has no collector dependency")
+    for unsupported in (("test",), ("test", "repo-gate")):
+        demand = {family: ["tests"] if family in unsupported else [] for family in FAMILIES}
+        try:
+            compiler_workflow_job("tests", demand)
+        except ValueError:
+            continue
+        failures.append(f"the planner accepted unsupported prepared tools {unsupported}")
+    cases = (
+        (("github-workflow-gate", "pkg", "compiler-boundary", "test", "parity", "runtime-io", "memory-budget"), {
+            "checks": "prepared-collector-repo-gate", "tests": "prepared-all", "checks-parity": "prepared-collector",
+            "runtime-io": "prepared-test-collector", "analysis": "quick-firewall",
+        }),
+        (("github-workflow-gate", "compiler-boundary", "test", "parity"), {
+            "checks": "prepared-repo-gate", "tests": "prepared-collector-repo-gate", "checks-parity": "prepared-collector",
+        }),
+    )
+    for names, expected in cases:
+        selected = ci.PathSelection("changed", True, False, False, False, (), gates=(*names, "ci-runner-selftest"))
+        for mode in ("enabled", "disabled"):
+            with (patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": mode}),
+                  patch.object(ci, "compiler_input_key", return_value="b" * 64)):
+                plan, outputs = ci.hosted_plan(selected, "1" * 40, "2" * 40, pr_head=None, dependency_review=False)
+            assigned = {}
+            for workflow, output in PR_MATRIX_OUTPUTS.items():
+                rows = outputs[output]["include"]
+                flag = output.removesuffix("_matrix") + "_required"
+                if plan["selection_flags"][flag] is not bool(rows) or outputs[flag] is not bool(rows):
+                    failures.append(f"incorrect selection flag for {workflow}")
+                for row in rows:
+                    group = row["group"]
+                    families = set(PREPARED_JOB_FAMILIES.get(workflow, ()))
+                    if (group in assigned or row["gates"] != plan["jobs"][group]["gate_ids"]
+                            or plan["jobs"][group]["workflow_job"] != workflow or any(
+                                row[family.replace("-", "_")] is not (family in families) or
+                                (group in plan["prepared_consumers"][family]) != (family in families) for family in FAMILIES)):
+                        failures.append(f"{group} has missing, duplicated or unrelated prepared tool work")
+                    assigned[group] = workflow
+            required = expected if mode == "enabled" else dict.fromkeys(expected, "quick-firewall")
+            if assigned != {**required, "fast-host": "fast-host"}:
+                failures.append(f"incorrect exact prepared tool matrix for {names} with {mode} sharing")
     return failures
 
 

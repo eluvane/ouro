@@ -13,9 +13,13 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Mapping, Optional, Sequence, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ENV_KEYS = frozenset({"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR"})
 
@@ -81,6 +85,7 @@ def _run_limited(
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
     stdin_text: Optional[str] = None, stdin_fd: int | None = None,
     raw: bool = False, shared_job: Optional[str] = None,
+    observe_process: Callable[[int], AbstractContextManager] | None = None,
 ) -> RunResult | RunBytesResult:
     if not argv or not math.isfinite(timeout_s) or timeout_s <= 0 or memory_mb <= 0:
         raise ValueError("command, positive finite timeout, and positive memory limit are required")
@@ -126,16 +131,17 @@ def _run_limited(
             stdin = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
         proc = subprocess.Popen(launcher, cwd=cwd, env=child_env, stdin=stdin,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
-        try:
-            # Binary pipes preserve LSP Content-Length and CRLF exactly on
-            # Windows; TextIOWrapper would translate existing CRLF twice.
-            stdout, stderr = proc.communicate(input=stdin_text.encode("utf-8") if stdin_text is not None else None, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            status = "timeout"
-            if job:
-                job.terminate()
-            kill_tree(proc)
-            stdout, stderr = proc.communicate(timeout=10)
+        with observe_process(proc.pid) if observe_process is not None else nullcontext():
+            try:
+                # Binary pipes preserve LSP Content-Length and CRLF exactly on
+                # Windows; TextIOWrapper would translate existing CRLF twice.
+                stdout, stderr = proc.communicate(input=stdin_text.encode("utf-8") if stdin_text is not None else None, timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+                if job:
+                    job.terminate()
+                kill_tree(proc)
+                stdout, stderr = proc.communicate(timeout=10)
         raw_stdout, raw_stderr = stdout, stderr
         stdout = stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
         stderr = stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -175,8 +181,9 @@ def run_limited_bytes(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
     stdin_text: Optional[str] = None, stdin_fd: int | None = None, shared_job: Optional[str] = None,
+    observe_process: Callable[[int], AbstractContextManager] | None = None,
 ) -> RunBytesResult:
     """Capture a bounded command's output as bytes. The caller owns stdin_fd."""
     return cast("RunBytesResult", _run_limited(argv, timeout_s=timeout_s, memory_mb=memory_mb,
                                           cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd,
-                                          raw=True, shared_job=shared_job))
+                                          raw=True, shared_job=shared_job, observe_process=observe_process))

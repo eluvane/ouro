@@ -1,8 +1,15 @@
 """Offline examples of GitHub attempt and local report timing."""
 from __future__ import annotations
 
+import base64
+from contextlib import redirect_stdout
 from copy import deepcopy
+import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import ci_timing_report as timing
 
@@ -223,6 +230,105 @@ class TimingReportTest(unittest.TestCase):
         self.assertIsNone(timing.bootstrap_timing({**report, "build_s": None})["exclusive_phases_s"])
         with self.assertRaisesRegex(ValueError, "exceed their containing"):
             timing.bootstrap_timing({**report, "elapsed_s": 3})
+
+    def observer_inputs(self):
+        source = ("name: CI\njobs:\n  route:\n    name: Paths\n  suites:\n    name: PR (${{ matrix.group }})\n"
+                  "    needs: route\n    strategy:\n      matrix:\n        group: [long, queued]\n  aggregate:\n    name: Kernel\n    needs: [route, suites]\n")
+        inputs = {}
+        for number, sha in ((21, "b" * 40), (20, "a" * 40)):
+            repo = {"id": 80, "full_name": "example/ouro"}
+            run = {**self.run, "id": number, "head_sha": sha, "repository": repo, "head_repository": repo, "workflow_id": 12,
+                   "event": "push", "path": timing.CI_WORKFLOW, "head_branch": "main", "conclusion": "success"}
+            labels = ["Paths", "PR (long)", "PR (queued)", "Kernel"]
+            jobs = [{**row, "run_id": number, "head_sha": sha, "name": name, "conclusion": "success", "labels": ["ubuntu-latest"]}
+                    for row, name in zip(self.rows, labels, strict=True)]
+            if number == 20:
+                jobs[2].update(started_at=at(20), completed_at=at(25))
+                jobs[3].update(created_at=at(31), started_at=at(32), completed_at=at(33))
+            inputs[number] = {"run": run, "jobs": {"total_count": 4, "jobs": jobs}, "workflow": source}
+        return inputs
+
+    def observed_markdown(self, inputs):
+        repo = "example/ouro"
+        calls = []
+
+        def query(path, *fields, pages=False):
+            calls.append(path)
+            if path.endswith("actions/workflows/ouro-pr.yml/runs"):
+                self.assertEqual(fields, ("event=push", "branch=main", "status=completed", "per_page=2"))
+                return {"total_count": len(inputs), "workflow_runs": [item["run"] for item in inputs.values()]}
+            if path.endswith("/jobs"):
+                self.assertTrue(pages)
+                self.assertEqual(fields, ("per_page=100",))
+                number = int(path.split("/")[-4])
+                self.assertEqual(path, f"repos/{repo}/actions/runs/{number}/attempts/1/jobs")
+                return [inputs[number]["jobs"]]
+            self.assertEqual(path, f"repos/{repo}/contents/{timing.CI_WORKFLOW}")
+            (source,) = [item["workflow"] for item in inputs.values() if fields == (f"ref={item['run']['head_sha']}",)]
+            if source is None:
+                raise ValueError("workflow source unavailable")
+            return {"type": "file", "path": timing.CI_WORKFLOW, "encoding": "base64", "size": len(source.encode()),
+                    "content": base64.b64encode(source.encode()).decode()}
+
+        result = "\n".join(timing.observe_ci(query, repo, "main", "https://github.test"))
+        self.assertLessEqual(len(calls), 5)
+        return result
+
+    def test_scheduled_summary_uses_the_exact_workflow_and_observed_job_intervals(self):
+        report = self.observed_markdown(self.observer_inputs())
+        self.assertIn("<code>Paths</code> → <code>PR (queued)</code> → <code>Kernel</code>", report)
+        self.assertIn("| Wall (s) | 43.00 | 33.00 | +10.00 |", report)
+        self.assertIn("| Admission (s) | 4.00 | 4.00 | +0.00 |", report)
+        self.assertIn("increase in job wait was +15.00 s for <code>PR (queued)</code>", report)
+        self.assertIn("runner image can vary", report)
+        self.assertIn("/actions/runs/21/attempts/1", report)
+
+    def test_scheduled_summary_keeps_latest_facts_when_history_or_graph_is_incompatible(self):
+        for issue, reason in (("labels", "runner labels differ"), ("absent labels", "Runner labels are unavailable"),
+                              ("definition", "workflow definitions differ"),
+                              ("partial", "job inventory is incomplete"), ("cancelled", "did not complete successfully"),
+                              ("missing", "No earlier completed")):
+            with self.subTest(issue=issue):
+                inputs = self.observer_inputs()
+                if issue == "labels":
+                    inputs[20]["jobs"]["jobs"][2]["labels"] = ["macos-latest"]
+                elif issue == "absent labels":
+                    for attempt in inputs.values():
+                        del attempt["jobs"]["jobs"][2]["labels"]
+                elif issue == "definition":
+                    inputs[20]["workflow"] += "\n# Previous workflow.\n"
+                elif issue == "partial":
+                    inputs[20]["jobs"]["total_count"] += 1
+                elif issue == "cancelled":
+                    inputs[20]["run"]["conclusion"] = "cancelled"
+                else:
+                    del inputs[20]
+                report = self.observed_markdown(inputs)
+                self.assertIn("| Wall (s) | 43.00 |", report)
+                self.assertIn("Comparison unavailable", report)
+                self.assertIn(reason, report)
+                self.assertNotIn("| Change |", report)
+        inputs = self.observer_inputs()
+        inputs[21]["workflow"] = None
+        report = self.observed_markdown(inputs)
+        self.assertIn("Critical path unavailable", report)
+        self.assertIn("longest observed job wait was 30.00 s", report)
+        inputs = self.observer_inputs()
+        inputs[21]["workflow"] += "  other:\n    name: PR (${{ matrix.group }})\n    needs: route\n"
+        self.assertIn("no unique workflow job", self.observed_markdown(inputs))
+        self.assertIn("No completed CI push", self.observed_markdown({}))
+
+    def test_observer_uses_read_only_metadata_and_retains_an_advisory_on_api_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "step-summary.md"
+            env = {"DEFAULT_BRANCH": "main", "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "schedule",
+                   "GITHUB_REPOSITORY": "example/ouro", "GITHUB_SERVER_URL": "https://github.test", "GITHUB_STEP_SUMMARY": str(target)}
+            with patch.dict(os.environ, env, clear=True), patch("ci_full_health.api", side_effect=ValueError("HTTP 403")) as query, redirect_stdout(io.StringIO()):
+                self.assertEqual(timing.main(["--observe-ci"]), 0)
+            query.assert_called_once_with("repos/example/ouro/actions/workflows/ouro-pr.yml/runs", "event=push", "branch=main",
+                                          "status=completed", "per_page=2", timeout=6)
+            self.assertIn("CI timing unavailable", target.read_text(encoding="utf-8"))
+            self.assertIn("HTTP 403", target.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

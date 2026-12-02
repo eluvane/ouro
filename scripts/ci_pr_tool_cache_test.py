@@ -119,15 +119,24 @@ class PullRequestToolCacheTests(unittest.TestCase):
         self.assertEqual(cache.republish("test", "20-1", digest, self.key)[1], "prepared-test-20-2")
 
     def test_lookup_only_accepts_named_producer_and_packet(self):
+        from ci_gate import workflow_field, workflow_job
+
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        suites = {"analyzer-drive": ("analyzer", ("quick-firewall", "prepared-collector")),
+                  "lint": ("lint-fixtures", ("quick-firewall",))}
         with patch.object(cache, "restore_packet", return_value=("10-1", "8" * 64)) as download:
             for family in prepared.CACHE_FAMILIES:
                 marker = f"ouro-pr-tool-v1-90-159-{family}-{self.key}"
                 with self.subTest(family=family):
                     self.assertEqual(cache.restore(family, self.key), ("10-1", "8" * 64))
-                    suite_groups = {"analyzer-drive": "analyzer", "lint": "lint-fixtures"}
-                    group = suite_groups.get(family)
-                    job = (f"PR ({group})", f"Prepared PR ({group})") if group else "Prepare " + family
-                    artifact = "" if group else f"prepared-{family}-{{run_id}}-{{attempt}}"
+                    if family in suites:
+                        group, lanes = suites[family]
+                        job = tuple(workflow_field(workflow_job(workflow, lane), "name", 4).replace("${{ matrix.group }}", group)
+                                    for lane in lanes)
+                        artifact = ""
+                    else:
+                        job = workflow_field(workflow_job(workflow, "prepare-" + family), "name", 4)
+                        artifact = f"prepared-{family}-{{run_id}}-{{attempt}}"
                     download.assert_called_with(marker, job, f"Prepared tool cache {self.key} ", family + ".zip",
                                                 self.runner / ("ouro-pr-tool-" + family) / "seed.zip", artifact_name=artifact)
             download.side_effect = OSError("offline")

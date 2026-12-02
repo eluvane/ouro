@@ -1,6 +1,8 @@
 -- Structural traversals retain workflow, path and Markdown gate behavior.
 import "../tools/repo_gate/checks.ouro",
   "../tools/repo_gate/parity_closure.ouro",
+  "../tools/repo_gate/workflow_checks.ouro",
+  "../tools/repo_gate/workflow_attestation.ouro",
   "../tools/repo_gate/workflow_fixtures.ouro",
   "../tools/repo_gate/workflow_parse.ouro",
   "../std/test.ouro";
@@ -21,7 +23,7 @@ def repo_recursion_reasons (issues : List GateIssue) : String :=
 def repo_release_step_policy : Test :=
     let write : String := "write permission is allowed only" in
     let edits : List WorkflowFixtureEdit :=
-      [ MkWorkflowFixtureEdit "[candidate, assemble-release-files]" "[candidate, full]" "jobs/publish/needs must require"
+      [ MkWorkflowFixtureEdit "[candidate, assemble-release-files, attest]" "[candidate, assemble-release-files]" "jobs/publish/needs must require"
       , MkWorkflowFixtureEdit "  publish:\n" "  publish-draft-release:\n" write
       , MkWorkflowFixtureEdit "if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}" "if: ${{ github.event_name == 'push' }}" write
       , MkWorkflowFixtureEdit "if: ${{ github.ref == 'refs/heads/main'" "if: ${{ github.ref != 'refs/heads/main'" write
@@ -36,6 +38,65 @@ def repo_release_step_policy : Test :=
       ] in
     assert_eq "release write access follows the authorized run, command and source"
       (repo_recursion_reasons (workflow_selftest_edits "ouro-release.yml" workflow_selftest_release edits [])) "";
+
+def repo_attestation_step_policy : Test :=
+    let base : String := str_concat "jobs:\n" workflow_selftest_attestation in
+    let accepts : String -> Bool := fun (source : String) =>
+      let doc : WorkflowDoc := workflow_parse "ouro-release.yml" source in
+      andb (nullb GateIssue (workflow_doc_issues doc))
+        (workflow_attestation_allowed (workflow_doc_entries doc) workflow_publication_condition) in
+    let edits : List (Pair String String) :=
+      [ MkPair String String "needs: assemble-release-files" "needs: candidate"
+      , MkPair String String " && !inputs.package_only" ""
+      , MkPair String String "      id-token: write" "      packages: write"
+      , MkPair String String "      attestations: write" "      attestations: read"
+      , MkPair String String "outputs.checksums_base64" "outputs.checksums_sha256"
+      , MkPair String String " -ne 10 " " -ne 1 "
+      , MkPair String String "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6" "actions/attest@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      , MkPair String String "subject-checksums: archive-SHA256SUMS" "subject-checksums: SHA256SUMS"
+      , MkPair String String "        with:" "        if: false\n        with:"
+      , MkPair String String "        id: provenance" "        background: true\n        id: provenance"
+      , MkPair String String "      - name: Require uploaded attestation" "      - parallel:\n          - run: echo fixture\n      - name: Require uploaded attestation"
+      , MkPair String String "        run: test -n" "        shell: pwsh\n        run: test -n"
+      , MkPair String String "outputs.attestation-id" "outputs.other-id"
+      , MkPair String String "jobs:\n" "defaults:\n  run:\n    shell: pwsh\njobs:\n"
+      , MkPair String String "jobs:\n" "env:\n  BASH_ENV: fixture\njobs:\n"
+      ] in
+    let missed : List (Pair String String) := filter (Pair String String) (fun (edit : Pair String String) =>
+      let (MkPair before after) := edit in
+      accepts (str_replace base before after)) edits in
+    assert_eq "release attestation grants require the guarded ordered signer and checksum evidence"
+      (if accepts base then str_unlines (map (Pair String String) String (fst String String) missed) else "valid signer was rejected") "";
+
+
+def repo_async_step_policy : Test :=
+    let steps : String := str_unlines
+      [ "      - parallel:", "          - run: |", "              echo first", "            shell: bash"
+      , "          - name: Fetch compiler's report", "            uses: actions/download-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      , "      - name: Background", "        id: fetch", "        background: true", "        run: echo fetch"
+      , "      - name: Wait for fetch", "        wait: fetch", "      - wait-all:" ] in
+    let source : String := str_replace workflow_selftest_good "      - name: Report" (str_concat steps "\n      - name: Report") in
+    let edits : List WorkflowFixtureEdit :=
+      [ MkWorkflowFixtureEdit "            shell: bash" "            continue-on-error: true" "masked failing check"
+      , MkWorkflowFixtureEdit "actions/download-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "actions/download-artifact@v8" "external action is not pinned"
+      , MkWorkflowFixtureEdit "      - parallel:" "      - parallel:\n        if: false" "parallel must be the sole field"
+      , MkWorkflowFixtureEdit "          - run: |" "          - parallel:" "parallel groups must contain ordinary"
+      , MkWorkflowFixtureEdit "          - run: |" "          - name: Only a name" "parallel must be the sole field"
+      , MkWorkflowFixtureEdit "        wait: fetch" "        wait: missing" "wait or cancel must unconditionally join"
+      , MkWorkflowFixtureEdit "        wait: fetch" "        if: false\n        wait: fetch" "wait or cancel must unconditionally join"
+      ] in
+    let checks : List GateIssue := workflow_selftest_edits "fixture.yml" source edits [] in
+    let composite : String := str_replace workflow_selftest_composite "    - name: Verify"
+      "    - parallel:\n        - run: echo fixture\n    - name: Verify" in
+    let issues : List GateIssue := workflow_selftest_expect_issue ".github/actions/fixture/action.yml" composite
+      "asynchronous steps are not allowed inside composite actions" "composite parallel" checks in
+    let pages : String := "ouro-pages.yml" in
+    let altered : String := str_replace workflow_selftest_unrelated_pages "      - uses: actions/deploy-pages"
+      "      - parallel:\n          - run: echo fixture\n      - uses: actions/deploy-pages" in
+    let guarded : Bool := andb (pages_write_allowed_doc pages (workflow_parse pages workflow_selftest_unrelated_pages))
+      (notb (pages_write_allowed_doc pages (workflow_parse pages altered))) in
+    assert_eq "nested jobs retain action, execution, and synchronization policy"
+      (if guarded then repo_recursion_reasons issues else "Pages accepted asynchronous publication") "";
 
 def repo_workflow_read_error : IO Test :=
     let path : String := "tests/missing-workflow-policy.yml" in
@@ -74,7 +135,7 @@ def repo_recursion_pure_tests : List Test :=
     let action : String := ".github/actions/prepare-tools" in
     let references : List (Pair String String) := [MkPair String String "ouro-pr.yml" action] in
     let absent : String := "local action must resolve to one checked manifest: .github/actions/prepare-tools" in
-    [ repo_release_step_policy
+    [ repo_release_step_policy, repo_attestation_step_policy, repo_async_step_policy
     , assert_eq "workflow inventory includes every YAML name in the workflow directory"
         (str_join "," (filter String workflow_path_keep
           [".github/workflows/quality-bootstrap.yml", ".github/workflows/check.yaml",
@@ -98,6 +159,8 @@ def repo_recursion_pure_tests : List Test :=
         "name: value#tag # discard" "name: value#tag "
     , repo_recursion_text "single quoted hash is retained"
         "name: '# keep' # discard" "name: '# keep' "
+    , repo_recursion_text "apostrophe in a plain workflow name retains its comment boundary"
+        "name: Contributors' checks don't skip # discard" "name: Contributors' checks don't skip "
     , repo_recursion_text "double quoted hash is retained"
         "name: \"# keep\" # discard" "name: \"# keep\" "
     , repo_recursion_text "escaped quote keeps double quote state"

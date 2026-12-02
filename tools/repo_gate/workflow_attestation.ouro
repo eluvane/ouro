@@ -1,0 +1,86 @@
+import "workflow_parse.ouro",
+  "../../std/collections.ouro",
+  "../../std/listx.ouro",
+  "../../std/stringx.ouro";
+
+
+def workflow_attest_verify_lines : List String :=
+    [ "set -euo pipefail"
+    , "printf '%s' \"$CHECKSUMS_BASE64\" | base64 --decode > SHA256SUMS"
+    , "printf '%s  SHA256SUMS\\n' \"$CHECKSUMS_SHA256\" | sha256sum --strict --check"
+    , "sed -nE '/^[0-9a-f]{64}  ouro-[[:alnum:]._-]+\\.(tar\\.zst|zip)$/p' SHA256SUMS > archive-SHA256SUMS"
+    , "if [ \"$(wc -l < archive-SHA256SUMS)\" -ne 10 ]; then"
+    , "echo 'release attestation requires ten admitted archives' >&2"
+    , "exit 1"
+    , "fi"
+    ];
+
+
+def workflow_attest_step_fields (entries : List WorkflowEntry) (step : String) : List String :=
+    let prefix : String := str_concat step "/" in
+    str_sort (filter_map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+      match str_strip_prefix (workflow_entry_path entry) prefix with
+      | Nothing => Nothing String
+      | Just field =>
+          match entry with
+          | WorkflowField _ _ value =>
+              if str_eq field "name" then Nothing String
+              else Just String (str_cat3 field "=" (workflow_scalar_unquote value))
+          | WorkflowBody _ _ => if str_eq field "run" then Nothing String else Just String field
+          | WorkflowSequenceItem _ _ => Just String field
+          end
+      end) entries);
+
+
+-- Every step receives the signing job's authority. Match the ordered operations and all execution fields.
+def workflow_attest_steps_allowed (entries : List WorkflowEntry) : Bool :=
+    let steps : List String := workflow_step_paths entries "jobs/attest/steps" in
+    let fields : List (List String) := map String (List String) (workflow_attest_step_fields entries) steps in
+    let expected : List (List String) :=
+      [ str_sort ["env=", "env/CHECKSUMS_BASE64=${{ needs.assemble-release-files.outputs.checksums_base64 }}",
+          "env/CHECKSUMS_SHA256=${{ needs.assemble-release-files.outputs.checksums_sha256 }}", "run=|"]
+      , str_sort ["id=provenance", "uses=actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
+          "with=", "with/subject-checksums=archive-SHA256SUMS"]
+      , str_sort ["env=", "env/ATTESTATION_ID=${{ steps.provenance.outputs.attestation-id }}", "run=test -n \"$ATTESTATION_ID\""]
+      ] in
+    match steps with
+    | Nil => False
+    | Cons verify _ =>
+        andb (list_eq (List String) (list_eq String str_eq) fields expected)
+          (list_eq String str_eq (workflow_run_lines entries (workflow_child_path verify "run")) workflow_attest_verify_lines)
+    end;
+
+
+-- Global environment values and shell defaults also affect the signing job.
+def workflow_attest_scope_allowed (entry : WorkflowEntry) : Bool :=
+    let path : String := workflow_entry_path entry in
+    if str_eq path "env" then False else
+    if str_eq path "defaults" then andb (workflow_entry_is_field entry) (str_null (workflow_entry_value entry)) else
+    if str_starts path "defaults/" then
+      andb (workflow_entry_is_field entry)
+        (orb (andb (str_eq path "defaults/run/shell") (str_eq (workflow_scalar_unquote (workflow_entry_value entry)) "bash"))
+          (andb (str_eq path "defaults/run") (str_null (workflow_entry_value entry))))
+    else match str_strip_prefix path "jobs/attest/" with
+    | Nothing => True
+    | Just field =>
+        if str_starts field "steps/[" then True else
+          andb (workflow_entry_is_field entry)
+            (elem String str_eq field
+              ["name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "permissions/contents",
+               "permissions/id-token", "permissions/attestations", "steps"])
+    end;
+
+
+def workflow_attestation_allowed (entries : List WorkflowEntry) (guard : String) : Bool :=
+    let signer : List WorkflowEntry := filter WorkflowEntry
+      (fun (entry : WorkflowEntry) => str_starts (workflow_entry_path entry) "jobs/attest/") entries in
+    let required : List (Pair String String) :=
+      [ MkPair String String "needs" "assemble-release-files", MkPair String String "if" guard
+      , MkPair String String "runs-on" "ubuntu-latest", MkPair String String "permissions/contents" "read"
+      , MkPair String String "permissions/id-token" "write", MkPair String String "permissions/attestations" "write"
+      ] in
+    let matches : Pair String String -> Bool := fun (pair : Pair String String) =>
+      let (MkPair field wanted) := pair in
+      workflow_field_equals signer (workflow_child_path "jobs/attest" field) wanted in
+    andb (all WorkflowEntry workflow_attest_scope_allowed entries)
+      (andb (all (Pair String String) matches required) (workflow_attest_steps_allowed signer));

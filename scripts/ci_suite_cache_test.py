@@ -1,6 +1,7 @@
 """Verify PR-only tool preparation and native consumer entry points."""
 from __future__ import annotations
 
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import unittest
 
 import ci_gate
 import ci_prepared_tools as prepared
+from ci_plan import compiler_workflow_job
 from ourosmith.host import shell
 from ourosmith.limits import clean_env
 
@@ -20,6 +22,50 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SuiteCacheTests(unittest.TestCase):
+    def test_cache_modes_limit_protocol_and_release_jobs(self):
+        def check(name, content):
+            failures = []
+            header, _, jobs = content.partition("\njobs:\n")
+            default = re.findall(r"^cache-mode:[ \t]*(.*)$", header, re.MULTILINE)
+            if default != (["none"] if name == "release" else []):
+                failures.append(f"{name}: unexpected default cache access {default}")
+            for job_id in re.findall(r"^  ([a-z0-9-]+):$", jobs, re.MULTILINE):
+                job = ci_gate.workflow_job(content, job_id)
+                declared = re.findall(r"^    cache-mode:[ \t]*(.*)$", job, re.MULTILINE)
+                if name == "release":
+                    expected = ["read"] if job_id == "full" else ["none"]
+                    actual = declared or default
+                else:
+                    # The mixed-trigger writers inherit the event or reusable caller's cache token.
+                    writer = "uses: actions/cache/save@" in job or "uses: ./.github/actions/pr-compiler-group" in job
+                    expected = [] if writer else ["read"] if "uses: actions/cache/restore@" in job else ["none"]
+                    actual = declared
+                if actual != expected:
+                    failures.append(f"{name}/{job_id}: cache access {actual}, expected {expected}")
+            return failures
+
+        for name, file, mutations in (
+            ("pr", "ouro-pr.yml", (
+                ("docs", "    cache-mode: read\n", "    cache-mode: write-only\n"),
+                ("paths", "    cache-mode: none\n", ""),
+                ("editor", "    name: Editor\n", "    name: Editor\n    cache-mode: write\n"),
+            )),
+            ("full", "ouro-nightly-full.yml", (
+                ("host-compiler", "    runs-on:", "    cache-mode: write\n    runs-on:"),
+                ("validation", "    runs-on:", "    cache-mode: read\n    runs-on:"),
+                ("api-generation", "    cache-mode: read\n", "    cache-mode: none\n"),
+            )),
+            ("release", "ouro-release.yml", (
+                ("", "\ncache-mode: none\n", "\ncache-mode: write\n"),
+                ("full", "    cache-mode: read\n", ""),
+                ("full", "    cache-mode: read\n", "    cache-mode: write-only\n"),
+                ("publish", "    runs-on:", "    cache-mode: read\n    runs-on:"),
+            )),
+        ):
+            with self.subTest(workflow=name):
+                content = (ROOT / ".github/workflows" / file).read_text(encoding="utf-8")
+                self.assertEqual(ci_gate.workflow_regression_failures(partial(check, name), content, mutations), [])
+
     def test_only_matching_gates_use_the_pretest_packet(self):
         action = (ROOT / ".github/actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
         workflow = (ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
@@ -54,7 +100,9 @@ class SuiteCacheTests(unittest.TestCase):
                 self.assertIn(f"import --family {family} --archive _build/ci/prepared/{family}.zip", install)
                 self.assertIn(' --sha256 "$TOOL_SHA256" --gates-json "$GATES"', install)
                 self.assertIn("steps." + key + "-cache.outputs.cache-published == 'true' && steps." + key + "-cache.outputs.input-key", action)
-                for job_id in ("quick-firewall", "prepared-validation"):
+                demand = {tool: [producer] if any(prepared.consumes(tool, gate) for gate in ci_gate.HOSTED_PR_GROUPS[producer]) else []
+                          for tool in prepared.FAMILIES}
+                for job_id in sorted({"quick-firewall", compiler_workflow_job(producer, demand)}):
                     job = ci_gate.workflow_job(workflow, job_id)
                     seal = "Prepared tool cache ${{ steps.compiler.outputs." + key + "-key }} ${{ steps.compiler.outputs." + key + "-sha256 }}"
                     self.assertIn("actions: read", job)

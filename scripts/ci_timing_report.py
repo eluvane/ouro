@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Summarize saved GitHub job timestamps and Ouro timing reports offline."""
+"""Summarize saved CI evidence or observe completed default-branch CI attempts."""
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 from contextlib import nullcontext
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
+import html
 import json
 import math
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 from ci_plan import json_object
-from repo_support import finite_number, parse_json_value, read_json_value
+from repo_support import finite_number, parse_json_value, read_json_value, sha256_bytes
 
 
 QUALITY_TIMING = re.compile(rb"QUALITY_TIMING suite=(\S+) phase=(prepare|run) case=(\S+) rc=(-?[0-9]+) elapsed_ms=([0-9]+)")
@@ -22,6 +26,9 @@ RUN_METRICS = ("admission_s", "wall_s", "runner_minutes")
 GATE_REPORT_KIND = "ouro.ci-gate-report.v1"
 # These workflows check out the event commit on direct runs. A pull request can check out a synthetic merge.
 DIRECT_CHECKOUT_EVENTS = ("merge_group", "push", "schedule", "workflow_dispatch")
+CI_WORKFLOW = ".github/workflows/ouro-pr.yml"
+MATRIX_NAME = re.compile(r"(\$\{\{\s*matrix\.[a-zA-Z0-9_-]+\s*\}\})")
+OBSERVATION_ERRORS = (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError)
 
 
 def load(path):
@@ -124,8 +131,12 @@ def job_inventory(pages, expected):
             row = timed_row(job)
             created = timestamp(job, "created_at")
             steps = job.get("steps")
+            labels = job.get("labels")
+            if labels is not None and (not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)):
+                raise ValueError(f"job {job_id}: invalid runner labels")
             jobs[job_id] = {"id": job_id, **row, "created_at": created,
                             "wait_s": seconds_between(created, row["started_at"]),
+                            "runner_labels": sorted(labels) if labels is not None else None,
                             "steps": [timed_row(step) for step in records(steps, "steps")] if steps is not None else None}
     if total is None or len(jobs) > total:
         raise ValueError("jobs pages do not match total_count")
@@ -397,6 +408,202 @@ def bootstrap_timing(report):
             "exclusive_phases_s": {**observed, "unattributed_bootstrap": unattributed_time(total, *observed.values())} if total is not None else None}
 
 
+def workflow_job_graph(source, jobs):
+    from ci_gate import workflow_field, workflow_job, workflow_needs
+
+    ids = re.findall(r"^  ([a-zA-Z_][\w-]*):\s*$", source.partition("\njobs:\n")[2], re.MULTILINE)
+    if not ids or len(ids) != len(set(ids)):
+        raise ValueError("unsupported or ambiguous workflow jobs declaration")
+    needs, names = {}, {}
+    for owner in ids:
+        section = workflow_job(source, owner)
+        if not section:
+            raise ValueError(f"unsupported workflow job {owner}")
+        needs[owner] = workflow_needs(section)
+        if (re.search(r"^    needs:", section, re.MULTILINE) and not needs[owner]) or needs[owner].difference(ids):
+            raise ValueError(f"unsupported needs declaration for {owner}")
+        name = workflow_field(section, "name", 4) or owner
+        parts = MATRIX_NAME.split(name)
+        if any("${{" in literal for literal in parts[::2]):
+            raise ValueError(f"unsupported job name expression for {owner}")
+        pattern = r"[^()\r\n]*".join(re.escape(literal) for literal in parts[::2])
+        if len(parts) == 1 and re.search(r"^      matrix:", section, re.MULTILINE):
+            pattern += r"(?: \([^()\r\n]+\))?"
+        names[owner] = re.compile(pattern)
+    members = {owner: [] for owner in ids}
+    owners = {}
+    # The jobs API exposes display names but omits the workflow job ID.
+    for job in jobs:
+        matches = [owner for owner, pattern in names.items() if pattern.fullmatch(job["name"])]
+        if job["conclusion"] == "skipped" and job["name"] in members and job["name"] not in matches:
+            matches.append(job["name"])
+        if len(matches) != 1:
+            raise ValueError(f"no unique workflow job for {job['name']!r}")
+        owners[job["id"]] = matches[0]
+        members[matches[0]].append(job["id"])
+    graph = {}
+    for job_id, owner in owners.items():
+        if any(not members[parent] for parent in needs[owner]):
+            raise ValueError(f"a dependency of {owner} is absent from the attempt")
+        graph[str(job_id)] = sorted(parent_id for parent in needs[owner] for parent_id in members[parent])
+    return graph
+
+
+def ci_observation(query, repository, run):
+    run_id, attempt, sha = identity(run, "id")
+    base = f"repos/{repository}"
+    pages = query(f"{base}/actions/runs/{run_id}/attempts/{attempt}/jobs", "per_page=100", pages=True)
+    observation = github_timing(run, pages)
+    observation.update(workflow_sha256=None, path_notes=[])
+    try:
+        file = document(query(f"{base}/contents/{CI_WORKFLOW}", f"ref={sha}"), "workflow contents")
+        if (file.get("type") != "file" or file.get("encoding") != "base64" or file.get("path") != CI_WORKFLOW
+                or not isinstance(file.get("content"), str) or type(file.get("size")) is not int):
+            raise ValueError("workflow source at the tested commit is unavailable")
+        data = base64.b64decode("".join(file["content"].split()), validate=True)
+        if len(data) != file.get("size"):
+            raise ValueError("workflow file size differs from the response")
+        observation["workflow_sha256"] = sha256_bytes(data)
+        jobs = {row["id"]: row for row in observation["jobs"]}
+        graph = workflow_job_graph(data.decode("utf-8-sig").replace("\r\n", "\n"), jobs.values())
+        observation["critical_path"] = critical_path(jobs, graph, observation["wall_s"], observation["path_notes"])
+    except OBSERVATION_ERRORS as error:
+        observation["path_notes"].append(str(error))
+    return observation
+
+
+def comparison_gap(latest, previous):
+    for key in ("repository_id", "workflow_id"):
+        if type(latest[key]) is not int or latest[key] < 1 or latest[key] != previous[key]:
+            return "Repository or workflow identity differs or is unavailable."
+    if latest["conclusion"] != "success" or previous["conclusion"] != "success":
+        return "One or both attempts did not complete successfully."
+    if not latest["workflow_sha256"] or latest["workflow_sha256"] != previous["workflow_sha256"]:
+        return "The workflow definitions differ or their identity is unavailable."
+    inventories = []
+    for run in (latest, previous):
+        jobs = run["jobs"]
+        names = {row["name"] for row in jobs}
+        if (not jobs or len(names) != len(jobs) or len(jobs) != run["total_count"]
+                or any(row["status"] != "completed" or not row["conclusion"] for row in jobs)):
+            return "The job inventory is incomplete or job names are ambiguous."
+        if any(row["conclusion"] != "skipped" and not row["runner_labels"] for row in jobs):
+            return "Runner labels are unavailable for an executed job."
+        inventories.append({row["name"]: (row["conclusion"], row["runner_labels"]) for row in jobs})
+    if inventories[0] != inventories[1]:
+        return "The job names, outcomes or runner labels differ."
+    return None
+
+
+def summary_code(value):
+    escaped = html.escape(" ".join(str(value).splitlines()))
+    return "<code>" + escaped.translate({ord(char): f"&#{ord(char)};" for char in r"[]|`\*_"}) + "</code>"
+
+
+def observation_lines(latest, previous, gap):
+    def amount(value, signed=False):
+        return "unavailable" if value is None else format(value, "+.2f" if signed else ".2f")
+
+    matched = previous is not None and gap is None
+    lines = ["| Measure | Latest | Previous | Change |" if matched else "| Measure | Latest |",
+             "| --- | ---: | ---: | ---: |" if matched else "| --- | ---: |"]
+    for key, name in (("admission_s", "Admission (s)"), ("wall_s", "Wall (s)"), ("runner_minutes", "Runner minutes")):
+        row = f"| {name} | {amount(latest[key])} |"
+        if matched:
+            comparable = key == "runner_minutes" or latest["wall_origin"] == previous["wall_origin"]
+            delta = latest[key] - previous[key] if comparable and None not in (latest[key], previous[key]) else None
+            row += f" {amount(previous[key])} | {amount(delta, signed=True)} |"
+        lines.append(row)
+    jobs = {row["id"]: row for row in latest["jobs"]}
+    path = latest["critical_path"]
+    if path:
+        lines.extend(["", "Observed critical path " + " → ".join(summary_code(jobs[key]["name"]) for key in path["job_ids"]) + "."])
+        lines.append(f"Jobs on the path ran for {amount(path['job_execution_s'])} s. A further {amount(path['outside_job_execution_s'])} s elapsed outside job execution.")
+    else:
+        lines.extend(["", "Critical path unavailable. " + summary_code(" ".join(latest["path_notes"]))])
+    for key, label in (("wait_s", "job wait"), ("elapsed_s", "job execution")):
+        observed = [row for row in jobs.values() if row[key] is not None]
+        if observed:
+            longest = max(observed, key=lambda row: (row[key], -row["id"]))
+            lines.extend(["", f"The longest observed {label} was {amount(longest[key])} s for {summary_code(longest['name'])}."])
+        else:
+            lines.extend(["", f"The latest attempt has no measured {label} interval."])
+        if matched:
+            baseline = {row["name"]: row[key] for row in previous["jobs"]}
+            changes = [(row[key] - baseline[row["name"]], row["name"]) for row in observed if baseline[row["name"]] is not None]
+            if changes:
+                change, name = max(changes)
+                line = (f"The largest observed increase in {label} was {amount(change, signed=True)} s for {summary_code(name)}."
+                        if change > 0 else f"No measured {label} interval increased among the matched jobs.")
+                lines.extend(["", line])
+    if gap:
+        lines.extend(["", "Comparison unavailable. " + summary_code(gap)])
+    elif matched:
+        if latest["wall_origin"] != previous["wall_origin"]:
+            lines.extend(["", "Wall and admission deltas are unavailable because the original attempt and retry have different origins."])
+        lines.extend(["", "These deltas describe the two revisions. Cache state, workload and runner image can vary."])
+    return lines
+
+
+def observe_ci(query, repository, branch, server):
+    listing = document(query(f"repos/{repository}/actions/workflows/ouro-pr.yml/runs", "event=push", f"branch={branch}",
+                             "status=completed", "per_page=2"), "completed CI run listing")
+    runs = records(listing.get("workflow_runs"), "completed CI runs")
+    total = listing.get("total_count")
+    if type(total) is not int or total < 0 or len(runs) != min(2, total):
+        raise ValueError("incomplete completed CI run listing")
+    lines = ["## CI timing", ""]
+    if not runs:
+        return [*lines, "No completed CI push is available on the default branch."]
+    observations = []
+    gap = "No earlier completed CI push is available." if len(runs) == 1 else None
+    seen = set()
+    for index, run in enumerate(runs):
+        try:
+            run_id, attempt, sha = identity(run, "id")
+            if (run_id in seen or run.get("path") not in (CI_WORKFLOW, f"{CI_WORKFLOW}@{branch}", f"{CI_WORKFLOW}@refs/heads/{branch}")
+                    or run.get("status") != "completed" or not run.get("conclusion") or run.get("event") != "push" or run.get("head_branch") != branch
+                    or any(document(run.get(key), key).get("full_name") != repository for key in ("repository", "head_repository"))):
+                raise ValueError("CI metadata identifies another workflow, repository, event or branch")
+            seen.add(run_id)
+            url = f"{server}/{repository}/actions/runs/{run_id}/attempts/{attempt}"
+            lines.append(f"{'Latest' if index == 0 else 'Previous'} [run {run_id}, attempt {attempt}]({url}) at `{sha}` ended with {summary_code(run['conclusion'])}.")
+            observations.append(ci_observation(query, repository, run))
+        except OBSERVATION_ERRORS as error:
+            if index == 0:
+                return [*lines, "", "Latest CI timing unavailable. " + summary_code(error)]
+            gap = str(error)
+    latest = observations[0]
+    previous = observations[1] if len(observations) == 2 else None
+    if previous is not None:
+        gap = comparison_gap(latest, previous)
+    return [*lines, "", *observation_lines(latest, previous, gap)]
+
+
+def hosted_ci_summary():
+    from functools import partial
+
+    from ci_full_health import api
+
+    try:
+        branch, repository = os.environ["DEFAULT_BRANCH"], os.environ["GITHUB_REPOSITORY"]
+        if (not branch or not branch.isprintable() or os.environ.get("GITHUB_EVENT_NAME") != "schedule" or os.environ.get("GITHUB_REF") != "refs/heads/" + branch
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)):
+            raise ValueError("CI observation requires a schedule on the default branch")
+        lines = observe_ci(partial(api, timeout=6), repository, branch, os.environ["GITHUB_SERVER_URL"])
+    except OBSERVATION_ERRORS as error:
+        lines = ["## CI timing", "", "CI timing unavailable. " + summary_code(error)]
+    summary = "\n".join(lines) + "\n"
+    print(summary, end="")
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        try:
+            with Path(path).open("a", encoding="utf-8") as output:
+                output.write(summary)
+        except OSError as error:
+            print("CI timing remains in the step log. " + summary_code(error), file=sys.stderr)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""\
 Use the REST run attempt and its attempts/N/jobs pages (gh api --paginate --slurp).
@@ -420,6 +627,7 @@ Pull request cache comparisons also need a hosted --gate-report from each attemp
     sources.add_argument("--bootstrap", type=Path, help="bootstrap report.json, compiler build-timing.json, or - for stdin")
     sources.add_argument("--quality-log", type=Path, help="gate.log with QUALITY_TIMING records, or - for stdin")
     sources.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"), help="compare two saved run timing reports from the same class")
+    sources.add_argument("--observe-ci", action="store_true", help="write a scheduled advisory summary of the last two completed CI pushes")
     parser.add_argument("--jobs", type=Path, help="REST jobs page or array of pages from the same attempt")
     parser.add_argument("--needs", type=Path, help="JSON with run_id, run_attempt, head_sha and needs keyed by job ID")
     parser.add_argument("--gate-report", type=Path, help="hosted ci-summary.json identifying the checked-out SHA and plan for this attempt")
@@ -430,6 +638,8 @@ Pull request cache comparisons also need a hosted --gate-report from each attemp
         parser.error("--run and --jobs are required together; --needs and --gate-report apply to that attempt")
     if (args.change_class or args.cache_state) and not args.run:
         parser.error("--change-class and --cache-state label a GitHub run")
+    if args.observe_ci:
+        return hosted_ci_summary()
     try:
         if args.run:
             plan = document(load(args.needs), "needs file") if args.needs else None

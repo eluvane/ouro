@@ -21,13 +21,13 @@ MAX_AGE = timedelta(hours=48)
 OPEN_STATES = {"requested", "waiting", "pending", "queued", "in_progress"}
 
 
-def api(path: str, *fields: str, pages: bool = False):
+def api(path: str, *fields: str, pages: bool = False, timeout: int = 45):
     command = ["gh", "api", "--method", "GET", path]
     for field in fields:
         command.extend(["-f", field])
     if pages:
         command.extend(["--paginate", "--slurp"])
-    result = subprocess.run(command, capture_output=True, timeout=45, check=False)
+    result = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
     if result.returncode:
         status = re.search(rb"\bHTTP ([0-9]{3})\b", result.stderr)
         reason = "HTTP " + status[1].decode("ascii") if status else f"gh exit {result.returncode}"
@@ -129,11 +129,12 @@ def report_log(row: dict, fallback: str) -> str:
     return fallback
 
 
-def downloaded_failures(directory: Path, sha: str, needs: dict) -> list[str]:
+def downloaded_failures(directory: Path, sha: str, needs: dict, plan_path: Path | None = None) -> list[str]:
     run_id = positive_id(os.environ["GITHUB_RUN_ID"])
     current = int(positive_id(os.environ["GITHUB_RUN_ATTEMPT"]))
     digest = os.environ.get("PLAN_DIGEST") or needs.get("paths", {}).get("outputs", {}).get("plan_digest")
-    plan_path = directory.parent / "plan.json"
+    if plan_path is None:
+        plan_path = directory.parent / "plan.json"
     if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest) or directory.is_symlink()
             or not directory.is_dir() or plan_path.is_symlink() or not plan_path.is_file()):
         return []
@@ -184,7 +185,7 @@ def downloaded_failures(directory: Path, sha: str, needs: dict) -> list[str]:
     return lines
 
 
-def incident(report_path: Path | None, reports: Path | None = None) -> list[str]:
+def incident(report_path: Path | None, reports: Path | None = None, plan_path: Path | None = None) -> list[str]:
     event_sha = os.environ["GITHUB_SHA"]
     sha = checked_commit(ROOT, event_sha)
     group = os.environ.get("CHECK_GROUP", os.environ.get("GITHUB_JOB", "validation"))
@@ -200,7 +201,7 @@ def incident(report_path: Path | None, reports: Path | None = None) -> list[str]
                 lines.append(f"- `{job}` ended with `{result['result']}`.")
     if reports:
         try:
-            details = downloaded_failures(reports, sha, needs)
+            details = downloaded_failures(reports, sha, needs, plan_path)
         except OSError:
             details = []
         lines.extend(details or ["See the `Require every selected validation job` step for the coverage verification result."])
@@ -236,7 +237,10 @@ def main(argv: list[str] | None = None) -> int:
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--report", type=Path)
     sources.add_argument("--reports", type=Path)
+    parser.add_argument("--plan", type=Path, help="validation plan for downloaded gate reports")
     args = parser.parse_args(argv)
+    if args.plan is not None and (args.action != "incident" or args.reports is None):
+        parser.error("--plan requires incident --reports")
     try:
         if args.action == "observe":
             if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
@@ -250,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             healthy, lines = observe(api, repo, branch, os.environ["GITHUB_SERVER_URL"],
                                      datetime.now(UTC))
         else:
-            healthy, lines = False, incident(args.report, args.reports)
+            healthy, lines = False, incident(args.report, args.reports, args.plan)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         message = "Full status unavailable" if args.action == "observe" else "Validation details unavailable"
         healthy, lines = False, [f"**{message}.** {error}"]

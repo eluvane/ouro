@@ -142,7 +142,12 @@ def compare(two: Path, four: Path) -> str:
              "|---:|---:|---:|---:|---:|"]
     for count, row in zip(WORKERS, rows, strict=True):
         lines.append(f"| {count} | {row['elapsed_s']:.2f} | {row['prefix_s']:.2f} | {row['current_s']:.2f} | {row['sampled_peak_tree_rss_mib']:.1f} |")
-    lines.extend(("", f"Build wall time with four workers minus two workers: {rows[1]['elapsed_s'] - rows[0]['elapsed_s']:+.2f} s."))
+    two_worker, four_worker = rows
+    wall = four_worker["elapsed_s"] - two_worker["elapsed_s"]
+    historical = four_worker["prefix_s"] - two_worker["prefix_s"]
+    current = four_worker["current_s"] - two_worker["current_s"]
+    rss = four_worker["sampled_peak_tree_rss_mib"] - two_worker["sampled_peak_tree_rss_mib"]
+    lines.append(f"| 4 minus 2 | {wall:+.2f} s ({wall / two_worker['elapsed_s']:+.1%}) | {historical:+.2f} | {current:+.2f} | {rss:+.1f} |")
     return "\n".join(lines) + "\n"
 
 

@@ -532,7 +532,11 @@ fi
 production_started=$(quality_clock_ms)
 production_status=0
 run_suite_lint --deny "$@" || production_status=$?
-quality_timing_finish lint run "production-${shard:-all}" "$production_status" "$production_started"
+production_case="production-${shard:-all}"
+if [ "$lint_stage" = worker ]; then
+	production_case="$production_case-worker-$OURO_CI_LINT_SUBSHARD"
+fi
+quality_timing_finish lint run "$production_case" "$production_status" "$production_started"
 [ "$production_status" -eq 0 ] || exit "$production_status"
 fi
 

@@ -2,13 +2,15 @@
 """Scheduler limits under CPU affinity, Linux cgroups and parent allocations."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import ci_pr_resources
 import local_scheduler as scheduler
 
 
@@ -140,6 +142,69 @@ class AllocationTests(unittest.TestCase):
                 quota.return_value = remaining
                 with self.assertRaisesRegex(RuntimeError, f"effective memory budget is {remaining} MiB"):
                     bootstrap_compiler.allocated_memory()
+
+
+class HostedPrResourceTests(unittest.TestCase):
+    @contextmanager
+    def runner(self, cpu, physical, *, quota=None, env=None):
+        with (patch.dict(os.environ, env or {}, clear=True), patch.object(ci_pr_resources.sys, "platform", "linux"),
+              patch.object(scheduler, "cpu_capacity", return_value=cpu),
+              patch.object(scheduler, "cgroup_memory_mib", return_value=quota),
+              patch.object(scheduler, "available_memory_mb", return_value=physical),
+              patch.object(ci_pr_resources, "available_memory_mb", return_value=physical)):
+            yield
+
+    def test_auto_workers_fit_effective_cpu_and_memory(self):
+        cases = ((8, 16384, None, 4, 15360), (2, 16384, None, 2, 15360), (1, 16384, None, 1, 15360),
+                 (4, 8192, 7168, 4, 6144), (4, 8192, 7167, 3, 6143), (4, 8192, 4096, 1, 3072),
+                 (4, None, 7168, 4, 6144), (4, 2048, None, 1, 2048))
+        for cpu, physical, quota, jobs, budget in cases:
+            with self.subTest(cpu=cpu, physical=physical, quota=quota), self.runner(cpu, physical, quota=quota):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(jobs, budget))
+
+    def test_explicit_and_parent_worker_limits_reach_nested_tools_and_bootstrap(self):
+        import bootstrap_compiler
+        import ouro_build
+
+        limits = {"OURO_JOBS": "6", "OURO_FRONTEND_JOBS": "1", "RAYON_NUM_THREADS": "2",
+                  scheduler.JOBS_ENV: "3", scheduler.MEMORY_ENV: "6144"}
+        with self.runner(8, 16384, env=limits):
+            output, log = StringIO(), StringIO()
+            with redirect_stdout(output), redirect_stderr(log):
+                self.assertEqual(ci_pr_resources.main([]), 0)
+            resolved = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+            self.assertEqual(resolved, {**limits, "OURO_JOBS": "3"})
+            self.assertIn("3 CPU slots, 6144 MiB", log.getvalue())
+            with patch.dict(os.environ, resolved):
+                self.assertEqual(bootstrap_compiler.bootstrap_worker_plan({"jobs": "auto"}, ouro_build)[:3],
+                                 (3, 3, 6144))
+                self.assertEqual(bootstrap_compiler.bootstrap_worker_plan({"jobs": 1}, ouro_build)[:3],
+                                 (1, 1, 6144))
+        with self.runner(8, 32768, env={"OURO_JOBS": "2"}):
+            self.assertEqual(ci_pr_resources.hosted_allocation().jobs, 2)
+        with self.runner(8, 32768, env={"OURO_JOBS": "6"}):
+            self.assertEqual(ci_pr_resources.hosted_allocation().jobs, 6)
+
+    def test_parent_memory_respects_current_host_and_cgroup_without_a_second_reserve(self):
+        for physical, quota, jobs, budget in ((8192, None, 4, 6144), (4096, 8192, 2, 4096),
+                                              (8192, 5120, 3, 5120), (2048, None, 1, 2048)):
+            with self.subTest(physical=physical, quota=quota), self.runner(
+                    4, physical, quota=quota, env={scheduler.MEMORY_ENV: "6144"}):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(jobs, budget))
+
+    def test_invalid_budget_or_wrong_platform_emits_no_environment(self):
+        for physical, quota, env, platform, message in (
+                (None, None, {}, "linux", "memory is unknown"), (8192, 0, {}, "linux", "no memory"),
+                (8192, None, {"OURO_JOBS": "bad"}, "linux", "OURO_JOBS"),
+                (8192, None, {"OURO_FRONTEND_JOBS": "bad"}, "linux", "OURO_FRONTEND_JOBS"),
+                (8192, None, {}, "darwin", "Linux runner")):
+            with self.subTest(message=message), self.runner(4, physical, quota=quota, env=env), patch.object(
+                    ci_pr_resources.sys, "platform", platform):
+                output, log = StringIO(), StringIO()
+                with redirect_stdout(output), redirect_stderr(log):
+                    self.assertEqual(ci_pr_resources.main([]), 1)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn(message, log.getvalue())
 
 
 if __name__ == "__main__":
