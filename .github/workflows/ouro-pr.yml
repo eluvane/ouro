@@ -942,7 +942,7 @@ jobs:
         id: editor-npm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.npm
+          path: ~/.npm/_cacache
           key: ouro-editor-npm-${{ runner.os }}-${{ hashFiles('editors/vscode/package-lock.json') }}
           restore-keys: |
             ouro-editor-npm-${{ runner.os }}-
@@ -962,7 +962,7 @@ jobs:
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.editor-npm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.npm
+          path: ~/.npm/_cacache
           key: ${{ steps.editor-npm-cache.outputs.cache-primary-key }}
 
       - name: Test
@@ -995,7 +995,7 @@ jobs:
         id: site-npm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.npm
+          path: ~/.npm/_cacache
           key: ouro-site-npm-${{ runner.os }}-${{ hashFiles('site/package-lock.json') }}
           restore-keys: |
             ouro-site-npm-${{ runner.os }}-
@@ -1086,8 +1086,26 @@ jobs:
           key: ${{ steps.inputs.outputs.key }}
           historical-key: ${{ steps.inputs.outputs.historical_key }}
 
+      - name: Restore Windows historical bootstrap stages
+        id: historical-cache
+        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' && steps.pr-compiler-cache.outputs.verified != 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-historical/${{ steps.inputs.outputs.historical_key }}.zip
+          key: ouro-bootstrap-historical-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.historical_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ouro-bootstrap-historical-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.historical_key }}-
+
+      - name: Verify Windows historical bootstrap cache origin
+        id: historical-origin
+        if: ${{ steps.historical-cache.outcome == 'success' && steps.historical-cache.outputs.cache-matched-key != '' }}
+        env:
+          HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}
+        run: python scripts/ci_historical_cache.py verify >> "$GITHUB_OUTPUT"
+
       - name: Build and verify Windows compiler
         env:
+          OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}
           COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit == 'true' || steps.pr-compiler-cache.outputs.verified == 'true' }}
         run: python scripts/ouro_build.py build --verbosity quiet
 
@@ -1114,6 +1132,34 @@ jobs:
             _build/bootstrap/*/out/p1/*.c
             _build/bootstrap/*/out/p2/*.c
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
+      - name: Verify Windows historical compiler evidence
+        id: checked-history
+        if: ${{ github.event.repository.visibility == 'public' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && github.run_attempt == '1' && steps.historical-cache.outcome == 'success' }}
+        run: python scripts/ci_gate.py --compiler-artifact history >> "$GITHUB_OUTPUT"
+
+      - name: Identify Windows historical bootstrap evidence
+        id: historical-evidence
+        if: ${{ steps.checked-history.outcome == 'success' }}
+        env:
+          HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}
+          BUILT_HISTORICAL_SHA256: ${{ steps.checked-history.outputs.historical_sha256 }}
+        run: python scripts/ci_historical_cache.py attest >> "$GITHUB_OUTPUT"
+
+      - name: Save Windows historical bootstrap stages
+        if: ${{ github.event.repository.visibility == 'public' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.historical-evidence.outputs.name != '' && steps.historical-evidence.outputs.sha256 != steps.historical-origin.outputs.verified_sha256 }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bootstrap-historical/${{ steps.inputs.outputs.historical_key }}.zip
+          key: ${{ steps.historical-cache.outputs.cache-primary-key }}
+
+      - name: Publish Windows historical bootstrap evidence
+        if: ${{ github.event.repository.visibility == 'public' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.historical-evidence.outputs.name != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.historical-evidence.outputs.name }}
+          path: ${{ runner.temp }}/bootstrap-historical/attestation.txt
+          if-no-files-found: error
 
       - name: Upload Windows reports
         if: always()
@@ -1243,17 +1289,17 @@ jobs:
             _build/bootstrap/*/out/p2/*.c
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
-      - name: Export portable compiler evidence
-        id: bundle
+      - name: Verify portable historical compiler evidence
+        id: checked-history
         if: ${{ github.event.repository.visibility == 'public' && github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && github.run_attempt == '1' && steps.historical-cache.outcome == 'success' }}
-        run: python3 scripts/ci_gate.py --compiler-artifact export --artifact "$RUNNER_TEMP/portable-compiler.tar.gz" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/ci_gate.py --compiler-artifact history >> "$GITHUB_OUTPUT"
 
       - name: Identify portable historical bootstrap evidence
         id: historical-evidence
-        if: ${{ steps.bundle.outcome == 'success' }}
+        if: ${{ steps.checked-history.outcome == 'success' }}
         env:
           HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}
-          BUILT_HISTORICAL_SHA256: ${{ steps.bundle.outputs.historical_sha256 }}
+          BUILT_HISTORICAL_SHA256: ${{ steps.checked-history.outputs.historical_sha256 }}
         run: python3 scripts/ci_historical_cache.py attest >> "$GITHUB_OUTPUT"
 
       - name: Save portable historical bootstrap stages

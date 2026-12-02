@@ -56,6 +56,7 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
         self.ancestor = self.base_commit
         self.parents = []
         self.calls = []
+        self.log = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         environment = patch.dict(os.environ, self.env)
         environment.start()
         self.addCleanup(environment.stop)
@@ -104,6 +105,7 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
             self.assertIsNone(self.restore())
             read.assert_called_once()
             tree.assert_not_called()
+            self.assertIn("no retained artifact", self.log.getvalue())
 
     def test_false_seal_or_foreign_incomplete_producer_is_not_an_authority(self):
         for target, key, value in (
@@ -153,6 +155,29 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
         self.stamp["name"] = "Prepared tool cache " + self.digest
         with patch.object(cache, "_read", side_effect=self.read), patch.object(cache, "_local_tree", return_value=self.local):
             self.assertIsNone(self.restore("Prepare lint", "Prepared tool cache "))
+
+    def test_only_regular_reporting_commands_can_change_mode(self):
+        old_tree = "6" * 40
+        self.old["scripts"] = ("040000", "tree", old_tree)
+        regular = ("100644", "blob", "7" * 40)
+        executable = ("100755", *regular[1:])
+        before = dict.fromkeys((*cache.REPORT_COMMANDS, "bootstrap_compiler.py"), regular)
+        self.tree_rows[old_tree] = before
+        after = {**before, **dict.fromkeys(cache.REPORT_COMMANDS, executable)}
+        with patch.object(cache, "_local_entries", return_value=after) as entries:
+            self.assertEqual(self.lookup(), ("40-1", self.digest))
+            entries.assert_called_once_with(self.local["scripts"][2], ())
+            for name, change in (("bootstrap_compiler.py", executable),
+                                 ("ci_timing_report.py", ("100755", "blob", "8" * 40)),
+                                 ("lint_shard_timing.py", ("120000", "blob", regular[2])),
+                                 ("new.py", regular)):
+                with self.subTest(name=name), patch.dict(after, {name: change}):
+                    self.assertIsNone(self.lookup())
+            for name in ("runtime", "compiler", ".github"):
+                with self.subTest(root=name), patch.dict(self.old, {name: ("040000", "tree", old_tree)}):
+                    self.assertIsNone(self.lookup())
+            del after["ci_timing_report.py"]
+            self.assertIsNone(self.lookup())
 
     def test_unrelated_event_ref_workflow_or_fork_cannot_publish(self):
         for key, value in (("GITHUB_EVENT_NAME", "pull_request_target"), ("GITHUB_REF", "refs/heads/main"),

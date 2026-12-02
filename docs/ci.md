@@ -243,7 +243,7 @@ Release artifacts use the workflow run ID so branch names containing `/` remain
 valid for uploads and downstream downloads.
 
 On Linux pull requests, a routed regular compiler shard can use two C object
-workers when the scheduler has two slots and at least 3584 MiB available.
+workers when the scheduler has at least two slots and 3584 MiB available.
 Fixture execution and frontend work use one slot. A smaller or unknown memory
 budget uses one C worker. The source-spans shard also uses one C worker.
 With 6144 MiB available, two workers can prepare fixture binaries in the build
@@ -1197,6 +1197,10 @@ checks the compiler receipt and P1/P2 evidence against the current checkout.
 Missing evidence triggers a build. The build driver reports verified reuse as
 `BOOTSTRAP: current compiler unchanged; checked successor reused`.
 
+An executable-bit change to an offline reporting command such as
+`scripts/ci_timing_report.py` can reuse the same script blob. Changes to its
+contents or file type invalidate the previous producer.
+
 The same provenance checks apply to `ouro-test`, `ouro-collect`, `ouro-repo-gate`,
 the analyzer driver and the linter. The receiving job checks the native build
 receipt, source inputs, compiler and host ABI. A change to a Linux runner's
@@ -1206,9 +1210,10 @@ run their own gates with these tools. CI retains PR build artifacts for 30 days.
 
 Editor and Site save npm package downloads under `~/.npm/_cacache` in the same
 pull request's merge-ref cache. Each job keys downloads by its own lockfile
-and runner OS. Each run executes `npm ci` and validates the editor or site.
+and runner OS. The protected-branch caches for Editor, Site and Pages also
+store only `~/.npm/_cacache`. Each run executes `npm ci` and validates the editor or site.
 
-In public repositories, CI's `Host compiler` and `Portable` jobs can restore
+In public repositories, the Linux, Windows and macOS compiler jobs can restore
 the historical cache into the runner's
 temporary directory after an exact compiler cache miss. It covers C0 and both
 historical bridges in the [bootstrap sequence](build.md#c-bootstrap). The driver

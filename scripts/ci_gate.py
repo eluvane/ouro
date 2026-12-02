@@ -1599,7 +1599,7 @@ def compiler_evidence_paths(root: Path, binary: Path, receipt: dict) -> list[Pat
     return paths
 
 
-def export_compiler(root: Path, binary: Path, selected: dict, archive: Path, *, historical_key: str = "") -> str:
+def verified_compiler_evidence(root: Path, binary: Path, selected: dict, historical_key: str) -> tuple[list[Path], str]:
     import bootstrap_compiler as bootstrap
 
     receipt = binary.with_name("ouro1.bootstrap.json")
@@ -1611,16 +1611,21 @@ def export_compiler(root: Path, binary: Path, selected: dict, archive: Path, *, 
     report = (Path(checked["work"]) / "report.json").read_bytes()
     if sha256_bytes(report) != checked["report_sha256"]:
         raise ValueError("bootstrap report changed after compiler verification")
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "w:gz", compresslevel=6) as bundle:
-        for path in paths:
-            bundle.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
     history = json.loads(report).get("historical_cache")
     if historical_key and isinstance(history, dict) and history.get("key") == historical_key:
         digest = history.get("sha256")
         if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
-            return digest
-    return ""
+            return paths, digest
+    return paths, ""
+
+
+def export_compiler(root: Path, binary: Path, selected: dict, archive: Path, *, historical_key: str = "") -> str:
+    paths, digest = verified_compiler_evidence(root, binary, selected, historical_key)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "w:gz", compresslevel=6) as bundle:
+        for path in paths:
+            bundle.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
+    return digest
 
 
 _COMPILER_ARCHIVE_SPOOL_LIMIT = 16 * 1024 * 1024
@@ -1699,12 +1704,15 @@ def run_compiler_artifact(action: str, archive: Path, expected_sha256: str) -> i
         bootstrap_inputs.verify_stage0(ROOT, manifest)
         selected = bootstrap.current_inputs(ROOT, cfg, build)
         binary = cfg.path("c_build_dir") / "ouro1"
-        if action in {"key", "export"}:
+        if action in {"key", "export", "history"}:
             _requested, workers, _budget, _note = bootstrap.bootstrap_worker_plan(cfg.values, build)
             historical_key = bootstrap.historical_key(selected, workers)
             if action == "key":
                 print("key=" + hash_json(selected))
                 print("historical_key=" + historical_key)
+            elif action == "history":
+                _, digest = verified_compiler_evidence(ROOT, binary, selected, historical_key)
+                print("historical_sha256=" + digest)
             else:
                 historical_sha256 = export_compiler(ROOT, binary, selected, archive, historical_key=historical_key)
                 print("sha256=" + sha256_file(archive))
@@ -4263,6 +4271,9 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (1, "pr", True, 1, 16384, {}, serial),
             (1, "pr", True, 3, 3583, {}, serial),
             (1, "pr", True, 3, 3584, {}, parallel),
+            (1, "pr", True, 3, 16384, {}, prewarm),
+            (1, "pr", True, 4, 3584, {}, parallel),
+            (1, "pr", True, 4, 6144, {}, prewarm),
             (1, "pr", True, 4, 16384, {}, prewarm),
             (16, "pr", True, 4, 16384, {}, serial),
             (1, "pr", False, 2, 16384, {}, serial),
@@ -5415,7 +5426,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--head", default=None, help="head commit SHA for --select-paths")
     ap.add_argument("--pr-head", help="source commit SHA for dependency review")
     ap.add_argument("--github-output", default=None, help="GitHub output file for --select-paths")
-    ap.add_argument("--compiler-artifact", choices=("key", "export", "import"), help="transfer a verified compiler within one workflow")
+    ap.add_argument("--compiler-artifact", choices=("key", "export", "import", "history"), help="verify compiler keys, archives or historical evidence")
     ap.add_argument("--artifact", type=Path, default=Path("_build/ci/host-compiler.tar.gz"))
     ap.add_argument("--compiler-sha256", default="", help="required producer digest for compiler import")
     ap.add_argument(

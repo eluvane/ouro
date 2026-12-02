@@ -260,6 +260,20 @@ class BootstrapWorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             event_inputs('{"task":"bootstrap-workers"}', "schedule")
 
+    def test_cold_comparison_is_isolated_from_full_validation(self):
+        from ci_gate import workflow_field, workflow_job, workflow_needs
+
+        workflow = (ROOT / ".github/workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
+        benchmark = workflow_job(workflow, "bootstrap-workers")
+        self.assertEqual(workflow_field(benchmark, "if", 4),
+                         "${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && needs.groups.outputs.task == 'bootstrap-workers' }}")
+        self.assertEqual(workflow_field(benchmark, "workers", 8), "[2, 4]")
+        self.assertEqual(workflow_field(benchmark, "OURO_CACHE", 6), '"0"')
+        self.assertNotIn("actions/cache/", benchmark)
+        self.assertEqual(workflow_needs(workflow_job(workflow, "bootstrap-comparison")), {"bootstrap-workers"})
+        for job in ("host-compiler", "validation"):
+            self.assertIn("needs.groups.outputs.groups != '[]'", workflow_field(workflow_job(workflow, job), "if", 4))
+
     def test_mismatched_sha_attempt_host_workers_and_cache(self):
         directory = self.dirs[1]
         sample_path = directory / "sample.json"

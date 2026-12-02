@@ -26,6 +26,8 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 JOBS = {"Linux": "Host compiler", "Windows": "Windows", "macOS": "Portable (macos-latest)"}
 PASSIVE = frozenset(("AGENTS.md", "CONTRIBUTING.md", "LICENSE", "README.md", "SECURITY.md",
                      "docs", "editors", "quality", "samples", "site", "tests"))
+COMPILER_PASSIVE = PASSIVE | {"tools"}
+REPORT_COMMANDS = frozenset(("ci_timing_report.py", "lint_shard_timing.py"))
 JOB_PAGE_SIZE = 12
 MAX_PACKET_BYTES = 512 * 1024 * 1024
 
@@ -66,7 +68,11 @@ def _read(path):
 def _local_tree(ignored) -> dict:
     if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != os.environ["GITHUB_SHA"]:
         raise ValueError("checkout differs from the tested revision")
-    records = subprocess.check_output(["git", "ls-tree", "-z", "HEAD"]).decode("utf-8").split("\0")
+    return _local_entries("HEAD", ignored)
+
+
+def _local_entries(tree, ignored) -> dict:
+    records = subprocess.check_output(["git", "ls-tree", "-z", tree]).decode("utf-8").split("\0")
     result = {}
     for record in filter(None, records):
         detail, name = record.split("\t", 1)
@@ -91,6 +97,30 @@ def _remote_tree(base, tree_id, ignored):
     return entries
 
 
+def _same_policy_tree(base, tree_id, local, ignored):
+    previous = _remote_tree(base, tree_id, ignored)
+    if previous == local:
+        return True
+    if ignored != COMPILER_PASSIVE or local.keys() != previous.keys() or "scripts" not in local:
+        return False
+    if any(local[name] != entry for name, entry in previous.items() if name != "scripts"):
+        return False
+    old, new = previous["scripts"], local["scripts"]
+    if old[:2] != ("040000", "tree") or new[:2] != old[:2]:
+        return False
+    before = _remote_tree(base, old[2], ())
+    after = _local_entries(new[2], ())
+    if before.keys() != after.keys():
+        return False
+    # Compiler producers do not execute the offline reporting commands. Keep their blob IDs exact.
+    for name, entry in before.items():
+        current = after[name]
+        if entry != current and not (name in REPORT_COMMANDS and entry[1:] == current[1:]
+                                     and entry[1] == "blob" and {entry[0], current[0]} == {"100644", "100755"}):
+            return False
+    return True
+
+
 def _policy_matches(base, tested, pull, local, ignored):
     head, target = pull["head"]["sha"], pull["base"]["sha"]
     if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (head, target, tested)):
@@ -100,7 +130,7 @@ def _policy_matches(base, tested, pull, local, ignored):
         return False
     tree_id = commit["tree"]["sha"]
     if tested != head:
-        return [row["sha"] for row in commit["parents"]] == [target, head] and _remote_tree(base, tree_id, ignored) == local
+        return [row["sha"] for row in commit["parents"]] == [target, head] and _same_policy_tree(base, tree_id, local, ignored)
     # Pull-request run metadata can identify the source head instead of GitHub's test merge.
     # The second compare page omits file patches, even for large pull requests.
     comparison = _read(f"{base}/compare/{target}...{head}?per_page=1&page=2")
@@ -108,9 +138,9 @@ def _policy_matches(base, tested, pull, local, ignored):
     if target_commit["sha"] != target:
         return False
     if ancestor["sha"] == target:
-        return _remote_tree(base, tree_id, ignored) == local
+        return _same_policy_tree(base, tree_id, local, ignored)
     if ancestor["sha"] == head:
-        return _remote_tree(base, target_commit["commit"]["tree"]["sha"], ignored) == local
+        return _same_policy_tree(base, target_commit["commit"]["tree"]["sha"], local, ignored)
     # A cross-directory rename can change a merged policy file even when its subtree changed on only one side.
     return False
 
@@ -142,8 +172,11 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
     base = f"/repos/{ctx.repository}"
     # The compiler seal binds current_inputs(), including every tool used by bootstrap acceptance.
     compiler = len(job_names) == 1 and job_names[0] in JOBS.values() and re.fullmatch(r"Seal PR compiler [0-9a-f]{64} [0-9a-f]{64} ", step_prefix)
-    ignored = PASSIVE | {"tools"} if compiler else PASSIVE
+    ignored = COMPILER_PASSIVE if compiler else PASSIVE
     listing = _read(f"{base}/actions/artifacts?name={marker}&per_page={MAX_RUN_LOOKUPS}")
+    if not listing.get("artifacts"):
+        print(f"PR_CACHE: no retained artifact returned for {marker}", file=sys.stderr)
+        return None
     local = None
     seen = set()
     for artifact in listing.get("artifacts", [])[:MAX_RUN_LOOKUPS]:
@@ -178,8 +211,10 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
                     local = _local_tree(ignored)
                 if _policy_matches(base, run["head_sha"], pulls[0], local, ignored):
                     return ctx, run_id, attempt, digest, artifact
+                print(f"PR_CACHE: run {run_id}, attempt {attempt}: producer revision or build policy differs", file=sys.stderr)
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             continue
+    print("PR_CACHE: no matching completed producer passed the origin checks", file=sys.stderr)
     return None
 
 
@@ -308,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
                                       "host-compiler.tar.gz", packet(), artifact_name=shared)
             if producer:
                 generation, digest = producer
+                print(f"PR_CACHE: downloaded a verified archive from {generation}", file=sys.stderr)
                 print(f"generation={generation}\nsha256={digest}")
             return 0
         digest = os.environ["PR_COMPILER_SHA256"]

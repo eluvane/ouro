@@ -145,6 +145,23 @@ class AllocationTests(unittest.TestCase):
 
 
 class HostedPrResourceTests(unittest.TestCase):
+    def test_linux_jobs_select_the_budget_before_using_the_compiler(self):
+        import ci_gate
+
+        workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        for name in ("host-compiler", "fast-host", "prepare-test", "prepare-collector", "prepare-repo-gate", "kernel-validation", "docs"):
+            with self.subTest(job=name):
+                job = ci_gate.workflow_job(workflow, name)
+                self.assertEqual(ci_gate.workflow_field(job, "runs-on", 4), "ubuntu-latest")
+                self.assertEqual(job.split("      - name: ")[2].splitlines()[0], "Select Linux worker budget")
+                budget = ci_gate.workflow_step(job, "Select Linux worker budget")
+                self.assertEqual(ci_gate.workflow_field(budget, "OURO_JOBS", 10), "${{ vars.OURO_PR_JOBS || 'auto' }}")
+                self.assertEqual(ci_gate.workflow_field(budget, "run", 8), 'python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"')
+        composite = (ci_gate.ROOT / ".github/actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
+        self.assertIn('  steps:\n    - name: Select Linux worker budget\n', composite)
+        for name in ("windows-validation", "portable-kernel-smoke"):
+            self.assertNotIn("ci_pr_resources.py", ci_gate.workflow_job(workflow, name))
+
     @contextmanager
     def runner(self, cpu, physical, *, quota=None, env=None):
         with (patch.dict(os.environ, env or {}, clear=True), patch.object(ci_pr_resources.sys, "platform", "linux"),
