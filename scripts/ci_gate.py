@@ -2218,6 +2218,7 @@ def pr_matrix_contract_failures(content: str) -> list[str]:
             ("portable", "needs.paths.outputs.portable"), ("plan-digest", "needs.paths.outputs.plan_digest"),
             ("compiler-artifact", "needs.host-compiler.outputs.artifact"), ("compiler-sha256", "needs.host-compiler.outputs.sha256"),
             ("prepared-tools-mode", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'"),
+            ("worker-budget", "vars.OURO_PR_JOBS || 'auto'"),
         ):
             if workflow_field(action, key, 10) != "${{ " + source + " }}":
                 failures.append(f"{job_id} must bind {key} to {source}")

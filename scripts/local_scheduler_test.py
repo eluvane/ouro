@@ -159,6 +159,9 @@ class HostedPrResourceTests(unittest.TestCase):
                 self.assertEqual(ci_gate.workflow_field(budget, "run", 8), 'python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"')
         composite = (ci_gate.ROOT / ".github/actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
         self.assertIn('  steps:\n    - name: Select Linux worker budget\n', composite)
+        self.assertNotIn("vars.", composite)
+        self.assertIn("OURO_JOBS: ${{ inputs.worker-budget }}", composite)
+        self.assertEqual(ci_gate.pr_matrix_contract_failures(workflow), [])
         for name in ("windows-validation", "portable-kernel-smoke"):
             self.assertNotIn("ci_pr_resources.py", ci_gate.workflow_job(workflow, name))
 
