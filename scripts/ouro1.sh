@@ -33,10 +33,27 @@ usage() {
 		"  ouro1 lsp   (language server on stdio)" \
 		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" \
 		"  ouro1 build [--profile dev|release]" "  ouro1 run FILE.ouro" \
+		"  ouro1 build|check|run --program NAME ..." \
 		"  ouro1 cache status|clean" "  ouro1 config show"
 }
 
 cmd=${1:-}
+program=""
+case "$cmd:${2:-}" in
+	build:--program|check:--program|run:--program)
+		[ "$#" -ge 3 ] || { echo "ouro1: --program requires a name" >&2; exit 2; }
+		program=$3
+		# shellcheck source=scripts/python.sh
+		. "$ROOT/scripts/python.sh"
+		if [ -z "${PYTHON:-}" ]; then
+			echo "OURO1: FAIL no working Python for named program selection" >&2
+			exit 127
+		fi
+		source=$("$PYTHON" -B "$ROOT/scripts/ouro_seal.py" "$OLDPWD_OURO/Ouro.seal" "$program") || exit $?
+		shift 3
+		set -- "$cmd" "$source" "$@"
+		;;
+esac
 case "$cmd" in
 	build|cache|config|clean)
 		program_build=0
@@ -98,7 +115,7 @@ make_abs() {
 			# Treat drive-qualified Windows output paths as absolute.
 			printf '%s\n' "$1" | tr "\\\\" '/'
 			;;
-		*) printf '%s/%s\n' "$ROOT" "$1" ;;
+		*) printf '%s/%s\n' "${2:-$ROOT}" "$1" ;;
 	esac
 }
 
@@ -197,8 +214,11 @@ ensure_native_build() {
 	if [ -x "$C_BUILD_DIR/ouro-native-build.exe" ]; then
 		NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build.exe"
 	fi
-		if [ ! -x "$NATIVE_BUILD" ] || [ -n "$(find "$ROOT/tools/native_build.ouro" \
+	if [ ! -x "$NATIVE_BUILD" ] || [ -n "$(find "$ROOT/tools/native_build.ouro" \
 		"$ROOT/tools/native_build_args.ouro" \
+		"$ROOT/tools/native_build_programs.ouro" \
+		"$ROOT/tools/native_cli_args.ouro" \
+		"$ROOT/tools/pkg/seal.ouro" \
 		"$ROOT/tools/collect_core.ouro" \
 		"$ROOT/compiler/native/lower_source.ouro" \
 		"$ROOT/compiler/native/managed_stdio_compile.ouro" \
@@ -378,23 +398,28 @@ EOF
 		;;
 	build)
 		shift
-		ensure_native_build || exit 1
 		file=""
 		out=""
 		backend="native"
 		target="x86_64-windows"
+		seen_build_options=""
 		while [ "$#" -gt 0 ]; do
 			case "$1" in
-			--backend)
-				backend=${2:-}
-				shift 2 || exit 2
-				;;
-			--target)
-				target=${2:-}
-				shift 2 || exit 2
-				;;
-			--out)
-				out=${2:-}
+			--backend|--target|--out)
+				if [ -n "$program" ]; then
+					case "${2:-}" in
+					''|-*) echo "ouro1: $1 requires a value" >&2; exit 2 ;;
+					esac
+					case " $seen_build_options " in
+					*" $1 "*) echo "ouro1: duplicate option $1" >&2; exit 2 ;;
+					esac
+					seen_build_options="$seen_build_options $1"
+				fi
+				case "$1" in
+				--backend) backend=${2:-} ;;
+				--target) target=${2:-} ;;
+				--out) out=${2:-} ;;
+				esac
 				shift 2 || exit 2
 				;;
 			--entry|--fuel)
@@ -431,13 +456,16 @@ EOF
 			echo "native-build: unsupported target: $target" >&2
 			exit 1
 		fi
-		if [ -z "$out" ]; then
+		if [ -n "$program" ]; then
+			out=$(make_abs "${out:-_build/native/${program}.exe}" "$OLDPWD_OURO")
+		elif [ -z "$out" ]; then
 			stem=$(basename "$file")
 			case "$stem" in
 			*.ouro) stem=${stem%.ouro} ;;
 			esac
 			out="$ROOT/_build/native/${stem}.exe"
 		fi
+		ensure_native_build || exit 1
 		native_build_program "$file" "$out"
 		exit $?
 		;;
@@ -455,9 +483,18 @@ EOF
 		*.ouro) stem=${stem%.ouro} ;;
 		esac
 		outdir="$ROOT/_build/native/run"
+		if [ -n "$program" ]; then
+			stem=$program
+			outdir="$OLDPWD_OURO/_build/native/run"
+		fi
 		mkdir -p "$outdir"
 		out="$outdir/${stem}.exe"
-		native_build_program "$file" "$out" || exit $?
+		if [ -n "$program" ]; then
+			native_build_program "$file" "$out" >/dev/null || exit $?
+			cd "$OLDPWD_OURO"
+		else
+			native_build_program "$file" "$out" || exit $?
+		fi
 		exec "$out" "$@"
 		;;
 	doctor)
@@ -469,25 +506,42 @@ EOF
 		shift
 		file=${1:?usage: ouro1 check FILE [fuel] [--emit-checked-program FILE]}
 		shift
-		fuel=${1:-}
+		fuel=""
 		artifact=""
-		if [ -n "$fuel" ] && [ "${fuel#-}" != "$fuel" ]; then
-			fuel=""
-		elif [ -n "$fuel" ]; then
-			shift
+		if [ -z "$program" ]; then
+			case "${1:-}" in
+			''|-*) ;;
+			*) fuel=$1; shift ;;
+			esac
 		fi
 		while [ $# -gt 0 ]; do
 			case "$1" in
 				--emit-checked-program)
 					[ $# -ge 2 ] || { echo "CHECK_FAIL: --emit-checked-program needs a path" >&2; exit 2; }
+				if [ -n "$program" ]; then
+					[ -z "$artifact" ] || { echo "CHECK_FAIL: duplicate --emit-checked-program" >&2; exit 2; }
+					case "$2" in
+					''|-*) echo "CHECK_FAIL: --emit-checked-program needs a path" >&2; exit 2 ;;
+					esac
+				fi
 					artifact=$2
 					shift 2
 					;;
 				*)
-					break
+					[ -n "$program" ] || break
+					case "$1" in
+					-*) echo "CHECK_FAIL: unexpected argument: $1" >&2; exit 2 ;;
+					''|*[!0-9]*) echo "CHECK_FAIL: invalid check fuel: $1" >&2; exit 2 ;;
+					esac
+					[ -z "$fuel" ] || { echo "CHECK_FAIL: unexpected argument: $1" >&2; exit 2; }
+					fuel=$1
+					shift
 					;;
 			esac
 		done
+		if [ -n "$program" ] && [ -n "$artifact" ]; then
+			artifact=$(make_abs "$artifact" "$OLDPWD_OURO")
+		fi
 		[ -n "$fuel" ] || fuel="${OURO1_CHECK_FUEL:-16000}"
 		# Resolve relative input paths from the caller's directory. For example,
 		# pkg verify passes files from its project outside the toolchain root.
@@ -607,7 +661,7 @@ EOF
 		want_drive=0
 		for a in "$@"; do
 			case "$a" in
-			--enable-effects|--enable-capability|--enable-extract|--enable-match|--enable-cfg|--enable-dataflow|--enable-semantic|--enable-property|--enable-absint|--enable-symexec|--enable-taint|--enable-contracts|--enable-metrics|--enable-duplication|--enable-trust|--enable-simplify|--enable-perf|--enable-naming|--enable-errors|--enable-light|--enable-heavy|--enable-strict|--enable-all)
+			--enable-effects|--enable-capability|--enable-extract|--enable-match|--enable-cfg|--enable-dataflow|--enable-semantic|--enable-property|--enable-absint|--enable-symexec|--enable-taint|--enable-contracts|--enable-metrics|--enable-duplication|--enable-trust|--enable-simplify|--enable-perf|--enable-redundant-work|--enable-naming|--enable-errors|--enable-light|--enable-heavy|--enable-strict|--enable-all)
 				want_drive=1
 				;;
 			esac
@@ -698,6 +752,62 @@ EOF
 		;;
 	lint)
 		shift
+		lint_timing_phase=
+		lint_timing_finish() {
+			if [ -n "$lint_timing_phase" ]; then
+				quality_timing_finish "$OURO_CI_GATE_NAME" "$lint_timing_phase" lint "$1" "$lint_phase_started"
+			fi
+		}
+		case "${OURO_CI_GATE_NAME:-}" in
+		lint-changed|lint-changed-fast)
+			# shellcheck source=scripts/python.sh
+			. "$ROOT/scripts/python.sh"
+			[ -n "${PYTHON:-}" ] || { echo "LINT_FAIL: no working Python" >&2; exit 127; }
+			# shellcheck source=scripts/quality_timing.sh
+			. "$ROOT/scripts/quality_timing.sh"
+			lint_timing_phase=prepare
+			lint_phase_started=$(quality_clock_ms)
+			trap 'lint_timing_finish "$?"' EXIT
+			;;
+		esac
+		need_style=1
+		need_semantic=1
+		families_explicit=0
+		prev=""
+		for arg do
+			case "$prev" in
+			--family)
+				if [ "$families_explicit" -eq 0 ]; then
+					need_style=0
+					need_semantic=0
+					families_explicit=1
+				fi
+				case "$arg" in
+				style) need_style=1 ;;
+				semantic) need_semantic=1 ;;
+				esac
+				prev=""
+				continue
+				;;
+			--profile|--shard)
+				prev=""
+				continue
+				;;
+			esac
+			case "$arg" in
+			--) break ;;
+			--family|--profile|--shard) prev=$arg ;;
+			esac
+		done
+		lint_bundle=all
+		if [ "$prepared_lint" -eq 0 ]; then
+			case "$need_style:$need_semantic" in
+			0:0) lint_bundle=none ;;
+			1:0) lint_bundle=style ;;
+			0:1) lint_bundle=semantic ;;
+			esac
+		fi
+		lint_dir=$C_BUILD_DIR
 		BIN="$C_BUILD_DIR/ouro-lint"
 		lint_stub=0
 		if [ "$prepared_lint" -eq 0 ] && [ -f "$BIN" ] && [ "$(wc -c <"$BIN")" -lt 4096 ]; then
@@ -723,11 +833,25 @@ EOF
 				echo "LINT_FAIL: native build receipt verification requires Python" >&2
 				exit 127
 			fi
-			# Check the complete content receipt, including every companion.
 			# Successful preparation must preserve lint's quiet-success protocol.
 			if [ "$prepared_lint" -eq 1 ]; then
 				"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
 					--compiler "$COMPILER" --verify-published >/dev/null
+			elif [ "$lint_bundle" != all ]; then
+				# A partial receipt must never replace the published bundle.
+				lint_dir="$C_BUILD_DIR/lint-families/$lint_bundle"
+				BIN="$lint_dir/ouro-lint"
+				lint_selected() {
+					"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
+						--compiler "$COMPILER" --lint-companions "$lint_bundle" "$@"
+				}
+				if ! lint_selected --check >/dev/null 2>&1; then
+					mkdir -p "$lint_dir"
+					if ! lint_selected >"$lint_dir/ouro-lint.build.log" 2>&1; then
+						cat "$lint_dir/ouro-lint.build.log" >&2
+						exit 1
+					fi
+				fi
 			elif ! "$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/lint.ouro "$BIN" \
 				--compiler "$COMPILER" --check >/dev/null 2>&1; then
 				mkdir -p "$C_BUILD_DIR"
@@ -740,40 +864,11 @@ EOF
 			fi
 			if [ -x "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
 		fi
-		need_style=1
-		need_semantic=1
-		families_explicit=0
-		prev=""
-		for arg do
-			case "$prev" in
-			--family)
-				if [ "$families_explicit" -eq 0 ]; then
-					need_style=0
-					need_semantic=0
-					families_explicit=1
-				fi
-				case "$arg" in
-				style) need_style=1 ;;
-				semantic) need_semantic=1 ;;
-				esac
-				prev=""
-				continue
-				;;
-			--profile)
-				prev=""
-				continue
-				;;
-			esac
-			case "$arg" in
-			--) break ;;
-			--family|--profile) prev=$arg ;;
-			esac
-		done
 		if [ "$lint_stub" -eq 0 ]; then
 			# MSYS may resolve a suffixless -e test to .exe. Native companion
 			# validation still needs the actual filename in its environment.
 			if [ "$need_style" -eq 1 ]; then
-				STYLE="$C_BUILD_DIR/ouro-lint-style"
+				STYLE="$lint_dir/ouro-lint-style"
 				if [ -x "${STYLE}.exe" ]; then
 					STYLE="${STYLE}.exe"
 				fi
@@ -781,7 +876,7 @@ EOF
 				export OURO_LINT_STYLE_EXE
 			fi
 			if [ "$need_semantic" -eq 1 ]; then
-				SEMANTIC="$C_BUILD_DIR/ouro-clippy-grade-firewall"
+				SEMANTIC="$lint_dir/ouro-clippy-grade-firewall"
 				if [ -x "${SEMANTIC}.exe" ]; then
 					SEMANTIC="${SEMANTIC}.exe"
 				fi
@@ -795,7 +890,12 @@ EOF
 		# success protocol; it never chooses which source files to analyze.
 		out=$(mktemp)
 		err=$(mktemp) || { rm -f "$out"; exit 1; }
-		trap 'rm -f "$out" "$err"' EXIT
+		trap 'lint_timing_finish "$?"; rm -f "$out" "$err"' EXIT
+		if [ -n "$lint_timing_phase" ]; then
+			lint_timing_finish 0
+			lint_timing_phase=run
+			lint_phase_started=$(quality_clock_ms)
+		fi
 		set +e
 		if command -v prlimit >/dev/null 2>&1; then
 			prlimit --as=8589934592 -- "$BIN" "$@" >"$out" 2>"$err"

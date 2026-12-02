@@ -1,0 +1,257 @@
+import "source_values.ouro",
+  "../../runtime/checked_words.ouro",
+  "../../std/listx.ouro";
+
+intrinsic checked_words_narrow_byte : U32 -> U8 := "ouro.convert.u32.u8.narrow.wrap";
+intrinsic checked_words_wrap_byte_add : U8 -> U8 -> U8 := "ouro.u8.add.wrap";
+intrinsic checked_words_wrap_byte_mul : U8 -> U8 -> U8 := "ouro.u8.mul.wrap";
+intrinsic checked_words_mask_u32 : U32 -> U32 -> U32 := "ouro.u32.and";
+intrinsic checked_words_shift_byte_left : U8 -> U32 -> U8 := "ouro.u8.shl";
+intrinsic checked_words_shift_byte : U8 -> U32 -> U8 := "ouro.u8.shr";
+intrinsic checked_words_shift_u32 : U32 -> U32 -> U32 := "ouro.u32.shr";
+intrinsic checked_words_shift_u64 : U64 -> U32 -> U64 := "ouro.u64.shr";
+intrinsic checked_words_shift_i32 : I32 -> U32 -> I32 := "ouro.i32.shr";
+intrinsic checked_words_shift_usize : USize -> U32 -> USize := "ouro.usize.shr";
+intrinsic checked_words_wrap_u64_sub : U64 -> U64 -> U64 := "ouro.u64.sub.wrap";
+intrinsic checked_words_equal_u64 : U64 -> U64 -> Bool := "ouro.u64.eq";
+
+private def checked_words_all (checks : List Bool) : Bool := all Bool (fun (valid : Bool) => valid) checks;
+
+private def checked_words_absent (A : Type) (result : Maybe A) : Bool :=
+    maybe A Bool True (fun (_value : A) => False) result;
+
+private def checked_words_byte_is (expected : U8) (result : Maybe U8) : Bool :=
+    match result with | Nothing => False | Just actual => u8_equal actual expected end;
+
+private def checked_words_byte_matches (present : Bool) (expected : U32) (result : Maybe U8) : Bool :=
+    match result with | Nothing => notb present
+    | Just actual => andb present (u32_equal (u8_to_u32 actual) expected) end;
+
+private def checked_words_byte_pair (limit : U32) (mask : U32) (left : U32) (right : U32)
+    (divisor_valid : Bool) (product : U32) (quotient : U32) (remainder : U32) : Bool :=
+    let lhs : U8 := checked_words_narrow_byte left in
+    let rhs : U8 := checked_words_narrow_byte right in
+    let sum : U32 := source_add left right in
+    let difference : U32 := u32_sub left right in
+    checked_words_all
+      [checked_words_byte_matches (u32_less sum limit) sum (u8_add_checked lhs rhs),
+       checked_words_byte_matches (notb (u32_less left right)) difference (u8_sub_checked lhs rhs),
+       checked_words_byte_matches (u32_less product limit) product (u8_mul_checked lhs rhs),
+       checked_words_byte_matches divisor_valid quotient (u8_div_checked lhs rhs),
+       checked_words_byte_matches divisor_valid remainder (u8_rem_checked lhs rhs),
+       u32_equal (checked_words_mask_u32 sum mask) (u8_to_u32 (checked_words_wrap_byte_add lhs rhs)),
+       u32_equal (checked_words_mask_u32 difference mask) (u8_to_u32 (u8_sub lhs rhs)),
+       u32_equal (checked_words_mask_u32 product mask) (u8_to_u32 (checked_words_wrap_byte_mul lhs rhs))];
+
+-- For each left operand, the oracle tracks the exact product and, when the
+-- divisor is nonzero, the quotient and remainder. It advances by addition.
+private def checked_words_byte_left_operands (zero : U32) (one : U32) (limit : U32) (right : U32)
+    : Nat -> U32 -> U32 -> U32 -> U32 -> Bool :=
+    let mask : U32 := u32_sub limit one in
+    let divisor_valid : Bool := notb (u32_equal right zero) in
+    fix check_left (remaining : Nat) (left : U32) (product : U32) (quotient : U32) (remainder : U32) : Bool :=
+      match remaining with
+      | Z => True
+      | S rest => match checked_words_byte_pair limit mask left right divisor_valid product quotient remainder with
+        | False => False
+        | True =>
+            let next_left : U32 := source_add left one in
+            let next_product : U32 := source_add product right in
+            let next_remainder : U32 := source_add remainder one in
+            match u32_equal next_remainder right with
+            | True => check_left rest next_left next_product (source_add quotient one) zero
+            | False => check_left rest next_left next_product quotient next_remainder end end end;
+
+private def checked_words_byte_exhaustive (zero : U32) (one : U32) : Bool :=
+    let count : Nat := 256 in
+    match u32_from_nat count with
+    | Nothing => False
+    | Just limit =>
+        (fix check_right (remaining : Nat) (right : U32) : Bool :=
+          match remaining with
+          | Z => True
+          | S rest => match checked_words_byte_left_operands zero one limit right count zero zero zero zero with
+            | False => False
+            | True => check_right rest (source_add right one) end end) count zero end;
+
+private def checked_words_u32_is (expected : U32) (result : Maybe U32) : Bool :=
+    match result with | Nothing => False | Just actual => u32_equal actual expected end;
+
+private def checked_words_u64_is (expected : U64) (result : Maybe U64) : Bool :=
+    match result with | Nothing => False | Just actual => checked_words_equal_u64 actual expected end;
+
+private def checked_words_usize_is (expected : USize) (result : Maybe USize) : Bool :=
+    match result with | Nothing => False | Just actual => usize_equal actual expected end;
+
+private def checked_words_i32_is (expected : I32) (result : Maybe I32) : Bool :=
+    match result with | Nothing => False | Just actual => i32_equal actual expected end;
+
+private def checked_words_byte (zero : U32) (one : U32) (two : U32) : Bool :=
+    let byte_zero : U8 := checked_words_narrow_byte zero in
+    let byte_one : U8 := checked_words_narrow_byte one in
+    let byte_two : U8 := checked_words_narrow_byte two in
+    let maximum : U8 := u8_sub byte_zero byte_one in
+    let below : U8 := u8_sub maximum byte_one in
+    let half : U8 := checked_words_shift_byte maximum one in
+    checked_words_all
+      [checked_words_byte_is maximum (u8_add_checked below byte_one),
+       checked_words_absent U8 (u8_add_checked maximum byte_one),
+       checked_words_byte_is below (u8_sub_checked maximum byte_one),
+       checked_words_absent U8 (u8_sub_checked byte_zero byte_one),
+       checked_words_byte_is below (u8_mul_checked half byte_two),
+       checked_words_absent U8 (u8_mul_checked (u8_sub maximum half) byte_two),
+       checked_words_byte_is half (u8_div_checked maximum byte_two),
+       checked_words_absent U8 (u8_div_checked maximum byte_zero),
+       checked_words_byte_is byte_one (u8_rem_checked maximum byte_two),
+       checked_words_absent U8 (u8_rem_checked maximum byte_zero)];
+
+private def checked_words_byte_shifts (zero : U32) (one : U32) (two : U32) : Bool :=
+    let byte_one : U8 := checked_words_narrow_byte one in
+    let maximum_count : U32 := u32_sub zero one in
+    let maximum : U8 := checked_words_narrow_byte maximum_count in
+    let four : U32 := source_add two two in
+    let byte_width : U32 := source_add four four in
+    match u8_from_nat 128 with
+    | Nothing => False
+    | Just high => checked_words_all
+        [u8_equal (checked_words_shift_byte_left byte_one maximum_count) high,
+         u8_equal (checked_words_shift_byte maximum maximum_count) byte_one,
+         u8_equal (checked_words_shift_byte maximum byte_width) maximum] end;
+
+private def checked_words_u32 (zero : U32) (one : U32) (two : U32) : Bool :=
+    let maximum : U32 := u32_sub zero one in
+    let below : U32 := u32_sub maximum one in
+    let half : U32 := checked_words_shift_u32 maximum one in
+    checked_words_all
+      [checked_words_u32_is maximum (u32_add_checked below one),
+       checked_words_absent U32 (u32_add_checked maximum one),
+       checked_words_u32_is below (u32_sub_checked maximum one),
+       checked_words_absent U32 (u32_sub_checked zero one),
+       checked_words_u32_is below (u32_mul_checked half two),
+       checked_words_absent U32 (u32_mul_checked (u32_sub maximum half) two),
+       checked_words_absent U32 (u32_mul_checked maximum maximum),
+       checked_words_u32_is half (u32_div_checked maximum two),
+       checked_words_absent U32 (u32_div_checked maximum zero),
+       checked_words_u32_is one (u32_rem_checked maximum two),
+       checked_words_absent U32 (u32_rem_checked maximum zero),
+       u32_equal (checked_words_shift_u32 maximum maximum) one];
+
+private def checked_words_u64 (zero : U32) (one : U32) (two : U32) : Bool :=
+    let wide_zero : U64 := u32_to_u64 zero in
+    let wide_one : U64 := u32_to_u64 one in
+    let wide_two : U64 := u32_to_u64 two in
+    let maximum : U64 := checked_words_wrap_u64_sub wide_zero wide_one in
+    let below : U64 := checked_words_wrap_u64_sub maximum wide_one in
+    let half : U64 := checked_words_shift_u64 maximum one in
+    checked_words_all
+      [checked_words_u64_is maximum (u64_add_checked below wide_one),
+       checked_words_absent U64 (u64_add_checked maximum wide_one),
+       checked_words_u64_is below (u64_sub_checked maximum wide_one),
+       checked_words_absent U64 (u64_sub_checked wide_zero wide_one),
+       checked_words_u64_is wide_zero (u64_mul_checked maximum wide_zero),
+       checked_words_u64_is maximum (u64_mul_checked maximum wide_one),
+       checked_words_u64_is below (u64_mul_checked half wide_two),
+       checked_words_absent U64 (u64_mul_checked (checked_words_wrap_u64_sub maximum half) wide_two),
+       checked_words_absent U64 (u64_mul_checked wide_two maximum),
+       checked_words_u64_is half (u64_div_checked maximum wide_two),
+       checked_words_absent U64 (u64_div_checked maximum wide_zero),
+       checked_words_u64_is wide_one (u64_rem_checked maximum wide_two),
+       checked_words_absent U64 (u64_rem_checked maximum wide_zero),
+       checked_words_equal_u64 (checked_words_shift_u64 maximum (u32_sub zero one)) wide_one];
+
+private def checked_words_usize (zero : U32) (one : U32) (two : U32) : Bool :=
+    let size_zero : USize := raw_u32_to_size zero in
+    let size_one : USize := raw_u32_to_size one in
+    let size_two : USize := raw_u32_to_size two in
+    let maximum : USize := usize_sub size_zero size_one in
+    let below : USize := usize_sub maximum size_one in
+    let half : USize := checked_words_shift_usize maximum one in
+    checked_words_all
+      [checked_words_usize_is maximum (usize_add_checked below size_one),
+       checked_words_absent USize (usize_add_checked maximum size_one),
+       checked_words_usize_is below (usize_sub_checked maximum size_one),
+       checked_words_absent USize (usize_sub_checked size_zero size_one),
+       checked_words_usize_is size_zero (usize_mul_checked maximum size_zero),
+       checked_words_usize_is maximum (usize_mul_checked maximum size_one),
+       checked_words_usize_is below (usize_mul_checked half size_two),
+       checked_words_absent USize (usize_mul_checked (usize_sub maximum half) size_two),
+       checked_words_absent USize (usize_mul_checked size_two maximum),
+       checked_words_usize_is half (usize_div_checked maximum size_two),
+       checked_words_absent USize (usize_div_checked maximum size_zero),
+       checked_words_usize_is size_one (usize_rem_checked maximum size_two),
+       checked_words_absent USize (usize_rem_checked maximum size_zero),
+       usize_equal (checked_words_shift_usize maximum (u32_sub zero one)) size_one];
+
+private def checked_words_i32_add_sub (zero : I32) (one : I32) (minimum : I32) (maximum : I32) : Bool :=
+    let negative_one : I32 := i32_sub zero one in
+    let above_minimum : I32 := i32_sub minimum negative_one in
+    let below_maximum : I32 := i32_sub maximum one in
+    checked_words_all
+      [checked_words_i32_is minimum (i32_add_checked above_minimum negative_one),
+       checked_words_absent I32 (i32_add_checked minimum negative_one),
+       checked_words_i32_is maximum (i32_add_checked below_maximum one),
+       checked_words_absent I32 (i32_add_checked maximum one),
+       checked_words_i32_is zero (i32_add_checked one negative_one),
+       checked_words_i32_is minimum (i32_sub_checked above_minimum one),
+       checked_words_absent I32 (i32_sub_checked minimum one),
+       checked_words_i32_is maximum (i32_sub_checked below_maximum negative_one),
+       checked_words_absent I32 (i32_sub_checked maximum negative_one),
+       checked_words_i32_is negative_one (i32_sub_checked zero one),
+       checked_words_i32_is zero (i32_sub_checked minimum minimum)];
+
+private def checked_words_i32_div_rem (zero : I32) (one : I32) (two : I32) (minimum : I32) : Bool :=
+    let negative_one : I32 := i32_sub zero one in
+    let negative_two : I32 := i32_sub zero two in
+    let negative_three : I32 := i32_sub negative_one two in
+    let three : I32 := i32_sub one negative_two in
+    checked_words_all
+      [checked_words_i32_is minimum (i32_div_checked minimum one),
+       checked_words_i32_is negative_one (i32_div_checked negative_three two),
+       checked_words_i32_is negative_one (i32_div_checked three negative_two),
+       checked_words_absent I32 (i32_div_checked minimum negative_one),
+       checked_words_absent I32 (i32_div_checked three zero),
+       checked_words_i32_is zero (i32_rem_checked minimum one),
+       checked_words_i32_is negative_one (i32_rem_checked negative_three two),
+       checked_words_i32_is one (i32_rem_checked three negative_two),
+       checked_words_absent I32 (i32_rem_checked minimum negative_one),
+       checked_words_absent I32 (i32_rem_checked three zero)];
+
+private def checked_words_i32_mul (zero : I32) (one : I32) (two : I32) (minimum : I32) (maximum : I32) : Bool :=
+    let negative_one : I32 := i32_sub zero one in
+    let negative_two : I32 := i32_sub zero two in
+    checked_words_all
+      [checked_words_i32_is minimum (i32_mul_checked minimum one),
+       checked_words_i32_is maximum (i32_mul_checked one maximum),
+       checked_words_i32_is zero (i32_mul_checked minimum zero),
+       checked_words_i32_is negative_two (i32_mul_checked two negative_one),
+       checked_words_i32_is one (i32_mul_checked negative_one negative_one),
+       checked_words_absent I32 (i32_mul_checked minimum negative_one),
+       checked_words_absent I32 (i32_mul_checked minimum two),
+       checked_words_absent I32 (i32_mul_checked maximum two)];
+
+private def checked_words_i32 (zero : U32) (one : U32) (two : U32) (shift : U32) : Bool :=
+    let signed_zero : I32 := u32_to_i32 zero in
+    let signed_one : I32 := u32_to_i32 one in
+    let signed_two : I32 := u32_to_i32 two in
+    let minimum : I32 := u32_to_i32 (u32_shift_left one shift) in
+    let maximum : I32 := i32_sub minimum signed_one in
+    checked_words_all
+      [checked_words_i32_add_sub signed_zero signed_one minimum maximum,
+       checked_words_i32_div_rem signed_zero signed_one signed_two minimum,
+       checked_words_i32_mul signed_zero signed_one signed_two minimum maximum,
+       i32_equal (checked_words_shift_i32 minimum (u32_sub zero one)) (i32_sub signed_zero signed_one)];
+
+def main : Runtime U32 :=
+    runtime_bind U32 U32 source_zero (fun (zero : U32) =>
+      match u32_from_nat 1 with | Nothing => runtime_pure U32 zero | Just one =>
+        match u32_from_nat 2 with | Nothing => runtime_pure U32 zero | Just two =>
+          match u32_from_nat 31 with | Nothing => runtime_pure U32 zero | Just shift =>
+            runtime_pure U32 (source_answer zero (checked_words_all
+              [checked_words_byte zero one two,
+               checked_words_byte_shifts zero one two,
+               checked_words_u32 zero one two,
+               checked_words_u64 zero one two,
+               checked_words_usize zero one two,
+               checked_words_i32 zero one two shift,
+               checked_words_byte_exhaustive zero one]))
+          end end end);

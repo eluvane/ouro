@@ -1,0 +1,59 @@
+import "managed_extern.ouro",
+  "managed_model.ouro",
+  "lower.ouro",
+  "managed_u32_summary.ouro",
+  "lower_types.ouro",
+  "mir.ouro",
+  "../file_check_environment.ouro",
+  "../primitive_model.ouro";
+
+private def managed_u32_worker_sized (budget : Nat) (worker : MirFunction) : Either NativeLowerError MirFunction :=
+    match worker with | MirFunctionDef id _ args locals result entry blocks =>
+      let named : MirFunction := MirFunctionDef id [117,51,50] args locals result entry blocks in
+      match mir_count_functions ([named] : List MirFunction) budget with
+      | Left err => Left NativeLowerError MirFunction (LowerMirFailure err)
+      | Right _ => Right NativeLowerError MirFunction named end end;
+
+-- Charge one worker to a single saturated call, even when its boxed body stays.
+-- The generic call costs two nodes for the accessor and 24 per unary invoke.
+-- The scalar bridge costs 15 nodes per argument plus eight for the call and box.
+private def managed_u32_worker_budget (arity : Nat) : Nat := sub (mul 9 arity) 6;
+
+-- Source IDs are disjoint from managed accessors and closures. The worker's
+-- source origin carries its declaration identity independently of its MIR name.
+private def managed_u32_emit_worker (compiler : ManagedCompiler) (fuel : Nat) (budget : Nat)
+    (contract : LowerContract) (body : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedState :=
+    let id : Nat := lower_contract_id contract in
+    match state with | ManagedStateOf _ functions _ _ _ _ _ =>
+      match mir_find_function id functions with
+      | Just _ => Right NativeLowerError ManagedState state
+      | Nothing => lower_map MirFunction ManagedState (fun (worker : MirFunction) =>
+          let parent : Maybe Nat := native_origins_parent (managed_origins state) in
+          managed_with_origin_parent
+            (managed_add_function worker (managed_with_origin_parent state (Just Nat id))) parent)
+          (lower_bind MirFunction MirFunction
+            (lower_function_indexed fuel (managed_compiler_program compiler) (managed_compiler_environment compiler)
+              ([] : List LowerContract) contract body)
+            (managed_u32_worker_sized budget)) end end;
+
+def managed_u32_worker_call (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (fuel : Nat) (entry : Entry) (arguments : List CoreTerm)
+    (ordinary : Unit -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    if let MkEntry id signature definition := entry then
+      match definition with
+      | Just body =>
+        let arity : Nat := length CoreTerm arguments in
+        let environment : CheckEnvironment := managed_compiler_environment compiler in
+        -- Keep the call in the four Win64 argument slots already in the frame.
+        if andb(leb_nat 2 arity, leb_nat arity 4) then
+          match managed_u32_worker_shape environment fuel id arity signature body with
+          | Nothing => ordinary MkUnit
+          | Just rewritten => match lower_make_contract_indexed fuel environment id signature (Nothing PrimitiveBinding) with
+            | Left _ => ordinary MkUnit
+            | Right contract => match managed_u32_emit_worker compiler fuel (managed_u32_worker_budget arity) contract rewritten state with
+              | Left _ => ordinary MkUnit
+              | Right next => managed_raw_contract_call compiler step scope contract arguments next end end end
+        else ordinary MkUnit
+      | Nothing => ordinary MkUnit end
+    else ordinary MkUnit;

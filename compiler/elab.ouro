@@ -7,70 +7,14 @@
 -- The _e suffix avoids collisions with compiler.ouro in merged translation units.
 import "../std/data.ouro",
   "base.ouro",
-  "core.ouro";
+  "core.ouro",
+  "surface_elaboration.ouro";
 
--- Fail-closed sentinel: unbound Rel (pipeline has <<1000 binders).
-def invalid_core_e : CoreTerm := CRel fuel1k;
+def invalid_core_e : CoreTerm := surface_elaboration_failed_term;
 
--- Name → de Bruijn (head = 0). Missing → fuel1k (never aliases Rel 0).
-def lookup_rel (name : Nat) : List Nat -> Nat :=
-    fix lookup_rel (ctx : List Nat) : Nat :=
-      match ctx with
-      | Nil => fuel1k
-      | Cons y ys =>
-          match eqNat y name with
-          | True => Z
-          | False => S (lookup_rel ys)
-          end
-      end;
+def lookup_rel : Nat -> List Nat -> Nat := surface_lookup_index;
 
--- Fuel-bounded elab: named surface → de Bruijn core.
-def elaborate_fuel : Nat -> Surface -> List Nat -> CoreTerm :=
-  fix elaborate_fuel (fuel : Nat) (s : Surface) (ctx : List Nat) : CoreTerm :=
-    match fuel with
-    | Z => invalid_core_e
-    | S fuel' =>
-        match s with
-        | SVar name => CRel (lookup_rel name ctx)
-        | SSort u => CSort u
-        | SPi name dom cod =>
-            CPi (elaborate_fuel fuel' dom ctx)
-              (elaborate_fuel fuel' cod (Cons Nat name ctx))
-        | SLam name ann body =>
-            CLam (elaborate_fuel fuel' ann ctx)
-              (elaborate_fuel fuel' body (Cons Nat name ctx))
-        | SApp f a =>
-            CApp(elaborate_fuel fuel' f ctx, elaborate_fuel fuel' a ctx)
-        | SLet name v ty body =>
-            CLetIn (elaborate_fuel fuel' v ctx) (elaborate_fuel fuel' ty ctx)
-              (elaborate_fuel fuel' body (Cons Nat name ctx))
-        | SConst n => CConst n
-        | SInd n => CInd n
-        | SConstruct i j np => CConstruct i j np
-        | SCase ci p scrut bs =>
-            CCase ci (elaborate_fuel fuel' p ctx)
-              (elaborate_fuel fuel' scrut ctx)
-              ((fix go (xs : List Surface) : List CoreTerm :=
-                  match xs with
-                  | Nil => Nil CoreTerm
-                  | Cons b xs' =>
-                      Cons(CoreTerm, elaborate_fuel fuel' b ctx, go xs')
-                  end) bs)
-        | SFix name rec_arg arity ty body =>
-            CFix name rec_arg arity (elaborate_fuel fuel' ty ctx)
-              (elaborate_fuel fuel' body (Cons Nat name ctx))
-        | SHole _ => invalid_core_e
-        | SStr n ty => CStrLit n ty
-        | SEffectRow ty => elaborate_fuel fuel' ty ctx
-        | SPerform op args =>
-            (fix go (xs : List Surface) (acc : CoreTerm) : CoreTerm :=
-                match xs with
-                | Nil => acc
-                | Cons a xs' =>
-                    go(xs', CApp(acc, elaborate_fuel fuel' a ctx))
-                end) args (CConst op)
-        end
-    end;
+def elaborate_fuel : Nat -> Surface -> List Nat -> CoreTerm := elaborate_surface_value;
 
 -- Undirected holes fail closed; use elaborate_goal when goal type is known.
 def elab (s : Surface) (ctx : List Nat) : CoreTerm :=
@@ -118,7 +62,7 @@ def lift_rec : Nat -> Nat -> Nat -> CoreTerm -> CoreTerm :=
 
 def lift1 (t : CoreTerm) : CoreTerm := lift_rec 200 (S Z) Z t;
 
--- Typed ctx stores lift1 ty (lookup_rel lifts by index).
+-- Each stored type is lifted across its own binder.
 def cons_tctx (ann : CoreTerm) (tctx : List CoreTerm) : List CoreTerm :=
     Cons CoreTerm (lift1 ann) tctx;
 
@@ -228,14 +172,4 @@ def elaborate_goal (s : Surface) (ctx : List Nat) (goal : CoreTerm) : CoreTerm :
 
 def elaborate_surfaces (fuel : Nat)
     : List (Pair Nat Surface) -> List (Pair Nat CoreTerm) :=
-  fix go (xs : List (Pair Nat Surface)) : List (Pair Nat CoreTerm) :=
-    match xs with
-    | Nil => Nil (Pair Nat CoreTerm)
-    | Cons p xs' =>
-        match p with
-        | MkPair n s =>
-            Cons (Pair Nat CoreTerm)
-              (MkPair Nat CoreTerm n (elaborate_fuel fuel s (Nil Nat)))
-              (go xs')
-        end
-    end;
+    elaborate_surface_values fuel;

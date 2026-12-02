@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import NamedTuple, Sequence
+from typing import NamedTuple, NoReturn, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,6 +26,13 @@ class NativeLiteralFacts(NamedTuple):
     closed_lines: set[int]
 
 
+def _raise_literal_offset_error(raw: bytes, start: int, end: int) -> NoReturn:
+    # Preserve the original exception's byte payload and absolute prefix offset.
+    raw[:start].decode("utf-8")
+    raw[:end].decode("utf-8")
+    raise AssertionError("an invalid UTF-8 interval must have an invalid prefix boundary")
+
+
 def validate_literal_report(report: object, text: str) -> NativeLiteralFacts:
     """Validate the closed numeric wire schema and convert byte locations."""
     raw = text.encode("utf-8")
@@ -37,6 +44,7 @@ def validate_literal_report(report: object, text: str) -> NativeLiteralFacts:
         raise ValueError("invalid or incomplete native literal report")
     spans = []
     previous = 0
+    character_end = 0
     for span in report["spans"]:
         if (not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
                 or not previous <= span[0] < span[1] <= len(raw)):
@@ -44,10 +52,16 @@ def validate_literal_report(report: object, text: str) -> NativeLiteralFacts:
         start, end = span
         # A range ending inside a UTF-8 character is a damaged report, never a
         # replacement character or a guessed source position.
-        spans.append((len(raw[:start].decode("utf-8")), len(raw[:end].decode("utf-8"))))
+        try:
+            character_start = character_end + len(raw[previous:start].decode("utf-8"))
+            character_end = character_start + len(raw[start:end].decode("utf-8"))
+        except UnicodeDecodeError:
+            _raise_literal_offset_error(raw, start, end)
+        spans.append((character_start, character_end))
         previous = end
     lines = report["closed_lines"]
-    if (any(type(n) is not int or not 1 <= n <= text.count("\n") + 1 for n in lines)
+    line_count = text.count("\n") + 1 if lines else 0
+    if (any(type(n) is not int or not 1 <= n <= line_count for n in lines)
             or lines != sorted(set(lines))):
         raise ValueError("invalid, duplicated or unordered native literal lines")
     return NativeLiteralFacts(spans, set(lines))

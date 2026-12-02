@@ -129,6 +129,7 @@ static int retained_result_check(void)
 	ouro_v *first_intern = ouro_fe_last_intern();
 	ouro_v *second;
 	ouro_v *qualified;
+	ouro_v *raw_files;
 	ouro_v *raw;
 	if (!intern_has_name(first_intern, "First") || checked_intern(first) != first_intern)
 		return fail("initial checked result");
@@ -146,10 +147,18 @@ static int retained_result_check(void)
 		return fail("split frontend lost qualified module identity or retained result");
 	if (!has_name(compile_qualified_record(), "projected") || !has_name(qualified, "right"))
 		return fail("split frontend lost imported record scope or retained result");
-	raw = ouro_fe_compile_checked_units(ouro_nat(5000), ouro_string_codes("probe.ouro"),
-		source_unit("probe.ouro", "axiom Raw : Type;", ouro_ctor(0, 0, 0)));
-	if (!has_name(raw, "Raw") || checked_intern(raw) != ouro_fe_last_intern())
-		return fail("direct compile lost shared intern state");
+	raw_files = source_unit("raw_import.ouro",
+		"axiom RawType : Type; axiom rawValue : RawType; "
+		"axiom rawCombine : RawType -> RawType -> RawType -> RawType -> RawType -> "
+		"RawType -> RawType -> RawType -> RawType -> RawType;",
+		source_unit("probe.ouro",
+			"import \"raw_import.ouro\"; def rawRoot : RawType := "
+			"rawCombine rawValue rawValue rawValue rawValue rawValue rawValue rawValue rawValue rawValue;",
+			ouro_ctor(0, 0, 0)));
+	raw = ouro_fe_compile_checked_units(ouro_nat(5000), ouro_string_codes("probe.ouro"), raw_files);
+	if (!has_name(raw, "RawType") || !has_name(raw, "rawRoot") ||
+	    checked_intern(raw) != ouro_fe_last_intern())
+		return fail("direct compile lost imported declarations or shared intern state");
 	return 0;
 }
 

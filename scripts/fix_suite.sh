@@ -289,6 +289,49 @@ let_case application-tail \
 	'def keep (step : Nat -> Nat) (value : Nat) : Nat := let result := step in result value;' \
 	'def keep (step : Nat -> Nat) (value : Nat) : Nat := let result := step in result value;'
 
+# Removing the duplicate import moves the review finding from line 3 to line 2.
+review_dir="$OUT/review-location"
+review_source="$review_dir/source.ouro"
+mkdir -p "$review_dir"
+printf '%s\n' 'inductive Nat : Type := | Z : Nat | S : Nat -> Nat;' >"$review_dir/nat.ouro"
+review_import='import "nat.ouro";'
+review_body='def keep (value : Nat) : Nat := let unused := 7 in value;'
+printf '%s\n' "$review_import" "$review_import" "$review_body" >"$review_dir/original"
+printf '%s\n' "$review_import" "$review_body" >"$review_dir/expected"
+cp "$review_dir/original" "$review_source"
+
+"$FIX" "$review_source" >"$review_dir/preview.out" 2>"$review_dir/preview.err"
+tr -d '\r' <"$review_dir/preview.out" >"$review_dir/preview.lf"
+cmp "$review_dir/expected" "$review_dir/preview.lf"
+cmp "$review_dir/original" "$review_source"
+review_status=0
+"$FIX" --check "$review_source" >"$review_dir/check.out" 2>"$review_dir/check.err" || review_status=$?
+test "$review_status" -eq 1
+test ! -s "$review_dir/check.out"
+grep -F 'source.ouro:2: dup-import:' "$review_dir/check.err" >/dev/null
+cmp "$review_dir/original" "$review_source"
+"$FIX" --write "$review_source" >"$review_dir/write.out" 2>"$review_dir/write.err"
+cmp "$review_dir/expected" "$review_source"
+grep -F 'source.ouro:2: dup-import:' "$review_dir/write.out" >/dev/null
+for mode in preview check write; do
+	grep -F 'source.ouro (candidate):2: dead-let:' "$review_dir/$mode.err" >/dev/null
+	if grep -F 'source.ouro:2: dead-let:' "$review_dir/$mode.err" >/dev/null; then
+		echo "FIX_SUITE: FAIL $mode reported a candidate line as a source line" >&2
+		exit 1
+	fi
+done
+
+review_status=0
+"$FIX" --check "$review_source" >"$review_dir/recheck.out" 2>"$review_dir/recheck.err" || review_status=$?
+test "$review_status" -eq 1
+test ! -s "$review_dir/recheck.out"
+grep -F 'source.ouro:2: dead-let:' "$review_dir/recheck.err" >/dev/null
+if grep -F 'source.ouro (candidate):2: dead-let:' "$review_dir/recheck.err" >/dev/null; then
+	echo 'FIX_SUITE: FAIL recheck reported a source line as a candidate line' >&2
+	exit 1
+fi
+cmp "$review_dir/expected" "$review_source"
+
 # Comments belong to the source, not to a disposable initializer. Preserve
 # the rationale and evaluation; an unproved binder rename stays review-only.
 comment_source="$OUT/let-comment.ouro"
@@ -329,10 +372,23 @@ test "$quality_before_status" -eq 1
 grep -F 'OURO-LINT042' "$OUT/quality-before.out" >/dev/null
 "$FIX" --write "$quality_source" >"$OUT/quality-fix.out" 2>"$OUT/quality-fix.err"
 sh scripts/ouro1.sh fmt --check "$quality_source" >"$OUT/quality-fmt.out" 2>"$OUT/quality-fmt.err"
-sh scripts/ouro1.sh lint --deny "$quality_source" >"$OUT/quality-lint.out" 2>"$OUT/quality-lint.err"
+quality_tool_dir=
+if [ -n "${OURO_PR_ANALYZER_DRIVE:-}${OURO_PR_LINT_TOOLS:-}" ] && [ -z "${OURO1_COMPILER:-}" ] && [ "${OURO_CACHE:-}" != 0 ]; then
+	quality_tool_dir=$(CDPATH='' cd "${OURO_C_BUILD_DIR:-_build/c}" && pwd -P)
+fi
+prepared_lint=${OURO_CI_PREPARED_LINT:-0}
+if [ -n "$quality_tool_dir" ] && [ "${OURO_PR_LINT_TOOLS:-}" = "$quality_tool_dir" ]; then
+	prepared_lint=1
+fi
+OURO_CI_PREPARED_LINT="$prepared_lint" sh scripts/ouro1.sh lint --deny "$quality_source" \
+	>"$OUT/quality-lint.out" 2>"$OUT/quality-lint.err"
 "$PYTHON" scripts/clippy_grade_firewall.py --profile strict --include-fixtures \
 	--scope "$quality_source" --report "$OUT/quality-after.json" --sarif "$OUT/quality-after.sarif" \
 	>"$OUT/quality-clippy.out" 2>"$OUT/quality-clippy.err"
+if [ -n "$quality_tool_dir" ] && [ "${OURO_PR_ANALYZER_DRIVE:-}" = "$quality_tool_dir" ]; then
+	"$PYTHON" scripts/native_tool_build.py tools/analyze/drive_main.ouro "$quality_tool_dir/ouro-analyze-drive" \
+		--compiler "$quality_tool_dir/ouro1" --verify-published
+fi
 sh scripts/ouro1.sh analyze --strict --include-fixtures --enable-simplify --enable-dataflow \
 	--scope "$quality_source" >"$OUT/quality-analyze.out" 2>"$OUT/quality-analyze.err"
 cp "$quality_source" "$OUT/quality-fixed.original"

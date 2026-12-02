@@ -10,14 +10,16 @@ establish program acceptance.
 """
 from __future__ import annotations
 
+import argparse
 import re
+import sys
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
 
 SEAL_NAME = "Ouro.seal"
 SEAL_VERSION = 1
 
-KNOWN_BLOCKS = ("project", "build", "cache", "deps", "registry", "trust")
+KNOWN_BLOCKS = ("project", "build", "cache", "deps", "registry", "trust", "programs")
 PROJECT_KEYS = ("name", "version", "root")
 BUILD_KEY_MAP = {
     "profile": "profile",
@@ -154,6 +156,14 @@ def _as_str(value: object) -> str:
     return str(value)
 
 
+def _program_path(value: object) -> bool:
+    if not isinstance(value, str) or not value.endswith(".ouro"):
+        return False
+    parts = value.split("/")
+    return (parts[-1] != ".ouro" and all(part not in {"", ".", ".."} for part in parts)
+            and all(char not in ":\\" and ord(char) >= 32 and ord(char) != 127 for char in value))
+
+
 def _validate_blocks(path: Path, blocks: Mapping[str, Mapping[str, object]]) -> None:
     if "project" in blocks:
         for key in blocks["project"]:
@@ -183,6 +193,9 @@ def _validate_blocks(path: Path, blocks: Mapping[str, Mapping[str, object]]) -> 
         for key in blocks["deps"]:
             if not PKG_IDENT_RE.fullmatch(key):
                 raise SystemExit(f"CONFIG: {path}: bad dependency name {key!r}")
+    for key, value in blocks.get("programs", {}).items():
+        if not _program_path(value):
+            raise SystemExit(f"CONFIG: {path}: programs.{key} requires a relative .ouro path")
 
 
 def cache_size_mb(value: object) -> int:
@@ -233,6 +246,29 @@ def load_project_version(path: Path) -> str:
     return value.strip()
 
 
+def load_program_source(path: Path, name: str) -> Path:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise SystemExit(f"CONFIG: {path}: {error}") from error
+    _version, blocks = parse_seal_text(text, path)
+    source = blocks.get("programs", {}).get(name)
+    if not isinstance(source, str):
+        raise SystemExit(f"CONFIG: {path}: unknown program {name}")
+    return path.parent / source
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Resolve a named Ouro program to its source file.")
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("program")
+    args = parser.parse_args()
+    if not IDENT_RE.fullmatch(args.program):
+        parser.error(f"invalid program name: {args.program!r}")
+    source = load_program_source(args.manifest, args.program)
+    sys.stdout.buffer.write(source.as_posix().encode("utf-8") + b"\n")
+
+
 def self_check() -> None:
     sample = """seal 1
 
@@ -277,3 +313,7 @@ trust {
     assert blocks["deps"]["greet"] == "^0.1.0"
     assert blocks["project"]["version"] == "0.1.0"
     assert blocks["trust"]["compiler"] == "required"
+
+
+if __name__ == "__main__":
+    main()

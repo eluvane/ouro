@@ -2,7 +2,7 @@
    It covers environment indices, recursive closures and global caches.
    Global caches require static storage because ouro_app can reclaim a
    newly allocated phase closure on its first call. */
-#include "ouro_rt.h"
+#include "ouro_host_values.h"
 
 #include <stdio.h>
 #include <limits.h>
@@ -356,6 +356,40 @@ static ouro_v *append_list(ouro_v *left, ouro_v *right)
 	return ouro_apply(ouro_apply(ouro_fast("append"), left), right);
 }
 
+static void check_ctor_fields(void)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *first = ouro_nat(3), *second = ouro_nat(8);
+	ouro_v *fields[] = {first, second, 0};
+	ouro_v *empty, *one, *two, *three;
+	empty = ouro_ctor(37, -1, 0);
+	if (empty != ouro_ctor(37, 0, 0) || empty->tag != 37 || empty->n != 0 ||
+	    empty->u.inl[0] != 0 || empty->u.inl[1] != 0) {
+		fputs("rt_selftest: cached nullary constructor\n", stderr);
+		exit(1);
+	}
+	empty = ouro_ctor(87, 0, 0);
+	if (empty->tag != 87 || empty->n != 0 || empty->u.inl[0] != 0 || empty->u.inl[1] != 0) {
+		fputs("rt_selftest: uncached nullary constructor\n", stderr);
+		exit(1);
+	}
+	/* Reused storage still holds the binary cell's second field. */
+	ouro_heap_mark();
+	(void)ouro_ctor(37, 2, fields);
+	ouro_heap_reset();
+	one = ouro_ctor(37, 1, fields);
+	two = ouro_ctor(37, 2, fields);
+	three = ouro_ctor(37, 3, fields);
+	if (one->tag != 37 || one->n != 1 || OURO_F(one, 0) != first || one->u.inl[1] != 0 ||
+	    two->tag != 37 || two->n != 2 || OURO_F(two, 0) != first || OURO_F(two, 1) != second ||
+	    three->tag != 37 || three->n != 3 || OURO_F(three, 0) != first ||
+	    OURO_F(three, 1) != second || OURO_F(three, 2) != 0) {
+		fputs("rt_selftest: constructor field layout\n", stderr);
+		exit(1);
+	}
+	(void)ouro_heap_context_leave(context, 0);
+}
+
 static void check_list_lookup(void)
 {
 	static const unsigned char codes[] = {0, 128, 255};
@@ -397,6 +431,31 @@ static void check_list_lookup(void)
 				exit(1);
 			}
 		}
+	}
+}
+
+static void check_packed_membership(void)
+{
+	unsigned char codes[128] = {0};
+	ouro_v *member = ouro_fast("memNat");
+	ouro_v *find_last = ouro_apply(member, ouro_nat(255));
+	ouro_v *find_missing = ouro_apply(member, ouro_nat(256));
+	ouro_v *present = ouro_ctor(0, 0, 0);
+	ouro_v *absent = ouro_ctor(1, 0, 0);
+	ouro_v *packed, *prefixed;
+	unsigned long long before;
+	codes[sizeof codes - 1] = 255;
+	packed = ouro_packed(codes, sizeof codes);
+	prefixed = ouro_ctor(1, 2, (ouro_v *[]){ouro_nat(0), packed});
+	before = ouro_heap_total_alloc_bytes();
+	if (ouro_apply(find_last, packed) != present || ouro_apply(find_last, prefixed) != present ||
+	    ouro_apply(find_missing, packed) != absent || ouro_apply(find_missing, prefixed) != absent) {
+		fputs("rt_selftest: packed membership result\n", stderr);
+		exit(1);
+	}
+	if (ouro_heap_total_alloc_bytes() != before) {
+		fputs("rt_selftest: packed membership allocated temporary cells\n", stderr);
+		exit(1);
 	}
 }
 
@@ -461,6 +520,79 @@ static void check_packed_clone_lifetime(ouro_v *(*clone_to_perm)(ouro_v *))
 	}
 	ouro_perm_reset_bank(1);
 	ouro_perm_select(0);
+}
+
+static void check_string_literal_clone(void)
+{
+	static const char bytes[] = "\000A\0007\303\251\000";
+	const size_t length = sizeof bytes - 1U;
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *value = ouro_str_literal(bytes, length);
+	ouro_v *copy;
+	if (value->tag != OURO_TAG_STR || value->n != (int)length ||
+	    value->u.s != bytes) {
+		fputs("rt_selftest: string literal did not borrow its full storage\n", stderr);
+		exit(1);
+	}
+	copy = ouro_clone_perm_deep(value);
+	ouro_heap_discard_phase();
+	if (copy == 0 || copy->tag != OURO_TAG_STR || copy->n != (int)length ||
+	    copy->u.s == 0 || copy->u.s == bytes ||
+	    memcmp(copy->u.s, bytes, sizeof bytes) != 0) {
+		fputs("rt_selftest: cloned string literal lost its bytes\n", stderr);
+		exit(1);
+	}
+	(void)ouro_heap_context_leave(context, 0);
+}
+
+static void check_perm_clone_multiple_blocks(void)
+{
+	static const unsigned char bytes[] = {91, 0, 17, 255};
+	const unsigned long child_block_size = 64UL * 1024UL;
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *older[2], *newest[2], *copies[2];
+	ouro_v *older_phase;
+	int bank;
+	for (bank = 0; bank < 2; bank++) {
+		ouro_perm_select(bank);
+		ouro_perm_begin();
+		older[bank] = ouro_packed(bytes, sizeof bytes);
+		(void)ouro_alloc(child_block_size);
+		newest[bank] = ouro_packed(bytes, sizeof bytes);
+		ouro_perm_end();
+	}
+	ouro_heap_mark();
+	older_phase = ouro_packed(bytes, sizeof bytes);
+	(void)ouro_alloc(child_block_size);
+	for (bank = 0; bank < 2; bank++) {
+		ouro_v *other = older[1 - bank];
+		ouro_v *suffix = ouro_packed_suffix(newest[bank], 1);
+		ouro_v *copy;
+		ouro_perm_select(bank);
+		copy = ouro_clone_perm_with_stack_scratch(ouro_ctor(0, 5,
+			(ouro_v *[]){older[bank], newest[bank], other, older_phase, suffix}));
+		if (copy == 0 || copy->tag != 0 || copy->n != 5 ||
+		    OURO_F(copy, 0) != older[bank] || OURO_F(copy, 1) != newest[bank] ||
+		    OURO_F(copy, 2) == 0 || OURO_F(copy, 3) == 0 || OURO_F(copy, 4) == 0 ||
+		    OURO_F(copy, 2)->u.s == other->u.s || OURO_F(copy, 3)->u.s == older_phase->u.s ||
+		    OURO_F(copy, 4) == suffix || OURO_F(copy, 4)->u.s != newest[bank]->u.s + 1) {
+			fputs("rt_selftest: clone did not respect block ownership\n", stderr);
+			exit(1);
+		}
+		copies[bank] = copy;
+	}
+	ouro_heap_reset();
+	for (bank = 0; bank < 2; bank++) {
+		ouro_v *copy = copies[bank];
+		if (memcmp(OURO_F(copy, 2)->u.s, bytes, sizeof bytes) != 0 ||
+		    memcmp(OURO_F(copy, 3)->u.s, bytes, sizeof bytes) != 0 ||
+		    memcmp(OURO_F(copy, 4)->u.s, bytes + 1, sizeof bytes - 1) != 0) {
+			fputs("rt_selftest: copied bytes changed after reset\n", stderr);
+			exit(1);
+		}
+		ouro_perm_reset_bank(bank);
+	}
+	(void)ouro_heap_context_leave(context, 0);
 }
 
 static void check_stack_clone_table_growth(void)
@@ -715,6 +847,32 @@ static ouro_v *nat_predecessor(ouro_env *env, ouro_v *value)
 {
 	(void)env;
 	return value;
+}
+
+static void check_u64_nat_decimal(void)
+{
+	static const uint64_t values[] = {0, INT_MAX, (uint64_t)INT_MAX + 1U,
+					  UINT32_MAX, (uint64_t)UINT32_MAX + 1U, UINT64_MAX};
+	static const char maximum[] = "18446744073709551615";
+	unsigned long long before = ouro_heap_total_alloc_bytes();
+	unsigned long long string_bytes;
+	size_t i;
+	(void)ouro_str_copy_prefix(maximum, sizeof maximum - 1U);
+	string_bytes = ouro_heap_total_alloc_bytes() - before;
+	for (i = 0; i < sizeof values / sizeof values[0]; i++) {
+		char expected[sizeof maximum];
+		int length = snprintf(expected, sizeof expected, "%llu", (unsigned long long)values[i]);
+		ouro_v *value = ouro_nat_u64(values[i]);
+		ouro_v *text;
+		before = ouro_heap_total_alloc_bytes();
+		text = ouro_nat_decimal(value);
+		if (text == 0 || text->tag != OURO_TAG_STR || text->u.s == 0 ||
+		    text->n != length || strcmp(text->u.s, expected) != 0 ||
+		    ouro_heap_total_alloc_bytes() - before > string_bytes) {
+			fprintf(stderr, "rt_selftest: decimal text or allocation for %s\n", expected);
+			exit(1);
+		}
+	}
 }
 
 static void check_wide_naturals(void)
@@ -1086,6 +1244,46 @@ static ouro_v *successor_chain(ouro_v *value, unsigned long count)
 	return value;
 }
 
+static void check_unary_chain_cache(void)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *missing = 0;
+	ouro_v *null_field = ouro_ctor(1, 1, &missing);
+	ouro_v *zero = ouro_ctor(0, 0, 0);
+	ouro_v other_zero = *zero;
+	ouro_v *other = &other_zero;
+	ouro_v *one = ouro_ctor(1, 1, &zero);
+	ouro_v *marker = ouro_nat(17);
+	ouro_v *payload = ouro_case(one, 2, (ouro_v *[]){0, ouro_clos(nat_predecessor, 0)});
+	ouro_v *limit, *beyond;
+	unsigned long long before;
+	/* A one-constructor payload still matches a single arm inside this wrapper. */
+	if (payload != zero || ouro_case(payload, 1, &marker) != marker ||
+	    OURO_F(null_field, 0) != 0 || OURO_F(ouro_ctor(1, 1, &other), 0) != other) {
+		fputs("rt_selftest: unary constructor changed its field\n", stderr);
+		exit(1);
+	}
+	limit = successor_chain(zero, 255);
+	before = ouro_heap_total_alloc_bytes();
+	if (successor_chain(zero, 255) != limit || ouro_heap_total_alloc_bytes() != before ||
+	    nat_depth(limit) != 255 || ouro_clone_perm_deep(limit) != limit) {
+		fputs("rt_selftest: repeated unary chain was not shared\n", stderr);
+		exit(1);
+	}
+	beyond = ouro_ctor(1, 1, &limit);
+	if (beyond == ouro_ctor(1, 1, &limit) || OURO_F(beyond, 0) != limit ||
+	    nat_depth(beyond) != 256) {
+		fputs("rt_selftest: unary chain cache exceeded its limit\n", stderr);
+		exit(1);
+	}
+	ouro_heap_discard_phase();
+	if (ouro_heap_context_leave(context, limit) != limit ||
+	    successor_chain(zero, 255) != limit || nat_depth(limit) != 255) {
+		fputs("rt_selftest: cached unary chain lost across heap context\n", stderr);
+		exit(1);
+	}
+}
+
 /* Successor chains rooted in the static bank pack to values that outlive the
    phase bank, including chains packed after the static packing budget. */
 static void check_static_nat_pack(void)
@@ -1135,9 +1333,85 @@ static void check_static_nat_pack(void)
 	require_static_pack(value, "1099511693312", "chain past the packing budget");
 }
 
+static void require_core_walk(int condition, const char *label)
+{
+	if (!condition) {
+		fprintf(stderr, "rt_selftest: %s\n", label);
+		exit(1);
+	}
+}
+
+static void require_core_error(const char *error, const char *expected)
+{
+	require_core_walk(error && strcmp(error, expected) == 0, expected);
+}
+
+static void check_bootstrap_cores(void)
+{
+	enum { length = 32769 };
+	struct core_row {
+		ouro_v id, emitted_id, pair, emitted_pair, cell, emitted_cell;
+	};
+	struct core_row *rows = calloc(length, sizeof *rows);
+	ouro_v **ids = malloc(length * sizeof *ids);
+	struct core_body *bodies = malloc(length * sizeof *bodies);
+	ouro_v nil = {0}, original_term = {0}, prepared_term = {0};
+	ouro_v rope = {OURO_TAG_CAT, 2, {{0}}};
+	ouro_v *last, *emitted_last;
+	int i, count;
+	require_core_walk(rows && ids && bodies, "core walk fixture allocation failed");
+	for (i = length - 1; i >= 0; i--) {
+		struct core_row *r = &rows[i];
+		r->id = (ouro_v){OURO_TAG_NAT, i, {{0}}};
+		r->emitted_id = r->id;
+		r->pair = (ouro_v){0, 2, {{&r->id, &original_term}}};
+		r->emitted_pair = (ouro_v){0, 2, {{&r->emitted_id, &prepared_term}}};
+		r->cell = (ouro_v){1, 2, {{&r->pair, i + 1 == length ? &nil : &rows[i + 1].cell}}};
+		r->emitted_cell = (ouro_v){1, 2, {{&r->emitted_pair, i + 1 == length ? &nil : &rows[i + 1].emitted_cell}}};
+	}
+	OURO_F(&rows[length / 2 - 1].emitted_cell, 1) = &nil;
+	OURO_F(&rope, 0) = &rows[0].emitted_cell;
+	OURO_F(&rope, 1) = &rows[length / 2].emitted_cell;
+	require_core_walk(!checked_core_count(&rows[0].cell, &count) && count == length,
+		"long checked core count");
+	require_core_walk(!collect_emission_cores(&rows[0].cell, &rope, count, ids, bodies, 0),
+		"long prepared core list");
+	for (i = 0; i < length; i++)
+		require_core_walk(ids[i] == &rows[i].emitted_id && bodies[i].term == &prepared_term,
+			"prepared core order or body");
+	require_core_walk(!checked_core_count(&nil, &count) && count == 0 &&
+		!collect_emission_cores(&nil, &nil, 0, 0, 0, 0), "empty core tables");
+	last = &rows[length - 1].cell;
+	emitted_last = &rows[length - 1].emitted_cell;
+	require_core_error(collect_emission_cores(last, &nil, 1, ids, bodies, 0),
+		"checked and prepared core counts differ");
+	require_core_error(collect_emission_cores(&nil, emitted_last, 0, ids, bodies, 0),
+		"checked and prepared core counts differ");
+	rows[length - 1].emitted_id.n--;
+	require_core_error(collect_emission_cores(last, emitted_last, 1, ids, bodies, 0),
+		"checked and prepared core IDs differ");
+	rows[length - 1].emitted_id.n++;
+	OURO_F(last, 1) = &rows[length - 2].cell;
+	require_core_error(checked_core_count(last, &count), "cycle in core list");
+	OURO_F(last, 1) = &nil;
+	OURO_F(&rope, 0) = &nil;
+	OURO_F(&rope, 1) = &rope;
+	require_core_error(collect_emission_cores(last, &rope, 1, ids, bodies, 0), "cycle in core list");
+	OURO_F(emitted_last, 0) = &nil;
+	require_core_error(collect_emission_cores(last, emitted_last, 1, ids, bodies, 0),
+		"core pair expected");
+	free(bodies);
+	free(ids);
+	free(rows);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2) {
+		if (strcmp(argv[1], "bootstrap-cores") == 0) {
+			check_bootstrap_cores();
+			return 0;
+		}
 		ouro_v *invalid = strstr(argv[1], "-null") != 0 ? 0 : ouro_nat(0);
 		if (strncmp(argv[1], "alloc-overflow-", 15) == 0) {
 			(void)ouro_heap_context_enter();
@@ -1162,21 +1436,28 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	check_context_block_sizes();
+	check_bootstrap_cores();
+	check_unary_chain_cache();
 	ouro_show_line(ouro_g_four());
 	check_phase_apply();
 	check_call_env_reclaim();
 	check_null_call_env();
 	check_cloned_call_env();
 	check_list_lookup();
+	check_packed_membership();
 	check_list_append();
 	check_list_length();
 	check_packed_clone_lifetime(ouro_clone_perm);
 	check_packed_clone_lifetime(ouro_clone_perm_with_stack_scratch);
+	check_string_literal_clone();
+	check_perm_clone_multiple_blocks();
 	check_stack_clone_table_growth();
 	check_clone_since_mark();
+	check_u64_nat_decimal();
 	check_wide_naturals();
 	check_nat_subtraction();
 	check_case_arm_release();
 	check_static_nat_pack();
+	check_ctor_fields();
 	return 0;
 }

@@ -1,0 +1,202 @@
+import "../../../compiler/systems/checked.ouro",
+  "../../compiler_startup_test_support.ouro",
+  "../../../std/collections.ouro",
+  "buffer_test_support.ouro",
+  "resource_model.ouro";
+
+private def sys_test_issue (issue : SystemsIssue) : List Nat :=
+    match issue with
+    | SysBindingOutOfSequence expected actual => [1, expected, actual]
+    | SysOwnerUnavailable owner => [2, owner]
+    | SysPermissionUnavailable permission => [3, permission]
+    | SysOwnerSuspended owner => [4, owner]
+    | SysLoanConflict owner loan => [5, owner, loan]
+    | SysSharedWrite loan => [6, loan]
+    | SysOnceUnavailable action => [7, action]
+    | SysInvalidExtent owner problem => Cons Nat 8 (Cons Nat owner (buffer_test_issue problem))
+    | SysInvalidAccess permission problem => Cons Nat 9 (Cons Nat permission (buffer_test_issue problem))
+    | SysLiveByteLimit owner => [13, owner]
+    | SysOperationLimit => singleton Nat 14
+    | SysAfterExit => singleton Nat 15
+    end;
+
+private def sys_test_reject (operations : List SysOp) (position : Nat) (expected : List Nat) : Bool :=
+    match systems_check operations with
+    | Right _ => False
+    | Left diagnostic => match diagnostic with
+      | SystemsDiagnosticAt index issue => andb (eq_nat index position) (list_eq Nat eq_nat (sys_test_issue issue) expected)
+      end
+    end;
+
+private def sys_test_accept (operations : List SysOp) : Bool :=
+    match systems_check operations with | Left _ => False | Right _ => True end;
+
+private def sys_test_body (body : List SysOp) : List SysOp :=
+    singleton SysOp (SysWithBuffer 0 SystemsBufferU8 2 body);
+
+private def sys_test_case (label : String) (body : List SysOp) (position : Nat) (expected : List Nat) : StartupTest :=
+    startup_test_assert label (sys_test_reject (sys_test_body body) position expected);
+
+private def sys_test_instruction (instruction : SystemsInstruction) : List Nat :=
+    match instruction with
+    | SysAllocate identity layout capacity => [1, identity, systems_buffer_stride layout, capacity]
+    | SysExecuteAccess identity access => match access with
+      | SystemsBufferStoreAt offset _ => [2, identity, offset]
+      | SystemsBufferLoadAt offset => [3, identity, offset]
+      end
+    | SysRelease identity => [4, identity]
+    | SysFail reason => [5, reason]
+    end;
+
+private def sys_test_image (operations : List SysOp) (expected : List (List Nat)) : Bool :=
+    match systems_check operations with
+    | Left _ => False
+    | Right program => list_eq (List Nat) (list_eq Nat eq_nat)
+        (map SystemsInstruction (List Nat) sys_test_instruction (systems_checked_code program)) expected
+    end;
+
+private def sys_test_repeated_store (value : SystemsBufferScalar) : Nat -> List SysAccess :=
+    fix stores (count : Nat) : List SysAccess :=
+      match count with
+      | Z => []
+      | S remaining => Cons SysAccess (SysStore 0 value) (stores remaining)
+      end;
+
+private def sys_test_e1_agree (body : List SysOp) (expression : ResourceExpr) (expected : Bool) : Bool :=
+    let reference : Bool := match resource_model_check 64 expression with
+      | Left _ => False
+      | Right _ => True
+      end in
+    let integrated : Bool := sys_test_accept (sys_test_body body) in
+    if expected then andb reference integrated else notb (orb reference integrated);
+
+private def sys_test_e1 : List StartupTest :=
+    [ startup_test_assert "E1 agrees on moving to a new owner"
+        (sys_test_e1_agree [SysMove 0 1, SysDrop 1]
+          (ResourceLet 0 ResourceNewOwner (ResourceLet 1 (ResourceUse 0) (ResourceUse 1))) True)
+    , startup_test_assert "E1 agrees on repeated transfer"
+        (sys_test_e1_agree [SysMove 0 1, SysMove 0 2]
+          (ResourceLet 0 ResourceNewOwner (ResourceLet 1 (ResourceUse 0) (ResourceUse 0))) False)
+    , startup_test_assert "E1 agrees that an open shared loan blocks exclusive borrowing"
+        (sys_test_e1_agree (singleton SysOp (SysWithLoan SysShared 0 1
+          (singleton SysOp (SysWithLoan SysExclusive 0 2 []))))
+          (ResourceLet 0 ResourceNewOwner
+            (ResourceBorrow ResourceShared 0 1 (ResourceBorrow ResourceExclusive 0 2 ResourceUnit))) False)
+    , startup_test_assert "E1 agrees that an exclusive loan blocks owner transfer"
+        (sys_test_e1_agree (singleton SysOp (SysWithLoan SysExclusive 0 1 (singleton SysOp (SysMove 0 2))))
+          (ResourceLet 0 ResourceNewOwner (ResourceBorrow ResourceExclusive 0 1 (ResourceUse 0))) False)
+    , startup_test_assert "E1 agrees on repeated action consumption"
+        (sys_test_e1_agree [SysDefer 0 1 [], SysRunOnce 1 2, SysRunOnce 1 3]
+          (ResourceLet 0 ResourceNewOwner
+            (ResourceLet 1 (ResourceSuspend ResourceSystemAction (ResourceLet 2 (ResourceUse 0) ResourceUnit))
+              (ResourceLet 3 (ResourceRun (ResourceUse 1)) (ResourceRun (ResourceUse 1))))) False)
+    ];
+
+private def sys_test_permissions (byte : SystemsBufferScalar) : List StartupTest :=
+    [ sys_test_case "moving consumes the former owner" [SysMove 0 1, SysMove 0 2] 3 [2, 0]
+    , sys_test_case "an owner name cannot be rebound" (singleton SysOp (SysWithBuffer 0 SystemsBufferU8 1 [])) 2 [1, 1, 0]
+    , sys_test_case "overlapping exclusive loans are rejected"
+        (singleton SysOp (SysWithLoan SysExclusive 0 1 (singleton SysOp (SysWithLoan SysExclusive 0 2 []))))
+        3 [5, 0, 1]
+    , sys_test_case "shared access cannot write"
+        (singleton SysOp (SysWithLoan SysShared 0 1 (singleton SysOp (SysAccessBuffer 1 (SysStore 0 byte)))))
+        3 [6, 1]
+    , sys_test_case "an exclusive loan suspends owner access"
+        (singleton SysOp (SysWithLoan SysExclusive 0 1 (singleton SysOp (SysAccessBuffer 0 (SysStore 0 byte)))))
+        3 [4, 0]
+    , sys_test_case "a loan cannot be read after scope exit"
+        [SysWithLoan SysExclusive 0 1 [], SysAccessBuffer 1 (SysLoad 0)] 3 [3, 1]
+    , sys_test_case "one-shot capture cannot take a loan"
+        (singleton SysOp (SysWithLoan SysShared 0 1 (singleton SysOp (SysDefer 1 2 [])))) 3 [2, 1]
+    , sys_test_case "one-shot capture cannot take a suspended owner"
+        (singleton SysOp (SysWithLoan SysShared 0 1 (singleton SysOp (SysDefer 0 2 [])))) 3 [5, 0, 1]
+    , sys_test_case "drop cannot consume a suspended owner"
+        (singleton SysOp (SysWithLoan SysExclusive 0 1 (singleton SysOp (SysDrop 0)))) 3 [5, 0, 1]
+    , sys_test_case "a dropped owner cannot be moved again" [SysDrop 0, SysMove 0 1] 3 [2, 0]
+    , sys_test_case "two pending actions cannot capture the same owner"
+        [SysDefer 0 1 [], SysDefer 0 2 []] 3 [2, 0]
+    , sys_test_case "a one-shot action cannot be replayed"
+        [SysDefer 0 1 [], SysRunOnce 1 2, SysRunOnce 1 3] 4 [7, 1]
+    , sys_test_case "memory access rejects an action binding"
+        [SysDefer 0 1 [], SysAccessBuffer 1 (SysLoad 0)] 3 [3, 1]
+    , startup_test_assert "an action cannot escape its allocation scope"
+        (sys_test_reject [SysWithBuffer 0 SystemsBufferU8 1 (singleton SysOp (SysDefer 0 1 [])), SysRunOnce 1 2] 3 [7, 1])
+    , startup_test_assert "a lexical move cannot escape its allocation scope"
+        (sys_test_reject [SysWithBuffer 0 SystemsBufferU8 1 (singleton SysOp (SysMove 0 1)), SysDrop 1] 3 [2, 1])
+    , sys_test_case "a raise rejects subsequent operations in outer scopes"
+        [SysWithLoan SysExclusive 0 1 (singleton SysOp (SysRaise 17)), SysDrop 0] 4 (singleton Nat 15)
+    ];
+
+private def sys_test_memory (byte : SystemsBufferScalar) (word : SystemsBufferScalar) : List StartupTest :=
+    [ sys_test_case "an uninitialized buffer cannot be read"
+        (singleton SysOp (SysAccessBuffer 0 (SysLoad 0))) 2 [9, 0, 14, 0]
+    , sys_test_case "a one-past index fails preflight" (singleton SysOp (SysAccessBuffer 0 (SysLoad 2))) 2 [9, 0, 13, 2]
+    , sys_test_case "U32 cannot initialize a U8 buffer" (singleton SysOp (SysAccessBuffer 0 (SysStore 0 word))) 2 [9, 0, 16]
+    , sys_test_case "first write cannot leave a hole"
+        (singleton SysOp (SysAccessBuffer 0 (SysStore 1 byte))) 2 [9, 0, 15, 0, 1]
+    , sys_test_case "unrun one-shot bodies must also pass preflight"
+        (singleton SysOp (SysDefer 0 1 (singleton SysAccess (SysLoad 0)))) 3 [9, 0, 14, 0]
+    , sys_test_case "a zero extent fails preflight" (singleton SysOp (SysWithBuffer 1 SystemsBufferU32 Z [])) 2 [8, 1, 1]
+    , startup_test_assert "an extent beyond the word capacity fails preflight"
+        (sys_test_reject (singleton SysOp (SysWithBuffer 0 SystemsBufferU32 systems_buffer_max_bytes [])) 1 [8, 0, 2])
+    , startup_test_assert "live byte limit applies across nested buffers"
+        (sys_test_reject (singleton SysOp (SysWithBuffer 0 SystemsBufferU8 systems_buffer_max_bytes
+          (singleton SysOp (SysWithBuffer 1 SystemsBufferU32 1 [])))) 2 [13, 1])
+    , startup_test_assert "early drop returns its storage to the live byte budget"
+        (sys_test_accept (singleton SysOp (SysWithBuffer 0 SystemsBufferU8 systems_buffer_max_bytes
+          [SysDrop 0, SysWithBuffer 1 SystemsBufferU8 systems_buffer_max_bytes []])))
+    , startup_test_assert "the plan limit counts one-shot bodies"
+        (let body : List SysAccess := sys_test_repeated_store byte (sub systems_buffer_max_operations 2) in
+         andb (sys_test_accept (sys_test_body (singleton SysOp (SysDefer 0 1 body))))
+           (sys_test_reject (sys_test_body (singleton SysOp (SysDefer 0 1 (Cons SysAccess (SysStore 0 byte) body))))
+             (S systems_buffer_max_operations) (singleton Nat 14)))
+    ];
+
+private def sys_test_lowering (byte : SystemsBufferScalar) (word : SystemsBufferScalar) : List StartupTest :=
+    [ startup_test_assert "checked code keeps distinct storage, typed stride and one-shot access order"
+        (sys_test_image (sys_test_body
+          [ SysAccessBuffer 0 (SysStore 0 byte)
+          , SysWithBuffer 1 SystemsBufferU32 2
+              [ SysAccessBuffer 1 (SysStore 0 word)
+              , SysWithLoan SysExclusive 1 2
+                  [ SysWithLoan SysShared 0 3
+                      (singleton SysOp (SysWithLoan SysShared 0 4 [SysAccessBuffer 4 (SysLoad 0), SysAccessBuffer 3 (SysLoad 0)]))
+                  , SysAccessBuffer 2 (SysStore 1 word)
+                  , SysAccessBuffer 2 (SysLoad 1)
+                  ]
+              , SysDrop 1
+              ]
+          , SysMove 0 5
+          , SysDefer 5 6 [SysStore 1 byte, SysLoad 1]
+          , SysRunOnce 6 7
+          , SysAccessBuffer 7 (SysLoad 0)
+          ])
+          [ [1, 0, 1, 2], [2, 0, 0], [1, 1, 4, 8], [2, 1, 0], [3, 0, 0], [3, 0, 0]
+          , [2, 1, 4], [3, 1, 4], [4, 1], [2, 0, 1], [3, 0, 1], [3, 0, 0], [4, 0]
+          ])
+    , startup_test_assert "scope exit drops an unrun capture without executing its body"
+        (sys_test_image (sys_test_body (singleton SysOp (SysDefer 0 1 [SysStore 0 byte, SysLoad 0]))) [[1, 0, 1, 2], [4, 0]])
+    , startup_test_assert "normal scope exit frees reservations from inner to outer"
+        (sys_test_image (sys_test_body (singleton SysOp (SysWithBuffer 1 SystemsBufferU32 1 [])))
+          [[1, 0, 1, 2], [1, 1, 4, 4], [4, 1], [4, 0]])
+    , startup_test_assert "an error exits through a live loan and a captured owner"
+        (sys_test_image (sys_test_body
+          [SysDefer 0 1 (singleton SysAccess (SysStore 0 byte)), SysWithBuffer 2 SystemsBufferU32 1
+            (singleton SysOp (SysWithLoan SysExclusive 2 3 [SysAccessBuffer 3 (SysStore 0 word), SysRaise 17]))])
+          [[1, 0, 1, 2], [1, 2, 4, 4], [2, 2, 0], [5, 17]])
+    ];
+
+-- @entry main
+def main : IO Unit :=
+    match u8_from_nat 23 with
+    | Nothing => startup_test_run (singleton StartupTest (startup_test_assert "Sys test byte constant" False))
+    | Just byte => match u32_from_nat 47 with
+      | Nothing => startup_test_run (singleton StartupTest (startup_test_assert "Sys test word constant" False))
+      | Just word =>
+          let byte_value : SystemsBufferScalar := SystemsBufferByte byte in
+          let word_value : SystemsBufferScalar := SystemsBufferWord word in
+          startup_test_run (append StartupTest sys_test_e1
+            (append StartupTest (sys_test_permissions byte_value)
+              (append StartupTest (sys_test_memory byte_value word_value) (sys_test_lowering byte_value word_value))))
+      end
+    end;

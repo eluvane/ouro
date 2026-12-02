@@ -1,0 +1,192 @@
+import "../std/listx.ouro",
+  "file_check_environment.ouro",
+  "file_check_work.ouro",
+  "primitive_contracts.ouro";
+
+inductive StrictProofFailure : Type :=
+  | StrictProofAxiom : Nat -> StrictProofFailure
+  | StrictProofRuntime : Nat -> StrictProofFailure
+  | StrictProofExtern : Nat -> StrictProofFailure
+  | StrictProofCheckFailure : CheckFailure -> StrictProofFailure;
+
+private inductive StrictProofWork : Type :=
+  | StrictProofTerm : Nat -> CoreTerm -> StrictProofWork
+  | StrictProofBranches : Nat -> List CoreTerm -> StrictProofWork
+  | StrictProofFamily : Nat -> StrictProofWork
+  | StrictProofParameters : Nat -> List Param -> List CoreTerm -> StrictProofWork
+  | StrictProofIndices : Nat -> List CoreTerm -> StrictProofWork
+  | StrictProofConstructors : List Ctor -> StrictProofWork;
+
+-- The bootstrap packer treats a leading nullary field in this shape as erased.
+private inductive StrictProofState : Type :=
+  | StrictProofStateOf : List StrictProofWork -> EntryIndex -> List Nat -> StrictProofState;
+
+private def strict_proof_malformed (fault : CheckCoreFault) : StrictProofFailure :=
+    StrictProofCheckFailure (CheckMalformedCore fault);
+
+private def strict_proof_term (depth : Nat) (term : CoreTerm)
+    (rest : List StrictProofWork) : List StrictProofWork :=
+    Cons StrictProofWork (StrictProofTerm depth term) rest;
+
+private def strict_proof_constant_work (environment : CheckEnvironment) (name : Nat)
+    (rest : List StrictProofWork) : Either StrictProofFailure (List StrictProofWork) :=
+    let accepted (typ : CoreTerm) (body : Maybe CoreTerm)
+        : Either StrictProofFailure (List StrictProofWork) :=
+      Right StrictProofFailure (List StrictProofWork)
+        (strict_proof_term 0 typ (match body with
+          | Nothing => rest | Just term => strict_proof_term 0 term rest end)) in
+    let missing : StrictProofFailure := strict_proof_malformed (CheckUnboundGlobal name) in
+    match check_environment_lookup name environment with
+    | Nothing => Left StrictProofFailure (List StrictProofWork) missing
+    | Just entry => match entry with
+        | MkEntry _ typ body => match body with
+            | Nothing => Left StrictProofFailure (List StrictProofWork) (StrictProofAxiom name)
+            | Just _ => accepted typ body
+            end
+        | MkBoundEntry _ typ binding => match binding with
+            | PrimitiveExternBinding _ => Left StrictProofFailure (List StrictProofWork) (StrictProofExtern name)
+            | PrimitiveIntrinsicBinding id _ _ specialization =>
+                let execution_only : Either StrictProofFailure (List StrictProofWork) :=
+                  Left StrictProofFailure (List StrictProofWork) (StrictProofRuntime name) in
+                if primitive_is_execution_erasure id then execution_only
+                else match primitive_execution id with
+                    | PrimitiveRuntimeAction => execution_only
+                    | PrimitiveTypeOnly => accepted typ specialization
+                    | PrimitivePureValue => accepted typ specialization
+                    end
+            end
+        | MkIndEntry _ _ => Left StrictProofFailure (List StrictProofWork) missing
+        | MkRoleEntry _ => Left StrictProofFailure (List StrictProofWork) missing
+        end
+    end;
+
+private def strict_proof_family_work (environment : CheckEnvironment) (name : Nat)
+    (rest : List StrictProofWork) : Either StrictProofFailure (List StrictProofWork) :=
+    match check_environment_ind name environment with
+    | Nothing => Left StrictProofFailure (List StrictProofWork)
+        (strict_proof_malformed (CheckUnknownInductive name))
+    | Just declaration => match declaration with
+        | MkIndDecl _ params indices _ constructors => Right StrictProofFailure (List StrictProofWork)
+            (Cons StrictProofWork (StrictProofParameters 0 params indices)
+              (Cons StrictProofWork (StrictProofConstructors constructors) rest))
+        end
+    end;
+
+private def strict_proof_step (environment : CheckEnvironment) (seen : EntryIndex) (names : List Nat)
+    (work : StrictProofWork) (rest : List StrictProofWork) : Either StrictProofFailure StrictProofState :=
+    let continue (pending : List StrictProofWork) : Either StrictProofFailure StrictProofState :=
+      Right StrictProofFailure StrictProofState (StrictProofStateOf pending seen names) in
+    let follow (name : Nat)
+        (resolve : List StrictProofWork -> Either StrictProofFailure (List StrictProofWork))
+        : Either StrictProofFailure StrictProofState :=
+      match entry_index_lookup name seen with
+      | Just _ => continue rest
+      | Nothing => match resolve rest with
+          | Left failure => Left StrictProofFailure StrictProofState failure
+          | Right pending => Right StrictProofFailure StrictProofState
+              (StrictProofStateOf pending (entry_index_insert name EntryIndexReserved seen) (Cons Nat name names))
+          end
+      end in
+    match work with
+    | StrictProofTerm depth term =>
+        let child : CoreTerm -> List StrictProofWork -> List StrictProofWork := strict_proof_term depth in
+        let bound : CoreTerm -> List StrictProofWork -> List StrictProofWork := strict_proof_term (S depth) in
+        match term with
+        | CRel index => match compiler_lt_nat index depth with
+            | True => continue rest
+            | False => Left StrictProofFailure StrictProofState
+                (strict_proof_malformed (CheckUnboundVariable index))
+            end
+        | CSort _ => continue rest
+        | CPi domain body => continue (child domain (bound body rest))
+        | CLam annotation body => continue (child annotation (bound body rest))
+        | CApp function argument => continue (child function (child argument rest))
+        | CLetIn value annotation body => continue (child value (child annotation (bound body rest)))
+        | CConst name => follow name (strict_proof_constant_work environment name)
+        | CInd name => follow name (strict_proof_family_work environment name)
+        | CConstruct name _ _ => follow name (strict_proof_family_work environment name)
+        | CCase info predicate scrutinee branches => match info with
+            | MkCaseInfo name _ _ => continue (Cons StrictProofWork (StrictProofFamily name)
+                (child predicate (child scrutinee (Cons StrictProofWork (StrictProofBranches depth branches) rest))))
+            end
+        | CFix _ _ _ annotation body => continue (child annotation (bound body rest))
+        | CStrLit literal _ => Left StrictProofFailure StrictProofState
+            (strict_proof_malformed (CheckUnresolvedLiteral literal))
+        | CStrBytes _ name => follow name (strict_proof_constant_work environment name)
+        end
+    | StrictProofBranches depth branches => match branches with
+        | Nil => continue rest
+        | Cons branch tail => continue (strict_proof_term depth branch
+            (Cons StrictProofWork (StrictProofBranches depth tail) rest))
+        end
+    | StrictProofFamily name => follow name (strict_proof_family_work environment name)
+    | StrictProofParameters depth params indices => match params with
+        | Nil => continue (Cons StrictProofWork (StrictProofIndices depth indices) rest)
+        | Cons param tail => match param with
+            | MkParam _ typ => continue (strict_proof_term depth typ
+                (Cons StrictProofWork (StrictProofParameters (S depth) tail indices) rest))
+            end
+        end
+    | StrictProofIndices depth indices => match indices with
+        | Nil => continue rest
+        | Cons typ tail => continue (strict_proof_term depth typ
+            (Cons StrictProofWork (StrictProofIndices (S depth) tail) rest))
+        end
+    | StrictProofConstructors constructors => match constructors with
+        | Nil => continue rest
+        | Cons ctor tail => match ctor with
+            | MkCtor _ typ => continue (strict_proof_term 0 typ
+                (Cons StrictProofWork (StrictProofConstructors tail) rest))
+            end
+        end
+    end;
+
+private inductive StrictProofProgress : Type :=
+  | StrictProofFinished : List Nat -> StrictProofProgress
+  | StrictProofPending : Nat -> Nat -> StrictProofState -> StrictProofProgress;
+
+-- Batches bound the host stack while sharing one budget across the closure.
+private def strict_proof_batch (poll : Nat -> CheckDirective) (environment : CheckEnvironment)
+    : Nat -> Nat -> Nat -> StrictProofState -> Either StrictProofFailure StrictProofProgress :=
+  fix scan (batch : Nat) (fuel : Nat) (ordinal : Nat) (state : StrictProofState)
+      : Either StrictProofFailure StrictProofProgress :=
+    match state with | StrictProofStateOf pending seen names => match pending with
+      | Nil => Right StrictProofFailure StrictProofProgress (StrictProofFinished names)
+      | Cons work rest => match batch with
+          | Z => Right StrictProofFailure StrictProofProgress (StrictProofPending fuel ordinal state)
+          | S next => match poll ordinal with
+              | CheckStop => Left StrictProofFailure StrictProofProgress (StrictProofCheckFailure CheckCancelled)
+              | CheckContinue => match fuel with
+                  | Z => Left StrictProofFailure StrictProofProgress (StrictProofCheckFailure CheckResourceLimit)
+                  | S remaining => match strict_proof_step environment seen names work rest with
+                      | Left failure => Left StrictProofFailure StrictProofProgress failure
+                      | Right updated => scan next remaining (S ordinal) updated
+                      end
+                  end
+              end
+          end
+      end end;
+
+-- Use the exact, closed checked term and its accepted declaration environment.
+-- Normalization could remove uses in types or unused let values. Success lists
+-- resolved declaration IDs in discovery order. The poll receives the number
+-- of completed work items before each visit.
+def check_strict_proof_dependencies_with (poll : Nat -> CheckDirective) (fuel : Nat)
+    (environment : CheckEnvironment) (proof : CoreTerm) : Either StrictProofFailure (List Nat) :=
+    let budget : Nat := minNat fuel checker_input_work_limit in
+    (fix batches (guard : Nat) (remaining : Nat) (ordinal : Nat) (state : StrictProofState)
+        : Either StrictProofFailure (List Nat) :=
+      match strict_proof_batch poll environment fuel1k remaining ordinal state with
+      | Left failure => Left StrictProofFailure (List Nat) failure
+      | Right progress => match progress with
+          | StrictProofFinished names => Right StrictProofFailure (List Nat) (reverse_lin Nat names)
+          | StrictProofPending left processed updated => match guard with
+              | Z => Left StrictProofFailure (List Nat) (StrictProofCheckFailure CheckResourceLimit)
+              | S next => batches next left processed updated
+              end
+          end
+      end) budget budget 0 (StrictProofStateOf [StrictProofTerm 0 proof] EntryIndexEmpty (Nil Nat));
+
+def check_strict_proof_dependencies (fuel : Nat) (environment : CheckEnvironment)
+    (proof : CoreTerm) : Either StrictProofFailure (List Nat) :=
+    check_strict_proof_dependencies_with (fun (_ordinal : Nat) => CheckContinue) fuel environment proof;

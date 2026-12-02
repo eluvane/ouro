@@ -2,21 +2,29 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from pathlib import Path
+from mmap import PAGESIZE
+from pathlib import Path, PurePosixPath
 from threading import Lock
+from typing import TYPE_CHECKING
 
 from repo_support import available_memory_mb, hash_json, sha256_file
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
 
 JOBS_ENV = "OURO_SCHEDULER_JOBS"
 MEMORY_ENV = "OURO_SCHEDULER_MEMORY_MIB"
 MAX_CPU_SLOTS = 20
 DEFAULT_JOBS = MAX_CPU_SLOTS
 MEMORY_HEADROOM_MIB = 1024
+MIB = 1024 * 1024
 
 
 def positive_integer(value: str, name: str) -> int:
@@ -29,10 +37,122 @@ def positive_integer(value: str, name: str) -> int:
     return number
 
 
+def cgroup_directories(controller: str, proc: Path | None = None) -> Iterator[tuple[str, Path]]:
+    if proc is None:
+        if sys.platform != "linux":
+            return
+        proc = Path("/proc/self")
+    try:
+        memberships = (proc / "cgroup").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+        mounts = (proc / "mountinfo").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except FileNotFoundError:
+        return
+    member = {}
+    for row in memberships:
+        parts = row.split(":", 2)
+        if len(parts) == 3 and parts[2].startswith("/"):
+            if not parts[1]:
+                member["cgroup2"] = PurePosixPath(parts[2])
+            elif controller in parts[1].split(","):
+                member["cgroup"] = PurePosixPath(parts[2])
+    for row in mounts:
+        mount, _, filesystem = row.partition(" - ")
+        fields, fs = mount.split(), filesystem.split()
+        if len(fields) < 5 or len(fs) < 3 or fs[0] not in member:
+            continue
+        if fs[0] == "cgroup" and controller not in fs[2].split(","):
+            continue
+        root, destination = [re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
+                             for field in fields[3:5]]
+        membership = member[fs[0]]
+        # A private cgroup namespace reports membership relative to its own root.
+        relative = membership.relative_to(root) if membership.is_relative_to(root) else membership.relative_to("/")
+        mountpoint = Path(destination)
+        path = mountpoint if ".." in relative.parts else mountpoint.joinpath(*relative.parts)
+        while True:
+            yield fs[0], path
+            if path == mountpoint:
+                break
+            path = path.parent
+
+
+def _read_cgroup_value(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+
+
+def cgroup_cpu_slots() -> int | None:
+    limits = []
+    for kind, path in cgroup_directories("cpu"):
+        if kind == "cgroup2":
+            value = _read_cgroup_value(path / "cpu.max")
+            if value is None:
+                continue
+            fields = value.split()
+            if len(fields) != 2:
+                return 1
+            quota, period = fields
+            if quota == "max":
+                continue
+        else:
+            quota = _read_cgroup_value(path / "cpu.cfs_quota_us")
+            if quota in (None, "-1"):
+                continue
+            period = _read_cgroup_value(path / "cpu.cfs_period_us")
+        if not quota.isdecimal() or not period or not period.isdecimal() or int(period) == 0:
+            return 1
+        limits.append(max(1, int(quota) // int(period)))
+    return min(limits, default=None)
+
+
+def cgroup_memory_mib() -> int | None:
+    limits = []
+    for kind, path in cgroup_directories("memory"):
+        limit_name, used_name = (("memory.max", "memory.current") if kind == "cgroup2"
+                                 else ("memory.limit_in_bytes", "memory.usage_in_bytes"))
+        limit = _read_cgroup_value(path / limit_name)
+        if limit in (None, "max", "-1"):
+            continue
+        # The v1 unlimited value is LONG_MAX rounded down to a kernel page.
+        if kind == "cgroup" and limit.isdecimal() and int(limit) == ((1 << 63) - 1) // PAGESIZE * PAGESIZE:
+            continue
+        used = _read_cgroup_value(path / used_name)
+        if not limit.isdecimal() or not used or not used.isdecimal():
+            return 0
+        limits.append(max(0, int(limit) - int(used)) // MIB)
+    return min(limits, default=None)
+
+
+def cpu_capacity() -> int:
+    cpus = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cpus = min(cpus, len(os.sched_getaffinity(0)))
+        except OSError:
+            return 1
+    elif os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+                                                  ctypes.POINTER(ctypes.c_size_t)]
+        process, system = ctypes.c_size_t(), ctypes.c_size_t()
+        if not kernel.GetProcessAffinityMask(kernel.GetCurrentProcess(), ctypes.byref(process), ctypes.byref(system)):
+            return 1
+        cpus = min(cpus, process.value.bit_count())
+    quota = cgroup_cpu_slots()
+    return max(1, min(cpus, quota) if quota is not None else cpus)
+
+
 def bounded_jobs(requested: int) -> int:
-    requested = min(requested, MAX_CPU_SLOTS)
     ceiling = os.environ.get(JOBS_ENV)
-    return min(requested, positive_integer(ceiling, JOBS_ENV)) if ceiling is not None else requested
+    if ceiling is not None:
+        requested = min(requested, positive_integer(ceiling, JOBS_ENV))
+    return min(requested, MAX_CPU_SLOTS, cpu_capacity()) if requested > 1 else requested
 
 
 def configured_jobs() -> int:
@@ -40,12 +160,21 @@ def configured_jobs() -> int:
     return bounded_jobs((os.cpu_count() or 1) if value == "auto" else positive_integer(value, "OURO_JOBS"))
 
 
-def available_memory_mib(*, minimum_mib: int = 1) -> int | None:
+def available_memory_mib(*, minimum_mib: int = 1, only_if_limited: bool = False) -> int | None:
     ceiling = os.environ.get(MEMORY_ENV)
+    quota = cgroup_memory_mib()
     if ceiling is not None:
-        return positive_integer(ceiling, MEMORY_ENV)
+        # The parent has already reserved headroom for its children.
+        assigned = positive_integer(ceiling, MEMORY_ENV)
+        return min(assigned, quota) if quota is not None else assigned
+    if quota is None and only_if_limited:
+        return None
     available = available_memory_mb()
-    return max(minimum_mib, available - MEMORY_HEADROOM_MIB) if available is not None else None
+    if quota is not None:
+        available = min(available, quota) if available is not None else quota
+    if available is None:
+        return None
+    return min(available, max(minimum_mib, available - MEMORY_HEADROOM_MIB))
 
 
 @dataclass(frozen=True)
@@ -67,10 +196,16 @@ class Allocation:
     jobs: int
     memory_mib: int
 
-    def environment(self) -> dict[str, str]:
-        jobs = str(self.jobs)
-        return {JOBS_ENV: jobs, MEMORY_ENV: str(self.memory_mib), "OURO_JOBS": jobs,
-                "OURO_FRONTEND_JOBS": jobs, "RAYON_NUM_THREADS": jobs}
+    def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
+        inherited = os.environ if inherited is None else inherited
+        jobs = min(self.jobs, positive_integer(inherited.get(JOBS_ENV, str(self.jobs)), JOBS_ENV))
+        memory = min(self.memory_mib, positive_integer(inherited.get(MEMORY_ENV, str(self.memory_mib)), MEMORY_ENV))
+        env = {JOBS_ENV: str(jobs), MEMORY_ENV: str(memory), "OURO_JOBS": str(jobs)}
+        for name in ("OURO_FRONTEND_JOBS", "RAYON_NUM_THREADS"):
+            value = inherited.get(name)
+            automatic = value in (None, "") or value == ("auto" if name == "OURO_FRONTEND_JOBS" else "0")
+            env[name] = str(jobs if automatic else min(jobs, positive_integer(value, name)))
+        return env
 
 
 def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
@@ -79,6 +214,10 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
     pending = {task.name: task for task in tasks}
     if jobs < 1 or len(pending) != len(tasks):
         raise ValueError("scheduler requires a positive budget and unique task names")
+    jobs = bounded_jobs(jobs)
+    imposed_memory = available_memory_mib(only_if_limited=True)
+    if imposed_memory is not None:
+        memory_mib = min(memory_mib, imposed_memory) if memory_mib is not None else imposed_memory
     minimum_task_memory = float("inf")
     for task in tasks:
         if not all(name in pending for name in task.dependencies):
@@ -92,7 +231,6 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
             raise ValueError(f"{task.name}: needs at least {task_memory} MiB, budget is {memory_mib} MiB")
         minimum_task_memory = min(minimum_task_memory, task_memory)
 
-    jobs = min(jobs, MAX_CPU_SLOTS)
     started = time.perf_counter()
     stats = {"jobs": jobs, "memory_mib": memory_mib, "peak_tasks": 0, "peak_jobs": 0, "peak_memory_mib": 0}
     results = {}

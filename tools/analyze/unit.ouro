@@ -13,11 +13,11 @@
 -- @entry layer_of_path
 
 import "../../std/data.ouro",
-  "../../std/collections.ouro",
   "../../std/listx.ouro",
   "../../std/string_prims.ouro",
   "../../compiler/pipeline_abi.ouro",
   "../../compiler/base.ouro",
+  "../../compiler/token.ouro",
   "../../compiler/lexer.ouro",
   "../../compiler/lexer_intern.ouro",
   "../../compiler/source_name_index.ouro",
@@ -29,7 +29,8 @@ import "../../std/data.ouro",
   "../quality/order.ouro",
   "ast.ouro",
   "policy_ids.ouro",
-  "expr_adapt.ouro";
+  "expr_adapt.ouro",
+  "../../std/collections.ouro";
 
 -- name id, source line (1-based; Z when the scan found no `def name` line),
 -- comment lines of the block directly above the definition (line, text after
@@ -221,13 +222,55 @@ def unit_ctor_pairs (ds : List Decl) : List (Pair Nat Nat) :=
             MkPair Nat Nat ctor ind) cs
       else Nil (Pair Nat Nat)) ds;
 
+-- Match the root of `adapt` without visiting unrelated subexpressions.
+private def unit_indexed_arity : Expr -> Bool :=
+  fix indexed (arity : Expr) : Bool :=
+    match arity with
+    | EPi _ _ _ => True
+    | EEffectRow inner _ => indexed inner
+    | ESpan _ _ inner => indexed inner
+    | EOpen _ inner => indexed inner
+    | EBranch patterns _ rest =>
+        match patterns with
+        | Nil => indexed rest
+        | Cons _ _ => False
+        end
+    | EVar _ => False
+    | EHole _ => False
+    | ESort _ => False
+    | ENat _ => False
+    | EApp _ _ => False
+    | ELam _ _ _ => False
+    | ELet _ _ _ _ => False
+    | EAscribe _ _ => False
+    | EMatch _ _ => False
+    | EFix _ _ _ _ => False
+    | EPerform _ _ => False
+    | EDo _ => False
+    | EHandle _ _ => False
+    | ENoBranch => False
+    | EBinder _ _ _ => False
+    | ENoBinder => False
+    | EMultiMatch _ _ => False
+    | EStr _ => False
+    | EDoBind _ _ => False
+    | EList _ => False
+    | EFallible _ _ _ _ => False
+    | EListSpread _ _ => False
+    | ENamedCall _ _ => False
+    | ERange _ _ _ => False
+    | EIf _ _ _ => False
+    | EIfLet _ _ _ _ => False
+    | ECoalesce _ _ => False
+    end;
+
 -- Constructors of inductives whose arity after the parameters is a Pi: the
 -- indices are what a match on them refines.
 def unit_dependent_ctors (ds : List Decl) : List Nat :=
   concat_map Decl Nat
     (fun (d : Decl) =>
       if let DInductive _ _ arity cs _ := d then
-        if ast_is(tag_pi, adapt arity) then
+        if unit_indexed_arity arity then
           map (Pair Nat Expr) Nat
             (fun (c : Pair Nat Expr) => match c with | MkPair ctor _ => ctor end)
             cs
@@ -534,15 +577,25 @@ def unit_marks (st : InternState) (s : UnitScan) (ds : List Decl) : UnitMarks :=
 -- closures, so it must stay close to the source length.
 def unit_fuel (n : Nat) : Nat := add(n, mul 64 16);
 
-def unit_parse (fuel : Nat) (codes : List Nat) (expanded : List Nat)
-    : AnalysisUnit :=
+-- The adapter erases local opens and lowers fallible syntax to applications.
+private def unit_blocks_match_profile (token : Token) : Bool :=
+    if let TKeyword keyword := token then eq_nat keyword kwOpen
+    else if let THole hole := token then
+      match hole with
+      | Just _ => True
+      | Nothing => False
+      end
+    else False;
+
+private def unit_parse_with_profile (profile : Bool) (fuel : Nat)
+    (codes : List Nat) (expanded : List Nat) : Pair AnalysisUnit Bool :=
     match lex_go_carried_with next_import_token_indexed fuel expanded
       (lexer_intern_from empty_intern) (Nil Token) with
-    | IndexedLexMalformed _ => UnitRejected "lex-malformed"
-    | IndexedLexExhausted _ => UnitRejected "lex-exhausted"
+    | IndexedLexMalformed _ => MkPair AnalysisUnit Bool (UnitRejected "lex-malformed") False
+    | IndexedLexExhausted _ => MkPair AnalysisUnit Bool (UnitRejected "lex-exhausted") False
     | IndexedLexOk toks indexed =>
         match parse_file parse fuel toks Z with
-        | PErr _ => UnitRejected "parse-fail"
+        | PErr _ => MkPair AnalysisUnit Bool (UnitRejected "parse-fail") False
         | POk ds _ _ =>
             let (LexerInternOf st identifiers _) := indexed in
             let scan : UnitScan := unit_scan_lines codes in
@@ -550,27 +603,31 @@ def unit_parse (fuel : Nat) (codes : List Nat) (expanded : List Nat)
             let def_line_at : Nat -> DefLine := unit_def_line_lookup lookup_name (unit_scan_defs scan) in
             let type_line_at : Nat -> Nat := unit_inductive_line_lookup lookup_name (unit_scan_inductives scan) in
             let types : UnitTypes := unit_types_with_lines ds (unit_inductive_lines_with type_line_at ds) in
-            MkAnalysisUnit st (unit_cap_ids_with lookup_name) types
-              (unit_marks_with lookup_name scan ds) (unit_defs_with def_line_at ds)
+            let unit : AnalysisUnit := MkAnalysisUnit st (unit_cap_ids_with lookup_name) types
+              (unit_marks_with lookup_name scan ds) (unit_defs_with def_line_at ds) in
+            MkPair AnalysisUnit Bool unit (if profile then notb (any Token unit_blocks_match_profile toks) else False)
         end
     end;
 
-def unit_of_source (src : String) : AnalysisUnit :=
+def unit_of_source_with_profile (profile : Bool) (src : String) : Pair AnalysisUnit Bool :=
     let codes : List Nat := prim_string_to_char_codes src in
     let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg codes in
     match imported with
-    | ImpErr _ _ => UnitRejected "preprocess-import"
+    | ImpErr _ _ => MkPair AnalysisUnit Bool (UnitRejected "preprocess-import") False
     | ImpOk prepared =>
         let (MkPair _ tagged) :=
           preprocess_records_reg (Nil Nat) aliases
             empty_rec_reg prepared in
         let (MkPair _ result) := tagged in
         match result with
-        | PrepErr _ _ => UnitRejected "preprocess-record"
+        | PrepErr _ _ => MkPair AnalysisUnit Bool (UnitRejected "preprocess-record") False
         | PrepOk expanded =>
-            unit_parse (unit_fuel (prim_string_length src)) codes expanded
+            unit_parse_with_profile profile (unit_fuel (prim_string_length src)) codes expanded
         end
       end;
+
+def unit_of_source (src : String) : AnalysisUnit :=
+    fst AnalysisUnit Bool (unit_of_source_with_profile False src);
 
 def layer_of_path (p : String) : Layer :=
     match prim_string_contains p "compiler/kernel.ouro" with

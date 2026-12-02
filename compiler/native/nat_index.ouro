@@ -1,0 +1,90 @@
+import "../../std/listx.ouro";
+
+private inductive NatIndex (A : Type) : Type :=
+  | NatIndexEmpty : NatIndex A
+  | NatIndexNode : Nat -> Nat -> A -> NatIndex A -> NatIndex A -> NatIndex A;
+
+private def nat_index_height (A : Type) (tree : NatIndex A) : Nat :=
+    match tree with | NatIndexEmpty => Z | NatIndexNode height _ _ _ _ => height end;
+
+private def nat_index_node (A : Type) (key : Nat) (value : A)
+    (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
+    NatIndexNode A (S (maxNat(nat_index_height A left, nat_index_height A right)))
+      key value left right;
+
+private def nat_index_left_heavy (A : Type) (key : Nat) (value : A)
+    (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
+    match left with
+    | NatIndexEmpty => nat_index_node A key value left right
+    | NatIndexNode _ first first_value outer inner =>
+        match leb_nat(nat_index_height A inner, nat_index_height A outer) with
+        | True => nat_index_node A first first_value outer (nat_index_node A key value inner right)
+        | False => match inner with
+            | NatIndexEmpty => nat_index_node A first first_value outer (nat_index_node A key value inner right)
+            | NatIndexNode _ middle middle_value inner_left inner_right =>
+                nat_index_node A middle middle_value
+                  (nat_index_node A first first_value outer inner_left)
+                  (nat_index_node A key value inner_right right)
+            end
+        end
+    end;
+
+private def nat_index_right_heavy (A : Type) (key : Nat) (value : A)
+    (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
+    match right with
+    | NatIndexEmpty => nat_index_node A key value left right
+    | NatIndexNode _ last last_value inner outer =>
+        match leb_nat(nat_index_height A inner, nat_index_height A outer) with
+        | True => nat_index_node A last last_value (nat_index_node A key value left inner) outer
+        | False => match inner with
+            | NatIndexEmpty => nat_index_node A last last_value (nat_index_node A key value left inner) outer
+            | NatIndexNode _ middle middle_value inner_left inner_right =>
+                nat_index_node A middle middle_value
+                  (nat_index_node A key value left inner_left)
+                  (nat_index_node A last last_value inner_right outer)
+            end
+        end
+    end;
+
+private def nat_index_balance (A : Type) (key : Nat) (value : A)
+    (left : NatIndex A) (right : NatIndex A) : NatIndex A :=
+    match ltb_nat(S (nat_index_height A right), nat_index_height A left) with
+    | True => nat_index_left_heavy A key value left right
+    | False => match ltb_nat(S (nat_index_height A left), nat_index_height A right) with
+        | True => nat_index_right_heavy A key value left right
+        | False => nat_index_node A key value left right
+        end
+    end;
+
+private def nat_index_insert (A : Type) (key : Nat) (value : A) : NatIndex A -> NatIndex A :=
+    let canonical_key : Nat := add key Z in
+  fix insert (tree : NatIndex A) : NatIndex A :=
+    match tree with
+    | NatIndexEmpty => nat_index_node A canonical_key value (NatIndexEmpty A) (NatIndexEmpty A)
+    | NatIndexNode _ current stored left right =>
+        match compareNat canonical_key current with
+        | EQ => tree
+        | LT => nat_index_balance A current stored (insert left) right
+        | GT => nat_index_balance A current stored left (insert right)
+        end
+    end;
+
+private def nat_index_lookup (A : Type) (tree : NatIndex A) (key : Nat) : Maybe A :=
+    let canonical_key : Nat := add key Z in
+    (fix lookup (candidate : NatIndex A) : Maybe A :=
+      match candidate with
+      | NatIndexEmpty => Nothing A
+      | NatIndexNode _ current value left right =>
+          match compareNat canonical_key current with
+          | EQ => Just A value
+          | LT => lookup left
+          | GT => lookup right
+          end
+      end) tree;
+
+-- Duplicate keys keep the first value in input order.
+def nat_index_lookup_from (A : Type) (key_of : A -> Nat) (values : List A) : Nat -> Maybe A :=
+    let tree : NatIndex A := foldl A (NatIndex A)
+      (fun (index : NatIndex A) (value : A) => nat_index_insert A (key_of value) value index)
+      (NatIndexEmpty A) values in
+    nat_index_lookup A tree;

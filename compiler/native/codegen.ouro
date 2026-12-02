@@ -13,6 +13,8 @@ import "codegen_ops.ouro",
   "mir_live.ouro",
   "pe_unwind.ouro",
   "mir.ouro",
+  "mir_dominating_guards.ouro",
+  "mir_tail_loop.ouro",
   "pe.ouro";
 
 inductive CodegenFunctions : Type :=
@@ -30,15 +32,15 @@ inductive CodegenPrepared : Type :=
 def codegen_zero_roots (slots : List CodegenSlot) : List CodegenAtom :=
     codegen_clear_dead_roots(slots, [] : List Nat);
 
-def codegen_spill_args (slots : List CodegenSlot) (allocation : Nat)
+private def codegen_spill_args_with (lookup_slot : CodegenSlotLookup) (allocation : Nat)
     : List MirLocal -> Nat -> Either NativeCodegenError (List CodegenAtom) :=
-  fix codegen_spill_args (args : List MirLocal) (index : Nat) : Either NativeCodegenError (List CodegenAtom) :=
+  fix spill_args (args : List MirLocal) (index : Nat) : Either NativeCodegenError (List CodegenAtom) :=
     match args with | Nil => codegen_ready ([] : List CodegenAtom) | Cons argument rest =>
       let load : X64Instruction := match ltb_nat index 4 with
         | True => X64Mov X64Bits64 X64Rax (codegen_argument_register index)
         | False => X64Load X64Bits64 X64Rax (X64Base(X64Rsp, codegen_disp (add(allocation, add(8, mul index 8))))) end in
       codegen_parts ([codegen_ready (codegen_raw ([load] : List X64Instruction)),
-        codegen_save slots (mir_local_id argument) X64Rax, codegen_spill_args(rest, S index)]
+        codegen_save_with lookup_slot (mir_local_id argument) X64Rax, spill_args(rest, S index)]
           : List (Either(NativeCodegenError, List CodegenAtom))) end;
 
 def codegen_body (program : MirProgram) (function : MirFunction) (frame : CodegenFrame)
@@ -49,11 +51,14 @@ def codegen_body (program : MirProgram) (function : MirFunction) (frame : Codege
           | False => Right(MirError, List MirBlockFact, [] : List MirBlockFact)
           | True => mir_live_facts(S (length MirBlock blocks), mir_live_roots function, blocks) end in
         match analyzed with | Left err => Left(NativeCodegenError, List CodegenAtom, NativeMirError err)
-        | Right facts => codegen_parts ([codegen_ready (codegen_zero_roots slots), codegen_spill_args slots allocation args 0,
+        | Right facts =>
+          let lookup_slot : CodegenSlotLookup := codegen_index_slots slots in
+          codegen_parts ([codegen_ready (codegen_zero_roots slots), codegen_spill_args_with lookup_slot allocation args 0,
             codegen_ready (codegen_runtime_initialize program id), codegen_shadow_enter program id allocation slots,
             codegen_ready ([CodegenJump (CodegenBlockLabel entry)] : List CodegenAtom),
             codegen_parts (map MirBlock (Either(NativeCodegenError, List CodegenAtom))
-              (codegen_block program slots allocation facts blocks) blocks)] : List (Either(NativeCodegenError, List CodegenAtom))) end end end;
+              (codegen_block_selector_with lookup_slot program slots allocation facts blocks) blocks)]
+                : List (Either(NativeCodegenError, List CodegenAtom))) end end end;
 
 def codegen_pe_frame (allocation : Nat) (base : Nat) : PeFrame :=
     match ltb_nat allocation pe_section_alignment with
@@ -107,7 +112,7 @@ def codegen_data : List MirData -> Nat -> Nat -> CodegenData :=
 def codegen_libraries (libraries : List MirLibrary) : List PeLibrary :=
     map MirLibrary PeLibrary (fun (library : MirLibrary) => match library with
       | MirLibraryDef name externs => PeImportLibrary name (map MirExtern PeImport
-        (fun (external : MirExtern) => match external with | MirExternDef _ id label _ => PeNamedImport id label end) externs) end) libraries;
+        (fun (external : MirExtern) => PeNamedImport (mir_extern_id external) (mir_extern_name external)) externs) end) libraries;
 
 -- Each continuation owns completed function output, never assembly temporaries.
 -- A staging host may retain this ordinary value between calls; all encoding,
@@ -192,7 +197,30 @@ def codegen_checked (program : MirProgram) : Either NativeCodegenError NativeIma
     | Left error => Left NativeCodegenError NativeImage error
     | Right prepared => codegen_write prepared end;
 
+private def codegen_apply_rewrite
+    (rewrite : MirLimits -> MirCheckedProgram -> Either MirError (Maybe MirProgram))
+    (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError MirCheckedProgram :=
+    let baseline : Either MirError MirCheckedProgram := Right MirError MirCheckedProgram checked in
+    match rewrite limits checked with
+    | Left MirResourceExhausted => baseline
+    | Left error => Left MirError MirCheckedProgram error
+    | Right candidate => match candidate with
+      | Nothing => baseline
+      | Just program => match mir_validate limits program with
+        | Left MirResourceExhausted => baseline
+        | Left error => Left MirError MirCheckedProgram error
+        | Right verified => Right MirError MirCheckedProgram verified end end end;
+
+def codegen_optimize (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError MirProgram :=
+    match codegen_apply_rewrite mir_dominating_guards_program limits checked with
+    | Left error => Left MirError MirProgram error
+    | Right guarded => mapRight MirError MirCheckedProgram MirProgram
+        (fun (verified : MirCheckedProgram) => match verified with | MirChecked program => program end)
+        (codegen_apply_rewrite mir_tail_loop_program limits guarded) end;
+
 def codegen_program (limits : MirLimits) (program : MirProgram) : Either NativeCodegenError NativeImage :=
     match mir_validate limits program with
     | Left err => Left NativeCodegenError NativeImage (NativeMirError err)
-    | Right checked => match checked with | MirChecked verified => codegen_checked verified end end;
+    | Right checked => match codegen_optimize limits checked with
+      | Left err => Left NativeCodegenError NativeImage (NativeMirError err)
+      | Right verified => codegen_checked verified end end;

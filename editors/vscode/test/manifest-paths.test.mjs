@@ -8,7 +8,7 @@ import { test } from "node:test";
 const extensionRoot = new URL("../", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("package.json", extensionRoot), "utf8"));
 
-async function checkManifestFile(field, path) {
+async function requireManifestFile(field, path) {
 	if (typeof path !== "string" || path.length === 0) {
 		throw new Error(`package.json ${field} must name a file`);
 	}
@@ -22,7 +22,7 @@ async function checkManifestFile(field, path) {
 }
 
 test("the extension entry point is a file", async () => {
-	await checkManifestFile("main", manifest.main);
+	await requireManifestFile("main", manifest.main);
 });
 
 test("the TextMate grammar paths are files", async () => {
@@ -33,7 +33,7 @@ test("the TextMate grammar paths are files", async () => {
 	);
 	await Promise.all(
 		grammars.map((grammar, index) =>
-			checkManifestFile(`contributes.grammars[${index}].path`, grammar?.path),
+			requireManifestFile(`contributes.grammars[${index}].path`, grammar?.path),
 		),
 	);
 });

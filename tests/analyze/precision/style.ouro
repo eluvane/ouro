@@ -7,6 +7,7 @@ import "../../../tools/analyze/naming.ouro",
   "../../../std/stringx.ouro",
   "../../../tools/analyze/simplify.ouro",
   "../../../tools/analyze/perf.ouro",
+  "../../../compiler/source_name_index.ouro",
   "assertions.ouro";
 
 def precision_style_type : Ast := ASort Z;
@@ -236,6 +237,8 @@ def precision_style_perf (a : Ast) : List String :=
         | ILengthCompare _ => "OURO-PERF003"
         | IRepeatedConversion _ _ _ => "OURO-PERF004"
         | IStrictBoolOperand _ => "OURO-PERF005"
+        | IRepeatedTailLength _ _ => "OURO-PERF006"
+        | IRepeatedCall _ _ => "OURO-PERF007"
         end)
       (analyze_perf precision_style_perf_ids [1, 2, 20, 21, 32] 8 a);
 
@@ -281,12 +284,12 @@ def precision_style_length_scopes : List (Pair String Bool) :=
     ];
 
 def precision_style_conversion_ids : PerfIds :=
-    MkPerfIds 30 1 2 [] [] [30, 33] [] [];
+    MkPerfIds 30 1 2 [] [] [MkPair Nat Nat 30 2, MkPair Nat Nat 33 1, MkPair Nat Nat 34 2] [] [];
 
 def precision_style_conversion (head : Nat) (args : List Ast) : Ast :=
     foldl Ast Ast (fun (spine : Ast) (arg : Ast) => AApp spine arg) (AVar head) args;
 
-def precision_style_conversions (params : List Nat) (body : Ast) : List String :=
+private def precision_style_conversion_messages (issues : List PerfIssue) : List String :=
     map PerfIssue String
       (fun (issue : PerfIssue) => match issue with
         | IRepeatedConversion head value count =>
@@ -295,7 +298,12 @@ def precision_style_conversions (params : List Nat) (body : Ast) : List String :
         | IAccumulatorAppend _ _ _ => "unexpected/PERF002"
         | ILengthCompare _ => "unexpected/PERF003"
         | IStrictBoolOperand _ => "unexpected/PERF005"
-        end)
+        | IRepeatedTailLength _ _ => "unexpected/PERF006"
+        | IRepeatedCall callee count => str_cat3 "call:" (show_nat callee) (str_concat ":" (show_nat count))
+        end) issues;
+
+def precision_style_conversions (params : List Nat) (body : Ast) : List String :=
+    precision_style_conversion_messages
       (perf_conversion_issues precision_style_conversion_ids [32] params body);
 
 def precision_style_conversion_loop (body : Ast) : Ast :=
@@ -307,13 +315,39 @@ def precision_style_conversion_scopes : List (Pair String Bool) :=
     let first : Ast := precision_style_conversion 30 [AVar 32, AVar 10] in
     let second : Ast := precision_style_conversion 30 [AVar 32, AVar 11] in
     let local : Ast := precision_style_conversion 30 [AVar 32, AVar 14] in
+    let local_codes : Ast := precision_style_conversion 33 [AVar 14] in
+    let chunk_codes : Ast := precision_style_conversion 33 [AVar 32] in
     let nested : Ast := precision_style_conversion 30
       [AVar 32, precision_style_conversion 33 [AVar 10]] in
     let recur : Ast := AApp (AVar 90) (AVar 13) in
+    let true_use : Ast := AIf (AVar 19) first precision_style_zero in
+    let false_use : Ast := AIf (AVar 19) precision_style_zero first in
+    let parameter_conversions (params : List Nat) (body : Ast) : List String :=
+      precision_style_conversion_messages
+        (perf_conversion_issues_with_locals False precision_style_conversion_ids [32] params body) in
     [ precision_style_case "PERF004/fp/distinct-values-share-type-parameter"
         (precision_style_conversions [32, 10, 11] (AList [first, second])) []
     , precision_style_case "PERF004/bad/same-generic-value-twice"
         (precision_style_conversions [32, 10] (AList [first, first])) ["30:10:2"]
+    , precision_style_case "PERF004/fp/single-key-without-loop"
+        (precision_style_conversions [32, 10] (AList [first])) []
+    , precision_style_case "PERF004/fp/bare-or-type-only-spines-have-no-key"
+        (precision_style_conversions [10]
+          (AList [AVar 30, AVar 30, AApp(AVar 30, AVar 32), AApp(AVar 30, AVar 32)])) []
+    , precision_style_case "PERF004/fp/local-type-only-length-spines-have-no-key"
+        (precision_style_conversions []
+          (ALet 32 precision_style_type (AVar 41)
+            (AList [AApp(AVar 30, AVar 32), AApp(AVar 30, AVar 32)]))) []
+    , precision_style_case "PERF004/fp/partial-reverse-application-does-not-convert"
+        (precision_style_conversions [32]
+          (AList [AApp(AVar 34, AVar 32), AApp(AVar 34, AVar 32)])) []
+    , precision_style_case "PERF004/bad/separated-key-occurrences"
+        (precision_style_conversions [32, 10, 11] (AList [first, second, first])) ["30:10:2"]
+    , precision_style_case "PERF004/bad/path-count-survives-second-hit-prefilter"
+        (precision_style_conversions [32, 10] (AList [first, first, first])) ["30:10:3"]
+    , precision_style_case "PERF004/bad/repeated-keys-retain-first-occurrence-order"
+        (precision_style_conversions [32, 10, 11]
+          (AList [second, first, second, first])) ["30:11:2", "30:10:2"]
     , precision_style_case "PERF004/fp/changing-local-window"
         (precision_style_conversions [32, 10]
           (precision_style_conversion_loop
@@ -326,11 +360,185 @@ def precision_style_conversion_scopes : List (Pair String Bool) :=
         (precision_style_conversions [32, 10]
           (precision_style_conversion_loop
             (AIf (AVar 12) first recur))) []
+    , precision_style_case "PERF004/fp/loop-rebinds-converted-value"
+        (precision_style_conversions [32, 11]
+          (precision_style_conversion_loop (AList [second, recur]))) []
     , precision_style_case "PERF004/bad/nested-conversion-arguments-are-visited"
         (precision_style_conversions [32, 10] (AList [nested, nested])) ["33:10:2"]
     , precision_style_case "PERF004/fp/opposite-arms-are-separate-paths"
         (precision_style_conversions [32, 10]
           (AIf (AVar 20) first first)) []
+    , precision_style_case "PERF004/fp/opposite-uses-under-the-same-boolean"
+        (precision_style_conversions [10, 19]
+          (AApp (AApp (AVar 40) true_use) false_use)) []
+    , precision_style_case "PERF004/bad/two-uses-under-the-same-boolean"
+        (precision_style_conversions [10, 19]
+          (AApp (AApp (AVar 40) true_use) true_use)) ["30:10:2"]
+    , precision_style_case "PERF004/fp/opposite-uses-separated-by-another-conversion"
+        (precision_style_conversions [10, 14, 19]
+          (AList [true_use, local_codes, false_use])) []
+    , precision_style_case "PERF004/bad/guaranteed-use-composes-with-a-guarded-use"
+        (precision_style_conversions [10, 19]
+          (AList [true_use, ALet 19 precision_style_type (AVar 40)
+            (AIf (AVar 19) first first)])) ["30:10:2"]
+    , precision_style_case "PERF004/bad/local-conversion-in-initializer-and-body"
+        (precision_style_conversions [10]
+          (ALet 14 precision_style_type (AApp (AVar 40) (AVar 10))
+            (ALet 15 precision_style_type local_codes local_codes))) ["33:14:2"]
+    , precision_style_case "PERF004/bad/local-conversion-in-match-subject-and-arm"
+        (precision_style_conversions [10]
+          (ALet 14 precision_style_type (AApp (AVar 40) (AVar 10))
+            (AMatch local_codes (ABranch 20 [] local_codes (ABranch 21 [] local_codes ANoBranch)))))
+        ["33:14:2"]
+    , precision_style_case "PERF004/bad/branch-payload-converted-twice"
+        (precision_style_conversions [10]
+          (AMatch (AVar 10) (ABranch 21 [12, 14]
+            (ALet 15 precision_style_type local local) ANoBranch))) ["30:14:2"]
+    , precision_style_case "PERF004/fp/if-let-payload-shadows-parameter"
+        (precision_style_conversions [10, 14]
+          (AList [local, AIfLet 21 [14] (AVar 10) local (AVar 10)])) []
+    , precision_style_case "PERF004/fp/capitalized-pattern-payload-shadows-parameter"
+        (precision_style_conversions [10, 32]
+          (AList [chunk_codes, AMatch (AVar 10)
+            (ABranch 21 [32, Z] chunk_codes ANoBranch)])) []
+    , precision_style_case "PERF004/fp/capitalized-if-let-payload-shadows-parameter"
+        (precision_style_conversions [10, 32]
+          (AList [chunk_codes, AIfLet 21 [32, Z] (AVar 10) chunk_codes (AVar 10)])) []
+    , precision_style_case "PERF004/fp/same-spelling-in-two-let-bindings"
+        (precision_style_conversions [10, 11]
+          (AList [ALet 14 precision_style_type (AVar 10) local_codes,
+            ALet 14 precision_style_type (AVar 11) local_codes])) []
+    , precision_style_case "PERF004/bad/let-initializer-still-uses-outer-binding"
+        (precision_style_conversions [10]
+          (AList [first, ALet 10 precision_style_type first first])) ["30:10:2"]
+    , precision_style_case "PERF004/fp/let-shadows-conversion-callee"
+        (precision_style_conversions [14]
+          (AList [local_codes, ALet 33 precision_style_type (AVar 40) local_codes])) []
+    , precision_style_case "PERF004/fp/parameter-shadows-conversion-callee"
+        (precision_style_conversions [14, 33] (AList [local_codes, local_codes])) []
+    , precision_style_case "PERF004/fp/wildcard-rows-are-alternatives"
+        (precision_style_conversions [14]
+          (AMatch (AList [AVar 10, AVar 11])
+            (ALet Z ANoBinder local_codes (ABranch 21 [] local_codes ANoBranch)))) []
+    , precision_style_case "PERF004/fp/deferred-lambda-does-not-add-to-eager-use"
+        (precision_style_conversions [10]
+          (AList [first, ALam 14 precision_style_type first])) []
+    , precision_style_case "PERF004/bad/repeats-within-deferred-lambda"
+        (precision_style_conversions [10]
+          (AList [first, ALam 14 precision_style_type (AList [first, first])])) ["30:10:2"]
+    , precision_style_case "PERF004/bad/applied-lambda-runs-on-the-current-path"
+        (precision_style_conversions [10]
+          (AList [first, AApp (ALam 14 precision_style_type first) (AVar 20)])) ["30:10:2"]
+    , precision_style_case "PERF004/bad/effect-arguments-evaluate-on-one-path"
+        (precision_style_conversions [10] (APerform 21 [first, first])) ["30:10:2"]
+    , precision_style_case "PERF004/fp/inactive-handler-clause-is-a-separate-path"
+        (precision_style_conversions [10]
+          (AHandle first (AClause 21 [] first ANoClause))) []
+    , precision_style_case "PERF004/fp/unused-coalesce-fallback-is-a-separate-path"
+        (precision_style_conversions [10] (ACoalesce (AApp (AVar 21) first) first)) []
+    , precision_style_case "PERF004/bad/repeats-of-handler-payload-stay-in-the-clause"
+        (precision_style_conversions [10]
+          (AHandle (APerform 21 [AVar 10])
+            (AClause 21 [14] (AList [local, local]) ANoClause))) ["30:14:2"]
+    , precision_style_case "PERF004/bad/local-value-captured-by-fix"
+        (precision_style_conversions [10]
+          (ALet 14 precision_style_type (AVar 10)
+            (precision_style_conversion_loop (AList [local_codes, recur])))) ["33:14:2"]
+    , precision_style_case "PERF004/bad/per-iteration-let-still-repeats-within-iteration"
+        (precision_style_conversions [10]
+          (precision_style_conversion_loop
+            (ALet 14 precision_style_type (AApp (AVar 40) (AVar 11))
+              (AList [local_codes, local_codes, recur])))) ["33:14:2"]
+    , precision_style_case "PERF004/fp/shadowed-fix-callee-does-not-repeat-capture"
+        (precision_style_conversions [10]
+          (precision_style_conversion_loop
+            (ALet 90 precision_style_type (AVar 40) (AList [first, recur])))) []
+    , precision_style_case "PERF004/default/local-conversion-disabled"
+        (parameter_conversions [10]
+          (ALet 14 precision_style_type (AVar 10) (AList [local_codes, local_codes]))) []
+    , precision_style_case "PERF004/default/untracked-let-still-shadows-parameter"
+        (parameter_conversions [10, 14]
+          (ALet 14 precision_style_type (AVar 10) (AList [local_codes, local_codes]))) []
+    , precision_style_case "PERF004/default/root-fix-parameter-is-tracked"
+        (parameter_conversions [11]
+          (precision_style_conversion_loop (AList [second, second, recur]))) ["30:11:2"]
+    , precision_style_case "PERF004/default/nested-fix-parameter-is-untracked"
+        (parameter_conversions []
+          (AList [precision_style_conversion_loop (AList [second, second, recur])])) []
+    ];
+
+private def precision_style_repeated_calls : List (Pair String Bool) :=
+    let scan : Ast := AApp (AVar 31) (AVar 10) in
+    let predicate : Ast := AApp (AApp (AVar 54) (AVar 12)) precision_style_zero in
+    let matched (body : Ast) : Ast :=
+      AMatch scan (ABranch 20 [] precision_style_zero (ABranch 21 [12, 13] body ANoBranch)) in
+    let definitions : SourceNameIndex := source_name_index_insert [31] 1
+      (source_name_index_insert [41] 2 (source_name_index_insert [42] Z SourceNameIndexEmpty)) in
+    let profile (index : SourceNameIndex) (body : Ast) : List String :=
+      precision_style_conversion_messages
+        (analyze_perf_for_audit True precision_style_conversion_ids [20, 21, 32, 39] 8 Z
+          (Just SourceNameIndex index) (ALam 10 precision_style_type (ALam 11 precision_style_type body))) in
+    let audit : Ast -> List String := profile definitions in
+    let sequence (first : Ast) (second : Ast) : Ast := ALet 14 (AVar 32) first second in
+    let binary (key : Ast) : Ast := AApp (AApp (AVar 41) (AVar 10)) key in
+    [ precision_style_case "PERF007/bad/repeated-call-after-list-match"
+        (audit (matched scan)) ["call:31:2"]
+    , precision_style_case "PERF007/bad/repeated-call-in-a-nested-match"
+        (audit (matched (AMatch predicate (ABranch 39 [] scan ANoBranch)))) ["call:31:2"]
+    , precision_style_case "PERF007/bad/repeated-call-after-the-match"
+        (audit (sequence (matched precision_style_zero) scan)) ["call:31:2"]
+    , precision_style_case "PERF007/bad/repeated-call-without-a-match"
+        (audit (sequence scan scan)) ["call:31:2"]
+    , precision_style_case "PERF007/bad/repeated-call-in-strict-operands"
+        (audit (AApp (AApp (AVar 54) scan) scan)) ["call:31:2"]
+    , precision_style_case "PERF007/bad/repeated-call-in-a-conditional"
+        (audit (sequence scan (AIf (AVar 11) scan precision_style_zero))) ["call:31:2"]
+    , precision_style_case "PERF007/bad/repeated-binary-call-with-string-argument"
+        (audit (sequence (binary (AStr 43)) (binary (AStr 43)))) ["call:41:2"]
+    , precision_style_case "PERF007/bad/imported-call-with-inspected-result"
+        (profile SourceNameIndexEmpty (matched scan)) ["call:31:2"]
+    , precision_style_case "PERF007/fp/imported-call-without-inspected-result"
+        (profile SourceNameIndexEmpty (sequence scan scan)) []
+    , precision_style_case "PERF007/fp/different-string-arguments"
+        (audit (sequence (binary (AStr 43)) (binary (AStr 44)))) []
+    , precision_style_case "PERF007/fp/different-literal-kinds"
+        (audit (sequence (binary (AStr 43)) (binary (ANatLit 43)))) []
+    , precision_style_case "PERF007/fp/partial-application"
+        (audit (sequence (AApp (AVar 41) (AVar 10)) (AApp (AVar 41) (AVar 10)))) []
+    , precision_style_case "PERF007/fp/cheap-callee"
+        (audit (sequence (AApp (AVar 42) (AVar 10)) (AApp (AVar 42) (AVar 10)))) []
+    , precision_style_case "PERF007/fp/separate-match-arms"
+        (audit (AMatch (AVar 11) (ABranch 20 [] scan (ABranch 21 [12, 13] scan ANoBranch)))) []
+    , precision_style_case "PERF007/fp/inconsistent-tests-of-the-same-binding"
+        (audit (AMatch (AVar 11) (ABranch 20 []
+          (sequence scan (AMatch (AVar 11) (ABranch 21 [12, 13] scan ANoBranch))) ANoBranch))) []
+    , precision_style_case "PERF007/fp/inconsistent-boolean-tests"
+        (audit (AIf (AVar 11)
+          (sequence scan (AIf (AVar 11) precision_style_zero scan)) precision_style_zero)) []
+    , precision_style_case "PERF007/fp/different-arguments"
+        (audit (matched (AApp (AVar 31) (AVar 11)))) []
+    , precision_style_case "PERF007/fp/shadowed-argument"
+        (audit (matched (ALet 10 precision_style_type (AVar 11) scan))) []
+    , precision_style_case "PERF007/fp/shadowed-callee"
+        (audit (matched (ALet 31 precision_style_type (AVar 11) scan))) []
+    , precision_style_case "PERF007/fp/deferred-body"
+        (audit (matched (ALam 14 precision_style_type scan))) []
+    , precision_style_case "PERF007/fp/literal-nested-match"
+        (audit (matched (AMatch precision_style_zero (ABranch 39 [] scan ANoBranch)))) []
+    , precision_style_case "PERF007/fp/constant-boolean-branch"
+        (audit (matched (AIf (AVar 39) precision_style_zero scan))) []
+    , precision_style_case "PERF007/fp/literal-pattern-condition"
+        (audit (matched (AIfLet 20 [] precision_style_zero scan precision_style_zero))) []
+    , precision_style_case "PERF007/fp/ascribed-repeated-call"
+        (audit (matched (AAscribe scan (AVar 40)))) []
+    , precision_style_case "PERF007/fp/type-only-initializer"
+        (audit (matched (ALet 14 (ASort Z) scan precision_style_zero))) []
+    , precision_style_case "PERF007/fp/possible-positional-binding"
+        (audit (matched (AMatch predicate (ABranch 10 [] scan ANoBranch)))) []
+    , precision_style_case "PERF007/fp/explicit-effect"
+        (audit (matched (ALet 14 precision_style_type (APerform 40 []) scan))) []
+    , precision_style_case "PERF007/bad/single-constructor-match"
+        (audit (AMatch scan (ABranch 39 [] scan ANoBranch))) ["call:31:2"]
     ];
 
 def main : IO Unit :=
@@ -338,4 +546,5 @@ def main : IO Unit :=
       (append (Pair String Bool) precision_style_binders
         (append (Pair String Bool) precision_style_scopes
           (append (Pair String Bool) precision_style_evaluation
-            (append (Pair String Bool) precision_style_length_scopes precision_style_conversion_scopes))));
+            (append (Pair String Bool) precision_style_length_scopes
+              (append (Pair String Bool) precision_style_conversion_scopes precision_style_repeated_calls)))));

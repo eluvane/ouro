@@ -91,40 +91,36 @@ def kw_chars_uscore : List Nat := n1 95;
 def kw_table : List (Pair (List Nat) Nat) :=
   token_keyword_table;
 
+-- Every spelling in kw_table starts with a lowercase ASCII letter.
 def classify_ident (name : List Nat) : Maybe Token :=
-    match source_bytes_equal name kw_chars_uscore with
-    | True => Just(Token, THole (Nothing Nat))
-    | False =>
+  match name with
+  | Nil => Nothing Token
+  | Cons first _ =>
+      if ltb_nat first source_ch_lower_a then
+        if source_bytes_equal name kw_chars_uscore then Just(Token, THole (Nothing Nat))
+        else Nothing Token
+      else
         match source_lookup_id kw_table name with
         | Just kid => Just(Token, TKeyword kid)
         | Nothing => Nothing Token
         end
-    end;
+  end;
 
--- "Type" / "Type"++digits → Just remainder; else Nothing.
-def starts_with_Type (name : List Nat) : Maybe (List Nat) :=
-    match name with
-    | Nil => Nothing (List Nat)
-    | Cons c0 rest0 =>
-        match rest0 with
-        | Nil => Nothing (List Nat)
-        | Cons c1 rest1 =>
-            match rest1 with
-            | Nil => Nothing (List Nat)
-            | Cons c2 rest2 =>
-                match rest2 with
-                | Nil => Nothing (List Nat)
-                | Cons c3 rest =>
-                    match andb (eqNat c0 84)
-                          (andb (eqNat c1 121)
-                            (andb(eqNat c2 112, eqNat c3 101))) with
-                    | True => Just(List Nat, rest)
-                    | False => Nothing (List Nat)
-                    end
-                end
-            end
-        end
-    end;
+-- Bind the bytes of "Type" once. The caller checks the suffix for digits.
+def starts_with_Type : List Nat -> Maybe (List Nat) :=
+    (fix strip_prefix (prefix : List Nat) (name : List Nat) : Maybe (List Nat) :=
+      match prefix with
+      | Nil => Just(List Nat, name)
+      | Cons expected remaining =>
+          match name with
+          | Nil => Nothing (List Nat)
+          | Cons byte rest =>
+              match eqNat byte expected with
+              | True => strip_prefix remaining rest
+              | False => Nothing (List Nat)
+              end
+          end
+      end) ([84, 121, 112, 101] : List Nat);
 
 def all_digits : List Nat -> Bool :=
   fix all_digits (xs : List Nat) : Bool :=
@@ -287,9 +283,12 @@ def take_import_ident : Nat -> List Nat -> List Nat -> Pair (List Nat) (List Nat
         match src with
         | Nil => MkPair(List Nat, List Nat, reverse_lin Nat acc, Nil Nat)
         | Cons c rest =>
-            match orb(source_is_ident_char c, eqNat c 64) with
+            match source_is_ident_char c with
             | True => go remaining rest (Cons Nat c acc)
-            | False => MkPair(List Nat, List Nat, reverse_lin Nat acc, src)
+            | False => match eqNat c ch_at with
+              | True => go remaining rest (Cons Nat c acc)
+              | False => MkPair(List Nat, List Nat, reverse_lin Nat acc, src)
+              end
             end
         end
     end;
@@ -386,26 +385,26 @@ def take_byte_string : Nat -> List Nat -> List Nat -> StrLex :=
       end
     end;
 
+-- Append new step results to preserve existing constructor tags.
 inductive Step : Type :=
   | StepTok : Token -> List Nat -> InternState -> Step
   | StepEof : InternState -> Step
-  | LexStepErr : InternState -> Step;
-
--- Lexing never turns an invalid or over-budget suffix into an ordinary EOF.
--- The three constructors intentionally keep malformed input and exhaustion
--- distinct for every caller that decides whether source is accepted.
+  | LexStepErr : InternState -> Step
+  | StepExhausted : InternState -> Step;
 
 -- Internal token traversal is shared by list and derived-index states.
 inductive LexerStep (State : Type) : Type :=
   | LexerToken : Token -> List Nat -> State -> LexerStep State
   | LexerEnd : State -> LexerStep State
-  | LexerMalformed : State -> LexerStep State;
+  | LexerMalformed : State -> LexerStep State
+  | LexerExhausted : State -> LexerStep State;
 
 def lexer_step_plain (step : LexerStep InternState) : Step :=
   match step with
   | LexerToken token tail state => StepTok token tail state
   | LexerEnd state => StepEof state
   | LexerMalformed state => LexStepErr state
+  | LexerExhausted state => StepExhausted state
   end;
 
 def lexer_tok_simple1 (State : Type) (c : Nat) (rest : List Nat) (st : State) : Maybe (LexerStep State) :=
@@ -473,9 +472,11 @@ def lexer_tok_hole (State : Type)
             | True =>
                 match take_ident(fuel', Cons Nat c2 rest2, Nil Nat) with
                 | MkPair name src' =>
-                    match intern_ident_fn st name with
-                    | MkPair id st' => LexerToken State (THole (Just Nat id)) src' st'
-                    end
+                    if source_word_end src' then
+                        match intern_ident_fn st name with
+                        | MkPair id st' => LexerToken State (THole (Just Nat id)) src' st'
+                        end
+                    else LexerExhausted State st
                 end
             end
         end
@@ -585,17 +586,19 @@ def lexer_tok_nat_or_ident (State : Type)
         | True =>
             match take_ident(fuel', Cons Nat c rest, Nil Nat) with
             | MkPair name src' =>
-                match classify_ident name with
-                | Just tok => LexerToken State tok src' st
-                | Nothing =>
-                    match try_type_token name with
+                if source_word_end src' then
+                    match classify_ident name with
                     | Just tok => LexerToken State tok src' st
                     | Nothing =>
-                        match intern_ident_fn st name with
-                        | MkPair id st' => LexerToken State (TIdent id) src' st'
+                        match try_type_token name with
+                        | Just tok => LexerToken State tok src' st
+                        | Nothing =>
+                            match intern_ident_fn st name with
+                            | MkPair id st' => LexerToken State (TIdent id) src' st'
+                            end
                         end
                     end
-                end
+                else LexerExhausted State st
             end
         end
     end;
@@ -605,19 +608,24 @@ def lexer_tok_import_ident (State : Type)
     (st : State) : LexerStep State :=
   match take_import_ident(fuel', Cons Nat c rest, Nil Nat) with
   | MkPair name src' =>
-      match source_bytes_equal name kw_chars_open with
-      | True => LexerToken State (TKeyword kwOpen) src' st
-      | False => match classify_ident name with
-      | Just tok => LexerToken State tok src' st
-      | Nothing =>
-          match try_type_token name with
+      let continuation : Bool := match src' with
+        | Nil => False
+        | Cons next _ =>
+            if source_is_ident_char next then True else eqNat next ch_at
+        end in
+      if continuation then LexerExhausted State st
+      else if source_bytes_equal name kw_chars_open then
+          LexerToken State (TKeyword kwOpen) src' st
+      else match classify_ident name with
           | Just tok => LexerToken State tok src' st
           | Nothing =>
-              match intern_ident_fn st name with
-              | MkPair id st' => LexerToken State (TIdent id) src' st'
+              match try_type_token name with
+              | Just tok => LexerToken State tok src' st
+              | Nothing =>
+                  match intern_ident_fn st name with
+                  | MkPair id st' => LexerToken State (TIdent id) src' st'
+                  end
               end
-          end
-      end
       end
   end;
 
@@ -781,6 +789,7 @@ def lex_go_with
         | StepEof st' =>
             LexOk(reverse_lin(Token, Cons Token TEof acc), st')
         | LexStepErr st' => LexMalformed st'
+        | StepExhausted st' => LexExhausted st'
         | StepTok tok src' st' =>
             lex_go fuel' src' st' (Cons Token tok acc)
         end
@@ -806,6 +815,7 @@ def lex_go_carried_with
     | S remaining => match step_token remaining tail indexed with
       | LexerEnd final => IndexedLexOk (reverse_lin Token (Cons Token TEof tokens)) final
       | LexerMalformed final => IndexedLexMalformed final
+      | LexerExhausted final => IndexedLexExhausted final
       | LexerToken token after final => go remaining after final (Cons Token token tokens)
       end
     end;

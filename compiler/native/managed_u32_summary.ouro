@@ -1,0 +1,175 @@
+import "../file_check_environment.ouro",
+  "../file_elab_lookup.ouro",
+  "../primitive_contracts.ouro",
+  "../../std/listx.ouro";
+
+private def managed_u32_intrinsic (environment : CheckEnvironment) (id : Nat)
+    (matches : PrimitiveId -> PrimitiveExecution -> Bool) : Bool :=
+    match check_environment_lookup id environment with
+    | Nothing => False
+    | Just entry => if let MkBoundEntry _ _ binding := (entry : Entry) then
+      match binding with
+        | PrimitiveIntrinsicBinding primitive actual gc specialization =>
+            match gc with
+            | PrimitiveMayGc => False
+            | PrimitiveNoGc => match specialization with
+              | Nothing => matches primitive actual
+              | Just _ => False end end
+        | PrimitiveExternBinding _ => False end
+      else False end;
+
+private def managed_u32_type (environment : CheckEnvironment) (term : CoreTerm) : Bool :=
+    if let CConst id := term then
+      managed_u32_intrinsic environment id (fun (primitive : PrimitiveId) (execution : PrimitiveExecution) =>
+        if let PrimitiveTypeOnly := execution then primitive_id_equal primitive PrimitiveU32Type else False)
+    else False;
+
+private def managed_u32_wrap_operator (environment : CheckEnvironment) (id : Nat) : Bool :=
+    managed_u32_intrinsic environment id (fun (primitive : PrimitiveId) (execution : PrimitiveExecution) =>
+      if let PrimitivePureValue := execution then
+        orb (primitive_id_equal primitive (PrimitiveWordOperation PrimitiveWordU32 PrimitiveAddWrap))
+          (primitive_id_equal primitive (PrimitiveWordOperation PrimitiveWordU32 PrimitiveSubWrap))
+      else False);
+
+private def managed_u32_worker_parameters (environment : CheckEnvironment)
+    : Nat -> CoreTerm -> CoreTerm -> List CoreTerm -> Maybe (Pair (List CoreTerm) CoreTerm) :=
+  fix parameters (arity : Nat) (signature : CoreTerm) (body : CoreTerm) (annotations : List CoreTerm)
+      : Maybe (Pair (List CoreTerm) CoreTerm) :=
+    let reject : Maybe (Pair (List CoreTerm) CoreTerm) := Nothing (Pair (List CoreTerm) CoreTerm) in
+    match arity with
+    | Z => if managed_u32_type environment signature then
+        Just (Pair (List CoreTerm) CoreTerm) (MkPair (List CoreTerm) CoreTerm annotations body)
+      else reject
+    | S next => if let CPi domain codomain := signature then
+        if let CLam annotation inner := body then
+          if andb (managed_u32_type environment domain) (managed_u32_type environment annotation) then
+            parameters next codomain inner (Cons CoreTerm annotation annotations)
+          else reject
+        else reject
+      else reject end;
+
+private def managed_u32_worker_lambda (annotations : List CoreTerm) (body : CoreTerm) : CoreTerm :=
+    foldl CoreTerm CoreTerm (fun (inner : CoreTerm) (annotation : CoreTerm) => CLam annotation inner)
+      body annotations;
+
+private def managed_u32_worker_callee (environment : CheckEnvironment) (id : Nat) (arity : Nat)
+    : Maybe (Pair (List CoreTerm) CoreTerm) :=
+    let reject : Maybe (Pair (List CoreTerm) CoreTerm) := Nothing (Pair (List CoreTerm) CoreTerm) in
+    match check_environment_lookup id environment with
+    | Nothing => reject
+    | Just entry => if let MkEntry _ signature definition := (entry : Entry) then
+        match definition with
+        | Nothing => reject
+        | Just body => managed_u32_worker_parameters environment arity signature body ([] : List CoreTerm)
+        end
+      else reject end;
+
+-- The summary is local to one checked environment and worker attempt.
+-- Its lambda is closed and keeps the caller's argument evaluation order.
+private inductive ManagedU32Summary : Type :=
+  | ManagedU32SummaryOf : Nat -> Nat -> CoreTerm -> Nat -> Bool -> ManagedU32Summary;
+
+private def managed_u32_summary_lookup (id : Nat) (arity : Nat)
+    : List ManagedU32Summary -> Maybe ManagedU32Summary :=
+    find ManagedU32Summary (fun (summary : ManagedU32Summary) =>
+      match summary with | ManagedU32SummaryOf source parameters _ _ _ =>
+        andb (eqNat id source) (eqNat arity parameters) end);
+
+private inductive ManagedU32WorkerProgress : Type :=
+  | ManagedU32WorkerProgressOf : Nat -> Bool -> List ManagedU32Summary -> ManagedU32WorkerProgress;
+
+private def managed_u32_worker_apply
+    (step : CoreTerm -> ManagedU32WorkerProgress -> Maybe (Pair CoreTerm ManagedU32WorkerProgress))
+    : List CoreTerm -> CoreTerm -> ManagedU32WorkerProgress -> Maybe (Pair CoreTerm ManagedU32WorkerProgress) :=
+  fix apply (arguments : List CoreTerm) (head : CoreTerm) (progress : ManagedU32WorkerProgress)
+      : Maybe (Pair CoreTerm ManagedU32WorkerProgress) :=
+    match arguments with
+    | Nil => Just (Pair CoreTerm ManagedU32WorkerProgress) (MkPair CoreTerm ManagedU32WorkerProgress head progress)
+    | Cons argument rest => match step argument progress with
+      | Nothing => Nothing (Pair CoreTerm ManagedU32WorkerProgress)
+      | Just result => match result with | MkPair value after => apply rest (CApp head value) after end end end;
+
+private def managed_u32_worker_body (environment : CheckEnvironment)
+    : Nat -> Nat -> List Nat -> CoreTerm -> ManagedU32WorkerProgress -> Maybe (Pair CoreTerm ManagedU32WorkerProgress) :=
+  fix rewrite (fuel : Nat) (depth : Nat) (active : List Nat) (term : CoreTerm)
+      (progress : ManagedU32WorkerProgress) : Maybe (Pair CoreTerm ManagedU32WorkerProgress) :=
+    let reject : Maybe (Pair CoreTerm ManagedU32WorkerProgress) := Nothing (Pair CoreTerm ManagedU32WorkerProgress) in
+    match fuel with
+    | Z => reject
+    | S next => match progress with | ManagedU32WorkerProgressOf remaining has_wrap summaries => match remaining with
+      | Z => reject
+      | S available =>
+          let ready : ManagedU32WorkerProgress := ManagedU32WorkerProgressOf available has_wrap summaries in
+          let step : CoreTerm -> ManagedU32WorkerProgress -> Maybe (Pair CoreTerm ManagedU32WorkerProgress) :=
+            fun (value : CoreTerm) (current : ManagedU32WorkerProgress) => rewrite next depth active value current in
+          let bind (annotation : CoreTerm) (value : CoreTerm) (body : CoreTerm)
+              : Maybe (Pair CoreTerm ManagedU32WorkerProgress) :=
+            if managed_u32_type environment annotation then
+              match step value ready with
+              | Nothing => reject
+              | Just argument => match argument with | MkPair scalar after =>
+                  match rewrite next (S depth) active body after with
+                  | Nothing => reject
+                  | Just result => match result with | MkPair inner finished =>
+                      Just (Pair CoreTerm ManagedU32WorkerProgress)
+                        (MkPair CoreTerm ManagedU32WorkerProgress (CLetIn scalar annotation inner) finished)
+                    end end end end
+            else reject in
+          match term with
+          | CRel index => if ltb_nat index depth then
+              Just (Pair CoreTerm ManagedU32WorkerProgress) (MkPair CoreTerm ManagedU32WorkerProgress term ready)
+            else reject
+          | CLetIn value annotation body => bind annotation value body
+          | CApp head argument =>
+              if let CLam annotation body := (head : CoreTerm) then bind annotation argument body
+              else if let Normalized spine := (app_spine_checked 5 term : NormalizeResult Spine) then
+                match spine with | MkSpine callee arguments =>
+                    if let CConst id := (callee : CoreTerm) then
+                      let arity : Nat := length CoreTerm arguments in
+                      if managed_u32_wrap_operator environment id then
+                        if eqNat arity 2 then
+                          managed_u32_worker_apply step arguments callee
+                            (ManagedU32WorkerProgressOf available True summaries)
+                        else reject
+                      else if elem Nat eqNat id active then reject
+                      else match managed_u32_summary_lookup id arity summaries with
+                        | Just summary => match summary with | ManagedU32SummaryOf _ _ lambda weight wraps =>
+                          -- Charge all expanded nodes. The remaining budget also bounds descent.
+                          if leb_nat weight available then
+                            managed_u32_worker_apply step arguments lambda
+                              (ManagedU32WorkerProgressOf (sub available weight) (orb has_wrap wraps) summaries)
+                          else reject end
+                        | Nothing => match managed_u32_worker_callee environment id arity with
+                          | Nothing => reject
+                          | Just parts => match parts with | MkPair annotations inner =>
+                            match rewrite next arity (Cons Nat id active) inner
+                                (ManagedU32WorkerProgressOf available False summaries) with
+                            | Nothing => reject
+                            | Just result => match result with | MkPair rewritten after =>
+                              match after with | ManagedU32WorkerProgressOf spare wraps extended =>
+                                let lambda : CoreTerm := managed_u32_worker_lambda annotations rewritten in
+                                let summary : ManagedU32Summary :=
+                                  ManagedU32SummaryOf id arity lambda (sub available spare) wraps in
+                                managed_u32_worker_apply step arguments lambda
+                                  (ManagedU32WorkerProgressOf spare (orb has_wrap wraps)
+                                    (Cons ManagedU32Summary summary extended))
+                              end end end end end end
+                    else reject end
+              else reject
+          | CSort _ => reject | CPi _ _ => reject | CLam _ _ => reject | CConst _ => reject | CInd _ => reject
+          | CConstruct _ _ _ => reject | CCase _ _ _ _ => reject | CFix _ _ _ _ _ => reject
+          | CStrLit _ _ => reject | CStrBytes _ _ => reject end end end end;
+
+def managed_u32_worker_shape (environment : CheckEnvironment) (fuel : Nat) (id : Nat) (arity : Nat)
+    (signature : CoreTerm) (body : CoreTerm) : Maybe CoreTerm :=
+    match managed_u32_worker_parameters environment arity signature body ([] : List CoreTerm) with
+    | Nothing => Nothing CoreTerm
+    | Just parts => match parts with | MkPair annotations inner =>
+        let available : Nat := minNat fuel 32 in
+        match managed_u32_worker_body environment available arity [id] inner
+            (ManagedU32WorkerProgressOf available False ([] : List ManagedU32Summary)) with
+        | Nothing => Nothing CoreTerm
+        | Just result => match result with | MkPair rewritten progress =>
+            match progress with | ManagedU32WorkerProgressOf _ has_wrap _ =>
+              if has_wrap then Just CoreTerm (managed_u32_worker_lambda annotations rewritten) else Nothing CoreTerm
+            end end end end end;

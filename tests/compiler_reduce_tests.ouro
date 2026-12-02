@@ -2,6 +2,7 @@
 
 import "../compiler/file_elab_core.ouro",
   "../compiler/file_elab_lookup.ouro",
+  "../compiler/file_check_result.ouro",
   "../std/io.ouro",
   "compiler_startup_test_support.ouro",
   "compiler_core_test_decls.ouro";
@@ -174,11 +175,26 @@ def reduce_normal_second_fix : CoreTerm :=
     CFix 50 1 2 (CPi(reduce_test_nat, CPi reduce_test_nat reduce_test_nat))
       (CLam(reduce_test_nat, CLam(reduce_test_nat, CRel 0)));
 
+def reduce_normal_open_fix : ReduceTest :=
+    let annotation : CoreTerm := CPi(reduce_test_nat, CPi reduce_test_nat reduce_test_nat) in
+    let body : CoreTerm :=
+      CLam reduce_test_nat (CLam reduce_test_nat (CApp(CApp(CRel 2, CRel 1), CRel 0))) in
+    let self : CoreTerm := CFix 50 1 2 annotation body in
+    let open_argument : CoreTerm := CLam(CRel 0, CApp(CRel 0, CRel 1)) in
+    let unfolded : CoreTerm :=
+      CLam reduce_test_nat (CLam reduce_test_nat (CApp(CApp(self, CRel 1), CRel 0))) in
+    reduce_normal_expect "fix unfolding preserves the scope of an open prefix argument"
+      (normalize_fix_application (fun (term : CoreTerm) => Normalized CoreTerm term)
+        1 50 1 2 annotation body ([open_argument] : List CoreTerm) reduce_test_zero (CRel 7))
+      (CApp(CApp(unfolded, open_argument), reduce_test_zero));
+
 def reduce_normal_tests : List ReduceTest :=
     let fix_body : CoreTerm := CLam reduce_test_nat (CLam reduce_test_nat (CRel 0)) in
-    let fix_application (index : Nat) (prefix : CoreTerm) (argument : CoreTerm) : NormalizeResult CoreTerm :=
+    let applied_constructor : CoreTerm := CApp(CConstruct 10 1 0, reduce_test_zero) in
+    let fix_application (fuel : Nat) (index : Nat) (prefix : CoreTerm) (argument : CoreTerm)
+        : NormalizeResult CoreTerm :=
       normalize_fix_application (fun (term : CoreTerm) => Normalized CoreTerm term)
-        1 50 index 2 (CPi reduce_test_nat (CPi reduce_test_nat reduce_test_nat)) fix_body
+        fuel 50 index 2 (CPi reduce_test_nat (CPi reduce_test_nat reduce_test_nat)) fix_body
         ([prefix] : List CoreTerm) argument (CRel 7) in
     [ reduce_normal_exhaust CoreTerm "normalize zero fuel has no term"
         (reduce_normal_reduce 0 reduce_test_zero)
@@ -289,13 +305,19 @@ def reduce_normal_tests : List ReduceTest :=
         (reduce_normal_reduce reduce_test_fuel
           (CApp(CApp reduce_normal_second_fix reduce_test_zero, reduce_test_zero))) reduce_test_zero
     , reduce_normal_expect "fix selects a structural constructor from the prefix"
-        (fix_application 0 reduce_test_zero (CRel 1))
+        (fix_application 1 0 reduce_test_zero (CRel 1))
         (CApp(CApp(fix_body, reduce_test_zero), CRel 1))
     , reduce_normal_expect "fix selects a structural constructor from the last argument"
-        (fix_application 1 (CRel 1) reduce_test_zero)
+        (fix_application 1 1 (CRel 1) reduce_test_zero)
         (CApp(CApp(fix_body, CRel 1), reduce_test_zero))
+    , reduce_normal_expect "fix reaches a one-argument constructor with fuel 2"
+        (fix_application 2 0 applied_constructor (CRel 1))
+        (CApp(CApp(fix_body, applied_constructor), CRel 1))
+    , reduce_normal_exhaust CoreTerm "fix needs fuel for the structural constructor head"
+        (fix_application 1 0 applied_constructor (CRel 1))
+    , reduce_normal_open_fix
     , reduce_normal_expect "fix stays stuck when the selected prefix argument is neutral"
-        (fix_application 0 (CRel 1) reduce_test_zero) (CRel 7)
+        (fix_application 1 0 (CRel 1) reduce_test_zero) (CRel 7)
     , reduce_normal_fault CoreTerm "nonfunction application has a precise fault" NormalizeNonFunction
         (reduce_normal_reduce(100, CApp(CSort 0, reduce_test_zero)))
     , reduce_normal_fault CoreTerm "excess case arities have a precise fault" NormalizeCaseBranchCount
@@ -369,4 +391,30 @@ def reduce_normal_tests : List ReduceTest :=
         (eqTerm_checked 20 reduce_normal_wide_case reduce_normal_wide_case)
     ];
 
-def main : IO Unit := reduce_tests_run reduce_normal_tests;
+def reduce_normal_work_tests : List ReduceTest :=
+    let sig : CheckEnvironment := check_environment_from_entries
+      ([MkEntry(91, CSort 1, Just(CoreTerm, CSort 0))] : List Entry) in
+    let product : CoreTerm := CPi(CSort 0, CSort 0) in
+    let aliased : CoreTerm := CPi(CConst 91, CSort 0) in
+    [ reduce_normal_expect "product accepts the exact shared work limit"
+        (normalize_checked_limited_indexed 3 2 sig product) product
+    , reduce_normal_exhaust CoreTerm "product siblings spend from one work limit"
+        (normalize_checked_limited_indexed 2 2 sig product)
+    , reduce_normal_exhaust CoreTerm "work does not replace the reduction depth limit"
+        (normalize_checked_limited_indexed 3 1 sig product)
+    , reduce_normal_expect "case visits fit the exact shared work limit"
+        (normalize_checked_limited_indexed 9 4 sig reduce_normal_open_case) reduce_normal_open_case
+    , reduce_normal_exhaust CoreTerm "case branches spend the work left by the motive and scrutinee"
+        (normalize_checked_limited_indexed 8 4 sig reduce_normal_open_case)
+    , reduce_normal_boolean "conversion can spend the exact combined work of both sides"
+        (conv_checked_limited_indexed 6 3 sig aliased product) True
+    , reduce_test_assert "shared conversion work exhaustion remains a resource failure"
+        (if let CheckErr failure := (check_from_normalize Bool
+              (conv_checked_limited_indexed 5 3 sig aliased product) : CheckResult Bool) then
+          if let CheckResourceLimit := failure then True else False
+        else False)
+    , reduce_normal_boolean "structural conversion requires no normalization work"
+        (conv_checked_limited_indexed 0 2 sig product product) True
+    ];
+
+def main : IO Unit := reduce_tests_run (append ReduceTest reduce_normal_tests reduce_normal_work_tests);

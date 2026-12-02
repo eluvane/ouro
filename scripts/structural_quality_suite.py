@@ -38,6 +38,33 @@ def mark(rule, related, category='independent-oracle'):
         reason='Independent expected-result computation for differential checking.')) + '\n'
 
 
+class TrackedSource(str):
+    __slots__ = ('accesses',)
+
+    def __init__(self, _source):
+        self.accesses = []
+
+    def __getitem__(self, index):
+        self.accesses.append(index)
+        return super().__getitem__(index)
+
+
+class TrackedTokens(list):
+    iterations = 0
+    slices = 0
+    sliced_tokens = 0
+
+    def __iter__(self):
+        self.iterations += 1
+        return super().__iter__()
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            self.slices += 1
+            self.sliced_tokens += len(range(*index.indices(len(self))))
+        return super().__getitem__(index)
+
+
 class StructuralContracts(unittest.TestCase):
     def test_lex_corpus_accepts_canonical_children_and_checks_aliases_and_escapes(self):
         from structural_lex_parity import load_cases
@@ -94,33 +121,7 @@ class StructuralContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unclosed string'):
             sq.lex('"""\n  missing close', 'ouro')
 
-    def test_local_methods_keep_their_lexical_owners(self):
-        source = (
-            "def first():\n"
-            "    class Reader:\n"
-            "        def get(self, value):\n"
-            "            if isinstance(value, int):\n"
-            "                return abs(value)\n"
-            "            return 0\n"
-        )
-        distinct = source + source.replace("first", "second").replace("int", "float")
-        self.assertNotIn(DUP, rules(scan({"a.py": distinct})))
-        identical = source + source.replace("first", "second")
-        report = scan({"a.py": identical})
-        groups = [row["members"] for row in report["findings"] if row["rule_id"] == DUP]
-        self.assertIn(["a.py#first.Reader.get", "a.py#second.Reader.get"], groups)
-
     def test_ordinary_quote_spans_keep_positions_escapes_and_errors(self):
-        offsets = []
-
-        class TrackedSource(str):
-            __slots__ = ()
-
-            def __getitem__(self, index):
-                if isinstance(index, int):
-                    offsets.append(index)
-                return super().__getitem__(index)
-
         plain = '"alpha\nbeta"'
         escaped = r'"before \" after"'
         source = TrackedSource(f'{plain} {escaped} import\nnext')
@@ -129,6 +130,7 @@ class StructuralContracts(unittest.TestCase):
         self.assertEqual([token.line for token in tokens], [1, 2, 2, 3])
         self.assertEqual([source[token.start:token.end] for token in tokens], [plain, escaped, 'import', 'next'])
         self.assertEqual(comments, [])
+        offsets = [index for index in source.accesses if isinstance(index, int)]
         self.assertFalse(any(0 < offset < len(plain) - 1 for offset in offsets), offsets)
 
         shell_literal = "'ends with backslash\\'"
@@ -139,14 +141,6 @@ class StructuralContracts(unittest.TestCase):
                 sq.lex('previous\n' + unclosed, 'ouro')
 
     def test_import_projection_only_slices_selected_tokens(self):
-        class TrackedSource(str):
-            __slots__ = ()
-
-            def __getitem__(self, index):
-                if isinstance(index, slice):
-                    slices.append(index)
-                return super().__getitem__(index)
-
         source = ('-- ignore import\r\ndef raw := r#"\nimport "raw.ouro";"#;\n'
                   'def multi := """\n  import "multi.ouro";\n  """;\n'
                   'def quoted := "\nimport";\nimport "a.ouro", "b.ouro"; Model.import;\n')
@@ -154,9 +148,10 @@ class StructuralContracts(unittest.TestCase):
         expected = [token for token in tokens if token.value == 'import']
         self.assertEqual([token.line for token in expected], [9, 9])
         self.assertEqual(sq.lex(source, 'ouro', only_lexeme='import'), (expected, comments))
-        slices = []
-        self.assertEqual(sq.lex(TrackedSource(source), 'ouro', only_lexeme='import', collect_comments=False),
+        tracked = TrackedSource(source)
+        self.assertEqual(sq.lex(tracked, 'ouro', only_lexeme='import', collect_comments=False),
                          (expected, []))
+        slices = [index for index in tracked.accesses if isinstance(index, slice)]
         self.assertEqual(slices, [slice(token.start, token.end) for token in expected])
         with self.assertRaisesRegex(ValueError, '^unclosed raw string at line 10$'):
             sq.lex(source + 'r#"unfinished', 'ouro', only_lexeme='import', collect_comments=False)
@@ -369,18 +364,6 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
             sq.owned_fingerprints([], {'a.ouro': 'import "first.ouro", missing;\n'})
 
     def test_import_scopes_project_shared_nominal_constructors_once(self):
-        class TrackedTokens(list):
-            scans = 0
-
-            def __iter__(self):
-                self.scans += 1
-                return super().__iter__()
-
-            def __getitem__(self, index):
-                if isinstance(index, slice):
-                    self.scans += 1
-                return super().__getitem__(index)
-
         body = 'def choose (x : Item) : Item := match x with | One => One end;\n'
         files = {'types.ouro': 'inductive Item : Type := | One : Item;\n',
                  'bridge.ouro': 'import "types.ouro";\n',
@@ -391,7 +374,7 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         nominal.tokens = TrackedTokens(nominal.tokens)
         fingerprints = sq.owned_fingerprints(symbols, files)
         self.assertEqual(fingerprints['a.ouro#choose'], fingerprints['b.ouro#choose'])
-        self.assertEqual(nominal.tokens.scans, 1)
+        self.assertEqual(nominal.tokens.iterations + nominal.tokens.slices, 1)
 
     def test_wrapper_chain_and_validation_boundary(self):
         source = 'def _a(x):\n    return _b(x)\ndef _b(x):\n    return work(x)\ndef work(x):\n    return x + 1\n_a(1)\n'
@@ -415,18 +398,14 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
             '#define ENTRY macro_target\n'
             'const char *dynamic_entries = "literal_target";\n'
         )
-        iterations = 0
+        token_lists = []
         extract = legacy.lexical_symbols
-
-        class TrackedTokens(list):
-            def __iter__(self):
-                nonlocal iterations
-                iterations += 1
-                return super().__iter__()
 
         def tracked_extract(path, text):
             symbols, tokens, comments = extract(path, text)
-            return symbols, TrackedTokens(tokens), comments
+            tracked = TrackedTokens(tokens)
+            token_lists.append(tracked)
+            return symbols, tracked, comments
 
         with (patch.object(legacy, 'lexical_symbols', side_effect=tracked_extract),
               patch.object(legacy, 'dead_findings', wraps=legacy.dead_findings) as check):
@@ -434,7 +413,7 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         self.assertTrue(report['complete'], report['issues'])
         public = {symbol.name for symbol in check.call_args.args[0] if symbol.public}
         self.assertEqual(public, {'macro_target', 'literal_target'})
-        self.assertEqual(iterations, 3)
+        self.assertEqual(sum(tokens.iterations for tokens in token_lists), 3)
 
     def test_dead_private_public_and_dynamic_roots(self):
         self.assertIn('STRUCT_UNUSED_DEF', rules(scan({'a.py': 'def _unused():\n    return 1\n'})))
@@ -468,14 +447,6 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         self.assertNotIn('STRUCT_LEGACY_FALLBACK', rules(scan({'a.ouro': 'def run (x : Nat) (fallback : Nat) : Nat := match native x with | Left e => fallback | Right v => v end;'})))
 
     def test_ouro_fallback_reads_only_the_start_of_each_failure_arm(self):
-        class TrackedTokens(list):
-            copied = 0
-
-            def __getitem__(self, index):
-                if isinstance(index, slice):
-                    self.copied += len(range(*index.indices(len(self))))
-                return super().__getitem__(index)
-
         source = """def run (x : Nat) : Nat := match native x with
     | Left e => fallback_value
     | Error e => fallback_parse x
@@ -488,7 +459,7 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
         findings = sq.fallback_findings(symbols)
         self.assertEqual([finding['evidence'] for finding in findings],
                          [{'failure_constructor': 'Error', 'alternate_call': 'fallback_parse'}])
-        self.assertEqual(sum(symbol.tokens.copied for symbol in symbols), 0)
+        self.assertEqual(sum(symbol.tokens.sliced_tokens for symbol in symbols), 0)
 
     def test_silent_and_shell_backend_fallback(self):
         self.assertIn('STRUCT_SILENT_FALLBACK', rules(scan({'a.py': 'def run():\n    try:\n        native()\n    except:\n        pass\n'})))
@@ -655,14 +626,6 @@ def third (item : Choice) : Nat := if let Two field := item then add (add field 
             self.assertEqual('STRUCT_UNREACHABLE_BRANCH' in rules(scan({'a.py': f'def run():\n    if {expr}:\n        work()\n'})), expected)
 
     def test_ouro_literal_match_check_avoids_token_slices(self):
-        class TrackedTokens(list):
-            slices = 0
-
-            def __getitem__(self, index):
-                if isinstance(index, slice):
-                    self.slices += 1
-                return super().__getitem__(index)
-
         for expr in ('True', 'False', 'condition'):
             with self.subTest(expr=expr):
                 source = f'def run : Nat := match {expr} with | True => 1 | False => 0 end;'

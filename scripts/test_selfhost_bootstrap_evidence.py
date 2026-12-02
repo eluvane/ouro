@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -23,6 +25,8 @@ def native_fixture(root: Path) -> dict:
     import bootstrap_inputs
     from frontend_regen import FRONTEND_TUS
     from native_tool_build import BUILD_INPUTS, RUNTIME, tool_roots
+    from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
+    from scoped_host_exports_test import bootstrap_backend_fixture, bootstrap_backend_sources
 
     def write(name, data=b"fixture\n"):
         path = root / name
@@ -33,11 +37,16 @@ def native_fixture(root: Path) -> dict:
     def inventory(names):
         return {name: evidence.sha256_file(root / name) for name in sorted(names)}
 
-    roots = [source for _tag, _module, source, _file in FRONTEND_TUS] + ["compiler/backend.ouro"]
+    roots = [source for _tag, _module, source, _file in FRONTEND_TUS] + [BACKEND_ROOT]
     for name in {*roots, *bootstrap.ACCEPTANCE_ROOTS, *bootstrap.HELPERS, *bootstrap.RUNTIME,
                  *bootstrap_inputs.STAGE0, bootstrap_inputs.ARCHIVE, bootstrap_inputs.MANIFEST,
                  *BUILD_INPUTS, *RUNTIME}:
         write(name)
+    backend_sources = bootstrap_backend_sources()
+    for name, source in backend_sources.items():
+        data = source.encode("utf-8")
+        write(name, data)
+        write("_build/seed-work/o/" + name, data)
     write("compiler/native_wire.ouro")
     write(evidence.NATIVE_ENTRY, b'import "../compiler/native_wire.ouro";\n')
     units = evidence.native_units(root, evidence.NATIVE_ENTRY)
@@ -54,10 +63,13 @@ def native_fixture(root: Path) -> dict:
                 "archive_sha256": evidence.sha256_file(root / bootstrap_inputs.ARCHIVE),
                 "manifest_sha256": evidence.sha256_file(root / bootstrap_inputs.MANIFEST)}
     work = root / "_build/seed-work"
+    backend_units = graph[BACKEND_ROOT]
+    backend = current_backend_scoped_aliases(bootstrap_backend_fixture(backend_units, scoped=True),
+                                             backend_units, backend_units, backend_sources).encode("utf-8")
     comparison = {}
-    for name in ("driver_u.c", "backend_u.c"):
-        ref = write("_build/seed-work/out/p1/" + name)
-        write("_build/seed-work/out/p2/" + name)
+    for name, data in (("driver_u.c", b"fixture\n"), ("backend_u.c", backend)):
+        ref = write("_build/seed-work/out/p1/" + name, data)
+        write("_build/seed-work/out/p2/" + name, data)
         comparison[name] = {"p1_sha256": ref["sha256"], "p2_sha256": ref["sha256"]}
     write("_build/seed-work/inputs.json", json.dumps(selected).encode())
     seed_report = {"kind": bootstrap.KIND, "pass": True, "key": evidence.hash_json(selected),
@@ -546,7 +558,7 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 evidence.native_json(path)
 
     def test_native_mode_rejects_partial_success_and_never_runs_c_stage_loop(self):
-        for option in ("--allow-partial", "--no-stage-loop", "--test-command=x"):
+        for option in ("--allow-partial", "--no-stage-loop", "--test-command=x", "--stage-loop-result=x"):
             with self.subTest(option=option), patch.object(evidence, "build_report") as legacy:
                 with self.assertRaises(SystemExit) as exit_info:
                     evidence.main(["--native-result", "missing.json", option])
@@ -562,6 +574,27 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
                 self.assertEqual(exit_info.exception.code, 2)
                 native.assert_not_called()
             self.assertEqual(json.loads(source.read_text(encoding="utf-8"))["kind"], evidence.NATIVE_RESULT_KIND)
+
+    def test_native_mode_preserves_the_literal_default_without_loading_build_config(self):
+        import ouro_build as build
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "observation.json").write_text("{}", encoding="utf-8")
+            report = {"kind": evidence.NATIVE_REPORT_KIND, "summary": {"status": "pass"}, "artifacts": []}
+            with (
+                patch.object(evidence, "ROOT", root),
+                patch.object(evidence, "build_native_report", return_value=(report, 0)),
+                patch.object(evidence, "run_command") as command,
+                patch.object(evidence, "print_summary"),
+                patch.object(build, "load_config") as config,
+                patch.dict(os.environ, {"OURO_BUILD_DIR": "other"}),
+            ):
+                argv = ["--native-result", "observation.json"]
+                self.assertEqual(evidence.main(argv), 0)
+                self.assertEqual(evidence.main([*argv, "--stage-loop-result", str(evidence.DEFAULT_STAGE_LOOP_RESULT)]), 0)
+            command.assert_not_called()
+            config.assert_not_called()
 
     def test_native_output_cannot_overwrite_native_kind_inputs_on_success_or_failure(self):
         payload = (json.dumps({"kind": evidence.NATIVE_REPORT_KIND}) + "\n").encode()
@@ -664,6 +697,92 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
     def test_defaults_follow_the_canonical_stage_loop_wrapper(self) -> None:
         self.assertEqual(evidence.DEFAULT_STAGE_LOOP_RESULT, Path("_build/stage_loop/result.json"))
         self.assertEqual(evidence.DEFAULT_STAGE_LOOP_COMMAND, "sh scripts/stage_loop.sh")
+
+    def test_main_reads_configured_stage_loop_result_without_falling_back(self) -> None:
+        import ouro_build as build
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default = evidence.DEFAULT_STAGE_LOOP_RESULT
+            alternate = Path("_build/alternate/stage_loop/result.json")
+            for path, stage in ((default, 2), (alternate, 3)):
+                evidence.write_json_atomic(root / path, {
+                    "pass": True, "fixpoint": True, "backend_eq": True, "frontend_eq": True,
+                    "stage_reports": [{"stage": stage, "frontend": {"pass": True}}],
+                })
+
+            def run(*args):
+                code = evidence.main(["--out", "evidence.json", *args])
+                report = json.loads((root / "evidence.json").read_text(encoding="utf-8"))
+                return code, report
+
+            with (
+                patch.object(evidence, "ROOT", root),
+                patch.object(build, "ROOT", root),
+                patch.object(evidence, "repo_metadata", return_value={}),
+                patch.object(evidence, "generated_changes", return_value={}),
+                patch.object(evidence, "print_summary"),
+                patch.object(evidence, "run_command", return_value={"label": "stage-loop", "status": "pass"}) as command,
+                patch.dict(os.environ, {"OURO_BUILD_DIR": alternate.parent.parent.as_posix()}),
+            ):
+                code, report = run()
+                self.assertEqual((code, report["summary"]["status"], report["stages"][0]["number"]), (0, "pass", 3))
+                self.assertEqual(report["artifacts"][0]["path"], alternate.as_posix())
+                command.assert_called_once()
+                self.assertEqual(command.call_args.args[1], ["sh", "scripts/stage_loop.sh"])
+
+                code, report = run("--stage-loop-result", str(default))
+                self.assertEqual((code, report["stages"][0]["number"]), (0, 2))
+                with patch.dict(os.environ, {"OURO_BUILD_DIR": ""}):
+                    code, report = run()
+                self.assertEqual((code, report["stages"][0]["number"]), (0, 2))
+
+                command.reset_mock()
+                code, report = run("--no-stage-loop", "--allow-partial")
+                self.assertEqual((code, report["summary"]["status"], report["stages"][0]["number"]), (0, "partial", 3))
+                command.assert_not_called()
+
+                (root / alternate).unlink()
+                code, report = run()
+                self.assertEqual((code, report["summary"]["status"]), (1, "fail"))
+                self.assertEqual(report["summary"]["missing_required_artifacts"], [alternate.as_posix()])
+
+    def test_main_hashes_selected_external_result_and_rejects_external_artifact(self) -> None:
+        import ouro_build as build
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, out = base / "repo", base / "alternate"
+            source = out / "stage_loop/generated_c_shards/stage2/backend.c"
+            source.parent.mkdir(parents=True)
+            source.write_text("generated shard", encoding="utf-8")
+            result = out / "stage_loop/result.json"
+            evidence.write_json_atomic(result, {
+                "pass": True, "fixpoint": True, "backend_eq": True, "frontend_eq": True,
+                "stage_reports": [{"stage": 2, "c_build": {
+                    "generated_c_shards": {"shards": [{"path": source.as_posix()}]},
+                }}],
+            })
+            with (
+                patch.object(evidence, "ROOT", root),
+                patch.object(build, "ROOT", root),
+                patch.object(evidence, "repo_metadata", return_value={}),
+                patch.object(evidence, "generated_changes", return_value={}),
+                patch.object(evidence, "print_summary"),
+                patch.object(evidence, "run_command", return_value={"label": "stage-loop", "status": "pass"}),
+                patch.dict(os.environ, {"OURO_BUILD_DIR": str(out)}),
+            ):
+                code = evidence.main(["--out", "evidence.json"])
+                report = json.loads((root / "evidence.json").read_text(encoding="utf-8"))
+                with patch.object(evidence, "sha256_dir") as hash_dir:
+                    invalid_result = evidence.main(["--out", "evidence.json", "--stage-loop-result", str(result.parent)])
+                self.assertEqual(invalid_result, 1)
+                hash_dir.assert_not_called()
+            self.assertEqual((code, report["summary"]["status"]), (1, "fail"))
+            self.assertEqual(report["summary"]["missing_required_artifacts"], ["<outside-repo>/backend.c"])
+            result_artifact = next(row for row in report["artifacts"] if row["group"] == "stage-loop-result")
+            self.assertEqual(result_artifact["path"], "<outside-repo>/result.json")
+            self.assertEqual(result_artifact["sha256"], evidence.sha256_file(result))
 
     def test_report_schema_has_required_top_level_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -803,6 +922,44 @@ class SelfhostBootstrapEvidenceTests(unittest.TestCase):
             self.assertEqual(record["status"], "pass")
             self.assertTrue(record["stdout_truncated"])
             self.assertLessEqual(len(record["stdout_excerpt"].encode("utf-8", errors="replace")), limit)
+
+    def test_excerpt_reads_only_selected_log_bytes(self) -> None:
+        class CountingLog(io.BytesIO):
+            bytes_read = 0
+
+            def read(self, size=-1):
+                if size < 0:
+                    raise AssertionError("log read requires a byte limit")
+                data = super().read(size)
+                self.bytes_read += len(data)
+                return data
+
+        log = b"A\xc3\xa9" + b"x" * 2042 + b"\xc3\xa9Z"
+        marker = "\n...<truncated>...\n"
+        path = Path("stdout.log")
+        for data, limit, text, truncated, bytes_read in (
+            (log, -1, "", True, 0),
+            (log, 0, "", True, 0),
+            (log, 1, "\n", True, 0),
+            (log, len(marker), marker, True, 0),
+            (log, len(marker) + 1, marker + "Z", True, 1),
+            (log, len(marker) + 4, "A\ufffd" + marker + "\ufffdZ", True, 4),
+            (log, len(marker) + 5, "A\ufffd" + marker + "\u00e9Z", True, 5),
+            (log, len(log), log.decode(), False, len(log)),
+            (b"", 0, "", False, 0),
+            (b"", 1, "", False, 0),
+        ):
+            with self.subTest(size=len(data), limit=limit):
+                stream = CountingLog(data)
+                with patch.object(Path, "open", return_value=stream) as opened:
+                    self.assertEqual(evidence.excerpt(path, limit), (text, truncated, len(data)))
+                opened.assert_called_once_with("rb")
+                self.assertEqual(stream.bytes_read, bytes_read)
+
+        for operation in ("seek", "read"):
+            with self.subTest(operation=operation), patch.object(Path, "open", return_value=CountingLog(log)), \
+                    patch.object(CountingLog, operation, side_effect=OSError("log unavailable")):
+                self.assertEqual(evidence.excerpt(path, 60), ("<unable to read log: OSError: log unavailable>", False, 0))
 
 
 def run() -> None:

@@ -134,6 +134,7 @@ typedef char ouro_cell_size_check[sizeof(ouro_v) % OURO_ALIGN == 0 &&
 /* Nullary constructors and small packed nats are immutable and structurally
    identical, so one static cell per (tag) or (value) serves every use. */
 #define OURO_NULLARY_CACHE 64
+#define OURO_UNARY_CHAIN_LIMIT 255
 #define OURO_NAT_CACHE 1024
 
 static char **ouro_blocks;
@@ -625,18 +626,22 @@ void ouro_gc_push_root(ouro_v **slot) { (void)slot; }
 void ouro_gc_pop_roots(unsigned long n) { (void)n; }
 unsigned long ouro_gc_root_count(void) { return 0; }
 
+static int ptr_in_block(const void *p, const char *block, unsigned long size)
+{
+	uintptr_t address = (uintptr_t)p;
+	uintptr_t base = (uintptr_t)block;
+	return block != 0 && address >= base && address - base < size;
+}
+
 static int ptr_in_blocks(const void *p, char **blocks, unsigned long *bsizes,
                          unsigned long nblocks)
 {
 	unsigned long i;
-	const char *cp = (const char *)p;
 	if (p == 0 || blocks == 0)
 		return 0;
-	for (i = 0; i < nblocks; i++) {
-		char *b = blocks[i];
-		if (b != 0 && cp >= b && cp < b + bsizes[i])
+	for (i = 0; i < nblocks; i++)
+		if (ptr_in_block(p, blocks[i], bsizes[i]))
 			return 1;
-	}
 	return 0;
 }
 
@@ -648,11 +653,19 @@ static int ptr_is_static(const void *p)
 
 static int ptr_is_current_perm(const void *p)
 {
-	if (ouro_perm_bank == 1)
-		return ptr_in_blocks(p, ouro_perm1_blocks, ouro_perm1_bsizes,
-		                     ouro_perm1_nblocks);
-	return ptr_in_blocks(p, ouro_perm_blocks, ouro_perm_bsizes,
-	                     ouro_perm_nblocks);
+	char **blocks = ouro_perm_bank == 1 ? ouro_perm1_blocks : ouro_perm_blocks;
+	unsigned long *sizes = ouro_perm_bank == 1 ? ouro_perm1_bsizes : ouro_perm_bsizes;
+	unsigned long nblocks = ouro_perm_bank == 1 ? ouro_perm1_nblocks : ouro_perm_nblocks;
+	if (nblocks > 1) {
+		/* Live banks are disjoint. A lexer step retains new phase cells
+		   and can share data in the latest permanent block. */
+		if (ptr_in_block(p, ouro_block, ouro_cap))
+			return 0;
+		nblocks--;
+		if (ptr_in_block(p, blocks[nblocks], sizes[nblocks]))
+			return 1;
+	}
+	return ptr_in_blocks(p, blocks, sizes, nblocks);
 }
 
 /* Bytes allocated in the phase bank after the current mark. A token step
@@ -1004,15 +1017,11 @@ static unsigned long cell_size(const ouro_v *v)
 	return size;
 }
 
-static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
+static ouro_v *clone_copy_value(ouro_v *v, clone_tab *tab, int skip_cur_perm)
 {
 	ouro_v *out;
 	void *seen;
 	int i;
-	if (v == 0)
-		return 0;
-	if (clone_share_val(v, skip_cur_perm))
-		return v;
 	seen = clone_tab_get(tab, v);
 	if (seen != 0)
 		return (ouro_v *)seen;
@@ -1042,8 +1051,9 @@ static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
 		    || share_settled(v->u.s)
 		    || (skip_cur_perm && ptr_is_current_perm(v->u.s)))
 			return out;
-		unsigned long n = v->tag == OURO_TAG_STR ? (unsigned long)strlen(v->u.s)
-		                                      : (unsigned long)v->n;
+		unsigned long n = (unsigned long)v->n;
+		if (v->tag == OURO_TAG_STR && n == 0)
+			n = (unsigned long)strlen(v->u.s);
 		char *copy = (char *)tab->allocate(n + 1UL);
 		if (n > 0)
 			memcpy(copy, v->u.s, (size_t)n);
@@ -1064,6 +1074,15 @@ static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
 	return out;
 }
 
+static ouro_v *clone_perm_rec(ouro_v *v, clone_tab *tab, int skip_cur_perm)
+{
+	if (v == 0)
+		return 0;
+	if (clone_share_val(v, skip_cur_perm))
+		return v;
+	return clone_copy_value(v, tab, skip_cur_perm);
+}
+
 static ouro_v *clone_mode(ouro_v *v, int skip_cur_perm, void *(*allocate)(unsigned long),
 	clone_scratch *scratch)
 {
@@ -1077,7 +1096,7 @@ static ouro_v *clone_mode(ouro_v *v, int skip_cur_perm, void *(*allocate)(unsign
 		clone_tab_init_scoped(&tab, scratch, allocate);
 	else if (!clone_tab_init(&tab, CLONE_CHUNK_SIZE, allocate))
 		ouro_oom("clone-tab", CLONE_CHUNK_SIZE);
-	out = clone_perm_rec(v, &tab, skip_cur_perm);
+	out = clone_copy_value(v, &tab, skip_cur_perm);
 	clone_tab_free(&tab);
 	return out;
 }
@@ -1247,6 +1266,38 @@ static ouro_v *nullary(int tag)
 	return v;
 }
 
+static ouro_v *cached_unary_chain(ouro_v *child)
+{
+	static ouro_v *chain;
+	uintptr_t offset;
+
+	if (child == 0)
+		return 0;
+	if (child == ouro_nullary[0]) {
+		if (chain == 0) {
+			ouro_v *cells = (ouro_v *)ouro_static_alloc(OURO_UNARY_CHAIN_LIMIT * sizeof(*chain));
+			int i;
+			for (i = 0; i < OURO_UNARY_CHAIN_LIMIT; i++) {
+				cells[i].tag = 1;
+				cells[i].n = 1;
+				cells[i].u.inl[0] = child;
+				cells[i].u.inl[1] = 0;
+				child = &cells[i];
+			}
+			chain = cells;
+		}
+		return chain;
+	}
+	if (chain == 0)
+		return 0;
+	/* Only an exact cell before the last one has a cached successor. */
+	offset = (uintptr_t)child - (uintptr_t)chain;
+	if (offset < (OURO_UNARY_CHAIN_LIMIT - 1) * sizeof(*chain) &&
+	    offset % sizeof(*chain) == 0)
+		return child + 1;
+	return 0;
+}
+
 ouro_v *ouro_ctor(int tag, int n, ouro_v **fields)
 {
 	ouro_v *v;
@@ -1257,18 +1308,26 @@ ouro_v *ouro_ctor(int tag, int n, ouro_v **fields)
 			return nullary(tag);
 		return ouro_new(tag, 0);
 	}
+	if (n == 1 && tag == 1) {
+		v = cached_unary_chain(fields[0]);
+		if (v != 0)
+			return v;
+	}
 	if (n <= OURO_INLINE_FIELDS) {
-		v = ouro_new(tag, n);
-		dst = v->u.inl;
-	} else {
-		v = (ouro_v *)ouro_alloc(sizeof(ouro_v) +
-		                         (unsigned long)n * sizeof(ouro_v *));
+		v = (ouro_v *)alloc_fast(sizeof(ouro_v));
 		v->tag = tag;
 		v->n = n;
-		v->u.inl[0] = 0;
-		v->u.inl[1] = 0;
-		dst = (ouro_v **)(v + 1);
+		v->u.inl[0] = fields[0];
+		v->u.inl[1] = n == 1 ? 0 : fields[1];
+		return v;
 	}
+	v = (ouro_v *)ouro_alloc(sizeof(ouro_v) +
+	                         (unsigned long)n * sizeof(ouro_v *));
+	v->tag = tag;
+	v->n = n;
+	v->u.inl[0] = 0;
+	v->u.inl[1] = 0;
+	dst = (ouro_v **)(v + 1);
 	for (i = 0; i < n; i++)
 		dst[i] = fields[i];
 	return v;
@@ -1317,6 +1376,15 @@ ouro_v *ouro_str(const char *s)
 	return str_with_length(s, s != 0 ? (int)strlen(s) : 0);
 }
 
+ouro_v *ouro_str_literal(const char *s, size_t len)
+{
+	if (len > (size_t)INT_MAX) {
+		fputs("ouro_rt: string literal exceeds INT_MAX bytes\n", stderr);
+		exit(1);
+	}
+	return str_with_length(s, (int)len);
+}
+
 ouro_v *ouro_str_copy_prefix(const char *s, unsigned long len)
 {
 	char *copy = (char *)ouro_alloc(len + 1UL);
@@ -1362,15 +1430,35 @@ ouro_v *ouro_bytes(const unsigned char *b, unsigned long len)
 	return v;
 }
 
+static ouro_v *alloc_packed(unsigned long len, unsigned char **bytes)
+{
+	ouro_v *v = ouro_new(OURO_TAG_BYTES, (int)len);
+	*bytes = (unsigned char *)ouro_alloc(len + 1UL);
+	(*bytes)[len] = 0;
+	v->u.s = (const char *)*bytes;
+	return v;
+}
+
 ouro_v *ouro_packed(const unsigned char *b, unsigned long len)
 {
 	unsigned char *copy;
-	ouro_v *v = ouro_new(OURO_TAG_BYTES, (int)len);
-	copy = (unsigned char *)ouro_alloc(len + 1UL);
+	ouro_v *v = alloc_packed(len, &copy);
 	if (len > 0 && b != 0)
 		memcpy(copy, b, (size_t)len);
-	copy[len] = 0;
-	v->u.s = (const char *)copy;
+	return v;
+}
+
+ouro_v *ouro_packed_concat(const char *left, unsigned long left_len,
+			   const char *right, unsigned long right_len)
+{
+	unsigned char *bytes;
+	ouro_v *v;
+	if (left == 0 || right == 0 || left_len > (unsigned long)INT_MAX ||
+	    right_len > (unsigned long)INT_MAX - left_len)
+		return 0;
+	v = alloc_packed(left_len + right_len, &bytes);
+	memcpy(bytes, left, (size_t)left_len);
+	memcpy(bytes + left_len, right, (size_t)right_len);
 	return v;
 }
 
@@ -2188,8 +2276,9 @@ uint32_t ouro_nat_low32(ouro_v *value)
 ouro_v *ouro_nat_decimal(ouro_v *value)
 {
 	int count, i;
-	unsigned long length = 0, capacity;
-	uint32_t *words;
+	unsigned long length = 0, capacity, scratch_count;
+	uint32_t local_words[3];
+	uint32_t *words = local_words;
 	char *text;
 	value = nat_pack(value);
 	count = nat_limb_count(value);
@@ -2197,7 +2286,9 @@ ouro_v *ouro_nat_decimal(ouro_v *value)
 		ouro_oom("Nat decimal", (unsigned long)count);
 	capacity = (unsigned long)count * 10UL + 2UL;
 	text = (char *)ouro_alloc(capacity);
-	words = (uint32_t *)ouro_alloc(((unsigned long)count + 1UL) * sizeof(uint32_t));
+	scratch_count = (unsigned long)count + 1UL;
+	if (scratch_count > sizeof local_words / sizeof local_words[0])
+		words = (uint32_t *)ouro_alloc(scratch_count * sizeof *words);
 	for (i = 0; i < count; i++)
 		words[i] = nat_limb(value, i);
 	do {
@@ -2217,7 +2308,7 @@ ouro_v *ouro_nat_decimal(ouro_v *value)
 		text[length - 1UL - (unsigned long)i] = byte;
 	}
 	text[length] = 0;
-	return ouro_str(text);
+	return str_with_length(text, (int)length);
 }
 
 static int nat_compare_packed(ouro_v *left, ouro_v *right)
@@ -2283,15 +2374,40 @@ static ouro_v *nat_cmp(ouro_v *n, ouro_v *m)
 	return nullary(order < 0 ? 0 : order == 0 ? 1 : 2);
 }
 
+static ouro_mem_nat_probe mem_nat_probe;
+
+ouro_mem_nat_probe ouro_set_mem_nat_probe(ouro_mem_nat_probe probe)
+{
+	ouro_mem_nat_probe previous = mem_nat_probe;
+	mem_nat_probe = probe;
+	return previous;
+}
+
 static ouro_v *mem_nat(ouro_v *x, ouro_v *xs)
 {
+	if (mem_nat_probe != 0) {
+		int present = mem_nat_probe(x, xs);
+		if (present >= 0)
+			return present ? b_true() : b_false();
+	}
 	for (;;) {
 		ouro_v *head = 0;
 		ouro_v *tail = 0;
-		int step = stream_step(&xs, &head, &tail);
-		if (step == 0)
-			return b_false();
-		if (step < 0 || tail == 0)
+		if (xs != 0 && xs->tag == 1 && xs->n == 2) {
+			head = OURO_F(xs, 0);
+			tail = OURO_F(xs, 1);
+		} else if (xs != 0 && xs->tag == OURO_TAG_BYTES &&
+		           x != 0 && x->tag == OURO_TAG_NAT && x->n >= 0) {
+			return xs->n > 0 && x->n <= UCHAR_MAX &&
+			       memchr(xs->u.s, x->n, (size_t)xs->n) != 0 ? b_true() : b_false();
+		} else {
+			int step = stream_step(&xs, &head, &tail);
+			if (step == 0)
+				return b_false();
+			if (step < 0)
+				match_failure();
+		}
+		if (tail == 0)
 			match_failure();
 		if (nat_eq(head, x))
 			return b_true();

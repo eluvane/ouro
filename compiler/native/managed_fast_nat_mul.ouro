@@ -1,6 +1,5 @@
--- Only authenticated U32 operands select a full U64 product.
 import "managed_fast_nat.ouro",
-  "managed_nat_mul_shapes.ouro",
+  "managed_nat_small_shapes.ouro",
   "managed_nat.ouro",
   "managed_closures.ouro",
   "managed_model.ouro",
@@ -10,19 +9,23 @@ import "managed_fast_nat.ouro",
   "../primitive_model.ouro",
   "../file_check_model.ouro";
 
-def managed_fast_nat_mul_bits (compiler : ManagedCompiler) (left : MirValue) (right : MirValue)
+private def managed_fast_nat_word_result (compiler : ManagedCompiler) (operation : MirBinary)
+    (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_binary MirU64 operation left right state)
+      (fun (computed : ManagedResult) => match computed with | ManagedResultOf bits after =>
+        managed_nat_from_word compiler PrimitiveWordU64 bits after end);
+
+private def managed_fast_nat_mul_bits (compiler : ManagedCompiler) (left : MirValue) (right : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind ManagedResult ManagedResult (managed_convert MirU64 MirZeroExtend left state)
       (fun (first : ManagedResult) => match first with | ManagedResultOf a after_left =>
         lower_bind ManagedResult ManagedResult (managed_convert MirU64 MirZeroExtend right after_left)
           (fun (second : ManagedResult) => match second with | ManagedResultOf b after_right =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU64 MirMul a b after_right)
-              (fun (product : ManagedResult) => match product with | ManagedResultOf bits after =>
-                managed_nat_from_word compiler PrimitiveWordU64 bits after end) end) end);
+            managed_fast_nat_word_result compiler MirMul a b after_right end) end);
 
--- Lower the original closed fixpoint directly, so recursive calls retain its
+-- Lower the original body directly, so recursive calls retain its
 -- ordinary self closure rather than redispatching to the guarded global.
-def managed_fast_nat_mul_fallback (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
+private def managed_fast_nat_small_fallback (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind ManagedResult ManagedResult (step ([] : List (Maybe MirValue)) body state)
       (fun (original : ManagedResult) => match original with | ManagedResultOf closure next =>
@@ -30,36 +33,63 @@ def managed_fast_nat_mul_fallback (compiler : ManagedCompiler) (step : ManagedSt
           (fun (partial : ManagedResult) => match partial with | ManagedResultOf applied after =>
             managed_call compiler applied right after end) end);
 
-def managed_fast_nat_mul_choose (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
-    (fits : MirValue) (left_bits : MirValue) (right_bits : MirValue)
-    (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+private def managed_fast_nat_small_choose (fits : MirValue)
+    (fast : ManagedState -> Either NativeLowerError ManagedResult)
+    (ordinary : ManagedState -> Either NativeLowerError ManagedResult) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair cell next =>
         lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow next))
           (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt yes no finish flow =>
-            lower_bind ManagedResult ManagedResult (managed_fast_nat_mul_bits compiler left_bits right_bits
-              (managed_switch_block(yes, MirBranch fits yes no, managed_with_flow next flow)))
-              (fun (product : ManagedResult) => match product with | ManagedResultOf value after =>
-                lower_map ManagedResult ManagedResult (fun (ordinary : ManagedResult) => match ordinary with
+            lower_bind ManagedResult ManagedResult (fast (managed_switch_block(yes, MirBranch fits yes no, managed_with_flow next flow)))
+              (fun (computed : ManagedResult) => match computed with | ManagedResultOf value after =>
+                lower_map ManagedResult ManagedResult (fun (original : ManagedResult) => match original with
                   | ManagedResultOf fallback after_fallback => ManagedResultOf (MirUse cell)
                       (managed_switch_block(finish, MirJump finish, managed_emit(MirMove cell fallback, after_fallback))) end)
-                  (managed_fast_nat_mul_fallback compiler step body left right
-                    (managed_switch_block(no, MirJump finish, managed_emit(MirMove cell value, after)))) end) end) end);
+                  (ordinary (managed_switch_block(no, MirJump finish, managed_emit(MirMove cell value, after)))) end) end) end);
 
-def managed_fast_nat_mul_result (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
+-- Positive divisors take at most n subtractions. The checked loop has n + 1 fuel.
+private def managed_fast_nat_small_guard (operation : ManagedNatSmallOperation) (left_fits : MirValue)
+    (right_fits : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let both : Either NativeLowerError ManagedResult := managed_binary MirU8 MirAnd left_fits right_fits state in
+    if let ManagedNatSmallMultiply := (operation : ManagedNatSmallOperation) then both
+    else lower_bind ManagedResult ManagedResult both
+        (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits next =>
+          lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual right (managed_bits MirU64 0) next)
+            (fun (compared : ManagedResult) => match compared with | ManagedResultOf nonzero after =>
+              managed_binary MirU8 MirAnd fits nonzero after end) end);
+
+private def managed_fast_nat_small_result (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
+    (operation : ManagedNatSmallOperation)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordU32 left state)
+    let word : PrimitiveWord := if let ManagedNatSmallMultiply := (operation : ManagedNatSmallOperation)
+      then PrimitiveWordU32 else PrimitiveWordU64 in
+    let calculate : ManagedNatBinaryStep := match operation with
+      | ManagedNatSmallMultiply => managed_fast_nat_mul_bits compiler
+      | ManagedNatSmallDivide => managed_fast_nat_word_result compiler MirDiv
+      | ManagedNatSmallRemainder => managed_fast_nat_word_result compiler MirRem end in
+    lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler word left state)
       (fun (first : ManagedNatWordResult) => match first with | ManagedNatWordOf left_fits left_bits after_left =>
-        lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordU32 right after_left)
+        lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler word right after_left)
           (fun (second : ManagedNatWordResult) => match second with | ManagedNatWordOf right_fits right_bits after_right =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd left_fits right_fits after_right)
+            lower_bind ManagedResult ManagedResult (managed_fast_nat_small_guard operation left_fits right_fits right_bits after_right)
               (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits after =>
-                managed_fast_nat_mul_choose compiler step body fits left_bits right_bits left right after end) end) end);
+                managed_fast_nat_small_choose fits (calculate left_bits right_bits)
+                  (managed_fast_nat_small_fallback compiler step body left right) after end) end) end);
 
 def managed_fast_nat_mul_global (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (id : Nat)
     (annotation : CoreTerm) (body : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind Bool ManagedResult (managed_nat_mul_recognize compiler fuel id annotation body)
-      (fun (selected : Bool) => match selected with
-        | False => step ([] : List (Maybe MirValue)) body state
-        | True => managed_fast_nat_binary_value compiler (managed_fast_nat_mul_result compiler step body)
-            2 ([] : List MirValue) state end);
+    let ordinary : Unit -> Either NativeLowerError ManagedResult := fun (_ : Unit) =>
+      step ([] : List (Maybe MirValue)) body state in
+    lower_bind (Maybe ManagedNatSmallOperation) ManagedResult (managed_small_nat_recognize compiler fuel id annotation body)
+      (fun (operation : Maybe ManagedNatSmallOperation) => match operation with
+        | Nothing => ordinary MkUnit
+        | Just selected =>
+          let optimized : Either NativeLowerError ManagedResult := managed_fast_nat_binary_value compiler
+            (managed_fast_nat_small_result compiler step body selected) 2 ([] : List MirValue) state in
+          if let ManagedNatSmallMultiply := (selected : ManagedNatSmallOperation) then optimized
+          else match optimized with
+            | Left error => if let LowerResourceExhausted := (error : NativeLowerError) then
+                ordinary MkUnit else Left NativeLowerError ManagedResult error
+            | Right result => Right NativeLowerError ManagedResult result end
+          end);

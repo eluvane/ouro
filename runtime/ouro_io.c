@@ -20,6 +20,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
 #ifdef _WIN32
 #include <io.h>
 #include <process.h>
@@ -281,9 +285,29 @@ static int write_value_bytes(FILE *f, ouro_v *v)
 	return wrote == (size_t)len ? 0 : -1;
 }
 
-/* List Nat (cons cells, packed chunks, or concat nodes) into one buffer.
-   String is a byte string, so a code list round-trips through this. */
-static char *codes_to_cstr(ouro_v *xs, unsigned long *len_out)
+static int grow_code_buffer(char **buf, unsigned long *cap, unsigned long need)
+{
+	unsigned long next = *cap;
+	char *grown;
+	while (next < need) {
+		if (next > ULONG_MAX / 2UL) {
+			next = need;
+			break;
+		}
+		next *= 2UL;
+	}
+	if ((unsigned long)(size_t)next != next)
+		return 0;
+	grown = (char *)realloc(*buf, (size_t)next);
+	if (grown == 0)
+		return 0;
+	*buf = grown;
+	*cap = next;
+	return 1;
+}
+
+/* Checked strings use the stored byte length of each chunk. */
+static char *flatten_codes(ouro_v *xs, unsigned long *len_out, int checked_string)
 {
 	unsigned long cap = 128;
 	unsigned long n = 0;
@@ -295,10 +319,15 @@ static char *codes_to_cstr(ouro_v *xs, unsigned long *len_out)
 	if (buf == 0)
 		return 0;
 	for (;;) {
+		if (checked_string && (xs == 0 ||
+		    ((xs->tag == OURO_TAG_BYTES || xs->tag == OURO_TAG_STR) &&
+		     (xs->n < 0 || xs->u.s == 0))))
+			goto fail;
 		if (xs == 0 || (xs->tag == 0 && xs->n == 0) ||
-		    (xs->tag == OURO_TAG_NAT && xs->n == 0) ||
+		    (!checked_string && xs->tag == OURO_TAG_NAT && xs->n == 0) ||
 		    (xs->tag == OURO_TAG_BYTES && xs->n == 0) ||
-		    (xs->tag == OURO_TAG_STR && (xs->u.s == 0 || xs->u.s[0] == 0))) {
+		    (xs->tag == OURO_TAG_STR && (checked_string ? xs->n == 0 :
+		     (xs->u.s == 0 || xs->u.s[0] == 0)))) {
 			if (sp == 0)
 				break;
 			xs = stack[--sp];
@@ -323,17 +352,14 @@ static char *codes_to_cstr(ouro_v *xs, unsigned long *len_out)
 			continue;
 		}
 		if (xs->tag == OURO_TAG_BYTES || xs->tag == OURO_TAG_STR) {
-			unsigned long k = xs->tag == OURO_TAG_BYTES ?
-						  (unsigned long)xs->n :
-						  (unsigned long)strlen(xs->u.s);
-			while (n + k + 1UL > cap) {
-				char *grown;
-				cap *= 2;
-				grown = (char *)realloc(buf, cap);
-				if (grown == 0)
-					goto fail;
-				buf = grown;
-			}
+			unsigned long k;
+			if (xs->u.s == 0 || (xs->tag == OURO_TAG_BYTES && xs->n < 0))
+				goto fail;
+			k = checked_string || xs->tag == OURO_TAG_BYTES ? (unsigned long)xs->n :
+				(unsigned long)strlen(xs->u.s);
+			if (k > ULONG_MAX - n - 1UL ||
+			    (n + k + 1UL > cap && !grow_code_buffer(&buf, &cap, n + k + 1UL)))
+				goto fail;
 			memcpy(buf + n, xs->u.s, (size_t)k);
 			n += k;
 			if (sp == 0)
@@ -342,18 +368,21 @@ static char *codes_to_cstr(ouro_v *xs, unsigned long *len_out)
 			continue;
 		}
 		if (xs->tag == 1 && xs->n == 2) {
-			if (n + 2UL > cap) {
-				char *grown;
-				cap *= 2;
-				grown = (char *)realloc(buf, cap);
-				if (grown == 0)
+			uint64_t code;
+			if (checked_string) {
+				if (!ouro_nat_to_u64(OURO_F(xs, 0), &code) || code > UINT8_MAX)
 					goto fail;
-				buf = grown;
+			} else {
+				code = ouro_nat_low32(OURO_F(xs, 0));
 			}
-			buf[n++] = (char)(ouro_nat_low32(OURO_F(xs, 0)) & 0xFFU);
+			if (n > ULONG_MAX - 2UL || (n + 2UL > cap && !grow_code_buffer(&buf, &cap, n + 2UL)))
+				goto fail;
+			((unsigned char *)buf)[n++] = (unsigned char)code;
 			xs = OURO_F(xs, 1);
 			continue;
 		}
+		if (checked_string)
+			goto fail;
 		break;
 	}
 	buf[n] = 0;
@@ -368,6 +397,11 @@ fail:
 		free(stack);
 	free(buf);
 	return 0;
+}
+
+static char *codes_to_cstr(ouro_v *xs, unsigned long *len_out)
+{
+	return flatten_codes(xs, len_out, 0);
 }
 
 static ouro_v *list_cons_str(const char *s, ouro_v *tail)
@@ -473,6 +507,52 @@ static ouro_v *f_u8_sub(ouro_env *env, ouro_v *left)
 {
 	(void)env;
 	return ouro_clos(f_u8_sub_right, ouro_cons(left, 0));
+}
+
+static uint32_t word32_value(ouro_v *value)
+{
+	uint64_t bits;
+	if (value == 0 ||
+	    (value->tag != OURO_TAG_NAT && value->tag != OURO_TAG_BIG_NAT) ||
+	    !ouro_nat_to_u64(value, &bits) || bits > UINT32_MAX) {
+		fputs("ouro run: invalid U32 runtime value\n", stderr);
+		exit(70);
+	}
+	return (uint32_t)bits;
+}
+
+static ouro_v *f_u32_to_nat(ouro_env *env, ouro_v *value)
+{
+	(void)env;
+	(void)word32_value(value);
+	/* U32 and Nat share the packed representation in the C host. */
+	return value;
+}
+
+static ouro_v *f_u32_add_right(ouro_env *env, ouro_v *right)
+{
+	uint32_t first = word32_value(env->v);
+	uint32_t second = word32_value(right);
+	return ouro_nat_u64((uint32_t)(first + second));
+}
+
+static ouro_v *f_u32_sub_right(ouro_env *env, ouro_v *right)
+{
+	uint32_t first = word32_value(env->v);
+	uint32_t second = word32_value(right);
+	return ouro_nat_u64((uint32_t)(first - second));
+}
+
+static ouro_v *f_u32_add(ouro_env *env, ouro_v *left)
+{
+	(void)env;
+	return ouro_clos(f_u32_add_right, ouro_cons(left, 0));
+}
+
+static ouro_v *f_u32_sub(ouro_env *env, ouro_v *left)
+{
+	(void)env;
+	return ouro_clos(f_u32_sub_right, ouro_cons(left, 0));
 }
 
 static ouro_v *runtime_loop_run(ouro_env *env, ouro_v *unit)
@@ -1138,15 +1218,14 @@ static const char *flat_string_bytes(ouro_v *value)
 	return 0;
 }
 
-static const char *string_input_bytes(ouro_v *value, unsigned long *len, char **owned)
+static const char *checked_string_input_bytes(ouro_v *value, unsigned long *len, char **owned)
 {
 	const char *bytes = flat_string_bytes(value);
 	if (bytes != 0) {
-		*len = value->tag == OURO_TAG_BYTES ? (unsigned long)value->n :
-			(unsigned long)strlen(bytes);
+		*len = (unsigned long)value->n;
 		return bytes;
 	}
-	*owned = codes_to_cstr(value, len);
+	*owned = flatten_codes(value, len, 1);
 	return *owned;
 }
 
@@ -1166,30 +1245,15 @@ static ouro_v *str_concat(ouro_env *env, ouro_v *b)
 	unsigned long bn = 0;
 	char *owned_a = 0;
 	char *owned_b = 0;
-	const char *as = string_input_bytes(env->v, &an, &owned_a);
-	const char *bs = string_input_bytes(b, &bn, &owned_b);
-	char *out;
-	ouro_v *r;
-	if (as == 0 || bs == 0 || an > (unsigned long)INT_MAX ||
-	    bn > (unsigned long)INT_MAX - an) {
-		free(owned_a);
-		free(owned_b);
+	const char *as = checked_string_input_bytes(env->v, &an, &owned_a);
+	const char *bs = checked_string_input_bytes(b, &bn, &owned_b);
+	ouro_v *r = ouro_packed_concat(as, an, bs, bn);
+	free(owned_a);
+	free(owned_b);
+	if (r == 0) {
 		fputs("ouro run: string concatenation exceeds host capacity\n", stderr);
 		exit(70);
 	}
-	out = (char *)malloc(an + bn + 1UL);
-	if (out == 0) {
-		free(owned_a);
-		free(owned_b);
-		fputs("ouro run: string concatenation allocation failed\n", stderr);
-		exit(70);
-	}
-	memcpy(out, as, an);
-	memcpy(out + an, bs, bn);
-	r = ouro_packed((const unsigned char *)out, an + bn);
-	free(out);
-	free(owned_a);
-	free(owned_b);
 	return r;
 }
 
@@ -1201,41 +1265,28 @@ static ouro_v *f_str_concat(ouro_env *env, ouro_v *a)
 
 static ouro_v *f_str_length(ouro_env *env, ouro_v *s)
 {
-	char *p;
+	unsigned long length = 0;
+	char *owned = 0;
+	const char *bytes = checked_string_input_bytes(s, &length, &owned);
 	(void)env;
-	if (s != 0 && s->tag == OURO_TAG_STR && s->u.s != 0 && s->n >= 0)
-		return ouro_nat((unsigned long)s->n);
-	if (s != 0 && s->tag == OURO_TAG_BYTES && s->u.s != 0 && s->n >= 0)
-		return ouro_nat((unsigned long)s->n);
-	p = cstr_of(s);
-	if (p == 0)
+	if (bytes == 0)
 		return ouro_nat(0);
-	{
-		unsigned long n = (unsigned long)strlen(p);
-		free(p);
-		return ouro_nat(n);
-	}
+	if (owned != 0)
+		free(owned);
+	return ouro_nat(length);
 }
 
 static ouro_v *str_byte_at_run(ouro_env *env, ouro_v *index_v)
 {
-	ouro_v *value_v = env->v;
 	unsigned long index = nat_u(index_v);
+	unsigned long length = 0;
 	unsigned long value = 0UL;
-	char *s;
-	if (value_v != 0 &&
-	    (value_v->tag == OURO_TAG_STR || value_v->tag == OURO_TAG_BYTES) &&
-	    value_v->u.s != 0 && value_v->n >= 0) {
-		if (index < (unsigned long)value_v->n)
-			value = (unsigned long)(unsigned char)value_v->u.s[index];
-		return ouro_nat(value);
-	}
-	/* Ouro concatenation/list strings are flattened only for this fallback.
-	   parse_json compacts its input once, so its hot cursor stays above. */
-	s = cstr_of(value_v);
-	if (s != 0 && index < (unsigned long)strlen(s))
-		value = (unsigned long)(unsigned char)s[index];
-	free(s);
+	char *owned = 0;
+	const char *bytes = checked_string_input_bytes(env->v, &length, &owned);
+	if (bytes != 0 && index < length)
+		value = (unsigned char)bytes[index];
+	if (owned != 0)
+		free(owned);
 	return ouro_nat(value);
 }
 
@@ -1243,6 +1294,61 @@ static ouro_v *f_str_byte_at(ouro_env *env, ouro_v *s)
 {
 	(void)env;
 	return ouro_clos(str_byte_at_run, ouro_cons(s, 0));
+}
+
+static ouro_v *str_sum_u32_le_run(ouro_env *env, ouro_v *count_v)
+{
+	ouro_v *source = ouro_get(env, 1);
+	const unsigned char *bytes;
+	char *owned = 0;
+	unsigned long length = 0;
+	uint64_t start;
+	uint64_t count;
+	uint32_t sum = 0;
+
+	if (!ouro_nat_to_u64(ouro_get(env, 0), &start) ||
+	    !ouro_nat_to_u64(count_v, &count) || (count != 0 && start % 4U != 0))
+		return v_nothing();
+	bytes = (const unsigned char *)checked_string_input_bytes(source, &length, &owned);
+	if (bytes == 0 || start > length || count > (length - start) / 4U) {
+		free(owned);
+		return v_nothing();
+	}
+	bytes += (size_t)start;
+#ifdef __SSE2__
+	if (count >= 4U) {
+		__m128i lanes = _mm_setzero_si128();
+		do {
+			__m128i words;
+			/* A packed suffix can start at an unaligned address. */
+			memcpy(&words, bytes, sizeof words);
+			lanes = _mm_add_epi32(lanes, words);
+			bytes += sizeof words;
+			count -= 4U;
+		} while (count >= 4U);
+		lanes = _mm_add_epi32(lanes, _mm_srli_si128(lanes, 8));
+		lanes = _mm_add_epi32(lanes, _mm_srli_si128(lanes, 4));
+		sum = (uint32_t)_mm_cvtsi128_si32(lanes);
+	}
+#endif
+	for (; count != 0; count--, bytes += 4U) {
+		uint32_t word = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+				((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+		sum += word;
+	}
+	free(owned);
+	return v_just(ouro_nat_u64(sum));
+}
+
+static ouro_v *f_str_sum_u32_le_start(ouro_env *env, ouro_v *start)
+{
+	return ouro_clos(str_sum_u32_le_run, ouro_cons(start, env));
+}
+
+static ouro_v *f_str_sum_u32_le(ouro_env *env, ouro_v *source)
+{
+	(void)env;
+	return ouro_clos(f_str_sum_u32_le_start, ouro_cons(source, 0));
 }
 
 /* JSON strings are the one potentially huge recursive leaf in the Ouro
@@ -1331,22 +1437,17 @@ static ouro_v *f_json_string_parse(ouro_env *env, ouro_v *s)
 
 static ouro_v *f_str_eq_b(ouro_env *env, ouro_v *b)
 {
-	ouro_v *a = env->v;
 	unsigned long an = 0;
 	unsigned long bn = 0;
-	char *as;
-	char *bs;
-	int eq;
-	if (a != 0 && b != 0 && a->u.s != 0 && b->u.s != 0 &&
-	    (a->tag == OURO_TAG_STR || a->tag == OURO_TAG_BYTES) &&
-	    (b->tag == OURO_TAG_STR || b->tag == OURO_TAG_BYTES) &&
-	    a->n >= 0 && b->n >= 0)
-		return v_bool(a->n == b->n && memcmp(a->u.s, b->u.s, (size_t)a->n) == 0);
-	as = codes_to_cstr(a, &an);
-	bs = codes_to_cstr(b, &bn);
-	eq = as != 0 && bs != 0 && an == bn && memcmp(as, bs, (size_t)an) == 0;
-	free(as);
-	free(bs);
+	char *owned_a = 0;
+	char *owned_b = 0;
+	const char *as = checked_string_input_bytes(env->v, &an, &owned_a);
+	const char *bs = checked_string_input_bytes(b, &bn, &owned_b);
+	int eq = as != 0 && bs != 0 && an == bn && memcmp(as, bs, (size_t)an) == 0;
+	if (owned_a != 0)
+		free(owned_a);
+	if (owned_b != 0)
+		free(owned_b);
 	return v_bool(eq);
 }
 
@@ -1401,8 +1502,8 @@ static ouro_v *str_contains_run(ouro_env *env, ouro_v *pat_v)
 	unsigned long width = 0;
 	char *owned_s = 0;
 	char *owned_pat = 0;
-	const char *s = string_input_bytes(env->v, &size, &owned_s);
-	const char *pat = string_input_bytes(pat_v, &width, &owned_pat);
+	const char *s = checked_string_input_bytes(env->v, &size, &owned_s);
+	const char *pat = checked_string_input_bytes(pat_v, &width, &owned_pat);
 	int ok = 0;
 	if (s == 0 || pat == 0) {
 		free(owned_s);
@@ -1579,14 +1680,23 @@ static ouro_v *f_str_replace(ouro_env *env, ouro_v *s)
 
 static ouro_v *str_le_run(ouro_env *env, ouro_v *b_v)
 {
+	unsigned long an = 0;
+	unsigned long bn = 0;
 	char *owned_a = 0;
 	char *owned_b = 0;
-	const char *a = string_input_cstr(env->v, &owned_a);
-	const char *b = string_input_cstr(b_v, &owned_b);
-	int ok = a != 0 && b != 0 && strcmp(a, b) <= 0;
-	free(owned_a);
-	free(owned_b);
-	return v_bool(ok);
+	const char *a = checked_string_input_bytes(env->v, &an, &owned_a);
+	const char *b = checked_string_input_bytes(b_v, &bn, &owned_b);
+	int ordered = 0;
+	if (a != 0 && b != 0) {
+		size_t prefix = (size_t)(an < bn ? an : bn);
+		int order = memcmp(a, b, prefix);
+		ordered = order < 0 || (order == 0 && an <= bn);
+	}
+	if (owned_a != 0)
+		free(owned_a);
+	if (owned_b != 0)
+		free(owned_b);
+	return v_bool(ordered);
 }
 
 static ouro_v *f_str_le(ouro_env *env, ouro_v *a)
@@ -1631,19 +1741,9 @@ static ouro_v *str_slice_run(ouro_env *env, ouro_v *len_v)
 	unsigned long have = 0;
 	unsigned long start = nat_u(ouro_get(env, 0));
 	unsigned long want = nat_u(len_v);
-	const char *data;
 	char *owned = 0;
+	const char *data = checked_string_input_bytes(source, &have, &owned);
 	ouro_v *r;
-	if (source != 0 && (source->tag == OURO_TAG_STR || source->tag == OURO_TAG_BYTES) &&
-	    source->u.s != 0 && source->n >= 0) {
-		data = source->u.s;
-		have = (unsigned long)source->n;
-		if (source->tag == OURO_TAG_BYTES && start < have && want >= have - start)
-			return ouro_packed_suffix(source, start);
-	} else {
-		owned = codes_to_cstr(source, &have);
-		data = owned;
-	}
 	if (data == 0) {
 		fputs("ouro run: string slice allocation failed\n", stderr);
 		exit(70);
@@ -1652,6 +1752,8 @@ static ouro_v *str_slice_run(ouro_env *env, ouro_v *len_v)
 		free(owned);
 		return owned_str("");
 	}
+	if (source->tag == OURO_TAG_BYTES && want >= have - start)
+		return ouro_packed_suffix(source, start);
 	if (want > have - start)
 		want = have - start;
 	r = ouro_packed((const unsigned char *)data + start, want);
@@ -1678,24 +1780,20 @@ static ouro_v *f_str_of_nat(ouro_env *env, ouro_v *n)
 
 static ouro_v *f_str_to_codes(ouro_env *env, ouro_v *s)
 {
+	unsigned long length = 0;
+	char *owned = 0;
+	const char *bytes = checked_string_input_bytes(s, &length, &owned);
 	ouro_v *r;
-	const char *bytes = flat_string_bytes(s);
 	(void)env;
-	if (bytes != 0) {
-		/* The packed representation already supports List Nat operations. */
-		if (s->tag == OURO_TAG_BYTES)
-			return s;
-		return ouro_packed((const unsigned char *)bytes, (unsigned long)s->n);
-	}
-	{
-		unsigned long len = 0;
-		char *p = codes_to_cstr(s, &len);
-		if (p == 0)
-			return ouro_ctor(0, 0, 0);
-		r = ouro_packed((const unsigned char *)p, len);
-		free(p);
-		return r;
-	}
+	if (bytes == 0)
+		return ouro_ctor(0, 0, 0);
+	/* The packed representation already supports List Nat operations. */
+	if (s->tag == OURO_TAG_BYTES)
+		return s;
+	r = ouro_packed((const unsigned char *)bytes, length);
+	if (owned != 0)
+		free(owned);
+	return r;
 }
 
 static ouro_v *f_str_of_codes(ouro_env *env, ouro_v *xs)
@@ -2815,6 +2913,17 @@ static int bounded_read_file(const char *path, uint64_t cap,
 	return 0;
 }
 
+static const char *bounded_input_bytes(ouro_v *value, unsigned long *len, char **owned)
+{
+	const char *bytes = flat_string_bytes(value);
+	if (bytes != 0) {
+		*len = (unsigned long)value->n;
+		return bytes;
+	}
+	*owned = codes_to_cstr(value, len);
+	return *owned;
+}
+
 static ouro_v *proc_bounded_run_at(ouro_env *env, ouro_v *unit, ouro_v *directory_v)
 {
 	ouro_v *request;
@@ -2897,10 +3006,10 @@ static ouro_v *proc_bounded_run_at(ouro_env *env, ouro_v *unit, ouro_v *director
 	if (!bounded_nat_u64(err_cap_v, &err_cap) ||
 	    err_cap >= 0xFFFFFFFFFFFFFFD1ULL)
 		return bounded_empty(4, 5);
-	stdin_bytes = string_input_bytes(stdin_v, &stdin_len, &owned_stdin);
+	stdin_bytes = bounded_input_bytes(stdin_v, &stdin_len, &owned_stdin);
 	if (stdin_bytes == 0)
 		return bounded_empty(1, 14);
-	cmd_bytes = string_input_bytes(command_v, &cmd_len, &owned_cmd);
+	cmd_bytes = bounded_input_bytes(command_v, &cmd_len, &owned_cmd);
 	if (cmd_bytes == 0) {
 		free(owned_stdin);
 		return bounded_empty(1, 14);
@@ -2929,7 +3038,7 @@ static ouro_v *proc_bounded_run_at(ouro_env *env, ouro_v *unit, ouro_v *director
 		char *owned_text = 0;
 		unsigned long text_len = 0;
 		int ok;
-		text = string_input_bytes(arg, &text_len, &owned_text);
+		text = bounded_input_bytes(arg, &text_len, &owned_text);
 		if (text == 0) {
 			reply = bounded_empty(1, 14);
 			goto cleanup;
@@ -2957,7 +3066,7 @@ static ouro_v *proc_bounded_run_at(ouro_env *env, ouro_v *unit, ouro_v *director
 		const char *directory_bytes;
 		size_t units;
 		int drive;
-		directory_bytes = string_input_bytes(directory_v, &directory_len, &owned_directory);
+		directory_bytes = bounded_input_bytes(directory_v, &directory_len, &owned_directory);
 		if (directory_bytes == 0) {
 			reply = bounded_empty(1, 14);
 			goto cleanup;
@@ -3435,10 +3544,17 @@ static ouro_v *io_prim_new(const char *name)
 		return ouro_clos(f_u8_from_nat, 0);
 	if (strcmp(name, "ouro.u32.from_nat.checked") == 0)
 		return ouro_clos(f_u32_from_nat, 0);
-	if (strcmp(name, "ouro.u64.from_nat.checked") == 0)
+	if (strcmp(name, "ouro.u64.from_nat.checked") == 0 ||
+	    strcmp(name, "ouro.usize.from_nat.checked") == 0)
 		return ouro_clos(f_u64_from_nat, 0);
+	if (strcmp(name, "ouro.u32.to_nat.bits") == 0)
+		return ouro_clos(f_u32_to_nat, 0);
 	if (strcmp(name, "ouro.u8.sub.wrap") == 0)
 		return ouro_clos(f_u8_sub, 0);
+	if (strcmp(name, "ouro.u32.add.wrap") == 0)
+		return ouro_clos(f_u32_add, 0);
+	if (strcmp(name, "ouro.u32.sub.wrap") == 0)
+		return ouro_clos(f_u32_sub, 0);
 	if (strcmp(name, "io_pure") == 0)
 		return ouro_clos(f_io_pure, 0);
 	if (strcmp(name, "io_bind") == 0)
@@ -3481,6 +3597,8 @@ static ouro_v *io_prim_new(const char *name)
 		return ouro_clos(f_str_length, 0);
 	if (strcmp(name, "prim_string_byte_at") == 0)
 		return ouro_clos(f_str_byte_at, 0);
+	if (strcmp(name, "ouro.string.sum_u32_le") == 0)
+		return ouro_clos(f_str_sum_u32_le, 0);
 	if (strcmp(name, "prim_json_string_parse") == 0)
 		return ouro_clos(f_json_string_parse, 0);
 	if (strcmp(name, "prim_string_eq") == 0)

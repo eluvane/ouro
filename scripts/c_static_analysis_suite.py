@@ -190,6 +190,27 @@ def source_cflags(source: Path) -> tuple[str, ...]:
     return ()
 
 
+def analyze_redundant_work(source: Path, root: Path = ROOT, *,
+                           timeout_seconds: float = 20.0,
+                           max_output_bytes: int = 1024 * 1024,
+                           memory_mib: int = 768) -> dict[str, object]:
+    """Run advisory frontend redundancy checks without invoking the strict suite."""
+    from c_redundant_work import analyze_source
+
+    source = source if source.is_absolute() else root / source
+    gcc = find_tool(os.environ.get("OURO_GCC", ""), "gcc")
+    flags = [flag for flag in COMMON_FLAGS if flag != "-Werror"]
+    try:
+        relative = source.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        relative = None
+    if relative is not None:
+        flags.extend(source_cflags(ROOT / relative))
+    return analyze_source(source, root, gcc=gcc, flags=flags,
+                          timeout_seconds=timeout_seconds, max_output_bytes=max_output_bytes,
+                          memory_mib=memory_mib)
+
+
 def gcc_command(gcc: str, source: Path, obj: Path) -> list[str]:
     obj.parent.mkdir(parents=True, exist_ok=True)
     return [

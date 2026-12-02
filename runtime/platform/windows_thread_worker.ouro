@@ -1,0 +1,100 @@
+import "windows_process_base.ouro";
+
+private intrinsic parallel_thread_u32_add : U32 -> U32 -> U32 := "ouro.u32.add.wrap";
+private intrinsic parallel_thread_start_u32 : RawPtr U8 -> RawPtr U32 -> Runtime (RawPtr U8) :=
+    "ouro.parallel.u32.start";
+
+private extern raw_parallel_u32_create_thread : RawPtr U8 -> USize -> RawPtr U8 ->
+    RawPtr U8 -> U32 -> RawPtr U32 -> Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "kernel32.dll" "CreateThread" "nogc";
+
+private extern parallel_thread_create_event : RawPtr U8 -> U32 -> U32 -> RawPtr U8 -> Runtime (RawPtr U8) :=
+    "windows-x86_64" "win64" "kernel32.dll" "CreateEventW" "nogc";
+
+extern parallel_thread_set_event : RawPtr U8 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "SetEvent" "nogc";
+
+extern parallel_thread_current_id : Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetCurrentThreadId" "nogc";
+
+extern parallel_thread_exit_code : RawPtr U8 -> RawPtr U32 -> Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetExitCodeThread" "nogc";
+
+-- The descriptor holds ready, start, input and byte-count words, followed by
+-- the sum, thread ID and join status DWORDs. The owned payload starts at 48.
+def parallel_thread_descriptor_bytes (one : USize) : USize :=
+    raw_times_eight (usize_add (usize_add one one) (usize_add (usize_add one one) (usize_add one one)));
+
+def parallel_thread_hold_offset (one : USize) : USize := raw_times_eight one;
+
+def parallel_thread_data_offset (one : USize) : USize := raw_times_eight (usize_add one one);
+
+def parallel_thread_length_offset (one : USize) : USize := raw_times_eight (usize_add (usize_add one one) one);
+
+def parallel_thread_total_offset (one : USize) : USize :=
+    usize_add (parallel_thread_data_offset one) (parallel_thread_data_offset one);
+
+def parallel_thread_id_offset (one : USize) : USize :=
+    usize_add (parallel_thread_total_offset one) (usize_add (usize_add one one) (usize_add one one));
+
+def parallel_thread_exit_offset (one : USize) : USize :=
+    usize_add (parallel_thread_total_offset one) (raw_times_eight one);
+
+def parallel_thread_infinite (one : USize) : U32 :=
+    u32_sub (raw_size_to_u32 (usize_sub one one)) (raw_size_to_u32 one);
+
+def parallel_thread_event (one : USize) : Runtime (RawPtr U8) :=
+    parallel_thread_create_event (raw_null U8) (raw_size_to_u32 one)
+      (raw_size_to_u32 (usize_sub one one)) (raw_null U8);
+
+-- Launch takes a live descriptor and transfers access to the new thread.
+-- The caller must join a nonnull handle before touching the descriptor again.
+def parallel_thread_launch (descriptor : RawPtr U8) : Runtime (RawPtr U8) :=
+    parallel_thread_start_u32 descriptor (raw_null U32);
+
+private def parallel_thread_add_word (descriptor : RawPtr U8) (words : RawPtr U8) (bytes : USize)
+    (one : USize) (offset : USize) : Runtime USize :=
+    do let! value := raw_load_word_at words offset;
+       let total_offset : USize := parallel_thread_total_offset one;
+       let! total := raw_load_word_at descriptor total_offset;
+       let result : U32 := parallel_thread_u32_add total value;
+       if u32_less result total then runtime_pure USize (usize_add bytes one)
+       else do raw_store_word_at descriptor total_offset result;
+               let two : USize := usize_add one one;
+               runtime_pure USize (usize_add offset (usize_add two two));
+
+private def parallel_thread_sum_words (descriptor : RawPtr U8) (one : USize) (running : U8) : Runtime U32 :=
+    do let! address := raw_load_size_at descriptor (parallel_thread_data_offset one);
+       let! words := raw_from_bits U8 address;
+       let! bytes := raw_load_size_at descriptor (parallel_thread_length_offset one);
+       let zero : USize := usize_sub one one;
+       let! final := runtime_loop USize zero
+         (fun (offset : USize) => runtime_pure U8
+           (if usize_less offset bytes then running else u8_sub running running))
+         (fun (offset : USize) => parallel_thread_add_word descriptor words bytes one offset);
+       runtime_pure U32 (raw_size_to_u32 (if usize_equal final bytes then zero else one));
+
+private def parallel_thread_worker (descriptor : RawPtr U8) (one : USize) (running : U8) : Runtime U32 :=
+    do let zero : USize := usize_sub one one;
+       let failure : U32 := raw_size_to_u32 (usize_add one one);
+       let! ready_bits := raw_load_size_at descriptor zero;
+       let! hold_bits := raw_load_size_at descriptor (parallel_thread_hold_offset one);
+       let! ready := raw_from_bits U8 ready_bits;
+       let! hold := raw_from_bits U8 hold_bits;
+       let! worker_id := parallel_thread_current_id;
+       raw_store_word_at descriptor (parallel_thread_id_offset one) worker_id;
+       let! published := parallel_thread_set_event ready;
+       if u32_equal published (raw_size_to_u32 zero) then runtime_pure U32 failure
+       else do let! released := windows_wait_process hold (parallel_thread_infinite one);
+               if u32_equal released (raw_size_to_u32 zero) then parallel_thread_sum_words descriptor one running
+               else runtime_pure U32 failure;
+
+-- The native launcher supplies a fully initialized descriptor from this
+-- worker's private heap. The caller waits for thread exit before reading it.
+private def raw_parallel_u32_worker_entry (descriptor : RawPtr U8) : Runtime U32 :=
+    match usize_from_nat 1, u8_from_nat 1 with
+    | Just one, Just running => parallel_thread_worker descriptor one running
+    | Just one, Nothing => runtime_pure U32 (raw_size_to_u32 (usize_add one one))
+    | Nothing, Just running => runtime_pure U32 (u8_to_u32 running)
+    | Nothing, Nothing => do let! thread_id := parallel_thread_current_id; runtime_pure U32 thread_id
+    end;

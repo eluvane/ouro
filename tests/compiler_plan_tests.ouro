@@ -33,6 +33,28 @@ def plan_test_mixed_cores : List (Pair Nat CoreTerm) :=
         ([MkPair Nat CoreTerm 80 (CStrBytes([0, 255, 7] : List Nat, 903))]
           : List (Pair Nat CoreTerm)));
 
+private def plan_test_definition_plan (cores : List (Pair Nat CoreTerm)) : Bool :=
+    let declarations : List Decl :=
+      [ DDef 9 (ESort 1) (ESort 0) Z []
+      , DEffect 71 [] [MkPair Nat Expr 70 (ESort 0)]
+      , DDef 3 (ESort 1) (ESort 0) Z []
+      , DDef 9 (ESort 1) (ESort 0) Z []
+      ] in
+    match build_check_plan
+      (fun (_environment : LowerEnv) (_expected : Maybe Surface) (_type : Expr) => SSort 1)
+      (fun (_fuel : Nat) (_annotation : Surface) (_context : List Nat) => CSort 1)
+      64 (MkLowerEnv [] [] [] [] [] [] []) empty_intern declarations cores with
+    | CheckPlanErr _ => False
+    | CheckPlanOk items =>
+        let definitions : List (Pair Nat CoreTerm) :=
+          concat_map FileItem (Pair Nat CoreTerm) (fun (item : FileItem) =>
+            if let FDef name _ body := (item : FileItem) then
+              [MkPair Nat CoreTerm name body]
+            else []) items in
+        andb (eqNat (length FileItem items) 4)
+          (plan_test_same_cores definitions plan_test_selected_cores)
+    end;
+
 def plan_test_filter_cases : List Test :=
     [ assert_true "definition filter preserves core order, duplicates and complete bodies"
         (plan_test_same_cores
@@ -52,6 +74,9 @@ def plan_test_filter_cases : List Test :=
         (plan_test_same_cores
           (filter_definition_cores([80, 70, 9, 3] : List Nat, plan_test_mixed_cores))
           plan_test_mixed_cores)
+    , assert_true "check plan keeps repeated definitions with or without extra core names"
+        (andb (plan_test_definition_plan plan_test_selected_cores)
+          (plan_test_definition_plan plan_test_mixed_cores))
     ];
 
 def plan_test_indices : Bool :=

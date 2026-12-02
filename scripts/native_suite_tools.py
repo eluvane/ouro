@@ -16,7 +16,7 @@ import sys
 from frontend_native_process import inspect_image, require
 
 TOOLS = {
-    "lsp": ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe"),
+    "lsp": ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe"),
     "pkg": ("coil.exe", "ouro-pkg.exe"),
     "test": ("coil.exe", "ouro-test.exe"),
     "samples": ("coil.exe", "ouro-test.exe"),

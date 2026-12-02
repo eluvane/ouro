@@ -2157,6 +2157,96 @@ def module_rewrite_batch_laws : List Test :=
           [0, 1] [] [] [] [] [] [MkModuleExports 0 []] module_rewrite_batch_state True))
   ];
 
+private def module_cached_name_order : Bool :=
+  let lower : Nat := mul (pow_nat 2 32) (pow_nat 2 32) in
+  let wide : Nat := add lower 7 in
+  let equivalent : Nat := S (add lower 6) in
+  let members : List ModuleMember :=
+    [MkModuleMember 1 Z 70 True, MkModuleMember 1 7 71 False,
+     MkModuleMember 2 8 80 True, MkModuleMember 2 wide 90 True,
+     MkModuleMember 3 equivalent 91 True, MkModuleMember 3 9 99 False,
+     MkModuleMember 3 10 100 True] in
+  let exports : List (Pair Nat Nat) :=
+    [MkPair Nat Nat equivalent 90, MkPair Nat Nat 11 110,
+     MkPair Nat Nat 8 80, MkPair Nat Nat wide 90,
+     MkPair Nat Nat 8 81, MkPair Nat Nat 0 123] in
+  let common : List Nat := module_all_names members in
+  let expected : ModuleMaps := module_scope_maps_previous 1
+    (module_unique_names common (module_export_names exports)) members exports in
+  let check (cached : Maybe (List Nat)) : Bool :=
+    let cache : ModuleRewriteCache :=
+      MkPair (Maybe (List Nat)) ModuleCtorIndex cached ModuleCtorIndexOnDemand in
+    match module_maps_for_cached_pure [mk_src_unit 1 [] []] [] members [] []
+        [MkModuleExports 1 exports] empty_intern 1
+        (MkPair Bool ModuleRewriteCache True cache) with
+    | RErr _ _ => False
+    | ROk result =>
+        let (MkPair scoped retained) := result in
+        let (MkPair actual _) := scoped in
+        let (MkPair retained_names _) := retained in
+        match retained_names with
+        | Nothing => False
+        | Just names => andb(module_scope_maps_equal actual expected,
+            module_conflicts_equal names common)
+        end
+    end in
+  andb(check (Nothing (List Nat)), check (Just (List Nat) common));
+
+private def module_ctor_cache_fixture (cache : ModuleRewriteCache)
+    : ResolveResult (Pair (Pair ModuleMaps (List Nat)) ModuleRewriteCache) :=
+  let units : List SrcUnit :=
+    [mk_src_unit 1 [DImport 2, DImport 3,
+       DInductive 20 [] (ESort 1) [MkPair Nat Expr 0 (EVar 20)] 0] [],
+     mk_src_unit 2 [DInductive 22 [] (ESort 1)
+       [MkPair Nat Expr 8 (EVar 22), MkPair Nat Expr 9 (EVar 22)] 0] [],
+     mk_src_unit 3 [] [],
+     mk_src_unit 3 [DInductive 21 [] (ESort 1) [MkPair Nat Expr 10 (EVar 21)] 0] []] in
+  let members : List ModuleMember :=
+    [MkModuleMember 1 0 70 True, MkModuleMember 2 8 80 True, MkModuleMember 2 9 81 True,
+     MkModuleMember 3 10 100 True, MkModuleMember 2 8 100 True] in
+  let aliases : List ModuleAliasUnit := [MkModuleAliasUnit 1
+    [module_members_test_entry "Values" 2, module_members_test_entry "Other" 3]
+    [ModulePlain 2, ModulePlain 3]] in
+  let markers : List (Pair (List Nat) Nat) :=
+    [module_members_test_entry "Values@Second" 42, module_members_test_entry "Other@Later" 43,
+     module_members_test_entry "Values@Missing" 44, module_members_test_entry "Values@First" 41] in
+  let state : InternState := MkIntern
+    [module_members_test_entry "First" 8, module_members_test_entry "Second" 9,
+     module_members_test_entry "Later" 10] 101 [] 0 in
+  module_maps_for_cached_pure units aliases members [] markers
+    [MkModuleExports 1 [MkPair Nat Nat 10 100]] state 1
+    (MkPair Bool ModuleRewriteCache True cache);
+
+private def module_ctor_cache_replay : Bool :=
+  let expected : List Nat := [0, 42, 41] in
+  let matches (retained : ModuleRewriteCache) : Bool :=
+    match module_ctor_cache_fixture retained with
+    | RErr _ _ => False
+    | ROk result =>
+        let (MkPair scoped _) := result in
+        let (MkPair maps constructors) := scoped in
+        let (MkModuleMaps _ refs errors) := maps in
+        andb(module_conflicts_equal constructors expected,
+          andb(module_collision_equal (module_lookup 43 refs) (Just Nat 100),
+            module_collision_equal (module_lookup 44 errors) (Just Nat 5)))
+    end in
+  let initial : ModuleRewriteCache :=
+    MkPair (Maybe (List Nat)) ModuleCtorIndex (Nothing (List Nat)) ModuleCtorIndexPending in
+  match module_ctor_cache_fixture initial with
+  | RErr _ _ => False
+  | ROk result =>
+      let (MkPair scoped cache) := result in
+      let (MkPair _ constructors) := scoped in
+      let (MkPair _ index) := cache in
+      match index with
+      | ModuleCtorIndexReady _ => andb(module_conflicts_equal constructors expected,
+          andb(matches cache, matches (MkPair (Maybe (List Nat)) ModuleCtorIndex
+            (Nothing (List Nat)) ModuleCtorIndexOnDemand)))
+      | ModuleCtorIndexOnDemand => False
+      | ModuleCtorIndexPending => False
+      end
+  end;
+
 def module_name_dedup_index_laws : List Test :=
   [ assert_true "name dedup keeps empty and singleton zero"
       (andb(module_conflicts_equal (module_all_names []) [],
@@ -2179,36 +2269,7 @@ def module_name_dedup_index_laws : List Test :=
       (module_conflicts_equal
         (module_unique_names [7, 9, 7, 0] [9, 5, 9, 2, 5]) [0, 7, 9, 2, 5])
   , assert_true "isolated maps preserve duplicate export order with cold and retained names"
-      (let lower : Nat := mul (pow_nat 2 32) (pow_nat 2 32) in
-       let wide : Nat := add lower 7 in
-       let equivalent : Nat := S (add lower 6) in
-       let members : List ModuleMember :=
-         [MkModuleMember 1 Z 70 True, MkModuleMember 1 7 71 False,
-          MkModuleMember 2 8 80 True, MkModuleMember 2 wide 90 True,
-          MkModuleMember 3 equivalent 91 True, MkModuleMember 3 9 99 False,
-          MkModuleMember 3 10 100 True] in
-       let exports : List (Pair Nat Nat) :=
-         [MkPair Nat Nat equivalent 90, MkPair Nat Nat 11 110,
-          MkPair Nat Nat 8 80, MkPair Nat Nat wide 90,
-          MkPair Nat Nat 8 81, MkPair Nat Nat 0 123] in
-       let common : List Nat := module_all_names members in
-       let expected : ModuleMaps := module_scope_maps_previous 1
-         (module_unique_names common (module_export_names exports)) members exports in
-       let check (cached : Maybe (List Nat)) : Bool :=
-         match module_maps_for_cached_pure [mk_src_unit 1 [] []] [] members [] []
-             [MkModuleExports 1 exports] empty_intern 1
-             (MkPair Bool (Maybe (List Nat)) True cached) with
-         | RErr _ _ => False
-         | ROk result =>
-             let (MkPair scoped retained) := result in
-             let (MkPair actual _) := scoped in
-             match retained with
-             | Nothing => False
-             | Just names => andb(module_scope_maps_equal actual expected,
-                 module_conflicts_equal names common)
-             end
-         end in
-       andb(check (Nothing (List Nat)), check (Just (List Nat) common)))
+      module_cached_name_order
   , assert_true "name dedup equates zero and mixed Peano keys"
       (andb(module_conflicts_equal
         (module_all_names
@@ -2351,6 +2412,15 @@ def module_private_validation_laws : List Test :=
             (module_resolve_units_with_slots 80 units [] 0 empty_intern),
           module_name_error (Pair (List SrcUnit) InternState) 8 7
             (module_resolve_units 80 units [] 0 empty_intern)))
+  , assert_true "duplicate units return the first repeated full path ID"
+      (let high : Nat := mul (pow_nat 2 32) (pow_nat 2 32) in
+       let wide : Nat := add high 7 in
+       let repeated : Nat := S (add high 6) in
+       module_map_key_equal
+         (module_duplicate_units
+           [mk_src_unit 0 [] [], mk_src_unit wide [] [], mk_src_unit 7 [] [],
+            mk_src_unit repeated [] [], mk_src_unit Z [] []])
+         (Just Nat wide))
   , assert_true "private validation failure precedes duplicate-unit and missing-import failures"
       (let units : List SrcUnit :=
           [mk_src_unit 0 [DAxiom 7 (ESort 0), DImport 404] [9], mk_src_unit 0 [] []] in
@@ -2366,4 +2436,6 @@ def main : IO Unit := test_run (append Test (append Test (append Test (append Te
   module_scope_maps_laws)
   module_bare_ctors_laws) module_invalid_maps_laws)
   module_bare_demand_laws) module_rewrite_batch_laws) module_name_dedup_index_laws)
-  (append Test module_ordinal_reuse_laws module_private_validation_laws));
+  (append Test
+    [assert_true "constructor cache reuses the first owner's constructors" module_ctor_cache_replay]
+    (append Test module_ordinal_reuse_laws module_private_validation_laws)));

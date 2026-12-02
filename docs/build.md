@@ -280,10 +280,13 @@ eviction of an entry, automatic cleanup reports it and tries other entries.
 The transitional compiler bootstrap runs C0, bridge, bridge2, P1, and P2
 in order. Inside each stage, C builds and split frontend generation use the
 configured worker count. `--jobs 19` requests at most nineteen workers for
-each parallel step. `auto` resolves the host CPU count once and freezes that
-request. Before
-each parallel step, bootstrap caps the request to currently available physical
-memory and fits within any allocation from the local scheduler. It reserves
+each parallel step. The driver caps the request at 20 workers and applies the
+parent slot limit, CPU count, process affinity and whole-CPU Linux cgroup quota.
+Bootstrap freezes this request. Before each parallel step, it also checks
+available memory. On Linux it uses the smallest remaining allowance across
+the process's cgroup and its ancestors. Standalone scheduling reserves up to
+1024 MiB of headroom. A parent allocation already includes this reserve. A
+hard budget below 3072 MiB fails the bootstrap. The planner reserves
 512 MiB per additional C worker and 1 GiB per additional frontend worker.
 Concurrent source checks use a shared Windows job budget. On POSIX each check
 reserves its full 3 GiB allowance. The frontend retains memory-aware pool
@@ -292,9 +295,18 @@ throttling. `--jobs 1` retains serial execution.
 Independent source checks run in parallel, with one CPU slot per check. P2
 combines compiler and acceptance source checks in one group. The coordinator
 writes results in source order and waits for the checks before starting emission.
-After that barrier, the P2 ABI build and successor generation can use concurrent
-lanes when the shared CPU and memory budget can fit both. ABI laws run after the
-checks and the ABI build. Report rows and the first reported failure keep the
+For `tests/compiler_abi_tests.ouro`, P1 keeps the checked program in memory.
+After its own `CHECK_OK`, `--emit-c-after-checks` waits for the coordinator
+to send ASCII `1` on stdin. The coordinator releases it only after the other
+source checks pass. The ABI builder verifies the resulting C digest, producer,
+fuel and ordered source hashes before compiling that C.
+The native ABI build and successor generation can run concurrently when the
+shared CPU and memory budget can fit both. ABI laws run after the checks
+and the ABI build. If the frontend allocation has 1 GiB for another worker,
+the P2 frontend queue can take one CPU slot after the ABI
+laws pass. With two requested slots this requires at least 7168 MiB for the
+two lanes. A running translation unit continues while the next unit starts.
+Report rows and the first reported failure keep the
 serial order of checks, ABI build and laws, frontend, backend, and link. Stage
 barriers remain serial. Frontend tasks start with
 the largest source closures; C compilation starts with the largest input files.
@@ -304,15 +316,19 @@ the shard report's `frontend_split_fallbacks`.
 Packing, linker inputs and report rows keep their original order.
 
 Every source check and serial command retains its 3 GiB memory limit and
-900-second timeout. On Windows, each parallel step also has a shared
-process-tree commit limit of 3 GiB plus the planning estimate for each
-additional worker. Nested jobs retain the individual source-check limits
-inside that shared budget. Concurrent emission and ABI build share the phase
-allocation. The report's `requested_workers` field records the
+900-second timeout. The P2 ABI check, wait, emission and native build share
+one 900-second deadline from the start of the ABI check. On Windows, each
+parallel step also has a shared process-tree commit limit of 3 GiB plus the
+planning estimate for each additional worker. Nested jobs retain each source
+check's limit inside that shared budget. Concurrent emission and ABI build
+share the phase allocation. The report's `requested_workers` field records the
 frozen request; `workers` and `parallel_memory_mib` record the initial selection.
 Command rows record `workers`, `memory_mib`, `started_s` and `finished_s`, with
-`shared_memory_mib` for parallel source checks. The bootstrap report includes
-elapsed time, peak concurrent commands and peak allocated worker slots.
+`shared_memory_mib` for parallel source checks. A frontend command with
+`wait_for_abi_slot` starts with its recorded worker count. Its phase records
+`frontend_slot_released_s` when the coordinator grants one more slot.
+The bootstrap report includes elapsed time, peak concurrent commands and peak
+allocated worker slots.
 POSIX retains the inherited 3 GiB address-space limit per process except on
 Darwin, which rejects finite `RLIMIT_AS`; it has no shared Windows Job budget.
 On Linux, parallel bootstrap reserves 8 MiB per Python worker thread stack.
@@ -458,6 +474,20 @@ tree. Failed checks or code generation preserve the installed compiler;
 `rebuild` explicitly removes the configured C output directory first. Neither command
 updates committed stage0 artifacts.
 
+Record cache decisions and timings for a build with `--bootstrap-report`.
+
+```sh
+python3 scripts/ouro_build.py build --bootstrap-report _build/bootstrap/build-timing.json
+```
+
+The report records the outer cache lookup separately from the verified
+current compiler and historical stages. It includes the source and reason
+for reuse or rebuilding, verification time, observed stage spans and
+historical packet bytes restored or saved. A verified current compiler hit
+has a zero current-stage span. An unobserved span is `null`.
+The bootstrap receipts and stage reports carry the acceptance evidence.
+See [CI timing reports](ci.md#performance-evidence) to inspect a saved run.
+
 The public compiler rejects a `--module` suffix unless it is empty or matches
 `_[A-Za-z0-9_]+`; the suffix is C symbol metadata, not arbitrary source text.
 Lexing also keeps genuine EOF, malformed input, and exhausted fuel as distinct
@@ -546,7 +576,9 @@ The lint launcher keeps successful preparation output in its build log, preservi
 the empty stdout/stderr contract for a clean invocation; build failures print that log.
 
 Each installed tool has a `.sources` manifest and a `.build.json` receipt with
-its cache decision, input hashes, and elapsed time. `OURO_CACHE=0` or the
+its cache decision, input hashes, and elapsed time. `--batch-report PATH` writes
+JSON to a new path or replaces a previous preparation report, and rejects the
+`.ouro` suffix on the requested or resolved path. `OURO_CACHE=0` or the
 driver's `--no-cache` forces fresh emission, compilation, and linking. Native
 tool builds take the C worker count from `--jobs` or the resolved configuration.
 The local scheduler bounds this count by the CPU and memory it assigns. An

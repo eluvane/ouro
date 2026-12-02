@@ -1,0 +1,305 @@
+import "../std/listx.ouro",
+  "proof_dependencies.ouro",
+  "file_elab_lookup.ouro",
+  "file_check_result.ouro";
+
+inductive ExecutionErasedCall : Type :=
+  | ExecutionErasedCallOf : CoreTerm -> CoreTerm -> CoreTerm -> ExecutionErasedCall;
+
+inductive ExecutionErasureParameter : Type :=
+  | ExecutionKeptParameter : CoreTerm -> ExecutionErasureParameter
+  | ExecutionErasedParameter : CoreTerm -> CoreTerm -> ExecutionErasureParameter;
+
+inductive ExecutionErasureTelescope : Type :=
+  | ExecutionErasureTelescopeOf : List ExecutionErasureParameter -> CoreTerm -> ExecutionErasureTelescope;
+
+private inductive ExecutionErasureWork : Type :=
+  | ExecutionErasureTerm : Nat -> CoreTerm -> ExecutionErasureWork
+  | ExecutionErasureBranches : Nat -> List CoreTerm -> ExecutionErasureWork;
+
+private def execution_erasure_entry (identity : PrimitiveId) (entry : Entry) : Maybe Nat :=
+    if let MkBoundEntry name _ binding := (entry : Entry) then
+      if let PrimitiveIntrinsicBinding primitive _ _ _ := (binding : PrimitiveBinding) then
+        if primitive_is_execution_erasure primitive then
+          if primitive_id_equal identity primitive then Just Nat name else Nothing Nat
+        else Nothing Nat
+      else Nothing Nat
+    else Nothing Nat;
+
+private def execution_erasure_has_marker (identity : PrimitiveId) (environment : CheckEnvironment) (name : Nat) : Bool :=
+    match check_environment_lookup name environment with
+    | Nothing => False
+    | Just entry => match execution_erasure_entry identity entry with | Nothing => False | Just _ => True end
+    end;
+
+def execution_erasure_marker : CheckEnvironment -> Nat -> Bool :=
+    execution_erasure_has_marker PrimitiveErasedApply;
+
+def execution_erasure_function_marker : CheckEnvironment -> Nat -> Bool :=
+    execution_erasure_has_marker PrimitiveErasedFunction;
+
+def execution_erasure_markers (identity : PrimitiveId) (entries : List Entry) : List Nat :=
+    foldr Entry (List Nat)
+      (fun (entry : Entry) (rest : List Nat) => match execution_erasure_entry identity entry with
+        | Nothing => rest | Just name => Cons Nat name rest end) (Nil Nat) entries;
+
+def execution_erasure_site (is_marker : Nat -> Bool) (term : CoreTerm) : Maybe ExecutionErasedCall :=
+    let miss : Maybe ExecutionErasedCall := Nothing ExecutionErasedCall in
+    if let CApp with_continuation witness := (term : CoreTerm) then
+      if let CApp with_types continuation := (with_continuation : CoreTerm) then
+        if let CApp with_proof _ := (with_types : CoreTerm) then
+          if let CApp operator proof_type := (with_proof : CoreTerm) then
+            if let CConst name := (operator : CoreTerm) then
+              if is_marker name then Just ExecutionErasedCall (ExecutionErasedCallOf proof_type continuation witness)
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+private def execution_erasure_parameter_site (is_marker : Nat -> Bool) (term : CoreTerm)
+    : Maybe (Pair CoreTerm CoreTerm) :=
+    let miss : Maybe (Pair CoreTerm CoreTerm) := Nothing (Pair CoreTerm CoreTerm) in
+    if let CApp with_result continuation := (term : CoreTerm) then
+      if let CApp with_type _ := (with_result : CoreTerm) then
+        if let CApp operator proof_type := (with_type : CoreTerm) then
+          if let CConst name := (operator : CoreTerm) then
+            if is_marker name then Just (Pair CoreTerm CoreTerm) (MkPair CoreTerm CoreTerm proof_type continuation)
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+def execution_erasure_telescope (is_marker : Nat -> Bool) (fuel : Nat) (body : CoreTerm)
+    : CheckResult (Maybe ExecutionErasureTelescope) :=
+    (fix collect (budget : Nat) (term : CoreTerm) (parameters : List ExecutionErasureParameter)
+        (erased : Bool) : CheckResult (Maybe ExecutionErasureTelescope) :=
+      match budget with
+      | Z => CheckErr (Maybe ExecutionErasureTelescope) CheckResourceLimit
+      | S next => if let CLam annotation inner := (term : CoreTerm) then
+          collect next inner (Cons ExecutionErasureParameter (ExecutionKeptParameter annotation) parameters) erased
+        else match execution_erasure_parameter_site is_marker term with
+          | Just site => let (MkPair proof_type continuation) := site in
+              if let CLam annotation inner := (continuation : CoreTerm) then
+                collect next inner
+                  (Cons ExecutionErasureParameter (ExecutionErasedParameter proof_type annotation) parameters) True
+              else CheckErr (Maybe ExecutionErasureTelescope) (CheckUnsupported 25)
+          | Nothing => CheckOk (Maybe ExecutionErasureTelescope)
+              (if erased then Just ExecutionErasureTelescope
+                (ExecutionErasureTelescopeOf (reverse_lin ExecutionErasureParameter parameters) term)
+              else Nothing ExecutionErasureTelescope)
+          end
+      end) fuel body (Nil ExecutionErasureParameter) False;
+
+def execution_erasure_named_telescope (environment : CheckEnvironment) (fuel : Nat) (name : Nat)
+    : CheckResult (Maybe ExecutionErasureTelescope) :=
+    match check_environment_const name environment with
+    | Nothing => CheckOk (Maybe ExecutionErasureTelescope) (Nothing ExecutionErasureTelescope)
+    | Just body => execution_erasure_telescope (execution_erasure_function_marker environment) fuel body
+    end;
+
+private def execution_erasure_children (depth : Nat) (term : CoreTerm) (rest : List ExecutionErasureWork)
+    : List ExecutionErasureWork :=
+    match term with
+    | CLam _ body => Cons ExecutionErasureWork (ExecutionErasureTerm (S depth) body) rest
+    | CApp function argument => Cons ExecutionErasureWork (ExecutionErasureTerm depth function)
+        (Cons ExecutionErasureWork (ExecutionErasureTerm depth argument) rest)
+    | CLetIn value _ body => Cons ExecutionErasureWork (ExecutionErasureTerm depth value)
+        (Cons ExecutionErasureWork (ExecutionErasureTerm (S depth) body) rest)
+    | CFix _ _ _ _ body => Cons ExecutionErasureWork (ExecutionErasureTerm (S depth) body) rest
+    | CCase _ _ scrutinee branches => Cons ExecutionErasureWork (ExecutionErasureTerm depth scrutinee)
+        (Cons ExecutionErasureWork (ExecutionErasureBranches depth branches) rest)
+    | CRel _ => rest | CSort _ => rest | CConst _ => rest | CInd _ => rest
+    | CConstruct _ _ _ => rest | CPi _ _ => rest | CStrLit _ _ => rest | CStrBytes _ _ => rest
+    end;
+
+private def execution_erasure_walk
+    (visit : Nat -> Nat -> CoreTerm -> List ExecutionErasureWork -> CheckResult (List ExecutionErasureWork))
+    : Nat -> List ExecutionErasureWork -> CheckResult Unit :=
+  fix walk (fuel : Nat) (work : List ExecutionErasureWork) : CheckResult Unit :=
+    match work with
+    | Nil => CheckOk Unit MkUnit
+    | Cons item rest => match fuel with
+      | Z => CheckErr Unit CheckResourceLimit
+      | S next => match item with
+        | ExecutionErasureTerm depth term => match visit next depth term rest with
+          | CheckOk pending => walk next pending
+          | CheckErr failure => CheckErr Unit failure
+          end
+        | ExecutionErasureBranches depth branches => match branches with
+          | Nil => walk next rest
+          | Cons branch tail => walk next
+              (Cons ExecutionErasureWork (ExecutionErasureTerm depth branch)
+                (Cons ExecutionErasureWork (ExecutionErasureBranches depth tail) rest))
+          end
+        end
+      end
+    end;
+
+private def execution_erasure_unused (fuel : Nat) (body : CoreTerm) : CheckResult Unit :=
+    execution_erasure_walk
+      (fun (_fuel : Nat) (depth : Nat) (term : CoreTerm) (rest : List ExecutionErasureWork) =>
+        let used : Bool := if let CRel index := (term : CoreTerm) then eqNat depth index else False in
+        if used then CheckErr (List ExecutionErasureWork) (CheckUnsupported 23)
+        else CheckOk (List ExecutionErasureWork) (execution_erasure_children depth term rest))
+      fuel [ExecutionErasureTerm 0 body];
+
+private def execution_erasure_proof (fuel : Nat) (environment : CheckEnvironment) (term : CoreTerm)
+    : CheckResult Unit :=
+    match check_strict_proof_dependencies fuel environment term with
+    | Right _ => CheckOk Unit MkUnit
+    | Left failure => match failure with
+      | StrictProofCheckFailure error => CheckErr Unit error
+      | StrictProofAxiom _ => CheckErr Unit (CheckUnsupported 24)
+      | StrictProofRuntime _ => CheckErr Unit (CheckUnsupported 24)
+      | StrictProofExtern _ => CheckErr Unit (CheckUnsupported 24)
+      end
+    end;
+
+def execution_erasure_body (fuel : Nat) (environment : CheckEnvironment) (site : ExecutionErasedCall)
+    : CheckResult (Pair CoreTerm CoreTerm) :=
+    let (ExecutionErasedCallOf proof_type continuation witness) := site in
+    if let CLam annotation body := (continuation : CoreTerm) then
+      check_bind Unit (Pair CoreTerm CoreTerm) (execution_erasure_unused fuel body) (fun (_unused : Unit) =>
+        check_bind Unit (Pair CoreTerm CoreTerm) (execution_erasure_proof fuel environment proof_type) (fun (_type : Unit) =>
+          check_bind Unit (Pair CoreTerm CoreTerm) (execution_erasure_proof fuel environment annotation) (fun (_annotation : Unit) =>
+            check_map Unit (Pair CoreTerm CoreTerm) (fun (_witness : Unit) => MkPair CoreTerm CoreTerm annotation body)
+              (execution_erasure_proof fuel environment witness))))
+    else CheckErr (Pair CoreTerm CoreTerm) (CheckUnsupported 22);
+
+private def execution_erasure_arguments (fuel : Nat) (environment : CheckEnvironment)
+    : List ExecutionErasureParameter -> List CoreTerm -> CheckResult (List CoreTerm) :=
+  fix select (parameters : List ExecutionErasureParameter) (arguments : List CoreTerm)
+      : CheckResult (List CoreTerm) :=
+    match parameters with
+    | Nil => CheckOk (List CoreTerm) arguments
+    | Cons parameter rest => match arguments with
+        | Nil => CheckErr (List CoreTerm) (CheckUnsupported 26)
+        | Cons argument tail => match parameter with
+            | ExecutionKeptParameter _ => check_map (List CoreTerm) (List CoreTerm)
+                (Cons CoreTerm argument) (select rest tail)
+            | ExecutionErasedParameter _ _ => check_bind Unit (List CoreTerm)
+                (execution_erasure_proof fuel environment argument)
+                (fun (_checked : Unit) => select rest tail)
+            end
+        end
+    end;
+
+def execution_erasure_named_call (fuel : Nat) (environment : CheckEnvironment) (term : CoreTerm)
+    : CheckResult (Maybe (Pair Nat (List CoreTerm))) :=
+    let miss : CheckResult (Maybe (Pair Nat (List CoreTerm))) :=
+      CheckOk (Maybe (Pair Nat (List CoreTerm))) (Nothing (Pair Nat (List CoreTerm))) in
+    check_bind Spine (Maybe (Pair Nat (List CoreTerm)))
+      (check_from_normalize Spine (app_spine_checked fuel term))
+      (fun (spine : Spine) => let (MkSpine head arguments) := spine in
+        if let CConst name := (head : CoreTerm) then
+          check_bind (Maybe ExecutionErasureTelescope) (Maybe (Pair Nat (List CoreTerm)))
+            (execution_erasure_named_telescope environment fuel name)
+            (fun (found : Maybe ExecutionErasureTelescope) => match found with
+              | Nothing => miss
+              | Just telescope => let (ExecutionErasureTelescopeOf parameters _) := telescope in
+                  check_map (List CoreTerm) (Maybe (Pair Nat (List CoreTerm)))
+                    (fun (kept : List CoreTerm) => Just (Pair Nat (List CoreTerm)) (MkPair Nat (List CoreTerm) name kept))
+                    (execution_erasure_arguments fuel environment parameters arguments)
+              end)
+        else miss);
+
+private def execution_erasure_validate (fuel : Nat) (environment : CheckEnvironment)
+    (apply_markers : List Nat) (function_markers : List Nat) (erased : List Nat) (start : Nat)
+    (body : CoreTerm) : CheckResult Unit :=
+    let is_apply (name : Nat) : Bool := memNat name apply_markers in
+    let is_function (name : Nat) : Bool := memNat name function_markers in
+    execution_erasure_walk
+      (fun (budget : Nat) (depth : Nat) (term : CoreTerm) (rest : List ExecutionErasureWork) =>
+        let visit : CheckResult (List ExecutionErasureWork) :=
+          CheckOk (List ExecutionErasureWork) (execution_erasure_children depth term rest) in
+        match execution_erasure_site is_apply term with
+        | Just site => check_map (Pair CoreTerm CoreTerm) (List ExecutionErasureWork)
+            (fun (pair : Pair CoreTerm CoreTerm) => let (MkPair _ inner) := pair in
+              Cons ExecutionErasureWork (ExecutionErasureTerm (S depth) inner) rest)
+            (execution_erasure_body budget environment site)
+        | Nothing =>
+            match term with
+            | CRel index =>
+                if andb (compiler_lt_nat index depth) (memNat (sub depth (S index)) erased) then
+                  CheckErr (List ExecutionErasureWork) (CheckUnsupported 23)
+                else visit
+            | CConst name =>
+                if is_apply name then CheckErr (List ExecutionErasureWork) (CheckUnsupported 21)
+                else if is_function name then CheckErr (List ExecutionErasureWork) (CheckUnsupported 25)
+                else match function_markers with
+                  | Nil => visit
+                  | Cons _ _ => match execution_erasure_named_telescope environment budget name with
+                      | CheckErr failure => CheckErr (List ExecutionErasureWork) failure
+                      | CheckOk found => match found with
+                          | Nothing => visit
+                          | Just _ => CheckErr (List ExecutionErasureWork) (CheckUnsupported 26)
+                          end
+                      end
+                  end
+            | CApp _ _ => match function_markers with
+                | Nil => visit
+                | Cons _ _ => check_map (Maybe (Pair Nat (List CoreTerm))) (List ExecutionErasureWork)
+                    (fun (found : Maybe (Pair Nat (List CoreTerm))) => match found with
+                      | Nothing => execution_erasure_children depth term rest
+                      | Just call => let (MkPair _ arguments) := call in
+                          Cons ExecutionErasureWork (ExecutionErasureBranches depth arguments) rest
+                      end)
+                    (execution_erasure_named_call budget environment term)
+                end
+            | CLam _ _ => visit | CLetIn _ _ _ => visit | CFix _ _ _ _ _ => visit
+            | CCase _ _ _ _ => visit | CSort _ => visit | CInd _ => visit
+            | CConstruct _ _ _ => visit | CPi _ _ => visit | CStrLit _ _ => visit | CStrBytes _ _ => visit
+            end
+        end)
+      fuel [ExecutionErasureTerm start body];
+
+private def execution_erasure_definition (fuel : Nat) (environment : CheckEnvironment)
+    (apply_markers : List Nat) (function_markers : List Nat) (body : CoreTerm) : CheckResult Unit :=
+    let validate : List Nat -> Nat -> CoreTerm -> CheckResult Unit :=
+      execution_erasure_validate fuel environment apply_markers function_markers in
+    match function_markers with
+    | Nil => validate (Nil Nat) 0 body
+    | Cons _ _ => check_bind (Maybe ExecutionErasureTelescope) Unit
+        (execution_erasure_telescope (fun (name : Nat) => memNat name function_markers) fuel body)
+        (fun (found : Maybe ExecutionErasureTelescope) => match found with
+          | Nothing => validate (Nil Nat) 0 body
+          | Just telescope => let (ExecutionErasureTelescopeOf parameters inner) := telescope in
+              (fix visit (rest : List ExecutionErasureParameter) (depth : Nat) (erased : List Nat)
+                  : CheckResult Unit :=
+                match rest with
+                | Nil => validate erased depth inner
+                | Cons parameter tail => match parameter with
+                    | ExecutionKeptParameter _ => visit tail (S depth) erased
+                    | ExecutionErasedParameter proof_type annotation => check_bind Unit Unit
+                        (execution_erasure_proof fuel environment proof_type)
+                        (fun (_type : Unit) => check_bind Unit Unit
+                          (execution_erasure_proof fuel environment annotation)
+                          (fun (_annotation : Unit) => visit tail (S depth) (Cons Nat depth erased)))
+                    end
+                end) parameters 0 (Nil Nat)
+          end)
+    end;
+
+def execution_erasure_check_entries (fuel : Nat) (entries : List Entry) : Maybe (Pair Nat CheckFailure) :=
+    let apply_markers : List Nat := execution_erasure_markers PrimitiveErasedApply entries in
+    let function_markers : List Nat := execution_erasure_markers PrimitiveErasedFunction entries in
+    let success : Maybe (Pair Nat CheckFailure) := Nothing (Pair Nat CheckFailure) in
+    if andb (nullb Nat apply_markers) (nullb Nat function_markers) then success
+    else
+        let environment : CheckEnvironment := check_environment_from_entries entries in
+        (fix validate (remaining : List Entry) : Maybe (Pair Nat CheckFailure) :=
+          match remaining with
+          | Nil => success
+          | Cons entry rest => if let MkEntry name _ definition := (entry : Entry) then
+              match definition with
+              | Nothing => validate rest
+              | Just body => match execution_erasure_definition fuel environment apply_markers function_markers body with
+                | CheckOk _ => validate rest
+                | CheckErr error => Just (Pair Nat CheckFailure) (MkPair Nat CheckFailure name error)
+                end
+              end
+            else validate rest
+          end) entries;

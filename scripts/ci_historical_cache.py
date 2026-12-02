@@ -18,11 +18,14 @@ MAX_RUN_LOOKUPS = 4
 MAX_METADATA_BYTES = 256 * 1024
 
 
-def github_json(path: str) -> dict | None:
+def github_json(path: str, *, token: str = "") -> dict | None:
     connection = http.client.HTTPSConnection("api.github.com", timeout=4)
     try:
-        connection.request("GET", path, headers={"Accept": "application/vnd.github+json",
-                           "User-Agent": "ouro-bootstrap-ci", "X-GitHub-Api-Version": "2022-11-28"})
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "ouro-bootstrap-ci",
+                   "X-GitHub-Api-Version": "2022-11-28"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         if response.status != 200:
             return None

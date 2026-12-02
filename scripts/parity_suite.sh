@@ -30,8 +30,14 @@ run_direct() {
 	units=""
 	n=0
 	first=""
+	carriage_return=$(printf '\r')
 	for u in $(collect "$file"); do
-		u=$(printf '%s' "$u" | tr -d '\r')
+		unit_prefix=""
+		while [ "${u#*"$carriage_return"}" != "$u" ]; do
+			unit_prefix=$unit_prefix${u%%"$carriage_return"*}
+			u=${u#*"$carriage_return"}
+		done
+		u=$unit_prefix$u
 		n=$((n + 1))
 		[ -n "$first" ] || first=$u
 		units="$units --unit $u"

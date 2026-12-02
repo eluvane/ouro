@@ -1,0 +1,142 @@
+-- Windows x86-64 views over immutable String bytes. Nonempty views retain
+-- the whole source. Empty views keep no source and permit no reads.
+import "../std/natx.ouro",
+  "../std/string_prims.ouro";
+import "native_types.ouro" as Native exposing (U8, U32, u8_from_nat, u32_from_nat, usize_from_nat);
+
+private intrinsic immutable_u32_sum_range : String -> Nat -> Nat -> Maybe U32 := "ouro.string.sum_u32_le";
+
+inductive ImmutableViewError : Type :=
+  | ImmutableViewUnrepresentableLength : ImmutableViewError
+  | ImmutableViewOutOfBounds : ImmutableViewError
+  | ImmutableViewMisaligned : ImmutableViewError;
+
+private inductive ImmutableView (Element : Type) : Type :=
+  | ImmutableViewEmpty : ImmutableView Element
+  | ImmutableViewAt : String -> Nat -> Nat -> ImmutableView Element;
+
+def ImmutableU8View : Type := ImmutableView U8;
+def ImmutableU32View : Type := ImmutableView U32;
+
+private inductive CheckedIndex (extent : Nat) : Type :=
+  | CheckedIndexAt : Nat -> CheckedIndex extent;
+
+def Index (extent : Nat) : Type := CheckedIndex extent;
+
+private inductive CheckedU32View (extent : Nat) : Type :=
+  | CheckedU32ViewAt : String -> Nat -> CheckedU32View extent;
+
+def IndexedU32View (extent : Nat) : Type := CheckedU32View extent;
+
+private def immutable_u8_stride : Nat := 1;
+private def immutable_u32_stride : Nat := 4;
+
+private def immutable_view_error (stride : Nat) (source : String) (byte_start : Nat) (count : Nat)
+    : Maybe ImmutableViewError :=
+    let size : Nat := prim_string_length source in
+    match usize_from_nat size with
+    | Nothing => Just ImmutableViewError ImmutableViewUnrepresentableLength
+    | Just _ =>
+        if leb_nat byte_start size then
+          match count with
+          | Z => Nothing ImmutableViewError
+          | S _ =>
+              -- Bound the extent before multiplying or adding to the start.
+              if leb_nat count (div_nat (sub size byte_start) stride) then
+                if eq_nat (mod_nat byte_start stride) Z then Nothing ImmutableViewError
+                else Just ImmutableViewError ImmutableViewMisaligned
+              else Just ImmutableViewError ImmutableViewOutOfBounds
+          end
+        else Just ImmutableViewError ImmutableViewOutOfBounds
+    end;
+
+private def immutable_view_create (Element : Type) (stride : Nat)
+    (source : String) (byte_start : Nat) (count : Nat)
+    : Either ImmutableViewError (ImmutableView Element) :=
+    match immutable_view_error stride source byte_start count with
+    | Just error => Left ImmutableViewError (ImmutableView Element) error
+    | Nothing => Right ImmutableViewError (ImmutableView Element)
+        (match count with
+        | Z => ImmutableViewEmpty Element
+        | S _ => ImmutableViewAt Element source byte_start count
+        end)
+    end;
+
+def immutable_u8_view (source : String) (byte_start : Nat) (count : Nat)
+    : Either ImmutableViewError ImmutableU8View :=
+    immutable_view_create U8 immutable_u8_stride source byte_start count;
+
+def immutable_u32_view (source : String) (byte_start : Nat) (count : Nat)
+    : Either ImmutableViewError ImmutableU32View :=
+    immutable_view_create U32 immutable_u32_stride source byte_start count;
+
+def immutable_u32_indexed_view (source : String) (byte_start : Nat) (extent : Nat)
+    : Either ImmutableViewError (IndexedU32View extent) :=
+    match immutable_view_error immutable_u32_stride source byte_start extent with
+    | Just error => Left ImmutableViewError (IndexedU32View extent) error
+    | Nothing => Right ImmutableViewError (IndexedU32View extent)
+        (if eq_nat extent Z then CheckedU32ViewAt extent "" Z
+         else CheckedU32ViewAt extent source byte_start)
+    end;
+
+-- An index below a representable extent also fits in USize.
+def checked_index (extent : Nat) (index : Nat) : Maybe (Index extent) :=
+    match usize_from_nat extent with
+    | Nothing => Nothing (Index extent)
+    | Just _ =>
+        if ltb_nat index extent then Just (Index extent) (CheckedIndexAt extent index)
+        else Nothing (Index extent)
+    end;
+
+private def immutable_view_count (Element : Type) (view : ImmutableView Element) : Nat :=
+    match view with
+    | ImmutableViewEmpty => Z
+    | ImmutableViewAt _ _ count => count
+    end;
+
+def immutable_u8_view_count (view : ImmutableU8View) : Nat :=
+    immutable_view_count U8 view;
+
+def immutable_u32_view_count (view : ImmutableU32View) : Nat :=
+    immutable_view_count U32 view;
+
+def immutable_u8_view_read (view : ImmutableU8View) (index : Nat) : Maybe U8 :=
+    match view with
+    | ImmutableViewEmpty => Nothing U8
+    | ImmutableViewAt source byte_start count =>
+        if ltb_nat index count then u8_from_nat (prim_string_byte_at source (add byte_start index))
+        else Nothing U8
+    end;
+
+-- Assemble a little-endian value without taking an aligned pointer.
+private def immutable_u32_read_at (source : String) (byte_start : Nat) (index : Nat) : Maybe U32 :=
+    let offset : Nat := add byte_start (mul index immutable_u32_stride) in
+    let byte0 : Nat := prim_string_byte_at source offset in
+    let byte1 : Nat := prim_string_byte_at source (add offset 1) in
+    let byte2 : Nat := prim_string_byte_at source (add offset 2) in
+    let byte3 : Nat := prim_string_byte_at source (add offset 3) in
+    u32_from_nat (add byte0 (mul 256 (add byte1 (mul 256 (add byte2 (mul 256 byte3))))));
+
+def immutable_u32_view_read (view : ImmutableU32View) (index : Nat) : Maybe U32 :=
+    match view with
+    | ImmutableViewEmpty => Nothing U32
+    | ImmutableViewAt source byte_start count =>
+        if ltb_nat index count then immutable_u32_read_at source byte_start index
+        else Nothing U32
+    end;
+
+-- The shared extent bounds the index within the retained source.
+def immutable_u32_view_read_index (extent : Nat) (view : IndexedU32View extent) (index : Index extent)
+    : Maybe U32 :=
+    match view with
+    | CheckedU32ViewAt source byte_start =>
+        match index with
+        | CheckedIndexAt position => immutable_u32_read_at source byte_start position
+        end
+    end;
+
+def immutable_u32_view_sum (view : ImmutableU32View) : Maybe U32 :=
+    match view with
+    | ImmutableViewEmpty => u32_from_nat 0
+    | ImmutableViewAt source byte_start count => immutable_u32_sum_range source byte_start count
+    end;

@@ -1,0 +1,72 @@
+import "module_registry_base.ouro",
+  "lexer_intern.ouro",
+  "primitive_contracts.ouro";
+
+-- Source identifiers cannot contain this prefix. Rechecking retains the
+-- resolver state alongside the checked entries.
+private def module_parallel_worker_authority_key (id : Nat) : List Nat :=
+    [0, primitive_id_code PrimitiveParallelU32Start, id];
+
+-- runtime/platform/windows_thread_worker.ouro
+private def module_parallel_worker_source_path : List Nat :=
+    ([114, 117, 110, 116, 105, 109, 101, 47, 112, 108, 97, 116, 102, 111, 114, 109, 47,
+      119, 105, 110, 100, 111, 119, 115, 95, 116, 104, 114, 101, 97, 100, 95,
+      119, 111, 114, 107, 101, 114, 46, 111, 117, 114, 111] : List Nat);
+
+-- parallel_thread_start_u32
+private def module_parallel_worker_start_name : List Nat :=
+    ([112, 97, 114, 97, 108, 108, 101, 108, 95, 116, 104, 114, 101, 97, 100, 95,
+      115, 116, 97, 114, 116, 95, 117, 51, 50] : List Nat);
+
+def module_parallel_worker_authorized (state : InternState) (id : Nat) : Bool :=
+    match state with | MkIntern names _ _ _ =>
+      match source_lookup_id names (module_parallel_worker_authority_key id) with
+      | Just _ => True
+      | Nothing => False end end;
+
+private def module_parallel_worker_owned_path (path : List Nat) : Bool :=
+    let expected : List Nat := module_parallel_worker_source_path in
+    let suffix : List Nat := Cons Nat 47 expected in
+    orb (source_bytes_equal path expected)
+      (source_bytes_equal (drop Nat (sub (length Nat path) (length Nat suffix)) path) suffix);
+
+private def module_parallel_worker_path (state : InternState) (owner : Nat) : Maybe (List Nat) :=
+    match state with | MkIntern _ _ paths _ =>
+      match find (Pair (List Nat) Nat)
+        (fun (row : Pair (List Nat) Nat) => match row with | MkPair _ id => eqNat owner id end) paths with
+      | Nothing => Nothing (List Nat)
+      | Just row => match row with | MkPair path _ => Just (List Nat) path end end end;
+
+private def module_parallel_worker_in_unit (key : Nat) (unit : SrcUnit) : Maybe Nat :=
+    (fix scan (decls : List Decl) : Maybe Nat :=
+      match decls with
+      | Nil => Nothing Nat
+      | Cons declaration rest =>
+          if let DIntrinsic id _ primitive _ := declaration then
+            if eqNat key primitive then Just Nat id else scan rest
+          else scan rest
+      end) (src_unit_decls unit);
+
+def module_parallel_worker_resolve (units : List SrcUnit) (state : InternState) : ResolveResult InternState :=
+    match lexer_intern_literal_id state (primitive_key PrimitiveParallelU32Start) with
+    | Nothing => ROk InternState state
+    | Just key =>
+        let start_name : Maybe Nat := module_ident_id state module_parallel_worker_start_name in
+        (fix scan (pending : List SrcUnit) (current : InternState) : ResolveResult InternState :=
+          match pending with
+          | Nil => ROk InternState current
+          | Cons unit rest => match module_parallel_worker_in_unit key unit with
+            | Nothing => scan rest current
+            | Just id => match unit with | MkSrcUnit owner _ =>
+                match start_name, module_parallel_worker_path current owner with
+                | Just lexical, Just path =>
+                    if andb (memNat lexical (src_unit_private_names unit)) (module_parallel_worker_owned_path path) then
+                      match intern_ident current (module_parallel_worker_authority_key id) with
+                      | MkPair _ marked => scan rest marked end
+                    else RErr InternState 95 id
+                | Just _, Nothing => RErr InternState 95 id
+                | Nothing, Just _ => RErr InternState 95 id
+                | Nothing, Nothing => RErr InternState 95 id
+                end end
+            end end) units state
+    end;

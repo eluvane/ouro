@@ -19,6 +19,8 @@ def lower_lookup_tests : List Test :=
     let same_name : List (Pair Nat Surface) := [MkPair Nat Surface 7 first, MkPair Nat Surface 7 second] in
     let changed : List (Pair Nat Surface) := [MkPair Nat Surface 7 second] in
     let find : List (Pair Nat Surface) -> Maybe Surface := lookup_local 7 in
+    let extended : List (Pair Nat Surface) :=
+      extend_locals same_name [MkPair Nat Surface 8 (SSort 3)] in
     let wide_base : Nat := lower_lookup_wide_base in
     let wide : Nat := S wide_base in
     let packed_wide : Nat := add wide_base 1 in
@@ -31,6 +33,9 @@ def lower_lookup_tests : List Test :=
         (lower_lookup_is_sort 1 (find same_name))
     , assert_true "lower lookup partial uses each changed list"
         (andb (lower_lookup_is_sort 2 (find changed)) (lower_lookup_is_sort 1 (find same_name)))
+    , assert_true "local extension keeps shadow order and the outer context"
+        (andb (lower_lookup_is_sort 2 (find extended))
+          (lower_lookup_is_sort 3 (lookup_local 8 extended)))
     , assert_true "lower lookup global hint keeps first duplicate"
         (lower_lookup_is_sort 1 (lookup_decl_type
           (MkLowerEnv [] [] [] empty_special_ids [] same_name []) 7))
@@ -55,5 +60,58 @@ def lower_lookup_tests : List Test :=
           [MkPair Nat Surface packed_wide first, MkPair Nat Surface wide second]))
     ];
 
+def lower_lookup_ctor_type_order : Bool :=
+    let constructors : List CtorInfo :=
+      [ MkCtorInfo 10 9 1 0 0 0, MkCtorInfo 11 8 0 0 0 0
+      , MkCtorInfo 12 8 1 0 0 0, MkCtorInfo 13 8 1 0 0 0 ] in
+    let hints : List (Pair Nat Surface) :=
+      [ MkPair Nat Surface 10 (SSort 10), MkPair Nat Surface 11 (SSort 11)
+      , MkPair Nat Surface 13 (SSort 13) ] in
+    let env : LowerEnv := MkLowerEnv [] [] constructors empty_special_ids [] hints [] in
+    andb (lower_lookup_is_sort 11 (lookup_ctor_type env 8 0))
+      (lower_lookup_is_missing (lookup_ctor_type env 8 1));
+
+def lower_lookup_surface_tests : List Test :=
+    let signature : Surface := SPi 1 (SSort 0) (SPi 1 (SVar 1) (SVar 1)) in
+    let hints : List (Pair Nat Surface) :=
+      [MkPair Nat Surface 7 signature] in
+    let env : LowerEnv := MkLowerEnv [7] [] [] empty_special_ids [] hints [] in
+    let expected : Surface -> Maybe Surface := surface_argument_expected env [] in
+    let partial : Surface := SApp (SConst 7) (SSort 3) in
+    let arrow : Surface := SPi 2 (SSort 4) (SSort 0) in
+    [ assert_true "constructor type hint keeps the first matching family and position"
+        lower_lookup_ctor_type_order
+    , assert_true "application hint substitutes a dependent domain before its binder shadows"
+        (lower_lookup_is_sort 3 (expected partial))
+    , assert_true "application hint projects the parameter substituted for the result"
+        (lower_lookup_is_sort 4 (expected (SApp partial arrow)))
+    , assert_true "application hint refuses a lambda substituted for the result type"
+        (lower_lookup_is_missing (expected (SApp partial (SLam 2 (SSort 5) (SHole 0)))))
+    ];
+
+private inductive LowerLookupMotivesEqual (terms : List Surface) : List Surface -> Type :=
+  | LowerLookupMotivesRefl : LowerLookupMotivesEqual terms terms;
+
+private def lower_lookup_motive_result : Surface :=
+    SApp (SVar 0) (SLam 3 (SSort 0) (SApp (SVar 3) (SVar 9)));
+
+private def lower_lookup_motive_shapes : List Surface :=
+    let result : Surface := lower_lookup_motive_result in
+    let family : Surface := SApp (SApp (SApp (SInd 10) (SVar 0)) (SVar 1)) (SVar 2) in
+    let indexed : Surface :=
+      SLam 0 (SSort 0) (SLam 1 (SInd 0) (SLam 2 (SInd 0) (SLam 0 family result))) in
+    [ SLam 0 (SInd 10) result
+    , SLam 0 (SSort 0) (SLam 0 (SApp (SInd 10) (SVar 0)) result)
+    , indexed, indexed
+    ];
+
+private def lower_lookup_motive_bindings :
+    LowerLookupMotivesEqual
+      [ mk_match_motive 10 0 [] lower_lookup_motive_result
+      , mk_match_motive 10 1 [SSort 1] lower_lookup_motive_result
+      , mk_match_motive 10 1 [SSort 1, SSort 2, SSort 3] lower_lookup_motive_result
+      , mk_match_motive 10 3 [SSort 1] lower_lookup_motive_result
+      ] lower_lookup_motive_shapes := LowerLookupMotivesRefl lower_lookup_motive_shapes;
+
 -- @entry main
-def main : IO Unit := test_run lower_lookup_tests;
+def main : IO Unit := test_run (append Test lower_lookup_tests lower_lookup_surface_tests);

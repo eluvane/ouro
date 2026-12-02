@@ -1,0 +1,86 @@
+import "ast.ouro", "../../compiler/source_name_index.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
+
+def perf_call_spine : Ast -> List Ast -> Pair Ast (List Ast) :=
+  fix split (node : Ast) (args : List Ast) : Pair Ast (List Ast) :=
+    if let AApp callee arg := node then split callee (Cons Ast arg args)
+    else if let AAscribe value annotation := node then
+      let (MkPair callee supplied) := split value args in
+      MkPair Ast (List Ast) (AAscribe callee annotation) supplied
+    else MkPair Ast (List Ast) node args;
+
+def perf_literal_subject (subject : Ast) : Bool :=
+    let tag : Nat := ast_tag (ast_peel_ascribe subject) in
+    orb (eq_nat tag tag_nat) (orb (eq_nat tag tag_str) (eq_nat tag tag_list));
+
+def perf_profile_has_effects (fuel : Nat) (root : Ast) : Bool :=
+    ast_exists_with_fuel (fun (node : Ast) =>
+      let tag : Nat := ast_tag node in
+      orb (eq_nat tag tag_perform) (orb (eq_nat tag tag_handle) (eq_nat tag tag_do)))
+      fuel root;
+
+def perf_profile_type_only (definition : Ast) : Bool :=
+    match ast_declared_type definition with
+    | Nothing => False
+    | Just annotation => ast_is tag_sort (ast_result_type annotation)
+    end;
+
+private def perf_runtime_children (node : Ast) : List Ast :=
+    let tag : Nat := ast_tag node in
+    if orb (eq_nat tag tag_lam) (orb (eq_nat tag tag_fix) (orb (eq_nat tag tag_pi) (eq_nat tag tag_binder))) then []
+    else if let ALet _ annotation value body := node then
+      if ast_is tag_sort (ast_peel_ascribe annotation) then [body] else [value, body]
+    else if let AAscribe value _ := node then [value]
+    else ast_children node;
+
+private def perf_work_node (node : Ast) : Bool :=
+    if let AList elements := node then notb (nullb Ast elements)
+    else
+      let tag : Nat := ast_tag node in
+      orb (eq_nat tag tag_app) (orb (eq_nat tag tag_named_call) (eq_nat tag tag_list_spread));
+
+private def perf_runtime_work (fuel : Nat) (root : Ast) : Bool :=
+  (fix work (remaining : Nat) (node : Ast) : Bool :=
+    match remaining with
+    | Z => False
+    | S next =>
+        if perf_work_node node then True
+        else ast_any (fun (child : Ast) => work next child) (perf_runtime_children node)
+    end) fuel root;
+
+private def perf_cheap_composition (cheap : SourceNameIndex) (params : List Nat)
+    : Nat -> Ast -> Bool :=
+  fix inspect (fuel : Nat) (node : Ast) : Bool :=
+    match fuel with
+    | Z => False
+    | S next =>
+        let value : Ast := ast_peel_ascribe node in
+        if ast_is tag_var value then True
+        else if ast_is tag_app value then
+          let (MkPair callee args) := perf_call_spine value [] in
+          match ast_var_id callee with
+          | Nothing => False
+          | Just name => if mem Nat eq_nat name params then False
+            else match source_name_index_lookup [name] cheap with
+              | Nothing => False
+              | Just arity => if eq_nat (length Ast args) arity then
+                  all Ast (fun (arg : Ast) => inspect next arg) args
+                else False
+              end
+          end
+        else False
+    end;
+
+def perf_profile_definition (cheap : SourceNameIndex) (definition : Ast) : Pair Nat Nat :=
+    if perf_profile_type_only definition then MkPair Nat Nat Z Z
+    else
+      let params : List Nat := ast_params definition in
+      let arity : Nat := length Nat params in
+      if eq_nat arity Z then MkPair Nat Nat Z Z
+      else
+        let body : Ast := ast_core_body definition in
+        let fuel : Nat := ast_size body in
+        if perf_profile_has_effects fuel body then MkPair Nat Nat Z Z
+        else if perf_runtime_work fuel body then
+          if perf_cheap_composition cheap params fuel body then MkPair Nat Nat Z arity
+          else MkPair Nat Nat arity Z
+        else MkPair Nat Nat Z arity;

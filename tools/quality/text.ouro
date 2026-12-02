@@ -144,25 +144,24 @@ def qt_py_escape_cp (cp : Nat) : List Nat :=
                           (Cons Nat 92 (Cons Nat 117 (qt_hex4_bytes lo)));
 
 def qt_py_escape (s : String) : String :=
+    let size : Nat := prim_string_length s in
+    let reversed : List Nat :=
+      (fix go (fuel : Nat) (pos : Nat) (rev : List Nat) : List Nat :=
+        match fuel with
+        | Z => rev
+        | S fuel2 => if ltb_nat pos size then
+            let b0 : Nat := prim_string_byte_at s pos in
+            if ltb_nat b0 qt_n128 then
+              go fuel2 (add pos 1) (rev_append Nat (qt_py_escape_cp b0) rev)
+            else
+              let len : Nat := qt_utf8_len b0 in
+              let step : Nat := if eq_nat len 0 then 1 else len in
+              go fuel2 (add pos step)
+                (rev_append Nat (qt_py_escape_cp (qt_utf8_decode_at s pos)) rev)
+          else rev
+        end) (add size 1) 0 [] in
     prim_string_of_char_codes
-      (Cons Nat 34
-        (append Nat
-          ((fix go (fuel : Nat) (pos : Nat) (rev : List Nat) : List Nat :=
-            match fuel with
-            | Z => reverse_lin Nat rev
-            | S fuel2 => if ltb_nat(pos, prim_string_length s) then
-                let b0 : Nat := prim_string_byte_at s pos in
-                if ltb_nat b0 qt_n128 then
-                  go fuel2 (add pos 1)
-                    (append Nat (reverse_lin(Nat, qt_py_escape_cp b0)) rev)
-                else
-                  let len : Nat := qt_utf8_len b0 in
-                  let step : Nat := if eq_nat len 0 then 1 else len in
-                  go fuel2 (add pos step)
-                    (append Nat (reverse_lin Nat
-                      (qt_py_escape_cp (qt_utf8_decode_at s pos))) rev)
-              else reverse_lin Nat rev
-            end) (add(prim_string_length s, 1)) 0 []) [34]));
+      (Cons Nat 34 (rev_append Nat reversed [34]));
 
 -- Preserve bytes after an embedded NUL. The C host stops at NUL in split
 -- and replace, so these inputs use byte slices.

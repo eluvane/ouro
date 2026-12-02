@@ -10,7 +10,7 @@ import "doc/model.ouro",
   "../compiler/source_text.ouro";
 
 inductive Sym : Type :=
-  | MkSym : String -> Decl -> Sym;
+  | MkSym : String -> DocDecl -> Sym;
 
 -- Import spellings are resolved against the current filesystem on every request.
 inductive LspModuleIndex : Type :=
@@ -22,39 +22,60 @@ inductive LspIndexMode : Type :=
   | LspIndexRemember : LspIndexMode
   | LspIndexDocument : String -> LspIndexMode;
 
+inductive LspVersion : Type :=
+  | LspVersionOf : Bool -> String -> LspVersion;
+
 -- Documents the client has open, their aggregate byte size, the canonical
--- workspace root, the shutdown flag, and the navigation cache.
+-- workspace root, the shutdown flag, the navigation cache, and document versions.
 -- The root is never taken from an untrusted document URI.
 inductive Lsp : Type :=
-  | MkLsp : Map String -> Nat -> String -> Bool -> List LspModuleIndex -> Lsp;
+  | MkLsp : Map (Maybe String) -> Nat -> String -> Bool -> List LspModuleIndex -> Map LspVersion -> Lsp;
 
-def lsp_docs (s : Lsp) : Map String :=
-    let (MkLsp d _ _ _ _) := s in
+def lsp_docs (s : Lsp) : Map (Maybe String) :=
+    let (MkLsp d _ _ _ _ _) := s in
     d;
 
 def lsp_docs_bytes (s : Lsp) : Nat :=
-    let (MkLsp _ n _ _ _) := s in
+    let (MkLsp _ n _ _ _ _) := s in
     n;
 
 def lsp_root (s : Lsp) : String :=
-    let (MkLsp _ _ root _ _) := s in
+    let (MkLsp _ _ root _ _ _) := s in
     root;
 
 def lsp_down (s : Lsp) : Bool :=
-    let (MkLsp _ _ _ b _) := s in
+    let (MkLsp _ _ _ b _ _) := s in
     b;
 
 def lsp_navigation_cache (s : Lsp) : List LspModuleIndex :=
-    let (MkLsp _ _ _ _ cache) := s in
+    let (MkLsp _ _ _ _ cache _) := s in
     cache;
 
-def lsp_with_navigation_cache (s : Lsp) (cache : List LspModuleIndex) : Lsp :=
-    MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, lsp_down s, cache);
+private def lsp_versions (s : Lsp) : Map LspVersion :=
+    let (MkLsp _ _ _ _ _ versions) := s in versions;
 
-def lsp_empty : Lsp := MkLsp (map_empty String) Z "" False [];
+def lsp_document_version (s : Lsp) (uri : String) : Maybe LspVersion :=
+    map_get LspVersion uri (lsp_versions s);
+
+private def lsp_set_version (s : Lsp) (uri : String) (version : Maybe LspVersion) : Map LspVersion :=
+    match version with
+    | Nothing => map_delete LspVersion uri (lsp_versions s)
+    | Just current => map_insert LspVersion uri current (lsp_versions s)
+    end;
+
+def lsp_document_source (s : Lsp) (uri : String) : Maybe String :=
+    fromMaybe (Maybe String) (Nothing String) (map_get (Maybe String) uri (lsp_docs s));
+
+def lsp_text (s : Lsp) (uri : String) : String :=
+    fromMaybe String "" (lsp_document_source s uri);
+
+def lsp_with_navigation_cache (s : Lsp) (cache : List LspModuleIndex) : Lsp :=
+    MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, lsp_down s, cache, lsp_versions s);
+
+def lsp_empty : Lsp := MkLsp (map_empty (Maybe String)) Z "" False [] (map_empty LspVersion);
 
 def lsp_with_root (s : Lsp) (root : String) : Lsp :=
-    MkLsp(lsp_docs s, lsp_docs_bytes s, root, lsp_down s, []);
+    MkLsp(lsp_docs s, lsp_docs_bytes s, root, lsp_down s, [], lsp_versions s);
 
 -- The frame cap includes protocol overhead. Cap retained text at 512 KiB
 -- per document and 2 MiB across all open documents.
@@ -64,28 +85,31 @@ def lsp_max_document_bytes : Nat := mul(mul 64 8, lsp_kib);
 
 def lsp_max_open_bytes : Nat := mul 4 lsp_max_document_bytes;
 
-def lsp_put_checked (s : Lsp) (uri : String) (text : String) : Maybe Lsp :=
-    let old : String := map_get_or String "" uri (lsp_docs s) in
+def lsp_put_checked (s : Lsp) (uri : String) (text : String) (version : Maybe LspVersion) : Maybe Lsp :=
+    let old : String := lsp_text s uri in
     let total : Nat :=
       add(sub(lsp_docs_bytes s, str_len old), str_len text) in
     if
       andb (leb_nat(str_len text, lsp_max_document_bytes))
       (leb_nat total lsp_max_open_bytes) then
       Just Lsp
-        (MkLsp (map_insert String uri text (lsp_docs s)) total
-          (lsp_root s) (lsp_down s) (lsp_navigation_cache s))
+        (MkLsp (map_insert (Maybe String) uri (Just String text) (lsp_docs s)) total
+          (lsp_root s) (lsp_down s) (lsp_navigation_cache s) (lsp_set_version s uri version))
     else Nothing Lsp;
 
+def lsp_reject_document (s : Lsp) (uri : String) (version : Maybe LspVersion) : Lsp :=
+    MkLsp (map_insert (Maybe String) uri (Nothing String) (lsp_docs s))
+      (sub (lsp_docs_bytes s) (str_len (lsp_text s uri))) (lsp_root s) (lsp_down s) []
+      (lsp_set_version s uri version);
+
 def lsp_drop (s : Lsp) (uri : String) : Lsp :=
-    let old : String := map_get_or String "" uri (lsp_docs s) in
-    MkLsp (map_delete String uri (lsp_docs s))
-      (sub(lsp_docs_bytes s, str_len old)) (lsp_root s) (lsp_down s) [];
+    let old : String := lsp_text s uri in
+    MkLsp (map_delete (Maybe String) uri (lsp_docs s))
+      (sub(lsp_docs_bytes s, str_len old)) (lsp_root s) (lsp_down s) []
+      (lsp_set_version s uri (Nothing LspVersion));
 
 def lsp_shutdown (s : Lsp) : Lsp :=
-    MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, True, []);
-
-def lsp_text (s : Lsp) (uri : String) : String :=
-    map_get_or String "" uri (lsp_docs s);
+    MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, True, [], lsp_versions s);
 
 -- Positions. LSP counts lines and characters from zero.
 def lsp_pos (line : Nat) (character : Nat) : Json :=
@@ -168,12 +192,12 @@ def sym_path (s : Sym) : String :=
     let (MkSym p _) := s in
     p;
 
-def sym_decl (s : Sym) : Decl :=
+def sym_decl (s : Sym) : DocDecl :=
     let (MkSym _ d) := s in
     d;
 
 def syms_of_module (path : String) (text : String) : List Sym :=
-    map Decl Sym (fun (d : Decl) => MkSym path d)
+    map DocDecl Sym (fun (d : DocDecl) => MkSym path d)
       (mod_decls (doc_module path text));
 
 def sym_find (name : String) (syms : List Sym) : Maybe Sym :=
@@ -189,7 +213,7 @@ def lsp_symbols_from_groups (newest_first : List (List Sym)) : List Sym :=
 
 -- Hover value: the signature in a fenced block, then the doc comment.
 def hover_markup (s : Sym) : String :=
-    let d : Decl := sym_decl s in
+    let d : DocDecl := sym_decl s in
     let code : String :=
       str_cat4("```ouro", "\n", decl_sig d, str_concat "\n" "```") in
     let prose : String := str_join(" ", decl_docs d) in
@@ -221,7 +245,7 @@ def completion_matches (prefix : String) (s : Sym) : Bool :=
     str_starts(decl_name (sym_decl s), prefix);
 
 def completion_item (s : Sym) : Json :=
-    let d : Decl := sym_decl s in
+    let d : DocDecl := sym_decl s in
     let fields : List (Pair String Json) :=
       [ MkPair String Json "label" (JStr (decl_name d))
       , MkPair String Json "kind" (json_num (completion_kind_num (decl_kind d)))
@@ -489,7 +513,7 @@ def completion_result (text : String) (line : Nat) (col : Nat)
         JArr (append Json constructors ordinary)
     end;
 
-def location_at_uri (uri : String) (d : Decl) : Json :=
+def location_at_uri (uri : String) (d : DocDecl) : Json :=
     let line : Nat := sub(decl_line d, S Z) in
     let fields : List (Pair String Json) :=
       [ MkPair String Json "uri" (JStr uri)
@@ -500,7 +524,7 @@ def location_result (s : Sym) : Json :=
     location_at_uri (path_to_uri (sym_path s)) (sym_decl s);
 
 -- SymbolInformation-shaped so document and workspace symbol share one item.
-def symbol_item_at_uri (uri : String) (d : Decl) : Json :=
+def symbol_item_at_uri (uri : String) (d : DocDecl) : Json :=
     let fields : List (Pair String Json) :=
       [ MkPair String Json "name" (JStr (decl_name d))
       , MkPair String Json "kind" (json_num (completion_kind_num (decl_kind d)))
@@ -539,22 +563,6 @@ def workspace_symbol_result (query : String) (syms : List Sym) : Json :=
     JArr (document_symbol_items
       (filter Sym (fun (s : Sym) => workspace_symbol_match query s) syms));
 
-def prepare_rename_result (text : String) (line : Nat) (col : Nat) : Json :=
-    let ln : String := lsp_line_at (lsp_position_lines text line) line in
-    match lsp_byte_column ln col with
-    | Nothing => JNull
-    | Just column => let (MkPair start finish) := lsp_word_bounds ln column in
-      if eq_nat start finish then JNull
-      else
-        match lsp_utf16_column ln start False with
-        | Nothing => JNull
-        | Just first => match lsp_utf16_column ln finish True with
-          | Nothing => JNull
-          | Just last => lsp_range line first line last
-          end
-        end
-    end;
-
 private def lsp_concat_pairs : List String -> List String :=
   fix pairs (pieces : List String) : List String :=
     match pieces with
@@ -579,77 +587,14 @@ def lsp_concat_runs (runs : List String) : String :=
         end
       end) (length String runs) runs;
 
--- Textual rename over identifier tokens in the open buffer only. Not
--- type-aware: a same-named token in another binding is rewritten too.
-def rename_in_line_go (fuel : Nat) (line : String) (n : Nat) (i : Nat)
-    (from : String) (to : String) : String :=
-    let width : Nat := str_len from in
-    let finish (start : Nat) (stop : Nat) (pieces : List String) : String :=
-      match pieces with
-      | Nil => if andb(eq_nat start Z, eq_nat stop (str_len line)) then line
-          else str_slice line start (sub stop start)
-      | Cons _ _ => lsp_concat_runs (reverse_lin String
-          (Cons String (str_slice line start (sub stop start)) pieces))
-      end in
-    (fix go (remaining : Nat) (at : Nat) (start : Nat) (pieces : List String) : String :=
-      match remaining with
-      | Z => finish start at pieces
-      | S rest =>
-          if ltb_nat at n then
-            if is_ident_cont (prim_string_byte_at line at) then
-              let past : Nat := word_end line (sub n (S at)) (S at) in
-              let matches : Bool := if eq_nat (sub past at) width then
-                  str_eq (str_slice line at width) from
-                else False in
-              if matches then
-                go rest past past (Cons String to
-                  (Cons String (str_slice line start (sub at start)) pieces))
-              else go rest past start pieces
-            else go rest (S at) start pieces
-          else finish start at pieces
-      end) fuel i i [];
-
-def rename_in_line (line : String) (from : String) (to : String) : String :=
-    if str_null from then line
-    else if str_contains line from then
-      let n : Nat := str_len line in
-      rename_in_line_go (S n) line n Z from to
-    else line;
-
--- str_lines retains a trailing empty segment, so joining preserves newlines.
-private def lsp_rename_lines (lines : List String) (from : String) (to : String) : String :=
-    str_join "\n" (map String String (fun (ln : String) => rename_in_line ln from to) lines);
-
-def rename_text (text : String) (from : String) (to : String) : String :=
-    lsp_rename_lines (str_lines text) from to;
-
--- Formatting and rename share the existing whole-document replacement range.
-private def lsp_whole_document_edits (line_count : Nat) (out : String) : Json :=
+def format_edits (text : String) (out : String) : Json :=
+    let line_count : Nat := length String (str_lines text) in
     let fields : List (Pair String Json) :=
       [ MkPair String Json "range" (lsp_range Z Z (S line_count) Z)
       , MkPair String Json "newText" (JStr out) ] in
     let edits : List Json := [ JObj fields ] in
     JArr edits;
 
-def format_edits (text : String) (out : String) : Json :=
-    lsp_whole_document_edits (length String (str_lines text)) out;
-
-private def lsp_rename_edits (uri : String) (edits : Json) : Json :=
-    let changes : List (Pair String Json) :=
-      [ MkPair String Json uri edits ] in
-    let fields : List (Pair String Json) :=
-      [ MkPair String Json "changes" (JObj changes) ] in
-    JObj fields;
-
-def rename_at (uri : String) (text : String) (line : Nat) (col : Nat) (new_name : String) : Json :=
-    let lines : List String := str_lines text in
-    let old : String := lsp_word_at_line (lsp_line_at lines line) col in
-    if orb(str_null old, str_null new_name) then JNull
-    else lsp_rename_edits uri (lsp_whole_document_edits (length String lines)
-      (lsp_rename_lines lines old new_name));
-
--- Capabilities: full document sync (1), hover, definition, completion,
--- formatting, document/workspace symbols, and textual rename.
 def lsp_capabilities : Json :=
     let fields : List (Pair String Json) :=
       [ MkPair String Json "textDocumentSync" (json_num (S Z))
@@ -659,8 +604,7 @@ def lsp_capabilities : Json :=
       , MkPair String Json "completionProvider" (JBool True)
       , MkPair String Json "documentFormattingProvider" (JBool True)
       , MkPair String Json "documentSymbolProvider" (JBool True)
-      , MkPair String Json "workspaceSymbolProvider" (JBool True)
-      , MkPair String Json "renameProvider" (JBool True) ] in
+      , MkPair String Json "workspaceSymbolProvider" (JBool True) ] in
     JObj fields;
 
 def lsp_server_info : Json :=
@@ -830,11 +774,14 @@ def lsp_diagnostics_utf16 (text : String) (diagnostics : List Json) : List Json 
     | Cons _ _ => map Json Json (lsp_diagnostic_utf16 (str_lines text)) diagnostics
     end;
 
-def publish_params (uri : String) (ds : List Json) : Json :=
+def publish_params (uri : String) (ds : List Json) (version : Maybe Json) : Json :=
     let fields : List (Pair String Json) :=
       [ MkPair String Json "uri" (JStr uri)
       , MkPair String Json "diagnostics" (JArr ds) ] in
-    JObj fields;
+    JObj (match version with
+      | Nothing => fields
+      | Just value => append (Pair String Json) fields [MkPair String Json "version" value]
+      end);
 
 -- A semicolon token ends an import group. Only another import keyword can start one.
 def lsp_tokens_for_import_scan (text : String) : List FxTok :=
@@ -937,7 +884,7 @@ private def lsp_module_cache_fits (source_weight : Nat) (symbols : List Sym)
         match rows with
         | Nil => True
         | Cons symbol rest =>
-            let d : Decl := sym_decl symbol in
+            let d : DocDecl := sym_decl symbol in
             let header : Nat := add(str_len (decl_kind d), str_len (decl_name d)) in
             let body : Nat := add(str_len (decl_sig d), lsp_cache_text_weight (decl_docs d)) in
             fits rest (add(weight, add(lsp_module_cache_symbol_weight, add header body)))

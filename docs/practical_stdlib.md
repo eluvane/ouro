@@ -201,7 +201,8 @@ returns `Sha256StreamByteLimitExceeded` with the attempted total. Invalid
 state shape returns `Sha256StreamInvalidState`; use
 `sha256_stream_error_code` or `sha256_stream_error_message` to report it.
 
-Only each 64-byte block and the bounded final padding become byte lists.
+Update reads complete 64-byte blocks directly from the input strings and packs
+16 big-endian words per block. Finalization builds a bounded byte list for padding.
 This API does not read files or bound the caller's chunk allocation, cumulative
 allocations or runtime heap. Existing `sha256` and `hmac_sha256` retain their
 whole-input APIs.
@@ -452,9 +453,10 @@ be predictable, and publication guarantees depend on the operation used.
 
 `std/csv.ouro` parses one record per input line, skips blank lines, and
 handles commas and doubled quotes in quoted fields. A quoted field
-cannot span input lines. `std/table.ouro` adds header-aware operations for
-selecting columns by name. The examples use `text : String` for CSV or JSON
-input.
+cannot span input lines. For a record with one field, `csv_print` quotes an
+empty or whitespace-only value so `csv_parse` keeps the record.
+`std/table.ouro` adds header-aware operations for selecting columns by name.
+The examples use `text : String` for CSV or JSON input.
 
 ```ouro
 let rows : List (List String) := table_from_csv text in
@@ -474,7 +476,8 @@ and call depth is logarithmic in the string length, including on the C host.
 
 `json_print` escapes every control byte from 0 through 31 in string values and
 object keys. It uses the short JSON escapes where available and `\u00xx` for
-the remaining control bytes.
+the remaining control bytes. `parse_json` and `json_print` preserve the
+spelling of numbers with an exponent, such as `-0.5E-02`.
 
 `std/tablex.ouro` validates required columns and projects them in the requested
 order.

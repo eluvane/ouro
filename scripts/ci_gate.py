@@ -22,9 +22,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache, partial
 from pathlib import Path
+from stat import S_ISREG
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
+import ci_policy_receipt
+import ci_results
+from ci_plan import PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, PR_WORKFLOW_JOBS, SCOPED_PR_GATES
 from ci_sample_paths import WORKFLOW_STDLIB_GOLDEN, sample_listing_contract_failures, sample_routes
 from compiler_shards import COMPILER_SHARDS, SHARD_MEMORY_MIB, SHARD_PREWARM_ENV, SHARD_PREWARM_MEMORY_MIB
 from local_scheduler import Allocation, CheckoutSnapshot, Task, available_memory_mib, bounded_jobs, configured_jobs, run_tasks
@@ -41,7 +45,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=True)
-REPORT_KIND = "ouro.ci-gate-report.v1"
+REPORT_KIND = ci_results.REPORT_KIND
 COMPILER_PREPARATION = "host-compiler-preparation"
 COLLECTOR_PREPARATION = "host-collector-preparation"
 TEST_RUNNER_PREPARATION = "host-test-runner-preparation"
@@ -56,7 +60,6 @@ HOST_TOOLS = {
 LINT_PRODUCTION_SHARDS = 4
 LINT_STAGE_ENV = "OURO_CI_LINT_STAGE"
 LINT_SUBSHARD_ENV = "OURO_CI_LINT_SUBSHARD"
-PATH_OUTPUT_BUDGET = 32768
 
 
 @dataclass(frozen=True)
@@ -143,6 +146,8 @@ MANUAL_GROUPS: dict[str, tuple[str, ...]] = {
     "samples-2": PR_GROUPS["samples-2"],
     "kernel": (*PR_GROUPS["checker"], "ouro-smith-kernel"),
     "smith-selftest": ("smith-selftest",),
+    "smith-pr": ("ouro-smith",),
+    "bootstrap-evidence": ("selfhost-bootstrap-evidence",),
     # Keep these in one checkout and preserve registry order. Smith must bind
     # its provenance to the tool binaries installed by the stage loop.
     "trust": ("stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"),
@@ -161,9 +166,12 @@ PR_FALLBACK_LINT_GROUPS = {
 }
 # The selection key hashes gate order even when the matrix groups change.
 ROUTED_PR_GROUPS = {**PR_GROUPS, **PR_FALLBACK_LINT_GROUPS}
+PR_LANGUAGE_TOOL_GATES = ("language-speed-simplicity", "fmt", "fix")
 PR_ISOLATED_TEST_GATES = ("runtime-io", "frontend-security")
 PULL_REQUEST_GROUPS = {
+    "checks-language-tools": PR_LANGUAGE_TOOL_GATES,
     **ROUTED_PR_GROUPS,
+    "checks": tuple(name for name in PR_GROUPS["checks"] if name not in PR_LANGUAGE_TOOL_GATES),
     "tests": tuple(name for name in PR_GROUPS["tests"] if name not in PR_ISOLATED_TEST_GATES),
     **{name: (name,) for name in PR_ISOLATED_TEST_GATES},
 }
@@ -229,9 +237,6 @@ REPOSITORY_PATH_GATES = {
         ".github/workflow-owners.md",
     ), ("github-project-gate", "docs-examples")),
     **dict.fromkeys((
-        ".github/workflows/dependency-review.yml",
-        ".github/workflows/ouro-lint.yml",
-        ".github/workflows/ouro-nightly-full.yml",
         ".github/workflows/ouro-pages.yml",
     ), ("ci-runner-selftest", "github-workflow-gate", "docs-examples")),
 }
@@ -334,10 +339,33 @@ PR_COMPILER_FREE_GATES = HOST_ONLY_GATES | {
     "stage-loop-c-object-cache", "stage-loop-frontend-regeneration",
     "c-static-analysis", "smith-selftest", "structural-quality",
 }
+HOST_BOUND_OUTPUT = ci_policy_receipt.PARENT_DIRECTORY.as_posix()
+HOST_BOUND_POLICY_REPORT = ci_policy_receipt.PARENT_REPORT.as_posix()
 LOCAL_LIGHTWEIGHT_GATES = HOST_ONLY_GATES | {"config-show", "generated-artifact-hashes", "hygiene", "release-package-check"}
 LOCAL_PRIVATE_BUILDS = {"build-cache-config", "selfhost-module-cache", "generated-c-shard-cache",
                         "stage-loop-c-object-cache", "stage-loop-frontend-regeneration", "selfhost-bootstrap-evidence"}
 LOCAL_SERIAL_BUILD_GATES = {"selfhost-module-cache", "stage-loop-c-object-cache"}
+FAST_HOST_GROUPS = {
+    "fast-host": tuple(name for name in PR_GROUPS["checks"] if name in LOCAL_LIGHTWEIGHT_GATES or name == "structural-quality"),
+    "host-cache": tuple(name for name in PR_GROUPS["checks"] if name in LOCAL_PRIVATE_BUILDS),
+    "host-analysis": ("c-static-analysis",),
+    "host-smith": ("smith-selftest",),
+}
+PR_TRUST_GROUPS = {
+    "trust": NIGHTLY_GROUPS["trust"],
+    "bootstrap-evidence": NIGHTLY_GROUPS["bootstrap-evidence"],
+    "cache-parity-full": ("cache-parity-full",),
+}
+HOSTED_PR_GROUPS = {
+    **FAST_HOST_GROUPS,
+    **{group: tuple(name for name in names if name not in PR_COMPILER_FREE_GATES)
+       for group, names in PULL_REQUEST_GROUPS.items() if group != "lint" and set(names) - PR_COMPILER_FREE_GATES},
+    "analyzer": ("analyze-precision", "analyze-precision-affected"),
+    "analyzer-lint": ("lint-changed-fast",),
+    "lint-contracts": ("lint-semantic-contracts",),
+    "checker": (*PR_GROUPS["checker"], "compiler-depth-contracts"),
+    **PR_TRUST_GROUPS,
+}
 LOCAL_CHECK_LANES = {
     **{name: name for name in LOCAL_LIGHTWEIGHT_GATES | LOCAL_PRIVATE_BUILDS | {"pkg", "doc", "language-speed-simplicity"}},
     **dict.fromkeys(("github-workflow-gate", "github-project-gate", "host-bound-inventory", "docs-examples"), "repo-policy"),
@@ -352,10 +380,11 @@ CONTROL_BASE_GATES = (
     "github-workflow-gate", "github-project-gate", "docs-examples", "structural-quality",
 )
 CONTROL_PATH_GATES = {
-    ".github/workflows/ouro-manual-trust.yml": ("config-show", "build-cache-config", "api-baseline-drift", "doc"),
+    ".github/workflows/ouro-nightly-full.yml": ("config-show", "build-cache-config", "api-baseline-drift", "doc"),
     ".github/workflows/ouro-release.yml": ("release-package-check",),
     ".github/release.yml": ("release-package-check",),
     "scripts/release_package.py": ("release-package-check",),
+    "scripts/release_admission.py": ("release-package-check",),
     "docs/releasing.md": ("release-package-check",),
     ".github/workflows/ouro-pr.yml": ("config-show", "build-cache-config"),
     "scripts/ci_gate.py": ("config-show", "build-cache-config"),
@@ -385,6 +414,11 @@ class PathSelection:
     portable: bool = False
     site: bool = False
     lint_sources: tuple[str, ...] = ()
+    expanded: bool = False
+    windows: bool = False
+    complete: bool = False
+    analyzer_families: tuple[str, ...] = ()
+    analyzer_cores: tuple[str, ...] = ()
 
     @property
     def host_compiler(self) -> bool:
@@ -460,12 +494,12 @@ def is_smith_regression(path: str) -> bool:
 def workflow_scan_required(paths: Sequence[str]) -> bool:
     changed = set(paths)
     launchers = {
-        "Ouro.seal", "scripts/ci_gate.py", "scripts/github_workflow_gate.py", "scripts/ouro_repo_gate.sh",
+        "Ouro.seal", "scripts/ci_gate.py", "scripts/ci_pr_resources.py", "scripts/github_workflow_gate.py", "scripts/ouro_repo_gate.sh",
         "scripts/native_gate_launcher.sh", "scripts/bootstrap.sh",
     }
     if changed.intersection(launchers):
         return True
-    if any(path.startswith((".github/workflows/", "tools/repo_gate/")) for path in changed):
+    if any(path.startswith((".github/workflows/", ".github/actions/", "tools/repo_gate/")) for path in changed):
         return True
     ouro_changed = any(path.endswith(".ouro") for path in changed)
     if not ouro_changed and not any(path.startswith(("scripts/", "runtime/")) for path in changed):
@@ -499,6 +533,7 @@ def full_path_selection(reason: str) -> PathSelection:
         gates=tuple(name for names in PR_GROUPS.values() for name in names if name not in PATH_INPUT_GATES),
         portable=True,
         site=True,
+        expanded=True,
     )
 
 
@@ -636,6 +671,7 @@ def classify_paths(paths: Sequence[str]) -> PathSelection:
         paths=normalized,
         gates=tuple(name for names in ROUTED_PR_GROUPS.values() for name in names if name in selected),
         portable="kernel-hardening" in selected,
+        expanded=full,
         reason="full PR: shared or unclassified input" if full else "affected suites and policy gates",
     )
 
@@ -673,15 +709,14 @@ def compiler_shard_entries(inventory: Sequence[str], shard: int) -> list[str]:
 
 
 def compiler_fixture_input_gates(root: Path = ROOT) -> dict[str, str]:
-    inventory = compiler_fixture_roots(root)
-    compiler_shard_entries(inventory, COMPILER_SHARDS)
+    from compiler_shards import fixture_plan
+
     owners = {}
-    for index, fixture in enumerate(inventory):
-        shard = COMPILER_SHARDS if index == len(inventory) - 1 else index % (COMPILER_SHARDS - 1) + 1
-        gate = f"compiler-checking-{shard}"
-        owners[fixture] = gate
-        # The runner compares an existing sibling golden even for SuiteGoldenNone.
-        owners[Path(fixture).with_suffix(".golden").as_posix()] = gate
+    for gate, entries in fixture_plan(root).items():
+        for fixture in entries:
+            owners[fixture] = gate
+            # The runner compares an existing sibling golden even for SuiteGoldenNone.
+            owners[Path(fixture).with_suffix(".golden").as_posix()] = gate
     return owners
 
 
@@ -815,10 +850,10 @@ def analyzer_fixture_gates(
         if name == "assertions.ouro" or file.suffix != ".ouro":
             # Other native suites import the shared assertions.
             return None
-        cases = re.findall(r"^for precision_core in ([a-z_ ]+); do$", commands, re.MULTILINE)
+        cases = re.findall(r"^[ \t]*for precision_core in ([a-z_ ]+); do$", commands, re.MULTILINE)
         return gates if len(cases) == 1 and file.stem in cases[0].split() else None
     if scope == "golden":
-        compared = re.findall(r"^golden_(?:ok|codes) ([a-z0-9_]+) ", commands, re.MULTILINE)
+        compared = re.findall(r"^[ \t]*(?:check_contract_case [01] )?golden_(?:ok|codes) ([a-z0-9_]+) ", commands, re.MULTILINE)
         return gates if relative in goldens and file.suffix == ".txt" and file.stem in compared else None
     if scope not in scopes | {"deadcode_good_patterns", "facts_good", "style_bad", "style_good"}:
         return None
@@ -886,7 +921,7 @@ def clippy_fixture_gates(path: str, *, parse_imports: ImportBytesParser | None =
         elif relative.startswith("runtime_imports/"):
             suites = {"lint-clippy": ["runtime_imports/runtime/" + name for name in ("valid", "unresolved", "missing")]}
         elif "/" not in relative:
-            suites = {"lint-clippy": ["proofs", "contracts", "resources", "lifetime", "precision", "process_status"],
+            suites = {"lint-clippy": ["laws", "process_status"],
                       "lint-fixtures": ["performance", "session", "session_wire"]}
         else:
             return None
@@ -934,15 +969,226 @@ def plan_paths(paths: Sequence[str]) -> PathSelection:
         except (OSError, ValueError, SystemExit, RuntimeError) as exc:
             affected.update(set(selection.gates).intersection(PR_LINT_PHASES))
             selection = replace(full_path_selection(f"compiler dependency inventory unavailable: {exc}"), paths=selection.paths)
-    lint_sources = ()
-    if any(path.endswith(".ouro") for path in selection.paths):
-        try:
-            lint_sources = tuple(lint_changed_sources(selection.paths))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"cannot determine required changed-source lint: {exc}") from exc
+    lint_sources = required_lint_sources(selection.paths)
     names = set(selection.gates) | affected | (set(PATH_INPUT_GATES) if lint_sources else set())
     return replace(selection, gates=tuple(name for group in ROUTED_PR_GROUPS.values() for name in group if name in names),
                    lint_sources=lint_sources)
+
+
+def required_lint_sources(paths: Sequence[str]) -> tuple[str, ...]:
+    if not any(path.endswith(".ouro") for path in paths):
+        return ()
+    try:
+        return tuple(lint_changed_sources(paths))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot determine required changed-source lint: {exc}") from exc
+
+
+def plan_pull_request(paths: Sequence[str]) -> PathSelection:
+    selection = plan_paths(paths)
+    if selection.core and {"syntax-quality-firewall", "strict-quality-firewall"} <= set(selection.gates):
+        # The syntax suite runs the complete release scan and checks fresh reports.
+        return replace(selection, gates=tuple(name for name in selection.gates if name != "strict-quality-firewall"))
+    return selection
+
+
+def hosted_code_checks(paths: Sequence[str]) -> tuple[set[str], tuple[str, ...]]:
+    import frontend_regen
+    import kernel_scale
+    from bootstrap_compiler import HELPERS
+    from native_tool_build import BUILD_INPUTS, tool_roots
+    from quality_shadow import analyzer_contract_families
+
+    changed = set(paths)
+    sources = {path for path in changed if path.endswith(".ouro")}
+    code = any(path.startswith(("compiler/", "runtime/", "std/", "tools/", "samples/"))
+               and Path(path).suffix in {".ouro", ".c", ".h"} for path in changed)
+    lint_inputs = {path for path in changed if path.startswith(("tools/lint", "tools/clippy/", "tools/quality/", "tests/clippy_",
+                                                                 "tests/lint", "tests/quality_", "quality/clippy_", "quality/fixtures/clippy_",
+                                                                 "scripts/clippy_"))
+                   or path in {"scripts/lint_suite.sh", "scripts/ouro1.sh"}
+                   or not PR_LINT_PHASES.keys().isdisjoint(HOST_SUITE_GATES.get(path, ()))}
+    phase_inputs = [path for path in lint_inputs if not path.startswith("tests/clippy_semantic/lsp_declarations/")]
+    phases = PR_LINT_PHASES.keys() & set(classify_paths(phase_inputs).gates) if phase_inputs else set()
+    lint = bool(lint_inputs or changed.intersection({"tools/doc/model.ouro", "tools/lsp.ouro", "scripts/quality_shadow.py",
+                                                     "scripts/quality_timing.sh"}))
+    families = analyzer_contract_families(paths)
+    common_analyzer = bool(changed.intersection({"scripts/ouro1.sh", "scripts/quality_shadow.py", "scripts/quality_timing.sh"}))
+    stress = set()
+    if (changed.intersection((*HELPERS, *BUILD_INPUTS, *kernel_scale.ORCHESTRATION, "scripts/kernel_scale_test.py"))
+            or any(path.startswith(("compiler/", "runtime/")) for path in changed)):
+        stress.update(kernel_scale.ENTRIES)
+    if sources:
+        shared = {path for path in sources if not path.startswith(("tools/analyze/", "tests/analyze/"))}
+        lint_roots = [] if lint else tool_roots("tools/lint.ouro")
+        analyzer_roots = (["tools/analyze/main.ouro", "tools/analyze/drive_main.ouro", "tools/analyze/bounded_report_main.ouro"]
+                          if shared and not common_analyzer and families != ("all",) else [])
+        probes = {profile: root for profile, root in kernel_scale.ENTRIES.items() if profile not in stress}
+        roots = [*lint_roots, *analyzer_roots, *probes.values()]
+        closures = frontend_regen.collect_units_many(roots, source_root=ROOT) if roots else {}
+        lint = lint or any(not sources.isdisjoint(closures[root]) for root in lint_roots)
+        common_analyzer = common_analyzer or any(not shared.isdisjoint(closures[root]) for root in analyzer_roots)
+        stress.update(profile for profile, root in probes.items() if not sources.isdisjoint(closures[root]))
+    if common_analyzer:
+        families = ("all",)
+    names = phases | {f"compiler-{profile}" for profile in stress}
+    if (code or lint or families) and not stress:
+        names.add("compiler-depth-contracts")
+    if families:
+        names.add("analyze-precision-affected")
+    if "lint-clippy" not in names and (lint or families):
+        names.add("lint-semantic-contracts")
+    return names, families
+
+
+def hosted_contract_gates(selection: PathSelection) -> list[Gate]:
+    from ci_plan import scoped_commands
+
+    commands = scoped_commands(selection.gates, selection.lint_sources, selection.analyzer_families, selection.analyzer_cores)
+    return [Gate(name, [sys.executable if command[0] == "python" else command[0], *command[1:]], ("hosted-pr",))
+            for name, command in commands.items()]
+
+
+HOST_INVENTORIES = ("tools/ci_gate/host_inventory.ouro", "tools/ci_gate/host_inventory_python.ouro",
+                    "tools/ci_gate/host_inventory_observers.ouro")
+
+
+def hosted_script_inventory() -> set[str]:
+    sources = [(ROOT / name).read_text(encoding="utf-8") for name in HOST_INVENTORIES]
+    paths = {path for source in sources for path in re.findall(r'"(scripts/[^"\\\n]+\.(?:sh|py))"', source)}
+    for source in sources:
+        smith = source.partition("(map String HostPath host_smith_path")[2].partition("] : List String)")[0]
+        paths.update("scripts/ourosmith/" + path for path in re.findall(r'"([^"\\\n]+\.py)"', smith))
+    return paths
+
+
+def known_hosted_input(path: str, host_scripts: set[str]) -> bool:
+    if path.startswith((".github/workflows/", ".github/actions/")):
+        return Path(path).suffix in {".yaml", ".yml", ".sh", ".py"}
+    if (path in REPOSITORY_PATH_GATES or path in CONTROL_PATH_GATES or path in KERNEL_PATHS
+            or path == "AGENTS.md" or is_editor_path(path) or is_site_path(path)):
+        return True
+    root = path.partition("/")[0]
+    if root == "scripts":
+        return path in host_scripts and is_regular_repo_file(path)
+    if path.endswith(".md") and (root == path or root in {"docs", "tools", "samples", "tests"}):
+        return True
+    suffixes = {
+        "compiler": {".ouro", ".c", ".h"}, "std": {".ouro"}, "runtime": {".ouro", ".c", ".h"},
+        "tools": {".ouro", ".c", ".h", ".sh", ".py"}, "samples": {".ouro", ".json"},
+        "quality": {".json", ".toml", ".tsv", ".ouro", ".c", ".h", ".py", ".sh"},
+        "tests": {".ouro", ".c", ".h", ".py", ".sh", ".json", ".golden", ".txt", ".tsv"},
+        "docs": {".sha256"},
+    }
+    return Path(path).suffix in suffixes.get(root, ()) and is_regular_repo_file(path)
+
+
+def hosted_pr_selection(paths: Sequence[str], *, full: bool = False) -> PathSelection:
+    from bootstrap_compiler import HELPERS
+    from quality_shadow import analyzer_contract_cores
+
+    normalized = tuple(sorted({normalize_changed_path(path) for path in paths}))
+    trust_inputs = {
+        *HELPERS, *FULL_DOCS_PATHS, "AGENTS.md", "docs/generated_artifact_hashes.sha256",
+        "scripts/release_package.py", "scripts/compiler_shards.py", "scripts/local_scheduler_test.py",
+        "scripts/selfhost_bootstrap_evidence.py", "scripts/generated_artifact_drift_check.py",
+        "scripts/github_project_gate.py", "scripts/docs_examples_gate.py",
+    }
+    trust = any(path in trust_inputs or path.startswith((
+        ".github/workflows/", ".github/actions/", "compiler/", "runtime/", "scripts/bootstrap",
+        "scripts/ci_", "scripts/stage_loop", "scripts/selfhost_", "scripts/native_tool_",
+        "scripts/build_cache", "scripts/cache_parity", "scripts/generated_c_", "scripts/github_workflow_", "scripts/release_admission",
+        "tools/ci_gate/", "tools/repo_gate/",
+    )) for path in normalized)
+    try:
+        host_scripts = hosted_script_inventory() if any(path.startswith("scripts/") for path in normalized) else set()
+    except (OSError, UnicodeError):
+        host_scripts = set()
+    unknown = next((path for path in normalized if not valid_changed_path(path) or not known_hosted_input(path, host_scripts)), None)
+    if full or trust or unknown is not None:
+        reason = (f"unclassified or unavailable input: {unknown}" if unknown is not None else
+                  "complete validation requested" if full else "CI policy, bootstrap or trust inputs changed")
+        selection = full_path_selection(reason)
+        if all(valid_changed_path(path) for path in normalized):
+            sources = () if full or unknown is not None else required_lint_sources(normalized)
+            selection = replace(selection, paths=normalized, lint_sources=sources)
+    else:
+        smith_tests = {"scripts/ourosmith/selftest.py", "scripts/ourosmith/producer_selftest.py",
+                       "scripts/ourosmith/native_selftest.py", "scripts/ourosmith/checker_fault_selftest.py"}
+        if smith_tests.isdisjoint(normalized):
+            selection = plan_pull_request(paths)
+        else:
+            remaining = tuple(path for path in normalized if path not in smith_tests)
+            selection = plan_pull_request(remaining) if remaining else PathSelection("changed", False, False, False, False, ())
+            names = {*selection.gates, "python-syntax", "python-lint", "smith-selftest", "structural-quality"}
+            if selection.docs and not selection.core:
+                names.update(DOCS_GROUPS["docs"])
+            selection = replace(selection, paths=normalized, core=True, gates=tuple(sorted(names)),
+                                reason=selection.reason or "Smith host self-tests")
+    complete = full or unknown is not None or not selection.paths
+    if selection.expanded:
+        selection = replace(full_path_selection(selection.reason), paths=selection.paths, lint_sources=selection.lint_sources)
+        names = {*selection.gates, *PR_LINT_PHASES,
+                 *(gate for group in PR_TRUST_GROUPS.values() for gate in group)}
+        # A known diff can expand trust validation and still identify every changed production source.
+        if complete:
+            names.update(PR_FALLBACK_LINT_GROUPS)
+            selection = replace(selection, lint_sources=())
+        names.difference_update(("strict-quality-firewall", "cache-parity-module"))
+    else:
+        names = set(selection.gates)
+        if selection.docs and not selection.core:
+            names.update(DOCS_GROUPS["docs"])
+        if workflow_scan_required(selection.paths):
+            names.add("github-workflow-gate")
+    families: tuple[str, ...] = ()
+    cores: tuple[str, ...] = ()
+    if not complete:
+        try:
+            contracts, families = hosted_code_checks(selection.paths)
+            cores = analyzer_contract_cores(selection.paths)
+        except (OSError, RuntimeError, SystemExit, ValueError) as exc:
+            return replace(hosted_pr_selection(selection.paths, full=True),
+                           reason=f"cannot determine the changed compiler and quality contracts: {exc}")
+        names.difference_update((*PR_FALLBACK_LINT_GROUPS, "lint-changed", "analyze-precision", "compiler-scale", "compiler-depth"))
+        names.update(contracts)
+        if selection.lint_sources:
+            names.add("lint-changed-fast")
+    names.discard("lint")
+    names.add("ci-runner-selftest")
+    windows = selection.expanded or any(path.startswith((
+        "runtime/", "compiler/native/", "tests/native_managed/", "tests/native_process/",
+        "scripts/frontend_native_parallel", "tools/native_build",
+    )) or path in {
+        "scripts/windows_targeted.sh", "scripts/frontend_native_process.py", "scripts/native_binary64_suite.py",
+        "compiler/pipeline_abi.ouro", "tests/native_binary64_abi_mir_tests.ouro", "tests/compiler_abi_tests.ouro",
+        "std/process.ouro", "std/processx.ouro", "std/fs.ouro", "std/io.ouro",
+    } for path in selection.paths)
+    core = selection.core or (not selection.docs and bool(names - {"ci-runner-selftest"}))
+    return replace(selection, core=core, gates=tuple(sorted(names)), windows=windows, complete=complete,
+                   analyzer_families=families, analyzer_cores=cores)
+
+
+def hosted_gate_owners(selection: PathSelection) -> dict[str, tuple[str, ...]]:
+    selected = set(selection.gates)
+    docs = tuple(name for name in DOCS_GROUPS["docs"] if name not in PR_COMPILER_FREE_GATES)
+    if selection.docs and not selection.core:
+        selected.difference_update(docs)
+    matrix = selection_matrix(selection, groups=HOSTED_PR_GROUPS)
+    owners = {}
+    for row in matrix["include"]:
+        group = row["group"]
+        names = tuple(name for name in HOSTED_PR_GROUPS[group] if name in selected)
+        if names:
+            owners[group] = names
+    if selection.docs and not selection.core:
+        owners["docs"] = docs
+    planned = [name for names in owners.values() for name in names]
+    if sorted(planned) != sorted(selection.gates):
+        raise ValueError("hosted CI partition omits or duplicates a selected gate")
+    if selection.kernel:
+        owners["kernel-validation"] = KERNEL_EXTRA_GROUPS["checks"]
+    return owners
 
 
 def selection_matrix(
@@ -953,29 +1199,39 @@ def selection_matrix(
         raise ValueError("portable validation requires the Linux syntax and kernel-hardening gates")
     if groups is None:
         groups = PULL_REQUEST_GROUPS
-    priority = {"checks": 0, "tests": 0, "smith": 0, **dict.fromkeys(PR_ISOLATED_TEST_GATES, 0),
+    priority = {"checks-language-tools": 0, "checks": 0, "tests": 0, "smith": 0, **dict.fromkeys(PR_ISOLATED_TEST_GATES, 0),
                 "checks-parity": 1, "checks-quality": 1,
-                f"compiler-{COMPILER_SHARDS}": 2,
-                **dict.fromkeys(("compiler-6", "compiler-8", "compiler-9", "compiler-13", "compiler-14"), 3)}
-    ordered = sorted(groups, key=lambda name: priority.get(name, 4 if name.startswith("compiler-") else 5))
+                f"compiler-{COMPILER_SHARDS}": 2}
+    ordered = sorted(groups, key=lambda name: priority.get(name, 3 if name.startswith("compiler-") else 4))
     return {"include": [{"group": group} for group in ordered if selected.intersection(groups[group])]}
 
 
 def selection_from_json(value: str, *, full: bool = False) -> PathSelection:
-    paths = json.loads(value)
-    if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
-        raise ValueError("changed paths must be a JSON array of nonempty strings")
+    paths = changed_paths_json(value)
     if full:
         if paths:
             raise ValueError("a forced complete profile has no changed-path filter")
         return full_path_selection("complete validation requested")
-    return plan_paths(paths)
+    return plan_pull_request(paths)
+
+
+def changed_paths_json(value: str) -> list[str]:
+    paths = json.loads(value)
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
+        raise ValueError("changed paths must be a JSON array of nonempty strings")
+    return paths
 
 
 def selection_key(selection: PathSelection) -> str:
     return hash_json({name: getattr(selection, name) for name in (
         "mode", "core", "docs", "kernel", "editor", "site", "portable", "paths", "gates", "lint_sources",
     )})
+
+
+def hosted_selection_key(selection: PathSelection) -> str:
+    return hash_json({"selection": selection_key(selection), "windows": selection.windows,
+                      "expanded": selection.expanded, "complete": selection.complete, "groups": hosted_gate_owners(selection),
+                      "analyzer_families": selection.analyzer_families, "analyzer_cores": selection.analyzer_cores})
 
 
 def changed_paths(base: str, head: str) -> tuple[Optional[list[str]], str]:
@@ -985,7 +1241,7 @@ def changed_paths(base: str, head: str) -> tuple[Optional[list[str]], str]:
         return None, "base SHA is unavailable"
     try:
         proc = subprocess.run(
-            ["git", "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
+            ["git", "diff", "--no-renames", "--name-only", "-z", base + "^{commit}", head + "^{commit}", "--"],
             cwd=ROOT,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1011,6 +1267,191 @@ def bool_text(value: bool) -> str:
     return "true" if value else "false"
 
 
+def compiler_input_key() -> str:
+    import bootstrap_compiler
+    import ouro_build
+
+    return hash_json(bootstrap_compiler.current_inputs(ROOT, ouro_build.load_config(argparse.Namespace()), ouro_build))
+
+
+def hosted_diff(base: str, head: str, pr_head: str | None) -> tuple[list[str], str, bool]:
+    diffs = {}
+    for revision in dict.fromkeys((head,) if pr_head is None else (head, pr_head)):
+        paths, reason = changed_paths(base, revision)
+        if not paths or len(json.dumps(paths)) > 32768:
+            return diffs.get(head, []), reason or "empty or oversized diff", pr_head is not None
+        if any(not valid_changed_path(path) or "\\" in path for path in paths):
+            return diffs.get(head, []), "invalid repository path in diff", pr_head is not None
+        diffs[revision] = paths
+    manifests = pr_head is not None and any(not DEPENDENCY_PATHS.isdisjoint(paths) for paths in diffs.values())
+    return diffs[head], "", manifests
+
+
+def contains_integration_base(base: str, tested: str) -> bool:
+    try:
+        result = subprocess.run(["git", "merge-base", "--is-ancestor", base + "^{commit}", tested],
+                                cwd=ROOT, capture_output=True, check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str | None,
+                dependency_review: bool) -> tuple[dict, dict]:
+    from ci_plan import compiler_workflow_job, coverage_jobs, planned_command, policy_digest, pr_matrix_row
+    from ci_prepared_tools import FAMILIES, prepared_families, prepared_tools_mode
+    from compiler_shards import fixture_plan
+
+    owners = hosted_gate_owners(selection)
+    fixtures = fixture_plan(ROOT)
+    mode = prepared_tools_mode()
+    demand = prepared_families(owners, mode=mode)
+    special = {
+        "paths": True, "host-compiler": selection.host_compiler, "dependency-review": dependency_review,
+        "editor": selection.editor, "site": selection.site, "portable-kernel-smoke": selection.portable,
+        "windows-validation": selection.windows,
+        **{f"prepare-{family}": bool(demand[family]) for family in FAMILIES},
+    }
+    jobs = coverage_jobs({**owners, **{job: () for job, required in special.items() if required}}, fixtures)
+    scoped_commands = {gate.name: planned_command(gate.cmd) for gate in hosted_contract_gates(selection)}
+    if set(scoped_commands) != SCOPED_PR_GATES.intersection(selection.gates):
+        raise ValueError("the scoped PR gate registry differs from its command inventory")
+    matrices = {workflow: [] for workflow in PR_MATRIX_OUTPUTS}
+    prepared = []
+    for job, evidence in jobs.items():
+        commands = {name: scoped_commands[name] for name in evidence["gate_ids"] if name in scoped_commands}
+        if commands:
+            evidence["planned_commands"] = commands
+        workflow = job
+        if job in HOSTED_PR_GROUPS:
+            row = pr_matrix_row(job, evidence["gate_ids"], demand)
+            workflow = compiler_workflow_job(job, demand)
+            if job in FAST_HOST_GROUPS:
+                if workflow != "quick-firewall":
+                    raise ValueError(f"{job}: compiler-free group requires a prepared native tool")
+                workflow = "fast-host"
+            matrices[workflow].append(row)
+            if workflow in PREPARED_JOB_FAMILIES:
+                prepared.append(row)
+        elif any(job in groups for groups in demand.values()):
+            raise ValueError(f"{job}: prepared tool consumer has no routed matrix")
+        evidence["workflow_job"] = workflow
+        evidence["compiler_required"] = (
+            workflow in PREPARED_JOB_FAMILIES or workflow in {"quick-firewall", "docs", "kernel-validation"} or job.startswith("prepare-")
+        )
+    fast, direct = matrices["fast-host"], matrices["quick-firewall"]
+    selected_gates = [gate for job in jobs.values() for gate in job["gate_ids"]]
+    selected_fixtures = [fixture for job in jobs.values() for fixture in job["fixture_ids"]]
+    if len(set(selected_gates)) != len(selected_gates) or len(set(selected_fixtures)) != len(selected_fixtures):
+        raise ValueError("the hosted plan has duplicate gate or fixture ownership")
+    gate_inventory = {**HOSTED_PR_GROUPS, "docs": DOCS_GROUPS["docs"], "kernel-validation": KERNEL_EXTRA_GROUPS["checks"]}
+    omitted_jobs = {
+        **dict.fromkeys(gate_inventory, "no gate in this group was selected by the changed paths and dependency closure"),
+        "host-compiler": "all selected Linux gates run independently of the shared host compiler",
+        "dependency-review": ("neither revision changes a dependency manifest" if pr_head is not None
+                              else "dependency review runs on pull requests and merge groups"),
+        "editor": "the selected inputs do not affect the editor", "site": "the selected inputs do not affect the site",
+        "portable-kernel-smoke": "portable kernel hardening is outside the selected scope",
+        "windows-validation": "Windows code generation and runtime contracts are outside the selected scope",
+        **{f"prepare-{family}": ("shared tool transfer is disabled" if mode == "disabled"
+                                 else "fewer than two selected jobs use this tool") for family in FAMILIES},
+    }
+    omitted_gates = {gate: "outside the selected path and dependency scope" for gates in gate_inventory.values()
+                     for gate in gates if gate not in selected_gates}
+    if "syntax-quality-firewall" in selected_gates:
+        omitted_gates["strict-quality-firewall"] = "the selected syntax quality suite runs the complete release scan"
+    if "cache-parity-full" in selected_gates:
+        omitted_gates["cache-parity-module"] = "the selected full cache parity suite runs module parity"
+    omitted_gates["lint-changed"] = ("the selected production shards run the full sweep" if selection.complete
+                                     else "the hosted PR selects fast source lint and explicit semantic contracts")
+    for group in PR_FALLBACK_LINT_GROUPS:
+        if group not in selected_gates:
+            omitted_gates[group] = "the complete lint phase runs in Full and on an indeterminate diff"
+    if "analyze-precision" not in selected_gates:
+        omitted_gates["analyze-precision"] = "the extended precision suite runs in Full and on an indeterminate diff"
+    omitted_gates["lint"] = "hosted lint uses the selected changed-source and phase gates"
+    flags = {
+        **{name: getattr(selection, name) for name in ("core", "docs", "kernel", "editor", "site", "host_compiler", "portable", "windows")},
+        "full": selection.complete, "dependency_manifests": dependency_review,
+        "fast_required": bool(fast), "compiler_matrix_required": bool(direct or prepared),
+        "direct_required": bool(direct), "prepared_required": bool(prepared),
+        **{job.replace("-", "_") + "_required": bool(matrices[job]) for job in PREPARED_JOB_FAMILIES},
+        "python_lint": "python-lint" in selected_gates, "shell_lint": "shell-lint" in selected_gates,
+        **{f"prepare_{family.replace('-', '_')}": bool(demand[family]) for family in FAMILIES},
+    }
+    plan = {
+        "schema_version": 1, "tested_sha": head, "base_sha": base if SHA40.fullmatch(base) and base != "0" * 40 else None,
+        "pr_head_sha": pr_head if pr_head and SHA40.fullmatch(pr_head) else None,
+        "profile": "complete-critical" if selection.expanded else "targeted" if selection.host_compiler else "fast",
+        "selection_reason": selection.reason, "selection_key": hosted_selection_key(selection), "selection_flags": flags,
+        "changed_paths": list(selection.paths), "lint_sources": list(selection.lint_sources),
+        "analyzer_families": list(selection.analyzer_families), "analyzer_cores": list(selection.analyzer_cores),
+        "policy_digest": policy_digest(ROOT, (
+            ".github/workflows/ouro-pr.yml", ".github/actions/prepare-tools/action.yml", ".github/actions/pr-compiler-group/action.yml",
+            ".github/actions/pr-compiler-cache/action.yml", "scripts/ci_pr_compiler_cache.py", "scripts/ci_historical_cache.py",
+            "scripts/ci_pr_tool_cache.py", "scripts/ci_pr_resources.py", "scripts/analyze_precision_suite.sh", "scripts/fix_suite.sh", "scripts/lint_suite.sh",
+            "scripts/ci_gate.py", "scripts/bootstrap_compiler.py", "scripts/frontend_regen.py", "scripts/native_tool_build.py",
+            "scripts/ci_plan.py", "scripts/ci_results.py", "scripts/ci_sample_paths.py", "scripts/ci_prepared_tools.py",
+            "scripts/ci_policy_receipt.py", "scripts/quality_shadow.py", "scripts/kernel_scale.py", *HOST_INVENTORIES,
+            "scripts/compiler_shards.py", "scripts/repo_support.py", "scripts/selfhost_module_cache.py",
+            "scripts/structural_quality_legacy.py", "tools/lint_worker.ouro", "tools/quality/source.ouro",
+        )),
+        "inventory_digest": hash_json({"groups": gate_inventory, "compiler_fixtures": fixtures}),
+        "compiler_input_key": compiler_input_key() if selection.host_compiler else None,
+        "selected_gate_ids": sorted(selected_gates), "selected_fixture_ids": sorted(selected_fixtures),
+        "jobs": jobs, "required_jobs": sorted(jobs), "prepared_tools_mode": mode, "prepared_consumers": demand,
+        "workflow_jobs": sorted(PR_WORKFLOW_JOBS),
+        "not_applicable_jobs": {job: reason for job, reason in omitted_jobs.items() if job not in jobs},
+        "not_applicable_gates": omitted_gates,
+    }
+    outputs = {
+        **flags, "mode": plan["profile"], "prepared_matrix": {"include": prepared},
+        **{output: {"include": matrices[job]} for job, output in PR_MATRIX_OUTPUTS.items()},
+        "compiler_matrix": {"include": [*direct, *prepared]}, "matrix": {"include": [*fast, *direct, *prepared]},
+        "compiler_groups": [row["group"] for row in [*direct, *prepared]],
+        "changed_paths": list(selection.paths), "selection_key": plan["selection_key"], "plan_digest": hash_json(plan),
+        "compiler_input_key": plan["compiler_input_key"] or "",
+    }
+    return plan, outputs
+
+
+def run_hosted_plan(base: str, head: str, github_output: str, plan_out: Path, *,
+                    pr_head: str | None = None, full: bool = False) -> int:
+    from ci_plan import checked_commit
+
+    try:
+        tested = checked_commit(ROOT, head)
+        if os.environ.get("GITHUB_ACTIONS") == "true" and tested != os.environ.get("GITHUB_SHA"):
+            raise ValueError("planner checkout differs from the GitHub event SHA")
+        if os.environ.get("GITHUB_EVENT_NAME") == "merge_group" and pr_head and pr_head != tested:
+            raise ValueError("checkout does not match the requested merge group head")
+        paths, reason, manifests = hosted_diff(base, tested, pr_head)
+        if not reason and pr_head is not None and not contains_integration_base(base, tested):
+            paths, reason, manifests = [], "cannot verify the base of the tested integration commit", True
+        selection = hosted_pr_selection(paths, full=full or bool(reason))
+        if reason and not full:
+            selection = replace(selection, reason=reason)
+        plan, outputs = hosted_plan(selection, base, tested, pr_head=pr_head, dependency_review=manifests)
+        write_json_atomic(plan_out, plan)
+        if github_output:
+            with Path(github_output).open("a", encoding="utf-8") as output:
+                for name, value in outputs.items():
+                    encoded = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+                    output.write(f"{name}={encoded}\n")
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with Path(summary).open("a", encoding="utf-8") as output:
+                output.write(f"### CI plan for `{tested}`\n\n")
+                output.write(f"Profile: {plan['profile']}. Required gates: {len(plan['selected_gate_ids'])}.\n\n")
+                for job, evidence in plan["jobs"].items():
+                    if evidence["gate_ids"]:
+                        output.write(f"- **{job}**: {', '.join(evidence['gate_ids'])}\n")
+        print(f"CI_PLAN {tested} profile={plan['profile']} digest={outputs['plan_digest']} file={plan_out}")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"CI_PLAN: FAIL {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def write_github_output(path: Path, selection: PathSelection, matrix: dict[str, list[dict[str, str]]], *,
                         groups: dict[str, tuple[str, ...]]) -> None:
     selected = set(selection.gates)
@@ -1018,9 +1459,9 @@ def write_github_output(path: Path, selection: PathSelection, matrix: dict[str, 
     compiler_groups = [group for group in planned
                        if group != "lint" and selected.intersection(groups[group]) - PR_COMPILER_FREE_GATES]
     with path.open("a", encoding="utf-8") as output:
-        for name in ("core", "docs", "kernel", "editor", "site", "host_compiler", "dependency", "portable"):
+        for name in ("core", "docs", "kernel", "editor", "site", "host_compiler", "portable"):
             output.write(f"{name}={bool_text(getattr(selection, name))}\n")
-        for gate in ("python-lint", "shell-lint", "structural-quality"):
+        for gate in ("python-lint", "shell-lint"):
             output.write(f"{gate.replace('-', '_')}={bool_text(gate in selection.gates)}\n")
         output.write(f"mode={selection.mode}\n")
         output.write("matrix=" + json.dumps(matrix, separators=(",", ":")) + "\n")
@@ -1033,16 +1474,16 @@ def run_path_selection(base: str, head: str, github_output: str, *, full: bool =
     paths, reason = (None, "complete validation requested") if full else changed_paths(base, head)
     # Set a conservative limit for GitHub's UTF-16 job output.
     # A larger path list selects the full plan to preserve coverage.
-    if paths is not None and len(json.dumps(paths)) > PATH_OUTPUT_BUDGET:
+    if paths is not None and len(json.dumps(paths)) > 32768:
         paths, reason = None, "changed path output would exceed the routing budget"
     groups = ROUTED_PR_GROUPS if full else PULL_REQUEST_GROUPS
     try:
         if full:
             selection = full_path_selection(reason)
         elif paths is None:
-            selection = replace(plan_paths([]), reason=reason)
+            selection = replace(plan_pull_request([]), reason=reason)
         else:
-            selection = plan_paths(paths)
+            selection = plan_pull_request(paths)
         matrix = selection_matrix(selection, groups=groups)
     except ValueError as exc:
         print(f"CI_PATHS: FAIL {exc}", file=sys.stderr)
@@ -1080,26 +1521,10 @@ def run_path_selection(base: str, head: str, github_output: str, *, full: bool =
 
 def run_dependency_selection(base: str, head: str, pr_head: str, github_output: str) -> int:
     """Scan the tested merge. The dependency action compares against the PR head."""
-    diffs: dict[str, list[str]] = {}
-    workflow = manifests = True
-    for revision in dict.fromkeys((head, pr_head)):
-        paths, reason = changed_paths(base, revision)
-        oversized = paths is not None and len(json.dumps(paths)) > PATH_OUTPUT_BUDGET
-        if not paths or oversized:
-            if revision == head and oversized:
-                workflow = False
-            print("CI_DEPENDENCIES: complete review: " + (reason or "empty or oversized diff"))
-            break
-        normalized = [normalize_changed_path(path) for path in paths]
-        if not all(valid_changed_path(path) for path in normalized):
-            print("CI_DEPENDENCIES: complete review: invalid changed path")
-            break
-        diffs[revision] = normalized
-    else:
-        merged_paths = diffs[head]
-        workflow = (workflow_scan_required(merged_paths)
-                    and "github-workflow-gate" not in classify_paths(merged_paths).gates)
-        manifests = any(not DEPENDENCY_PATHS.isdisjoint(paths) for paths in diffs.values())
+    paths, reason, manifests = hosted_diff(base, head, pr_head)
+    workflow = bool(reason) or workflow_scan_required(paths)
+    if reason:
+        print("CI_DEPENDENCIES: complete review: " + reason)
 
     records = f"dependency={bool_text(workflow)}\ndependency_manifests={bool_text(manifests)}\n"
     print(records, end="")
@@ -1125,18 +1550,17 @@ def dependency_selection_contract_failures() -> list[str]:
     cases = (
         ("site", site, site, False, False),
         ("unrelated script", ["scripts/kernel_scale.py"], site, False, False),
-        ("merged workflow", [".github/workflows/ouro-pr.yml"], site, False, False),
+        ("merged workflow", [".github/workflows/ouro-pr.yml"], site, True, False),
         ("head-only workflow", site, [".github/workflows/ouro-pr.yml"], False, False),
-        ("wrapper", ["scripts/github_workflow_gate.py"], site, False, False),
-        ("build input", ["scripts/repo_support.py"], site, False, False),
-        ("imported tool module", ["tools/fix/lex.ouro"], site, False, False),
+        ("wrapper", ["scripts/github_workflow_gate.py"], site, True, False),
+        ("build input", ["scripts/repo_support.py"], site, True, False),
+        ("imported tool module", ["tools/fix/lex.ouro"], site, True, False),
         ("head-only manifest", site, manifest, False, True),
         ("merged manifest rename", [*manifest, "site/removed.json"], site, False, True),
         ("missing merge", None, site, True, True),
         ("missing head", site, None, True, True),
         ("empty", site, [], True, True),
-        ("oversized merge", ["x" * PATH_OUTPUT_BUDGET], site, False, True),
-        ("oversized head", site, ["x" * PATH_OUTPUT_BUDGET], True, True),
+        ("oversized", ["x" * 32769], site, True, True),
         ("invalid", site, ["../wrong"], True, True),
     )
     failures = []
@@ -1155,11 +1579,6 @@ def dependency_selection_contract_failures() -> list[str]:
     with patch("frontend_regen.collect_units_many", side_effect=ValueError("incomplete import closure")) as collect:
         if workflow_scan_required(site) or not workflow_scan_required(["std/json.ouro"]) or collect.call_count != 1:
             failures.append("unavailable workflow tool closure lost coverage or slowed a site-only change")
-    with (patch(__name__ + ".changed_paths", return_value=(site, "")),
-          patch(__name__ + ".workflow_scan_required", return_value=True),
-          contextlib.redirect_stdout(io.StringIO()) as output):
-        if run_dependency_selection(base, merged, source, "") or "dependency=true\n" not in output.getvalue():
-            failures.append("Dependencies skipped a policy scan the main CI did not route")
     with patch(__name__ + ".changed_paths", return_value=(site, "")) as diff, contextlib.redirect_stdout(io.StringIO()):
         if run_dependency_selection(base, merged, merged, "") or diff.call_count != 1:
             failures.append("identical dependency review revisions did not share one diff")
@@ -1180,7 +1599,7 @@ def compiler_evidence_paths(root: Path, binary: Path, receipt: dict) -> list[Pat
     return paths
 
 
-def export_compiler(root: Path, binary: Path, selected: dict, archive: Path, *, historical_key: str = "") -> str:
+def verified_compiler_evidence(root: Path, binary: Path, selected: dict, historical_key: str) -> tuple[list[Path], str]:
     import bootstrap_compiler as bootstrap
 
     receipt = binary.with_name("ouro1.bootstrap.json")
@@ -1192,16 +1611,21 @@ def export_compiler(root: Path, binary: Path, selected: dict, archive: Path, *, 
     report = (Path(checked["work"]) / "report.json").read_bytes()
     if sha256_bytes(report) != checked["report_sha256"]:
         raise ValueError("bootstrap report changed after compiler verification")
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "w:gz", compresslevel=6) as bundle:
-        for path in paths:
-            bundle.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
     history = json.loads(report).get("historical_cache")
     if historical_key and isinstance(history, dict) and history.get("key") == historical_key:
         digest = history.get("sha256")
         if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
-            return digest
-    return ""
+            return paths, digest
+    return paths, ""
+
+
+def export_compiler(root: Path, binary: Path, selected: dict, archive: Path, *, historical_key: str = "") -> str:
+    paths, digest = verified_compiler_evidence(root, binary, selected, historical_key)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "w:gz", compresslevel=6) as bundle:
+        for path in paths:
+            bundle.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
+    return digest
 
 
 _COMPILER_ARCHIVE_SPOOL_LIMIT = 16 * 1024 * 1024
@@ -1280,18 +1704,24 @@ def run_compiler_artifact(action: str, archive: Path, expected_sha256: str) -> i
         bootstrap_inputs.verify_stage0(ROOT, manifest)
         selected = bootstrap.current_inputs(ROOT, cfg, build)
         binary = cfg.path("c_build_dir") / "ouro1"
-        if action in {"key", "export"}:
+        if action in {"key", "export", "history"}:
             _requested, workers, _budget, _note = bootstrap.bootstrap_worker_plan(cfg.values, build)
             historical_key = bootstrap.historical_key(selected, workers)
             if action == "key":
                 print("key=" + hash_json(selected))
                 print("historical_key=" + historical_key)
+            elif action == "history":
+                _, digest = verified_compiler_evidence(ROOT, binary, selected, historical_key)
+                print("historical_sha256=" + digest)
             else:
                 historical_sha256 = export_compiler(ROOT, binary, selected, archive, historical_key=historical_key)
                 print("sha256=" + sha256_file(archive))
                 print("historical_sha256=" + historical_sha256)
         else:
             import_compiler(ROOT, binary, selected, archive, expected_sha256)
+            if os.environ.get("GITHUB_ACTIONS") == "true" and (target := os.environ.get("GITHUB_ENV")):
+                with Path(target).open("a", encoding="utf-8") as output:
+                    output.write(f"{ci_results.VERIFIED_COMPILER_ENV}={expected_sha256}\n")
             print("CI_COMPILER: PASS current source, host compiler, binary and bootstrap evidence")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         print(f"CI_COMPILER: FAIL {exc}", file=sys.stderr)
@@ -1311,6 +1741,11 @@ HOST_SUITE_GATES = {
     "scripts/c_static_analysis_suite.py": ("c-static-analysis", "smith-selftest"),
     "scripts/ci_historical_cache.py": ("build-cache-config",),
     "scripts/ci_historical_cache_test.py": ("build-cache-config",),
+    "scripts/ci_pr_compiler_cache.py": ("build-cache-config",),
+    "scripts/ci_pr_compiler_cache_test.py": ("build-cache-config",),
+    "scripts/ci_pr_tool_cache.py": ("ci-runner-selftest",),
+    "scripts/ci_pr_tool_cache_test.py": ("ci-runner-selftest",),
+    "scripts/ci_suite_cache_test.py": ("ci-runner-selftest",),
     "scripts/clippy_grade_firewall.py": ("lint-clippy", "fix"),
     "scripts/clippy_grade_suite.py": ("lint-clippy",),
     "scripts/compiler_shards_test.py": ("ci-runner-selftest",),
@@ -1339,6 +1774,8 @@ HOST_SUITE_GATES = {
     "scripts/kernel_profile_test.py": ("kernel-hardening",),
     "scripts/kernel_scale_test.py": ("kernel-hardening",),
     "scripts/language_speed_simplicity_suite.py": ("language-speed-simplicity",),
+    "scripts/lint_shard_timing.py": ("ci-runner-selftest",),
+    "scripts/lint_shard_timing_test.py": ("ci-runner-selftest",),
     "scripts/lsp_suite.sh": ("lsp", "build-cache-config"),
     "scripts/memory_budget_suite.py": ("build-cache-config", "memory-budget"),
     "scripts/pkg_suite.sh": ("pkg", "build-cache-config"),
@@ -1414,7 +1851,7 @@ def gates() -> list[Gate]:
         Gate("ci-runner-selftest", [sys.executable, "scripts/ci_gate.py", "--self-test"], ("pr", "nightly", "manual")),
         Gate("github-workflow-gate", ["sh", "scripts/ouro_repo_gate.sh", "--profile", "workflow-native", "--out", "_build/github_workflow_gate/native-workflow"], ("pr", "nightly", "manual", "docs")),
         Gate("github-project-gate", ["sh", "scripts/ouro_repo_gate.sh", "--profile", "project-native", "--out", "_build/github_project_gate/native-project"], ("pr", "nightly", "manual", "docs")),
-        Gate("host-bound-inventory", ["sh", "scripts/ouro_ci_gate.sh", "--profile", "host-bound", "--out", "_build/ci/host-bound"], ("pr", "nightly", "manual")),
+        Gate("host-bound-inventory", ["sh", "scripts/ouro_ci_gate.sh", "--profile", "host-bound", "--out", HOST_BOUND_OUTPUT], ("pr", "nightly", "manual")),
         Gate("api-baseline-drift", [sys.executable, "scripts/api_baseline_regen.py", "--check", "--report", "_build/api_baseline/api-baseline.json"], ("pr", "nightly", "manual", "docs")),
         Gate("release-package-check", [sys.executable, "scripts/release_package.py", "--self-test", "--check", "--out", "_build/release_check"], ("pr", "nightly", "manual")),
         Gate("config-show", [sys.executable, "scripts/ouro_build.py", "config", "show"], ("pr", "nightly", "manual")),
@@ -1474,9 +1911,9 @@ def gates() -> list[Gate]:
         Gate("smith-selftest", [sys.executable, "scripts/ouro_smith.py", "--self-test"], ("pr", "nightly", "manual")),
         # Native suites above may rebuild tools. Bind Smith's report to the
         # final installed binaries so validation can reuse this complete run.
-        Gate("ouro-smith", [sys.executable, "scripts/ouro_smith.py", "--profile", "pr", "--out", "_build/ci/smith-pr"], ("pr",)),
+        Gate("ouro-smith", [sys.executable, "scripts/ouro_smith.py", "--profile", "pr", "--out", "_build/ci/smith-pr"], ("pr", "nightly", "manual")),
         Gate("ouro-smith-nightly", [sys.executable, "scripts/ouro_smith.py", "--profile", "nightly", "--out", "_build/ci/smith-nightly"], ("nightly", "manual")),
-        Gate("selfhost-bootstrap-evidence", [sys.executable, "scripts/selfhost_bootstrap_evidence.py", "--out", "_build/bootstrap/evidence.json"], ("bootstrap",)),
+        Gate("selfhost-bootstrap-evidence", [sys.executable, "scripts/selfhost_bootstrap_evidence.py", "--out", "_build/bootstrap/evidence.json"], ("bootstrap", "manual", "nightly")),
     ]
 
 
@@ -1525,31 +1962,34 @@ def select_group(all_gates: Sequence[Gate], profile: str, group: str) -> list[Ga
     return [gate for gate in all_gates if profile in gate.profiles and gate.name in names]
 
 
-def windows_gcc_contract_failures(content: str, expected_steps: int) -> list[str]:
-    failures: list[str] = []
-    for name, required in (
-        ("Install Windows gcc", (
-            "if: ${{ runner.os == 'Windows' }}",
-            "choco install mingw --version 16.1.0 --yes --no-progress",
-            "gcc_bin=/c/ProgramData/mingw64/mingw64/bin",
-            'if [ ! -x "$gcc_bin/gcc.exe" ]; then',
-            'cygpath -w "$gcc_bin" >> "$GITHUB_PATH"',
-            'echo "CC=gcc" >> "$GITHUB_ENV"',
-        )),
-        ("Verify Windows gcc", (
-            "if: ${{ runner.os == 'Windows' }}",
-            'Path("C:/ProgramData/mingw64/mingw64/bin/gcc.exe").resolve()',
-            'shutil.which(os.environ["CC"])',
-            "selected is None or Path(selected).resolve() != expected",
-            'if version != "16.1.0":',
-            "raise SystemExit",
-        )),
-    ):
-        steps = re.findall(rf"^      - name: {name}\n(.*?)(?=^      - name: |\Z)",
-                           content, re.MULTILINE | re.DOTALL)
-        if len(steps) != expected_steps or any(item not in step for step in steps for item in required):
-            failures.append("Windows workflows must retain pinned native gcc: " + name)
+def windows_gcc_contract_failures(content: str, jobs: Sequence[str]) -> list[str]:
+    failures = []
+    for job_id in jobs:
+        job = workflow_job(content, job_id)
+        conditions = {"${{ runner.os == 'Windows' }}"}
+        if workflow_field(job, "runs-on", 4) == "windows-latest":
+            conditions.add("")
+        for label, command in (("Install Windows gcc", "install"), ("Verify Windows gcc", "verify")):
+            step = workflow_step(job, label)
+            if (workflow_field(step, "if", 8) not in conditions
+                    or workflow_field(step, "run", 8) != f"bash scripts/ci_windows_gcc.sh {command}"):
+                failures.append(f"{job_id} must run the pinned Windows gcc {command} step")
+        if job.find("- name: Verify Windows gcc") < job.find("- name: Install Windows gcc"):
+            failures.append(f"{job_id} must verify gcc after installation")
     return failures
+
+
+def windows_gcc_helper_contract_failures(content: str) -> list[str]:
+    required = (
+        "set -euo pipefail", "choco install mingw --version 16.1.0 --yes --no-progress",
+        "gcc_bin=/c/ProgramData/mingw64/mingw64/bin", 'if [ ! -x "$gcc_bin/gcc.exe" ]; then',
+        'cygpath -w "$gcc_bin" >> "$GITHUB_PATH"', 'echo "CC=gcc" >> "$GITHUB_ENV"',
+        'expected = Path("C:/ProgramData/mingw64/mingw64/bin/gcc.exe").resolve()',
+        'selected = shutil.which(os.environ["CC"])', "if selected is None or Path(selected).resolve() != expected:",
+        'if version != "16.1.0":', 'if target != "x86_64-w64-mingw32":',
+    )
+    lines = {line.strip() for line in content.splitlines()}
+    return [f"Windows gcc helper lost a toolchain requirement: {line}" for line in required if line not in lines]
 
 
 def nightly_trust_contract_failures(groups: dict[str, tuple[str, ...]]) -> list[str]:
@@ -1558,6 +1998,8 @@ def nightly_trust_contract_failures(groups: dict[str, tuple[str, ...]]) -> list[
         failures.append("stage-loop and nightly Smith must remain ordered in one trust group")
     if groups.get("smith-selftest") != ("smith-selftest",):
         failures.append("Smith harness self-tests must have their own required group")
+    if groups.get("smith-pr") != ("ouro-smith",):
+        failures.append("Full profiles must retain the PR Smith corpus in its own required group")
     return failures
 
 
@@ -1583,62 +2025,286 @@ def lint_phase_contract_failures(all_gates: Sequence[Gate], groups: dict[str, tu
     return failures
 
 
-def lint_workflow_contract_failures(content: str) -> list[str]:
-    failures: list[str] = []
-    names = ["lint-fixtures", *(f"lint-production-{index}" for index in range(1, 5)), "lint-clippy"]
-    matrix = re.findall(r"^          - group: ([a-z0-9-]+)$", content, re.MULTILINE)
-    if matrix != names:
-        failures.append("standalone Lint must schedule every required lint group once in order")
-    for required in (
-        "    timeout-minutes: 120\n", "      fail-fast: false\n",
-        "run: python3 scripts/ouro_build.py build --verbosity quiet",
-        'run: python3 scripts/ci_gate.py --profile manual --group "${{ matrix.group }}" --out "_build/ci/${{ matrix.group }}"',
-        "name: lint-${{ matrix.group }}",
-    ):
-        if required not in content:
-            failures.append("standalone Lint lost required command or isolation: " + required.strip())
-    return failures
-
-
 def workflow_job(content: str, name: str) -> str:
-    section = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [a-z0-9-]+:|\Z)", content, re.MULTILINE | re.DOTALL)
+    jobs = content.partition("\njobs:\n")[2]
+    section = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [a-z0-9-]+:|\Z)", jobs, re.MULTILINE | re.DOTALL)
     return section[1] if section else ""
 
 
-def pr_matrix_contract_failures(section: str) -> list[str]:
+def workflow_step(job: str, name: str) -> str:
+    matches = re.findall(rf"^      - name: {re.escape(name)}\n(.*?)(?=^      - |\Z)", job, re.MULTILINE | re.DOTALL)
+    return matches[0] if len(matches) == 1 else ""
+
+
+def workflow_field(section: str, key: str, indent: int) -> str:
+    match = re.findall(rf"^{' ' * indent}{re.escape(key)}:[ \t]*([^\n]*)\n((?:(?:^{' ' * (indent + 2)}[^\n]*\n)|^\n)*)",
+                       section + "\n", re.MULTILINE)
+    if len(match) != 1:
+        return ""
+    scalar, block = match[0]
+    if scalar in {">", ">-"}:
+        return " ".join(line.strip() for line in block.splitlines() if line.strip())
+    if scalar in {"", "|", "|-"}:
+        return "\n".join(line[indent + 2:] for line in block.splitlines()).rstrip()
+    return scalar
+
+
+def workflow_needs(job: str) -> set[str]:
+    needs = workflow_field(job, "needs", 4)
+    if needs.startswith("[") and needs.endswith("]"):
+        return {name.strip() for name in needs[1:-1].split(",")}
+    if needs.startswith("- "):
+        return {line.removeprefix("- ") for line in needs.splitlines()}
+    return {needs} if needs else set()
+
+
+def workflow_regression_failures(check: Callable[[str], list[str]], content: str,
+                                 mutations: Sequence[tuple[str, str, str]]) -> list[str]:
+    failures = check(content)
+    for job, before, after in mutations:
+        section = workflow_job(content, job) if job else content
+        if before not in section:
+            failures.append(f"workflow mutation target missing in {job or 'workflow'}: {before.strip()}")
+        elif not check(content.replace(section, section.replace(before, after, 1), 1)):
+            failures.append(f"accepted workflow regression in {job or 'workflow'}: {before.strip()}")
+    return failures
+
+
+def workflow_permissions_contract_failures(content: str, *, publisher: str = "", attestor: str = "") -> list[str]:
+    header, _, jobs = content.partition("\njobs:\n")
+    if workflow_field(header, "permissions", 0) != "contents: read":
+        return ["workflow defaults must grant only contents: read"]
     failures = []
-    matrix = re.search(r"^      matrix:\n((?:^        [^\n]*\n)+)", section, re.MULTILINE)
-    if matrix is None or matrix[1] != (
-        "        group: ${{ fromJSON(needs.paths.outputs.matrix).include.*.group }}\n"
-        "        exclude:\n"
-        "          - group: lint\n"
+    for name in re.findall(r"^  ([a-z0-9-]+):$", jobs, re.MULTILINE):
+        job = workflow_job(content, name)
+        permissions = workflow_field(job, "permissions", 4)
+        steps = re.findall(r"^      - [^\n]+\n(.*?)(?=^      - |\Z)", job, re.MULTILINE | re.DOTALL)
+        if (workflow_field(job, "continue-on-error", 4) not in {"", "false"}
+                or any(workflow_field(step, "continue-on-error", 8) not in {"", "false"} for step in steps)):
+            failures.append(f"{name} must propagate failures to its aggregate")
+        if name == publisher:
+            if permissions != "contents: write":
+                failures.append(f"{name} must request only contents: write")
+        elif name == attestor:
+            if sorted(permissions.splitlines()) != ["attestations: write", "contents: read", "id-token: write"]:
+                failures.append(f"{name} must request only release provenance permissions")
+        elif permissions and any(not re.fullmatch(r"[a-z-]+: (?:read|none)", line)
+                                 for line in permissions.splitlines()):
+            failures.append(f"{name} must inherit or request only read permissions")
+    return failures
+
+
+def pr_selection_contract_failures(content: str) -> list[str]:
+    from ourosmith.host import shell
+    from ourosmith.limits import clean_env
+
+    failures = []
+    events = workflow_field(content, "on", 0)
+    if (set(re.findall(r"^([a-z_]+):$", events, re.MULTILINE)) != {"pull_request", "merge_group", "push", "workflow_dispatch"}
+            or re.search(r"^  paths(?:-ignore)?:", events, re.MULTILINE)
+            or workflow_field(workflow_field(events, "merge_group", 0), "types", 0).strip("[] ") != "checks_requested"):
+        failures.append("CI must always report Kernel for PR, main push and merge group events")
+    paths = workflow_job(content, "paths")
+    select = workflow_step(paths, "Select jobs")
+    checkout = workflow_step(paths, "Checkout")
+    plan = workflow_step(paths, "Upload validation plan")
+    if (workflow_field(paths, "if", 4) or workflow_field(select, "if", 8) or workflow_field(select, "id", 8) != "changes"
+            or workflow_field(checkout, "ref", 10) not in {"", "${{ github.sha }}"}
+            or workflow_field(checkout, "fetch-depth", 10) != "0"
+            or workflow_field(checkout, "persist-credentials", 10) != "false"):
+        failures.append("Paths must route the tested checkout with its history")
+    if (workflow_field(plan, "if", 8) or workflow_field(plan, "name", 10) != "${{ steps.changes.outputs.plan_artifact }}"
+            or workflow_field(plan, "path", 10) != "_build/ci/plan.json" or workflow_field(plan, "if-no-files-found", 10) != "error"):
+        failures.append("Paths must publish the exact validation plan under this attempt's artifact name")
+    for key, expression in (
+        ("BASE_SHA", "github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before"),
+        ("HEAD_SHA", "github.sha"),
+        ("PR_HEAD_SHA", "github.event.pull_request.head.sha || github.event.merge_group.head_sha"),
     ):
-        failures.append("Linux PR matrix must consume every routed group except the standalone lint group")
-    membership = "contains(fromJSON(needs.paths.outputs.compiler_groups), matrix.group)"
-    save_conditions = (" && (github.event_name == 'pull_request' || (github.event_name == 'push' &&"
-                       " (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')))"
-                       " && steps.ouro-cache.outputs.cache-hit != 'true'")
-    for name in ("Restore cache", "Download host compiler", "Verify and install host compiler", "Save cache"):
-        steps = re.findall(rf"^      - name: {name}\n(.*?)(?=^      - |\Z)", section, re.MULTILINE | re.DOTALL)
-        conditions = [re.findall(r"^        if: (.*)$", step, re.MULTILINE) for step in steps]
-        expected = membership + (save_conditions if name == "Save cache" else "")
-        if conditions != [["${{ " + expected + " }}"]]:
-            failures.append("PR matrix lost compiler group routing for " + name)
-    run_checks = re.findall(r"^      - name: Run checks\n(.*?)(?=^      - |\Z)", section, re.MULTILINE | re.DOTALL)
-    if [step.rstrip() for step in run_checks] != [(
-        "        env:\n"
-        "          CHANGED_PATHS: ${{ needs.paths.outputs.changed_paths }}\n"
-        "          SELECTION_KEY: ${{ needs.paths.outputs.selection_key }}\n"
-        "          CI_GROUP: ${{ matrix.group }}\n"
-        "        run: |\n"
-        "          selection_options=()\n"
-        '          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then\n'
-        "            selection_options=(--full)\n"
-        "          fi\n"
-        '          python3 scripts/ci_gate.py --profile pr --group "$CI_GROUP" --changed-paths-json "$CHANGED_PATHS"'
-        ' --selection-key "$SELECTION_KEY" "${selection_options[@]}" --fail-fast --out "_build/ci/pr-$CI_GROUP"'
-    )]:
-        failures.append("Every Linux PR matrix job must recompute its route and run its blocking gates")
+        if workflow_field(select, key, 10) != "${{ " + expression + " }}":
+            failures.append("Paths lost the event source for " + key)
+    base, head, pr_head = "1" * 40, "2" * 40, "3" * 40
+    run = workflow_field(select, "run", 8)
+    try:
+        bash = str(shell().with_name("bash.exe").resolve(strict=True)) if os.name == "nt" else "bash"
+    except OSError as exc:
+        return [*failures, f"cannot locate Bash for Paths event routing: {exc}"]
+    for event in ("pull_request", "merge_group", "push", "workflow_dispatch", "unhandled"):
+        expected = ["scripts/ci_gate.py", "--select-paths", "--base", head if event == "workflow_dispatch" else base,
+                    "--head", head]
+        if event in {"pull_request", "merge_group"}:
+            expected.extend(("--pr-head", pr_head))
+        if event == "workflow_dispatch":
+            expected.append("--full")
+        expected.extend(("--plan-out", "_build/ci/plan.json"))
+        try:
+            result = subprocess.run(
+                [bash, "-ec", "python3() { printf '%s\\n' \"$@\"; }\n" + run],
+                env={**clean_env(), "GITHUB_EVENT_NAME": event, "BASE_SHA": base, "HEAD_SHA": head,
+                     "PR_HEAD_SHA": pr_head, "GITHUB_OUTPUT": "/dev/null", "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return [*failures, f"cannot exercise Paths event routing: {exc}"]
+        if event == "unhandled":
+            if result.returncode == 0 or result.stdout:
+                failures.append("Paths accepted an unsupported event")
+        elif result.returncode or result.stdout.splitlines() != expected:
+            failures.append(f"Paths selected the wrong source, diff, or profile for {event}: {result.stdout.strip()}")
+    return failures
+
+
+def workflow_action_step(job: str, action: str) -> str:
+    steps = re.findall(r"^      - name: [^\n]+\n(.*?)(?=^      - |\Z)", job, re.MULTILINE | re.DOTALL)
+    matching = [step for step in steps if workflow_field(step, "uses", 8) == action]
+    return matching[0] if len(matching) == 1 else ""
+
+
+def pr_gate_execution_failures(job: str, label: str, sources: dict[str, str]) -> list[str]:
+    failures = []
+    run = workflow_step(job, "Run checks")
+    for key, source in sources.items():
+        if workflow_field(run, key, 10) != "${{ " + source + " }}":
+            failures.append(f"{label} must bind {key} to {source}")
+    lines = workflow_field(run, "run", 8).splitlines()
+    if lines[:1] == ["set -euo pipefail"]:
+        lines = lines[1:]
+    expected = [
+        "selection_options=()", 'if [ "$FULL" = true ]; then', "  selection_options=(--full)", "fi",
+    ]
+    fail_fast = " --fail-fast"
+    if label == "fast-host":
+        expected.extend(('if [ "$CI_GROUP" != fast-host ]; then', "  selection_options+=(--fail-fast)", "fi"))
+        fail_fast = ""
+    expected.append(
+        'python3 scripts/ci_gate.py --profile pr --group "$CI_GROUP" --hosted-plan --changed-paths-json "$CHANGED_PATHS"'
+        ' --selection-key "$SELECTION_KEY" "${selection_options[@]}"' + fail_fast + ' --out "_build/ci/pr-$CI_GROUP"'
+    )
+    if workflow_field(run, "if", 8) or lines != expected:
+        failures.append(label + " must recompute its hosted selection and run all its blocking gates")
+    group = "${{ " + sources["OURO_CI_RESULT_JOB"] + " }}"
+    report = workflow_step(job, "Upload gate result")
+    if (workflow_field(report, "name", 10) != "ci-result-${{ github.run_attempt }}-" + group
+            or workflow_field(report, "path", 10) != "_build/ci/pr-" + group + "/ci-summary.json"
+            or workflow_field(report, "if-no-files-found", 10) != "error"):
+        failures.append(label + " must upload a required per-attempt result for each group")
+    return failures
+
+
+def pr_matrix_contract_failures(content: str) -> list[str]:
+    failures = []
+    paths = workflow_job(content, "paths")
+    fast = workflow_job(content, "fast-host")
+    producers = {f"prepare-{family}" for family in PREPARED_JOB_FAMILIES["prepared-all"]}
+    for job_id, matrix in PR_MATRIX_OUTPUTS.items():
+        job = workflow_job(content, job_id)
+        flag = matrix.removesuffix("_matrix") + "_required"
+        families = PREPARED_JOB_FAMILIES.get(job_id, ())
+        needs = {"paths"} if job_id == "fast-host" else {"paths", "host-compiler", *(f"prepare-{family}" for family in families)}
+        for key in (matrix, flag):
+            if workflow_field(paths, key, 6) != "${{ steps.changes.outputs." + key + " }}":
+                failures.append("Paths failed to export " + key)
+        condition = workflow_field(job, "if", 4)
+        if (workflow_needs(job) != needs or workflow_field(job, "runs-on", 4) != "ubuntu-latest"
+                or workflow_field(job, "matrix", 6) != "${{ fromJSON(needs.paths.outputs." + matrix + ") }}"
+                or workflow_field(job, "fail-fast", 6) != "false" or condition != "${{ needs.paths.outputs." + flag + " == 'true' }}"):
+            failures.append(f"{job_id} must run its entire routed matrix with only its required producers")
+        if job_id == "fast-host":
+            continue
+        action = workflow_action_step(job, "./.github/actions/pr-compiler-group")
+        for key, source in (
+            ("row", "toJSON(matrix)"), ("changed-paths", "needs.paths.outputs.changed_paths"),
+            ("selection-key", "needs.paths.outputs.selection_key"), ("full", "needs.paths.outputs.full"),
+            ("portable", "needs.paths.outputs.portable"), ("plan-digest", "needs.paths.outputs.plan_digest"),
+            ("compiler-artifact", "needs.host-compiler.outputs.artifact"), ("compiler-sha256", "needs.host-compiler.outputs.sha256"),
+            ("prepared-tools-mode", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'"),
+            ("worker-budget", "vars.OURO_PR_JOBS || 'auto'"),
+        ):
+            if workflow_field(action, key, 10) != "${{ " + source + " }}":
+                failures.append(f"{job_id} must bind {key} to {source}")
+        if workflow_field(action, "if", 8):
+            failures.append(f"{job_id} must run the shared compiler checks unconditionally")
+        for producer in sorted(producers):
+            family = producer.removeprefix("prepare-")
+            supplied = workflow_field(action, "prepared-" + family, 10)
+            if family in families:
+                if supplied != "${{ toJSON(needs." + producer + ".outputs) }}":
+                    failures.append(f"{job_id} must require the planned {producer} result and artifact")
+            elif supplied:
+                failures.append(f"{job_id} must not consume the unselected {producer}")
+    for producer in sorted(producers):
+        family = producer.removeprefix("prepare-")
+        job = workflow_job(content, producer)
+        action = workflow_action_step(job, "./.github/actions/prepare-tools")
+        if (workflow_needs(job) != {"paths", "host-compiler"}
+                or workflow_field(job, "if", 4) != "${{ needs.paths.outputs.prepare_" + family.replace("-", "_") + " == 'true' }}"
+                or workflow_field(action, "family", 10) != family
+                or workflow_field(action, "compiler-artifact", 10) != "${{ needs.host-compiler.outputs.artifact }}"
+                or workflow_field(action, "compiler-sha256", 10) != "${{ needs.host-compiler.outputs.sha256 }}"):
+            failures.append(f"{producer} must use the planned family and its verified host compiler")
+    failures.extend(pr_gate_execution_failures(fast, "fast-host", {
+        "CHANGED_PATHS": "needs.paths.outputs.changed_paths", "SELECTION_KEY": "needs.paths.outputs.selection_key",
+        "FULL": "needs.paths.outputs.full", "CI_GROUP": "matrix.group",
+        "OURO_CI_PLAN_DIGEST": "needs.paths.outputs.plan_digest", "OURO_CI_RESULT_JOB": "matrix.group",
+    }))
+    for name, flag in (("Install Ruff", "python_lint"), ("Install ShellCheck", "shell_lint")):
+        if workflow_field(workflow_step(fast, name), "if", 8) != "${{ matrix.group == 'fast-host' && needs.paths.outputs." + flag + " == 'true' }}":
+            failures.append(f"{name} must run only in the selected host lint group")
+    if "--compiler-artifact" in fast or "actions/cache/" in fast:
+        failures.append("compiler-free workers must not import or restore the host compiler")
+    return failures
+
+
+def pr_compiler_action_contract_failures(content: str) -> list[str]:
+    body = workflow_field(content, "runs", 0)
+    steps = re.sub(r"^(?=\S| )", "      ", workflow_field(body, "steps", 0), flags=re.MULTILINE) + "\n"
+    failures = pr_gate_execution_failures(steps, "compiler workers", {
+        "CHANGED_PATHS": "inputs.changed-paths", "SELECTION_KEY": "inputs.selection-key", "FULL": "inputs.full",
+        "CI_GROUP": "fromJSON(inputs.row).group", "OURO_CI_PLAN_DIGEST": "inputs.plan-digest",
+        "OURO_CI_RESULT_JOB": "fromJSON(inputs.row).group", "OURO_CI_COMPILER_SHA256": "inputs.compiler-sha256",
+    })
+    run = workflow_step(steps, "Run checks")
+    evidence = workflow_step(steps, "Upload observed quality contracts")
+    quality_gates = ("analyze-precision", "analyze-precision-affected", "lint-clippy", "lint-semantic-contracts")
+    selected = " || ".join(f"contains(fromJSON(inputs.row).gates, '{name}')" for name in quality_gates)
+    if (workflow_field(run, "id", 8) != "checks" or workflow_field(run, "OURO_CI_SHADOW_REPORT", 10)
+            != "${{ (" + selected + ") && format('{0}/_build/ci/shadow-{1}/contracts-shadow.json', github.workspace, fromJSON(inputs.row).group) || '' }}"
+            or workflow_field(evidence, "if", 8) != "${{ always() && (" + selected + ") }}"
+            or workflow_field(evidence, "path", 10) != "_build/ci/shadow-${{ fromJSON(inputs.row).group }}/contracts-shadow.json"
+            or workflow_field(evidence, "if-no-files-found", 10) != "${{ steps.checks.outcome == 'success' && 'error' || 'warn' }}"
+            or "!_build/ci/shadow-*/contracts-shadow.json" not in workflow_field(workflow_step(steps, "Upload reports"), "path", 10).splitlines()):
+        failures.append("every selected quality profile must publish its own observed contracts")
+    restore = workflow_step(steps, "Restore cache")
+    download = workflow_step(steps, "Download host compiler")
+    install = workflow_step(steps, "Verify and install host compiler")
+    if (workflow_field(body, "using", 0) != "composite" or any(workflow_field(step, "if", 8) for step in (restore, download, install))
+            or workflow_field(restore, "path", 10) != "_cache/ouro" or workflow_field(download, "name", 10) != "${{ inputs.compiler-artifact }}"
+            or any(workflow_field(download, key, 10) for key in ("run-id", "repository", "github-token"))
+            or workflow_field(install, "COMPILER_SHA256", 10) != "${{ inputs.compiler-sha256 }}"
+            or workflow_field(install, "run", 8) != 'python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"'):
+        failures.append("every compiler worker must verify the compiler archive before using restored tool data")
+    for family in ("test", "collector", "repo-gate"):
+        fetch = workflow_step(steps, "Download prepared " + family)
+        accept = workflow_step(steps, "Verify and install prepared " + family)
+        enabled = "${{ fromJSON(inputs.row)." + family.replace("-", "_") + " }}"
+        if (any(workflow_field(step, "if", 8) != enabled for step in (fetch, accept))
+                or workflow_field(fetch, "name", 10) != "${{ fromJSON(inputs.prepared-" + family + ").artifact }}"
+                or any(workflow_field(fetch, key, 10) for key in ("run-id", "repository", "github-token"))
+                or workflow_field(accept, "TOOL_SHA256", 10) != "${{ fromJSON(inputs.prepared-" + family + ").sha256 }}"
+                or workflow_field(accept, "GATES", 10) != "${{ toJSON(fromJSON(inputs.row).gates) }}"
+                or workflow_field(accept, "run", 8) != f"python3 scripts/ci_prepared_tools.py import --family {family}"
+                f' --archive _build/ci/prepared/{family}.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"'
+                or not steps.find(install) < steps.find(accept) < steps.find(workflow_step(steps, "Run checks"))):
+            failures.append(f"compiler workers must verify the selected {family} archive before checking its gates")
+    save = workflow_step(steps, "Save cache")
+    trusted = ("${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
+               " && steps.ouro-cache.outputs.cache-hit != 'true' }}")
+    if workflow_field(save, "if", 8) != trusted or workflow_field(save, "path", 10) != "_cache/ouro":
+        failures.append("only trusted branch pushes may save PR suite caches")
+    portable = workflow_step(steps, "Verify Linux portable build")
+    if (workflow_field(portable, "if", 8) != "${{ fromJSON(inputs.row).group == 'checker' && inputs.portable == 'true' }}"
+            or workflow_field(portable, "run", 8) != "python3 scripts/ouro_build.py build --verbosity quiet"):
+        failures.append("Linux portable validation must check the current compiler in the checker group")
     return failures
 
 
@@ -1655,154 +2321,266 @@ def site_workflow_contract_failures(content: str, job: str) -> list[str]:
 
 
 def dependency_workflow_contract_failures(content: str) -> list[str]:
+    job = workflow_job(content, "dependency-review")
+    step = workflow_step(job, "Dependency review")
+    required = ("${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+                " && needs.paths.outputs.dependency_manifests == 'true' }}")
+    if (workflow_needs(job) != {"paths"} or workflow_field(job, "if", 4) != required
+            or workflow_field(step, "if", 8) or not re.fullmatch(r"actions/dependency-review-action@[0-9a-f]{40}(?: # [^\n]+)?",
+                                                                 workflow_field(step, "uses", 8))
+            or workflow_field(step, "fail-on-severity", 10) != "moderate"
+            or workflow_field(step, "base-ref", 10) != "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
+            or workflow_field(step, "head-ref", 10) != "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"
+            or "scripts/ouro_build.py" in job or "--compiler-artifact" in job):
+        return ["CI must run the pinned dependency review on selected PR and merge group manifests directly after Paths"]
+    return []
+
+
+def pr_kernel_result_failures(content: str) -> list[str]:
+    kernel_id = "native-kernel-regressions"
+    job = workflow_job(content, kernel_id)
+    jobs = set(re.findall(r"^  ([a-z0-9-]+):$", content.partition("\njobs:\n")[2], re.MULTILINE))
     failures = []
-    events = re.search(r"^on:\n((?:^ +[^\n]*\n)+)", content, re.MULTILINE)
-    if not events or not re.search(r"^  merge_group:\n    types: \[ checks_requested \]\n", events[1], re.MULTILINE):
-        failures.append("Dependencies must run on merge queue check requests")
-    review = workflow_job(content, "dependency-review")
-    selector = re.search(r"^      - name: Select checks\n(.*?)(?=^      - |\Z)", review, re.MULTILINE | re.DOTALL)
-    if ("    name: Review\n" not in review or re.search(r"^    if:", review, re.MULTILINE)
-            or not selector or re.search(r"^        if:", selector[1], re.MULTILINE)
-            or any(required not in selector[1] for required in (
-                "          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\n",
-                "          HEAD_SHA: ${{ github.sha }}\n",
-                "          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}\n",
-                '        run: python3 scripts/ci_gate.py --select-dependencies '
-                '--base "$BASE_SHA" --head "$HEAD_SHA" --pr-head "$PR_HEAD_SHA"\n',
-            ))):
-        failures.append("Dependencies Review must select checks from the PR or merge group SHAs")
+    if (workflow_field(job, "name", 4) != "Kernel" or workflow_field(job, "if", 4) != "${{ always() }}"
+            or workflow_needs(job) != jobs - {kernel_id} or workflow_needs(job) != PR_WORKFLOW_JOBS):
+        failures.append("Kernel must always inspect every CI branch on the tested checkout")
+    windows = workflow_job(content, "windows-validation")
+    smoke = workflow_step(windows, "Run Windows ABI and runtime checks")
+    build = workflow_step(windows, "Build and verify Windows compiler")
+    if (workflow_needs(windows) != {"paths"} or workflow_field(windows, "runs-on", 4) != "windows-latest"
+            or workflow_field(windows, "if", 4) != "${{ needs.paths.outputs.windows == 'true' }}"
+            or workflow_field(build, "if", 8) or workflow_field(build, "run", 8) != "python scripts/ouro_build.py build --verbosity quiet"
+            or workflow_field(smoke, "if", 8) or workflow_field(smoke, "run", 8) != "sh scripts/windows_targeted.sh"):
+        failures.append("Windows must validate its current native compiler, ABI and runtime on the selected route")
+    checked = workflow_step(job, "Require every selected validation job")
+    incident = workflow_step(job, "Report main validation failure")
+    try:
+        incident_needs = json.loads(workflow_field(incident, "FULL_NEEDS", 10))
+    except ValueError:
+        incident_needs = None
+    if (workflow_field(incident, "if", 8) != "${{ (failure() || cancelled()) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+            or workflow_field(incident, "CHECK_GROUP", 10) != "Kernel"
+            or workflow_field(incident, "PLAN_DIGEST", 10) != "${{ needs.paths.outputs.plan_digest }}"
+            or incident_needs != {name: {"result": "${{ needs." + name + ".result }}"} for name in workflow_needs(job)}
+            or "python3 scripts/ci_full_health.py incident --reports _build/ci/results --plan _build/ci/plan/plan.json" not in
+            [line.strip() for line in workflow_field(incident, "run", 8).splitlines()]
+            or job.find(incident) < job.find(checked)):
+        failures.append("a failed main push must report terminal job states and verified gate results")
+    if (workflow_field(checked, "if", 8) not in {"always()", "${{ always() }}"}
+            or workflow_field(checked, "PLAN_DIGEST", 10) != "${{ needs.paths.outputs.plan_digest }}"
+            or workflow_field(checked, "JOB_RESULTS", 10) != "${{ toJSON(needs) }}"
+            or workflow_field(checked, "run", 8) != 'python3 scripts/ci_results.py verify --plan _build/ci/plan/plan.json'
+            ' --reports _build/ci/results --digest "$PLAN_DIGEST" --tested-sha "$GITHUB_SHA" --needs-env JOB_RESULTS'):
+        failures.append("Kernel must verify the exact plan, checkout, job results and individual gate reports")
+    plan = workflow_step(job, "Download validation plan")
+    results = workflow_step(job, "Download gate results")
+    wait = workflow_step(job, "Wait for the validation plan")
+    if (workflow_field(plan, "id", 8) != "validation-plan" or workflow_field(plan, "background", 8) != "true"
+            or workflow_field(plan, "name", 10) != "${{ needs.paths.outputs.plan_artifact }}"
+            or workflow_field(plan, "path", 10) != "_build/ci/plan" or workflow_field(results, "path", 10) != "_build/ci/results"
+            or workflow_field(results, "pattern", 10) != "ci-result-*" or workflow_field(results, "merge-multiple", 10) != "false"
+            or workflow_field(wait, "wait", 8) != "validation-plan" or workflow_field(wait, "if", 8)
+            or not job.find(plan) < job.find(results) < job.find(wait) < job.find(checked)
+            or any(workflow_field(step, key, 10) for key in ("run-id", "repository", "github-token") for step in (plan, results))):
+        failures.append("Kernel must download isolated plan and result artifacts from its own run")
     return failures
 
 
-def nightly_workflow_contract_failures(content: str) -> list[str]:
+def full_workflow_contract_failures(content: str) -> list[str]:
+    failures = workflow_permissions_contract_failures(content)
+    events = workflow_field(content, "on", 0)
+    call = workflow_field(events, "workflow_call", 0)
+    inputs = workflow_field(call, "inputs", 0)
+    source = workflow_field(inputs, "source_sha", 0)
+    if (set(re.findall(r"^([a-z_]+):$", events, re.MULTILINE)) != {"schedule", "workflow_dispatch", "workflow_call"}
+            or re.findall(r"^([a-z_]+):$", inputs, re.MULTILINE) != ["source_sha"]
+            or workflow_field(source, "type", 0) != "string" or workflow_field(source, "required", 0) != "true"):
+        failures.append("reusable Full must accept exactly the required immutable source SHA")
+    groups = workflow_job(content, "groups")
+    select = workflow_step(groups, "Resolve immutable commit and validation inventory")
+    if (workflow_field(workflow_step(groups, "Checkout caller revision"), "ref", 10) != "${{ github.sha }}"
+            or workflow_field(select, "if", 8) or workflow_field(select, "FULL_INPUTS", 10) != "${{ toJSON(inputs) }}"
+            or workflow_field(select, "run", 8) != "python3 scripts/ci_full.py --select"
+            or workflow_field(content.partition("\njobs:\n")[0], "cancel-in-progress", 2) != "false"):
+        failures.append("Full must plan from its triggering commit and run independently to completion")
     producer = workflow_job(content, "host-compiler")
     validation = workflow_job(content, "validation")
-    full = workflow_job(content, "full-validation")
-    failures = []
-    if any(required not in producer for required in (
-        "run: python3 scripts/ouro_build.py build --verbosity quiet\n",
-        'python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"\n',
-        "name: ${{ steps.bundle.outputs.artifact }}\n",
-        "path: _build/ci/host-compiler.tar.gz\n",
-        "if-no-files-found: error\n",
-    )):
-        failures.append("Nightly must build, verify, and upload its host compiler")
-    if ("    needs: host-compiler\n" not in validation
-            or "name: ${{ needs.host-compiler.outputs.artifact }}\n" not in validation
-            or "scripts/ouro_build.py build" in validation
-            or "      - name: Verify and install host compiler\n"
-               "        env:\n"
-               "          COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}\n"
-               '        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"\n\n'
-               "      - name: Run checks\n" not in validation):
-        failures.append("Nightly validation must verify the shared compiler before running gates")
-    if any(required not in full for required in (
-        "    needs: [host-compiler, validation]\n",
-        "    if: always()\n",
-        "COMPILER_RESULT: ${{ needs.host-compiler.result }}\n",
-        "VALIDATION_RESULT: ${{ needs.validation.result }}\n",
-        'run: test "$COMPILER_RESULT" = success && test "$VALIDATION_RESULT" = success\n',
-    )) or "continue-on-error:" in producer + validation + full:
-        failures.append("Nightly Full must require the compiler producer and every validation group")
-    return failures
-
-
-def manual_workflow_contract_failures(content: str) -> list[str]:
-    failures: list[str] = []
-    events = re.search(r"^on:\n((?:  [^\n]*\n|\n)*)", content, re.MULTILINE)
-    if not events or re.findall(r"^  (\S.*)$", events[1], re.MULTILINE) != ["workflow_dispatch:"]:
-        failures.append("Manual control-plane routing requires a dispatch-only workflow")
-    required = {
-        "groups": (
-            "PROFILE: ${{ inputs.profile }}",
-            "TASK: ${{ inputs.task }}",
-            """matrix='["frontend-security"]'""",
-            'matrix=$(python3 scripts/ci_gate.py --profile "$PROFILE" --list-groups)',
-            'echo "matrix=$matrix" >> "$GITHUB_OUTPUT"',
-        ),
-        "manual-validation": (
-            "needs: [groups, host-compiler]",
-            "if: ${{ always() && needs.groups.result == 'success' && (inputs.disable_cache || needs.host-compiler.result == 'success') }}",
-            "group: ${{ fromJSON(needs.groups.outputs.matrix) }}",
-            "os: [ubuntu-latest, windows-latest]",
-            'run: python scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"',
-            "run: python scripts/ouro_build.py build --verbosity quiet",
-            "if: ${{ inputs.task == 'validate' || inputs.task == '' }}",
-            'run: python scripts/ci_gate.py --profile "${{ inputs.profile }}" --group "${{ matrix.group }}" --out "_build/ci/${{ inputs.profile }}-${{ matrix.group }}"',
-            "if: ${{ inputs.task == 'frontend-security' && matrix.group == 'frontend-security' }}",
-            "run: sh scripts/frontend_security_suite.sh",
-        ),
-    }
-    for name, commands in required.items():
-        job = workflow_job(content, name)
-        lines = {line.strip() for line in job.splitlines()}
-        soft_failure = any(line.startswith("continue-on-error:") and line != "continue-on-error: false" for line in lines)
-        if not set(commands) <= lines or soft_failure or re.search(r"^        exclude:", job, re.MULTILINE):
-            failures.append("Manual lost required profile dispatch or failure propagation in " + name)
+    manifest = workflow_job(content, "manifest")
+    for section in (producer, validation, manifest, workflow_job(content, "full-validation")):
+        if workflow_field(workflow_step(section, "Checkout"), "ref", 10) != "${{ github.sha }}":
+            failures.append("every Full producer, worker and verifier must use the planned commit")
+    restore = workflow_step(producer, "Restore compiler and bootstrap evidence")
+    publish = workflow_step(producer, "Upload verified compiler")
+    save = workflow_step(producer, "Save compiler and bootstrap evidence")
+    if (workflow_needs(producer) != {"groups"}
+            or workflow_field(producer, "os", 8) != "${{ fromJSON(needs.groups.outputs.platforms) }}"
+            or workflow_field(restore, "key", 10) != "ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}"
+            or workflow_field(restore, "restore-keys", 10) or "!inputs.source_sha" not in workflow_field(save, "if", 8)
+            or workflow_field(workflow_step(producer, "Build and verify host compiler"), "run", 8)
+            != "python scripts/ouro_build.py build --verbosity quiet"
+            or workflow_field(workflow_step(producer, "Export compiler with bootstrap evidence"), "run", 8)
+            != 'python scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"'
+            or workflow_field(publish, "path", 10) != "_build/ci/host-compiler.tar.gz"
+            or workflow_field(publish, "if-no-files-found", 10) != "error"):
+        failures.append("Full must build, verify and upload each OS compiler under its actual input identity")
+    plan = workflow_step(manifest, "Bind gates and fixtures to the verified compilers")
+    if (workflow_needs(manifest) != {"groups", "host-compiler"} or workflow_field(plan, "if", 8)
+            or workflow_field(plan, "FULL_PRODUCER", 10) != "${{ toJSON(needs.host-compiler.outputs) }}"
+            or workflow_field(plan, "run", 8).splitlines()[:1] != ["python3 scripts/ci_full.py --manifest"]):
+        failures.append("Full must bind its gate and fixture inventory to the actual compiler producers")
+    import_step = workflow_step(validation, "Verify and install host compiler")
+    download = workflow_step(validation, "Download host compiler")
+    cold = workflow_step(validation, "Build host compiler without cache")
+    run = workflow_step(validation, "Run profile")
+    report = workflow_step(validation, "Upload required gate and fixture results")
+    if (workflow_needs(validation) != {"groups", "host-compiler", "manifest"}
+            or workflow_field(validation, "timeout-minutes", 4) != "120" or workflow_field(validation, "fail-fast", 6) != "false"
+            or workflow_field(validation, "group", 8) != "${{ fromJSON(needs.groups.outputs.groups) }}"
+            or workflow_field(validation, "os", 8) != "${{ fromJSON(needs.groups.outputs.platforms) }}"
+            or re.search(r"^        exclude:", validation, re.MULTILINE)
+            or workflow_field(download, "name", 10) != "${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}"
+            or workflow_field(import_step, "COMPILER_SHA256", 10) != "${{ needs.host-compiler.outputs[format('sha256_{0}', runner.os)] }}"
+            or any(workflow_field(step, "if", 8) != "${{ !inputs.independent_bootstrap }}" for step in (download, import_step))
+            or workflow_field(import_step, "run", 8) != 'python scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"'
+            or workflow_field(cold, "if", 8) != "${{ inputs.independent_bootstrap }}"
+            or workflow_field(cold, "run", 8) != "python scripts/ouro_build.py build --verbosity quiet"
+            or workflow_field(run, "if", 8) != "${{ needs.groups.outputs.task == 'validate' }}"
+            or workflow_field(run, "run", 8).splitlines()[-1:] !=
+            ['python scripts/ci_gate.py --profile "$PROFILE" --group "$GROUP" --out _build/ci/full-group']
+            or workflow_field(report, "name", 10) != "full-result-${{ github.run_attempt }}-${{ steps.gates.outputs.job }}"
+            or workflow_field(report, "path", 10) != "_build/ci/full-group/ci-summary.json"
+            or workflow_field(report, "if-no-files-found", 10) != "error"):
+        failures.append("Full workers must run every selected group on each selected OS with verified compilers and isolated results")
+    for label, task, command in (
+        ("Run frontend-security diagnostics", "frontend-security", "sh scripts/frontend_security_suite.sh"),
+        ("Run Clippy semantic laws", "clippy-laws", "python scripts/clippy_grade_suite.py --laws-only --out _build/quality/clippy-laws"),
+        ("Run Clippy semantic identity fixtures", "clippy-precision",
+         "python scripts/clippy_grade_suite.py --precision-only --out _build/quality/clippy-precision"),
+        ("Run kernel Smith corpus", "smith-kernel", "python scripts/ouro_smith.py --profile kernel --out _build/ci/smith-kernel"),
+    ):
+        step = workflow_step(validation, label)
+        if (workflow_field(step, "if", 8) != "${{ needs.groups.outputs.task == '" + task + "' }}"
+                or workflow_field(step, "run", 8) != command):
+            failures.append(f"Full lost the blocking {task} manual diagnostic")
+    aggregate = workflow_job(content, "full-validation")
+    verify = workflow_step(aggregate, "Require exact coverage for both platforms")
+    if (workflow_needs(aggregate) != {"groups", "host-compiler", "manifest", "validation", "docker-site-editor"}
+            or workflow_field(aggregate, "if", 4) != "${{ always() && (needs.groups.result != 'success' || needs.groups.outputs.full != 'false' ||"
+            " inputs.source_sha || github.event_name == 'schedule' || (inputs.task == 'validate' && inputs.profile == 'nightly' &&"
+            " inputs.platform == 'both' && inputs.family == 'all' && !inputs.independent_bootstrap)) }}"
+            or workflow_field(verify, "if", 8) or workflow_field(verify, "FULL_NEEDS", 10) != "${{ toJSON(needs) }}"
+            or workflow_field(verify, "run", 8) != "python3 scripts/ci_full.py --verify"):
+        failures.append("Full must verify every required job and receipt before returning release admission")
+    for output in ("tested_sha", "manifest_sha256", "complete"):
+        exposed = workflow_field(workflow_field(call, "outputs", 0), output, 0)
+        if (workflow_field(exposed, "value", 0) != "${{ jobs.full-validation.outputs." + output + " }}"
+                or workflow_field(aggregate, output, 6) != "${{ steps.verify.outputs." + output + " }}"):
+            failures.append(f"Full must derive {output} only from the strict aggregate")
     return failures
 
 
 def release_workflow_contract_failures(content: str) -> list[str]:
-    failures: list[str] = []
-    profile_input = re.search(r"^      run_profile:\n(.*?)(?=^      [a-z_]+:|\Z)",
-                              content, re.MULTILINE | re.DOTALL)
-    if not profile_input or "        default: pr\n" not in profile_input.group(1) \
-            or "          - pr\n" not in profile_input.group(1):
-        failures.append("Release dispatch must default to the ordinary PR profile")
-    if content.count("          PROFILE: ${{ inputs.run_profile || 'pr' }}") != 2:
-        failures.append("Release inventory and validation must share the PR fallback")
-    for required in (
-        'if [ "$PROFILE" = pr ]; then',
-        "python3 scripts/ci_gate.py --select-paths --full",
-        '--base "$GITHUB_SHA" --head "$GITHUB_SHA" --github-output "$GITHUB_OUTPUT"',
-        'python3 scripts/ci_gate.py --profile "$PROFILE" --list-groups',
-        "group: ${{ fromJSON(needs.groups.outputs.matrix).include.*.group }}",
-        "        exclude:\n          - group: lint\n",
+    failures = workflow_permissions_contract_failures(content, publisher="publish", attestor="attest")
+    candidate = workflow_job(content, "candidate")
+    resolve = workflow_step(candidate, "Resolve source and snapshot cadence")
+    source = "${{ needs.candidate.outputs.sha }}"
+    if (workflow_field(workflow_step(candidate, "Checkout"), "ref", 10) != "${{ github.sha }}"
+            or workflow_field(candidate, "sha", 6) != "${{ steps.candidate.outputs.sha }}"
+            or workflow_field(resolve, "if", 8)
+            or workflow_field(resolve, "run", 8).splitlines()[:2] != [
+                'sha=$(git rev-parse --verify "$GITHUB_SHA^{commit}")', 'test "$(git rev-parse HEAD)" = "$sha"',
+            ]):
+        failures.append("Release must resolve and check the triggering commit before building a candidate")
+    full = workflow_job(content, "full")
+    due = "${{ needs.candidate.outputs.due == 'true' }}"
+    if (workflow_needs(full) != {"candidate"} or workflow_field(full, "if", 4) != due
+            or workflow_field(full, "uses", 4) != "./.github/workflows/ouro-nightly-full.yml"
+            or workflow_field(full, "with", 4) != "source_sha: " + source
+            or workflow_field(full, "secrets", 4) or "run_profile:" in content):
+        failures.append("Release must call the repository's complete Full workflow with only the immutable candidate SHA")
+    tools = workflow_job(content, "toolchain")
+    pairs = re.findall(r"^          - os: ([^\n]+)\n            platform: ([^\n]+)$", tools, re.MULTILINE)
+    platforms = {("macos-15-intel", "darwin"), ("macos-latest", "darwin_aarch64"), ("ubuntu-latest", "linux"),
+                 ("ubuntu-24.04-arm", "linux_aarch64"), ("windows-latest", "windows")}
+    build = workflow_step(tools, "Build and verify compact toolchain archives")
+    build_command = " ".join(workflow_field(build, "run", 8).replace("\\\n", " ").split())
+    if (len(pairs) != len(platforms) or set(pairs) != platforms or workflow_field(tools, "if", 4) != due
+            or workflow_needs(tools) != {"candidate"} or workflow_field(tools, "runs-on", 4) != "${{ matrix.os }}"
+            or workflow_field(tools, "SOURCE_SHA", 6) != source or workflow_field(tools, "PLATFORM", 6) != "${{ matrix.platform }}"
+            or workflow_field(workflow_step(tools, "Checkout"), "ref", 10) != source
+            or workflow_field(build, "if", 8) or '"$PYTHON" scripts/ouro_build.py build --compact-sources --verbosity quiet' not in build_command
+            or not build_command.endswith('"$PYTHON" scripts/release_admission.py --verify-platform "$PLATFORM"'
+                                          ' --source-sha "$SOURCE_SHA" --compiler "$compiler" --out _build/release')):
+        failures.append("Release must build compact archives and verify the actual packages on all five target hosts")
+    assemble = workflow_job(content, "assemble-release-files")
+    verify = workflow_step(assemble, "Verify Full and platform admissions")
+    command = " ".join(workflow_field(verify, "run", 8).replace("\\\n", " ").split())
+    for key, expression in (
+        ("SOURCE_SHA", "needs.candidate.outputs.sha"), ("FULL_RESULT", "needs.full.result"),
+        ("TESTED_SHA", "needs.full.outputs.tested_sha"), ("MANIFEST_SHA256", "needs.full.outputs.manifest_sha256"),
+        ("FULL_COMPLETE", "needs.full.outputs.complete"), ("TOOLCHAIN_RESULT", "needs.toolchain.result"),
     ):
-        if required not in content:
-            failures.append("Release lost complete profile routing: " + required)
-    producer = workflow_job(content, "host-compiler")
-    validation = workflow_job(content, "release-validation")
-    metadata = workflow_job(content, "release-gates-and-package")
-    toolchain = workflow_job(content, "toolchain")
-    due = "    if: ${{ needs.groups.outputs.due == 'true' }}\n"
-    if any(required not in producer for required in (
-        "    needs: groups\n" + due,
-        "    runs-on: ubuntu-latest\n",
-        "    permissions:\n      contents: read\n",
-        "      sha256: ${{ steps.bundle.outputs.sha256 }}\n",
-        "      artifact: ${{ steps.bundle.outputs.artifact }}\n",
-        'run: python3 scripts/ci_gate.py --compiler-artifact key >> "$GITHUB_OUTPUT"\n',
-        "uses: actions/cache/restore@",
-        "key: ouro-host-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}\n",
-        "      - name: Build and verify host compiler\n        env:\n",
-        "python3 scripts/ouro_build.py build --verbosity normal\n",
-        'python3 scripts/ci_gate.py --compiler-artifact export >> "$GITHUB_OUTPUT"\n',
-        "artifact=release-host-compiler-${{ github.run_id }}-${{ github.run_attempt }}",
-        "name: ${{ steps.bundle.outputs.artifact }}\n",
-        "path: _build/ci/host-compiler.tar.gz\n",
-    )) or any(value in producer for value in ("restore-keys:", "actions/cache/save@")):
-        failures.append("Release must restore by exact compiler identity, verify, and export the compiler")
-    install = (
-        "          name: ${{ needs.host-compiler.outputs.artifact }}\n"
-        "          path: _build/ci\n\n"
-        "      - name: Verify and install host compiler\n"
-        "        env:\n"
-        "          COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}\n"
-        '        run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"\n\n'
-    )
-    for section, needs, gate in (
-        (validation, "    needs: [groups, host-compiler]\n" + due, "Run checks"),
-        (metadata, "    needs: [host-compiler, release-validation]\n", "Check project"),
-    ):
-        if needs not in section or install + f"      - name: {gate}\n" not in section:
-            failures.append("Release must verify the producer's compiler before " + gate)
-    if (re.search(r"^    if:", metadata, re.MULTILINE)
-            or "continue-on-error:" in producer + validation + metadata):
-        failures.append("Release metadata must require the compiler producer and all validation groups")
-    if ("    needs: groups\n" + due not in toolchain
-            or '"$PYTHON" scripts/ouro_build.py build --compact-sources --verbosity quiet\n' not in toolchain):
-        failures.append("Release toolchain archives must build independently with compact sources")
+        if workflow_field(assemble, key, 6) != "${{ " + expression + " }}":
+            failures.append("release assembly lost the trusted source for " + key)
+    result_check = workflow_step(assemble, "Require Full and platform jobs")
+    checksums = workflow_step(assemble, "Verify archives and checksums")
+    if (workflow_needs(assemble) != {"candidate", "full", "toolchain"}
+            or workflow_field(workflow_step(assemble, "Checkout"), "ref", 10) != source
+            or workflow_field(result_check, "if", 8)
+            or workflow_field(result_check, "run", 8) != 'test "$FULL_RESULT" = success && test "$TOOLCHAIN_RESULT" = success'
+            or workflow_field(verify, "if", 8)
+            or command != 'python3 scripts/release_admission.py --assemble --source-sha "$SOURCE_SHA"'
+            ' --full-result "$FULL_RESULT" --tested-sha "$TESTED_SHA" --manifest-sha256 "$MANIFEST_SHA256"'
+            ' --complete "$FULL_COMPLETE" --metadata _build/release_metadata --packages _build/release_inputs --out _build/gh_release'
+            or workflow_field(checksums, "if", 8) or workflow_field(checksums, "id", 8) != "seal"
+            or workflow_field(checksums, "run", 8).splitlines() != [
+                "python3 scripts/release_package.py --verify-dir --checksums-only --out _build/gh_release",
+                "sha=$(sha256sum _build/gh_release/SHA256SUMS)",
+                r'''printf 'checksums_sha256=%s\nartifact=release-files-%s-%s\n' "${sha%% *}" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"''',
+                "encoded=$(base64 --wrap=0 _build/gh_release/SHA256SUMS)",
+                r'''printf 'checksums_base64=%s\n' "$encoded" >> "$GITHUB_OUTPUT"''',
+            ] or any(workflow_field(assemble, key, 6) != "${{ steps.seal.outputs." + key + " }}"
+                     for key in ("artifact", "checksums_sha256", "checksums_base64"))):
+        failures.append("Release must require successful Full and platform jobs and seal the admitted package set")
+    attest = workflow_job(content, "attest")
+    subjects = workflow_step(attest, "Verify attestation subjects")
+    signer = workflow_step(attest, "Attest release archives")
+    receipt = workflow_step(attest, "Require uploaded attestation")
+    publish = workflow_job(content, "publish")
+    publish_if = ("${{ (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || "
+                  "(github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || "
+                  "(github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))) }}")
+    if (workflow_needs(attest) != {"assemble-release-files"} or workflow_field(attest, "if", 4) != publish_if
+            or workflow_field(attest, "runs-on", 4) != "ubuntu-latest"
+            or re.findall(r"^      - (.*)$", attest, re.MULTILINE) != [
+                "name: Verify attestation subjects", "name: Attest release archives", "name: Require uploaded attestation",
+            ] or any(workflow_field(step, "if", 8) for step in (subjects, signer, receipt))
+            or any(workflow_field(subjects, key.upper(), 10) != "${{ needs.assemble-release-files.outputs." + key + " }}"
+                   for key in ("checksums_base64", "checksums_sha256"))
+            or workflow_field(subjects, "run", 8).splitlines() != [
+                "set -euo pipefail", """printf '%s' "$CHECKSUMS_BASE64" | base64 --decode > SHA256SUMS""",
+                r"""printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum --strict --check""",
+                r"sed -nE '/^[0-9a-f]{64}  ouro-[[:alnum:]._-]+\.(tar\.zst|zip)$/p' SHA256SUMS > archive-SHA256SUMS",
+                'if [ "$(wc -l < archive-SHA256SUMS)" -ne 10 ]; then',
+                "  echo 'release attestation requires ten admitted archives' >&2", "  exit 1", "fi",
+            ] or workflow_field(signer, "id", 8) != "provenance"
+            or workflow_field(signer, "uses", 8).split(" #", 1)[0] != "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
+            or workflow_field(signer, "with", 8) != "subject-checksums: archive-SHA256SUMS"
+            or workflow_field(receipt, "ATTESTATION_ID", 10) != "${{ steps.provenance.outputs.attestation-id }}"
+            or workflow_field(receipt, "run", 8) != 'test -n "$ATTESTATION_ID"'):
+        failures.append("Release must attest all ten sealed archives and require an uploaded attestation before publication")
+    seal = workflow_step(publish, "Verify release checksums")
+    if (workflow_needs(publish) != {"candidate", "assemble-release-files", "attest"} or workflow_field(publish, "if", 4) != publish_if
+            or workflow_field(workflow_step(publish, "Checkout"), "ref", 10) != source
+            or workflow_field(workflow_step(publish, "Download artifacts"), "name", 10)
+            != "${{ needs.assemble-release-files.outputs.artifact }}"
+            or workflow_field(seal, "if", 8) or workflow_field(seal, "CHECKSUMS_SHA256", 10)
+            != "${{ needs.assemble-release-files.outputs.checksums_sha256 }}"
+            or workflow_field(seal, "run", 8).splitlines() != [
+                r"""printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum --strict --check""",
+                "sha256sum --strict --check SHA256SUMS",
+            ]):
+        failures.append("only the checked, assembled release files may reach publication")
     return failures
 
 
@@ -1811,22 +2589,6 @@ def lint_phase_selftest_failures(all_gates: Sequence[Gate]) -> list[str]:
     import io
 
     failures: list[str] = []
-    try:
-        content = (ROOT / ".github/workflows/ouro-lint.yml").read_text(encoding="utf-8")
-    except OSError as exc:
-        failures.append("cannot read standalone Lint workflow: " + str(exc))
-    else:
-        for before, after in (
-            ("          - group: lint-production-3\n", ""),
-            ("          - group: lint-production-2", "          - group: lint-production-1"),
-            ("--profile manual", "--profile pr"),
-            ('--out "_build/ci/${{ matrix.group }}"', "--out _build/ci/lint"),
-            ("      fail-fast: false", "      fail-fast: true"),
-            ("    timeout-minutes: 120", "    timeout-minutes: 180"),
-            ("name: lint-${{ matrix.group }}", "name: lint"),
-        ):
-            if not lint_workflow_contract_failures(content.replace(before, after, 1)):
-                failures.append("standalone Lint scheduling regression was accepted: " + before)
     for profile in ("pr", "nightly", "manual"):
         printed = io.StringIO()
         with contextlib.redirect_stdout(printed):
@@ -1878,17 +2640,162 @@ def lint_phase_selftest_failures(all_gates: Sequence[Gate]) -> list[str]:
             failures.append("cannot verify invalid lint phase: " + str(exc))
             continue
         if result.returncode != 2 or result.stdout or result.stderr.strip() != \
-                "usage: lint_suite.sh [--phase=all|fixtures|production|clippy] [--shard=1/4|2/4|3/4|4/4]":
+                "usage: lint_suite.sh [--phase=all|fixtures|production|clippy|contracts] [--shard=1/4|2/4|3/4|4/4]":
             failures.append("invalid lint phase did not fail before tool preparation")
     return failures
 
 
+def hosted_workflow_selftest_failures() -> list[str]:
+    workflows = ROOT / ".github/workflows"
+    try:
+        ci = (workflows / "ouro-pr.yml").read_text(encoding="utf-8")
+        full = (workflows / "ouro-nightly-full.yml").read_text(encoding="utf-8")
+        release = (workflows / "ouro-release.yml").read_text(encoding="utf-8")
+        pages = (workflows / "ouro-pages.yml").read_text(encoding="utf-8")
+        compiler_action = (ROOT / ".github/actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
+        windows_gcc = (ROOT / "scripts/ci_windows_gcc.sh").read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"cannot read hosted workflow contracts: {exc}"]
+    failures = pr_selection_contract_failures(ci)
+    failures.extend(workflow_regression_failures(workflow_permissions_contract_failures, ci, (
+        ("", "permissions:\n  contents: read", "permissions:\n  contents: write"),
+        ("paths", "      contents: read", "      contents: write"),
+    )))
+    failures.extend(workflow_regression_failures(pr_matrix_contract_failures, ci, (
+        ("fast-host", "    needs: paths", "    needs: [paths, host-compiler]"),
+        ("fast-host", "fromJSON(needs.paths.outputs.fast_matrix)", "fromJSON(needs.paths.outputs.direct_matrix)"),
+        ("fast-host", 'if [ "$CI_GROUP" != fast-host ]; then', 'if [ "$CI_GROUP" = fast-host ]; then'),
+        ("quick-firewall", "fromJSON(needs.paths.outputs.direct_matrix)", "fromJSON(needs.paths.outputs.prepared_matrix)"),
+        ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-test ]"),
+        ("quick-firewall", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'", "'enabled'"),
+        ("prepared-all", "toJSON(needs.prepare-test.outputs)", "toJSON(needs.prepare-collector.outputs)"),
+        ("prepared-test-collector", "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}", "compiler-sha256: ''"),
+        ("prepared-repo-gate", "needs: [ paths, host-compiler, prepare-repo-gate ]",
+                              "needs: [ paths, host-compiler, prepare-repo-gate, prepare-collector ]"),
+        ("prepared-collector-repo-gate", "fromJSON(needs.paths.outputs.prepared_collector_repo_gate_matrix)",
+                                        "fromJSON(needs.paths.outputs.prepared_repo_gate_matrix)"),
+        ("fast-host", "      - name: Run checks\n", "      - name: Run checks\n        if: false\n"),
+        ("fast-host", "SELECTION_KEY: ${{ needs.paths.outputs.selection_key }}", "SELECTION_KEY: ${{ github.sha }}"),
+    )))
+    failures.extend(workflow_regression_failures(pr_compiler_action_contract_failures, compiler_action, (
+        ("", "steps.checks.outcome == 'success' && 'error'", "steps.checks.outcome == 'success' && 'warn'"),
+        ("", "               contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||\n"
+             "               contains(fromJSON(inputs.row).gates, 'lint-clippy')",
+             "               contains(fromJSON(inputs.row).gates, 'lint-clippy')"),
+        ("", "        selection_options=()\n", "        exit 0\n        selection_options=()\n"),
+        ("", '--changed-paths-json "$CHANGED_PATHS"', "--changed-paths-json $CHANGED_PATHS"),
+        ("", "    - name: Verify and install host compiler\n", "    - name: Verify and install host compiler\n      if: false\n"),
+        ("", "fromJSON(inputs.prepared-test).sha256", "fromJSON(inputs.prepared-collector).sha256"),
+        ("", "TOOL_SHA256: ${{ fromJSON(inputs.prepared-repo-gate).sha256 }}", "TOOL_SHA256: ''"),
+        ("", " && steps.ouro-cache.outputs.cache-hit != 'true'", ""),
+    )))
+    failures.extend(workflow_regression_failures(dependency_workflow_contract_failures, ci, (
+        ("dependency-review", " || github.event.merge_group.head_sha", ""),
+        ("dependency-review", "fail-on-severity: moderate", "fail-on-severity: critical"),
+        ("dependency-review", "      - name: Dependency review\n", "      - name: Dependency review\n        if: false\n"),
+    )))
+    failures.extend(workflow_regression_failures(pr_kernel_result_failures, ci, (
+        ("native-kernel-regressions", '"prepare-test":{"result":"${{ needs.prepare-test.result }}"}',
+                                     '"prepare-test":{"result":"${{ needs.prepare-test.outputs }}"}'),
+        ("native-kernel-regressions", "fast-host, ", ""),
+        ("native-kernel-regressions", "windows-validation, ", ""),
+        ("windows-validation", "run: sh scripts/windows_targeted.sh", "run: echo true"),
+        ("native-kernel-regressions", "if: ${{ always() }}", "if: ${{ success() }}"),
+        ("native-kernel-regressions", "toJSON(needs)", "toJSON(needs.paths)"),
+        ("native-kernel-regressions", "--tested-sha \"$GITHUB_SHA\"", "--tested-sha \"$GITHUB_REF\""),
+        ("native-kernel-regressions", "merge-multiple: false", "merge-multiple: true"),
+        ("native-kernel-regressions", "wait: validation-plan", "wait: gate-results"),
+        ("native-kernel-regressions", "path: _build/ci/plan\n", "path: _build/ci/results\n"),
+    )))
+    failures.extend(workflow_regression_failures(full_workflow_contract_failures, full, (
+        ("", "  workflow_call:\n", "  pull_request:\n"),
+        ("", "required: true\n        type: string", "required: false\n        type: string"),
+        ("host-compiler", "--compiler-artifact export", "--compiler-artifact key"),
+        ("host-compiler", "${{ steps.inputs.outputs.key }}", "${{ github.sha }}"),
+        ("host-compiler", "!inputs.source_sha && ", ""),
+        ("validation", "fromJSON(needs.groups.outputs.groups)", "inputs.profile"),
+        ("validation", "        group: ${{ fromJSON", "        exclude:\n          - group: trust\n        group: ${{ fromJSON"),
+        ("validation", "--compiler-sha256", "--skip-compiler-check"),
+        ("validation", "      - name: Verify and install host compiler\n        if: ${{ !inputs.independent_bootstrap }}",
+         "      - name: Verify and install host compiler\n        if: false"),
+        ("validation", "      fail-fast: false", "      fail-fast: true"),
+        ("validation", "    timeout-minutes: 120", "    timeout-minutes: 180"),
+        ("validation", "--out _build/ci/full-group", "--out _build/ci/lint"),
+        ("validation", "full-result-${{ github.run_attempt }}-${{ steps.gates.outputs.job }}", "full-result"),
+        ("validation", "      contents: read", "      contents: write"),
+        ("validation", "    needs: [groups, host-compiler, manifest]", "    continue-on-error: true\n    needs: [groups, host-compiler, manifest]"),
+        ("full-validation", "manifest, validation,", "manifest,"),
+        ("full-validation", "steps.verify.outputs.complete", "true"),
+        ("full-validation", "run: python3 scripts/ci_full.py --verify", "run: echo true"),
+    )))
+    failures.extend(workflow_regression_failures(release_workflow_contract_failures, release, (
+        ("candidate", "$GITHUB_SHA^{commit}", "$GITHUB_REF^{commit}"),
+        ("full", "      source_sha: ", "      profile: kernel\n      source_sha: "),
+        ("full", "needs.candidate.outputs.sha }}", "github.ref }}"),
+        ("toolchain", "            platform: linux_aarch64", "            platform: linux"),
+        ("toolchain", "build --compact-sources --verbosity quiet", "build --verbosity quiet"),
+        ("toolchain", "--verify-platform", "--self-test"),
+        ("assemble-release-files", "needs: [candidate, full, toolchain]", "needs: [candidate, toolchain]"),
+        ("assemble-release-files", "needs.full.outputs.tested_sha", "github.sha"),
+        ("assemble-release-files", "--complete \"$FULL_COMPLETE\"", '--complete "true"'),
+        ("assemble-release-files", "      - name: Verify Full and platform admissions\n",
+         "      - name: Verify Full and platform admissions\n        if: false\n"),
+        ("assemble-release-files", "--verify-dir --checksums-only", "--check"),
+        ("toolchain", "      contents: read", "      contents: write"),
+        ("assemble-release-files", "base64 --wrap=0 _build/gh_release/SHA256SUMS", "base64 --wrap=0 unchecked"),
+        ("attest", "needs: assemble-release-files", "needs: candidate"),
+        ("attest", " && !inputs.package_only", ""),
+        ("attest", "      contents: read", "      contents: write"),
+        ("attest", "sha256sum --strict --check", "true"),
+        ("attest", "-ne 10", "-lt 1"),
+        ("attest", "subject-checksums: archive-SHA256SUMS", "subject-checksums: SHA256SUMS"),
+        ("attest", "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6", "actions/attest@v4"),
+        ("attest", "test -n \"$ATTESTATION_ID\"", "true"),
+        ("attest", "    steps:\n", "    steps:\n      - uses: actions/checkout@v7\n"),
+        ("publish", "needs: [candidate, assemble-release-files, attest]", "needs: [candidate, assemble-release-files]"),
+        ("publish", "needs.assemble-release-files.outputs.checksums_sha256", "github.sha"),
+    )))
+    for content, jobs in ((ci, ("windows-validation",)), (full, ("host-compiler", "validation")), (release, ("toolchain",))):
+        failures.extend(workflow_regression_failures(partial(windows_gcc_contract_failures, jobs=jobs), content, [
+            (job, "bash scripts/ci_windows_gcc.sh verify", "bash scripts/ci_windows_gcc.sh install") for job in jobs
+        ]))
+    failures.extend(workflow_regression_failures(windows_gcc_helper_contract_failures, windows_gcc, (
+        ("", "--version 16.1.0 ", ""), ("", 'cygpath -w "$gcc_bin"', 'echo "$gcc_bin"'),
+        ("", 'echo "CC=gcc"', 'echo "CC=cc"'), ("", 'if version != "16.1.0":', 'if version != "15.2.0":'),
+    )))
+    for content, job in ((ci, "site"), (pages, "build-site")):
+        failures.extend(workflow_regression_failures(partial(site_workflow_contract_failures, job=job), content, (
+            (job, "      - name: Check and build site\n", "      - name: Check and build site\n        if: false\n"),
+            (job, "        run: npm --prefix site run build:ci\n", "        run: |\n          true || npm --prefix site run build:ci\n"),
+        )))
+    for args in (
+        ["scripts/ci_full.py", "--self-test"], ["scripts/ci_full_health_test.py"],
+        ["scripts/ci_results_test.py"], ["scripts/ci_prepared_tools_test.py"], ["scripts/ci_pr_tool_cache_test.py"],
+        ["scripts/ci_suite_cache_test.py"],
+        ["scripts/release_admission.py", "--self-test"], ["scripts/local_scheduler_test.py"], ["scripts/ci_timing_report_test.py"],
+        ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
+    ):
+        try:
+            result = subprocess.run([sys.executable, "-B", *args], cwd=ROOT, capture_output=True, text=True,
+                                    timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            failures.append(f"cannot run {' '.join(args)}: {exc}")
+        else:
+            if result.returncode:
+                failures.append(f"{' '.join(args)} exited {result.returncode}: {(result.stderr or result.stdout).strip()}")
+    return failures
+
+
 def run_self_tests(all_gates: Sequence[Gate]) -> int:
+    from ci_plan_test import hosted_plan_contract_failures
+
     failures: list[str] = []
+    failures.extend(hosted_plan_contract_failures(sys.modules[__name__]))
     failures.extend(summary_contract_failures())
     failures.extend(scheduler_contract_failures())
     failures.extend(smith_allocation_contract_failures(all_gates))
     failures.extend(compiler_shard_allocation_contract_failures(all_gates))
+    failures.extend(compiler_fixture_progress_contract_failures())
     failures.extend(compiler_preparation_memory_contract_failures())
     failures.extend(setup_progress_contract_failures())
     for gate in ("compiler-scale", *sorted(LOCAL_SERIAL_BUILD_GATES)):
@@ -1896,6 +2803,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
     failures.extend(preparation_contract_failures())
     failures.extend(routing_contract_failures())
     failures.extend(pr_compiler_group_contract_failures())
+    failures.extend(pr_checks_group_contract_failures())
     failures.extend(pr_test_group_contract_failures(all_gates))
     failures.extend(area_selection_contract_failures())
     failures.extend(dependency_selection_contract_failures())
@@ -1904,18 +2812,7 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
     failures.extend(lint_phase_selftest_failures(all_gates))
     failures.extend(lint_execution_contract_failures(all_gates))
     failures.extend(lint_worker_contract_failures(all_gates))
-    for workflow, expected_steps in (("ouro-manual-trust.yml", 2), ("ouro-release.yml", 1)):
-        content = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
-        failures.extend(windows_gcc_contract_failures(content, expected_steps))
-        for before, after in (
-            ("--version 16.1.0 ", ""),
-            ('cygpath -w "$gcc_bin"', 'echo "$gcc_bin"'),
-            ('echo "CC=gcc"', 'echo "CC=cc"'),
-            ("Verify Windows gcc", "Show Windows gcc"),
-            ('if version != "16.1.0":', 'if version != "15.2.0":'),
-        ):
-            if not windows_gcc_contract_failures(content.replace(before, after, 1), expected_steps):
-                failures.append("Windows toolchain regression accepted: " + workflow + ": " + before)
+    failures.extend(hosted_workflow_selftest_failures())
     for profile, groups in PROFILE_GROUPS.items():
         try:
             validate_groups(all_gates, profile, groups)
@@ -1940,137 +2837,21 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
             except ValueError:
                 continue
             failures.append(f"invalid {profile} group partition was accepted")
-        if profile not in {"pr", "nightly"}:
-            continue
-        workflow = ROOT / ".github/workflows" / ("ouro-nightly-full.yml" if profile == "nightly" else "ouro-pr.yml")
-        job = {"pr": "quick-firewall", "nightly": "validation"}[profile]
-        try:
-            content = workflow.read_text(encoding="utf-8")
-            section = workflow_job(content, job)
-            matrix = re.findall(r"^          - group: ([a-z0-9-]+)$", section, re.MULTILINE)
-        except OSError as exc:
-            failures.append(f"cannot read {profile} workflow: {exc}")
-        else:
-            if profile == "pr":
-                failures.extend(pr_matrix_contract_failures(section))
-                if "      compiler_groups: ${{ steps.changes.outputs.compiler_groups }}\n" not in workflow_job(content, "paths"):
-                    failures.append("PR Paths lost the compiler group list")
-                if "    runs-on: ubuntu-latest\n" not in section:
-                    failures.append("PR matrix must run on Linux")
-                for original, replacement in (
-                    ("          - group: lint\n", "          - group: lint\n          - group: analyzer-lint\n"),
-                    ("contains(fromJSON(needs.paths.outputs.compiler_groups), matrix.group)",
-                     "needs.paths.outputs.host_compiler == 'true'"),
-                    ("      - name: Run checks\n", "      - name: Run checks\n        if: ${{ false }}\n"),
-                    ("          selection_options=()\n", "          exit 0\n          selection_options=()\n"),
-                    ("          SELECTION_KEY: ${{ needs.paths.outputs.selection_key }}\n",
-                     "          SELECTION_KEY: ${{ needs.paths.outputs.matrix }}\n"),
-                ):
-                    if not pr_matrix_contract_failures(section.replace(original, replacement, 1)):
-                        failures.append("PR matrix regression was accepted: " + original.strip())
-                selection = plan_paths(["compiler/lexer.ouro"])
-                planned = [row["group"] for row in selection_matrix(selection)["include"]]
-                expected_groups = {*groups, "runtime-io", "frontend-security"}
-                if len(planned) != len(expected_groups) or set(planned) != expected_groups:
-                    failures.append("full PR routing omits or duplicates a group")
-                covered = [name for group in planned for name in PULL_REQUEST_GROUPS[group] if name in selection.gates]
-                if sorted(covered) != sorted(selection.gates):
-                    failures.append("full PR routing omits or duplicates a gate")
-                if planned[:7] != ["checks", "tests", "smith", "runtime-io", "frontend-security",
-                                    "checks-parity", "checks-quality"]:
-                    failures.append("long PR groups must start before compiler shards")
-                if planned[7:8] != [f"compiler-{COMPILER_SHARDS}"]:
-                    failures.append("isolated source-spans shard must start before other compiler shards")
-                if planned[8:13] != ["compiler-6", "compiler-8", "compiler-9", "compiler-13", "compiler-14"]:
-                    failures.append("long compiler shards must be queued before ordinary shards")
-                for group, gate_name in (("checks", "python-syntax"), ("checker", "kernel-hardening")):
-                    if not any(gate.name == gate_name and gate.blocking for gate in select_group(all_gates, "pr", group)):
-                        failures.append("Linux portable validation lost its blocking " + gate_name + " gate in " + group)
-                if ("        if: ${{ matrix.group == 'checker' && needs.paths.outputs.portable == 'true' }}\n"
-                    "        run: python3 scripts/ouro_build.py build --verbosity quiet\n") not in section:
-                    failures.append("Linux portable validation lost its compiler build in the checker group")
-                aggregate = workflow_job(content, "native-kernel-regressions")
-                for field in ("PR_RESULT: ${{ needs.quick-firewall.result }}", 'require_result "$CORE_REQUIRED" "$PR_RESULT"',
-                              "PORTABLE_RESULT: ${{ needs.portable-kernel-smoke.result }}", 'require_result "$PORTABLE_REQUIRED" "$PORTABLE_RESULT"',
-                              "COMPILER_RESULT: ${{ needs.host-compiler.result }}", 'require_result "$COMPILER_REQUIRED" "$COMPILER_RESULT"',
-                              "SITE_RESULT: ${{ needs.site.result }}", 'require_result "$SITE_REQUIRED" "$SITE_RESULT"',
-                              'require_result "$EDITOR_REQUIRED" "$EDITOR_RESULT"', 'require_result "$KERNEL_REQUIRED" "$VALIDATION_RESULT"',
-                              'require_result "$DOCS_CHANGED" "$DOCS_RESULT"'):
-                    if field not in aggregate:
-                        failures.append("Kernel lost a required validation result: " + field)
-            else:
-                if matrix != list(groups):
-                    failures.append(f"hosted {profile} matrix differs from automatic group inventory: {matrix}")
-                failures.extend(nightly_workflow_contract_failures(content))
-                for before, after in (
-                    ("--compiler-artifact export", "--compiler-artifact key"),
-                    ("--compiler-artifact import", "--compiler-artifact key"),
-                    ("      - name: Verify and install host compiler\n",
-                     "      - name: Verify and install host compiler\n        if: ${{ false }}\n"),
-                    ("needs: [host-compiler, validation]", "needs: validation"),
-                    ('test "$COMPILER_RESULT" = success && ', ""),
-                    ("    needs: host-compiler\n", "    needs: host-compiler\n    continue-on-error: true\n"),
-                ):
-                    if not nightly_workflow_contract_failures(content.replace(before, after, 1)):
-                        failures.append("Nightly compiler or aggregate regression was accepted: " + before)
-    manual_workflow = (ROOT / ".github/workflows/ouro-manual-trust.yml").read_text(encoding="utf-8")
-    failures.extend(manual_workflow_contract_failures(manual_workflow))
-    for before, after in (
-        ("on:\n", "on:\n  pull_request:\n"),
-        ('--profile "$PROFILE" --list-groups', '--profile pr --list-groups'),
-        ("needs.host-compiler.result == 'success'", "true"),
-        ("fromJSON(needs.groups.outputs.matrix)", "inputs.profile"),
-        ("        group: ${{ fromJSON", "        exclude:\n          - group: trust\n        group: ${{ fromJSON"),
-        ("--compiler-sha256", "--skip-compiler-check"),
-        ("    needs: [groups, host-compiler]", "    continue-on-error: true\n    needs: [groups, host-compiler]"),
-    ):
-        if not manual_workflow_contract_failures(manual_workflow.replace(before, after, 1)):
-            failures.append("Manual profile routing regression was accepted: " + before)
-    lint_workflow = (ROOT / ".github/workflows/ouro-lint.yml").read_text(encoding="utf-8")
-    triggers = re.search(r"^on:\n(.*?)(?=^\S|\Z)", lint_workflow, re.MULTILINE | re.DOTALL)
-    if not triggers or triggers.group(1).strip() != "workflow_dispatch:":
-        failures.append("standalone lint workflow must only run manually")
-    failures.extend(lint_workflow_contract_failures(lint_workflow))
-    for workflow, job in (("ouro-pr.yml", "site"), ("ouro-pages.yml", "build-site")):
-        site_workflow = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
-        failures.extend(site_workflow_contract_failures(site_workflow, job))
-        for before, after in (
-            ("      - name: Check and build site\n",
-             "      - name: Check and build site\n        if: ${{ false }}\n"),
-            ("        run: npm --prefix site run build:ci\n",
-             "        run: |\n          true || npm --prefix site run build:ci\n"),
-        ):
-            if not site_workflow_contract_failures(site_workflow.replace(before, after, 1), job):
-                failures.append(f"{workflow} accepted a skipped Site build")
-    dependencies = (ROOT / ".github/workflows/dependency-review.yml").read_text(encoding="utf-8")
-    failures.extend(dependency_workflow_contract_failures(dependencies))
-    without_merge_head = dependencies.replace(" || github.event.merge_group.head_sha", "", 1)
-    if not dependency_workflow_contract_failures(without_merge_head):
-        failures.append("Dependencies accepted a missing merge group head")
-    release_workflow = (ROOT / ".github/workflows/ouro-release.yml").read_text(encoding="utf-8")
-    failures.extend(release_workflow_contract_failures(release_workflow))
-    for before, after in (
-        ("        default: pr\n", "        default: manual\n"),
-        ("          - pr\n", ""),
-        ("inputs.run_profile || 'pr'", "inputs.run_profile || 'manual'"),
-        ("--select-paths --full", "--select-paths"),
-        ("fromJSON(needs.groups.outputs.matrix).include.*.group",
-         "fromJSON(needs.groups.outputs.matrix)"),
-        ("        exclude:\n          - group: lint\n", ""),
-        ("--compiler-artifact export", "--compiler-artifact key"),
-        ("actions/cache/restore@", "actions/cache/save@"),
-        ("${{ steps.inputs.outputs.key }}", "${{ github.sha }}"),
-        ("needs: [groups, host-compiler]", "needs: groups"),
-        ("needs: [host-compiler, release-validation]", "needs: host-compiler"),
-        ("name: ${{ needs.host-compiler.outputs.artifact }}", "name: release-host-compiler"),
-        ("COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}", "COMPILER_SHA256: ''"),
-        ("      - name: Verify and install host compiler\n",
-         "      - name: Verify and install host compiler\n        if: ${{ false }}\n"),
-        ("      - name: Check project\n", "      - name: Verify optional project\n"),
-        ("build --compact-sources --verbosity quiet", "build --verbosity quiet"),
-    ):
-        if not release_workflow_contract_failures(release_workflow.replace(before, after, 1)):
-            failures.append("Release workflow regression was accepted: " + before)
+        if profile == "pr":
+            selection = plan_pull_request(["compiler/lexer.ouro"])
+            planned = [row["group"] for row in selection_matrix(selection)["include"]]
+            expected_groups = {*groups, "checks-language-tools", "runtime-io", "frontend-security"}
+            if len(planned) != len(expected_groups) or set(planned) != expected_groups:
+                failures.append("full PR routing omits or duplicates a group")
+            covered = [name for group in planned for name in PULL_REQUEST_GROUPS[group] if name in selection.gates]
+            if sorted(covered) != sorted(selection.gates):
+                failures.append("full PR routing omits or duplicates a gate")
+            if planned[:9] != ["checks-language-tools", "checks", "tests", "smith", "runtime-io",
+                               "frontend-security", "checks-parity", "checks-quality", f"compiler-{COMPILER_SHARDS}"]:
+                failures.append("long PR groups and the source-spans shard must be listed before ordinary shards")
+            for group, gate_name in (("checks", "python-syntax"), ("checker", "kernel-hardening")):
+                if not any(gate.name == gate_name and gate.blocking for gate in select_group(all_gates, "pr", group)):
+                    failures.append("Linux portable validation lost its blocking " + gate_name + " gate in " + group)
     for group in ("checks-parity", "checks-quality"):
         if NIGHTLY_GROUPS.get(group) != PR_GROUPS[group]:
             failures.append("nightly/manual must retain the isolated " + group + " group")
@@ -2084,6 +2865,19 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
         failures.append("Smith harness self-tests must remain a blocking profile gate")
     if [gate.name for gate in select_group(all_gates, "pr", "smith")] != ["smith-selftest", "ouro-smith"]:
         failures.append("PR Smith must run harness self-tests before the generated profile")
+    smith_pr = next((gate for gate in all_gates if gate.name == "ouro-smith"), None)
+    if (smith_pr is None or not smith_pr.blocking or smith_pr.profiles != ("pr", "nightly", "manual")
+            or smith_pr.cmd != [sys.executable, "scripts/ouro_smith.py", "--profile", "pr", "--out", "_build/ci/smith-pr"]):
+        failures.append("PR and Full must run the complete PR Smith corpus with its configured seed range")
+    else:
+        from unittest.mock import patch
+
+        import ouro_smith
+
+        with patch.object(ouro_smith, "cmd_run", return_value=0) as run:
+            status = ouro_smith.main(smith_pr.cmd[2:])
+        if status != 0 or run.call_count != 1 or ouro_smith.seeds_for(run.call_args.args[0]) != list(range(1, 41)):
+            failures.append("the PR Smith gate must select seeds 1 through 40 in order")
     for profile in ("nightly", "manual"):
         failures.extend(profile + ": " + failure
                         for failure in nightly_trust_contract_failures(PROFILE_GROUPS[profile]))
@@ -2093,6 +2887,8 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
         {**NIGHTLY_GROUPS, "trust": (*NIGHTLY_GROUPS["trust"], "smith-selftest")},
         {name: gates for name, gates in NIGHTLY_GROUPS.items() if name != "smith-selftest"},
         {**NIGHTLY_GROUPS, "smith-selftest": ("smith-selftest", "ouro-smith-nightly")},
+        {name: gates for name, gates in NIGHTLY_GROUPS.items() if name != "smith-pr"},
+        {**NIGHTLY_GROUPS, "smith-pr": ("ouro-smith-nightly",)},
     ):
         if not nightly_trust_contract_failures(mutated):
             failures.append("invalid nightly/manual trust partition was accepted")
@@ -2179,7 +2975,7 @@ def pr_compiler_group_contract_failures() -> list[str]:
     checks_only = {"include": [{"group": "checks"}]}
     mixed = {"include": [{"group": group} for group in ("checks", "smith", "analysis")]}
     full = selection_matrix(full_path_selection("test full route"), groups=ROUTED_PR_GROUPS)
-    fallback = selection_matrix(plan_paths([]), groups=PULL_REQUEST_GROUPS)
+    fallback = selection_matrix(plan_pull_request([]), groups=PULL_REQUEST_GROUPS)
     with tempfile.TemporaryDirectory(prefix="ci-compiler-routing-") as temporary:
         output = Path(temporary) / "github-output"
         for paths, forced, matrix, compiler_groups, compiler in (
@@ -2191,6 +2987,7 @@ def pr_compiler_group_contract_failures() -> list[str]:
         ):
             output.write_text("", encoding="utf-8")
             with (patch(__name__ + ".changed_paths", return_value=(paths, "test diff")),
+                  patch(__name__ + ".workflow_scan_required", side_effect=AssertionError("PR routing ran dependency review")),
                   patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}),
                   contextlib.redirect_stdout(io.StringIO())):
                 status = run_path_selection("a" * 40, "b" * 40, str(output), full=forced)
@@ -2218,6 +3015,65 @@ def pr_compiler_group_contract_failures() -> list[str]:
           patch(__name__ + ".affected_compiler_gates", return_value={"compiler-checking-2"})):
         if "compiler-checking-2" not in plan_paths(independent.paths).gates:
             failures.append("Compiler-free PR gate hid an imported fixture input")
+    return failures
+
+
+def pr_checks_group_contract_failures() -> list[str]:
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    failures = []
+    language_tools = ("language-speed-simplicity", "fmt", "fix")
+    strict = "strict-quality-firewall"
+    syntax = "syntax-quality-firewall"
+    checked_gates = {*language_tools, strict, syntax}
+    checked_groups = {"checks", "checks-language-tools", "checks-quality"}
+    cases = (
+        (None, False, {"checks-language-tools": language_tools, "checks": (), "checks-quality": (syntax,)}),
+        (None, True, {"checks": (*language_tools, strict), "checks-quality": (syntax,)}),
+        (["quality/fixtures/manifest.json"], False, {"checks": (), "checks-quality": (syntax,)}),
+        (["quality/strict_debt_manifest.json"], False, {"checks": (strict,)}),
+        (["quality/rejected_syntax.json"], False, {"checks-quality": (syntax,)}),
+        (["scripts/fix_suite.sh"], False, {"checks-language-tools": ("fix",), "checks": ()}),
+    )
+    with (tempfile.TemporaryDirectory(prefix="ouro-ci-checks-routing-") as temporary,
+          patch(__name__ + ".affected_compiler_gates", return_value=set()),
+          contextlib.redirect_stdout(io.StringIO())):
+        output = Path(temporary) / "outputs"
+        summary = Path(temporary) / "summary"
+        for paths, full, expected in cases:
+            output.write_text("", encoding="utf-8")
+            summary.write_text("", encoding="utf-8")
+            with (patch(__name__ + ".changed_paths", return_value=(paths, "test diff")),
+                  patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)})):
+                status = run_path_selection("a" * 40, "b" * 40, str(output), full=full)
+            if status:
+                failures.append(f"PR checks routing failed for {paths}, full={full}")
+                continue
+            values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            planned = [row["group"] for row in json.loads(values["matrix"])["include"] if row["group"] in checked_groups]
+            compiler_groups = [group for group in json.loads(values["compiler_groups"]) if group in checked_groups]
+            if planned != list(expected) or compiler_groups != list(expected):
+                failures.append(f"PR matrix lost required checks or compiler coverage for {paths}, full={full}")
+                continue
+            reported = dict(re.findall(r"^- \*\*([^*]+)\*\*: (.*)$", summary.read_text(encoding="utf-8"), re.MULTILINE))
+            options = ["--changed-paths-json", values["changed_paths"], "--selection-key", values["selection_key"]]
+            if full:
+                options.append("--full")
+            for group, names in expected.items():
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    status = main(["--profile", "pr", "--group", group, "--list", *options])
+                listed = tuple(line.split()[1] for line in printed.getvalue().splitlines() if line.startswith("BLOCKING "))
+                if status or tuple(name for name in listed if name in checked_gates) != names or reported.get(group) != ", ".join(listed):
+                    failures.append(f"PR {group} changed blocking checks or summary for {paths}, full={full}")
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        status = main(["--profile", "pr", "--group", "checks", "--list"])
+    listed = {line.split()[1] for line in printed.getvalue().splitlines() if line.startswith("BLOCKING ")}
+    if status or not {*language_tools, strict} <= listed:
+        failures.append("standalone PR checks lost blocking language tools or the strict firewall")
     return failures
 
 
@@ -2263,7 +3119,7 @@ def routing_contract_failures() -> list[str]:
             pass
         else:
             failures.append("portable validation without Linux coverage was accepted")
-    workflow_update = classify_paths([".github/workflows/ouro-manual-trust.yml", ".github/workflows/ouro-release.yml"])
+    workflow_update = classify_paths([".github/workflows/ouro-nightly-full.yml", ".github/workflows/ouro-release.yml"])
     workflow_gates = {*CONTROL_BASE_GATES, "api-baseline-drift", "doc", "config-show", "build-cache-config", "release-package-check"}
     if (set(workflow_update.gates) != workflow_gates or not workflow_update.dependency
             or workflow_update.kernel or workflow_update.portable
@@ -2346,7 +3202,7 @@ def routing_contract_failures() -> list[str]:
         except ValueError:
             continue
         failures.append(f"malformed changed paths accepted: {invalid}")
-    if (set(selection_from_json("[]").gates) != full | PR_FALLBACK_LINT_GROUPS.keys()
+    if (set(selection_from_json("[]").gates) != (full | PR_FALLBACK_LINT_GROUPS.keys()) - {"strict-quality-firewall"}
             or set(selection_from_json("[]", full=True).gates) != full):
         failures.append("empty diff does not select complete validation")
     with patch(__name__ + ".affected_compiler_gates", side_effect=OSError("missing import")):
@@ -2359,12 +3215,12 @@ def routing_contract_failures() -> list[str]:
         compiler = {name for name in selected.gates if name.startswith("compiler-checking-")}
         if compiler != {"compiler-checking-3"}:
             failures.append("dependent compiler shard was omitted or expanded incorrectly")
-    selected = classify_paths(["tools/lsp.ouro"])
-    arguments = ["--profile", "pr", "--group", "analysis", "--changed-paths-json", '["tools/lsp.ouro"]',
-                 "--selection-key", selection_key(selected), "--list"]
     printed = io.StringIO()
-    with (patch(__name__ + ".plan_paths", return_value=selected),
+    with (patch(__name__ + ".plan_paths", return_value=classify_paths(["tools/lsp.ouro"])),
           contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO())):
+        selected = plan_pull_request(["tools/lsp.ouro"])
+        arguments = ["--profile", "pr", "--group", "analysis", "--changed-paths-json", '["tools/lsp.ouro"]',
+                     "--selection-key", selection_key(selected), "--list"]
         if (main(arguments) != 0 or "BLOCKING lsp " not in printed.getvalue()
                 or "BLOCKING memory-budget " not in printed.getvalue() or "c-static-analysis" in printed.getvalue()):
             failures.append("affected group did not filter its unrelated gates")
@@ -2710,6 +3566,9 @@ def area_selection_contract_failures() -> list[str]:
         clippy_cases = (
             (["tests/clippy_semantic/session_wire.ouro"], {"lint-fixtures"}),
             (["tests/clippy_semantic/cases.json"], {"lint-clippy"}),
+            (["tests/clippy_semantic/laws.ouro"], {"lint-clippy"}),
+            (["tests/clippy_semantic/result_laws.ouro"], {"lint-clippy"}),
+            (["tests/clippy_semantic/process_status.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/imported_contracts.ouro"], set(PR_LINT_PHASES)),
             (["tests/clippy_semantic/cases.json", "compiler/lexer.ouro"], {"lint-clippy"}),
             (["tests/clippy_semantic/unknown-file.ouro"], set(PR_LINT_PHASES)),
@@ -2718,7 +3577,7 @@ def area_selection_contract_failures() -> list[str]:
             (["scripts/clippy_grade_firewall.py"], {"lint-clippy"}),
         )
         for files, phases in clippy_cases:
-            plan = plan_paths(files)
+            plan = plan_pull_request(files)
             if phases != set(plan.gates).intersection(PR_LINT_PHASES):
                 failures.append(f"Clippy fixtures lost canonical lint phase ownership: {files}")
             for phase in phases:
@@ -3067,7 +3926,7 @@ def lint_changed_contract_failures() -> list[str]:
     if "lint-changed" in full_path_selection("selftest").gates:
         failures.append("selection without changed paths requested lint-changed")
     with patch(__name__ + ".affected_compiler_gates", return_value=set()):
-        route = plan_paths(["tools/lsp.ouro"])
+        route = plan_pull_request(["tools/lsp.ouro"])
         if "lint-changed" not in route.gates:
             failures.append("changed production source did not select lint-changed")
         if "lint-changed" in plan_paths(["tests/compiler_retained_tests.ouro", "docs/ci.md"]).gates:
@@ -3092,7 +3951,7 @@ def lint_changed_contract_failures() -> list[str]:
         groups = {row["group"] for row in selection_matrix(fixture)["include"]}
         if "analyzer" not in groups or "analyzer-lint" in groups:
             failures.append("analyzer fixture did not isolate precision from changed production lint")
-        production = plan_paths(["tools/analyze/errors.ouro"])
+        production = plan_pull_request(["tools/analyze/errors.ouro"])
         groups = {row["group"] for row in selection_matrix(production)["include"]}
         if not {"analyzer", "analyzer-lint"} <= groups:
             failures.append("analyzer source lost one of its independent validation groups")
@@ -3121,11 +3980,12 @@ def summary_contract_failures() -> list[str]:
     import io
     import tempfile
     from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
 
     failures: list[str] = []
     parent = ROOT / "_build" / "ci"
     parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="summary-contract-", dir=parent) as temporary:
+    with scheduler_host(1), tempfile.TemporaryDirectory(prefix="summary-contract-", dir=parent) as temporary:
         out = Path(temporary)
         summary = out / "ci-summary.json"
         setup = out / "ci-setup.json"
@@ -3140,13 +4000,16 @@ def summary_contract_failures() -> list[str]:
                                  subprocess.TimeoutExpired(gate.cmd, 1)):
                 summary.write_text('{"pass":true}\n', encoding="utf-8")
                 setup.write_text('{"phases":[]}\n', encoding="utf-8")
-                with patch(__name__ + ".run_gate", side_effect=interruption):
+                with (patch(__name__ + ".run_gate", side_effect=interruption),
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
                     try:
-                        main(args)
-                    except (OSError, KeyboardInterrupt, subprocess.TimeoutExpired):
-                        pass
+                        status = main(args)
+                    except (KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
+                        if exc is not interruption:
+                            raise
                     else:
-                        failures.append("interrupted gate completed an aggregate")
+                        if status != 1 or not isinstance(interruption, OSError) or str(interruption) not in errors.getvalue():
+                            failures.append("interrupted gate did not report its failure")
                 if summary.exists():
                     failures.append("interrupted gate retained a stale success summary")
                     summary.unlink()
@@ -3173,7 +4036,7 @@ def summary_contract_failures() -> list[str]:
             if report.get("pass") is not False or report.get("not_run") != ["later"]:
                 failures.append("fail-fast hid the unexecuted gate")
             smith = replace(gate, name="ouro-smith")
-            plan = full_path_selection("summary contract")
+            plan = replace(full_path_selection("summary contract"), gates=(smith.name,))
             routed = ["--group", "smith", "--changed-paths-json", "[]", "--selection-key", selection_key(plan)]
             annotation = "::error title=Blocking PR gate::ouro-smith"
             failed_smith = dict(failed_row, name=smith.name)
@@ -3200,6 +4063,23 @@ def summary_contract_failures() -> list[str]:
                             or report.get("pass") is not (status == 0)
                             or not lines or not lines[0].startswith("CI_GATE_SUMMARY ") or lines[1:] != expected):
                         failures.append(f"incorrect blocking PR annotation or summary on {hosted=}, {event=}, {fail_fast=}")
+            changes = [".shellcheckrc", "quality/ruff.toml"]
+            fast_plan = hosted_pr_selection(changes)
+            fast_rows = [dict(failed_row, name="python-lint"), dict(failed_row, name="shell-lint"),
+                         dict(row, name="ci-runner-selftest")]
+            fast_gates = [replace(gate, name=result["name"]) for result in fast_rows]
+            printed = io.StringIO()
+            with (patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}),
+                  patch(__name__ + ".gates", return_value=fast_gates), patch(__name__ + ".run_gate", side_effect=fast_rows),
+                  contextlib.redirect_stdout(printed)):
+                status = main([*args, "--group", "fast-host", "--hosted-plan", "--changed-paths-json", json.dumps(changes),
+                               "--selection-key", hosted_selection_key(fast_plan)])
+            report = json.loads(summary.read_text(encoding="utf-8"))
+            annotations = [line for line in printed.getvalue().splitlines() if line.startswith("::error")]
+            if (status != 1 or report.get("pass") is not False or report.get("not_run") != [] or report.get("gates") != fast_rows
+                    or report.get("blocking_failures") != fast_rows[:2]
+                    or annotations != [f"::error title=Blocking PR gate::{result['name']}" for result in fast_rows[:2]]):
+                failures.append("fast-host must run every selected gate and report each blocking failure")
             previous = summary.read_bytes()
             previous_setup = b'{"phases":[]}\n'
             setup.write_bytes(previous_setup)
@@ -3221,13 +4101,9 @@ def summary_contract_failures() -> list[str]:
             summary.rmdir()
             setup.unlink()
             setup.mkdir()
-            with patch(__name__ + ".run_gate") as run:
-                try:
-                    main(args)
-                except OSError:
-                    pass
-                else:
-                    failures.append("unremovable prior setup journal did not fail")
+            with patch(__name__ + ".run_gate") as run, contextlib.redirect_stderr(io.StringIO()) as errors:
+                if main(args) != 1 or "ci-setup.json" not in errors.getvalue():
+                    failures.append("unremovable prior setup journal did not return failure")
                 if run.called or not setup.is_dir() or summary.exists():
                     failures.append("setup cleanup failure started gates, removed a directory, or published success")
     return failures
@@ -3238,9 +4114,10 @@ def scheduler_contract_failures() -> list[str]:
     import io
     from threading import Barrier, Event
     from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
 
     failures = []
-    with tempfile.TemporaryDirectory(prefix="ci-scheduler-") as temporary:
+    with scheduler_host(20), tempfile.TemporaryDirectory(prefix="ci-scheduler-") as temporary:
         root = Path(temporary).resolve()
         subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
         (root / ".gitignore").write_text("_build/\n", encoding="utf-8")
@@ -3312,9 +4189,10 @@ def scheduler_contract_failures() -> list[str]:
              Task("independent"), Task("successor", ("independent",))]
     for jobs, memory in ((1, 6144), (20, 6144), (20, 1024)):
         for fault in (False, True):
-            results, stats = run_tasks(tasks, jobs=jobs, memory_mib=memory,
-                                   run=lambda task, _lease, fault=fault: fault and task.name == "producer",
-                                   failed=bool)
+            with scheduler_host(jobs):
+                results, stats = run_tasks(tasks, jobs=jobs, memory_mib=memory,
+                                       run=lambda task, _lease, fault=fault: fault and task.name == "producer",
+                                       failed=bool)
             expected = {task.name: fault and task.name == "producer" for task in tasks
                         if not fault or task.name not in {"middle", "leaf"}}
             if results != expected or stats["peak_memory_mib"] > memory:
@@ -3324,10 +4202,11 @@ def scheduler_contract_failures() -> list[str]:
 
 def smith_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
     from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
 
     failures = []
     by_name = {gate.name: gate for gate in all_gates}
-    with patch(__name__ + ".available_memory_mib") as budget, patch(__name__ + ".run_gate") as run_smith:
+    with scheduler_host(3), patch(__name__ + ".available_memory_mib") as budget, patch(__name__ + ".run_gate") as run_smith:
         for name, profile, group, pull_request_mib, preparation_mib, other_event_mib in (
             ("ouro-smith", "pr", "smith", 4096, 6144, 3584),
             ("ouro-smith-kernel", "kernel-extra", None, 4096, 4096, 4096),
@@ -3364,6 +4243,7 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
 
     import native_tool_build
     from local_scheduler import JOBS_ENV, MEMORY_ENV
+    from local_scheduler_test import scheduler_host
 
     failures = []
     by_name = {gate.name: gate for gate in all_gates}
@@ -3376,7 +4256,7 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
         return {"name": gate.name, "status": "pass", "blocking": True, "command": gate.cmd,
                 "allocation": allocation, "env": env_for(gate, out, workspace, allocation)}
 
-    with (tempfile.TemporaryDirectory(prefix="ci-compiler-shard-") as temporary,
+    with (scheduler_host(3), tempfile.TemporaryDirectory(prefix="ci-compiler-shard-") as temporary,
           patch(__name__ + ".available_memory_mib") as budget,
           patch(__name__ + ".run_gate", side_effect=observe)):
         out = Path(temporary)
@@ -3390,7 +4270,13 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (15, "pr", True, 2, 16384, {}, prewarm),
             (16, "pr", True, 2, 16384, {}, serial),
             (1, "pr", True, 1, 16384, {}, serial),
-            (1, "pr", True, 3, 16384, {}, serial),
+            (1, "pr", True, 3, 3583, {}, serial),
+            (1, "pr", True, 3, 3584, {}, parallel),
+            (1, "pr", True, 3, 16384, {}, prewarm),
+            (1, "pr", True, 4, 3584, {}, parallel),
+            (1, "pr", True, 4, 6144, {}, prewarm),
+            (1, "pr", True, 4, 16384, {}, prewarm),
+            (16, "pr", True, 4, 16384, {}, serial),
             (1, "pr", False, 2, 16384, {}, serial),
             (1, "pr", True, 2, 16384, {"GITHUB_ACTIONS": "false"}, serial),
             (1, "pr", True, 2, 16384, {"GITHUB_EVENT_NAME": "push"}, serial),
@@ -3415,18 +4301,21 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
 
     with (patch.object(native_tool_build, "configure_native_stack"),
           patch.object(native_tool_build, "build_tool", return_value={}) as builder,
+          patch("local_scheduler.cgroup_memory_mib") as quota,
           contextlib.redirect_stderr(io.StringIO())):
-        for workers, slots, memory, explicit, expected in (
-            (None, None, None, (), None),
-            ("2", "2", "3584", (), 2),
-            ("2", "2", "3584", ("--jobs", "1"), None),
-            ("2", "2", "3583", (), False),
-            ("2", "2", None, (), False),
-            ("2", "1", "3584", (), False),
-            ("3", "2", "3584", (), False),
-            ("2", "2", "invalid", (), False),
+        for workers, slots, memory, cgroup_mib, explicit, expected in (
+            (None, None, None, None, (), None),
+            ("2", "2", "3584", None, (), 2),
+            ("2", "2", "3584", 3583, (), False),
+            ("2", "2", "3584", None, ("--jobs", "1"), None),
+            ("2", "2", "3583", None, (), False),
+            ("2", "2", None, None, (), False),
+            ("2", "1", "3584", None, (), False),
+            ("3", "2", "3584", None, (), False),
+            ("2", "2", "invalid", None, (), False),
         ):
             variables = zip((COMPILER_SHARD_C_WORKERS_ENV, JOBS_ENV, MEMORY_ENV), (workers, slots, memory), strict=True)
+            quota.return_value = cgroup_mib
             builder.reset_mock()
             with patch.dict(os.environ, {key: value for key, value in variables if value is not None}, clear=True):
                 try:
@@ -3440,20 +4329,41 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             )
             if not passed:
                 failures.append(f"native C builder accepted the wrong shard lease at {workers=}, {slots=}, "
-                                f"{memory=}, {explicit=}")
+                                f"{memory=}, {cgroup_mib=}, {explicit=}")
     return failures
+
+
+def compiler_fixture_progress_contract_failures() -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="ci-fixture-progress-") as temporary:
+        out = Path(temporary)
+        (out / "prewarm-current").mkdir()
+        report = out / "prewarm-current/prewarm.json"
+        report.touch()
+        started_ns = report.stat().st_mtime_ns
+        for name in ("live.exe.build.json", "live.check", "live.build", "live.out", "suite.build", "cli-help.out"):
+            (out / name).touch()
+        stale_ns = started_ns - 2_000_000_000
+        os.utime(out / "live.out", ns=(stale_ns, stale_ns))
+        observed = compiler_fixture_progress(out, ["live"], started_ns)
+        if observed != "prewarm_report=1 build_receipts=live check_returned=live build_returned=live run_returned=":
+            return ["compiler heartbeat confused a stale run result with current phase reports"]
+        (out / "live.out").touch()
+        if not compiler_fixture_progress(out, ["live"], started_ns).endswith(" run_returned=live"):
+            return ["compiler heartbeat missed the returned fixture process"]
+    return []
 
 
 def compiler_preparation_memory_contract_failures() -> list[str]:
     from threading import Barrier
     from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
 
     failures = []
     independent = ("python-syntax", "config-show")
     concurrent = (COMPILER_PREPARATION, *independent)
     selected = [Gate(name, ["probe"], ("pr",)) for name in ("compiler-scale", *independent)]
     workspace = ROOT / "_build" / "ci-compiler-memory-test"
-    with (patch.object(Path, "mkdir"), patch.object(tempfile, "mkdtemp", return_value=str(workspace)),
+    with (scheduler_host(10), patch.object(Path, "mkdir"), patch.object(tempfile, "mkdtemp", return_value=str(workspace)),
           patch(__name__ + ".CheckoutSnapshot"), patch(__name__ + ".copy_prepared_compiler"),
           patch(__name__ + ".SetupProgress") as setup,
           patch(__name__ + ".preparation_workspace", return_value=workspace / "source"),
@@ -3491,17 +4401,18 @@ def compiler_preparation_memory_contract_failures() -> list[str]:
 
 
 def setup_progress_contract_failures() -> list[str]:
-    from contextlib import nullcontext, redirect_stdout
+    from contextlib import nullcontext, redirect_stderr, redirect_stdout
     from io import StringIO
     from threading import Barrier
     from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
 
     failures = []
     profile = "stage-loop"
     lanes = {"checks-parity": "parity", "checks-quality": "syntax-quality-firewall"}
     selected = [Gate(name, ["probe"], (profile,)) for name in lanes.values()]
     write_report = write_json_atomic
-    with tempfile.TemporaryDirectory(prefix="ci-setup-") as temporary:
+    with scheduler_host(2), tempfile.TemporaryDirectory(prefix="ci-setup-") as temporary:
         root = Path(temporary).resolve()
         out = root / "reports"
         journal = out / "ci-setup.json"
@@ -3555,7 +4466,7 @@ def setup_progress_contract_failures() -> list[str]:
                 raise ValueError("malformed collector evidence")
 
         def run(gate, **_kwargs):
-            return {"name": gate.name, "status": "pass", "blocking": True}
+            return {"name": gate.name, "status": "pass", "blocking": True, "returncode": 0}
 
         with (patch(__name__ + ".ROOT", root), patch(__name__ + ".rel", bind_relative_path(root)),
               patch(__name__ + ".gates", return_value=selected), patch(__name__ + ".validate_groups"),
@@ -3572,17 +4483,13 @@ def setup_progress_contract_failures() -> list[str]:
                 rendezvous = Barrier(2, action=concurrent_copies)
                 gates_run.reset_mock()
                 printed = StringIO()
-                with redirect_stdout(printed):
-                    try:
-                        code = main(["--profile", profile, "--out", str(out), "--jobs", "2"])
-                    except ValueError as exc:
-                        if not fault or str(exc) != "malformed collector evidence":
-                            raise
-                        code = 1
+                with redirect_stdout(printed), redirect_stderr(StringIO()) as errors:
+                    code = main(["--profile", profile, "--out", str(out), "--jobs", "2"])
                 failed = [row for row in phases if row["status"] == "failed"]
                 lines = printed.getvalue().splitlines()
                 if fault:
-                    if (code != 1 or summary.exists() or lines or len(failed) != 1
+                    if (code != 1 or "malformed collector evidence" not in errors.getvalue()
+                            or summary.exists() or lines or len(failed) != 1
                             or failed[0].get("gate") != "parity"
                             or failed[0].get("evidence") != COLLECTOR_PREPARATION
                             or any(call.args[0].name == "parity" for call in gates_run.call_args_list)):
@@ -3596,12 +4503,10 @@ def setup_progress_contract_failures() -> list[str]:
                        or row["finished_s"] < row["started_s"] for row in phases):
                     failures.append("setup journal lost terminal phase timings")
             gates_run.reset_mock()
-            with patch(__name__ + ".write_json_atomic", side_effect=OSError("cannot publish setup journal")):
-                try:
-                    main(["--profile", profile, "--out", str(out), "--jobs", "2"])
-                except OSError:
-                    pass
-                else:
+            with (patch(__name__ + ".write_json_atomic", side_effect=OSError("cannot publish setup journal")),
+                  redirect_stderr(StringIO()) as errors):
+                code = main(["--profile", profile, "--out", str(out), "--jobs", "2"])
+                if code != 1 or "cannot publish setup journal" not in errors.getvalue():
                     failures.append("setup journal write failure did not fail the run")
             if gates_run.called or summary.exists():
                 failures.append("setup journal write failure started gates or published success")
@@ -3609,6 +4514,7 @@ def setup_progress_contract_failures() -> list[str]:
 
 
 def serial_gate_reservation_contract_failures(first: str) -> list[str]:
+    from local_scheduler_test import scheduler_host
     from threading import Event
     from unittest.mock import patch
 
@@ -3619,7 +4525,7 @@ def serial_gate_reservation_contract_failures(first: str) -> list[str]:
     memory = 12800
     with tempfile.TemporaryDirectory(prefix="ci-scale-scheduler-") as temporary:
         root = Path(temporary).resolve()
-        with (patch(__name__ + ".ROOT", root), patch(__name__ + ".PROFILE_GROUPS", groups),
+        with (scheduler_host(20), patch(__name__ + ".ROOT", root), patch(__name__ + ".PROFILE_GROUPS", groups),
               patch(__name__ + ".LOCAL_COMPILER_GATES", set()),
               patch(__name__ + ".available_memory_mib", return_value=memory),
               patch(__name__ + ".CheckoutSnapshot") as snapshot,
@@ -3723,6 +4629,7 @@ def lint_execution_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
 
 
 def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
+    from local_scheduler_test import scheduler_host
     import contextlib
     import io
     from collections import Counter
@@ -3735,7 +4642,7 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
     selected = select_group(all_gates, "manual", group)
     names = [gate.name for gate in selected]
     sources = [f"sample-{index}.ouro" for index in range(67)]
-    with tempfile.TemporaryDirectory(prefix="ci-lint-workers-") as temporary:
+    with scheduler_host(20), tempfile.TemporaryDirectory(prefix="ci-lint-workers-") as temporary:
         root = Path(temporary).resolve()
         with (patch(__name__ + ".ROOT", root), patch(__name__ + ".rel", bind_relative_path(root)),
               patch.dict(os.environ, {"OURO1_COMPILER": "", "GITHUB_ACTIONS": "false"}),
@@ -3812,6 +4719,7 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
 
 def preparation_contract_failures() -> list[str]:
     from unittest.mock import patch
+    from local_scheduler_test import scheduler_host
 
     failures = []
     with tempfile.TemporaryDirectory(prefix="ci-prepare-") as temporary:
@@ -3840,7 +4748,8 @@ def preparation_contract_failures() -> list[str]:
     tasks = [Task("producer", max_jobs=6, memory_mib=1024, preferred_jobs=4),
              Task("independent", max_jobs=1, memory_mib=1024)]
     for jobs, memory, expected in ((1, 5120, 1), (20, 5120, 4), (20, 3072, 3)):
-        result, stats = run_tasks(tasks, jobs=jobs, memory_mib=memory, run=lambda _task, lease: lease)
+        with scheduler_host(jobs):
+            result, stats = run_tasks(tasks, jobs=jobs, memory_mib=memory, run=lambda _task, lease: lease)
         if result["producer"].jobs != expected or result["independent"].jobs != 1 or stats["peak_memory_mib"] > memory:
             failures.append("host preparation lost its available workers or exceeded the memory budget")
     if local_gate_lane("fmt", "checks") != local_gate_lane("fix", "checks") or any(
@@ -3851,6 +4760,14 @@ def preparation_contract_failures() -> list[str]:
 
 def env_for(gate: Gate, out: Path, workspace: Path, allocation: Allocation) -> dict[str, str]:
     env = os.environ.copy()
+    # Nested gates cannot attest the outer job. A numbered shard needs the plan digest for its native report.
+    env.pop(ci_results.JOB_ENV, None)
+    env.pop(ci_results.COMPILER_ENV, None)
+    env.pop(ci_results.VERIFIED_COMPILER_ENV, None)
+    for key in ci_results.PREPARED_ENV.values():
+        env.pop(key, None)
+    if not gate.name.startswith("compiler-checking-"):
+        env.pop(ci_results.PLAN_ENV, None)
     env.pop(LINT_STAGE_ENV, None)
     env.pop(LINT_SUBSHARD_ENV, None)
     env.pop(COMPILER_SHARD_C_WORKERS_ENV, None)
@@ -3878,13 +4795,64 @@ def env_for(gate: Gate, out: Path, workspace: Path, allocation: Allocation) -> d
     return env
 
 
-def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) -> dict[str, Any]:
+def compiler_fixture_progress(suite_out: Path, fixtures: Sequence[str], started_ns: int) -> str:
+    """The native suite writes each phase log after its child returns. Golden comparison follows .out."""
+    def written(path: Path) -> bool:
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return S_ISREG(info.st_mode) and info.st_mtime_ns >= started_ns
+
+    prewarm = any(written(path) for path in suite_out.glob("prewarm-*/prewarm.json"))
+    fields = [f"prewarm_report={int(prewarm)}"]
+    for label, suffix in (("build_receipts", ".exe.build.json"), ("check_returned", ".check"),
+                          ("build_returned", ".build"), ("run_returned", ".out")):
+        names = (name for name in fixtures if written(suite_out / (name + suffix)))
+        fields.append(f"{label}={','.join(names)}")
+    return " ".join(fields)
+
+
+def native_policy_report_digest(workspace: Path) -> str:
+    report = workspace / HOST_BOUND_POLICY_REPORT
+    if report.resolve(strict=True) != report or not report.is_file():
+        raise ValueError(f"{report}: expected a regular file in the gate workspace")
+    return sha256_file(report)
+
+
+def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation,
+             capture_native_policy: bool = False) -> dict[str, Any]:
     started = time.perf_counter()
     gate_dir = out / gate.name
     gate_dir.mkdir(parents=True, exist_ok=True)
     log = gate_dir / "gate.log"
     env = env_for(gate, out, workspace, allocation)
     measure_shard = gate.name.startswith("compiler-checking-")
+    measure_memory = measure_shard or (gate.name.startswith("lint-production-") and env.get(LINT_STAGE_ENV) != "setup")
+    quality_cases = gate.name in ci_results.QUALITY_CASE_GATES and bool(os.environ.get(ci_results.PLAN_ENV))
+    if quality_cases:
+        ci_results.quality_report_path(workspace, gate.name, os.environ).unlink(missing_ok=True)
+    kernel_probe = gate.name in ci_results.KERNEL_SCALE_GATES
+    if kernel_probe:
+        report = workspace.resolve() / "_build/kernel_scale" / gate.name.removeprefix("compiler-") / "report.json"
+        if report.resolve() != report:
+            raise ValueError(f"{gate.name}: unsafe kernel report path {report}")
+        report.unlink(missing_ok=True)
+    shard_report = None
+    entries = []
+    fixture_names = []
+    if measure_shard:
+        if ci_results.PLAN_ENV in env:
+            shard_report = Path(env["TEST_SUITE_OUT"]) / "shard.json"
+            shard_report.unlink(missing_ok=True)
+        try:
+            fixture_rows = compiler_fixture_rows(workspace)
+            names = {path: name for name, path in fixture_rows}
+            entries = compiler_shard_entries(list(names), int(gate.name.rsplit("-", 1)[1]))
+            fixture_names = [names[path] for path in entries]
+        except (OSError, ValueError):
+            if shard_report is not None:
+                raise
     peak_rss_kib = 0
     command = gate.cmd
     if command[0] == "sh" and shutil.which("sh") is None:
@@ -3895,16 +4863,17 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) 
         env["PATH"] = os.pathsep.join([str(executable.parent), env.get("PATH", "")])
     print(f"CI_GATE_START {gate.name} cmd={shlex.join(gate.cmd)}", flush=True)
     with log.open("w", encoding="utf-8") as f:
+        started_ns = time.time_ns()
         p = subprocess.Popen(command, cwd=workspace, env=env, text=True, stdout=f, stderr=subprocess.STDOUT)
         process_started = time.perf_counter()
         last_heartbeat = time.perf_counter()
-        last_fixture_progress: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+        last_fixture_progress: str | None = None
         last_source_phase: str | None = None
         last_phase_check = started
         next_memory_sample = started
         while p.poll() is None:
             now = time.perf_counter()
-            if measure_shard and now >= next_memory_sample:
+            if measure_memory and now >= next_memory_sample:
                 from memory_watch import tree_rss_kb
 
                 try:
@@ -3923,21 +4892,73 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) 
                     last_source_phase = phase
                 last_phase_check = now
             if now - last_heartbeat >= 30.0:
-                print(f"CI_GATE_PROGRESS {gate.name} elapsed_s={now - started:.1f} log={rel(log)}", flush=True)
-                if gate.name.startswith("compiler-checking-"):
-                    suite_out = Path(env["TEST_SUITE_OUT"])
-                    built = tuple(sorted(path.name.removesuffix(".exe.build.json")
-                                         for path in suite_out.glob("*.exe.build.json")))
-                    completed = tuple(sorted(path.stem for path in suite_out.glob("*.out")
-                                             if not path.name.startswith("cli-")))
-                    progress = (built, completed)
+                memory = f" sampled_peak_tree_rss_mib={peak_rss_kib / 1024:.1f}" if peak_rss_kib else ""
+                print(f"CI_GATE_PROGRESS {gate.name} elapsed_s={now - started:.1f} log={rel(log)}{memory}", flush=True)
+                if measure_shard:
+                    progress = "reports=unavailable"
+                    if fixture_names:
+                        try:
+                            progress = compiler_fixture_progress(Path(env["TEST_SUITE_OUT"]), fixture_names, started_ns)
+                        except OSError:
+                            pass
                     if progress != last_fixture_progress:
-                        print(f"CI_GATE_FIXTURE_PROGRESS {gate.name} built={','.join(built)} completed={','.join(completed)}", flush=True)
+                        print(f"CI_GATE_FIXTURE_PROGRESS {gate.name} {progress}", flush=True)
                         last_fixture_progress = progress
                 last_heartbeat = now
             time.sleep(0.25)
         rc = int(p.returncode or 0)
         process_finished = time.perf_counter()
+    gate_evidence = {}
+    if rc == 0 and quality_cases:
+        try:
+            gate_evidence["quality_cases"] = ci_results.quality_case_results(workspace, gate.name, gate.cmd, os.environ)
+        except (OSError, ValueError) as exc:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"CI_GATE: FAIL {gate.name} cannot verify the quality contract results: {exc}\n")
+            gate_evidence["process_returncode"] = rc
+            rc = 1
+    if rc == 0 and kernel_probe:
+        try:
+            gate_evidence["kernel_scale_scope"] = ci_results.kernel_scale_scope(workspace, gate.name)
+        except (OSError, ValueError) as exc:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"CI_GATE: FAIL {gate.name} cannot verify the kernel report: {exc}\n")
+            gate_evidence["process_returncode"] = rc
+            rc = 1
+    if rc == 0 and shard_report is not None:
+        try:
+            profile = ci_results.completed_fixture_report(
+                shard_report, gate.name, entries, hash_json(fixture_rows), env,
+            )
+            gate_evidence["fixture_ids"] = profile["completed_fixture_ids"]
+            gate_evidence["compiler_shard_profile"] = profile
+        except (OSError, ValueError) as exc:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"CI_GATE: FAIL {gate.name} fixture evidence: {exc}\n")
+            gate_evidence["process_returncode"] = rc
+            rc = 1
+    if rc == 0 and capture_native_policy:
+        try:
+            gate_evidence["native_policy_sha256"] = native_policy_report_digest(workspace)
+        except (OSError, ValueError, RuntimeError) as exc:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"CI_GATE: FAIL {gate.name} cannot bind {HOST_BOUND_POLICY_REPORT}: {exc}\n")
+            gate_evidence["process_returncode"] = rc
+            rc = 1
+    if rc == 0 and gate.cmd[1:2] == ["scripts/ci_policy_receipt.py"]:
+        profile, directory, _ = ci_policy_receipt.PROFILES[gate.name]
+        try:
+            path = ci_policy_receipt.regular_file(workspace / directory / "repo-gate.json")
+            projected = ci_results.read_result(path)
+            source = projected.get("delegated_from")
+            if projected.get("pass") is not True or projected.get("profile") != profile or not isinstance(source, dict):
+                raise ValueError(f"{path}: missing native profile or parent evidence")
+            gate_evidence["native_policy_source"] = source
+        except (OSError, ValueError, RuntimeError) as exc:
+            with log.open("a", encoding="utf-8") as stream:
+                stream.write(f"CI_GATE: FAIL {gate.name} native policy evidence: {exc}\n")
+            gate_evidence["process_returncode"] = rc
+            rc = 1
     status = "pass" if rc == 0 else "fail"
     show_tail = status == "fail" or os.environ.get("OURO_CI_TAIL_PASS") == "1"
     tail = read_log_tail(log) if show_tail else []
@@ -3951,15 +4972,17 @@ def run_gate(gate: Gate, *, out: Path, workspace: Path, allocation: Allocation) 
         "blocking": gate.blocking,
         "status": status,
         "returncode": rc,
+        **gate_evidence,
         "elapsed_s": round(time.perf_counter() - started, 6),
         "workspace": rel(workspace),
         "jobs": allocation.jobs,
         "memory_mib": allocation.memory_mib,
         **({"process_started_s": process_started, "process_finished_s": process_finished} if LINT_STAGE_ENV in env else {}),
+        **({"lint_subshard": env[LINT_SUBSHARD_ENV]} if LINT_SUBSHARD_ENV in env else {}),
         **({"sampled_peak_rss_mib": round(peak_rss_kib / 1024, 3) if peak_rss_kib else None}
-           if measure_shard else {}),
+           if measure_memory else {}),
         "log": rel(log),
-        "command": gate.cmd,
+        "command": command if gate.name in SCOPED_PR_GATES else gate.cmd,
     }
 
 
@@ -4129,12 +5152,44 @@ def lint_gate_result(gate: Gate, workers: Sequence[str], results: dict, out: Pat
     return row
 
 
+def hosted_policy_receipts(selected: Sequence[Gate], group: str | None) -> tuple[Sequence[Gate], dict[str, str]]:
+    """Keep the native producer and its report consumers together in one hosted checkout."""
+    if not group or os.environ.get("GITHUB_ACTIONS") != "true" or not os.environ.get(ci_results.PLAN_ENV):
+        return selected, {}
+    parent = next((gate for gate in selected if gate.name == "host-bound-inventory"), None)
+    if parent is None or parent.cmd != ["sh", "scripts/ouro_ci_gate.sh", "--profile", "host-bound", "--out", HOST_BOUND_OUTPUT]:
+        return selected, {}
+    consumers = []
+    for gate in selected:
+        profile = ci_policy_receipt.PROFILES.get(gate.name)
+        if profile and gate.cmd == ["sh", "scripts/ouro_repo_gate.sh", "--profile", profile[0], "--out", profile[1]]:
+            consumers.append(gate)
+    if not consumers:
+        return selected, {}
+    outputs = {gate.name: gate.cmd[-1] for gate in consumers}
+    first = next(i for i, gate in enumerate(selected) if gate == parent or gate.name in outputs)
+    remaining = [gate for gate in selected if gate != parent and gate.name not in outputs]
+    return [*remaining[:first], parent, *consumers, *remaining[first:]], outputs
+
+
 def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: str | None,
                    jobs: int, fail_fast: bool, routed_pr: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     progress = SetupProgress(out, profile, group)
     if profile in {"nightly", "manual"} and group == "lint-production":
         # The aggregate selects shards that each own a checkout.
         group = None
+    selected, policy_outputs = hosted_policy_receipts(selected, group)
+    policy_digest = ""
+    if policy_outputs:
+        reports = [HOST_BOUND_POLICY_REPORT, *(path + "/repo-gate.json" for path in policy_outputs.values())]
+        for relative in reports:
+            path = ROOT / relative
+            try:
+                if not path.is_relative_to(ROOT / "_build") or path.resolve() != path:
+                    raise ValueError(f"unsafe native policy report path: {relative}")
+                path.unlink(missing_ok=True)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"cannot invalidate native policy report {relative}: {exc}") from exc
     owners = {name: owner for owner, names in PROFILE_GROUPS.get(profile, {}).items() for name in names}
     groups = {gate.name: group or local_gate_lane(gate.name, owners.get(gate.name, "bootstrap")) for gate in selected}
     workspaces = dict.fromkeys(groups.values(), ROOT)
@@ -4166,7 +5221,7 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
     memory_mib = available_memory_mib()
     parallel_c_gate = None
     if (routed_pr and hosted and profile == "pr" and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-            and os.environ.get("RUNNER_OS") == "Linux" and jobs == 2
+            and os.environ.get("RUNNER_OS") == "Linux" and jobs >= 2
             and group and group.startswith("compiler-") and group != f"compiler-{COMPILER_SHARDS}"
             and memory_mib is not None and memory_mib >= COMPILER_SHARD_C_MEMORY_MIB):
         parallel_c_gate = "compiler-checking-" + group.removeprefix("compiler-")
@@ -4229,11 +5284,6 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
             from ourosmith.native_inputs import MANIFEST_BATCH_MEMORY_MIB
 
             task = Task(gate.name, dependencies, memory_mib=MANIFEST_BATCH_MEMORY_MIB)
-        elif sys.platform == "linux" and gate.name == "analyze-precision":
-            from analyze_core_checks import POOL_CONTROLLER_MEMORY_MIB, POSIX_WORKER_MEMORY_MIB
-
-            task = Task(gate.name, dependencies, max_jobs=2,
-                        base_memory_mib=POOL_CONTROLLER_MEMORY_MIB, memory_mib=POSIX_WORKER_MEMORY_MIB)
         elif (hosted and jobs == 2 and memory_mib is not None and memory_mib >= 4096
               and ((profile == "kernel-extra" and gate.name == "ouro-smith-kernel")
                    or (profile == "pr" and group == "smith" and gate.name == "ouro-smith"
@@ -4259,6 +5309,8 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
         return row
 
     def run(task: Task, allocation: Allocation) -> dict[str, Any]:
+        nonlocal policy_digest
+
         if task.name in preparations:
             from ouro_build import cache_access
 
@@ -4294,6 +5346,10 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
             with progress.phase("workspace-copy", workspace, gate=task.name):
                 snapshot.copy_to(workspace, git_metadata=True)
         gate = by_name[source_gate]
+        if source_gate in policy_outputs:
+            gate = replace(gate, cmd=[sys.executable, "scripts/ci_policy_receipt.py", "--gate", gate.name, "--report",
+                                      HOST_BOUND_POLICY_REPORT, "--sha256", policy_digest, "--plan-digest",
+                                      os.environ[ci_results.PLAN_ENV], "--out", policy_outputs[source_gate]])
         if source_gate == parallel_c_gate and allocation.jobs == 2:
             gate = replace(gate, env=(*gate.env, (COMPILER_SHARD_C_WORKERS_ENV, "2"), ("RAYON_NUM_THREADS", "1")))
             if allocation.memory_mib >= SHARD_PREWARM_MEMORY_MIB:
@@ -4324,6 +5380,10 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
         if task.name in lint_setups:
             gate = replace(gate, name=task.name, env=(*gate.env, (LINT_STAGE_ENV, "setup")))
             row = run_lint_stage(gate, workspace, allocation)
+        elif policy_outputs and gate.name == "host-bound-inventory":
+            row = run_gate(gate, out=out, workspace=workspace, allocation=allocation, capture_native_policy=True)
+            if ci_results.passed_gate(row):
+                policy_digest = row["native_policy_sha256"]
         else:
             row = run_gate(gate, out=out, workspace=workspace, allocation=allocation)
         if snapshot is not None:
@@ -4331,7 +5391,7 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
         return row
 
     def blocking_failure(result: dict[str, Any]) -> bool:
-        return result["blocking"] and result["status"] == "fail"
+        return result["blocking"] and result["status"] != "pass"
 
     completed, stats = run_tasks(tasks, jobs=jobs, memory_mib=memory_mib,
                                  run=run, stop=blocking_failure if fail_fast else None,
@@ -4357,6 +5417,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="check PR/nightly partitions and hosted path-selection invariants")
     ap.add_argument("--select-paths", action="store_true", help="write fail-closed hosted job selection from a commit diff")
     ap.add_argument("--select-dependencies", action="store_true", help="select workflow policy and dependency manifest checks")
+    ap.add_argument("--plan-out", type=Path, help="write the exact-commit hosted CI manifest with --select-paths")
+    ap.add_argument("--hosted-plan", action="store_true", help="verify and execute the manifest's hosted gate partition")
     ap.add_argument("--full", action="store_true", help="select all jobs for push, merge queue, or manual validation")
     ap.add_argument("--changed-paths-json", default=None, help="recompute affected PR gates from the Paths job output")
     ap.add_argument("--selection-key", default=None, help="require exactly the producer's complete routing decision")
@@ -4365,7 +5427,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--head", default=None, help="head commit SHA for --select-paths")
     ap.add_argument("--pr-head", help="source commit SHA for dependency review")
     ap.add_argument("--github-output", default=None, help="GitHub output file for --select-paths")
-    ap.add_argument("--compiler-artifact", choices=("key", "export", "import"), help="transfer a verified compiler within one workflow")
+    ap.add_argument("--compiler-artifact", choices=("key", "export", "import", "history"), help="verify compiler keys, archives or historical evidence")
     ap.add_argument("--artifact", type=Path, default=Path("_build/ci/host-compiler.tar.gz"))
     ap.add_argument("--compiler-sha256", default="", help="required producer digest for compiler import")
     ap.add_argument(
@@ -4376,6 +5438,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
     if args.jobs is not None and args.jobs < 1:
         ap.error("--jobs must be a positive integer")
+    if args.plan_out is not None and not args.select_paths:
+        ap.error("--plan-out requires --select-paths")
+    if args.hosted_plan and args.changed_paths_json is None:
+        ap.error("--hosted-plan requires --changed-paths-json and --selection-key")
 
     if args.select_dependencies:
         if (args.select_paths or args.compiler_artifact or args.compiler_sha256 or args.full or args.group
@@ -4385,8 +5451,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.base is None or args.head is None or args.pr_head is None:
             ap.error("--select-dependencies requires --base, --head, and --pr-head")
         return run_dependency_selection(args.base, args.head, args.pr_head, args.github_output or os.environ.get("GITHUB_OUTPUT", ""))
-    if args.pr_head is not None:
-        ap.error("--pr-head requires --select-dependencies")
+    if args.pr_head is not None and args.plan_out is None:
+        ap.error("--pr-head requires --select-dependencies or --select-paths with --plan-out")
     if args.compiler_artifact:
         if args.group or args.out or args.jobs is not None or args.list or args.list_groups or args.self_test or args.select_paths or args.base or args.head or args.github_output or args.with_bootstrap_evidence or args.full or args.changed_paths_json is not None or args.selection_key or args.fail_fast:
             ap.error("--compiler-artifact cannot be combined with gate or path-selection options")
@@ -4400,6 +5466,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ap.error("--select-paths cannot be combined with execution options")
         if args.base is None or args.head is None:
             ap.error("--select-paths requires --base and --head")
+        if args.plan_out is not None:
+            return run_hosted_plan(args.base, args.head, args.github_output or os.environ.get("GITHUB_OUTPUT", ""),
+                                   args.plan_out, pr_head=args.pr_head, full=args.full)
         return run_path_selection(
             args.base,
             args.head,
@@ -4433,20 +5502,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.group and args.with_bootstrap_evidence:
         ap.error("--group cannot be combined with --with-bootstrap-evidence")
     if args.changed_paths_json is not None:
-        groups = ROUTED_PR_GROUPS if args.full else PULL_REQUEST_GROUPS
-        if args.group not in groups:
-            ap.error(f"unknown group {args.group!r} for profile {args.profile}")
         try:
-            selection = selection_from_json(args.changed_paths_json, full=args.full)
+            if args.hosted_plan:
+                selection = hosted_pr_selection(changed_paths_json(args.changed_paths_json), full=args.full)
+                groups = hosted_gate_owners(selection)
+                digest = hosted_selection_key(selection)
+            else:
+                selection = selection_from_json(args.changed_paths_json, full=args.full)
+                groups = ROUTED_PR_GROUPS if args.full else PULL_REQUEST_GROUPS
+                digest = selection_key(selection)
         except (ValueError, TypeError) as exc:
             ap.error(f"invalid changed paths: {exc}")
-        if selection_key(selection) != args.selection_key:
+        if digest != args.selection_key:
             ap.error("routing decision differs from the Paths job; refusing incomplete matrix coverage")
+        if args.group not in groups:
+            ap.error(f"unknown or unselected group {args.group!r} for profile {args.profile}")
         names = set(groups[args.group]).intersection(selection.gates)
-        profile = "nightly" if args.group in PR_FALLBACK_LINT_GROUPS else args.profile
+        profile = "nightly" if args.group in PR_FALLBACK_LINT_GROUPS or (
+            args.hosted_plan and args.group in PR_TRUST_GROUPS) else args.profile
         selected = [gate for gate in all_gates if profile in gate.profiles and gate.name in names]
-        if not selected:
-            ap.error("selected PR group has no affected gates; refusing an empty green job")
+        if args.hosted_plan:
+            selected.extend(gate for gate in hosted_contract_gates(selection) if gate.name in names)
+        if not names or sorted(gate.name for gate in selected) != sorted(names):
+            ap.error("selected PR group is empty or differs from the gate registry")
+        if "lint-changed-fast" in names and not selection.lint_sources:
+            ap.error("fast changed-source lint requires the exact production sources")
+        if "analyze-precision-affected" in names and not selection.analyzer_families:
+            ap.error("affected analyzer precision requires its planned families")
         if any(gate.name in PATH_INPUT_GATES for gate in selected):
             sources = selection.lint_sources
             if not sources:
@@ -4491,26 +5573,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # aggregate at the public result path. Listing and validation above are read-only.
     summary_path = out / "ci-summary.json"
     summary_path.unlink(missing_ok=True)
+    try:
+        identity = ci_results.report_identity(ROOT)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"CI_GATE: FAIL result identity: {exc}", file=sys.stderr)
+        return 1
     started = time.perf_counter()
     skips = [{"name": gate.name, "blocking": gate.blocking, "status": "skip",
               "reason": "requires --changed-paths-json"} for gate in skipped]
     for skip in skips:
         print(f"CI_GATE_SKIP {skip['name']} reason={skip['reason']}")
-    completed, scheduler = schedule_gates(selected, out=out, profile=args.profile, group=args.group,
-                                          jobs=jobs, fail_fast=args.fail_fast,
-                                          routed_pr=args.changed_paths_json is not None and not args.full)
+    try:
+        completed, scheduler = schedule_gates(selected, out=out, profile=args.profile, group=args.group,
+                                              jobs=jobs, fail_fast=args.fail_fast,
+                                              routed_pr=args.changed_paths_json is not None and not args.full)
+    except (OSError, ValueError) as exc:
+        print(f"CI_GATE: FAIL scheduling {args.profile}/{args.group or 'all'}: {exc}", file=sys.stderr)
+        return 1
     results = [completed[gate.name] for gate in selected if gate.name in completed]
     preparation = [completed[name] for name in (COMPILER_PREPARATION, *HOST_TOOLS) if name in completed]
-    failures = [row for row in [*preparation, *results] if row["blocking"] and row["status"] == "fail"]
-    failed = bool(failures)
+    failures = [row for row in preparation if not ci_results.passed_gate(row)]
+    for gate in selected:
+        if gate.name in completed:
+            row = completed[gate.name]
+            if row.get("name") != gate.name or (gate.blocking and not ci_results.passed_gate(row)):
+                failures.append(row)
+    not_run = [gate.name for gate in selected if gate.name not in completed]
+    failed = bool(failures or not_run)
+    if not_run and not failures:
+        print(f"CI_GATE: FAIL missing gate results: {', '.join(not_run)}", file=sys.stderr)
     report = {
         "kind": REPORT_KIND,
+        **identity,
+        "runner_python": sys.executable,
         "profile": args.profile,
         "group": args.group or "all",
         "pass": not failed,
         "preparation": preparation,
         "gates": results,
-        "not_run": [gate.name for gate in selected if gate.name not in completed],
+        "not_run": not_run,
         "blocking_failures": failures,
         "informational_skips": [*skips, *(r for r in results if r.get("status") == "skip")],
         "elapsed_s": round(time.perf_counter() - started, 6),
@@ -4526,12 +5627,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"CI_GATE_SUMMARY profile={args.profile} group={args.group or 'all'} "
         f"pass={int(not failed)} gates={len(results)} report={rel(out / 'ci-summary.json')}"
     )
-    if (failed and args.fail_fast and args.changed_paths_json is not None
+    if (failed and (args.fail_fast or (args.hosted_plan and args.group == "fast-host")) and args.changed_paths_json is not None
             and os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"):
         for failure in failures:
-            name = failure["name"]
-            if re.fullmatch(r"[a-z0-9-]+", name):
+            name = failure.get("name")
+            if isinstance(name, str) and re.fullmatch(r"[a-z0-9-]+", name):
                 print(f"::error title=Blocking PR gate::{name}")
     return 0 if not failed else 1
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
+from contextlib import contextmanager
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -25,9 +27,12 @@ import bootstrap_inputs
 import compact_source
 import frontend_regen as frontend
 import repo_support
-from local_scheduler import MEMORY_ENV, Allocation, positive_integer
-from ourosmith.limits import clean_env, run_limited
+from local_scheduler import MEMORY_ENV, Allocation, available_memory_mib, positive_integer
+from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, run_limited_bytes
+from pack_frontend import hook_prelude_arithmetic
 from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
+from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
+from selfhost_module_cache import quoted_import_targets
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.current-c-bootstrap.v1"
@@ -39,6 +44,7 @@ MEMORY_RESERVE_MIB = 1024
 TIMEOUT_S = 900
 SINGLE_COMMAND = Allocation(1, MEMORY_MIB)
 LOCAL_CACHE_ENV = "OURO_CI_BOOTSTRAP_CACHE"
+FRONTEND_ABI_SLOT_ENV = "OURO_BOOTSTRAP_FRONTEND_ABI_SLOT"
 C_TOOLCHAIN_ENV_KEYS = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT",
                         "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")
 CURRENT_EVIDENCE = ("report.json", "inputs.json",
@@ -58,7 +64,9 @@ RUNTIME = (
     "runtime/bootstrap.c", "runtime/frontend_link.c", "runtime/ouro_rt.c", "runtime/ouro_rt.h",
     "runtime/ouro_host_values.h", "runtime/ouro_io.c", "runtime/ouro_io.h", "runtime/ouro_prog_main.c",
 )
-ACCEPTANCE_ROOTS = ("std/prelude.ouro", "std/data.ouro", "tools/collect.ouro", "tests/compiler_abi_tests.ouro")
+ABI_ROOT = "tests/compiler_abi_tests.ouro"
+ABI_CHECK_LABEL = "accept-" + Path(ABI_ROOT).stem
+ACCEPTANCE_ROOTS = ("std/prelude.ouro", "std/data.ouro", "tools/collect.ouro", ABI_ROOT)
 ABI_STDOUT = """PASS lexer/parser/resolver share declarations and intern state
 PASS closed checked parser retains private metadata and AST projection
 PASS private declaration metadata keeps its parsed member identity
@@ -106,6 +114,21 @@ PASS checked erasure resolves type cases controlled by local data
 PASS checked erasure keeps repeated runtime lets without expansion
 PASS checked erasure drops repeated type lets without expansion
 PASS checked erasure bounds deferred type expansion
+PASS checked erase application drops its witness and continuation closure
+PASS checked erase application rejects runtime use of the witness
+PASS checked erase application rejects witness capture
+PASS checked erase application rejects a match on the witness
+PASS checked erase application requires an inline continuation
+PASS checked erase application rejects a transitive proof axiom
+PASS checked erase application rejects an unused partial application
+PASS checked named erasure projects dependent parameters and saturated calls
+PASS checked named erasure rejects a runtime match
+PASS checked named erasure rejects runtime closure capture
+PASS checked named erasure rejects aliases
+PASS checked named erasure rejects unused partial calls
+PASS checked named erasure rejects a transitive witness axiom
+PASS checked named erasure cannot serve as an unchecked C entry
+PASS checked named erasure cannot serve as an unchecked C eval root
 PASS path-only DFS matches full closure order across diamond and duplicate edges
 PASS path-only DFS keeps first duplicate unit lookup
 PASS path-only DFS does not visit unreachable missing or cyclic units
@@ -141,8 +164,30 @@ def c_toolchain_environment() -> dict[str, str]:
     return {name: value for name in C_TOOLCHAIN_ENV_KEYS if (value := os.environ.get(name)) is not None}
 
 
+def build_timing() -> dict:
+    """Keep invocation diagnostics separate from the verified bootstrap evidence."""
+    observation = {"cache": "not_checked", "source": None, "reason": "not_started",
+                   "input_key": None, "verification_s": 0.0, "stage_span_s": None}
+    return {"kind": "ouro.compiler-build-timing.v1", "status": "failed", "build_s": 0.0,
+            "outer_cache_hit": {"true": True, "false": False, "": False}.get(os.environ.get("COMPILER_CACHE_HIT")),
+            "current": {**observation, "binary_sha256": None},
+            "historical": {**observation, "packet_sha256": None, "restored_bytes": 0, "saved_bytes": 0}}
+
+
+@contextmanager
+def measure_build_time(row: dict | None, field: str):
+    if row is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        row[field] += time.perf_counter() - started
+
+
 def current_inputs(root: Path, cfg, build, *, compact_sources: bool = False) -> dict:
-    roots = [source for _tag, _module, source, _file in frontend.FRONTEND_TUS] + ["compiler/backend.ouro"]
+    roots = [source for _tag, _module, source, _file in frontend.FRONTEND_TUS] + [BACKEND_ROOT]
     graph, captured = frontend.capture_unit_inputs([*roots, *ACCEPTANCE_ROOTS], source_root=root)
     if len(roots) != 15 or any(not units or units[-1] != source for source, units in graph.items()):
         fail("incomplete current source graph")
@@ -175,13 +220,14 @@ def historical_key(selected: dict, workers: int, *, host: dict | None = None) ->
                       "helpers": {name: selected["sources"][name] for name in HISTORICAL_HELPERS}})
 
 
-def copy_input(source: Path, destination: Path, expected: str) -> None:
+def copy_input(source: Path, destination: Path, expected: str, *additional_destinations: Path) -> None:
     data = source.read_bytes()
     if bootstrap_inputs.digest(data) != expected or sha256_file(source) != expected:
         fail("source changed while freezing " + str(source))
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("xb") as stream:
-        stream.write(data)
+    for path in (destination, *additional_destinations):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(data)
 
 
 def changed_inputs(work: Path, snapshot: dict) -> list[str]:
@@ -204,6 +250,29 @@ def stage_graph(snapshot: dict, phase: str) -> dict:
     return snapshot["selected"]["unit_graph"]
 
 
+def _checked_backend_exports(text: str, units: list[str], root: Path, digests: dict[str, str], *,
+                             prefix: str = "", installed: bool = False) -> str:
+    sources = {}
+
+    def capture(data: bytes, name: str) -> list[str]:
+        if repo_support.sha256_bytes(data) != digests.get(prefix + name):
+            raise ValueError(f"backend export source changed: {name}")
+        source = repo_support.decode_source_text(data)
+        sources[name] = source
+        return quoted_import_targets(source, name)
+
+    try:
+        if not text.startswith('#include "ouro_rt.h"'):
+            raise ValueError("missing backend C header")
+        canonical = frontend.collect_units_many([BACKEND_ROOT], parse_bytes=capture, source_root=root)[BACKEND_ROOT]
+        if not installed:
+            # Check the producer's own getters before driver aliases add duplicate getter IDs.
+            hook_prelude_arithmetic(text, units, canonical, BACKEND_ROOT, sources, "_be", installed=True)
+        return current_backend_scoped_aliases(text, units, canonical, sources, installed=installed)
+    except (RuntimeError, SystemExit, ValueError) as error:
+        raise RuntimeError(f"BOOTSTRAP: FAIL backend export validation: {error}") from error
+
+
 def freeze(root: Path, work: Path, selected: dict, cfg) -> dict:
     import ouro_build as build
 
@@ -221,12 +290,13 @@ def freeze(root: Path, work: Path, selected: dict, cfg) -> dict:
         historical_roots["bridge2"] = "historical/next/bridge2"
         extra["bridge2_graph"] = next_manifest["ordered_unit_graph"]
     original = work / "o"
-    for name, digest in selected["sources"].items():
-        copy_input(root / name, original / name, digest)
+    historical_destinations = {name: [] for name in selected["sources"]}
     for role in historical_roots.values():
         destination = work / role
         for name in HISTORICAL_HELPERS:
-            copy_input(root / name, destination / name, selected["sources"][name])
+            historical_destinations[name].append(destination / name)
+    for name, digest in selected["sources"].items():
+        copy_input(root / name, original / name, digest, *historical_destinations[name])
     for name, digest in selected["stage0"].items():
         copy_input(root / name, work / "historical/c0" / name, digest)
     # The historical source archive is never copied over the current sources.
@@ -284,39 +354,88 @@ def source_checks(producer: Path, root: Path, roots: list[str], graph: dict, *, 
     return tasks
 
 
-def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record) -> None:
+def strict_roots(tasks: list, jobs: int, memory_mib: int, execute, record, *, emit_abi: bool = False) -> dict | None:
+    if emit_abi and (not tasks or tasks[-1][0] != ABI_CHECK_LABEL or tasks[-1][3] != ABI_ROOT
+                     or tasks[-1][1][1:3] != ["check", ABI_ROOT]):
+        fail("checked ABI C requires the final compiler ABI source check")
     group_job = None
     if os.name == "nt" and jobs > 1:
         from ourosmith.windows_job import Job
         group_job = Job(memory_mib)
+    read_fd = write_fd = None
+    checked_c = None
     try:
         scheduled = list(enumerate(tasks))
         if jobs > 1:
+            @cache
+            def unit_size(root: Path, path: str) -> int:
+                return (root / path).stat().st_size
+
             scheduled.sort(key=lambda task:
-                sum((task[1][2] / path).stat().st_size for path in task[1][1][5::2]), reverse=True)
+                sum(unit_size(task[1][2], path) for path in task[1][1][5::2]), reverse=True)
+        abi_index = len(tasks) - 1 if emit_abi else None
+        if emit_abi:
+            read_fd, write_fd = os.pipe()
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {index: pool.submit(execute, label, argv, root,
-                allocation=SINGLE_COMMAND, shared_job=group_job.name if group_job else None)
-                for index, (label, argv, root, _source) in scheduled}
+            futures = {}
             try:
+                for index, (label, argv, root, _source) in scheduled:
+                    options = {}
+                    command = argv
+                    if index == abi_index:
+                        command = [*argv, "--emit-c-after-checks"]
+                        options["stdin_fd"] = read_fd
+                    futures[index] = pool.submit(execute, label, command, root, allocation=SINGLE_COMMAND,
+                        shared_job=group_job.name if group_job else None, **options)
                 # Source order keeps the first reported failure independent of completion order.
                 for index, (_label, _argv, _root, source) in enumerate(tasks):
+                    permitted = False
+                    if index == abi_index:
+                        if group_job and group_job.memory()[0]:
+                            fail("parallel source checks exceeded their shared memory limit")
+                        try:
+                            if not futures[index].done():
+                                os.write(write_fd, b"1")
+                                permitted = True
+                        except BrokenPipeError:
+                            pass
+                        os.close(write_fd)
+                        write_fd = None
                     result, row = futures[index].result()
                     row["shared_memory_mib"] = memory_mib if group_job else None
+                    if index == abi_index and result.status == "ok" and result.returncode == 0:
+                        # The writer is closed. An unread byte means the producer bypassed the barrier.
+                        if not permitted or os.read(read_fd, 1):
+                            fail("checked ABI C completed without source-check permission")
+                        if group_job and group_job.memory()[0]:
+                            fail("parallel source checks exceeded their shared memory limit")
                     record(result, row)
-                    if not result.ok or result.stdout != "CHECK_OK\n" or result.stderr:
+                    if index == abi_index:
+                        accepted = row["source_accepted"]
+                        checked_c = row
+                    else:
+                        accepted = result.ok and result.stdout == "CHECK_OK\n" and not result.stderr
+                    if not accepted:
                         fail("strict check did not return clean CHECK_OK for " + source)
                 if group_job and group_job.memory()[0]:
                     fail("parallel source checks exceeded their shared memory limit")
             except BaseException:
+                if write_fd is not None:
+                    os.close(write_fd)
+                    write_fd = None
                 for future in futures.values():
                     future.cancel()
                 if group_job:
                     group_job.terminate()
                 raise
     finally:
+        if write_fd is not None:
+            os.close(write_fd)
+        if read_fd is not None:
+            os.close(read_fd)
         if group_job:
             group_job.close()
+    return checked_c
 
 
 def compare_generated(first: Path, second: Path) -> dict:
@@ -336,11 +455,11 @@ def bootstrap_workers(config: dict, build) -> int:
 
 def allocated_memory() -> int | None:
     value = os.environ.get(MEMORY_ENV)
-    if value is None:
-        return None
-    memory = positive_integer(value, MEMORY_ENV)
-    if memory < MEMORY_MIB:
+    if value is not None and positive_integer(value, MEMORY_ENV) < MEMORY_MIB:
         fail(f"{MEMORY_ENV} must allow at least {MEMORY_MIB} MiB")
+    memory = available_memory_mib(minimum_mib=MEMORY_MIB, only_if_limited=True)
+    if memory is not None and memory < MEMORY_MIB:
+        fail(f"bootstrap requires {MEMORY_MIB} MiB, effective memory budget is {memory} MiB")
     return memory
 
 
@@ -396,6 +515,9 @@ def command_concurrency(phases: list[dict]) -> dict[str, int]:
             if "started_s" in row and row["finished_s"] > row["started_s"]:
                 events.extend(((row["started_s"], 1, row["workers"]),
                                (row["finished_s"], -1, -row["workers"])))
+                release = phase.get("frontend_slot_released_s")
+                if row.get("wait_for_abi_slot") and release is not None and release < row["finished_s"]:
+                    events.extend(((max(release, row["started_s"]), 0, 1), (row["finished_s"], 0, -1)))
     peak_commands = peak_workers = active_commands = active_workers = 0
     for _when, commands, workers in sorted(events):
         active_commands += commands
@@ -405,7 +527,8 @@ def command_concurrency(phases: list[dict]) -> dict[str, int]:
     return {"peak_commands": peak_commands, "peak_allocated_workers": peak_workers}
 
 
-def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = None, historical_sha256: str | None = None) -> dict:
+def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = None, historical_sha256: str | None = None,
+          timing: dict | None = None) -> dict:
     workers = bootstrap_workers(snapshot["config"], build)
     requested = snapshot.get("requested_workers", workers)
     budget = snapshot["memory_budget_mib"] if "memory_budget_mib" in snapshot else allocated_memory()
@@ -423,14 +546,48 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         report.update(command_concurrency(report["phases"]))
         write_json_atomic(work / "report.json", report)
 
+    def store_output(row, result):
+        for stream in ("stdout", "stderr"):
+            path = out / (row["label"] + "." + stream)
+            content = getattr(result, stream)
+            if isinstance(content, bytes):
+                if stream == "stdout" and not row["checked_c"]:
+                    row["discarded_stdout_bytes"] = len(content)
+                    content = b""
+                path.write_bytes(content)
+                digest = repo_support.sha256_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8", newline="\n")
+                digest = sha256_file(path)
+            row[stream], row[stream + "_sha256"] = path.relative_to(work).as_posix(), digest
+
     def finish(result, row, *, negative=False):
+        failure_label = row["label"]
+        failure_context = ""
+        if isinstance(result, RunBytesResult):
+            # The compiler writes the acceptance marker before any backend diagnostics.
+            marker, newline, diagnostics = result.stderr.partition(b"\n")
+            row["source_accepted"] = (marker == b"CHECK_OK" and bool(newline)
+                                      and b"CHECK_OK" not in diagnostics.splitlines())
+            row["checked_c"] = (row["source_accepted"] and result.status == "ok" and result.returncode == 0
+                                and result.stdout.startswith(b'#include "ouro_rt.h"'))
+            store_output(row, result)
+            if row["source_accepted"] and not row["checked_c"]:
+                failure_label = "abi-build"
+                failure_context = (f" in {row['label']} --emit-c-after-checks after CHECK_OK"
+                                   f" ({row['discarded_stdout_bytes']} stdout bytes discarded)")
+            stderr = repo_support.decode_source_text(result.stderr, errors="replace")
+            result = RunResult(result.status, result.returncode, "", stderr, result.elapsed_s,
+                               result.peak_rss_mb, result.argv)
         report["phases"][-1]["commands"].append(row)
         save()
         if not result.ok and not (negative and result.status == "ok" and result.returncode == 1):
             for stream in (result.stdout, result.stderr):
                 if stream:
                     print(stream, end="" if stream.endswith("\n") else "\n", file=sys.stderr, flush=True)
-            fail(f"{phase}/{row['label']}: {result.classify()} exit={result.returncode}; see {out}")
+            fail(f"{phase}/{failure_label}: {result.classify()} exit={result.returncode}{failure_context}; see {out}")
+        if row.get("source_accepted") and not row["checked_c"]:
+            fail(f"{phase}/abi-build: checked C emission produced invalid output{failure_context}; see {out}")
         return result
 
     def say(message):
@@ -445,7 +602,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             say("BOOTSTRAP: " + note)
         return Allocation(count, memory)
 
-    def execute(label, argv, root, *, allocation=SINGLE_COMMAND, shared_job=None):
+    def execute(label, argv, root, *, allocation=SINGLE_COMMAND, shared_job=None, deadline_s=None, stdin_fd=None,
+                frontend_slot_fd=None):
         if changed_inputs(work, snapshot):
             fail("frozen bootstrap inputs changed before " + label)
         if sha256_file(Path(selected["cc_executable"])) != selected["cc_sha256"]:
@@ -466,24 +624,41 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         for key, name in build.ENV_MAP.items():
             value = values[key]
             env[name] = ("1" if value else "0") if isinstance(value, bool) else str(value)
-        env.update(allocation.environment(), PYTHONDONTWRITEBYTECODE="1", OURO1_CHECK_FUEL=FUEL)
+        env.update(allocation.environment(env), PYTHONDONTWRITEBYTECODE="1", OURO1_CHECK_FUEL=FUEL)
+        if stdin_fd is not None:
+            from native_tool_build import emission_environment
+
+            env.update(emission_environment(env))
         options = {"shared_job": shared_job} if shared_job is not None else {}
+        if frontend_slot_fd is not None:
+            env[FRONTEND_ABI_SLOT_ENV] = "1"
+            options["stdin_fd"] = frontend_slot_fd
         command_started = time.perf_counter() - started
-        result = run_limited(argv, cwd=root, env=env, timeout_s=TIMEOUT_S, memory_mb=memory_mib, **options)
+        timeout_s = TIMEOUT_S if deadline_s is None else deadline_s - command_started
+        if timeout_s <= 0:
+            fail(f"{phase}/{label}: timeout before launch; see {out}")
+        if stdin_fd is not None:
+            captured = run_limited_bytes(argv, cwd=root, env=env, timeout_s=timeout_s, memory_mb=memory_mib,
+                                         stdin_fd=stdin_fd, **options)
+        else:
+            captured = run_limited(argv, cwd=root, env=env, timeout_s=timeout_s, memory_mb=memory_mib, **options)
         row = {"label": label, "cwd": str(root), "workers": command_workers, "started_s": command_started,
                "finished_s": time.perf_counter() - started,
-               "memory_mib": memory_mib, **dataclasses.asdict(result)}
-        for stream in ("stdout", "stderr"):
-            path = out / (label + "." + stream)
-            path.write_text(getattr(result, stream), encoding="utf-8", newline="\n")
-            row[stream], row[stream + "_sha256"] = path.relative_to(work).as_posix(), sha256_file(path)
-        return result, row
+               "memory_mib": memory_mib, **dataclasses.asdict(captured)}
+        if frontend_slot_fd is not None:
+            row.update(workers=command_workers - 1, wait_for_abi_slot=True)
+        if deadline_s is not None:
+            row["timeout_s"] = timeout_s
+        if stdin_fd is None:
+            store_output(row, captured)
+        return captured, row
 
     def run(label, argv, root, *, negative=False, shared_job=None):
         say(f"BOOTSTRAP: {phase}/{label}")
         return finish(*execute(label, argv, root, shared_job=shared_job), negative=negative)
 
-    def worker(action, root, producer=None, *, allocation=None, shared_job=None):
+    def worker(action, root, producer=None, *, allocation=None, shared_job=None, checked_c_sha256=None, deadline_s=None,
+               frontend_slot_fd=None):
         jobs, memory = (requested, budget) if allocation is None else (allocation.jobs, allocation.memory_mib)
         limits = resources(jobs, WORKER_MEMORY_MIB if action == "frontend" else COMPILE_WORKER_MEMORY_MIB,
                            memory)
@@ -492,17 +667,22 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                 "--jobs", str(limits.jobs)]
         if producer is not None:
             argv.extend(["--producer", str(producer)])
+        if checked_c_sha256 is not None:
+            argv.extend(["--checked-c-sha256", checked_c_sha256,
+                         "--producer-sha256", report["phases"][-1]["producer_sha256"]])
         say(f"BOOTSTRAP: {phase}/{action}")
-        return execute(action, argv, root, allocation=limits, shared_job=shared_job)
+        return execute(action, argv, root, allocation=limits, shared_job=shared_job, deadline_s=deadline_s,
+                       frontend_slot_fd=frontend_slot_fd)
 
     def build_stage(root, producer, graph, checks):
         phase_row = report["phases"][-1]
+        checked_c = None
         if checks:
             # POSIX has no shared job to enforce the sum of concurrent checks.
             estimate = COMPILE_WORKER_MEMORY_MIB if os.name == "nt" else MEMORY_MIB
             limits = resources(min(requested, len(checks)), estimate, budget)
             say(f"BOOTSTRAP: {phase}/checks count={len(checks)} jobs={limits.jobs}")
-            strict_roots(checks, limits.jobs, limits.memory_mib, execute, finish)
+            checked_c = strict_roots(checks, limits.jobs, limits.memory_mib, execute, finish, emit_abi=phase == "p2")
             phase_row["all_current_roots_strictly_checked_before_use"] = True
             if root != work / "o":
                 phase_row["all_compact_roots_strictly_checked_before_use"] = True
@@ -513,6 +693,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         if allocations is not None:
             phase_row["concurrent_builds_memory_mib"] = parallel_memory
         stop, abi_done = threading.Event(), threading.Event()
+        slot_read = slot_write = None
         group = None
         if allocations is not None and os.name == "nt":
             from ourosmith.windows_job import Job
@@ -529,32 +710,51 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         def produce():
             if stop.is_set():
                 return [], False
-            steps = [worker("frontend", root, producer, allocation=produce_allocation(), shared_job=shared)]
+            frontend_allocation = (Allocation(allocations[1].jobs + 1, allocations[1].memory_mib)
+                                   if slot_read is not None else produce_allocation())
+            steps = [worker("frontend", root, producer, allocation=frontend_allocation, shared_job=shared,
+                            frontend_slot_fd=slot_read)]
             if not steps[-1][0].ok or stop.is_set():
                 return steps, False
-            args = [part for unit in graph["compiler/backend.ouro"] for part in ("--unit", unit)]
+            units = graph[BACKEND_ROOT]
+            args = [part for unit in units for part in ("--unit", unit)]
             say(f"BOOTSTRAP: {phase}/backend")
-            steps.append(execute("backend", [str(producer), "--module", "_be", "compiler/backend.ouro", FUEL, *args],
+            steps.append(execute("backend", [str(producer), "--module", "_be", BACKEND_ROOT, FUEL, *args],
                                  root, shared_job=shared))
             result = steps[-1][0]
             exported = result.stdout.startswith('#include "ouro_rt.h"') and "ouro_export_count_be" in result.stdout
             if not result.ok or not exported or stop.is_set():
                 return steps, exported
-            (out / "backend_u.c").write_text(result.stdout, encoding="utf-8", newline="\n")
+            text = result.stdout
+            if phase in {"p1", "p2"}:
+                text = _checked_backend_exports(text, units, root, snapshot["inputs"],
+                                                prefix=snapshot["roots"][phase] + "/")
+            (out / "backend_u.c").write_text(text, encoding="utf-8", newline="\n")
             steps.append(worker("link", root, allocation=produce_allocation(), shared_job=shared))
             return steps, exported
 
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if allocations is not None else None
-        production = pool.submit(produce) if pool is not None else None
+        pool = production = None
         production_consumed = False
         try:
+            if allocations is not None:
+                frontend_lane = allocations[1]
+                # The Windows job memory limit is fixed when the frontend starts.
+                if frontend_lane.memory_mib >= MEMORY_MIB + frontend_lane.jobs * WORKER_MEMORY_MIB:
+                    slot_read, slot_write = os.pipe()
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                production = pool.submit(produce)
             if phase == "p2":
                 finish(*worker("abi-build", root, producer,
-                               allocation=allocations[0] if allocations else None, shared_job=shared))
+                               allocation=allocations[0] if allocations else None, shared_job=shared,
+                               checked_c_sha256=checked_c["stdout_sha256"], deadline_s=checked_c["started_s"] + TIMEOUT_S))
                 law = out / ("abi.exe" if os.name == "nt" else "abi")
                 result = run("abi-laws", [str(law)], root, shared_job=shared)
                 if result.stderr or result.stdout != ABI_STDOUT:
                     fail("current P1 compiler ABI laws did not return the exact expected protocol")
+                if slot_write is not None:
+                    release = time.perf_counter() - started
+                    os.write(slot_write, b"1")
+                    phase_row["frontend_slot_released_s"] = release
                 abi_done.set()
             production_consumed = True
             steps, exported = production.result() if production else produce()
@@ -570,23 +770,38 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                 group.terminate()
             raise
         finally:
-            if pool is not None and production is not None:
-                pool.shutdown(wait=True, cancel_futures=True)
-                if not production_consumed and not production.cancelled() and production.exception() is None:
+            if slot_write is not None:
+                os.close(slot_write)
+            try:
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                if (production is not None and not production_consumed and not production.cancelled()
+                        and production.exception() is None):
                     phase_row["discarded_commands"] = [row for _result, row in production.result()[0]]
-            if group:
-                group.close()
+            finally:
+                if slot_read is not None:
+                    os.close(slot_read)
+                if group:
+                    group.close()
 
     try:
         configure_native_stack()
         packet = None
         historical = None
+        prefix = timing["historical"] if timing is not None else None
+        if prefix is not None and (historical_cache is None or not snapshot["config"]["cache_enabled"]):
+            prefix.update(cache="miss", source="bootstrap",
+                          reason="cache_unavailable" if snapshot["config"]["cache_enabled"] else "cache_disabled")
         if historical_cache is not None and snapshot["config"]["cache_enabled"]:
-            host = bootstrap_historical.host_identity()
-            if snapshot.get("historical_host", host) != host:
-                fail("historical C toolchain changed after freezing")
-            packet = historical_cache / (historical_key(selected, workers, host=host) + ".zip")
-            historical = bootstrap_historical.restore(packet, work, snapshot, historical_key, expected_sha256=historical_sha256)
+            with measure_build_time(prefix, "verification_s"):
+                host = bootstrap_historical.host_identity()
+                if snapshot.get("historical_host", host) != host:
+                    fail("historical C toolchain changed after freezing")
+                packet = historical_cache / (historical_key(selected, workers, host=host) + ".zip")
+                if prefix is not None:
+                    prefix["input_key"] = packet.stem
+                historical = bootstrap_historical.restore(packet, work, snapshot, historical_key, expected_sha256=historical_sha256,
+                                                           timing=prefix)
             if historical:
                 report["historical_cache"] = historical
         historical_phases = bootstrap_historical.historical_phases(snapshot)
@@ -672,6 +887,13 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
         report["changed_inputs"] = changed_inputs(work, snapshot)
         report["pass"] = bool(report["pass"] and not report["changed_inputs"])
         save()
+        if timing is not None:
+            # Restored producers have command clocks from a different invocation.
+            for name in ("historical", "current"):
+                rows = [command for row in report["phases"] if (row["phase"] in {"p1", "p2"}) == (name == "current")
+                        for command in (*row["commands"], *row.get("discarded_commands", []))]
+                if rows:
+                    timing[name]["stage_span_s"] = max(row["finished_s"] for row in rows) - min(row["started_s"] for row in rows)
     if not report["pass"]:
         fail("frozen inputs changed during bootstrap")
     if packet is not None and historical is None:
@@ -680,7 +902,7 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
                     or sha256_file(Path(selected["cc_executable"])) != selected["cc_sha256"]
                     or c_toolchain_environment() != selected["environment"]):
                 fail("historical C toolchain changed before publication")
-            digest = bootstrap_historical.publish(packet, work, report)
+            digest = bootstrap_historical.publish(packet, work, report, timing=prefix)
             report["historical_cache"] = {"key": packet.stem, "sha256": digest}
             save()
         except OSError as error:
@@ -693,7 +915,8 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
     return report
 
 
-def _installed_compiler_digest(binary: Path, data: dict | None, selected: dict) -> str | None:
+def _installed_compiler_digest(binary: Path, data: dict | None, selected: dict, *,
+                               source_root: Path | None = None) -> str | None:
     if data is None or data.get("kind") != KIND or data.get("key") != hash_json(selected) or data.get("selected") != selected:
         return None
     try:
@@ -701,23 +924,39 @@ def _installed_compiler_digest(binary: Path, data: dict | None, selected: dict) 
         report_bytes = (work / "report.json").read_bytes()
         report = json.loads(report_bytes.decode("utf-8"))
         comparison = report.get("complete_generated_c_comparison") if isinstance(report, dict) else None
-        if (binary.is_file() and binary.stat().st_size > 4096 and sha256_file(binary) == data["binary_sha256"]
+        if not (binary.is_file() and binary.stat().st_size > 4096 and sha256_file(binary) == data["binary_sha256"]
                 and isinstance(report, dict) and report.get("kind") == KIND
                 and report.get("pass") is True and report.get("key") == data["key"]
                 and report.get("binary_sha256") == data["binary_sha256"]
                 and repo_support.sha256_bytes(report_bytes) == data["report_sha256"]
                 and sha256_file(work / "inputs.json") == report["inputs_sha256"]
-                and isinstance(comparison, dict) and comparison.keys() == {"driver_u.c", "backend_u.c"}
-                and all(sha256_file(work / "out/p1" / name) == row["p1_sha256"] == row["p2_sha256"] == sha256_file(work / "out/p2" / name)
-                        for name, row in comparison.items())):
-            return data["binary_sha256"]
-    except (OSError, KeyError, TypeError, ValueError):
+                and isinstance(comparison, dict) and comparison.keys() == {"driver_u.c", "backend_u.c"}):
+            return None
+        backend: bytes
+        for name, row in comparison.items():
+            if sha256_file(work / "out/p1" / name) != row["p1_sha256"] or row["p1_sha256"] != row["p2_sha256"]:
+                return None
+            artifact = work / "out/p2" / name
+            if name == "backend_u.c":
+                backend = artifact.read_bytes()
+                actual_digest = repo_support.sha256_bytes(backend)
+            else:
+                actual_digest = sha256_file(artifact)
+            if actual_digest != row["p2_sha256"]:
+                return None
+        original = work / "o"
+        # Transported evidence uses the checkout's hash-pinned source files for owner checks.
+        root = original if original.is_dir() else (ROOT if source_root is None else source_root)
+        _checked_backend_exports(repo_support.decode_source_text(backend), selected["unit_graph"][BACKEND_ROOT],
+                                 root, selected["sources"], installed=True)
+        return data["binary_sha256"]
+    except (OSError, KeyError, RuntimeError, TypeError, ValueError):
         return None
-    return None
 
 
-def installed_current(binary: Path, receipt: Path, selected: dict) -> bool:
-    return _installed_compiler_digest(binary, read_json_object_or_none(receipt), selected) is not None
+def installed_current(binary: Path, receipt: Path, selected: dict, *, source_root: Path | None = None) -> bool:
+    return _installed_compiler_digest(binary, read_json_object_or_none(receipt), selected,
+                                      source_root=source_root) is not None
 
 
 def local_bootstrap_cache(root: Path) -> Path | None:
@@ -756,7 +995,7 @@ def copy_verified_compiler(root: Path, selected: dict, *, source: Path, source_b
             return None
     except (OSError, RuntimeError, ValueError):
         return None
-    if _installed_compiler_digest(source, record, selected) is None:
+    if _installed_compiler_digest(source, record, selected, source_root=root) is None:
         return None
     evidence = output_build / "bootstrap"
     if evidence.resolve() != evidence or output.parent.resolve() != output.parent:
@@ -786,7 +1025,7 @@ def copy_verified_compiler(root: Path, selected: dict, *, source: Path, source_b
                     return None
             write_json_atomic(receipt, result)
             # The default checkout can replace its compiler or evidence during the copy.
-            if not installed_current(binary, receipt, selected):
+            if not installed_current(binary, receipt, selected, source_root=root):
                 return None
             verify_current_inputs(root, selected)
             # The receipt is the publication point. A partial copy cannot certify another binary.
@@ -813,14 +1052,18 @@ def copy_verified_compiler(root: Path, selected: dict, *, source: Path, source_b
 
 
 def build_current_compiler(cfg, build, root: Path, selected: dict, *, historical_cache: Path | None,
-                           historical_sha256: str | None) -> dict:
+                           historical_sha256: str | None, timing: dict | None = None) -> dict:
     output = cfg.path("c_build_dir") / "ouro1"
     receipt = output.with_name("ouro1.bootstrap.json")
     directory = cfg.path("build_dir") / "bootstrap"
     directory.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=hash_json(selected)[:12] + "-", dir=directory))
+    key = hash_json(selected)
+    if timing is not None:
+        timing["current"]["input_key"] = key
+    work = Path(tempfile.mkdtemp(prefix=key[:12] + "-", dir=directory))
     snapshot = freeze(root, work, selected, cfg)
-    report = chain(work, snapshot, build, historical_cache=historical_cache, historical_sha256=historical_sha256)
+    options = {"timing": timing} if timing is not None else {}
+    report = chain(work, snapshot, build, historical_cache=historical_cache, historical_sha256=historical_sha256, **options)
     verify_current_inputs(root, selected)
     binary = work / report["binary"]
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -840,19 +1083,53 @@ def build_current_compiler(cfg, build, root: Path, selected: dict, *, historical
     return result
 
 
-def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: bool = False) -> dict:
-    manifest, _contents = bootstrap_inputs.read_bundle(root)
-    bootstrap_inputs.verify_stage0(root, manifest)
-    selected = current_inputs(root, cfg, build, compact_sources=compact_sources)
-    build_dir = cfg.path("build_dir")
-    output = cfg.path("c_build_dir") / "ouro1"
-    receipt = output.with_name("ouro1.bootstrap.json")
-    cache_enabled = cfg.get_bool("cache_enabled")
-    installed_digest = (_installed_compiler_digest(output, read_json_object_or_none(receipt), selected)
-                        if cache_enabled else None)
+def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: bool = False, timing: dict | None = None) -> dict:
+    current = timing["current"] if timing is not None else None
+    if current is not None:
+        current["reason"] = "input_verification_incomplete"
+    with measure_build_time(current, "verification_s"):
+        manifest, _contents = bootstrap_inputs.read_bundle(root)
+        bootstrap_inputs.verify_stage0(root, manifest)
+        selected = current_inputs(root, cfg, build, compact_sources=compact_sources)
+        build_dir = cfg.path("build_dir")
+        output = cfg.path("c_build_dir") / "ouro1"
+        receipt = output.with_name("ouro1.bootstrap.json")
+        cache_enabled = cfg.get_bool("cache_enabled")
+        record = read_json_object_or_none(receipt) if cache_enabled else None
+        installed_digest = _installed_compiler_digest(output, record, selected, source_root=root) if cache_enabled else None
+
+    def hit(source, key, digest):
+        if timing is not None:
+            current.update(cache="hit", source=source, reason="verified", input_key=key,
+                           binary_sha256=digest, stage_span_s=0.0)
+            timing["historical"]["reason"] = "current_reused"
+        return {"cache": "hit", "binary": str(output), "binary_sha256": digest}
+
+    def rebuild(cache, pin):
+        options = {"timing": timing} if timing is not None else {}
+        if current is not None:
+            current["source"] = "bootstrap"
+        with measure_build_time(timing, "build_s"):
+            result = build_current_compiler(cfg, build, root, selected, historical_cache=cache, historical_sha256=pin, **options)
+        if current is not None:
+            current["binary_sha256"] = result["binary_sha256"]
+        return result
+
     if installed_digest is not None:
         build.log(cfg, "BOOTSTRAP: current compiler unchanged; checked successor reused")
-        return {"cache": "hit", "binary": str(output), "binary_sha256": installed_digest}
+        return hit("installed", record["key"], installed_digest)
+    if current is not None:
+        if not cache_enabled:
+            reason = "cache_disabled"
+        elif record is None:
+            reason = "receipt_missing_or_unreadable"
+        elif record.get("kind") != KIND:
+            reason = "receipt_kind_mismatch"
+        elif record.get("selected") != selected:
+            reason = "inputs_changed"
+        else:
+            reason = "evidence_invalid"
+        current.update(cache="miss", reason=reason)
     shared = local_bootstrap_cache(root) if cache_enabled else None
     if shared is not None:
         if build_dir != root / "_build" or output.parent != build_dir / "c":
@@ -864,25 +1141,27 @@ def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: b
             fail("shared bootstrap cache entries must use regular checkout paths")
         cached = entry / "c/ouro1"
         with build.cache_access(entry, exclusive=True):
-            restored = copy_verified_compiler(root, selected, source=cached, source_build=entry,
-                                              output=output, output_build=build_dir)
+            with measure_build_time(current, "verification_s"):
+                restored = copy_verified_compiler(root, selected, source=cached, source_build=entry,
+                                                  output=output, output_build=build_dir)
             if restored is not None:
                 build.log(cfg, "BOOTSTRAP: checked successor restored from shared local cache")
-                return {"cache": "hit", "binary": str(output), "binary_sha256": restored["binary_sha256"]}
+                return hit("shared_local", restored["key"], restored["binary_sha256"])
             checkout_build = shared.parent
-            restored = copy_verified_compiler(root, selected, source=checkout_build / "c/ouro1",
-                                              source_build=checkout_build, output=output, output_build=build_dir,
-                                              optional_source=True)
+            with measure_build_time(current, "verification_s"):
+                restored = copy_verified_compiler(root, selected, source=checkout_build / "c/ouro1",
+                                                  source_build=checkout_build, output=output, output_build=build_dir,
+                                                  optional_source=True)
             if restored is None:
-                result = build_current_compiler(cfg, build, root, selected,
-                                                historical_cache=historical_cache, historical_sha256=None)
+                result = rebuild(historical_cache, None)
             else:
                 build.log(cfg, "BOOTSTRAP: checked successor restored from the default checkout build")
-                result = {"cache": "hit", "binary": str(output), "binary_sha256": restored["binary_sha256"]}
+                result = hit("default_checkout", restored["key"], restored["binary_sha256"])
             try:
-                if copy_verified_compiler(root, selected, source=output, source_build=build_dir,
-                                          output=cached, output_build=entry) is None:
-                    fail("new compiler evidence differs before shared cache publication")
+                with measure_build_time(current, "verification_s"):
+                    if copy_verified_compiler(root, selected, source=output, source_build=build_dir,
+                                              output=cached, output_build=entry) is None:
+                        fail("new compiler evidence differs before shared cache publication")
             except OSError as error:
                 build.log(cfg, f"BOOTSTRAP: shared local cache publication failed: {error}")
             return result
@@ -896,8 +1175,7 @@ def ensure_current_compiler(cfg, build, root: Path = ROOT, *, compact_sources: b
             if runner_temp.is_absolute() and not runner_temp.resolve().is_relative_to(root.resolve()):
                 historical_cache = runner_temp / "bootstrap-historical"
                 historical_sha256 = os.environ.get("OURO_BOOTSTRAP_HISTORY_SHA256", "")
-    return build_current_compiler(cfg, build, root, selected, historical_cache=historical_cache,
-                                  historical_sha256=historical_sha256)
+    return rebuild(historical_cache, historical_sha256)
 
 
 def worker(args) -> None:
@@ -931,11 +1209,21 @@ def worker(args) -> None:
         for source, units in frontend.iter_unit_closures(snapshot["selected"]["roots"]):
             if units != graph[source]:
                 fail("worker ordered source closure changed")
+        def read_abi_slot():
+            return os.read(sys.stdin.fileno(), 1)
+
+        deferred = os.environ.get(FRONTEND_ABI_SLOT_ENV) == "1"
+        if deferred and (args.phase != "p2" or workers < 2):
+            fail("deferred frontend slot requires parallel P2")
         # Only the pinned historical bridge uses its archived arithmetic bindings.
         frontend.regenerate(ouro1=args.producer, fuel=FUEL, out_c=out / "driver_u.c", work=out / "fe",
             cache_root=out / "k", cache_enabled=False, report_path=out / "frontend.json", jobs=workers,
-            historical_bridge=args.phase == "bridge")
+            historical_bridge=args.phase == "bridge", wait_for_abi_slot=read_abi_slot if deferred else None)
     elif args.action == "link":
+        if args.phase in {"p1", "p2"}:
+            text = (out / "backend_u.c").read_text(encoding="utf-8")
+            _checked_backend_exports(text, graph[BACKEND_ROOT], ROOT, snapshot["inputs"],
+                                     prefix=snapshot["roots"][args.phase] + "/", installed=True)
         config = stage_loop.build_config(argparse.Namespace(promote=False))
         config.build_cfg = cfg
         config.work, config.cache_enabled = out / "b/stage_loop", False
@@ -944,12 +1232,18 @@ def worker(args) -> None:
     elif args.action == "abi-build":
         if args.phase != "p2":
             fail("ABI build requires current P2")
-        import native_tool_build
-        law_args = argparse.Namespace(entry="tests/compiler_abi_tests.ouro", output=out / "abi", compiler=args.producer,
+        from native_tool_build import BootstrapAbiEmission, _build_bootstrap_abi_tool
+
+        if not (args.checked_c_sha256 and args.producer_sha256):
+            fail("ABI build requires checked C and producer digests")
+        units = tuple((name, snapshot["inputs"][f"{snapshot['roots'][args.phase]}/{name}"]) for name in graph[ABI_ROOT])
+        checked_c = BootstrapAbiEmission(out / (ABI_CHECK_LABEL + ".stdout"), args.checked_c_sha256,
+                                         args.producer_sha256, units, int(FUEL))
+        law_args = argparse.Namespace(entry=ABI_ROOT, output=out / "abi", compiler=args.producer,
             fuel=int(FUEL), check=False, config=None, profile=None, opt_level="O0", jobs=workers, cc=values["cc"],
             ccache="disabled", cache_enabled=False, build_dir=str(out / "ab"), c_build_dir=str(out / "ac"),
             cache_dir=str(out / "ak"), reproducible=values["reproducible"], verbosity=values["verbosity"])
-        result = native_tool_build.build_tool(law_args)
+        result = _build_bootstrap_abi_tool(law_args, checked_c)
         write_json_atomic(out / "abi-build.json", result)
     else:
         fail("unknown bootstrap worker action")
@@ -963,6 +1257,8 @@ def main() -> int:
     internal.add_argument("--phase", choices=("c0", "bridge", "bridge2", "p1", "p2"), required=True)
     internal.add_argument("--action", choices=("c0", "frontend", "link", "abi-build"), required=True)
     internal.add_argument("--producer", type=Path)
+    internal.add_argument("--checked-c-sha256")
+    internal.add_argument("--producer-sha256")
     internal.add_argument("--jobs", type=int)
     args = parser.parse_args()
     try:

@@ -1,20 +1,19 @@
--- Fail-closed GitHub workflow parsing and authorization checks.
+-- Fail-closed GitHub workflow authorization and action inventory.
 
-import "report.ouro",
+import "workflow_parse.ouro",
+  "workflow_async.ouro",
+  "workflow_attestation.ouro",
+  "report.ouro",
   "paths.ouro",
   "../../std/fs.ouro",
   "../../std/fs_walk.ouro",
+  "../../std/collections.ouro",
   "../../std/listx.ouro",
   "../../std/pathx.ouro",
   "../../std/stringx.ouro",
   "../../std/text.ouro",
   "../../std/format.ouro",
   "../../std/natx.ouro";
-
-
-def workflow_issue_add (reason : String) (path : String)
-    (issues : List GateIssue) : List GateIssue :=
-    issue_add reason path issues;
 
 
 def workflow_nat_metric (name : String) (value : Nat) : GateMetric :=
@@ -36,442 +35,24 @@ def workflow_with_file_text (root : String) (rel : String)
     | Right text => io_pure(List GateIssue, k text)
     end
 
--- GitHub workflow authorization is derived from a deliberately small YAML
--- subset. Unsupported or ambiguous YAML is blocking instead of falling back to
--- raw text matching. The owned workflows use two-space mappings, ordinary
--- sequence items, and literal/folded scalar bodies, which is all this parser
--- accepts.
-inductive WorkflowEntry : Type :=
-  | WorkflowField : String -> String -> String -> WorkflowEntry
-  | WorkflowBody : String -> String -> WorkflowEntry;
-
-inductive WorkflowFrame : Type :=
-  | MkWorkflowFrame : Nat -> String -> WorkflowFrame;
-
-inductive WorkflowBlock : Type :=
-  | WorkflowNoBlock : WorkflowBlock
-  | WorkflowInBlock : Nat -> String -> WorkflowBlock;
-
-inductive WorkflowParseState : Type :=
-  | MkWorkflowParseState : List WorkflowFrame -> List String
-      -> List WorkflowEntry -> List GateIssue -> WorkflowBlock
-      -> WorkflowParseState;
-
-inductive WorkflowDoc : Type :=
-  | MkWorkflowDoc : List WorkflowEntry -> List GateIssue -> WorkflowDoc;
-
-
-def workflow_entry_path (entry : WorkflowEntry) : String :=
-    match entry with
-    | WorkflowField path _ _ => path
-    | WorkflowBody path _ => path
-    end;
-
-
-def workflow_entry_key (entry : WorkflowEntry) : String :=
-    match entry with
-    | WorkflowField _ key _ => key
-    | WorkflowBody _ _ => ""
-    end;
-
-
-def workflow_entry_value (entry : WorkflowEntry) : String :=
-    match entry with
-    | WorkflowField _ _ value => value
-    | WorkflowBody _ value => value
-    end;
-
-
-def workflow_entry_is_field (entry : WorkflowEntry) : Bool :=
-    match entry with
-    | WorkflowField _ _ _ => True
-    | WorkflowBody _ _ => False
-    end;
-
-
-def workflow_doc_entries (doc : WorkflowDoc) : List WorkflowEntry :=
-    let (MkWorkflowDoc entries _) := doc in
-    entries;
-
-
-def workflow_doc_issues (doc : WorkflowDoc) : List GateIssue :=
-    let (MkWorkflowDoc _ issues) := doc in
-    issues;
-
-
-def workflow_frame_indent (frame : WorkflowFrame) : Nat :=
-    let (MkWorkflowFrame indent _) := frame in
-    indent;
-
-
-def workflow_frame_path (frame : WorkflowFrame) : String :=
-    let (MkWorkflowFrame _ path) := frame in
-    path;
-
-
-def workflow_frames_pop (indent : Nat) : List WorkflowFrame -> List WorkflowFrame :=
-  fix workflow_frames_pop (frames : List WorkflowFrame) : List WorkflowFrame :=
-    match frames with
-    | Nil => Nil WorkflowFrame
-    | Cons frame rest =>
-        match leb_nat(indent, workflow_frame_indent frame) with
-        | True => workflow_frames_pop rest
-        | False => frames
-        end
-    end;
-
-
-def workflow_parent_path (frames : List WorkflowFrame) : String :=
-    match frames with
-    | Nil => ""
-    | Cons frame _ => workflow_frame_path frame
-    end;
-
-
-def workflow_child_path (parent : String) (key : String) : String :=
-    match str_null parent with
-    | True => key
-    | False => str_cat3 parent "/" key
-    end;
-
-
-def workflow_expected_indent (frames : List WorkflowFrame) : Nat :=
-    match frames with
-    | Nil => Z
-    | Cons frame _ => add(workflow_frame_indent frame, 2)
-    end;
-
-
-def workflow_line_reason (reason : String) (line_no : Nat) : String :=
-    str_cat3 reason " at line " (show_nat line_no);
-
-
-def workflow_key_char (c : Nat) : Bool :=
-    orb(is_alnum c, orb(eq_nat c ch_minus, eq_nat c ch_under));
-
-
-def workflow_key_valid (key : String) : Bool :=
-    andb(notb (str_null key), str_char_all workflow_key_char key);
-
-
-def workflow_line_indent (line : String) : Nat :=
-    length(Nat, take_while Nat is_space (str_codes line));
-
-
-def workflow_line_has_tab (line : String) : Bool :=
-    str_char_any is_tab line;
-
-
-def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
-    (initial_escaped : Bool) (initial_boundary : Bool) (initial_codes : List Nat)
-    : Maybe (List Nat) :=
-  (fix go (codes : List Nat) (single : Bool) (double : Bool) (escaped : Bool)
-      (boundary : Bool) : Maybe (List Nat) :=
-    match codes with
-    | Nil =>
-        match orb single double with
-        | True => Nothing (List Nat)
-        | False => Just(List Nat, Nil Nat)
-        end
-    | Cons c rest =>
-        match escaped with
-        | True =>
-            match go rest single double False (is_ws c) with
-            | Nothing => Nothing (List Nat)
-            | Just tail => Just(List Nat, Cons Nat c tail)
-            end
-        | False =>
-            match andb(double, eq_nat c ch_bslash) with
-            | True =>
-                match go rest single double True False with
-                | Nothing => Nothing (List Nat)
-                | Just tail => Just(List Nat, Cons Nat c tail)
-                end
-            | False =>
-                match andb(notb double, eq_nat c ch_squote) with
-                | True =>
-                    match go rest (notb single) double False False with
-                    | Nothing => Nothing (List Nat)
-                    | Just tail => Just(List Nat, Cons Nat c tail)
-                    end
-                | False =>
-                    match andb(notb single, eq_nat c ch_quote) with
-                    | True =>
-                        match go rest single (notb double) False False with
-                        | Nothing => Nothing (List Nat)
-                        | Just tail => Just(List Nat, Cons Nat c tail)
-                        end
-                    | False =>
-                        match andb (andb(notb single, notb double))
-                                (andb(boundary, eq_nat c ch_hash)) with
-                        | True => Just(List Nat, Nil Nat)
-                        | False =>
-                            match go rest single double False (is_ws c) with
-                            | Nothing => Nothing (List Nat)
-                            | Just tail => Just(List Nat, Cons Nat c tail)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end) initial_codes initial_single initial_double initial_escaped initial_boundary;
-
-
-def workflow_strip_comment (line : String) : Maybe String :=
-    match workflow_strip_comment_codes False False False True (str_codes line) with
-    | Nothing => Nothing String
-    | Just codes => Just(String, str_of_codes codes)
-    end;
-
-
-def workflow_block_scalar (value : String) : Bool :=
-    elem String str_eq (str_trim value)
-      ([ "|", "|-", "|+", ">", ">-", ">+" ] : List String);
-
-
-def workflow_scalar_unquote (value : String) : String :=
-    let cleaned : String := str_trim value in
-    let n : Nat := str_len cleaned in
-    match ltb_nat n 2 with
-    | True => cleaned
-    | False =>
-        match orb
-                (andb(str_starts cleaned "\"", str_ends cleaned "\""))
-                (andb(str_starts cleaned "'", str_ends cleaned "'")) with
-        | True => str_slice cleaned 1 (sub n 2)
-        | False => cleaned
-        end
-    end;
-
-
-def workflow_scalar_normalized (value : String) : String :=
-    str_lower (workflow_scalar_unquote value);
-
-
-def workflow_value_ambiguous (key : String) (value : String) : Bool :=
-    let cleaned : String := str_trim value in
-    orb (str_eq key "<<")
-      (orb (str_starts cleaned "{")
-        (orb (str_starts cleaned "&")
-          (orb(str_starts cleaned "*", str_starts cleaned "!"))));
-
-
-def workflow_state_add_issue (path : String) (reason : String)
-    (state : WorkflowParseState) : WorkflowParseState :=
-    let (MkWorkflowParseState frames seen entries issues block) := state in
-    MkWorkflowParseState frames seen entries
-      (workflow_issue_add reason path issues) block;
-
-
-def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
-    (sequence : Bool) (content : String) (state : WorkflowParseState)
-    : WorkflowParseState :=
-    let (MkWorkflowParseState frames seen entries issues _) := state in
-    let parents : List WorkflowFrame := workflow_frames_pop indent frames in
-    let issues0 : List GateIssue :=
-      match eq_nat(indent, workflow_expected_indent parents) with
-      | True => issues
-      | False => workflow_issue_add
-          (workflow_line_reason "unsupported YAML indentation" line_no)
-          path issues
-      end in
-    match str_split_first content ":" with
-    | Nothing =>
-        MkWorkflowParseState parents seen entries
-          (workflow_issue_add (workflow_line_reason "expected a YAML mapping key" line_no)
-            path issues0) WorkflowNoBlock
-    | Just pair =>
-        let (MkPair raw_key raw_value) := pair in
-        let key : String := str_trim raw_key in
-        let value : String := str_trim raw_value in
-        let parent : String := workflow_parent_path parents in
-        let item_path : String :=
-          match sequence with
-          | True => workflow_child_path parent
-              (str_cat3 "[" (show_nat line_no) "]")
-          | False => parent
-          end in
-        let field_path : String := workflow_child_path item_path key in
-        let issues1 : List GateIssue :=
-          match workflow_key_valid key with
-          | True => issues0
-          | False => workflow_issue_add
-              (workflow_line_reason "unsupported quoted or complex YAML key" line_no)
-              path issues0
-          end in
-        let issues2 : List GateIssue :=
-          match workflow_value_ambiguous key value with
-          | True => workflow_issue_add
-              (workflow_line_reason "YAML aliases, merges, tags, and flow mappings are not allowed" line_no)
-              path issues1
-          | False => issues1
-          end in
-        let issues3 : List GateIssue :=
-          match elem String str_eq field_path seen with
-          | True => workflow_issue_add
-              (workflow_line_reason "duplicate YAML mapping key" line_no)
-              path issues2
-          | False => issues2
-          end in
-        let next_frames : List WorkflowFrame :=
-          match sequence with
-          | True =>
-              match str_null value with
-              | True => Cons WorkflowFrame
-                  (MkWorkflowFrame indent field_path) parents
-              | False => Cons WorkflowFrame
-                  (MkWorkflowFrame indent item_path) parents
-              end
-          | False =>
-              match str_null value with
-              | True => Cons WorkflowFrame
-                  (MkWorkflowFrame indent field_path) parents
-              | False => parents
-              end
-          end in
-        let next_block : WorkflowBlock :=
-          match workflow_block_scalar value with
-          | True => WorkflowInBlock indent field_path
-          | False => WorkflowNoBlock
-          end in
-        MkWorkflowParseState next_frames
-          (Cons String field_path seen)
-          (Cons WorkflowEntry
-            (WorkflowField field_path key value) entries)
-          issues3 next_block
-    end;
-
-
-def workflow_parse_sequence_scalar (path : String) (line_no : Nat)
-    (indent : Nat) (value : String) (state : WorkflowParseState)
-    : WorkflowParseState :=
-    let (MkWorkflowParseState frames seen entries issues _) := state in
-    let parents : List WorkflowFrame := workflow_frames_pop indent frames in
-    let issues0 : List GateIssue :=
-      match eq_nat(indent, workflow_expected_indent parents) with
-      | True => issues
-      | False => workflow_issue_add
-          (workflow_line_reason "unsupported YAML indentation" line_no)
-          path issues
-      end in
-    let cleaned : String := str_trim value in
-    let ambiguous : Bool :=
-      orb (str_starts cleaned "{")
-        (orb (str_starts cleaned "&")
-          (orb(str_starts cleaned "*", str_starts cleaned "!"))) in
-    let issues1 : List GateIssue :=
-      match ambiguous with
-      | True => workflow_issue_add
-          (workflow_line_reason "YAML aliases, tags, and flow mappings are not allowed" line_no)
-          path issues0
-      | False => issues0
-      end in
-    MkWorkflowParseState parents seen entries issues1 WorkflowNoBlock;
-
-
-def workflow_parse_active_line (path : String) (line_no : Nat) (raw : String)
-    (state : WorkflowParseState) : WorkflowParseState :=
-    match workflow_strip_comment raw with
-    | Nothing => workflow_state_add_issue path
-        (workflow_line_reason "unterminated YAML quote" line_no) state
-    | Just uncommented =>
-        let cleaned : String := str_trim uncommented in
-        match str_null cleaned with
-        | True => state
-        | False =>
-            let indent : Nat := workflow_line_indent uncommented in
-            match str_starts cleaned "- " with
-            | False =>
-                workflow_parse_mapping path line_no indent False cleaned state
-            | True =>
-                let item : String := str_trim (str_drop cleaned 2) in
-                match str_contains item ":" with
-                | True => workflow_parse_mapping path line_no indent True item state
-                | False => workflow_parse_sequence_scalar path line_no indent item state
-                end
-            end
-        end
-    end;
-
-
-def workflow_parse_step (path : String) (line_no : Nat) (raw : String)
-    (state : WorkflowParseState) : WorkflowParseState :=
-    let state0 : WorkflowParseState :=
-      match workflow_line_has_tab raw with
-      | True => workflow_state_add_issue path
-          (workflow_line_reason "tabs are not allowed in workflow YAML" line_no) state
-      | False => state
-      end in
-    match str_null (str_trim raw) with
-    | True => state0
-    | False =>
-        let (MkWorkflowParseState frames seen entries issues block) := state0 in
-        match block with
-        | WorkflowNoBlock => workflow_parse_active_line path line_no raw state0
-        | WorkflowInBlock header_indent block_path =>
-            let indent : Nat := workflow_line_indent raw in
-            match gtb_nat indent header_indent with
-            | False =>
-                workflow_parse_active_line path line_no raw
-                  (MkWorkflowParseState frames seen entries issues WorkflowNoBlock)
-            | True =>
-                let body : String := str_trim raw in
-                match str_starts body "#" with
-                | True => state0
-                | False => MkWorkflowParseState frames seen
-                    (Cons WorkflowEntry (WorkflowBody block_path body) entries)
-                    issues block
-                end
-            end
-        end
-    end;
-
-
-def workflow_parse (path : String) (text : String) : WorkflowDoc :=
-    let initial : WorkflowParseState :=
-      MkWorkflowParseState (Nil WorkflowFrame) (Nil String)
-        (Nil WorkflowEntry) (Nil GateIssue) WorkflowNoBlock in
-    let final : WorkflowParseState :=
-      (fix go (lines : List String) (line_no : Nat) (state : WorkflowParseState)
-          : WorkflowParseState :=
-        match lines with
-        | Nil => state
-        | Cons line rest =>
-            go(rest, S line_no, workflow_parse_step path line_no line state)
-        end) (str_lines text) 1 initial in
-    let (MkWorkflowParseState _ _ entries issues _) := final in
-    MkWorkflowDoc(reverse WorkflowEntry entries, reverse GateIssue issues);
-
-
 def workflow_path_keep (rel : String) : Bool :=
     andb (str_starts rel ".github/workflows/")
-      (andb (orb(path_has_ext rel ".yml", path_has_ext rel ".yaml"))
-        (notb (str_eq rel ".github/workflows/quality-bootstrap.yml")));
+      (orb(path_has_ext rel ".yml", path_has_ext rel ".yaml"));
 
 
-def workflow_paths_checked (root : String) : IO FsWalkResult :=
-    do let! walked := fs_walk_checked (repo_join root ".github/workflows");
+def workflow_composite_path (rel : String) : Bool :=
+    andb (str_starts rel ".github/actions/")
+      (orb (str_ends rel "/action.yml") (str_ends rel "/action.yaml"));
+
+
+def workflow_paths_checked (root : String) (directory : String) (keep : String -> Bool) : IO FsWalkResult :=
+    do let! walked := fs_walk_checked (repo_join root directory);
        io_pure FsWalkResult
          (fs_walk_map
            (fun (files : List String) =>
              let rels : List String := map String String (path_relative root) files in
-             str_sort (filter String workflow_path_keep rels))
+             str_sort (filter String keep rels))
            walked)
-
-
--- Compatibility helper. Security decisions use workflow_paths_checked and
--- inspect every result constructor.
-def workflow_field_value_at (entries : List WorkflowEntry) (wanted : String)
-    : Maybe String :=
-    match find WorkflowEntry
-            (fun (entry : WorkflowEntry) =>
-              andb (workflow_entry_is_field entry)
-                (str_eq(workflow_entry_path entry, wanted)))
-            entries with
-    | Nothing => Nothing String
-    | Just entry => Just(String, workflow_entry_value entry)
-    end;
 
 
 def workflow_required_mapping_issue (path : String) (entries : List WorkflowEntry)
@@ -509,6 +90,16 @@ def workflow_hex40 (value : String) : Bool :=
     andb(eq_nat(str_len value, 40), str_char_all is_hex value);
 
 
+def workflow_full_callee : String := "./.github/workflows/ouro-nightly-full.yml";
+
+
+def workflow_local_action (spec : String) : Bool :=
+    match str_strip_prefix spec "./.github/actions/" with
+    | Nothing => False
+    | Just relative => andb (notb (str_null relative)) (all String workflow_key_valid (str_split relative path_sep))
+    end;
+
+
 def workflow_action_issue (path : String) (entry : WorkflowEntry)
     (issues : List GateIssue) : List GateIssue :=
     match andb (workflow_entry_is_field entry)
@@ -516,19 +107,28 @@ def workflow_action_issue (path : String) (entry : WorkflowEntry)
     | False => issues
     | True =>
         let spec : String := workflow_scalar_unquote (workflow_entry_value entry) in
-        match orb(str_starts spec "./", str_starts spec "docker://") with
-        | True => issues
+        let location : String := workflow_entry_path entry in
+        match str_eq (path_dirname (path_dirname location)) "jobs" with
+        | True =>
+            match andb (str_eq (path_basename path) "ouro-release.yml")
+                    (andb (str_eq location "jobs/full/uses")
+                      (str_eq spec workflow_full_callee)) with
+            | True => issues
+            | False => workflow_issue_add "unsupported reusable workflow call" path issues
+            end
         | False =>
-            match str_split_first spec "@" with
-            | Nothing => workflow_issue_add
-                "external action is not pinned to a full 40-character commit SHA"
-                path issues
-            | Just pair =>
-                match workflow_hex40 (snd String String pair) with
-                | True => issues
-                | False => workflow_issue_add
-                    "external action is not pinned to a full 40-character commit SHA"
-                    path issues
+            if str_starts spec "./" then
+              if workflow_local_action spec then issues else
+                workflow_issue_add "local action must name a repository action under .github/actions" path issues
+            else match str_starts spec "docker://" with
+            | True => issues
+            | False =>
+                match str_split_first spec "@" with
+                | Just pair =>
+                    if workflow_hex40 (snd String String pair) then issues else
+                      workflow_issue_add "external action is not pinned to a full 40-character commit SHA" path issues
+                | Nothing =>
+                    workflow_issue_add "external action is not pinned to a full 40-character commit SHA" path issues
                 end
             end
         end
@@ -568,11 +168,12 @@ def workflow_dangerous_entry_issues (path : String) (entry : WorkflowEntry)
 
 def workflow_dangerous_issues_for_doc (path : String) (doc : WorkflowDoc)
     (issues : List GateIssue) : List GateIssue :=
+    let entries : List WorkflowEntry := workflow_doc_entries doc in
     foldl WorkflowEntry (List GateIssue)
       (fun (acc : List GateIssue) (entry : WorkflowEntry) =>
-        workflow_dangerous_entry_issues path entry acc)
+        workflow_async_entry_issues path entries entry (workflow_dangerous_entry_issues path entry acc))
       (append GateIssue issues (workflow_doc_issues doc))
-      (workflow_doc_entries doc);
+      entries;
 
 
 def workflow_dangerous_issues_for_text (path : String) (text : String)
@@ -580,108 +181,121 @@ def workflow_dangerous_issues_for_text (path : String) (text : String)
     workflow_dangerous_issues_for_doc path (workflow_parse path text) issues;
 
 
-def workflow_release_guarded (entries : List WorkflowEntry) : Bool :=
-    match workflow_field_value_at entries "jobs/publish-draft-release/if" with
-    | Nothing => False
-    | Just value =>
-        andb (str_contains value "startsWith(github.ref, 'refs/tags/v')")
-          (str_contains value "github.event_name == 'push'")
+def workflow_tag_condition : String :=
+    "startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'";
+
+
+def workflow_snapshot_condition : String :=
+    "github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.snapshot && !inputs.package_only))";
+
+
+def workflow_condition (condition : String) : String :=
+    str_cat3 "${{ " condition " }}";
+
+
+def workflow_publication_condition : String :=
+    workflow_condition (str_join ""
+      ["(", workflow_tag_condition, ") || (", workflow_snapshot_condition, ")"]);
+
+
+-- Flags belong to the final continued command in this run.
+def workflow_command_arguments : List String -> Maybe (List String) :=
+    fix collect (lines : List String) : Maybe (List String) :=
+      match lines with
+      | Nil => Nothing (List String)
+      | Cons line rest =>
+          match str_strip_suffix line " \\" with
+          | Nothing => if nullb String rest then Just (List String) [line] else Nothing (List String)
+          | Just argument =>
+              match collect rest with
+              | Nothing => Nothing (List String)
+              | Just arguments => Just (List String) (Cons String argument arguments)
+              end
+          end
+      end;
+
+
+def workflow_command_option (argument : String) : String :=
+    str_before (str_before argument " ") "=";
+
+
+def workflow_release_command (lines : List String) (tag : String) (required : List String) : Bool :=
+    let create : String -> Bool := fun (line : String) => str_starts line "gh release create " in
+    match drop_while String (fun (line : String) => notb (create line)) lines with
+    | Nil => False
+    | Cons first rest =>
+        match workflow_command_arguments rest with
+        | Nothing => False
+        | Just arguments =>
+            let present : String -> Bool := fun (wanted : String) =>
+              let option : String := workflow_command_option wanted in
+              andb (elem String str_eq wanted arguments)
+                (eq_nat 1 (count_if String (fun (value : String) => str_eq (workflow_command_option value) option) arguments)) in
+            andb (str_eq first (str_cat3 "gh release create " tag " \\")) (all String present required)
+        end
     end;
 
 
-def workflow_release_command_paths (entries : List WorkflowEntry) : List String :=
-    foldl WorkflowEntry (List String)
-      (fun (paths : List String) (entry : WorkflowEntry) =>
-        match entry with
-        | WorkflowField _ _ _ => paths
-        | WorkflowBody body_path line =>
-            match andb
-                    (str_starts body_path "jobs/publish-draft-release/")
-                    (andb (str_ends body_path "/run")
-                      (str_starts(str_trim line, "gh release create "))) with
-            | True => snoc String paths body_path
-            | False => paths
-            end
-        end)
-      (Nil String) entries;
+-- A write token covers the whole job. Only checksum verification is shared by both release modes.
+def workflow_publish_run_mode (entries : List WorkflowEntry) (run : WorkflowEntry) : String :=
+    let path : String := workflow_entry_path run in
+    let step : String := path_dirname path in
+    let lines : List String := workflow_run_lines entries path in
+    if notb (elem String str_eq (workflow_entry_value run) ["|", "|-", "|+"]) then "" else
+    match workflow_field_value_at entries (workflow_child_path step "if") with
+    | Nothing =>
+        let commands : List String :=
+          [ "printf '%s  SHA256SUMS\\n' \"$CHECKSUMS_SHA256\" | sha256sum --strict --check"
+          , "sha256sum --strict --check SHA256SUMS" ] in
+        if andb (list_eq String str_eq lines commands)
+            (andb (workflow_field_equals entries (workflow_child_path step "working-directory") "_build/release_bundle")
+              (workflow_field_equals entries (workflow_child_path step "env/CHECKSUMS_SHA256")
+                "${{ needs.assemble-release-files.outputs.checksums_sha256 }}"))
+        then "verify" else ""
+    | Just guard =>
+        let condition : String := workflow_scalar_unquote guard in
+        if str_eq condition (workflow_condition workflow_tag_condition) then
+          if workflow_release_command lines "\"$GITHUB_REF_NAME\"" ["--draft", "--verify-tag"]
+          then "draft" else ""
+        else if str_eq condition (workflow_condition workflow_snapshot_condition) then
+          if andb (any String (fun (line : String) => str_starts line "tag=\"snapshot-") lines)
+              (workflow_release_command lines "\"$tag\""
+                ["--target \"$SOURCE_SHA\"", "--latest=false", "--notes-file \"$notes\""])
+          then "snapshot" else ""
+        else ""
+    end;
 
 
-def workflow_release_path_has_draft (entries : List WorkflowEntry)
-    (run_path : String) : Bool :=
-    any WorkflowEntry
-      (fun (entry : WorkflowEntry) =>
-        match entry with
-        | WorkflowField _ _ _ => False
-        | WorkflowBody body_path line =>
-            andb (str_eq body_path run_path)
-              (str_starts(str_trim line, "--draft"))
-        end)
-      entries;
-
-
-def workflow_release_command_guarded (entries : List WorkflowEntry) : Bool :=
-    any String (workflow_release_path_has_draft entries)
-      (workflow_release_command_paths entries);
+def workflow_publish_setup_action (entries : List WorkflowEntry) (entry : WorkflowEntry) : Bool :=
+    let step : String := path_dirname (workflow_entry_path entry) in
+    let action : String := str_before (workflow_scalar_unquote (workflow_entry_value entry)) "@" in
+    if str_eq action "actions/checkout" then
+      andb (workflow_field_equals entries (workflow_child_path step "with/ref") "${{ needs.candidate.outputs.sha }}")
+        (workflow_field_equals entries (workflow_child_path step "with/persist-credentials") "false")
+    else if str_eq action "actions/download-artifact" then
+      andb (workflow_field_equals entries (workflow_child_path step "with/name")
+              "${{ needs.assemble-release-files.outputs.artifact }}")
+        (workflow_field_equals entries (workflow_child_path step "with/path") "_build/release_bundle")
+    else False;
 
 
 def release_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
     let entries : List WorkflowEntry := workflow_doc_entries doc in
-    andb (str_eq(path_basename path, "ouro-release.yml"))
-      (andb (workflow_release_guarded entries)
-        (workflow_release_command_guarded entries));
-
-
-def workflow_snapshot_guarded (entries : List WorkflowEntry) : Bool :=
-    match workflow_field_value_at entries "jobs/publish-snapshot-release/if" with
-    | Nothing => False
-    | Just value =>
-        andb (str_contains value "github.ref == 'refs/heads/main'")
-          (andb (str_contains value "github.event_name == 'schedule'")
-            (andb (str_contains value "github.event_name == 'workflow_dispatch'")
-              (str_contains value "inputs.snapshot")))
+    match andb (str_eq (path_basename path) "ouro-release.yml")
+            (workflow_field_equals entries "jobs/publish/if" workflow_publication_condition) with
+    | False => False
+    | True =>
+        let steps : String := "jobs/publish/steps" in
+        let runs : List WorkflowEntry := filter WorkflowEntry (workflow_step_field steps "run") entries in
+        let actions : List WorkflowEntry := filter WorkflowEntry (workflow_step_field steps "uses") entries in
+        let names : List String := map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+          str_before (workflow_scalar_unquote (workflow_entry_value entry)) "@") actions in
+        let setup : Bool := andb (list_eq String str_eq names ["actions/checkout", "actions/download-artifact"])
+          (all WorkflowEntry (workflow_publish_setup_action entries) actions) in
+        let modes : List String := map WorkflowEntry String (workflow_publish_run_mode entries) runs in
+        andb (workflow_synchronous_steps entries steps)
+          (andb setup (list_eq String str_eq modes ["verify", "draft", "snapshot"]))
     end;
-
-
-def workflow_snapshot_run_has_prefix (entries : List WorkflowEntry)
-    (prefix : String) : Bool :=
-    any WorkflowEntry
-      (fun (entry : WorkflowEntry) =>
-        match entry with
-        | WorkflowField _ _ _ => False
-        | WorkflowBody body_path line =>
-            andb (str_starts body_path "jobs/publish-snapshot-release/")
-              (andb (str_ends body_path "/run")
-                (str_starts(str_trim line, prefix)))
-        end)
-      entries;
-
-
-def workflow_snapshot_run_contains (entries : List WorkflowEntry)
-    (needle : String) : Bool :=
-    any WorkflowEntry
-      (fun (entry : WorkflowEntry) =>
-        match entry with
-        | WorkflowField _ _ _ => False
-        | WorkflowBody body_path line =>
-            andb (str_starts body_path "jobs/publish-snapshot-release/")
-              (andb (str_ends body_path "/run")
-                (str_contains line needle))
-        end)
-      entries;
-
-
-def workflow_snapshot_command_guarded (entries : List WorkflowEntry) : Bool :=
-    andb (workflow_snapshot_run_has_prefix entries "gh release create ")
-      (andb (workflow_snapshot_run_has_prefix entries "--notes-file")
-        (andb (workflow_snapshot_run_has_prefix entries "--latest=false")
-          (workflow_snapshot_run_contains entries "snapshot-")));
-
-
-def snapshot_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
-    let entries : List WorkflowEntry := workflow_doc_entries doc in
-    andb (str_eq(path_basename path, "ouro-release.yml"))
-      (andb (workflow_snapshot_guarded entries)
-        (workflow_snapshot_command_guarded entries));
 
 
 def pages_deploy_guarded (entries : List WorkflowEntry) : Bool :=
@@ -707,7 +321,8 @@ def pages_deploy_action (entries : List WorkflowEntry) : Bool :=
 def pages_write_allowed_doc (path : String) (doc : WorkflowDoc) : Bool :=
     let entries : List WorkflowEntry := workflow_doc_entries doc in
     andb (str_eq(path_basename path, "ouro-pages.yml"))
-      (andb(pages_deploy_guarded entries, pages_deploy_action entries));
+      (andb (workflow_synchronous_steps entries "jobs/publish-pages/steps")
+        (andb(pages_deploy_guarded entries, pages_deploy_action entries)));
 
 
 def pages_write_path (entry_path : String) : Bool :=
@@ -720,7 +335,7 @@ def workflow_permission_path (path : String) : Bool :=
       (str_contains path "/permissions/");
 
 
-def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc)
+def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc) (attested : Bool)
     (entry : WorkflowEntry) (issues : List GateIssue) : List GateIssue :=
     match workflow_entry_is_field entry with
     | False => issues
@@ -740,21 +355,15 @@ def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc)
         | True =>
             match str_eq value "write" with
             | True =>
-                match orb
-                        (andb
-                          (str_eq entry_path
-                            "jobs/publish-draft-release/permissions/contents")
-                          (release_write_allowed_doc path doc))
-                        (orb
-                          (andb
-                            (str_eq entry_path
-                              "jobs/publish-snapshot-release/permissions/contents")
-                            (snapshot_write_allowed_doc path doc))
-                          (andb (pages_write_path entry_path)
-                            (pages_write_allowed_doc path doc))) with
+                let allowed : Bool :=
+                  if str_eq entry_path "jobs/publish/permissions/contents" then release_write_allowed_doc path doc
+                  else if pages_write_path entry_path then pages_write_allowed_doc path doc
+                  else andb attested (elem String str_eq entry_path
+                    ["jobs/attest/permissions/id-token", "jobs/attest/permissions/attestations"]) in
+                match allowed with
                 | True => issues0
                 | False => workflow_issue_add
-                    "write permission is allowed only for the guarded draft tag release job, the guarded snapshot job, or the guarded pages publish job"
+                    "write permission is allowed only for guarded release publication, release attestation, or Pages publication"
                     path issues0
                 end
             | False =>
@@ -770,31 +379,130 @@ def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc)
 def workflow_has_upload_action (entries : List WorkflowEntry) : Bool :=
     any WorkflowEntry
       (fun (entry : WorkflowEntry) =>
-        andb (workflow_entry_is_field entry)
-          (andb (str_eq(workflow_entry_key entry, "uses"))
-            (str_starts (workflow_scalar_unquote (workflow_entry_value entry))
-              "actions/upload-artifact@")))
+        if str_eq (workflow_entry_key entry) "uses" then
+          let spec : String := workflow_scalar_unquote (workflow_entry_value entry) in
+          if str_starts spec "actions/upload-artifact@" then
+            let steps : String := path_dirname (path_dirname (workflow_entry_path entry)) in
+            andb (str_starts steps "jobs/") (andb (str_ends steps "/steps") (workflow_step_field steps "uses" entry))
+          else False
+        else False)
       entries;
+
+
+def workflow_required_fields (path : String) (entries : List WorkflowEntry)
+    (fields : List (Pair String String)) (issues : List GateIssue) : List GateIssue :=
+    foldl (Pair String String) (List GateIssue)
+      (fun (acc : List GateIssue) (field : Pair String String) =>
+        let (MkPair location wanted) := field in
+        if str_null wanted then workflow_required_mapping_issue path entries location acc else
+        if workflow_field_equals entries location wanted then acc else
+          workflow_issue_add (str_cat4 "required workflow field " location " must be " wanted) path acc)
+      issues fields;
+
+
+def workflow_needs_match (entries : List WorkflowEntry) (path : String) (wanted : List String) : Bool :=
+    match workflow_field_value_at entries path with
+    | Nothing => False
+    | Just raw =>
+        let needs : List String :=
+          if str_null raw then
+            filter_map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+              match entry with
+              | WorkflowSequenceItem parent value => if str_eq parent path then Just String value else Nothing String
+              | WorkflowField _ _ _ => Nothing String
+              | WorkflowBody _ _ => Nothing String
+              end) entries
+          else if andb (str_starts raw "[") (str_ends raw "]") then
+            str_split (str_slice raw 1 (sub (str_len raw) 2)) ch_comma
+          else [raw] in
+        list_eq String str_eq (str_sort (map String String workflow_scalar_unquote needs)) (str_sort wanted)
+    end;
+
+
+def workflow_ci_route_issues (path : String) (entries : List WorkflowEntry)
+    (issues : List GateIssue) : List GateIssue :=
+    let required : List GateIssue := workflow_required_fields path entries
+      [ MkPair String String "on/pull_request" "", MkPair String String "on/merge_group" ""
+      , MkPair String String "jobs/dependency-review/permissions/contents" "read"
+      , MkPair String String "jobs/dependency-review/permissions/pull-requests" "read"
+      ] issues in
+    let actions : List WorkflowEntry := filter WorkflowEntry
+      (workflow_step_field "jobs/dependency-review/steps" "uses") entries in
+    let review : WorkflowEntry -> Bool := fun (entry : WorkflowEntry) =>
+      andb (str_starts (workflow_scalar_unquote (workflow_entry_value entry)) "actions/dependency-review-action@")
+        (workflow_field_equals entries (workflow_child_path (path_dirname (workflow_entry_path entry)) "with/fail-on-severity") "moderate") in
+    if any WorkflowEntry review actions then required else
+      workflow_issue_add "CI must run dependency review with the moderate severity threshold" path required;
+
+
+def workflow_release_route_issues (path : String) (entries : List WorkflowEntry)
+    (issues : List GateIssue) : List GateIssue :=
+    let sha : String := "${{ needs.candidate.outputs.sha }}" in
+    let due : String := "${{ needs.candidate.outputs.due == 'true' }}" in
+    let required : List GateIssue := workflow_required_fields path entries
+      [ MkPair String String "jobs/full/uses" workflow_full_callee
+      , MkPair String String "jobs/full/if" due, MkPair String String "jobs/toolchain/if" due
+      , MkPair String String "jobs/full/with/source_sha" sha
+      , MkPair String String "jobs/assemble-release-files/outputs/checksums_base64" "${{ steps.seal.outputs.checksums_base64 }}"
+      , MkPair String String "jobs/assemble-release-files/outputs/checksums_sha256" "${{ steps.seal.outputs.checksums_sha256 }}"
+      , MkPair String String "jobs/publish/env/SOURCE_SHA" sha
+      ] issues in
+    let dependencies : List (Pair String (List String)) :=
+      [ MkPair String (List String) "jobs/full/needs" ["candidate"]
+      , MkPair String (List String) "jobs/toolchain/needs" ["candidate"]
+      , MkPair String (List String) "jobs/assemble-release-files/needs" ["candidate", "full", "toolchain"]
+      , MkPair String (List String) "jobs/publish/needs" ["candidate", "assemble-release-files", "attest"]
+      ] in
+    foldl (Pair String (List String)) (List GateIssue)
+      (fun (acc : List GateIssue) (row : Pair String (List String)) =>
+        let (MkPair location wanted) := row in
+        if workflow_needs_match entries location wanted then acc else
+          workflow_issue_add (str_cat4 location " must require [" (str_join ", " wanted) "]") path acc)
+      required dependencies;
+
+
+def workflow_route_issues (path : String) (entries : List WorkflowEntry)
+    (issues : List GateIssue) : List GateIssue :=
+    let name : String := path_basename path in
+    if str_eq name "ouro-pr.yml" then workflow_ci_route_issues path entries issues
+    else if str_eq name "ouro-release.yml" then workflow_release_route_issues path entries issues
+    else if str_eq name "ouro-nightly-full.yml" then
+      workflow_required_fields path entries
+        [ MkPair String String "on/schedule" "", MkPair String String "on/workflow_dispatch" ""
+        , MkPair String String "on/workflow_call/inputs/source_sha/type" "string"
+        , MkPair String String "on/workflow_call/inputs/source_sha/required" "true"
+        , MkPair String String "jobs/validation" "", MkPair String String "jobs/full-validation" ""
+        ] issues
+    else issues;
 
 
 def workflow_permission_issues_for_doc (path : String) (doc : WorkflowDoc)
     (issues : List GateIssue) : List GateIssue :=
     let entries : List WorkflowEntry := workflow_doc_entries doc in
+    let composite : Bool := workflow_composite_path path in
+    let release : Bool := str_eq (path_basename path) "ouro-release.yml" in
+    let attested : Bool := if release then workflow_attestation_allowed entries workflow_publication_condition else False in
+    let parsed : List GateIssue := append GateIssue issues (workflow_doc_issues doc) in
     let issues0 : List GateIssue :=
-      workflow_required_structure_issues path entries
-        (append GateIssue issues (workflow_doc_issues doc)) in
+      if composite then
+        let structure : List GateIssue := workflow_required_fields path entries
+          [ MkPair String String "runs/using" "composite", MkPair String String "runs/steps" "" ] parsed in
+        if any WorkflowEntry (fun (entry : WorkflowEntry) =>
+              orb (workflow_step_field "runs/steps" "run" entry) (workflow_step_field "runs/steps" "uses" entry)) entries
+        then structure else workflow_issue_add "composite action has no executable steps" path structure
+      else workflow_required_structure_issues path entries parsed in
     let issues1 : List GateIssue :=
       foldl WorkflowEntry (List GateIssue)
         (fun (acc : List GateIssue) (entry : WorkflowEntry) =>
-          workflow_permission_entry_issues path doc entry acc)
+          workflow_permission_entry_issues path doc attested entry acc)
         issues0 entries in
-    match str_eq(path_basename path, "dependency-review.yml") with
-    | True => issues1
-    | False =>
-        match workflow_has_upload_action entries with
-        | True => issues1
-        | False => workflow_issue_add "missing report artifact upload" path issues1
-        end
+    let checked : List GateIssue := if andb release (notb attested) then
+      workflow_issue_add "release attestation must verify sealed archive checksums, sign them, and require the uploaded receipt under the publication guard" path issues1
+      else issues1 in
+    let routed : List GateIssue := workflow_route_issues path entries checked in
+    match orb composite (workflow_has_upload_action entries) with
+    | True => routed
+    | False => workflow_issue_add "missing report artifact upload" path routed
     end;
 
 
@@ -843,21 +551,87 @@ def workflow_policy_results (metrics : List GateMetric) (issues : WorkflowPolicy
       (workflow_gate_check_metrics "workflow-permissions-sanity" metrics perms);
 
 
+inductive WorkflowScan : Type :=
+  | MkWorkflowScan : WorkflowPolicyIssues -> List (Pair String String) -> WorkflowScan;
+
+
+def workflow_scan_file (root : String) (scan : WorkflowScan) (path : String) : IO WorkflowScan :=
+    let (MkWorkflowScan prior references) := scan in
+    do let! loaded := workflow_read_doc root path;
+       let issues : WorkflowPolicyIssues := workflow_policy_issues path loaded prior in
+       match loaded with
+       | Left _ => io_pure WorkflowScan (MkWorkflowScan issues references)
+       | Right doc =>
+           let local : List String := filter_map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+             if str_eq (workflow_entry_key entry) "uses" then
+               let spec : String := workflow_scalar_unquote (workflow_entry_value entry) in
+               if workflow_local_action spec then Just String (str_drop spec 2) else Nothing String
+             else Nothing String) (workflow_doc_entries doc) in
+           let targets : List (Pair String String) := map String (Pair String String)
+             (fun (directory : String) => MkPair String String path directory) (str_sort_uniq local) in
+           io_pure WorkflowScan (MkWorkflowScan issues (append (Pair String String) references targets))
+       end;
+
+
+def workflow_action_reference_issues (manifests : List String) (references : List (Pair String String))
+    : List GateIssue :=
+    foldl (Pair String String) (List GateIssue)
+      (fun (acc : List GateIssue) (reference : Pair String String) =>
+        let (MkPair owner directory) := reference in
+        let yml : Bool := elem String str_eq (workflow_child_path directory "action.yml") manifests in
+        let yaml : Bool := elem String str_eq (workflow_child_path directory "action.yaml") manifests in
+        let unique : Bool := if yml then notb yaml else yaml in
+        if unique then acc else
+          workflow_issue_add (str_concat "local action must resolve to one checked manifest: " directory) owner acc)
+      [] references;
+
+
+def workflow_scan_complete (workflows : List String) (actions : List String) (scan : WorkflowScan)
+    : Pair GateCheck GateCheck :=
+    let (MkWorkflowScan issues references) := scan in
+    let (MkWorkflowPolicyIssues danger perms) := issues in
+    let missing : List GateIssue := workflow_action_reference_issues actions references in
+    workflow_policy_results
+      [workflow_nat_metric "workflows" (length String workflows), workflow_nat_metric "composite_actions" (length String actions)]
+      (MkWorkflowPolicyIssues (append GateIssue danger missing) (append GateIssue perms missing));
+
+
+def workflow_scan_failure (path : String) (failure : FsWalkResult) (scan : WorkflowScan)
+    : IO (Pair GateCheck GateCheck) :=
+    let (MkWorkflowScan prior _) := scan in
+    let (MkWorkflowPolicyIssues danger perms) := prior in
+    let reason : String := fs_walk_message failure in
+    io_pure (Pair GateCheck GateCheck) (workflow_policy_results [] (MkWorkflowPolicyIssues
+      (workflow_issue_add reason path danger) (workflow_issue_add reason path perms)));
+
+
+-- Scan the action tree once. Nested local references must resolve in the same checked inventory.
+def workflow_scan_actions (root : String) (workflows : List String) (scan : WorkflowScan)
+    : IO (Pair GateCheck GateCheck) :=
+    let (MkWorkflowScan _ references) := scan in
+    match references with
+    | Nil => io_pure (Pair GateCheck GateCheck) (workflow_scan_complete workflows [] scan)
+    | Cons _ _ =>
+        do let! walked := workflow_paths_checked root ".github/actions" workflow_composite_path;
+           match walked with
+           | FsWalkComplete actions =>
+               do let! result := io_fold String WorkflowScan (workflow_scan_file root) scan actions;
+                  io_pure (Pair GateCheck GateCheck) (workflow_scan_complete workflows actions result)
+           | FsWalkTruncated _ => workflow_scan_failure ".github/actions" walked scan
+           | FsWalkUnreadable _ => workflow_scan_failure ".github/actions" walked scan
+           | FsWalkUnsafe _ => workflow_scan_failure ".github/actions" walked scan
+           end
+    end;
+
+
 def workflow_policy_checks (root : String) : IO (Pair GateCheck GateCheck) :=
-    do let! walked := workflow_paths_checked root;
-       let failed : FsWalkResult -> IO (Pair GateCheck GateCheck) := fun (failure : FsWalkResult) =>
-         let issues : List GateIssue := [gate_issue (fs_walk_message failure) ".github/workflows"] in
-         io_pure (Pair GateCheck GateCheck) (workflow_policy_results [] (MkWorkflowPolicyIssues issues issues)) in
+    let empty : WorkflowScan := MkWorkflowScan (MkWorkflowPolicyIssues [] []) [] in
+    do let! walked := workflow_paths_checked root ".github/workflows" workflow_path_keep;
        match walked with
        | FsWalkComplete paths =>
-           do let! issues := io_fold String WorkflowPolicyIssues
-                (fun (acc : WorkflowPolicyIssues) (path : String) =>
-                  do let! doc := workflow_read_doc root path;
-                     io_pure WorkflowPolicyIssues (workflow_policy_issues path doc acc))
-                (MkWorkflowPolicyIssues [] []) paths;
-              io_pure (Pair GateCheck GateCheck)
-                (workflow_policy_results [workflow_nat_metric "workflows" (length String paths)] issues)
-       | FsWalkTruncated _ => failed walked
-       | FsWalkUnreadable _ => failed walked
-       | FsWalkUnsafe _ => failed walked
+           do let! scan := io_fold String WorkflowScan (workflow_scan_file root) empty paths;
+              workflow_scan_actions root paths scan
+       | FsWalkTruncated _ => workflow_scan_failure ".github/workflows" walked empty
+       | FsWalkUnreadable _ => workflow_scan_failure ".github/workflows" walked empty
+       | FsWalkUnsafe _ => workflow_scan_failure ".github/workflows" walked empty
        end

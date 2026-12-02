@@ -1,0 +1,72 @@
+import "../../std/io.ouro";
+import "../../std/char.ouro" as Hex exposing (is_hex, digit_val);
+import "../../std/natx.ouro" as NatOps exposing (eq_nat);
+import "../../runtime/binary64.ouro" as Binary64 exposing (binary64_add);
+
+private intrinsic binary64_test_equal : U64 -> U64 -> Bool := "ouro.u64.eq";
+private intrinsic binary64_test_shl : U64 -> U32 -> U64 := "ouro.u64.shl";
+private intrinsic binary64_test_or : U64 -> U64 -> U64 := "ouro.u64.or";
+
+private def binary64_test_digits (width : U32) : List Nat -> U64 -> Maybe U64 :=
+    fix decode (digits : List Nat) (bits : U64) : Maybe U64 :=
+      match digits with
+      | Nil => Just U64 bits
+      | Cons digit rest =>
+          if is_hex digit then
+            if let Just value := u32_from_nat (digit_val digit) then
+              decode rest (binary64_test_or (binary64_test_shl bits width) (u32_to_u64 value))
+            else Nothing U64
+          else Nothing U64
+      end;
+
+def binary64_test_parse (text : String) : Maybe U64 :=
+    if eq_nat (prim_string_length text) 16 then
+      if let Just width := u32_from_nat 4 then
+        binary64_test_digits width (prim_string_to_char_codes text) (u32_to_u64 (u32_sub width width))
+      else Nothing U64
+    else Nothing U64;
+
+private def binary64_test_usage : IO Unit :=
+    do eprintln "usage: source_binary64 LEFT_HEX RIGHT_HEX SUM_HEX [...]";
+       exit 2;
+
+private def binary64_test_mismatch (left : String) (right : String) (expected : String) : IO Unit :=
+    do eprintln (prim_string_concat "binary64: incorrect sum for "
+         (prim_string_concat left (prim_string_concat " + "
+           (prim_string_concat right (prim_string_concat ", expected " expected)))));
+       exit 1;
+
+private def binary64_test_run (add_bits : U64 -> U64 -> IO U64) : List String -> IO Unit :=
+    fix check (arguments : List String) : IO Unit :=
+      match arguments with
+      | Nil => io_unit
+      | Cons left after_left => match after_left with
+        | Nil => binary64_test_usage
+        | Cons right after_right => match after_right with
+          | Nil => binary64_test_usage
+          | Cons expected rest =>
+              if let Just lhs := binary64_test_parse left then
+                if let Just rhs := binary64_test_parse right then
+                  if let Just sum := binary64_test_parse expected then
+                    do let! actual := add_bits lhs rhs;
+                       if binary64_test_equal actual sum then check rest
+                       else binary64_test_mismatch left right expected
+                  else binary64_test_usage
+                else binary64_test_usage
+              else binary64_test_usage
+          end
+        end
+      end;
+
+def binary64_test_main (add_bits : U64 -> U64 -> IO U64) : IO Unit :=
+    do let! arguments := argv;
+       match arguments with
+       | Nil => binary64_test_usage
+       | Cons _ rest => match rest with
+         | Nil => binary64_test_usage
+         | Cons _ _ => binary64_test_run add_bits rest
+         end
+       end;
+
+def main : IO Unit :=
+    binary64_test_main (fun (left : U64) (right : U64) => io_pure U64 (binary64_add left right));

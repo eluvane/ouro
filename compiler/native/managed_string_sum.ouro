@@ -1,0 +1,97 @@
+import "managed_string_ops.ouro",
+  "managed_word.ouro",
+  "managed_nat.ouro",
+  "managed_model.ouro",
+  "mir_model.ouro",
+  "lower_model.ouro",
+  "lower_loop.ouro",
+  "../primitive_contracts.ouro";
+
+private def managed_u32_sum_loop (source : MirValue) (begin : MirValue) (end_offset : MirValue)
+    (offset : Nat) (total : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let stride : MirValue := managed_bits MirUSize (primitive_word_size PrimitiveWordU32) in
+    let initialized : ManagedState := managed_emit_all
+      [MirMove offset begin, MirMove total (managed_bits MirU32 0)] state in
+    lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
+      (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
+        lower_bind ManagedResult ManagedResult
+          (managed_compare MirLess (MirUse offset) end_offset
+            (managed_with_flow initialized (lower_switch_block header (MirJump header) flow)))
+          (fun (loop_test : ManagedResult) => match loop_test with | ManagedResultOf continue_loop after_loop_test =>
+            lower_map ManagedResult ManagedResult (fun (loaded : ManagedResult) => match loaded with
+              | ManagedResultOf word_bits after_word => ManagedResultOf (MirUse total)
+                  (managed_switch_block finish (MirJump header)
+                    (managed_emit_all
+                      [MirBinaryOp total MirAdd (MirUse total) word_bits,
+                       MirBinaryOp offset MirAdd (MirUse offset) stride] after_word)) end)
+              (managed_fresh MirU32 (fun (local : Nat) => MirLoadAt local source (MirUse offset))
+                (managed_switch_block body (MirBranch continue_loop body finish) after_loop_test)) end) end);
+
+-- The range check bounds the shift and both offsets by the validated String allocation.
+private def managed_u32_sum_offsets (source : MirValue) (start : MirValue) (count : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAdd start (managed_bits MirUSize 40) state)
+      (fun (first : ManagedResult) => match first with | ManagedResultOf begin next =>
+        lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirShl count (managed_bits MirU32 2) next)
+          (fun (extent : ManagedResult) => match extent with | ManagedResultOf bytes after_extent =>
+            lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAdd begin bytes after_extent)
+              (fun (limit : ManagedResult) => match limit with | ManagedResultOf end_offset after_limit =>
+                lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_limit)
+                  (fun (offset_cell : Pair Nat ManagedState) => match offset_cell with | MkPair offset after_offset =>
+                    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU32 after_offset)
+                      (fun (total_cell : Pair Nat ManagedState) => match total_cell with | MkPair total after_total =>
+                        managed_u32_sum_loop source begin end_offset offset total after_total end) end) end) end) end);
+
+private def managed_u32_sum_alignment (start : MirValue) (count : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    let mask : Nat := sub (primitive_word_size PrimitiveWordU32) 1 in
+    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAnd start (managed_bits MirUSize mask) state)
+      (fun (masked : ManagedResult) => match masked with | ManagedResultOf remainder next =>
+        lower_bind ManagedResult ManagedResult (managed_compare MirEqual remainder (managed_bits MirUSize 0) next)
+          (fun (tested : ManagedResult) => match tested with | ManagedResultOf aligned after_test =>
+            lower_bind ManagedResult ManagedResult (managed_compare MirEqual count (managed_bits MirUSize 0) after_test)
+              (fun (compared : ManagedResult) => match compared with | ManagedResultOf empty after_empty =>
+                managed_binary MirU8 MirOr aligned empty after_empty end) end) end);
+
+-- A wrapped subtraction cannot pass the independent start check.
+private def managed_u32_sum_bounds (length : MirValue) (start : MirValue) (count : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual start length state)
+      (fun (tested : ManagedResult) => match tested with | ManagedResultOf valid_start next =>
+        lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub length start next)
+          (fun (remaining : ManagedResult) => match remaining with | ManagedResultOf available after_subtract =>
+            lower_bind ManagedResult ManagedResult
+              (managed_binary MirUSize MirShr available (managed_bits MirU32 2) after_subtract)
+              (fun (maximum : ManagedResult) => match maximum with | ManagedResultOf capacity after_capacity =>
+                lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual count capacity after_capacity)
+                  (fun (extent : ManagedResult) => match extent with | ManagedResultOf valid_count after_count =>
+                    managed_binary MirU8 MirAnd valid_start valid_count after_count end) end) end) end);
+
+private def managed_u32_sum_range (compiler : ManagedCompiler) (optional : Nat) (source : MirValue)
+    (length : MirValue) (start : MirValue) (count : MirValue) (representable : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_u32_sum_bounds length start count state)
+      (fun (bounds_test : ManagedResult) => match bounds_test with | ManagedResultOf in_bounds after_bounds =>
+        lower_bind ManagedResult ManagedResult (managed_u32_sum_alignment start count after_bounds)
+          (fun (alignment_test : ManagedResult) => match alignment_test with | ManagedResultOf aligned after_alignment =>
+            lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd in_bounds aligned after_alignment)
+              (fun (range_test : ManagedResult) => match range_test with | ManagedResultOf valid after_valid =>
+                lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd valid representable after_valid)
+                  (fun (final_test : ManagedResult) => match final_test with | ManagedResultOf fits after_final_test =>
+                    managed_word_optional_with compiler optional PrimitiveWordU32 fits
+                      (managed_u32_sum_offsets source start count) after_final_test end) end) end) end);
+
+def managed_string_sum_u32_value (compiler : ManagedCompiler) (source : MirValue)
+    (start_nat : MirValue) (count_nat : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveMaybeRole))
+      (fun (optional : Nat) => lower_bind ManagedResult ManagedResult (managed_string_size compiler source state)
+        (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf length next =>
+          lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordUSize start_nat next)
+            (fun (start_checked : ManagedNatWordResult) => match start_checked with
+              | ManagedNatWordOf start_fits start after_start => lower_bind ManagedNatWordResult ManagedResult
+                  (managed_nat_checked_word compiler PrimitiveWordUSize count_nat after_start)
+                  (fun (count_checked : ManagedNatWordResult) => match count_checked with
+                    | ManagedNatWordOf count_fits count after_count => lower_bind ManagedResult ManagedResult
+                        (managed_binary MirU8 MirAnd start_fits count_fits after_count)
+                        (fun (tested : ManagedResult) => match tested with | ManagedResultOf representable after_test =>
+                          managed_u32_sum_range compiler optional source length start count representable after_test end) end) end) end));

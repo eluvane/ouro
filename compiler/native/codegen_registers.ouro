@@ -1,0 +1,152 @@
+import "codegen_model.ouro",
+  "mir_model.ouro",
+  "x64.ouro";
+
+-- A binding holds the current scalar value in the canonical slot format.
+inductive CodegenRegisterBinding : Type :=
+  | CodegenRegisterAt : CodegenSlot -> X64Register -> CodegenRegisterBinding;
+
+inductive CodegenRegisterStep : Type :=
+  | CodegenRegisterStepOf : List CodegenRegisterBinding -> Maybe X64Register -> List CodegenAtom
+      -> CodegenRegisterStep;
+
+private inductive CodegenRegisterAccess : Type :=
+  | CodegenRegisterRead : CodegenRegisterAccess
+  | CodegenRegisterWrite : CodegenRegisterAccess
+  | CodegenRegisterAbsent : CodegenRegisterAccess;
+
+private def codegen_register_binary (operation : MirBinary) : Bool :=
+    match operation with
+    | MirAdd => True | MirSub => True | MirMul => True | MirAnd => True | MirOr => True | MirXor => True
+    | MirDiv => False | MirRem => False | MirShl => False | MirShr => False end;
+
+private def codegen_register_instruction (instruction : MirInstruction) : Bool :=
+    match instruction with
+    | MirMove _ _ => True | MirBinaryOp _ operation _ _ => codegen_register_binary operation
+    | MirConvert _ _ _ => True | MirLoad _ _ _ => True | MirLoadAt _ _ _ => True
+    | MirCompare _ _ _ _ => False | MirStore _ _ _ => False | MirStoreAt _ _ _ => False
+    | MirAddress _ _ => False | MirPointerAdd _ _ _ => False | MirCall _ _ _ _ => False
+    | MirManagedAlloc _ _ _ _ _ => False | MirManagedContext _ => False end;
+
+-- Bound the lookahead even in a large block. Every call ends the span.
+def codegen_register_span (instructions : List (Pair MirInstruction (List Nat)))
+    : Pair (List MirInstruction) (List (Pair MirInstruction (List Nat))) :=
+    (fix take_span (fuel : Nat) (rest : List (Pair MirInstruction (List Nat)))
+        : Pair (List MirInstruction) (List (Pair MirInstruction (List Nat))) :=
+      match fuel with | Z => MkPair (List MirInstruction) (List (Pair MirInstruction (List Nat))) [] rest
+      | S remaining => match rest with
+        | Nil => MkPair (List MirInstruction) (List (Pair MirInstruction (List Nat))) [] rest
+        | Cons annotated tail => match annotated with | MkPair instruction _ =>
+          match codegen_register_instruction instruction with
+          | False => MkPair (List MirInstruction) (List (Pair MirInstruction (List Nat))) [] rest
+          | True => match take_span(remaining, tail) with | MkPair span after =>
+              MkPair (List MirInstruction) (List (Pair MirInstruction (List Nat)))
+                (Cons MirInstruction instruction span) after end
+          end end end end) 8 instructions;
+
+private def codegen_register_matches (id : Nat) (value : MirValue) : Bool :=
+    match value with | MirUse local => eq_nat id local | MirBits _ _ => False end;
+
+-- A self-update reads the old value before replacing it.
+private def codegen_register_access (id : Nat) (terminal : Maybe MirTerminator)
+    : List MirInstruction -> CodegenRegisterAccess :=
+    fix next (rest : List MirInstruction) : CodegenRegisterAccess :=
+      match rest with
+      | Nil => match terminal with
+        | Nothing => CodegenRegisterAbsent
+        | Just term => match any MirValue (codegen_register_matches id) (mir_terminator_reads term) with
+          | True => CodegenRegisterRead | False => CodegenRegisterAbsent end end
+      | Cons instruction tail => match any MirValue (codegen_register_matches id) (mir_reads instruction) with
+        | True => CodegenRegisterRead
+        | False => match mir_destination instruction with
+          | Nothing => next tail
+          | Just dest => match eq_nat id dest with | True => CodegenRegisterWrite | False => next tail end end end end;
+
+def codegen_register_starts_with (lookup_slot : CodegenSlotLookup) (terminal : Maybe MirTerminator)
+    (span : List MirInstruction) : Bool :=
+    match leb_nat 3 (length MirInstruction span) with | False => False | True =>
+      match span with | Nil => False | Cons instruction tail => match mir_destination instruction with
+        | Nothing => False
+        | Just dest => match lookup_slot dest with
+          | Left _ => False
+          | Right slot => match slot with | CodegenSlotAt _ ty _ =>
+            match mir_integer ty with | False => False | True =>
+              match codegen_register_access dest terminal tail with
+              | CodegenRegisterRead => True | CodegenRegisterWrite => False | CodegenRegisterAbsent => False end
+            end end end end end end;
+
+def codegen_register_value (bindings : List CodegenRegisterBinding) (value : MirValue) : Maybe X64Register :=
+    match value with | MirBits _ _ => Nothing X64Register | MirUse id =>
+      (fix find_register (rest : List CodegenRegisterBinding) : Maybe X64Register :=
+        match rest with | Nil => Nothing X64Register
+        | Cons binding tail => match binding with | CodegenRegisterAt slot reg =>
+          match slot with | CodegenSlotAt key _ _ =>
+            match eq_nat id key with | True => Just X64Register reg | False => find_register tail end end end end)
+        bindings end;
+
+def codegen_register_same (left : X64Register) (right : X64Register) : Bool :=
+    eq_nat (x64_register_code left) (x64_register_code right);
+
+def codegen_register_load_with (lookup_slot : CodegenSlotLookup) (bindings : List CodegenRegisterBinding)
+    (target : X64Register) (value : MirValue) : Either NativeCodegenError (List CodegenAtom) :=
+    match codegen_register_value bindings value with
+    | Nothing => codegen_load_value_with lookup_slot target value
+    | Just source => codegen_ready (match codegen_register_same target source with
+      | True => ([] : List CodegenAtom)
+      | False => codegen_raw [X64Mov X64Bits64 target source] end) end;
+
+def codegen_register_spill (slot : CodegenSlot) (reg : X64Register) : List CodegenAtom :=
+    match slot with | CodegenSlotAt _ _ offset =>
+      codegen_raw [X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) reg] end;
+
+private def codegen_register_exits (terminal : Maybe MirTerminator) : Bool :=
+    match terminal with | Nothing => False | Just term => match term with
+      | MirJump _ => False | MirBranch _ _ _ => False | MirReturn _ => True | MirTrap => True end end;
+
+-- The scalar span owns R8 and R9, which are volatile under Win64.
+private def codegen_register_available (bindings : List CodegenRegisterBinding) : Maybe X64Register :=
+    let occupied : X64Register -> Bool := fun (wanted : X64Register) =>
+      any CodegenRegisterBinding (fun (binding : CodegenRegisterBinding) => match binding with
+        | CodegenRegisterAt _ reg => codegen_register_same wanted reg end) bindings in
+    match occupied X64R8 with | False => Just X64Register X64R8 | True =>
+      match occupied X64R9 with | False => Just X64Register X64R9 | True => Nothing X64Register end end;
+
+-- Every binding starts with a read in this span. If that read is its only
+-- read in the function, the register can be released without a store.
+def codegen_register_step (read_once : Nat -> Bool) (terminal : Maybe MirTerminator)
+    (bindings : List CodegenRegisterBinding) (slot : CodegenSlot) (following : List MirInstruction)
+    : CodegenRegisterStep :=
+    match slot with | CodegenSlotAt dest ty _ =>
+      let retired : Pair (List CodegenRegisterBinding) (List CodegenAtom) :=
+        foldr CodegenRegisterBinding (Pair (List CodegenRegisterBinding) (List CodegenAtom))
+          (fun (binding : CodegenRegisterBinding) (rest : Pair (List CodegenRegisterBinding) (List CodegenAtom)) =>
+            match binding with | CodegenRegisterAt old reg => match old with | CodegenSlotAt id _ _ =>
+              match eq_nat id dest with | True => rest | False =>
+                match codegen_register_access id terminal following with
+                | CodegenRegisterWrite => rest
+                | CodegenRegisterRead => match rest with | MkPair kept stores =>
+                    MkPair (List CodegenRegisterBinding) (List CodegenAtom)
+                      (Cons CodegenRegisterBinding binding kept) stores end
+                | CodegenRegisterAbsent => match orb (read_once id) (codegen_register_exits terminal) with
+                  | True => rest
+                  | False => match rest with | MkPair kept stores =>
+                    MkPair (List CodegenRegisterBinding) (List CodegenAtom) kept
+                      (append CodegenAtom (codegen_register_spill old reg) stores) end end end end end end)
+          (MkPair (List CodegenRegisterBinding) (List CodegenAtom) [] []) bindings in
+      match retired with | MkPair kept stores =>
+        let target : Maybe X64Register := match mir_integer ty with | False => Nothing X64Register | True =>
+          match codegen_register_access dest terminal following with
+          | CodegenRegisterRead => codegen_register_available kept
+          | CodegenRegisterWrite => Nothing X64Register | CodegenRegisterAbsent => Nothing X64Register end end in
+        match target with
+        | Nothing => CodegenRegisterStepOf kept target stores
+        | Just reg => CodegenRegisterStepOf (Cons CodegenRegisterBinding (CodegenRegisterAt slot reg) kept) target stores
+        end end end;
+
+def codegen_register_flush (read_once : Nat -> Bool) (terminal : Maybe MirTerminator)
+    (bindings : List CodegenRegisterBinding) : List CodegenAtom :=
+    match codegen_register_exits terminal with | True => ([] : List CodegenAtom) | False =>
+      concat_map CodegenRegisterBinding CodegenAtom (fun (binding : CodegenRegisterBinding) =>
+        match binding with | CodegenRegisterAt slot reg => match slot with | CodegenSlotAt id _ _ =>
+          match read_once id with | True => ([] : List CodegenAtom)
+          | False => codegen_register_spill slot reg end end end) bindings end;

@@ -65,10 +65,16 @@ def family_runners : List (Pair String (DriveEnv -> DriveDefInfo -> List Finding
 -- The enabled runners applied to the unit once: a family that resolves its
 -- interned ids or other per-unit facts before the definition is supplied pays
 -- for them once, not once per definition.
-def unit_runners (fams : List String) (e : DriveEnv) : List (DriveDefInfo -> List Finding) :=
+def unit_runners (fams : List String) (profile : Bool) (e : DriveEnv) (defs : List UnitDef)
+    : List (DriveDefInfo -> List Finding) :=
+    let audit : Bool := elem String prim_string_eq "redundant-work" fams in
     map (Pair(String, DriveEnv -> DriveDefInfo -> List Finding)) (DriveDefInfo -> List Finding)
       (fun (r : Pair String (DriveEnv -> DriveDefInfo -> List Finding)) =>
-        match r with | MkPair _ run => run e end)
+        match r with
+        | MkPair family run =>
+            if andb audit (prim_string_eq family fam_perf) then smell_redundant_work profile e defs
+            else run e
+        end)
       (filter (Pair(String, DriveEnv -> DriveDefInfo -> List Finding))
         (fun (r : Pair String (DriveEnv -> DriveDefInfo -> List Finding)) =>
           match r with | MkPair fam _ => fam_on fams fam end)
@@ -107,14 +113,16 @@ def drive_env (path : String) (src : String) (st : InternState) (ids : CapIds)
 
 def drive_findings (fams : List String) (path : String) (src : String)
     : DriveResult :=
-    match unit_of_source src with
+    let (MkPair unit profile) :=
+      unit_of_source_with_profile (elem String prim_string_eq "redundant-work" fams) src in
+    match unit with
     | UnitRejected why => DriveRejected why
     | MkAnalysisUnit st ids types marks defs =>
         let e : DriveEnv := drive_env path src st ids types marks defs in
         let local : List Finding := match defs with
           | Nil => Nil Finding
           | Cons _ _ =>
-              let runs : List (DriveDefInfo -> List Finding) := unit_runners fams e in
+              let runs : List (DriveDefInfo -> List Finding) := unit_runners fams profile e defs in
               concat_map UnitDef Finding (def_findings runs e) defs
           end in
         DriveFindings

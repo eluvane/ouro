@@ -1,6 +1,15 @@
 -- In-memory inputs exercise the same checker function called by coil check.
 import "analyze/precision/assertions.ouro",
-  "../tools/native_build_core.ouro";
+  "../tools/native_build_core.ouro",
+  "../tools/native_build_programs.ouro";
+
+private def native_cli_check_bad_program_path (path : String) : Bool :=
+    let seal : String := str_cat3 "seal 1\nprograms {\n  demo = \"" path "\"\n}\n" in
+    match native_build_program_from_seal "demo" seal with
+    | Left error => if let NativeBuildProgramInvalidPath name := (error : NativeBuildProgramError) then
+        str_eq name "demo" else False
+    | Right _ => False
+    end;
 
 def native_cli_check_unit (path : String) (source : String) : Pair (List Nat) (List Nat) :=
     MkPair(List Nat, List Nat, str_codes path, str_codes source);
@@ -268,6 +277,32 @@ def native_cli_check_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-cli-check/zero-named-hole-cannot-select-hole-id"
         (native_cli_check_origin_unclassified (ErrCode 2 0) (native_cli_check_origin_owner CompileSurfacePhase)
           (Just LowerRootCause (LowerRootNamedHole 0)))
+    , MkPair String Bool "native-cli-check/program-selects-source"
+        (match native_build_program_from_seal "demo"
+          "seal 1\nprograms {\n  demo = \"src/каталог name.ouro\"\n  other = \"absent.ouro\"\n}\n" with
+         | Left _ => False
+         | Right source => str_eq source "src/каталог name.ouro"
+         end)
+    , MkPair String Bool "native-cli-check/program-rejects-invalid-path-shapes"
+        (all String native_cli_check_bad_program_path
+          ["/main.ouro", "C:/main.ouro", "src\\main.ouro", "src//main.ouro", "src/./main.ouro",
+           "src/../main.ouro", "src/.ouro", "file.txt", "src/\tmain.ouro",
+           str_cat3 "src/" (str_of_codes [ch_del]) "main.ouro"])
+    , MkPair String Bool "native-cli-check/program-rejects-invalid-unselected-declaration"
+        (match native_build_program_from_seal "demo"
+          "seal 1\nprograms {\n  demo = \"main.ouro\"\n  other = true\n}\n" with
+         | Left error => if let NativeBuildProgramInvalidPath name := (error : NativeBuildProgramError) then
+             str_eq name "other" else False
+         | Right _ => False
+         end)
+    , MkPair String Bool "native-cli-check/program-missing-and-malformed-distinct"
+        (andb (match native_build_program_from_seal "demo" "seal 1\nprograms {\n  other = \"main.ouro\"\n}\n" with
+           | Left error => if let NativeBuildProgramUnknown name := (error : NativeBuildProgramError) then
+               str_eq name "demo" else False
+           | Right _ => False end)
+          (match native_build_program_from_seal "demo" "seal 1\nprograms {\n  demo = main.ouro\n}\n" with
+           | Left error => if let NativeBuildProgramMalformed := (error : NativeBuildProgramError) then True else False
+           | Right _ => False end))
     ];
 
 private def native_cli_check_snapshot : IO Bool :=

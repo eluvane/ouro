@@ -3,6 +3,13 @@ import "lsp_model.ouro",
   "../std/json_types.ouro",
   "native_sibling_model.ouro",
   "../std/process.ouro";
+import "../std/char.ouro" as Chars exposing (ch_zero);
+import "../std/listx.ouro" as Lists exposing (drop_while, nullb);
+import "../std/natx.ouro" as NatOrder exposing (eq_nat, leb_nat, ltb_nat);
+import "../std/string.ouro" as Strings exposing
+  (str_len, str_eq, str_concat, str_codes, str_of_codes, str_null, str_starts, str_trim, str_lines);
+import "../std/stringx.ouro" as StringExtra exposing (str_drop, str_lt);
+import "../std/text.ouro" as Text exposing (str_is_digits);
 
 def lsp_check_process_limits : ProcessCaptureLimits := native_sibling_limits (mul(30, mul 10 100));
 
@@ -46,6 +53,136 @@ def lsp_process_diagnostics (path : String) (result : Either NativeSiblingError 
     match result with
     | Left error => lsp_process_diagnostic("TOOL_ERROR", native_sibling_error_message error)
     | Right process => lsp_process_checked_diagnostics path process
+    end;
+
+def lsp_version_from_json (value : Json) : Maybe LspVersion :=
+    match value with
+    | JNum encoded =>
+        let negative : Bool := str_starts encoded "-" in
+        if leb_nat (str_len encoded) (if negative then 11 else 10) then
+          let digits : String := if negative then str_drop encoded 1 else encoded in
+          let limit : String := if negative then "2147483648" else "2147483647" in
+          if str_is_digits digits then
+            if andb (eq_nat (str_len digits) 10) (str_lt limit digits) then Nothing LspVersion
+            else
+              let magnitude : String :=
+                str_of_codes (drop_while Nat (eq_nat ch_zero) (str_codes digits)) in
+              if str_null magnitude then Just LspVersion (LspVersionOf False "0")
+              else Just LspVersion (LspVersionOf negative magnitude)
+          else Nothing LspVersion
+        else Nothing LspVersion
+    | JNull => Nothing LspVersion
+    | JBool _ => Nothing LspVersion
+    | JStr _ => Nothing LspVersion
+    | JArr _ => Nothing LspVersion
+    | JObj _ => Nothing LspVersion
+    end;
+
+private def lsp_version_magnitude_lt (left : String) (right : String) : Bool :=
+    let left_width : Nat := str_len left in
+    let right_width : Nat := str_len right in
+    if eq_nat left_width right_width then str_lt left right else ltb_nat left_width right_width;
+
+def lsp_version_lt (left : LspVersion) (right : LspVersion) : Bool :=
+    let (LspVersionOf left_negative left_digits) := left in
+    let (LspVersionOf right_negative right_digits) := right in
+    match left_negative, right_negative with
+    | True, True => lsp_version_magnitude_lt right_digits left_digits
+    | True, False => True
+    | False, True => False
+    | False, False => lsp_version_magnitude_lt left_digits right_digits
+    end;
+
+def lsp_version_json (version : LspVersion) : Json :=
+    let (LspVersionOf negative digits) := version in
+    JNum (if negative then str_concat "-" digits else digits);
+
+-- Half-open original and rewritten byte intervals in source order.
+inductive LspImportRewrite : Type :=
+  | LspImportRewriteOf : Nat -> Nat -> Nat -> Nat -> LspImportRewrite;
+
+private def lsp_line_byte_offset (lines : List String) (line : Nat) (column : Nat)
+    : Maybe Nat :=
+    (fix find_offset (rest : List String) (remaining : Nat) (offset : Nat) : Maybe Nat :=
+      match rest with
+      | Nil => Nothing Nat
+      | Cons text more => match remaining with
+        | Z => Just Nat (add offset (minNat column (str_len (lsp_line_at rest Z))))
+        | S next => find_offset more next (add offset (S (str_len text)))
+        end
+      end) lines line Z;
+
+private def lsp_byte_offset_position (lines : List String) (offset : Nat)
+    : Maybe (Pair Nat Nat) :=
+    (fix find_position (rest : List String) (remaining : Nat) (line : Nat)
+        : Maybe (Pair Nat Nat) :=
+      match rest with
+      | Nil => Nothing (Pair Nat Nat)
+      | Cons text more =>
+          let width : Nat := str_len text in
+          if leb_nat remaining width then Just (Pair Nat Nat) (MkPair Nat Nat line remaining)
+          else find_position more (sub remaining (S width)) (S line)
+      end) lines offset Z;
+
+private def lsp_original_import_offset (rewrites : List LspImportRewrite) (position : Nat)
+    (end_position : Bool) : Nat :=
+    (fix original (rest : List LspImportRewrite) (source : Nat) (scratch : Nat) : Nat :=
+      match rest with
+      | Nil => add source (sub position scratch)
+      | Cons edit more => match edit with
+        | LspImportRewriteOf start finish rewritten_start rewritten_end =>
+            if leb_nat position rewritten_start then add source (sub position scratch)
+            -- A position inside the synthetic literal belongs to the original token.
+            else if ltb_nat position rewritten_end then if end_position then finish else start
+            else original more finish rewritten_end
+        end
+      end) rewrites Z Z;
+
+private def lsp_import_position (original : List String) (rewritten : List String)
+    (rewrites : List LspImportRewrite) (position : Json) (end_position : Bool)
+    : Maybe (Pair Nat Nat) :=
+    match lsp_line_byte_offset rewritten (json_field_nat position "line" Z)
+      (json_field_nat position "character" Z) with
+    | Nothing => Nothing (Pair Nat Nat)
+    | Just offset =>
+        lsp_byte_offset_position original (lsp_original_import_offset rewrites offset end_position)
+    end;
+
+private def lsp_rewritten_diagnostic (original : List String) (rewritten : List String)
+    (rewrites : List LspImportRewrite) (diagnostic : Json) : Json :=
+    let range : Json := json_field diagnostic "range" in
+    let start : Maybe (Pair Nat Nat) :=
+      lsp_import_position original rewritten rewrites (json_field range "start") False in
+    let finish : Maybe (Pair Nat Nat) :=
+      lsp_import_position original rewritten rewrites (json_field range "end") True in
+    let unmapped (_ : Unit) : Json :=
+        diag_of "CHECK_PROTOCOL" (JNum "1") Z Z
+          (str_concat "unmapped checker diagnostic: " (json_field_str diagnostic "message" "")) in
+    match start, finish with
+    | Just before, Just after =>
+        let (MkPair first_line first_column) := before in
+        let (MkPair last_line last_column) := after in
+        let mapped_range : Json := lsp_range first_line first_column last_line last_column in
+        lsp_diagnostic_utf16 original
+          (JObj (map (Pair String Json) (Pair String Json)
+            (fun (field : Pair String Json) => let (MkPair key value) := field in
+              MkPair String Json key (if str_eq key "range" then mapped_range else value))
+            (json_pairs diagnostic)))
+    | Nothing, Nothing => unmapped MkUnit
+    | Nothing, Just _ => unmapped MkUnit
+    | Just _, Nothing => unmapped MkUnit
+    end;
+
+def lsp_rewritten_diagnostics (original : String) (rewritten : String)
+    (rewrites : List LspImportRewrite) (diagnostics : List Json) : List Json :=
+    match diagnostics with
+    | Nil => Nil Json
+    | Cons _ _ => match rewrites with
+      | Nil => lsp_diagnostics_utf16 original diagnostics
+      | Cons _ _ =>
+          map Json Json (lsp_rewritten_diagnostic (str_lines original) (str_lines rewritten) rewrites)
+            diagnostics
+      end
     end;
 
 def lsp_process_format (text : String) (result : Either NativeSiblingError ProcResult) : Json :=

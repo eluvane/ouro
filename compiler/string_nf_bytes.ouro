@@ -6,21 +6,20 @@ import "file_check_model.ouro";
 
 def string_nf_byte_base : Nat := 256;
 
-def string_nf_length : Nat -> List Nat -> NormalizeResult Nat :=
-  fix count (fuel : Nat) (bytes : List Nat) : NormalizeResult Nat :=
-    match fuel with
-    | Z => NormalizeExhausted Nat
-    | S remaining =>
-        match bytes with
-        | Nil => Normalized Nat 0
-        | Cons byte rest =>
-            match compiler_lt_nat byte string_nf_byte_base with
-            | False => NormalizeMalformed Nat NormalizeStringBytes
-            | True => normalize_bind Nat Nat (count remaining rest)
-                (fun (size : Nat) => Normalized(Nat, S size))
-            end
-        end
-    end;
+def string_nf_length (fuel : Nat) (bytes : List Nat) : NormalizeResult Nat :=
+    (fix count (budget : Nat) (input : List Nat) (size : Nat) : NormalizeResult Nat :=
+      match budget with
+      | Z => NormalizeExhausted Nat
+      | S remaining =>
+          match input with
+          | Nil => Normalized Nat size
+          | Cons byte rest =>
+              match compiler_lt_nat byte string_nf_byte_base with
+              | False => NormalizeMalformed Nat NormalizeStringBytes
+              | True => count remaining rest (S size)
+              end
+          end
+      end) fuel bytes Z;
 
 def string_nf_validate (fuel : Nat) (bytes : List Nat) : NormalizeResult Unit :=
     (fix validate (budget : Nat) (input : List Nat) : NormalizeResult Unit :=
@@ -340,16 +339,16 @@ def string_nf_replace_bytes
 
 def string_nf_replace (fuel : Nat) (bytes : List Nat) (pattern : List Nat) (replacement : List Nat)
     : NormalizeResult (List Nat) :=
-    normalize_bind Unit (List Nat) (string_nf_validate_two fuel bytes pattern)
-      (fun (_inputs : Unit) =>
-        normalize_bind Unit (List Nat) (string_nf_validate fuel replacement)
-          (fun (_replacement : Unit) =>
-            match pattern with
-            | Nil => Normalized(List Nat, bytes)
-            | Cons _ _ =>
-                normalize_bind Nat (List Nat) (string_nf_length fuel pattern)
-                  (fun (width : Nat) => string_nf_replace_bytes fuel bytes pattern replacement width)
-            end));
+    normalize_bind Unit (List Nat) (string_nf_validate fuel bytes)
+      (fun (_input : Unit) =>
+        normalize_bind Nat (List Nat) (string_nf_length fuel pattern)
+          (fun (width : Nat) =>
+            normalize_bind Unit (List Nat) (string_nf_validate fuel replacement)
+              (fun (_replacement : Unit) =>
+                match width with
+                | Z => Normalized(List Nat, bytes)
+                | S _ => string_nf_replace_bytes fuel bytes pattern replacement width
+                end)));
 
 def string_nf_less_equal_bytes : Nat -> List Nat -> List Nat -> NormalizeResult Bool :=
   fix less_equal_bytes (fuel : Nat) (left : List Nat) (right : List Nat) : NormalizeResult Bool :=

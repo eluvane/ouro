@@ -80,6 +80,46 @@ def linux_source_test_windows_startup : Bool :=
       end
     end;
 
+private def linux_source_test_conversion_order (instructions : List MirInstruction) : Bool :=
+    match lower_pair MirInstruction instructions with
+    | Left _ => False
+    | Right pair => let (MkPair read widen) := pair in
+      if let MirLoad loaded _ _ := (read : MirInstruction) then
+        if let MirConvert _ conversion argument := (widen : MirInstruction) then
+          andb (if let MirZeroExtend := (conversion : MirConversion) then True else False)
+            (if let MirUse source := (argument : MirValue) then eq_nat loaded source else False)
+        else False
+      else False
+    end;
+
+-- Inspect the potentially trapping null load at the MIR boundary.
+private def linux_source_test_folded_conversion : Bool :=
+    let source : String := str_join "" [linux_source_test_prelude,
+      "intrinsic read : Pointer W -> Runtime W := \"ouro.raw.load\" W; ",
+      "intrinsic widen : W -> Wide := \"ouro.convert.u32.u64.zext\"; ",
+      "def main : Runtime W := bind W W (read (null W)) (fun (loaded : W) => ",
+      "let dynamic : Wide := widen loaded in match from_word 42 with ",
+      "| None => pure W (narrow dynamic) | Some value => pure W (narrow (widen value)) end);"] in
+    match native_lower_linux_units linux_source_test_fuel mir_default_limits linux_source_test_entry
+        linux_source_test_root (linux_source_test_files source) with
+    | Left _ => False
+    | Right lowered => let (NativeLoweredOf _ _ mir) := lowered in
+      let (MirProgramDef functions _ _ entry) := mir in
+      match mir_find_function entry functions with
+      | Nothing => False
+      | Just function => let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+        match blocks with | Nil => False | Cons block rest =>
+          let (MirBlockDef _ instructions terminator) := block in
+          andb (andb (nullb MirBlock rest) (linux_source_test_conversion_order instructions))
+            (if let MirReturn value := (terminator : MirTerminator) then
+               match value with | Nothing => False | Just literal =>
+                 if let MirBits typ bits := (literal : MirValue) then
+                   andb (mir_type_equal typ MirU32) (match x64_word64_bytes bits with
+                     | Left _ => False | Right bytes => pe_bytes_equal bytes [42, 0, 0, 0, 0, 0, 0, 0] end)
+                 else False end
+             else False) end end
+    end;
+
 def linux_source_test_exact_check_error (files : List (Pair (List Nat) (List Nat))) : Bool :=
     match compile_checked_units linux_source_test_fuel linux_source_test_root files with
     | COk _ => False
@@ -201,6 +241,7 @@ def linux_source_test_laws : List Test :=
          (str_join "" [linux_source_test_prelude, "def answer : Runtime W := ", linux_source_test_action, ";"])))),
      assert_true "linux-source/user-entry-no-Windows-startup" linux_source_test_entry_preserved,
      assert_true "linux-source/Windows-startup-import-retained" linux_source_test_windows_startup,
+     assert_true "linux-source/fold-conversion-after-dynamic-load" linux_source_test_folded_conversion,
      assert_true "linux-source/reject-even-unused-Windows-extern" linux_source_test_reject_extern,
      assert_true "linux-source/reject-even-unused-IO-operation" linux_source_test_reject_io,
      assert_true "linux-source/replay-intrinsic-GC-metadata" linux_source_test_gc_metadata,

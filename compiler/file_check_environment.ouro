@@ -93,12 +93,32 @@ def entry_index_lookup (key : Nat) : EntryIndex -> Maybe EntryIndexValue :=
         end
     end;
 
+private def entry_index_reserve_fresh (key : Nat) : EntryIndex -> Maybe EntryIndex :=
+    let canonical_key : Nat := add key Z in
+  fix reserve (tree : EntryIndex) : Maybe EntryIndex :=
+    match tree with
+    | EntryIndexEmpty => Just EntryIndex
+        (entry_index_node canonical_key EntryIndexReserved EntryIndexEmpty EntryIndexEmpty)
+    | EntryIndexNode _ current value left right =>
+        match compareNat canonical_key current with
+        | EQ => Nothing EntryIndex
+        | LT => match reserve left with
+            | Nothing => Nothing EntryIndex
+            | Just reserved => Just EntryIndex (entry_index_balance current value reserved right)
+            end
+        | GT => match reserve right with
+            | Nothing => Nothing EntryIndex
+            | Just reserved => Just EntryIndex (entry_index_balance current value left reserved)
+            end
+        end
+    end;
+
 -- Constructor names participate in freshness but are not standalone globals.
 -- Reserving one must not shadow an actual entry, even in a raw invalid list.
 def entry_index_reserve (name : Nat) (tree : EntryIndex) : EntryIndex :=
-    match entry_index_lookup name tree with
-    | Nothing => entry_index_insert name EntryIndexReserved tree
-    | Just _ => tree
+    match entry_index_reserve_fresh name tree with
+    | Nothing => tree
+    | Just reserved => reserved
     end;
 
 def entry_index_constructors : List Ctor -> EntryIndex -> EntryIndex :=
@@ -134,6 +154,25 @@ def check_environment_cons (entry : Entry) (environment : CheckEnvironment) : Ch
     | MkCheckEnvironment entries tree =>
         MkCheckEnvironment(Cons Entry entry entries, entry_index_add entry tree)
     end;
+
+-- Constructor types can refer to their family. The declaration checker retains
+-- this provisional environment only if the whole declaration passes.
+def check_environment_extend_inductive (environment : CheckEnvironment)
+    (declaration : IndDecl) : Maybe CheckEnvironment :=
+    let (MkCheckEnvironment entries tree) := environment in
+    let (MkIndDecl name _ _ _ ctors) := declaration in
+    let entry : Entry := MkIndEntry name declaration in
+    let family : EntryIndex := entry_index_insert name (EntryIndexActual entry) tree in
+    (fix reserve (constructors : List Ctor) (current : EntryIndex) : Maybe CheckEnvironment :=
+      match constructors with
+      | Nil => Just CheckEnvironment (MkCheckEnvironment (Cons Entry entry entries) current)
+      | Cons ctor rest => match ctor with
+          | MkCtor ctor_name _ => match entry_index_reserve_fresh ctor_name current with
+              | Nothing => Nothing CheckEnvironment
+              | Just reserved => reserve rest reserved
+              end
+          end
+      end) ctors family;
 
 -- Build oldest first so the raw signature's first matching global still wins.
 -- Occupancy includes constructor IDs from every entry, as the list API did.

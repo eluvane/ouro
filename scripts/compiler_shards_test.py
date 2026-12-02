@@ -21,11 +21,266 @@ from compiler_shards import (
     COMPILER_SHARDS, SHARD_MEMORY_MIB, SHARD_PREWARM_ENV, SHARD_PREWARM_MEMORY_MIB, SHARD_PREWARM_TIMEOUT_S,
 )
 from local_scheduler import CheckoutSnapshot, JOBS_ENV, MEMORY_ENV
+from local_scheduler_test import scheduler_host
 from native_tool_build import COMPILER_SHARD_C_WORKERS_ENV
 from repo_support import hash_json
 
 
 class CompilerShardTests(unittest.TestCase):
+    def test_cost_balance_requires_one_complete_run_and_preserves_native_assignment(self):
+        from ci_gate import compiler_fixture_rows
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tests = root / "tests"
+            tests.mkdir()
+            catalog = root / "tools/test/suites.ouro"
+            catalog.parent.mkdir(parents=True)
+            names = [*(f"case_{i:02}" for i in range(31)), "source_spans"]
+            rows = [(name, f"tests/{name}.ouro") for name in names[:-1]]
+            rows.append(("source_spans", "tests/source_span_tests.ouro"))
+            for _, entry in rows:
+                (root / entry).write_text("", encoding="utf-8")
+            literals = [f'MkSuiteFixture "{name}" "{path}" Z SuiteGolden'
+                        + ("Required" if name == "case_03" else "None") for name, path in rows]
+            catalog.write_text("def compiler_check_suite_fixtures : List SuiteFixture :=\n["
+                               + ",\n".join(literals) + "];\n", encoding="utf-8")
+            original = compiler_shards.fixture_plan(root)
+            original_bytes = catalog.read_bytes()
+            digest = hash_json(rows)
+            heavy = set(original["compiler-checking-1"])
+            reports = []
+            for gate, entries in original.items():
+                report = {
+                    "kind": compiler_shards.FIXTURE_REPORT_KIND, "gate": gate, "status": "pass", "returncode": 0,
+                    "inventory_sha256": digest, "fixture_ids": entries, "completed_fixture_ids": entries,
+                    "revision": "a" * 40, "plan_digest": "b" * 64, "run_id": "17", "run_attempt": "1",
+                    "fixture_costs": [{"fixture": entry, "prepare_ns": 10, "run_ns": 600 if entry in heavy else 1}
+                                      for entry in entries],
+                }
+                path = root / (gate + ".json")
+                path.write_text(json.dumps(report), encoding="utf-8")
+                reports.append(path)
+            first = reports[0]
+            first_report = json.loads(first.read_bytes())
+            balance = compiler_shards.rebalance_from_reports
+            local = root / "shards.json"
+            local_rows = []
+            by_path = {path: name for name, path in rows}
+            for path in reports:
+                hosted = json.loads(path.read_bytes())
+                lines = [f"COMPILER_CHECK_OK {by_path[entry]}-run" for entry in hosted["fixture_ids"]]
+                local_rows.append({"shard": int(hosted["gate"].rsplit("-", 1)[1]), "pass": True,
+                                   "returncode": 0, "elapsed_s": 1, "fixture_costs": hosted["fixture_costs"],
+                                   "fixture_rows": lines, "completed_rows": lines})
+            local.write_text(json.dumps({"kind": compiler_shards.SHARD_REPORT_KIND, "inventory_sha256": digest,
+                                         "checkout_key": "7" * 64, "native": False, "pass": True, "shards": local_rows}),
+                             encoding="utf-8")
+            with patch("ci_results.checked_commit") as revision:
+                candidate = balance(root, reports, update_inventory=False)
+                self.assertEqual(candidate, balance(root, list(reversed(reports)), update_inventory=False))
+                with (patch.object(compiler_shards, "ROOT", root),
+                      patch.object(sys, "argv", ["compiler_shards.py", "--compare-shards", *map(str, reports)]),
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(compiler_shards.main(), 0)
+                    modeled = json.loads(output.getvalue())
+                registered = modeled["registered"]
+                self.assertEqual([group["fixture_ids"] for group in registered["shards"]], list(original.values()))
+                self.assertEqual([item["shard_count"] for item in modeled["balanced"]], [8, 12, 16])
+                self.assertEqual([group["fixture_ids"] for group in modeled["balanced"][-1]["shards"]],
+                                 list(candidate.values()))
+                self.assertEqual(modeled["fixture_count"], len(rows))
+                self.assertEqual(modeled["total_fixture_work_ns"], len(heavy) * 610 + (len(rows) - len(heavy)) * 11)
+                for item in [registered, *modeled["balanced"]]:
+                    groups = item["shards"]
+                    self.assertEqual(len(groups), item["shard_count"])
+                    self.assertEqual(groups[-1]["fixture_ids"], ["tests/source_span_tests.ouro"])
+                    self.assertCountEqual([entry for group in groups for entry in group["fixture_ids"]], list(by_path))
+                    work = [sum(610 if path in heavy else 11 for path in group["fixture_ids"]) for group in groups]
+                    self.assertEqual([group["fixture_work_ns"] for group in groups], work)
+                    self.assertEqual(max(work), item["max_shard_fixture_work_ns"])
+                    self.assertEqual(sum(work), modeled["total_fixture_work_ns"])
+                with self.assertRaisesRegex(ValueError, "missing compiler shard"):
+                    compiler_shards.compare_shard_counts(root, reports[:-1])
+                with (patch.object(sys, "argv", ["compiler_shards.py", "--compare-shards", str(local),
+                                                "--update-inventory"]), contextlib.redirect_stderr(io.StringIO()),
+                      self.assertRaises(SystemExit) as denied):
+                    compiler_shards.main()
+                self.assertEqual(denied.exception.code, 2)
+                with patch.object(compiler_shards, "CheckoutSnapshot") as snapshot:
+                    snapshot.return_value.content_key.return_value = "7" * 64
+                    self.assertEqual(candidate, balance(root, [local], update_inventory=False))
+                    self.assertEqual(modeled, compiler_shards.compare_shard_counts(root, [local]))
+                    snapshot.return_value.content_key.return_value = "8" * 64
+                    with self.assertRaisesRegex(ValueError, "stale"):
+                        balance(root, [local], update_inventory=True)
+                self.assertEqual(catalog.read_bytes(), original_bytes)
+                self.assertTrue(all(len(set(entries) & heavy) <= 1 for entries in candidate.values()))
+                self.assertEqual(candidate["compiler-checking-16"], original["compiler-checking-16"])
+                self.assertEqual(list(map(len, candidate.values())), list(map(len, original.values())))
+                self.assertCountEqual([entry for entries in candidate.values() for entry in entries],
+                                      [entry for _, entry in rows])
+                with self.assertRaisesRegex(ValueError, "missing compiler shard"):
+                    balance(root, reports[1:], update_inventory=True)
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    balance(root, [*reports, first], update_inventory=True)
+                for change in ({"run_attempt": "2"}, {"revision": "c" * 40}, {"plan_digest": "d" * 64},
+                               {"inventory_sha256": "e" * 64}, {"returncode": False}, {"returncode": 1},
+                               {"status": "failed"}, {"completed_fixture_ids": []}, {"fixture_costs": []},
+                               {"fixture_costs": [first_report["fixture_costs"][0]] * len(first_report["fixture_ids"])}):
+                    with self.subTest(change=change):
+                        first.write_text(json.dumps({**first_report, **change}), encoding="utf-8")
+                        with self.assertRaises(ValueError):
+                            balance(root, reports, update_inventory=True)
+                        self.assertEqual(catalog.read_bytes(), original_bytes)
+                first.write_text(json.dumps(first_report), encoding="utf-8")
+                self.assertEqual(candidate, balance(root, reports, update_inventory=True))
+                revision.assert_called_with(root, "a" * 40)
+            self.assertEqual(candidate, compiler_shards.fixture_plan(root))
+            self.assertCountEqual(compiler_fixture_rows(root), rows)
+            updated = catalog.read_text(encoding="utf-8")
+            self.assertTrue(all(literal in updated for literal in literals))
+
+    def test_collect_exact_linux_cohort_and_report_p95_and_memory(self):
+        from ci_gate import compiler_fixture_rows
+        from ci_results import REPORT_KIND
+
+        root = compiler_shards.ROOT
+        rows = compiler_fixture_rows(root)
+        plan = compiler_shards.fixture_plan(root)
+        digest = hash_json(rows)
+        with tempfile.TemporaryDirectory() as temporary, patch("ci_results.checked_commit"), patch.dict(os.environ, {}, clear=True):
+            directory = Path(temporary) / "receipts"
+            directory.mkdir()
+            profile = directory.parent / "profile.json"
+            self.assertIn("0/16", compiler_shards.collect_results(root, directory, profile))
+            self.assertFalse(profile.exists())
+            for index, (gate, entries) in enumerate(plan.items(), 1):
+                owner = f"linux-compiler-{index}"
+                receipt_dir = directory / ("full-result-1-" + owner)
+                receipt_dir.mkdir()
+                costs = [{"fixture": fixture, "prepare_ns": (8 if index in (1, 2, 3) else 1) * 10**9,
+                          "run_ns": 10**9, "sampled_peak_rss_kib": (2500 if index == 1 and slot < 2 else 100) * 1024}
+                         for slot, fixture in enumerate(entries)]
+                shard = {"kind": compiler_shards.FIXTURE_REPORT_KIND, "gate": gate, "status": "pass", "returncode": 0,
+                         "run_id": "10", "run_attempt": "1", "revision": "a" * 40, "plan_digest": "b" * 64,
+                         "inventory_sha256": digest, "fixture_ids": entries, "completed_fixture_ids": entries, "fixture_costs": costs}
+                receipt = {"kind": REPORT_KIND, "job_id": owner, "pass": True, "not_run": [], "blocking_failures": [],
+                           "tested_sha": shard["revision"], "plan_digest": shard["plan_digest"],
+                           "build_identity": {"run_id": "10", "run_attempt": "1", "compiler_sha256": "c" * 64},
+                           "gates": [{"name": gate, "blocking": True, "returncode": 0, "status": "pass",
+                                      "fixture_ids": entries, "compiler_shard_profile": shard}]}
+                first = receipt_dir / "ci-summary.json"
+                first.write_text(json.dumps(receipt), encoding="utf-8")
+            (directory / "full-result-1-windows-compiler-1").mkdir()
+            self.assertIn("Modeled p95", compiler_shards.collect_results(root, directory, profile))
+            result = json.loads(profile.read_bytes())
+            model = compiler_shards.compare_shard_counts(root, [profile])
+            self.assertEqual(model, result["model"])
+            before, after = model["registered"], model["balanced"][-1]
+            self.assertEqual(model["measured_rss_fixtures"], len(rows))
+            for layout in (before, after):
+                work = sorted(shard["fixture_work_ns"] for shard in layout["shards"])
+                self.assertEqual(layout["p95_shard_fixture_work_ns"], (3 * work[-2] + work[-1]) // 4)
+            for metric in ("p95_shard_fixture_work_ns", "max_shard_fixture_work_ns", "max_prewarm_pair_sampled_rss_kib"):
+                self.assertLess(after[metric], before[metric])
+            (directory / "full-result-2-linux-compiler-1").mkdir()
+            new_output = directory.parent / "rerun.json"
+            self.assertIn("1/16", compiler_shards.collect_results(root, directory, new_output))
+            self.assertFalse(new_output.exists())
+            with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "1"}):
+                mutated = {**receipt["build_identity"], "compiler_sha256": "0" * 64}
+                first.write_text(json.dumps({**receipt, "build_identity": mutated}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "origins differ"):
+                    compiler_shards.collect_results(root, directory, new_output)
+
+    def test_equal_costs_prefer_shared_imports_and_keep_an_equivalent_inventory(self):
+        entries = [*(f"tests/fixture_{i:02}.ouro" for i in range(30)), "tests/source_span_tests.ouro"]
+        costs = dict.fromkeys(entries, 10)
+        imports = {entry: set() for entry in entries}
+        self.assertEqual(compiler_shards.balanced_fixture_order(entries, costs, imports), entries)
+        imports[entries[3]].add("tools/common.ouro")
+        imports[entries[15]].add("tools/common.ouro")
+        changed = compiler_shards.balanced_fixture_order(entries, costs, imports)
+        self.assertEqual(changed.index(entries[3]) % 15, changed.index(entries[15]) % 15)
+        self.assertEqual(compiler_shards.balanced_fixture_order(changed, costs, imports), changed)
+
+    def test_fixture_timings_separate_parallel_prewarm_from_serial_check_build_and_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            index = {"first": "first.ouro", "next": "next.ouro"}
+            (root / "next.golden").touch()
+            base = 1_000_000_000
+            for name, offset in (("first.check", 2), ("first.build", 3), ("first.err", 4),
+                                 ("next.check", 5), ("next.build", 7), ("next.err", 8), ("next.diff", 9)):
+                artifact = root / name
+                artifact.touch()
+                os.utime(artifact, ns=(base, base + offset * base))
+            options = {"passed": True, "started_ns": base, "finished_ns": 11 * base, "native_ns": 10 * base,
+                       "prewarmed": {"first.ouro": 5 * base, "next.ouro": 4 * base}, "prewarm_ns": 6 * base}
+            phases = compiler_shards.fixture_metrics(root, root, index, **options)
+            self.assertEqual(phases["fixture_costs"], [
+                {"fixture": "first.ouro", "prepare_ns": 8 * base, "run_ns": base},
+                {"fixture": "next.ouro", "prepare_ns": 7 * base, "run_ns": 2 * base},
+            ])
+            self.assertEqual((phases["prewarm_s"], phases["prepare_s"], phases["run_s"], phases["native_suite_s"]),
+                             (6, 12, 3, 10))
+            profiled = compiler_shards.fixture_metrics(
+                root, root, index, **options, prewarm_rss={"first.ouro": 700},
+                rss_samples=[(2 * base, 3 * base, 600), (4 * base, 6 * base, 9000), (6 * base, 7 * base, 450)])
+            self.assertEqual([row["sampled_peak_rss_kib"] for row in profiled["fixture_costs"]], [700, 450])
+            stale = compiler_shards.fixture_metrics(root, root, index, **{**options, "started_ns": 5 * base})
+            self.assertIsNone(stale["fixture_costs"])
+            self.assertIn("stale", stale["timing_error"])
+
+    def test_bounded_worker_observer_keeps_the_exit_status_and_bytes(self):
+        from ourosmith.limits import run_limited_bytes
+
+        lifetime = []
+
+        @contextlib.contextmanager
+        def observe(pid):
+            self.assertGreater(pid, 0)
+            lifetime.append("started")
+            try:
+                yield
+            finally:
+                lifetime.append("finished")
+
+        result = run_limited_bytes(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'observed'); sys.exit(7)"],
+            timeout_s=10, memory_mb=512, observe_process=observe)
+        self.assertEqual((result.status, result.returncode, result.stdout), ("ok", 7, b"observed"))
+        self.assertEqual(lifetime, ["started", "finished"])
+
+    def test_completed_fixture_ids_require_exact_native_stdout_and_exit(self):
+        rows = [(f"fixture_{i}", f"tests/fixture_{i}.ouro") for i in range(16)]
+        rows.append(("source_spans", "tests/source_span_tests.ouro"))
+        with tempfile.TemporaryDirectory() as temporary, patch("ci_gate.compiler_fixture_rows", return_value=rows):
+            out = Path(temporary)
+            first, second = "COMPILER_CHECK_OK fixture_0-run", "COMPILER_CHECK_OK fixture_15-run"
+            terminal = "COMPILER_CHECK_SUITE: PASS rows=2 out=artifacts"
+            for output, code, want, completed in (
+                ([first, second, terminal], 0, 0, [0, 15]), ([first, terminal], 0, 1, [0]),
+                ([first, first, terminal], 0, 1, [0, 0]), ([second, first, terminal], 0, 1, [15, 0]),
+                ([first, second, terminal, "extra"], 0, 1, [0, 15]), ([first, second], 0, 1, [0, 15]),
+                ([first, second, terminal], 2, 2, [0, 15]),
+            ):
+                with self.subTest(output=output, code=code):
+                    raw = ("\n".join(output) + "\n").encode()
+                    stream = io.BytesIO()
+                    with (patch.object(compiler_shards.subprocess, "Popen") as run,
+                          patch.object(compiler_shards.sys, "stdout", Mock(buffer=stream)),
+                          contextlib.redirect_stderr(io.StringIO())):
+                        proc = run.return_value.__enter__.return_value
+                        proc.stdout, proc.wait.return_value = io.BytesIO(raw), code
+                        self.assertEqual(compiler_shards.execute_hosted_shard(
+                            ["runner"], out, 1, {"OURO_TEST_SUITE_DISPLAY_OUT": "artifacts"}, {}, 0), want)
+                    result = json.loads((out / "shard.json").read_bytes())
+                    self.assertEqual(result["status"], "pass" if want == 0 else "failed")
+                    self.assertEqual(result["completed_fixture_ids"], [rows[i][1] for i in completed])
+                    self.assertEqual(stream.getvalue(), raw)
+
     def test_isolated_copies_prepare_each_parent_once(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -95,6 +350,7 @@ class CompilerShardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "prepared test runner inputs differ"):
                 compiler_shards.verify_prepared_runner(runner, runner, compiler)
 
+    @scheduler_host(2)
     def test_hosted_prewarm_reuses_build_protocol_and_keeps_the_native_verdict(self):
         rows = [(f"case{index}", f"tests/case{index}.ouro") for index in range(16)]
         rows.append(("source_spans", "tests/source_span_tests.ouro"))
@@ -134,12 +390,15 @@ class CompilerShardTests(unittest.TestCase):
                     "OURO_TEST_BUILD": wrapper, "OURO_C_BUILD_DIR": compiler_dir,
                     "OURO_JOBS": "1", "OURO_FRONTEND_JOBS": "1", "RAYON_NUM_THREADS": "1",
                 }
+                if fault in {"published", "stale-published"}:
+                    env["OURO_CI_PREPARED_TEST"] = "1"
                 native_env = {key: value for key, value in env.items() if key != SHARD_PREWARM_ENV}
 
                 def launch(argv, *, cwd, env, **options):
                     self.assertEqual(cwd, root)
                     self.assertEqual(env, native_env)
                     if argv[-1] == "--check":
+                        self.assertNotIn("OURO_CI_PREPARED_TEST", env)
                         self.assertTrue(state["locked"])
                         self.assertEqual(argv[1:], ["scripts/native_tool_build.py", "tools/test/main.ouro",
                                                     str(runner), "--compiler", str(Path(compiler_dir) / "ouro1"),
@@ -157,7 +416,7 @@ class CompilerShardTests(unittest.TestCase):
                     self.assertCountEqual(built, names if expected_warmed else ())
                     return SimpleNamespace(returncode=0 if expected_warmed else -9)
 
-                def build(argv, *, cwd, env, timeout_s, memory_mb):
+                def build(argv, *, cwd, env, timeout_s, memory_mb, observe_process):
                     self.assertTrue(state["locked"])
                     self.assertEqual(cwd, root)
                     name = Path(argv[3]).stem
@@ -167,6 +426,7 @@ class CompilerShardTests(unittest.TestCase):
                                       env["OURO_FRONTEND_JOBS"], env["RAYON_NUM_THREADS"], memory_mb),
                                      ("1", "3072", "1", "1", "1", SHARD_MEMORY_MIB))
                     self.assertEqual(timeout_s, SHARD_PREWARM_TIMEOUT_S)
+                    self.assertTrue(callable(observe_process))
                     self.assertNotIn(COMPILER_SHARD_C_WORKERS_ENV, env)
                     self.assertNotIn(SHARD_PREWARM_ENV, env)
                     built.append(name)
@@ -175,16 +435,39 @@ class CompilerShardTests(unittest.TestCase):
                     return SimpleNamespace(status="ok", returncode=int(failed),
                                            stdout=b"build output\n", stderr=b"build error\n")
 
+                @contextlib.contextmanager
+                def native(argv, *, cwd, env, stdout):
+                    self.assertEqual(stdout, subprocess.PIPE)
+                    result = launch(argv, cwd=cwd, env=env)
+                    lines = [*(f"COMPILER_CHECK_OK {name}-run" for name in names),
+                             f"COMPILER_CHECK_SUITE: PASS rows={len(names)} out={out.as_posix()}"]
+                    yield SimpleNamespace(pid=os.getpid(), stdout=io.BytesIO(("\n".join(lines) + "\n").encode()),
+                                          wait=lambda: result.returncode)
+
                 with (patch.dict(os.environ, env, clear=True), patch.object(compiler_shards, "ROOT", root),
                       patch.object(compiler_shards.sys, "platform", "linux"),
+                      patch.object(compiler_shards.sys, "stdout", Mock(buffer=io.BytesIO())),
                       patch("ouro_build.load_config", return_value=config),
                       patch("ouro_build.cache_build_access", side_effect=cache_access),
                       patch("ouro_build.trim_cache") as trim,
                       patch("ci_gate.compiler_fixture_rows", return_value=rows),
+                      patch.object(compiler_shards, "verify_prepared_runner") as verify,
                       patch.object(compiler_shards.subprocess, "run", side_effect=launch),
+                      patch.object(compiler_shards.subprocess, "Popen", side_effect=native) as execute,
                       patch("ourosmith.limits.run_limited_bytes", side_effect=build)):
+                    if fault == "stale-published":
+                        verify.side_effect = ValueError("published inputs changed")
+                        with self.assertRaisesRegex(ValueError, "published inputs changed"):
+                            compiler_shards.run_hosted_shard(runner, out, shard)
+                        execute.assert_not_called()
+                        self.assertFalse((out / "shard.json").exists())
+                        return
                     self.assertEqual(compiler_shards.run_hosted_shard(runner, out, shard),
                                      0 if expected_warmed else 137)
+                    if fault == "published":
+                        verify.assert_called_once_with(runner, runner, Path(compiler_dir) / "ouro1")
+                shard_result = json.loads((out / "shard.json").read_text(encoding="utf-8"))
+                self.assertEqual(shard_result["status"], "pass" if expected_warmed else "failed")
                 if expected_warmed:
                     trim.assert_called_once_with(config)
                     report_path = next(out.glob("prewarm-*/prewarm.json"))
@@ -196,10 +479,23 @@ class CompilerShardTests(unittest.TestCase):
 
         for fault, expected_warmed in (
             ("none", True), ("worker", True), ("stale-runner", False), ("inventory", False), ("budget", False),
-            ("disabled", False), ("outside-cache", False), ("isolated-shard", False),
+            ("disabled", False), ("outside-cache", False), ("isolated-shard", False), ("published", True),
+            ("stale-published", False),
         ):
             with self.subTest(fault=fault):
                 exercise(fault, expected_warmed)
+
+    def test_prewarm_dispatch_preserves_the_native_inventory(self):
+        names = ["native_source_debug", "native_codegen_phase", "compiler_module_names", "compiler_abi",
+                 "compiler_primitive_registry", "source_origin", "quality_jsonrpc"]
+        native_order = names.copy()
+        self.assertEqual(compiler_shards.prewarm_fixture_order(names), [
+            "native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin",
+            "compiler_module_names", "compiler_primitive_registry", "quality_jsonrpc"])
+        self.assertEqual(names, native_order)
+        for absent in ("native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"):
+            partial = [name for name in native_order if name != absent]
+            self.assertEqual(compiler_shards.prewarm_fixture_order(partial), partial)
 
     def test_prewarm_cli_rejects_modes_that_own_the_runner_or_verdict(self):
         for extra in (["--verify-with", "ouro1"], ["--native"], ["--suite-probe-failure"], ["--jobs=2"]):
@@ -295,6 +591,7 @@ class CompilerShardTests(unittest.TestCase):
                 publish(f"run.invalid-{index}", b"{", 106 + index)
             self.assertIsNone(timings(out))
 
+    @scheduler_host(20)
     def test_budgets_preserve_inventory_and_detect_the_same_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -318,6 +615,7 @@ class CompilerShardTests(unittest.TestCase):
                 active = min(jobs, memory // SHARD_MEMORY_MIB, COMPILER_SHARDS)
                 barrier = Barrier(active) if active > 1 else None
 
+                @contextlib.contextmanager
                 def run(command, *, cwd, env, stdout, stderr):
                     shard = int(command[3].split("=", 1)[1].split("/", 1)[0])
                     self.assertEqual(env["OURO_JOBS"], "1")
@@ -334,10 +632,11 @@ class CompilerShardTests(unittest.TestCase):
                         barrier.wait(timeout=10)
                     if inject_failure and shard == 2:
                         stderr.write(b"COMPILER_CHECK_FAIL case_2-run exit=1 want=0\n")
-                        return subprocess.CompletedProcess(command, 1)
-                    stdout.write((expected[shard - 1] + "\nCOMPILER_CHECK_SUITE: PASS rows=1 out="
-                                  + env["OURO_TEST_SUITE_DISPLAY_OUT"] + "\n").encode())
-                    return subprocess.CompletedProcess(command, 0)
+                        yield SimpleNamespace(pid=os.getpid(), wait=lambda: 1)
+                    else:
+                        stdout.write((expected[shard - 1] + "\nCOMPILER_CHECK_SUITE: PASS rows=1 out="
+                                      + env["OURO_TEST_SUITE_DISPLAY_OUT"] + "\n").encode())
+                        yield SimpleNamespace(pid=os.getpid(), wait=lambda: 0)
 
                 stdout = io.StringIO()
                 stderr_bytes = io.BytesIO()
@@ -346,10 +645,11 @@ class CompilerShardTests(unittest.TestCase):
                     with (contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
                           patch.object(compiler_shards, "ROOT", root),
                           patch.object(compiler_shards, "CheckoutSnapshot") as snapshot,
-                          patch.object(compiler_shards.subprocess, "run", side_effect=run),
+                          patch.object(compiler_shards.subprocess, "Popen", side_effect=run),
                           patch.object(compiler_shards, "run_tasks", wraps=compiler_shards.run_tasks) as schedule,
                           patch.dict(os.environ, {MEMORY_ENV: str(memory)})):
                         snapshot.return_value.copy_to.side_effect = lambda path: path.mkdir()
+                        snapshot.return_value.content_key.return_value = "7" * 64
                         status = compiler_shards.run_shards(root / "runner", out, jobs=jobs,
                                                             native=True, probe_failure=inject_failure)
                     stderr.flush()

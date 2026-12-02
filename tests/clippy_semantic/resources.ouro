@@ -101,19 +101,22 @@ def cr_contract_equal (first : CmContract) (second : CmContract) : Bool :=
         (andb (match first_pure with | True => second_pure | False => notb second_pure end)
           (match first_policy with | True => second_policy | False => notb second_policy end)))));
 
-def cr_checked_api_unit (first_owner : Nat) : ClippySemanticUnit :=
+def cr_check_api_builders (first_owner : Nat) (accepts : Either QualityInputError CmApiIndex -> Bool) : Bool :=
     let name : List Nat := prim_string_to_char_codes "fs_create_dir_exclusive_checked" in
-    let intern : InternState := MkIntern [MkPair (List Nat) Nat name 7, MkPair (List Nat) Nat name 8] 9
-      [ MkPair (List Nat) Nat (prim_string_to_char_codes "std/fs_create.ouro") 1
-      , MkPair (List Nat) Nat (prim_string_to_char_codes "other.ouro") 2
-      ] 3 in
+    let intern : InternState := MkIntern [MkPair (List Nat) Nat name 7, MkPair (List Nat) Nat name 8] 9 [] 1 in
+    let (MkPair _ with_owner) := lexer_intern_string (lexer_intern_from intern)
+      (prim_string_to_char_codes "std/fs_create.ouro") in
+    let (MkPair _ indexed) := lexer_intern_string with_owner (prim_string_to_char_codes "other.ouro") in
     let first : ScDecl := ScDeclOf 7 first_owner 0 0 (ESort 0) (Nothing Expr) (Nothing Nat) in
     let second : ScDecl := ScDeclOf 8 1 0 0 (ESort 0) (Nothing Expr) (Nothing Nat) in
     let index : ScIndex := ScNode first ScEmpty (ScNode second ScEmpty ScEmpty) in
-    CmUnit intern 1 "" [mk_src_unit 1 [] []] [first, second] index [] 1 [] cm_empty_resolved_imports;
+    let unit : ClippySemanticUnit := CmUnit (lexer_intern_state indexed) 1 "" [mk_src_unit 1 [] []]
+      [first, second] index [] 1 [] cm_empty_resolved_imports in
+    andb (accepts (cm_build_checked_apis unit))
+      (accepts (cm_build_indexed_checked_apis (CmIndexedRootOf unit indexed cm_cache0)));
 
 def cr_checked_api_selection : Bool :=
-    match cm_build_checked_apis (cr_checked_api_unit 1) with
+    cr_check_api_builders 1 (fun (result : Either QualityInputError CmApiIndex) => match result with
     | Left _ => False
     | Right apis => match cm_api_lookup 7 apis, cm_api_lookup 8 apis with
       | Just first, Just second =>
@@ -125,15 +128,15 @@ def cr_checked_api_selection : Bool :=
       | Nothing, Just _ => False
       | Just _, Nothing => False
       end
-    end;
+    end);
 
 def cr_checked_api_owner_error : Bool :=
-    match cm_build_checked_apis (cr_checked_api_unit 2) with
+    cr_check_api_builders 2 (fun (result : Either QualityInputError CmApiIndex) => match result with
     | Left error => prim_string_eq (quality_input_message error)
         (quality_input_message (QualityInvalidInput
           "stale or ambiguous semantic API registry identity: std/fs_create.ouro#fs_create_dir_exclusive_checked"))
     | Right _ => False
-    end;
+    end);
 
 def cr_indexed_contract (name : Nat) (owner : Nat) (intrinsic_id : Maybe Nat)
     (expected : CmContract) : Bool :=
@@ -228,6 +231,33 @@ def cr_duplicate_import_budget : IO Bool :=
          (andb (cr_load_error queue_exhausted "semantic source queue traversal exhausted")
            (cr_load_error inventory_exhausted "semantic source inventory exhausted")));
 
+private def cr_same_indexed_name (names : SourceNameIndex) (intern : InternState) (spelling : String) : Bool :=
+    match cm_registered_name intern spelling with
+    | Nothing => False
+    | Just expected => match source_name_index_lookup (prim_string_to_char_codes spelling) names with
+      | Nothing => False | Just actual => eq_nat expected actual end
+    end;
+
+private def cr_shared_root_indexes : IO Bool :=
+    let root : String := "tests/clippy_semantic/alias_scope" in
+    match! cm_load_cached root "middle.ouro" empty_intern cm_cache0 with
+    | Left _ => io_pure Bool False
+    | Right loaded => let (MkPair _ state) := loaded in
+      let (MkPair intern cache) := state in
+      match cm_cache_get cache "numbers.ouro" with
+      | Nothing => io_pure Bool False
+      | Just _ => match! cm_load_indexed_root True root "qualified.ouro" intern cache with
+        | Left _ => io_pure Bool False
+        | Right prepared => let (CmIndexedRootOf unit indexed _) := prepared in
+          let (LexerInternOf current names values) := indexed in
+          io_pure Bool (andb (cr_same_indexed_name names intern "one")
+            (andb (cr_same_indexed_name names current "previous")
+              (match source_name_index_lookup (prim_string_to_char_codes "qualified.ouro") values with
+               | Nothing => False | Just id => eq_nat id (cm_entry unit) end)))
+        end
+      end
+    end;
+
 def cr_laws : List (Pair String Bool) :=
     [ MkPair String Bool "root-summaries-precede-imported-origins-with-one-shared-budget" cr_import_priority
     , MkPair String Bool "256-definitions-one-summary-each" (cr_many 256 256)
@@ -279,7 +309,9 @@ def cr_laws : List (Pair String Bool) :=
     ];
 def main : IO Unit :=
     do let! duplicate_imports := cr_duplicate_import_budget;
+       let! shared_indexes := cr_shared_root_indexes;
        let! ok := io_fold (Pair String Bool) Bool quality_test_print True
          (append (Pair String Bool) cr_laws
-           [MkPair String Bool "duplicate imports use queue fuel and count one loaded file" duplicate_imports]);
+           [MkPair String Bool "duplicate imports use queue fuel and count one loaded file" duplicate_imports,
+            MkPair String Bool "indexed root retains imported names and adds its own names and path" shared_indexes]);
        exit (match ok with | True => 0 | False => 1 end)

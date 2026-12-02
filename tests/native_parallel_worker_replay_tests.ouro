@@ -1,0 +1,45 @@
+import "../compiler/driver.ouro",
+  "../compiler/native/managed_parallel_u32.ouro",
+  "../std/io.ouro";
+
+private def parallel_replay_source_unit (path : String) (source : String) : Pair (List Nat) (List Nat) :=
+    MkPair (List Nat) (List Nat) (prim_string_to_char_codes path) (prim_string_to_char_codes source);
+
+private def parallel_replay_fixture : List (Pair (List Nat) (List Nat)) :=
+    [parallel_replay_source_unit "app.ouro" "import \"runtime/platform/windows_thread_worker.ouro\"; def result : Type := Dword;",
+     parallel_replay_source_unit "runtime/platform/windows_thread_worker.ouro"
+      (prim_string_concat "intrinsic Byte : Type := \"ouro.u8\"; intrinsic Dword : Type := \"ouro.u32\"; "
+        (prim_string_concat "intrinsic Ptr : Type -> Type := \"ouro.raw_ptr\"; intrinsic Act : Type -> Type := \"ouro.runtime\"; "
+          (prim_string_concat "private intrinsic parallel_thread_start_u32 : Ptr Byte -> Ptr Dword -> Act (Ptr Byte) := \"ouro.parallel.u32.start\"; "
+            (prim_string_concat "extern worker_id : Act Dword := \"windows-x86_64\" \"win64\" \"kernel32.dll\" \"GetCurrentThreadId\" \"nogc\"; "
+              "private def raw_parallel_u32_worker_entry (_descriptor : Ptr Byte) : Act Dword := worker_id;"))))];
+
+private def parallel_replay_public_name (row : Pair (List Nat) Nat) : Bool :=
+    match row with | MkPair spelling _ => match spelling with
+      | Nil => False
+      | Cons first _ => notb (eqNat first 0) end end;
+
+private def parallel_replay_strip_owner (checked : CheckedProgram) : CheckedProgram :=
+    match checked with | CheckedProgramOf original entries cores =>
+      match original with | MkIntern names next strings next_string =>
+        CheckedProgramOf (MkIntern (filter (Pair (List Nat) Nat) parallel_replay_public_name names)
+          next strings next_string) entries cores end end;
+
+private def parallel_replay_no_owner (checked : CheckedProgram) : Bool :=
+    match managed_parallel_u32_worker (parallel_replay_strip_owner checked) with
+    | Right _ => False
+    | Left error => if let LowerMetadataMismatch _ := (error : NativeLowerError) then True else False end;
+
+private def parallel_replay_keeps_owner (checked : CheckedProgram) : Bool :=
+    match managed_parallel_u32_worker checked with
+    | Left _ => False
+    | Right selected => match selected with | Nothing => False | Just _ => True end end;
+
+def parallel_worker_replay_check : Bool :=
+    let fuel : Nat := mul 6 (mul 10 (mul 10 10)) in
+    match compile_checked_units fuel (prim_string_to_char_codes "app.ouro") parallel_replay_fixture with
+    | CErr _ => False
+    | COk checked => andb (parallel_replay_keeps_owner checked) (parallel_replay_no_owner checked) end;
+
+def main : IO Unit :=
+    if parallel_worker_replay_check then println "parallel worker replay" else exit 1;

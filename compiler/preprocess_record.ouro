@@ -31,7 +31,11 @@ def parse_param_env (reg : RecReg) (env : RecEnv)
       end
   end;
 
-def parse_def_header (reg : RecReg) (current : List Nat)
+private def record_header_until_char (fuel : Nat) (stop : Nat) (src : List Nat)
+    : Pair (List Nat) (List Nat) :=
+  record_take_until (fun (_ : Bool) (byte : Nat) (_ : List Nat) => eqNat byte stop) fuel src;
+
+private def parse_def_header_bounded (fuel : Nat) (reg : RecReg) (current : List Nat)
     (aliases : ImpReg)
     (src : List Nat) : DefHead :=
   match source_take_ident (skip_ws_p (source_drop_prefix w_def src)) with
@@ -49,7 +53,7 @@ def parse_def_header (reg : RecReg) (current : List Nat)
                 | Cons c rest2 =>
                     match eqNat c ch_lparen_p with
                     | True =>
-                        match take_until_char ch_rparen_p rest2 with
+                        match record_header_until_char remaining ch_rparen_p rest2 with
                         | MkPair inside afterp =>
                             let env2 : RecEnv :=
                               parse_param_env reg env current aliases inside in
@@ -61,13 +65,16 @@ def parse_def_header (reg : RecReg) (current : List Nat)
                     | False =>
                         match eqNat c ch_colon_p with
                         | True =>
-                            match take_until_coloneq rest2 with
+                            match record_take_until
+                                (fun (_ : Bool) (_ : Nat) (input : List Nat) =>
+                                  source_starts ([ch_colon_p, ch_eq_p] : List Nat) input)
+                                remaining rest2 with
                             | MkPair ret rest3 =>
                                 match rest3 with
                                 | Cons _ rest4 =>
                                     match rest4 with
                                     | Cons _ body0 =>
-                                        match take_until_char ch_semi_p body0 with
+                                        match record_header_until_char remaining ch_semi_p body0 with
                                         | MkPair body tail =>
                                             MkHead name env
                                               (type_record_hint reg current
@@ -83,9 +90,13 @@ def parse_def_header (reg : RecReg) (current : List Nat)
                         end
                     end
                 end
-            end) (S (length Nat rest)) rest empty_rec_env
+            end) fuel rest empty_rec_env
       end
   end;
+
+def parse_def_header (reg : RecReg) (current : List Nat)
+    (aliases : ImpReg) (src : List Nat) : DefHead :=
+  parse_def_header_bounded (length Nat src) reg current aliases src;
 
 def register_global (reg : RecReg) (owner : List Nat)
     (name : List Nat) (ri : Nat) : RecReg :=
@@ -131,7 +142,9 @@ def rewrite_defs_with_origin (retain : Bool) (reg0 : RecReg) (owner : List Nat)
                     | MkPair id after =>
                         match source_bytes_equal id w_def with
                         | True =>
-                            match parse_def_header reg owner aliases xs with
+                            -- Each outer step consumes at least one byte.
+                            -- The remaining fuel bounds this source suffix.
+                            match parse_def_header_bounded remaining reg owner aliases xs with
                             | NoHead => go remaining reg after True (emit acc id) capture
                             | MkHead name env mrec body tail =>
                                 match rewrite_expr reg env owner aliases bare_atoms

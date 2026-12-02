@@ -1,0 +1,102 @@
+import "../../std/data.ouro", "../../std/natx.ouro", "../../compiler/source_text.ouro";
+
+inductive PerfEval : Type :=
+  | PerfEmpty : PerfEval
+  | PerfHit : List Nat -> PerfEval
+  | PerfThen : PerfEval -> PerfEval -> PerfEval
+  | PerfEither : PerfEval -> PerfEval -> PerfEval
+  | PerfGuard : Nat -> PerfEval -> PerfEval -> PerfEval
+  | PerfLoop : Nat -> PerfEval -> PerfEval
+  | PerfRecur : PerfEval
+  | PerfDeferred : PerfEval -> PerfEval;
+
+private def perf_eval_then (first : PerfEval) (second : PerfEval) : PerfEval :=
+    if let PerfEmpty := first then second
+    else if let PerfEmpty := second then first
+    else PerfThen first second;
+
+def perf_eval_branch (combine : PerfEval -> PerfEval -> PerfEval)
+    (yes : PerfEval) (no : PerfEval) : PerfEval :=
+    if let PerfEmpty := yes then
+      if let PerfEmpty := no then PerfEmpty else combine yes no
+    else combine yes no;
+
+def perf_eval_defer (body : PerfEval) : PerfEval :=
+    if let PerfEmpty := body then body else PerfDeferred body;
+
+-- Adjacent tests of the same bound Boolean must take the same branch.
+def perf_eval_seq (first : PerfEval) (second : PerfEval) : PerfEval :=
+    if let PerfGuard left on_true on_false := first then
+      if let PerfGuard right next_true next_false := second then
+        if eq_nat left right then PerfGuard left (perf_eval_then on_true next_true)
+          (perf_eval_then on_false next_false) else PerfThen first second
+      else perf_eval_then first second
+    else perf_eval_then first second;
+
+-- The minimum and a supported count on the current path, plus counts on a
+-- recursive path and in deferred bodies.
+private inductive PerfPath : Type :=
+  | MkPerfPath : Nat -> Nat -> Maybe Nat -> Nat -> PerfPath;
+
+private def perf_path_zero : PerfPath := MkPerfPath Z Z (Nothing Nat) Z;
+
+private def perf_path_shift (n : Nat) (r : Maybe Nat) : Maybe Nat :=
+    match r with
+    | Nothing => Nothing Nat
+    | Just x => Just(Nat, add x n)
+    end;
+
+private def perf_path_max_rec (a : Maybe Nat) (b : Maybe Nat) : Maybe Nat :=
+    match a with
+    | Nothing => b
+    | Just x =>
+        match b with
+        | Nothing => Just Nat x
+        | Just y => Just(Nat, maxNat x y)
+        end
+    end;
+
+-- Two peak counts can require incompatible branches.
+private def perf_path_seq (a : PerfPath) (b : PerfPath) : PerfPath :=
+    let (MkPerfPath least_a count_a rec_a separate_a) := a in
+    let (MkPerfPath least_b count_b rec_b separate_b) := b in
+    MkPerfPath (add least_a least_b)
+      (maxNat (add count_a least_b) (add least_a count_b))
+      (perf_path_max_rec(perf_path_shift least_b rec_a, perf_path_shift least_a rec_b))
+      (maxNat separate_a separate_b);
+
+private def perf_path_alt (a : PerfPath) (b : PerfPath) : PerfPath :=
+    let (MkPerfPath least_a count_a rec_a separate_a) := a in
+    let (MkPerfPath least_b count_b rec_b separate_b) := b in
+    MkPerfPath (minNat least_a least_b) (maxNat count_a count_b)
+      (perf_path_max_rec rec_a rec_b) (maxNat separate_a separate_b);
+
+private def perf_path (code : List Nat) (bound_level : Nat) (count_iterations : Bool) : PerfEval -> PerfPath :=
+  fix visit (eval : PerfEval) : PerfPath :=
+    match eval with
+    | PerfEmpty => perf_path_zero
+    | PerfHit hit => if source_bytes_equal code hit then
+        MkPerfPath (S Z) (S Z) (Nothing Nat) Z else perf_path_zero
+    | PerfThen first second => perf_path_seq (visit first) (visit second)
+    | PerfEither first second => perf_path_alt (visit first) (visit second)
+    | PerfGuard _ yes no => perf_path_alt (visit yes) (visit no)
+    | PerfRecur => MkPerfPath Z Z (Just Nat Z) Z
+    | PerfLoop level body =>
+        let (MkPerfPath least total recursive separate) := visit body in
+        -- A value bound in the loop can change at the next iteration.
+        let count : Nat :=
+          if andb count_iterations (ltb_nat bound_level level) then
+            match recursive with
+            | Nothing => total
+            | Just hits => maxNat total (add hits hits)
+            end
+          else total in
+        MkPerfPath least count (Nothing Nat) separate
+    | PerfDeferred body =>
+        let (MkPerfPath _ total _ separate) := visit body in
+        MkPerfPath Z Z (Nothing Nat) (maxNat total separate)
+    end;
+
+def perf_path_count (code : List Nat) (bound_level : Nat) (count_iterations : Bool) (eval : PerfEval) : Nat :=
+    let (MkPerfPath _ total _ separate) := perf_path code bound_level count_iterations eval in
+    maxNat total separate;

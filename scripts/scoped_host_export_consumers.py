@@ -1,17 +1,23 @@
-#!/usr/bin/env python3
-from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
+from scoped_host_export_routes import (
+    BACKEND_EXPORT_ROUTES, FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES, PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
+)
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_aliases, scoped_host_export_original
+
+BACKEND_ROOT = "compiler/backend.ouro"
 
 N1_HOST_REQUIRED = frozenset((
     "checked_program_intern",
     "checked_program_type_globals_indexed",
     "codegen_checked",
+    "codegen_optimize",
     "fs_error_message",
     "lower_recheck_program",
     "managed_driver_error",
     "managed_driver_source_error",
     "managed_finish_plan",
     "managed_lower_raw_part",
+    "managed_parallel_u32_validate_worker",
+    "managed_parallel_u32_worker",
     "managed_plan_contracts",
     "managed_prepare_rechecked",
     "mir_check_program",
@@ -115,8 +121,25 @@ FHS_REQUIRED = frozenset((
 
 FLAT_FRONTEND_REQUIRED = frozenset(
     {"elaborate_surfaces": "driver_elaborate_surfaces", "elaborate_fuel": "elaborate"}.get(alias, alias)
-    for _module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES
-)
+    for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+    if (module, alias, name, owners) not in PACKED_ONLY_FRONTEND_EXPORT_ROUTES
+) | frozenset((
+    # Native callbacks live in the flat host cone, outside the split lowerer.
+    "codegen_block_selector",
+    "codegen_clear_dead_roots",
+    "codegen_live_instructions",
+    "lower_recheck_program_with",
+    "mir_check_declared_flow_with",
+    "mir_check_function_with",
+    "mir_count_data",
+    "mir_count_functions",
+    "mir_count_libraries",
+    "mir_live_facts",
+    "mir_live_roots",
+    "mir_predecessor_declared",
+    "mir_reachable_with",
+    "mir_spend",
+))
 MODULE_SCOPE_NAMES = frozenset((
     "module_members", "module_owned_exports", "module_shadow_exports", "module_unique_exports",
     "module_rewrite_unit_pure", "module_maps_for", "module_scope_maps", "module_bare_ctors",
@@ -142,6 +165,13 @@ def _require_consumers(routes, required, units):
     for alias in sorted(required):
         if sum(owner in units for owner in selected[alias]) != 1:
             raise RuntimeError(f"missing or ambiguous mandatory consumer owner {alias}")
+
+
+def current_backend_scoped_aliases(text, units, canonical_units, sources, *, installed=False):
+    required = frozenset(alias for alias, _name, _owners in BACKEND_EXPORT_ROUTES)
+    _require_consumers(BACKEND_EXPORT_ROUTES, required, units)
+    return scoped_host_export_aliases(text, units, canonical_units, BACKEND_ROOT, sources,
+                                      BACKEND_EXPORT_ROUTES, "_be", installed=installed)
 
 
 def current_native_scoped_aliases(text, units, canonical_units, entry, sources, *, installed=False,

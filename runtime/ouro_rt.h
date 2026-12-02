@@ -101,6 +101,7 @@ ouro_heap_context *ouro_heap_context_enter(void);
 ouro_v *ouro_heap_context_leave(ouro_heap_context *context, ouro_v *survivor);
 void ouro_rt_warmup(void);
 
+/* Nullary constructors and short unary chains can share immutable cells. */
 ouro_v *ouro_ctor(int tag, int n, ouro_v **fields);
 ouro_v *ouro_clos(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 /* Self-referential closure: the value is pushed onto its own environment. */
@@ -108,6 +109,11 @@ ouro_v *ouro_fix(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 /* A branch without fields stays unevaluated until ouro_case selects it. */
 ouro_v *ouro_thunk(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 ouro_v *ouro_str(const char *s);
+/* Borrow a static C literal. len excludes its trailing terminator. */
+ouro_v *ouro_str_literal(const char *s, size_t len);
+/* Adjacent empty literals reject pointer arguments. */
+#define OURO_STR_LITERAL(text) \
+	ouro_str_literal("" text "", sizeof("" text "") - 1U)
 /* Copy and terminate a text prefix of len bytes with no embedded NUL. */
 ouro_v *ouro_str_copy_prefix(const char *s, unsigned long len);
 
@@ -125,6 +131,9 @@ ouro_v *ouro_nat_decimal(ouro_v *value);
 ouro_v *ouro_bytes(const unsigned char *b, unsigned long len);
 /* One-cell packed byte string. The lexer matches it as List Nat. */
 ouro_v *ouro_packed(const unsigned char *b, unsigned long len);
+/* Copy both byte ranges. Return NULL for a null input or a sum above INT_MAX. */
+ouro_v *ouro_packed_concat(const char *left, unsigned long left_len,
+			   const char *right, unsigned long right_len);
 /* Borrow a NUL-terminated suffix of packed bytes. Start must be within the buffer or at its end. */
 ouro_v *ouro_packed_suffix(ouro_v *source, unsigned long start);
 ouro_v *ouro_string_codes(const char *s);
@@ -162,6 +171,10 @@ ouro_v *ouro_err(int code);
    work. The C emitter does not rewrite tail calls; ouro1 needs these to print
    a compiler module without quadratic Peano append. */
 ouro_v *ouro_fast(const char *name);
+
+/* Return -1 to use the ordinary traversal for an unsupported input. */
+typedef int (*ouro_mem_nat_probe)(ouro_v *name, ouro_v *list);
+ouro_mem_nat_probe ouro_set_mem_nat_probe(ouro_mem_nat_probe probe);
 
 /* Render constructor N as {t:N,a:[...]}. */
 void ouro_show(ouro_v *v);

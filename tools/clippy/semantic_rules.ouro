@@ -10,6 +10,7 @@ import "semantic_definition.ouro",
   "../../compiler/semantic_scope.ouro",
   "../../compiler/source_spans.ouro",
   "../../compiler/source_name_index.ouro",
+  "../../std/collections.ouro",
   "../../std/listx.ouro",
   "../../std/natx.ouro";
 
@@ -37,17 +38,31 @@ def cm_traversal_eligible (call : ClippyCallFact) : Bool :=
       else False
     else False;
 
+private def cm_sorted_work (key : ClippyCallFact -> String) (selected : List ClippyCallFact)
+    : List (Pair String ClippyCallFact) :=
+    let keyed : List (Pair String ClippyCallFact) := map ClippyCallFact (Pair String ClippyCallFact)
+      (fun (call : ClippyCallFact) => MkPair String ClippyCallFact (key call) call) selected in
+    quality_sort (Pair String ClippyCallFact)
+      (fun (a : Pair String ClippyCallFact) (b : Pair String ClippyCallFact) => match a with
+        | MkPair ka ca => match b with | MkPair kb cb => match prim_string_eq ka kb with
+          | True => leb_nat(cm_call_node ca, cm_call_node cb)
+          | False => prim_string_le ka kb end end end) keyed;
+
+private def cm_work_pair_evidence (a : ClippyCallFact) (b : ClippyCallFact) : List CmEvidence :=
+    let left_args : List CmValue := cm_call_args a in
+    let right_args : List CmValue := cm_call_args b in
+    [cm_known_fact(CmPureExpression, andb(cm_call_pure a, cm_call_pure b)),
+     cm_known_fact(CmMeaningfulCost, andb(eq_nat(cm_call_cost a, 1), eq_nat(cm_call_cost b, 1))),
+     cm_known_fact(CmSameArguments, cm_args_identity_equal left_args right_args),
+     cm_known_fact CmSameRegion (andb (eq_nat(cm_call_branch a, cm_call_branch b))
+       (eq_nat(cm_call_epoch a, cm_call_epoch b))),
+     cm_known_fact CmKnownArguments (andb(all CmValue cm_value_known left_args,
+       all CmValue cm_value_known right_args))];
+
 -- Adjacent equal keys establish equal declaration, argument identities and
 -- execution region. Calls separated by effects/branches have different keys.
 def cm_repeated (decl : ScDecl) (owner : String) (kind : CmProofKind) (evidence : String)
     (key : ClippyCallFact -> String) (selected : List ClippyCallFact) : List CgSProof :=
-    let keyed : List (Pair String ClippyCallFact) := map ClippyCallFact (Pair String ClippyCallFact)
-      (fun (call : ClippyCallFact) => MkPair String ClippyCallFact (key call) call) selected in
-    let sorted : List (Pair String ClippyCallFact) := quality_sort (Pair String ClippyCallFact)
-      (fun (a : Pair String ClippyCallFact) (b : Pair String ClippyCallFact) => match a with
-        | MkPair ka ca => match b with | MkPair kb cb => match prim_string_eq ka kb with
-          | True => leb_nat(cm_call_node ca, cm_call_node cb)
-          | False => prim_string_le ka kb end end end) keyed in
     (fix go (calls : List (Pair String ClippyCallFact)) : List CgSProof :=
       match calls with
       | Nil => []
@@ -59,19 +74,80 @@ def cm_repeated (decl : ScDecl) (owner : String) (kind : CmProofKind) (evidence 
             | True =>
                 let proof : CmSemanticProof := cm_proof_for kind decl (cm_call_node b)
                   (cm_call_branch b) (cm_call_epoch b)
-                  [cm_known_fact CmCalleeResolved True,
-                   cm_known_fact(CmPureExpression, andb(cm_call_pure a, cm_call_pure b)),
-                   cm_known_fact(CmMeaningfulCost, andb(eq_nat(cm_call_cost a, 1), eq_nat(cm_call_cost b, 1))),
-                   cm_known_fact(CmSameArguments, prim_string_eq(cm_args_key (cm_call_args a), cm_args_key (cm_call_args b))),
-                   cm_known_fact CmSameRegion (andb (eq_nat(cm_call_branch a, cm_call_branch b))
-                     (eq_nat(cm_call_epoch a, cm_call_epoch b))),
-                   cm_known_fact CmKnownArguments (andb (all CmValue cm_value_known (cm_call_args a))
-                     (all CmValue cm_value_known (cm_call_args b)))] evidence in
+                  (Cons CmEvidence (cm_known_fact CmCalleeResolved True)
+                    (cm_work_pair_evidence a b)) evidence in
                 append(CgSProof, cm_render_proof decl owner proof, go rest)
             end
           end end
         end
-      end) sorted;
+      end) (cm_sorted_work key selected);
+
+private def cm_shared_prefix_zero_id (intern : InternState) (apis : CmApiIndex) : Maybe Nat :=
+    match cm_registered_name intern "Z" with
+    | Nothing => Nothing Nat
+    | Just id => match cm_api_lookup(id, apis) with
+      | Nothing => Nothing Nat
+      | Just api =>
+          if prim_string_eq(cm_string(intern, sc_decl_module (cm_api_decl api)), "std/types.ouro") then
+            Just Nat id
+          else Nothing Nat
+      end
+    end;
+
+-- A forwarding summary can inherit a role. This rule needs the direct contracts.
+private def cm_shared_prefix_eligible (zero : Maybe Nat) (apis : CmApiIndex)
+    (call : ClippyCallFact) : Bool :=
+    let (CmCall _ callee _ _ role pure cost args _) := call in
+    if orb(eq_nat role 40, eq_nat role 41) then
+      if andb pure (eq_nat cost 1) then
+        if andb (eq_nat(length CmValue args, 3))
+            (all CmValue (fun (value : CmValue) => andb(cm_value_known value, notb (cm_value_io value))) args) then
+          let count : CmValue := cm_arg_at 1 args in
+          let zero_count : Bool := if cm_law_nat 0 count then True
+            else match zero with
+              | Nothing => False
+              | Just id => andb(eq_nat(cm_value_kind count, 2), eq_nat(cm_value_id count, id))
+            end in
+          if orb(zero_count, cm_value_constant (cm_arg_at 2 args)) then False
+          else match cm_api_lookup(callee, apis) with
+            | Nothing => False
+            | Just api =>
+                let contract : CmContract := cm_api_contract api in
+                andb(eq_nat(cm_contract_role contract, role),
+                  prim_string_eq(cm_contract_module contract, "std/data.ouro"))
+            end
+        else False
+      else False
+    else False;
+
+private def cm_shared_prefix_key (call : ClippyCallFact) : String :=
+    prim_string_concat (cm_region_key call) (cm_args_key (cm_call_args call));
+
+private def cm_shared_prefix_proofs (zero : Maybe Nat) (apis : CmApiIndex)
+    (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) : List CgSProof :=
+    let selected : List ClippyCallFact :=
+      filter ClippyCallFact (cm_shared_prefix_eligible zero apis) calls in
+    (fix go (remaining : List (Pair String ClippyCallFact)) (reported : Bool) : List CgSProof :=
+      match remaining with
+      | Nil => []
+      | Cons first rest => match rest with
+        | Nil => []
+        | Cons second _ =>
+            let (MkPair first_key first_call) := first in
+            let (MkPair second_key second_call) := second in
+            if prim_string_eq first_key second_key then
+              if orb (reported, eq_nat(cm_call_role first_call, cm_call_role second_call)) then go rest reported
+              else
+                let proof : CmSemanticProof := cm_proof_for CmSharedPrefixProof decl (cm_call_node second_call)
+                  (cm_call_branch second_call) (cm_call_epoch second_call)
+                  (append CmEvidence
+                    [cm_known_fact CmCalleeResolved True, cm_known_fact CmExactArity True]
+                    (cm_work_pair_evidence first_call second_call))
+                  "the resolved standard take and drop traverse the same list prefix with identical type, count, and list arguments in one effect-free region; consider sharing a single split traversal while preserving evaluation" in
+                append CgSProof (cm_render_proof decl owner proof) (go rest True)
+            else go rest False
+        end
+      end) (cm_sorted_work cm_shared_prefix_key selected) False;
 
 -- Join producer ordinals with outer call arguments; no expression re-walk and
 -- no per-call scan of the entire event stream. Both cursors are sorted once.
@@ -144,18 +220,19 @@ def cm_nested_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
 -- Result continuations and append use their exact subject slots.
 -- Ordinals identify nodes; their numeric order is not evaluation order.
 def cm_nested_value (call : ClippyCallFact) : CmValue :=
-    match cm_result_contract_role (cm_call_role call) with
-    | True => cm_arg_at(cm_result_subject_slot (cm_call_role call), cm_call_args call)
+    let role : Nat := cm_call_role call in
+    let args : List CmValue := cm_call_args call in
+    match cm_result_contract_role role with
+    | True => cm_arg_at(cm_result_subject_slot role, args)
     | False =>
-        let last : CmValue := cm_last_value (cm_call_args call) in
-        match andb (eq_nat(cm_call_role call, 21))
-            (eq_nat(length(CmValue, cm_call_args call), 3)) with
-        | True => cm_arg_at(1, cm_call_args call)
-        | False => match andb (elem Nat eq_nat (cm_call_role call) [35,36])
-            (notb (eq_nat(cm_value_kind last, 6))) with
-          | True => cm_arg_at(0, cm_call_args call)
-          | False => last
-          end
+        let exact_append : Bool := if eq_nat role 21 then eq_nat(length CmValue args, 3) else False in
+        match exact_append with
+        | True => cm_arg_at(1, args)
+        | False =>
+            let last : CmValue := cm_last_value args in
+            if andb (elem Nat eq_nat role [35,36])
+                (notb (eq_nat(cm_value_kind last, 6))) then cm_arg_at(0, args)
+            else last
         end
     end;
 
@@ -355,13 +432,15 @@ def cm_composition_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact
       end
     end);
 
-def cm_nested_source (call : ClippyCallFact) : Nat :=
-    cm_value_id (cm_nested_value call);
-
-def cm_nested_request (call : ClippyCallFact) : Bool :=
-    andb (orb (cm_result_contract_role (cm_call_role call))
-        (elem Nat eq_nat (cm_call_role call) [18,20,21,33,34,35,36,37,40,41,42,43,44,45,51,52,53,55,56,57,61,62]))
-      (cm_nested_producer_value (cm_nested_value call));
+private def cm_nested_request (call : ClippyCallFact) : Maybe (Pair Nat ClippyCallFact) :=
+    let role : Nat := cm_call_role call in
+    if orb (cm_result_contract_role role)
+        (elem Nat eq_nat role [18,20,21,33,34,35,36,37,40,41,42,43,44,45,51,52,53,55,56,57,61,62]) then
+      let source : CmValue := cm_nested_value call in
+      if cm_nested_producer_value source then
+        Just (Pair Nat ClippyCallFact) (MkPair Nat ClippyCallFact (cm_value_id source) call)
+      else Nothing (Pair Nat ClippyCallFact)
+    else Nothing (Pair Nat ClippyCallFact);
 
 def cm_producers_at (id : Nat) : List ClippyCallFact -> List ClippyCallFact :=
   fix advance (calls : List ClippyCallFact) : List ClippyCallFact :=
@@ -392,23 +471,26 @@ def cm_bound_producers (events : List CmEvent) : List Nat :=
 def cm_nested_laws_using (decl : ScDecl) (owner : String)
     (calls : List ClippyCallFact) (bound : List Nat)
     (extra : ClippyCallFact -> ClippyCallFact -> Bool -> List CgSProof) : List CgSProof :=
-    let selected : List ClippyCallFact := filter ClippyCallFact cm_nested_request calls in
+    let selected : List (Pair Nat ClippyCallFact) :=
+        filter_map ClippyCallFact (Pair Nat ClippyCallFact) cm_nested_request calls in
     match selected with
     | Nil => []
     | Cons _ _ =>
-        let requests : List ClippyCallFact := quality_sort ClippyCallFact
-            (fun (a : ClippyCallFact) (b : ClippyCallFact) =>
-              match eq_nat(cm_nested_source a, cm_nested_source b) with
-              | True => leb_nat(cm_call_node a, cm_call_node b)
-              | False => leb_nat(cm_nested_source a, cm_nested_source b) end) selected in
+        let requests : List (Pair Nat ClippyCallFact) := quality_sort (Pair Nat ClippyCallFact)
+            (fun (left : Pair Nat ClippyCallFact) (right : Pair Nat ClippyCallFact) =>
+              let (MkPair left_source left_call) := left in
+              let (MkPair right_source right_call) := right in
+              match eq_nat left_source right_source with
+              | True => leb_nat(cm_call_node left_call, cm_call_node right_call)
+              | False => leb_nat left_source right_source end) selected in
         let producers : List ClippyCallFact := quality_sort ClippyCallFact
             (fun (a : ClippyCallFact) (b : ClippyCallFact) => leb_nat(cm_call_node a, cm_call_node b)) calls in
-        (fix join (pending : List ClippyCallFact) (available : List ClippyCallFact)
+        (fix join (pending : List (Pair Nat ClippyCallFact)) (available : List ClippyCallFact)
             (bindings : List Nat) : List CgSProof :=
           match pending with
           | Nil => []
-          | Cons outer rest =>
-              let source : Nat := cm_nested_source outer in
+          | Cons request rest =>
+              let (MkPair source outer) := request in
               let remaining : List ClippyCallFact := cm_producers_at source available in
               let bound_tail : List Nat := cm_observations_at source bindings in
               let temporary : Bool := match bound_tail with
@@ -462,28 +544,30 @@ def cm_nested_laws (decl : ScDecl) (owner : String) (calls : List ClippyCallFact
     cm_nested_laws_with_bindings decl owner calls [];
 
 
-def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (item : CmDefinition)
-    (calls : List ClippyCallFact)
+def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (apis : CmApiIndex) (zero : Maybe Nat)
+    (item : CmDefinition) (calls : List ClippyCallFact)
     (nested : ScDecl -> String -> List ClippyCallFact -> List Nat -> List CgSProof) : List CgSProof :=
-    let owner : String := cm_name(cm_intern unit, sc_decl_name (cm_definition_decl item)) in
+    let decl : ScDecl := cm_definition_decl item in
+    let owner : String := cm_name(cm_intern unit, sc_decl_name decl) in
     let events : List CmEvent := cm_definition_events item in
     let (CmResultFlowIdsOf checked parsed observed) := cm_result_flow_ids events in
     let required : List CgSProof := append CgSProof
-        (cm_unobserved(cm_definition_decl item, owner, checked, observed, Nothing Nat))
-        (cm_unobserved_pure_parse(cm_definition_decl item, owner, parsed, observed, Nothing Nat)) in
+        (cm_unobserved(decl, owner, checked, observed, Nothing Nat))
+        (cm_unobserved_pure_parse(decl, owner, parsed, observed, Nothing Nat)) in
     let paths : List CgSProof := cm_result_path_proofs
-        (cm_render_proof(cm_definition_decl item, owner)) (cm_definition_decl item) events calls in
+        (cm_render_proof(decl, owner)) decl events calls in
     append CgSProof (append CgSProof
-        (cm_findings (cm_definition_decl item) owner events)
+        (cm_findings decl owner events)
         (append CgSProof paths
-          (nested(cm_definition_decl item, owner, calls, cm_bound_producers events))))
+          (nested(decl, owner, calls, cm_bound_producers events))))
       (append CgSProof required
-        (append CgSProof (cm_repeated (cm_definition_decl item) owner CmRepeatedWorkProof
+        (append CgSProof (cm_repeated decl owner CmRepeatedWorkProof
           "the same registered pure conversion/parse/normalization consumes the same value in one effect-free region"
           cm_work_key (filter ClippyCallFact cm_work_eligible calls))
-          (cm_repeated (cm_definition_decl item) owner CmRepeatedTraversalProof
-            "the same registered pure traversal is repeated with identical callee and all argument identities in one effect-free region"
-            cm_work_key (filter ClippyCallFact cm_traversal_eligible calls))));
+          (append CgSProof (cm_repeated decl owner CmRepeatedTraversalProof
+              "the same registered pure traversal is repeated with identical callee and all argument identities in one effect-free region"
+              cm_work_key (filter ClippyCallFact cm_traversal_eligible calls))
+            (cm_shared_prefix_proofs zero apis decl owner calls))));
 
 -- Structural streams include signature and body. Only binder declarations
 -- and binder uses differ between exact and alpha streams.
@@ -646,6 +730,7 @@ def cm_duplicate_proofs (unit : ClippySemanticUnit) : List CmClone -> List CgSPr
 def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
     : List ScDecl -> List (List CgSProof) -> List CmClone
     -> CgSSpanCache -> Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
+  let zero : Maybe Nat := cm_shared_prefix_zero_id (cm_intern unit) apis in
   fix go (decls : List ScDecl) (chunks : List (List CgSProof)) (clones : List CmClone)
       (cache : CgSSpanCache) : Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
     match decls with
@@ -662,7 +747,7 @@ def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
         | Nothing => go rest chunks clones cache
         | Just item =>
             let calls : List ClippyCallFact := cm_calls (cm_definition_events item) in
-            let proofs : List CgSProof := cm_definition_proofs_using_join unit item calls
+            let proofs : List CgSProof := cm_definition_proofs_using_join unit apis zero item calls
                 (cm_collection_laws_with_bindings apis) in
             let next_clones : List CmClone := foldl CmClone (List CmClone)
                 (fun (acc : List CmClone) (candidate : CmClone) => Cons CmClone candidate acc)
@@ -682,11 +767,12 @@ def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
 def cm_contract_inventory_checked : Either QualityInputError Unit :=
     cm_validate_contracts cm_contracts;
 
-def cm_semantic_proofs (unit : ClippySemanticUnit)
+private def cm_proofs_with_registry (unit : ClippySemanticUnit)
+    (build_apis : Unit -> Either QualityInputError CmApiIndex)
     : Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
     match cm_contract_inventory_checked with
     | Left error => Left QualityInputError (Pair (List CgSProof) CgSSpanCache) error
-    | Right _ => match cm_build_checked_apis unit with
+    | Right _ => match build_apis MkUnit with
       | Left error => Left QualityInputError (Pair (List CgSProof) CgSSpanCache) error
       | Right initial_apis =>
         let summaries : CsAnalysis := cs_analyze unit initial_apis cm_visit_fuel cm_analyze_depth in
@@ -694,3 +780,12 @@ def cm_semantic_proofs (unit : ClippySemanticUnit)
         cm_fold_root_proofs unit apis (cm_declarations unit) [] [] CgSSpansPending
       end
     end;
+
+def cm_semantic_proofs (unit : ClippySemanticUnit)
+    : Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
+    cm_proofs_with_registry unit (fun (_ : Unit) => cm_build_checked_apis unit);
+
+def cm_indexed_semantic_proofs (root : CmIndexedRoot)
+    : Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
+    let (CmIndexedRootOf unit _ _) := root in
+    cm_proofs_with_registry unit (fun (_ : Unit) => cm_build_indexed_checked_apis root);

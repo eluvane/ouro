@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Contract cases for release admission without a host compiler or network."""
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+import release_admission as admission
+import release_package as package
+from repo_support import read_json_object, sha256_bytes, write_json_atomic
+
+SHA = "a" * 40
+DIGEST = "b" * 64
+VERSION = "0.1.0"
+
+
+class FullEvidenceTests(unittest.TestCase):
+    def test_only_a_complete_success_on_the_candidate_is_admitted(self):
+        args = {"source_sha": SHA, "result": "success", "tested_sha": SHA, "manifest_sha256": DIGEST, "complete": "true"}
+        self.assertEqual(admission.full_evidence(**args), {"profile": "full", "tested_sha": SHA, "manifest_sha256": DIGEST})
+        for changes in (
+            {"source_sha": "main"}, {"tested_sha": "c" * 40}, {"tested_sha": ""}, {"manifest_sha256": ""},
+            {"manifest_sha256": "kernel"}, {"complete": "false"}, {"complete": ""},
+            *({"result": status} for status in ("", "skipped", "cancelled", "failure", "timed_out", "in_progress")),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                admission.full_evidence(**(args | changes))
+
+
+class ArchiveMemberTests(unittest.TestCase):
+    def test_refuse_wrong_member_type_mode_name_or_bytes(self):
+        name = "toolchain/bin/ouro"
+
+        def member(path=name, mode=0o755, regular=True, data=b"wrapper", size=7):
+            return path, mode, size, regular, lambda: io.BytesIO(data)
+
+        expected = {"bin/ouro": admission.PackageMember(sha256_bytes(b"wrapper"), 7, 0o755)}
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            admission.verify_members("archive", [member()], "toolchain", expected, root)
+            self.assertEqual((root / "bin/ouro").read_bytes(), b"wrapper")
+        for entries in (
+            [], [member(), member()], [member("other/bin/ouro")], [member("toolchain/../bin/ouro")],
+            [member(regular=False)], [member(mode=0o644)], [member(size=8)], [member(data=b"changed")],
+        ):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                admission.verify_members("archive", entries, "toolchain", expected, None)
+
+
+class AssemblyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.metadata = root / "metadata"
+        self.manifest_name = f"ouro-{VERSION}-release-manifest.json"
+        self.packages = root / "packages"
+        self.output = root / "output"
+        self.validation = admission.full_evidence(SHA, "success", SHA, DIGEST, "true")
+        write_json_atomic(self.metadata / self.manifest_name, {
+            "kind": package.REPORT_KIND, "package": package.PACKAGE_NAME, "version": VERSION,
+            "git_commit": SHA, "dirty": False, "published_artifacts": package.required_published_names(VERSION),
+        })
+        for host in package.TOOLCHAIN_PLATFORMS:
+            directory = self.packages / f"toolchain-{host}"
+            directory.mkdir(parents=True)
+            archives = {}
+            for name in package.toolchain_archive_names(VERSION, host):
+                data = name.encode("ascii") * 3
+                (directory / name).write_bytes(data)
+                archives[name] = sha256_bytes(data)
+            write_json_atomic(directory / admission.PLATFORM_REPORT, {
+                "kind": admission.PLATFORM_KIND, "platform": host, "source_sha": SHA,
+                "bootstrap_key": DIGEST, "compiler_sha256": DIGEST, "archives": archives,
+                "probe_exit_codes": dict(admission.SMOKE_EXIT_CODES),
+            })
+
+    def assemble(self):
+        admission.assemble(self.packages, self.metadata, self.output, self.validation)
+
+    def reject(self, reason):
+        with self.assertRaisesRegex(ValueError, reason):
+            self.assemble()
+        self.assertFalse(self.output.exists())
+
+    def test_complete_metadata_and_exact_archive_bytes(self):
+        self.assemble()
+        manifest = read_json_object(self.output / self.manifest_name)
+        self.assertEqual(manifest["validation"], self.validation)
+        self.assertEqual(set(manifest["toolchains"]), set(package.TOOLCHAIN_PLATFORMS))
+        self.assertEqual({p.name for p in self.output.iterdir()}, {self.manifest_name, *package.required_published_names(VERSION)})
+        for report in manifest["toolchains"].values():
+            for name, digest in report["archives"].items():
+                self.assertEqual(sha256_bytes((self.output / name).read_bytes()), digest)
+
+    def test_missing_platform_archive_or_receipt(self):
+        directory = self.packages / "toolchain-windows"
+        renamed = self.packages / "other"
+        directory.rename(renamed)
+        self.reject("platform inventory")
+        renamed.rename(directory)
+        for name in (*package.toolchain_archive_names(VERSION, "windows"), admission.PLATFORM_REPORT):
+            with self.subTest(missing=name):
+                path = directory / name
+                data = path.read_bytes()
+                path.unlink()
+                self.reject("package inventory")
+                path.write_bytes(data)
+
+    def test_stale_mislabeled_or_partial_platform_receipt(self):
+        path = self.packages / "toolchain-linux" / admission.PLATFORM_REPORT
+        report = read_json_object(path)
+        for changes in ({"source_sha": "c" * 40}, {"platform": "linux_aarch64"}, {"kind": "kernel"},
+                        {"bootstrap_key": ""}, {"compiler_sha256": None}, {"archives": {}},
+                        {"probe_exit_codes": {"compiler_accept": 0}},
+                        {"probe_exit_codes": admission.SMOKE_EXIT_CODES | {"compiler_reject": 0}},
+                        {"probe_exit_codes": admission.SMOKE_EXIT_CODES | {"runtime_run": False}}):
+            with self.subTest(changes=changes):
+                write_json_atomic(path, report | changes)
+                self.reject("linux:")
+
+    def test_changed_archive_after_host_smoke(self):
+        archive = package.toolchain_archive_names(VERSION, "darwin")[-1]
+        (self.packages / "toolchain-darwin" / archive).write_bytes(b"changed")
+        self.reject("archive hashes")
+
+    def test_stale_dirty_and_partial_package_metadata(self):
+        path = self.metadata / self.manifest_name
+        manifest = read_json_object(path)
+        for change in ({"git_commit": "c" * 40}, {"dirty": True}, {"published_artifacts": []}):
+            with self.subTest(change=change):
+                write_json_atomic(path, manifest | change)
+                self.reject("release-manifest")
+
+
+if __name__ == "__main__":
+    unittest.main()

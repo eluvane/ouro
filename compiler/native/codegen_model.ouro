@@ -8,7 +8,8 @@ import "mir_live.ouro",
   "pe_model.ouro",
   "mir_model.ouro",
   "mir_managed.ouro",
-  "mir.ouro";
+  "mir.ouro",
+  "nat_index.ouro";
 
 inductive NativeCodegenError : Type :=
   | NativeMirError : MirError -> NativeCodegenError
@@ -25,6 +26,8 @@ inductive NativeCodegenError : Type :=
 
 inductive CodegenSlot : Type :=
   | CodegenSlotAt : Nat -> MirType -> Nat -> CodegenSlot;
+
+def CodegenSlotLookup : Type := Nat -> Either NativeCodegenError CodegenSlot;
 
 inductive CodegenFrame : Type :=
   | CodegenFrameOf : Nat -> List CodegenSlot -> CodegenFrame;
@@ -69,6 +72,17 @@ def codegen_slot (id : Nat) : List CodegenSlot -> Either NativeCodegenError Code
     | Cons slot rest => match slot with | CodegenSlotAt key _ _ => match eq_nat key id with
       | True => Right NativeCodegenError CodegenSlot slot | False => codegen_slot rest end end end;
 
+def codegen_slot_list (slots : List CodegenSlot) (id : Nat) : Either NativeCodegenError CodegenSlot :=
+    codegen_slot id slots;
+
+-- Insert in frame order so the first slot owns each ID.
+def codegen_index_slots (slots : List CodegenSlot) : CodegenSlotLookup :=
+    let lookup_slot : Nat -> Maybe CodegenSlot := nat_index_lookup_from CodegenSlot
+      (fun (slot : CodegenSlot) => match slot with | CodegenSlotAt id _ _ => id end) slots in
+    fun (id : Nat) => match lookup_slot id with
+      | Nothing => Left NativeCodegenError CodegenSlot (NativeMissingSlot id)
+      | Just slot => Right NativeCodegenError CodegenSlot slot end;
+
 def codegen_slots : List MirLocal -> Nat -> List CodegenSlot :=
   fix codegen_slots (locals : List MirLocal) (offset : Nat) : List CodegenSlot :=
     match locals with | Nil => ([] : List CodegenSlot) | Cons local rest => match local with | MirLocalDef id ty =>
@@ -104,10 +118,10 @@ def codegen_root_slots (slots : List CodegenSlot) : List NativeRootSlot :=
 def codegen_runtime_id (program : MirProgram) : Nat :=
     add(2, foldr Nat Nat maxNat 0 (mir_global_ids program));
 
-def codegen_load_value (slots : List CodegenSlot) (reg : X64Register) (value : MirValue)
+def codegen_load_value_with (lookup_slot : CodegenSlotLookup) (reg : X64Register) (value : MirValue)
     : Either NativeCodegenError (List CodegenAtom) :=
     match value with
-    | MirUse id => match codegen_slot id slots with | Left err => Left NativeCodegenError (List CodegenAtom) err
+    | MirUse id => match lookup_slot id with | Left err => Left NativeCodegenError (List CodegenAtom) err
       | Right slot => match slot with | CodegenSlotAt _ _ offset =>
         Right NativeCodegenError (List CodegenAtom)
           (codegen_raw ([X64Load X64Bits64 reg (X64Base(X64Rsp, codegen_disp offset))] : List X64Instruction)) end end
@@ -115,9 +129,13 @@ def codegen_load_value (slots : List CodegenSlot) (reg : X64Register) (value : M
         (codegen_raw ([match codegen_width ty with | X64Bits64 => X64MovImm64 reg word
           | X64Bits32 => match word with | X64Words64 low _ => X64MovImm32 reg low end end] : List X64Instruction)) end;
 
-def codegen_value_type (slots : List CodegenSlot) (value : MirValue) : Either NativeCodegenError MirType :=
+def codegen_load_value (slots : List CodegenSlot) (reg : X64Register) (value : MirValue)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    codegen_load_value_with (codegen_slot_list slots) reg value;
+
+def codegen_value_type_with (lookup_slot : CodegenSlotLookup) (value : MirValue) : Either NativeCodegenError MirType :=
     match value with | MirBits ty _ => Right NativeCodegenError MirType ty
-    | MirUse id => match codegen_slot id slots with | Left err => Left NativeCodegenError MirType err
+    | MirUse id => match lookup_slot id with | Left err => Left NativeCodegenError MirType err
       | Right slot => match slot with | CodegenSlotAt _ ty _ => Right NativeCodegenError MirType ty end end end;
 
 def codegen_normalize (ty : MirType) (reg : X64Register) : List CodegenAtom :=
@@ -131,10 +149,14 @@ def codegen_save_slot (slot : CodegenSlot) (reg : X64Register) : List CodegenAto
     match slot with | CodegenSlotAt _ ty offset => append CodegenAtom (codegen_normalize ty reg)
       (codegen_raw ([X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) reg] : List X64Instruction)) end;
 
-def codegen_save (slots : List CodegenSlot) (id : Nat) (reg : X64Register)
+def codegen_save_with (lookup_slot : CodegenSlotLookup) (id : Nat) (reg : X64Register)
     : Either NativeCodegenError (List CodegenAtom) :=
     mapRight NativeCodegenError CodegenSlot (List CodegenAtom)
-      (fun (slot : CodegenSlot) => codegen_save_slot slot reg) (codegen_slot id slots);
+      (fun (slot : CodegenSlot) => codegen_save_slot slot reg) (lookup_slot id);
+
+def codegen_save (slots : List CodegenSlot) (id : Nat) (reg : X64Register)
+    : Either NativeCodegenError (List CodegenAtom) :=
+    codegen_save_with (codegen_slot_list slots) id reg;
 
 def codegen_parts (parts : List (Either NativeCodegenError (List CodegenAtom)))
     : Either NativeCodegenError (List CodegenAtom) :=

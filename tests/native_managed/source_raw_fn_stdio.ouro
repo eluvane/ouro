@@ -1,6 +1,9 @@
 import "source_raw_fn_values.ouro",
+  "../../runtime/checked_words.ouro",
+  "../../runtime/immutable_views.ouro",
   "../../runtime/native_types.ouro",
   "../../runtime/platform/windows_io.ouro",
+  "../../runtime/raw_buffer.ouro",
   "../../std/io.ouro",
   "../../std/string_prims.ouro";
 
@@ -22,6 +25,96 @@ def rawfn_stdio_code : IO RawFnTestWriter :=
        rawfn_test_release base;
        io_pure RawFnTestWriter loaded;
 
+private def rawfn_stdio_checked_words (zero : U32) : IO Unit :=
+    do let! one := rawfn_test_word 1;
+       let! shift := rawfn_test_word 31;
+       let maximum : U32 := u32_sub zero one in
+       let minimum : I32 := u32_to_i32 (u32_shift_left one shift) in
+       let negative_one : I32 := u32_to_i32 maximum in
+       do rawfn_test_expect (match u32_add_checked maximum one with | Nothing => True | Just _ => False end);
+          rawfn_test_expect (match u32_sub_checked zero one with | Nothing => True | Just _ => False end);
+          rawfn_test_expect (match u32_mul_checked maximum one with | Nothing => False | Just value => u32_equal value maximum end);
+          rawfn_test_expect (match i32_mul_checked minimum negative_one with | Nothing => True | Just _ => False end);
+          rawfn_test_expect (match i32_div_checked minimum negative_one with | Nothing => True | Just _ => False end);
+          rawfn_test_expect (match u32_rem_checked maximum one with | Nothing => False | Just value => u32_equal value zero end);
+
+private def rawfn_stdio_immutable_view : IO Unit :=
+    do let! expected := rawfn_test_word 42;
+       let source : String := prim_string_of_char_codes ([0, 0, 0, 0, 42, 0, 0, 0] : List Nat) in
+       let indexed : Maybe U32 := match immutable_u32_indexed_view source 4 1 with
+         | Left _ => Nothing U32
+         | Right view => match checked_index 1 0 with
+           | Nothing => Nothing U32
+           | Just index => immutable_u32_view_read_index 1 view index
+           end
+         end in
+       match immutable_u32_view source 4 1 with
+       | Left _ => rawfn_test_expect False
+       | Right view =>
+           do rawfn_test_expect (match immutable_u32_view_read view 0 with
+                | Nothing => False | Just word => u32_equal expected word end);
+              rawfn_test_expect (match indexed with
+                | Nothing => False | Just word => u32_equal expected word end);
+              rawfn_test_expect (match immutable_u32_view_sum view with
+                | Nothing => False | Just word => u32_equal expected word end)
+       end;
+
+private def rawfn_stdio_buffer_u32 (base : RawPtr U8) : IO Unit :=
+    do let! one := rawfn_test_size 1;
+       let! four := rawfn_test_size 4;
+       let! eight := rawfn_test_size 8;
+       let! sentinel := rawfn_test_word 17;
+       let! shift := rawfn_test_word 24;
+       let value : U32 := u32_shift_left sentinel shift in
+       let zero : USize := usize_sub one one in
+       let short : USize := usize_sub eight one in
+       do let! shifted := raw_add U8 base one;
+          let! end_address := raw_add U8 base four;
+          let! guard_address := raw_add U8 base eight;
+          let! output := raw_cast U8 U32 base;
+          let! unaligned_output := raw_cast U8 U32 shifted;
+          let! end_cell := raw_cast U8 U32 end_address;
+          let! guard := raw_cast U8 U32 guard_address;
+          -- Adding four wraps an otherwise aligned address to zero.
+          let! wrapping := raw_from_bits U8 (usize_sub zero four);
+          raw_store_u32 output sentinel;
+          raw_store_u32 end_cell sentinel;
+          raw_store_u32 guard sentinel;
+          let! short_write := raw_buffer_write_u32 base short four value;
+          rawfn_test_expect (raw_bool_not short_write);
+          let! unaligned_write := raw_buffer_write_u32 shifted short zero value;
+          rawfn_test_expect (raw_bool_not unaligned_write);
+          let! null_write := raw_buffer_write_u32 (raw_null U8) eight zero value;
+          rawfn_test_expect (raw_bool_not null_write);
+          let! empty_write := raw_buffer_write_u32 base zero zero value;
+          rawfn_test_expect (raw_bool_not empty_write);
+          let! wrapped_write := raw_buffer_write_u32 wrapping eight four value;
+          rawfn_test_expect (raw_bool_not wrapped_write);
+          let! original_end := raw_load_u32 end_cell;
+          rawfn_test_expect (u32_equal original_end sentinel);
+          let! written := raw_buffer_write_u32 shifted short (usize_sub four one) value;
+          rawfn_test_expect written;
+          let! stored := raw_load_u32 end_cell;
+          rawfn_test_expect (u32_equal stored value);
+          let! short_read := raw_buffer_read_u32 base short four output;
+          rawfn_test_expect (raw_bool_not short_read);
+          let! unaligned_read := raw_buffer_read_u32 base eight one output;
+          rawfn_test_expect (raw_bool_not unaligned_read);
+          let! null_output := raw_buffer_read_u32 base eight four (raw_null U32);
+          rawfn_test_expect (raw_bool_not null_output);
+          let! misaligned_output := raw_buffer_read_u32 base eight four unaligned_output;
+          rawfn_test_expect (raw_bool_not misaligned_output);
+          let! original_output := raw_load_u32 output;
+          rawfn_test_expect (u32_equal original_output sentinel);
+          let! read := raw_buffer_read_u32 shifted short (usize_sub four one) output;
+          rawfn_test_expect read;
+          let! observed := raw_load_u32 output;
+          rawfn_test_expect (u32_equal observed value);
+          let! aliased := raw_buffer_read_u32 base eight four end_cell;
+          rawfn_test_expect aliased;
+          let! preserved := raw_load_u32 guard;
+          rawfn_test_expect (u32_equal preserved sentinel);
+
 def main : IO Unit :=
     do let! code := rawfn_stdio_code;
        let! base := rawfn_test_allocate;
@@ -39,6 +132,9 @@ def main : IO Unit :=
        do rawfn_test_expect (raw_bool_and
             (raw_bool_not (usize_equal bits empty))
             (raw_bool_not (usize_equal bits (usize_sub empty one))));
+          rawfn_stdio_checked_words zero;
+          rawfn_stdio_immutable_view;
+          rawfn_stdio_buffer_u32 base;
           rawfn_test_text base bytes (prim_string_of_char_codes ([65,0,90,10] : List Nat));
           raw_store_u32 count zero;
           let partial : U32 -> RawPtr U32 -> RawPtr U8 -> IO U32 :=

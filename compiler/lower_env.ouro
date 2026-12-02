@@ -292,10 +292,7 @@ def extend_locals : List (Pair Nat Surface) -> List (Pair Nat Surface) -> List (
   fix extend_locals (bs : List (Pair Nat Surface)) (locals : List (Pair Nat Surface)) : List (Pair Nat Surface) :=
     match bs with
     | Nil => locals
-    | Cons p bs' =>
-        match p with
-        | MkPair n ty => extend_locals(bs', cons_local n ty locals)
-        end
+    | Cons binder rest => extend_locals(rest, Cons (Pair Nat Surface) binder locals)
     end;
 
 def synth_param_vars (n0 : Nat) : List Nat :=
@@ -315,25 +312,19 @@ def synth_param_surfs (n0 : Nat) : List Surface :=
 def mk_match_motive (indId : Nat) (nparams : Nat) (params : List Surface) (r : Surface) : Surface :=
     let nindices : Nat := sub(length Surface params, nparams) in
     let total : Nat := add nparams nindices in
-    let pvars : List Nat := synth_param_vars total in
     let psurfs : List Surface := synth_param_surfs total in
     let family : Surface := apply_params indId psurfs in
     let core : Surface := SLam Z family r in
-    (fix wrap (vs : List Nat) (acc : Surface) : Surface :=
-         match vs with
-         | Nil => acc
-         | Cons v vs' =>
-             let ann : Surface :=
-               match length Nat vs with
-               | Z => SSort Z
-               | S idx =>
-                   match idx with
-                   | Z => SSort Z
-                   | S _ => SInd Z
-                   end
-               end in
-             wrap(vs', SLam v ann acc)
-         end) (reverse Nat pvars) core;
+    (fix wrap (remaining : Nat) (acc : Surface) : Surface :=
+        match remaining with
+        | Z => acc
+        | S binder =>
+            let ann : Surface := match binder with
+              | Z => SSort Z
+              | S _ => SInd Z
+              end in
+            wrap(binder, SLam binder ann acc)
+        end) total core;
 
 -- Binder ann: params[i] else last→family else head/SInd 0.
 -- SVar 0 is underscore and is not bound in the outer context; a dummy
@@ -581,9 +572,16 @@ def lookup_ctor_type (env : LowerEnv) (indId : Nat) (index : Nat)
       match ctors with
       | Nil => Nothing Surface
       | Cons ctor rest =>
-          match andb(eqNat(ctor_indId ctor, indId), eqNat(ctor_idx ctor, index)) with
-          | True => lookup_decl_type(env, ctor_nameId ctor)
-          | False => go rest
+          match ctor with
+          | MkCtorInfo name family position _ _ _ =>
+              match eqNat family indId with
+              | False => go rest
+              | True =>
+                  match eqNat position index with
+                  | True => lookup_decl_type env name
+                  | False => go rest
+                  end
+              end
           end
       end) (env_ctors env);
 
@@ -904,16 +902,41 @@ def surface_lambda_domain (term : Surface) : Maybe Surface :=
     | SStr _ _ => Nothing Surface
     end;
 
+-- Argument lowering needs the next domain. It can leave the rest of the
+-- result type uninstantiated.
+private def surface_applied_domain (function_type : Surface) (argument : Surface)
+    : Maybe Surface :=
+    if let SPi binder _ result := (function_type : Surface) then
+        if let SPi _ domain _ := (result : Surface) then
+            Just Surface (surface_subst_name binder argument domain)
+        else if let SVar name := (result : Surface) then
+            match eqNat binder name with
+            | True => surface_pi_domain argument
+            | False => Nothing Surface
+            end
+        else Nothing Surface
+    else Nothing Surface;
+
 def surface_argument_expected (env : LowerEnv)
     (locals : List (Pair Nat Surface)) (callee : Surface) : Maybe Surface :=
-    match surface_lambda_domain callee with
-    | Just domain => Just Surface domain
-    | Nothing =>
-        match surface_type_hint env locals fuel1k callee with
-        | Nothing => Nothing Surface
-        | Just ty => surface_pi_domain ty
+    if let SApp function argument := (callee : Surface) then
+        match fuel1k with
+        | Z => Nothing Surface
+        | S next =>
+            match surface_type_hint env locals next function with
+            | Nothing => Nothing Surface
+            | Just ty => surface_applied_domain ty argument
+            end
         end
-    end;
+    else
+        match surface_lambda_domain callee with
+        | Just domain => Just Surface domain
+        | Nothing =>
+            match surface_type_hint env locals fuel1k callee with
+            | Nothing => Nothing Surface
+            | Just ty => surface_pi_domain ty
+            end
+        end;
 
 def surface_io_payload_hint (env : LowerEnv)
     (locals : List (Pair Nat Surface)) (surface : Surface) : Maybe Surface :=

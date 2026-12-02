@@ -1,5 +1,7 @@
 import "../std/test.ouro",
-  "../std/text.ouro";
+  "../std/collections.ouro",
+  "../std/text.ouro",
+  "../tools/quality/import_scan.ouro";
 
 def quality_text_nat_value (actual : Maybe Nat) (expected : Nat) : Bool :=
     maybe Nat Bool False (fun (value : Nat) => eq_nat value expected) actual;
@@ -37,10 +39,64 @@ def quality_text_parse_list (actual : PRes (List Nat))
 def quality_text_nat_suffix : List Nat :=
     Cons Nat ch_comma (replicate Nat ch_a 512);
 
+private def quality_import_path (source : String) (expected : String) : Bool :=
+    match scan_source_imports source with
+    | Left _ => False
+    | Right rows =>
+        match rows with
+        | Nil => False
+        | Cons row rest =>
+            let (MkScannedImport path _ declaration first past _) := row in
+            andb (str_eq path expected)
+              (andb (nullb ScannedImport rest)
+                (andb (eq_nat declaration Z)
+                  (andb (eq_nat first 7) (eq_nat past (sub (str_len source) 1)))))
+        end
+    end;
+
+private def quality_import_rejected (source : String) : Bool :=
+    match scan_source_imports source with
+    | Left error => match error with | ImportScanFailure first => eq_nat first 7 end
+    | Right _ => False
+    end;
+
 -- @entry main
 def main : IO Unit :=
     test_run
-      [ assert_true "pnat rejects empty input"
+      [ assert_eq "str_trim accepts empty input" (str_trim "") ""
+      , assert_eq "str_trim removes left whitespace" (str_trim "\t alpha") "alpha"
+      , assert_eq "str_trim removes right whitespace" (str_trim "alpha \r\n") "alpha"
+      , assert_eq "str_trim removes all whitespace" (str_trim " \t\r\n") ""
+      , assert_eq "str_trim preserves embedded NUL and UTF-8 bytes"
+          (str_trim (str_of_codes ([32, 0, 32, 195, 169, 0, 13] : List Nat)))
+          (str_of_codes ([0, 32, 195, 169, 0] : List Nat))
+      , assert_eq "str_ltrim leaves the right whitespace"
+          (str_ltrim "\t alpha \r") "alpha \r"
+      , assert_eq "str_rtrim leaves the left whitespace"
+          (str_rtrim "\t alpha \r") "\t alpha"
+      , assert_eq "str_trim preserves other control and high bytes"
+          (str_trim (str_of_codes [9, 11, 12, 28, 29, 30, 31, 255, 32]))
+          (str_of_codes [11, 12, 28, 29, 30, 31, 255])
+      , assert_true "import scanner decodes consecutive Unicode escapes"
+          (quality_import_path "import \"\\u{1}\\u{10FFFF}\\u{7F}tail.ouro\";"
+            (str_concat (str_of_codes [1, 244, 143, 191, 191, 127]) "tail.ouro"))
+      , assert_true "import scanner decodes escapes after NUL and high bytes"
+          (quality_import_path
+            (str_cat3 "import \"a" (str_of_codes [0, 255]) "\\u{E9}tail.ouro\";")
+            (str_concat (str_of_codes [97, 0, 255, 195, 169]) "tail.ouro"))
+      , assert_true "import scanner leaves raw operands unchanged"
+          (quality_import_path "import r#\"\\u{1234567}\"#;" "\\u{1234567}")
+      , assert_true "import scanner rejects a seventh Unicode escape digit"
+          (quality_import_rejected "import \"\\u{0000041}.ouro\";")
+      , assert_true "import scanner rejects an unclosed Unicode escape"
+          (quality_import_rejected "import \"\\u{41\";")
+      , assert_eq "quality JSON quotes an empty string" (qt_py_escape "") "\"\""
+      , assert_eq "quality JSON escapes control bytes and Unicode in order"
+          (qt_py_escape (str_of_codes [34, 92, 0, 9, 127, 195, 169, 240, 159, 152, 128, 97]))
+          "\"\\\"\\\\\\u0000\\t\\u007f\\u00e9\\ud83d\\ude00a\""
+      , assert_eq "quality JSON preserves decoding of malformed UTF-8 bytes"
+          (qt_py_escape (str_of_codes [255, 0, 194])) "\"\\u00ff\\u0000\\u0080\""
+      , assert_true "pnat rejects empty input"
           (quality_text_parse_missing (pnat ([] : List Nat))
             ([] : List Nat))
       , assert_true "pnat keeps a rejected first byte"

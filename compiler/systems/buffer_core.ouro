@@ -1,0 +1,334 @@
+import "../../runtime/native_types.ouro",
+  "../../std/listx.ouro";
+
+inductive SystemsBufferLayout : Type :=
+  | SystemsBufferU8 : SystemsBufferLayout
+  | SystemsBufferU32 : SystemsBufferLayout;
+
+inductive SystemsBufferScalar : Type :=
+  | SystemsBufferByte : U8 -> SystemsBufferScalar
+  | SystemsBufferWord : U32 -> SystemsBufferScalar;
+
+inductive SystemsBufferOp : Type :=
+  | SystemsBufferMove : Nat -> Nat -> SystemsBufferOp
+  | SystemsBufferBorrowShared : Nat -> Nat -> SystemsBufferOp
+  | SystemsBufferBorrowExclusive : Nat -> Nat -> SystemsBufferOp
+  | SystemsBufferEndLoan : Nat -> SystemsBufferOp
+  | SystemsBufferWrite : Nat -> Nat -> SystemsBufferScalar -> SystemsBufferOp
+  | SystemsBufferRead : Nat -> Nat -> SystemsBufferOp
+  | SystemsBufferDeferWrite : Nat -> Nat -> Nat -> SystemsBufferScalar -> SystemsBufferOp
+  | SystemsBufferRunOnce : Nat -> Nat -> SystemsBufferOp
+  | SystemsBufferDrop : Nat -> SystemsBufferOp
+  | SystemsBufferRaise : Nat -> SystemsBufferOp;
+
+-- The initial owner is 0. A move, loan or action uses the next binding number.
+-- Bindings remain unavailable after their scope or authority ends.
+inductive SystemsBufferPlan : Type :=
+  | SystemsBufferPlanOf : SystemsBufferLayout -> Nat -> List SystemsBufferOp -> SystemsBufferPlan;
+
+inductive SystemsBufferIssue : Type :=
+  | SystemsBufferEmptyExtent : SystemsBufferIssue
+  | SystemsBufferExtentLimit : SystemsBufferIssue
+  | SystemsBufferOperationLimit : SystemsBufferIssue
+  | SystemsBufferBindingOutOfSequence : Nat -> Nat -> SystemsBufferIssue
+  | SystemsBufferOwnerUnavailable : Nat -> SystemsBufferIssue
+  | SystemsBufferPermissionUnavailable : Nat -> SystemsBufferIssue
+  | SystemsBufferOwnerSuspended : Nat -> SystemsBufferIssue
+  | SystemsBufferLoanConflict : Nat -> SystemsBufferIssue
+  | SystemsBufferLoanUnavailable : Nat -> SystemsBufferIssue
+  | SystemsBufferLoanCloseOrder : Nat -> Nat -> SystemsBufferIssue
+  | SystemsBufferLoanStillOpen : Nat -> SystemsBufferIssue
+  | SystemsBufferSharedWrite : Nat -> SystemsBufferIssue
+  | SystemsBufferIndexOutOfBounds : Nat -> SystemsBufferIssue
+  | SystemsBufferUninitializedRead : Nat -> SystemsBufferIssue
+  | SystemsBufferInitializationGap : Nat -> Nat -> SystemsBufferIssue
+  | SystemsBufferLayoutMismatch : SystemsBufferIssue
+  | SystemsBufferActionUnavailable : Nat -> SystemsBufferIssue
+  | SystemsBufferAfterExit : SystemsBufferIssue;
+
+inductive SystemsBufferDiagnostic : Type :=
+  | SystemsBufferDiagnosticAt : Nat -> SystemsBufferIssue -> SystemsBufferDiagnostic;
+
+inductive SystemsBufferInstruction : Type :=
+  | SystemsBufferStoreAt : Nat -> SystemsBufferScalar -> SystemsBufferInstruction
+  | SystemsBufferLoadAt : Nat -> SystemsBufferInstruction;
+
+record SystemsBufferImage : Type where
+  byte_capacity : Nat;
+  layout : SystemsBufferLayout;
+  instructions : List SystemsBufferInstruction;
+  failure : Maybe Nat;
+end;
+
+private inductive CheckedSystemsBufferData : Type :=
+  | CheckedSystemsBufferOf : SystemsBufferImage -> CheckedSystemsBufferData;
+
+def CheckedSystemsBuffer : Type := CheckedSystemsBufferData;
+
+def systems_buffer_checked_image (checked : CheckedSystemsBuffer) : SystemsBufferImage :=
+    match checked with | CheckedSystemsBufferOf image => image end;
+
+def systems_buffer_stride (layout : SystemsBufferLayout) : Nat :=
+    match layout with | SystemsBufferU8 => 1 | SystemsBufferU32 => 4 end;
+
+def systems_buffer_max_bytes : Nat := mul 256 256;
+
+def systems_buffer_max_operations : Nat := mul 16 64;
+
+private record BufferWrite : Type where
+  byte_offset : Nat;
+  scalar : SystemsBufferScalar;
+  initialized : Nat;
+end;
+
+private inductive BufferOwner : Type :=
+  | BufferOwnerAt : Nat -> BufferOwner
+  | BufferDeferredWrite : Nat -> BufferWrite -> BufferOwner;
+
+private inductive BufferLoans : Type :=
+  | BufferNoLoans : BufferLoans
+  | BufferSharedLoans : Nat -> List Nat -> BufferLoans
+  | BufferExclusiveLoan : Nat -> BufferLoans;
+
+private record BufferCheckState : Type where
+  next_binding : Nat;
+  owner : BufferOwner;
+  loans : BufferLoans;
+  initialized : Nat;
+  reversed : List SystemsBufferInstruction;
+end;
+
+private inductive BufferCheckStep : Type :=
+  | BufferContinue : BufferCheckState -> BufferCheckStep
+  | BufferExit : Maybe Nat -> BufferCheckStep;
+
+private def buffer_check_error (issue : SystemsBufferIssue) : Either SystemsBufferIssue BufferCheckStep :=
+    Left SystemsBufferIssue BufferCheckStep issue;
+
+private def buffer_check_continue (state : BufferCheckState) : Either SystemsBufferIssue BufferCheckStep :=
+    Right SystemsBufferIssue BufferCheckStep (BufferContinue state);
+
+private def buffer_check_exit (failure : Maybe Nat) : Either SystemsBufferIssue BufferCheckStep :=
+    Right SystemsBufferIssue BufferCheckStep (BufferExit failure);
+
+private def buffer_last_loan (loans : BufferLoans) : Maybe Nat :=
+    match loans with
+    | BufferNoLoans => Nothing Nat
+    | BufferSharedLoans last_loan _ => Just Nat last_loan
+    | BufferExclusiveLoan last_loan => Just Nat last_loan
+    end;
+
+private def buffer_is_owner (name : Nat) (owner : BufferOwner) : Bool :=
+    match owner with
+    | BufferOwnerAt current => eq_nat name current
+    | BufferDeferredWrite _ _ => False
+    end;
+
+private def buffer_with_owner (state : BufferCheckState) (name : Nat)
+    (next : Unit -> Either SystemsBufferIssue BufferCheckStep) : Either SystemsBufferIssue BufferCheckStep :=
+    if buffer_is_owner name (BufferCheckState_owner state) then
+      match buffer_last_loan (BufferCheckState_loans state) with
+      | Nothing => next MkUnit
+      | Just last_loan => buffer_check_error (SystemsBufferLoanConflict last_loan)
+      end
+    else buffer_check_error (SystemsBufferOwnerUnavailable name);
+
+private def buffer_with_fresh (state : BufferCheckState) (name : Nat)
+    (next : Unit -> Either SystemsBufferIssue BufferCheckStep) : Either SystemsBufferIssue BufferCheckStep :=
+    let expected : Nat := BufferCheckState_next_binding state in
+    if eq_nat expected name then next MkUnit
+    else buffer_check_error (SystemsBufferBindingOutOfSequence expected name);
+
+private def buffer_with_access (state : BufferCheckState) (name : Nat) (writing : Bool)
+    (next : Unit -> Either SystemsBufferIssue BufferCheckStep) : Either SystemsBufferIssue BufferCheckStep :=
+    let owned : Bool := buffer_is_owner name (BufferCheckState_owner state) in
+    let unavailable : SystemsBufferIssue := SystemsBufferPermissionUnavailable name in
+    let suspended : SystemsBufferIssue := SystemsBufferOwnerSuspended name in
+    match BufferCheckState_loans state with
+    | BufferNoLoans => if owned then next MkUnit else buffer_check_error unavailable
+    | BufferSharedLoans last_loan earlier =>
+        if owned then buffer_check_error suspended
+        else if orb (eq_nat name last_loan) (any Nat (eq_nat name) earlier) then
+          if writing then buffer_check_error (SystemsBufferSharedWrite name) else next MkUnit
+        else buffer_check_error unavailable
+    | BufferExclusiveLoan last_loan =>
+        if owned then buffer_check_error suspended
+        else if eq_nat name last_loan then next MkUnit else buffer_check_error unavailable
+    end;
+
+private def buffer_update_bindings (state : BufferCheckState) (next_binding : Nat) (owner : BufferOwner)
+    (loans : BufferLoans) : BufferCheckState :=
+    MkBufferCheckState next_binding owner loans (BufferCheckState_initialized state) (BufferCheckState_reversed state);
+
+-- Sibling shared loans overlap. Closing the last loan restores owner access.
+private def buffer_check_shared_loan (state : BufferCheckState) (name : Nat) (loan : Nat)
+    : Either SystemsBufferIssue BufferCheckStep :=
+    let owner : BufferOwner := BufferCheckState_owner state in
+    if buffer_is_owner name owner then
+      let open_shared : List Nat -> Either SystemsBufferIssue BufferCheckStep := fun (earlier : List Nat) =>
+        buffer_with_fresh state loan (fun (_ : Unit) =>
+          buffer_check_continue (buffer_update_bindings state (S loan) owner (BufferSharedLoans loan earlier))) in
+      match BufferCheckState_loans state with
+      | BufferNoLoans => open_shared []
+      | BufferSharedLoans last_loan rest => open_shared (Cons Nat last_loan rest)
+      | BufferExclusiveLoan last_loan => buffer_check_error (SystemsBufferLoanConflict last_loan)
+      end
+    else buffer_check_error (SystemsBufferOwnerUnavailable name);
+
+private def buffer_check_close (state : BufferCheckState) (name : Nat) (active : Nat)
+    (remaining : BufferLoans) : Either SystemsBufferIssue BufferCheckStep :=
+    if eq_nat name active then
+      buffer_check_continue (buffer_update_bindings state (BufferCheckState_next_binding state)
+        (BufferCheckState_owner state) remaining)
+    else buffer_check_error (SystemsBufferLoanCloseOrder active name);
+
+private def buffer_check_end_loan (state : BufferCheckState) (name : Nat)
+    : Either SystemsBufferIssue BufferCheckStep :=
+    match BufferCheckState_loans state with
+    | BufferNoLoans => buffer_check_error (SystemsBufferLoanUnavailable name)
+    | BufferExclusiveLoan last_loan => buffer_check_close state name last_loan BufferNoLoans
+    | BufferSharedLoans last_loan earlier =>
+        let remaining : BufferLoans := match earlier with
+          | Nil => BufferNoLoans
+          | Cons previous rest => BufferSharedLoans previous rest
+          end in
+        buffer_check_close state name last_loan remaining
+    end;
+
+private def buffer_check_scalar (layout : SystemsBufferLayout) (scalar : SystemsBufferScalar) : Bool :=
+    match layout with
+    | SystemsBufferU8 => match scalar with | SystemsBufferByte _ => True | SystemsBufferWord _ => False end
+    | SystemsBufferU32 => match scalar with | SystemsBufferByte _ => False | SystemsBufferWord _ => True end
+    end;
+
+def systems_buffer_check_extent (layout : SystemsBufferLayout) (count : Nat) : Either SystemsBufferIssue Nat :=
+    let stride : Nat := systems_buffer_stride layout in
+    if eq_nat count Z then Left SystemsBufferIssue Nat SystemsBufferEmptyExtent
+    else if leb_nat count (div_nat systems_buffer_max_bytes stride) then Right SystemsBufferIssue Nat (mul count stride)
+    else Left SystemsBufferIssue Nat SystemsBufferExtentLimit;
+
+def systems_buffer_check_write (layout : SystemsBufferLayout) (count : Nat) (initialized : Nat) (index : Nat)
+    (scalar : SystemsBufferScalar) : Either SystemsBufferIssue Nat :=
+    if notb (ltb_nat index count) then Left SystemsBufferIssue Nat (SystemsBufferIndexOutOfBounds index)
+    else if notb (leb_nat index initialized) then
+      Left SystemsBufferIssue Nat (SystemsBufferInitializationGap initialized index)
+    else if notb (buffer_check_scalar layout scalar) then Left SystemsBufferIssue Nat SystemsBufferLayoutMismatch
+    else Right SystemsBufferIssue Nat (maxNat initialized (S index));
+
+def systems_buffer_check_read (count : Nat) (initialized : Nat) (index : Nat) : Either SystemsBufferIssue Unit :=
+    if notb (ltb_nat index count) then Left SystemsBufferIssue Unit (SystemsBufferIndexOutOfBounds index)
+    else if notb (ltb_nat index initialized) then Left SystemsBufferIssue Unit (SystemsBufferUninitializedRead index)
+    else Right SystemsBufferIssue Unit MkUnit;
+
+private def buffer_with_write (layout : SystemsBufferLayout) (count : Nat) (state : BufferCheckState)
+    (index : Nat) (scalar : SystemsBufferScalar)
+    (next : BufferWrite -> Either SystemsBufferIssue BufferCheckStep) : Either SystemsBufferIssue BufferCheckStep :=
+    match systems_buffer_check_write layout count (BufferCheckState_initialized state) index scalar with
+    | Left issue => buffer_check_error issue
+    | Right initialized => next (MkBufferWrite (mul index (systems_buffer_stride layout)) scalar initialized)
+    end;
+
+private def buffer_emit (state : BufferCheckState) (instruction : SystemsBufferInstruction) (initialized : Nat)
+    : BufferCheckState :=
+    MkBufferCheckState (BufferCheckState_next_binding state) (BufferCheckState_owner state)
+      (BufferCheckState_loans state) initialized
+      (Cons SystemsBufferInstruction instruction (BufferCheckState_reversed state));
+
+private def buffer_emit_write (state : BufferCheckState) (write : BufferWrite) : BufferCheckState :=
+    let instruction : SystemsBufferInstruction :=
+      SystemsBufferStoreAt (BufferWrite_byte_offset write) (BufferWrite_scalar write) in
+    buffer_emit state instruction (BufferWrite_initialized write);
+
+private def buffer_check_once (state : BufferCheckState) (name : Nat) (destination : Nat)
+    : Either SystemsBufferIssue BufferCheckStep :=
+    match BufferCheckState_owner state with
+    | BufferOwnerAt _ => buffer_check_error (SystemsBufferActionUnavailable name)
+    | BufferDeferredWrite action write =>
+        if eq_nat name action then
+          buffer_with_fresh state destination (fun (_ : Unit) =>
+            let restored : BufferCheckState := buffer_update_bindings state (S destination)
+              (BufferOwnerAt destination) BufferNoLoans in
+            buffer_check_continue (buffer_emit_write restored write))
+        else buffer_check_error (SystemsBufferActionUnavailable name)
+    end;
+
+private def buffer_check_step (layout : SystemsBufferLayout) (count : Nat) (state : BufferCheckState)
+    (operation : SystemsBufferOp) : Either SystemsBufferIssue BufferCheckStep :=
+    match operation with
+    | SystemsBufferMove source destination =>
+        buffer_with_owner state source (fun (_ : Unit) =>
+          buffer_with_fresh state destination (fun (_ : Unit) =>
+            buffer_check_continue (buffer_update_bindings state (S destination) (BufferOwnerAt destination) BufferNoLoans)))
+    | SystemsBufferBorrowShared owner loan => buffer_check_shared_loan state owner loan
+    | SystemsBufferBorrowExclusive owner loan =>
+        buffer_with_owner state owner (fun (_ : Unit) =>
+          buffer_with_fresh state loan (fun (_ : Unit) =>
+            buffer_check_continue (buffer_update_bindings state (S loan) (BufferCheckState_owner state)
+              (BufferExclusiveLoan loan))))
+    | SystemsBufferEndLoan name => buffer_check_end_loan state name
+    | SystemsBufferWrite permission index value =>
+        buffer_with_access state permission True (fun (_ : Unit) =>
+          buffer_with_write layout count state index value (fun (write : BufferWrite) =>
+            buffer_check_continue (buffer_emit_write state write)))
+    | SystemsBufferRead permission index =>
+        buffer_with_access state permission False (fun (_ : Unit) =>
+          let initialized : Nat := BufferCheckState_initialized state in
+          match systems_buffer_check_read count initialized index with
+          | Left issue => buffer_check_error issue
+          | Right _ =>
+              let instruction : SystemsBufferInstruction := SystemsBufferLoadAt (mul index (systems_buffer_stride layout)) in
+              buffer_check_continue (buffer_emit state instruction initialized)
+          end)
+    | SystemsBufferDeferWrite owner action index value =>
+        buffer_with_owner state owner (fun (_ : Unit) =>
+          buffer_with_fresh state action (fun (_ : Unit) =>
+            buffer_with_write layout count state index value (fun (write : BufferWrite) =>
+              buffer_check_continue (buffer_update_bindings state (S action) (BufferDeferredWrite action write) BufferNoLoans))))
+    | SystemsBufferRunOnce action destination => buffer_check_once state action destination
+    | SystemsBufferDrop owner => buffer_with_owner state owner (fun (_ : Unit) => buffer_check_exit (Nothing Nat))
+    | SystemsBufferRaise reason => buffer_check_exit (Just Nat reason)
+    end;
+
+private def buffer_check_reject (position : Nat) (issue : SystemsBufferIssue)
+    : Either SystemsBufferDiagnostic CheckedSystemsBuffer :=
+    Left SystemsBufferDiagnostic CheckedSystemsBuffer (SystemsBufferDiagnosticAt position issue);
+
+private def buffer_finish (layout : SystemsBufferLayout) (capacity : Nat) (state : BufferCheckState)
+    (failure : Maybe Nat) : Either SystemsBufferDiagnostic CheckedSystemsBuffer :=
+    let image : SystemsBufferImage :=
+      MkSystemsBufferImage capacity layout (reverse_lin SystemsBufferInstruction (BufferCheckState_reversed state)) failure in
+    Right SystemsBufferDiagnostic CheckedSystemsBuffer (CheckedSystemsBufferOf image);
+
+private def buffer_check_operations (layout : SystemsBufferLayout) (count : Nat) (capacity : Nat)
+    : List SystemsBufferOp -> Nat -> Nat -> BufferCheckState -> Either SystemsBufferDiagnostic CheckedSystemsBuffer :=
+    fix check (operations : List SystemsBufferOp) (fuel : Nat) (position : Nat) (state : BufferCheckState)
+        : Either SystemsBufferDiagnostic CheckedSystemsBuffer :=
+      match operations with
+      | Nil => match buffer_last_loan (BufferCheckState_loans state) with
+        | Nothing => buffer_finish layout capacity state (Nothing Nat)
+        | Just active => buffer_check_reject position (SystemsBufferLoanStillOpen active)
+        end
+      | Cons operation rest => match fuel with
+        | Z => buffer_check_reject position SystemsBufferOperationLimit
+        | S remaining => match buffer_check_step layout count state operation with
+          | Left issue => buffer_check_reject position issue
+          | Right step => match step with
+            | BufferContinue next => check rest remaining (S position) next
+            | BufferExit failure => match rest with
+              | Nil => buffer_finish layout capacity state failure
+              | Cons _ _ => buffer_check_reject (S position) SystemsBufferAfterExit
+              end
+            end
+          end
+        end
+      end;
+
+def systems_buffer_check (plan : SystemsBufferPlan) : Either SystemsBufferDiagnostic CheckedSystemsBuffer :=
+    match plan with
+    | SystemsBufferPlanOf layout count operations =>
+        match systems_buffer_check_extent layout count with
+        | Left issue => buffer_check_reject Z issue
+        | Right capacity => buffer_check_operations layout count capacity operations systems_buffer_max_operations 1
+            (MkBufferCheckState 1 (BufferOwnerAt Z) BufferNoLoans Z [])
+        end
+    end;

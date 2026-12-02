@@ -13,6 +13,23 @@ def file_status_checked_finish (reply : Either FsError String) : IO Unit :=
     match reply with | Left error => do eprintln (fs_error_message error); exit 1
     | Right body => print body end;
 
+private def file_status_byte_order_pair (first second : String) (equal : Bool) : Bool :=
+    let agrees (actual : Bool) : Bool := if equal then actual else notb actual in
+    andb (prim_string_le first second)
+      (andb (agrees (prim_string_le second first))
+        (andb (agrees (prim_string_eq first second)) (agrees (prim_string_eq second first))));
+
+private def file_status_binary_order (body : String) : Bool :=
+    let prefix : String := prim_string_concat "a" (prim_string_slice body 1 1) in
+    let high_byte : String := prim_string_slice body 2 1 in
+    let lower : String := prim_string_concat prefix "a" in
+    let upper : String := prim_string_concat prefix "b" in
+    let high : String := prim_string_concat prefix high_byte in
+    andb (file_status_byte_order_pair lower upper False)
+      (andb (file_status_byte_order_pair lower (prim_string_concat lower high_byte) False)
+        (andb (file_status_byte_order_pair upper high False)
+          (file_status_byte_order_pair high (prim_string_of_char_codes [97, 0, 255]) True)));
+
 def file_status_path (command : String) (path : String) : String :=
     match prim_string_eq command "--read-status-nul-path" with
     | True => prim_string_concat path (prim_string_of_char_codes [0,120])
@@ -40,7 +57,9 @@ def file_status_run (command : String) (supplied : String) : IO Unit :=
                           let noise : String := source_churn 64 "" in
                           file_expect (eq_nat (prim_string_length noise) 64);
                           let! second := saved;
-                          file_status_finish second
+                          let (MkPair status body) := second in
+                          do (if eq_nat status 0 then file_expect (file_status_binary_order body) else io_unit);
+                             file_status_finish second
              | False => do let! reply := saved; file_status_finish reply end end end;
 
 -- @entry main

@@ -1288,12 +1288,12 @@ def hook_module_pure_scopes(
             raw_header = f"static ouro_v *ouro_f{suffix}(ouro_env *env0,ouro_v *arg){{"
             unique(rf"\bstatic\s+ouro_v\s*\*\s*ouro_f{suffix}\s*\([^;{{]*\)\s*\{{",
                    f"{name} curry declaration {step + 1}", symbol=f"ouro_f{suffix}")
-            unique(re.escape(raw_header), f"{name} curry header {step + 1}", symbol=f"ouro_f{suffix}")
+            header_match = unique(re.escape(raw_header), f"{name} curry header {step + 1}", symbol=f"ouro_f{suffix}")
             partial = (re.escape(raw_header + "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
                        + rf"ouro_(?:clos|fix)\(ouro_f0_{suffix},env\);\}}")
             if step + 1 < arity:
                 unique(partial, f"{name} curry step {step + 1}", symbol=f"ouro_f{suffix}")
-            elif re.search(partial, text) is not None:
+            elif re.compile(partial).match(text, header_match.start()) is not None:
                 raise RuntimeError(f"extra module pure scope curry parameter {name}")
         if not installed:
             raw = match.group("raw")
@@ -1312,11 +1312,17 @@ def hook_module_pure_scopes(
 _LOWER_CTOR_LOOKUP_DECL = "ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw);\n"
 
 
-def hook_lower_ctor_lookup(text: str, module: str, *, installed: bool = False,
+def hook_lower_ctor_lookup(text: str, units, canonical_units, entry, sources, module: str, *, installed: bool = False,
                            static_index: StaticSymbolIndex | None = None) -> str:
     if module != "_lo":
         return text
     static_index = StaticSymbolIndex.for_text(text, static_index)
+    routes = (("lookup_ctor", "lookup_ctor", ("compiler/lower_env.ouro",)),)
+    getters = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
+                                         export_index=static_index.exports)
+    getter = getters.get("lookup_ctor")
+    if getter is None:
+        raise RuntimeError("missing lower ctor lookup source owner")
 
     def unique(pattern: str, label: str, *, symbol: str | None = None):
         matches = (list(re.finditer(pattern, text)) if symbol is None
@@ -1325,37 +1331,7 @@ def hook_lower_ctor_lookup(text: str, module: str, *, installed: bool = False,
             raise RuntimeError("missing, malformed or duplicate lower ctor lookup " + label)
         return matches[0]
 
-    count = unique(
-        r"int ouro_export_count_lo\(void\)\{return ([0-9]+);\}", "export count",
-    ).group(1)
-    unique(r"\bouro_export_count_lo\s*\(void\)\s*\{", "count declaration")
-    names = unique(
-        r'const char \*ouro_export_name_lo\(int i\)\{switch\(i\)\{'
-        r'(?P<rows>(?:\s*case [0-9]+:\s*return "(?:[^"\\]|\\.)*";)*)\s*'
-        r'(?:\}\s*return "";\s*\}|default:\s*return "";\s*\}\s*\})',
-        "name table",
-    ).group("rows")
-    values = unique(
-        r"ouro_v \*ouro_export_value_lo\(int i\)\{switch\(i\)\{"
-        r"(?P<rows>(?:\s*case [0-9]+:\s*return ouro_g[0-9]+\(\);)*)\s*"
-        r"(?:\}\s*return 0;\s*\}|default:\s*return 0;\s*\}\s*\})",
-        "value table",
-    ).group("rows")
-    unique(r"\bouro_export_name_lo\s*\(int\s+i\)\s*\{", "name declaration")
-    unique(r"\bouro_export_value_lo\s*\(int\s+i\)\s*\{", "value declaration")
-    names = re.findall(r'case ([0-9]+):\s*return "((?:[^"\\]|\\.)*)";', names)
-    values = re.findall(r"case ([0-9]+):\s*return (ouro_g[0-9]+)\(\);", values)
-    indices = [str(index) for index in range(len(names))]
-    if (count != str(len(names)) or [row[0] for row in names] != indices
-            or [row[0] for row in values] != indices):
-        raise RuntimeError("malformed lower ctor lookup export inventory")
-    selected = [index for index, label in names if label == "lookup_ctor"]
-    if len(selected) != 1:
-        raise RuntimeError("missing or duplicate lower ctor lookup export")
-    getter = dict(values)[selected[0]]
-    if sum(value == getter for _, value in values) != 1:
-        raise RuntimeError("aliased lower ctor lookup getter")
-    definition_counts = Counter(_base_ver(match[1])[0] for match in STATIC_DEF.finditer(text))
+    definition_counts = static_index.definition_counts
     if definition_counts[getter] != 1:
         raise RuntimeError("missing or duplicate lower ctor lookup getter family")
     gid = getter[len("ouro_g"):]
@@ -1400,7 +1376,7 @@ def hook_lower_ctor_lookup(text: str, module: str, *, installed: bool = False,
     replacement = match.group().replace(f"{cache}={raw};",
                                        f"{cache}=ouro_wrap_lower_ctor_lookup({raw});", 1)
     return replace_spans(text, [(match.start(), match.end(), replacement),
-                                 (include.end(), include.end(), _LOWER_CTOR_LOOKUP_DECL)])
+                                (include.end(), include.end(), _LOWER_CTOR_LOOKUP_DECL)])
 
 
 def replace_spans(src: str, replacements: list[tuple[int, int, str]]) -> str:
@@ -1840,15 +1816,23 @@ def _ctor_field_spans(
     return fields, end + 1
 
 
+_CTOR_FIELD_PREFIX_LIMIT = len("ouro_app(ouro_err(5)") + 1
+_CTOR_FIELD_WHITESPACE = re.compile(r"\s")
+
+
 def _compact_field_prefix(src: str, start: int, end: int) -> str:
     # Erasure predicates need a short prefix; one extra non-space character
     # distinguishes a complete dummy constructor from a longer expression.
+    if 0 <= start <= end <= len(src):
+        raw_prefix = src[start:min(end, start + _CTOR_FIELD_PREFIX_LIMIT)]
+        if not _CTOR_FIELD_WHITESPACE.search(raw_prefix):
+            return raw_prefix
     prefix: list[str] = []
     for index in range(start, end):
         char = src[index]
         if not char.isspace():
             prefix.append(char)
-            if len(prefix) == len("ouro_app(ouro_err(5)") + 1:
+            if len(prefix) == _CTOR_FIELD_PREFIX_LIMIT:
                 break
     return "".join(prefix)
 
@@ -2130,6 +2114,17 @@ def _ctor_span_checks() -> list[tuple[str, bool]]:
     ]
     checks = [(name, strip_ctor_type_fields(src, flag) == (expected, count))
               for name, src, flag, expected, count in cases]
+    type_app = "ouro_app(ouro_err(5)"
+    prefix_source = "x" + type_app + "\udcff" + "tail"
+    spaced_prefix_source = "x" + "\u2003".join(type_app) + "\udcff" + "tail"
+    checks.extend((
+        ("constructor prefix stops at the field boundary",
+         _compact_field_prefix(prefix_source, 1, 1 + len(type_app)) == type_app),
+        ("constructor prefix retains one extra character",
+         _compact_field_prefix(prefix_source, 1, len(prefix_source)) == type_app + "\udcff"),
+        ("constructor prefix compacts Unicode whitespace to the same limit",
+         _compact_field_prefix(spaced_prefix_source, 1, len(spaced_prefix_source)) == type_app + "\udcff"),
+    ))
     clean = "ouro_nat(7)"
     levels = 96
     for _ in range(levels):

@@ -3,10 +3,11 @@
 
 import "ast.ouro",
   "pipeline_abi.ouro",
-  "pipeline_support.ouro",
+  "lexer_intern.ouro",
   "import_resolve.ouro",
   "module_names.ouro",
   "lexer.ouro",
+  "path.ouro",
   "source_text.ouro",
   "../std/natx.ouro",
   "../std/data.ouro";
@@ -37,7 +38,7 @@ inductive ModuleExports : Type :=
   | MkModuleExports : Nat -> List (Pair Nat Nat) -> ModuleExports;
 
 def module_path_id : InternState -> List Nat -> Maybe Nat :=
-  pipeline_literal_id;
+  lexer_intern_literal_id;
 
 def module_alias_bindings (st : InternState) (base : List Nat)
     (bindings : List (Pair (List Nat) (List Nat)))
@@ -62,6 +63,43 @@ def module_alias_bindings (st : InternState) (base : List Nat)
             end
         end
     end) bindings;
+
+def module_find_alias_target (alias : List Nat)
+    : List (Pair (List Nat) Nat) -> Maybe Nat :=
+  fix go (bindings : List (Pair (List Nat) Nat)) : Maybe Nat :=
+    match bindings with
+    | Nil => Nothing Nat
+    | Cons item rest =>
+        match item with
+        | MkPair name target =>
+            match source_bytes_equal name alias with
+            | True => Just Nat target
+            | False => go rest
+            end
+        end
+    end;
+
+def module_split_alias_marker (name : List Nat)
+    : Maybe (Pair (List Nat) (List Nat)) :=
+  (fix go (bytes : List Nat) (prefix : List Nat)
+      : Maybe (Pair (List Nat) (List Nat)) :=
+    match bytes with
+    | Nil => Nothing (Pair(List Nat, List Nat))
+    | Cons c rest =>
+        match eqNat c 64 with
+        | True =>
+            match prefix with
+            | Nil => Nothing (Pair(List Nat, List Nat))
+            | Cons _ _ =>
+                match rest with
+                | Nil => Nothing (Pair(List Nat, List Nat))
+                | Cons _ _ => Just (Pair(List Nat, List Nat))
+                    (MkPair(List Nat, List Nat, reverse Nat prefix, rest))
+                end
+            end
+        | False => go rest (Cons Nat c prefix)
+        end
+    end) name (Nil Nat);
 
 def module_selector_equal (left : ImportSelector)
     (right : ImportSelector) : Bool :=
@@ -578,7 +616,7 @@ def module_legacy_special_collision (st : InternState)
                 end
             end
         end)
-        ([name_IO, name_io_bind, name_pure] : List (List Nat))
+        ([lexer_legacy_io_name, lexer_legacy_io_bind_name, lexer_legacy_pure_name] : List (List Nat))
   end;
 
 def module_has_imp_scopes : List ImpRule -> Bool :=
@@ -643,18 +681,19 @@ def module_has_reached_aliases (reached : List Nat)
 -- Every supplied source unit must have one canonical owner. Otherwise
 -- findUnit's first-match behavior could silently select one of two bodies.
 def module_duplicate_units (units : List SrcUnit) : Maybe Nat :=
-  (fix go (remaining : List SrcUnit) (seen : List Nat) : Maybe Nat :=
+  (fix go (remaining : List SrcUnit) (seen : SourceNameIndex) : Maybe Nat :=
     match remaining with
     | Nil => Nothing Nat
     | Cons unit rest =>
         match unit with
         | MkSrcUnit path _ =>
-            match memNat path seen with
-            | True => Just Nat path
-            | False => go rest (Cons Nat path seen)
+            let key : List Nat := [path] in
+            match source_name_index_lookup key seen with
+            | Just _ => Just Nat path
+            | Nothing => go rest (source_name_index_insert key Z seen)
             end
         end
-    end) units (Nil Nat);
+    end) units SourceNameIndexEmpty;
 
 def module_ordinal (owner : Nat) : List Nat -> Maybe Nat :=
   fix go (paths : List Nat) : Maybe Nat :=
@@ -925,7 +964,7 @@ def module_member_bytes (st : InternState) (owner : Nat)
         match item with
         | MkModuleMember path name symbol _ =>
             match andb(eqNat path owner,
-                source_bytes_equal (name_of_id st name) spelling) with
+                source_bytes_equal (lexer_intern_name_bytes st name) spelling) with
             | True => Just Nat symbol
             | False => go rest
             end
@@ -941,7 +980,7 @@ def module_public_member_bytes (st : InternState) (owner : Nat)
       | MkModuleMember path name symbol public =>
           match andb(public,
               andb(eqNat path owner,
-                source_bytes_equal (name_of_id st name) spelling)) with
+                source_bytes_equal (lexer_intern_name_bytes st name) spelling)) with
           | True => Just Nat symbol
           | False => go rest
           end
@@ -1081,6 +1120,25 @@ def module_rules_for (owner : Nat)
           end
       end
     end;
+
+def module_qualified_decision (all_aliases : List ModuleAliasUnit)
+    (st : InternState) (owner : Nat) (parts : Pair (List Nat) (List Nat))
+    (members : List ModuleMember) : ModuleDecision :=
+  match parts with
+  | MkPair alias member =>
+      match module_find_alias_target alias (module_aliases_for owner all_aliases) with
+      | Nothing => ModuleAbsent
+      | Just target =>
+          match module_edge_allows target member
+              (module_rules_for owner all_aliases) with
+          | False => ModuleAbsent
+          | True => match module_public_member_bytes st target member members with
+            | Nothing => ModuleAbsent
+            | Just symbol => ModuleFound symbol
+            end
+          end
+      end
+  end;
 
 def module_selected_for (target : Nat)
     : List ModuleRule -> Maybe (List ImportSelector) :=

@@ -1,0 +1,122 @@
+import "workflow_parse.ouro",
+  "../../std/collections.ouro",
+  "../../std/listx.ouro",
+  "../../std/pathx.ouro",
+  "../../std/stringx.ouro",
+  "../../std/text.ouro";
+
+
+def workflow_async_key (key : String) : Bool :=
+    elem String str_eq key ["parallel", "background", "wait", "wait-all", "cancel"];
+
+
+def workflow_synchronous_steps (entries : List WorkflowEntry) (steps : String) : Bool :=
+    notb (any WorkflowEntry (fun (entry : WorkflowEntry) =>
+      let key : String := workflow_entry_key entry in
+      if andb (str_eq key "background") (str_eq (workflow_entry_value entry) "false") then False else
+      if workflow_async_key key then workflow_step_field steps key entry else False) entries);
+
+
+def workflow_step_keys (entries : List WorkflowEntry) (step : String) : List String :=
+    filter_map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+      if andb (workflow_entry_is_field entry) (str_eq (path_dirname (workflow_entry_path entry)) step)
+      then Just String (workflow_entry_key entry) else Nothing String) entries;
+
+
+def workflow_async_executable (entries : List WorkflowEntry) (step : String) : Bool :=
+    let keys : List String := workflow_step_keys entries step in
+    let run : Bool := elem String str_eq "run" keys in
+    let uses : Bool := elem String str_eq "uses" keys in
+    let shared : List String := ["name", "id", "if", "continue-on-error", "timeout-minutes", "background", "env"] in
+    let allowed : List String := append String shared
+      (if run then ["run", "shell", "working-directory"] else ["uses", "with"]) in
+    let field : String := workflow_child_path step (if run then "run" else "uses") in
+    let executable : Bool := match workflow_field_value_at entries field with
+      | Nothing => False
+      | Just value => if workflow_block_scalar value then andb run (notb (nullb String (workflow_run_lines entries field)))
+                      else notb (str_null (workflow_scalar_unquote value))
+      end in
+    andb executable (andb (if run then notb uses else uses)
+      (all String (fun (key : String) => elem String str_eq key allowed) keys));
+
+
+def workflow_parallel_allowed (entries : List WorkflowEntry) (entry : WorkflowEntry) : Bool :=
+    let group : String := workflow_entry_path entry in
+    let step : String := path_dirname group in
+    let children : List String := workflow_step_paths entries group in
+    let child_prefix : String := str_concat group "/[" in
+    let under : String := str_concat group "/" in
+    let member : WorkflowEntry -> Bool := fun (child : WorkflowEntry) =>
+      let location : String := workflow_entry_path child in
+      if str_eq location group then workflow_entry_is_field child
+      else if str_starts location under then str_starts location child_prefix else True in
+    andb (str_null (workflow_entry_value entry))
+      (andb (list_eq String str_eq (workflow_step_keys entries step) ["parallel"])
+        (andb (notb (nullb String children))
+          (andb (all WorkflowEntry member entries) (all String (workflow_async_executable entries) children))));
+
+
+def workflow_wait_targets (entries : List WorkflowEntry) (entry : WorkflowEntry) : List String :=
+    let value : String := workflow_entry_value entry in
+    if str_null value then
+      filter_map WorkflowEntry String (fun (child : WorkflowEntry) =>
+        match child with
+        | WorkflowSequenceItem parent target =>
+            if str_eq parent (workflow_entry_path entry) then Just String (workflow_scalar_unquote target) else Nothing String
+        | WorkflowField _ _ _ => Nothing String
+        | WorkflowBody _ _ => Nothing String
+        end) entries
+    else if andb (str_starts value "[") (str_ends value "]") then
+      map String String workflow_scalar_unquote (str_split (str_slice value 1 (sub (str_len value) 2)) ch_comma)
+    else [workflow_scalar_unquote value];
+
+
+def workflow_wait_allowed (entries : List WorkflowEntry) (steps : String) (entry : WorkflowEntry) : Bool :=
+    let step : String := path_dirname (workflow_entry_path entry) in
+    let key : String := workflow_entry_key entry in
+    let allowed : List String := [key, "name", "id", "continue-on-error"] in
+    let fields : Bool := all String (fun (name : String) => elem String str_eq name allowed) (workflow_step_keys entries step) in
+    let location : String := workflow_entry_path entry in
+    let scalar_or_targets : WorkflowEntry -> Bool := fun (child : WorkflowEntry) =>
+      let child_path : String := workflow_entry_path child in
+      if str_eq location child_path then
+        match child with
+        | WorkflowField _ _ _ => True
+        | WorkflowSequenceItem _ _ => str_eq key "wait"
+        | WorkflowBody _ _ => False
+        end
+      else notb (str_starts child_path (str_concat location "/")) in
+    if notb (andb fields (all WorkflowEntry scalar_or_targets entries)) then False else
+    if str_eq key "wait-all" then str_null (workflow_entry_value entry) else
+    let earlier : List String := take_while String (fun (candidate : String) => notb (str_eq candidate step))
+      (workflow_step_paths entries steps) in
+    let started : String -> Bool := fun (id : String) =>
+      andb (workflow_key_valid id) (any String (fun (candidate : String) =>
+        andb (workflow_field_equals entries (workflow_child_path candidate "id") id)
+          (workflow_field_equals entries (workflow_child_path candidate "background") "true")) earlier) in
+    let targets : List String := workflow_wait_targets entries entry in
+    andb (if str_eq key "cancel" then workflow_key_valid (workflow_scalar_unquote (workflow_entry_value entry))
+          else notb (nullb String targets))
+      (all String started targets);
+
+
+def workflow_async_entry_issues (path : String) (entries : List WorkflowEntry) (entry : WorkflowEntry)
+    (issues : List GateIssue) : List GateIssue :=
+    let key : String := workflow_entry_key entry in
+    if notb (workflow_async_key key) then issues else
+    let step : String := path_dirname (workflow_entry_path entry) in
+    let steps : String := path_dirname step in
+    if notb (workflow_step_field steps key entry) then issues else
+    if str_eq steps "runs/steps" then workflow_issue_add "asynchronous steps are not allowed inside composite actions" path issues else
+    let direct : Bool := andb (str_eq (path_basename steps) "steps") (str_eq (path_dirname (path_dirname steps)) "jobs") in
+    let nested : Bool := andb (str_starts steps "jobs/") (str_ends steps "/parallel") in
+    if notb (orb direct nested) then issues else
+    if str_eq key "background" then
+      if andb (elem String str_eq (workflow_entry_value entry) ["true", "false"]) (workflow_async_executable entries step)
+      then issues else workflow_issue_add "background requires a boolean on a run or uses step" path issues
+    else if nested then workflow_issue_add "parallel groups must contain ordinary run or uses steps" path issues
+    else if str_eq key "parallel" then
+      if workflow_parallel_allowed entries entry then issues else
+        workflow_issue_add "parallel must be the sole field of a step with a block sequence of run or uses steps" path issues
+    else if workflow_wait_allowed entries steps entry then issues else
+      workflow_issue_add "wait or cancel must unconditionally join the named earlier background steps" path issues;

@@ -1,5 +1,7 @@
 -- C emission targets the runtime ABI, not just text; JsIR tags must match extract.ouro and ouro_rt.h.
 -- Binders become top-level C functions because closures are represented by explicit environment cells.
+-- The bootstrap bridge binds prelude operations by their plain names. A
+-- private top-level declaration scopes every imported name in this backend.
 
 -- @entry print_c_module
 -- @entry print_c_module_named
@@ -243,31 +245,36 @@ def index_of : List Nat -> Nat -> Nat :=
         end
     end;
 
--- Saturated constructor application folds back into one JCtor, the only
--- shape C can build directly.
+-- C emits constructor applications from JCtor. Check the head first to avoid
+-- allocating argument lists for ordinary calls.
 def reshape_ctor_app (j : JsIR) : Maybe JsIR :=
-    match extract_collect_apps(j, Nil JsIR) with
-    | MkPair base spine =>
-        match base with
+    (fix find_ctor (head : JsIR) : Maybe JsIR :=
+        match head with
+        | JApp f _ => find_ctor f
         | JCtor ind tag cargs =>
-            Just(JsIR, JCtor ind tag (append JsIR cargs spine))
+            match extract_collect_apps(j, Nil JsIR) with
+            | MkPair _ spine =>
+                Just(JsIR, JCtor ind tag (append JsIR cargs spine))
+            end
         | JVar _ => Nothing JsIR
         | JGlob _ => Nothing JsIR
         | JLam _ _ => Nothing JsIR
-        | JApp _ _ => Nothing JsIR
         | JSwitch _ _ _ => Nothing JsIR
         | JFix _ _ _ => Nothing JsIR
         | JLet _ _ _ => Nothing JsIR
         | JErr _ => Nothing JsIR
         | JStr _ => Nothing JsIR
         | JStrBytes _ => Nothing JsIR
-        end
-    end;
+        end) j;
 
 -- Both emission walks prepend the same index to the encoded parent path.
 -- The '_' preserves index boundaries without re-encoding the parent path.
 def prepend_c_path (index : Nat) (parent : List Nat) : List Nat :=
-    append Nat (showNat index) (Cons Nat 95 parent);
+    let tail : List Nat := Cons Nat 95 parent in
+    match index with
+    | Z => Cons Nat 48 tail
+    | S _ => showNat_go index index tail
+    end;
 
 def emit_fn (path : List Nat) (body : List Nat) : List Nat :=
     append Nat c_f_open
@@ -338,8 +345,8 @@ def c_escape_bytes : List Nat -> List Nat :=
     | Cons byte rest => append(Nat, c_escape_octet byte, escape rest)
     end;
 
-def emit_work : Nat -> EMode -> List Nat :=
-  fix emit_work (fuel : Nat) (m : EMode) : List Nat :=
+def emit_work (budget : Nat) (mode : EMode) : List Nat :=
+  (fix emit (fuel : Nat) (m : EMode) (ordinary_head : Bool) : List Nat :=
     match fuel with
     | Z => c_fuel
     | S fuel' =>
@@ -354,8 +361,12 @@ def emit_work : Nat -> EMode -> List Nat :=
             | JStr n =>
                 append Nat c_g_call (append Nat (showNat n) c_call_end)
             | JStrBytes bytes =>
-                append Nat ([111, 117, 114, 111, 95, 115, 116, 114, 40, 34] : List Nat)
-                  (c_escape_bytes bytes)
+                let prefix : List Nat :=
+                  match memNat 0 bytes with
+                  | True => [79, 85, 82, 79, 95, 83, 84, 82, 95, 76, 73, 84, 69, 82, 65, 76, 40, 34]
+                  | False => [111, 117, 114, 111, 95, 115, 116, 114, 40, 34]
+                  end in
+                append Nat prefix (c_escape_bytes bytes)
             | JErr code =>
                 append Nat c_err (append Nat (showNat code) c_rparen)
             | JLam _n _body => emit_clos path
@@ -364,7 +375,7 @@ def emit_work : Nat -> EMode -> List Nat :=
                   (append Nat (emit_clos path)
                     (append Nat c_comma
                       (append Nat
-                        (emit_work(fuel', EIr stack (prepend_c_path Z path) val))
+                        (emit fuel' (EIr stack (prepend_c_path Z path) val) False)
                         c_rparen)))
             | JFix _fid _params _body => emit_fix path
             | JCtor _ind tag args =>
@@ -379,21 +390,21 @@ def emit_work : Nat -> EMode -> List Nat :=
                             (append Nat c_comma
                               (append Nat c_arr
                                 (append Nat
-                                  (emit_work fuel'
-                                    (EArgs stack path Z (Cons JsIR a0 as0)))
+                                  (emit fuel' (EArgs stack path Z (Cons JsIR a0 as0)) False)
                                   c_arr_end))))))
                 end
             | JApp f a =>
-                match reshape_ctor_app (JApp f a) with
-                | Just k => emit_work(fuel', EIr stack path k)
+                -- Callee prefixes share the outer head. Arguments start a new spine.
+                let constructor : Maybe JsIR := if ordinary_head then Nothing JsIR else reshape_ctor_app j in
+                match constructor with
+                | Just k => emit fuel' (EIr stack path k) False
                 | Nothing =>
                     append Nat c_app
                       (append Nat
-                        (emit_work(fuel', EIr stack (prepend_c_path Z path) f))
+                        (emit fuel' (EIr stack (prepend_c_path Z path) f) True)
                         (append Nat c_comma
                           (append Nat
-                            (emit_work fuel'
-                              (EIr stack (prepend_c_path (S Z) path) a))
+                            (emit fuel' (EIr stack (prepend_c_path (S Z) path) a) False)
                             c_rparen)))
                 end
             | JSwitch scrut _ars bs =>
@@ -401,20 +412,20 @@ def emit_work : Nat -> EMode -> List Nat :=
                 | Nil =>
                     append Nat c_case
                       (append Nat
-                        (emit_work(fuel', EIr stack (prepend_c_path Z path) scrut))
+                        (emit fuel' (EIr stack (prepend_c_path Z path) scrut) False)
                         c_zero_args)
                 | Cons b0 bs0 =>
                     append Nat c_case
                       (append Nat
-                        (emit_work(fuel', EIr stack (prepend_c_path Z path) scrut))
+                        (emit fuel' (EIr stack (prepend_c_path Z path) scrut) False)
                         (append Nat c_comma
                           (append Nat (showNat (length(JsIR, Cons JsIR b0 bs0)))
                             (append Nat c_comma
                               (append Nat c_arr
                                 (append Nat
-                                  (emit_work fuel'
+                                  (emit fuel'
                                     (EBranches stack path (S Z)
-                                      (Cons JsIR b0 bs0)))
+                                      (Cons JsIR b0 bs0)) False)
                                   c_arr_end))))))
                 end
             end
@@ -423,13 +434,12 @@ def emit_work : Nat -> EMode -> List Nat :=
             | Nil => Nil Nat
             | Cons x xs' =>
                 match xs' with
-                | Nil => emit_work(fuel', EIr stack (prepend_c_path i path) x)
+                | Nil => emit fuel' (EIr stack (prepend_c_path i path) x) False
                 | Cons y ys =>
                     append Nat
-                      (emit_work(fuel', EIr stack (prepend_c_path i path) x))
+                      (emit fuel' (EIr stack (prepend_c_path i path) x) False)
                       (append Nat c_comma
-                        (emit_work fuel'
-                          (EArgs(stack, path, S i, Cons JsIR y ys))))
+                        (emit fuel' (EArgs stack path (S i) (Cons JsIR y ys)) False))
                 end
             end
         | EBranches stack path i xs =>
@@ -439,27 +449,25 @@ def emit_work : Nat -> EMode -> List Nat :=
                 match xs' with
                 | Nil =>
                     match is_lam x with
-                    | True => emit_work(fuel', EIr stack (prepend_c_path i path) x)
+                    | True => emit fuel' (EIr stack (prepend_c_path i path) x) False
                     | False => emit_thunk (prepend_c_path i path)
                     end
                 | Cons y ys =>
                     match is_lam x with
                     | True =>
                         append Nat
-                          (emit_work(fuel', EIr stack (prepend_c_path i path) x))
+                          (emit fuel' (EIr stack (prepend_c_path i path) x) False)
                           (append Nat c_comma
-                            (emit_work fuel'
-                              (EBranches(stack, path, S i, Cons JsIR y ys))))
+                            (emit fuel' (EBranches stack path (S i) (Cons JsIR y ys)) False))
                     | False =>
                         append Nat (emit_thunk (prepend_c_path i path))
                           (append Nat c_comma
-                            (emit_work fuel'
-                              (EBranches(stack, path, S i, Cons JsIR y ys))))
+                            (emit fuel' (EBranches stack path (S i) (Cons JsIR y ys)) False))
                     end
                 end
             end
         end
-    end;
+    end) budget mode False;
 
 def big_fuel : Nat := mul(mul(mul ten ten, mul ten ten), mul ten ten);
 
@@ -480,8 +488,8 @@ inductive DMode : Type :=
   | DList : List Nat -> List Nat -> Nat -> List JsIR -> DMode
   | DBranches : List Nat -> List Nat -> Nat -> List JsIR -> DMode;
 
-def emit_defs_work : Nat -> DMode -> List Nat :=
-  fix emit_defs_work (fuel : Nat) (m : DMode) : List Nat :=
+def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
+  (fix emit (fuel : Nat) (m : DMode) (ordinary_head : Bool) : List Nat :=
     match fuel with
     | Z => c_fuel
     | S fuel' =>
@@ -496,42 +504,41 @@ def emit_defs_work : Nat -> DMode -> List Nat :=
             | JLam n body =>
                 let inner : List Nat := Cons Nat n stack in
                 let bpath : List Nat := prepend_c_path Z path in
-                append Nat (emit_defs_work(fuel', DIr inner bpath body))
+                append Nat (emit fuel' (DIr inner bpath body) False)
                   (emit_fn(path, emit_work(big_fuel, EIr inner bpath body)))
             | JLet n val body =>
                 let inner : List Nat := Cons Nat n stack in
                 let bpath : List Nat := prepend_c_path (S Z) path in
                 append Nat
-                  (emit_defs_work(fuel', DIr stack (prepend_c_path Z path) val))
-                  (append Nat (emit_defs_work(fuel', DIr inner bpath body))
+                  (emit fuel' (DIr stack (prepend_c_path Z path) val) False)
+                  (append Nat (emit fuel' (DIr inner bpath body) False)
                     (emit_fn path
                       (emit_work(big_fuel, EIr inner bpath body))))
             | JApp f a =>
-                match reshape_ctor_app (JApp f a) with
-                | Just k => emit_defs_work(fuel', DIr stack path k)
+                let constructor : Maybe JsIR := if ordinary_head then Nothing JsIR else reshape_ctor_app j in
+                match constructor with
+                | Just k => emit fuel' (DIr stack path k) False
                 | Nothing =>
                     append Nat
-                      (emit_defs_work(fuel', DIr stack (prepend_c_path Z path) f))
-                      (emit_defs_work fuel'
-                        (DIr stack (prepend_c_path (S Z) path) a))
+                      (emit fuel' (DIr stack (prepend_c_path Z path) f) True)
+                      (emit fuel' (DIr stack (prepend_c_path (S Z) path) a) False)
                 end
             | JCtor _ind _tag args =>
-                emit_defs_work(fuel', DList stack path Z args)
+                emit fuel' (DList stack path Z args) False
             | JSwitch scrut _ars bs =>
                 append Nat
-                  (emit_defs_work(fuel', DIr stack (prepend_c_path Z path) scrut))
-                  (emit_defs_work(fuel', DBranches stack path (S Z) bs))
+                  (emit fuel' (DIr stack (prepend_c_path Z path) scrut) False)
+                  (emit fuel' (DBranches stack path (S Z) bs) False)
             | JFix fid params body =>
-                emit_defs_work fuel'
-                  (DIr(Cons Nat fid stack, path, lams_of_params params body))
+                emit fuel' (DIr (Cons Nat fid stack) path (lams_of_params params body)) False
             end
         | DList stack path i xs =>
             match xs with
             | Nil => Nil Nat
             | Cons x xs' =>
                 append Nat
-                  (emit_defs_work(fuel', DIr stack (prepend_c_path i path) x))
-                  (emit_defs_work(fuel', DList stack path (S i) xs'))
+                  (emit fuel' (DIr stack (prepend_c_path i path) x) False)
+                  (emit fuel' (DList stack path (S i) xs') False)
             end
         | DBranches stack path i xs =>
             match xs with
@@ -540,20 +547,19 @@ def emit_defs_work : Nat -> DMode -> List Nat :=
                 match is_lam x with
                 | True =>
                     append Nat
-                      (emit_defs_work(fuel', DIr stack (prepend_c_path i path) x))
-                      (emit_defs_work(fuel', DBranches stack path (S i) xs'))
+                      (emit fuel' (DIr stack (prepend_c_path i path) x) False)
+                      (emit fuel' (DBranches stack path (S i) xs') False)
                 | False =>
                     append Nat
-                      (emit_defs_work(fuel', DIr stack (prepend_c_path i path) x))
+                      (emit fuel' (DIr stack (prepend_c_path i path) x) False)
                       (append Nat
                         (emit_tfn (prepend_c_path i path)
                           (emit_work(big_fuel, EIr stack (prepend_c_path i path) x)))
-                        (emit_defs_work fuel'
-                          (DBranches stack path (S i) xs')))
+                        (emit fuel' (DBranches stack path (S i) xs') False))
                 end
             end
         end
-    end;
+    end) budget mode False;
 
 def emit_fwd (id : Nat) : List Nat :=
     append Nat c_fwd_g (append Nat (showNat id) c_fwd_end);
@@ -613,29 +619,48 @@ def lookup_name : List (Pair Nat (List Nat)) -> Nat -> List Nat :=
         end
     end;
 
--- Missing/empty name → cN dialect.
 def export_name (names : List (Pair Nat (List Nat))) (n : Nat) : List Nat :=
     match lookup_name names n with
     | Nil => append(Nat, s1 99, showNat n)
     | Cons c cs => Cons Nat c cs
     end;
 
-def emit_export_names (names : List (Pair Nat (List Nat)))
-    : List (Pair Nat JsIR) -> Nat -> List Nat :=
-  fix emit_export_names (pieces : List (Pair Nat JsIR)) (i : Nat) : List Nat :=
+def emit_export_names (names : List (Pair Nat (List Nat))) (rows : List (Pair Nat JsIR))
+    (start : Nat) : List Nat :=
+  -- Keep the first match for duplicates by falling back to the full table.
+  let descending_tail (id : Nat) (rest : List (Pair Nat (List Nat))) : List (Pair Nat (List Nat)) :=
+    match rest with
+    | Nil => rest
+    | Cons entry _ => match entry with | MkPair next _ =>
+        match compiler_lt_nat next id with
+        | True => rest
+        | False => Nil (Pair Nat (List Nat))
+        end end
+    end in
+  (fix emit (pieces : List (Pair Nat JsIR)) (i : Nat) (pending : List (Pair Nat (List Nat))) : List Nat :=
     match pieces with
     | Nil => Nil Nat
     | Cons p ps =>
         match p with
         | MkPair id _ir =>
-            append Nat c_case_kw
-              (append Nat (showNat i)
-                (append Nat c_ret_str
-                  (append Nat (export_name names id)
-                    (append Nat c_str_end
-                      (emit_export_names(ps, S i))))))
+            let row (name : List Nat) (tail : List (Pair Nat (List Nat))) : List Nat :=
+              append Nat c_case_kw (append Nat (showNat i) (append Nat c_ret_str
+                (append Nat name (append Nat c_str_end (emit ps (S i) tail))))) in
+            match pending with
+            | Nil => row (export_name names id) pending
+            | Cons entry rest => match entry with | MkPair key codes =>
+                match eqNat id key with
+                | True =>
+                    let name : List Nat := match codes with
+                      | Nil => export_name (Nil (Pair Nat (List Nat))) id
+                      | Cons _ _ => codes
+                      end in
+                    row name (descending_tail id rest)
+                | False => row (export_name names id) (Nil (Pair Nat (List Nat)))
+                end end
+            end
         end
-    end;
+    end) rows start names;
 
 def emit_export_vals : List (Pair Nat JsIR) -> Nat -> List Nat :=
   fix emit_export_vals (pieces : List (Pair Nat JsIR)) (i : Nat) : List Nat :=

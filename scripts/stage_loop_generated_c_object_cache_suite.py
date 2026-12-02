@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import shutil
 import stat
@@ -401,6 +402,22 @@ def test_stage_artifact_comparison(tmp: Path) -> None:
             raise AssertionError("right open error hid a left read error")
 
 
+def test_stage_status_publication(tmp: Path) -> None:
+    import stage_loop as mod
+
+    cfg = SimpleNamespace(result=tmp / "result.json", status_pub=tmp / "public/status.json")
+    report = {"stages": [1, 2], "pass": True, "label": "fixture \u03bb"}
+    expected = (json.dumps(report, indent=2, sort_keys=True) + "\n").replace("\n", os.linesep).encode("utf-8")
+    with (
+        patch.object(json, "dumps", wraps=json.dumps) as serialize,
+        patch.object(os, "replace", wraps=os.replace) as replace,
+    ):
+        mod.write_status(cfg, report)
+    serialize.assert_called_once()
+    assert [call.args[1] for call in replace.call_args_list] == [cfg.result, cfg.status_pub]
+    assert cfg.result.read_bytes() == cfg.status_pub.read_bytes() == expected
+
+
 def test_stage_stamp_artifacts(tmp: Path) -> None:
     import stage_loop as mod
 
@@ -466,6 +483,7 @@ def main() -> int:
         test_stage_configuration_selects_c_compiler_once(tmp)
         test_stage_c_identity_resolves_each_command_once(tmp)
         test_stage_artifact_comparison(tmp / "comparison")
+        test_stage_status_publication(tmp / "status")
         test_stage_stamp_artifacts(tmp / "stamp")
         test_generated_c_object_cache(tmp)
         test_promote_normalizes_generated_c_to_lf(tmp)

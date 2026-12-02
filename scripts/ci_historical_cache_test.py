@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import bootstrap_historical as historical
 import ci_historical_cache as cache
 
 
@@ -81,6 +82,27 @@ class HistoricalCacheTest(unittest.TestCase):
         self.assertNotIn(self.name, reads[0])
         self.archive.unlink()
         self.assertEqual(self.invoke("verify"), ("verified_sha256=\n", []))
+
+    def test_restore_treats_unavailable_archive_metadata_as_a_miss(self):
+        work = self.archive.parents[2] / "work"
+        work.mkdir()
+        for digest in (None, self.digest):
+            with self.subTest(digest=digest), patch.object(Path, "is_symlink", side_effect=PermissionError("archive metadata denied")):
+                self.assertIsNone(historical.restore(self.archive, work, {}, None, expected_sha256=digest))
+        self.assertFalse((work / "out").exists())
+
+    def test_restore_preserves_existing_or_inaccessible_work_output(self):
+        work = self.archive.parents[2] / "work"
+        work.mkdir()
+        with patch.object(Path, "exists", side_effect=PermissionError("work output metadata denied")), \
+             self.assertRaisesRegex(PermissionError, "work output metadata denied"):
+            historical.restore(self.archive, work, {}, None)
+
+        out = work / "out"
+        out.write_bytes(b"existing output")
+        with patch.object(Path, "open", side_effect=AssertionError("archive opened over existing output")):
+            self.assertIsNone(historical.restore(self.archive, work, {}, None))
+        self.assertEqual(out.read_bytes(), b"existing output")
 
     def test_untrusted_candidate_cannot_hide_a_valid_same_name_within_the_lookup_budget(self):
         bad = deepcopy(self.artifact)

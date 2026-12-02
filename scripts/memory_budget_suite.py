@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import shlex
 import subprocess
@@ -14,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from local_scheduler import MEMORY_ENV
+from memory_watch import REPORT_KIND as WATCH_REPORT_KIND
 from ourosmith.host import build_memory_mib
 from ourosmith.limits import run_limited
 from repo_support import bind_relative_path, read_json_value, write_json_atomic
@@ -358,6 +358,9 @@ def run_case(case: Case, *, out: Path, budgets: dict[str, Any], sample_interval:
     json_path = out / f"{stem}.json"
     md_path = out / f"{stem}.md"
     log_path = out / f"{stem}.log"
+    # A watcher can exit before replacing reports from a previous run.
+    json_path.unlink(missing_ok=True)
+    md_path.unlink(missing_ok=True)
     env = os.environ.copy()
     env.setdefault("OURO_ROOT", str(ROOT))
     env.setdefault("PYTHON", sys.executable)
@@ -389,18 +392,29 @@ def run_case(case: Case, *, out: Path, budgets: dict[str, Any], sample_interval:
     with log_path.open("w", encoding="utf-8") as log:
         proc = subprocess.run(watch_cmd, cwd=ROOT, env=env, text=True, stdout=log, stderr=subprocess.STDOUT)
     elapsed = round(time.perf_counter() - started, 6)
-    report: dict[str, Any] | None = None
-    if json_path.exists():
-        try:
-            loaded = json.loads(json_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            loaded = None
-        if isinstance(loaded, dict):
-            report = loaded
-    report_available = report is not None
-    if report is None:
+    report, report_error = read_json_value(json_path)
+    measurement = report.get("measurement") if isinstance(report, dict) else None
+    if report_error is not None:
+        report_error = f"cannot read memory_watch report {rel(json_path)}: {report_error}"
+    elif not isinstance(report, dict):
+        report_error = f"memory_watch report {rel(json_path)} is not a JSON object"
+    elif (
+        report.get("kind") != WATCH_REPORT_KIND
+        or report.get("label") != case.label
+        or report.get("command") != case.cmd
+        or report.get("budget_kb") != budget
+        or type(report.get("returncode")) is not int
+        or type(report.get("peak_rss_kb")) is not int
+        or report["peak_rss_kb"] < 0
+        or type(report.get("elapsed_s")) not in (int, float)
+        or not 0 <= report["elapsed_s"] < float("inf")
+        or not isinstance(measurement, dict)
+        or type(measurement.get("terminated_for_budget")) is not bool
+    ):
+        report_error = f"memory_watch report {rel(json_path)} has invalid fields"
+    if report_error is not None:
         report = {
-            "kind": "ouro.memory-watch-report.v1",
+            "kind": WATCH_REPORT_KIND,
             "label": case.label,
             "command": case.cmd,
             "returncode": proc.returncode,
@@ -408,23 +422,17 @@ def run_case(case: Case, *, out: Path, budgets: dict[str, Any], sample_interval:
             "peak_rss_kb": 0,
             "budget_kb": budget,
             "budget_status": "fail",
-            "measurement": {"note": "memory_watch did not produce JSON"},
+            "measurement": {"note": report_error},
         }
     try:
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         log_text = ""
     output_ok = case.required_output is None or case.required_output in log_text
-    measurement = report.get("measurement")
-    terminated_for_budget = (
-        bool(measurement.get("terminated_for_budget"))
-        if isinstance(measurement, dict)
-        else False
-    )
     memory_budget_met = (
-        report_available
-        and int(report.get("peak_rss_kb", budget + 1)) <= budget
-        and not terminated_for_budget
+        report_error is None
+        and report["peak_rss_kb"] <= budget
+        and not report["measurement"]["terminated_for_budget"]
     )
     status = (
         "pass"
@@ -452,6 +460,8 @@ def run_case(case: Case, *, out: Path, budgets: dict[str, Any], sample_interval:
         f"peak_rss_kb={report.get('peak_rss_kb')} budget_kb={budget} elapsed_s={report.get('elapsed_s')} log={rel(log_path)}"
     )
     if status == "fail":
+        if report_error is not None:
+            print(report_error)
         try:
             tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
         except OSError:

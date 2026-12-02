@@ -181,12 +181,12 @@ def harvest_public_symbols (src : String) : Pair (List String) (List String) :=
     | Cons line rest =>
         let (MkPair next entry) := public_declaration_line (line_codes line) pending in
         let (MkPair hidden body) := entry in
-        let next_names : List String := match hidden with
-          | True => names | False => harvest_kw_line body names end in
         let begins_ind : Bool := starts_n kw_ind body in
+        let ctor_hidden : Bool := match begins_ind with
+          | True => hidden | False => andb in_ind hidden_ind end in
+        let next_names : List String := match orb hidden ctor_hidden with
+          | True => names | False => harvest_kw_line body names end in
         if orb in_ind begins_ind then
-          let ctor_hidden : Bool := match begins_ind with
-            | True => hidden | False => hidden_ind end in
           go rest next (notb (has_semi body)) ctor_hidden next_names
             (match ctor_hidden with
              | True => ctors | False => harvest_bars body ctors end)
@@ -261,29 +261,29 @@ def last_slash (cs : List Nat) : Maybe Nat :=
     end) cs Z (Nothing Nat);
 
 def dirname (p : String) : String :=
-    let codes : List Nat := ncodes p in
-    match last_slash codes with
+    match last_slash (ncodes p) with
     | Nothing => "."
     | Just i =>
         match i with
         | Z => "/"
-        | S _ => nstr (take Nat i codes)
+        | S _ => prim_string_slice p Z i
+        end
+    end;
+
+def lint_import_is_relative (spell : String) : Bool :=
+    match ncodes spell with
+    | Nil => False
+    | Cons first rest =>
+        if orb(eqNat first ch_slash, eqNat first ch_bs) then False
+        else match rest with
+        | Cons second _ => notb (eqNat second ch_colon)
+        | Nil => True
         end
     end;
 
 def resolve_import (from_file : String) (spell : String) : String :=
-    match ncodes spell with
-    | Cons c rest =>
-        match orb (orb(eqNat c ch_slash, eqNat c ch_bs))
-          (match rest with
-           | Cons d _ => eqNat d ch_colon
-           | Nil => False
-           end) with
-        | True => spell
-        | False => concat(dirname from_file, concat "/" spell)
-        end
-    | Nil => spell
-    end;
+    if lint_import_is_relative spell then concat(dirname from_file, concat "/" spell)
+    else spell;
 
 -- Qualifiers are file-local. Keep the resolved direct target beside each alias
 -- so a transitive declaration with the same short name cannot impersonate it.

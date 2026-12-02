@@ -1,7 +1,8 @@
 -- Test-only OS observations. The queried address is compared, never read.
 -- HeapWalk reports exact busy block bases; VirtualQuery observes final page
 -- release after HeapDestroy. Neither operation changes the managed root graph.
-import "../../runtime/managed.ouro";
+import "../../runtime/managed.ouro",
+  "../../runtime/platform/windows_common.ouro";
 
 extern gc_test_virtual_query : RawPtr U8 -> RawPtr U8 -> USize -> Runtime USize :=
     "windows-x86_64" "win64" "kernel32.dll" "VirtualQuery" "nogc";
@@ -11,8 +12,6 @@ extern gc_heap_lock : RawPtr U8 -> Runtime U32 :=
     "windows-x86_64" "win64" "kernel32.dll" "HeapLock" "nogc";
 extern gc_heap_unlock : RawPtr U8 -> Runtime U32 :=
     "windows-x86_64" "win64" "kernel32.dll" "HeapUnlock" "nogc";
-extern gc_heap_last_error : Runtime U32 :=
-    "windows-x86_64" "win64" "kernel32.dll" "GetLastError" "nogc";
 
 -- Win64 PROCESS_HEAP_ENTRY occupies 40 bytes: lpData at 0 and wFlags at 14.
 -- The caller owns 64 aligned bytes; words 5/6 hold found and terminal error.
@@ -26,7 +25,7 @@ def gc_heap_walk_step (heap : RawPtr U8) (wanted : USize) (buffer : RawPtr U8) (
     let eight : USize := managed_word_offset one in
     runtime_bind U32 U8 (gc_heap_walk heap buffer) (fun (status : U32) =>
       match u32_equal(status, raw_size_to_u32 zero) with
-      | True => runtime_bind U32 U8 gc_heap_last_error (fun (error : U32) =>
+      | True => runtime_bind U32 U8 windows_get_last_error (fun (error : U32) =>
           runtime_bind Unit U8 (managed_write_word buffer six (raw_u32_to_size error))
             (fun (saved : Unit) => runtime_pure(U8, u8_sub running running)))
       | False => runtime_bind USize U8 (managed_read_word buffer zero) (fun (address : USize) =>

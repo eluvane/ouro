@@ -34,13 +34,16 @@ def checked_word_primitive (conversion : Bool) : PrimitiveId :=
     | True => PrimitiveWordConversion PrimitiveWordUSize PrimitiveWordU32 PrimitiveConvertChecked
     | False => PrimitiveWordOperation PrimitiveWordUSize PrimitiveAddChecked end;
 
-def checked_word_fragment (compiler : ManagedCompiler) (conversion : Bool)
+def checked_word_fragment_result (typ : MirType) (lowered : Either NativeLowerError ManagedResult)
     : Either NativeLowerError MirFunction :=
     lower_map ManagedResult MirFunction (fun (result : ManagedResult) => match result with
       | ManagedResultOf value state => match managed_flow state with | LowerStateOf _ locals _ _ =>
-        MirFunctionDef 1 ([119] : List Nat) ([MirLocalDef 0 MirUSize, MirLocalDef 1 MirUSize] : List MirLocal) (reverse MirLocal locals)
-          (Just MirType MirManagedPtr) 0 (lower_finish_blocks(MirReturn (Just MirValue value), managed_flow state)) end end)
-      (match conversion with
+        MirFunctionDef 1 ([119] : List Nat) ([MirLocalDef 0 typ, MirLocalDef 1 typ] : List MirLocal) (reverse MirLocal locals)
+          (Just MirType MirManagedPtr) 0 (lower_finish_blocks(MirReturn (Just MirValue value), managed_flow state)) end end) lowered;
+
+def checked_word_fragment (compiler : ManagedCompiler) (conversion : Bool)
+    : Either NativeLowerError MirFunction :=
+    checked_word_fragment_result MirUSize (match conversion with
        | True => managed_usize_to_u32_checked compiler (MirUse 0) (checked_word_state 2)
        | False => managed_word_result compiler PrimitiveWordUSize PrimitiveAddChecked (MirUse 0) (MirUse 1) (checked_word_state 2) end);
 
@@ -53,7 +56,10 @@ def checked_word_validation_program (fragment : MirFunction) : MirProgram :=
        MirFunctionDef 101 ([99] : List Nat) ([MirLocalDef 0 MirRawPtr] : List MirLocal) ([] : List MirLocal) (Just MirType MirU8) 0
          ([MirBlockDef 0 ([] : List MirInstruction) (MirReturn (Just MirValue (managed_bits MirU8 1)))] : List MirBlock)] : List MirFunction)
       ([MirDataDef 201 False (mir_managed_descriptor_bytes 1),
+       MirDataDef 209 False (mir_managed_descriptor_bytes 9),
        MirDataDef 210 False (mir_managed_descriptor_bytes 10),
+       MirDataDef 211 False (mir_managed_descriptor_bytes 11),
+       MirDataDef 212 False (mir_managed_descriptor_bytes 12),
        MirDataDef 213 False (mir_managed_descriptor_bytes 13)] : List MirData) ([] : List MirLibrary) 1;
 
 def checked_word_use (expected : Nat) (value : MirValue) : Bool :=
@@ -110,20 +116,127 @@ def checked_word_shape_blocks (conversion : Bool) (entry : MirBlock) (present_bl
                     andb(eqNat a finish, eqNat b finish) else False else False))))
       end;
 
-def checked_word_shape (conversion : Bool) (function : MirFunction) : Bool :=
-    match function with | MirFunctionDef _ _ _ _ _ _ blocks => match blocks with
+private def checked_word_four_block_shape (shape : MirBlock -> MirBlock -> MirBlock -> MirBlock -> Bool)
+    (blocks : List MirBlock) : Bool :=
+    match blocks with
       | Nil => False | Cons entry rest => match rest with
         | Nil => False | Cons present more => match more with
           | Nil => False | Cons absent tail => match tail with
             | Nil => False | Cons finish last => match last with
-              | Nil => checked_word_shape_blocks conversion entry present absent finish
-              | Cons _ _ => False end end end end end end;
+              | Nil => shape entry present absent finish
+              | Cons _ _ => False end end end end end;
+
+def checked_word_four_blocks (shape : MirBlock -> MirBlock -> MirBlock -> MirBlock -> Bool)
+    (function : MirFunction) : Bool :=
+    match function with | MirFunctionDef _ _ _ _ _ _ blocks => checked_word_four_block_shape shape blocks end;
 
 def checked_word_lowered (conversion : Bool) : Bool :=
     checked_word_with (fun (program : CheckedProgram) => match checked_word_fragment (checked_word_compiler program) conversion with
-      | Left _ => False | Right fragment => andb (checked_word_shape conversion fragment)
+      | Left _ => False | Right fragment => andb (checked_word_four_blocks (checked_word_shape_blocks conversion) fragment)
         (match mir_check_function (checked_word_validation_program fragment) 1000 fragment with
           | Left _ => False | Right _ => True end) end);
+
+private def checked_word_binary_matches (expected : MirBinary) (instruction : MirInstruction) : Bool :=
+    if let MirBinaryOp _ operation left right := (instruction : MirInstruction) then
+      andb (andb(checked_word_use 0 left, checked_word_use 1 right))
+        (match expected with
+        | MirAdd => if let MirAdd := (operation : MirBinary) then True else False
+        | MirSub => if let MirSub := (operation : MirBinary) then True else False
+        | MirMul => if let MirMul := (operation : MirBinary) then True else False
+        | MirDiv => if let MirDiv := (operation : MirBinary) then True else False
+        | MirRem => if let MirRem := (operation : MirBinary) then True else False
+        | MirShl => False | MirShr => False | MirAnd => False | MirOr => False | MirXor => False end)
+    else False;
+
+private def checked_word_divides (operation : MirBinary) : Bool :=
+    if let MirDiv := (operation : MirBinary) then True
+    else if let MirRem := (operation : MirBinary) then True else False;
+
+private def checked_word_can_trap (instruction : MirInstruction) : Bool :=
+    if let MirBinaryOp _ operation _ _ := (instruction : MirInstruction) then
+      checked_word_divides operation
+    else False;
+
+private def checked_word_arithmetic_blocks (word : PrimitiveWord) (binary : MirBinary)
+    (entry : MirBlock) (present_block : MirBlock) (absent_block : MirBlock) (finish_block : MirBlock) : Bool :=
+    match entry, present_block, absent_block, finish_block with
+    | MirBlockDef _ instructions guard, MirBlockDef yes present _, MirBlockDef no absent _, MirBlockDef _ finish _ =>
+        let descriptor : Nat := add 200 (managed_word_kind word) in
+        let placement : Bool := if checked_word_divides binary then
+          any MirInstruction (checked_word_binary_matches binary) present
+          else if let MirMul := (binary : MirBinary) then match eqNat (mir_type_bits (lower_word word)) 64 with
+            | True => any MirInstruction (checked_word_binary_matches MirMul) present
+            | False => any MirInstruction (fun (instruction : MirInstruction) =>
+                if let MirBinaryOp _ operation _ _ := (instruction : MirInstruction) then
+                  if let MirMul := (operation : MirBinary) then True else False
+                else False) instructions end
+          else any MirInstruction (checked_word_binary_matches binary) instructions in
+        let nontrapping : List MirInstruction := if let MirMul := (binary : MirBinary)
+          then append MirInstruction present finish else finish in
+        let unguarded : List MirInstruction := append MirInstruction instructions (append MirInstruction absent nontrapping) in
+        andb (andb(placement, notb (any MirInstruction checked_word_can_trap unguarded)))
+          (andb (andb(eqNat (checked_word_allocations descriptor present) 1, eqNat (checked_word_allocations descriptor absent) 0))
+            (andb (andb(eqNat (checked_word_allocations 201 present) 1, eqNat (checked_word_allocations 201 absent) 1))
+              (if let MirBranch _ yes_target no_target := (guard : MirTerminator) then
+                 andb(eqNat yes yes_target, eqNat no no_target)
+               else False)))
+    end;
+
+private def checked_word_mul_division (entry : MirBlock) (division : MirBlock) (join : MirBlock) : Bool :=
+    match entry, division with | MirBlockDef _ checks guard, MirBlockDef divide_id instructions divide_end =>
+      let join_id : Nat := mir_block_id join in
+      if let MirBranch flag yes no := (guard : MirTerminator) then
+        if let MirJump target := (divide_end : MirTerminator) then
+          let tested : Bool := any MirInstruction (fun (instruction : MirInstruction) =>
+            if let MirCompare test comparison operand bound := (instruction : MirInstruction) then
+              if let MirGreater := (comparison : MirComparison) then
+                if let MirBits _ word := (bound : MirValue) then
+                  andb (andb(checked_word_use test flag, checked_word_use 1 operand))
+                    (match x64_word64_bytes word with | Left _ => False
+                     | Right bytes => pe_bytes_equal bytes ([1,0,0,0,0,0,0,0] : List Nat) end)
+                else False
+              else False
+            else False) checks in
+          let divided : Bool := match filter MirInstruction checked_word_can_trap instructions with
+            | Nil => False | Cons instruction rest =>
+              andb (nullb MirInstruction rest)
+                (if let MirBinaryOp _ operation dividend divisor := (instruction : MirInstruction) then
+                  if let MirDiv := (operation : MirBinary) then
+                    if let MirBits _ word := (dividend : MirValue) then
+                      andb (checked_word_use 1 divisor)
+                        (match x64_word64_bytes word with | Left _ => False
+                         | Right bytes => pe_bytes_equal bytes ([255,255,255,255,255,255,255,255] : List Nat) end)
+                    else False
+                  else False
+                else False) end in
+          andb (pe_bytes_equal ([yes,no,target] : List Nat) ([divide_id,join_id,join_id] : List Nat))
+            (andb (notb (any MirInstruction checked_word_can_trap checks)) (andb(tested, divided)))
+        else False
+      else False end;
+
+private def checked_word_mul_shape (word : PrimitiveWord) (fragment : MirFunction) : Bool :=
+    let shape : MirBlock -> MirBlock -> MirBlock -> MirBlock -> Bool := checked_word_arithmetic_blocks word MirMul in
+    match eqNat (mir_type_bits (lower_word word)) 64 with
+    | False => checked_word_four_blocks shape fragment
+    | True => match fragment with | MirFunctionDef _ _ _ _ _ _ blocks => match blocks with
+      | Nil => False | Cons entry rest => match rest with
+        | Nil => False | Cons division tail => match tail with
+          | Nil => False | Cons join _ =>
+            andb (checked_word_mul_division entry division join) (checked_word_four_block_shape shape tail)
+          end end end end end;
+
+private def checked_word_arithmetic_lowered (operation : PrimitiveWordOp) (binary : MirBinary) : Bool :=
+    checked_word_with (fun (program : CheckedProgram) =>
+      all PrimitiveWord (fun (word : PrimitiveWord) =>
+        match checked_word_fragment_result (lower_word word)
+            (managed_word_result (checked_word_compiler program) word operation (MirUse 0) (MirUse 1) (checked_word_state 2)) with
+        | Left _ => False
+        | Right fragment =>
+            let shape : Bool := if let MirMul := (binary : MirBinary) then checked_word_mul_shape word fragment
+              else checked_word_four_blocks (checked_word_arithmetic_blocks word binary) fragment in
+            andb shape (match mir_check_function (checked_word_validation_program fragment) 1000 fragment with
+              | Left _ => False | Right _ => True end)
+        end) primitive_words);
 
 def checked_word_box_live (conversion : Bool) : Bool :=
     checked_word_with (fun (program : CheckedProgram) => match checked_word_fragment (checked_word_compiler program) conversion with
@@ -252,13 +365,13 @@ def checked_word_order (allow_first : Bool) : Bool :=
 def checked_word_adjacent : Bool :=
     checked_word_with (fun (program : CheckedProgram) =>
       let compiler : ManagedCompiler := checked_word_compiler program in
-      andb (checked_word_unsupported (PrimitiveWordOperation PrimitiveWordUSize PrimitiveSubChecked)
-          (managed_word_result compiler PrimitiveWordUSize PrimitiveSubChecked (MirUse 0) (MirUse 1) (checked_word_state 2)))
-        (andb (checked_word_unsupported (PrimitiveWordOperation PrimitiveWordU32 PrimitiveAddChecked)
-          (managed_word_result compiler PrimitiveWordU32 PrimitiveAddChecked (MirUse 0) (MirUse 1) (checked_word_state 2)))
-          (checked_word_unsupported (PrimitiveWordConversion PrimitiveWordU32 PrimitiveWordUSize PrimitiveConvertChecked)
-            (managed_word_conversion compiler checked_word_abort ([] : List (Maybe MirValue)) PrimitiveWordU32 PrimitiveWordUSize PrimitiveConvertChecked
-              ([CRel 0] : List CoreTerm) (checked_word_state 1)))));
+      andb (all PrimitiveWord (fun (word : PrimitiveWord) => match lower_binary_operation word PrimitiveMulChecked with
+        | Left error => if let LowerUnsupportedPrimitive actual := (error : NativeLowerError) then
+          primitive_id_equal actual (PrimitiveWordOperation word PrimitiveMulChecked) else False
+        | Right _ => False end) primitive_words)
+        (checked_word_unsupported (PrimitiveWordConversion PrimitiveWordU32 PrimitiveWordUSize PrimitiveConvertChecked)
+          (managed_word_conversion compiler checked_word_abort ([] : List (Maybe MirValue)) PrimitiveWordU32 PrimitiveWordUSize PrimitiveConvertChecked
+            ([CRel 0] : List CoreTerm) (checked_word_state 1))));
 
 def checked_word_arity : Bool :=
     checked_word_with (fun (program : CheckedProgram) =>
@@ -294,6 +407,16 @@ def checked_word_scalar_gap : Bool :=
 def checked_word_tests (_ : Unit) : List StartupTest :=
     [startup_test_assert "checked-word/dynamic USize add has unsigned guard and valid Maybe CFG" (checked_word_lowered False),
      startup_test_assert "checked-word/dynamic USize to U32 has exact upper bound and valid Maybe CFG" (checked_word_lowered True),
+     startup_test_assert "checked-word/add preserves operand order, word type and Maybe CFG in all widths"
+       (checked_word_arithmetic_lowered PrimitiveAddChecked MirAdd),
+     startup_test_assert "checked-word/sub preserves operand order, word type and Maybe CFG in all widths"
+       (checked_word_arithmetic_lowered PrimitiveSubChecked MirSub),
+     startup_test_assert "checked-word/mul validates Maybe flow in all widths and divides only on the guarded 64-bit path"
+       (checked_word_arithmetic_lowered PrimitiveMulChecked MirMul),
+     startup_test_assert "checked-word/div emits the machine operation only in the guarded Just block in all widths"
+       (checked_word_arithmetic_lowered PrimitiveDivChecked MirDiv),
+     startup_test_assert "checked-word/rem emits the machine operation only in the guarded Just block in all widths"
+       (checked_word_arithmetic_lowered PrimitiveRemChecked MirRem),
      startup_test_assert "checked-word/add payload box remains rooted at Just allocation" (checked_word_box_live False),
      startup_test_assert "checked-word/conversion payload box remains rooted at Just allocation" (checked_word_box_live True),
      startup_test_assert "checked-word/unused add forged NoGc metadata is rejected" (checked_word_metadata False False),
@@ -314,6 +437,8 @@ def checked_word_tests (_ : Unit) : List StartupTest :=
      startup_test_assert "checked-word/dynamic scalar Maybe remains explicitly unsupported" checked_word_scalar_gap,
      startup_test_assert "checked-word/plain word result cannot declare checked add" (checked_word_source_rejected 42
        "intrinsic wrong : Size -> Size -> Size := \"ouro.usize.add.checked\";"),
+     startup_test_assert "checked-word/plain word result cannot declare checked mul" (checked_word_source_rejected 42
+       "intrinsic wrong : Size -> Size -> Size := \"ouro.usize.mul.checked\";"),
      startup_test_assert "checked-word/reversed checked conversion signature is rejected" (checked_word_source_rejected 42
        "intrinsic wrong : Size -> Choice W := \"ouro.convert.u32.usize.checked\";"),
      startup_test_assert "checked-word/ordinary same-spelled Maybe is not the registered role" (checked_word_source_rejected 42

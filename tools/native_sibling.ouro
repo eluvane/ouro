@@ -37,6 +37,22 @@ def native_hosted_command (name : String) (arguments : List String)
         io_pure (Maybe (Pair(String, List String)))
           (Nothing (Pair(String, List String)));
 
+def native_sibling_capture (limits : ProcessCaptureLimits) (name : String) (arguments : List String)
+    (input : String) : IO (Either NativeSiblingError ProcResult) :=
+    do let! located := executable_path_checked;
+       match native_sibling_command_checked located name arguments with
+       | Left error => io_pure (Either NativeSiblingError ProcResult)
+           (Left NativeSiblingError ProcResult error)
+       | Right command =>
+           do let! captured := process_run_spec_captured_bounded_with_input limits command input;
+              io_pure (Either NativeSiblingError ProcResult) (match captured with
+                | Left error => Left NativeSiblingError ProcResult
+                    (NativeSiblingProcessError(command_program command, error))
+                | Right result => Right NativeSiblingError ProcResult
+                    (process_capture_proc_result result)
+                end)
+       end
+
 def native_sibling_run (limits : ProcessCaptureLimits) (name : String) (arguments : List String)
     : IO (Either NativeSiblingError ProcResult) :=
     match! native_hosted_command name arguments with
@@ -44,18 +60,5 @@ def native_sibling_run (limits : ProcessCaptureLimits) (name : String) (argument
       do let! result := process_run_spec (command_spec program argv);
          io_pure (Either NativeSiblingError ProcResult)
            (Right NativeSiblingError ProcResult result)
-    | Nothing =>
-        do let! located := executable_path_checked;
-           match native_sibling_command_checked located name arguments with
-           | Left error => io_pure (Either NativeSiblingError ProcResult)
-               (Left NativeSiblingError ProcResult error)
-           | Right command =>
-               do let! captured := process_run_spec_captured_bounded limits command;
-                  io_pure (Either NativeSiblingError ProcResult) (match captured with
-                    | Left error => Left NativeSiblingError ProcResult
-                        (NativeSiblingProcessError(command_program command, error))
-                    | Right result => Right NativeSiblingError ProcResult
-                        (process_capture_proc_result result)
-                    end)
-           end
+    | Nothing => native_sibling_capture limits name arguments ""
     end

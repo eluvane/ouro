@@ -30,18 +30,16 @@ private def import_scan_nul_stops (byte : Nat) : Bool :=
 private def import_scan_find_from (source : String) (start : Nat)
     (matches : Nat -> Nat -> Bool) : Maybe Nat :=
   let size : Nat := prim_string_length source in
-  (fix find (fuel : Nat) (pos : Nat) : Maybe Nat :=
-    match fuel with
+  (fix find (bytes_left : Nat) (pos : Nat) : Maybe Nat :=
+    match bytes_left with
     | Z => Nothing Nat
     | S remaining =>
-        if ltb_nat pos size then
-          let byte : Nat := prim_string_byte_at source pos in
-          if matches pos byte then Just(Nat, pos)
-          else
-            let stopped : Bool := if is_nul byte then import_scan_nul_stops byte else False in
-            if stopped then Nothing Nat else find remaining (add pos 1)
-        else Nothing Nat
-    end) (add(sub size start, 1)) start;
+        let byte : Nat := prim_string_byte_at source pos in
+        if matches pos byte then Just(Nat, pos)
+        else
+          let stopped : Bool := if is_nul byte then import_scan_nul_stops byte else False in
+          if stopped then Nothing Nat else find remaining (add pos 1)
+    end) (sub size start) start;
 
 def import_scan_comment_past (source : String) (start : Nat) : Nat :=
   match import_scan_find_from source start (fun (_ : Nat) (byte : Nat) => is_lf byte) with
@@ -110,18 +108,19 @@ def import_scan_decoded (source : String) (first : Nat) (past : Nat)
           if eq_nat byte ch_bslash then
             if ltb_nat(add pos 1, close) then
               let escaped : Nat := prim_string_byte_at(source, add pos 1) in
+              let brace : Nat := add pos 2 in
               if
                 andb(eq_nat escaped 117,
-                  andb(ltb_nat(add pos 2, close),
-                    eq_nat(prim_string_byte_at source (add pos 2), ch_lbrace))) then
+                  andb(ltb_nat brace close,
+                    eq_nat(prim_string_byte_at source brace, ch_lbrace))) then
+                -- The lexer accepts at most six digits between the braces.
                 let raw : List Nat := prim_string_to_char_codes
-                  (prim_string_slice source (add pos 2)
-                    (sub close (add pos 2))) in
+                  (prim_string_slice source brace (minNat (sub close brace) 8)) in
                 match source_unicode_braced raw with
                 | Nothing => Nothing String
                 | Just parsed => let (MkPair bytes rest) := parsed in
                   go(remaining,
-                    add(add pos 2, sub(length Nat raw, length Nat rest)),
+                    add(brace, sub(length Nat raw, length Nat rest)),
                     append Nat (reverse Nat bytes) acc)
                 end
               else
@@ -137,7 +136,15 @@ def import_scan_literal_decoded (source : String) (first : Nat) (past : Nat)
   if import_scan_raw_start source first then
     Just(String,
       prim_string_slice source (add first 3) (sub(past, add first 5)))
-  else import_scan_decoded source first past;
+  else
+    let start : Nat := add first 1 in
+    let close : Nat := sub past 1 in
+    if andb(leb_nat start close, leb_nat past (prim_string_length source)) then
+      let operand : String := prim_string_slice source start (sub close start) in
+      -- Escapes after an embedded NUL still need decoding.
+      if prim_string_contains operand "\\" then import_scan_decoded source first past
+      else Just String operand
+    else import_scan_decoded source first past;
 
 def import_scan_at_byte (source : String) (pos : Nat) (byte : Nat) : Bool :=
   andb(ltb_nat(pos, prim_string_length source),

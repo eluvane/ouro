@@ -1602,6 +1602,42 @@ static int test_frame_slots(void)
 	return 0;
 }
 
+static int test_literal_shift_dispatch(void)
+{
+	ouro_v *slots = test_cons(test_slot(0, 2, 40),
+		test_cons(test_slot(1, 2, 32), test_cons(test_slot(2, 1, 48), test_nil())));
+	ouro_v *word = ouro_ctor(0, 2, (ouro_v *[]){cgn_word32(100), cgn_word32(0)});
+	ouro_v *count = ouro_ctor(1, 2, (ouro_v *[]){cgn_unit(1), word});
+	ouro_v *shift = ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(0), cgn_unit(9), test_use(1), count});
+	ouro_v *args[] = {test_nil(), slots, ouro_nat(7), ouro_nat(3), shift};
+	ouro_v *wrapped = FIND(lo, "codegen_instruction");
+	ouro_v *canonical;
+	ouro_v *selected;
+	unsigned long fallback_count = g_cgi_fallback;
+	unsigned long fast_count;
+	cgn_frame_slots frame = { .source = slots };
+
+	if (g_raw_cgi == 0)
+		return test_fail("instruction hook missing");
+	canonical = test_apply(g_raw_cgi, args, 5);
+	selected = test_apply(wrapped, args, 5);
+	if (g_cgi_fallback != fallback_count + 1 || !test_bytes_equal(selected, canonical))
+		return test_fail("literal shift did not use canonical instruction selection");
+	selected = cgb_ins_atoms(args[0], &frame, 7, 3, shift, 0);
+	free(frame.entries);
+	if (selected == 0 || g_cgi_fallback != fallback_count + 2
+	    || !test_bytes_equal(cgn_right(selected), canonical))
+		return test_fail("block instruction selection did not use canonical literal shift");
+
+	args[4] = test_replace_field(shift, 3, test_use(2));
+	fast_count = g_cgi_count;
+	selected = test_apply(wrapped, args, 5);
+	if (g_cgi_count != fast_count + 1
+	    || !test_bytes_equal(selected, test_apply(g_raw_cgi, args, 5)))
+		return test_fail("local shift did not retain the C instruction selection path");
+	return 0;
+}
+
 static int test_tail_successors(void)
 {
 	ouro_v *jump = ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(7)});
@@ -1686,30 +1722,40 @@ static int test_slot_root_state(void)
 	return 0;
 }
 
+static ouro_v *test_u32_literal(unsigned long value)
+{
+	return ouro_ctor(1, 2, (ouro_v *[]){cgn_unit(1),
+		ouro_ctor(0, 2, (ouro_v *[]){cgn_word32(value), cgn_word32(0)})});
+}
+
 static int test_scalar_body(void)
 {
-	ouro_v *slots = test_cons(test_slot(4, 2, 32), test_nil());
+	ouro_v *slots = test_cons(test_slot(4, 2, 32),
+		test_cons(test_slot(5, 1, 40), test_nil()));
 	ouro_v *frame = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(56), slots});
-	ouro_v *move = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(4), test_use(4)});
+	/* A shift reaches the scalar stack path for both list forms. */
+	ouro_v *shift = ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(4), cgn_unit(9),
+		test_use(4), test_use(5)});
 	ouro_v *call = test_call(1, ouro_ctor(1, 1, (ouro_v *[]){ouro_nat(4)}),
 		test_cons(test_use(4), test_nil()));
 	ouro_v *term = ouro_ctor(2, 1, (ouro_v *[]){test_nil()});
 	ouro_v *block = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0), test_nil(), term});
 	ouro_v *function = ouro_ctor(0, 7, (ouro_v *[]){ouro_nat(1), ouro_string_codes("scalar"),
-		test_cons(test_local(4, 2), test_nil()), test_nil(), test_nil(), ouro_nat(0),
+		test_cons(test_local(4, 2), test_cons(test_local(5, 1), test_nil())),
+		test_nil(), test_nil(), ouro_nat(0),
 		test_cons(block, test_nil())});
 	ouro_v *program = ouro_ctor(0, 4, (ouro_v *[]){test_cons(function, test_nil()),
 		test_nil(), test_nil(), ouro_nat(1)});
 	ouro_v *forms[2];
-	ouro_v *moves[32];
+	ouro_v *instructions[32];
 	int i;
 
 	forms[0] = test_cons(call, test_nil());
-	for (i = 0; i < (int)(sizeof moves / sizeof moves[0]); i++) {
-		moves[i] = move;
-		forms[0] = test_cons(move, forms[0]);
+	for (i = 0; i < (int)(sizeof instructions / sizeof instructions[0]); i++) {
+		instructions[i] = shift;
+		forms[0] = test_cons(shift, forms[0]);
 	}
-	forms[1] = cgn_cat(cgasm_list(moves, i), test_cons(call, test_nil()));
+	forms[1] = cgn_cat(cgasm_list(instructions, i), test_cons(call, test_nil()));
 	(void)FIND(lo, "codegen_body");
 	for (i = 0; i < 2; i++) {
 		cgn_frame_slots context = { .source = slots };
@@ -1727,6 +1773,100 @@ static int test_scalar_body(void)
 		if (used_annotations != i || !test_bytes_equal(fast, pure))
 			return test_fail("scalar body annotation selection or byte parity changed");
 	}
+	return 0;
+}
+
+static int test_scratch_body(void)
+{
+	ouro_v *slot_items[] = {test_slot(0, 6, 32), test_slot(1, 4, 40),
+		test_slot(2, 1, 48), test_slot(3, 1, 56), test_slot(4, 0, 64)};
+	ouro_v *slots = cgasm_list(slot_items, 5);
+	ouro_v *frame = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(104), slots});
+	ouro_v *compare = ouro_ctor(2, 4, (ouro_v *[]){ouro_nat(4), cgn_unit(2), test_use(1), test_use(1)});
+	ouro_v *branch = ouro_ctor(1, 3, (ouro_v *[]){test_use(4), ouro_nat(1), ouro_nat(2)});
+	ouro_v *load = ouro_ctor(6, 3, (ouro_v *[]){ouro_nat(3), test_use(0), test_use(1)});
+	ouro_v *add = ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(2), cgn_unit(0), test_use(2), test_use(3)});
+	ouro_v *may_gc = test_call(1, test_nil(), test_nil());
+	ouro_v *body = cgn_cat(test_cons(load, test_nil()), test_cons(add, test_cons(may_gc, test_nil())));
+	ouro_v *block_items[] = {
+		ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0), test_cons(compare, test_nil()), branch}),
+		ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(1), body,
+			ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(2)})}),
+		ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(2), test_nil(),
+			ouro_ctor(2, 1, (ouro_v *[]){ouro_ctor(1, 1, (ouro_v *[]){test_use(0)})})})
+	};
+	ouro_v *parameters[] = {test_local(0, 6), test_local(1, 4), test_local(2, 1)};
+	ouro_v *locals[] = {test_local(3, 1), test_local(4, 0)};
+	ouro_v *function = ouro_ctor(0, 7, (ouro_v *[]){ouro_nat(1), ouro_string_codes("scratch"),
+		cgasm_list(parameters, 3), cgasm_list(locals, 2),
+		ouro_ctor(1, 1, (ouro_v *[]){cgn_unit(6)}), ouro_nat(0), cgasm_list(block_items, 3)});
+	ouro_v *program = ouro_ctor(0, 4, (ouro_v *[]){test_cons(function, test_nil()),
+		test_nil(), test_nil(), ouro_nat(1)});
+	cgn_frame_slots context = { .source = slots };
+	cgb_block_context blocks = { 0 };
+	ouro_v *fast;
+	ouro_v *pure;
+
+	(void)FIND(lo, "codegen_body");
+	fast = cgb_emit_body(program, function, frame, &context, &blocks);
+	pure = ouro_apply(ouro_apply(ouro_apply(g_raw_cbody, program), function), frame);
+	cgb_release_blocks(&blocks);
+	free(context.entries);
+	if (blocks.select_block == 0 || !test_bytes_equal(fast, pure))
+		return test_fail("scratch selection changed body bytes or bypassed the canonical selector");
+	return 0;
+}
+
+static int test_register_body(void)
+{
+	ouro_v *slot_items[] = {test_slot(0, 6, 32), test_slot(1, 6, 40),
+		test_slot(2, 1, 48), test_slot(3, 1, 56), test_slot(4, 1, 64)};
+	ouro_v *slots = cgasm_list(slot_items, 5);
+	ouro_v *allocation = ouro_nat(104);
+	ouro_v *frame = ouro_ctor(0, 2, (ouro_v *[]){allocation, slots});
+	ouro_v *instructions[] = {
+		ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(2), test_u32_literal(20)}),
+		ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(3), cgn_unit(0),
+			test_use(2), test_u32_literal(22)}),
+		ouro_ctor(1, 4, (ouro_v *[]){ouro_nat(4), cgn_unit(5),
+			test_use(3), test_u32_literal(0)}),
+		test_call(1, test_nil(), test_cons(test_use(0), test_cons(test_use(4), test_nil())))
+	};
+	ouro_v *term = ouro_ctor(2, 1, (ouro_v *[]){
+		ouro_ctor(1, 1, (ouro_v *[]){test_use(3)})});
+	ouro_v *block = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0),
+		cgasm_list(instructions, 4), term});
+	ouro_v *block_list = test_cons(block, test_nil());
+	ouro_v *parameters[] = {test_local(0, 6), test_local(1, 6)};
+	ouro_v *locals[] = {test_local(2, 1), test_local(3, 1), test_local(4, 1)};
+	ouro_v *function = ouro_ctor(0, 7, (ouro_v *[]){ouro_nat(1), ouro_string_codes("registers"),
+		cgasm_list(parameters, 2), cgasm_list(locals, 3),
+		ouro_ctor(1, 1, (ouro_v *[]){cgn_unit(1)}), ouro_nat(0), block_list});
+	ouro_v *program = ouro_ctor(0, 4, (ouro_v *[]){test_cons(function, test_nil()),
+		test_nil(), test_nil(), ouro_nat(1)});
+	cgn_frame_slots context = { .source = slots };
+	cgb_block_context blocks = { 0 };
+	ouro_v *roots = ouro_apply(FIND(lo, "mir_live_roots"), function);
+	ouro_v *analysis = live_exact(ouro_nat(2), roots, block_list);
+	ouro_v *args[] = {program, slots, allocation, 0, block_list, block};
+	ouro_v *fast;
+	ouro_v *pure;
+
+	(void)FIND(lo, "codegen_body");
+	fast = cgb_emit_body(program, function, frame, &context, &blocks);
+	pure = ouro_apply(ouro_apply(ouro_apply(g_raw_cbody, program), function), frame);
+	cgb_release_blocks(&blocks);
+	free(context.entries);
+	if (blocks.select_block == 0 || !test_bytes_equal(fast, pure))
+		return test_fail("register selection changed body bytes or bypassed the canonical selector");
+	if (analysis == 0 || analysis->tag != 1 || analysis->n != 1)
+		return test_fail("register body root analysis");
+	args[3] = OURO_F(analysis, 0);
+	(void)FIND(lo, "codegen_block");
+	fast = cgb_try(program, slots, allocation, args[3], block_list, block);
+	pure = test_apply6(g_raw_cgb, args);
+	if (!test_bytes_equal(fast, pure) || !test_clear_prefix(fast, 32, 40, 1))
+		return test_fail("register selection changed MayGc root clearing");
 	return 0;
 }
 
@@ -1777,6 +1917,7 @@ static int test_tail_chain_body(void)
 	args[3] = test_nil();
 	args[4] = blocks;
 	args[5] = OURO_F(blocks, 0);
+	(void)FIND(lo, "codegen_block");
 	fast = cgb_try(program, slots, args[2], args[3], blocks, args[5]);
 	pure = test_apply6(g_raw_cgb, args);
 	if (!test_bytes_equal(fast, pure))
@@ -2520,6 +2661,10 @@ int main(int argc, char **argv)
 		if (result == 0)
 			result = test_scalar_body();
 		if (result == 0)
+			result = test_scratch_body();
+		if (result == 0)
+			result = test_register_body();
+		if (result == 0)
 			result = test_tail_chain_body();
 		if (result == 0)
 			result = test_roots();
@@ -2531,6 +2676,8 @@ int main(int argc, char **argv)
 			result = test_prepared_code_concat();
 		if (result == 0)
 			result = test_frame_slots();
+		if (result == 0)
+			result = test_literal_shift_dispatch();
 	}
 	else if (strcmp(argv[1], "root-clear-context") == 0)
 		result = test_root_clear_context();

@@ -33,7 +33,6 @@ def lower_role_key (role : PrimitiveRole) : List (Pair PrimitiveRole (List Nat))
       match primitive_role_equal role candidate with | True => key | False => find rest end end end;
 
 def lower_windows_target : List Nat := ([119, 105, 110, 100, 111, 119, 115, 45, 120, 56, 54, 95, 54, 52] : List Nat);
-def lower_windows_abi : List Nat := ([119, 105, 110, 54, 52] : List Nat);
 def lower_kernel_library : List Nat := ([107, 101, 114, 110, 101, 108, 51, 50, 46, 100, 108, 108] : List Nat);
 def lower_exit_symbol : List Nat := ([69, 120, 105, 116, 80, 114, 111, 99, 101, 115, 115] : List Nat);
 
@@ -51,8 +50,8 @@ def lower_rebuild_entry (entry : Entry) : Either NativeLowerError FileItem :=
       | PrimitiveIntrinsicBinding primitive _ _ specialization =>
           Right NativeLowerError FileItem (FIntrinsic id typ (primitive_key primitive) specialization)
       | PrimitiveExternBinding external => match external with
-        | CheckedExternOf _ _ dll symbol _ gc => Right NativeLowerError FileItem
-            (FExtern id typ (ExternRequestOf lower_windows_target lower_windows_abi dll symbol False gc)) end end end;
+        | CheckedExternOf _ abi dll symbol _ gc => Right NativeLowerError FileItem
+            (FExtern id typ (ExternRequestOf lower_windows_target (primitive_abi_key abi) dll symbol False gc)) end end end;
 
 def lower_rebuild_items : Nat -> List Entry -> Either NativeLowerError (List FileItem) :=
   fix rebuild (fuel : Nat) (entries : List Entry) : Either NativeLowerError (List FileItem) :=
@@ -116,9 +115,10 @@ def lower_metadata_equal (fuel : Nat) (id : Nat) (a : PrimitiveBinding) (b : Pri
           (andb(lower_execution_equal exec kind, lower_gc_equal gc other))) (LowerMetadataMismatch id))
           (fun (_ : Unit) => lower_specialization_equal fuel id specialization expected)
     | PrimitiveExternBinding left, PrimitiveExternBinding right => match left, right with
-      | CheckedExternOf _ _ dll symbol signature gc, CheckedExternOf _ _ library label expected other =>
-          lower_bind Unit Unit (lower_require (andb (pe_bytes_equal dll library)
-            (andb(pe_bytes_equal symbol label, lower_gc_equal gc other))) (LowerMetadataMismatch id))
+      | CheckedExternOf _ abi dll symbol signature gc, CheckedExternOf _ expected_abi library label expected other =>
+          lower_bind Unit Unit (lower_require (andb (eqNat (primitive_abi_code abi) (primitive_abi_code expected_abi))
+            (andb (pe_bytes_equal dll library) (andb(pe_bytes_equal symbol label, lower_gc_equal gc other))))
+            (LowerMetadataMismatch id))
             (fun (_ : Unit) => lower_abi_equal fuel id signature expected) end
     | PrimitiveIntrinsicBinding _ _ _ _, PrimitiveExternBinding _ => Left NativeLowerError Unit (LowerMetadataMismatch id)
     | PrimitiveExternBinding _, PrimitiveIntrinsicBinding _ _ _ _ => Left NativeLowerError Unit (LowerMetadataMismatch id) end;

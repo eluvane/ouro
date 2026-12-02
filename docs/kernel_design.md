@@ -97,8 +97,9 @@ for the declaration syntax and [TCB](tcb.md) for the pure dependency boundary.
 | Core terms, lifting, and substitution | `compiler/core.ouro` |
 | Declaration data and typed failures | `compiler/file_check_model.ouro` |
 | Derived environment indexes | `compiler/file_check_environment.ouro` |
-| Input-work limits | `compiler/file_check_work.ouro` |
-| Lookup, lift, substitution, and surface elaboration | `compiler/file_elab_lookup.ouro` |
+| Input and normalization work limits | `compiler/file_check_work.ouro` |
+| Lookup, lift, and substitution | `compiler/file_elab_lookup.ouro` |
+| Surface elaboration | `compiler/surface_elaboration.ouro` |
 | Reduction and conversion | `compiler/file_elab_core.ouro` and `compiler/string_nf_*.ouro` |
 | Positivity and structural recursion | `compiler/file_elab_positive.ouro` and `compiler/file_elab_term.ouro` |
 | Inference and expected-type checking | `compiler/file_elab_infer.ouro` |
@@ -109,9 +110,10 @@ for the declaration syntax and [TCB](tcb.md) for the pure dependency boundary.
 Environment indexes are derived from accepted declarations. They accelerate
 lookup without granting unchecked declarations authority. Type lookup projects
 the selected entry directly, preserving numeric-name normalization, first-match
-shadowing, and constructor reservations. The positivity walk
-derives each earlier-tail index alongside its certificates. Certificates are
-rebuilt from the declaration list with the same proof fuel and failure checks.
+shadowing, and constructor reservations. The positivity walk derives
+earlier-tail indexes for histories with parameterized inductives and for
+callers that request the indexed state. Certificates are rebuilt from the
+declaration list with the same proof fuel and failure checks.
 Deferred substitutions and application processing preserve binder scope and the
 observable reduction budget. Input-work limits reject excessive input with a
 typed resource failure before recursive checking. The same work limit charges
@@ -121,6 +123,16 @@ The local-definition work check reuses the resolved value when an alias names
 the immediately preceding closed atomic definition. This avoids traversing
 earlier definitions repeatedly in those chains. Open and compound definitions
 retain their binder scope.
+
+A full normalization starts with an allowance of 500,000 visits and spends one
+unit before reducing each demanded head. The remainder passes to later visits.
+Conversion shares the allowance across its initial left and right normal forms.
+Structural equality can establish conversion before normalization starts. Each
+eta normalization starts a separate allowance. Head reduction, substitution, and
+primitive computation can take multiple steps within one visit. Depth fuel still
+applies to the traversal and head reduction. A demanded visit with no remaining
+work returns `NormalizeExhausted`, which the checker maps to `CheckResourceLimit`.
+
 Sort and function views require positive fuel and project already exposed
 `CSort` and `CPi` fields directly without intermediate `Maybe` values. Aliases
 and other heads retain the original bounded reduction path and typed failures;

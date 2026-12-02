@@ -42,6 +42,27 @@ def mir_test_ops (instructions : List MirInstruction) : MirProgram := mir_test_b
     ([MirBlockDef 0 instructions (MirReturn mir_fixture_no_value)] : List MirBlock);
 def mir_test_one (instruction : MirInstruction) : MirProgram := mir_test_ops ([instruction] : List MirInstruction);
 
+private def mir_test_sparse_id : Nat := add (pow_nat 2 80) 10;
+
+private def mir_test_sparse_locals : List MirLocal :=
+    [MirLocalDef 10 MirU32, MirLocalDef (S mir_test_sparse_id) MirU8, MirLocalDef mir_test_sparse_id MirU32];
+
+private def mir_test_sparse_program (locals : List MirLocal) (copies : Nat)
+    (trailing : List MirInstruction) (return_id : Nat) : MirProgram :=
+    let initial : List MirInstruction :=
+      [MirMove mir_test_sparse_id (mir_fixture_nat MirU32 1),
+       MirMove (S mir_test_sparse_id) (mir_fixture_nat MirU8 2)] in
+    let repeated : List MirInstruction := replicate MirInstruction (MirMove 10 (MirUse mir_test_sparse_id)) copies in
+    mir_fixture_program (MirFunctionDef 1 [101] [] locals (Just MirType MirU32) 0
+      [MirBlockDef 0 (append MirInstruction initial (append MirInstruction repeated trailing))
+        (MirReturn (Just MirValue (MirUse return_id)))]);
+
+private def mir_test_sparse_many_args : MirInstruction :=
+    let target : MirCallTarget := MirIndirect
+      (MirSignatureOf (replicate MirType MirU32 32) (Just MirType MirU32)) (mir_fixture_nat MirRawPtr 0) in
+    MirCall MirMayGc (Just Nat (add mir_test_sparse_id 3)) target
+      (Cons MirValue (MirUse (add mir_test_sparse_id 2)) (replicate MirValue (MirUse mir_test_sparse_id) 31));
+
 def mir_test_diamond (initialize_both : Bool) : MirProgram := mir_test_blocks
     ([MirBlockDef(0, [MirMove(12, mir_fixture_nat MirU8 0)] : List MirInstruction, MirBranch (MirUse 12) 1 2),
       MirBlockDef(1, [MirMove(10, mir_fixture_nat MirU32 1)] : List MirInstruction, MirJump 3),
@@ -174,6 +195,23 @@ def mir_validation_tests : List Test :=
           MirBlockDef(3, [MirMove(11, MirUse 10)] : List MirInstruction, MirReturn mir_fixture_no_value)] : List MirBlock)),
       mir_test_bad("MIR unknown destination", MirUnknownLocal 99, mir_test_one (MirMove(99, mir_fixture_nat MirU32 0))),
       mir_test_bad("MIR unknown operand", MirUnknownLocal 99, mir_test_one (MirMove(10, MirUse 99))),
+      mir_test_accept "MIR short checks accept sparse full-width local IDs"
+        (mir_test_sparse_program mir_test_sparse_locals 0 [] mir_test_sparse_id),
+      mir_test_accept "MIR indexed checks accept sparse full-width local IDs"
+        (mir_test_sparse_program mir_test_sparse_locals 20 [] mir_test_sparse_id),
+      mir_test_bad "MIR indexed checks preserve destination error priority" (MirUnknownLocal (add mir_test_sparse_id 2))
+        (mir_test_sparse_program mir_test_sparse_locals 20
+          [MirMove (add mir_test_sparse_id 2) (MirUse (add mir_test_sparse_id 3))] mir_test_sparse_id),
+      mir_test_bad "MIR indexed checks keep distinct types for nearby wide IDs" (MirTypeMismatch 10)
+        (mir_test_sparse_program mir_test_sparse_locals 20 [MirMove 10 (MirUse (S mir_test_sparse_id))] mir_test_sparse_id),
+      mir_test_bad "MIR indexed checks preserve the return type judgment" (MirTypeMismatch 1)
+        (mir_test_sparse_program mir_test_sparse_locals 20 [] (S mir_test_sparse_id)),
+      mir_test_bad "MIR indexed call argument error precedes the result error" (MirUnknownLocal (add mir_test_sparse_id 2))
+        (mir_test_sparse_program mir_test_sparse_locals 0 [mir_test_sparse_many_args] mir_test_sparse_id),
+      mir_test_bad "MIR indexed checks preserve duplicate rejection order" (MirDuplicateLocal mir_test_sparse_id)
+        (mir_test_sparse_program
+          [MirLocalDef mir_test_sparse_id MirU32, MirLocalDef mir_test_sparse_id MirU8,
+           MirLocalDef 10 MirU32, MirLocalDef 10 MirU8] 20 [] mir_test_sparse_id),
       mir_test_bad "MIR unknown jump target" (MirUnknownBlock 99) (mir_test_blocks
         ([MirBlockDef(0, [] : List MirInstruction, MirJump 99)] : List MirBlock)),
       mir_test_bad "MIR duplicate block ID" (MirDuplicateBlock 0) (mir_test_blocks

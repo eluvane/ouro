@@ -1,0 +1,175 @@
+import "source_file_values.ouro",
+  "source_nat_values.ouro",
+  "../../runtime/platform/windows_parallel.ouro",
+  "../../runtime/platform/windows_x64.ouro",
+  "../../std/format.ouro",
+  "../../std/fs.ouro",
+  "../../std/io.ouro",
+  "../../std/process.ouro",
+  "../../std/processx.ouro";
+
+extern parallel_probe_pid : Runtime U32 :=
+    "windows-x86_64" "win64" "kernel32.dll" "GetCurrentProcessId" "nogc";
+
+private def parallel_probe_sleep (milliseconds : Nat) : IO Unit :=
+    match u32_from_nat milliseconds with
+    | Nothing => exit 91
+    | Just duration => windows_capture_sleep duration
+    end;
+
+private def parallel_probe_record (marker : String) : IO Unit :=
+    do let! pid := parallel_probe_pid;
+       match! fs_write_checked marker (show_nat (nat_u32_to_nat pid)) with
+       | Left _ => exit 91
+       | Right _ => io_unit
+       end;
+
+private def parallel_probe_gate (path : String) : Nat -> IO Unit :=
+    fix wait (attempts : Nat) : IO Unit :=
+      match attempts with
+      | Z => exit 91
+      | S rest => do let! present := prim_fs_exists path;
+                     match present with
+                     | False => do parallel_probe_sleep 25; wait rest
+                     | True => io_unit
+                     end
+      end;
+
+private def parallel_probe_literal_words : List String :=
+    ["", "space name", "雪😀", "quote\"here", "trailing\\"];
+
+private def parallel_probe_code_pair (result : ParallelProcessResult) : IO Unit :=
+    match result with
+    | Left _ => exit 91
+    | Right pair => match pair with | MkPair first second =>
+        do file_expect (eq_nat first (add 256 3)); file_expect (eq_nat second 37) end
+    end;
+
+private def parallel_probe_overlap (program : String) (first : String) (second : String) : IO Unit :=
+    let action : IO ParallelProcessResult := process_run_pair_inherited (mul 20 250)
+      (command_spec program (Cons String "worker-first" (Cons String first (Cons String second parallel_probe_literal_words))))
+      (command_spec program (Cons String "worker-second" (Cons String second (Cons String first parallel_probe_literal_words)))) in
+    do let! before_first := prim_fs_exists first;
+       let! before_second := prim_fs_exists second;
+       file_expect (notb (orb before_first before_second));
+       let! result := action;
+       parallel_probe_code_pair result;
+       prim_fs_remove first;
+       prim_fs_remove second;
+       let! between_first := prim_fs_exists first;
+       let! between_second := prim_fs_exists second;
+       file_expect (notb (orb between_first between_second));
+       let! reused := action;
+       parallel_probe_code_pair reused;
+       println "overlap";
+
+private def parallel_probe_error (result : ParallelProcessResult) (wanted : Nat) : IO Unit :=
+    match result with
+    | Left error => match error with
+      | ParallelProcessSetupFailed task cause => match cause with
+        | ProcessExited _ _ => exit 91
+        | ProcessUnavailable _ code => match task with
+          | ParallelProcessFirst => do file_expect (eq_nat wanted 1); file_expect (eq_nat code 2)
+          | ParallelProcessSecond =>
+              do file_expect (eq_nat code (match eq_nat wanted 2 with | True => 2 | False => 87 end));
+                 file_expect (orb (eq_nat wanted 2) (eq_nat wanted 3))
+          end
+        end
+      | ParallelProcessTimedOut task => match task with
+        | ParallelProcessFirst => file_expect (eq_nat wanted 4)
+        | ParallelProcessSecond => file_expect (eq_nat wanted 5)
+        end
+      | ParallelProcessInvalidTimeout _ => file_expect (eq_nat wanted 6)
+      | ParallelProcessAllocationFailed => exit 91
+      | ParallelProcessWaitFailed _ _ => exit 91
+      end
+    | Right _ => exit 91
+    end;
+
+private def parallel_probe_no_worker (marker : String) : IO Unit :=
+    do let! present := prim_fs_exists marker;
+       file_expect (notb present);
+
+private def parallel_probe_setup (program : String) (mode : String) (first : String) (second : String) : IO Unit :=
+    let worker : CommandSpec := command_spec program ["worker-hang", first, ""] in
+    let missing : CommandSpec := command_spec second [] in
+    let timeout : Nat := mul 8 250 in
+    if str_eq mode "missing-first" then
+      do let! result := process_run_pair_inherited timeout missing worker;
+         parallel_probe_error result 1;
+         parallel_probe_no_worker first;
+         println mode
+    else if str_eq mode "missing-second" then
+      do let! result := process_run_pair_inherited timeout worker missing;
+         parallel_probe_error result 2;
+         println mode
+    else if str_eq mode "invalid-argument" then
+      do let! result := process_run_pair_inherited timeout worker (command_spec program [str_of_codes [65, 0, 66]]);
+         parallel_probe_error result 3;
+         parallel_probe_no_worker first;
+         println mode
+    else if str_eq mode "invalid-timeout" then
+      do let! zero := process_run_pair_inherited 0 worker worker;
+         parallel_probe_error zero 6;
+         match u32_from_nat 1 with
+         | Nothing => exit 91
+         | Just one => do let! infinite := process_run_pair_inherited (nat_u32_to_nat (u32_sub (u32_sub one one) one)) worker worker;
+                          parallel_probe_error infinite 6;
+                          parallel_probe_no_worker first;
+                          println mode
+         end
+    else exit 91;
+
+private def parallel_probe_run (program : String) (mode : String) (first : String) (second : String)
+    (arguments : List String) : IO Unit :=
+    if str_eq mode "worker-first" then
+      do file_expect (source_words_equal arguments parallel_probe_literal_words);
+         parallel_probe_record first;
+         parallel_probe_gate second 130;
+         parallel_probe_sleep 250;
+         exit (add 256 3)
+    else if str_eq mode "worker-second" then
+      do file_expect (source_words_equal arguments parallel_probe_literal_words);
+         parallel_probe_record first;
+         parallel_probe_gate second 130;
+         exit 37
+    else if str_eq mode "worker-hang" then
+      do parallel_probe_record first; parallel_probe_sleep (mul 80 250); exit 91
+    else if str_eq mode "worker-branch" then
+      do parallel_probe_record first;
+         let! result := process_run_inherited program ["worker-hang", second, ""];
+         match result with | Left _ => exit 92 | Right _ => exit 91 end
+    else if str_eq mode "worker-short" then
+      do parallel_probe_record first; parallel_probe_sleep (mul 6 250); exit 37
+    else if str_eq mode "worker-long" then
+      do parallel_probe_record first; parallel_probe_sleep (mul 12 250); exit 38
+    else if str_eq mode "overlap" then parallel_probe_overlap program first second
+    else if str_eq mode "timeout-first" then
+      match arguments with
+      | Nil => exit 91
+      | Cons leaf _ => do let! result := process_run_pair_inherited (mul 8 250)
+                            (command_spec program ["worker-branch", first, leaf])
+                            (command_spec program ["worker-hang", second, ""]);
+                          parallel_probe_error result 4;
+                          println mode
+      end
+    else if str_eq mode "timeout-second" then
+      do let! result := process_run_pair_inherited (mul 9 250)
+           (command_spec program ["worker-short", first, ""])
+           (command_spec program ["worker-long", second, ""]);
+         parallel_probe_error result 5;
+         println mode
+    else parallel_probe_setup program mode first second;
+
+def main : IO Unit :=
+    do let! arguments := argv;
+       match arguments with
+       | Cons program rest => match rest with
+         | Cons mode parameters => match parameters with
+           | Cons first remaining => match remaining with
+             | Cons second extras => parallel_probe_run program mode first second extras
+             | Nil => exit 91 end
+           | Nil => exit 91 end
+         | Nil => exit 91 end
+       | Nil => exit 91
+       end;

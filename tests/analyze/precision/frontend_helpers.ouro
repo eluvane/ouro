@@ -5,7 +5,10 @@ import "../../../compiler/extract.ouro",
   "../../../compiler/pipeline_support.ouro",
   "../../../compiler/file_elab_core.ouro",
   "../../../compiler/file_elab_lookup.ouro",
+  "../../../compiler/file_elab.ouro",
   "assertions.ouro";
+import "../../../compiler/elab.ouro" as SplitElab exposing
+  (elaborate_fuel, elaborate_goal, elaborate_surfaces);
 
 def helper_units : List SrcUnit :=
     [ mk_src_unit 1 ([DDef(11, ESort 0, ESort 0, 0, [])] : List Decl) ([] : List Nat)
@@ -17,6 +20,54 @@ def helper_perform : Surface := SPerform(7, [SConst 8, SConst 9] : List Surface)
 
 def helper_core (fuel : Nat) (surface : Surface) (context : List Nat)
     (expected : CoreTerm) : Bool := eqTerm 32 (elaborate fuel surface context) expected;
+
+def helper_surface_rejects (fuel : Nat) (items : List SurfItem)
+    (code : Nat) (name : Nat) : Bool :=
+  match check_surf_file fuel items with
+  | FROk _ => False
+  | FRErr actual declaration => andb (eqNat actual code) (eqNat declaration name)
+  end;
+
+def helper_refinement_rejects (term : CoreTerm) : Bool :=
+  match refine_term_checked 8 (Nil Entry) [CSort 1] (Nothing CoreTerm) term with
+  | CheckOk _ => False
+  | CheckErr failure =>
+      if let CheckTypeFailure fault := (failure : CheckFailure) then
+        if let CheckExpectedFunction := (fault : CheckTypeFault) then True else False
+      else False
+  end;
+
+def helper_identity_type : Surface := SPi 20 (SSort 0) (SSort 0);
+
+def helper_directed_motive : Bool :=
+  let info : CaseInfo := MkCaseInfo 9 0 [0] in
+  let scrutinee : Surface := SConstruct 9 0 0 in
+  eqTerm 32
+    (SplitElab.elaborate_goal (SCase info (SHole 20) scrutinee [SSort 0]) [] (CSort 1))
+    (CCase info (CLam (CInd 9) (CSort 1)) (CConstruct 9 0 0) [CSort 0]);
+
+def helper_split_surface_batch : Bool :=
+  match SplitElab.elaborate_surfaces 8
+      [MkPair Nat Surface 10 (SSort 0), MkPair Nat Surface 11 (SHole 20)] with
+  | Nil => False
+  | Cons first rest => match rest with
+    | Nil => False
+    | Cons second tail => match tail with
+      | Nil =>
+          let (MkPair first_name valid) := first in
+          let (MkPair second_name invalid) := second in
+          andb (andb (eqNat first_name 10) (eqNat second_name 11))
+            (andb (eqTerm 4 valid (CSort 0)) (helper_refinement_rejects invalid))
+      | Cons _ _ => False
+      end
+    end
+  end;
+
+def helper_surface_accepts_identity : Bool :=
+  match check_surf_file 16 [SDef 10 helper_identity_type (SLam 20 (SSort 0) (SVar 20))] with
+  | FROk entries => eqNat (length Entry entries) 1
+  | FRErr _ _ => False
+  end;
 
 def helper_tests : List (Pair String Bool) :=
     [ MkPair String Bool "helpers/type-ir-sort" (is_type_ir (JErr 3))
@@ -58,8 +109,51 @@ def helper_tests : List (Pair String Bool) :=
         (helper_core 2 (SPerform(7, [SVar 20, SVar 21] : List Surface))
           ([21, 20] : List Nat) (CApp(CApp(CConst 7, CRel 1), CRel 0)))
     , MkPair String Bool "helpers/perform-exhausted-child"
-        (helper_core 1 (SPerform(7, [SConst 8] : List Surface)) ([] : List Nat)
-          (CApp(CConst 7, elab_exhausted)))
+        (match elaborate_surface_checked 1 (SPerform(7, [SConst 8] : List Surface)) [] with
+         | Right _ => False
+         | Left error =>
+             if let SurfaceElaborationExhausted := (error : SurfaceElaborationError) then True else False
+         end)
+    , MkPair String Bool "helpers/checked-hole-under-binder"
+        (match elaborate_surface_checked 8 (SLam 20 (SSort 0) (SHole 20)) [] with
+         | Right _ => False
+         | Left error =>
+             if let SurfaceElaborationHole name := (error : SurfaceElaborationError) then eqNat name 20 else False
+         end)
+    , MkPair String Bool "helpers/checked-unbound-name-under-binder"
+        (match elaborate_surface_checked 8 (SLam 20 (SSort 0) (SVar 29)) [] with
+         | Right _ => False
+         | Left error =>
+             if let SurfaceElaborationUnknownName name := (error : SurfaceElaborationError) then eqNat name 29 else False
+         end)
+    , MkPair String Bool "helpers/legacy-elaboration-rejects-in-context"
+        (andb (helper_refinement_rejects (elaborate 8 (SLam 21 (SSort 0) (SHole 20)) [20]))
+          (helper_refinement_rejects (elaborate 8 (SVar 29) [20])))
+    , MkPair String Bool "helpers/split-elaboration-rejects-in-context"
+        (andb (helper_refinement_rejects (SplitElab.elaborate_fuel 8 (SVar 29) [20]))
+          (helper_refinement_rejects (SplitElab.elaborate_fuel 0 (SSort 0) [20])))
+    , MkPair String Bool "helpers/split-elaboration-batch-keeps-order" helper_split_surface_batch
+    , MkPair String Bool "helpers/directed-elaboration-keeps-lambda-goal"
+        (eqTerm 16 (SplitElab.elaborate_goal (SLam 20 (SSort 0) (SVar 20)) [] (CPi (CSort 0) (CSort 0)))
+          (CLam (CSort 0) (CRel 0)))
+    , MkPair String Bool "helpers/directed-elaboration-keeps-case-goal" helper_directed_motive
+    , MkPair String Bool "helpers/directed-elaboration-rejects-unsolved-hole"
+        (helper_refinement_rejects (SplitElab.elaborate_goal (SHole 20) [20] (CSort 0)))
+    , MkPair String Bool "helpers/surface-file-accepts-bound-local" helper_surface_accepts_identity
+    , MkPair String Bool "helpers/surface-file-rejects-hole-in-body"
+        (helper_surface_rejects 16 [SDef 10 helper_identity_type (SLam 20 (SSort 0) (SHole 20))] 1 10)
+    , MkPair String Bool "helpers/surface-file-rejects-unknown-local-in-type"
+        (helper_surface_rejects 16 [SAxiom 10 (SPi 20 (SSort 0) (SVar 29))] 2 10)
+    , MkPair String Bool "helpers/surface-file-keeps-earlier-core-failure"
+        (helper_surface_rejects 16 [SAxiom 10 (SApp (SSort 0) (SSort 0)), SAxiom 11 (SHole 20)] 2 10)
+    , MkPair String Bool "helpers/surface-file-keeps-type-before-body-failure"
+        (helper_surface_rejects 16 [SDef 10 (SApp (SSort 0) (SSort 0)) (SHole 20)] 2 10)
+    , MkPair String Bool "helpers/surface-file-keeps-duplicate-before-hole"
+        (helper_surface_rejects 16 [SAxiom 10 (SSort 0), SAxiom 10 (SHole 20)] 5 10)
+    , MkPair String Bool "helpers/surface-file-keeps-global-fuel-preflight"
+        (helper_surface_rejects 1 [SAxiom 10 (SHole 20), SAxiom 11 (SApp (SSort 0) (SSort 0))] 4 0)
+    , MkPair String Bool "helpers/surface-file-keeps-declaration-fuel"
+        (helper_surface_rejects 1 [SAxiom 10 (SHole 20)] 4 10)
     ];
 
 def main : IO Unit := precision_run "frontend-helpers" helper_tests;

@@ -51,9 +51,10 @@ def cg_s_emit_ok (source : String) (proofs : List CgSProof) : IO Unit :=
        let! _n := println (prim_string_of_nat (length CgSProof proofs));
        cg_s_print_proofs proofs
 
-def cg_s_unit_snapshot (unit : ClippySemanticUnit)
+def cg_s_unit_snapshot (root : CmIndexedRoot)
     : Either QualityInputError (Pair String (List CgSProof)) :=
-    match cm_semantic_proofs unit with
+    let (CmIndexedRootOf unit _ _) := root in
+    match cm_indexed_semantic_proofs root with
     | Left error => Left QualityInputError (Pair(String, List CgSProof)) error
     | Right report => let (MkPair semantic span_cache) := report in
       match cg_s_build(cg_s_build_fuel, cm_root_decls unit) with
@@ -68,8 +69,8 @@ def cg_s_unit_snapshot (unit : ClippySemanticUnit)
       end
     end;
 
-def cg_s_run_unit (unit : ClippySemanticUnit) : IO Unit :=
-    match cg_s_unit_snapshot unit with
+def cg_s_run_unit (root : CmIndexedRoot) : IO Unit :=
+    match cg_s_unit_snapshot root with
     | Left error => cg_s_emit_error (quality_input_message error)
     | Right snapshot => let (MkPair source proofs) := snapshot in
       cg_s_emit_ok source proofs
@@ -99,20 +100,21 @@ def cg_s_snapshot_raw (request : Pair String String)
         (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
     let (MkPair root path) := request in
     let (MkPair intern cache) := state in
-    do let! loaded := cm_load_cached root path intern cache;
+    do let! loaded := cm_load_indexed_root True root path intern cache;
        io_pure (Either QualityInputError
          (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)))
          (match loaded with
           | Left error => Left QualityInputError
               (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)) error
-          | Right pair => let (MkPair unit next) := pair in
-            match cg_s_unit_snapshot unit with
+          | Right prepared => let (CmIndexedRootOf _ indexed next_cache) := prepared in
+            match cg_s_unit_snapshot prepared with
             | Left error => Left QualityInputError
                 (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)) error
             | Right snapshot => Right QualityInputError
                 (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache))
                 (MkPair (Pair(String, List CgSProof))
-                  (Pair InternState CmParseCache) snapshot next)
+                  (Pair InternState CmParseCache) snapshot
+                  (MkPair InternState CmParseCache (lexer_intern_state indexed) next_cache))
             end
           end);
 

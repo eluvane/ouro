@@ -1,0 +1,60 @@
+import "../compiler/native/codegen_ops.ouro",
+  "../compiler/native/codegen_assembly.ouro",
+  "../compiler/native/mir.ouro",
+  "../std/test.ouro";
+
+private def binary64_mir_zero (typ : MirType) : MirValue :=
+    MirBits typ (X64Words64 codegen_zero codegen_zero);
+
+private def binary64_mir_import (args : List MirType) : MirExtern :=
+    MirExternBinary64Def MirNoGc 2 [120] (MirSignatureOf args (Just MirType MirU64));
+
+private def binary64_mir_function (typ : MirType) (instructions : List MirInstruction) (term : MirTerminator)
+    : MirFunction :=
+    MirFunctionDef 1 [109] [] [MirLocalDef 0 typ] (Just MirType typ) 0 [MirBlockDef 0 instructions term];
+
+private def binary64_mir_program (external : MirExtern) (function : MirFunction) : MirProgram :=
+    MirProgramDef [function] [] [MirLibraryDef [109, 46, 100, 108, 108] [external]] 1;
+
+private def binary64_mir_call (typ : MirType) : MirInstruction :=
+    MirCall MirNoGc (Just Nat 0) (MirDirect 2) [binary64_mir_zero typ];
+
+private def binary64_mir_return : MirTerminator := MirReturn (Just MirValue (MirUse 0));
+
+private def binary64_mir_encoded : Either NativeCodegenError CodegenEncoded :=
+    let call : MirInstruction := binary64_mir_call MirU64 in
+    let function : MirFunction := binary64_mir_function MirU64 [call] binary64_mir_return in
+    let program : MirProgram := binary64_mir_program (binary64_mir_import [MirU64]) function in
+    let block : MirBlock := MirBlockDef 0 [call] binary64_mir_return in
+    let? (Left, Right) : Either NativeCodegenError CodegenEncoded do
+      let atoms : List CodegenAtom := codegen_block program [CodegenSlotAt 0 MirU64 32] 40 [] [block] block?;
+      codegen_assemble atoms 0 0?
+    end;
+
+private def binary64_mir_result_bridge : Bool :=
+    match binary64_mir_encoded with
+    | Left _ => False
+    | Right encoded => match encoded with | CodegenEncodedParts bytes _ calls =>
+        andb (pe_bytes_equal bytes
+          [72, 184, 0, 0, 0, 0, 0, 0, 0, 0, 102, 72, 15, 110, 192, 255, 21, 0, 0, 0, 0,
+            102, 72, 15, 126, 192, 72, 137, 68, 36, 32, 72, 139, 68, 36, 32, 72, 129, 196, 40, 0, 0, 0, 195])
+          (match calls with | Nil => False | Cons call rest => match call with | NativeCallAt block site address =>
+             andb (nullb NativeCallSite rest)
+               (andb (eqNat block 0) (andb (eqNat site 0) (eqNat address (add pe_section_alignment 21)))) end end)
+      end end;
+
+def native_binary64_abi_tests : List Test :=
+    let called : MirFunction := binary64_mir_function MirU64 [binary64_mir_call MirU64] binary64_mir_return in
+    let addressed : MirFunction := binary64_mir_function MirRawPtr [MirAddress 0 2] binary64_mir_return in
+    [assert_true "A binary64 result returns through the native word bridge" binary64_mir_result_bridge,
+     assert_true "MIR rejects a forged mixed binary64 signature"
+       (match mir_validate mir_default_limits (binary64_mir_program (binary64_mir_import [MirU64, MirU32]) called) with
+        | Right _ => False
+        | Left err => if let MirInvalidCall id := (err : MirError) then eqNat id 2 else False end),
+     assert_true "MIR rejects taking the address of a binary64 import"
+       (match mir_validate mir_default_limits (binary64_mir_program (binary64_mir_import [MirU64]) addressed) with
+        | Right _ => False
+        | Left err => if let MirInvalidAddress id := (err : MirError) then eqNat id 0 else False end)];
+
+-- @entry main
+def main : IO Unit := test_run native_binary64_abi_tests;

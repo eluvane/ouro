@@ -160,14 +160,14 @@ if [ "$SUITE_MODE" = native-build-collection ]; then
 	tr -d '\r' <"$OUT/collection.raw" >"$OUT/collection.out"
 	cat "$OUT/collection.out"
 	if [ -s "$OUT/collection.err" ] || \
-		[ "$(grep -c '^PRECISION_OK ' "$OUT/collection.out")" -ne 59 ] || \
-		[ "$(wc -l <"$OUT/collection.out")" -ne 60 ] || \
-		! grep -Fxq 'PRECISION_SUITE native-build-collection rows=59' "$OUT/collection.out"; then
+		[ "$(grep -c '^PRECISION_OK ' "$OUT/collection.out")" -ne 68 ] || \
+		[ "$(wc -l <"$OUT/collection.out")" -ne 69 ] || \
+		! grep -Fxq 'PRECISION_SUITE native-build-collection rows=68' "$OUT/collection.out"; then
 		cat "$OUT/collection.err" >&2
 		echo "NATIVE_BUILD_COLLECTION_SUITE: FAIL incomplete assertion protocol" >&2
 		exit 1
 	fi
-	echo "NATIVE_BUILD_COLLECTION_SUITE: PASS cases=59 out=$OUT"
+	echo "NATIVE_BUILD_COLLECTION_SUITE: PASS cases=68 out=$OUT"
 	exit 0
 fi
 
@@ -240,7 +240,10 @@ if [ "$SUITE_MODE" = compiler-checking ]; then
 		fi
 		run_suite "$PYTHON" "$ROOT/scripts/compiler_shards.py" "$@"
 	fi
-	if [ -z "$NATIVE_TOOLS" ] && [ "${OURO_CI_COMPILER_SHARD_PREWARM:-}" = 1 ] && [ "$#" -eq 1 ]; then
+	if [ -z "$NATIVE_TOOLS" ] && [ "$#" -eq 1 ] && {
+		[ "${GITHUB_ACTIONS:-}" = true ] || [ -n "${OURO_CI_PLAN_DIGEST:-}" ] ||
+			[ "${OURO_CI_COMPILER_SHARD_PREWARM:-}" = 1 ]
+	}; then
 		case "$1" in
 		--shard=*)
 			run_suite "$PYTHON" "$ROOT/scripts/compiler_shards.py" --runner "$SUITE" --out "$OUT" --prewarm-shard="${1#--shard=}"

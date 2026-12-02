@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import re
@@ -204,6 +203,7 @@ def _scoped_host_export_plan(
     module: str = "",
     *,
     export_index: ScopedExportIndex | None = None,
+    private_getters: bool = False,
 ):
     paths = _paths(units)
     if paths != _paths(canonical_units) or paths[-1] != entry or set(sources) != set(paths):
@@ -242,8 +242,10 @@ def _scoped_host_export_plan(
                 raise RuntimeError(f"source owner is absent {alias}")
             continue
         owner = present[0]
-        if declaration(owner, source_name) != "public":
-            raise RuntimeError(f"missing, private or unsupported source declaration {alias} in {owner}")
+        expected_visibility = "private" if private_getters else "public"
+        if declaration(owner, source_name) != expected_visibility:
+            problem = "missing or non-private" if private_getters else "missing, private or unsupported"
+            raise RuntimeError(f"{problem} source declaration {alias} in {owner}")
         ordinal = ordinals[owner]
         qualified = f"_ouro_m_{ordinal}_{source_name}"
         related = inventory.scoped_ordinals.get(source_name, ())
@@ -275,9 +277,10 @@ def _scoped_host_export_plan(
 
 
 def scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module="", *,
-                               export_index: ScopedExportIndex | None = None):
+                               export_index: ScopedExportIndex | None = None, private_getters: bool = False):
     planned, _count, _tables, _labels, values = _scoped_host_export_plan(
-        text, units, canonical_units, entry, sources, routes, module, export_index=export_index)
+        text, units, canonical_units, entry, sources, routes, module,
+        export_index=export_index, private_getters=private_getters)
     if len({getter for _index, getter in values}) != len(values):
         raise RuntimeError("aliased original export getter")
     return {alias: target[3] for alias, target in planned.items()}

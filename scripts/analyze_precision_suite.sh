@@ -6,37 +6,97 @@ set -eu
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-OUT_DIR="${OUT_DIR:-_build/analyze_precision}"
-mkdir -p "$OUT_DIR"
-OUT_DIR=$(CDPATH='' cd "$OUT_DIR" && pwd)
-GOLDEN_DIR="tests/analyze/golden"
-
 REGEN=0
+profile=
+families=
+cores=
 for arg in "$@"; do
 	case "$arg" in
 	--regen) REGEN=1 ;;
+	--profile=contracts|--profile=extended)
+		[ -z "$profile" ] || { echo "ANALYZE_SUITE_FAIL multiple profiles" >&2; exit 2; }
+		profile=${arg#--profile=}
+		;;
+	--family=*)
+		family=${arg#--family=}
+		case "$family" in ''|*[!a-z_]*) echo "ANALYZE_SUITE_FAIL invalid family: $family" >&2; exit 2 ;; esac
+		families="${families:+$families }$family"
+		;;
+	--core=*)
+		core=${arg#--core=}
+		case "$core" in ''|*[!a-z_]*) echo "ANALYZE_SUITE_FAIL invalid core: $core" >&2; exit 2 ;; esac
+		cores="${cores:+$cores }$core"
+		;;
 	*)
-		echo "usage: sh scripts/analyze_precision_suite.sh [--regen]" >&2
+		echo "usage: sh scripts/analyze_precision_suite.sh [--profile=contracts|extended] [--family=NAME ...] [--core=NAME ...] [--regen]" >&2
 		exit 2
 		;;
 	esac
 done
+profile=${profile:-extended}
+if [ "$profile" = contracts ]; then
+	OUT_DIR="${OUT_DIR:-_build/analyze_precision-contracts}"
+else
+	OUT_DIR="${OUT_DIR:-_build/analyze_precision}"
+fi
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(CDPATH='' cd "$OUT_DIR" && pwd)
+GOLDEN_DIR="tests/analyze/golden"
+FIX="tests/analyze"
+# shellcheck source=scripts/python.sh
+. "$ROOT/scripts/python.sh"
+[ -n "${PYTHON:-}" ] || { echo "ANALYZE_SUITE_FAIL no working Python" >&2; exit 127; }
+# shellcheck source=scripts/quality_timing.sh
+. "$ROOT/scripts/quality_timing.sh"
+export OURO_CI_ANALYZE_FAMILIES="$families" OURO_CI_ANALYZE_CORES="$cores"
+contract_cases=$("$PYTHON" "$ROOT/scripts/quality_shadow.py" --analyzer-cases)
+if [ "$profile" = extended ]; then
+	required_cases=$("$PYTHON" "$ROOT/scripts/quality_shadow.py" --all-analyzer-cases)
+else
+	required_cases=$contract_cases
+fi
+observed_cases=
+quality_shadow_report=
+quality_shadow_case=
+case "${OURO_CI_GATE_NAME:-analyze-precision}" in
+analyze-precision|analyze-precision-affected)
+	quality_shadow_init analyze-precision "$profile"
+	if [ -n "$quality_shadow_report" ] && [ "$REGEN" -eq 1 ]; then
+		echo "ANALYZE_SUITE_FAIL shadow evidence requires golden comparison" >&2
+		exit 2
+	fi
+	;;
+esac
 
 # run NAME CMD...: stdout to $OUT_DIR/NAME.out, stderr to NAME.err, status in $st.
 # Native binaries on Windows hosts emit CRLF; goldens are LF.
-run_case() {
-	name=$1
-	shift
+timed_case() {
+	case_phase=$1
+	name=$2
+	shift 2
+	case_started_ms=$(quality_clock_ms)
 	set +e
 	"$@" >"$OUT_DIR/$name.raw" 2>"$OUT_DIR/$name.err"
 	st=$?
 	set -e
+	quality_timing_finish analyze-precision "$case_phase" "$name" "$st" "$case_started_ms"
 	tr -d '\r' <"$OUT_DIR/$name.raw" >"$OUT_DIR/$name.out"
+}
+
+run_case() {
+	timed_case run "$@"
+}
+
+prepare_case() {
+	timed_case prepare "$@"
 }
 
 fail_case() {
 	name=$1
 	shift
+	if [ -n "$quality_shadow_case" ]; then
+		quality_shadow_observe "$quality_shadow_case" failed "$st"
+	fi
 	cat "$OUT_DIR/$name.out" >&2
 	cat "$OUT_DIR/$name.err" >&2
 	echo "ANALYZE_SUITE_FAIL $name $*" >&2
@@ -57,8 +117,7 @@ check_golden() {
 	fi
 	if ! diff -u "$golden" "$OUT_DIR/$name.out" >"$OUT_DIR/$name.diff"; then
 		cat "$OUT_DIR/$name.diff" >&2
-		echo "ANALYZE_SUITE_FAIL $name output differs from $golden" >&2
-		exit 1
+		fail_case "$name" "output differs from $golden"
 	fi
 }
 
@@ -97,6 +156,253 @@ golden_codes() {
 	expect_codes "$@"
 	check_golden "$1"
 }
+
+analyze() {
+	sh scripts/ouro1.sh analyze --strict --include-fixtures "$@"
+}
+
+check_contract_case() {
+	expected_status=$1
+	shift
+	contract_case=$2
+	case " $required_cases " in
+	*" $contract_case "*)
+		case " $observed_cases " in
+		*" $contract_case "*) echo "ANALYZE_SUITE_FAIL repeated contract: $contract_case" >&2; exit 1 ;;
+		esac
+		;;
+	*)
+		[ "$profile" = contracts ] && return 0
+		echo "ANALYZE_SUITE_FAIL unregistered contract: $contract_case" >&2
+		exit 1
+		;;
+	esac
+	case " $contract_cases " in
+	*" $contract_case "*) quality_shadow_case=$contract_case ;;
+	esac
+	"$@"
+	[ "$st" -eq "$expected_status" ] || fail_case "$contract_case" "expected exit $expected_status, exit=$st"
+	if [ "$contract_case" != native_incomplete_facts ] && grep -F 'structured analyzer could not build the unit:' \
+		"$OUT_DIR/$contract_case.err" >/dev/null; then
+		fail_case "$contract_case" "native analyzer rejected a fixture unit"
+	fi
+	if [ -n "$quality_shadow_case" ]; then
+		quality_shadow_observe "$quality_shadow_case" passed "$st"
+		quality_shadow_case=
+	fi
+	observed_cases="$observed_cases $contract_case"
+}
+
+check_fact_dump() {
+	expect_ok "$1" analyze --dump-facts --scope "$FIX/facts_good"
+	for fact in 'FACT declaration' 'FACT constructor' 'FACT module' 'FACT branch' \
+		'FACT reference' 'FACT export' 'FACT_SUMMARY'; do
+		grep -q "$fact" "$OUT_DIR/$1.out" || fail_case "$1" "missing typed fact family: $fact"
+	done
+}
+
+rejected_unit() (
+	cd "$OUT_DIR"
+	printf '%s\n' 'def wrong : Type := A@Shared;' >incomplete.ouro
+	"$analyze_drive" --enable-contracts --scope incomplete.ouro
+)
+
+check_rejected_unit() {
+	run_case "$1" rejected_unit
+	if [ "$(cat "$OUT_DIR/$1.out")" != 'ANALYZE_DRIVE files=1 findings=0 rejected=1 families=contracts' ] ||
+		[ "$(wc -l <"$OUT_DIR/$1.err")" -ne 1 ] ||
+		! tr -d '\r' <"$OUT_DIR/$1.err" | grep -Eq '^incomplete\.ouro: structured analyzer could not build the unit: [a-z]+(-[a-z]+)*$'; then
+		fail_case "$1" "expected exactly one rejected native unit"
+	fi
+}
+
+check_format_crlf() {
+	format_bad_dir="$OUT_DIR/format_bad_crlf"
+	mkdir -p "$format_bad_dir"
+	LC_ALL=C awk '{ printf "%s\r\n", $0 }' "$FIX/format_bad/crlf.ouro" >"$format_bad_dir/crlf.ouro"
+	expect_codes "$1" "OURO-FMT001 OURO-FMT005" analyze --enable-format --scope "$format_bad_dir"
+}
+
+run_family_contracts() {
+	check_contract_case 1 golden_codes architecture_bad "OURO-ARCH001 OURO-ARCH002 OURO-ARCH003 OURO-ARCH004 OURO-ARCH005" \
+		analyze --scope "$FIX/architecture_bad"
+	check_contract_case 1 golden_codes grouped_imports_bad "OURO-ARCH001 OURO-ARCH002 OURO-ARCH003 OURO-ARCH004 OURO-ARCH005" \
+		analyze --scope "$FIX/grouped_imports_bad"
+	check_contract_case 0 golden_ok architecture_good analyze --scope "$FIX/architecture_good"
+
+	check_contract_case 1 golden_codes deadcode_bad "OURO-DEAD001 OURO-DEAD002" \
+		analyze --enable-deadcode --scope "$FIX/deadcode_bad"
+	check_contract_case 0 golden_ok deadcode_good analyze --enable-deadcode --scope "$FIX/deadcode_good"
+	check_contract_case 1 golden_codes deadcode_ctor_bad OURO-DEAD003 analyze --enable-deadcode --scope "$FIX/deadcode_bad_ctor"
+	check_contract_case 0 golden_ok deadcode_ctor_good analyze --enable-deadcode --scope "$FIX/deadcode_good_ctor"
+	check_contract_case 1 golden_codes deadcode_branch_bad OURO-DEAD005 analyze --enable-deadcode --scope "$FIX/deadcode_bad_branch"
+	check_contract_case 0 expect_ok deadcode_patterns_good analyze --enable-deadcode --scope "$FIX/deadcode_good_patterns"
+	check_contract_case 1 golden_codes deadcode_module_bad OURO-DEAD004 analyze --enable-deadcode --scope "$FIX/deadcode_bad_module"
+
+	check_contract_case 0 check_fact_dump facts_dump_ok
+	check_contract_case 1 check_rejected_unit native_incomplete_facts
+
+	check_contract_case 1 golden_codes duplication_bad "OURO-DUP001 OURO-DUP002" \
+		analyze --enable-duplication --scope "$FIX/duplication_bad"
+	check_contract_case 0 golden_ok duplication_good analyze --enable-duplication --scope "$FIX/duplication_good"
+
+	check_contract_case 1 golden_codes api_surface_bad "OURO-API001 OURO-API002 OURO-API003 OURO-API004 OURO-API005" \
+		analyze --api-baseline "$FIX/api_surface.tsv" --scope "$FIX/api_surface_bad"
+	check_contract_case 0 golden_ok api_surface_good analyze --api-baseline "$FIX/api_surface.tsv" --scope "$FIX/api_surface_good"
+
+	check_contract_case 1 golden_codes suppressions_bad "OURO-SUP001 OURO-SUP002 OURO-SUP003 OURO-SUP004 OURO-SUP005 OURO-SUP006" \
+		analyze --scope "$FIX/suppressions_bad"
+	check_contract_case 0 golden_ok suppressions_good analyze --scope "$FIX/suppressions_good"
+
+	check_contract_case 1 golden_codes cfg_bad "OURO-CFG001 OURO-CFG002 OURO-CFG003 OURO-CFG004" \
+		analyze --enable-cfg --scope "$FIX/cfg_bad"
+	check_contract_case 0 golden_ok cfg_good analyze --enable-cfg --scope "$FIX/cfg_good"
+
+	check_contract_case 1 golden_codes dataflow_bad "OURO-DF001 OURO-DF002 OURO-DF003 OURO-DF004" \
+		analyze --enable-dataflow --scope "$FIX/dataflow_bad"
+	check_contract_case 0 golden_ok dataflow_good analyze --enable-dataflow --scope "$FIX/dataflow_good"
+
+	check_contract_case 1 golden_codes semantic_bad "OURO-SEM001 OURO-SEM002 OURO-SEM003 OURO-SEM004 OURO-SEM005" \
+		analyze --enable-semantic --scope "$FIX/semantic_bad"
+	check_contract_case 0 golden_ok semantic_good analyze --enable-semantic --scope "$FIX/semantic_good"
+
+	check_contract_case 1 golden_codes absint_bad "OURO-ABS001 OURO-ABS002 OURO-ABS003" \
+		analyze --enable-absint --scope "$FIX/absint_bad"
+	check_contract_case 0 golden_ok absint_good analyze --enable-absint --scope "$FIX/absint_good"
+
+	check_contract_case 1 golden_codes symexec_bad "OURO-SYM001 OURO-SYM002 OURO-SYM003" \
+		analyze --enable-symexec --scope "$FIX/symexec_bad"
+	check_contract_case 0 golden_ok symexec_good analyze --enable-symexec --scope "$FIX/symexec_good"
+
+	check_contract_case 1 golden_codes metrics_bad "OURO-CX001 OURO-CX002 OURO-BND001 OURO-MIN001" \
+		analyze --enable-metrics --scope "$FIX/metrics_bad"
+	check_contract_case 0 golden_ok metrics_good analyze --enable-metrics --scope "$FIX/metrics_good"
+
+	check_contract_case 1 check_format_crlf format_bad
+	check_contract_case 0 golden_ok format_good analyze --enable-format --scope "$FIX/format_good"
+
+	check_contract_case 1 golden_codes effects_bad "OURO-EFF001 OURO-EFF003 OURO-EFF004 OURO-EFF005 OURO-EFF006" \
+		analyze --enable-effects --scope "$FIX/effects_bad"
+	check_contract_case 0 golden_ok effects_good analyze --enable-effects --scope "$FIX/effects_good"
+
+	check_contract_case 1 golden_codes capability_bad "OURO-CAP001 OURO-CAP002 OURO-CAP003 OURO-CAP004" \
+		analyze --enable-capability --scope "$FIX/capability_bad"
+	check_contract_case 0 golden_ok capability_good analyze --enable-capability --scope "$FIX/capability_good"
+	check_contract_case 1 expect_codes runtime_capability_bad "OURO-CAP001 OURO-CAP002 OURO-CAP003" \
+		analyze --enable-capability --scope "$FIX/runtime_capability_bad"
+	check_contract_case 0 expect_ok runtime_capability_good analyze --enable-capability --scope "$FIX/runtime_wrappers_good"
+	check_contract_case 1 expect_codes runtime_effects_bad "OURO-EFF003" \
+		analyze --enable-effects --scope "$FIX/runtime_capability_bad"
+	check_contract_case 0 expect_ok runtime_effects_good analyze --enable-effects --scope "$FIX/runtime_wrappers_good"
+
+	check_contract_case 1 golden_codes extract_bad "OURO-XTR001 OURO-XTR002 OURO-XTR003" \
+		analyze --enable-extract --scope "$FIX/extract_bad"
+	check_contract_case 0 golden_ok extract_good analyze --enable-extract --scope "$FIX/extract_good"
+
+	check_contract_case 1 golden_codes match_bad "OURO-MATCH001 OURO-MATCH002" analyze --enable-match --scope "$FIX/match_bad"
+	check_contract_case 0 golden_ok match_good analyze --enable-match --scope "$FIX/match_good"
+
+	check_contract_case 1 golden_codes property_bad "OURO-PROP001 OURO-PROP002 OURO-PROP003 OURO-PROP004" \
+		analyze --enable-property --scope "$FIX/property_bad"
+	check_contract_case 0 golden_ok property_good analyze --enable-property --scope "$FIX/property_good"
+
+	check_contract_case 1 golden_codes taint_bad "OURO-TAINT001 OURO-TAINT002 OURO-TAINT003" \
+		analyze --enable-taint --scope "$FIX/taint_bad"
+	check_contract_case 0 golden_ok taint_good analyze --enable-taint --scope "$FIX/taint_good"
+	check_contract_case 1 expect_codes runtime_taint_bad "OURO-TAINT001" \
+		analyze --enable-taint --scope "$FIX/runtime_taint_bad"
+	check_contract_case 0 expect_ok runtime_taint_good analyze --enable-taint --scope "$FIX/runtime_wrappers_good"
+
+	check_contract_case 1 golden_codes contracts_bad \
+		"OURO-CTR001 OURO-CTR002 OURO-CTR003 OURO-CTR004 OURO-CTR005 OURO-CTR006 OURO-CTR007 OURO-CTR008" \
+		analyze --enable-contracts --scope "$FIX/contracts_bad"
+	check_contract_case 0 golden_ok contracts_good analyze --enable-contracts --scope "$FIX/contracts_good"
+	check_contract_case 1 golden_codes trust_bad "OURO-TRUST001 OURO-TRUST002 OURO-TRUST003 OURO-TRUST004 OURO-TRUST005" \
+		analyze --enable-trust --scope "$FIX/trust_bad"
+	check_contract_case 0 golden_ok trust_good analyze --enable-trust --scope "$FIX/trust_good"
+
+	check_contract_case 1 golden_codes simplify_bad \
+		"OURO-SIMP001 OURO-SIMP002 OURO-SIMP003 OURO-SIMP004 OURO-SIMP005 OURO-SIMP006 OURO-SIMP007" \
+		analyze --enable-simplify --scope "$FIX/simplify_bad"
+	check_contract_case 0 golden_ok simplify_good analyze --enable-simplify --scope "$FIX/simplify_good"
+
+	check_contract_case 1 golden_codes perf_bad "OURO-PERF001 OURO-PERF002 OURO-PERF003 OURO-PERF004 OURO-PERF005 OURO-PERF006 OURO-PERF007" \
+		analyze --enable-redundant-work --scope "$FIX/perf_bad"
+	check_contract_case 0 golden_ok perf_good analyze --enable-redundant-work --scope "$FIX/perf_good"
+	check_contract_case 0 expect_ok repeated_match_call_requires_audit analyze --enable-perf --scope "$FIX/perf_bad/repeated_match_call.ouro"
+
+	check_contract_case 1 golden_codes naming_bad "OURO-NAME001 OURO-NAME003 OURO-NAME004" \
+		analyze --enable-naming --scope "$FIX/naming_bad"
+	check_contract_case 0 golden_ok naming_good analyze --enable-naming --scope "$FIX/naming_good"
+
+	check_contract_case 1 golden_codes errors_bad "OURO-ERR001 OURO-ERR002 OURO-ERR003" \
+		analyze --enable-errors --scope "$FIX/errors_bad"
+	check_contract_case 0 golden_ok errors_good analyze --enable-errors --scope "$FIX/errors_good"
+	for required in $required_cases; do
+		case " $observed_cases " in
+		*" $required "*) ;;
+		*) echo "ANALYZE_SUITE_FAIL unexecuted contract: $required" >&2; exit 1 ;;
+		esac
+	done
+}
+
+verify_precision_core() {
+	run_case "$1" "$2"
+	[ "$st" -eq 0 ] || fail_case "$1" "native assertion failed, exit=$st"
+	grep -q '^PRECISION_SUITE .* rows=[1-9][0-9]*$' "$OUT_DIR/$1.out" ||
+		fail_case "$1" "missing nonempty native suite report"
+}
+
+run_precision_cores() {
+	for precision_core in absint lint format_fix host style kernel_mirror frontend_helpers deadcode_patterns architecture imports bounded_report; do
+		if [ "$profile" = contracts ]; then
+			case " $contract_cases " in
+			*" precision_run_$precision_core "*) ;;
+			*) continue ;;
+			esac
+		fi
+		precision_bin="$OUT_DIR/precision-$precision_core"
+		prepare_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
+			sh scripts/build_tool.sh "tests/analyze/precision/$precision_core.ouro" "$precision_bin"
+		[ "$st" -eq 0 ] || fail_case "precision_build_$precision_core" "native build failed, exit=$st"
+		check_contract_case 0 verify_precision_core "precision_run_$precision_core" "$precision_bin"
+	done
+}
+
+if [ -z "${OURO_C_BUILD_DIR:-}" ]; then
+	OURO_C_BUILD_DIR=$("$PYTHON" -c \
+		'import sys; sys.path.insert(0, "scripts"); from ourosmith.host import build_config; print(build_config().path("c_build_dir").as_posix())')
+fi
+export OURO_C_BUILD_DIR
+for tool in main:ouro-analyze drive_main:ouro-analyze-drive bounded_report_main:ouro-analyze-report; do
+	entry=${tool%:*}
+	program=${tool#*:}
+	if [ "$entry" = drive_main ] && [ -n "${OURO_PR_ANALYZER_DRIVE:-}" ] && [ -z "${OURO1_COMPILER:-}" ] &&
+		[ "${OURO_CACHE:-}" != 0 ] && [ "$(CDPATH='' cd "$OURO_C_BUILD_DIR" && pwd -P)" = "$OURO_PR_ANALYZER_DRIVE" ]; then
+		prepare_case "build_$program" "$PYTHON" scripts/native_tool_build.py "tools/analyze/$entry.ouro" \
+			"$OURO_C_BUILD_DIR/$program" --compiler "$OURO_C_BUILD_DIR/ouro1" --verify-published
+	else
+		prepare_case "build_$program" env OURO_BUILD_TOOL_MODE=native sh scripts/build_tool.sh \
+			"tools/analyze/$entry.ouro" "$OURO_C_BUILD_DIR/$program"
+	fi
+	[ "$st" -eq 0 ] || fail_case "build_$program" "native build failed, exit=$st"
+done
+analyze_dir=$(CDPATH='' cd "$OURO_C_BUILD_DIR" && pwd)
+analyze_drive="$analyze_dir/ouro-analyze-drive"
+analyze_base="$analyze_dir/ouro-analyze"
+if [ -f "$analyze_drive.exe" ]; then analyze_drive="$analyze_drive.exe"; fi
+if [ -f "$analyze_base.exe" ]; then analyze_base="$analyze_base.exe"; fi
+OURO_ANALYZE_PREPARED_REPORT_SHA256=$("$PYTHON" -c \
+	'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text("utf-8"))["binary_sha256"])' \
+	"$analyze_dir/ouro-analyze-report.build.json")
+export OURO_ANALYZE_PREPARED_REPORT_SHA256
+
+if [ "$profile" = contracts ]; then
+	run_precision_cores
+	run_family_contracts
+	echo "ANALYZE_SUITE_OK profile=contracts out=$OUT_DIR"
+	exit 0
+fi
 
 # Host-bound argv/verdict checks use stand-in processes, not stand-in analysis.
 # They run before the separate, mandatory native-core and end-to-end checks.
@@ -265,6 +571,7 @@ set -- tools/analyze/architecture.ouro \
 	tools/analyze/runtime_contracts.ouro \
 	tools/analyze/contracts.ouro \
 	tools/analyze/simplify.ouro \
+	tools/analyze/perf_tail.ouro \
 	tools/analyze/perf.ouro \
 	tools/analyze/naming.ouro \
 	tools/analyze/errors.ouro \
@@ -282,9 +589,6 @@ set -- tools/analyze/architecture.ouro \
 	tests/analyze/precision/deadcode_patterns.ouro \
 	tests/analyze/precision/architecture.ouro \
 	tests/analyze/precision/imports.ouro
-# shellcheck source=scripts/python.sh
-. "$ROOT/scripts/python.sh"
-[ -n "${PYTHON:-}" ] || { echo "ANALYZE_SUITE_FAIL no working Python" >&2; exit 127; }
 "$PYTHON" "$ROOT/scripts/analyze_bounded.py" --self-test
 "$PYTHON" "$ROOT/scripts/analyze_core_checks.py" --out "$OUT_DIR/core" "$@"
 
@@ -293,12 +597,7 @@ set -- tools/analyze/architecture.ouro \
 check_native_drive_args() (
 	native_dir=$(mktemp -d "$OUT_DIR/native-drive-argv.XXXXXX")
 	native_dir=$(CDPATH='' cd "$native_dir" && pwd)
-	native_bin="$native_dir/ouro-analyze-drive"
-	run_case native_argv_build env OURO_BUILD_TOOL_MODE=native \
-		sh scripts/build_tool.sh tools/analyze/drive_main.ouro "$native_bin"
-	[ "$st" -eq 0 ] || fail_case native_argv_build "native drive build failed, exit=$st"
-	[ -x "$native_bin" ] || fail_case native_argv_build "native drive binary is missing"
-	if [ -f "$native_bin.exe" ]; then native_bin="$native_bin.exe"; fi
+	native_bin=$analyze_drive
 	"$PYTHON" "$ROOT/scripts/fs_read_suite.py" --driver "$native_bin" --mode drive \
 		--out "$native_dir/source-reading"
 	mkdir -p "$native_dir/sources/каталог с пробелами" "$native_dir/renamed" \
@@ -467,11 +766,7 @@ check_native_drive_args
 # Base facts retain their own fixture policy while sharing checked inventory.
 check_native_base_inputs() (
 	native_dir=$(mktemp -d "$OUT_DIR/native-base-input.XXXXXX")
-	native_bin="$native_dir/ouro-analyze"
-	run_case native_base_build env OURO_BUILD_TOOL_MODE=native \
-		sh scripts/build_tool.sh tools/analyze/main.ouro "$native_bin"
-	[ "$st" -eq 0 ] || fail_case native_base_build "native base build failed, exit=$st"
-	[ -x "$native_bin" ] || fail_case native_base_build "native base binary is missing"
+	native_bin=$analyze_base
 	mkdir -p "$native_dir/empty" "$native_dir/tests" "$native_dir/каталог с пробелами"
 	for native_subdir in _build _cache .git node_modules; do
 		mkdir -p "$native_dir/walk/$native_subdir"
@@ -552,19 +847,7 @@ check_native_base_inputs() (
 )
 check_native_base_inputs
 
-# The assertions run in Ouro. This launcher only builds, executes and retains
-# logs; failed builds, missing binaries and empty/missing reports fail closed.
-# The deadcode root exercises the host fact extractors through their native ABI.
-for precision_core in absint lint format_fix host style kernel_mirror frontend_helpers deadcode_patterns architecture imports bounded_report; do
-	precision_bin="$OUT_DIR/precision-$precision_core"
-	run_case "precision_build_$precision_core" env OURO_BUILD_TOOL_MODE=native \
-		sh scripts/build_tool.sh "tests/analyze/precision/$precision_core.ouro" "$precision_bin"
-	[ "$st" -eq 0 ] || fail_case "precision_build_$precision_core" "native build failed, exit=$st"
-	run_case "precision_run_$precision_core" "$precision_bin"
-	[ "$st" -eq 0 ] || fail_case "precision_run_$precision_core" "native assertion failed, exit=$st"
-	grep -q '^PRECISION_SUITE .* rows=[1-9][0-9]*$' "$OUT_DIR/precision_run_$precision_core.out" || \
-		fail_case "precision_run_$precision_core" "missing nonempty native suite report"
-done
+run_precision_cores
 
 # Retain host lexical observations while executing the sole native verdict owner.
 "$PYTHON" - <<'PY'
@@ -722,16 +1005,35 @@ initial = ({"key": "initial-key", "binary_sha256": "initial-image"},
 replacement = ({"key": "replacement-key", "binary_sha256": "replacement-image"},
                ["tools/analyze/bounded_report_main.ouro", "std/jsonx.ouro"],
                {"entry": "replacement-source", "std/jsonx.ouro": "replacement-json"})
+for prepared_digest, published_key, accepted_receipt in (
+    ("initial-image", "initial-key", True),
+    ("other-image", "initial-key", False),
+    ("initial-image", "other-key", False),
+):
+    with patch.dict(bounded._DRIVE_REPORT_CACHE, clear=True), \
+         patch.dict(bounded.os.environ, {"OURO_ANALYZE_PREPARED_REPORT_SHA256": prepared_digest}), \
+         patch("ourosmith.host.prepare_entry", side_effect=AssertionError("unexpected rebuild")), \
+         patch("ourosmith.host.binary", return_value=Path("ouro-analyze-report")), \
+         patch("ourosmith.host.compiler_path", return_value=Path("compiler")), \
+         patch("native_tool_build.verify_published_tool", return_value={"key": published_key}) as verify, \
+         patch("ourosmith.native.receipt_for", return_value=initial):
+        try:
+            assert bounded._drive_report_binary() == Path("ouro-analyze-report") and accepted_receipt
+        except ValueError as error:
+            assert not accepted_receipt and str(error) == "report provider differs from the prepared receipt"
+        assert verify.call_count == 1
 accepted = json.dumps({"kind": "ouro.analyze-bounded-report-response.v1",
                        "banner": request["banners"][0], "families": None, "error": ""})
 for phase, receipts in (("before", [initial, replacement]),
                         ("during", [initial, initial, replacement])):
     with patch.dict(bounded._DRIVE_REPORT_CACHE, clear=True), \
+         patch.dict(bounded.os.environ, clear=False), \
          patch("ourosmith.host.prepare_entry", return_value=Path("unused-provider")), \
          patch("ourosmith.host.compiler_path", return_value=Path("unused-compiler")), \
          patch("ourosmith.native.receipt_for", side_effect=receipts), \
          patch("ourosmith.limits.run_limited",
                return_value=RunResult("ok", 0, accepted, "", 0, 0)) as child:
+        bounded.os.environ.pop("OURO_ANALYZE_PREPARED_REPORT_SHA256", None)
         assert bounded._drive_report_binary() == Path("unused-provider")
         error = bounded.drive_result_error(subprocess.CompletedProcess([], 0, clean, ""),
                                           files=1, families="dataflow")
@@ -779,143 +1081,15 @@ with patch.object(bounded, "requested_drive_families", return_value="dataflow"),
     report_run.assert_called_once()
 assert out.getvalue() == malformed
 assert err.getvalue() == f"ANALYZE_FAIL: {files[0]}: {message}\n"
-print("ANALYZE_REPORT_PROVIDER_SUITE rows=56")
+print("ANALYZE_REPORT_PROVIDER_SUITE rows=59")
 PY
 
-
-analyze() {
-	sh scripts/ouro1.sh analyze --strict --include-fixtures "$@"
-}
-FIX="tests/analyze"
 
 # The production tree carries counts that move with every source change, so
 # it is an expectation, not a golden.
 expect_ok project_no_fp sh scripts/ouro1.sh analyze --strict
 
-golden_codes architecture_bad "OURO-ARCH001 OURO-ARCH002 OURO-ARCH003 OURO-ARCH004 OURO-ARCH005" \
-	analyze --scope "$FIX/architecture_bad"
-golden_codes grouped_imports_bad "OURO-ARCH001 OURO-ARCH002 OURO-ARCH003 OURO-ARCH004 OURO-ARCH005" \
-	analyze --scope "$FIX/grouped_imports_bad"
-golden_ok architecture_good analyze --scope "$FIX/architecture_good"
-
-golden_codes deadcode_bad "OURO-DEAD001 OURO-DEAD002" \
-	analyze --enable-deadcode --scope "$FIX/deadcode_bad"
-golden_ok deadcode_good analyze --enable-deadcode --scope "$FIX/deadcode_good"
-golden_codes deadcode_ctor_bad OURO-DEAD003 analyze --enable-deadcode --scope "$FIX/deadcode_bad_ctor"
-golden_ok deadcode_ctor_good analyze --enable-deadcode --scope "$FIX/deadcode_good_ctor"
-golden_codes deadcode_branch_bad OURO-DEAD005 analyze --enable-deadcode --scope "$FIX/deadcode_bad_branch"
-expect_ok deadcode_patterns_good analyze --enable-deadcode --scope "$FIX/deadcode_good_patterns"
-golden_codes deadcode_module_bad OURO-DEAD004 analyze --enable-deadcode --scope "$FIX/deadcode_bad_module"
-
-expect_ok facts_dump_ok analyze --dump-facts --scope "$FIX/facts_good"
-for fact in 'FACT declaration' 'FACT constructor' 'FACT module' 'FACT branch' \
-	'FACT reference' 'FACT export' 'FACT_SUMMARY'; do
-	grep -q "$fact" "$OUT_DIR/facts_dump_ok.out" || \
-		fail_case facts_dump_ok "missing typed fact family: $fact"
-	done
-
-golden_codes duplication_bad "OURO-DUP001 OURO-DUP002" \
-	analyze --enable-duplication --scope "$FIX/duplication_bad"
-golden_ok duplication_good analyze --enable-duplication --scope "$FIX/duplication_good"
-
-golden_codes api_surface_bad "OURO-API001 OURO-API002 OURO-API003 OURO-API004 OURO-API005" \
-	analyze --api-baseline "$FIX/api_surface.tsv" --scope "$FIX/api_surface_bad"
-golden_ok api_surface_good analyze --api-baseline "$FIX/api_surface.tsv" --scope "$FIX/api_surface_good"
-
-golden_codes suppressions_bad "OURO-SUP001 OURO-SUP002 OURO-SUP003 OURO-SUP004 OURO-SUP005 OURO-SUP006" \
-	analyze --scope "$FIX/suppressions_bad"
-golden_ok suppressions_good analyze --scope "$FIX/suppressions_good"
-
-golden_codes cfg_bad "OURO-CFG001 OURO-CFG002 OURO-CFG003 OURO-CFG004" \
-	analyze --enable-cfg --scope "$FIX/cfg_bad"
-golden_ok cfg_good analyze --enable-cfg --scope "$FIX/cfg_good"
-
-golden_codes dataflow_bad "OURO-DF001 OURO-DF002 OURO-DF003 OURO-DF004" \
-	analyze --enable-dataflow --scope "$FIX/dataflow_bad"
-golden_ok dataflow_good analyze --enable-dataflow --scope "$FIX/dataflow_good"
-
-golden_codes semantic_bad "OURO-SEM001 OURO-SEM002 OURO-SEM003 OURO-SEM004 OURO-SEM005" \
-	analyze --enable-semantic --scope "$FIX/semantic_bad"
-golden_ok semantic_good analyze --enable-semantic --scope "$FIX/semantic_good"
-
-golden_codes absint_bad "OURO-ABS001 OURO-ABS002 OURO-ABS003" \
-	analyze --enable-absint --scope "$FIX/absint_bad"
-golden_ok absint_good analyze --enable-absint --scope "$FIX/absint_good"
-
-golden_codes symexec_bad "OURO-SYM001 OURO-SYM002 OURO-SYM003" \
-	analyze --enable-symexec --scope "$FIX/symexec_bad"
-golden_ok symexec_good analyze --enable-symexec --scope "$FIX/symexec_good"
-
-golden_codes metrics_bad "OURO-CX001 OURO-CX002 OURO-BND001 OURO-MIN001" \
-	analyze --enable-metrics --scope "$FIX/metrics_bad"
-golden_ok metrics_good analyze --enable-metrics --scope "$FIX/metrics_good"
-
-# The CRLF fixture is materialised outside git so checkout normalisation
-# cannot rewrite it; its path depends on OUT_DIR, so it has no golden.
-format_bad_dir="$OUT_DIR/format_bad_crlf"
-mkdir -p "$format_bad_dir"
-LC_ALL=C awk '{ printf "%s\r\n", $0 }' \
-	"$FIX/format_bad/crlf.ouro" >"$format_bad_dir/crlf.ouro"
-expect_codes format_bad "OURO-FMT001 OURO-FMT005" analyze --enable-format --scope "$format_bad_dir"
-golden_ok format_good analyze --enable-format --scope "$FIX/format_good"
-
-golden_codes effects_bad "OURO-EFF001 OURO-EFF003 OURO-EFF004 OURO-EFF005 OURO-EFF006" \
-	analyze --enable-effects --scope "$FIX/effects_bad"
-golden_ok effects_good analyze --enable-effects --scope "$FIX/effects_good"
-
-golden_codes capability_bad "OURO-CAP001 OURO-CAP002 OURO-CAP003 OURO-CAP004" \
-	analyze --enable-capability --scope "$FIX/capability_bad"
-golden_ok capability_good analyze --enable-capability --scope "$FIX/capability_good"
-expect_codes runtime_capability_bad "OURO-CAP001 OURO-CAP002 OURO-CAP003" \
-	analyze --enable-capability --scope "$FIX/runtime_capability_bad"
-expect_ok runtime_capability_good analyze --enable-capability --scope "$FIX/runtime_wrappers_good"
-expect_codes runtime_effects_bad "OURO-EFF003" \
-	analyze --enable-effects --scope "$FIX/runtime_capability_bad"
-expect_ok runtime_effects_good analyze --enable-effects --scope "$FIX/runtime_wrappers_good"
-
-golden_codes extract_bad "OURO-XTR001 OURO-XTR002 OURO-XTR003" \
-	analyze --enable-extract --scope "$FIX/extract_bad"
-golden_ok extract_good analyze --enable-extract --scope "$FIX/extract_good"
-
-golden_codes match_bad "OURO-MATCH001 OURO-MATCH002" analyze --enable-match --scope "$FIX/match_bad"
-golden_ok match_good analyze --enable-match --scope "$FIX/match_good"
-
-golden_codes property_bad "OURO-PROP001 OURO-PROP002 OURO-PROP003 OURO-PROP004" \
-	analyze --enable-property --scope "$FIX/property_bad"
-golden_ok property_good analyze --enable-property --scope "$FIX/property_good"
-
-golden_codes taint_bad "OURO-TAINT001 OURO-TAINT002 OURO-TAINT003" \
-	analyze --enable-taint --scope "$FIX/taint_bad"
-golden_ok taint_good analyze --enable-taint --scope "$FIX/taint_good"
-expect_codes runtime_taint_bad "OURO-TAINT001" \
-	analyze --enable-taint --scope "$FIX/runtime_taint_bad"
-expect_ok runtime_taint_good analyze --enable-taint --scope "$FIX/runtime_wrappers_good"
-
-golden_codes contracts_bad \
-	"OURO-CTR001 OURO-CTR002 OURO-CTR003 OURO-CTR004 OURO-CTR005 OURO-CTR006 OURO-CTR007 OURO-CTR008" \
-	analyze --enable-contracts --scope "$FIX/contracts_bad"
-golden_ok contracts_good analyze --enable-contracts --scope "$FIX/contracts_good"
-
-golden_codes trust_bad "OURO-TRUST001 OURO-TRUST002 OURO-TRUST003 OURO-TRUST004 OURO-TRUST005" \
-	analyze --enable-trust --scope "$FIX/trust_bad"
-golden_ok trust_good analyze --enable-trust --scope "$FIX/trust_good"
-
-golden_codes simplify_bad \
-	"OURO-SIMP001 OURO-SIMP002 OURO-SIMP003 OURO-SIMP004 OURO-SIMP005 OURO-SIMP006 OURO-SIMP007" \
-	analyze --enable-simplify --scope "$FIX/simplify_bad"
-golden_ok simplify_good analyze --enable-simplify --scope "$FIX/simplify_good"
-
-golden_codes perf_bad "OURO-PERF001 OURO-PERF002 OURO-PERF003 OURO-PERF004 OURO-PERF005" \
-	analyze --enable-perf --scope "$FIX/perf_bad"
-golden_ok perf_good analyze --enable-perf --scope "$FIX/perf_good"
-
-golden_codes naming_bad "OURO-NAME001 OURO-NAME003 OURO-NAME004" \
-	analyze --enable-naming --scope "$FIX/naming_bad"
-golden_ok naming_good analyze --enable-naming --scope "$FIX/naming_good"
-
-golden_codes errors_bad "OURO-ERR001 OURO-ERR002 OURO-ERR003" \
-	analyze --enable-errors --scope "$FIX/errors_bad"
-golden_ok errors_good analyze --enable-errors --scope "$FIX/errors_good"
+run_family_contracts
 
 # The profile is exactly the existing families, including when flags repeat.
 expect_codes style_explicit "OURO-DF001 OURO-NAME001 OURO-SIMP005" analyze \
@@ -965,7 +1139,7 @@ for style_tool in fix fmt; do
 	fix) style_root=tools/fix/main.ouro ;;
 	fmt) style_root=tools/fmt.ouro ;;
 	esac
-	run_case "style_build_$style_tool" env OURO_BUILD_TOOL_MODE=native \
+	prepare_case "style_build_$style_tool" env OURO_BUILD_TOOL_MODE=native \
 		sh scripts/build_tool.sh "$style_root" "$OUT_DIR/style-$style_tool"
 	[ "$st" -eq 0 ] || fail_case "style_build_$style_tool" "native tool build failed, exit=$st"
 done

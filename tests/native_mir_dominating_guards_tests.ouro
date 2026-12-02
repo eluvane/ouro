@@ -1,0 +1,246 @@
+import "../compiler/native/codegen.ouro",
+  "../compiler/native/mir_dominating_guards.ouro",
+  "../std/test.ouro";
+
+private def mir_guard_fixture_bits (ty : MirType) (value : Nat) : MirValue :=
+    MirBits ty (X64Words64 (pe_word32 value) codegen_zero);
+
+private def mir_guard_fixture_compare (dest : Nat) : MirInstruction :=
+    MirCompare dest MirLess (MirUse 10) (MirUse 11);
+
+private def mir_guard_fixture_return (id : Nat) (value : Nat) : MirBlock :=
+    MirBlockDef id ([] : List MirInstruction) (MirReturn (Just MirValue (mir_guard_fixture_bits MirU32 value)));
+
+private def mir_guard_fixture_first (truth : Bool) : MirBlock :=
+    let comparison : List MirInstruction := singleton MirInstruction (mir_guard_fixture_compare 20) in
+    let yes : Nat := if truth then 1 else 2 in
+    let no : Nat := if truth then 2 else 1 in
+    MirBlockDef 0 comparison (MirBranch (MirUse 20) yes no);
+
+private def mir_guard_fixture_second (instructions : List MirInstruction) : MirBlock :=
+    MirBlockDef 3 instructions (MirBranch (MirUse 21) 4 5);
+
+private def mir_guard_fixture_blocks (truth : Bool) : List MirBlock :=
+    let success : List MirInstruction := [MirConvert 22 MirZeroExtend (MirUse 21),
+      MirBinaryOp 22 MirAdd (MirUse 22) (mir_guard_fixture_bits MirU32 41)] in
+    [mir_guard_fixture_first truth,
+      MirBlockDef 1 ([] : List MirInstruction) (MirJump 3),
+      mir_guard_fixture_return 2 99,
+      mir_guard_fixture_second (singleton MirInstruction (mir_guard_fixture_compare 21)),
+      MirBlockDef 4 success (MirReturn (Just MirValue (MirUse 22))),
+      mir_guard_fixture_return 5 98];
+
+private def mir_guard_fixture_replace (replacement : MirBlock) : List MirBlock -> List MirBlock :=
+    map MirBlock MirBlock (fun (block : MirBlock) =>
+      if eq_nat (mir_block_id block) (mir_block_id replacement) then replacement else block);
+
+private def mir_guard_fixture_program (index : Nat) (blocks : List MirBlock) : MirProgram :=
+    let entry_code : List MirInstruction := [MirCall MirNoGc (Just Nat 30) (MirDirect 2)
+        ([mir_guard_fixture_bits MirU32 index, mir_guard_fixture_bits MirU32 8] : List MirValue),
+      MirCall MirNoGc (Nothing Nat) (MirDirect 1000) (singleton MirValue (MirUse 30))] in
+    let entry : MirFunction := MirFunctionDef 1 ([101, 110, 116, 114, 121] : List Nat)
+      ([] : List MirLocal) (singleton MirLocal (MirLocalDef 30 MirU32)) (Nothing MirType) 0
+      (singleton MirBlock (MirBlockDef 0 entry_code MirTrap)) in
+    let arguments : List MirLocal := [MirLocalDef 10 MirU32, MirLocalDef 11 MirU32] in
+    let locals : List MirLocal :=
+      [MirLocalDef 20 MirU8, MirLocalDef 21 MirU8, MirLocalDef 22 MirU32, MirLocalDef 24 MirRawPtr] in
+    let worker : MirFunction := MirFunctionDef 2 ([103, 117, 97, 114, 100] : List Nat) arguments locals
+      (Just MirType MirU32) 0 blocks in
+    let externals : List MirExtern :=
+      [MirExternDef MirNoGc 1000 ([69, 120, 105, 116, 80, 114, 111, 99, 101, 115, 115] : List Nat)
+        (MirSignatureOf (singleton MirType MirU32) (Nothing MirType)),
+      MirExternDef MirNoGc 1001
+        ([71, 101, 116, 67, 117, 114, 114, 101, 110, 116, 80, 114, 111, 99, 101, 115, 115, 73, 100] : List Nat)
+        (MirSignatureOf ([] : List MirType) (Just MirType MirU32))] in
+    let kernel : MirLibrary := MirLibraryDef ([107, 101, 114, 110, 101, 108, 51, 50, 46, 100, 108, 108] : List Nat)
+      externals in
+    MirProgramDef ([entry, worker] : List MirFunction)
+      (singleton MirData (MirDataDef 200 True (singleton Nat 0))) (singleton MirLibrary kernel) 1;
+
+private def mir_guard_fixture_optimize (limits : MirLimits) (program : MirProgram) : Either MirError (Maybe MirProgram) :=
+    match mir_validate limits program with
+    | Left error => Left MirError (Maybe MirProgram) error
+    | Right checked => mir_dominating_guards_program limits checked end;
+
+private def mir_guard_fixture_condition_kept (truth : Bool) (block : MirBlock) : Bool :=
+    let (MirBlockDef id instructions term) := block in
+    if eq_nat id 0 then
+      match term with
+      | MirBranch condition _ _ => match condition with
+        | MirUse tested =>
+          andb (eq_nat tested 20)
+            (andb (pe_bytes_equal (mir_successors block) (mir_successors (mir_guard_fixture_first truth)))
+              (any MirInstruction (fun (instruction : MirInstruction) =>
+                if let MirCompare dest _ _ _ := instruction then eq_nat dest 20 else False) instructions))
+        | MirBits _ _ => False end
+      | MirJump _ => False | MirReturn _ => False | MirTrap => False end
+    else False;
+
+private def mir_guard_fixture_condition_folded (truth : Bool) (block : MirBlock) : Bool :=
+    let (MirBlockDef id instructions term) := block in
+    if eq_nat id 3 then
+      match term with
+      | MirJump target =>
+        let expected_target : Nat := if truth then 4 else 5 in
+        let expected_bit : Nat := if truth then 1 else 0 in
+        andb (eq_nat target expected_target)
+          (any MirInstruction (fun (instruction : MirInstruction) =>
+            if let MirMove dest value := instruction then
+              match value with
+              | MirUse _ => False
+              | MirBits ty word => match x64_word64_bytes word with
+                | Left _ => False
+                | Right bytes => match bytes with
+                  | Nil => False
+                  | Cons bit padding =>
+                    andb (andb(eq_nat dest 21, mir_type_equal ty MirU8))
+                      (andb(eq_nat bit expected_bit, all Nat (fun (byte : Nat) => eq_nat byte 0) padding)) end end end
+            else False) instructions)
+      | MirBranch _ _ _ => False | MirReturn _ => False | MirTrap => False end
+    else False;
+
+private def mir_guard_fixture_shape (truth : Bool) (program : MirProgram) : Bool :=
+    let (MirProgramDef functions _ _ _) := program in
+    match mir_find_function 2 functions with
+    | Nothing => False
+    | Just worker => let (MirFunctionDef _ _ _ _ _ _ blocks) := worker in
+      let ids : List Nat := map MirBlock Nat mir_block_id blocks in
+      let removed : Nat := if truth then 5 else 4 in
+      andb (andb (any MirBlock (mir_guard_fixture_condition_kept truth) blocks)
+          (any MirBlock (mir_guard_fixture_condition_folded truth) blocks))
+        (andb(mir_has 2 ids, notb (mir_has removed ids))) end;
+
+private def mir_guard_fixture_expected (name : String) (truth : Bool) (blocks : List MirBlock) : Test :=
+    match mir_guard_fixture_optimize mir_default_limits (mir_guard_fixture_program 7 blocks) with
+    | Left _ => test_fail name "original MIR validation failed"
+    | Right changed => match changed with
+      | Nothing => test_fail name "comparison was kept"
+      | Just optimized => match mir_validate mir_default_limits optimized with
+        | Left _ => test_fail name "rewritten MIR validation failed"
+        | Right _ => assert_true name (mir_guard_fixture_shape truth optimized) end end end;
+
+private def mir_guard_fixture_unchanged (name : String) (limits : MirLimits) (blocks : List MirBlock) : Test :=
+    match mir_guard_fixture_optimize limits (mir_guard_fixture_program 7 blocks) with
+    | Left _ => test_fail name "original MIR validation failed"
+    | Right changed => match changed with
+      | Just _ => test_fail name "comparison was replaced"
+      | Nothing => assert_true name True end end;
+
+private def mir_guard_fixture_image (program : MirProgram) (optimize : Bool) : Either NativeCodegenError NativeImage :=
+    if optimize then codegen_program mir_default_limits program else
+      match mir_validate mir_default_limits program with
+      | Left error => Left NativeCodegenError NativeImage (NativeMirError error)
+      | Right checked => let (MirChecked checked_program) := checked in codegen_checked checked_program end;
+
+private def mir_guard_fixture_text_size (image : NativeImage) : Maybe Nat :=
+    let (NativeImageOf image_file _) := image in
+    let (PeImageFile _ functions) := image_file in
+    let worker : Maybe PeFunctionAddress := find PeFunctionAddress (fun (address : PeFunctionAddress) =>
+      let (PeFunctionAt id _ _ _) := address in eq_nat id 2) functions in
+    mapMaybe PeFunctionAddress Nat (fun (address : PeFunctionAddress) =>
+      let (PeFunctionAt _ start finish _) := address in sub finish start) worker;
+
+private def mir_guard_fixture_smaller_image : Test :=
+    let name : String := "The verified PE worker has fewer instruction bytes" in
+    let program : MirProgram := mir_guard_fixture_program 7 (mir_guard_fixture_blocks True) in
+    match mir_guard_fixture_image program False, mir_guard_fixture_image program True with
+    | Right original, Right optimized => match mir_guard_fixture_text_size original, mir_guard_fixture_text_size optimized with
+      | Just before, Just after => assert_true name (ltb_nat after before)
+      | Nothing, Nothing => test_fail name "missing PE worker"
+      | Nothing, Just _ => test_fail name "missing original PE worker"
+      | Just _, Nothing => test_fail name "missing optimized PE worker" end
+    | Left _, Right _ => test_fail name "original PE generation failed"
+    | Left _, Left _ => test_fail name "PE generation failed"
+    | Right _, Left _ => test_fail name "optimized PE generation failed" end;
+
+private def mir_guard_fixture_rejects_invalid_edge : Test :=
+    let name : String := "MIR validation rejects a dangling edge before guard folding" in
+    let blocks : List MirBlock :=
+      mir_guard_fixture_replace (MirBlockDef 5 ([] : List MirInstruction) (MirJump 99)) (mir_guard_fixture_blocks True) in
+    match codegen_program mir_default_limits (mir_guard_fixture_program 7 blocks) with
+    | Right _ => test_fail name "invalid MIR emitted"
+    | Left problem => if let NativeMirError error := (problem : NativeCodegenError) then
+        if let MirUnknownBlock target := (error : MirError) then assert_true name (eq_nat target 99)
+        else test_fail name "wrong MIR error"
+      else test_fail name "wrong codegen error" end;
+
+def native_mir_dominating_guards_tests : List Test :=
+    let blocks : List MirBlock := mir_guard_fixture_blocks True in
+    let unchanged (name : String) (changed : List MirBlock) : Test :=
+      mir_guard_fixture_unchanged name mir_default_limits changed in
+    let replace (block : MirBlock) : List MirBlock := mir_guard_fixture_replace block blocks in
+    let empty : List MirInstruction := [] in
+    let one (instruction : MirInstruction) : List MirInstruction := singleton MirInstruction instruction in
+    let check_literal (dest : Nat) (bound : Nat) : MirInstruction :=
+      MirCompare dest MirLess (MirUse 10) (mir_guard_fixture_bits MirU32 bound) in
+    let literal_pair (bound : Nat) : List MirBlock :=
+      mir_guard_fixture_replace (mir_guard_fixture_second (one (check_literal 21 bound)))
+        (replace (MirBlockDef 0 (one (check_literal 20 8)) (MirBranch (MirUse 20) 1 2))) in
+    let overwrite_condition : List MirInstruction :=
+      [mir_guard_fixture_compare 20, MirMove 20 (mir_guard_fixture_bits MirU8 1)] in
+    let overwrite_operand : List MirInstruction := [MirMove 20 (mir_guard_fixture_bits MirU8 255),
+      MirCompare 20 MirGreater (MirUse 20) (mir_guard_fixture_bits MirU8 32)] in
+    let setup_address : List MirInstruction := [MirAddress 24 200, mir_guard_fixture_compare 20] in
+    let changed_bound : List MirInstruction := [MirMove 11 (mir_guard_fixture_bits MirU32 7), mir_guard_fixture_compare 21] in
+    let backedge : List MirBlock := [mir_guard_fixture_first True,
+      MirBlockDef 1 (one (MirMove 10 (mir_guard_fixture_bits MirU32 1))) (MirJump 3),
+      mir_guard_fixture_return 2 99,
+      MirBlockDef 3 (one (mir_guard_fixture_compare 21)) (MirBranch (MirUse 21) 0 2)] in
+    let shortcut : List MirBlock :=
+      [mir_guard_fixture_first True, MirBlockDef 1 empty (MirJump 3), mir_guard_fixture_return 2 99,
+      MirBlockDef 3 (one (mir_guard_fixture_compare 21)) (MirBranch (MirUse 21) 4 6),
+      MirBlockDef 4 empty (MirJump 5), MirBlockDef 5 empty (MirJump 6), mir_guard_fixture_return 6 42] in
+    [mir_guard_fixture_expected "A dominating true edge removes the repeated bounds comparison" True blocks,
+      mir_guard_fixture_expected "A dominating false edge preserves the false comparison value" False
+        (reverse_lin MirBlock (mir_guard_fixture_blocks False)),
+      mir_guard_fixture_expected "A matching literal bound supplies the same comparison fact" True
+        (literal_pair 8),
+      unchanged "A different literal bound needs its own guard" (literal_pair 7),
+      unchanged "Changing the index on the straight path invalidates the guard"
+        (replace (MirBlockDef 1 (one (MirMove 10 (mir_guard_fixture_bits MirU32 8))) (MirJump 3))),
+      unchanged "Changing the bound in the repeated comparison block invalidates the guard"
+        (replace (mir_guard_fixture_second changed_bound)),
+      unchanged "A merge of the true and false paths carries no guard"
+        (replace (MirBlockDef 2 empty (MirJump 3))),
+      unchanged "A different comparison operation needs its own guard"
+        (replace (mir_guard_fixture_second (one (MirCompare 21 MirLessEqual (MirUse 10) (MirUse 11))))),
+      unchanged "Swapped comparison operands need their own guard"
+        (replace (mir_guard_fixture_second (one (MirCompare 21 MirLess (MirUse 11) (MirUse 10))))),
+      unchanged "An overwritten condition gives no comparison fact"
+        (replace (MirBlockDef 0 overwrite_condition (MirBranch (MirUse 20) 1 2))),
+      unchanged "An earlier compare that overwrites its own operand gives no repeated fact"
+        (mir_guard_fixture_replace
+          (mir_guard_fixture_second (one (MirCompare 21 MirGreater (MirUse 20) (mir_guard_fixture_bits MirU8 32))))
+          (replace (MirBlockDef 0 overwrite_operand (MirBranch (MirUse 20) 1 2)))),
+      unchanged "A store between comparisons prevents guard reuse"
+        (mir_guard_fixture_replace
+          (MirBlockDef 1 (one (MirStore (MirUse 24) (codegen_disp 0) (mir_guard_fixture_bits MirU8 0))) (MirJump 3))
+          (replace (MirBlockDef 0 setup_address (MirBranch (MirUse 20) 1 2)))),
+      unchanged "An intervening external result prevents guard reuse"
+        (replace (MirBlockDef 1 (one (MirCall MirNoGc (Just Nat 22) (MirDirect 1001) ([] : List MirValue))) (MirJump 3))),
+      unchanged "Two edges to the same block give no comparison fact"
+        (filter MirBlock (fun (block : MirBlock) => notb (eq_nat (mir_block_id block) 2))
+          (replace (MirBlockDef 0 (one (mir_guard_fixture_compare 20)) (MirBranch (MirUse 20) 1 1)))),
+      unchanged "A backedge cannot establish a guard at function entry" backedge,
+      mir_guard_fixture_unchanged "Guard folding keeps the original when reachability fuel may run out"
+        (MirLimitsWith 1000 1000 5) shortcut,
+      mir_guard_fixture_smaller_image, mir_guard_fixture_rejects_invalid_edge];
+
+private def mir_guard_fixture_print_image (index : Nat) (optimize : Bool) : IO Unit :=
+    match mir_guard_fixture_image (mir_guard_fixture_program index (mir_guard_fixture_blocks True)) optimize with
+    | Left _ => do eprintln "guard fixture PE generation failed"; exit 2
+    | Right result => let (NativeImageOf image _) := result in
+      let (PeImageFile bytes _) := image in println (str_join "," (map Nat String str_of_nat bytes)) end;
+
+-- @entry main
+def main : IO Unit :=
+    do let! arguments := argv;
+       match drop String 1 arguments with
+       | Nil => test_run native_mir_dominating_guards_tests
+       | Cons name rest =>
+          if notb (nullb String rest) then do eprintln "expected one guard fixture name"; exit 2
+          else if str_eq name "original-in-range" then mir_guard_fixture_print_image 7 False
+          else if str_eq name "optimized-in-range" then mir_guard_fixture_print_image 7 True
+          else if str_eq name "original-out-of-range" then mir_guard_fixture_print_image 8 False
+          else if str_eq name "optimized-out-of-range" then mir_guard_fixture_print_image 8 True
+          else do eprintln "unknown guard fixture"; exit 2 end;

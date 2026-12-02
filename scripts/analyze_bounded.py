@@ -50,6 +50,7 @@ DRIVE_FLAGS = {
     "--enable-trust",
     "--enable-simplify",
     "--enable-perf",
+    "--enable-redundant-work",
     "--enable-naming",
     "--enable-errors",
     "--enable-light",
@@ -255,16 +256,25 @@ def run_direct(binary: Path, argv: Sequence[str], cwd: Path) -> int:
 
 
 def _drive_report_binary() -> Path:
-    from native_tool_build import cached_import_parser
-    from ourosmith.host import compiler_path, prepare_entry
+    from native_tool_build import cached_import_parser, verify_published_tool
+    from ourosmith.host import binary, compiler_path, prepare_entry
     from ourosmith.native import receipt_for
 
     entry = "tools/analyze/bounded_report_main.ouro"
     if entry not in _DRIVE_REPORT_CACHE:
-        prepared = prepare_entry(entry, "ouro-analyze-report")
+        published_digest = os.environ.get("OURO_ANALYZE_PREPARED_REPORT_SHA256")
+        name = "ouro-analyze-report"
+        prepared = prepare_entry(entry, name) if published_digest is None else binary(name)
         compiler = compiler_path()
         parse_bytes = cached_import_parser()
+        published_key = None
+        if published_digest is not None:
+            request = argparse.Namespace(entry=entry, output=prepared.with_name(name), compiler=compiler, fuel=60000)
+            published_key = verify_published_tool(request, parse_bytes=parse_bytes)["key"]
         receipt, units, sources = receipt_for(prepared, entry, compiler, parse_bytes=parse_bytes)
+        if published_digest is not None and (receipt["binary_sha256"] != published_digest
+                                             or receipt["key"] != published_key):
+            raise ValueError("report provider differs from the prepared receipt")
         identity = (receipt["key"], receipt["binary_sha256"], tuple(units), dict(sources))
         _DRIVE_REPORT_CACHE[entry] = (prepared, compiler, identity, parse_bytes)
     else:

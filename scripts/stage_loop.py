@@ -17,9 +17,9 @@ import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from repo_support import bind_relative_path, sha256_file, write_json_atomic
+from repo_support import bind_relative_path, decode_source_text, sha256_bytes, sha256_file, write_json_atomic
 
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=False)
@@ -31,11 +31,11 @@ import frontend_regen as freg  # noqa: E402
 import generated_c_shards as GCS  # noqa: E402
 import ouro_build as OB  # noqa: E402
 import selfhost_module_cache as SMC  # noqa: E402
+from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases  # noqa: E402
 
 if Path(OB.__file__).resolve() != ROOT / "scripts/ouro_build.py":
     raise SystemExit("STAGE_LOOP: FAIL scripts/ouro_build.py is from a different checkout")
 
-BACKEND_ROOT = "compiler/backend.ouro"
 C_LINK_SOURCES = {
     "static/ouro_rt": "runtime/ouro_rt.c",
     "static/bootstrap": "runtime/bootstrap.c",
@@ -154,6 +154,7 @@ def stage_signature(cfg: StageConfig, seed: Path) -> Tuple[str, dict]:
         "stage0_driver": ROOT / "compiler/stage0/driver_u.c",
         "stage0_backend": ROOT / "compiler/stage0/backend_u.c",
     }
+    files.update((name, ROOT / name) for name in freg.PACKED_ALIAS_TOOLS)
     for src in C_LINK_SOURCES.values():
         files[src] = ROOT / src
     for h in sorted((ROOT / "runtime").glob("*.h")):
@@ -184,8 +185,7 @@ def load_json(path: Path) -> Optional[object]:
 
 
 def write_status(cfg: StageConfig, data: dict) -> None:
-    write_json_atomic(cfg.result, data)
-    write_json_atomic(cfg.status_pub, data)
+    write_json_atomic(cfg.result, data, cfg.status_pub)
     print(f"STAGE_LOOP: wrote {cfg.result}")
 
 
@@ -297,17 +297,20 @@ def collect_flags(root: str) -> List[str]:
     return flags
 
 
-def backend_key(prev: Path, cfg: StageConfig, units: Sequence[str]) -> str:
+def backend_key(prev: Path, cfg: StageConfig, units: Sequence[str],
+                source_digests: Mapping[str, freg.FileDigest]) -> str:
     meta = {
-        "kind": "ouro.backend-tu.v3",
+        "kind": "ouro.backend-tu.v4",
         "seed": file_digest(prev),
         "fuel": cfg.fuel,
         "root": BACKEND_ROOT,
-        "units": [file_digest(ROOT / u) for u in units],
+        "units": [asdict(source_digests[unit]) for unit in units],
         "tools": {
             "stage_loop": file_digest(ROOT / "scripts/stage_loop.py"),
+            "frontend_regen": file_digest(ROOT / "scripts/frontend_regen.py"),
             "module_cache": file_digest(ROOT / "scripts/selfhost_module_cache.py"),
             "packer": file_digest(ROOT / "scripts/pack_frontend.py"),
+            **{name: file_digest(ROOT / name) for name in freg.PACKED_ALIAS_TOOLS},
         },
     }
     return hash_json(meta)
@@ -316,7 +319,24 @@ def backend_key(prev: Path, cfg: StageConfig, units: Sequence[str]) -> str:
 def emit_backend(prev: Path, out: Path, err: Path, cfg: StageConfig, stage: int) -> dict:
     t0 = now()
     parse_bytes = SMC.cached_import_parser()
-    units = freg.collect_units_many([BACKEND_ROOT], parse_bytes=parse_bytes)[BACKEND_ROOT]
+    sources: dict[str, str] = {}
+
+    def read_unit(path: Path) -> bytes:
+        data = path.read_bytes()
+        sources[rel(path)] = decode_source_text(data)
+        return data
+
+    graph, source_digests = freg.capture_unit_inputs([BACKEND_ROOT], parse_bytes=parse_bytes, read_source=read_unit)
+    units = tuple(graph[BACKEND_ROOT])
+
+    def bind_exports(data: bytes, *, installed: bool = False) -> bytes:
+        for unit in units:
+            if sha256_file(ROOT / unit) != source_digests[unit].sha256:
+                raise RuntimeError(f"backend export source changed: {unit}")
+        text = data.decode("utf-8", errors="surrogateescape")
+        bound = current_backend_scoped_aliases(text, units, units, sources, installed=installed)
+        return data if bound == text else bound.encode("utf-8", errors="surrogateescape")
+
     module_cache = SMC.materialize_module_artifacts(
         roots=[BACKEND_ROOT],
         unit_graph={BACKEND_ROOT: units},
@@ -331,22 +351,30 @@ def emit_backend(prev: Path, out: Path, err: Path, cfg: StageConfig, stage: int)
         tool_inputs=(
             ROOT / "scripts/stage_loop.py",
             ROOT / "scripts/pack_frontend.py",
+            *(ROOT / name for name in freg.PACKED_ALIAS_TOOLS),
         ),
     )
     del parse_bytes
-    key = backend_key(prev, cfg, units)
+    key = backend_key(prev, cfg, units, source_digests)
     cache_dir = cfg.cache_root / "gen/backend"
     cache_file = cache_dir / f"backend_{key}.c"
+    tmp = out.with_name(out.name + f".tmp.{os.getpid()}")
     if cfg.cache_enabled:
         cache_dir.mkdir(parents=True, exist_ok=True)
-    if cfg.cache_enabled and cache_file.is_file() and cache_file.stat().st_size > 0:
-        copy_atomic(cache_file, out)
-        err.write_text("", encoding="utf-8")
-        print(f"STAGE_LOOP: backend cache-hit units={len(units)} -> {out}")
-        return {"cache": "hit", "units": len(units), "bytes": out.stat().st_size, "elapsed_s": round(now() - t0, 6), "key": key, "module_cache": module_cache}
+        expected = freg.cached_output_digest(cache_file, key)
+        if expected is not None:
+            cached = cache_file.read_bytes()
+            if sha256_bytes(cached) == expected:
+                bound = bind_exports(cached, installed=True)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_bytes(bound)
+                os.replace(tmp, out)
+                err.write_text("", encoding="utf-8")
+                print(f"STAGE_LOOP: backend cache-hit units={len(units)} -> {out}")
+                return {"cache": "hit", "units": len(units), "bytes": len(bound), "elapsed_s": round(now() - t0, 6), "key": key, "module_cache": module_cache}
+            del cached
 
     print(f"STAGE_LOOP: emit backend units={len(units)} -> {out}")
-    tmp = out.with_name(out.name + f".tmp.{os.getpid()}")
     tmp_err = err.with_name(err.name + f".tmp.{os.getpid()}")
     tmp.unlink(missing_ok=True)
     tmp_err.unlink(missing_ok=True)
@@ -366,12 +394,17 @@ def emit_backend(prev: Path, out: Path, err: Path, cfg: StageConfig, stage: int)
     if up.returncode != 0:
         print(up.stdout[-1200:], file=sys.stderr)
         raise RuntimeError("backend uniquify failed")
+    generated = tmp.read_bytes()
+    bound = bind_exports(generated)
+    if bound is not generated:
+        tmp.write_bytes(bound)
     out.parent.mkdir(parents=True, exist_ok=True)
     os.replace(tmp, out)
     if tmp_err.exists():
         os.replace(tmp_err, err)
     if cfg.cache_enabled:
         copy_atomic(out, cache_file)
+        freg.record_cached_output(cache_file, key)
     return {"cache": "miss", "units": len(units), "bytes": out.stat().st_size, "elapsed_s": round(now() - t0, 6), "key": key, "module_cache": module_cache}
 
 
@@ -733,13 +766,14 @@ def _run_loop(cfg: StageConfig, *, reuse_static: bool) -> int:
         else:
             try:
                 report["backend"] = emit_backend(prev, be, sdir / "emit.err", cfg, i)
-            except STAGE_OP_ERRORS:
+            except STAGE_OP_ERRORS as exc:
                 return fail_stage(
                     cfg,
                     started=started,
                     signature=signature,
                     stage=i,
                     failed_at=f"stage{i}_backend",
+                    message=f"STAGE_LOOP: FAIL backend stage{i}: {exc}",
                 )
             try:
                 report["frontend"] = emit_frontend(prev, fe, sdir / "fe.err", i, cfg)

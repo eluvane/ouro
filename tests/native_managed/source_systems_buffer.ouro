@@ -1,0 +1,158 @@
+import "source_values.ouro",
+  "../../runtime/systems_buffer.ouro",
+  "../../std/collections.ouro";
+
+private inductive BufferProbe : Type :=
+  | BufferProbeOf : Nat -> (Runtime SystemsBufferResult) -> (SystemsBufferResult -> Bool) -> BufferProbe;
+
+private inductive BufferProbeState : Type :=
+  | BufferProbeStateOf : List BufferProbe -> Nat -> BufferProbeState;
+
+private def buffer_probe_values (expected : List Nat) (result : SystemsBufferResult) : Bool :=
+    match result with
+    | Left _ => False
+    | Right values => list_eq Nat eq_nat expected values
+    end;
+
+private def buffer_probe_word_value (word : U32) (value : Maybe U32) : Bool :=
+    match value with | Just observed => u32_equal word observed | Nothing => False end;
+
+private def buffer_probe_word_trace (expected : List U32) (result : SystemsBufferResult) : Bool :=
+    match result with
+    | Left _ => False
+    | Right values => list_eq (Maybe U32)
+        (fun (wanted : Maybe U32) (observed : Maybe U32) =>
+          match wanted with | Just word => buffer_probe_word_value word observed | Nothing => False end)
+        (map U32 (Maybe U32) (Just U32) expected)
+        (map Nat (Maybe U32) (fun (value : Nat) => u32_from_nat value) values)
+    end;
+
+private def buffer_probe_diagnostic (position : Nat) (check : SystemsBufferIssue -> Bool)
+    (result : SystemsBufferResult) : Bool :=
+    match result with
+    | Right _ => False
+    | Left error =>
+      if let SystemsBufferInvalidPlan diagnostic := (error : SystemsBufferRunError) then
+        match diagnostic with
+        | SystemsBufferDiagnosticAt observed issue => andb (eq_nat observed position) (check issue)
+        end
+      else False
+    end;
+
+private def buffer_probe_raised (expected : Nat) (result : SystemsBufferResult) : Bool :=
+    match result with
+    | Right _ => False
+    | Left error => if let SystemsBufferRaised actual := (error : SystemsBufferRunError) then
+        eq_nat expected actual else False
+    end;
+
+private def buffer_probe_bytes (empty : SystemsBufferScalar) (maximum : SystemsBufferScalar)
+    (replacement : SystemsBufferScalar) : Runtime SystemsBufferResult :=
+    systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 2
+      [ SystemsBufferBorrowExclusive 0 1, SystemsBufferWrite 1 0 maximum, SystemsBufferWrite 1 1 empty
+      , SystemsBufferRead 1 0, SystemsBufferEndLoan 1, SystemsBufferMove 0 2
+      , SystemsBufferBorrowShared 2 3, SystemsBufferBorrowShared 2 4, SystemsBufferRead 3 1
+      , SystemsBufferRead 4 0, SystemsBufferEndLoan 4, SystemsBufferEndLoan 3
+      , SystemsBufferDeferWrite 2 5 1 replacement, SystemsBufferRunOnce 5 6, SystemsBufferRead 6 1
+      , SystemsBufferDrop 6 ]);
+
+private def buffer_probe_words (maximum : SystemsBufferScalar) (middle : SystemsBufferScalar)
+    (empty : SystemsBufferScalar) : Runtime SystemsBufferResult :=
+    systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU32 3
+      [ SystemsBufferWrite 0 0 maximum, SystemsBufferWrite 0 1 middle, SystemsBufferWrite 0 2 empty
+      , SystemsBufferRead 0 2, SystemsBufferRead 0 0, SystemsBufferRead 0 1
+      , SystemsBufferBorrowExclusive 0 1, SystemsBufferWrite 1 1 maximum, SystemsBufferRead 1 2
+      , SystemsBufferRead 1 1, SystemsBufferRead 1 0, SystemsBufferEndLoan 1 ]);
+
+private def buffer_probe_cases (byte_zero : U8) (byte_maximum : U8) (byte_replacement : U8)
+    (word_zero : U32) (word_maximum : U32) (word_middle : U32) : List BufferProbe :=
+    let empty : SystemsBufferScalar := SystemsBufferByte byte_zero in
+    let replacement : SystemsBufferScalar := SystemsBufferByte byte_replacement in
+    let bytes : Runtime SystemsBufferResult := buffer_probe_bytes empty (SystemsBufferByte byte_maximum) replacement in
+    let byte_trace : List Nat := [255, 0, 255, 34] in
+    [ BufferProbeOf 11 bytes (buffer_probe_values byte_trace)
+    , BufferProbeOf 12
+        (buffer_probe_words (SystemsBufferWord word_maximum) (SystemsBufferWord word_middle) (SystemsBufferWord word_zero))
+        (buffer_probe_word_trace [word_zero, word_maximum, word_middle, word_zero, word_maximum, word_maximum])
+    , BufferProbeOf 13 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 2
+        [SystemsBufferWrite 0 0 replacement, SystemsBufferBorrowShared 0 1, SystemsBufferWrite 1 0 empty]))
+        (buffer_probe_diagnostic 3 (fun (issue : SystemsBufferIssue) =>
+          if let SystemsBufferSharedWrite loan := issue then eq_nat loan 1 else False))
+    , BufferProbeOf 14 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU32 1
+        [SystemsBufferWrite 0 0 empty]))
+        (buffer_probe_diagnostic 1 (fun (issue : SystemsBufferIssue) =>
+          if let SystemsBufferLayoutMismatch := issue then True else False))
+    , BufferProbeOf 15 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 3
+        [SystemsBufferWrite 0 0 empty, SystemsBufferWrite 0 2 replacement]))
+        (buffer_probe_diagnostic 2 (fun (issue : SystemsBufferIssue) =>
+          if let SystemsBufferInitializationGap prefix index := issue then
+            andb (eq_nat prefix 1) (eq_nat index 2) else False))
+    , BufferProbeOf 16 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 1
+        [SystemsBufferDeferWrite 0 1 0 replacement, SystemsBufferRead 0 0]))
+        (buffer_probe_diagnostic 2 (fun (issue : SystemsBufferIssue) =>
+          if let SystemsBufferPermissionUnavailable owner := issue then eq_nat owner 0 else False))
+    , BufferProbeOf 17 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 1
+        [SystemsBufferDeferWrite 0 1 0 replacement, SystemsBufferRunOnce 1 2, SystemsBufferRunOnce 1 3]))
+        (buffer_probe_diagnostic 3 (fun (issue : SystemsBufferIssue) =>
+          if let SystemsBufferActionUnavailable action := issue then eq_nat action 1 else False))
+    , BufferProbeOf 18 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 1
+        [SystemsBufferBorrowExclusive 0 1, SystemsBufferWrite 1 0 replacement, SystemsBufferRead 1 0, SystemsBufferRaise 27]))
+        (buffer_probe_raised 27)
+    , BufferProbeOf 19 (systems_buffer_run_windows (SystemsBufferPlanOf SystemsBufferU8 1
+        [SystemsBufferDeferWrite 0 1 0 replacement, SystemsBufferRaise 29]))
+        (buffer_probe_raised 29)
+    , BufferProbeOf 20 bytes (buffer_probe_values byte_trace)
+    ];
+
+private def buffer_probe_more (one : U8) (state : BufferProbeState) : Runtime U8 :=
+    match state with
+    | BufferProbeStateOf pending failure => runtime_pure U8 (match pending with
+      | Nil => u8_sub one one
+      | Cons _ _ => if eq_nat failure Z then one else u8_sub one one
+      end)
+    end;
+
+private def buffer_probe_next (state : BufferProbeState) : Runtime BufferProbeState :=
+    match state with
+    | BufferProbeStateOf pending _ => match pending with
+      | Nil => runtime_pure BufferProbeState state
+      | Cons probe rest => match probe with
+        | BufferProbeOf code execute check =>
+            runtime_bind SystemsBufferResult BufferProbeState execute (fun (result : SystemsBufferResult) =>
+              runtime_pure BufferProbeState (BufferProbeStateOf rest (if check result then Z else code)))
+        end
+      end
+    end;
+
+private def buffer_probe_run (fallback : U32) (one : U8) (probes : List BufferProbe) : Runtime U32 :=
+    runtime_bind BufferProbeState U32
+      (runtime_loop BufferProbeState (BufferProbeStateOf probes Z) (buffer_probe_more one) buffer_probe_next)
+      (fun (state : BufferProbeState) => match state with
+        | BufferProbeStateOf _ failure => runtime_pure U32
+            (if eq_nat failure Z then source_forty_two fallback else
+              match u32_from_nat failure with | Nothing => fallback | Just code => code end)
+        end);
+
+private def buffer_probe (fallback : U32) : Runtime U32 :=
+    match u8_from_nat 1 with
+    | Nothing => runtime_pure U32 fallback
+    | Just one => match u8_from_nat 255 with
+      | Nothing => runtime_pure U32 fallback
+      | Just byte_maximum => match u8_from_nat 34 with
+        | Nothing => runtime_pure U32 fallback
+        | Just replacement => match u32_from_nat 1 with
+          | Nothing => runtime_pure U32 fallback
+          | Just word_one => match u32_from_nat 31 with
+            | Nothing => runtime_pure U32 fallback
+            | Just shift =>
+                let word_maximum : U32 := u32_sub fallback word_one in
+                let word_middle : U32 := source_add (u32_shift_left word_one shift) (source_twenty_one fallback) in
+                buffer_probe_run fallback one
+                  (buffer_probe_cases (u8_sub one one) byte_maximum replacement fallback word_maximum word_middle)
+            end
+          end
+        end
+      end
+    end;
+
+def main : Runtime U32 := runtime_bind U32 U32 source_zero buffer_probe;

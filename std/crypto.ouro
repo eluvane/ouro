@@ -183,8 +183,8 @@ def sha_round (k : Nat) (w : Nat) (st : ShaSt) : ShaSt :=
       MkSha (add32 t1 t2) a b c (add32 d t1) e f g
     end;
 
-def sha_compress (st : ShaSt) (block : List Nat) : ShaSt :=
-    let w : List Nat := w_extend (pack_words block) in
+private def sha_compress_words (st : ShaSt) (block_words : List Nat) : ShaSt :=
+    let w : List Nat := w_extend block_words in
     let mid : ShaSt :=
       (fix go (fuel : Nat) (keys : List Nat) (words : List Nat) (cur : ShaSt) : ShaSt :=
         match fuel with
@@ -201,6 +201,9 @@ def sha_compress (st : ShaSt) (block : List Nat) : ShaSt :=
           (add32 e0 e) (add32 f0 f) (add32 g0 g) (add32 h0 h)
       end
     end;
+
+def sha_compress (st : ShaSt) (block : List Nat) : ShaSt :=
+    sha_compress_words st (pack_words block);
 
 def sha_blocks : Nat -> List Nat -> ShaSt -> ShaSt :=
   fix sha_blocks (fuel : Nat) (bs : List Nat) (st : ShaSt) : ShaSt :=
@@ -298,13 +301,28 @@ private def sha256_stream_advance (count : Nat) (bytes : Nat)
     if ltb_nat total sha256_stream_byte_limit then Right Sha256StreamError Nat total
     else Left Sha256StreamError Nat (Sha256StreamByteLimitExceeded total);
 
--- Only complete 64-byte blocks become byte lists; the residual tail stays packed.
-private def sha256_stream_feed (total : Nat) (chunk : String)
+-- The tail and the chunk from offset supply at least 64 bytes.
+private def sha256_stream_block_words (tail : String) (tail_bytes : Nat)
+    (chunk : String) (offset : Nat) : List Nat :=
+    let block_byte (index : Nat) : Nat :=
+      if ltb_nat index tail_bytes then prim_string_byte_at tail index
+      else prim_string_byte_at chunk (add offset (sub index tail_bytes)) in
+    (fix pack (words : Nat) (index : Nat) : List Nat :=
+      match words with
+      | Z => Nil Nat
+      | S rest =>
+          Cons Nat (w32_of_bytes (block_byte index) (block_byte (S index))
+            (block_byte (add index 2)) (block_byte (add index 3)))
+            (pack rest (add index 4))
+      end) 16 Z;
+
+private def sha256_stream_feed (total : Nat) (chunk : String) (chunk_bytes : Nat)
     : Nat -> Nat -> ShaSt -> String -> Either Sha256StreamError Sha256Stream :=
     fix feed (blocks : Nat) (offset : Nat) (hash : ShaSt) (tail : String)
         : Either Sha256StreamError Sha256Stream :=
-      let needed : Nat := sub n64 (str_len tail) in
-      let remaining : Nat := sub (str_len chunk) offset in
+      let tail_bytes : Nat := str_len tail in
+      let needed : Nat := sub n64 tail_bytes in
+      let remaining : Nat := sub chunk_bytes offset in
       if ltb_nat remaining needed then
         Right Sha256StreamError Sha256Stream (Sha256StreamOf total hash
           (str_concat tail (str_slice chunk offset remaining)))
@@ -312,8 +330,8 @@ private def sha256_stream_feed (total : Nat) (chunk : String)
         match blocks with
         | Z => Left Sha256StreamError Sha256Stream Sha256StreamInvalidState
         | S rest =>
-          let block : String := str_concat tail (str_slice chunk offset needed) in
-          feed rest (add offset needed) (sha_compress hash (str_codes block)) ""
+          let block_words : List Nat := sha256_stream_block_words tail tail_bytes chunk offset in
+          feed rest (add offset needed) (sha_compress_words hash block_words) ""
         end;
 
 -- Append exact binary bytes, including NUL; reject invalid state or total >= 512 MiB.
@@ -323,9 +341,10 @@ def sha256_stream_update (state : Sha256Stream) (chunk : String)
     | Sha256StreamOf _ hash tail =>
       let? (Left, Right) : Either Sha256StreamError Sha256Stream do
         let count : Nat := (sha256_stream_checked_count state)?;
-        let total : Nat := (sha256_stream_advance count (str_len chunk))?;
+        let chunk_bytes : Nat := str_len chunk;
+        let total : Nat := (sha256_stream_advance count chunk_bytes)?;
         let updated : Sha256Stream :=
-          (sha256_stream_feed total chunk (div_nat (add (str_len tail) (str_len chunk)) n64)
+          (sha256_stream_feed total chunk chunk_bytes (div_nat (add (str_len tail) chunk_bytes) n64)
             Z hash tail)?;
         updated
       end

@@ -6,20 +6,27 @@ import re
 import tempfile
 import unittest
 from collections import Counter
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from repo_support import sha256_file
 from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
 import scoped_host_exports as exports
 from scoped_host_exports import (
-    _cstring, _declarations, _edit_export_table_spans, _literal_prefix_matches, _scoped_label,
+    _cstring, _declarations, _edit_export_table_spans, _literal_prefix_matches, _read_export_tables, _scoped_label,
     scoped_host_export_aliases, scoped_host_export_original,
 )
-from scoped_host_export_consumers import current_native_scoped_aliases, current_packed_scoped_aliases
+from scoped_host_export_consumers import (
+    FHS_REQUIRED, FLAT_FRONTEND_REQUIRED, N1_HOST_REQUIRED, _packed_routes, _require_consumers,
+    current_native_scoped_aliases, current_packed_scoped_aliases,
+)
 
 import bootstrap_compiler as bootstrap
 import native_tool_build as native
 import pack_frontend as packer
+from bootstrap_compiler import _checked_backend_exports
 from pack_frontend import _static_symbol_matches, _static_symbol_starts
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +70,31 @@ def source(rows, module="", arities=None, default=False):
     parts.append(f"ouro_v *ouro_export_value{module}(int i){{switch(i){{" + values
                  + ("default:return 0;}}\n" if default else "}return 0;}\n"))
     return "".join(parts)
+
+
+@cache
+def bootstrap_backend_lookups():
+    runtime = (ROOT / "runtime/bootstrap.c").read_text(encoding="utf-8")
+    names = re.findall(r'\bfind_in\("(\w+)",\s*ouro_export_count_be\(\),\s*'
+                       r'ouro_export_name_be,\s*ouro_export_value_be\)', runtime)
+    sources = ("compiler/extract.ouro", "compiler/print_c.ouro")
+    declarations = {owner: _declarations((ROOT / owner).read_text(encoding="utf-8")) for owner in sources}
+    return tuple((name, next(owner for owner in sources if declarations[owner].get(name) == "public")) for name in names)
+
+
+def bootstrap_backend_sources():
+    lookups = bootstrap_backend_lookups()
+    sources = {owner: "".join(f"def {name} : Nat := Z;\n" for name, source in lookups if source == owner)
+               for owner in ("compiler/extract.ouro", "compiler/print_c.ouro")}
+    sources["compiler/backend.ouro"] = 'import "extract.ouro", "print_c.ouro";\ndef pieces_to_c : Nat := Z;\n'
+    return sources
+
+
+def bootstrap_backend_fixture(units, *, scoped):
+    rows = [(f"_ouro_m_{units.index(owner)}_{name}" if scoped else name, index)
+            for index, (name, owner) in enumerate(bootstrap_backend_lookups(), 1)]
+    rows.append(("pieces_to_c", len(rows) + 1))
+    return source(rows, "_be")
 
 
 def normalize(text, *, units=UNITS, canonical=UNITS, sources=SOURCES,
@@ -139,6 +171,72 @@ class StaticSymbolMatches(unittest.TestCase):
         text += "static ouro_v *ouro_g7(void){return 0;}\n"
         expected = Counter(re.sub(r"_d[0-9]+$", "", name) for name in reference.findall(text))
         self.assertEqual(list(packer.StaticSymbolIndex(text).definition_counts.items()), list(expected.items()))
+
+    def test_native_install_batches_named_getters_in_hook_order(self):
+        include = '#include "ouro_rt.h"\n'
+        import_decl = "ouro_v *ouro_wrap_import_token(ouro_v *raw);\n"
+        rows = (("compile_checked_units", 1), ("compile_checked_units_with_source_packet", 2),
+                ("compile_checked_source_extra", 70), ("compile_checked_source", 7),
+                ("compile_checked_source_with_origin", 8), ("cg_s_snapshot_request", 9),
+                ("next_import_token", "\u0663"), ("x64_encode", 10))
+        original = source(rows).replace(include, include + import_decl, 1)
+        checked = native.hook_checked_source_packet_getter(native.hook_checked_units_getter(original))
+        expected = checked
+        exports = dict(rows)
+        for name, wrapper, _owners in native.HOST_HOOKS:
+            if name in exports:
+                expected = native.hook_named_getter(expected, name, wrapper)
+        header = (include + "ouro_v *ouro_wrap_x64_encode(ouro_v *raw);\n"
+                  + '#include "ouro_quality_scope.h"\n'
+                  + "ouro_v *ouro_wrap_quality_parse(ouro_v *raw);\n"
+                  + "ouro_v *ouro_fe_compile_checked_units_with_source_packet_clos(void);\n"
+                  + "ouro_v *ouro_fe_compile_checked_units_clos(void);\n" + import_decl)
+        self.assertTrue(expected.startswith(header))
+        self.assertIn("ouro_c70=ouro_clos(ouro_f70_,env);", expected)
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "tool.gen.c"
+            with (patch.object(native, "installed_hook_view", wraps=native.installed_hook_view) as view,
+                  patch.object(packer, "_static_symbol_starts", wraps=_static_symbol_starts) as starts,
+                  patch.object(packer, "replace_spans", wraps=packer.replace_spans) as edits):
+                native.hook_compile_checked_units(generated, source_text=original)
+                view.assert_called_once_with(checked)
+                starts.assert_called_once()
+                self.assertEqual(edits.call_count, 3)
+                self.assertEqual(len(edits.call_args.args[1]), 6)
+            self.assertEqual(generated.read_text(encoding="utf-8"), expected)
+            native.hook_compile_checked_units(generated, installed=True)
+
+    def test_native_install_avoids_indexes_for_zero_or_one_named_getter(self):
+        cases = ((("main", 1),), (("main", 1), ("x64_encode", 2)))
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "tool.gen.c"
+            for rows in cases:
+                original = source(rows)
+                with (self.subTest(rows=rows),
+                      patch.object(native, "installed_hook_view", wraps=native.installed_hook_view) as view):
+                    native.hook_compile_checked_units(generated, source_text=original)
+                    view.assert_not_called()
+                expected = original if len(rows) == 1 else native.hook_named_getter(
+                    original, "x64_encode", "ouro_wrap_x64_encode")
+                self.assertEqual(generated.read_text(encoding="utf-8"), expected)
+
+    def test_native_install_preserves_first_match_and_error_order(self):
+        original = source((("compile_checked_source", 7), ("compile_checked_source", 8),
+                           ("next_import_token", 7)))
+        no_first_value = original.replace("case 0:return ouro_g7();", "case 0:return 0;", 1)
+        cases = (
+            (original, (), "^could not hook next_import_token getter ouro_g7$"),
+            (no_first_value, (), "^generated C has no compile_checked_source export value$"),
+            (source((("x64_encode", 9),)), ("compiler/lexer.ouro",),
+             "^generated C has no next_import_token export name$"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "tool.gen.c"
+            generated.write_text("previous output\n", encoding="utf-8")
+            for text, units, error in cases:
+                with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
+                    native.hook_compile_checked_units(generated, units, source_text=text)
+                self.assertEqual(generated.read_text(encoding="utf-8"), "previous output\n")
 
 
 class ExportDeclarationMatches(unittest.TestCase):
@@ -305,6 +403,35 @@ class ScopedHostExports(unittest.TestCase):
                             RuntimeError, "^missing, malformed or duplicate installed sha_compress getter$"):
                         native.hook_emission_scopes(text, units, installed=True)
 
+    def test_crypto_stream_scope_keeps_worker_private(self):
+        owner, entry = "std/crypto.ouro", "tools/entry.ouro"
+        units = [owner, entry]
+        definitions = {
+            owner: "def sha_compress (x : Nat) (y : Nat) : Nat := add x y;\n"
+                   "private def sha_compress_words (x : Nat) (y : Nat) : Nat := add x y;\n",
+            entry: "def sha_compress_words (x : Nat) (y : Nat) : Nat := sub x y;\n",
+        }
+        original = source((("_ouro_m_0_sha_compress", 7), ("_ouro_m_0_sha_compress_words", 8),
+                           ("sha_compress_words", 9)), arities={7: 2, 8: 2, 9: 2})
+        with patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)):
+            installed = native.hook_emission_scopes(original, units)
+            for getter in (7, 8):
+                self.assertIn(f"ouro_c{getter}=ouro_wrap_quality_pure(ouro_clos(ouro_f{getter}_,env));", installed)
+            self.assertIn("ouro_c9=ouro_clos(ouro_f9_,env);", installed)
+            self.assertEqual(native.hook_emission_scopes(installed, units, installed=True), installed)
+            unwrapped = installed.replace("ouro_wrap_quality_pure(ouro_clos(ouro_f8_,env))", "ouro_clos(ouro_f8_,env)")
+            with self.assertRaisesRegex(RuntimeError, "^missing, malformed or duplicate installed sha_compress_words getter$"):
+                native.hook_emission_scopes(unwrapped, units, installed=True)
+        route = (("sha_compress_words", "sha_compress_words", (owner,)),)
+        with self.assertRaisesRegex(RuntimeError, "^missing, private or unsupported source declaration sha_compress_words"):
+            exports.scoped_host_export_aliases(original, units, units, entry, definitions, route)
+        definitions[owner] = definitions[owner].replace("private def", "def")
+        with (
+            patch.object(native.frontend, "collect_units_many", side_effect=fixture_scope_closure(units, definitions)),
+            self.assertRaisesRegex(RuntimeError, "^missing or non-private source declaration sha_compress_words"),
+        ):
+            native.hook_emission_scopes(original, units)
+
     def test_exact_append_and_identity(self):
         for module, default in (("", False), ("_pl", True)):
             with self.subTest(module=module):
@@ -355,6 +482,117 @@ class ScopedHostExports(unittest.TestCase):
             current_native_scoped_aliases(original, units, units, units[-1], sources)
         with self.assertRaises(RuntimeError):
             current_packed_scoped_aliases(original, UNITS, UNITS, UNITS[-1], SOURCES, "_pl")
+
+    def test_consumer_owners_follow_repository_import_closures(self):
+        import frontend_regen as frontend
+
+        packed = [(suffix, root) for _tag, suffix, root, _file in frontend.FRONTEND_TUS]
+        flat = {
+            "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+            "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
+        }
+        closures = frontend.collect_units_many([*(root for _suffix, root in packed), *flat])
+        for suffix, root in packed:
+            with self.subTest(root=root):
+                _packed_routes(suffix, root, closures[root])
+        for root, required in flat.items():
+            with self.subTest(root=root):
+                _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, closures[root])
+
+    def test_stage_loop_backend_closes_the_c_driver_lookups_before_publication(self):
+        import stage_loop
+
+        entry = "compiler/backend.ouro"
+        units = stage_loop.freg.collect_units_many([entry])[entry]
+        lookups = bootstrap_backend_lookups()
+        self.assertIn(("extract_term_with", "compiler/extract.ouro"), lookups)
+        self.assertIn(("emit_export_vals", "compiler/print_c.ouro"), lookups)
+        raw = bootstrap_backend_fixture(units, scoped=True)
+        raw_tables = _read_export_tables(raw, "_be")
+        self.assertFalse({name for name, _owner in lookups} & raw_tables.labels.keys())
+
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            seed = work / "seed"
+            seed.write_bytes(b"compiler fixture")
+            cfg = SimpleNamespace(cache_root=work / "cache", cache_enabled=True, fuel="200000", env={})
+            out, err = work / "backend_u.c", work / "backend.err"
+
+            def run(argv, **kwargs):
+                if "--uniquify-only" in argv:
+                    packer.uniquify_file(argv[-1])
+                else:
+                    self.assertEqual(argv, [str(seed), "--module", "_be", entry, cfg.fuel,
+                                            *(arg for unit in units for arg in ("--unit", unit))])
+                    kwargs["stdout"].write(raw.encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            with (patch.object(stage_loop.freg, "ouro1_cmd", return_value=[str(seed)]),
+                  patch.object(stage_loop.SMC, "materialize_module_artifacts", return_value={}),
+                  patch.object(stage_loop.subprocess, "run", side_effect=run) as invoked):
+                miss = stage_loop.emit_backend(seed, out, err, cfg, 1)
+                self.assertEqual(miss["cache"], "miss")
+                published = out.read_text(encoding="utf-8")
+                installed = _read_export_tables(published, "_be")
+                for name, owner in lookups:
+                    self.assertIn(name, installed.labels, f"ouro1: no export named {name}")
+                    qualified = f"_ouro_m_{units.index(owner)}_{name}"
+                    expected = raw_tables.getters[raw_tables.labels[qualified]]
+                    self.assertEqual(installed.getters[installed.labels[name]], expected, name)
+                self.assertEqual({name: installed.getters[installed.labels[name]] for name in raw_tables.labels},
+                                 {name: raw_tables.getters[index] for name, index in raw_tables.labels.items()})
+
+                invoked.reset_mock()
+                hit = stage_loop.emit_backend(seed, out, err, cfg, 2)
+                self.assertEqual(hit["cache"], "hit")
+                self.assertEqual(out.read_text(encoding="utf-8"), published)
+                invoked.assert_not_called()
+
+                cache = cfg.cache_root / "gen/backend" / f"backend_{miss['key']}.c"
+                index = installed.labels["extract_term_with"]
+                getter = installed.getters[index]
+                wrong = installed.getters[installed.labels["emit_global"]]
+                corrupt = published.replace(f"case {index}:return {getter}();", f"case {index}:return {wrong}();")
+                self.assertNotEqual(corrupt, published)
+                for text, issue in ((raw, "missing installed export alias"), (corrupt, "conflicting installed alias getter")):
+                    with self.subTest(issue=issue):
+                        cache.write_text(text, encoding="utf-8", newline="\n")
+                        stage_loop.freg.record_cached_output(cache, miss["key"])
+                        with self.assertRaisesRegex(RuntimeError, issue):
+                            stage_loop.emit_backend(seed, out, err, cfg, 2)
+                        self.assertEqual(out.read_text(encoding="utf-8"), published)
+                        invoked.assert_not_called()
+
+    def test_legacy_stage0_backend_keeps_its_plain_getters(self):
+        import frontend_regen as frontend
+        from scoped_host_export_consumers import current_backend_scoped_aliases
+
+        entry = "compiler/backend.ouro"
+        units = frontend.collect_units_many([entry])[entry]
+        sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
+        raw = (ROOT / "compiler/stage0/backend_u.c").read_text(encoding="utf-8")
+        tables = _read_export_tables(raw, "_be")
+        for name, _owner in bootstrap_backend_lookups():
+            self.assertIn(name, tables.labels)
+        self.assertIs(current_backend_scoped_aliases(raw, units, units, sources), raw)
+        self.assertIs(current_backend_scoped_aliases(raw, units, units, sources, installed=True), raw)
+
+    def test_bootstrap_backend_requires_the_prelude_fast_getters_before_link(self):
+        import frontend_regen as frontend
+
+        entry = "compiler/backend.ouro"
+        units = frontend.collect_units_many([entry])[entry]
+        digests = {unit: sha256_file(ROOT / unit) for unit in units}
+        raw = (ROOT / "compiler/stage0/backend_u.c").read_text(encoding="utf-8")
+        self.assertIs(_checked_backend_exports(raw, units, ROOT, digests), raw)
+
+        owner = units.index("std/prelude.ouro")
+        slow_mul = raw.replace('return "mul";', f'return "_ouro_m_{owner}_mul";', 1)
+        slow_mul = slow_mul.replace('ouro_fast("mul")', 'ouro_nat(0)', 1)
+        misbound_append = raw.replace('return "reverse";', f'return "_ouro_m_{owner}_append";', 1)
+        for name, text in (("mul", slow_mul), ("append", misbound_append)):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, f"fast value getter {name}$"):
+                _checked_backend_exports(text, units, ROOT, digests)
 
     def test_frontend_emission_closes_scoped_exports_and_rechecks_the_cache(self):
         import frontend_regen as frontend
@@ -721,12 +959,32 @@ class ScopedHostExports(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     normalize(source(((name, 7),)), units=units, canonical=units, sources=sources, routes=route)
 
-    def test_frontend_link_lookups_have_packed_routes(self):
+    def test_frontend_link_lookups_have_routes_in_each_mode(self):
         runtime = (ROOT / "runtime/frontend_link.c").read_text(encoding="utf-8")
-        lookups = re.findall(r'\bFIND(?:_OPTIONAL)?\(\s*(\w+)\s*,\s*"(\w+)"\s*\)', runtime)
-        self.assertTrue(lookups)
-        routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
-        self.assertFalse({("_" + module, name) for module, name in lookups} - routes)
+        conditions = re.compile(
+            r"(?ms)^#(ifdef|ifndef) OURO_FE_FLAT_EXPORTS\n"
+            r"(.*?)(?:^#else\n(.*?))?^#endif\b")
+        lookup = re.compile(r'\bFIND(?:_OPTIONAL)?\(\s*(\w+)\s*,\s*"(\w+)"\s*\)')
+        lower_projections = re.compile(r'\bprojections\[LOWER_INDEX_COUNT\]\s*=\s*\{([^}]+)\}')
+        flat_aliases = dict(re.findall(
+            r'if \(strcmp\(name, "(\w+)"\) == 0\)\s*return "(\w+)";', runtime))
+        packed_routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                active = conditions.sub(lambda branch, flat=flat: (
+                    branch[2] if (branch[1] == "ifdef") == flat else branch[3] or ""), runtime)
+                self.assertNotRegex(active, r"(?m)^#(?:if|ifdef|ifndef|elif|else|endif)\b")
+                lookups = lookup.findall(active)
+                projections = lower_projections.search(active)
+                if projections is not None:
+                    self.assertIn("FIND_OPTIONAL(lo, projections[i])", active)
+                    lookups.extend(("lo", name) for name in re.findall(r'"(\w+)"', projections[1]))
+                self.assertTrue(lookups)
+                if flat:
+                    self.assertFalse({flat_aliases.get(name, name) for _module, name in lookups}
+                                     - FLAT_FRONTEND_REQUIRED)
+                else:
+                    self.assertFalse({("_" + module, name) for module, name in lookups} - packed_routes)
 
     def test_preflight_routes_bind_the_compiler_getters(self):
         owner, entry = "compiler/compiler.ouro", UNITS[-1]
@@ -750,13 +1008,66 @@ class ScopedHostExports(unittest.TestCase):
                     self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
                 self.assertEqual(normalize(installed, installed=True, **options), installed)
 
+    def test_lower_environment_routes_bind_the_lowerer_getters(self):
+        owner, homonym, entry = "compiler/lower_env.ouro", "tools/analyze/drive_env.ouro", "compiler/lower.ouro"
+        units = (owner, homonym, entry)
+        sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
+        names = ("env_constIds", "env_indIds", "env_ctors", "env_declTypes")
+        self.assertTrue(set(names).isdisjoint(FLAT_FRONTEND_REQUIRED))
+        self.assertTrue(set(names).isdisjoint(alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES))
+        rows = tuple((f"_ouro_m_0_{name}", getter) for getter, name in enumerate(names, 7))
+        original = source(rows + (("_ouro_m_1_env_ctors", 17), ("lower_expr_env2_with_cause", 20)), "_lo")
+        installed = current_packed_scoped_aliases(original, units, units, entry, sources, "_lo")
+        self.assertEqual(current_packed_scoped_aliases(installed, units, units, entry, sources, "_lo",
+                                                       installed=True), installed)
+        for getter, name in enumerate(names, 7):
+            match = re.search(rf'case (\d+):return "{name}";', installed)
+            self.assertIsNotNone(match)
+            self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
+        self.assertIn('case 4:return "_ouro_m_1_env_ctors";', installed)
+        self.assertIn("case 4:return ouro_g17();", installed)
+
+    def test_decl_type_routes_bind_the_pipeline_support_getters(self):
+        owner, homonym, entry = "compiler/pipeline_support.ouro", "tests/homonym.ouro", UNITS[-1]
+        names = ("compile_checked_from_decls_with_origin_using_decl_types",
+                 "compile_checked_from_decls_with_source_packet_using_decl_types")
+        units = (owner, homonym, entry)
+        sources = {
+            owner: (ROOT / owner).read_text(encoding="utf-8"),
+            homonym: "".join(f"def {name} : Nat := Z;\n" for name in names),
+            entry: SOURCES[entry],
+        }
+        rows = tuple((f"_ouro_m_{ordinal}_{name}", getter)
+                     for ordinal, start in ((0, 7), (1, 17))
+                     for getter, name in enumerate(names, start))
+        packed = tuple((alias, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+                       if module == "_pl")
+        for module, inventory in (("", FLAT_HOST_EXPORT_ROUTES), ("_pl", packed)):
+            with self.subTest(module=module):
+                routes = tuple(route for route in inventory if route[0] in names)
+                self.assertEqual(routes, tuple((name, name, (owner,)) for name in names))
+                original = source(rows + (("main", 2),), module)
+                options = {"units": units, "canonical": units, "sources": sources,
+                           "routes": routes, "module": module}
+                installed = normalize(original, **options)
+                self.assertEqual(normalize(installed, installed=True, **options), installed)
+                for getter, name in enumerate(names, 7):
+                    match = re.search(rf'case (\d+):return "{name}";', installed)
+                    self.assertIsNotNone(match)
+                    alias = f"case {match[1]}:return ouro_g{getter}();"
+                    self.assertIn(alias, installed)
+                    wrong_owner = installed.replace(alias, f"case {match[1]}:return ouro_g{getter + 10}();")
+                    with self.assertRaisesRegex(RuntimeError, "^conflicting installed alias getter$"):
+                        normalize(wrong_owner, installed=True, **options)
+
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 190)
-        self.assertEqual(len(set(aliases)), 190)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 69)
+        self.assertEqual(len(aliases), 196)
+        self.assertEqual(len(set(aliases)), 196)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 62)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
-        self.assertTrue({"compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
+        self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
+                         "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
                          "module_resolve_units", "module_resolve_units_with_slots", "live_runtime_calls",
                          "live_runtime_reclaim", "lower_expr_env2", "compile_program"}.issubset(aliases))
         for name, _wrapper, owners in native.HOST_HOOKS:
@@ -809,20 +1120,22 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_native_emit_failure_never_publishes_partial_output(self):
         original = source((("_ouro_m_0_target", 7), ("main", 2)))
+        original_uniquify = packer.uniquify
         for late in (False, True):
             with self.subTest(late=late), tempfile.TemporaryDirectory() as folder:
                 output = Path(folder) / "accepted.c"
                 output.write_bytes(b"previous complete output\n")
                 events = []
 
-                def run(argv, *, recorded=events, **kwargs):
-                    if "stdout" in kwargs:
-                        recorded.append("compiler")
-                        kwargs["stdout"].write(original.encode())
-                    else:
-                        recorded.append("uniquify")
-                        self.assertIn("--uniquify-only", argv)
+                def run_compiler(argv, *, stdout, recorded=events, **_kwargs):
+                    recorded.append("compiler")
+                    stdout.write(original.encode())
                     return subprocess.CompletedProcess(argv, 0)
+
+                def uniquify(generated, *, recorded=events):
+                    recorded.append("uniquify")
+                    self.assertEqual(generated, original)
+                    return original_uniquify(generated)
 
                 def aliases(text, units, canonical_units, entry, sources, *, recorded=events, delayed=late, **_kwargs):
                     recorded.append("aliases")
@@ -840,7 +1153,8 @@ class ScopedHostExports(unittest.TestCase):
                 with patch.object(native, "ROOT", ROOT), \
                      patch.object(native.frontend, "collect_units_many", side_effect=closure) as collector, \
                      patch.object(native.frontend, "ouro1_cmd", return_value=["synthetic-seed"]), \
-                     patch.object(native.subprocess, "run", side_effect=run), \
+                     patch.object(native.subprocess, "run", side_effect=run_compiler), \
+                     patch.object(native.packer, "uniquify", side_effect=uniquify), \
                      patch.object(native, "current_native_scoped_aliases", side_effect=aliases), \
                      patch.object(native, "hook_compile_checked_units", side_effect=hook):
                     with self.assertRaises(RuntimeError):
@@ -1026,18 +1340,20 @@ class FlatIntegration(unittest.TestCase):
         text = source(FLAT_ROWS) if text is None else text
         sources = FLAT_SOURCES if sources is None else sources
         events = []
+        original_uniquify = packer.uniquify
         original_hook = native.hook_compile_checked_units
 
-        def run(argv, **kwargs):
-            if "stdout" in kwargs:
-                events.append("compiler")
-                self.assertEqual(kwargs["cwd"], ROOT)
-                self.assertEqual(kwargs["env"]["OURO_EMIT_IO_SHIMS"], "1")
-                kwargs["stdout"].write(text.encode())
-            else:
-                events.append("uniquify")
-                self.assertIn("--uniquify-only", argv)
+        def run_compiler(argv, *, stdout, cwd, env, **_kwargs):
+            events.append("compiler")
+            self.assertEqual(cwd, ROOT)
+            self.assertEqual(env["OURO_EMIT_IO_SHIMS"], "1")
+            stdout.write(text.encode())
             return subprocess.CompletedProcess(argv, 0)
+
+        def uniquify(generated):
+            events.append("uniquify")
+            self.assertEqual(generated, text)
+            return original_uniquify(generated)
 
         def aliases(*args, **kwargs):
             events.append("aliases")
@@ -1060,7 +1376,8 @@ class FlatIntegration(unittest.TestCase):
             with patch.object(native, "ROOT", ROOT), \
                  patch.object(native.frontend, "collect_units_many", side_effect=closure) as collector, \
                  patch.object(native.frontend, "ouro1_cmd", return_value=["synthetic-seed"]), \
-                 patch.object(native.subprocess, "run", side_effect=run), \
+                 patch.object(native.subprocess, "run", side_effect=run_compiler), \
+                 patch.object(native.packer, "uniquify", side_effect=uniquify), \
                  patch.object(native, "current_native_scoped_aliases", side_effect=aliases), \
                  patch.object(native, "hook_compile_checked_units", side_effect=hook):
                 try:

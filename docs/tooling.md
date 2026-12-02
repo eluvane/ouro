@@ -85,6 +85,44 @@ produce a `coil:` diagnostic and exit 1; completed child exit codes, including
 259, are preserved. Process cancellation uses the inherited-process runtime's
 owned-job cleanup contract.
 
+### Named programs
+
+Declare independent entry files in the project's `Ouro.seal`.
+
+```text
+seal 1
+
+programs {
+  quick = "src/quick.ouro"
+  report = "src/report.ouro"
+}
+```
+
+Run from the directory containing `Ouro.seal`. Use quoted relative `.ouro`
+paths with forward slashes. Each entry file declares the imports for its own
+program.
+
+```sh
+coil check --program quick
+coil build --program report --out out/report.exe
+coil run --program report --format csv
+```
+
+Use `sh /path/to/ouro/scripts/coil.sh` in place of `coil` with the hosted
+launcher. The tool selects the entry before it collects imports. It checks every
+import and declaration reached from that entry, including types and proofs.
+Source files reachable only from other entries can be absent.
+
+Relative output paths start at the project directory. The default build and
+run outputs are `_build/native/<name>.exe` and
+`_build/native/run/<name>.exe`. Run passes everything after the name to the
+program.
+
+Use an aliased import and [`open Alias in expr`](syntax.md#import-aliases) to limit where
+unqualified names are visible inside a file.
+
+### Native tool dispatch
+
 `coil fmt` locates the fixed `ouro-fmt.exe` beside its loaded Windows image and
 passes every following argument unchanged. The formatter owns option validation
 and diagnostics. It inherits stdin, stdout, stderr, current directory and
@@ -119,7 +157,8 @@ checker refusal rules are in the [package guide](pkg.md#commands).
 ## Standalone native tools
 
 On Windows x86-64, run the following PowerShell commands from the repository
-root after placing a working native `coil.exe` in `_build/native`. The commands
+root after placing `coil.exe` and its `ouro-native-build.exe` worker in
+`_build/native`. The commands
 build the native tools and the compiler worker required for formatter writes.
 
 ```powershell
@@ -139,9 +178,9 @@ publication. Editor snippets rejected by the compiler retain the formatter's
 existing token and fixpoint checks.
 
 Use `coil lsp`, `coil pkg`, `coil test` or the standalone executables. On the
-native path, the language server, package verifier, and test runner locate
-`coil.exe` beside their loaded Windows image. LSP formatting also requires
-`ouro-fmt.exe` there. The subprocesses inherit the working directory and receive
+native path, the language server locates `ouro-native-build.exe` and `ouro-fmt.exe`
+beside its loaded Windows image. The package verifier and test runner locate
+`coil.exe` there. The subprocesses inherit the working directory and receive
 literal arguments. A missing sibling, timeout, resource failure, or malformed
 process result fails the operation.
 
@@ -263,6 +302,8 @@ Without a mode flag it prints the fixed text; `--check` exits `1` and lists the
 pending edits on stderr as `path:line: rule: message`; `--write` saves the file
 and prints the applied edits. Every rule is conservative: when a construct does
 not match the expected shape exactly, the fixer leaves it alone.
+When the candidate differs from the input, review locations use
+`path (candidate):line` to refer to the rewritten and formatted text.
 Unknown options, conflicting `--check`/`--write`, and mixed selftest/file modes
 exit `2` before reading or changing source files. Use `--` before a filename
 that starts with a dash.
@@ -315,6 +356,11 @@ and style checks use per-file processes. The semantic worker handles batches
 in bounded sessions. Directory discovery has no file-size cutoff, and a
 failed child process or memory exhaustion fails the command.
 [Semantic session lifetime](clippy_grade_firewall.md#session-lifetime-boundary)
+
+An explicit `--family` selection in the hosted launcher prepares only the
+workers that the selected families need. Semantic lint also prepares its
+structural worker. Runs with all families and prepared CI runs use the complete
+bundle.
 
 `lint --shard N/M` partitions the completed, deduplicated native inventory
 in its stable order: shard 1 receives the first file, shard 2 the second, and
@@ -438,10 +484,10 @@ local registries, installation, locks, and verification.
 
 ## Language server
 
-On Windows x86-64, provision `coil.exe`, `ouro-lsp.exe`, and `ouro-fmt.exe`
-before starting the server. Run these commands from the workspace root, with
-the tools at `_build/native` and an existing `_build` directory for scratch
-files. [Standalone native tools](#standalone-native-tools)
+On Windows x86-64, provision `coil.exe`, `ouro-native-build.exe`,
+`ouro-lsp.exe`, and `ouro-fmt.exe` before starting the server. Run these
+commands from the workspace root, with the tools at `_build/native` and
+an existing `_build` directory for formatting. [Standalone native tools](#standalone-native-tools)
 
 ```powershell
 $env:OURO_ROOT = (Get-Location).Path
@@ -452,11 +498,9 @@ The experimental language server communicates over standard input/output and
 currently provides:
 
 - diagnostics;
-- watched-file refresh of open buffers, preserving unsaved text while imports
-  continue to come from disk;
+- watched-file refresh of open buffers;
 - hover and definition lookup;
 - completion and document/workspace symbols;
-- whole-buffer rename;
 - document formatting;
 - full-text document synchronization.
 
@@ -465,6 +509,8 @@ compiler byte columns are converted before publishing diagnostics. Definition
 and symbol URIs percent-encode path bytes so spaces, `%`, `#`, `?`, and Unicode
 retain their file identity. Malformed JSON-RPC request envelopes receive
 `Invalid Request` (`-32600`); valid notifications receive no response.
+Direct requests to `textDocument/prepareRename` and `textDocument/rename`
+receive `Method not found` (`-32601`).
 
 Completion keeps name-prefix suggestions. In a direct top-level definition
 with a simple explicit result type, such as `def value : Choice := Re`, it also
@@ -473,11 +519,25 @@ suggests matching nullary constructors from a local, non-parameterized
 expressions or resolve constructors from imports. Complex constructor
 signatures and families with more than 256 arms keep ordinary prefix completion.
 
-The native server runs sibling `coil.exe` for checks and `ouro-fmt.exe` for
-formatting through bounded captured processes. The protocol adapter consumes
-child output before publishing responses. Missing checker tools or check
-process failures produce diagnostics. A formatter failure returns a `null`
-result. `OURO_LSP_OURO1` no longer selects a checker.
+The native server sends the original paths and text of open documents to the
+sibling `ouro-native-build.exe` in a bounded check request. The checker uses
+those buffers wherever they appear in the import closure. It reads closed
+dependencies from disk. An edit or close clears previously published
+diagnostics for open documents that may depend on that file. Those documents
+receive fresh results at their next check or watched-file refresh. A
+publication includes the checked document version when the client provides
+one. The server ignores a change older than or equal to the retained version.
+A full edit over the source byte limit makes that open document unavailable.
+Checks that reach it fail until the client sends a valid newer edit or closes it.
+
+The server waits for each checker or formatter response before reading its
+next request. Checks and formatting run with process limits. Missing checker
+tools or check process failures produce diagnostics. A formatter failure
+returns a `null` result.
+
+The hosted compatibility checker rewrites import paths for its scratch file
+and maps reported coordinates back to the original buffer. It publishes
+`TOOL_ERROR` when a reachable open dependency has unsaved bytes.
 
 Hover, definition, and completion can reuse a file's declarations and import
 spellings when the path and source bytes match a cached entry. A workspace
@@ -491,10 +551,11 @@ for file URIs,
 imports, diagnostics, formatting, and symbol indexing. Absolute imports,
 traversal, links/reparse points, non-file URIs, and canonical paths outside that
 root are rejected. Protocol frames are limited to 1 MiB, one retained document
-to 512 KiB, and all open document text to 2 MiB. Formatting and unsaved-buffer
-checks use exclusive scratch files under the root's existing `_build` directory
-and remove them after the child command completes. A failure to create or write
-checker scratch publishes `TOOL_ERROR`. The same failure during formatting
+to 512 KiB, and all open document text to 2 MiB. A checker snapshot holds up
+to 512 documents, with a 16 MiB encoded limit. Formatting and hosted checks
+use exclusive scratch files under the root's existing `_build` directory
+and remove them after the child command completes. A hosted check that cannot
+create or write scratch publishes `TOOL_ERROR`. A formatting scratch failure
 returns a `null` result.
 
 ## VS Code

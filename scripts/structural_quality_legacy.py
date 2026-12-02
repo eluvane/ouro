@@ -72,6 +72,12 @@ SPECIAL_RULES = {"path": "STRUCT_DUPLICATE_PATH_POLICY", "walk": "STRUCT_DUPLICA
                  "parser": "STRUCT_DUPLICATE_PARSER", "graph": "STRUCT_DUPLICATE_GRAPH_ALGORITHM",
                  "process": "STRUCT_DUPLICATE_PROCESS_POLICY", "config": "STRUCT_DUPLICATE_CONFIG",
                  "report": "STRUCT_DUPLICATE_REPORT_MODEL"}
+PYTHON_WORK_RULES = {
+    "STRUCT_PY_LOOP_INVARIANT_SCAN": "recomputation",
+    "STRUCT_PY_PREFIX_RESCAN": "traversal",
+    "STRUCT_PY_LOOP_CONTAINER_BUILD": "indexing",
+    "STRUCT_PY_LITERAL_CONCAT": "memory",
+}
 RULES = {
     "STRUCT_DUPLICATE_IMPLEMENTATION": "clone",
     "STRUCT_PARALLEL_SEMANTICS": "semantics",
@@ -96,6 +102,7 @@ RULES = {
     "STRUCT_CROSS_LANGUAGE_DUPLICATION": "semantics",
     "STRUCT_INVALID_CLASSIFICATION": "coverage", "STRUCT_SCAN_INCOMPLETE": "coverage",
     **{rule: purpose for purpose, rule in SPECIAL_RULES.items()},
+    **PYTHON_WORK_RULES,
 }
 
 
@@ -484,19 +491,12 @@ def python_symbols(path, source):
     tree = ast.parse(source, filename=path)
     symbols = []
     lines = source.splitlines()
-    nodes_by_parent = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    for parent in [tree, *(node for node in nodes_by_parent if isinstance(node, ast.ClassDef))]:
-        scope = []
-        ancestor = parent
-        while ancestor is not tree:
-            if isinstance(ancestor, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                scope.append(ancestor.name)
-            ancestor = nodes_by_parent[ancestor]
+    for parent in [tree, *(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef))]:
         for node in parent.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             nodes = tuple(ast.walk(node))
-            name = ".".join([*reversed(scope), node.name])
+            name = node.name if parent is tree else parent.name + "." + node.name
             local = [a.arg for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)]
             if node.args.vararg:
                 local.append(node.args.vararg.arg)
@@ -1300,10 +1300,14 @@ def _top_level_symbol_references(symbols, tokens):
 
 
 def analyze(root, *, supplied=None):
+    # Bootstrap imports the lexer from a smaller frozen helper set.
+    from structural_quality_python_work import structural_python_work_findings
+
     paths = sorted(supplied) if supplied is not None else inventory(root)
     bounds = {} if supplied is not None else boundaries(root, paths)
     symbols, file_rows, source_refs, issues, sources = [], [], collections.defaultdict(set), [], {}
     python_bindings = {}
+    work_findings = []
     for path in paths:
         suffix = Path(path).suffix
         data = supplied[path] if supplied is not None else (root / path).read_bytes()
@@ -1324,6 +1328,8 @@ def analyze(root, *, supplied=None):
             sources[path] = source
             if suffix == ".py":
                 found, tree = python_symbols(path, source)
+                if not boundary:
+                    work_findings.extend(structural_python_work_findings(path, source, tree=tree))
                 comments = [(t.start[0], t.string) for t in tokenize.generate_tokens(io.StringIO(source).readline)
                             if t.type == tokenize.COMMENT]
                 strings, refs = [], set()
@@ -1372,7 +1378,7 @@ def analyze(root, *, supplied=None):
     fingerprints = owned_fingerprints(symbols, sources, python_bindings=python_bindings)
     clones = clone_findings(symbols, fingerprints)
     by_name, by_path = symbol_index(symbols)
-    findings = [*clones, *semantic_findings(symbols, clones),
+    findings = [*clones, *work_findings, *semantic_findings(symbols, clones),
                 *wrapper_findings(symbols, by_name, by_path), *dead_findings(symbols, source_refs),
                 *fallback_findings(symbols), *unreachable_findings(symbols),
                 *near_findings(symbols, fingerprints), *surface_findings(symbols, source_refs),

@@ -9,6 +9,7 @@ callers.
 from __future__ import annotations
 
 import structural_quality_legacy as _impl
+from structural_quality_python_work import python_redundant_work
 from structural_quality_legacy import (
     CATEGORIES,
     CONTROL,
@@ -88,6 +89,7 @@ __all__ = [
     "owned_fingerprints",
     "pairs",
     "purposes",
+    "python_redundant_work",
     "python_symbols",
     "run",
     "semantic_findings",

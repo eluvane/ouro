@@ -19,9 +19,9 @@ Each archive is a relocatable prefix with repository sources plus the host
 wrapper that sets `OURO_ROOT`. A missing compiler fails the platform job; the
 packer does not invent a stub image.
 
-Releases do not claim signed binaries, SLSA provenance, formal verification, or
-1.0 compatibility. Host `ouro1` is the C-hosted compiler for that OS; program
-`build` still targets Windows x86-64 PE.
+These pre-1.0 releases distribute the C-hosted `ouro1` compiler for each OS.
+Program `build` targets Windows x86-64 PE. Platform code signing and formal
+verification are outside the release contract.
 
 ## Version
 
@@ -111,21 +111,37 @@ compression implementations.
 
 ## GitHub release
 
-Release validation defaults to the complete `pr` profile used by ordinary CI
-on `main`, with the same manual-only lint exclusion. It does not select only
-checks affected by the latest commit. Extended `manual`, `kernel`, and
-`stage-loop` profiles remain available through the dispatch `run_profile` input.
-Each toolchain archive job builds a compiler with compact sources on its target
-host and runs alongside validation. After validation succeeds, the metadata job
-verifies the shared validation compiler, runs the project gate, and writes the
-release manifest. Assembly waits for both the metadata job and the toolchain matrix,
-verifies the archive inventory, and writes `SHA256SUMS` before uploading the
-release files. Draft and snapshot publication depend on successful assembly.
+Release resolves the tag or event ref to one commit. It passes that SHA to
+[Full](../.github/workflows/ouro-nightly-full.yml) and to all five toolchain
+jobs. Assembly requires Full to succeed with `complete=true`, the same
+`tested_sha` and a SHA-256 digest of its coverage manifest.
+
+Each toolchain job verifies its compact-source bootstrap receipt and the
+contents of both archives against its checkout, compiler and wrappers. From
+the extracted ZIP prefix it runs the packaged compiler on positive and negative
+inputs, emits C through the packaged CLI, links against the packaged runtime
+and checks the executable's output. Its `platform-admission.json` records the
+source SHA, bootstrap key, compiler digest and both archive digests.
+
+Assembly checks all five platform reports and rehashes the ten archives before
+writing the release manifest and `SHA256SUMS`. The manifest's `validation`
+field identifies the Full result and its `toolchains` field records the
+platform results.
+
+For version-tag pushes and snapshot publication on `main`, the attestation
+job verifies the digest of the assembled `SHA256SUMS`. It submits the names
+and SHA-256 digests of the ten toolchain archives to GitHub in one signed
+SLSA build provenance statement. This job alone can request an OIDC token and
+write attestations. `Publish` requires GitHub to return an attestation ID.
+It checks the downloaded `SHA256SUMS` against the assembly digest, then rehashes
+each listed file before creating a draft or snapshot. Only `Publish` can write
+repository contents.
 
 The [release workflow](../.github/workflows/ouro-release.yml) runs on release
 tags, a daily schedule, and manual dispatch. Scheduled runs check the date
 at 03:17 UTC and build a snapshot every three days, counting UTC days from
-1970-01-01. Other scheduled runs skip validation, packaging, and publication.
+1970-01-01. The workflow checks [scheduled Full health](ci.md#hosted-workflows)
+every day, including days when it skips snapshot packaging and publication.
 The cadence continues across month and year boundaries. A pushed `v<version>` tag triggers archive builds
 and a draft release with ten archives, the manifest, and checksums. Push an
 annotated tag after the candidate checks and package review. GitHub generates
@@ -149,8 +165,10 @@ The snapshot tag points to the workflow's source
 commit, matching its built archives. The snapshot keeps the current project
 version and does not mark the release as latest. Its title is `Snapshot YYYY-MM-DD`;
 the notes contain one comparison link, or a commit-history link for the first snapshot.
-Intervals without new commits publish nothing. Dispatch callers must replace
-the former `weekly_snapshot` input with `snapshot`.
+Intervals without new commits publish nothing. Manual dispatch accepts
+`package_only` and `snapshot`. Use the Full workflow for diagnostic profiles.
+An admitted snapshot candidate can have an attestation even when the publication
+step finds an existing release or no new commits.
 
 Check whether a UTC date is scheduled without building or publishing:
 
@@ -163,6 +181,27 @@ This prints `true`. The next two dates print `false`.
 Describe user-visible changes in pull requests and keep canonical
 documentation and migration guidance current. Git history and GitHub releases
 carry the change history.
+
+## Verify a downloaded archive
+
+Use GitHub CLI to fetch the attestation and verify the downloaded `.tar.zst`
+or `.zip` before extracting it. Replace the example filename with the archive
+for your version and platform.
+
+```sh
+gh attestation verify ouro-0.1.0-linux.tar.zst --repo eluvane/ouro \
+  --signer-workflow eluvane/ouro/.github/workflows/ouro-release.yml
+```
+
+To require a particular source commit, add `--source-digest` with its full
+commit SHA. To check the triggering ref, add `--source-ref refs/tags/v<version>`
+for a version tag or `--source-ref refs/heads/main` for a snapshot.
+See the [GitHub CLI verification options](https://cli.github.com/manual/gh_attestation_verify).
+
+The verified digest covers the entire archive, including the compiler and
+wrapper. This workflow issues attestations for hosted release candidates.
+For local builds, package-only runs and older releases, use the accompanying
+`SHA256SUMS` to check the archive bytes.
 
 A reproducible host package establishes a reviewable byte baseline for that
 runner. It does not prove type-system soundness, compiler correctness, runtime

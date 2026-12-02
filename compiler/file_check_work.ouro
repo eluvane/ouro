@@ -3,7 +3,7 @@
 -- declaration descriptor costs one unit. Scalar numeric payloads cost no extra
 -- units. The iterative work list visits annotations, case metadata/branches,
 -- fixpoint types/bodies and literal bytes as well as ordinary term children.
-import "file_check_model.ouro";
+import "file_check_model.ouro", "file_elab_lookup.ouro";
 
 def checker_input_work_limit : Nat := mul(100, mul 50 100);
 
@@ -127,6 +127,101 @@ def check_input_normalize_guard (A : Type) (pending : List CheckInputWork)
     (run : Unit -> NormalizeResult A) : NormalizeResult A :=
     match check_input_within_limit pending with
     | False => NormalizeExhausted A | True => run MkUnit end;
+
+def NormalizeWork (A : Type) : Type := NormalizeResult (Pair Nat A);
+
+def normalize_work_pure (A : Type) (remaining : Nat) (value : A) : NormalizeWork A :=
+    Normalized(Pair Nat A, MkPair Nat A remaining value);
+
+def normalize_work_bind (A : Type) (B : Type) (result : NormalizeWork A)
+    (next : Nat -> A -> NormalizeWork B) : NormalizeWork B :=
+    normalize_bind (Pair Nat A) (Pair Nat B) result
+      (fun (progress : Pair Nat A) =>
+        match progress with | MkPair remaining value => next remaining value end);
+
+def normalize_work_keep (A : Type) (remaining : Nat) (result : NormalizeResult A) : NormalizeWork A :=
+    normalize_bind A (Pair Nat A) result (normalize_work_pure A remaining);
+
+def normalize_work_finish (A : Type) (result : NormalizeWork A) : NormalizeResult A :=
+    normalize_bind (Pair Nat A) A result
+      (fun (progress : Pair Nat A) => match progress with | MkPair _ value => Normalized A value end);
+
+def normalize_pair_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
+    (remaining : Nat)
+    (build : CoreTerm -> CoreTerm -> CoreTerm) (first : CoreTerm) (second : CoreTerm)
+    : NormalizeWork CoreTerm :=
+    normalize_work_bind CoreTerm CoreTerm (reduce remaining first)
+      (fun (after_first : Nat) (left : CoreTerm) =>
+        normalize_work_bind CoreTerm CoreTerm (reduce after_first second)
+          (fun (after_second : Nat) (right : CoreTerm) =>
+            normalize_work_pure(CoreTerm, after_second, build left right)));
+
+def normalize_terms_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
+    : Nat -> Nat -> List CoreTerm -> NormalizeWork (List CoreTerm) :=
+    fix normalize_terms (fuel : Nat) (remaining : Nat) (terms : List CoreTerm)
+        : NormalizeWork (List CoreTerm) :=
+      match fuel with
+      | Z => NormalizeExhausted (Pair Nat (List CoreTerm))
+      | S fuel' =>
+          match terms with
+          | Nil => normalize_work_pure(List CoreTerm, remaining, Nil CoreTerm)
+          | Cons branch rest =>
+              normalize_work_bind CoreTerm (List CoreTerm) (reduce remaining branch)
+                (fun (after_head : Nat) (head : CoreTerm) =>
+                  normalize_work_bind (List CoreTerm) (List CoreTerm)
+                    (normalize_terms fuel' after_head rest)
+                    (fun (after_tail : Nat) (tail : List CoreTerm) =>
+                      normalize_work_pure(List CoreTerm, after_tail, Cons CoreTerm head tail)))
+          end
+      end;
+
+-- Normalize a neutral application spine once, rather than normalizing each
+-- growing function prefix again. The head was already exposed by WHNF.
+def normalize_spine_form_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
+    (fuel : Nat) (remaining : Nat) (term : CoreTerm) : NormalizeWork CoreTerm :=
+    normalize_bind Spine (Pair Nat CoreTerm) (app_spine_checked fuel term)
+      (fun (spine : Spine) =>
+        match spine with
+        | MkSpine head arguments =>
+            normalize_work_bind CoreTerm CoreTerm (reduce remaining head)
+              (fun (after_head : Nat) (function : CoreTerm) =>
+                normalize_work_bind (List CoreTerm) CoreTerm (normalize_terms_work reduce fuel after_head arguments)
+                  (fun (after_arguments : Nat) (normalized : List CoreTerm) =>
+                    normalize_work_pure(CoreTerm, after_arguments, mk_app function normalized)))
+        end);
+
+def normalize_form_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
+    (fuel : Nat) (remaining : Nat) (term : CoreTerm) : NormalizeWork CoreTerm :=
+    match term with
+    | CPi domain codomain =>
+        normalize_pair_work reduce remaining
+          (fun (left : CoreTerm) (right : CoreTerm) => CPi left right) domain codomain
+    | CLam annotation body =>
+        normalize_pair_work reduce remaining
+          (fun (left : CoreTerm) (right : CoreTerm) => CLam left right) annotation body
+    | CApp _ _ => normalize_spine_form_work reduce fuel remaining term
+    | CFix name rec_arg arity annotation body =>
+        normalize_pair_work reduce remaining
+          (fun (left : CoreTerm) (right : CoreTerm) => CFix name rec_arg arity left right)
+          annotation body
+    | CCase info motive scrutinee branches =>
+        normalize_work_bind CoreTerm CoreTerm (reduce remaining motive)
+          (fun (after_motive : Nat) (predicate : CoreTerm) =>
+            normalize_work_bind CoreTerm CoreTerm (reduce after_motive scrutinee)
+              (fun (after_scrutinee : Nat) (value : CoreTerm) =>
+                normalize_work_bind (List CoreTerm) CoreTerm
+                  (normalize_terms_work reduce fuel after_scrutinee branches)
+                  (fun (after_branches : Nat) (normalized : List CoreTerm) =>
+                    normalize_work_pure(CoreTerm, after_branches, CCase info predicate value normalized))))
+    | CLetIn _ _ _ => NormalizeMalformed (Pair Nat CoreTerm) NormalizeUnreducedHead
+    | CRel _ => normalize_work_pure CoreTerm remaining term
+    | CSort _ => normalize_work_pure CoreTerm remaining term
+    | CConst _ => normalize_work_pure CoreTerm remaining term
+    | CInd _ => normalize_work_pure CoreTerm remaining term
+    | CConstruct _ _ _ => normalize_work_pure CoreTerm remaining term
+    | CStrBytes _ _ => normalize_work_pure CoreTerm remaining term
+    | CStrLit _ _ => NormalizeMalformed (Pair Nat CoreTerm) NormalizeUnresolvedLiteral
+    end;
 
 -- Local definitions are expanded by inference. Charge their demanded graph
 -- before substitution can turn a small let chain into an exponential tree.

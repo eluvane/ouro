@@ -98,12 +98,12 @@ def windows_bounded_read_contents_with
     (close : RawPtr U8 -> IO U32)
     (file_handle : RawPtr U8) (scratch : RawPtr U8) (one : USize) (cap : Nat) : IO WindowsBoundedReadOutcome :=
     -- Only bounded leaves form byte lists; packed halves retain byte order.
-    let pack : Nat -> RawPtr U8 -> Nat -> USize -> IO WindowsBoundedReadOutcome :=
+    let pack (leaf_bytes : Nat) : Nat -> RawPtr U8 -> Nat -> USize -> IO WindowsBoundedReadOutcome :=
       fix pack (fuel : Nat) (base : RawPtr U8) (remaining : Nat) (offset : USize) : IO WindowsBoundedReadOutcome :=
         match fuel with
         | Z => io_pure(WindowsBoundedReadOutcome, WindowsBoundedReadGuard)
         | S rest =>
-          match leb_nat remaining 65536 with
+          match leb_nat remaining leaf_bytes with
           | True => do let! text := windows_bounded_read_bytes base one remaining offset ([] : List Nat);
                        io_pure(WindowsBoundedReadOutcome,
                          WindowsBoundedReadValue (Right FsBoundedReadError String text))
@@ -160,7 +160,7 @@ def windows_bounded_read_contents_with
                                                     | WindowsBoundedReadGuard => io_pure(WindowsBoundedReadOutcome, outcome)
                                                     | WindowsBoundedReadValue result => match result with
                                                       | Left _ => io_pure(WindowsBoundedReadOutcome, outcome)
-                                                      | Right _ => pack (S bytes) base bytes (usize_sub one one)
+                                                      | Right _ => pack 65536 (S bytes) base bytes (usize_sub one one)
                                                       end end;
                                                   let! closed := windows_bounded_read_close close file_handle value;
                                                   let! released := release base;

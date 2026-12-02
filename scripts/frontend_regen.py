@@ -15,7 +15,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, asdict
+from itertools import islice
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -774,10 +776,14 @@ def emit_one(
     digests: Mapping[str, FileDigest],
     historical_bridge: bool = False,
     close_exports: bool = False,
+    parse_bytes: ImportBytesParser | None = None,
+    stdin: int | None = None,
 ) -> TuReport:
     t = Timer()
+    if parse_bytes is None:
+        parse_bytes = SMC.cached_import_parser()
     bindings = _tu_scope_bindings(root, units, digests, historical_bridge=historical_bridge,
-                                  parse_bytes=SMC.cached_import_parser())
+                                  parse_bytes=parse_bytes)
     inputs = _tu_key_inputs(tag, mod, root, units, digests, fuel, historical_bridge=historical_bridge,
                             close_exports=close_exports)
     key = hash_json({**inputs, **bindings})
@@ -787,9 +793,9 @@ def emit_one(
     source_name_compare = bindings["source_name_compare_scope"]
     elem = bindings["elem_scope"]
     arithmetic = bindings["prelude_arithmetic"]
-    lookup_sources = ({unit: read_required_text(ROOT / unit, "module lookup source") for unit in units}
-                      if module_lookup["selected"] or arithmetic["selected"] or source_name_compare["selected"]
-                      or elem["selected"] or local_lookup["selected"]
+    lookup_sources = ({unit: read_required_text(ROOT / unit, "scoped hook source") for unit in units}
+                      if lookup["selected"] or module_lookup["selected"] or arithmetic["selected"]
+                      or source_name_compare["selected"] or elem["selected"] or local_lookup["selected"]
                       else {})
     canonical_units = list(units)
 
@@ -830,7 +836,8 @@ def emit_one(
             static_index=packer.StaticSymbolIndex(cached_text) if scoped else static_index)
         if lookup["selected"]:
             packer.hook_lower_ctor_lookup(
-                original, mod, installed=True, static_index=static_index)
+                original, units, canonical_units, root, lookup_sources, mod,
+                installed=True, static_index=static_index)
         if module_lookup["selected"]:
             packer.hook_module_lookup(original,
                                       units, canonical_units, root, lookup_sources, mod, installed=True,
@@ -862,7 +869,7 @@ def emit_one(
         env["OURO_EMIT_SCOPED_ARITHMETIC"] = "1"
         env["WSLENV"] = (env.get("WSLENV", "") + ":OURO_EMIT_SCOPED_ARITHMETIC").lstrip(":")
     with tmp_out.open("wb") as stdout, tmp_err.open("wb") as stderr:
-        p = subprocess.run(cmd, cwd=str(ROOT), env=env, stdout=stdout, stderr=stderr)
+        p = subprocess.run(cmd, cwd=str(ROOT), env=env, stdin=stdin, stdout=stdout, stderr=stderr)
     if p.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
         tail = tmp_err.read_bytes()[-1200:].decode("utf-8", errors="replace") if tmp_err.exists() else ""
         raise RuntimeError(f"emit {root} module={mod} failed status={p.returncode}\n{tail}")
@@ -884,7 +891,7 @@ def emit_one(
         if pure_scopes and not scoped:
             text = packer.hook_module_pure_scopes(text, tuple(units), mod)
         if lookup["selected"]:
-            text = packer.hook_lower_ctor_lookup(text, mod)
+            text = packer.hook_lower_ctor_lookup(text, units, canonical_units, root, lookup_sources, mod)
         if module_lookup["selected"]:
             text = packer.hook_module_lookup(text, units, canonical_units, root, lookup_sources, mod)
         if local_lookup["selected"]:
@@ -927,14 +934,51 @@ def pack_key(pieces: Sequence[Tuple[str, Path]], digests: Mapping[str, FileDiges
 
 
 def run_pack(pieces: Sequence[Tuple[str, Path]], out_tmp: Path, *,
-             parser_min_ordinal: int | None) -> None:
+             parser_min_ordinal: int | None, stdin: int | None = None) -> None:
     cmd = [sys.executable, str(ROOT / "scripts/pack_frontend.py"), "--strict", "-o", str(out_tmp)]
     if parser_min_ordinal is not None:
         cmd.extend(("--parser-min-ordinal", str(parser_min_ordinal)))
     cmd.extend([f"{tag}:{path}" for tag, path in pieces])
-    p = subprocess.run(cmd, cwd=str(ROOT), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.run(cmd, cwd=str(ROOT), text=True, stdin=stdin,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if p.returncode != 0:
         raise RuntimeError(f"pack_frontend failed status={p.returncode}\n{p.stdout[-1600:]}")
+
+
+def _emit_units(specs, jobs, emit, wait_for_abi_slot=None):
+    if jobs <= 1:
+        return [emit(spec) for spec in specs]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        if wait_for_abi_slot is None:
+            futures = [pool.submit(emit, spec) for spec in specs]
+            return [future.result() for future in concurrent.futures.as_completed(futures)]
+
+        grant = concurrent.futures.Future()
+
+        def read_grant():
+            try:
+                grant.set_result(wait_for_abi_slot())
+            except (OSError, ValueError) as error:
+                grant.set_exception(error)
+
+        # A frontend that finishes first must not wait for the ABI laws.
+        threading.Thread(target=read_grant, daemon=True).start()
+        remaining = iter(specs)
+        workers = jobs - 1
+        active = {pool.submit(emit, spec) for spec in islice(remaining, workers)}
+        reports = []
+        while active:
+            waiting = active | {grant} if workers < jobs else active
+            ready, _ = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
+            if grant in ready:
+                if grant.result() != b"1":
+                    raise RuntimeError("bootstrap frontend slot was not granted")
+                ready.remove(grant)
+                workers = jobs
+            active.difference_update(ready)
+            reports.extend(future.result() for future in ready)
+            active.update(pool.submit(emit, spec) for spec in islice(remaining, workers - len(active)))
+        return reports
 
 
 def regenerate(
@@ -948,12 +992,14 @@ def regenerate(
     report_path: Optional[Path],
     jobs: int,
     historical_bridge: bool = False,
+    wait_for_abi_slot: Callable[[], bytes] | None = None,
 ) -> dict:
     total = Timer()
     work.mkdir(parents=True, exist_ok=True)
     # Each emitter holds a frontend arena. Use its memory estimate for the
     # scheduler budget and for host throttling when enabled.
     worker_memory_mib = env_int("OURO_FRONTEND_WORKER_MB", 1024)
+    initial_jobs = jobs - 1 if wait_for_abi_slot is not None else jobs
     jobs = bounded_jobs(jobs)
     if MEMORY_ENV in os.environ:
         jobs = min(jobs, max(1, available_memory_mib() // worker_memory_mib))
@@ -993,7 +1039,6 @@ def regenerate(
             ROOT / "scripts/pack_frontend.py",
         ),
     )
-    del parse_bytes
     phases.append({"name": "module_cache", "elapsed_s": round(module_timer.elapsed(), 6)})
     manifest = work / "frontend-regeneration.json"
     final_cache = cache_root / "gen/frontend-final" / f"driver_{signature}.c"
@@ -1096,51 +1141,24 @@ def regenerate(
 
     tu_cache = cache_root / "gen/frontend-tu"
     specs = list(FRONTEND_TUS)
-    reports_by_tag: Dict[str, TuReport] = {}
     emit_timer = Timer()
-    if jobs <= 1:
-        for tag, mod, root, file_name in specs:
-            reports_by_tag[tag] = emit_one(
-                ouro1=ouro1,
-                fuel=fuel,
-                work=work,
-                cache_enabled=cache_enabled,
-                tu_cache=tu_cache,
-                tag=tag,
-                mod=mod,
-                root=root,
-                file_name=file_name,
-                units=unit_graph[root],
-                digests=digests,
-                historical_bridge=historical_bridge,
-                close_exports=True,
-            )
-    else:
+    child_stdin = subprocess.DEVNULL if wait_for_abi_slot is not None else None
+
+    def emit(spec):
+        tag, mod, root, file_name = spec
+        return emit_one(ouro1=ouro1, fuel=fuel, work=work, cache_enabled=cache_enabled, tu_cache=tu_cache,
+                        tag=tag, mod=mod, root=root, file_name=file_name, units=unit_graph[root],
+                        digests=digests, historical_bridge=historical_bridge, close_exports=True,
+                        parse_bytes=parse_bytes, stdin=child_stdin)
+
+    scheduled = specs
+    if jobs > 1:
         scheduled = sorted(specs, key=lambda spec:
-            sum(digests[path].bytes for path in unit_graph[spec[2]]), reverse=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futs = {
-                pool.submit(
-                    emit_one,
-                    ouro1=ouro1,
-                    fuel=fuel,
-                    work=work,
-                    cache_enabled=cache_enabled,
-                    tu_cache=tu_cache,
-                    tag=tag,
-                    mod=mod,
-                    root=root,
-                    file_name=file_name,
-                    units=unit_graph[root],
-                    digests=digests,
-                    historical_bridge=historical_bridge,
-                    close_exports=True,
-                ): tag
-                for tag, mod, root, file_name in scheduled
-            }
-            for fut in concurrent.futures.as_completed(futs):
-                tag = futs[fut]
-                reports_by_tag[tag] = fut.result()
+                           sum(digests[path].bytes for path in unit_graph[spec[2]]), reverse=True)
+    deferred_slot = wait_for_abi_slot if jobs > initial_jobs else None
+    reports_by_tag = {row.tag: row for row in _emit_units(scheduled, jobs, emit, deferred_slot)}
+    # Release the cached source bytes before packing the emitted units.
+    parse_bytes = None
     unit_reports = [reports_by_tag[tag] for tag, _mod, _root, _file in specs]
     phases.append({"name": "emit_tus", "elapsed_s": round(emit_timer.elapsed(), 6)})
     for r in unit_reports:
@@ -1169,7 +1187,7 @@ def regenerate(
         pack_status = "miss" if cache_enabled else "disabled"
         tmp = out_c.with_name(out_c.name + f".tmp.{os.getpid()}")
         tmp.unlink(missing_ok=True)
-        run_pack(pieces, tmp, parser_min_ordinal=parser_min_ordinal)
+        run_pack(pieces, tmp, parser_min_ordinal=parser_min_ordinal, stdin=child_stdin)
         output_status = install_if_changed(tmp, out_c)
         if cache_enabled:
             copy_atomic(out_c, pack_cache)

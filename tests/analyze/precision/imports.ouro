@@ -204,16 +204,25 @@ private def precision_import_nul_search : Bool :=
   let after : String := str_concat nul "\nimport \"after.ouro\";" in
   let comment : String := str_concat "-- before" after in
   let raw : String := qt_cat3 "import r#\"a" nul "b\"#;" in
-  match prim_string_index after "\n" with
-  | Nothing =>
-      andb(precision_import_paths_are after (Nil String),
-        andb(precision_import_paths_are comment (Nil String), precision_import_error_at raw 7))
-  | Just _ =>
-      let paths : List String := ["after.ouro"] in
-      andb(precision_import_paths_are after paths,
-        andb(precision_import_paths_are comment paths,
-          precision_import_paths_are raw ([qt_cat3 "a" nul "b"] : List String)))
-  end;
+  let quoted : String := qt_cat4 "import \"a" nul "\\n.ouro\", \"a"
+    (str_concat nul ".ouro\";") in
+  let expected : List (List Nat) :=
+    [[97, 0, 10, 46, 111, 117, 114, 111], [97, 0, 46, 111, 117, 114, 111]] in
+  let decoded : Bool := match scan_source_imports quoted with
+    | Left _ => False
+    | Right rows => list_eq (List Nat) (list_eq Nat eq_nat) expected
+        (map String (List Nat) str_codes (precision_import_paths rows))
+    end in
+  andb(decoded, match prim_string_index after "\n" with
+    | Nothing =>
+        andb(precision_import_paths_are after (Nil String),
+          andb(precision_import_paths_are comment (Nil String), precision_import_error_at raw 7))
+    | Just _ =>
+        let paths : List String := ["after.ouro"] in
+        andb(precision_import_paths_are after paths,
+          andb(precision_import_paths_are comment paths,
+            precision_import_paths_are raw ([qt_cat3 "a" nul "b"] : List String)))
+    end);
 
 def precision_later_missing_path : Bool :=
   match extract_file "fixtures/inner.ouro"

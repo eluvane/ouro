@@ -23,10 +23,14 @@ import "file_refine.ouro",
 -- FileItem/FileResult live in file_check_model.ouro so the pipeline can build
 -- an ordered plan and pass it to this checker without an untyped C-side AST walk.
 
+private def type_sort_checked_indexed (fuel : Nat) (sig : CheckEnvironment)
+    (ctx : List CoreTerm) (typ : CoreTerm) : CheckResult Nat :=
+    check_bind CoreTerm Nat (infer_checked_worker(fuel, sig, ctx, IGTerm typ))
+      (check_sort_indexed fuel sig);
+
 def is_type_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (typ : CoreTerm) : CheckResult Unit :=
-    check_bind CoreTerm Unit (infer_checked_worker(fuel, sig, Nil CoreTerm, IGTerm typ))
-      (fun (kind : CoreTerm) =>
-        check_map(Nat, Unit, fun (_level : Nat) => MkUnit, check_sort_indexed fuel sig kind));
+    check_map Nat Unit (fun (_level : Nat) => MkUnit)
+      (type_sort_checked_indexed fuel sig (Nil CoreTerm) typ);
 
 def ctor_name_exists (name : Nat) : List Ctor -> Bool :=
   fix ctor_name_exists (ctors : List Ctor) : Bool :=
@@ -65,29 +69,14 @@ def ind_family_type (decl : IndDecl) : CoreTerm :=
         mk_pis(params_types params, mk_pis(indices, CSort sort))
     end;
 
-def ctor_names_fresh_indexed (sig : CheckEnvironment) (ind : Nat) : List Ctor -> Bool :=
-  fix ctor_names_fresh_indexed (ctors : List Ctor) : Bool :=
-    match ctors with
-    | Nil => True
-    | Cons ctor rest =>
-        match ctor with
-        | MkCtor name _ =>
-            andb (notb (orb (eqNat name ind)
-              (orb(check_environment_name_exists name sig, ctor_name_exists name rest))))
-              (ctor_names_fresh_indexed rest)
-        end
-    end;
-
 def ctor_sort_bounded_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (sort : Nat)
     : Nat -> List CoreTerm -> CoreTerm -> CheckResult Unit :=
   fix bounded (nparams : Nat) (ctx : List CoreTerm) (typ : CoreTerm) : CheckResult Unit :=
     match nparams with
     | Z =>
-        check_bind CoreTerm Unit (infer_checked_worker fuel sig ctx (IGTerm typ))
-          (fun (kind : CoreTerm) =>
-            check_bind Nat Unit (check_sort_indexed fuel sig kind)
-              (fun (level : Nat) =>
-                check_require(compiler_le_nat level sort, CheckTypeFailure CheckUniverseBound)))
+        check_bind Nat Unit (type_sort_checked_indexed fuel sig ctx typ)
+          (fun (level : Nat) =>
+            check_require(compiler_le_nat level sort, CheckTypeFailure CheckUniverseBound))
     | S remaining =>
         check_bind PiParts Unit (pi_view_checked_indexed fuel sig typ)
           (fun (parts : PiParts) =>
@@ -109,6 +98,18 @@ def ctor_types_checked_indexed (fuel : Nat) (sig : CheckEnvironment)
         end
     end;
 
+-- With no uniform parameters, both checks infer the sort in the same context.
+private def ctor_max_sort_checked_indexed (fuel : Nat) (sig : CheckEnvironment)
+    (ctors : List Ctor) : CheckResult Nat :=
+    (fix constructors (remaining : List Ctor) (maximum : Nat) : CheckResult Nat :=
+      match remaining with
+      | Nil => CheckOk Nat maximum
+      | Cons ctor rest => match ctor with
+          | MkCtor _ typ => check_bind Nat Nat (type_sort_checked_indexed fuel sig (Nil CoreTerm) typ)
+              (fun (level : Nat) => constructors rest (maxNat maximum level))
+          end
+      end) ctors Z;
+
 def ctor_universes_checked_indexed (fuel : Nat) (sig : CheckEnvironment) (nparams : Nat) (sort : Nat)
     : List Ctor -> CheckResult Unit :=
   fix constructors (ctors : List Ctor) : CheckResult Unit :=
@@ -126,23 +127,33 @@ def check_ind_extension_indexed (fuel : Nat) (sig : CheckEnvironment)
     (decl : IndDecl) : CheckResult CheckEnvironment :=
     match decl with
     | MkIndDecl name params _ sort ctors =>
-        let with_ind : CheckEnvironment := check_environment_cons(MkIndEntry name decl, sig) in
-        let checked : CheckResult Unit := check_bind Unit Unit
+        check_bind Unit CheckEnvironment
           (is_type_checked_indexed fuel sig (ind_family_type decl))
           (fun (_family : Unit) =>
-            check_bind Unit Unit
-              (check_require(ctor_names_fresh_indexed sig name ctors, CheckMalformedCore (CheckDuplicateName name)))
-              (fun (_names : Unit) =>
-                check_bind Unit Unit (ctor_types_checked_indexed fuel with_ind ctors)
-                  (fun (_constructors : Unit) =>
+            match check_environment_extend_inductive sig decl with
+            | Nothing => CheckErr CheckEnvironment (CheckMalformedCore (CheckDuplicateName name))
+            | Just with_ind =>
+                -- Without uniform parameters, the ceiling applies to the full constructor type.
+                let constructor_sort : CheckResult (Maybe Nat) := match params with
+                  | Nil => check_map Nat (Maybe Nat) (Just Nat)
+                      (ctor_max_sort_checked_indexed fuel with_ind ctors)
+                  | Cons _ _ => check_map Unit (Maybe Nat) (fun (_checked : Unit) => Nothing Nat)
+                      (ctor_types_checked_indexed fuel with_ind ctors)
+                  end in
+                let checked : CheckResult Unit := check_bind (Maybe Nat) Unit constructor_sort
+                  (fun (maximum : Maybe Nat) =>
                     check_bind (List PositiveFunctor) Unit (positive_environment_checked(fuel, check_environment_entries sig))
                       (fun (known : List PositiveFunctor) =>
                         check_bind Unit Unit
                           (check_require_result (positive_inductive_checked_indexed fuel sig known decl)
                             (CheckTypeFailure CheckNonPositive))
-                          (fun (_positive : Unit) =>
-                            ctor_universes_checked_indexed fuel with_ind (length Param params) sort ctors))))) in
-        check_map Unit CheckEnvironment (fun (_checked : Unit) => with_ind) checked
+                          (fun (_positive : Unit) => match maximum with
+                            | Just level =>
+                                check_require(compiler_le_nat level sort, CheckTypeFailure CheckUniverseBound)
+                            | Nothing => ctor_universes_checked_indexed fuel with_ind (length Param params) sort ctors
+                            end))) in
+                check_map Unit CheckEnvironment (fun (_checked : Unit) => with_ind) checked
+            end)
     end;
 
 def check_ind_decl_indexed (fuel : Nat) (sig : CheckEnvironment) (decl : IndDecl) : CheckResult Unit :=
@@ -291,14 +302,22 @@ def check_declaration (mode : CheckMode) (fuel : Nat) (sig : List Entry)
     indexed_declaration_result
       (check_indexed_declaration mode fuel (check_environment_from_entries sig) item);
 
+-- Imported declarations usually fall outside the root's required names.
 def remove_selected_name (name : Nat) : List Nat -> List Nat :=
-  fix remove_selected_name (required : List Nat) : List Nat :=
+  fun (required : List Nat) =>
     match required with
-    | Nil => Nil Nat
-    | Cons current rest =>
-        match eqNat name current with
-        | True => rest
-        | False => Cons Nat current (remove_selected_name rest)
+    | Nil => required
+    | Cons _ _ => match memNat name required with
+        | False => required
+        | True =>
+            (fix remove (remaining : List Nat) : List Nat :=
+              match remaining with
+              | Nil => remaining
+              | Cons current rest => match eqNat name current with
+                  | True => rest
+                  | False => Cons Nat current (remove rest)
+                  end
+              end) required
         end
     end;
 
@@ -472,10 +491,97 @@ def elab_file (fuel : Nat) : List SurfItem -> List FileItem :=
       | Cons it xs' => Cons(FileItem, elab_surf_item fuel it, elab_file xs')
       end;
 
+private inductive SurfaceItemElaborationError : Type :=
+  | SurfaceItemElaborationErrorOf : Nat -> Maybe CoreTerm ->
+      SurfaceElaborationError -> SurfaceItemElaborationError;
+
+private def elaborate_surface_item_checked (fuel : Nat) (item : SurfItem)
+    : Either SurfaceItemElaborationError FileItem :=
+  match item with
+  | SDef name ty body => match elaborate_surface_checked fuel ty (Nil Nat) with
+    | Left error => Left SurfaceItemElaborationError FileItem
+        (SurfaceItemElaborationErrorOf name (Nothing CoreTerm) error)
+    | Right annotation => match elaborate_surface_checked fuel body (Nil Nat) with
+      | Left error => Left SurfaceItemElaborationError FileItem
+          (SurfaceItemElaborationErrorOf name (Just CoreTerm annotation) error)
+      | Right term => Right SurfaceItemElaborationError FileItem (FDef name annotation term)
+      end
+    end
+  | SAxiom name ty => match elaborate_surface_checked fuel ty (Nil Nat) with
+    | Left error => Left SurfaceItemElaborationError FileItem
+        (SurfaceItemElaborationErrorOf name (Nothing CoreTerm) error)
+    | Right annotation => Right SurfaceItemElaborationError FileItem (FAxiom name annotation)
+    end
+  end;
+
+private inductive SurfaceFileElaboration : Type :=
+  | SurfaceFileElaborated : List FileItem -> SurfaceFileElaboration
+  | SurfaceFileElaborationFailed : List FileItem -> SurfaceItemElaborationError -> SurfaceFileElaboration;
+
+private def elaborate_surface_file_checked (fuel : Nat) : List SurfItem -> SurfaceFileElaboration :=
+  fix elaborate_items (items : List SurfItem) : SurfaceFileElaboration :=
+    match items with
+    | Nil => SurfaceFileElaborated (Nil FileItem)
+    | Cons item rest => match elaborate_surface_item_checked fuel item with
+      | Left error => SurfaceFileElaborationFailed (Nil FileItem) error
+      | Right current => match elaborate_items rest with
+        | SurfaceFileElaborated tail => SurfaceFileElaborated (Cons FileItem current tail)
+        | SurfaceFileElaborationFailed prefix error =>
+            SurfaceFileElaborationFailed (Cons FileItem current prefix) error
+        end
+      end
+    end;
+
+-- The declaration driver spends one unit before checking each item.
+private def surface_fuel_after_prefix : List FileItem -> Nat -> Nat :=
+  fix remaining (prefix : List FileItem) (fuel : Nat) : Nat :=
+    match prefix with
+    | Nil => fuel
+    | Cons _ rest => remaining rest (core_pred fuel)
+    end;
+
+-- An earlier declaration or a rejected annotation still takes precedence.
+private def surface_scope_failure (fuel : Nat) (prefix : List FileItem) (name : Nat)
+    (annotation : Maybe CoreTerm) : FileResult :=
+  match check_indexed_declarations_go check_indexed_declaration CheckSourceCore keep_checking
+      fuel Z (Nil Nat) check_environment_empty prefix with
+  | IndexedDeclarationsErr failed phase fault =>
+      FRErr (declaration_failure_code CheckSourceCore phase fault) failed
+  | IndexedDeclarationsOk sig => match surface_fuel_after_prefix prefix fuel with
+    | Z => FRErr 4 name
+    | S remaining => match annotation with
+      | Nothing => match check_environment_name_exists name sig with
+        | True => FRErr 5 name
+        | False => match remaining with
+          | Z => FRErr 4 name
+          | S _ => FRErr 2 name
+          end
+        end
+      | Just typ => match check_indexed_declaration CheckSourceCore remaining sig (FAxiom name typ) with
+        | IndexedDeclarationsErr failed phase fault =>
+            FRErr (declaration_failure_code CheckSourceCore phase fault) failed
+        | IndexedDeclarationsOk _ => FRErr 1 name
+        end
+      end
+    end
+  end;
+
+private def surface_item_elaboration_failure (fuel : Nat) (prefix : List FileItem)
+    (failure : SurfaceItemElaborationError) : FileResult :=
+  let (SurfaceItemElaborationErrorOf name annotation error) := failure in
+  match error with
+  | SurfaceElaborationExhausted => FRErr 4 Z
+  | SurfaceElaborationUnknownName _ => surface_scope_failure fuel prefix name annotation
+  | SurfaceElaborationHole _ => surface_scope_failure fuel prefix name annotation
+  end;
+
 def check_surf_file (fuel : Nat) (items : List SurfItem) : FileResult :=
     match surf_file_fits fuel items with
     | False => FRErr 4 Z
-    | True => elaborate_file_selected(fuel, Nil Nat, elab_file fuel items)
+    | True => match elaborate_surface_file_checked fuel items with
+      | SurfaceFileElaborated plan => elaborate_file_selected fuel (Nil Nat) plan
+      | SurfaceFileElaborationFailed prefix error => surface_item_elaboration_failure fuel prefix error
+      end
     end;
 
 def core_defs_to_items :

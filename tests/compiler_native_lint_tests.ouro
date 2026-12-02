@@ -227,6 +227,24 @@ def native_lint_alias_ctor_identity : Bool :=
         end
     end;
 
+private def native_lint_private_ctor_alias : Bool :=
+    let source : String :=
+      "import \"a.ouro\" as A;\ndef bad : A.Pub := A.Make;\ndef good : A.Visible := A.First;" in
+    let (MkPair names ctors) := harvest_public_symbols
+      "private inductive Hidden : Type :=\n | Make : Hidden;\ndef Pub : Type := Hidden;\ninductive Visible : Type :=\n | First : Visible\n | Second : Visible;" in
+    let target : String := resolve_import "main.ouro" "a.ouro" in
+    let aliases : List (Pair String String) := [MkPair String String "A" target] in
+    match prep_codes (ncodes source) with
+    | LintPrepErr _ => False
+    | LintPrepOk codes =>
+        andb (precision_strings names ["Second", "First", "Visible", "Pub"])
+          (andb (precision_strings ctors ["Second", "First"])
+            (precision_strings
+              (lint_lines "main.ouro" source (lint_qualified_for_path target aliases names)
+                (lint_qualified_for_path target aliases ctors) codes)
+              ["main.ouro:2:20: warning[OURO-LINT002] lint/unbound: unbound name: A.Make"]))
+    end;
+
 def native_lint_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-lint/module-rewrite-retains-underscore-and-indent"
         (prim_string_eq (nstr (rewrite_mod_def (ncodes "Sample")
@@ -249,7 +267,11 @@ def native_lint_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-lint/type-use-filters-unused-binder-and-preserves-warning-order"
         (native_lint_unbound (lint_decl empty_intern native_lint_scope []
           (DDef 10 (EPi 7 (ESort 0) (EApp (EVar 20) (EVar 7)))
-            (ELam 7 (Just Expr (ESort 0)) (EVar 30)) 0 [])) [20, 30])
+            (EApp (EVar 25) (ELam 7 (Just Expr (ESort 0)) (EVar 30))) 0 [])) [20, 25, 30])
+    , MkPair String Bool "native-lint/body-with-used-binder-keeps-all-unbound-warnings"
+        (native_lint_unbound (lint_decl empty_intern native_lint_scope []
+          (DDef 10 (EPi 7 (ESort 0) (EVar 20))
+            (ELam 7 (Just Expr (ESort 0)) (EApp (EVar 30) (EVar 7))) 0 [])) [20, 30])
     , MkPair String Bool "native-lint/unbound-text-keeps-qualified-name-and-byte-column"
         (let source : String := "A.SharedLong\n-- 雪 A.Shared\n" in
           let names : InternState := MkIntern [MkPair (List Nat) Nat (ncodes "A@Shared") 1] 2 [] 0 in
@@ -353,6 +375,8 @@ def native_lint_laws : List (Pair String Bool) :=
         (precision_strings (harvest_public_ctor_names
           "private inductive Hidden : Type :=\n | Make : Hidden;\ninductive Public : Type := | Build : Public;\n")
           ["Build"])
+    , MkPair String Bool "native-lint/private-multiline-constructor-rejected-through-alias"
+        native_lint_private_ctor_alias
     , MkPair String Bool "native-lint/public-symbols-keep-visibility-and-order"
         (match harvest_public_symbols
           "private\r\n-- modifier\r\ninductive Hidden : Type := | Secret : Hidden;\r\ninductive Visible : Type :=\r\n | First : Visible\r\n | Second : Visible;\r\naxiom api : Visible;\r\n" with
@@ -382,6 +406,19 @@ def native_lint_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-import/braced-unicode-paths-decode-before-resolution"
         (native_import_paths_eq "import \"caf\\u{e9}.ouro\";"
           ["café.ouro"])
+    , MkPair String Bool "native-import/path-resolution-preserves-spellings"
+        (let from_file : String := "C:\\café\\main.ouro" in
+          precision_strings
+            [ resolve_import from_file ""
+            , resolve_import from_file "/rooted.ouro"
+            , resolve_import from_file "\\rooted.ouro"
+            , resolve_import from_file "2:"
+            , resolve_import from_file "é:dep.ouro"
+            , resolve_import from_file "child.ouro"
+            , resolve_import "main.ouro" "x"
+            , resolve_import "/main.ouro" "child.ouro" ]
+            [ "", "/rooted.ouro", "\\rooted.ouro", "2:", "C:\\café/é:dep.ouro"
+            , "C:\\café/child.ouro", "./x", "//child.ouro" ])
     , MkPair String Bool "native-import/malformed-unicode-path-is-rejected"
         (native_import_rejected "import \"\\u{D800}.ouro\";")
     , MkPair String Bool "native-import/ignores-comments-strings-and-projections"

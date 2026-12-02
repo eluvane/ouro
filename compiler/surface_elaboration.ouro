@@ -1,0 +1,130 @@
+import "core.ouro",
+  "base.ouro";
+
+private inductive SurfaceNamePosition : Type :=
+  | SurfaceNameBound : Nat -> SurfaceNamePosition
+  | SurfaceNameNotBound : Nat -> SurfaceNamePosition;
+
+private def lookup_surface_name (name : Nat) (ctx : List Nat) : SurfaceNamePosition :=
+    (fix seek (remaining : List Nat) (index : Nat) : SurfaceNamePosition :=
+      match remaining with
+      | Nil => SurfaceNameNotBound index
+      | Cons binder rest =>
+          match eqNat binder name with
+          | True => SurfaceNameBound index
+          | False => seek rest (S index)
+          end
+      end) ctx Z;
+
+-- The numeric compatibility view returns the first index outside the context on a miss.
+def surface_lookup_index (name : Nat) (ctx : List Nat) : Nat :=
+    match lookup_surface_name name ctx with
+    | SurfaceNameBound index => index
+    | SurfaceNameNotBound end_index => end_index
+    end;
+
+inductive SurfaceElaborationError : Type :=
+  | SurfaceElaborationExhausted : SurfaceElaborationError
+  | SurfaceElaborationUnknownName : Nat -> SurfaceElaborationError
+  | SurfaceElaborationHole : Nat -> SurfaceElaborationError;
+
+private def surface_elaboration_then
+    (result : Either SurfaceElaborationError CoreTerm)
+    (next : CoreTerm -> Either SurfaceElaborationError CoreTerm)
+    : Either SurfaceElaborationError CoreTerm :=
+    match result with
+    | Left error => Left SurfaceElaborationError CoreTerm error
+    | Right term => next term
+    end;
+
+def elaborate_surface_checked : Nat -> Surface -> List Nat -> Either SurfaceElaborationError CoreTerm :=
+  fix elaborate_checked (fuel : Nat) (s : Surface) (ctx : List Nat)
+      : Either SurfaceElaborationError CoreTerm :=
+    match fuel with
+    | Z => Left SurfaceElaborationError CoreTerm SurfaceElaborationExhausted
+    | S fuel' =>
+        match s with
+        | SVar name => match lookup_surface_name name ctx with
+          | SurfaceNameNotBound _ => Left SurfaceElaborationError CoreTerm (SurfaceElaborationUnknownName name)
+          | SurfaceNameBound index => Right SurfaceElaborationError CoreTerm (CRel index)
+          end
+        | SSort u => Right SurfaceElaborationError CoreTerm (CSort u)
+        | SPi name dom cod =>
+            surface_elaboration_then (elaborate_checked fuel' dom ctx)
+              (fun (domain : CoreTerm) => mapRight SurfaceElaborationError CoreTerm CoreTerm (CPi domain)
+                (elaborate_checked fuel' cod (Cons Nat name ctx)))
+        | SLam name ann body =>
+            surface_elaboration_then (elaborate_checked fuel' ann ctx)
+              (fun (annotation : CoreTerm) => mapRight SurfaceElaborationError CoreTerm CoreTerm (CLam annotation)
+                (elaborate_checked fuel' body (Cons Nat name ctx)))
+        | SApp f a =>
+            surface_elaboration_then (elaborate_checked fuel' f ctx)
+              (fun (fn : CoreTerm) => mapRight SurfaceElaborationError CoreTerm CoreTerm (CApp fn)
+                (elaborate_checked fuel' a ctx))
+        | SLet name v ty body =>
+            surface_elaboration_then (elaborate_checked fuel' v ctx)
+              (fun (value : CoreTerm) => surface_elaboration_then (elaborate_checked fuel' ty ctx)
+                (fun (annotation : CoreTerm) =>
+                  mapRight SurfaceElaborationError CoreTerm CoreTerm (CLetIn value annotation)
+                    (elaborate_checked fuel' body (Cons Nat name ctx))))
+        | SConst n => Right SurfaceElaborationError CoreTerm (CConst n)
+        | SInd n => Right SurfaceElaborationError CoreTerm (CInd n)
+        | SConstruct i j np => Right SurfaceElaborationError CoreTerm (CConstruct i j np)
+        | SCase ci p scrut bs =>
+            surface_elaboration_then (elaborate_checked fuel' p ctx)
+              (fun (predicate : CoreTerm) => surface_elaboration_then (elaborate_checked fuel' scrut ctx)
+                (fun (scrutinee : CoreTerm) =>
+                  let branches : Either SurfaceElaborationError (List CoreTerm) :=
+                    (fix go (xs : List Surface) : Either SurfaceElaborationError (List CoreTerm) :=
+                      match xs with
+                      | Nil => Right SurfaceElaborationError (List CoreTerm) (Nil CoreTerm)
+                      | Cons branch rest => match elaborate_checked fuel' branch ctx with
+                        | Left error => Left SurfaceElaborationError (List CoreTerm) error
+                        | Right term => mapRight SurfaceElaborationError (List CoreTerm) (List CoreTerm)
+                            (Cons CoreTerm term) (go rest)
+                        end
+                      end) bs in
+                  mapRight SurfaceElaborationError (List CoreTerm) CoreTerm (CCase ci predicate scrutinee) branches))
+        | SFix name rec_arg arity ty body =>
+            surface_elaboration_then (elaborate_checked fuel' ty ctx)
+              (fun (annotation : CoreTerm) =>
+                mapRight SurfaceElaborationError CoreTerm CoreTerm (CFix name rec_arg arity annotation)
+                  (elaborate_checked fuel' body (Cons Nat name ctx)))
+        | SHole name => Left SurfaceElaborationError CoreTerm (SurfaceElaborationHole name)
+        | SEffectRow ty => elaborate_checked fuel' ty ctx
+        | SPerform op args =>
+            (fix apply_args (xs : List Surface) (head : CoreTerm) : Either SurfaceElaborationError CoreTerm :=
+              match xs with
+              | Nil => Right SurfaceElaborationError CoreTerm head
+              | Cons arg rest => match elaborate_checked fuel' arg ctx with
+                | Left error => Left SurfaceElaborationError CoreTerm error
+                | Right argument => apply_args rest (CApp head argument)
+                end
+              end) args (CConst op)
+        | SStr n ty => Right SurfaceElaborationError CoreTerm (CStrLit n ty)
+        end
+    end;
+
+-- The value-only callback ABI maps failure to a closed sort application.
+-- A sort has a sort type in every context, so checking rejects the application.
+def surface_elaboration_failed_term : CoreTerm := CApp (CSort Z) (CSort Z);
+
+def elaborate_surface_value (fuel : Nat) (s : Surface) (ctx : List Nat) : CoreTerm :=
+    match elaborate_surface_checked fuel s ctx with
+    | Left _ => surface_elaboration_failed_term
+    | Right term => term
+    end;
+
+def elaborate_surface_values (fuel : Nat)
+    : List (Pair Nat Surface) -> List (Pair Nat CoreTerm) :=
+    fix elaborate_values (surfaces : List (Pair Nat Surface)) : List (Pair Nat CoreTerm) :=
+      match surfaces with
+      | Nil => Nil (Pair Nat CoreTerm)
+      | Cons pair rest =>
+          match pair with
+          | MkPair name surface =>
+              Cons (Pair Nat CoreTerm)
+                (MkPair Nat CoreTerm name (elaborate_surface_value fuel surface (Nil Nat)))
+                (elaborate_values rest)
+          end
+      end;

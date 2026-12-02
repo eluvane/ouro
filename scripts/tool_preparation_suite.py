@@ -24,6 +24,7 @@ from unittest.mock import Mock, call, patch
 
 import frontend_regen as frontend
 import native_tool_build as native
+from native_tool_build import _tool_output_paths
 
 
 class CacheAccessContracts(unittest.TestCase):
@@ -1055,6 +1056,8 @@ class BuildContracts(unittest.TestCase):
         check(True)
 
     def test_native_compile_jobs_follow_config_and_memory_budget(self):
+        from local_scheduler_test import scheduler_host
+
         self.enabled = False
         cases = (
             ("auto", None, {}, 16000, 20),
@@ -1072,7 +1075,7 @@ class BuildContracts(unittest.TestCase):
         )
         for project_jobs, cli_jobs, env, memory, expected in cases:
             with (self.subTest(project=project_jobs, cli=cli_jobs, env=env, memory=memory),
-                  patch.dict(os.environ, env, clear=True),
+                  scheduler_host(20), patch.dict(os.environ, env, clear=True),
                   patch.object(os, "cpu_count", return_value=20),
                   patch("local_scheduler.available_memory_mb", return_value=memory)):
                 self.args.config = self.write("Ouro.seal", f"seal 1\nbuild {{\n  jobs = {project_jobs}\n}}\n".encode())
@@ -1372,7 +1375,7 @@ class BuildContracts(unittest.TestCase):
                 self.assertEqual(target.with_name(filename).read_bytes(),
                                  self.args.output.with_name(filename).read_bytes())
 
-    def test_lint_companions_include_transitive_sources_and_validate_each_binary(self):
+    def write_lint_sources(self):
         self.stack.enter_context(patch.object(native, "embed_windows_manifest"))
         for entry in native.tool_roots("tools/lint.ouro"):
             if entry == "tools/lint.ouro":
@@ -1382,6 +1385,9 @@ class BuildContracts(unittest.TestCase):
             else:
                 self.write(entry, b"def value : Nat := 1;\n")
         self.args.entry = "tools/lint.ouro"
+
+    def test_lint_companions_include_transitive_sources_and_validate_each_binary(self):
+        self.write_lint_sources()
         built = self.run_build()
         self.assertEqual([units[-1] for units in self.emissions],
                          ["tools/lint_style.ouro", "tools/clippy/structural_main.ouro",
@@ -1402,6 +1408,63 @@ class BuildContracts(unittest.TestCase):
             self.assertFalse(self.run_build()["current"])
             self.assertEqual([call.args[4].stem for call in verify.call_args_list],
                              ["ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural"])
+
+    def test_lint_selection_prepares_only_requested_tools(self):
+        self.write_lint_sources()
+        cases = (
+            ("none", (), ()),
+            ("style", ("tools/lint_style.ouro",), ("ouro-lint-style",)),
+            ("semantic", ("tools/clippy/structural_main.ouro", "tools/clippy/main.ouro"),
+             ("ouro-clippy-structural", "ouro-clippy-grade-firewall")),
+        )
+        keys = set()
+        for selection, children, names in cases:
+            with self.subTest(selection=selection):
+                self.args.output = self.root / selection / "ouro-lint"
+                self.args.lint_companions = selection
+                self.args.check = False
+                entries = [*children, self.args.entry]
+                outputs = {*names, "ouro-lint"}
+                self.emissions.clear()
+                with (patch.object(frontend, "import_targets", wraps=frontend.import_targets) as reads,
+                      patch.object(native, "_tool_output_paths", wraps=_tool_output_paths) as paths,
+                      patch.object(native.build, "cache_access", wraps=native.build.cache_access) as access):
+                    self.args = native.build_requests(self.args)[0]
+                    built = self.run_build()
+                    self.assertEqual(built["cache"], "miss")
+                    self.assertEqual(self.run_build()["cache"], "installed-hit")
+                    self.args.check = True
+                    self.assertTrue(self.run_build()["current"])
+                roots_read = {item.args[0] for item in reads.call_args_list if item.args[0].startswith("tools/")}
+                locks = {item.args[0].stem for item in access.call_args_list
+                         if item.kwargs.get("lock_suffix") == native.OUTPUT_LOCK_SUFFIX}
+                self.assertEqual(roots_read, set(entries))
+                self.assertEqual({item.args[0].stem for item in paths.call_args_list}, outputs)
+                self.assertEqual(locks, outputs)
+                self.assertEqual([units[-1] for units in self.emissions], entries)
+                self.assertEqual({path for path in built["inputs"]["sources"] if path.startswith("tools/")}, set(entries))
+                keys.add(built["key"])
+        self.assertEqual(len(keys), len(cases))
+
+    def test_lint_selection_checks_transitive_receipts_and_ignores_excluded_drift(self):
+        self.write_lint_sources()
+        self.args.lint_companions = "semantic"
+        self.run_build()
+        with self.assertRaisesRegex(ValueError, "prepared tool receipt differs"):
+            native.verify_published_tool(argparse.Namespace(**{**vars(self.args), "lint_companions": None}))
+        self.mutate(self.root / "tools/lint_style.ouro")
+        self.assertEqual(self.run_build()["cache"], "installed-hit")
+        self.args.check = True
+        self.assertTrue(self.run_build()["current"])
+        suffix = ".exe" if os.name == "nt" else ""
+        structural = self.args.output.with_name("ouro-clippy-structural" + suffix)
+        saved = structural.read_bytes()
+        structural.write_bytes(b"changed")
+        self.assertFalse(self.run_build()["current"])
+        structural.write_bytes(saved)
+        self.assertTrue(self.run_build()["current"])
+        self.mutate(self.root / "tools/clippy/structural_main.ouro")
+        self.assertFalse(self.run_build()["current"])
 
 
 class BatchContracts(unittest.TestCase):
@@ -1450,6 +1513,101 @@ class BatchContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native.build_requests(self.args)
 
+    def test_report_rejects_ouro_paths_and_nonreports_before_writing(self):
+        entry = self.root / "a.ouro"
+        dependency = self.root / "dependency.ouro"
+        data = self.root / "dependency.data"
+        alias = self.root / "alias.json"
+        other = self.root / "other.json"
+        entry.write_text('import "dependency.ouro", "dependency.data";\n', encoding="utf-8")
+        dependency.write_bytes(b"def value : Nat := 1;\n")
+        data.write_bytes(b"def another : Nat := 2;\n")
+        alias.write_bytes(dependency.read_bytes())
+        other.write_text('{"status":"PASS","pass":true}', encoding="utf-8")
+        original = {path: path.read_bytes() for path in self.root.iterdir()}
+        commands = ["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"), "--check"]
+        resolve = Path.resolve
+        source = "batch report path has an .ouro suffix"
+        occupied = "batch report path is occupied by a non-report file"
+        cases = [(dependency, {}, source), (data, {}, occupied), (alias, {alias: dependency}, source),
+                 (alias, {dependency: alias}, occupied), (other, {}, occupied),
+                 (self.root / "absent.OURO", {}, source)]
+        if os.name == "nt":
+            cases.append((dependency.with_name("DEPENDENCY.OURO"), {}, source))
+        for report, links, diagnostic in cases:
+            def resolve_alias(path, *, links=links, **options):
+                return resolve(links.get(path, path), **options)
+
+            with (self.subTest(report=report, links=links), patch.object(native, "ROOT", self.root),
+                  patch.object(Path, "resolve", resolve_alias),
+                  patch.object(native, "configure_native_stack") as configure,
+                  patch.object(native, "build_tool", return_value={"current": True}) as build,
+                  redirect_stderr(io.StringIO()) as stderr):
+                with self.assertRaises(SystemExit) as error:
+                    native.main([*commands, "--batch-report", str(report)])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(diagnostic, stderr.getvalue())
+                configure.assert_not_called()
+                build.assert_not_called()
+                self.assertEqual({path: path.read_bytes() for path in self.root.iterdir()}, original)
+
+    def test_report_failure_does_not_write_an_input_created_during_the_check(self):
+        entry, report = self.root / "a.ouro", self.root / "dependency.data"
+        entry.write_text('import "dependency.data";\n', encoding="utf-8")
+        data = b"def value : Nat := 1;\n"
+
+        def fail(*_args, **_options):
+            self.assertFalse(report.exists())
+            report.write_bytes(data)
+            raise RuntimeError("fixture check failed")
+
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=fail), redirect_stderr(io.StringIO()) as stderr):
+            code = native.main(["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                                "--check", "--batch-report", str(report)])
+        self.assertEqual(code, 1)
+        self.assertEqual(report.read_bytes(), data)
+        self.assertEqual(set(self.root.iterdir()), {entry, report})
+        self.assertIn("fixture check failed", stderr.getvalue())
+        self.assertIn("batch report path is occupied by a non-report file", stderr.getvalue())
+
+    def test_new_report_does_not_create_a_missing_import(self):
+        entry, report = self.root / "a.ouro", self.root / "dependency.data"
+        entry.write_text('import "dependency.data";\n', encoding="utf-8")
+
+        def check(request, *, parse_bytes):
+            frontend.collect_units_many([request.entry], source_root=self.root, parse_bytes=parse_bytes)
+            return {"current": True}
+
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=check),
+              self.assertRaisesRegex(SystemExit, "missing dependency.data")):
+            native.main(["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                         "--check", "--batch-report", str(report)])
+        self.assertEqual(set(self.root.iterdir()), {entry})
+
+    def test_missing_import_invalidates_an_existing_pass_report(self):
+        entry, report = self.root / "a.ouro", self.root / "report.data"
+        entry.write_text("def value : Nat := 1;\n", encoding="utf-8")
+
+        def check(request, *, parse_bytes):
+            frontend.collect_units_many([request.entry], source_root=self.root, parse_bytes=parse_bytes)
+            return {"current": True}
+
+        command = ["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                   "--check", "--batch-report", str(report)]
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=check)):
+            self.assertEqual(native.main(command), 0)
+            self.assertTrue(json.loads(report.read_text(encoding="utf-8"))["pass"])
+            entry.write_text('import "missing.ouro";\n', encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "missing missing.ouro"):
+                native.main(command)
+        previous = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual((previous["status"], previous["pass"]), ("FAIL", False))
+        self.assertEqual(previous["error"], "FRONTEND_REGEN: FAIL missing missing.ouro")
+        self.assertEqual(set(self.root.iterdir()), {entry, report})
+
     def test_mixed_or_incomplete_cli_rejected(self):
         with self.assertRaises(ValueError):
             native.build_requests(self.args)
@@ -1462,13 +1620,37 @@ class BatchContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.build_requests(self.args)
 
-    def call_main(self, results, check=False):
+    def test_lint_selection_rejects_other_entries_and_preparation_modes(self):
+        output = str(self.root / "ouro-lint")
+        lint = ["tools/lint.ouro", output]
+        command = ["--compiler", str(self.args.compiler), "--lint-companions", "none"]
+        cases = (
+            (["tools/lint_style.ouro", output], "requires entry tools/lint.ouro"),
+            (["--tool", *lint], "requires a single positional lint build request"),
+            ([*lint, "--batch-report", str(self.root / "report.json")], "requires a single positional lint build request"),
+            ([*lint, "--verify-published"], "cannot be combined"),
+            ([*lint, "--prepared-companions", str(self.root)], "cannot be combined"),
+        )
+        with patch.object(native, "configure_native_stack") as configure:
+            for args, error in cases:
+                with self.subTest(args=args), redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as rejected:
+                        native.main([*command, *args])
+                    self.assertEqual(rejected.exception.code, 2)
+                    self.assertIn(error, stderr.getvalue())
+            configure.assert_not_called()
+
+    def call_main(self, results, check=False, *, previous_report=True):
         report = self.root / "report.json"
-        report.write_text('{"status":"PASS","pass":true}', encoding="utf-8")
+        if previous_report:
+            native.write_json_atomic(report, {
+                "kind": native.BATCH_REPORT_KIND, "status": "PASS", "pass": True, "check_only": check,
+                "requested": 1, "completed": 1, "elapsed_s": 0.0, "tools": [{}], "error": None,
+            })
         observed = []
         def operation(_args, *, parse_bytes):
             self.assertTrue(callable(parse_bytes))
-            observed.append(json.loads(report.read_text(encoding="utf-8"))["status"])
+            observed.append(json.loads(report.read_text(encoding="utf-8"))["status"] if report.exists() else None)
             value = results[len(observed) - 1]
             if isinstance(value, Exception):
                 raise value
@@ -1484,6 +1666,32 @@ class BatchContracts(unittest.TestCase):
                 redirect_stderr(io.StringIO()):
             code = native.main(argv)
         return code, json.loads(report.read_text(encoding="utf-8")), observed, build.call_count
+
+    def test_fresh_batch_report_uses_only_the_actual_check_inputs(self):
+        entry, report = self.root / "a.ouro", self.root / "report.data"
+        entry.write_text("def value : Nat := 1;\n", encoding="utf-8")
+        started = []
+
+        def check(request, *, parse_bytes):
+            started.append(json.loads(report.read_text())["status"] if report.exists() else None)
+            frontend.collect_units_many([request.entry], source_root=self.root, parse_bytes=parse_bytes)
+            return {"current": True}
+
+        command = ["--compiler", str(self.args.compiler), "--tool", entry.name, str(self.root / "tool"),
+                   "--check", "--batch-report", str(report)]
+        with (patch.object(native, "ROOT", self.root), patch.object(native, "configure_native_stack"),
+              patch.object(native, "build_tool", side_effect=check),
+              patch.object(frontend, "import_targets", wraps=frontend.import_targets) as reads,
+              patch.object(native, "read_json_object_or_none", wraps=native.read_json_object_or_none) as report_reads):
+            self.assertEqual(native.main(command), 0)
+            self.assertEqual(reads.call_count, 1)
+            report_reads.assert_not_called()
+            self.assertEqual(json.loads(report.read_text())["status"], "PASS")
+            self.assertEqual(native.main(command), 0)
+            self.assertEqual(reads.call_count, 2)
+            self.assertEqual(report_reads.call_args_list, [call(report.resolve()), call(report.resolve())])
+            self.assertEqual(json.loads(report.read_text())["status"], "PASS")
+        self.assertEqual(started, [None, "RUNNING"])
 
     def test_batch_success_reports_each_tool(self):
         code, report, observed, count = self.call_main([{"cache": "installed-hit"}, {"cache": "hit"}])
@@ -1501,6 +1709,11 @@ class BatchContracts(unittest.TestCase):
         self.assertEqual(report["completed"], 0)
         self.assertEqual(observed, ["RUNNING"])
         self.assertEqual(count, 1)
+
+    def test_fresh_batch_reports_failure_when_the_path_is_safe(self):
+        code, report, observed, count = self.call_main([RuntimeError("failed"), {}], previous_report=False)
+        self.assertEqual((code, report["status"], report["error"], count), (1, "FAIL", "failed", 1))
+        self.assertEqual(observed, [None])
 
     def test_check_batch_evaluates_all_and_reports_stale(self):
         code, report, observed, count = self.call_main([{"current": False}, {"current": True}], check=True)

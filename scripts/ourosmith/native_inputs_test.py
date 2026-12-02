@@ -212,7 +212,8 @@ class ManifestBatchesTests(unittest.TestCase):
                     manifest_costs.update(row_costs)
                 return fixtures
 
-            with patch.object(local_scheduler, "available_memory_mib", return_value=memory_mib), \
+            from local_scheduler_test import scheduler_host
+            with scheduler_host(jobs), patch.object(local_scheduler, "available_memory_mib", return_value=memory_mib), \
                     patch.object(host, "job_count", return_value=jobs), \
                     patch.object(native_inputs, "prepare", side_effect=prepare_fixtures), \
                     patch.object(host, "ensure_tools", return_value=None), \

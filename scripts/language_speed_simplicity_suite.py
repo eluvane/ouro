@@ -226,7 +226,8 @@ exit "$PROTOCOL_STATUS"
     command = ["sh", "-c", f'exec sh "$1" lint {forwarded}',
                "lint-launcher-protocol", str(scripts / "ouro1.sh")]
     for status, stdout, stderr, expected_status in cases:
-        env = {**os.environ, **argument_env, "OURO_ROOT": str(root), "OURO_C_BUILD_DIR": str(bindir),
+        env = {**os.environ, **argument_env, "OURO_CI_GATE_NAME": "",
+               "OURO_ROOT": str(root), "OURO_C_BUILD_DIR": str(bindir),
                "OURO1_COMPILER": str(compiler), "PROTOCOL_ARGS": str(root / "argv"),
                "PROTOCOL_CWD": str(root / "cwd"), "PROTOCOL_STATUS": str(status),
                "PROTOCOL_STDOUT": stdout, "PROTOCOL_STDERR": stderr}

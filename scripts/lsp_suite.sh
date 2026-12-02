@@ -181,7 +181,6 @@ want capabilities '"documentFormattingProvider":true'
 want capabilities-completion '"completionProvider":true'
 want capabilities-document-symbol '"documentSymbolProvider":true'
 want capabilities-workspace-symbol '"workspaceSymbolProvider":true'
-want capabilities-rename '"renameProvider":true'
 want diagnostics-clean "\"uri\":\"$SAMPLE_URI\",\"diagnostics\":\[\]"
 # Literal JSON needle; backslashes must not expand.
 # shellcheck disable=SC2016
@@ -195,7 +194,6 @@ want document-symbol '"id":9,"result":\['
 want document-symbol-widget '"name":"widget"'
 want workspace-symbol '"id":10,"result":\['
 want workspace-symbol-widget '"name":"widget"'
-want prepare-rename '"id":11,"result":{"start"'
 want hover-miss '"id":4,"result":null'
 want formatting-strips-trailing-ws '"newText":".*def messy : Nat := add (S Z) Z;\\n"'
 want diagnostics-error "\"uri\":\"$BROKEN_URI\",\"diagnostics\":\[{\"range\""
@@ -213,9 +211,26 @@ else
 	bad "diagnostics-on-change" "unsaved buffer CHECK_FAIL missing"
 fi
 want diagnostics-cleared-on-close "\"uri\":\"$BROKEN_URI\",\"diagnostics\":\[\]"
-want rename-edit "\"id\":6,\"result\":{\"changes\":{\"$SAMPLE_URI\""
-want rename-widget2 widget2
 want shutdown '"id":7,"result":null'
+
+if "$PYTHON" - "$OUT/session.out" <<'PY'
+import pathlib, sys
+sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+from ourosmith.surface.tools import responses
+messages = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
+initialize = [message for message in messages if message.get("id") == 1]
+assert len(initialize) == 1, initialize
+assert "renameProvider" not in initialize[0]["result"]["capabilities"], initialize
+for request_id in (6, 11):
+    replies = [message for message in messages if message.get("id") == request_id]
+    assert len(replies) == 1, replies
+    assert replies[0]["error"]["code"] == -32601 and "result" not in replies[0], replies
+PY
+then
+	ok "rename capability omitted and both requests rejected"
+else
+	bad rename-unavailable "unexpected capability or response"
+fi
 
 "$PYTHON" - "$OUT/envelopes.in" <<'PY'
 import json, pathlib, sys
@@ -228,6 +243,7 @@ messages = [
     {"jsonrpc": "2.0", "id": None, "method": "unknown", "params": {}},
     {"jsonrpc": "2.0", "method": "initialized", "params": {}},
     {"jsonrpc": "2.0", "method": "unknown", "params": {}},
+    {"jsonrpc": "2.0", "method": "textDocument/rename", "params": {}},
     {"jsonrpc": "2.0", "method": "initialize", "params": {}},
     {"jsonrpc": "2.0", "id": 703, "method": "shutdown", "params": {}},
     {"jsonrpc": "2.0", "method": "exit"},
@@ -250,6 +266,7 @@ from ourosmith.surface.tools import responses
 messages = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
 assert len(messages) == 9, messages
 assert messages[0]["id"] == 700 and "result" in messages[0], messages
+assert "renameProvider" not in messages[0]["result"]["capabilities"], messages[0]
 for message, request_id in zip(messages[1:7], [None, None, None, 701, None, 702]):
     assert message["id"] == request_id and message["error"]["code"] == -32600, message
 assert messages[7]["id"] is None and messages[7]["error"]["code"] == -32601, messages
@@ -278,14 +295,14 @@ messages = [
     {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
         "textDocument": {"uri": uri, "languageId": "ouro", "version": 1, "text": source}}},
 ]
-columns = {}
 for line, base in [(3, 711), (4, 715)]:
     column = len(lines[line][:lines[line].index("target")].encode("utf-16-le")) // 2
-    columns[str(line)] = column
-    for offset, method in [(0, "hover"), (1, "definition"), (2, "prepareRename"), (3, "completion")]:
+    for offset, method in [(0, "hover"), (1, "definition"), (2, "rename"), (3, "completion")]:
+        params = {"textDocument": {"uri": uri}, "position": {"line": line, "character": column + 3}}
+        if method == "rename":
+            params["newName"] = "next\ntail"
         messages.append({"jsonrpc": "2.0", "id": base + offset, "method": "textDocument/" + method,
-                         "params": {"textDocument": {"uri": uri},
-                                    "position": {"line": line, "character": column + 3}}})
+                         "params": params})
 messages.extend([
     {"jsonrpc": "2.0", "id": 719, "method": "textDocument/documentSymbol",
      "params": {"textDocument": {"uri": uri}}},
@@ -298,7 +315,7 @@ for message in messages:
     body = json.dumps(message, separators=(",", ":")).encode("utf-8")
     frames.append(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
 (out / "unicode.in").write_bytes(b"".join(frames))
-(out / "unicode.expected.json").write_text(json.dumps({"uri": uri, "columns": columns}), encoding="utf-8")
+(out / "unicode.expected.json").write_text(json.dumps({"uri": uri}), encoding="utf-8")
 PY
 set +e
 OURO_ROOT="$ROOT" "$LSP" <"$OUT/unicode.in" >"$OUT/unicode.out" 2>"$OUT/unicode.err"
@@ -317,10 +334,8 @@ for line, base in [(3, 711), (4, 715)]:
     assert "def target : Nat" in replies[base]["result"]["contents"]["value"], replies[base]
     definition = replies[base + 1]["result"]
     assert definition["uri"] == expected["uri"] and definition["range"]["start"]["line"] == 2, definition
-    rename = replies[base + 2]["result"]
-    column = expected["columns"][str(line)]
-    assert rename == {"start": {"line": line, "character": column},
-                      "end": {"line": line, "character": column + len("target")}}, rename
+    rename = replies[base + 2]
+    assert rename["error"]["code"] == -32601 and "result" not in rename, rename
     assert [item["label"] for item in replies[base + 3]["result"]] == ["target"], replies[base + 3]
 assert all(item["location"]["uri"] == expected["uri"] for item in replies[719]["result"]), replies[719]
 assert replies[720]["result"] is None, replies[720]
@@ -590,18 +605,7 @@ set +e
 OURO_ROOT="$ROOT" "$LSP" <"$OUT/group-imports.in" >"$OUT/group-imports.out" 2>"$OUT/group-imports.err"
 group_status=$?
 set -e
-"$PYTHON" - "$OUT/group-imports.out" >"$OUT/group-imports.jsonl" <<'PY'
-import json
-import pathlib
-import sys
-
-sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
-from ourosmith.surface.tools import responses
-
-stream = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8")
-for message in responses(stream):
-    print(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
-PY
+tr '\r' '\n' <"$OUT/group-imports.out" | grep '^{' >"$OUT/group-imports.jsonl" || true
 if [ "$group_status" -eq 0 ] && [ ! -s "$OUT/group-imports.err" ]; then
 	ok "group import session exits cleanly"
 else
@@ -619,12 +623,14 @@ if grep -q '"id":201,"result":{"contents".*def lsp_group_right' "$OUT/group-impo
 else
 	bad group-import-index "second dependency missing from hover or definition"
 fi
-if "$PYTHON" - "$OUT/group-imports.jsonl" <<'PY'
-import json
+if "$PYTHON" - "$OUT/group-imports.out" <<'PY'
 import pathlib
 import sys
 
-rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
+sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+from ourosmith.surface.tools import responses
+
+rows = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
 matches = [row["result"] for row in rows if row.get("id") == 204]
 assert len(matches) == 1, matches
 names = [item["name"] for item in matches[0]]
@@ -718,10 +724,13 @@ with log.open("wb") as stderr, subprocess.Popen(
         assert reply is not None and reply.get("id") == request_id, reply
         return reply["result"]
 
-    def clean_diagnostics(document_uri=uri):
+    def clean_diagnostics(document_uri=uri, version=1):
         message = next_reply()
         assert message is not None and message.get("method") == "textDocument/publishDiagnostics", message
-        assert message["params"] == {"uri": document_uri, "diagnostics": []}, message
+        expected = {"uri": document_uri, "diagnostics": []}
+        if version is not None:
+            expected["version"] = version
+        assert message["params"] == expected, message
 
     def completion(request_id, labels):
         items = request(request_id, "textDocument/completion", prefix)
@@ -750,12 +759,14 @@ with log.open("wb") as stderr, subprocess.Popen(
         assert len(edited) == len(source)
         send("textDocument/didChange", {
             "textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": edited}]})
-        clean_diagnostics()
+        clean_diagnostics(version=2)
         edited_items = request(824, "textDocument/documentSymbol", params)
         assert [item["name"] for item in edited_items] == ["nav_new"], edited_items
         send("textDocument/didChange", {
             "textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": source}]})
-        clean_diagnostics()
+        clean_diagnostics(version=3)
+        send("textDocument/didChange", {
+            "textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": edited}]})
         assert request(825, "textDocument/documentSymbol", params) == document_items
         assert completion(811, ["nav_use", "nav_target"]) == first_completion
         saved_document = directory / "saved-main.ouro"
@@ -808,9 +819,11 @@ with log.open("wb") as stderr, subprocess.Popen(
         assert request(807, "textDocument/definition", position) is None
         assert request(808, "textDocument/hover", position) is None
         send("textDocument/didClose", params)
-        clean_diagnostics()
-        send("textDocument/didClose", {"textDocument": {"uri": second_uri}})
+        clean_diagnostics(version=None)
+        # The missing import leaves the second document's dependencies uncertain.
         clean_diagnostics(second_uri)
+        send("textDocument/didClose", {"textDocument": {"uri": second_uri}})
+        clean_diagnostics(second_uri, version=None)
         assert request(809, "shutdown", {}) is None
         send("exit", {})
         assert server.wait(timeout=5) == 0
@@ -880,8 +893,143 @@ case "$watch_last" in
 	;;
 esac
 
-# An authorized document can fail scratch creation before invoking the checker.
-# The failure must stay visible through open/change, followed by a normal close.
+if "$PYTHON" - "$LSP" "$ROOT" "$OUT" "$NATIVE_TOOLS" <<'PY'
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+from ourosmith.surface.tools import frame, responses
+
+executable, workspace, out = (pathlib.Path(value).resolve() for value in sys.argv[1:4])
+if os.name == "nt" and not executable.is_file():
+    executable = executable.with_name(executable.name + ".exe")
+native = bool(sys.argv[4])
+directory = out / "snapshot-wire"
+directory.mkdir(exist_ok=True)
+root_file = directory / "unsaved-root.ouro"
+dependency = directory / "dependency.ouro"
+bridge = directory / "bridge.ouro"
+independent = directory / "independent.ouro"
+disk_source = "axiom OldOverlay : Type;\n"
+edited_source = "axiom NewOverlay : Type;\n"
+dependency.write_bytes(disk_source.encode())
+bridge.write_bytes(b'import "dependency.ouro"; axiom from_overlay : NewOverlay;\n')
+independent_source = "axiom Independent : Type;\n"
+independent.write_bytes(independent_source.encode())
+root_source = 'import "bridge.ouro"; axiom RootMarker : Type;\n'
+
+
+def notice(method, arguments):
+    return {"jsonrpc": "2.0", "method": "textDocument/" + method, "params": arguments}
+
+
+def open_document(path, version, text):
+    return notice("didOpen", {"textDocument": {"uri": path.as_uri(), "version": version,
+                                               "languageId": "ouro", "text": text}})
+
+
+def change_document(path, version, text):
+    return notice("didChange", {"textDocument": {"uri": path.as_uri(), "version": version},
+                                "contentChanges": [{"text": text}]})
+
+
+def captured(messages, extra_env=None):
+    payload = [*messages,
+               {"jsonrpc": "2.0", "method": "shutdown", "id": 1001, "params": {}},
+               {"jsonrpc": "2.0", "method": "exit"}]
+    env = {**os.environ, "OURO_ROOT": str(workspace), **(extra_env or {})}
+    result = subprocess.run([str(executable)], input="".join(map(frame, payload)).encode(),
+                            capture_output=True, timeout=120, env=env)
+    assert result.returncode == 0 and not result.stderr, result
+    replies = responses(result.stdout.decode())
+    assert replies[-1].get("id") == 1001 and replies[-1]["result"] is None, replies
+    return [reply["params"] for reply in replies if reply.get("method") == "textDocument/publishDiagnostics"]
+
+
+def publications(rows, path):
+    return [row for row in rows if row["uri"] == path.as_uri()]
+
+
+assert not root_file.exists(), root_file
+rows = captured([
+    open_document(root_file, -1, root_source),
+    open_document(dependency, 1, edited_source),
+    change_document(root_file, 0, root_source),
+    change_document(root_file, -1, "axiom Stale : Type;\n"),
+    change_document(dependency, 2, "--" + " " * (512 * 1024)),
+    change_document(dependency, 1, edited_source),
+    notice("didSave", {"textDocument": {"uri": root_file.as_uri()}}),
+    open_document(independent, 1, independent_source),
+    change_document(independent, 2, 'import "missing-peer.ouro"; ' + independent_source),
+    notice("didClose", {"textDocument": {"uri": independent.as_uri()}}),
+    change_document(dependency, 3, edited_source),
+    notice("didSave", {"textDocument": {"uri": root_file.as_uri()}}),
+    notice("didClose", {"textDocument": {"uri": dependency.as_uri()}}),
+    notice("didSave", {"textDocument": {"uri": root_file.as_uri()}}),
+])
+root_rows = publications(rows, root_file)
+assert [item.get("version") for item in root_rows] == [-1, -1, 0, 0, 0, 0, 0, 0, 0], root_rows
+initial, invalidated, edited, rejected, blocked, recovered, updated, closed, saved = [
+    item["diagnostics"] for item in root_rows
+]
+assert initial and initial[0]["code"] != "TOOL_ERROR", initial
+assert invalidated == rejected == recovered == closed == [], root_rows
+dependency_rows = publications(rows, dependency)
+assert [item.get("version") for item in dependency_rows] == [1, 2, 3, None], dependency_rows
+assert dependency_rows[1]["diagnostics"][0]["message"] == "open document source is unavailable", dependency_rows
+if native:
+    assert edited == updated == [], root_rows
+    assert blocked and "unavailable" in blocked[0]["message"], blocked
+else:
+    for diagnostics in (edited, blocked, updated):
+        assert len(diagnostics) == 1 and diagnostics[0]["code"] == "TOOL_ERROR", diagnostics
+        assert diagnostics[0]["message"] == "hosted checker cannot read unsaved workspace imports", diagnostics
+assert saved and saved[0]["code"] != "TOOL_ERROR", saved
+independent_rows = publications(rows, independent)
+assert [item.get("version") for item in independent_rows] == [1, 2, None], independent_rows
+plain, missing, departed = [item["diagnostics"] for item in independent_rows]
+assert plain == departed == [] and missing and missing[0]["code"] == "CHECK_FAIL", independent_rows
+assert "missing-peer.ouro" in missing[0]["message"], missing
+assert not root_file.exists() and dependency.read_bytes() == disk_source.encode(), rows
+
+if not native:
+    checker = directory / "position-check.py"
+    checker.write_text(
+        'import pathlib, sys\n'
+        'assert sys.argv[1] == "check", sys.argv\n'
+        'path = pathlib.Path(sys.argv[2])\n'
+        'text = path.read_bytes()\n'
+        "assert text.startswith(b'import \"../') and text.endswith(b'\\r\\n'), text\n"
+        'column = text.splitlines()[0].index(b"missing") + 1\n'
+        'print(f"OURO-POSITION error {path.name}:1:{column} invalid name")\n'
+        'raise SystemExit(1)\n',
+        encoding="utf-8", newline="\n",
+    )
+    wrapper = directory / "position-check.sh"
+    program = " ".join(shlex.quote(path) for path in (pathlib.Path(sys.executable).as_posix(), checker.as_posix()))
+    wrapper.write_text(f'exec {program} "$@"\n', encoding="utf-8", newline="\n")
+    position_file = directory / "position-root.ouro"
+    source = 'import "dependency.ouro"; def x : String := let text : String := "雪😀" in missing;\r\n'
+    prefix = source[:source.index("missing")]
+    column = len(prefix.encode("utf-16-le")) // 2
+    rows = publications(captured([open_document(position_file, 1, source)],
+                                 {"OURO_TEST_CHECK": wrapper.as_posix()}), position_file)
+    assert len(rows) == 1 and rows[0]["version"] == 1, rows
+    diagnostics = rows[0]["diagnostics"]
+    assert len(diagnostics) == 1 and diagnostics[0]["code"] == "OURO-POSITION", diagnostics
+    assert diagnostics[0]["range"] == {"start": {"line": 0, "character": column},
+                                        "end": {"line": 0, "character": column + 1}}, diagnostics
+PY
+then
+	ok "versioned workspace diagnostics and hosted import position mapping"
+else
+	bad workspace-snapshot "unexpected version, diagnostics, or source modification"
+fi
+
+# Hosted checks need scratch storage. The native worker receives the original bytes.
 SCRATCH_ROOT=$(mktemp -d "$OUT/no-scratch-XXXXXX")
 SCRATCH_DOC="$SCRATCH_ROOT/main.ouro"
 printf 'inductive Nat : Type := | Z : Nat;\ndef good : Nat := Z;\n' >"$SCRATCH_DOC"
@@ -900,24 +1048,30 @@ OURO_ROOT="$SCRATCH_ROOT" "$LSP" <"$OUT/scratch-failure.in" \
 scratch_status=$?
 set -e
 if [ "$scratch_status" -eq 0 ] && [ ! -s "$OUT/scratch-failure.err" ] &&
-	"$PYTHON" - "$OUT/scratch-failure.out" "$SCRATCH_URI" <<'PY'
+	"$PYTHON" - "$OUT/scratch-failure.out" "$SCRATCH_URI" "$NATIVE_TOOLS" <<'PY'
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
 from ourosmith.surface.tools import responses
 messages = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
-publications = [m["params"]["diagnostics"] for m in messages
+publications = [m["params"] for m in messages
                 if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == sys.argv[2]]
 assert len(publications) == 3, publications
-for diagnostics in publications[:2]:
-    assert len(diagnostics) == 1, diagnostics
-    assert diagnostics[0]["code"] == "TOOL_ERROR", diagnostics
-    assert diagnostics[0]["severity"] == 1, diagnostics
-    assert diagnostics[0]["message"] == "could not create checker scratch file", diagnostics
-assert publications[2] == [], publications
+assert [item.get("version") for item in publications] == [1, 2, None], publications
+diagnostics = [item["diagnostics"] for item in publications]
+if sys.argv[3]:
+    assert diagnostics[0] == [] and diagnostics[1], diagnostics
+    assert diagnostics[1][0]["code"] != "TOOL_ERROR", diagnostics
+else:
+    for rows in diagnostics[:2]:
+        assert len(rows) == 1, rows
+        assert rows[0]["code"] == "TOOL_ERROR", rows
+        assert rows[0]["severity"] == 1, rows
+        assert rows[0]["message"] == "could not create checker scratch file", rows
+assert diagnostics[2] == [], diagnostics
 assert any(m.get("id") == 110 and m.get("result", "missing") is None for m in messages), messages
 PY
 then
-	ok "scratch creation failure remains a tool diagnostic until close"
+	ok "native snapshot and hosted scratch failure retain versions until close"
 else
 	bad scratch-failure "status=$scratch_status or unexpected diagnostic protocol"
 fi

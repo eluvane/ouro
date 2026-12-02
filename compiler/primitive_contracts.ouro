@@ -59,6 +59,10 @@ def primitive_type_signature (id : PrimitiveId) : Maybe CoreTerm :=
     | PrimitiveWordOperation _ _ => Nothing CoreTerm | PrimitiveWordConversion _ _ _ => Nothing CoreTerm
     | PrimitiveWordFromNat _ => Nothing CoreTerm | PrimitiveWordToNat _ => Nothing CoreTerm
     | PrimitiveStringOperation _ => Nothing CoreTerm | PrimitiveRuntimePure => Nothing CoreTerm
+    | PrimitiveStringSumU32 => Nothing CoreTerm
+    | PrimitiveErasedApply => Nothing CoreTerm
+    | PrimitiveErasedFunction => Nothing CoreTerm
+    | PrimitiveParallelU32Start => Nothing CoreTerm
     | PrimitiveRuntimeBind => Nothing CoreTerm | PrimitiveRuntimeLoop => Nothing CoreTerm
     | PrimitiveRawNull => Nothing CoreTerm | PrimitiveRawLoad => Nothing CoreTerm
     | PrimitiveRawStore => Nothing CoreTerm | PrimitiveRawAddWrap => Nothing CoreTerm
@@ -118,6 +122,10 @@ def primitive_execution (id : PrimitiveId) : PrimitiveExecution :=
       | PrimitiveRawNull => PrimitivePureValue | PrimitiveWordOperation _ _ => PrimitivePureValue
       | PrimitiveWordConversion _ _ _ => PrimitivePureValue | PrimitiveWordFromNat _ => PrimitivePureValue
       | PrimitiveWordToNat _ => PrimitivePureValue | PrimitiveStringOperation _ => PrimitivePureValue
+      | PrimitiveStringSumU32 => PrimitivePureValue
+      | PrimitiveErasedApply => PrimitivePureValue
+      | PrimitiveErasedFunction => PrimitivePureValue
+      | PrimitiveParallelU32Start => PrimitiveRuntimeAction
       | PrimitiveU8Type => PrimitiveTypeOnly | PrimitiveU32Type => PrimitiveTypeOnly
       | PrimitiveU64Type => PrimitiveTypeOnly | PrimitiveI32Type => PrimitiveTypeOnly
       | PrimitiveUSizeType => PrimitiveTypeOnly | PrimitiveRawPtrType => PrimitiveTypeOnly
@@ -136,6 +144,10 @@ def primitive_gc (id : PrimitiveId) : PrimitiveGc :=
       | PrimitiveReinterpret => PrimitiveNoGc end
     | PrimitiveWordFromNat _ => PrimitiveMayGc | PrimitiveWordToNat _ => PrimitiveMayGc
     | PrimitiveStringOperation _ => PrimitiveMayGc | PrimitiveRuntimePure => PrimitiveMayGc
+    | PrimitiveStringSumU32 => PrimitiveMayGc
+    | PrimitiveErasedApply => PrimitiveMayGc
+    | PrimitiveErasedFunction => PrimitiveMayGc
+    | PrimitiveParallelU32Start => PrimitiveMayGc
     | PrimitiveRuntimeBind => PrimitiveMayGc | PrimitiveRuntimeLoop => PrimitiveMayGc
     | PrimitiveFnCall => PrimitiveMayGc
     | PrimitiveStdoutWrite => PrimitiveMayGc | PrimitiveStderrWrite => PrimitiveMayGc
@@ -408,7 +420,11 @@ def primitive_key (id : PrimitiveId) : List Nat :=
     | PrimitiveWordFromNat word => primitive_join_key (primitive_word_key word)
         ([102, 114, 111, 109, 95, 110, 97, 116, 46, 99, 104, 101, 99, 107, 101, 100] : List Nat)
     | PrimitiveWordToNat word => primitive_join_key(primitive_word_key word, [116, 111, 95, 110, 97, 116, 46, 98, 105, 116, 115] : List Nat)
-    | PrimitiveStringOperation op => primitive_join_key(primitive_string_key, primitive_string_op_name op) end;
+    | PrimitiveStringOperation op => primitive_join_key(primitive_string_key, primitive_string_op_name op)
+    | PrimitiveStringSumU32 => primitive_join_key(primitive_string_key, [115, 117, 109, 95, 117, 51, 50, 95, 108, 101] : List Nat)
+    | PrimitiveErasedApply => primitive_join_key(primitive_key_prefix, [101, 114, 97, 115, 101, 100, 46, 97, 112, 112, 108, 121] : List Nat)
+    | PrimitiveErasedFunction => primitive_join_key(primitive_key_prefix, [101, 114, 97, 115, 101, 100, 46, 102, 117, 110, 99, 116, 105, 111, 110] : List Nat)
+    | PrimitiveParallelU32Start => primitive_join_key(primitive_key_prefix, [112, 97, 114, 97, 108, 108, 101, 108, 46, 117, 51, 50, 46, 115, 116, 97, 114, 116] : List Nat) end;
 
 def primitive_bytes_equal : List Nat -> List Nat -> Bool :=
   fix primitive_bytes_equal (a : List Nat) (b : List Nat) : Bool :=
@@ -469,6 +485,10 @@ def primitive_id_code (id : PrimitiveId) : Nat :=
     | PrimitiveProcessBounded => add primitive_byte_base 16
     | PrimitiveProcessBoundedAt => add primitive_byte_base 19
     | PrimitiveManagedAllocatedRequestedBytes => add primitive_byte_base 20
+    | PrimitiveStringSumU32 => add primitive_byte_base 21
+    | PrimitiveErasedApply => add primitive_byte_base 22
+    | PrimitiveErasedFunction => add primitive_byte_base 23
+    | PrimitiveParallelU32Start => add primitive_byte_base 24
     | PrimitiveWordOperation word op => add(20, add(mul(15, primitive_word_code word), primitive_op_code op))
     | PrimitiveWordFromNat word => add(95, primitive_word_code word)
     | PrimitiveWordToNat word => add(100, primitive_word_code word)
@@ -478,6 +498,12 @@ def primitive_id_code (id : PrimitiveId) : Nat :=
 
 def primitive_id_equal (a : PrimitiveId) (b : PrimitiveId) : Bool :=
     eqNat(primitive_id_code a, primitive_id_code b);
+
+def primitive_is_execution_erasure (id : PrimitiveId) : Bool :=
+    if let PrimitiveErasedApply := (id : PrimitiveId) then True
+    else if let PrimitiveErasedFunction := (id : PrimitiveId) then True
+    else False;
+
 def primitive_binding (id : PrimitiveId) (specialization : Maybe CoreTerm) : PrimitiveBinding :=
     PrimitiveIntrinsicBinding(id, primitive_execution id, primitive_gc id, specialization);
 
@@ -503,8 +529,9 @@ def primitive_catalog : List PrimitiveId :=
                   append PrimitiveId (map PrimitiveConversion PrimitiveId
                     (fun (mode : PrimitiveConversion) => PrimitiveWordConversion source dest mode)
                     primitive_conversions) rest) tail primitive_words) (Nil PrimitiveId) primitive_words)
-          (map PrimitiveStringOp PrimitiveId
-            (fun (op : PrimitiveStringOp) => PrimitiveStringOperation op) primitive_string_ops)));
+          (foldr PrimitiveStringOp (List PrimitiveId)
+            (fun (op : PrimitiveStringOp) (tail : List PrimitiveId) => Cons PrimitiveId (PrimitiveStringOperation op) tail)
+            ([PrimitiveStringSumU32, PrimitiveErasedApply, PrimitiveErasedFunction, PrimitiveParallelU32Start] : List PrimitiveId) primitive_string_ops)));
 
 def primitive_key_table : List (Pair PrimitiveId (List Nat)) :=
     map PrimitiveId (Pair(PrimitiveId, List Nat))

@@ -46,15 +46,22 @@ def quality_lsp_ctor_completion (source_line : String) (expected : List String) 
       (str_concat "inductive Color : Type := | Red : Color | Blue : Color;\r\n" source_line)
       1 expected;
 
-def quality_lsp_rename_wire : Bool :=
-    str_eq (json_print (rename_at "file:///main.ouro" "雪😀 target\r\n\r\ntarget;\n" 0 99 "next\ntail"))
-      (str_cat3 "{\"changes\":{\"file:///main.ouro\":[{\"range\":"
+private def quality_lsp_format_wire : Bool :=
+    let text : String := "def label  : String := \"雪😀\";\r\n\r\n-- value\n" in
+    let formatted : String := "def label : String := \"雪😀\";\r\n\r\n-- value\n" in
+    str_eq (json_print (format_edits text formatted))
+      (str_cat3 "[{\"range\":"
         "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":5,\"character\":0}},"
-        "\"newText\":\"雪😀 next\\ntail\\r\\n\\r\\nnext\\ntail;\\n\"}]}}");
+        "\"newText\":\"def label : String := \\\"雪😀\\\";\\r\\n\\r\\n-- value\\n\"}]");
 
-def quality_lsp_rename_refused : Bool :=
-    andb (str_eq (json_print (rename_at "file:///main.ouro" (str_of_codes [255]) 0 99 "next")) "null")
-      (str_eq (json_print (rename_at "file:///main.ouro" "target" 0 2 "")) "null");
+private def quality_lsp_rename_not_advertised : Bool :=
+    let capabilities : Json := json_field lsp_initialize_result "capabilities" in
+    if let JObj _ := capabilities then
+      match json_obj_get capabilities "renameProvider" with
+      | Nothing => True
+      | Just _ => False
+      end
+    else False;
 
 def quality_lsp_symbol_group_order : Bool :=
     let symbol (path : String) (name : String) : Sym :=
@@ -264,24 +271,8 @@ def quality_lsp_regression_laws : List Test :=
           word_at text 0 99)
         (let text : String := str_of_codes [116, 97, 114, 103, 101, 116, 0, 120] in
           word_at (lsp_line_at (str_lines text) 0) 0 99)
-    , assert_eq "prepare rename at Unicode CRLF end uses UTF-16"
-        (json_print (prepare_rename_result "雪😀 target\r\nother" 0 99))
-        (json_print (lsp_range 0 4 0 10))
-    , assert_eq "rename preserves untouched runs around whole identifiers"
-        (let gap : String := str_repeat "雪 + " 192 in
-          rename_text (str_cat3 gap "(name, named)\r\nname\n" gap) "name" "next")
-        (let gap : String := str_repeat "雪 + " 192 in
-          str_cat3 gap "(next, named)\r\nnext\n" gap)
-    , assert_eq "rename keeps bytes after an embedded NUL"
-        (rename_in_line (str_of_codes [120, 0, 120, 33]) "x" "y")
-        (str_of_codes [121, 0, 121, 33])
-    , assert_eq "rename compares whole identifier bytes when a line contains the target"
-        (rename_in_line "nEedle needlelong needle _needle needle' -- needle" "needle" "next")
-        "nEedle needlelong next _needle needle' -- next"
-    , assert_eq "limited rename returns exactly its processed prefix"
-        (rename_in_line_go 2 "name!name" 9 0 "name" "x") "x!"
-    , assert_true "rename wire bytes keep the original range and line endings" quality_lsp_rename_wire
-    , assert_true "rename requires a valid position and a replacement" quality_lsp_rename_refused
+    , assert_true "formatting wire bytes keep the original range and line endings" quality_lsp_format_wire
+    , assert_true "initialize omits the rename capability" quality_lsp_rename_not_advertised
     , assert_true "symbol groups retain file order and duplicate declarations" quality_lsp_symbol_group_order
     , assert_eq "joining rewritten fragments preserves empty and binary pieces"
         (lsp_concat_runs ["", "import ", "\"a.ouro\"", str_of_codes [0, 255], "\r\n"])

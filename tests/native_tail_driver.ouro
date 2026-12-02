@@ -2,10 +2,16 @@ import "native_tail_fixtures.ouro",
   "../std/test.ouro",
   "native_frame_text.ouro";
 
-def tail_emit (metadata : Bool) (name : String) : IO Unit :=
+def tail_emit (baseline : Bool) (metadata : Bool) (name : String) : IO Unit :=
     match tail_fixture_named name with
     | Nothing => do eprintln "unknown native tail fixture"; exit 2
-    | Just program => match codegen_program mir_default_limits program with
+    | Just program =>
+      let result : Either NativeCodegenError NativeImage := match baseline with
+        | False => codegen_program mir_default_limits program
+        | True => match mir_validate mir_default_limits program with
+          | Left error => Left NativeCodegenError NativeImage (NativeMirError error)
+          | Right checked => match checked with | MirChecked verified => codegen_checked verified end end end in
+      match result with
       | Left _ => do eprintln "native tail codegen rejected fixture"; exit 2
       | Right image => match image with | NativeImageOf pe frames =>
         match metadata with
@@ -18,8 +24,11 @@ def main : IO Unit :=
     do let! arguments := argv;
        match andb(eq_nat(length String arguments, 2), str_eq(nth String "" 1 arguments, "--list-cases")) with
        | True => println (str_join "\n" tail_fixture_names)
-       | False => match andb (eq_nat(length String arguments, 3))
-           (orb(str_eq(nth String "" 1 arguments, "--image"), str_eq(nth String "" 1 arguments, "--metadata"))) with
-         | True => tail_emit(str_eq(nth String "" 1 arguments, "--metadata"), nth String "" 2 arguments)
-         | False => do eprintln "usage: native_tail_driver --image|--metadata NAME"; exit 2
+       | False =>
+         let baseline : Bool := str_eq(nth String "" 1 arguments, "--baseline") in
+         let index : Nat := match baseline with | True => 2 | False => 1 end in
+         let mode : String := nth String "" index arguments in
+         match andb(eq_nat(length String arguments, add index 2), orb(str_eq mode "--image", str_eq mode "--metadata")) with
+         | True => tail_emit baseline (str_eq mode "--metadata") (nth String "" (S index) arguments)
+         | False => do eprintln "usage: native_tail_driver [--baseline] --image|--metadata NAME"; exit 2
          end end

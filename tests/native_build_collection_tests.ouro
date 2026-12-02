@@ -2,6 +2,7 @@
 -- bootstrap. Run from the repository root with DRIVER.exe OUTPUT_DIRECTORY.
 import "analyze/precision/assertions.ouro",
   "../tools/collect_core.ouro",
+  "../tools/native_build_workspace.ouro",
   "../std/processx.ouro";
 
 def native_collect_root : String :=
@@ -213,6 +214,89 @@ private def native_collect_capture_once : IO Bool :=
                   native_collect_expected))
             end;
 
+private def native_collect_workspace_document (path : String) (text : Json) : Json :=
+    JObj [MkPair String Json "text" text, MkPair String Json "path" (JStr path)];
+
+private def native_collect_workspace_packet (docs : List Json) : String :=
+    gate_json_print (JObj [MkPair String Json "documents" (JArr docs),
+      MkPair String Json "kind" (JStr "ouro.lsp-workspace.v1")]);
+
+private def native_collect_workspace_rejected (result : Either String CollectSnapshot)
+    (message : String) : Bool :=
+    match result with
+    | Left error => str_contains error message
+    | Right _ => False
+    end;
+
+private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
+    do let! directory := prim_fs_realpath ".";
+       let! relative := native_build_workspace_resolve_root ".";
+       let! source := prim_fs_realpath native_collect_root;
+       let! imported := prim_fs_realpath "tests/native_build_collection/positive path/nested lib.ouro";
+       let root : String := collect_path_normalize directory;
+       let entry : String := collect_path_normalize source;
+       let dependency : String := collect_path_normalize imported;
+       let entry_text : String := "import \"nested lib.ouro\";\r\naxiom EditorRoot : Type;\r\n";
+       let dependency_text : String := "axiom EditorPeer : Type; -- 雪😀\r\n";
+       let first : Json := native_collect_workspace_document entry (JStr entry_text);
+       let second : Json := native_collect_workspace_document dependency (JStr dependency_text);
+       let unavailable_entry : Json := native_collect_workspace_document entry JNull;
+       let unavailable_dependency : Json := native_collect_workspace_document dependency JNull;
+       let! captured := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [first, second]);
+       let! duplicate := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [first, first]);
+       let! omitted := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [second]);
+       let! malformed := native_build_workspace_capture root entry
+         "{\"kind\":\"ouro.lsp-workspace.v1\",\"kind\":\"ouro.lsp-workspace.v1\",\"documents\":[]}";
+       let! absolute := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [native_collect_workspace_document entry
+           (JStr (str_cat3 "import " (gate_json_print (JStr dependency)) ";")), second]);
+       let! missing_entry_text := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [unavailable_entry, second]);
+       let! missing_dependency_text := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [first, unavailable_dependency]);
+       let standalone : String := "axiom EditorOnly : Type;\r\n";
+       let! unrelated := native_build_workspace_capture root entry
+         (native_collect_workspace_packet [native_collect_workspace_document entry (JStr standalone),
+           unavailable_dependency]);
+       let preserved : Bool :=
+         match captured with
+         | Left _ => False
+         | Right snapshot =>
+             let files : List (Pair String String) := collect_snapshot_files snapshot in
+             andb (str_eq (collect_snapshot_root snapshot) entry)
+               (andb (precision_strings (map (Pair String String) String (fst String String) files)
+                 [dependency, entry])
+                 (precision_strings (map (Pair String String) String (snd String String) files)
+                   [dependency_text, entry_text]))
+         end;
+       io_pure (List (Pair String Bool))
+         [ MkPair String Bool "workspace-snapshot-uses-open-root-and-import-bytes" preserved
+         , MkPair String Bool "workspace-snapshot-canonicalizes-inherited-relative-root"
+             (match relative with | Nothing => False | Just resolved => str_eq resolved root end)
+         , MkPair String Bool "workspace-snapshot-refuses-duplicate-identity"
+             (native_collect_workspace_rejected duplicate "duplicate workspace document")
+         , MkPair String Bool "workspace-snapshot-requires-entry"
+             (native_collect_workspace_rejected omitted "workspace snapshot does not contain")
+         , MkPair String Bool "workspace-snapshot-refuses-duplicate-field"
+             (native_collect_workspace_rejected malformed "expected exactly two workspace snapshot fields")
+         , MkPair String Bool "workspace-snapshot-refuses-absolute-import-in-root"
+             (native_collect_workspace_rejected absolute "unauthorized workspace import")
+         , MkPair String Bool "workspace-snapshot-refuses-unavailable-root"
+             (native_collect_workspace_rejected missing_entry_text "workspace entry is unavailable")
+         , MkPair String Bool "workspace-snapshot-refuses-unavailable-import-before-disk"
+             (native_collect_workspace_rejected missing_dependency_text "open workspace document is unavailable")
+         , MkPair String Bool "workspace-snapshot-unavailable-unrelated-document-is-allowed"
+             (match unrelated with
+               | Left _ => False
+               | Right snapshot => precision_strings
+                   (map (Pair String String) String (snd String String) (collect_snapshot_files snapshot))
+                   [standalone]
+               end)
+         ];
+
 def native_collect_laws : IO (List (Pair String Bool)) :=
     do let! ordered := collect_walk collect_fuel [] [] native_collect_root;
        let! normalized := collect_walk collect_fuel [] []
@@ -223,8 +307,9 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
        let! cycle := collect_walk collect_fuel [] [] native_collect_cycle;
        let! exhausted := collect_walk Z [] [] native_collect_root;
        let! captured := native_collect_capture_once;
+       let! workspace := native_collect_workspace_laws;
        io_pure (List (Pair String Bool))
-         (append (Pair String Bool) native_collect_source_laws
+         (append (Pair String Bool) (append (Pair String Bool) native_collect_source_laws workspace)
          [ MkPair String Bool "dependency-order-spaces-and-dedup" (native_collect_units_match ordered)
          , MkPair String Bool "collector-normalized-root" (native_collect_units_match normalized)
          , MkPair String Bool "collector-backslash-root" (native_collect_units_match backslashes)

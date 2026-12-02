@@ -209,6 +209,7 @@ class ProducerTests(unittest.TestCase):
         entry = native.SMITH_ENTRY
         with self.verification_fixture(entry) as (root, compiler, executable, drift, parse):
             output = executable.rename(executable.with_suffix(".exe")) if os.name == "nt" else executable
+            installed_receipt = {"binary_sha256": digest(output)}
             args = argparse.Namespace(entry=entry, compiler=compiler, output=output, check=False, fuel=16000)
             cfg = ResolvedConfig({**DEFAULTS, "cache_enabled": True, "cache_dir": str(root / "cache")}, {})
             (root / (output.name + ".sources")).write_text(
@@ -218,8 +219,7 @@ class ProducerTests(unittest.TestCase):
                   patch.object(tool_build.build, "load_config", return_value=cfg),
                   patch.object(tool_build.build, "locate_cc", return_value=(str(compiler), None)),
                   patch.object(tool_build.build, "compiler_id", return_value="fixture"),
-                  patch.object(tool_build, "complete_tool",
-                               return_value={"binary_sha256": digest(output)}) as installed,
+                  patch.object(tool_build, "complete_tool", return_value=installed_receipt) as installed,
                   contextlib.redirect_stdout(io.StringIO())):
                 report = tool_build.build_tool(args)
                 self.assertEqual(report["cache"], "installed-hit")
@@ -227,7 +227,7 @@ class ProducerTests(unittest.TestCase):
 
                 def change_after_capture(*_args, **_kwargs):
                     drift()
-                    return {"binary_sha256": digest(output)}
+                    return installed_receipt
 
                 installed.side_effect = change_after_capture
                 with self.assertRaisesRegex(ValueError, "changed before completion"):
@@ -463,6 +463,70 @@ class ProducerTests(unittest.TestCase):
             self.assertEqual(execute.call_count, 2)
             self.assertTrue(all(call.kwargs["timeout_s"] == 20 for call in execute.call_args_list))
 
+    def test_surface_checked_emit_keeps_evidence_and_limits_legacy_fallback(self):
+        from ourosmith.limits import RunResult
+        from ourosmith.report import Report
+        from ourosmith.surface.run import StepFailure, SurfaceRunner
+
+        emitted = "/* checked source */\n"
+        unknown = "ouro1: unknown flag --emit-c\n"
+        accepted = RunResult("ok", 0, "CHECK_OK\n", "", 0, 0)
+        legacy_emitted = RunResult("ok", 0, emitted, "", 0, 0)
+        compiled = RunResult("ok", 0, "", "", 0, 0)
+        executed = RunResult("ok", 0, "result\n", "", 0, 0)
+        rejected = ("accepts-typed-source", "wrong-reject")
+        cases = (
+            ("combined", [RunResult("ok", 0, emitted, "CHECK_OK\nouro1: emit\n", 0, 0)], None),
+            ("legacy", [RunResult("ok", 2, "", unknown, 0, 0), accepted, legacy_emitted], None),
+            ("legacy-rejected", [RunResult("ok", 2, "", unknown, 0, 0), RunResult("ok", 1, "", "CHECK_FAIL\n", 0, 0)], rejected),
+            ("checker-error", [RunResult("ok", 1, "", "CHECK_FAIL\n", 0, 0)], rejected),
+            ("missing-verdict", [RunResult("ok", 0, emitted, "note: CHECK_OK\n", 0, 0)], rejected),
+            ("nonempty-stdout", [RunResult("ok", 2, emitted, unknown, 0, 0)], rejected),
+            ("extra-diagnostic", [RunResult("ok", 2, "", unknown + "diagnostic\n", 0, 0)], rejected),
+            ("emitter-error", [RunResult("ok", 1, emitted, "CHECK_OK\nerror\n", 0, 0)],
+             ("emit-c", "property-violation")),
+            ("empty-c", [RunResult("ok", 0, "", "CHECK_OK\n", 0, 0)], ("emit-c", "property-violation")),
+            ("emitter-timeout", [RunResult("timeout", None, emitted, "CHECK_OK\n", 0, 0)], ("emit-c", "timeout")),
+        )
+        work = ROOT / "_build/smith/selftest"
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as scratch, \
+             patch("ourosmith.surface.run.environment", return_value={}), \
+             patch("ourosmith.surface.run.available_memory_mib", return_value=None), \
+             patch.object(host, "build_config", return_value=SimpleNamespace(get_bool=lambda _key: False)):
+            compiler = Path(scratch) / "ouro1"
+            for name, results, expected_error in cases:
+                with self.subTest(case=name):
+                    directory = Path(scratch) / name
+                    directory.mkdir()
+                    source = directory / "root.ouro"
+                    dependency = directory / "dependency.ouro"
+                    units = [dependency, source]
+                    report = Report(profile="pr", generator_hash="fixture", seeds=[1], command="checked-emit")
+                    runner = SurfaceRunner(report, directory / "surface", [1], overrides={"ouro1": compiler})
+                    runner.cc = "cc"
+                    with patch("ourosmith.surface.run.run_limited", side_effect=[*results, compiled, executed]) as execute:
+                        if expected_error is None:
+                            self.assertEqual(runner.native(source, units=units, check_source=True, compile_timeout=900), executed)
+                            self.assertEqual(source.with_suffix(".c").read_text(encoding="utf-8"), emitted)
+                            self.assertEqual(runner.coverage["properties"]["accepts-typed-source"], 1)
+                        else:
+                            with self.assertRaises(StepFailure) as error:
+                                runner.native(source, units=units, check_source=True, compile_timeout=900)
+                            self.assertEqual((error.exception.prop, error.exception.classification), expected_error)
+                            self.assertFalse(source.with_suffix(".c").exists())
+                    calls = execute.call_args_list
+                    args = [source.as_posix(), "999999", "--unit", dependency.as_posix(), "--unit", source.as_posix()]
+                    self.assertEqual(calls[0].args[0], [compiler.as_posix(), "check", *args, "--emit-c"])
+                    self.assertEqual(calls[0].kwargs["env"]["OURO_EMIT_IO_SHIMS"], "1")
+                    if len(results) > 1:
+                        self.assertEqual(calls[1].args[0], [compiler.as_posix(), "check", *args])
+                        self.assertNotIn("OURO_EMIT_IO_SHIMS", calls[1].kwargs["env"])
+                    if len(results) == 3:
+                        self.assertEqual(calls[2].args[0], [compiler.as_posix(), *args])
+                    timeouts = [900] * len(results) if expected_error is not None else [900] * (len(results) + 1) + [20]
+                    self.assertEqual([call.kwargs["timeout_s"] for call in calls], timeouts)
+
     @contextlib.contextmanager
     def fixture(self):
         work = ROOT / "_build/smith/selftest"
@@ -563,6 +627,8 @@ class ProducerTests(unittest.TestCase):
 
     def test_tool_builds_use_explicit_producer_and_stable_scoped_paths(self):
         import ouro_build
+        from local_scheduler import Allocation
+        from local_scheduler_test import scheduler_host
 
         with self.fixture() as fixture:
             calls = []
@@ -594,16 +660,19 @@ class ProducerTests(unittest.TestCase):
 
             cfg = ouro_build.ResolvedConfig(
                 dict(ouro_build.DEFAULTS, build_dir=fixture.directory, cache_dir=fixture.directory / "cache"), {})
-            with patch.object(host, "build_config", return_value=cfg), \
-                 patch.object(host, "job_count", side_effect=(1, 20, 2, 1, 20)), \
-                 patch.object(host, "available_memory_mib", side_effect=(32768, 32768, 6144, 32768, 32768)), \
+
+            def prepare(phase, jobs, memory_mib):
+                with patch.dict(os.environ, Allocation(jobs, memory_mib).environment()), patch.object(host, "job_count", return_value=jobs):
+                    return host.prepare_tools(fixture.directory / phase, fixture.compiler)
+
+            with scheduler_host(20), patch.object(host, "build_config", return_value=cfg), \
                  patch.object(host, "build_command", side_effect=build):
-                first = host.prepare_tools(fixture.directory / "first", fixture.compiler)
-                second = host.prepare_tools(fixture.directory / "parallel", fixture.compiler)
-                hosted = host.prepare_tools(fixture.directory / "hosted", fixture.compiler)
+                first = prepare("first", 1, 32768)
+                second = prepare("parallel", 20, 32768)
+                hosted = prepare("hosted", 2, 6144)
                 for workers in (1, 20):
                     with self.assertRaisesRegex(ValueError, "ouro-fix-check: injected companion failure"):
-                        host.prepare_tools(fixture.directory / f"failure-{workers}", fixture.compiler)
+                        prepare(f"failure-{workers}", workers, 32768)
             self.assertEqual(first, second)
             self.assertEqual(first, hosted)
             self.assertGreater(len(scheduled), len(host.TOOLS))
@@ -873,36 +942,6 @@ class ProducerTests(unittest.TestCase):
                         self.assertEqual(call.args[0], args)
                         self.assertEqual(call.kwargs["env"], env)
                         self.assertEqual(call.kwargs["cwd"], directory)
-
-    def test_crypto_emission_applies_source_owned_bindings_before_link(self):
-        from ourosmith.limits import RunResult
-        from ourosmith.report import Report
-        from ourosmith.surface.run import SurfaceRunner
-
-        with tempfile.TemporaryDirectory() as name:
-            work = Path(name)
-            root = work / "source"
-            crypto = root / "std/crypto.ouro"
-            crypto.parent.mkdir(parents=True)
-            crypto.write_text("def sha_compress : Type := Type;\n", encoding="utf-8")
-            entry = work / "main.ouro"
-            entry.write_text('import "source/std/crypto.ouro";\n', encoding="utf-8")
-            runner = SurfaceRunner(Report(profile="pr", generator_hash="fixture", seeds=[1], command="crypto"),
-                                   work, [1], overrides={"ouro1": work / "compiler", "source-root": root})
-            runner.cc = "cc"
-            emitted = RunResult("ok", 0, "raw C", "", 0, 0)
-            ok = RunResult("ok", 0, "", "", 0, 0)
-            with patch.object(runner, "command", side_effect=(emitted, ok, ok)) as run, \
-                 patch.object(host, "build_config", return_value=SimpleNamespace(get_bool=lambda _key: True)), \
-                 patch("pack_frontend.hook_prelude_arithmetic", return_value="arithmetic C") as arithmetic, \
-                 patch("native_tool_build.hook_sha_compress", return_value="scoped C") as sha:
-                runner.native(entry, units=[crypto.as_posix(), entry.as_posix()], io=True)
-            names = ["std/crypto.ouro", "_build/smith/generated-entry.ouro"]
-            sources = dict(zip(names, (crypto.read_text(encoding="utf-8"), entry.read_text(encoding="utf-8")), strict=True))
-            arithmetic.assert_called_once_with("raw C", names, names, names[-1], sources)
-            sha.assert_called_once_with("arithmetic C", names, names, names[-1], sources)
-            self.assertEqual(run.call_args_list[0].kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
-            self.assertEqual(entry.with_suffix(".c").read_text(encoding="utf-8"), "scoped C")
 
     def test_fault_baseline_and_mutant_keep_the_selected_remaining_tools(self):
         from ourosmith.faults import FAULTS

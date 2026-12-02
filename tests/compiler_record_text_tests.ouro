@@ -184,6 +184,25 @@ def record_test_update_lowering : Bool :=
             record_test_before (str_codes "rhs_flag") (str_codes "rhs_x") source)))
   end;
 
+def record_test_literal_match_value : Bool :=
+  let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
+    "def result : Point := { x := match True with | True => S Z | False => Z end, flag := True };") in
+  match result with
+  | PrepErr _ _ => False
+  | PrepOk output => source_bytes_equal output (str_codes
+      "def result : Point := MkPoint ( match True with | True => S Z | False => Z end) ( True );")
+  end;
+
+def record_test_grouped_match_update : Bool :=
+  let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
+    "def result (point : Point) : Point := { (match True with | True => point | False => point end) with x := S Z };") in
+  match result with
+  | PrepErr _ _ => False
+  | PrepOk output =>
+      andb (eqNat (record_test_count (str_codes "(match True with | True => point | False => point end)") output) 1)
+        (eqNat (record_test_count (str_codes "MkPoint") output) 1)
+  end;
+
 def record_test_has_type_grant (marker : List Nat) (owner : List Nat)
     (atom : List Nat) : List ImpRule -> Bool :=
   fix go (rules : List ImpRule) : Bool :=
@@ -481,6 +500,26 @@ def record_test_scanners : List Test :=
         "r#\"address.city := Z, address.zip := Z\"#|, next"
     , assert_eq "assignment scan keeps a final single byte"
         (record_test_split (take_until_coloneq (str_codes ":"))) ":|"
+    , assert_true "record expansion preserves nested headers and a truncated final binder"
+        (let broken : List Nat := str_codes "def broken (arg : Nat" in
+         let suffix : List Nat := append Nat (str_codes
+           "\r\ndef keep (arg : (Nat)) (second : Nat -- )\r\n) : Nat := S second;\r\n") broken in
+         let generated : String := concat
+           "\ninductive Tiny : Type  :=\n  |  MkTiny : Nat -> Tiny;\n"
+           "def Tiny_value (p : Tiny) : Nat := match p with | MkTiny value => value end;\n" in
+         let (MkRecOwnerScope aliases _) := empty_rec_owner_scope in
+         let misses_binder : Bool := match parse_def_header empty_rec_reg [] aliases broken with
+           | NoHead => True
+           | MkHead _ _ _ _ _ => False
+           end in
+         match record_test_preprocess empty_rec_reg
+             (append Nat (str_codes "record Tiny : Type where value : Nat; end;") suffix) with
+         | MkPair _ result => match result with
+           | PrepErr _ _ => False
+           | PrepOk output => andb(misses_binder,
+               source_bytes_equal output (append Nat (str_codes generated) suffix))
+           end
+         end)
     , assert_eq "absent word delimiter returns the complete ordinary prefix"
         (record_test_split (take_until_word(w_end, str_codes "x"))) "x|"
     , assert_eq "brace scan ignores quoted and commented closing braces"
@@ -504,6 +543,10 @@ def record_test_scanners : List Test :=
           "let { let count : Nat := Z; count }")))
     , assert_true "record update binds base once and RHS in source order"
         record_test_update_lowering
+    , assert_true "record literal keeps a match inside its assigned value"
+        record_test_literal_match_value
+    , assert_true "record update finds its separator after a grouped match base"
+        record_test_grouped_match_update
     , assert_true "record destructure binds an effectful subject once before accessors"
         destructure_test_lowering
     , assert_true "record destructure avoids an enclosing temporary name"
@@ -542,6 +585,14 @@ def record_test_scanners : List Test :=
         (record_test_nested_overlap "address := home, address.city := Z")
     , assert_true "nested update rejects child then parent"
         (record_test_nested_overlap "address.city := Z, address := home")
+    , assert_eq "source prefix uses the tail length"
+        (str_of_codes (source_prefix_before_tail (str_codes "abcd") (str_codes "xy"))) "ab"
+    , assert_eq "source prefix is empty for an equal-length tail"
+        (str_of_codes (source_prefix_before_tail (str_codes "ab") (str_codes "xy"))) ""
+    , assert_eq "source prefix preserves the source for a longer tail"
+        (str_of_codes (source_prefix_before_tail (str_codes "ab") (str_codes "xyz"))) "ab"
+    , assert_eq "source prefix preserves the source for an empty tail"
+        (str_of_codes (source_prefix_before_tail (str_codes "ab") (Nil Nat))) "ab"
     , assert_eq "local delimiter skips nested let-in before the outer in"
         (match take_local_boundary (str_codes
             "let inner : Address := home in inner in item.city") with
@@ -590,6 +641,22 @@ def record_test_scanners : List Test :=
         record_test_block_local_context
     , assert_true "parenthesized local scope does not hide an outer record"
         record_test_group_scope
+    , assert_true "record ascription applies to a braced let block"
+        (let (MkPair _ result) := record_test_preprocess record_test_registry (str_codes
+          "def result : Type := keep ( -- ) {\r\n let { { x := Z, flag := True } } : Point);") in
+         match result with
+         | PrepErr _ _ => False
+         | PrepOk output => eqNat (record_test_count (str_codes "MkPoint") output) (S Z)
+         end)
+    , assert_true "record prepass preserves ordinary and unfinished parenthesized groups"
+        (let source : List Nat := str_codes (concat
+          "def value : String := run((letter Z), (let0 Z), ( -- ) { let\r\n let' Z), (let_ Z), (let, Z), r#\"}) { let\"#);\r\n"
+          "def broken : Nat := call ( -- ) { let") in
+         let (MkPair _ result) := record_test_preprocess record_test_registry source in
+         match result with
+         | PrepErr _ _ => False
+         | PrepOk output => source_bytes_equal source output
+         end)
     , assert_true "typed local shadow selects the inner nominal accessor"
         record_test_local_shadow
     , assert_true "nominal metadata ignores a trailing type comment"

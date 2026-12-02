@@ -21,6 +21,11 @@ See the [analyzer and lint command reference](tooling.md#analyzer-and-linter),
 Use the [formatter](tooling.md#formatter) for layout and the
 [autofixer](tooling.md#autofixer) for supported source rewrites.
 
+Use the [redundant-work audit](../tools/analyze/README.md#redundant-work-audit)
+to combine performance diagnostics with Python AST and C frontend evidence.
+It reports incomplete coverage and provides a narrow certified Python edit path.
+The strict quality gates retain their existing authority and severity.
+
 ## Native input boundary and host adapter retirement
 
 `tools/quality/source.ouro` provides checked source selection and reads for

@@ -1,0 +1,250 @@
+import "../compiler/native/mir_live.ouro",
+  "../std/collections.ouro",
+  "native_word_checked_fixtures.ouro",
+  "compiler_program_lookup.ouro";
+
+private def u32_worker_source : String :=
+    prim_string_concat
+      "intrinsic W : Type := \"ouro.u32\"; intrinsic plus_wrap : W -> W -> W := \"ouro.u32.add.wrap\"; intrinsic minus_wrap : W -> W -> W := \"ouro.u32.sub.wrap\"; intrinsic times_wrap : W -> W -> W := \"ouro.u32.mul.wrap\"; "
+      "def modular (left : W) (right : W) (offset : W) : W := let sum : W := plus_wrap left right in (fun (operand : W) => minus_wrap operand offset) sum; def binary (left : W) (right : W) : W := plus_wrap left right; def costly (left : W) (right : W) : W := minus_wrap (plus_wrap left right) left; def multiply (left : W) (right : W) : W := times_wrap left right; def delegated (left : W) (right : W) : W := binary left right;";
+
+private def u32_worker_import_source (extra : String) : List (Pair (List Nat) (List Nat)) :=
+    [compiler_test_unit "main.ouro"
+       r#"import "math.ouro" as Math;
+          def composed (left : Math.W) (right : Math.W) (offset : Math.W) : Math.W :=
+              let sum : Math.W := Math.add_reverse right left in Math.subtract sum offset;
+          def shared (left : Math.W) (right : Math.W) (offset : Math.W) : Math.W :=
+              let sum : Math.W := Math.add_reverse (Math.identity right) (Math.identity left) in
+              Math.subtract (Math.identity sum) offset;
+          def budget_one (left : Math.W) (right : Math.W) : Math.W :=
+              Math.add_reverse (Math.long_identity right) left;
+          def budget_two (left : Math.W) (right : Math.W) : Math.W :=
+              Math.add_reverse (Math.long_identity right) (Math.long_identity left);
+          def unknown (left : Math.W) (right : Math.W) : Math.W := Math.oracle left right;
+          def recursive (left : Math.W) (right : Math.W) : Math.W := Math.repeat left right;"#,
+     compiler_test_unit "math.ouro" (prim_string_concat
+       r#"intrinsic W : Type := "ouro.u32";
+          intrinsic plus_wrap : W -> W -> W := "ouro.u32.add.wrap";
+          intrinsic minus_wrap : W -> W -> W := "ouro.u32.sub.wrap";
+          def add_reverse (right : W) (left : W) : W := plus_wrap left right;
+          def subtract (left : W) (right : W) : W := minus_wrap left right;
+          def identity (input : W) : W := input;
+          def long_identity (input : W) : W :=
+              let first : W := input in
+              let second : W := first in
+              let third : W := second in
+              let fourth : W := third in
+              let fifth : W := fourth in
+              let sixth : W := fifth in
+              let seventh : W := sixth in
+              let eighth : W := seventh in eighth;
+          axiom oracle : W -> W -> W;
+          inductive Iterations : Type := | Empty : Iterations | Again : Iterations -> Iterations;
+          def repeat (left : W) (right : W) : W :=
+              (fix sum (steps : Iterations) : W :=
+                  match steps with | Empty => plus_wrap left right | Again rest => sum rest end)
+              (Again Empty);"# extra)];
+
+private def u32_worker_in_program (source : CompResult CheckedProgram) (name : String)
+    (check : ManagedCompiler -> Nat -> Bool) : Bool :=
+    match source with
+    | CErr _ => False
+    | COk program => match lower_recheck_program 2000 program with
+      | Left _ => False
+      | Right checked => match compiler_test_name checked name with
+        | Nothing => False
+        | Just id => check (checked_word_compiler checked) id end end end;
+
+private def u32_worker_with (name : String) (check : ManagedCompiler -> Nat -> Bool) : Bool :=
+    u32_worker_in_program (compile_checked_source 2000 (prim_string_to_char_codes u32_worker_source)) name check;
+
+private def u32_worker_with_imports (name : String) (check : ManagedCompiler -> Nat -> Bool) : Bool :=
+    u32_worker_in_program
+      (compile_checked_units 2000 (prim_string_to_char_codes "main.ouro") (u32_worker_import_source "")) name check;
+
+private def u32_worker_invalid_import (_ : Unit) : Bool :=
+    match compile_checked_units 2000 (prim_string_to_char_codes "main.ouro")
+        (u32_worker_import_source "\ndef unused_bad : W := W;") with
+    | CErr error => match error with | ErrCode code _ => eqNat code 41 end
+    | COk _ => False end;
+
+private def u32_worker_instructions (instructions : List MirInstruction) (terminator : MirTerminator) : Bool :=
+    match instructions with
+    | Cons first rest => match rest with
+      | Cons second tail =>
+          if let MirBinaryOp sum first_operation left right := (first : MirInstruction) then
+            if let MirBinaryOp difference second_operation intermediate original := (second : MirInstruction) then
+              if let MirReturn returned := terminator then
+                match returned with
+                | Just value => all Bool (fun (condition : Bool) => condition)
+                    [(if let MirAdd := (first_operation : MirBinary) then True else False),
+                     (if let MirSub := (second_operation : MirBinary) then True else False),
+                     checked_word_use 0 left, checked_word_use 1 right, checked_word_use sum intermediate,
+                     checked_word_use 2 original, checked_word_use difference value, nullb MirInstruction tail]
+                | Nothing => False end
+              else False
+            else False
+          else False
+      | Nil => False end
+    | Nil => False end;
+
+private def u32_worker_shape (worker : MirFunction) : Bool :=
+    match worker with | MirFunctionDef _ _ args locals result _ blocks =>
+      match result with
+      | Just typ => match blocks with
+        | Cons block rest => match block with | MirBlockDef _ instructions terminator =>
+            andb (andb(mir_type_equal typ MirU32, andb(eqNat(length MirLocal args, 3), eqNat(length MirLocal locals, 2))))
+              (andb (all MirLocal (fun (local : MirLocal) => mir_type_equal (mir_local_type local) MirU32)
+                (append MirLocal args locals))
+                (andb (nullb MirBlock rest) (u32_worker_instructions instructions terminator))) end
+        | Nil => False end
+      | Nothing => False end end;
+
+private def u32_worker_direct_to (arity : Nat) (id : Nat) (instruction : MirInstruction) : Bool :=
+    if let MirCall _ destination target arguments := instruction then
+      match destination with
+      | Just _ => match target with
+        | MirDirect actual => andb (eqNat actual id) (eqNat(length MirValue arguments, arity))
+        | MirIndirect _ _ => False end
+      | Nothing => False end
+    else False;
+
+private def u32_worker_lowered (compiler : ManagedCompiler) (id : Nat) : Bool :=
+    let scope : List (Maybe MirValue) := [Just MirValue (MirUse 0), Just MirValue (MirUse 1), Just MirValue (MirUse 2)] in
+    let call : CoreTerm := CApp(CApp(CApp(CConst id, CRel 0), CRel 1), CRel 2) in
+    let expression : ManagedStep := managed_expression compiler 2000 in
+    match expression scope call (checked_word_state 3) with
+    | Left _ => False
+    | Right first => match first with | ManagedResultOf _ state =>
+      match expression scope call state with
+      | Left _ => False
+      | Right second => match second with | ManagedResultOf value finished => match finished with
+        | ManagedStateOf _ functions _ pending _ flow _ => match functions with
+          | Nil => False
+          | Cons worker rest =>
+              let blocks : List MirBlock := lower_finish_blocks(MirReturn (Just MirValue value), flow) in
+              let instructions : List MirInstruction := concat_map MirBlock MirInstruction
+                (fun (block : MirBlock) => match block with | MirBlockDef _ body _ => body end) blocks in
+              let direct_calls : List MirInstruction := filter MirInstruction (u32_worker_direct_to 3 id) instructions in
+              andb (andb(eqNat(mir_function_id worker, id), u32_worker_shape worker))
+                (andb (andb(nullb MirFunction rest, nullb Nat pending))
+                  (andb(eqNat(length MirInstruction direct_calls, 2), eqNat(checked_word_allocations 210 instructions, 2))))
+          end end end end end end;
+
+private def u32_worker_allocation_site (descriptor : Nat) (expected : List Nat)
+    (site : Pair MirInstruction (List Nat)) : Bool :=
+    match site with | MkPair instruction live =>
+      if let MirManagedAlloc _ _ _ actual _ := instruction then
+        andb (eqNat descriptor actual) (mir_set_equal expected live)
+      else False end;
+
+private def u32_worker_bridge_roots (result : Nat) (function : MirFunction) : Bool :=
+    match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
+      let roots : List Nat := mir_live_roots function in
+      match mir_live_facts 20 roots blocks with
+      | Left _ => False
+      | Right facts =>
+          let sites : Maybe (List (List (Pair MirInstruction (List Nat)))) :=
+            list_traverse_maybe MirBlock (List (Pair MirInstruction (List Nat))) (fun (block : MirBlock) =>
+              match mir_live_after roots facts block with
+              | Left _ => Nothing (List (Pair MirInstruction (List Nat)))
+              | Right after => match block with | MirBlockDef _ instructions _ =>
+                  match mir_live_instructions roots instructions after with | MkPair _ annotated =>
+                    Just (List (Pair MirInstruction (List Nat))) annotated end end end) blocks in
+          match sites with
+          | Nothing => False
+          | Just block_sites =>
+              let instructions : List (Pair MirInstruction (List Nat)) := flatten (Pair MirInstruction (List Nat)) block_sites in
+              andb (any (Pair MirInstruction (List Nat)) (u32_worker_allocation_site 210 [0, 3, 4]) instructions)
+                (andb (any (Pair MirInstruction (List Nat)) (u32_worker_allocation_site 210 [4]) instructions)
+                  (any (Pair MirInstruction (List Nat)) (u32_worker_allocation_site 201 [4, result]) instructions)) end end end;
+
+private def u32_worker_bridge (_ : Unit) : Bool :=
+    u32_worker_with "modular" (fun (compiler : ManagedCompiler) (id : Nat) =>
+      match compiler_test_name (managed_compiler_program compiler) "plus_wrap" with
+      | Nothing => False
+      | Just add_id =>
+        let locals : List Nat := [0, 1, 2, 3, 4] in
+        let args : List MirLocal := map Nat MirLocal (fun (local : Nat) => MirLocalDef local MirManagedPtr) locals in
+        let scope : ManagedScope := map Nat (Maybe MirValue) (fun (local : Nat) => Just MirValue (MirUse local)) locals in
+        let allocating_argument : CoreTerm := CApp(CApp(CConst add_id, CRel 1), CRel 2) in
+        let call : CoreTerm := CApp(CApp(CApp(CConst id, CRel 0), allocating_argument), CRel 3) in
+        match managed_expression compiler 2000 scope call (checked_word_state 5) with
+        | Left _ => False
+        | Right lowered => match lowered with | ManagedResultOf worker_box state =>
+          if let MirUse result := (worker_box : MirValue) then
+            match managed_constructor compiler 0 (managed_bits MirUSize 0) [worker_box, MirUse 4] state with
+            | Left _ => False
+            | Right pair => match pair with | ManagedResultOf value finished =>
+                u32_worker_bridge_roots result (managed_finish_function 300 [99] args value finished) end end
+          else False end end end);
+
+private def u32_worker_binary (compiler : ManagedCompiler) (id : Nat) : Bool :=
+    let scope : List (Maybe MirValue) := [Just MirValue (MirUse 0), Just MirValue (MirUse 1)] in
+    match managed_expression compiler 2000 scope (CApp(CApp(CConst id, CRel 0), CRel 1)) (checked_word_state 2) with
+    | Left _ => False
+    | Right lowered => match lowered with | ManagedResultOf _ state => match state with
+      | ManagedStateOf _ functions _ pending _ _ _ => match functions with
+        | Cons worker rest => andb (eqNat(mir_function_id worker, id))
+            (andb(nullb MirFunction rest, nullb Nat pending))
+        | Nil => False end end end end;
+
+private def u32_worker_node_savings (_ : Unit) : Bool :=
+    u32_worker_with "modular" (fun (compiler : ManagedCompiler) (id : Nat) =>
+      let scope : List (Maybe MirValue) := [Just MirValue (MirUse 0), Just MirValue (MirUse 1), Just MirValue (MirUse 2)] in
+      let args : List MirLocal := [MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr, MirLocalDef 2 MirManagedPtr] in
+      let partial : CoreTerm := CApp(CApp(CConst id, CRel 0), CRel 1) in
+      let expression : ManagedStep := managed_expression compiler 2000 in
+      let initial : ManagedState := checked_word_state 3 in
+      match expression scope (CApp partial (CRel 2)) initial,
+        managed_application compiler expression scope partial (CRel 2) initial with
+      | Right selected, Right ordinary => match selected, ordinary with
+        | ManagedResultOf value optimized, ManagedResultOf boxed generic =>
+            let specialized : MirFunction := managed_finish_function 300 [99] args value optimized in
+            let baseline : MirFunction := managed_finish_function 300 [99] args boxed generic in
+            match optimized with | ManagedStateOf _ workers _ _ _ _ _ =>
+              match mir_count_functions (Cons MirFunction specialized workers) 1000,
+                mir_count_functions ([baseline] : List MirFunction) 1000 with
+              | Right spare_specialized, Right spare_baseline => andb(eqNat(length MirFunction workers, 1),
+                  leb_nat spare_baseline spare_specialized)
+              | Left _, Right _ => False | Right _, Left _ => False | Left _, Left _ => False end end end
+      | Left _, Right _ => False | Right _, Left _ => False | Left _, Left _ => False end);
+
+private def u32_worker_ordinary (fuel : Nat) (args : List CoreTerm) (compiler : ManagedCompiler) (id : Nat)
+    : Bool :=
+    let ordinary : Unit -> Either NativeLowerError ManagedResult := fun (_ : Unit) =>
+      Left NativeLowerError ManagedResult (LowerUnknownGlobal 999) in
+    match managed_spine_global compiler checked_word_abort ([] : List (Maybe MirValue)) fuel
+        (MkPair Nat (List CoreTerm) id args) ordinary (checked_word_state 2) with
+    | Left error => if let LowerUnknownGlobal actual := (error : NativeLowerError) then eqNat actual 999 else False
+    | Right _ => False end;
+
+def native_u32_worker_tests (_ : Unit) : List StartupTest :=
+    [startup_test_assert "U32 wrap worker is a shared scalar callee with ordered add and subtract"
+       (u32_worker_with "modular" u32_worker_lowered),
+     startup_test_assert "U32 wrap worker inlines checked imported helpers and preserves operand order"
+       (u32_worker_with_imports "composed" u32_worker_lowered),
+     startup_test_assert "A shared imported U32 summary keeps each argument in its caller scope"
+       (u32_worker_with_imports "shared" u32_worker_lowered),
+     startup_test_assert "U32 worker bridge roots boxed values across argument and result allocations" (u32_worker_bridge MkUnit),
+     startup_test_assert "A single wrapped add fits the binary call budget" (u32_worker_with "binary" u32_worker_binary),
+     startup_test_assert "A known local U32 helper inlines into one scalar worker"
+       (u32_worker_with "delegated" u32_worker_binary),
+     startup_test_assert "The U32 worker and direct adapter fit the original caller budget" (u32_worker_node_savings MkUnit),
+     startup_test_assert "Partial U32 wrap application uses the ordinary closure path"
+       (u32_worker_with "modular" (u32_worker_ordinary 2000 [CRel 0])),
+     startup_test_assert "A depleted worker analysis budget uses the ordinary closure path"
+       (u32_worker_with "modular" (u32_worker_ordinary 1 [CRel 0, CRel 1, CRel 2])),
+     startup_test_assert "A worker that exceeds its MIR savings uses the ordinary closure path"
+       (u32_worker_with "costly" (u32_worker_ordinary 2000 [CRel 0, CRel 1])),
+     startup_test_assert "U32 wrapping multiplication remains on the ordinary path"
+       (u32_worker_with "multiply" (u32_worker_ordinary 2000 [CRel 0, CRel 1])),
+     startup_test_assert "One imported helper expansion fits the analysis budget"
+       (u32_worker_with_imports "budget_one" u32_worker_binary),
+     startup_test_assert "Sibling helper expansions share the analysis budget"
+       (u32_worker_with_imports "budget_two" (u32_worker_ordinary 2000 [CRel 0, CRel 1])),
+     startup_test_assert "An unused invalid imported definition fails checking" (u32_worker_invalid_import MkUnit),
+     startup_test_assert "An imported helper with no body uses the ordinary closure path"
+       (u32_worker_with_imports "unknown" (u32_worker_ordinary 2000 [CRel 0, CRel 1])),
+     startup_test_assert "An imported recursive helper uses the ordinary closure path"
+       (u32_worker_with_imports "recursive" (u32_worker_ordinary 2000 [CRel 0, CRel 1]))];

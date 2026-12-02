@@ -1,0 +1,62 @@
+name: Exact pull request compiler cache
+description: Recheck an archive sealed by the compiler job of the same pull request.
+inputs:
+  mode:
+    description: Restore or save the compiler archive.
+    required: true
+  key:
+    description: Current compiler input key.
+    required: true
+  historical-key:
+    description: Historical inputs, host toolchain and worker key.
+    required: true
+  compiler-sha256:
+    description: SHA-256 from the successful compiler export.
+    required: false
+outputs:
+  verified:
+    description: Whether the prior compiler passed import verification.
+    value: ${{ steps.imported.outputs.verified || 'false' }}
+runs:
+  using: composite
+  steps:
+    - name: Find a completed compiler producer
+      id: origin
+      if: ${{ inputs.mode == 'restore' }}
+      shell: bash
+      env:
+        OURO_CACHE_READ_TOKEN: ${{ github.token }}
+        PR_COMPILER_KEY: ${{ inputs.key }}
+        PR_HISTORICAL_KEY: ${{ inputs.historical-key }}
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_pr_compiler_cache.py lookup >> "$GITHUB_OUTPUT"
+
+    - name: Verify the compiler archive
+      id: imported
+      if: ${{ steps.origin.outputs.sha256 != '' }}
+      shell: bash
+      env:
+        PR_COMPILER_KEY: ${{ inputs.key }}
+        PR_HISTORICAL_KEY: ${{ inputs.historical-key }}
+        PR_COMPILER_SHA256: ${{ steps.origin.outputs.sha256 }}
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_pr_compiler_cache.py import >> "$GITHUB_OUTPUT"
+
+    - name: Stage the checked compiler export
+      id: staged
+      if: ${{ inputs.mode == 'save' }}
+      shell: bash
+      env:
+        PR_COMPILER_KEY: ${{ inputs.key }}
+        PR_HISTORICAL_KEY: ${{ inputs.historical-key }}
+        PR_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_pr_compiler_cache.py stage >> "$GITHUB_OUTPUT"
+
+    - name: Publish the compiler cache marker
+      if: ${{ steps.staged.outputs.marker != '' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ steps.staged.outputs.marker }}
+        path: ${{ steps.staged.outputs.payload }}
+        compression-level: 0
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 30
