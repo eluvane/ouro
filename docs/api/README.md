@@ -6,7 +6,7 @@ Browse declaration signatures and source comments by module. `ouro doc` generate
 - [std/assoc.ouro](std_assoc.md) — 22 declarations
 - [std/async.ouro](std_async.md) — 2 declarations
 - [std/byte_cursor.ouro](std_byte_cursor.md) — 13 declarations
-- [std/byte_validation.ouro](std_byte_validation.md) — 2 declarations
+- [std/byte_validation.ouro](std_byte_validation.md) — 3 declarations
 - [std/byte_view.ouro](std_byte_view.md) — 9 declarations
 - [std/bytes.ouro](std_bytes.md) — 48 declarations
 - [std/char.ouro](std_char.md) — 72 declarations

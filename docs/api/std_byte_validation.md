@@ -1,6 +1,6 @@
 # std/byte_validation.ouro
 
-Declarations: 2.
+Declarations: 3.
 
 ## inductive ByteValidationError
 
@@ -9,6 +9,14 @@ inductive ByteValidationError : Type
 ```
 
 Errors carry the zero-based offset of the first rejected item.
+
+## def byte_position_of_powers
+
+```ouro
+def byte_position_of_powers : List Nat -> Nat -> Nat
+```
+
+Add the power of two for each exponent in the list to a starting offset.
 
 ## def byte_validate_16k
 
