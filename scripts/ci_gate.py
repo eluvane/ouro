@@ -4473,6 +4473,8 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
     cold_dispatch = {**cold, "GITHUB_EVENT_NAME": "workflow_dispatch"}
     cold_full = {**cold, "GITHUB_EVENT_NAME": "schedule"}
     cold_windows_full = {**cold_full, "RUNNER_OS": "Windows", "GITHUB_JOB": "validation", ci_results.PLAN_ENV: "a" * 64}
+    cold_windows_group = {**cold_dispatch, "RUNNER_OS": "Windows", "GITHUB_JOB": "validation", "FULL": "false",
+                          "COMPILER_SHA256": "b" * 64, ci_results.VERIFIED_COMPILER_ENV: "b" * 64}
 
     def observe(gate, *, out, workspace, allocation):
         return {"name": gate.name, "status": "pass", "blocking": True, "command": gate.cmd,
@@ -4520,6 +4522,10 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (5, "nightly", False, 4, 12435, {**cold_windows_full, SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
             (5, "nightly", False, 4, 12435, {**cold_windows_full, ci_results.PLAN_ENV: "stale"}, c_four, False),
             (5, "nightly", False, 4, 12435, {**cold_windows_full, "GITHUB_JOB": "checks"}, c_four, False),
+            (14, "nightly", False, 4, 12435, cold_windows_group, prewarm_four, True),
+            (14, "nightly", False, 4, 12435, {**cold_windows_group, ci_results.VERIFIED_COMPILER_ENV: "c" * 64}, c_four, False),
+            (14, "nightly", False, 4, 12435, {**cold_windows_group, ci_results.PLAN_ENV: "stale"}, c_four, False),
+            (14, "nightly", False, 4, 12435, {**cold_windows_group, SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
             (16, "nightly", False, 4, 12435, cold_windows_full, serial, False),
             (16, "nightly", False, 4, 16384, cold_full, serial, False),
             (1, "manual", False, 4, 16384, {**cold_full, "GITHUB_EVENT_NAME": "workflow_dispatch"}, prewarm_four, True),
@@ -4534,6 +4540,10 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             row = rows[gate.name]
             env = row["env"]
             expected_workers = str(expected.jobs) if expected.jobs > 1 else None
+            if extra_env.get("FULL") == "false" and (
+                    ci_results.VERIFIED_COMPILER_ENV in env or (warmed and ci_results.PLAN_ENV in env)
+                    or windows_full_prewarm(env, allocated=env.get(SHARD_PREWARM_ENV) == "1") != warmed):
+                failures.append(f"incorrect Windows diagnostic shard reservation at {extra_env=}")
             if (row["command"] != gate.cmd or row["allocation"] != expected or stats["peak_jobs"] != expected.jobs
                     or env.get(COMPILER_SHARD_C_WORKERS_ENV) != expected_workers
                     or env.get(SHARD_PREWARM_ENV) != ("1" if warmed else None)

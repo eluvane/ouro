@@ -904,6 +904,11 @@ class CompilerShardTests(unittest.TestCase):
                   patch("ouro_build.trim_cache"), patch("ourosmith.limits.run_limited_bytes", return_value=failed) as verify,
                   patch.object(compiler_shards, "execute_hosted_shard", return_value=17) as canonical):
                 self.assertEqual(compiler_shards.run_hosted_shard(runner, out, "5/16"), 17)
+                diagnostic = dict(env, FULL="false", GITHUB_EVENT_NAME="workflow_dispatch", COMPILER_SHA256="b" * 64)
+                del diagnostic[ci_results.PLAN_ENV]
+                with patch.dict(os.environ, diagnostic, clear=True):
+                    self.assertEqual(compiler_shards.run_hosted_shard(runner, out, "5/16"), 17)
+            self.assertEqual(verify.call_count, 2)
             self.assertEqual(verify.call_args.args[0],
                              [sys.executable, "scripts/native_tool_build.py", "tools/test/main.ouro",
                               str(out / "ouro-test-suite"), "--compiler", str(root / "_build/c/ouro1"), "--check"])

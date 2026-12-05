@@ -476,13 +476,15 @@ also use that sizing after verifying the hosted plan. Regular Full compiler
 shards use it on Linux and Windows. A C build reserves 2560 MiB plus 512 MiB
 per worker. Two workers need at least 3584 MiB. On a confirmed cold Linux PR
 or push, or a cold Linux or Windows Full validation, independent fixtures can
-prepare their binaries in parallel with one CPU and 3072 MiB each. On Windows
-each builder and its descendants share a Job Object pinned to a separate CPU
-with a 3072 MiB commit limit. Preparation has one 20-minute deadline across
-all workers and retains up to 16 MiB per output stream. The native runner
-checks, builds and runs every fixture in order, including after a preparation
-failure. An exact or fallback suite-cache hit skips preparation. The dedicated
-`source_spans` shard uses one slot.
+prepare their binaries in parallel with one CPU and 3072 MiB each. A manual
+Windows run of one compiler group can use the same allocation after importing
+the verified compiler for that platform. It publishes the selected group report.
+On Windows each builder and its descendants share a Job Object pinned to a
+separate CPU with a 3072 MiB commit limit. Preparation has one 20-minute
+deadline across all workers and retains up to 16 MiB per output stream.
+The native runner checks, builds and runs every fixture in order, including
+after a preparation failure. An exact or fallback suite-cache hit skips
+preparation. The dedicated `source_spans` shard uses one slot.
 
 OuroSmith compiler evidence requires all sixteen compiler gate commands and their
 source-bound receipts. The shard runners must agree on the full inventory and

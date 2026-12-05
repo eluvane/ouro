@@ -777,11 +777,18 @@ def prewarm_worker_count(jobs: int, memory_mib: int) -> int:
     return min(jobs, memory_mib // SHARD_MEMORY_MIB)
 
 
-def windows_full_prewarm(env: Mapping[str, str]) -> bool:
-    from ci_results import PLAN_ENV, SHA256
+def windows_full_prewarm(env: Mapping[str, str], *, allocated: bool = False) -> bool:
+    from ci_results import PLAN_ENV, SHA256, VERIFIED_COMPILER_ENV
 
-    return (env.get("RUNNER_OS") == "Windows" and env.get("GITHUB_JOB") == "validation"
-            and SHA256.fullmatch(env.get(PLAN_ENV, "")) is not None)
+    if env.get("RUNNER_OS") != "Windows" or env.get("GITHUB_JOB") != "validation":
+        return False
+    if PLAN_ENV in env:
+        return SHA256.fullmatch(env[PLAN_ENV]) is not None
+    expected = env.get("COMPILER_SHA256", "")
+    # The scheduler verifies the import before reserving workers. Nested gates receive the reservation only.
+    return (env.get("FULL") == "false" and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and SHA256.fullmatch(expected) is not None
+            and (env.get(VERIFIED_COMPILER_ENV) == expected or (allocated and VERIFIED_COMPILER_ENV not in env)))
 
 
 def prewarm_build_wrapper(env: Mapping[str, str], *, windows: bool) -> str | None:
@@ -1158,7 +1165,7 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
         return status if status >= 0 else 128 - status
     (out / "shard.json").unlink(missing_ok=True)
 
-    windows = sys.platform == "win32" and windows_full_prewarm(env)
+    windows = sys.platform == "win32" and windows_full_prewarm(env, allocated=warm)
     logical_runner = out / "ouro-test-suite"
     expected_runner = logical_runner.with_suffix(".exe") if windows else logical_runner
     if (not warm or not cache_miss or index == COMPILER_SHARDS
