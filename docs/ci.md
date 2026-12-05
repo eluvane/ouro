@@ -980,6 +980,8 @@ During compiler emission, `compiler-compiled-ok` marks source acceptance,
 preparation, and `compiler-emit-cores` precedes C output. Each elapsed time
 runs from compiler start until the supervisor observes that diagnostic in
 stderr. Diagnostics observed together can have the same timestamp.
+The build worker streams each `CC` announcement before invoking the C compiler.
+Completed builds record per-object results in `build.json`.
 The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option records
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
 lowering, MIR, GC, codegen, and publication boundaries. The bounded-process API

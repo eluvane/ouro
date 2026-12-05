@@ -1023,7 +1023,7 @@ def run_suite(args, cfg, argv: list[str]) -> int:
             report["steps"].append(row)
             return result
 
-        command = [sys.executable, "-B", str(Path(__file__).resolve()), *argv,
+        command = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), *argv,
                    "--worker", "--compiler", str(args.compiler), "--out", str(work),
                    "--jobs", "1", "--no-cache", "--ccache", "disabled", "--opt-level", str(cfg.values["opt_level"])]
         if args.config is not None:

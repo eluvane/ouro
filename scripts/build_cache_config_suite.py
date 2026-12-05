@@ -3627,8 +3627,6 @@ def test_frontend_native_release_stream_protocol(tmp: Path) -> None:
 
 def test_frontend_host_environment_overlay(tmp: Path) -> None:
     """One fixture's environment cannot change later host invocations."""
-    from types import SimpleNamespace
-
     import frontend_host_suite as host
     from ourosmith.limits import RunBytesResult, RunResult
 
@@ -3636,19 +3634,22 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
     root.mkdir()
     compiler = root / "compiler.exe"
     compiler.write_bytes(b"synthetic seed")
-    args = SimpleNamespace(out=root / "out", compiler=compiler, memory_mib=3072, build_timeout=900,
-                           probe_timeout=30, config=None)
+    out = root / "out"
+    argv = ["--compiler", str(compiler), "--out", str(out), "--opt-level", "O1"]
     before = {"inputs": {"compiler_sha256": host.sha256_file(compiler)}}
     captured = []
 
     def text_run(command, **options):
+        assert command[:4] == [sys.executable, "-B", "-u", str(Path(host.__file__).resolve())]
+        assert options["timeout_s"] == 900 and options["memory_mb"] == 3072
         assert options["env"]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
-        work = Path(command[command.index("--out") + 1])
+        work = Path(command[command.index("--out", command.index("--worker")) + 1])
         host.write_json_atomic(work / "build.json", {})
         (work / "backend.gen.c").write_bytes(b"synthetic generated input")
         return RunResult("ok", 0, "FRONTEND_HOST_BUILD: PASS\n", "", 0, 0, command)
 
     def byte_run(command, **options):
+        assert command == ["synthetic"]
         captured.append(dict(options["env"]))
         assert options["timeout_s"] == 30 and options["memory_mb"] == 3072
         assert options["cwd"] == root and host.os.environ["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
@@ -3677,6 +3678,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
     hosted = ("OURO_TEST_CHECK", "OURO_TEST_BUILD", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER", "OURO_HOSTED_FMT")
     with patch.dict(host.os.environ, {"OURO_TOOLCHAIN_PROTOCOL": "parent value", "PATH": "parent path",
                                      **dict.fromkeys(hosted, "parent hosted command")}), \
+            patch.object(host, "configure_native_stack"), \
             patch.object(host, "pin_one_cpu", return_value=0), patch.object(host, "snapshot", return_value=before), \
             patch.object(host, "require_snapshot"), patch.object(host, "verify_artifacts"), \
             patch.object(host, "probe_cases", return_value=[]), patch.object(host, "run_limited", side_effect=text_run), \
@@ -3690,14 +3692,14 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
             patch.object(host.direct_async, "run_section", return_value={"status": "unavailable"}), \
             patch.object(host.direct_fs_replace, "run_native_section", return_value={"status": "unavailable"}), \
             patch.object(host.direct_fs_read, "run_native_section", return_value={"status": "unavailable"}):
-        assert host.run_suite(args, SimpleNamespace(values={"opt_level": "O1"}), []) == 0
+        assert host.main(argv) == 0
         assert fs_create.call_args.kwargs["parse_bytes"] is process.call_args.kwargs["parse_bytes"]
     assert captured[0]["OURO_TOOLCHAIN_PROTOCOL"] == "owned 雪" and captured[1]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
     assert {key: value for key, value in captured[0].items() if key != "OURO_TOOLCHAIN_PROTOCOL"} == {
         key: value for key, value in captured[1].items() if key != "OURO_TOOLCHAIN_PROTOCOL"}
     assert captured[2]["PATH"] == "" and not set(hosted).intersection(key.upper() for key in captured[2])
     assert captured[3] == captured[1] and captured[3]["PATH"] == "parent path"
-    report = json.loads((args.out / "frontend-host.json").read_text(encoding="utf-8"))
+    report = json.loads((out / "frontend-host.json").read_text(encoding="utf-8"))
     rows = {row["label"]: row for row in report["steps"]}
     assert rows["overlay-denied"]["environment_policy"] == {"PATH": "", **dict.fromkeys(hosted)}
     assert rows["overlay-first"]["environment_overrides"] == {"OURO_TOOLCHAIN_PROTOCOL": "owned 雪"}
