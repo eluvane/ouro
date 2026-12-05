@@ -2109,6 +2109,34 @@ class LimitTests(unittest.TestCase):
         result = run_limited([str(ROOT / "_build/smith/absent-executable")], timeout_s=1, memory_mb=64)
         self.assertEqual(result.classify(), "spawn-error")
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job exit status")
+    def test_windows_job_preserves_full_exit_status_and_binary_logs(self):
+        from ourosmith.windows_job import Job, cpu_affinity_masks
+
+        python = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S"]
+        mask = cpu_affinity_masks()[0]
+        source = """
+import ctypes
+import sys
+sys.stdout.buffer.write(b"stdout\\x00\\xff\\r\\n")
+sys.stderr.buffer.write(b"stderr\\x00\\xff\\r\\n")
+sys.stdout.flush()
+sys.stderr.flush()
+exit_process = ctypes.WinDLL("kernel32").ExitProcess
+exit_process.argtypes = [ctypes.c_uint32]
+exit_process.restype = None
+exit_process(int(sys.argv[1]))
+"""
+        with contextlib.closing(Job(96, cpu_mask=mask)) as group:
+            for code in (259, 0x7FFF_FFFF, 0x8000_0000, 0xC000_0005, 0xFFFF_FFFF):
+                with self.subTest(code=hex(code)):
+                    stdout, stderr = io.BytesIO(), io.BytesIO()
+                    result = run_limited_bytes([*python, "-c", source, str(code)], timeout_s=4, memory_mb=64,
+                                               shared_job=group.name, windows_cpu_mask=mask, output_files=(stdout, stderr))
+                    self.assertEqual((result.status, result.returncode), ("ok", code), result)
+                    self.assertEqual(stdout.getvalue(), b"stdout\x00\xff\r\n")
+                    self.assertEqual(stderr.getvalue(), b"stderr\x00\xff\r\n")
+
     @unittest.skipUnless(os.name == "nt", "Windows shared job limits")
     def test_shared_job_keeps_command_limit_and_aggregate_limit(self):
         from ourosmith.windows_job import Job

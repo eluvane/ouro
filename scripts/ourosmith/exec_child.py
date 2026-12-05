@@ -31,6 +31,8 @@ def main():
         if not command:
             raise ValueError("missing limited command")
         if os.name == "nt":
+            from ctypes import c_int32
+
             # This file is executed by path; expose the repository's scripts
             # root so the job adapter and its shared host helpers resolve.
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -40,7 +42,9 @@ def main():
             if shared_job is not None:
                 join(shared_job)
             join(limit)
-            return subprocess.call(command, executable=command[0])
+            status = subprocess.call(command, executable=command[0])
+            # SystemExit takes a signed C status. Keep all bits of the Windows DWORD.
+            return c_int32(status).value
         import resource
 
         if shared_job is not None:
