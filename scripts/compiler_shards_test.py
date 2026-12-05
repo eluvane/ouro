@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from dataclasses import replace
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_IFDIR
 import subprocess
 import sys
 import tempfile
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -425,8 +426,9 @@ class CompilerShardTests(unittest.TestCase):
             timing = compiler_shards.FixtureTiming(
                 start=compiler_shards.PhaseClockReading(epoch, base, base, device),
                 finish=compiler_shards.PhaseClockReading(epoch + 10 * base, 11 * base, 11 * base, device),
+                native_interval=(base, 11 * base),
             )
-            phases = compiler_shards.fixture_metrics(root, root, index, passed=True, timing=timing, native_ns=10 * base,
+            phases = compiler_shards.fixture_metrics(root, root, index, passed=True, timing=timing,
                                                     prewarmed={"first.ouro": 5 * base, "next.ouro": 4 * base},
                                                     prewarm_ns=6 * base)
             self.assertEqual(phases["fixture_costs"], [
@@ -438,11 +440,141 @@ class CompilerShardTests(unittest.TestCase):
             self.assertEqual((phases["prewarm_s"], phases["prepare_s"], phases["run_s"], phases["native_suite_s"]),
                              (6, 12, 3, 10))
             profiled = compiler_shards.fixture_metrics(
-                root, root, index, passed=True, timing=timing, native_ns=10 * base,
+                root, root, index, passed=True, timing=timing,
                 prewarmed={"first.ouro": 5 * base, "next.ouro": 4 * base}, prewarm_ns=6 * base,
                 prewarm_rss={"first.ouro": 700},
                 rss_samples=[(2 * base, 3 * base, 600), (4 * base, 6 * base, 9000), (6 * base, 7 * base, 450)])
             self.assertEqual([row["sampled_peak_rss_kib"] for row in profiled["fixture_costs"]], [700, 450])
+
+    def test_fixture_clock_stops_a_sampler_interrupted_during_start(self):
+        stopped = Event()
+        sampler = Mock(ident=1)
+        sampler.start.side_effect = KeyboardInterrupt
+        sampler.join.side_effect = lambda: self.assertTrue(stopped.is_set())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (patch.object(compiler_shards, "Event", return_value=stopped),
+                  patch.object(compiler_shards, "Thread", return_value=sampler),
+                  self.assertRaises(KeyboardInterrupt), compiler_shards.observe_fixture_timing(root, root, {})):
+                self.fail("started the native runner after interruption")
+            sampler.join.assert_called_once_with()
+            self.assertFalse(any(root.glob(".phase-clock-*")))
+
+    def test_fixture_timings_correct_windows_clock_drift(self):
+        second = 1_000_000_000
+        millisecond = 1_000_000
+        epoch, base = 1_700_000_000 * second, second
+        fs_span = 3_646_965_781_500
+        monotonic_min, monotonic_max = 3_647_135_403_200, 3_647_136_007_200
+        elapsed = (monotonic_min + monotonic_max) // 2
+        entries = {"first": "first.ouro", "next": "next.ouro"}
+        first_end = base + 500 * second
+
+        def filesystem_time(offset):
+            return epoch + fs_span * offset // elapsed
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            start_ns, finish_ns = base + millisecond, base + monotonic_min - millisecond
+            timing = compiler_shards.FixtureTiming(
+                start=compiler_shards.PhaseClockReading(epoch, base, base, device),
+                finish=compiler_shards.PhaseClockReading(
+                    epoch + fs_span, base + monotonic_min, base + monotonic_max, device),
+                checkpoints=[
+                    compiler_shards.PhaseClockReading(filesystem_time(offset), base + offset, base + offset, device)
+                    for offset in range(30 * second, elapsed, 30 * second)
+                ],
+                native_interval=(start_ns, finish_ns),
+            )
+            timestamps = dict(zip(("first.check", "first.build", "first.err", "next.check", "next.build", "next.err"),
+                                  (100, 480, 500, 1800, 3000, 3646), strict=True))
+
+            def stamp(path):
+                return filesystem_time(timestamps[path.name] * second), epoch, device, 0, 0
+
+            with patch.object(compiler_shards, "fixture_log_stamp", side_effect=stamp):
+                report = compiler_shards.fixture_metrics(
+                    root, root, entries, passed=True, timing=timing, prewarmed={"first.ouro": second},
+                    prewarm_ns=second, rss_samples=[
+                        (first_end - 250 * millisecond, first_end - 225 * millisecond, 420),
+                        (first_end - 10 * millisecond, first_end - 5 * millisecond, 9000),
+                        (first_end + 5 * millisecond, first_end + 10 * millisecond, 9000),
+                        (first_end + 225 * millisecond, first_end + 250 * millisecond, 380),
+                    ])
+            self.assertIsNone(report["timing_error"])
+            first, next_row = report["fixture_costs"]
+            self.assertEqual([first["sampled_peak_rss_kib"], next_row["sampled_peak_rss_kib"]], [420, 380])
+            for row, expected in ((first, (100 * second - millisecond, 380 * second, 20 * second)),
+                                  (next_row, (1300 * second, 1200 * second, 646 * second))):
+                for key, duration in zip(("check_ns", "build_ns", "run_ns"), expected, strict=True):
+                    self.assertLessEqual(abs(row[key] - duration), 2)
+                self.assertEqual(row["prepare_ns"], row["prewarm_ns"] + row["check_ns"] + row["build_ns"])
+            self.assertEqual(report["native_suite_s"], (finish_ns - start_ns) / second)
+            self.assertAlmostEqual(report["prepare_s"] + report["run_s"] - report["prewarm_s"],
+                                   3646 - millisecond / second, places=8)
+            self.assertLessEqual(report["prepare_s"] + report["run_s"] - report["prewarm_s"], report["native_suite_s"])
+
+    def test_fixture_clock_rss_excludes_scan_crossing_coarse_checkpoint(self):
+        second = 1_000_000_000
+        tick = compiler_shards.PHASE_CLOCK_QUANTUM_NS
+        epoch = 1_700_000_000 * second
+        checkpoint = 30 * second
+        entries = {"first": "first.ouro", "next": "next.ouro"}
+
+        def monotonic(offset):
+            return offset * 10_000_000 // 9_999_534
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            start, middle, finish = [
+                compiler_shards.PhaseClockReading(epoch + offset, monotonic(offset), monotonic(offset), device)
+                for offset in (0, checkpoint, 2 * checkpoint)
+            ]
+            timing = compiler_shards.FixtureTiming(start=start, finish=finish, checkpoints=[middle],
+                                                   native_interval=(start.after_ns, finish.before_ns))
+            for name, offset in (("first.check", 5), ("first.build", 10), ("first.err", 30),
+                                 ("next.check", 40), ("next.build", 50), ("next.err", 58)):
+                artifact = root / name
+                artifact.touch()
+                os.utime(artifact, ns=(epoch, epoch + offset * second))
+
+            old_upper_bound = middle.after_ns + tick
+            actual_boundary = monotonic(checkpoint + tick - 1)
+            scan = (old_upper_bound + 1, old_upper_bound + 5_000_000, 9000)
+            self.assertLess(scan[0], actual_boundary)
+            self.assertLess(actual_boundary, scan[1])
+            costs = compiler_shards.fixture_phase_costs(
+                root, root, entries, timing=timing, prewarmed={},
+                rss_samples=[(20 * second, 21 * second, 420), scan, (31 * second, 32 * second, 380)],
+            )
+            self.assertEqual([row["sampled_peak_rss_kib"] for row in costs], [420, 380])
+            self.assertEqual(costs[0]["prepare_ns"] + costs[0]["run_ns"], middle.midpoint_ns)
+
+    def test_fixture_clock_rejects_bad_intermediate_readings(self):
+        second = 1_000_000_000
+        epoch = 1_700_000_000 * second
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            start, first, next_reading, finish = [
+                compiler_shards.PhaseClockReading(epoch + offset * second, offset * second, offset * second, device)
+                for offset in (0, 30, 60, 90)
+            ]
+            for checkpoints, diagnostic in (
+                ([replace(first, mtime_ns=first.mtime_ns + second), next_reading], "differs from monotonic interval"),
+                ([replace(first, mtime_ns=first.mtime_ns - second), next_reading], "differs from monotonic interval"),
+                ([replace(first, device=device + 1), next_reading], "filesystem changed"),
+                ([next_reading, first], "readings are out of order"),
+                ([replace(first, after_ns=first.before_ns + second), next_reading], "imprecise monotonic"),
+                ([], "missing phase clock checkpoint"),
+            ):
+                with self.subTest(diagnostic=diagnostic, checkpoints=checkpoints):
+                    timing = compiler_shards.FixtureTiming(start=start, finish=finish, checkpoints=checkpoints,
+                                                           native_interval=(0, 90 * second))
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        compiler_shards.fixture_phase_costs(root, root, {}, timing=timing, prewarmed={})
 
     def test_fixture_clock_rejects_reused_stale_future_unordered_and_missing_logs(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -455,6 +587,11 @@ class CompilerShardTests(unittest.TestCase):
             timing = compiler_shards.FixtureTiming(
                 start=compiler_shards.PhaseClockReading(epoch, second, second, device),
                 finish=compiler_shards.PhaseClockReading(epoch + 10 * second, 11 * second, 11 * second, device),
+                checkpoints=[
+                    compiler_shards.PhaseClockReading(epoch + 2 * second, 3 * second, 3 * second, device),
+                    compiler_shards.PhaseClockReading(epoch + 2 * second, 3_010_000_000, 3_010_000_000, device),
+                ],
+                native_interval=(second, 11 * second),
             )
             paths = [root / f"case.{suffix}" for suffix in ("check", "build", "err", "diff")]
 
@@ -479,6 +616,7 @@ class CompilerShardTests(unittest.TestCase):
                 ((2, 3, 5, 11), "stale or out of order"),
                 ((4, 3, 5, 6), "stale or out of order"),
                 ((2, 3, 5, 4), "stale golden comparison"),
+                ((0, 0, 0, 0), "no measurable fixture duration"),
             ):
                 with self.subTest(offsets=offsets):
                     stamp(offsets)
@@ -542,6 +680,33 @@ class CompilerShardTests(unittest.TestCase):
                     else:
                         self.assertIn(diagnostic, report["timing_error"])
                         self.assertIsNone(report["fixture_costs"])
+
+    def test_phase_clock_sampler_failure_cleans_marker_and_preserves_elapsed_time(self):
+        markers = []
+        sampler_failed = Event()
+        original_read = compiler_shards.read_phase_clock
+
+        def read(marker):
+            markers.append(marker)
+            if len(markers) == 3:
+                sampler_failed.set()
+                raise OSError("phase clock checkpoint unavailable")
+            return original_read(marker)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            with (patch.object(compiler_shards, "PHASE_CLOCK_SAMPLE_INTERVAL_S", 0.005),
+                  patch.object(compiler_shards, "read_phase_clock", side_effect=read)):
+                with compiler_shards.observe_fixture_timing(out, out, {}) as timing:
+                    self.assertTrue(sampler_failed.wait(2))
+            self.assertEqual(len(markers), 3)
+            self.assertEqual(len(set(markers)), 1)
+            self.assertEqual(len(timing.checkpoints), 1)
+            self.assertFalse(any(out.glob(".phase-clock-*")))
+            report = compiler_shards.fixture_metrics(out, out, {}, passed=True, timing=timing, prewarmed={}, prewarm_ns=0)
+            self.assertEqual(report["timing_error"], "phase clock checkpoint unavailable")
+            self.assertIsNone(report["fixture_costs"])
+            self.assertGreater(report["native_suite_s"], 0)
 
     def test_bounded_worker_observer_keeps_the_exit_status_and_bytes(self):
         from ourosmith.limits import run_limited_bytes

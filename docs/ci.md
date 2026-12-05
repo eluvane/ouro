@@ -948,7 +948,12 @@ python3 scripts/compiler_shards.py --compare-shards profile.json
 The collected profile preserves each fixture's prewarm, check, build and
 execution times in nanoseconds when the shard provides them. Older shard
 receipts contain only preparation and execution. Check and build intervals end
-at their native log writes.
+at their native log writes. During a shard, the supervisor samples the log
+filesystem clock against the monotonic clock every 30 seconds. Adjacent
+samples must agree within their measurement windows and a 20 ms timestamp
+tick. The supervisor uses those samples to estimate monotonic phase times.
+An invalid clock interval leaves the fixture timings unavailable and the
+report records the reason.
 The execution interval includes golden comparison when present. Per-fixture
 prewarm work can overlap. Use the shard's `prewarm_s` for elapsed prewarm time.
 

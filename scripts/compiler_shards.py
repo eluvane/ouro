@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from heapq import nlargest
@@ -46,6 +47,9 @@ TIMING_REPORT_LIMIT = 8
 TIMING_REPORT_MAX_BYTES = 256 * 1024
 # Allow one coarse last-write timestamp tick outside the monotonic sample windows.
 PHASE_CLOCK_QUANTUM_NS = 20_000_000
+PHASE_CLOCK_SAMPLE_INTERVAL_S = 30
+# Bound the interval in which a filesystem clock adjustment can go unobserved.
+PHASE_CLOCK_MAX_GAP_NS = 2 * PHASE_CLOCK_SAMPLE_INTERVAL_S * 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,11 +59,17 @@ class PhaseClockReading:
     after_ns: int
     device: int
 
+    @property
+    def midpoint_ns(self) -> int:
+        return (self.before_ns + self.after_ns) // 2
+
 
 @dataclass(slots=True)
 class FixtureTiming:
     start: PhaseClockReading | None = None
     finish: PhaseClockReading | None = None
+    checkpoints: list[PhaseClockReading] = field(default_factory=list)
+    native_interval: tuple[int, int] | None = None
     previous_logs: dict[Path, tuple[int, int, int, int, int]] = field(default_factory=dict)
     error: str | None = None
 
@@ -633,7 +643,6 @@ def run_shards(runner: Path, out: Path, *, jobs: int, native: bool, probe_failur
         checkout = directory / "src"
         artifacts = checkout / "_build" / "tests"
         stdout_path, stderr_path = directory / "stdout.log", directory / "stderr.log"
-        native_ns = 0
         timing = FixtureTiming()
         rss_samples = []
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
@@ -645,11 +654,9 @@ def run_shards(runner: Path, out: Path, *, jobs: int, native: bool, probe_failur
                 snapshot.copy_to(checkout)
                 env = shard_environment(checkout, artifacts, allocation, tools)
                 with observe_fixture_timing(checkout, artifacts, fixtures[task.name]) as timing:
-                    native_start = time.perf_counter_ns()
                     with subprocess.Popen(command, cwd=checkout, env=env, stdout=stdout, stderr=stderr) as process:
                         with _sample_tree(process.pid, rss_samples) if jobs == 1 else nullcontext():
                             returncode = process.wait()
-                    native_ns = time.perf_counter_ns() - native_start
             except (OSError, ValueError) as exc:
                 stderr.write(f"COMPILER_CHECK_SUITE: shard {task.name}: {exc}\n".encode())
                 returncode = 1
@@ -664,7 +671,7 @@ def run_shards(runner: Path, out: Path, *, jobs: int, native: bool, probe_failur
                 "stdout": str(stdout_path), "stderr": str(stderr_path), "artifacts": str(artifacts),
                 "fixture_rows": expected, "completed_rows": [row for row in printed if row in expected],
                 **fixture_metrics(checkout, artifacts, fixtures[task.name], passed=passed, timing=timing,
-                                  native_ns=native_ns, prewarmed={}, prewarm_ns=0, rss_samples=rss_samples)}
+                                  prewarmed={}, prewarm_ns=0, rss_samples=rss_samples)}
 
     tasks = [Task(name, max_jobs=1, memory_mib=SHARD_MEMORY_MIB) for name in checks]
     memory_mib = available_memory_mib()
@@ -843,6 +850,8 @@ def read_phase_clock(marker: Path) -> PhaseClockReading:
 def observe_fixture_timing(root: Path, out: Path, fixtures: dict[str, str]) -> Iterator[FixtureTiming]:
     timing = FixtureTiming()
     marker = None
+    stopped = Event()
+    sampler = None
     try:
         try:
             out.mkdir(parents=True, exist_ok=True)
@@ -854,45 +863,94 @@ def observe_fixture_timing(root: Path, out: Path, fixtures: dict[str, str]) -> I
             marker = Path(path)
             os.close(descriptor)
             timing.start = read_phase_clock(marker)
-        except (OSError, ValueError) as exc:
+
+            def sample() -> None:
+                while not stopped.wait(PHASE_CLOCK_SAMPLE_INTERVAL_S):
+                    try:
+                        timing.checkpoints.append(read_phase_clock(marker))
+                    except (OSError, ValueError) as exc:
+                        timing.error = str(exc)
+                        return
+
+            sampler = Thread(target=sample, daemon=True)
+            sampler.start()
+        except (OSError, RuntimeError, ValueError) as exc:
             timing.error = str(exc)
+        started = time.perf_counter_ns()
         yield timing
-        if marker is not None and timing.start is not None:
-            try:
-                timing.finish = read_phase_clock(marker)
-            except OSError as exc:
-                timing.error = str(exc)
+        timing.native_interval = started, time.perf_counter_ns()
     finally:
-        if marker is not None:
-            try:
-                marker.unlink(missing_ok=True)
-            except OSError as exc:
-                if timing.error is None:
+        stopped.set()
+        try:
+            if sampler is not None and sampler.ident is not None:
+                sampler.join()
+            if marker is not None and timing.native_interval is not None and timing.error is None:
+                try:
+                    timing.finish = read_phase_clock(marker)
+                except (OSError, ValueError) as exc:
                     timing.error = str(exc)
+        finally:
+            if marker is not None:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError as exc:
+                    if timing.error is None:
+                        timing.error = str(exc)
+
+
+def _phase_clock_readings(timing: FixtureTiming) -> list[PhaseClockReading]:
+    if timing.error is not None:
+        raise ValueError(timing.error)
+    start, finish = timing.start, timing.finish
+    if start is None or finish is None:
+        raise ValueError("missing filesystem clock readings")
+    readings = [start, *timing.checkpoints, finish]
+    if any(reading.device != start.device for reading in readings):
+        raise ValueError("filesystem changed between phase clock readings")
+    if any(not 0 <= reading.after_ns - reading.before_ns <= PHASE_CLOCK_QUANTUM_NS for reading in readings):
+        raise ValueError("invalid or imprecise monotonic phase clock reading")
+    for left, right in pairwise(readings):
+        minimum = right.before_ns - left.after_ns
+        maximum = right.after_ns - left.before_ns
+        if minimum < 0:
+            raise ValueError("monotonic phase clock readings are out of order")
+        span = right.mtime_ns - left.mtime_ns
+        if span < 0 or not minimum - PHASE_CLOCK_QUANTUM_NS <= span <= maximum + PHASE_CLOCK_QUANTUM_NS:
+            raise ValueError(f"filesystem clock span {span} ns differs from monotonic interval {minimum}..{maximum} ns")
+        if maximum > PHASE_CLOCK_MAX_GAP_NS:
+            raise ValueError(f"missing phase clock checkpoint across {maximum} ns")
+    return readings
+
+
+def _monotonic_phase_time(stamp: int, readings: Sequence[PhaseClockReading], mtimes: Sequence[int]) -> int:
+    index = bisect_left(mtimes, stamp)
+    right = readings[index]
+    if right.mtime_ns == stamp:
+        return right.midpoint_ns
+    left = readings[index - 1]
+    position = stamp - left.mtime_ns
+    span = right.mtime_ns - left.mtime_ns
+    return left.midpoint_ns + position * (right.midpoint_ns - left.midpoint_ns) // span
 
 
 def fixture_phase_costs(root: Path, out: Path, fixtures: dict[str, str], *, timing: FixtureTiming,
                         prewarmed: dict[str, int], prewarm_rss: dict[str, int] | None = None,
                         rss_samples: Sequence[tuple[int, int, int]] = ()) -> list[dict]:
     """Measure native phases at their log writes before artifact upload changes file timestamps."""
-    if timing.error is not None:
-        raise ValueError(timing.error)
-    start, finish = timing.start, timing.finish
-    if start is None or finish is None:
-        raise ValueError("missing filesystem clock readings")
-    if start.device != finish.device:
-        raise ValueError("filesystem changed between phase clock readings")
-    minimum = finish.before_ns - start.after_ns
-    maximum = finish.after_ns - start.before_ns
-    span = finish.mtime_ns - start.mtime_ns
-    if span < 0 or not minimum - PHASE_CLOCK_QUANTUM_NS <= span <= maximum + PHASE_CLOCK_QUANTUM_NS:
-        raise ValueError(f"filesystem clock span {span} ns differs from monotonic interval {minimum}..{maximum} ns")
-    # Attribute a sample only if its entire scan is inside one fixture on the log clock.
-    earliest_offset = min(start.mtime_ns - start.after_ns, finish.mtime_ns - finish.after_ns) - PHASE_CLOCK_QUANTUM_NS
-    latest_offset = max(start.mtime_ns - start.before_ns, finish.mtime_ns - finish.before_ns) + PHASE_CLOCK_QUANTUM_NS
+    readings = _phase_clock_readings(timing)
+    start, finish = readings[0], readings[-1]
+    if timing.native_interval is None:
+        raise ValueError("missing native fixture interval")
+    native_start, native_finish = timing.native_interval
+    if not start.after_ns <= native_start <= native_finish <= finish.before_ns:
+        raise ValueError("native fixture interval is outside the phase clock readings")
+    mtimes = [reading.mtime_ns for reading in readings]
+    earliest_offset = min(reading.before_ns - reading.mtime_ns for reading in readings) - PHASE_CLOCK_QUANTUM_NS
+    latest_offset = max(reading.after_ns - reading.mtime_ns for reading in readings) + PHASE_CLOCK_QUANTUM_NS
     prewarm_rss = prewarm_rss or {}
     costs = []
     previous = start.mtime_ns
+    previous_ns = latest_begin = native_start
     for name, entry in fixtures.items():
         stamps = []
         for path in fixture_log_paths(root, out, name, entry):
@@ -909,22 +967,35 @@ def fixture_phase_costs(root: Path, out: Path, fixtures: dict[str, str], *, timi
             completed = goldens[0]
         if not previous <= checked <= built <= completed <= finish.mtime_ns:
             raise ValueError(f"{entry}: fixture log timestamps are stale or out of order")
+        earliest_end = completed + earliest_offset
+        if checked + latest_offset < native_start or earliest_end > native_finish:
+            raise ValueError(f"{entry}: fixture log is outside the native interval")
+        checked_ns, built_ns, completed_ns = (
+            min(native_finish, max(native_start, _monotonic_phase_time(stamp, readings, mtimes)))
+            for stamp in (checked, built, completed)
+        )
         prewarm = prewarmed.get(entry, 0)
+        if prewarm == 0 and completed_ns == previous_ns:
+            raise ValueError(f"{entry}: no measurable fixture duration")
+        # Attribute RSS only when the entire scan fits between both uncertain boundaries.
         native_peak = max((rss for begin, end, rss in rss_samples
-                           if previous <= begin + earliest_offset and end + latest_offset <= completed), default=0)
+                           if latest_begin <= begin <= end <= min(earliest_end, native_finish)), default=0)
         peak = max(native_peak, prewarm_rss.get(entry, 0))
-        costs.append({"fixture": entry, "prewarm_ns": prewarm, "check_ns": checked - previous,
-                      "build_ns": built - checked, "prepare_ns": prewarm + built - previous,
-                      "run_ns": completed - built, **({"sampled_peak_rss_kib": peak} if peak else {})})
+        costs.append({"fixture": entry, "prewarm_ns": prewarm, "check_ns": checked_ns - previous_ns,
+                      "build_ns": built_ns - checked_ns, "prepare_ns": prewarm + built_ns - previous_ns,
+                      "run_ns": completed_ns - built_ns, **({"sampled_peak_rss_kib": peak} if peak else {})})
         previous = completed
+        previous_ns = completed_ns
+        latest_begin = max(native_start, completed + latest_offset)
     return costs
 
 
 def fixture_metrics(root: Path, out: Path, fixtures: dict[str, str], *, passed: bool, timing: FixtureTiming,
-                    native_ns: int, prewarmed: dict[str, int] | None, prewarm_ns: int,
+                    prewarmed: dict[str, int] | None, prewarm_ns: int,
                     rss_samples: Sequence[tuple[int, int, int]] = (), prewarm_rss: dict[str, int] | None = None) -> dict:
+    native_start, native_finish = timing.native_interval or (0, 0)
     report = {"fixture_costs": None, "prepare_s": None, "run_s": None, "timing_error": None,
-              "prewarm_s": prewarm_ns / 1e9, "native_suite_s": native_ns / 1e9}
+              "prewarm_s": prewarm_ns / 1e9, "native_suite_s": (native_finish - native_start) / 1e9}
     if prewarmed is None:
         report["timing_error"] = "fixture prewarm did not complete"
     elif passed:
@@ -959,7 +1030,6 @@ def execute_hosted_shard(command: list[str], out: Path, index: int, env: dict[st
     native_env.pop("OURO_CI_PLAN_DIGEST", None)
     rss_samples = []
     with observe_fixture_timing(ROOT, out, fixtures) as timing:
-        started = time.perf_counter_ns()
         with (subprocess.Popen(command, cwd=ROOT, env=native_env, stdout=subprocess.PIPE) as process,
               _sample_tree(process.pid, rss_samples)):
             assert process.stdout is not None
@@ -972,13 +1042,12 @@ def execute_hosted_shard(command: list[str], out: Path, index: int, env: dict[st
                 if row in protocol:
                     completed.append(protocol[row])
             code = process.wait()
-        elapsed_ns = time.perf_counter_ns() - started
     passed = code == 0 and matched and printed == len(expected)
     report = {
         "kind": FIXTURE_REPORT_KIND, "gate": f"compiler-checking-{index}", "status": "pass" if passed else "failed",
         "returncode": code, "inventory_sha256": hash_json(rows), "fixture_ids": entries,
         "completed_fixture_ids": completed,
-        **fixture_metrics(ROOT, out, fixtures, passed=passed, timing=timing, native_ns=elapsed_ns,
+        **fixture_metrics(ROOT, out, fixtures, passed=passed, timing=timing,
                           prewarmed=prepared, prewarm_ns=prewarm_ns, prewarm_rss=prewarm_rss, rss_samples=rss_samples),
         "run_id": env.get("GITHUB_RUN_ID"), "run_attempt": env.get("GITHUB_RUN_ATTEMPT"),
         "revision": env.get("GITHUB_SHA"), "plan_digest": env.get("OURO_CI_PLAN_DIGEST"),
