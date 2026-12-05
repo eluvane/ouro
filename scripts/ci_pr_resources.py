@@ -23,16 +23,21 @@ def hosted_allocation() -> Allocation:
     # more memory than the runner has available at job setup.
     if MEMORY_ENV in os.environ and (physical := available_memory_mb()) is not None:
         memory = min(memory, physical)
-    if sys.platform == "darwin" and MEMORY_ENV not in os.environ and 0 < memory < bootstrap_compiler.MEMORY_MIB:
-        initial = memory
+    if sys.platform == "darwin" and MEMORY_ENV not in os.environ and memory > 0:
+        samples = [str(memory)]
         for _ in range(3):
+            if memory >= bootstrap_compiler.MEMORY_MIB and (
+                raw != "auto"
+                or bootstrap_compiler.bootstrap_resources(requested, memory_budget_mib=memory)[0] == requested
+            ):
+                break
             time.sleep(1)
             observed = available_memory_mib(minimum_mib=bootstrap_compiler.MEMORY_MIB)
+            samples.append(str(observed) if observed is not None else "unknown")
             if observed is not None:
                 memory = observed
-            if memory >= bootstrap_compiler.MEMORY_MIB:
-                break
-        print(f"Hosted CI memory budget resampled from {initial} to {memory} MiB", file=sys.stderr)
+        if len(samples) > 1:
+            print(f"Hosted CI memory samples for {requested} CPU slots: {', '.join(samples)} MiB", file=sys.stderr)
     if memory < 1:
         raise ValueError(f"no memory is available on {sys.platform}")
     if memory < bootstrap_compiler.MEMORY_MIB:

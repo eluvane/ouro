@@ -731,10 +731,11 @@ The default `auto` uses the CPU and memory available to the job on Linux,
 macOS and Windows. Full validation and Release toolchain builds use the same
 selection. A parent allocation and the scheduler ceiling still apply.
 On macOS, `vm_stat` reports overlapping sets of reclaimable pages. The
-selector adds the largest count to the number of free pages. When a job
-without a parent allocation measures between 1 and 3071 MiB, it takes up
-to three more samples at one-second intervals.
-Bootstrap requires at least 3072 MiB in the selected budget.
+selector adds the largest count to the number of free pages. Without a parent
+allocation, `auto` takes up to three more samples at one-second intervals if
+the first positive budget limits the usable CPU slots. With a numeric job cap,
+it only retries a positive budget below the 3072 MiB bootstrap minimum. The
+selector reports the samples and uses the latest available measurement.
 The PR workflow also accepts the repository variable `OURO_PR_JOBS` as a
 lower cap. The budget step reports the CPU slots and MiB shared by children.
 

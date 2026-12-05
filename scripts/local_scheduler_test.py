@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import ci_pr_resources
 import local_scheduler as scheduler
@@ -307,20 +307,79 @@ class HostedPrResourceTests(unittest.TestCase):
                      "Pages purgeable: 12800.\nFile-backed pages: 166400.\n")
             with (self.subTest(inactive=inactive), self.runner(3, None, platform="darwin"),
                   patch.object(scheduler, "available_memory_mb", repo_support.available_memory_mb),
-                  patch.object(subprocess, "check_output", return_value=stats)):
+                  patch.object(subprocess, "check_output", return_value=stats),
+                  patch.object(ci_pr_resources.time, "sleep"), redirect_stderr(StringIO())):
                 allocation = ci_pr_resources.hosted_allocation()
                 self.assertEqual(allocation, scheduler.Allocation(1, 3072))
                 with patch.dict(os.environ, allocation.environment()):
                     self.assertEqual(bootstrap_compiler.allocated_memory(), 3072)
 
+    def test_darwin_auto_recovers_workers_at_the_exact_bootstrap_minimum(self):
+        with (self.runner(4, None, env={"OURO_JOBS": "auto"}, platform="darwin"),
+              patch.object(scheduler, "available_memory_mb", side_effect=[4096, 8109]) as probe,
+              patch.object(ci_pr_resources.time, "sleep") as sleep, redirect_stderr(StringIO()) as log):
+            self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(4, 7085))
+            sleep.assert_called_once_with(1)
+            self.assertEqual(probe.call_count, 2)
+            self.assertIn("4 CPU slots: 3072, 7085 MiB", log.getvalue())
+
     def test_darwin_rechecks_a_shortfall_without_raising_the_measured_budget(self):
-        for samples, expected in (([3070, 3072], 3072), ([3070, 3060, None, 3050], 3050)):
+        cases = (([3070, 4096, 6144], scheduler.Allocation(3, 5120), "3070, 3072, 5120"),
+                 ([3070, 3060, None, 3050], scheduler.Allocation(1, 3050), "3070, 3060, unknown, 3050"))
+        for samples, expected, readings in cases:
             with (self.subTest(samples=samples), self.runner(3, None, platform="darwin"),
                   patch.object(scheduler, "available_memory_mb", side_effect=samples),
                   patch.object(ci_pr_resources.time, "sleep") as sleep, redirect_stderr(StringIO()) as log):
-                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(1, expected))
-                self.assertEqual(sleep.call_count, len(samples) - 1)
-                self.assertIn(f"from 3070 to {expected} MiB", log.getvalue())
+                self.assertEqual(ci_pr_resources.hosted_allocation(), expected)
+                self.assertEqual(sleep.call_args_list, [call(1)] * (len(samples) - 1))
+                self.assertIn(f"3 CPU slots: {readings} MiB", log.getvalue())
+
+    def test_darwin_resampling_uses_the_latest_known_budget(self):
+        cases = (([4096] * 4, "3072, 3072, 3072, 3072"),
+                 ([4096, 6300, 4000, None], "3072, 5276, 3072, unknown"))
+        for samples, readings in cases:
+            with (self.subTest(samples=samples), self.runner(4, None, platform="darwin"),
+                  patch.object(scheduler, "available_memory_mb", side_effect=samples) as probe,
+                  patch.object(ci_pr_resources.time, "sleep") as sleep, redirect_stderr(StringIO()) as log):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(1, 3072))
+                self.assertEqual(probe.call_count, 4)
+                self.assertEqual(sleep.call_args_list, [call(1)] * 3)
+                self.assertIn(f"4 CPU slots: {readings} MiB", log.getvalue())
+
+    def test_darwin_resampling_rejects_an_exhausted_budget(self):
+        with (self.runner(4, None, platform="darwin"),
+              patch.object(scheduler, "available_memory_mb", side_effect=[4096, 6300, 0, None]),
+              patch.object(ci_pr_resources.time, "sleep"),
+              redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as log):
+            self.assertEqual(ci_pr_resources.main([]), 1)
+            self.assertEqual(output.getvalue(), "")
+            self.assertIn("4 CPU slots: 3072, 5276, 0, unknown MiB", log.getvalue())
+            self.assertIn("no memory is available on darwin", log.getvalue())
+
+    def test_darwin_explicit_jobs_resample_only_to_reach_bootstrap_minimum(self):
+        cases = (("4", [4096], scheduler.Allocation(2, 4096)),
+                 ("2", [3050, 8192], scheduler.Allocation(2, 8192)),
+                 ("4", [3050, 3072], scheduler.Allocation(1, 3072)))
+        for requested, budgets, expected in cases:
+            with (self.subTest(requested=requested, budgets=budgets),
+                  self.runner(4, None, env={"OURO_JOBS": requested}, platform="darwin"),
+                  patch.object(ci_pr_resources, "available_memory_mib", side_effect=budgets) as probe,
+                  patch.object(ci_pr_resources.time, "sleep") as sleep, redirect_stderr(StringIO())):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), expected)
+                self.assertEqual(probe.call_args_list, [call(minimum_mib=3072)] * len(budgets))
+                self.assertEqual(sleep.call_args_list, [call(1)] * (len(budgets) - 1))
+
+    def test_skips_resampling_outside_darwin_or_when_auto_has_enough_memory(self):
+        for platform, cpu, physical, env, budget in (
+                ("linux", 4, 4096, {}, 3072), ("win32", 4, 4096, {}, 3072),
+                ("darwin", 1, 4096, {}, 3072), ("darwin", 4, 4096, {scheduler.JOBS_ENV: "1"}, 3072)):
+            with (self.subTest(platform=platform, cpu=cpu, env=env),
+                  self.runner(cpu, physical, env=env, platform=platform),
+                  patch.object(scheduler, "available_memory_mb", return_value=physical) as probe,
+                  patch.object(ci_pr_resources.time, "sleep") as sleep):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(1, budget))
+                probe.assert_called_once_with()
+                sleep.assert_not_called()
 
     def test_darwin_reclaimable_memory_cannot_raise_the_parent_cap(self):
         import bootstrap_compiler
