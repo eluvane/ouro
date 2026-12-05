@@ -28,6 +28,9 @@ GATE_REPORT_KIND = "ouro.ci-gate-report.v1"
 DIRECT_CHECKOUT_EVENTS = ("merge_group", "push", "schedule", "workflow_dispatch")
 CI_WORKFLOW = ".github/workflows/ouro-pr.yml"
 MATRIX_NAME = re.compile(r"(\$\{\{\s*matrix\.[a-zA-Z0-9_-]+\s*\}\})")
+NEEDS_OUTPUT_NAME = re.compile(
+    r"\$\{\{\s*needs\.([a-zA-Z_][a-zA-Z0-9_-]*)\.outputs\.[a-zA-Z_][a-zA-Z0-9_-]*\s*\}\}"
+)
 OBSERVATION_ERRORS = (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError)
 
 
@@ -533,6 +536,7 @@ def workflow_job_graph(source, jobs):
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("unsupported or ambiguous workflow jobs declaration")
     needs, names = {}, {}
+    output_named_jobs = set()
     for owner in ids:
         section = workflow_job(source, owner)
         if not section:
@@ -541,6 +545,14 @@ def workflow_job_graph(source, jobs):
         if (re.search(r"^    needs:", section, re.MULTILINE) and not needs[owner]) or needs[owner].difference(ids):
             raise ValueError(f"unsupported needs declaration for {owner}")
         name = workflow_field(section, "name", 4) or owner
+        output = NEEDS_OUTPUT_NAME.search(name)
+        if output:
+            prefix, suffix = name[:output.start()], name[output.end():]
+            if name.count("${{") != 1 or not (prefix.strip() or suffix.strip()) or output[1] not in needs[owner]:
+                raise ValueError(f"unsupported job name expression for {owner}")
+            names[owner] = re.compile(re.escape(prefix) + r"[a-zA-Z0-9_.-]+" + re.escape(suffix))
+            output_named_jobs.add(owner)
+            continue
         parts = MATRIX_NAME.split(name)
         if any("${{" in literal for literal in parts[::2]):
             raise ValueError(f"unsupported job name expression for {owner}")
@@ -557,8 +569,11 @@ def workflow_job_graph(source, jobs):
             matches.append(job["name"])
         if len(matches) != 1:
             raise ValueError(f"no unique workflow job for {job['name']!r}")
-        owners[job["id"]] = matches[0]
-        members[matches[0]].append(job["id"])
+        owner = matches[0]
+        if owner in output_named_jobs and members[owner]:
+            raise ValueError(f"multiple observed jobs for workflow job {owner}")
+        owners[job["id"]] = owner
+        members[owner].append(job["id"])
     graph = {}
     for job_id, owner in owners.items():
         if any(not members[parent] for parent in needs[owner]):

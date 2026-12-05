@@ -363,6 +363,47 @@ class TimingReportTest(unittest.TestCase):
         self.assertIn("runner image can vary", report)
         self.assertIn("/actions/runs/21/attempts/1", report)
 
+    def test_scheduled_summary_matches_portable_runner_names_from_the_workflow(self):
+        source = (Path(__file__).resolve().parents[1] / timing.CI_WORKFLOW).read_text(encoding="utf-8-sig")
+        for runner in ("macos-latest", "macos-26-intel"):
+            with self.subTest(runner=runner):
+                inputs = self.observer_inputs()
+                for attempt in inputs.values():
+                    paths, _, portable, report = attempt["jobs"]["jobs"]
+                    portable.update(name=f"Portable ({runner})", labels=[runner], conclusion="cancelled")
+                    report.update(name="Report Portable cancellation", conclusion="failure")
+                    attempt.update(workflow=source, jobs={"total_count": 3, "jobs": [paths, portable, report]})
+                    attempt["run"]["conclusion"] = "failure"
+                self.assertIn(f"<code>Paths</code> → <code>Portable ({runner})</code> → <code>Report Portable cancellation</code>",
+                              self.observed_markdown(inputs))
+
+    def test_needs_output_job_names_are_literal_unambiguous_and_single(self):
+        expression = "${{ needs.paths.outputs.portable_runner }}"
+        source = ("name: CI\njobs:\n  paths:\n    name: Paths\n  portable-kernel-smoke:\n"
+                  "    name: Portable [sdk].+ (" + expression + ")\n    needs: paths\n")
+        paths = {"id": 10, "name": "Paths", "conclusion": "success"}
+        portable = {"id": 12, "name": "Portable [sdk].+ (macos-latest)", "conclusion": "success"}
+        skipped = {**portable, "name": "portable-kernel-smoke", "conclusion": "skipped"}
+        self.assertEqual(timing.workflow_job_graph(source, [paths, portable]), {"10": [], "12": [10]})
+        self.assertEqual(timing.workflow_job_graph(source, [paths, skipped]), {"10": [], "12": [10]})
+        for name in ("Portable sZZ (macos-latest)", "Portable [sdk].+ ()", "Portable [sdk].+ (macos intel)",
+                     "portable-kernel-smoke"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "no unique workflow job"):
+                timing.workflow_job_graph(source, [paths, {**portable, "name": name}])
+        with self.assertRaisesRegex(ValueError, "no unique workflow job"):
+            other = source + "  other:\n    name: Portable [sdk].+ (macos-latest)\n"
+            timing.workflow_job_graph(other, [paths, portable])
+        with self.assertRaisesRegex(ValueError, "multiple observed jobs for workflow job portable-kernel-smoke"):
+            timing.workflow_job_graph(source, [paths, portable, {**skipped, "id": 13}])
+        with self.assertRaisesRegex(ValueError, "a dependency of portable-kernel-smoke is absent"):
+            timing.workflow_job_graph(source, [skipped])
+        for unsupported in (expression + expression, expression + "${{ matrix.group }}",
+                            "${{ needs.other.outputs.portable_runner }}", "${{ needs.paths.outputs['portable_runner'] }}"):
+            with self.subTest(unsupported=unsupported), self.assertRaisesRegex(ValueError, "unsupported job name expression"):
+                timing.workflow_job_graph(source.replace(expression, unsupported), [paths, portable])
+        with self.assertRaisesRegex(ValueError, "unsupported job name expression"):
+            timing.workflow_job_graph(source.replace("Portable [sdk].+ (" + expression + ")", expression), [paths, portable])
+
     def test_scheduled_summary_keeps_latest_facts_when_history_or_graph_is_incompatible(self):
         for issue, reason in (("labels", "runner labels differ"), ("absent labels", "Runner labels are unavailable"),
                               ("definition", "workflow definitions differ"),
