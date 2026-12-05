@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 from functools import cache
 import json
@@ -24,6 +25,7 @@ import fs_read_suite as direct_fs_read
 import ouro_build as build
 from frontend_regen import ImportBytesParser, SourceBytesReader, capture_unit_inputs
 from kernel_scale import pin_one_cpu
+from local_scheduler import JOBS_ENV, MEMORY_ENV, bounded_jobs, positive_integer
 from ourosmith.limits import run_limited, run_limited_bytes
 from repo_support import configure_native_stack, decode_source_text, sha256_bytes, sha256_file, write_json_atomic
 from selfhost_module_cache import cached_import_parser
@@ -32,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.frontend-host-suite.v1"
 ENTRY = "tests/frontend_host_codegen.ouro"
 BACKEND_GROUP_SIZE = 256
+HOST_C_WORKER_MEMORY_MIB = 1024
+MAX_HOST_C_WORKERS = 3
 HOST_MAINS = {
     "n1-host-selftest": "runtime/n1_host_selftest.c",
     "frontend-link-selftest": "runtime/frontend_link_selftest.c",
@@ -77,7 +81,7 @@ SUPERVISOR_INPUTS = (
     "scripts/frontend_host_suite.py", "scripts/frontend_native_process.py", "scripts/frontend_native_fs_create.py",
     "scripts/generated_c_shards.py",
     "scripts/frontend_native_async.py", "scripts/fs_replace_suite.py", "scripts/fs_read_suite.py", "scripts/frontend_security_suite.sh",
-    "scripts/kernel_scale.py", "scripts/ourosmith/host.py", "scripts/ourosmith/limits.py",
+    "scripts/kernel_scale.py", "scripts/local_scheduler.py", "scripts/ourosmith/host.py", "scripts/ourosmith/limits.py",
     "scripts/ourosmith/exec_child.py", "scripts/ourosmith/windows_job.py",
     "scripts/ourosmith/__init__.py", "runtime/ouro_host_selftest.h", *HOST_MAINS.values(),
 )
@@ -252,40 +256,78 @@ def require_generated_shards(work: Path, report: dict) -> None:
         raise ValueError("generated host shards changed: " + reason)
 
 
+def host_c_cpu_masks(requested_jobs: str | None, memory_mib: int) -> tuple[int, ...]:
+    if (requested_jobs != "auto" or sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or JOBS_ENV not in os.environ or MEMORY_ENV not in os.environ):
+        return ()
+    slots = bounded_jobs(positive_integer(os.environ[JOBS_ENV], JOBS_ENV))
+    reserved_memory = positive_integer(os.environ[MEMORY_ENV], MEMORY_ENV)
+    # Reserve one complete serial build tree per C worker within the job limit.
+    workers = min(slots, min(memory_mib, reserved_memory) // HOST_C_WORKER_MEMORY_MIB, MAX_HOST_C_WORKERS)
+    if workers < 2:
+        return ()
+
+    from ourosmith.windows_job import cpu_affinity_masks
+
+    masks = cpu_affinity_masks(single_group_only=True)[:workers]
+    return masks if len(masks) >= 2 else ()
+
+
 def build_worker(args, cfg) -> None:
     work = args.out
-    before = json.loads((work / "inputs-before.json").read_text(encoding="utf-8"))
     parse_bytes = cached_import_parser()
-    require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
     generated = work / "backend.gen.c"
-    print("FRONTEND_HOST_BUILD: emit current backend", flush=True)
+    c_workers = build.jobs_value(cfg)
+    c_cpu_masks = ()
+    emit_affinity = nullcontext()
+    if args.host_c_cpu_mask is not None:
+        from ourosmith.windows_job import Job, cpu_affinity_masks, single_cpu_phase
+
+        c_cpu_masks = cpu_affinity_masks()
+        if (len(c_cpu_masks) != c_workers or sum(c_cpu_masks) != args.host_c_cpu_mask
+                or c_cpu_masks != host_c_cpu_masks("auto", args.memory_mib)):
+            raise ValueError("host C worker count or affinity differs from the assigned allocation")
+        emit_affinity = single_cpu_phase()
 
     def emit_phase(name: str, elapsed: float | None) -> None:
         event = "start" if elapsed is None else f"done elapsed_s={elapsed:.3f}"
         print(f"FRONTEND_HOST_EMIT: phase={name} {event}", flush=True)
 
-    native.emit(args.compiler, before["units"], args.fuel, generated, phase_callback=emit_phase, parse_bytes=parse_bytes)
-    print("FRONTEND_HOST_BUILD: backend emitted", flush=True)
-    exports = set(re.findall(r'case\s+\d+:\s*return\s+"([^"]+)"', generated.read_text(encoding="utf-8")))
-    required = set()
-    for source in HOST_MAINS.values():
-        required.update(re.findall(r'(?:find_export|export_value)\("([^"]+)"',
-                                   (ROOT / source).read_text(encoding="utf-8")))
-        required.update(re.findall(r'FIND\(lo,\s*"([^"]+)"',
-                                   (ROOT / source).read_text(encoding="utf-8")))
-    missing = required - exports
-    if missing:
-        raise ValueError("fresh backend lacks required host exports: " + ", ".join(sorted(missing)))
-    generated_hash = sha256_file(generated)
-    shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
-        frontend_c=None, backend_c=generated, out_dir=work / "generated-c-shards",
-        label_prefix="frontend-host", cache_enabled=False, backend_group_size=BACKEND_GROUP_SIZE,
-        backend_export_suffix="", report_path=work / "generated-c-shards-report.json")
-    if generated_hash != sha256_file(generated):
-        raise ValueError("generated backend changed during sharding")
+    with emit_affinity:
+        before = json.loads((work / "inputs-before.json").read_text(encoding="utf-8"))
+        require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
+        print("FRONTEND_HOST_BUILD: emit current backend", flush=True)
+        # A child inherits the wider job mask. The emitter needs its own single-CPU job.
+        emitter_job = closing(Job(args.memory_mib, cpu_mask=c_cpu_masks[0])) if c_cpu_masks else nullcontext()
+        with emitter_job as job:
+            emit_options = {"windows_job_name": job.name} if job is not None else {}
+            native.emit(args.compiler, before["units"], args.fuel, generated, phase_callback=emit_phase,
+                        parse_bytes=parse_bytes, **emit_options)
+            if job is not None and job.memory()[0]:
+                raise ValueError("host backend emitter exceeded the job memory limit")
+        print("FRONTEND_HOST_BUILD: backend emitted", flush=True)
+        exports = set(re.findall(r'case\s+\d+:\s*return\s+"([^"]+)"', generated.read_text(encoding="utf-8")))
+        required = set()
+        for source in HOST_MAINS.values():
+            required.update(re.findall(r'(?:find_export|export_value)\("([^"]+)"',
+                                       (ROOT / source).read_text(encoding="utf-8")))
+            required.update(re.findall(r'FIND\(lo,\s*"([^"]+)"',
+                                       (ROOT / source).read_text(encoding="utf-8")))
+        missing = required - exports
+        if missing:
+            raise ValueError("fresh backend lacks required host exports: " + ", ".join(sorted(missing)))
+        generated_hash = sha256_file(generated)
+        shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
+            frontend_c=None, backend_c=generated, out_dir=work / "generated-c-shards",
+            label_prefix="frontend-host", cache_enabled=False, backend_group_size=BACKEND_GROUP_SIZE,
+            backend_export_suffix="", report_path=work / "generated-c-shards-report.json")
+        if generated_hash != sha256_file(generated):
+            raise ValueError("generated backend changed during sharding")
     report = {"kind": KIND + ".build", "generated_sha256": generated_hash, "binaries": {},
-              "generated_c_shards": shard_report,
+              "generated_c_shards": shard_report, "host_c_workers": c_workers,
               "shard_manifest_sha256": sha256_file(work / "generated-c-shards/generated-c-shards.manifest.json")}
+    if c_cpu_masks:
+        report["host_c_cpu_bits"] = [mask.bit_length() - 1 for mask in c_cpu_masks]
     common = [*shard_sources, *((name, ROOT / name) for name in native.RUNTIME
                                if name != "runtime/ouro_prog_main.c")]
     for name, main in HOST_MAINS.items():
@@ -300,7 +342,7 @@ def build_worker(args, cfg) -> None:
                          if name == "module-pure-scope-selftest" else {})
         result = build.build_c_executable(cfg, name="frontend-host", sources=[*sources, (main, ROOT / main)],
             output=executable(work, name), object_dir=work / "objects", include_dirs=[ROOT / "runtime"],
-            extra_cflags=extra_cflags, source_cflags=source_cflags, jobs=build.jobs_value(cfg),
+            extra_cflags=extra_cflags, source_cflags=source_cflags, jobs=c_workers,
             generated_c_shards=shard_report)
         report["binaries"][name] = {"sha256": sha256_file(executable(work, name)), "build": result}
     require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
@@ -1011,7 +1053,14 @@ def run_suite(args, cfg, argv: list[str]) -> int:
     built = None
     parse_bytes = cached_import_parser()
     try:
-        report["cpu"] = pin_one_cpu()
+        build_cpu_masks = host_c_cpu_masks(args.requested_jobs, args.memory_mib)
+        c_workers = max(1, len(build_cpu_masks))
+        report["host_c_workers"] = c_workers
+        if build_cpu_masks:
+            report["host_c_cpu_bits"] = [mask.bit_length() - 1 for mask in build_cpu_masks]
+        else:
+            report["cpu"] = pin_one_cpu()
+            report["host_c_cpu_bits"] = report["cpu"]
         before = snapshot(args, cfg, parse_bytes=parse_bytes)
         report["producer"]["sha256"] = before["inputs"]["compiler_sha256"]
         write_json_atomic(work / "inputs-before.json", before)
@@ -1022,7 +1071,7 @@ def run_suite(args, cfg, argv: list[str]) -> int:
         env.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
 
         def run(label: str, command: list[str], timeout: float, *, cwd: Path = ROOT, capture_bytes: bool = False,
-                environment_overrides: dict[str, str | None] | None = None):
+                environment_overrides: dict[str, str | None] | None = None, windows_cpu_masks: tuple[int, ...] = ()):
             print("FRONTEND_HOST_SUITE:", label, flush=True)
             runner = run_limited_bytes if capture_bytes else run_limited
             selected_env = env
@@ -1035,7 +1084,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
                     raise ValueError("child environment override names overlap")
                 selected_env = {key: value for key, value in env.items() if key.upper() not in keys}
                 selected_env.update({key: value for key, value in environment_overrides.items() if value is not None})
-            result = runner(command, cwd=cwd, env=selected_env, timeout_s=timeout, memory_mb=args.memory_mib)
+            options = {"windows_cpu_masks": windows_cpu_masks} if windows_cpu_masks else {}
+            result = runner(command, cwd=cwd, env=selected_env, timeout_s=timeout, memory_mb=args.memory_mib, **options)
             row = {"label": label, "cwd": str(cwd), **(bytes_run_record(result) if capture_bytes else asdict(result))}
             if environment_overrides is not None:
                 row["environment_overrides"] = dict(environment_overrides)
@@ -1051,16 +1101,32 @@ def run_suite(args, cfg, argv: list[str]) -> int:
             report["steps"].append(row)
             return result
 
-        command = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), *argv,
+        worker_args = []
+        original_args = iter(argv)
+        for argument in original_args:
+            option, equals, _ = argument.partition("=")
+            if option.startswith("--j") and "--jobs".startswith(option):
+                if not equals:
+                    next(original_args)
+            else:
+                worker_args.append(argument)
+        command = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), *worker_args,
                    "--worker", "--compiler", str(args.compiler), "--out", str(work),
-                   "--jobs", "1", "--no-cache", "--ccache", "disabled", "--opt-level", str(cfg.values["opt_level"])]
+                   "--jobs", str(c_workers), "--no-cache", "--ccache", "disabled", "--opt-level", str(cfg.values["opt_level"])]
+        if build_cpu_masks:
+            command.extend(["--host-c-cpu-mask", str(sum(build_cpu_masks))])
         if args.config is not None:
             command.extend(["--config", str(args.config.resolve())])
-        result = run("build", command, args.build_timeout)
+        result = run("build", command, args.build_timeout, windows_cpu_masks=build_cpu_masks)
         if not result.ok or not result.stdout.endswith("FRONTEND_HOST_BUILD: PASS\n"):
             raise ValueError(f"host build failed (status={result.status}, exit={result.returncode}); see {work / 'build.err'}")
+        if build_cpu_masks:
+            report["cpu"] = pin_one_cpu()
         built = json.loads((work / "build.json").read_text(encoding="utf-8"))
         verify_artifacts(work, built)
+        if build_cpu_masks and (built.get("host_c_workers") != c_workers
+                                or built.get("host_c_cpu_bits") != report["host_c_cpu_bits"]):
+            raise ValueError("host build report differs from the C worker allocation")
         report["build"] = built
         report["build_report_sha256"] = sha256_file(work / "build.json")
 
@@ -1169,10 +1235,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--probe-timeout", type=float, default=30)
     parser.add_argument("--process-api-only", action="store_true", help="build and run the direct Windows process API laws")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--host-c-cpu-mask", type=int, help=argparse.SUPPRESS)
     build.add_common(parser)
     args = parser.parse_args(argv)
     if args.process_api_only and sys.platform != "win32":
         parser.error("--process-api-only requires Windows x86-64")
+    if args.host_c_cpu_mask is not None and (not args.worker or sys.platform != "win32"):
+        parser.error("host C affinity requires a Windows build worker")
     if (args.fuel < 1 or args.memory_mib < 1 or any(not math.isfinite(value) or value <= 0
                                                 for value in (args.build_timeout, args.probe_timeout))):
         parser.error("fuel, memory and timeouts must be positive and finite")
@@ -1181,6 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
         args.config = (ROOT / args.config).resolve()
     if os.name == "nt" and not args.compiler.is_file() and Path(str(args.compiler) + ".exe").is_file():
         args.compiler = Path(str(args.compiler) + ".exe")
+    args.requested_jobs = args.jobs
     args.jobs = (args.jobs or "1") if args.worker else "1"
     args.cache_enabled, args.ccache = False, "disabled"
     args.opt_level = args.opt_level or "O0"

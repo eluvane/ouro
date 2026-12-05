@@ -983,8 +983,13 @@ profile. User-test and stage-loop gates remain separate.
 
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
-shard manifest and shard contents for all six host images, using one worker,
-`O0`, and the existing 3 GiB/900-second build budget. The host report records
+shard manifest and shard contents for all six host images. The build uses `O0`
+and has one 900-second deadline and a 3 GiB memory limit. On hosted Windows,
+`--jobs auto` can use up to three allocated CPUs to compile independent C
+objects. Each C worker requires 1 GiB of the build budget. The build and all
+its descendants share a Windows Job Object with the selected CPU affinity and
+commit limit. The source compiler and subsequent native probes each run on one
+CPU. The serial build remains available with `--jobs 1`. The host report records
 each probe listed by `probe_cases()` in `scripts/frontend_host_suite.py`.
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be

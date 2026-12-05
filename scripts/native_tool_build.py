@@ -784,7 +784,10 @@ def _run_observed_emit(argv: list[str], env: dict[str, str], output: BinaryIO, e
 def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
          phase_callback: Callable[[str, float | None], None] | None = None,
          parse_bytes: frontend.ImportBytesParser | None = None,
+         windows_job_name: str | None = None,
          _bootstrap_c: bytes | None = None) -> None:
+    if windows_job_name is not None and (os.name != "nt" or not windows_job_name or _bootstrap_c is not None):
+        raise ValueError("a named Windows Job requires a Windows compiler invocation")
     token = f"{os.getpid()}.{time.time_ns()}"
     temporary = generated.with_name(f"emit.{token}.c")
     error_log = generated.with_name(f"emit.{token}.err")
@@ -803,6 +806,10 @@ def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
             argv = [*frontend.ouro1_cmd(compiler), units[-1], str(fuel)]
             for unit in units:
                 argv.extend(("--unit", unit))
+            if windows_job_name is not None:
+                launcher = Path(__file__).with_name("ourosmith") / "exec_child.py"
+                argv = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S",
+                        str(launcher), windows_job_name, *argv]
             env = dict(os.environ, **emission_environment())
             started = start_phase("compiler")
             with temporary.open("wb") as output, error_log.open("wb") as errors:

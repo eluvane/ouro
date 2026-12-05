@@ -2127,6 +2127,98 @@ class LimitTests(unittest.TestCase):
                 finally:
                     group.close()
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
+    def test_windows_cpu_subset_bounds_worker_and_nested_emitter(self):
+        from ourosmith.windows_job import cpu_affinity_masks
+
+        available = cpu_affinity_masks()
+        if len(available) < 2:
+            self.skipTest("two permitted CPUs are required")
+        masks = (available[0], available[-1])
+        first = (masks[0],)
+        scripts = ROOT / "scripts"
+        python = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S"]
+        read_affinity = (f"import sys; sys.path.insert(0, {str(scripts)!r}); "
+                         "from ourosmith.windows_job import cpu_affinity_masks; print(cpu_affinity_masks(), flush=True)")
+        probe = [*python, "-c", read_affinity]
+        emitter = [*python, "-c", f"import subprocess\n{read_affinity}\nsubprocess.run({probe!r}, check=True, timeout=5)"]
+        launcher = [*python, str(scripts / "ourosmith/exec_child.py")]
+        worker = f"""
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+sys.path.insert(0, {str(scripts)!r})
+from ourosmith.windows_job import Job, _job_limits, cpu_affinity_masks, single_cpu_phase
+limits = _job_limits(None)
+assert limits.basic.affinity == {sum(masks)} and limits.basic.flags == 0x6610
+assert limits.job_memory == 128 * 1024 * 1024
+assert cpu_affinity_masks() == {masks!r}
+with single_cpu_phase(), closing(Job(64, cpu_mask={masks[0]})) as nested:
+    assert cpu_affinity_masks() == {first!r}
+    with tempfile.TemporaryFile() as output:
+        subprocess.run({launcher!r} + [nested.name] + {emitter!r}, stdout=output, timeout=8, check=True)
+        output.seek(0)
+        assert output.read().splitlines() == [{repr(first).encode()!r}] * 2
+assert cpu_affinity_masks() == {masks!r}
+try:
+    with single_cpu_phase():
+        assert cpu_affinity_masks() == {first!r}
+        raise LookupError("phase failure")
+except LookupError:
+    assert cpu_affinity_masks() == {masks!r}
+subprocess.run({probe!r}, check=True, timeout=5)
+"""
+        result = run_limited([*python, "-c", worker], timeout_s=15, memory_mb=128, windows_cpu_masks=masks)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.stdout.strip(), repr(masks))
+        self.assertGreater(result.peak_rss_mb, 0)
+        self.assertLessEqual(result.peak_rss_mb, 128)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
+    def test_windows_cpu_subset_rejects_invalid_masks_and_legacy_multi_bit(self):
+        from ourosmith.limits import _run_limited
+        from ourosmith.windows_job import Job, cpu_affinity_masks
+
+        with patch("ourosmith.windows_job._processor_group_count", return_value=2):
+            self.assertEqual(cpu_affinity_masks(single_group_only=True), ())
+            with self.assertRaisesRegex(OSError, "one active processor group"):
+                Job(64, cpu_masks=(1, 2))
+        available = cpu_affinity_masks()
+        first = available[0]
+        outside = 1 << available[-1].bit_length()
+        for masks in ((), [first], (first, first), (0,), (-1,), (3,), (True,), (outside,)):
+            with self.subTest(masks=masks), self.assertRaises(ValueError):
+                run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_masks=masks)
+        with self.assertRaisesRegex(ValueError, "single CPU affinity bit"):
+            Job(64, cpu_mask=3)
+        with self.assertRaisesRegex(ValueError, "single CPU affinity bit"):
+            run_limited_bytes([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=3)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            _run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=first, windows_cpu_masks=(first,))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
+    def test_windows_cpu_subset_fails_before_launch_when_job_readback_differs(self):
+        from ourosmith import windows_job
+
+        def incorrect_committed_memory(handle):
+            effective = real_limits(handle)
+            effective.job_memory = 0
+            return effective
+
+        real_limits = windows_job._job_limits
+        with (patch.object(windows_job, "_job_limits", side_effect=incorrect_committed_memory),
+              patch("ourosmith.limits.subprocess.Popen") as launch):
+            result = run_limited([sys.executable], timeout_s=1, memory_mb=64,
+                                 windows_cpu_masks=windows_job.cpu_affinity_masks()[:1])
+        self.assertEqual(result.status, "spawn-error")
+        self.assertIn("did not apply the requested Job CPU affinity and memory limits", result.stderr)
+        launch.assert_not_called()
+
+    def test_windows_cpu_subset_requires_windows(self):
+        with patch("ourosmith.limits.os.name", "posix"), self.assertRaisesRegex(ValueError, "affinity requires Windows"):
+            run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_masks=(1,))
+
     @unittest.skipUnless(os.name == "nt", "Windows shared job limits")
     def test_shared_job_bounds_combined_memory_of_peer_commands(self):
         from concurrent.futures import ThreadPoolExecutor, as_completed

@@ -138,6 +138,7 @@ def _run_limited(
     raw: bool = False, shared_job: Optional[str] = None,
     observe_process: Callable[[int], AbstractContextManager] | None = None,
     windows_cpu_mask: int | None = None, output_files: tuple[BinaryIO, BinaryIO] | None = None,
+    windows_cpu_masks: tuple[int, ...] | None = None,
 ) -> RunResult | RunBytesResult:
     if not argv or not math.isfinite(timeout_s) or timeout_s <= 0 or memory_mb <= 0:
         raise ValueError("command, positive finite timeout, and positive memory limit are required")
@@ -145,7 +146,8 @@ def _run_limited(
         raise ValueError("stdin_text and stdin_fd are mutually exclusive")
     if stdin_fd is not None and stdin_fd < 0:
         raise ValueError("stdin_fd must be a nonnegative file descriptor")
-    if windows_cpu_mask is not None and os.name != "nt":
+    job_affinity = windows_cpu_mask is not None or windows_cpu_masks is not None
+    if job_affinity and os.name != "nt":
         raise ValueError("job CPU affinity requires Windows")
     if output_files is not None and (os.name != "nt" or stdin_text is not None):
         raise ValueError("bounded file logs require a Windows job without in-memory stdin")
@@ -170,7 +172,10 @@ def _run_limited(
         if os.name == "nt":
             from ourosmith.windows_job import Job
 
-            job = Job(memory_mb, cpu_mask=windows_cpu_mask)
+            if windows_cpu_masks is None:
+                job = Job(memory_mb, cpu_mask=windows_cpu_mask)
+            else:
+                job = Job(memory_mb, cpu_mask=windows_cpu_mask, cpu_masks=windows_cpu_masks)
             limit = job.name
             options["creationflags"] = subprocess.CREATE_NO_WINDOW
             if windows_cpu_mask is None:
@@ -183,7 +188,7 @@ def _run_limited(
         # OuroSmith's job owns the command and all of its descendants.
         interpreter = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
         shared_args = ["--shared-job", shared_job] if shared_job is not None else []
-        startup = ["-I", "-B", "-S"] if windows_cpu_mask is not None else []
+        startup = ["-I", "-B", "-S"] if job_affinity else []
         launcher = [interpreter, *startup, str(Path(__file__).with_name("exec_child.py")), *shared_args, limit, *command]
         stdin = stdin_fd
         if stdin is None:
@@ -240,9 +245,11 @@ def run_limited(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
     stdin_text: Optional[str] = None, stdin_fd: int | None = None, shared_job: Optional[str] = None,
+    windows_cpu_masks: tuple[int, ...] | None = None,
 ) -> RunResult:
     return cast("RunResult", _run_limited(argv, timeout_s=timeout_s, memory_mb=memory_mb,
-                                     cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd, shared_job=shared_job))
+                                     cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd,
+                                     shared_job=shared_job, windows_cpu_masks=windows_cpu_masks))
 
 
 def run_limited_bytes(

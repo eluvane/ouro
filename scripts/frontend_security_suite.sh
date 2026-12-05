@@ -225,7 +225,11 @@ expect_source_owner imported-bad "$TRACE_INPUTS/import-bad.ouro" \
 	'bad-list.ouro: OURO-LIST-001: list literal without known List A context in bad (surface)' 'import-bad.ouro: OURO-LIST-001' \
 	--unit "$TRACE_INPUTS/bad-list.ouro" --unit "$TRACE_INPUTS/import-bad.ouro"
 
+host_jobs=1
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_OS:-}/${RUNNER_ARCH:-}" = Windows/X64 ]; then
+	host_jobs=auto
+fi
 "$PYTHON" "$ROOT/scripts/frontend_host_suite.py" --compiler "$COMPILER" \
-	--out "$OUT/host" --jobs 1
+	--out "$OUT/host" --jobs "$host_jobs"
 
 echo "FRONTEND_SECURITY_SUITE: PASS rows=$rows out=$OUT"

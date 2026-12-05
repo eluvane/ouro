@@ -262,7 +262,7 @@ class FullTransferTests(unittest.TestCase):
         self.assertIn('[ "$RUNNER_OS/$RUNNER_ARCH" != Windows/X64 ]', command)
         self.assertIn("exit 1", command)
         self.assertEqual(command.splitlines()[-1], "python scripts/frontend_host_suite.py "
-                         "--compiler _build/c/ouro1 --out _build/frontend_process_api --process-api-only")
+                         "--compiler _build/c/ouro1 --out _build/frontend_process_api --process-api-only --jobs auto")
 
     def test_compiler_download_finishes_before_authenticated_import(self):
         job = ci_gate.workflow_job(self.workflow, "validation")

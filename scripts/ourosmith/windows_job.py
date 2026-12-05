@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import uuid
+from contextlib import contextmanager
 from ctypes import wintypes as W
 
 from repo_support import checked_windows_result as checked
@@ -39,33 +40,112 @@ def api(name, result, args):
 
 close_handle = api("CloseHandle", W.BOOL, [W.HANDLE])
 set_information = api("SetInformationJobObject", W.BOOL, [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD])
+JOB_EXTENDED_LIMITS = 9
+JOB_LIMIT_AFFINITY = 0x0010
+JOB_LIMIT_MEMORY = 0x0200
+JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x0400
+JOB_LIMIT_KILL_ON_CLOSE = 0x2000
+JOB_LIMIT_SUBSET_AFFINITY = 0x4000
+MIB = 1024 * 1024
 
 
-def cpu_affinity_masks() -> tuple[int, ...]:
+def _process_affinity_mask(current: int) -> int:
     process, system = ctypes.c_size_t(), ctypes.c_size_t()
-    current = api("GetCurrentProcess", W.HANDLE, [])()
     get_affinity = api("GetProcessAffinityMask", W.BOOL,
                        [W.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)])
     checked(get_affinity(current, ctypes.byref(process), ctypes.byref(system)))
-    return tuple(1 << bit for bit in range(process.value.bit_length()) if process.value & (1 << bit))
+    return process.value & system.value
+
+
+def _processor_group_count() -> int:
+    return checked(api("GetActiveProcessorGroupCount", W.WORD, [])())
+
+
+def cpu_affinity_masks(*, single_group_only: bool = False) -> tuple[int, ...]:
+    if single_group_only and _processor_group_count() != 1:
+        return ()
+    current = api("GetCurrentProcess", W.HANDLE, [])()
+    mask = _process_affinity_mask(current)
+    return tuple(1 << bit for bit in range(mask.bit_length()) if mask & (1 << bit))
+
+
+def _single_group_affinity_mask(current: int) -> int:
+    groups = _processor_group_count()
+    if groups != 1:
+        raise OSError(f"Windows CPU subset requires one active processor group, found {groups}")
+    mask = _process_affinity_mask(current)
+    if not mask:
+        raise OSError("Windows did not report an available process affinity mask")
+    return mask
+
+
+def _subset_affinity(cpu_masks: tuple[int, ...]) -> int:
+    if not isinstance(cpu_masks, tuple) or not cpu_masks:
+        raise ValueError("Windows Job CPU masks require a nonempty tuple")
+    mask = 0
+    for bit in cpu_masks:
+        if type(bit) is not int or bit <= 0 or bit.bit_count() != 1 or mask & bit:
+            raise ValueError("Windows Job CPU masks require distinct single-bit integers")
+        mask |= bit
+    current = api("GetCurrentProcess", W.HANDLE, [])()
+    allowed = _single_group_affinity_mask(current)
+    if mask & ~allowed:
+        raise ValueError(f"Windows Job CPU affinity {mask:#x} exceeds the process affinity {allowed:#x}")
+    return mask
+
+
+@contextmanager
+def single_cpu_phase():
+    """Narrow this process. A Job can still give children its full affinity mask."""
+    current = api("GetCurrentProcess", W.HANDLE, [])()
+    original = _single_group_affinity_mask(current)
+    first = original & -original
+    set_affinity = api("SetProcessAffinityMask", W.BOOL, [W.HANDLE, ctypes.c_size_t])
+    try:
+        checked(set_affinity(current, first))
+        if _process_affinity_mask(current) != first:
+            raise OSError("Windows did not apply the single CPU process affinity")
+        yield
+    finally:
+        checked(set_affinity(current, original))
+        if _process_affinity_mask(current) != original:
+            raise OSError("Windows did not restore the original process affinity")
+
+
+def _job_limits(handle) -> ExtendedLimits:
+    limits = ExtendedLimits()
+    checked(api("QueryInformationJobObject", W.BOOL,
+                [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.c_void_p])(
+                    handle, JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits), None))
+    return limits
 
 
 class Job:
-    def __init__(self, memory_mb: int, *, cpu_mask: int | None = None):
+    def __init__(self, memory_mb: int, *, cpu_mask: int | None = None, cpu_masks: tuple[int, ...] | None = None):
         if cpu_mask is not None and (cpu_mask <= 0 or cpu_mask.bit_count() != 1):
             raise ValueError("a constrained job requires a single CPU affinity bit")
+        if cpu_mask is not None and cpu_masks is not None:
+            raise ValueError("Windows Job CPU mask and subset are mutually exclusive")
+        affinity = cpu_mask if cpu_masks is None else _subset_affinity(cpu_masks)
+        memory = memory_mb * MIB
         self.name = "Local\\OuroSmith-" + uuid.uuid4().hex
         self.handle = checked(api("CreateJobObjectW", W.HANDLE, [ctypes.c_void_p, W.LPCWSTR])(None, self.name))
         self.port = None
         try:
             limits = ExtendedLimits()
-            # JOB_MEMORY | KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION.
-            limits.basic.flags = 0x200 | 0x2000 | 0x400
-            if cpu_mask is not None:
-                limits.basic.flags |= 0x10
-                limits.basic.affinity = cpu_mask
-            limits.job_memory = memory_mb * 1024 * 1024
-            checked(set_information(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
+            limits.basic.flags = JOB_LIMIT_MEMORY | JOB_LIMIT_KILL_ON_CLOSE | JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+            if affinity is not None:
+                limits.basic.flags |= JOB_LIMIT_AFFINITY
+                limits.basic.affinity = affinity
+            if cpu_masks is not None and len(cpu_masks) > 1:
+                limits.basic.flags |= JOB_LIMIT_SUBSET_AFFINITY
+            limits.job_memory = memory
+            checked(set_information(self.handle, JOB_EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits)))
+            if cpu_masks is not None:
+                effective = _job_limits(self.handle)
+                if (effective.basic.flags != limits.basic.flags or effective.basic.affinity != affinity
+                        or effective.job_memory != memory):
+                    raise OSError("Windows did not apply the requested Job CPU affinity and memory limits")
             self.port = checked(api("CreateIoCompletionPort", W.HANDLE,
                                     [W.HANDLE, W.HANDLE, ctypes.c_size_t, W.DWORD])(
                                         W.HANDLE(-1), None, 0, 1))
@@ -84,11 +164,7 @@ class Job:
         exceeded = False
         while get(self.port, ctypes.byref(event), ctypes.byref(key), ctypes.byref(overlapped), 0):
             exceeded |= event.value in {9, 10}
-        limits = ExtendedLimits()
-        checked(api("QueryInformationJobObject", W.BOOL,
-                    [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.c_void_p])(
-                        self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits), None))
-        return exceeded, limits.peak_job / (1024 * 1024)
+        return exceeded, _job_limits(self.handle).peak_job / MIB
 
     def terminate(self):
         checked(api("TerminateJobObject", W.BOOL, [W.HANDLE, W.UINT])(self.handle, 1))

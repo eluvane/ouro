@@ -2081,6 +2081,7 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
 def test_frontend_host_worker_jobs(tmp: Path) -> None:
     """Resolved worker scheduling must agree with its bound configuration."""
     from dataclasses import replace
+    from types import SimpleNamespace
 
     import frontend_host_suite as host
 
@@ -2089,6 +2090,22 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
     compiler = root / "compiler.exe"
     compiler.write_bytes(b"protocol producer")
     common = ["--compiler", str(compiler), "--profile", "dev", "--reproducible"]
+    masks = (2, 8, 32, 128)
+    with (patch.dict(sys.modules, {"ourosmith.windows_job": SimpleNamespace(
+              cpu_affinity_masks=lambda *, single_group_only: masks if single_group_only else ())}),
+          patch.object(host.sys, "platform", "win32"),
+          patch.dict(os.environ, {"GITHUB_ACTIONS": "true", JOBS_ENV: "4", MEMORY_ENV: "12651"}, clear=True)):
+        assert host.host_c_cpu_masks("auto", 3072) == masks[:3]
+        assert host.host_c_cpu_masks("1", 3072) == ()
+        assert host.host_c_cpu_masks("auto", 2047) == ()
+        with patch.dict(os.environ, {MEMORY_ENV: "2048"}):
+            assert host.host_c_cpu_masks("auto", 3072) == masks[:2]
+        with patch.dict(os.environ, {JOBS_ENV: "1"}):
+            assert host.host_c_cpu_masks("auto", 3072) == ()
+        with patch.object(host.sys, "platform", "linux"):
+            assert host.host_c_cpu_masks("auto", 3072) == ()
+        os.environ.pop(MEMORY_ENV)
+        assert host.host_c_cpu_masks("auto", 3072) == ()
     configurations = {}
     for label, worker, words, expected_jobs, expected_opt in (
             ("default-worker", True, [], 1, "O0"),
@@ -3708,8 +3725,15 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
         assert command[:4] == [sys.executable, "-B", "-u", str(Path(host.__file__).resolve())]
         assert options["timeout_s"] == 900 and options["memory_mb"] == 3072
         assert options["env"]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
+        masks = options.get("windows_cpu_masks", ())
+        assert command.count("--jobs") == 1 and not any(arg.startswith("--jobs=") for arg in command)
+        assert command[command.index("--jobs") + 1] == str(max(1, len(masks)))
+        assert options["env"]["OURO_FRONTEND_JOBS"] == "1"
+        if masks:
+            assert command[command.index("--host-c-cpu-mask") + 1] == str(sum(masks))
         work = Path(command[command.index("--out", command.index("--worker")) + 1])
-        host.write_json_atomic(work / "build.json", {})
+        host.write_json_atomic(work / "build.json", {"host_c_workers": max(1, len(masks)),
+                             "host_c_cpu_bits": [bit.bit_length() - 1 for bit in masks]})
         (work / "backend.gen.c").write_bytes(b"synthetic generated input")
         return RunResult("ok", 0, "FRONTEND_HOST_BUILD: PASS\n", "", 0, 0, command)
 
@@ -3740,6 +3764,22 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
             assert len(captured) == before_calls
         return {"status": "unavailable"}
 
+    def check_parallel_build(focused, focused_args, process):
+        with (patch.object(host, "host_c_cpu_masks", return_value=(2, 8, 32)),
+              patch.object(host, "pin_one_cpu", return_value=[1]) as pin):
+            for jobs in (["--jobs=auto"], ["--jobs", "auto"]):
+                assert host.main([*focused_args, *jobs]) == 0
+                report = json.loads((focused / "process-api.json").read_bytes())
+                assert report["workers"] == 1 and report["cpu"] == [1]
+                assert report["host_c_workers"] == 3 and report["host_c_cpu_bits"] == [1, 3, 5]
+            assert pin.call_count == 2
+            before_calls = process.call_count
+            with patch.object(host, "run_limited", return_value=RunResult("timeout", 1, "", "", 900, 0, [])):
+                assert host.main([*focused_args, "--jobs", "auto"]) == 1
+            report = json.loads((focused / "process-api.json").read_bytes())
+            assert not report["pass"] and "timeout" in report["error"]
+            assert process.call_count == before_calls and pin.call_count == 2
+
     hosted = ("OURO_TEST_CHECK", "OURO_TEST_BUILD", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER", "OURO_HOSTED_FMT")
     with patch.dict(host.os.environ, {"OURO_TOOLCHAIN_PROTOCOL": "parent value", "PATH": "parent path",
                                      **dict.fromkeys(hosted, "parent hosted command")}), \
@@ -3769,6 +3809,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
             evidence = json.loads((focused / "process-api.json").read_bytes())
             assert evidence["kind"] == "ouro.frontend-host-process-api.v1" and evidence["pass"]
             assert "process_api" in evidence and "native_process" not in evidence
+            check_parallel_build(focused, focused_args, process)
             process.return_value = {"status": "unavailable"}
             assert host.main(focused_args) == 1
         assert not json.loads((focused / "process-api.json").read_bytes())["pass"]
@@ -5112,6 +5153,10 @@ def test_native_emit_phases(tmp: Path) -> None:
         source_reads = []
         temporary_opens = []
         compiler_argv = ["fixture-compiler", units[-1], "321", "--unit", units[0], "--unit", units[1]]
+        job_name = "fixture-emitter-job" if mode == "success" and os.name == "nt" else None
+        if job_name:
+            compiler_argv = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S",
+                             str(Path(native.__file__).with_name("ourosmith") / "exec_child.py"), job_name, *compiler_argv]
 
         def open_path(path, mode="r", *args, _open=Path.open, _source_root=source_root,
                       _source_reads=source_reads, _work=work, _temporary_opens=temporary_opens, **kwargs):
@@ -5176,7 +5221,8 @@ def test_native_emit_phases(tmp: Path) -> None:
                 if mode == "quiet":
                     native.emit(work / "compiler", units, 321, generated)
                 else:
-                    native.emit(work / "compiler", units, 321, generated, phase_callback=phase, parse_bytes=parse_bytes)
+                    native.emit(work / "compiler", units, 321, generated, phase_callback=phase, parse_bytes=parse_bytes,
+                                windows_job_name=job_name)
             except (RuntimeError, UnicodeDecodeError) as error:
                 if mode == "compiler":
                     assert isinstance(error, RuntimeError) and "emit failed rc=1" in str(error)
