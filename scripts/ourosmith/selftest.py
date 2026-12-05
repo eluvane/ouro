@@ -1143,7 +1143,7 @@ class HarnessTests(unittest.TestCase):
                 tools = {"ouro1": work / "compiler", "ouro-collect": work / "prepared" / "ouro-collect"}
                 cold_dir = (work / "cold-tools").as_posix()
 
-                def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work):
+                def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work, tools=tools):
                     self.assertEqual(env["OURO_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_MEMORY_MIB"], "64")
