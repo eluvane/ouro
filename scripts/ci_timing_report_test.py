@@ -474,6 +474,10 @@ class ParentComparisonTest(unittest.TestCase):
         unbound = timing.github_timing(run, jobs, ci_plan=plan)
         self.assertIsNone(unbound["context"]["tested_sha"])
         self.assertIsNone(unbound["context"]["workload_sha256"])
+        numeric = timing.github_timing(run, jobs, ci_plan=plan, gate_reports=[
+            {**receipt, "build_identity": {"run_id": run["id"], "run_attempt": run["run_attempt"]}},
+        ])
+        self.assertEqual(numeric["gate_report_identity"]["build_identity"], receipt["build_identity"])
         for changes in ({"plan_digest": "f" * 64}, {"tested_sha": run["head_sha"]},
                         {"build_identity": {"run_id": "26", "run_attempt": "1"}},
                         {"build_identity": {"run_id": "27", "run_attempt": "2"}}):
@@ -499,6 +503,26 @@ class ParentComparisonTest(unittest.TestCase):
                          (40, 32, 5))
         self.assertFalse(result["comparable"])
         self.assertTrue(all(row["delta"] is None for row in result["metrics"]))
+
+    def test_scoped_analyzer_arguments_are_part_of_the_workload(self):
+        def scope(family, core):
+            def edit(_run, _jobs, plan, receipt):
+                gate = "analyze-precision-affected"
+                plan["selected_gate_ids"].append(gate)
+                plan["jobs"]["checks"]["gate_ids"].append(gate)
+                plan.update(analyzer_families=[family], analyzer_cores=[core])
+                receipt["gates"].append({"name": gate, "status": "pass", "elapsed_s": 1})
+            return edit
+
+        baseline = self.sample(baseline=True, edit=scope("core", "budget"))
+        same = self.sample(edit=scope("core", "budget"))
+        self.assertTrue(timing.compare_timing(baseline, same, self.commit)["comparable"])
+        for family, core in (("types", "budget"), ("core", "infer")):
+            candidate = self.sample(edit=scope(family, core))
+            with self.subTest(family=family, core=core):
+                result = timing.compare_timing(baseline, candidate, self.commit)
+                self.assertFalse(result["comparable"])
+                self.assertIn("The attempts have different workload_sha256.", result["diagnostics"])
 
     def test_cli_round_trip_emits_json_and_github_markdown_for_saved_attempts(self):
         with tempfile.TemporaryDirectory() as temp:

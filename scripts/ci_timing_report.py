@@ -263,8 +263,11 @@ def github_timing(run, pages, plan=None, gate_report=None, *, ci_plan=None, gate
     context, gate_phases = run_context(run, ci_plan, receipts if ci_plan is not None else gate_reports, notes)
     context["git_commit_timestamp"] = tested_commit_timestamp(run, context["tested_sha"])
     intervals = start_intervals(jobs.values(), origin, inventory, context["git_commit_timestamp"])
+    checkout_report = gate_report
+    if checkout_report is None and gate_phases:
+        checkout_report = {**receipts[0], "build_identity": {"run_id": str(run_id), "run_attempt": str(attempt)}}
     return {"kind": "ouro.ci-timing.v1", "run_id": run_id, "run_attempt": attempt, "head_sha": sha,
-            "gate_report_identity": gate_report_identity(receipts[0], run_id, attempt) if receipts else None,
+            "gate_report_identity": gate_report_identity(checkout_report, run_id, attempt) if checkout_report is not None else None,
             "repository_id": context["repository_id"],
             "workflow_id": run.get("workflow_id"), "event": run.get("event"),
             "status": run.get("status"), "conclusion": run.get("conclusion"), "wall_origin": origin_field, "wall_from": origin,
@@ -401,7 +404,7 @@ def run_context(run, plan, gate_reports, notes):
     workload["external_jobs"] = sorted(job for job, row in planned_jobs.items()
                                        if not names(document(row, job).get("gate_ids"), f"{job} gates")
                                        and job != "paths" and not job.startswith("prepare-"))
-    for field in ("lint_sources", "smith_surface_seed_cases"):
+    for field in ("lint_sources", "analyzer_families", "analyzer_cores", "smith_surface_seed_cases"):
         if field in plan:
             workload[field] = plan[field]
     context["profile"] = profile

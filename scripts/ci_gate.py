@@ -564,6 +564,13 @@ def is_regular_repo_file(path: str) -> bool:
         return False
 
 
+def browser_js_path(path: str) -> bool:
+    return path in {
+        "scripts/browser_extension.mjs", "scripts/browser_extension_app.mjs", "scripts/browser_extension_sbom.mjs",
+        "scripts/browser_wasm_measure.mjs", "scripts/browser_wasm_samples.mjs",
+    } or (path.startswith("tests/browser/") and path.endswith(".test.mjs"))
+
+
 def file_gates(path: str, samples: dict[str, set[str]], compiler_fixtures: dict[str, str], *,
                documentation: bool,
                fixture_gates: Callable[[str], set[str] | None] | None = None) -> set[str] | None:
@@ -596,10 +603,8 @@ def file_gates(path: str, samples: dict[str, set[str]], compiler_fixtures: dict[
         return gates
     if path == "quality/biome.json" or documentation:
         return set()
-    if path in {"scripts/browser_extension.mjs", "scripts/browser_extension_app.mjs", "scripts/browser_extension_sbom.mjs",
-                "scripts/browser_wasm_measure.mjs", "scripts/browser_wasm_samples.mjs"} or (
-                path.startswith("tests/browser/") and path.endswith(".test.mjs")):
-        return {"browser-js"}
+    if browser_js_path(path):
+        return {"browser-js"} if is_regular_repo_file(path) else None
     if path == "scripts/compiler_shards.py":
         return {"python-syntax", "python-lint", "host-bound-inventory", "ci-runner-selftest",
                 *(f"compiler-checking-{index}" for index in range(1, COMPILER_SHARDS + 1))}
@@ -1087,6 +1092,8 @@ def known_hosted_input(path: str, host_scripts: set[str]) -> bool:
     if (path in REPOSITORY_PATH_GATES or path in CONTROL_PATH_GATES or path in KERNEL_PATHS
             or path == "AGENTS.md" or is_editor_path(path) or is_site_path(path)):
         return True
+    if browser_js_path(path):
+        return is_regular_repo_file(path)
     root = path.partition("/")[0]
     if root == "scripts":
         return path in host_scripts and is_regular_repo_file(path)

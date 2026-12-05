@@ -586,6 +586,9 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                 failures.append("a planned shard differs from its ordered native fixture inventory")
             if any(not names for names in plan["prepared_consumers"].values()):
                 failures.append("expanded plan lost a shared tool producer")
+            prepared = [row for owner in PREPARED_JOB_FAMILIES for row in outputs[PR_MATRIX_OUTPUTS[owner]]["include"]]
+            if not outputs["direct_matrix"]["include"] or not prepared or outputs["prepared_matrix"]["include"] != prepared:
+                failures.append("expanded plan lost direct routes or the complete prepared matrix")
             for owner, matrix in PR_MATRIX_OUTPUTS.items():
                 for row in outputs[matrix]["include"]:
                     group = row["group"]
