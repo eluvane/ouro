@@ -259,6 +259,31 @@ def pe_test_function_cursor_scale : Test :=
     pe_test_function_records "PE function cursor checks all 128 functions across 256 KiB text"
       (pe_collect_functions sections symbols functions) expected;
 
+def pe_test_long_function_cursor_checks : List Test :=
+    let gap : Nat := mul 256 256 in
+    let padding : List (List Nat) := replicate (List Nat) (pe_zeros 256) 256 in
+    let body : List Nat := [72, 129, 236, 40, 0, 0, 0, 195] in
+    let later_body : List Nat := [72, 129, 236, 56, 0, 0, 0, 195] in
+    let sections : List PePlacedSection :=
+      [PeSectionAt PeText pe_section_alignment 0 (add gap 16)
+        (pe_join (append (List Nat) padding [body, later_body]))] in
+    let symbols : List PeSymbol :=
+      [PeNamedSymbol 1 PeText 0, PeNamedSymbol 2 PeText gap, PeNamedSymbol 3 PeText (add gap 8)] in
+    let collect : List PeFunction -> Either PeError (List PeFunctionInfo) := pe_collect_functions sections symbols in
+    let frame : PeFrame := PeCallFrame([] : List X64Register, 40) in
+    let later_frame : PeFrame := PeCallFrame([] : List X64Register, 56) in
+    let first : PeFunction := PeCodeFunction 1 gap [1] PeLeaf in
+    let second : PeFunction := PeCodeFunction 2 8 [2] frame in
+    let start : Nat := add pe_section_alignment gap in
+    let first_info : PeFunctionInfo := PeFunctionInfoData(1, pe_section_alignment, start, [1], [1, 0, 0, 0]) in
+    let second_info : PeFunctionInfo := PeFunctionInfoData(2, start, add start 8, [2], [1, 7, 1, 0, 7, 66, 0, 0]) in
+    [pe_test_function_records "PE cursor skips one 64 KiB function and checks the next prolog"
+       (collect [first, second]) [first_info, second_info],
+     pe_test_function_records "PE first function begins after a 64 KiB prefix" (collect [second]) [second_info],
+     pe_test_error (List PeFunctionInfo) "PE backwards cursor checks the distant prolog before ordering"
+       (PePrologMismatch 2)
+       (collect [PeCodeFunction 3 8 [3] later_frame, PeCodeFunction 2 8 [2] later_frame])];
+
 def pe_test_byte_check_result (name : String) (result : Either PeError (List Nat))
     (expected : List Nat) : Test :=
     match result with | Left error => test_fail(name, pe_test_error_text error)
@@ -806,7 +831,9 @@ def pe_test_run : IO Unit :=
       | Right image =>
         let (PeImageFile bytes addresses) := image in
         test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks pe_test_input_phase_checks), pe_test_header_checks bytes))
-          (append Test (append Test pe_test_prefix_checks pe_test_cursor_checks) (append Test pe_test_function_cursor_checks (Cons Test pe_test_function_cursor_scale (append Test pe_test_table_checks (append Test pe_test_import_checks
+          (append Test (append Test pe_test_prefix_checks pe_test_cursor_checks)
+            (append Test (append Test pe_test_function_cursor_checks pe_test_long_function_cursor_checks)
+              (Cons Test pe_test_function_cursor_scale (append Test pe_test_table_checks (append Test pe_test_import_checks
             (Cons Test (assert_true("returned function-address map", pe_test_address_map addresses))
               (map PeTestRejection Test pe_test_rejection (pe_test_program_rejections program)))))))))
       end

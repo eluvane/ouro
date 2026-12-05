@@ -638,6 +638,13 @@ The installer checks exact source bodies and imports, ordered source owners,
 distinct getters, caches, the required value curry parameters, and complete generated helper
 families before publication. Imported private scopes retain the same Nat/List
 binding; user definitions with the same names retain their own bodies.
+The flat C build of the PE writer binds the canonical `std/data.ouro` list
+`drop` after checking its source and generated getter. The C runtime advances
+an immutable list cursor iteratively and can skip a packed byte range in one
+step. Zero preserves the original list. The runtime must preserve the suffix
+for ordinary constructors, packed bytes and concatenations, including counts
+larger than a host word. The PE writer still checks the original section
+bounds and the prolog at the resulting cursor.
 The installer removes the replaced canonical function bodies only when no
 remaining generated code refers to them. Raw and already-bound producer forms
 must satisfy the same contract. Cache keys bind the selected source owners and

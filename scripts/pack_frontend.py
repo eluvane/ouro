@@ -312,6 +312,25 @@ def append (A : Type) : List A -> List A -> List A :=
 )
 
 
+PE_UNWIND_OWNER = "compiler/native/pe_unwind.ouro"
+LIST_DROP_SOURCE_SHAPES = (
+    *PRELUDE_LIST_LENGTH_SOURCE_SHAPES[:4],
+    (NAT_COMPARE_OWNER, "def", "drop", """
+def drop (A : Type) : Nat -> List A -> List A :=
+    fix drop (n : Nat) : List A -> List A :=
+      match n with
+      | Z => fun (xs : List A) => xs
+      | S n' =>
+        fun (xs : List A) =>
+          match xs with
+          | Nil => Nil A
+          | Cons _ xs' => drop n' xs'
+          end
+      end;
+"""),
+)
+
+
 SOURCE_NAME_COMPARE_OWNER = "compiler/source_name_index.ouro"
 SOURCE_NAME_COMPARE_SOURCE_SHAPES = (
     *PRELUDE_LIST_LENGTH_SOURCE_SHAPES[:4],
@@ -831,11 +850,38 @@ def prelude_arithmetic_source_contract(sources, *, token_cache=None):
             raise RuntimeError("Nat equality source imports changed")
 
 
+def _curry_helper_body(function, result):
+    return (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
+            f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {result};}}")
+
+
+def _list_drop_helper_bodies(gid):
+    nil = f"ouro_t1_0_0_2_0_{gid}_"
+    cons = f"ouro_f2_0_0_2_0_{gid}_"
+    zero = f"ouro_f1_0_{gid}_"
+    successor = f"ouro_f2_0_{gid}_"
+    results = {
+        zero: "ouro_get(env,0)",
+        f"ouro_f0_2_0_0_2_0_{gid}_": "ouro_app(ouro_app(ouro_get(env,5),ouro_get(env,3)),ouro_get(env,0))",
+        cons: f"ouro_clos(ouro_f0_2_0_0_2_0_{gid}_,env)",
+        f"ouro_f0_2_0_{gid}_": ("ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
+                              f"ouro_thunk({nil},env),ouro_clos({cons},env)}})"),
+        successor: f"ouro_clos(ouro_f0_2_0_{gid}_,env)",
+        f"ouro_f{gid}_": ("ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
+                         f"ouro_clos({zero},env),ouro_clos({successor},env)}})"),
+    }
+    return {**{function: _curry_helper_body(function, result) for function, result in results.items()},
+            nil: (f"static ouro_v *{nil}(ouro_env *env,ouro_v *arg){{"
+                  "(void)arg;(void)env;return ouro_ctor(0,0,0);}")}
+
+
 def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                            module="", *, installed=False, static_index: StaticSymbolIndex | None = None):
-    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|length|append)"\s*\)'
+    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|length|append|drop)"\s*\)'
     value_routes = (*PRELUDE_ARITHMETIC_ROUTES, PRELUDE_LIST_LENGTH_ROUTE[:2],
                     PRELUDE_LIST_APPEND_ROUTE[:2])
+    if not module and PE_UNWIND_OWNER in units:
+        value_routes += (("drop", NAT_COMPARE_OWNER),)
     selected = tuple((name, owner) for name, owner in value_routes if owner in units)
     names = tuple(name for name, _owner in selected)
     if not selected:
@@ -847,6 +893,11 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
     routes = tuple((name, name, (owner,)) for name, owner in selected)
     getters = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
                                          export_index=static_index.exports)
+    if "drop" in names:
+        labels = static_index.exports.tables_for(text, module).labels
+        if f"_ouro_m_{units.index(NAT_COMPARE_OWNER)}_drop" not in labels:
+            raise RuntimeError("missing scoped canonical list drop export")
+        require_source_shapes(sources, LIST_DROP_SOURCE_SHAPES, "list drop", token_cache=static_index.shape_tokens)
     getter_symbols = set(getters.values())
     if set(getters) != set(names) or len(getter_symbols) != len(names):
         raise RuntimeError("missing or aliased canonical Nat/List fast value dependency")
@@ -887,6 +938,8 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
         removed_families.append(family)
         helpers = helpers_by_getter[gid]
         already_fast = text.count(fast) == 1
+        if name == "drop" and already_fast and not installed:
+            raise RuntimeError("unexpected canonical list drop fast getter in raw emission")
         if already_fast and not helpers:
             continue
         if installed:
@@ -895,11 +948,12 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                   f"if({cache}==0){{ouro_static_begin();{cache}=")
         tail = f";ouro_static_end();}}return {cache};}}"
         if not already_fast:
-            initializer = (re.escape(f"ouro_fix(ouro_f{gid}_,env)") if name == "append" else
+            initializer = (re.escape(f"ouro_fix(ouro_f{gid}_,env)") if name in ("append", "drop") else
                            rf"ouro_(?:clos|fix)\(ouro_f{re.escape(gid)}_,env\)")
             raw = unique(re.escape(header) + initializer
                          + re.escape(tail), name + " getter", symbol=getter)
             replacements.append((raw.start(), raw.end(), fast))
+        exact_bodies = {}
         if name == "append":
             # append matches xs before capturing ys in either constructor arm.
             expected = {
@@ -913,12 +967,9 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                     "ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
                     f"ouro_clos(ouro_f1_0_{gid}_,env),ouro_clos(ouro_f2_0_{gid}_,env)}})"),
             }
-            if len(helpers) != len(expected) or set(helpers) != set(expected):
-                raise RuntimeError("missing or duplicate canonical Nat/List fast value append helper family")
-            for function, result in expected.items():
-                body = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-                        f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {result};}}")
-                unique(r"(?m)^" + re.escape(body) + r"\r?\n", "append helper body", symbol=function)
+            exact_bodies = {function: _curry_helper_body(function, result) for function, result in expected.items()}
+        elif name == "drop":
+            exact_bodies = _list_drop_helper_bodies(gid)
         else:
             arity = PRELUDE_LIST_LENGTH_ROUTE[2] if name == PRELUDE_LIST_LENGTH_ROUTE[0] else 2
             for step in range(arity):
@@ -936,9 +987,12 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                                rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{re.escape(suffix)}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
                                text) is not None:
                     raise RuntimeError("extra canonical Nat/List fast value curry parameter")
+        if exact_bodies and (len(helpers) != len(exact_bodies) or set(helpers) != set(exact_bodies)):
+            raise RuntimeError("missing or duplicate canonical Nat/List fast value " + name + " helper family")
         for helper in helpers:
-            body = unique(rf"(?m)^static ouro_v \*{re.escape(helper)}\([^;\n]*\)\{{[^\n]*\}}\r?\n",
-                          name + " helper body", symbol=helper)
+            pattern = (r"(?m)^" + re.escape(exact_bodies[helper]) + r"\r?\n" if exact_bodies else
+                       rf"(?m)^static ouro_v \*{re.escape(helper)}\([^;\n]*\)\{{[^\n]*\}}\r?\n")
+            body = unique(pattern, name + " helper body", symbol=helper)
             try:
                 tokens, _comments = lex(body.group(), "c")
                 values = [token.value for token in tokens]

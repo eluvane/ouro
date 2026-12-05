@@ -1842,6 +1842,13 @@ static void match_failure(void)
 	exit(1);
 }
 
+static void match_scrutinee_failure(ouro_v *s, int n)
+{
+	fprintf(stderr, "ouro_rt: match failure tag=%d n=%d branches=%d\n",
+		s == 0 ? -999 : s->tag, s == 0 ? -1 : s->n, n);
+	exit(1);
+}
+
 /* Nil/Z arm of a stream or nat scrutinee: a thunk runs, anything else is the
    value itself. */
 static ouro_v *run_nil_arm(ouro_v *f)
@@ -1938,9 +1945,7 @@ static ouro_v *case_stream(ouro_v *s, int n, ouro_v **branches)
 				return cons_fn(cons_env, head);
 			return ouro_app(cons_fn(cons_env, head), tail);
 		}
-		fprintf(stderr, "ouro_rt: match failure tag=%d n=%d branches=%d\n",
-			s == 0 ? -999 : s->tag, s == 0 ? -1 : s->n, n);
-		exit(1);
+		match_scrutinee_failure(s, n);
 	}
 	step = stream_step(&s, &head, &tail);
 	if (step < 0)
@@ -1962,11 +1967,8 @@ ouro_v *ouro_case(ouro_v *s, int n, ouro_v **branches)
 	if (s != 0 && ((s->tag == OURO_TAG_CAT && s->n == 2) ||
 		       s->tag == OURO_TAG_BYTES || s->tag == OURO_TAG_NAT || s->tag == OURO_TAG_BIG_NAT))
 		return case_stream(s, n, branches);
-	if (s == 0 || s->tag < 0 || s->tag >= n) {
-		fprintf(stderr, "ouro_rt: match failure tag=%d n=%d branches=%d\n",
-			s == 0 ? -999 : s->tag, s == 0 ? -1 : s->n, n);
-		exit(1);
-	}
+	if (s == 0 || s->tag < 0 || s->tag >= n)
+		match_scrutinee_failure(s, n);
 	f = branches[s->tag];
 	if (f != 0 && f->tag == OURO_TAG_THUNK) {
 		ouro_v *(*fn)(ouro_env *, ouro_v *) = f->u.c.fn;
@@ -2078,6 +2080,29 @@ static ouro_v *list_reverse(ouro_v *xs)
 
 static ouro_v *nat_add(ouro_v *n, ouro_v *m);
 
+static ouro_v **grow_list_stack(ouro_v **stack, ouro_v **local_stack,
+				unsigned long *capacity, const char *label)
+{
+	unsigned long grown;
+	size_t entries, bytes;
+	ouro_v **grown_stack;
+	if (*capacity > ULONG_MAX / 2UL)
+		ouro_oom(label, ULONG_MAX);
+	grown = *capacity * 2UL;
+	entries = (size_t)grown;
+	if ((unsigned long)entries != grown || entries > SIZE_MAX / sizeof *stack ||
+	    grown > ULONG_MAX / (unsigned long)sizeof *stack)
+		ouro_oom(label, ULONG_MAX);
+	bytes = entries * sizeof *stack;
+	grown_stack = stack == local_stack ? (ouro_v **)malloc(bytes) : (ouro_v **)realloc(stack, bytes);
+	if (grown_stack == 0)
+		ouro_oom(label, (unsigned long)bytes);
+	if (stack == local_stack)
+		memcpy(grown_stack, stack, (size_t)*capacity * sizeof *stack);
+	*capacity = grown;
+	return grown_stack;
+}
+
 static ouro_v *list_length(ouro_v *xs)
 {
 	uint64_t count = 0;
@@ -2094,28 +2119,8 @@ static ouro_v *list_length(ouro_v *xs)
 			continue;
 		}
 		if (xs->tag == OURO_TAG_CAT && xs->n == 2) {
-			if (sp == capacity) {
-				unsigned long grown;
-				size_t entries, bytes;
-				ouro_v **grown_stack;
-				if (capacity > ULONG_MAX / 2UL)
-					ouro_oom("length-stack", ULONG_MAX);
-				grown = capacity * 2UL;
-				entries = (size_t)grown;
-				if ((unsigned long)entries != grown ||
-				    entries > SIZE_MAX / sizeof *stack ||
-				    grown > ULONG_MAX / (unsigned long)sizeof *stack)
-					ouro_oom("length-stack", ULONG_MAX);
-				bytes = entries * sizeof *stack;
-				grown_stack = stack == local_stack ? (ouro_v **)malloc(bytes) :
-				              (ouro_v **)realloc(stack, bytes);
-				if (grown_stack == 0)
-					ouro_oom("length-stack", (unsigned long)bytes);
-				if (stack == local_stack)
-					memcpy(grown_stack, stack, (size_t)sp * sizeof *stack);
-				stack = grown_stack;
-				capacity = grown;
-			}
+			if (sp == capacity)
+				stack = grow_list_stack(stack, local_stack, &capacity, "length-stack");
 			stack[sp++] = OURO_F(xs, 1);
 			xs = OURO_F(xs, 0);
 			continue;
@@ -2679,6 +2684,87 @@ static ouro_v *f_nth_xs(ouro_env *env, ouro_v *xs)
 	return ouro_clos(f_nth_i, ouro_cons(xs, 0));
 }
 
+static uint64_t drop_nat_chunk(ouro_v **remaining)
+{
+	ouro_v *n = *remaining;
+	uint64_t count;
+	/* Matching S must leave its predecessor unobserved until a list cell is consumed. */
+	if (n != 0 && n->tag == 1 && n->n == 1) {
+		*remaining = OURO_F(n, 0);
+		return 1;
+	}
+	if (ouro_nat_to_u64(n, &count)) {
+		*remaining = l_nil();
+		return count;
+	}
+	if (n != 0 && n->tag == OURO_TAG_BIG_NAT && n->n > 2) {
+		*remaining = nat_sub(n, nat_from_u64(UINT64_MAX));
+		return UINT64_MAX;
+	}
+	match_scrutinee_failure(n, 2);
+	return 0;
+}
+
+static ouro_v *f_drop_xs(ouro_env *env, ouro_v *xs)
+{
+	ouro_v *remaining = env->v;
+	ouro_v *local_stack[64];
+	ouro_v **stack = local_stack;
+	unsigned long sp = 0, capacity = 64UL, offset = 0;
+	uint64_t count = 0;
+	while (count != 0 || (count = drop_nat_chunk(&remaining)) != 0) {
+		if (xs != 0 && xs->tag == OURO_TAG_CAT && xs->n == 2) {
+			if (sp == capacity)
+				stack = grow_list_stack(stack, local_stack, &capacity, "drop-stack");
+			stack[sp++] = OURO_F(xs, 1);
+			xs = OURO_F(xs, 0);
+		} else if (xs != 0 && xs->tag == 1 && xs->n == 2) {
+			xs = OURO_F(xs, 1);
+			count--;
+		} else if (xs != 0 && xs->tag == OURO_TAG_BYTES && xs->n > (int)offset) {
+			uint64_t available = (uint64_t)xs->n - offset;
+			uint64_t skipped = count < available ? count : available;
+			offset += (unsigned long)skipped;
+			count -= skipped;
+		} else if (is_empty_list(xs) || xs->tag == OURO_TAG_BYTES) {
+			offset = 0;
+			if (sp == 0) {
+				if (xs == 0)
+					match_scrutinee_failure(xs, 2);
+				xs = l_nil();
+				break;
+			}
+			xs = stack[--sp];
+		} else {
+			match_scrutinee_failure(xs, 2);
+		}
+	}
+	/* Return the final stream tail, including an empty packed suffix at the boundary. */
+	if (offset != 0)
+		xs = ouro_packed_suffix(xs, offset);
+	if (sp != 0) {
+		ouro_v *right = stack[0];
+		unsigned long i;
+		for (i = 1; i < sp; i++)
+			right = mk_cat(stack[i], right);
+		xs = mk_cat(xs, right);
+	}
+	if (stack != local_stack)
+		free(stack);
+	return xs;
+}
+
+static ouro_v *f_drop_count(ouro_env *env, ouro_v *count)
+{
+	(void)env;
+	if (count == 0 || !((count->tag == 0 && count->n == 0) ||
+	                    (count->tag == 1 && count->n == 1) ||
+	                    (count->tag == OURO_TAG_NAT && count->n >= 0) ||
+	                    (count->tag == OURO_TAG_BIG_NAT && count->n > 0)))
+		match_scrutinee_failure(count, 2);
+	return ouro_clos(f_drop_xs, ouro_cons(count, 0));
+}
+
 ouro_v *ouro_fast(const char *name)
 {
 	ouro_v *v = 0;
@@ -2704,6 +2790,8 @@ ouro_v *ouro_fast(const char *name)
 		v = ouro_clos(f_cmp_n, 0);
 	else if (strcmp(name, "length") == 0)
 		v = ouro_clos(f_length_xs, 0);
+	else if (strcmp(name, "drop") == 0)
+		v = ouro_clos(f_drop_count, 0);
 	else if (strcmp(name, "reverse") == 0)
 		v = ouro_clos(f_reverse_xs, 0);
 	else if (strcmp(name, "memNat") == 0)
