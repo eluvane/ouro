@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check that replay coverage is bound to the captured query stream."""
 from __future__ import annotations
 

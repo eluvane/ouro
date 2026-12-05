@@ -814,6 +814,10 @@ with the producer is an error. `Kernel` still requires every selected job to
 succeed; a skipped required job or failed/cancelled matrix cannot satisfy it.
 Do not require individual dynamic matrix names in branch protection.
 
+On a push to `main`, a cancelled Portable job makes `Report Portable
+cancellation` eligible to run. The report marks the cancellation as a failure
+when its runner starts.
+
 The GitHub job summary lists selected groups and gates. Runner availability
 determines start times. Full creates a job for each selected group and OS.
 The hosted `fast-host` group finishes its selected compiler-free checks after a
@@ -1526,6 +1530,17 @@ historical input key, and producing run. The archive digest must match evidence
 from a successful first CI attempt on a push to `main` or `master` in the same
 repository. An unavailable digest or a mismatch triggers a build from the
 pinned inputs.
+
+To check historical reuse, start with a successful first push attempt that
+saved the cache and published `bootstrap-history-<historical-key>-<packet-sha256>`.
+Open the compiler job for a later pull request on the same platform. It must
+have the same historical key and need a new current compiler. In its report
+artifact, `build-timing.json` must show `historical.cache` as `hit`,
+`historical.source` as `verified_runner_packet`, a positive
+`historical.restored_bytes`, and the packet digest from the push.
+Check the matching bootstrap `report.json` for reused C0 and bridge stages
+and completed P1/P2. Compare the compiler job elapsed time with a cold
+build on the same runner type.
 
 Paths and Full selection each compute one digest from the tracked suite inputs
 of the tested commit. Matrix jobs receive this digest from the selector.

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -81,9 +80,9 @@ class BuildInputsTests(unittest.TestCase):
         materialize = trace.build.GCS.materialize_generated_c_shards
         for suffix in (".c", ".h"):
             with self.subTest(suffix=suffix):
-                def change_after_materialize(**options):
+                def change_after_materialize(*, target_suffix=suffix, **options):
                     sources, plan = materialize(**options)
-                    change_shard(shard_path(sources, suffix))
+                    change_shard(shard_path(sources, target_suffix))
                     return sources, plan
 
                 compile_c = Mock(side_effect=compile_fixture)
@@ -94,8 +93,8 @@ class BuildInputsTests(unittest.TestCase):
     def test_build_rejects_changed_compiled_inputs_even_if_restored(self):
         for suffix in (".c", ".h"):
             with self.subTest(suffix=suffix):
-                def compile_changed(cfg, **options):
-                    path = shard_path(options["sources"], suffix)
+                def compile_changed(cfg, *, target_suffix=suffix, **options):
+                    path = shard_path(options["sources"], target_suffix)
                     original = path.read_bytes()
                     change_shard(path)
                     try:

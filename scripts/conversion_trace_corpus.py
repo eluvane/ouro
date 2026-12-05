@@ -152,7 +152,7 @@ def capture_case(case: Case, directory: Path, images: dict[str, Path], options: 
                           f"window gap or excess at query {queries + 1}")
             # A window's digest starts from the offset basis. Continue from the prior window instead.
             digest = extend_outcome_digest(part_dir / saved["path"], case.root, saved["trace_sha256"], digest)
-            recorded_outcomes = [total + count for total, count in zip(recorded_outcomes, stats["recorded_outcomes"])]
+            recorded_outcomes = [total + count for total, count in zip(recorded_outcomes, stats["recorded_outcomes"], strict=True)]
         part = replay_part(part_dir, images["replay"], saved, options)
         parts.append({"directory": relative.as_posix(), "start": start, "stride": stride, "limit": limit,
                       "outcome_digest": saved["outcome_digest"], **part})
@@ -173,7 +173,7 @@ def capture_case(case: Case, directory: Path, images: dict[str, Path], options: 
         "queries": queries,
         "coverage_kind": "sample" if stride > 1 else "census",
         "population_queries": population["queries"] if population is not None else queries,
-        "population": ({**population, "outcomes": dict(zip(trace.ORACLE_OUTCOMES, population["outcomes"]))}
+        "population": ({**population, "outcomes": dict(zip(trace.ORACLE_OUTCOMES, population["outcomes"], strict=True))}
                        if population is not None else None),
         "oracle": {key: sum(part["coverage"]["oracle"][key] for part in parts) for key in trace.OUTCOMES},
         "candidate": {key: sum(part["coverage"]["candidate"][key] for part in parts) for key in CANDIDATE_OUTCOMES},

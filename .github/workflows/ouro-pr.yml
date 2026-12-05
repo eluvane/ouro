@@ -1319,7 +1319,7 @@ jobs:
         env:
           OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}
           COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit == 'true' || steps.pr-compiler-cache.outputs.verified == 'true' }}
-        run: python scripts/ouro_build.py build --verbosity quiet
+        run: python scripts/ouro_build.py build --verbosity quiet --bootstrap-report _build/bootstrap/build-timing.json
 
       - name: Export PR compiler
         id: pr-bundle
@@ -1483,7 +1483,7 @@ jobs:
           python3 --version
           python3 -m py_compile scripts/kernel_scale.py scripts/kernel_profile.py scripts/kernel_hardening_suite.py scripts/github_workflow_gate.py scripts/generated_artifact_drift_check.py scripts/cache_parity_suite.py scripts/ci_gate.py scripts/strict_quality_firewall.py
           printf 'Portable compiler exact cache lookup hit=%s\n' "${COMPILER_CACHE_HIT:-false}"
-          python3 scripts/ouro_build.py build --verbosity normal
+          python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
 
       - name: Export PR compiler
         id: pr-bundle
@@ -1558,3 +1558,20 @@ jobs:
           key: ${{ steps.inputs.outputs.key }}
           historical-key: ${{ steps.inputs.outputs.historical_key }}
           compiler-sha256: ${{ steps.pr-bundle.outputs.sha256 }}
+
+  report-portable-cancellation:
+    name: Report Portable cancellation
+    needs: portable-kernel-smoke
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.portable-kernel-smoke.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    cache-mode: none
+    permissions:
+      contents: none
+    steps:
+      - name: Report cancelled Portable
+        run: |
+          message='The required Portable job was cancelled. Open the Portable job for details.'
+          printf '::error::%s\n' "$message"
+          printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+          exit 1

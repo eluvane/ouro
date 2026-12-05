@@ -27,7 +27,7 @@ import bootstrap_compiler as bootstrap
 import native_tool_build as native
 import pack_frontend as packer
 from bootstrap_compiler import _checked_backend_exports
-from pack_frontend import _static_symbol_matches, _static_symbol_starts
+from pack_frontend import static_symbol_matches, _static_symbol_starts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,7 +106,7 @@ def normalize(text, *, units=UNITS, canonical=UNITS, sources=SOURCES,
 class StaticSymbolMatches(unittest.TestCase):
     def assert_match_parity(self, text, pattern, symbol):
         expected = list(re.finditer(pattern, text))
-        actual = _static_symbol_matches(text, pattern, _static_symbol_starts(text), symbol)
+        actual = static_symbol_matches(text, pattern, _static_symbol_starts(text), symbol)
         self.assertEqual([(match.span(), match.group(), match.groups(), match.groupdict()) for match in actual],
                          [(match.span(), match.group(), match.groups(), match.groupdict()) for match in expected])
 

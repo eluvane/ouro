@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check capture coverage with the built conversion trace executables."""
 from __future__ import annotations
 
@@ -67,7 +66,7 @@ class NativeCaptureTests(unittest.TestCase):
     def capture(self, label: str, root: str, expected: dict, selection: tuple[int, int, int] | None = None):
         env = self.output_environment(label, root)
         if selection is not None:
-            env.update(zip(trace.QUERY_ENV, map(str, selection)))
+            env.update(zip(trace.QUERY_ENV, map(str, selection), strict=True))
         self.assertEqual(self.run_checker(self.instrumented, root, env), expected)
         path = Path(env[trace.TRACE_ENV])
         summary = trace.analyze_trace(path, expected_root=root)
@@ -134,7 +133,7 @@ class NativeCaptureTests(unittest.TestCase):
     def test_selection_environment_is_strict(self):
         start, stride, limit = trace.QUERY_ENV
         env = self.output_environment("invalid", self.refused)
-        for name, value in ((start, ""), (start, "0"), (start, "+1"), (start, "１"), (stride, "0"),
+        for name, value in ((start, ""), (start, "0"), (start, "+1"), (start, "\uff11"), (stride, "0"),
                             (stride, " 1"), (limit, "1 "), (limit, "-1"), (limit, str(trace.MAX_ORDINAL + 1))):
             with self.subTest(name=name, value=value):
                 self.assert_observer_failure({**env, name: value}, name)

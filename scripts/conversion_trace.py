@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import posixpath
 import re
 import stat
@@ -19,7 +19,9 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from redundant_work_support import run_bounded
-from repo_support import decode_source_text, hash_json, read_json_object, sha256_bytes, sha256_file, write_json_atomic
+from repo_support import (
+    decode_source_text, hash_json, read_json_object, require, sha256_bytes, sha256_file, windows_reserved_name, write_json_atomic,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -78,11 +80,6 @@ FAULTS = (
 # This order is the byte encoding used by the C observer's digest.
 ORACLE_OUTCOMES = ("equal", "unequal", "exhausted", *FAULTS)
 ORACLE_CODES = {name: code for code, name in enumerate(ORACLE_OUTCOMES)}
-
-
-def require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
 
 
 def integer(value: object, low: int, high: int) -> bool:
@@ -367,7 +364,7 @@ def canonical_source_path(path: str) -> bool:
     if (path in ("", ".", "..") or path.startswith(("/", "../"))
             or any(char in path for char in ("\\", ":", "\0")) or posixpath.normpath(path) != path):
         return False
-    return os.name != "nt" or all(not part.endswith((".", " ")) and not PureWindowsPath(part).is_reserved()
+    return os.name != "nt" or all(not part.endswith((".", " ")) and not windows_reserved_name(part)
                                   for part in path.split("/"))
 
 

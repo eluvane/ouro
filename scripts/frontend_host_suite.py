@@ -464,7 +464,7 @@ def verify_heap_observer_artifacts(work, report):
                                and row["result"].get("argv") == [str(output)]
                                and row.get("streams") == heap_observer_streams(work, case, row["result"]),
                                "heap observer image/source/byte protocol differs: " + case)
-        verify_native_raw_fn_emission(row["emission"], logical, len(units))
+        verify_native_raw_fn_emission(row["emission"], logical, len(units), step=f"heap-observer-{case}-emit")
         verify_heap_observer_result(row["result"], code, stdout)
     rejections = report.get("rejections", [])
     direct_process.require([row.get("case") for row in rejections] == [name for name, _diagnostic, _fallback in HEAP_OBSERVER_REJECTIONS],
@@ -518,10 +518,10 @@ def run_heap_observer(work, run, build_timeout, probe_timeout, verify_inputs, be
             row = {"case": case, "entry": entry, "cwd": str(ROOT)}
             report["rows"].append(row)
             write_json_atomic(directory / "report.json", report)
-            row["emission"] = asdict(run("heap-observer-" + case + "-emit",
-                [lineage["producer"], entry, logical, *units], build_timeout))
+            emit_step = f"heap-observer-{case}-emit"
+            row["emission"] = asdict(run(emit_step, [lineage["producer"], entry, logical, *units], build_timeout))
             write_json_atomic(directory / "report.json", report)
-            verify_native_raw_fn_emission(row["emission"], logical, len(units))
+            verify_native_raw_fn_emission(row["emission"], logical, len(units), step=emit_step)
             row["image"] = heap_observer_image(output, case)
             unchanged()
             row["result"] = bytes_run_record(run("heap-observer-" + case + "-pe", [str(output)], probe_timeout, capture_bytes=True))
@@ -595,13 +595,19 @@ def native_raw_fn_lineage(work, before, built):
             "inputs_report_sha256": inputs_sha256, "build_report_sha256": build_sha256}
 
 
-def verify_native_raw_fn_emission(result, output, units):
-    direct_process.require(result.get("status") == "ok" and type(result.get("returncode")) is int
-                           and result["returncode"] == 0 and result.get("stdout") == output + "\n",
-                           "RawFn producer failed or published a different path")
+def verify_native_raw_fn_emission(result, output, units, *, step: str | None = None):
+    status = result.get("status")
+    returncode = result.get("returncode")
+    operation = step if step is not None else f"Native source emission for {output}"
+    log = f"{step}.err" if step is not None else "the compiler stderr"
+    details = f"(status={status}, exit={returncode}). See {log}."
+    direct_process.require(status == "ok" and type(returncode) is int and returncode == 0,
+                           f"{operation} failed {details}")
+    direct_process.require(result.get("stdout") == output + "\n",
+                           f"{operation} did not publish the expected path on stdout {details}")
     text = result.get("stderr")
     direct_process.require(isinstance(text, str) and " failed " not in text and "managed miss" not in text,
-                           "RawFn producer skipped the managed path")
+                           f"{operation} did not use the managed compiler path. See {log}.")
     patterns = (rf"n1-host: check units={units} live=[0-9]+", r"n1-host: CHECK_OK live=[0-9]+ total=[0-9]+",
                 r"n1-host: recheck live=[0-9]+", r"n1-host: RECHECK_OK live=[0-9]+",
                 r"n1-host: TYPES_OK live=[0-9]+", r"n1-host: BUILD_OK live=[0-9]+",
@@ -613,7 +619,7 @@ def verify_native_raw_fn_emission(result, output, units):
     for pattern in patterns:
         matches = list(re.finditer("^" + pattern + "$", text, re.MULTILINE))
         direct_process.require(len(matches) == 1 and matches[0].start() > previous,
-                               "RawFn check/recheck/managed/MIR/GC/publish phases differ")
+                               f"{operation} reported missing, duplicate or out-of-order compiler phases. See {log}.")
         previous = matches[0].start()
 
 
@@ -672,7 +678,7 @@ def verify_native_raw_fn_report(report, lineage, work):
                                and emission.get("argv") == [lineage["producer"], entry, logical, *units]
                                and result.get("argv") == [str(output)]
                                and image == native_raw_fn_image(output, case), "RawFn runtime/PE protocol differs: " + case)
-        verify_native_raw_fn_emission(emission, logical, len(units))
+        verify_native_raw_fn_emission(emission, logical, len(units), step=f"raw-fn-{case}-emit")
 
 
 def verify_native_raw_fn_artifacts(work, report):
@@ -716,8 +722,9 @@ def run_native_raw_fn(work, run, build_timeout, probe_timeout, verify_inputs, be
             output = directory / (case + ".exe")
             logical = output.relative_to(ROOT).as_posix()
             units = lineage["runtime_inputs"]["closures"][entry]
-            emitted = run("raw-fn-" + case + "-emit", [lineage["producer"], entry, logical, *units], build_timeout)
-            verify_native_raw_fn_emission(asdict(emitted), logical, len(units))
+            emit_step = f"raw-fn-{case}-emit"
+            emitted = run(emit_step, [lineage["producer"], entry, logical, *units], build_timeout)
+            verify_native_raw_fn_emission(asdict(emitted), logical, len(units), step=emit_step)
             image = native_raw_fn_image(output, case)
             unchanged()
             direct_process.require(native_raw_fn_image(output, case) == image, "RawFn image changed before execution")

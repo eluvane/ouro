@@ -1127,10 +1127,9 @@ CONVERSION_RESULT = re.compile(rb"RESULT ([0-9]+) ([0-9]+)\r?\n")
 
 
 def conversion_positive_int(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
+    from conversion_trace import positive_int
+
+    return positive_int(value)
 
 
 def conversion_process(executable: Path, rounds: int, mode: str) -> tuple[bytes, int]:

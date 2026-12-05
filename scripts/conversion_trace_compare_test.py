@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Exercise the saved corpus verifier with small trace and archive fixtures."""
 
 from collections import Counter
@@ -71,12 +70,12 @@ def write_part(directory, levels, build, closure, stderr, selection, total, lega
     if legacy:
         del report["trace"]["outcome_digest"]
     else:
-        limits.update(zip(("query_start", "query_stride", "query_limit"), selection))
+        limits.update(zip(("query_start", "query_stride", "query_limit"), selection, strict=True))
         stats = {"kind": trace.COVERAGE_KIND, "queries": total, "recorded": queries, "declarations": 0,
                  "digest": outcome_digest(total), "recorded_digest": outcome_digest(queries),
                  "outcomes": [total, *([0] * (len(trace.ORACLE_OUTCOMES) - 1))],
                  "recorded_outcomes": [queries, *([0] * (len(trace.ORACLE_OUTCOMES) - 1))],
-                 **dict(zip(compare.SELECTION_FIELDS, selection))}
+                 **dict(zip(compare.SELECTION_FIELDS, selection, strict=True))}
         write_json_atomic(directory / trace.COVERAGE_FILE, stats)
         report["population"] = stats
         report["trace"]["declaration_coverage"]["total_invocations"] = 0
@@ -108,7 +107,7 @@ def write_corpus(directory, *, levels=(0, 1), window=None, stride=1, windows_pat
         part = write_part(root / label, selected[index:index + (window or len(selected))],
                           {key: value for key, value in build.items() if key != "replay_sha256"},
                           closure, stderr, selection, len(levels), legacy)
-        parts.append({"directory": label, **dict(zip(compare.SELECTION_FIELDS, selection)), **part})
+        parts.append({"directory": label, **dict(zip(compare.SELECTION_FIELDS, selection, strict=True)), **part})
     recorded = Counter(equal=len(selected))
     totals = {"queries": len(selected), "oracle": trace.counts(recorded, trace.OUTCOMES),
               "candidate": trace.counts(recorded, replay.CANDIDATE_OUTCOMES)}

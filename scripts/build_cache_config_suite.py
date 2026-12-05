@@ -6245,8 +6245,8 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
     def rejected(operation):
         try:
             operation()
-        except ValueError:
-            pass
+        except ValueError as error:
+            return str(error)
         else:
             raise AssertionError("accepted damaged heap-observer evidence")
 
@@ -6326,6 +6326,29 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
             assert failed["rows"][0]["result"] == host.bytes_run_record(
                 failing_run("heap-observer-allocated-freed-pe", [str(failed_work / "native-heap-observer/allocated-freed.exe")],
                             3, capture_bytes=True))
+        emit_step = "heap-observer-deferred-reused-emit"
+        emission_failures = (
+            ("source-rejected", "ok", 1, "", "failed"),
+            ("emit-timeout", "timeout", -9, "", "failed"),
+            ("empty-output", "ok", 0, "", "did not publish the expected path on stdout"),
+            ("wrong-output", "ok", 0, "wrong.exe\n", "did not publish the expected path on stdout"),
+        )
+        for name, status, code, stdout, reason in emission_failures:
+            failed_work, failed_built = prepare(name, before)
+            stderr = "n1-host: check failed source:10:39\n" if name == "source-rejected" else ""
+
+            def failing_emit(label, command, timeout, *, capture_bytes=False):
+                if label == emit_step:
+                    return RunResult(status, code, stdout, stderr, 0, 0, command)
+                return run(label, command, timeout, capture_bytes=capture_bytes)
+
+            error = rejected(lambda: host.run_heap_observer(failed_work, failing_emit, 90, 3,
+                                                            lambda: None, before, failed_built))
+            assert error == f"{emit_step} {reason} (status={status}, exit={code}). See {emit_step}.err."
+            failed = json.loads((failed_work / "native-heap-observer/report.json").read_text())
+            assert failed["status"] == "failed" and failed["error"] == error
+            row = failed["rows"][-1]
+            assert row["emission"]["stderr"] == stderr and "result" not in row
         bad_stream = asdict(RunBytesResult("ok", 73, b"", b"not empty", 0, 0, []))
         bad_stream["stdout_hex"] = bad_stream.pop("stdout").hex()
         bad_stream["stderr_hex"] = bad_stream.pop("stderr").hex()

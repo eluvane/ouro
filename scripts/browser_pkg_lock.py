@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import stat
 
+from repo_support import windows_reserved_name
 
 LOCK_NAME = "Ouro.lock"
 VENDOR_NAME = "_ouro_pkgs"
@@ -38,7 +39,7 @@ def checked_stat(root: Path, name: str) -> os.stat_result:
     try:
         for component in name.split("/"):
             base = component.split(".", 1)[0].strip(" ")
-            if (not component or component.endswith((".", " ")) or PureWindowsPath(base).is_reserved()
+            if (not component or component.endswith((".", " ")) or windows_reserved_name(base)
                     or any(ord(character) < 32 or character in '<>:"\\|?*' for character in component)):
                 raise BrowserPackageLockError(f"locked input {name!r}: invalid path component")
             path = path / component
@@ -122,7 +123,7 @@ def read_locked_packages(data: bytes) -> dict[str, LockedPackage]:
                                                   for field in ("name", "version", "source", "digest")):
             raise BrowserPackageLockError(f"{LOCK_NAME}: expected string name, version, source and digest")
         name, digest = entry["name"], entry["digest"]
-        if not PACKAGE_NAME.fullmatch(name) or PureWindowsPath(name).is_reserved():
+        if not PACKAGE_NAME.fullmatch(name) or windows_reserved_name(name):
             raise BrowserPackageLockError(f"{LOCK_NAME}: invalid package name {name!r}")
         if name.casefold() in names:
             raise BrowserPackageLockError(f"{LOCK_NAME}: duplicate package name {name!r}")

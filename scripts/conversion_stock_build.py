@@ -108,7 +108,7 @@ def compiled_inputs(name, result, sources, expected):
     if [row["label"] for row in rows] != [label for label, _ in sources]:
         raise RuntimeError(f"{name}: compiled sources differ from the stock build plan")
     inputs = {}
-    for row, (_, path) in zip(rows, sources):
+    for row, (_, path) in zip(rows, sources, strict=True):
         key = build.path_key(path)
         stamp = read_json_object(ROOT / row["cmdhash"])
         dependencies = stamp.get("dependencies")

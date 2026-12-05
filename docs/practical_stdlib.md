@@ -182,6 +182,10 @@ returns `ByteValidationInvalidOctet offset`. A list with 16,384 valid
 octets followed by another element returns `ByteValidationInputLimit 16384`,
 regardless of that next element's value. Offsets start at zero.
 
+`byte_position_of_powers powers start` adds `2^power` to `start` for each
+exponent in `powers`. For example, `byte_position_of_powers [2, 0] 3`
+returns `8`.
+
 `std/byte_view.ouro` provides immutable views over a validated list.
 `byte_view_from_list` checks the input once, up to 16,384 octets, and returns
 a `CheckedByteView`. Given `[10, 20, 30]`, a slice at offset 1 with count 2

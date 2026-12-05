@@ -2442,11 +2442,12 @@ def dependency_workflow_contract_failures(content: str) -> list[str]:
 
 def pr_kernel_result_failures(content: str) -> list[str]:
     kernel_id = "native-kernel-regressions"
+    cancellation_id = "report-portable-cancellation"
     job = workflow_job(content, kernel_id)
     jobs = set(re.findall(r"^  ([a-z0-9-]+):$", content.partition("\njobs:\n")[2], re.MULTILINE))
     failures = []
     if (workflow_field(job, "name", 4) != "Kernel" or workflow_field(job, "if", 4) != "${{ always() }}"
-            or workflow_needs(job) != jobs - {kernel_id} or workflow_needs(job) != PR_WORKFLOW_JOBS):
+            or workflow_needs(job) != jobs - {kernel_id, cancellation_id} or workflow_needs(job) != PR_WORKFLOW_JOBS):
         failures.append("Kernel must always inspect every CI branch on the tested checkout")
     portable = workflow_job(content, "portable-kernel-smoke")
     platform = "${{ needs.paths.outputs.portable_runner }}"
@@ -2457,12 +2458,23 @@ def pr_kernel_result_failures(content: str) -> list[str]:
             or workflow_field(workflow_step(portable, "Upload reports"), "name", 10) != "portable-" + platform
             or workflow_field(hardening, "if", 8) or workflow_field(hardening, "run", 8) != "python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler"):
         failures.append("Portable must run kernel hardening on Intel macOS for pushes and Apple Silicon for other events")
+    cancellation = workflow_job(content, cancellation_id)
+    report = workflow_step(cancellation, "Report cancelled Portable")
+    cancellation_condition = ("${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+                              " && needs.portable-kernel-smoke.result == 'cancelled' }}")
+    if (workflow_needs(cancellation) != {"portable-kernel-smoke"}
+            or workflow_field(cancellation, "if", 4) != cancellation_condition
+            or workflow_field(cancellation, "permissions", 4) != "contents: none"
+            or workflow_field(report, "if", 8)
+            or workflow_field(report, "run", 8).splitlines()[-1:] != ["exit 1"]):
+        failures.append("CI must report cancelled Portable validation on main without waiting for Kernel")
     windows = workflow_job(content, "windows-validation")
     smoke = workflow_step(windows, "Run Windows ABI and runtime checks")
     build = workflow_step(windows, "Build and verify Windows compiler")
     if (workflow_needs(windows) != {"paths"} or workflow_field(windows, "runs-on", 4) != "windows-latest"
             or workflow_field(windows, "if", 4) != "${{ needs.paths.outputs.windows == 'true' }}"
-            or workflow_field(build, "if", 8) or workflow_field(build, "run", 8) != "python scripts/ouro_build.py build --verbosity quiet"
+            or workflow_field(build, "if", 8) or workflow_field(build, "run", 8)
+            != "python scripts/ouro_build.py build --verbosity quiet --bootstrap-report _build/bootstrap/build-timing.json"
             or workflow_field(smoke, "if", 8) or workflow_field(smoke, "run", 8) != "sh scripts/windows_targeted.sh"):
         failures.append("Windows must validate its current native compiler, ABI and runtime on the selected route")
     checked = workflow_step(job, "Require every selected validation job")
@@ -2827,6 +2839,11 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("paths", "github.event_name == 'push' && 'macos-26-intel'", "github.event_name == 'pull_request' && 'macos-26-intel'"),
         ("portable-kernel-smoke", "runs-on: ${{ needs.paths.outputs.portable_runner }}", "runs-on: ubuntu-latest"),
         ("portable-kernel-smoke", "      - name: Run portable kernel hardening\n", "      - name: Run portable kernel hardening\n        if: false\n"),
+        ("report-portable-cancellation", "needs: portable-kernel-smoke",
+         "needs: [ portable-kernel-smoke, native-kernel-regressions ]"),
+        ("report-portable-cancellation", "needs.portable-kernel-smoke.result == 'cancelled'",
+         "needs.portable-kernel-smoke.result == 'success'"),
+        ("report-portable-cancellation", "exit 1", "exit 0"),
         ("windows-validation", "run: sh scripts/windows_targeted.sh", "run: echo true"),
         ("native-kernel-regressions", "if: ${{ always() }}", "if: ${{ success() }}"),
         ("native-kernel-regressions", "toJSON(needs)", "toJSON(needs.paths)"),

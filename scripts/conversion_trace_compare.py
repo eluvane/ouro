@@ -186,7 +186,7 @@ def verify_part(directory: Path, case, build: dict, selection: tuple[int, int, i
     limits = report["limits"]
     require(limits["require_queries"] is True, f"capture did not require queries ({directory})")
     if not legacy:
-        match(limits, dict(zip(("query_start", "query_stride", "query_limit"), selection)),
+        match(limits, dict(zip(("query_start", "query_stride", "query_limit"), selection, strict=True)),
               f"capture limits differ from the part selection ({directory})")
     closure = report["source_closure"]
     checked_closure(case.root, closure)
@@ -245,7 +245,7 @@ def verify_root(directory: Path, row: dict, build: dict, strategy: dict, legacy:
     for index, plan in enumerate(plans):
         selection = (index * window + 1, 1, window) if window else (1, stride, 0)
         location = f"window-{index + 1:03d}" if window else "."
-        selection_record = {"directory": location, **dict(zip(SELECTION_FIELDS, selection))}
+        selection_record = {"directory": location, **dict(zip(SELECTION_FIELDS, selection, strict=True))}
         if not legacy:
             match(plan, selection_record, f"invalid part position or selection ({case.root}, {location})")
         part_dir = local_path(root_dir, location) if window else root_dir

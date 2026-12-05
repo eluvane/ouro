@@ -142,15 +142,15 @@ def outcome_matrix() -> list[list[int]]:
 
 def outcome_coverage(matrix: list[list[int]]) -> tuple[dict, tuple[int, ...]]:
     oracle = tuple(map(sum, matrix))
-    candidate = tuple(map(sum, zip(*matrix)))
+    candidate = tuple(map(sum, zip(*matrix, strict=True)))
     return {
         "queries": sum(candidate),
-        "oracle": dict(zip(ORACLE_OUTCOMES, oracle)),
-        "candidate": dict(zip(CANDIDATE_OUTCOMES, candidate)),
+        "oracle": dict(zip(ORACLE_OUTCOMES, oracle, strict=True)),
+        "candidate": dict(zip(CANDIDATE_OUTCOMES, candidate, strict=True)),
         "oracle_decisions": oracle[0] + oracle[1],
         "candidate_decisions": candidate[0] + candidate[1],
-        "by_oracle": {outcome: dict(zip(CANDIDATE_OUTCOMES, row))
-                      for outcome, row in zip(ORACLE_OUTCOMES, matrix)},
+        "by_oracle": {outcome: dict(zip(CANDIDATE_OUTCOMES, row, strict=True))
+                      for outcome, row in zip(ORACLE_OUTCOMES, matrix, strict=True)},
     }, candidate
 
 
@@ -181,7 +181,7 @@ def verification(output: str, trace: ReplayInput) -> tuple[dict, tuple[int, ...]
     coverage, counts = outcome_coverage(matrix)
     check_footer(output, position, "verify", trace, counts)
     coverage["by_node_identity"] = {
-        name: outcome_coverage(group)[0] for name, group in zip(NODE_IDENTITIES, by_identity)
+        name: outcome_coverage(group)[0] for name, group in zip(NODE_IDENTITIES, by_identity, strict=True)
     }
     coverage["by_constructor_pair"] = [
         {"left": CORE[left][0], "right": CORE[right][0], "same_node": bool(same_node),

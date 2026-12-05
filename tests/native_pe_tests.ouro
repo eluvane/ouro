@@ -87,12 +87,47 @@ def pe_test_unwind_vector (name : String) (frame : PeFrame) (prolog : List Nat) 
 def pe_test_large_bytes : List Nat :=
     concat_map(Nat, Nat, fun (_ : Nat) => pe_zeros (mul 4 256), pe_zeros 64);
 
-private inductive PePrefixHeadEqual (value : Nat) : Nat -> Type :=
-  | PePrefixHeadRefl : PePrefixHeadEqual value value;
+private inductive PePrefixEqual (A : Type) (value : A) : A -> Type :=
+  | PePrefixRefl : PePrefixEqual A value value;
 
-private def pe_test_prefix_head_reduces (suffix : List Nat) : PePrefixHeadEqual
+private def pe_test_prefix_head_reduces (suffix : List Nat) : PePrefixEqual Nat
     (head Nat Z (fst (List Nat) (List Nat) (pe_patch_prefix 2 (Cons Nat 7 suffix)))) 7 :=
-    PePrefixHeadRefl 7;
+    PePrefixRefl Nat 7;
+
+private def pe_test_prefix_step_head_reduces (suffix : List Nat) : PePrefixEqual Nat
+    (head Nat Z (fst (List Nat) (List Nat) (pe_patch_prefix_step (Cons Nat 7 suffix)))) 7 :=
+    PePrefixRefl Nat 7;
+
+private def pe_test_prefix_zero_keeps_source (bytes : List Nat) : PePrefixEqual (List Nat)
+    (snd (List Nat) (List Nat) (pe_patch_prefix 0 bytes)) bytes :=
+    PePrefixRefl (List Nat) bytes;
+
+private def pe_test_prefix_one_keeps_tail (suffix : List Nat) : PePrefixEqual (List Nat)
+    (snd (List Nat) (List Nat) (pe_patch_prefix 1 (Cons Nat 7 suffix))) suffix :=
+    PePrefixRefl (List Nat) suffix;
+
+private def pe_test_prefix_result (name : String) (split : Pair (List Nat) (List Nat))
+    (expected_prefix : List Nat) (expected_suffix : List Nat) : Test :=
+    let (MkPair prefix suffix) := split in
+    assert_true name (andb (pe_bytes_equal prefix expected_prefix) (pe_bytes_equal suffix expected_suffix));
+
+private def pe_test_prefix_checks : List Test :=
+    let chunk : Nat := mul 4 native_byte_base in
+    let padding : List Nat := pe_zeros (sub chunk 1) in
+    let bytes : List Nat := append Nat padding [7, 11, 13] in
+    [ pe_test_prefix_result "PE zero prefix preserves the complete source" (pe_patch_prefix 0 [7, 11]) [] [7, 11]
+    , pe_test_prefix_result "PE prefix accepts an empty source" (pe_patch_prefix (S chunk) []) [] []
+    , pe_test_prefix_result "PE prefix stops before the chunk boundary"
+        (pe_patch_prefix (sub chunk 1) bytes) padding [7, 11, 13]
+    , pe_test_prefix_result "PE prefix stops on the chunk boundary"
+        (pe_patch_prefix chunk bytes) (append Nat padding [7]) [11, 13]
+    , pe_test_prefix_result "PE prefix step leaves bytes after one chunk"
+        (pe_patch_prefix_step bytes) (append Nat padding [7]) [11, 13]
+    , pe_test_prefix_result "PE prefix continues after the first chunk"
+        (pe_patch_prefix (S chunk) bytes) (append Nat padding [7, 11]) [13]
+    , pe_test_prefix_result "PE prefix exhausts a source shorter than the count"
+        (pe_patch_prefix (add chunk 3) bytes) bytes []
+    ];
 
 def pe_test_cursor_checks : List Test :=
     let symbols : List PeSymbol := [PeNamedSymbol 1 PeText 0] in
@@ -771,7 +806,7 @@ def pe_test_run : IO Unit :=
       | Right image =>
         let (PeImageFile bytes addresses) := image in
         test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks pe_test_input_phase_checks), pe_test_header_checks bytes))
-          (append Test pe_test_cursor_checks (append Test pe_test_function_cursor_checks (Cons Test pe_test_function_cursor_scale (append Test pe_test_table_checks (append Test pe_test_import_checks
+          (append Test (append Test pe_test_prefix_checks pe_test_cursor_checks) (append Test pe_test_function_cursor_checks (Cons Test pe_test_function_cursor_scale (append Test pe_test_table_checks (append Test pe_test_import_checks
             (Cons Test (assert_true("returned function-address map", pe_test_address_map addresses))
               (map PeTestRejection Test pe_test_rejection (pe_test_program_rejections program)))))))))
       end

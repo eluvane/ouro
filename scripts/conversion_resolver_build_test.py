@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 
 from contextlib import redirect_stderr
 from io import StringIO

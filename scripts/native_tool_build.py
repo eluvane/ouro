@@ -24,7 +24,7 @@ import frontend_regen as frontend
 import ouro_build as build
 import pack_frontend as packer
 from local_scheduler import JOBS_ENV, MEMORY_ENV, available_memory_mib, bounded_jobs, positive_integer
-from pack_frontend import _static_symbol_matches
+from pack_frontend import static_symbol_matches
 from repo_support import (
     configure_native_stack, decode_source_text, hash_json, read_json_object_or_none,
     sha256_bytes, sha256_file, write_json_atomic,
@@ -362,20 +362,20 @@ def verify_installed_getter(text: str, export_name: str, getter: str, replacemen
     starts = view["static_index"].starts
     # The static index covers C identifiers. Retain full regex matching for
     # non-ASCII IDs accepted by the existing digit patterns.
-    definitions = _static_symbol_matches(text,
+    definitions = static_symbol_matches(text,
         rf"\bstatic\s+ouro_v\s*\*\s*{re.escape(getter)}(?:_d[0-9]+)?\s*\([^;{{]*\)\s*\{{", starts, symbol)
     cache = "ouro_c" + getter[len("ouro_g"):]
     cache_symbol = cache if symbol is not None else None
-    caches = _static_symbol_matches(text,
+    caches = static_symbol_matches(text,
         rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", starts, cache_symbol)
     if (len(definitions) != 1 or len(caches) != 1
-            or len(_static_symbol_matches(text, re.escape(f"static ouro_v *{cache};"), starts, cache_symbol)) != 1
-            or len(_static_symbol_matches(text, re.escape(replacement), starts, symbol)) != 1
+            or len(static_symbol_matches(text, re.escape(f"static ouro_v *{cache};"), starts, cache_symbol)) != 1
+            or len(static_symbol_matches(text, re.escape(replacement), starts, symbol)) != 1
             or text.count(declaration, 0, view["preamble_end"]) != 1):
         raise RuntimeError(f"missing, malformed or duplicate installed {export_name} getter")
 
 
-def _named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
+def named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
     gid = getter[len("ouro_g"):]
     head = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
             f"if(ouro_c{gid}==0){{ouro_static_begin();ouro_c{gid}=")
@@ -405,7 +405,7 @@ def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: b
         if value_match is None:
             raise RuntimeError(f"generated C has no {export_name} export value")
         getter = value_match.group(1)
-    raw, replacement, decl = _named_getter_parts(getter, wrapper)
+    raw, replacement, decl = named_getter_parts(getter, wrapper)
     if installed:
         verify_installed_getter(text, export_name, getter, replacement, decl, _view=_view,
                                 scoped=scoped_getter is not None)
@@ -432,7 +432,7 @@ def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
         if not getters:
             raise RuntimeError(f"generated C has no {name} export value")
         getter = getters[0]
-        raw, replacement, decl = _named_getter_parts(getter, wrapper)
+        raw, replacement, decl = named_getter_parts(getter, wrapper)
         # Aliased exports consume successive raw bodies in hook order.
         previous = last_end.get(getter, 0)
         if getter.isascii():
