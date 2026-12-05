@@ -2199,15 +2199,18 @@ subprocess.run({probe!r}, check=True, timeout=5)
 
     @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
     def test_windows_cpu_subset_fails_before_launch_when_job_readback_differs(self):
+        import ctypes
+
         from ourosmith import windows_job
 
-        def incorrect_committed_memory(handle):
-            effective = real_limits(handle)
-            effective.job_memory = 0
-            return effective
+        set_information = windows_job.set_information
 
-        real_limits = windows_job._job_limits
-        with (patch.object(windows_job, "_job_limits", side_effect=incorrect_committed_memory),
+        def apply_smaller_limit(handle, kind, data, size):
+            if kind == windows_job.JOB_EXTENDED_LIMITS:
+                ctypes.cast(data, ctypes.POINTER(windows_job.ExtendedLimits)).contents.job_memory -= windows_job.MIB
+            return set_information(handle, kind, data, size)
+
+        with (patch.object(windows_job, "set_information", side_effect=apply_smaller_limit),
               patch("ourosmith.limits.subprocess.Popen") as launch):
             result = run_limited([sys.executable], timeout_s=1, memory_mb=64,
                                  windows_cpu_masks=windows_job.cpu_affinity_masks()[:1])
