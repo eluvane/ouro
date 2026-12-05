@@ -432,9 +432,12 @@ def erasure_choice_runtime_call (callee : Nat) (term : CoreTerm) : Bool :=
     else False;
 
 private def erasure_choice_checked_call (original : CoreTerm) (prepared : CoreTerm) : Bool :=
-    match erasure_choice_call_body original, erasure_choice_call_body prepared with
-    | Just logical, Just emitted => eqTerm erasure_case_fuel logical emitted
-    | _, _ => False
+    match erasure_choice_call_body original with
+    | Nothing => False
+    | Just logical => match erasure_choice_call_body prepared with
+      | Nothing => False
+      | Just emitted => eqTerm erasure_case_fuel logical emitted
+      end
     end;
 
 private def erasure_choice_source : List String :=
@@ -487,14 +490,17 @@ def erasure_choice_selects_checked_route : Bool :=
       let selected : Nat := erasure_telescope_get program "selected" in
       let later : Nat := erasure_telescope_get program "later" in
       let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
-      match lookup Nat CoreTerm eqNat selected (checked_program_cores program),
-        check_environment_const selected environment,
-        erasure_choice_c_body erasure_case_fuel program selected with
-      | Just original, Just accepted, Just emitted =>
-          andb (eqTerm erasure_case_fuel original accepted)
-            (andb (erasure_choice_runtime_call later emitted)
-              (notb (erasure_choice_checked_call original emitted)))
-      | _, _, _ => False
+      match lookup Nat CoreTerm eqNat selected (checked_program_cores program) with
+      | Nothing => False
+      | Just original => match check_environment_const selected environment with
+        | Nothing => False
+        | Just accepted => match erasure_choice_c_body erasure_case_fuel program selected with
+          | Nothing => False
+          | Just emitted => andb (eqTerm erasure_case_fuel original accepted)
+              (andb (erasure_choice_runtime_call later emitted)
+                (notb (erasure_choice_checked_call original emitted)))
+          end
+        end
       end
     end;
 
@@ -507,10 +513,12 @@ def erasure_choice_preserves_unlicensed_calls : Bool :=
         | CErr _ => False
         | COk bodies => all String (fun (name : String) =>
             let id : Nat := erasure_telescope_get program name in
-            match lookup Nat CoreTerm eqNat id (checked_program_cores program),
-              lookup Nat CoreTerm eqNat id bodies with
-            | Just original, Just prepared => erasure_choice_checked_call original prepared
-            | _, _ => False
+            match lookup Nat CoreTerm eqNat id (checked_program_cores program) with
+            | Nothing => False
+            | Just original => match lookup Nat CoreTerm eqNat id bodies with
+              | Nothing => False
+              | Just prepared => erasure_choice_checked_call original prepared
+              end
             end)
           ["choose_second", "changed_argument", "mismatched_proof", "different_chooser", "assumed_proof", "unregistered_pair"]
         end

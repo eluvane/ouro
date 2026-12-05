@@ -539,37 +539,52 @@ private def managed_split_source : String :=
 private def managed_split_unit (source : Pair String String) : Pair (List Nat) (List Nat) :=
     let (MkPair path bytes) := source in compiler_test_unit path bytes;
 
+private def managed_split_worker (logical : CoreTerm) (chooser : CoreTerm) (arguments : List CoreTerm) : Maybe Nat :=
+    let missing : Maybe Nat := Nothing Nat in
+    if let Cons first rest := arguments then
+      if let Cons second tail := (rest : List CoreTerm) then
+        if let Cons proof _ := (tail : List CoreTerm) then
+          if let CConst reference := (first : CoreTerm) then
+            if let CConst implementation := (second : CoreTerm) then
+              if let CConst _ := (proof : CoreTerm) then
+                if andb (notb (eqNat reference implementation))
+                    (eqTerm managed_split_fuel logical
+                      (mk_app chooser [first, second, proof, CRel 2, CRel 1, CRel 0])) then
+                  Just Nat implementation
+                else missing
+              else missing
+            else missing
+          else missing
+        else missing
+      else missing
+    else missing;
+
+private def managed_split_emission_agrees (id : Nat) (implementation : Nat)
+    (original : CoreTerm) (accepted : CoreTerm) (portable : CoreTerm) (managed : CoreTerm) : Bool :=
+    all Bool (fun (valid : Bool) => valid)
+      [ erasure_choice_runtime_call implementation portable
+      , erasure_choice_runtime_call implementation managed
+      , match lower_bodies_equal managed_split_fuel [MkPair Nat CoreTerm id original]
+          [MkPair Nat CoreTerm id accepted] with
+        | Left _ => False | Right _ => True end
+      , match lower_bodies_equal managed_split_fuel [MkPair Nat CoreTerm id original]
+          [MkPair Nat CoreTerm id managed] with
+        | Left error => if let LowerBodyMismatch bad := (error : NativeLowerError)
+            then eqNat bad id else False
+        | Right _ => False end
+      ];
+
 private def managed_split_replacement (checked : CheckedProgram) (id : Nat) (original : CoreTerm)
-    (logical : CoreTerm) (chooser : CoreTerm) (arguments : List CoreTerm) : Bool :=
-    match arguments with
-    | Cons first (Cons second (Cons proof _)) =>
-      if let CConst reference := (first : CoreTerm) then
-        if let CConst implementation := (second : CoreTerm) then
-          let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries checked) in
-          match check_environment_const id environment, erasure_choice_c_body managed_split_fuel checked id,
-            managed_global_body (nat_test_compiler checked) managed_split_fuel id with
-          | Just accepted, Just portable, Right managed =>
-              all Bool (fun (valid : Bool) => valid)
-                [ notb (eqNat reference implementation)
-                , eqTerm managed_split_fuel logical
-                    (mk_app chooser [first, second, proof, CRel 2, CRel 1, CRel 0])
-                , erasure_choice_runtime_call implementation portable
-                , erasure_choice_runtime_call implementation managed
-                , match lower_bodies_equal managed_split_fuel [MkPair Nat CoreTerm id original]
-                    [MkPair Nat CoreTerm id accepted] with
-                  | Left _ => False | Right _ => True end
-                , match lower_bodies_equal managed_split_fuel [MkPair Nat CoreTerm id original]
-                    [MkPair Nat CoreTerm id managed] with
-                  | Left error => if let LowerBodyMismatch bad := (error : NativeLowerError)
-                      then eqNat bad id else False
-                  | Right _ => False end
-                ]
-          | _, _, _ => False
-          end
-        else False
+    (implementation : Nat) : Bool :=
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries checked) in
+    if let Just accepted := (check_environment_const id environment : Maybe CoreTerm) then
+      if let Just portable := (erasure_choice_c_body managed_split_fuel checked id : Maybe CoreTerm) then
+        match managed_global_body (nat_test_compiler checked) managed_split_fuel id with
+        | Left _ => False
+        | Right managed => managed_split_emission_agrees id implementation original accepted portable managed
+        end
       else False
-    | _ => False
-    end;
+    else False;
 
 private def managed_split_emits (program : CheckedProgram) : Bool :=
     match lower_recheck_program managed_split_fuel program with
@@ -582,8 +597,13 @@ private def managed_split_emits (program : CheckedProgram) : Bool :=
           | Nothing => False
           | Just logical => match app_spine_checked 12 logical with
             | Normalized spine => match spine with | MkSpine chooser arguments =>
-                managed_split_replacement checked id original logical chooser arguments end
-            | _ => False
+                match managed_split_worker logical chooser arguments with
+                | Nothing => False
+                | Just implementation => managed_split_replacement checked id original implementation
+                end
+              end
+            | NormalizeExhausted => False
+            | NormalizeMalformed _ => False
             end
           end
         end
