@@ -118,7 +118,17 @@ def _n1_codegen_timing_pattern():
                   for phase in stages)
         for i in range(1, 25)
     )
-    return start + steps + timing("codegen-end")
+    pe_scans = (
+        f"pe-function-scan-{phase} pe_ordinal={ordinal}"
+        for ordinal in (1, 2, 4, 8, 16, 32, 64)
+        for phase in ("start", "end")
+    )
+    tail = ("codegen-final-prepare-start", "codegen-final-state-ready",
+            "codegen-final-prepare-return", "codegen-final-retain-end",
+            "pe-plan-fixups-start", "pe-plan-fixups-return", "pe-plan-fixups-end",
+            "pe-apply-patches-start", "pe-apply-patches-return", "pe-apply-patches-end",
+            *pe_scans, "codegen-checked-return", "codegen-keep-reset-start", "codegen-end")
+    return start + steps + "".join(timing(phase) for phase in tail)
 
 
 def probe_cases():

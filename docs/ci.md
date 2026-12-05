@@ -999,16 +999,20 @@ During compiler emission, `compiler-compiled-ok` marks source acceptance,
 preparation, and `compiler-emit-cores` precedes C output. Each elapsed time
 runs from compiler start until the supervisor observes that diagnostic in
 stderr. Diagnostics observed together can have the same timestamp.
-The build worker streams each `CC` announcement before invoking the C compiler.
-Completed builds record per-object results in `build.json`.
+Each C worker writes a complete `CC` line before invoking the compiler.
+Completed builds record per-object results in `build.json`. A bounded Windows
+process reports all 32 bits of the child exit code, including Windows exception codes.
 The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option records
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
 lowering, MIR, GC, codegen, and publication boundaries. For the first 24 functions,
 codegen also records the function ID, block and local counts, and elapsed time
 through body encoding and assembly. For managed functions the trace includes
 root collection, liveness rounds 1, 2, 4 and subsequent powers of two, and
-the total round count before the host retains the result. The bounded-process
-API build enables these measurements to locate native-compilation timeouts.
+the total round count before the host retains the result. Final markers cover
+the last prepare step, PE fixup planning and patch application, and retention
+of their results. The PE function scan records its first call and subsequent
+powers of two. The trace also marks the return from checked code generation and
+the final image copy. The bounded-process API build enables these measurements.
 The process API check requires
 ordered prepare start, return and end markers. When the trace includes nested
 events, it checks the environment pair and every symbol lookup pair.

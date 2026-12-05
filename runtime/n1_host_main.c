@@ -364,8 +364,10 @@ static ouro_v *emit_mir(ouro_v *mir, ouro_v *worker)
 	n1_timing("codegen-start");
 	fprintf(stderr, "n1-host: codegen live=%llu\n", ouro_heap_live_bytes());
 	r = ouro_apply(find_export("codegen_checked"), mir);
+	n1_timing("codegen-checked-return");
 	if (r == 0 || r->tag != 1 || r->n < 1)
 		die_codegen("codegen", r);
+	n1_timing("codegen-keep-reset-start");
 	r = keep_reset(OURO_F(r, 0));
 	n1_timing("codegen-end");
 	return r;
