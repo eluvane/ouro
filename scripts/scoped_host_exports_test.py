@@ -1064,7 +1064,11 @@ class ScopedHostExports(unittest.TestCase):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
         self.assertEqual(len(aliases), 196)
         self.assertEqual(len(set(aliases)), 196)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 62)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 63)
+        plan = "checked_program_c_emission_plan_indexed"
+        self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+                          if alias == plan], [("_pl", plan, ("compiler/checked_program_output.ouro",))])
+        self.assertNotIn(plan, aliases)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
         self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
                          "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
