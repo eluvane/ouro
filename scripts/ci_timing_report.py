@@ -227,7 +227,8 @@ def start_intervals(jobs, origin, inventory, commit_time=None):
     for job in jobs:
         job["time_to_start_s"] = seconds_between(origin, timestamp(job, "started_at"))
     starts = [job["time_to_start_s"] for job in jobs
-              if job["conclusion"] != "skipped" and not cancelled_before_assignment(job)]
+              if job["conclusion"] != "skipped" and job.get("status") != "queued"
+              and not cancelled_before_assignment(job)]
     first_start = min(starts) if inventory and starts and None not in starts else None
     kernel = [job for job in jobs if job["name"] == "Kernel"]
     required_check = None

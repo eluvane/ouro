@@ -164,6 +164,33 @@ class TimingReportTest(unittest.TestCase):
         self.assertIsNone(incomplete["conclusion"])
         self.assertIsNone(incomplete["jobs"][0]["wait_s"])
 
+    def test_queued_placeholders_do_not_hide_the_first_runner_start(self):
+        created = "2026-12-05T05:58:52Z"
+        run = {**self.run, "created_at": created, "run_started_at": created, "updated_at": "2026-12-05T06:11:24Z",
+               "status": "in_progress", "conclusion": None}
+        queued = {**self.identity, "id": 145569368359, "name": "Queued compiler", "status": "queued", "conclusion": None,
+                  "created_at": created, "started_at": created, "completed_at": None, "steps": [],
+                  "runner_id": 0, "runner_name": "", "runner_group_id": 0}
+        assigned = {**queued, "id": 145569368373, "name": "Assigned compiler", "status": "in_progress",
+                    "started_at": "2026-12-05T06:11:21Z", "runner_id": 1000024051,
+                    "runner_name": "runner", "runner_group_id": 1}
+        other_queued = {**queued, "id": 145569368394, "name": "Other queued compiler"}
+        result = timing.github_timing(run, {"total_count": 3, "jobs": [queued, assigned, other_queued]})
+        first, active, last = result["jobs"]
+        for job in (first, last):
+            for field in ("started_at", "time_to_start_s", "wait_s", "elapsed_s"):
+                self.assertIsNone(job[field])
+        self.assertEqual((active["wait_s"], active["time_to_start_s"], result["time_to_first_start_s"]), (749, 749, 749))
+        self.assertIsNone(result["wall_s"])
+        self.assertIsNone(result["runner_minutes"])
+        queued_only = timing.github_timing(run, {"total_count": 2, "jobs": [queued, other_queued]})
+        self.assertIsNone(queued_only["time_to_first_start_s"])
+
+        missing = {**self.rows[2], "created_at": created, "status": "in_progress",
+                   "conclusion": None, "started_at": None, "completed_at": None}
+        incomplete = timing.github_timing(run, {"total_count": 2, "jobs": [assigned, missing]})
+        self.assertIsNone(incomplete["time_to_first_start_s"])
+
     def test_cancelled_before_assignment_counts_wait_until_completion(self):
         stopped = {**self.rows[1], "conclusion": "cancelled", "completed_at": at(43),
                    "runner_id": 0, "runner_name": "", "runner_group_id": 0, "steps": []}
