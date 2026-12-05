@@ -144,6 +144,7 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("mir_global_ids", "mir_global_ids", ("compiler/native/mir.ouro",)),
     ("mir_live_facts", "mir_live_facts", ("compiler/native/mir_live.ouro",)),
     ("mir_live_roots", "mir_live_roots", ("compiler/native/mir_live.ouro",)),
+    ("mir_live_sparse_round", "mir_live_sparse_round", ("compiler/native/mir_live.ouro",)),
     ("mir_live_summary_step", "mir_live_summary_step", ("compiler/native/mir_live.ouro",)),
     ("mir_managed_descriptors", "mir_managed_descriptors", ("compiler/native/mir_managed.ouro",)),
     ("mir_predecessor_declared", "mir_predecessor_declared", ("compiler/native/mir_flow.ouro",)),

@@ -4267,10 +4267,23 @@ def test_native_tool_hooks(tmp: Path, _lookup_capability) -> None:
     instruction_types = hook(source(["mir_check_instruction_with"]), ["compiler/native/mir_types.ouro"])
     assert "ouro_wrap_mir_check_instruction(ouro_clos(" in instruction_types
     assert "ouro_wrap_mir_check_function" not in instruction_types
-    liveness = hook(source(["mir_live_facts", "mir_live_summary_step"]),
-                    ["compiler/native/mir_live.ouro"])
-    assert "ouro_wrap_mir_live_summary_step(ouro_clos(" in liveness
+    liveness_owner = ["compiler/native/mir_live.ouro"]
+    liveness = hook(source(["mir_live_facts", "mir_live_summary_step", "mir_live_sparse_round"]), liveness_owner)
+    wrapper = "ouro_wrap_mir_live_summary_step"
+    assert liveness.count(f"ouro_v *{wrapper}(ouro_v *raw);") == 1
     assert "ouro_wrap_mir_live_facts(ouro_clos(" in liveness
+    native.hook_compile_checked_units(generated, liveness_owner, installed=True)
+    for name, getter in (("mir_live_summary_step", 11), ("mir_live_sparse_round", 12)):
+        closure = f"ouro_clos(ouro_f{getter}_,env)"
+        wrapped = f"{wrapper}({closure})"
+        assert liveness.count(f"ouro_c{getter}={wrapped};") == 1, name
+        try:
+            native.hook_compile_checked_units(generated, liveness_owner, installed=True,
+                                              source_text=liveness.replace(wrapped, closure, 1))
+        except RuntimeError as error:
+            assert str(error) == f"missing, malformed or duplicate installed {name} getter"
+        else:
+            raise AssertionError(f"unwrapped installed {name} getter accepted")
 
     module_checker = hook(source(["check_module"]), ["compiler/file_elab.ouro"])
     assert "ouro_wrap_check_module(ouro_clos(" in module_checker

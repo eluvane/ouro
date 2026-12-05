@@ -1069,8 +1069,8 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 197)
-        self.assertEqual(len(set(aliases)), 197)
+        self.assertEqual(len(aliases), 198)
+        self.assertEqual(len(set(aliases)), 198)
         self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 63)
         plan = "checked_program_c_emission_plan_indexed"
         self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
@@ -1415,6 +1415,22 @@ class FlatIntegration(unittest.TestCase):
             if name in FLAT_NAMES:
                 gid = 31 + FLAT_NAMES.index(name) * 97
                 self.assertEqual(result.count(f"ouro_c{gid}={wrapper}(ouro_clos("), 1)
+
+    def test_installed_liveness_aliases_reject_swapped_getters(self):
+        result, _, error = self.emit_control()
+        self.assertIsNone(error)
+        installed = result.decode()
+        units = list(FLAT_UNITS)
+        closure = fixture_scope_closure(FLAT_UNITS, FLAT_SOURCES)
+        summary = FLAT_NAMES.index("mir_live_summary_step")
+        sparse = FLAT_NAMES.index("mir_live_sparse_round")
+        with patch.object(native.frontend, "collect_units_many", side_effect=closure):
+            self.assertEqual(native.hook_emission_scopes(installed, units, installed=True), installed)
+            for index, wrong in ((summary, sparse), (sparse, summary)):
+                row = f"case {len(FLAT_ROWS) + index}:return "
+                tampered = installed.replace(f"{row}ouro_g{31 + index * 97}();", f"{row}ouro_g{31 + wrong * 97}();")
+                with self.assertRaisesRegex(RuntimeError, "^conflicting installed alias getter$"):
+                    native.hook_emission_scopes(tampered, units, installed=True)
 
     def test_private_missing_wrong_ordinal_and_closure_never_publish(self):
         private = {**FLAT_SOURCES, FLAT_OWNER: FLAT_SOURCES[FLAT_OWNER].replace("def mir_live_facts",

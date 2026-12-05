@@ -160,6 +160,7 @@ HOST_HOOKS = (
     ("codegen_assemble", "ouro_wrap_codegen_assemble", ("compiler/native/codegen_assembly.ouro",)),
     ("mir_live_facts", "ouro_wrap_mir_live_facts", ("compiler/native/mir_live.ouro",)),
     ("mir_live_summary_step", "ouro_wrap_mir_live_summary_step", ("compiler/native/mir_live.ouro",)),
+    ("mir_live_sparse_round", "ouro_wrap_mir_live_summary_step", ("compiler/native/mir_live.ouro",)),
     ("codegen_parts", "ouro_wrap_codegen_parts", ("compiler/native/codegen_model.ouro",)),
     ("codegen_live_instructions", "ouro_wrap_codegen_live_instructions", ("compiler/native/codegen_ops.ouro",)),
     ("codegen_clear_dead_roots", "ouro_wrap_codegen_clear_dead_roots", ("compiler/native/codegen_roots.ouro",)),

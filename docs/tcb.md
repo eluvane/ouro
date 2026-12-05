@@ -551,11 +551,11 @@ C wraps around `mir_gc_infer`, `mir_gc_annotate`, `mir_gc_check`,
 `codegen_instruction`, `codegen_block`, and `codegen_body` substitute
 equivalent host walks for the same Ouro functions so a compiler-sized
 image can finish on the C-hosted producer. Liveness facts are computed by the
-canonical Ouro solver in a nested allocation context; its complete facts or
-typed error are retained before temporary storage is released. Each
-Jacobi round similarly retains its complete typed result before releasing
-round-local storage; frozen input facts, summary order, convergence and fuel
-remain in the canonical solver. Accelerated
+canonical Ouro solver in a nested allocation context. The host retains its
+complete facts or typed error before releasing temporary storage. The same
+two-argument lifetime wrapper retains the result of each Jacobi round. Ouro
+resolves edges, schedules predecessors, reads frozen input facts and checks
+convergence and fuel. Accelerated
 function emission runs that same liveness check first for managed-root
 functions, preserving unknown-edge and convergence-budget failures.
 The wraps around `codegen_live_instructions` and `codegen_clear_dead_roots`

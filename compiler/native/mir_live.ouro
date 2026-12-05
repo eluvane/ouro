@@ -14,19 +14,30 @@ def mir_live_roots (function : MirFunction) : List Nat :=
         match mir_type_equal typ MirManagedPtr with | True => ([id] : List Nat) | False => ([] : List Nat) end end)
         (append MirLocal args locals) end;
 
-def mir_live_reads (roots : List Nat) (values : List MirValue) : List Nat :=
+private def mir_live_reads_with (is_root : Nat -> Bool) (values : List MirValue) : List Nat :=
     foldr MirValue (List Nat) (fun (value : MirValue) (live : List Nat) => match value with
-      | MirBits _ _ => live | MirUse id => match mir_has id roots with
+      | MirBits _ _ => live | MirUse id => match is_root id with
         | True => mir_add id live | False => live end end) ([] : List Nat) values;
 
-def mir_live_instruction (roots : List Nat) (after : List Nat) (instruction : MirInstruction) : List Nat :=
+def mir_live_reads (roots : List Nat) (values : List MirValue) : List Nat :=
+    mir_live_reads_with (fun (id : Nat) => mir_has id roots) values;
+
+private def mir_live_instruction_with (is_root : Nat -> Bool) (after : List Nat)
+    (instruction : MirInstruction) : List Nat :=
     let carried : List Nat := match mir_destination instruction with
       | Nothing => after | Just dest => filter Nat (fun (id : Nat) => notb (eq_nat id dest)) after end in
-    mir_union(mir_live_reads(roots, mir_reads instruction), carried);
+    mir_union(mir_live_reads_with(is_root, mir_reads instruction), carried);
+
+def mir_live_instruction (roots : List Nat) (after : List Nat) (instruction : MirInstruction) : List Nat :=
+    mir_live_instruction_with (fun (id : Nat) => mir_has id roots) after instruction;
+
+private def mir_live_before_with (is_root : Nat -> Bool)
+    (instructions : List MirInstruction) (after : List Nat) : List Nat :=
+    foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (live : List Nat) =>
+      mir_live_instruction_with is_root live instruction) after instructions;
 
 def mir_live_before (roots : List Nat) (instructions : List MirInstruction) (after : List Nat) : List Nat :=
-    foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (live : List Nat) =>
-      mir_live_instruction roots live instruction) after instructions;
+    mir_live_before_with (fun (id : Nat) => mir_has id roots) instructions after;
 
 private def MirFactLookup : Type := Nat -> Either MirError (List Nat);
 
@@ -104,6 +115,161 @@ def mir_live_summary_step (facts : List MirBlockFact)
           (fun (tail : List MirBlockFact) => Cons MirBlockFact (MirFact id before) tail)
           (step rest ready) end end end end) summaries (Nothing MirFactLookup);
 
+private def MirLiveSet : Type := NatIndex Unit;
+
+private inductive MirLiveTargets : Type :=
+  | MirLiveExit : MirLiveTargets
+  | MirLiveJumpTo : Nat -> MirLiveTargets
+  | MirLiveBranchTo : Nat -> Nat -> MirLiveTargets;
+
+private inductive MirLiveNode : Type :=
+  | MirLiveNodeOf : List Nat -> MirLiveSet -> MirLiveTargets -> MirLiveNode;
+
+private inductive MirLivePlan : Type :=
+  | MirLivePlanOf : NatIndex MirLiveNode -> NatIndex (List Nat) -> MirLivePlan;
+
+private inductive MirLiveValues : Type :=
+  | MirLiveValuesOf : List Nat -> MirLiveSet -> Nat -> MirLiveValues;
+
+private inductive MirLiveRound : Type :=
+  | MirLiveRoundOf : NatIndex MirLiveValues -> List Nat -> Bool -> MirLiveRound;
+
+private def mir_live_member (index : MirLiveSet) (id : Nat) : Bool :=
+    match nat_index_lookup Unit index id with | Nothing => False | Just _ => True end;
+
+private def mir_live_index_add (index : MirLiveSet) (id : Nat) : MirLiveSet :=
+    if mir_live_member index id then index else nat_index_set Unit id MkUnit index;
+
+private def mir_live_number_blocks : List MirBlock -> Nat -> List (Pair Nat MirBlock) :=
+  fix number (blocks : List MirBlock) (ordinal : Nat) : List (Pair Nat MirBlock) :=
+    match blocks with | Nil => [] | Cons block rest =>
+      Cons (Pair Nat MirBlock) (MkPair Nat MirBlock ordinal block) (number rest (add ordinal 1)) end;
+
+private def mir_live_resolve_target (first : Nat -> Maybe (Pair Nat MirBlock)) (id : Nat)
+    : Either MirError Nat :=
+    match first id with
+    | Nothing => Left MirError Nat (MirUnknownBlock id)
+    | Just found => match found with | MkPair ordinal _ => Right MirError Nat ordinal end end;
+
+private def mir_live_resolve_targets (first : Nat -> Maybe (Pair Nat MirBlock))
+    (blocks : List MirBlock) : Either MirError (List (Pair MirBlock MirLiveTargets)) :=
+  (fix resolve (pending : List MirBlock) (resolved : List (Pair MirBlock MirLiveTargets))
+      : Either MirError (List (Pair MirBlock MirLiveTargets)) :=
+    match pending with | Nil => Right MirError (List (Pair MirBlock MirLiveTargets))
+      (reverse_lin (Pair MirBlock MirLiveTargets) resolved)
+    | Cons block rest => match block with | MirBlockDef _ _ term =>
+      let targets : Either MirError MirLiveTargets := match term with
+      | MirReturn _ => Right MirError MirLiveTargets MirLiveExit
+      | MirTrap => Right MirError MirLiveTargets MirLiveExit
+      | MirJump id => mapRight MirError Nat MirLiveTargets MirLiveJumpTo (mir_live_resolve_target first id)
+      | MirBranch _ yes no => match mir_live_resolve_target first yes with
+        | Left err => Left MirError MirLiveTargets err
+        | Right target => mapRight MirError Nat MirLiveTargets (MirLiveBranchTo target)
+            (mir_live_resolve_target first no) end end in
+      match targets with | Left err => Left MirError (List (Pair MirBlock MirLiveTargets)) err
+      | Right found => resolve rest
+          (Cons (Pair MirBlock MirLiveTargets) (MkPair MirBlock MirLiveTargets block found) resolved)
+      end end end) blocks [];
+
+private def mir_live_prepend_predecessor (reverse_edges : NatIndex (List Nat)) (target : Nat) (source : Nat)
+    : NatIndex (List Nat) :=
+    let previous : List Nat := match nat_index_lookup (List Nat) reverse_edges target with
+      | Nothing => [] | Just found => found end in
+    nat_index_set (List Nat) target (Cons Nat source previous) reverse_edges;
+
+private def mir_live_prepare (is_root : Nat -> Bool)
+    : List (Pair MirBlock MirLiveTargets) -> Nat -> MirLivePlan -> MirLivePlan :=
+  fix prepare (rows : List (Pair MirBlock MirLiveTargets)) (ordinal : Nat) (plan : MirLivePlan) : MirLivePlan :=
+    match rows with | Nil => plan | Cons row rest => match row, plan with
+    | MkPair block edges, MirLivePlanOf nodes reverse_edges =>
+      match block with | MirBlockDef _ instructions term =>
+        let generated : List Nat := mir_live_before_with is_root instructions
+          (mir_live_reads_with is_root (mir_terminator_reads term)) in
+        let killed : MirLiveSet := foldl MirInstruction MirLiveSet
+          (fun (index : MirLiveSet) (instruction : MirInstruction) => match mir_destination instruction with
+            | Nothing => index | Just id => mir_live_index_add index id end)
+          (NatIndexEmpty Unit) instructions in
+        let reverse_next : NatIndex (List Nat) := match edges with
+          | MirLiveExit => reverse_edges
+          | MirLiveJumpTo target => mir_live_prepend_predecessor reverse_edges target ordinal
+          | MirLiveBranchTo yes no =>
+            let first : NatIndex (List Nat) := mir_live_prepend_predecessor reverse_edges yes ordinal in
+            if eq_nat yes no then first else mir_live_prepend_predecessor first no ordinal
+          end in
+        prepare rest (add ordinal 1)
+          (MirLivePlanOf (nat_index_set MirLiveNode ordinal (MirLiveNodeOf generated killed edges) nodes)
+            reverse_next) end end end;
+
+private def mir_live_empty_values : MirLiveValues := MirLiveValuesOf [] (NatIndexEmpty Unit) Z;
+
+private def mir_live_values_at (facts : NatIndex MirLiveValues) (ordinal : Nat) : MirLiveValues :=
+    match nat_index_lookup MirLiveValues facts ordinal with
+    | Nothing => mir_live_empty_values | Just found => found end;
+
+-- A common value keeps its position in the right successor. GEN reads
+-- survive the kill even when the same ID also occurs in the successors.
+private def mir_live_merge_values (generated : List Nat) (killed : MirLiveSet)
+    (yes : MirLiveValues) (no : MirLiveValues) : List Nat :=
+    match yes, no with | MirLiveValuesOf left left_index _, MirLiveValuesOf right right_index _ =>
+      if andb (nullb Nat left) (nullb Nat right) then generated else
+      let prefix : List Nat := filter Nat (fun (id : Nat) =>
+        if mir_live_member killed id then True else
+        notb (orb (mir_live_member left_index id) (mir_live_member right_index id))) generated in
+      let carried_left : List Nat := filter Nat (fun (id : Nat) =>
+        notb (orb (mir_live_member killed id) (mir_live_member right_index id))) left in
+      let carried_right : List Nat := match killed with
+        | NatIndexEmpty => right
+        | NatIndexNode _ _ _ _ _ => filter Nat (fun (id : Nat) => notb (mir_live_member killed id)) right end in
+      append Nat prefix (append Nat carried_left carried_right) end;
+
+private def mir_live_node_values (previous : NatIndex MirLiveValues) (node : MirLiveNode) : List Nat :=
+    match node with | MirLiveNodeOf generated killed edges => match edges with
+    | MirLiveExit => generated
+    | MirLiveJumpTo target =>
+      mir_live_merge_values generated killed mir_live_empty_values (mir_live_values_at previous target)
+    | MirLiveBranchTo yes no =>
+      mir_live_merge_values generated killed (mir_live_values_at previous yes) (mir_live_values_at previous no)
+    end end;
+
+private def mir_live_schedule (reverse_edges : NatIndex (List Nat)) (ordinal : Nat)
+    (dirty : List Nat) (seen : MirLiveSet) : Pair (List Nat) MirLiveSet :=
+    let next : Pair (List Nat) MirLiveSet := MkPair (List Nat) MirLiveSet dirty seen in
+    match nat_index_lookup (List Nat) reverse_edges ordinal with
+    | Nothing => next
+    | Just predecessors => foldl Nat (Pair (List Nat) MirLiveSet)
+      (fun (pending : Pair (List Nat) MirLiveSet) (source : Nat) => match pending with | MkPair queue queued =>
+        if mir_live_member queued source then pending else
+          MkPair (List Nat) MirLiveSet (Cons Nat source queue) (nat_index_set Unit source MkUnit queued)
+        end) next predecessors end;
+
+def mir_live_sparse_round (plan : MirLivePlan) (state : MirLiveRound) : Either MirError MirLiveRound :=
+    match plan, state with | MirLivePlanOf nodes reverse_edges, MirLiveRoundOf previous dirty _ =>
+    (fix advance (pending : List Nat) (updated : NatIndex MirLiveValues)
+        (next : List Nat) (seen : MirLiveSet) (grew : Bool) : Either MirError MirLiveRound :=
+      match pending with | Nil => Right MirError MirLiveRound (MirLiveRoundOf updated next grew)
+      | Cons ordinal rest => match nat_index_lookup MirLiveNode nodes ordinal with
+        | Nothing => Left MirError MirLiveRound (MirUnknownBlock ordinal)
+        | Just node => match mir_live_values_at previous ordinal with | MirLiveValuesOf old index old_size =>
+          let values : List Nat := mir_live_node_values previous node in
+          if pe_bytes_equal old values then advance rest updated next seen grew else
+          -- Sets can only grow, but order alone can change. Schedule every
+          -- ordered change even when it does not extend the fixed point.
+          let size : Nat := length Nat values in
+          let added : Bool := notb (eq_nat old_size size) in
+          let index_next : MirLiveSet := if added then foldl Nat MirLiveSet mir_live_index_add index values else index in
+          let facts : NatIndex MirLiveValues := nat_index_set MirLiveValues ordinal
+            (MirLiveValuesOf values index_next size) updated in
+          match mir_live_schedule reverse_edges ordinal next seen with | MkPair queue queued =>
+            advance rest facts queue queued (orb grew added)
+          end end end end) dirty previous [] (NatIndexEmpty Unit) False end;
+
+private def mir_live_ordered_facts (facts : NatIndex MirLiveValues)
+    : List (Pair Nat MirBlock) -> List MirBlockFact :=
+    map (Pair Nat MirBlock) MirBlockFact (fun (numbered : Pair Nat MirBlock) =>
+      match numbered with | MkPair ordinal block =>
+        match mir_live_values_at facts ordinal with | MirLiveValuesOf values _ _ =>
+          MirFact (mir_block_id block) values end end);
+
 -- A live use reaches its predecessors along a simple path: a repeated block
 -- adds no new use of the same local. N blocks therefore need at most N growth
 -- rounds plus the equality check, independent of block ordering and backedges.
@@ -111,17 +277,27 @@ def mir_live_summary_step (facts : List MirBlockFact)
 def mir_live_facts (fuel : Nat) (roots : List Nat) (blocks : List MirBlock)
     : Either MirError (List MirBlockFact) :=
     match fuel with | Z => Left MirError (List MirBlockFact) MirResourceExhausted | S _ =>
-    let summaries : List MirLiveSummary := map MirBlock MirLiveSummary (mir_live_summary roots) blocks in
-    let initial : List MirBlockFact := map MirBlock MirBlockFact
-      (fun (block : MirBlock) => MirFact(mir_block_id block, [] : List Nat)) blocks in
-    -- Every block reads only the previous round, never a just-updated fact.
-    (fix converge (remaining : Nat) (facts : List MirBlockFact) : Either MirError (List MirBlockFact) :=
-      match remaining with | Z => Left MirError (List MirBlockFact) MirResourceExhausted
-      | S next => match mir_live_summary_step facts summaries with
-        | Left err => Left MirError (List MirBlockFact) err
-        | Right updated => match mir_facts_equal facts updated with
-          | True => Right MirError (List MirBlockFact) updated
-          | False => converge next updated end end end) fuel initial end;
+    let numbered : List (Pair Nat MirBlock) := mir_live_number_blocks blocks Z in
+    -- Keep every row in the output. An edge reads the first row with its ID.
+    let first : Nat -> Maybe (Pair Nat MirBlock) := nat_index_lookup_from (Pair Nat MirBlock)
+      (fun (row : Pair Nat MirBlock) => match row with | MkPair _ block => mir_block_id block end) numbered in
+    match mir_live_resolve_targets first blocks with
+    | Left err => Left MirError (List MirBlockFact) err
+    | Right resolved =>
+      let roots_index : MirLiveSet := foldl Nat MirLiveSet mir_live_index_add (NatIndexEmpty Unit) roots in
+      let plan : MirLivePlan := mir_live_prepare (mir_live_member roots_index) resolved Z
+        (MirLivePlanOf (NatIndexEmpty MirLiveNode) (NatIndexEmpty (List Nat))) in
+      let dirty : List Nat := map (Pair Nat MirBlock) Nat
+        (fun (row : Pair Nat MirBlock) => match row with | MkPair ordinal _ => ordinal end) numbered in
+      (fix converge (remaining : Nat) (state : MirLiveRound) : Either MirError (List MirBlockFact) :=
+        match remaining with | Z => Left MirError (List MirBlockFact) MirResourceExhausted
+        | S next => match mir_live_sparse_round plan state with
+          | Left err => Left MirError (List MirBlockFact) err
+          | Right round => match round with | MirLiveRoundOf facts _ grew =>
+            if grew then converge next round
+            else Right MirError (List MirBlockFact) (mir_live_ordered_facts facts numbered)
+          end end end) fuel (MirLiveRoundOf (NatIndexEmpty MirLiveValues) dirty False)
+    end end;
 
 def mir_live_instructions (roots : List Nat)
     : List MirInstruction -> List Nat -> Pair (List Nat) (List (Pair MirInstruction (List Nat))) :=

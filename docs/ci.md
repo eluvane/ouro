@@ -982,7 +982,8 @@ profile. User-test and stage-loop gates remain separate.
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
 shard manifest and shard contents for all six host images, using one worker,
-`O0`, and the existing 3 GiB/900-second build budget. The suite runs 61 host probes.
+`O0`, and the existing 3 GiB/900-second build budget. The host report records
+each probe listed by `probe_cases()` in `scripts/frontend_host_suite.py`.
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be
 assigned to the last unfinished phase without inferring it from compiler trace.
@@ -997,11 +998,16 @@ The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option record
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
 lowering, MIR, GC, codegen, and publication boundaries. For the first 24 functions,
 codegen also records the function ID, block and local counts, and elapsed time
-through body encoding and assembly. The bounded-process API build enables these
-measurements to locate native-compilation timeouts. The host reports unavailable
-or backward clock samples explicitly. Timed runs use the regular acceptance
-checks and deadlines. A host probe verifies the function count for a deeply
-nested concatenation and the order of the timing records.
+through body encoding and assembly. For managed functions the trace includes
+root collection, liveness rounds 1, 2, 4 and subsequent powers of two, and
+the total round count before the host retains the result. The bounded-process
+API build enables these measurements to locate native-compilation timeouts.
+The process API check requires
+ordered prepare start, return and end markers. When the trace includes nested
+events, it checks the environment pair and every symbol lookup pair.
+The host reports unavailable or backward clock samples explicitly. Timed runs
+use the regular acceptance checks and deadlines. A host probe verifies the
+function count for a deeply nested concatenation and the order of the timing records.
 
 On Windows, the required frontend-security host suite also uses its freshly
 built `n1-host` to emit the 53 bounded-process API laws, runtime fixture, and

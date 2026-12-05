@@ -2778,6 +2778,8 @@ static ouro_v *g_raw_prepare_step;
 static unsigned long g_prep_count;
 static unsigned long g_codegen_timing_step;
 static unsigned long g_codegen_timing_blocks;
+/* Zero disables round timing outside an active liveness call. */
+static unsigned long g_codegen_timing_live_next_round;
 static int g_codegen_timing_selector_seen;
 
 static int x64enc_dec_nat(ouro_v *v, unsigned long *out);
@@ -2838,6 +2840,17 @@ static void codegen_block_timing(const char *phase, unsigned long ordinal, unsig
 
 	snprintf(detail, sizeof detail, "codegen-%s ordinal=%lu block_ordinal=%lu block_id=%lu",
 		phase, g_codegen_timing_step, ordinal, id);
+	g_fe_codegen_timing(detail);
+}
+
+static void codegen_liveness_timing(const char *phase, unsigned long round)
+{
+	char detail[128];
+
+	if (g_codegen_timing_step == 0)
+		return;
+	snprintf(detail, sizeof detail, "codegen-liveness-%s ordinal=%lu round=%lu",
+		phase, g_codegen_timing_step, round);
 	g_fe_codegen_timing(detail);
 }
 
@@ -4496,7 +4509,19 @@ static ouro_v *live_exact(ouro_v *fuel, ouro_v *roots, ouro_v *blocks)
 {
 	ouro_heap_context *context = ouro_heap_context_enter();
 	ouro_v *raw = g_raw_live_facts != 0 ? g_raw_live_facts : FIND(lo, "mir_live_facts");
-	ouro_v *result = ouro_apply(ouro_apply(ouro_apply(raw, fuel), roots), blocks);
+	ouro_v *result;
+	unsigned long previous_round = g_codegen_timing_live_next_round;
+	int timed = g_codegen_timing_step != 0;
+
+	if (timed)
+		g_codegen_timing_live_next_round = 1UL;
+	result = ouro_apply(ouro_apply(ouro_apply(raw, fuel), roots), blocks);
+	if (timed) {
+		unsigned long rounds = g_codegen_timing_live_next_round - 1UL;
+
+		g_codegen_timing_live_next_round = previous_round;
+		codegen_liveness_timing("retain-start", rounds);
+	}
 	return ouro_heap_context_leave(context, result);
 }
 
@@ -4504,10 +4529,24 @@ static ouro_v *live_exact(ouro_v *fuel, ouro_v *roots, ouro_v *blocks)
    Its captures remain in the caller while only the round's temporaries die. */
 static ouro_v *live_summary_blocks(ouro_env *env, ouro_v *summaries)
 {
-	ouro_heap_context *context = ouro_heap_context_enter();
-	ouro_v *result = ouro_apply(ouro_apply(ouro_get(env, 1),
-		ouro_get(env, 0)), summaries);
-	return ouro_heap_context_leave(context, result);
+	ouro_heap_context *context;
+	ouro_v *result;
+	unsigned long round = 0;
+
+	if (g_codegen_timing_step != 0 && g_codegen_timing_live_next_round != 0UL) {
+		unsigned long next = g_codegen_timing_live_next_round++;
+
+		if ((next & (next - 1UL)) == 0UL)
+			round = next;
+	}
+	if (round != 0UL)
+		codegen_liveness_timing("round-start", round);
+	context = ouro_heap_context_enter();
+	result = ouro_apply(ouro_apply(ouro_get(env, 1), ouro_get(env, 0)), summaries);
+	result = ouro_heap_context_leave(context, result);
+	if (round != 0UL)
+		codegen_liveness_timing("round-end", round);
+	return result;
 }
 
 static ouro_v *live_summary_facts(ouro_env *env, ouro_v *facts)
@@ -6792,7 +6831,9 @@ static ouro_v *cgb_emit_body(ouro_v *program, ouro_v *function, ouro_v *frame,
 		codegen_timing("liveness-start");
 		if (cgb_collect_blocks(blocks) != 0)
 			return 0;
+		codegen_timing("liveness-roots-start");
 		root_ids = ouro_apply(FIND(lo, "mir_live_roots"), function);
+		codegen_timing("liveness-roots-end");
 		analyzed = live_exact(ouro_nat((unsigned long)blocks->count + 1UL),
 				      root_ids, blocks->source);
 		codegen_timing("liveness-end");
