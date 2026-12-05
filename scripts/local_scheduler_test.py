@@ -197,11 +197,24 @@ class DarwinMemoryTests(unittest.TestCase):
                 probe.assert_called_once_with(("/usr/bin/vm_stat",), encoding="ascii",
                                               stderr=subprocess.DEVNULL, timeout=2)
 
+    def test_reclaimable_vm_pools_are_not_added_together(self):
+        for file_backed, purgeable, expected in ((524288, 393216, 4096), (917504, 655360, 4608),
+                                                (917504, 1048576, 5120)):
+            stats = self.VM_STAT.format(size=4096).replace("Pages purgeable:               131072.",
+                                                          f"Pages purgeable: {purgeable}.")
+            stats += f"File-backed pages: {file_backed}.\n"
+            with (self.subTest(file_backed=file_backed, purgeable=purgeable),
+                  patch.object(repo_support.sys, "platform", "darwin"),
+                  patch.object(subprocess, "check_output", return_value=stats)):
+                self.assertEqual(repo_support.available_memory_mb(), expected)
+
     def test_incomplete_or_invalid_memory_snapshot_is_unknown(self):
         stats = self.VM_STAT.format(size=16384)
         for output in ("", self.VM_STAT.format(size=0), self.VM_STAT.format(size=5000),
                        stats.replace("Pages speculative:", "invalid:"),
-                       stats.replace("655360.", "-1."), stats + "Pages free: 1.\n"):
+                       stats.replace("655360.", "-1."), stats + "Pages free: 1.\n",
+                       stats + "File-backed pages: 10.\nFile-backed pages: bad\n",
+                       stats + "File-backed pages: -1.\n"):
             with (self.subTest(output=output), patch.object(repo_support.sys, "platform", "darwin"),
                   patch.object(subprocess, "check_output", return_value=output)):
                 self.assertIsNone(repo_support.available_memory_mb())
@@ -284,6 +297,41 @@ class HostedPrResourceTests(unittest.TestCase):
         limits = {scheduler.JOBS_ENV: "2", scheduler.MEMORY_ENV: "512"}
         with self.runner(8, None, env=limits, platform="darwin"):
             self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(1, 512))
+
+    def test_darwin_portable_uses_measured_reclaimable_memory_for_bootstrap(self):
+        import bootstrap_compiler
+
+        for inactive in (154880, 153600):
+            stats = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                     f"Pages free: 32000.\nPages inactive: {inactive}.\nPages speculative: 9600.\n"
+                     "Pages purgeable: 12800.\nFile-backed pages: 166400.\n")
+            with (self.subTest(inactive=inactive), self.runner(3, None, platform="darwin"),
+                  patch.object(scheduler, "available_memory_mb", repo_support.available_memory_mb),
+                  patch.object(subprocess, "check_output", return_value=stats)):
+                allocation = ci_pr_resources.hosted_allocation()
+                self.assertEqual(allocation, scheduler.Allocation(1, 3072))
+                with patch.dict(os.environ, allocation.environment()):
+                    self.assertEqual(bootstrap_compiler.allocated_memory(), 3072)
+
+    def test_darwin_rechecks_a_shortfall_without_raising_the_measured_budget(self):
+        for samples, expected in (([3070, 3072], 3072), ([3070, 3060, None, 3050], 3050)):
+            with (self.subTest(samples=samples), self.runner(3, None, platform="darwin"),
+                  patch.object(scheduler, "available_memory_mb", side_effect=samples),
+                  patch.object(ci_pr_resources.time, "sleep") as sleep, redirect_stderr(StringIO()) as log):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(1, expected))
+                self.assertEqual(sleep.call_count, len(samples) - 1)
+                self.assertIn(f"from 3070 to {expected} MiB", log.getvalue())
+
+    def test_darwin_reclaimable_memory_cannot_raise_the_parent_cap(self):
+        import bootstrap_compiler
+
+        with (self.runner(3, 8192, env={scheduler.MEMORY_ENV: "3050"}, platform="darwin"),
+              patch.object(ci_pr_resources.time, "sleep") as sleep):
+            allocation = ci_pr_resources.hosted_allocation()
+            self.assertEqual(allocation, scheduler.Allocation(1, 3050))
+            sleep.assert_not_called()
+            with patch.dict(os.environ, allocation.environment()), self.assertRaisesRegex(RuntimeError, "at least 3072 MiB"):
+                bootstrap_compiler.allocated_memory()
 
     def test_explicit_and_parent_worker_limits_reach_nested_tools_and_bootstrap(self):
         import bootstrap_compiler

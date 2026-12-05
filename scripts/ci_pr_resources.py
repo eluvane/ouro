@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 
 import bootstrap_compiler
 from local_scheduler import MAX_CPU_SLOTS, MEMORY_ENV, Allocation, available_memory_mib, bounded_jobs, positive_integer
@@ -22,6 +23,16 @@ def hosted_allocation() -> Allocation:
     # more memory than the runner has available at job setup.
     if MEMORY_ENV in os.environ and (physical := available_memory_mb()) is not None:
         memory = min(memory, physical)
+    if sys.platform == "darwin" and MEMORY_ENV not in os.environ and 0 < memory < bootstrap_compiler.MEMORY_MIB:
+        initial = memory
+        for _ in range(3):
+            time.sleep(1)
+            observed = available_memory_mib(minimum_mib=bootstrap_compiler.MEMORY_MIB)
+            if observed is not None:
+                memory = observed
+            if memory >= bootstrap_compiler.MEMORY_MIB:
+                break
+        print(f"Hosted CI memory budget resampled from {initial} to {memory} MiB", file=sys.stderr)
     if memory < 1:
         raise ValueError(f"no memory is available on {sys.platform}")
     if memory < bootstrap_compiler.MEMORY_MIB:
