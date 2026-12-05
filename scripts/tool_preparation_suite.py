@@ -60,14 +60,27 @@ else:
             cache = Path(temporary).resolve() / "cache"
             cache.mkdir()
             retained, evicted, current = (cache / name for name in ("old.gen.c", "older.o", "current.o"))
-            for index, path in enumerate((retained, evicted, current), start=1):
+            # File access can change the observed order before pruning runs.
+            access_times = {retained: 1, evicted: 2, current: 3}
+            for path in access_times:
                 path.write_bytes(b"x" * (512 * 1024))
-                os.utime(path, (index, index))
             build = native.build
             cfg = build.ResolvedConfig({**build.DEFAULTS, "cache_dir": str(cache), "cache_size_mb": 1}, {})
             report = {"cache": "miss"}
             stderr = io.StringIO()
+            read_stat = Path.stat
             unlink = Path.unlink
+
+            def prepare(*_args, **_kwargs):
+                newest_access = max(read_stat(path).st_atime_ns for path in access_times)
+                os.utime(retained, ns=(newest_access + 1_000_000_000, read_stat(retained).st_mtime_ns))
+                return report, True
+
+            def fixture_stat(path, *args, **kwargs):
+                info = read_stat(path, *args, **kwargs)
+                if path not in access_times:
+                    return info
+                return SimpleNamespace(st_atime=access_times[path], st_mode=info.st_mode, st_size=info.st_size)
 
             def remove(path):
                 if path == retained:
@@ -75,7 +88,8 @@ else:
                 unlink(path)
 
             with (patch.object(build, "load_config", return_value=cfg),
-                  patch.object(native, "_build_tool", return_value=(report, True)),
+                  patch.object(native, "_build_tool", side_effect=prepare),
+                  patch.object(Path, "stat", autospec=True, side_effect=fixture_stat),
                   patch.object(Path, "unlink", autospec=True, side_effect=remove),
                   redirect_stderr(stderr)):
                 self.assertIs(native.build_tool(argparse.Namespace()), report)
@@ -647,7 +661,7 @@ class BuildContracts(unittest.TestCase):
             "load_config": lambda _args: self.cfg,
             "output_or_empty": lambda _argv: "fixture-cc",
             "profile_cflags": lambda _cfg: list(self.flags),
-            "host_link_flags": lambda: [],
+            "host_link_flags": lambda _cfg, extra=(): list(extra),
             "trim_cache": lambda _cfg: None,
             "write_text_atomic": lambda path, text: path.write_text(text, encoding="utf-8"),
             "build_c_executable": self.link,
