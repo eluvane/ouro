@@ -1,0 +1,111 @@
+import "../../std/types.ouro";
+import "../../std/prelude.ouro" as NatOps;
+import "../../std/byte_validation.ouro" as Validation;
+import "../../std/byte_view.ouro" as View;
+
+private def observe_byte (view : View.CheckedByteView) (index : Nat) : Nat :=
+    match View.byte_view_read view index with
+    | Left _ => 256
+    | Right byte => byte
+    end;
+
+private def observe_index_error (view : View.CheckedByteView) (index : Nat) (rest : List Nat) : List Nat :=
+    match View.byte_view_read view index with
+    | Right _ => [255]
+    | Left error => match error with
+      | View.ByteViewIndexOutOfBounds position extent => Cons Nat position (Cons Nat extent rest)
+      | View.ByteViewSliceOutOfBounds _ _ _ => [255]
+      end
+    end;
+
+private def observe_slice_error (view : View.CheckedByteView) (offset : Nat) (count : Nat)
+    (rest : List Nat) : List Nat :=
+    match View.byte_view_slice view offset count with
+    | Right _ => [255]
+    | Left error => match error with
+      | View.ByteViewSliceOutOfBounds start width extent =>
+          Cons Nat start (Cons Nat width (Cons Nat extent rest))
+      | View.ByteViewIndexOutOfBounds _ _ => [255]
+      end
+    end;
+
+private def observe_empty_slice (view : View.CheckedByteView) (offset : Nat) : List Nat :=
+    match View.byte_view_slice view offset Z with
+    | Left _ => [255]
+    | Right empty => Cons Nat (View.byte_view_length empty) (observe_index_error empty Z (Nil Nat))
+    end;
+
+private def observe_empty (view : View.CheckedByteView) : List Nat :=
+    Cons Nat 0 (Cons Nat (View.byte_view_length view) (observe_empty_slice view Z));
+
+private def observe_zero (view : View.CheckedByteView) : List Nat :=
+    [0, View.byte_view_length view, observe_byte view Z];
+
+private def observe_nested (view : View.CheckedByteView) : List Nat :=
+    match View.byte_view_slice view 1 4 with
+    | Left _ => [255]
+    | Right child => match View.byte_view_slice view 4 2 with
+      | Left _ => [255]
+      | Right sibling => match View.byte_view_slice_exact child 1 2 with
+        | Left _ => [255]
+        | Right indexed =>
+          let nested : View.CheckedByteView := View.byte_view_as_checked 2 indexed in
+          [2, View.byte_view_length view, View.byte_view_length child, View.byte_view_length sibling,
+           View.byte_view_length nested, observe_byte nested 1, observe_byte nested Z,
+           observe_byte child Z, observe_byte sibling 1, observe_byte view 6, observe_byte view Z]
+        end
+      end
+    end;
+
+private def observe_bounds (view : View.CheckedByteView) : List Nat :=
+    Cons Nat 3 (observe_slice_error view 5 Z
+      (observe_slice_error view 3 2 (observe_slice_error view 4 1
+        (observe_index_error view 4 (observe_empty_slice view 4)))));
+
+private def observe_near_end (view : View.CheckedByteView) (index : Nat) : List Nat :=
+    match View.byte_view_slice view (NatOps.sub (View.byte_view_length view) 8) 8 with
+    | Left _ => [255]
+    | Right tail => [4, View.byte_view_length tail, observe_byte tail index]
+    end;
+
+private def with_view (input : List Nat) (check : View.CheckedByteView -> List Nat) : List Nat :=
+    match View.byte_view_from_list input with
+    | Left _ => [255]
+    | Right view => check view
+    end;
+
+private def observe_validation_error (input : List Nat) : List Nat :=
+    match View.byte_view_from_list input with
+    | Right _ => [255]
+    | Left error => match error with
+      | Validation.ByteValidationInvalidOctet index => [1, index]
+      | Validation.ByteValidationInputLimit _ => [5]
+      end
+    end;
+
+def probe_byte_view (input : List Nat) : List Nat :=
+    match input with
+    | Nil => with_view input observe_empty
+    | Cons mode rest => match mode with
+      | Z => with_view input observe_zero
+      | S nonzero => match nonzero with
+        | Z => observe_validation_error [0, 256]
+        | S nested_mode => match nested_mode with
+          | Z => with_view input observe_nested
+          | S bounds_mode => match bounds_mode with
+            | Z => with_view input observe_bounds
+            | S end_mode => match end_mode with
+              | Z => match rest with
+                | Nil => [255]
+                | Cons index _ => with_view input (fun (view : View.CheckedByteView) => observe_near_end view index)
+                end
+              | S more => match more with
+                | Z => observe_validation_error (Cons Nat Z input)
+                | S _ => [255]
+                end
+              end
+            end
+          end
+        end
+      end
+    end;

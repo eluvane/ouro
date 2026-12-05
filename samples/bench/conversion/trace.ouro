@@ -1,0 +1,95 @@
+-- @entry main
+-- @entry trace_candidate
+-- @entry trace_reference
+-- @entry trace_visibility_heads
+
+import "../../../compiler/driver.ouro",
+  "../../../compiler/file_elab_core.ouro",
+  "../../../std/collections.ouro",
+  "../../../std/fs.ouro",
+  "../../../std/io.ouro",
+  "../../../std/pathx.ouro",
+  "../../../std/string.ouro",
+  "../../../tools/collect_core.ouro",
+  "../../../tools/native_build_args.ouro",
+  "query_demand.ouro",
+  "visibility.ouro",
+  "source_units.ouro";
+
+def trace_visibility_heads (owner : Nat) (names : List Nat) (members : List ModuleMember)
+    : List (Pair Nat Nat) :=
+  visibility_heads owner names members;
+
+def trace_candidate (fuel : Nat) (environment : CheckEnvironment) (left : CoreTerm) (right : CoreTerm)
+    : DemandVerdict :=
+  demand_compare_query fuel environment left right;
+
+def trace_reference (fuel : Nat) (environment : CheckEnvironment) (left : CoreTerm) (right : CoreTerm)
+    : NormalizeResult Bool :=
+  conv_checked_worker fuel environment left right;
+
+private def trace_fail (root : String) (message : String) : IO Unit :=
+  do eprintln (str_cat4 "conversion trace: " root ": " message);
+     exit 1
+
+private def trace_compile (root : String) (snapshot : CollectSnapshot) : IO Unit :=
+  let units : List (Pair (List Nat) (List Nat)) := conversion_source_units (collect_snapshot_files snapshot) in
+  match compile_checked_units native_build_check_default_fuel
+      (prim_string_to_char_codes (collect_snapshot_root snapshot)) units with
+  | CErr error =>
+      let (ErrCode code detail) := error in
+      trace_fail root (str_cat4 "compiler rejected code=" (str_of_nat code) " detail=" (str_of_nat detail))
+  | COk _ => println "CHECK_OK"
+  end;
+
+private def trace_check (root : String) : IO Unit :=
+  match! collect_snapshot_with_reader collect_read_checked collect_fuel root with
+  | Left error => trace_fail root error
+  | Right snapshot => trace_compile root snapshot
+  end;
+
+private def trace_snapshot_path (path : String) : Bool :=
+  if orb (path_is_abs path) (str_contains path ":") then False
+  else if orb (str_eq path ".") (path_under ".." path) then False
+  else str_eq path (collect_path_normalize path);
+
+private def trace_read_snapshot (paths : List String) (path : String)
+    : IO (Either CollectReadError String) :=
+  if elem String str_eq path paths then collect_read_checked path
+  else io_pure (Either CollectReadError String)
+    (Left CollectReadError String (CollectReadFailure (FsOperationFailed "snapshot path check" path)));
+
+private def trace_check_snapshot (root : String) (paths : List String) : IO Unit :=
+  if notb (str_eq root (last String "" paths)) then
+    trace_fail root "snapshot unit list must end with the root"
+  else match find String (fun (path : String) => notb (trace_snapshot_path path)) paths with
+    | Just path => trace_fail root (str_concat "invalid snapshot path " path)
+    | Nothing => match! collect_snapshot_with_reader (trace_read_snapshot paths) collect_fuel root with
+      | Left error => trace_fail root error
+      | Right snapshot =>
+          let actual : List String :=
+            map (Pair String String) String (fst String String) (collect_snapshot_files snapshot) in
+          if list_eq String str_eq actual paths then trace_compile root snapshot
+          else trace_fail root "snapshot unit list differs from collected paths"
+      end
+  end;
+
+private def trace_usage : IO Unit :=
+  do eprintln "usage: conversion-trace ROOT.ouro";
+     eprintln "       conversion-trace --snapshot ROOT.ouro [UNIT.ouro ...] ROOT.ouro";
+     exit 2
+
+def main : IO Unit :=
+  match! argv with
+  | Nil => trace_usage
+  | Cons _ arguments =>
+      match arguments with
+      | Nil => trace_usage
+      | Cons root rest =>
+          match rest with
+          | Nil => trace_check root
+          | Cons source paths =>
+              if str_eq root "--snapshot" then trace_check_snapshot source paths else trace_usage
+          end
+      end
+  end;

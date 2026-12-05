@@ -1,0 +1,146 @@
+import "../../../compiler/file_elab_positive.ouro",
+  "../../../compiler/file_check_work.ouro";
+
+private inductive PositiveHistoryState : Type :=
+  | PositiveHistoryPlain : Nat -> List Entry -> PositiveHistoryState
+  | PositiveHistoryIndexed : Nat -> Nat -> CheckEnvironment -> List PositiveFunctor -> PositiveHistoryState
+  | PositiveHistoryUnknown : Nat -> List Entry -> PositiveHistoryState;
+
+def PositiveHistory : Type := PositiveHistoryState;
+
+inductive PositiveHistoryPath : Type :=
+  | PositiveHistoryProofless : PositiveHistoryPath
+  | PositiveHistoryDescribed : PositiveHistoryPath
+  | PositiveHistoryEntryLimit : PositiveHistoryPath
+  | PositiveHistoryReplay : PositiveHistoryPath;
+
+inductive PositiveHistoryAnswer : Type :=
+  | PositiveHistoryAnswered : PositiveHistoryPath -> CheckResult (List PositiveFunctor) -> PositiveHistoryAnswer;
+
+def positive_history_empty : PositiveHistory := PositiveHistoryPlain Z (Nil Entry);
+
+private def positive_history_rigid (term : CoreTerm) : Bool :=
+  match term with
+  | CRel _ => True | CSort _ => True | CInd _ => True | CConstruct _ _ _ => True
+  | CPi _ _ => True | CApp _ _ => True
+  | CLam _ _ => False | CLetIn _ _ _ => False | CConst _ => False
+  | CStrBytes _ _ => False | CStrLit _ _ => False | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False
+  end;
+
+private def positive_history_shape_limit : Nat := 128;
+
+private def positive_history_small_rigid : Nat -> List CheckInputWork -> Bool :=
+  fix visit (fuel : Nat) (pending : List CheckInputWork) : Bool :=
+    match pending with
+    | Nil => True
+    | Cons work rest => match fuel with
+        | Z => False
+        | S remaining =>
+            let rigid : Bool := if let CheckInputTerm term := (work : CheckInputWork)
+              then positive_history_rigid term else True in
+            if rigid then visit remaining (check_input_children work rest) else False
+        end
+    end;
+
+-- Rigid terms cannot unfold or grow. The bound covers descent through the
+-- syntax, spine walks and the entry checks, including conversion of parameter
+-- annotations. Below the bound a proof may still succeed via replay.
+private def positive_history_proof_floor (declaration : IndDecl) : Maybe Nat :=
+  match declaration with
+  | MkIndDecl _ _ indices _ _ => match indices with
+      | Cons _ _ => Just Nat 1
+      | Nil => if positive_history_small_rigid positive_history_shape_limit [CheckInputInd declaration]
+          then Just Nat (add 4 (mul 2 positive_history_shape_limit))
+          else Nothing Nat
+      end
+  end;
+
+private def positive_history_candidate (entry : Entry) : Maybe IndDecl :=
+  match entry with
+  | MkEntry _ _ _ => Nothing IndDecl
+  | MkBoundEntry _ _ _ => Nothing IndDecl
+  | MkRoleEntry _ => Nothing IndDecl
+  | MkIndEntry name declaration => match declaration with
+      | MkIndDecl declared_name parameters _ _ _ => match parameters with
+          | Nil => Nothing IndDecl
+          | Cons _ _ => if eqNat name declared_name then Just IndDecl declaration else Nothing IndDecl
+          end
+      end
+  end;
+
+private def positive_history_prior (entry : Entry) (earlier : CheckEnvironment)
+    (known : List PositiveFunctor) : List PositiveFunctor :=
+  match known with
+  | Nil => known
+  | Cons _ _ => match entry with
+      | MkEntry name _ _ => positive_prior_indexed name earlier known
+      | MkBoundEntry name _ _ => positive_prior_indexed name earlier known
+      | MkIndEntry name _ => positive_prior_indexed name earlier known
+      | MkRoleEntry _ => known
+      end
+  end;
+
+private def positive_history_record_proof (count : Nat) (reserve : Nat) (entry : Entry)
+    (declaration : IndDecl) (earlier : CheckEnvironment) (known : List PositiveFunctor) : PositiveHistory :=
+  let next_count : Nat := add count 1 in
+  let unknown : Unit -> PositiveHistory := fun (_unused : Unit) =>
+    PositiveHistoryUnknown next_count (Cons Entry entry (check_environment_entries earlier)) in
+  match positive_history_proof_floor declaration with
+  | Nothing => unknown MkUnit
+  | Just floor => match positive_functor_checked_indexed floor earlier known declaration with
+      | CheckErr _ => unknown MkUnit
+      | CheckOk certified =>
+          let facts : List PositiveFunctor := match certified with
+            | False => known
+            | True => match declaration with
+                | MkIndDecl name parameters _ _ _ =>
+                    Cons PositiveFunctor (MkPositiveFunctor name (length Param parameters)) known
+                end
+            end in
+          -- For this entry replay passes query fuel minus history length plus
+          -- earlier length. Retain the required surplus even after shadowing.
+          PositiveHistoryIndexed next_count (maxNat reserve (sub floor count))
+            (check_environment_cons entry earlier) facts
+      end
+  end;
+
+-- Each append derives facts from the exact entry and its immutable earlier
+-- environment. An uncertain earlier proof may fail before any later shadow.
+def positive_history_push (history : PositiveHistory) (entry : Entry) : PositiveHistory :=
+  match history with
+  | PositiveHistoryPlain count entries => match positive_history_candidate entry with
+      | Nothing => PositiveHistoryPlain (add count 1) (Cons Entry entry entries)
+      | Just declaration => positive_history_record_proof count Z entry declaration
+          (check_environment_from_entries entries) (Nil PositiveFunctor)
+      end
+  | PositiveHistoryIndexed count reserve earlier known =>
+      let prior : List PositiveFunctor := positive_history_prior entry earlier known in
+      match positive_history_candidate entry with
+      | Nothing => PositiveHistoryIndexed (add count 1) reserve (check_environment_cons entry earlier) prior
+      | Just declaration => positive_history_record_proof count reserve entry declaration earlier prior
+      end
+  | PositiveHistoryUnknown count entries => PositiveHistoryUnknown (add count 1) (Cons Entry entry entries)
+  end;
+
+private def positive_history_out_of_entries : PositiveHistoryAnswer :=
+  PositiveHistoryAnswered PositiveHistoryEntryLimit (CheckErr (List PositiveFunctor) CheckResourceLimit);
+
+private def positive_history_replay (fuel : Nat) (entries : List Entry) : PositiveHistoryAnswer :=
+  PositiveHistoryAnswered PositiveHistoryReplay (positive_environment_checked fuel entries);
+
+def positive_history_checked (fuel : Nat) (history : PositiveHistory) : PositiveHistoryAnswer :=
+  match history with
+  | PositiveHistoryPlain count _ =>
+      if compiler_le_nat count fuel then
+        PositiveHistoryAnswered PositiveHistoryProofless (CheckOk (List PositiveFunctor) (Nil PositiveFunctor))
+      else positive_history_out_of_entries
+  | PositiveHistoryIndexed count reserve environment known =>
+      if compiler_le_nat count fuel then
+        if compiler_le_nat reserve (sub fuel count) then
+          PositiveHistoryAnswered PositiveHistoryDescribed (CheckOk (List PositiveFunctor) known)
+        else positive_history_replay fuel (check_environment_entries environment)
+      else positive_history_out_of_entries
+  | PositiveHistoryUnknown count entries =>
+      if compiler_le_nat count fuel then positive_history_replay fuel entries
+      else positive_history_out_of_entries
+  end;

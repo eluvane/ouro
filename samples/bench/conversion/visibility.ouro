@@ -1,0 +1,59 @@
+import "../../../compiler/module_registry_base.ouro";
+
+-- Index only this owner's names. Separate rows retain duplicate heads and source order.
+def visibility_heads (owner : Nat) (names : List Nat)
+    (members : List ModuleMember) : List (Pair Nat Nat) :=
+  match names with
+  | Nil => Nil (Pair Nat Nat)
+  | Cons _ _ =>
+      let prepared : Pair (List (Pair Nat Nat)) ModuleConflictIndex :=
+        (fix collect (remaining : List ModuleMember) (heads : List (Pair Nat Nat))
+            (index : ModuleConflictIndex) : Pair (List (Pair Nat Nat)) ModuleConflictIndex :=
+          match remaining with
+          | Nil => MkPair (List (Pair Nat Nat)) ModuleConflictIndex heads index
+          | Cons item rest => match item with
+            | MkModuleMember path short symbol _ =>
+                match eqNat path owner with
+                | False => collect rest heads index
+                | True => collect rest (Cons (Pair Nat Nat) (MkPair Nat Nat short symbol) heads)
+                    (module_conflict_index_insert (add short Z) ModuleConflictPending index)
+                end
+            end
+          end) members [] ModuleConflictIndexEmpty in
+      match prepared with
+      | MkPair heads candidates => match heads with
+        | Nil => Nil (Pair Nat Nat)
+        | Cons _ _ =>
+            let selected : ModuleConflictIndex :=
+              (fix select (remaining : List Nat) (index : ModuleConflictIndex)
+                  : ModuleConflictIndex :=
+                match remaining with
+                | Nil => index
+                | Cons short rest =>
+                    let key : Nat := add short Z in
+                    match module_conflict_index_lookup key index with
+                    | Nothing => select rest index
+                    | Just state =>
+                        if let ModuleConflictPending := (state : ModuleConflictValue) then
+                          select rest (module_conflict_index_insert key ModuleConflictReported index)
+                        else select rest index
+                    end
+                end) names candidates in
+            (fix emit (remaining : List (Pair Nat Nat)) (result : List (Pair Nat Nat))
+                : List (Pair Nat Nat) :=
+              match remaining with
+              | Nil => result
+              | Cons head rest => match head with
+                | MkPair short _ =>
+                    match module_conflict_index_lookup (add short Z) selected with
+                    | Nothing => emit rest result
+                    | Just state =>
+                        if let ModuleConflictReported := (state : ModuleConflictValue) then
+                          emit rest (Cons (Pair Nat Nat) head result)
+                        else emit rest result
+                    end
+                end
+              end) heads []
+        end
+      end
+  end;

@@ -1,0 +1,97 @@
+import "../../../compiler/file_elab_core.ouro",
+  "demand.ouro";
+
+private inductive QueryAtom : Type :=
+  | QueryRel : Nat -> QueryAtom
+  | QuerySort : Nat -> QueryAtom
+  | QueryInd : Nat -> QueryAtom
+  | QueryConst : Nat -> QueryAtom;
+
+private def demand_query_atom (term : CoreTerm) : Maybe QueryAtom :=
+  match term with
+  | CRel index => Just QueryAtom (QueryRel index)
+  | CSort level => Just QueryAtom (QuerySort level)
+  | CInd name => Just QueryAtom (QueryInd name)
+  | CPi _ _ => Nothing QueryAtom
+  | CLam _ _ => Nothing QueryAtom
+  | CApp _ _ => Nothing QueryAtom
+  | CLetIn _ _ _ => Nothing QueryAtom
+  | CConst _ => Nothing QueryAtom
+  | CConstruct _ _ _ => Nothing QueryAtom
+  | CCase _ _ _ _ => Nothing QueryAtom
+  | CFix _ _ _ _ _ => Nothing QueryAtom
+  | CStrLit _ _ => Nothing QueryAtom
+  | CStrBytes _ _ => Nothing QueryAtom
+  end;
+
+private def demand_query_nat (left : Nat) (right : Nat) : DemandVerdict :=
+  if eqNat left right then DemandEqual else DemandUnequal;
+
+private def demand_query_atoms (left : QueryAtom) (right : QueryAtom) : DemandVerdict :=
+  match left with
+  | QueryRel index =>
+      if let QueryRel other := right then demand_query_nat index other else DemandUnequal
+  | QuerySort level =>
+      if let QuerySort other := right then demand_query_nat level other else DemandUnequal
+  | QueryInd name =>
+      if let QueryInd other := right then demand_query_nat name other else DemandUnequal
+  | QueryConst name =>
+      if let QueryConst other := right then demand_query_nat name other else DemandUnequal
+  end;
+
+private def demand_query_require_atom (term : CoreTerm) : Either DemandVerdict QueryAtom :=
+  result_from_maybe DemandVerdict QueryAtom DemandUnsupported (demand_query_atom term);
+
+private def demand_query_whnf_atom (fuel : Nat) (environment : CheckEnvironment) (term : CoreTerm)
+    (allow_other_atoms : Bool) : Either DemandVerdict QueryAtom :=
+  match whnf_checked_worker fuel environment term with
+  | Normalized head =>
+      if let CConst name := (head : CoreTerm) then Right DemandVerdict QueryAtom (QueryConst name)
+      else if allow_other_atoms then demand_query_require_atom head
+      else Left DemandVerdict QueryAtom DemandUnsupported
+  | NormalizeExhausted => Left DemandVerdict QueryAtom DemandExhausted
+  | NormalizeMalformed _ => Left DemandVerdict QueryAtom DemandUnsupported
+  end;
+
+private def demand_query_head_atom (fuel : Nat) (environment : CheckEnvironment) (term : CoreTerm)
+    : Either DemandVerdict QueryAtom :=
+  if let CLetIn _ _ _ := term then demand_query_whnf_atom fuel environment term True
+  else if let CApp function _ := term then
+    let beta : Bool := if let CLam _ _ := (function : CoreTerm) then True else False in
+    demand_query_whnf_atom fuel environment term beta
+  else if let CConst _ := term then demand_query_whnf_atom fuel environment term False
+  else demand_query_require_atom term;
+
+-- The fixed normalization budget covers one visit per atomic head. Neither
+-- head can require eta once weak-head reduction succeeds.
+private def demand_query_compare_heads (fuel : Nat) (environment : CheckEnvironment)
+    (left : CoreTerm) (right : CoreTerm) : DemandVerdict :=
+  match demand_query_head_atom fuel environment left with
+  | Left verdict => verdict
+  | Right first => match demand_query_head_atom fuel environment right with
+    | Left verdict => verdict
+    | Right second => demand_query_atoms first second
+    end
+  end;
+
+private def demand_query_compare_structure (fuel : Nat) (environment : CheckEnvironment)
+    (left : CoreTerm) (right : CoreTerm) : DemandVerdict :=
+  match eqTerm_checked fuel left right with
+  | Normalized equal =>
+      if equal then DemandEqual else demand_query_compare_heads fuel environment left right
+  | NormalizeExhausted => DemandExhausted
+  | NormalizeMalformed _ => DemandUnsupported
+  end;
+
+def demand_compare_query (fuel : Nat) (environment : CheckEnvironment) (left : CoreTerm) (right : CoreTerm)
+    : DemandVerdict :=
+  match fuel with
+  | Z => DemandExhausted
+  | S _ => match demand_query_atom left with
+    | Nothing => demand_query_compare_structure fuel environment left right
+    | Just first => match demand_query_atom right with
+      | Nothing => demand_query_compare_structure fuel environment left right
+      | Just second => demand_query_atoms first second
+      end
+    end
+  end;

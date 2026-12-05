@@ -1,5 +1,6 @@
 /* Driver for the packed frontend/backend blob; it wires host globals but does not typecheck. */
 #include "ouro_host_values.h"
+#include "browser_u64_ops.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,8 @@
 
 #define MAX_UNITS 512
 #define MAX_NAME 256
+#define BROWSER_ENTRY_MAX 64
+#define BROWSER_ENTRY_WRAPPER "ouro_browser_typed_entry"
 
 int ouro_export_count_fe(void);
 const char *ouro_export_name_fe(int i);
@@ -201,6 +204,55 @@ static const char *lookup_name(const struct intern_name *tab, int n,
 			first++;
 	}
 	return first < n && tab[first].id == id ? tab[first].s : 0;
+}
+
+static int browser_entry_count(const char *text)
+{
+	int count = 0;
+	if (text == 0)
+		return 0;
+	if (*text < '1' || *text > '9')
+		return -1;
+	for (; *text != '\0'; text++) {
+		if (*text < '0' || *text > '9')
+			return -1;
+		count = count * 10 + (*text - '0');
+		if (count > BROWSER_ENTRY_MAX)
+			return -1;
+	}
+	return count;
+}
+
+static int select_browser_entries(const struct core_body *bodies, ouro_v *const *ids,
+				  int n, int count, struct core_body *entries,
+				  ouro_v **entry_ids)
+{
+	int slot;
+	for (slot = 0; slot < count; slot++) {
+		char expected[MAX_NAME];
+		int found = -1;
+		int i;
+		if (slot == 0)
+			strcpy(expected, BROWSER_ENTRY_WRAPPER);
+		else
+			snprintf(expected, sizeof expected, "%s_%d", BROWSER_ENTRY_WRAPPER, slot);
+		for (i = 0; i < n; i++) {
+			if (bodies[i].name == 0 || strcmp(bodies[i].name, expected) != 0)
+				continue;
+			if (found >= 0) {
+				fprintf(stderr, "ouro1: duplicate checked browser entry %s\n", expected);
+				return 0;
+			}
+			found = i;
+		}
+		if (found < 0) {
+			fprintf(stderr, "ouro1: missing checked browser entry %s\n", expected);
+			return 0;
+		}
+		entries[slot] = bodies[found];
+		entry_ids[slot] = ids[found];
+	}
+	return 1;
 }
 
 static ouro_v *names_list(const struct core_body *bodies, ouro_v **orig_ids,
@@ -461,6 +513,70 @@ static int shim_id_order(const void *left, const void *right)
 	unsigned long left_id = *(const unsigned long *)left;
 	unsigned long right_id = *(const unsigned long *)right;
 	return (left_id > right_id) - (left_id < right_id);
+}
+
+static int browser_u64_binding(const char *key, unsigned long length)
+{
+#define MATCH_BROWSER_U64(_operation, allowed) \
+	if (length == sizeof(allowed) - 1 && memcmp(key, allowed, sizeof(allowed) - 1) == 0) \
+		return 1;
+	OURO_BROWSER_U64_OPS(MATCH_BROWSER_U64)
+#undef MATCH_BROWSER_U64
+	return 0;
+}
+
+static int emit_browser_u64_shims(ouro_v *bindings, ouro_v *const *ids, int nids)
+{
+	static const char word_prefix[] = "ouro.u64.";
+	static const char string_prefix[] = "prim_string_";
+	int declared = 0;
+	while (!list_done(bindings)) {
+		ouro_v *pair;
+		unsigned long id;
+		unsigned long length;
+		unsigned long key_offset = 0;
+		const char *unavailable = NULL;
+		char *key;
+		if (bindings->tag != 1 || bindings->n != 2 ||
+		    (pair = OURO_F(bindings, 0)) == 0 || pair->n != 2) {
+			fputs("ouro1: malformed checked runtime bindings\n", stderr);
+			return 0;
+		}
+		id = as_nat(OURO_F(pair, 0));
+		key = codes_to_heap(OURO_F(pair, 1), &length);
+		if (browser_u64_binding(key, length)) {
+			if (!declared) {
+				fputs("ouro_v *ouro_browser_u64_primitive(const char *key);\n", stdout);
+				declared = 1;
+			}
+			printf("static ouro_v *ouro_c%lu;\n", id);
+			printf("static ouro_v *ouro_g%lu(void){if(ouro_c%lu==0){ouro_static_begin();"
+			       "ouro_c%lu=ouro_browser_u64_primitive(", id, id, id);
+			shim_emit_c_string(key, length);
+			printf(");ouro_static_end();}return ouro_c%lu;}\n", id);
+		} else if (length >= sizeof word_prefix &&
+			   memcmp(key, word_prefix, sizeof word_prefix - 1) == 0) {
+			unavailable = "unsupported browser U64 primitive ";
+		} else if (length >= sizeof string_prefix &&
+			   memcmp(key, string_prefix, sizeof string_prefix - 1) == 0) {
+			unavailable = "unsupported browser String primitive ouro.string.";
+			key_offset = sizeof string_prefix - 1;
+		}
+		if (unavailable != NULL) {
+			int body = 0;
+			while (body < nids && as_nat(ids[body]) != id)
+				body++;
+			if (body == nids) {
+				printf("static ouro_v *ouro_g%lu(void) __attribute__((unavailable(\"%s\" ",
+				       id, unavailable);
+				shim_emit_c_string(key + key_offset, length - key_offset);
+				fputs(")));\n", stdout);
+			}
+		}
+		free(key);
+		bindings = OURO_F(bindings, 1);
+	}
+	return 1;
 }
 
 static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
@@ -851,6 +967,9 @@ int main(int argc, char **argv)
 	int check_only = 0;
 	int emit_c = 0;
 	int emit_c_after_checks = 0;
+	const char *browser_u64_mode = getenv("OURO_EMIT_BROWSER_U64");
+	int browser_u64 = browser_u64_mode != 0 && strcmp(browser_u64_mode, "1") == 0;
+	int browser_entries = browser_entry_count(getenv("OURO_EMIT_BROWSER_ENTRY_COUNT"));
 	const char *file = 0;
 	const char *mod = "";
 	const char *checked_out = 0;
@@ -907,6 +1026,15 @@ int main(int argc, char **argv)
 	if (emit_c && !check_only) {
 		fprintf(stderr, "ouro1: %s requires check\n",
 			emit_c_after_checks ? "--emit-c-after-checks" : "--emit-c");
+		return 2;
+	}
+	if (browser_u64 && (!emit_c || getenv("OURO_EMIT_IO_SHIMS") != 0)) {
+		fputs("ouro1: browser U64 requires checked C emission without host IO shims\n", stderr);
+		return 2;
+	}
+	if (browser_entries < 0 || (browser_entries > 0 && !browser_u64)) {
+		fputs("ouro1: OURO_EMIT_BROWSER_ENTRY_COUNT requires a count from 1 to 64 and browser U64 emission\n",
+		      stderr);
 		return 2;
 	}
 	if (!valid_module_suffix(mod)) {
@@ -1009,6 +1137,7 @@ int main(int argc, char **argv)
 		ouro_v *type_ids_v;
 		ouro_v *bindings_v;
 		ouro_v *metadata;
+		ouro_v *prepare_cores;
 		ouro_v *emit_g;
 		ouro_v *emit_f;
 		ouro_v *emit_ex_names;
@@ -1028,6 +1157,11 @@ int main(int argc, char **argv)
 		int backend_failed = 0;
 		int ntab = 0;
 		int names_descending;
+		struct core_body browser_export_rows[BROWSER_ENTRY_MAX];
+		ouro_v *browser_export_ids[BROWSER_ENTRY_MAX];
+		const struct core_body *export_rows;
+		ouro_v **export_ids;
+		int export_count;
 
 		core_error = checked_core_count(checked_cores, &n);
 		if (core_error) {
@@ -1036,7 +1170,7 @@ int main(int argc, char **argv)
 			goto backend_done;
 		}
 		/* Retain checked metadata before dropping the frontend phase. */
-		metadata = ouro_fe_checked_type_globals(ouro_nat(fuel));
+		metadata = ouro_fe_checked_emission_plan(ouro_nat(fuel), &prepare_cores);
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked type-global classification failed\n", stderr);
 			report_checked_error(metadata);
@@ -1057,7 +1191,8 @@ int main(int argc, char **argv)
 			intern_perm = ouro_clone_perm(ouro_fe_last_intern());
 		names_descending = recover_names_from_intern(
 			ouro_fe_last_intern(), &tab, &ntab);
-		metadata = ouro_fe_checked_emission_cores(ouro_nat(fuel));
+		metadata = prepare_cores == 0 ? ouro_fe_checked_emission_cores(ouro_nat(fuel))
+			: ouro_apply(prepare_cores, ouro_ctor(0, 0, 0));
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked erasure preparation failed\n", stderr);
 			report_checked_error(metadata);
@@ -1135,6 +1270,8 @@ int main(int argc, char **argv)
 
 		fprintf(stderr, "ouro1: emit cores=%d names=%d\n", n, ntab);
 
+		if (browser_u64)
+			fputs("#define OURO_BROWSER_U64_V1 1\n", stdout);
 		ouro_write_codes(hdr, stdout);
 		for (i = 0; i < n; i++) {
 			ouro_write_codes(ouro_apply(emit_f, ids[i]), stdout);
@@ -1144,16 +1281,22 @@ int main(int argc, char **argv)
 		/* Standalone-program mode: bind runtime axioms and string
 		   literals to the C host. Off by default so stage emission
 		   stays byte-identical; scripts/build_tool.sh turns it on. */
-		if (getenv("OURO_EMIT_IO_SHIMS") != 0)
+		if (browser_u64) {
+			if (!emit_browser_u64_shims(bindings_v, ids, n)) {
+				backend_failed = 1;
+				goto backend_done;
+			}
+		} else if (getenv("OURO_EMIT_IO_SHIMS") != 0) {
 			emit_runtime_shims(intern_perm, ids, n, type_ids_v, bindings_v);
+		}
 
 		ouro_heap_mark();
 		for (i = 0; i < n; i++) {
 			const char *nm = lookup_name(tab, ntab, as_nat(ids[i]),
 						     names_descending);
 			bodies[i].name = nm;
-			/* Leave scoped operations for the source-owner binding pass. */
-			if (nm != 0 && is_fast(nm) &&
+			/* Scoped operations use source ownership. Browser operations use checked bindings. */
+			if (!browser_u64 && nm != 0 && is_fast(nm) &&
 			    !(getenv("OURO_EMIT_SCOPED_ARITHMETIC") != 0 &&
 			      (strcmp(nm, "add") == 0 || strcmp(nm, "mul") == 0 ||
 			       strcmp(nm, "sub") == 0 ||
@@ -1189,18 +1332,32 @@ int main(int argc, char **argv)
 			}
 		}
 
+		export_rows = bodies;
+		export_ids = ids;
+		export_count = n;
+		if (browser_entries > 0) {
+			if (!select_browser_entries(bodies, ids, n, browser_entries,
+						    browser_export_rows, browser_export_ids)) {
+				backend_failed = 1;
+				goto backend_done;
+			}
+			export_rows = browser_export_rows;
+			export_ids = browser_export_ids;
+			export_count = browser_entries;
+		}
+
 		ouro_write_codes(count_open, stdout);
 		fwrite(mod, 1, strlen(mod), stdout);
 		ouro_write_codes(count_sig, stdout);
-		fprintf(stdout, "%d", n);
+		fprintf(stdout, "%d", export_count);
 		ouro_write_codes(count_end, stdout);
 		ouro_write_codes(name_open, stdout);
 		fwrite(mod, 1, strlen(mod), stdout);
 		ouro_write_codes(switch_sig, stdout);
-		for (i = 0; i < n;) {
-			int count = n - i < 64 ? n - i : 64;
-			ouro_v *pieces = export_pieces_chunk(ids, i, count, dummy);
-			ouro_v *names = names_list(bodies + i, ids + i, count);
+		for (i = 0; i < export_count;) {
+			int count = export_count - i < 64 ? export_count - i : 64;
+			ouro_v *pieces = export_pieces_chunk(export_ids, i, count, dummy);
+			ouro_v *names = names_list(export_rows + i, export_ids + i, count);
 			ouro_v *chunk = ouro_apply(
 				ouro_apply(ouro_apply(emit_ex_names, names), pieces),
 				ouro_nat((unsigned long)i));
@@ -1212,9 +1369,9 @@ int main(int argc, char **argv)
 		ouro_write_codes(val_open, stdout);
 		fwrite(mod, 1, strlen(mod), stdout);
 		ouro_write_codes(switch_sig, stdout);
-		for (i = 0; i < n;) {
-			int count = n - i < 64 ? n - i : 64;
-			ouro_v *pieces = export_pieces_chunk(ids, i, count, dummy);
+		for (i = 0; i < export_count;) {
+			int count = export_count - i < 64 ? export_count - i : 64;
+			ouro_v *pieces = export_pieces_chunk(export_ids, i, count, dummy);
 			ouro_v *chunk = ouro_apply(
 				ouro_apply(emit_ex_vals, pieces),
 				ouro_nat((unsigned long)i));

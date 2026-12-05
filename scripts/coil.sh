@@ -25,6 +25,7 @@ usage() {
 		"  coil test [PATH...]" \
 		"  coil doc [--check] [--out DIR] FILE..." \
 		"  coil build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" \
+		"  coil build FILE.ouro --target wasm32 (--export NAME | --abi FILE) --out DIR [browser toolchain options]" \
 		"  coil build [--profile dev|release]" \
 		"  coil run FILE.ouro" \
 		"  coil build|check|run --program NAME ..." \
@@ -33,11 +34,11 @@ usage() {
 		"  coil init [--name NAME] [--registry DIR]" \
 		"  coil add NAME [--range RANGE]" \
 		"  coil remove NAME" \
-		"  coil install" \
-		"  coil lock | coil resolve | coil seal" \
-		"  coil update" \
+		"  coil install [--sha256]" \
+		"  coil lock [--sha256] | coil resolve | coil seal" \
+		"  coil update [--sha256]" \
 		"  coil list" \
-		"  coil verify" \
+		"  coil verify [--sha256]" \
 		"  coil doctor"
 }
 

@@ -15,7 +15,7 @@ from typing import Sequence
 from ourosmith.limits import clean_env
 
 
-def _resource_limits(memory_mib: int, timeout_seconds: float, max_output_bytes: int) -> None:
+def _resource_limits(memory_mib: int, timeout_seconds: float, max_file_bytes: int) -> None:
     import resource
 
     def lower_limit(which: int, soft: int, hard: int) -> None:
@@ -28,8 +28,7 @@ def _resource_limits(memory_mib: int, timeout_seconds: float, max_output_bytes: 
     lower_limit(resource.RLIMIT_AS, memory, memory)
     cpu = max(1, math.ceil(timeout_seconds))
     lower_limit(resource.RLIMIT_CPU, cpu, cpu + 1)
-    file_bytes = max(1024 * 1024, max_output_bytes)
-    lower_limit(resource.RLIMIT_FSIZE, file_bytes, file_bytes)
+    lower_limit(resource.RLIMIT_FSIZE, max_file_bytes, max_file_bytes)
 
 
 def _stop_process(process: subprocess.Popen) -> None:
@@ -44,7 +43,8 @@ def _stop_process(process: subprocess.Popen) -> None:
 
 def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
                 max_output_bytes: int = 2 * 1024 * 1024,
-                memory_mib: int = 512, *, env: dict[str, str] | None = None) -> dict:
+                memory_mib: int = 512, *, env: dict[str, str] | None = None,
+                capture_bytes: bool = False, max_file_bytes: int | None = None) -> dict:
     """Capture at most the shared output budget and terminate on any bound.
 
     POSIX limits address space/CPU, each output file, and the process group.
@@ -57,18 +57,21 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
     if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
             or not math.isfinite(timeout_seconds) or timeout_seconds <= 0
             or type(max_output_bytes) is not int or max_output_bytes <= 0
+            or (max_file_bytes is not None and (type(max_file_bytes) is not int or max_file_bytes <= 0))
             or type(memory_mib) is not int or memory_mib <= 0):
         raise ValueError("process bounds must be finite and positive; byte and memory limits must be integers")
     if env is not None and (not isinstance(env, dict)
                             or any(not isinstance(key, str) or not isinstance(value, str) for key, value in env.items())):
         raise ValueError("environment keys and values must be strings")
-    result = {"status": "unavailable", "returncode": None, "stdout": "",
-              "stderr": "", "output_truncated": False,
+    empty = b"" if capture_bytes else ""
+    result = {"status": "unavailable", "returncode": None, "stdout": empty,
+              "stderr": empty, "output_truncated": False,
               "memory_enforced": os.name in {"posix", "nt"},
               "descendants_enforced": os.name in {"posix", "nt"},
               "file_size_enforced": os.name == "posix"}
+    file_limit = max(1024 * 1024, max_output_bytes) if max_file_bytes is None else max_file_bytes
     options = {"start_new_session": True,
-               "preexec_fn": lambda: _resource_limits(memory_mib, timeout_seconds, max_output_bytes)} if os.name == "posix" else {}
+               "preexec_fn": lambda: _resource_limits(memory_mib, timeout_seconds, file_limit)} if os.name == "posix" else {}
     child_env = {**clean_env(), **(env or {}), "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1"}
     command = list(map(str, argv))
     job = None
@@ -94,7 +97,7 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
     except (OSError, subprocess.SubprocessError) as error:
         if job is not None:
             job.close()
-        result["stderr"] = str(error)
+        result["stderr"] = str(error).encode("utf-8", errors="backslashreplace") if capture_bytes else str(error)
         return result
 
     output = {"stdout": bytearray(), "stderr": bytearray()}
@@ -164,6 +167,9 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
     result.update(status=status, returncode=process.returncode,
                   output_truncated=overflow.is_set())
     for name, data in output.items():
+        if capture_bytes:
+            result[name] = bytes(data)
+            continue
         try:
             text = bytes(data).decode("utf-8")
         except UnicodeDecodeError:

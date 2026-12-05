@@ -1,0 +1,131 @@
+-- @entry main
+
+import "../../../compiler/module_registry.ouro", "../../../std/test.ouro";
+
+private def ctor_visibility_body (failure : Nat) (success : Nat) : Decl :=
+  DDef 20 (ESort 0) (EFallible (ESort 0) failure success (ESort 0)) 0 [];
+
+private def ctor_visibility_unit (owner : Nat) (names : List Nat) : SrcUnit :=
+  mk_src_unit owner [DInductive 40 [] (ESort 1)
+    (map Nat (Pair Nat Expr) (fun (name : Nat) => MkPair Nat Expr name (EVar 40)) names) 0] [];
+
+private def ctor_visibility_error (code : Nat) (detail : Nat) (result : ResolveResult ModuleResolvedUnits)
+    : Bool :=
+  match result with
+  | RErr actual at => andb(eq_nat actual code, eq_nat at detail)
+  | ROk _ => False
+  end;
+
+private def ctor_visibility_rewritten (owner : Nat) (definition : Nat) (failure : Nat) (success : Nat)
+    (unit : SrcUnit) : Bool :=
+  let (MkSrcUnit path packet) := unit in
+  let (MkPair decls private_names) := packet in
+  if let Cons decl tail := (decls : List Decl) then
+    if let DDef name _ body _ _ := (decl : Decl) then
+      if let EFallible _ rejected accepted _ := (body : Expr) then
+        andb(eq_nat owner path, andb(eq_nat definition name,
+          andb(eq_nat rejected failure, andb(eq_nat accepted success,
+            andb(nullb Decl tail, eq_nat_list private_names [20])))))
+      else False
+    else False
+  else False;
+
+private def ctor_visibility_missing_import : Nat := 404;
+
+private def ctor_visibility_batch (shadow_member : Bool) (shadow_unit : Bool) : Bool :=
+  let wide : Nat := add (mul (pow_nat 2 32) (pow_nat 2 32)) 71 in
+  let next : Nat := add wide 1 in
+  let ctors : SrcUnit := ctor_visibility_unit 10 [11, 12] in
+  let sources : List SrcUnit := if shadow_unit then [mk_src_unit 10 [] [], ctors] else [ctors] in
+  let units : List SrcUnit := append SrcUnit
+    [mk_src_unit 1 [ctor_visibility_body 7 8] [20],
+      mk_src_unit 99 [DImport ctor_visibility_missing_import] [], mk_src_unit 2 [ctor_visibility_body 7 8] [20]] sources in
+  let rows : List ModuleMember :=
+    [MkModuleMember 1 20 201 False, MkModuleMember 2 20 202 False,
+      MkModuleMember 10 11 wide False, MkModuleMember 10 12 next True] in
+  let members : List ModuleMember := if shadow_member then
+    Cons ModuleMember (MkModuleMember 90 12 next True) rows else rows in
+  let exports : List ModuleExports :=
+    [MkModuleExports 1 [MkPair Nat Nat 7 wide, MkPair Nat Nat 8 next],
+      MkModuleExports 2 [MkPair Nat Nat 7 next, MkPair Nat Nat 8 wide]] in
+  let result : ResolveResult ModuleResolvedUnits := module_rewrite_units_with_metadata True 32 units
+    [2, 1, 2] [] members [] [] [] exports empty_intern True in
+  if shadow_unit then ctor_visibility_error 8 7 result
+  else if shadow_member then ctor_visibility_error 8 8 result
+  else match result with
+  | RErr _ _ => False
+  | ROk resolved =>
+      let (ModuleResolvedUnitsOf rewritten slots) := resolved in
+      let (MkPair updated _) := rewritten in
+      if let Cons first rest := (updated : List SrcUnit) then
+        if let Cons skipped tail := (rest : List SrcUnit) then
+          if let Cons second last := (tail : List SrcUnit) then
+            let (MkSrcUnit skip_path _) := skipped in
+            let one_unit_left : Bool := match last with
+              | Nil => False
+              | Cons _ extra => nullb SrcUnit extra
+              end in
+            andb(ctor_visibility_rewritten 1 201 wide next first,
+              andb(eq_nat skip_path 99, andb(ctor_visibility_rewritten 2 202 next wide second,
+                andb(one_unit_left, eq_nat (length SourceModuleSlot slots) 2))))
+          else False
+        else False
+      else False
+  end;
+
+private def ctor_visibility_fallback (fuel : Nat) (conflicts : List Nat) : ResolveResult ModuleResolvedUnits :=
+  module_rewrite_units_with_metadata False fuel
+    [mk_src_unit 1 [DImport 2, ctor_visibility_body 7 7] [20], ctor_visibility_unit 2 [7]]
+    [1] [] [MkModuleMember 2 7 7 True] conflicts [] [] [] empty_intern False;
+
+private def ctor_visibility_fuel : Bool :=
+  let identity : Bool := match ctor_visibility_fallback 32 [] with
+    | RErr _ _ => False
+    | ROk _ => True
+    end in
+  let missing_scope : ResolveResult ModuleResolvedUnits :=
+    module_rewrite_units_with_metadata False 0 [mk_src_unit 1 [] []] [1] [] [] [] [] [] [] empty_intern True in
+  andb(identity, andb(ctor_visibility_error 8 1 missing_scope,
+    andb(ctor_visibility_error 7 0 (ctor_visibility_fallback 0 [7, 7]),
+      ctor_visibility_error 8 7 (ctor_visibility_fallback 32 [7, 7]))));
+
+private def ctor_visibility_masked (fuel : Nat) : ResolveResult ModuleResolvedUnits :=
+  module_rewrite_units_with_metadata False fuel
+    [mk_src_unit 1 [DAxiom 20 (EVar 7)] [], ctor_visibility_unit 2 [7, 8]]
+    [1] [] [MkModuleMember 2 7 70 True, MkModuleMember 2 8 80 True] [] [] []
+    [MkModuleExports 1 []] empty_intern True;
+
+private def ctor_visibility_same_short : Bool :=
+  let units : List SrcUnit :=
+    [mk_src_unit 1 [ctor_visibility_body 7 7] [20],
+      mk_src_unit 2 [ctor_visibility_body 7 7] [20],
+      mk_src_unit 10 [DInductive 40 [] (ESort 1) [MkPair Nat Expr 11 (EVar 40)] 0,
+        DAxiom 12 (ESort 0)] []] in
+  let members : List ModuleMember := [MkModuleMember 10 11 70 True, MkModuleMember 10 12 71 True] in
+  let scopes : List ModuleExports := [MkModuleExports 1 [MkPair Nat Nat 7 70],
+    MkModuleExports 2 [MkPair Nat Nat 7 71]] in
+  let rewrite (reached : List Nat) : ResolveResult ModuleResolvedUnits :=
+    module_rewrite_units_with_metadata False 32 units reached [] members [] [] [] scopes empty_intern True in
+  let first : Bool := match rewrite [1] with
+    | RErr _ _ => False
+    | ROk resolved =>
+        let (ModuleResolvedUnitsOf state _) := resolved in
+        let (MkPair rewritten _) := state in
+        match rewritten with
+        | Nil => False
+        | Cons unit _ => ctor_visibility_rewritten 1 20 70 70 unit
+        end
+    end in
+  andb(first, ctor_visibility_error 8 7 (rewrite [1, 2]));
+
+def main : IO Unit :=
+  test_run
+    [assert_true "constructor facts follow each scope and preserve unit order" (ctor_visibility_batch False False),
+      assert_true "constructor facts retain the first symbol row" (ctor_visibility_batch True False),
+      assert_true "constructor facts retain the first owner unit" (ctor_visibility_batch False True),
+      assert_true "masked constructor demands retain visibility and fuel failures"
+        (andb(ctor_visibility_error 5 7 (ctor_visibility_masked 32),
+          ctor_visibility_error 7 0 (ctor_visibility_masked 0))),
+      assert_true "the same short name can resolve to a non-constructor in the next scope"
+        ctor_visibility_same_short,
+      assert_true "constructor facts preserve fallback and map and fuel errors" ctor_visibility_fuel];

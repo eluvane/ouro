@@ -138,7 +138,8 @@ def _multiline_end(source: str, start: int) -> int | None:
     return None
 
 
-def quoted_import_targets(source_text: str, source_path: str) -> list[str]:
+def quoted_import_targets(source_text: str, source_path: str, *,
+                          resolve: Callable[[str, str], str] = canon_import) -> list[str]:
     """Discover quoted dependencies; source acceptance remains compiler-owned."""
     paths: list[str] = []
     state = "scan"
@@ -239,7 +240,7 @@ def quoted_import_targets(source_text: str, source_path: str) -> list[str]:
     # Finish lexical checks before reporting an invalid import group.
     if state in ("path", "group", "malformed"):
         raise ValueError(f"malformed quoted import in {source_path}")
-    return [canon_import(source_path, path) for path in paths]
+    return [resolve(source_path, path) for path in paths]
 
 
 ImportBytesParser = Callable[[bytes, str], list[str]]

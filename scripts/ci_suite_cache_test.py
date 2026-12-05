@@ -48,6 +48,9 @@ class SuiteCacheTests(unittest.TestCase):
             ("pr", "ouro-pr.yml", (
                 ("docs", "    cache-mode: read\n", "    cache-mode: write-only\n"),
                 ("paths", "    cache-mode: none\n", ""),
+                ("prepare-smith", "    cache-mode: none\n", ""),
+                ("stage-fixpoint", "    runs-on:", "    cache-mode: read\n    runs-on:"),
+                ("prepared-nightly", "    runs-on:", "    cache-mode: read\n    runs-on:"),
                 ("editor", "    name: Editor\n", "    name: Editor\n    cache-mode: write\n"),
             )),
             ("full", "ouro-nightly-full.yml", (
@@ -73,12 +76,14 @@ class SuiteCacheTests(unittest.TestCase):
         cases = (("analyzer", "analyzer-drive", "analyzer"), ("lint", "lint", "lint-fixtures"))
         jobs = {"analyzer": ["analyze-precision-affected"], "lint-fixtures": ["lint-fixtures"], "checks-language-tools": ["fix"]}
         self.assertTrue(set(prepared.CACHE_TOOLS).isdisjoint(prepared.prepared_families(jobs)))
-        checkout = action[:action.index("    - name: Download host compiler")]
-        self.assertIn("id: checkout-inputs", checkout)
-        self.assertIn("SUITE_HASH: ${{ hashFiles('Ouro.seal', 'scripts/**'", checkout)
-        self.assertIn('echo "sha256=$SUITE_HASH" >> "$GITHUB_OUTPUT"', checkout)
+        paths = ci_gate.workflow_job(workflow, "paths")
+        digest = ci_gate.workflow_step(paths, "Hash tracked suite inputs")
+        self.assertEqual(ci_gate.workflow_field(digest, "uses", 8), "./.github/actions/suite-cache-key")
+        self.assertEqual(ci_gate.workflow_field(paths, "suite_cache_digest", 6), "${{ steps.suite-cache.outputs.digest }}")
         restore = action.split("    - name: Restore cache", 1)[1].split("\n    - name:", 1)[0]
-        self.assertIn("key: ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-${{ steps.checkout-inputs.outputs.sha256 }}", restore)
+        self.assertEqual(ci_gate.workflow_field(restore, "SUITE_CACHE_PREFIX", 8),
+                         "ouro-pr-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(inputs.row).group }}.${{ inputs.compiler-key }}.")
+        self.assertEqual(ci_gate.workflow_field(restore, "key", 8), "${{ env.SUITE_CACHE_PREFIX }}${{ inputs.suite-cache-digest }}")
         for key, family, producer in cases:
             with self.subTest(family=family):
                 before, after = action.index("    - name: Prepare or restore " + family), action.index("    - name: Install verified " + family)
@@ -88,7 +93,7 @@ class SuiteCacheTests(unittest.TestCase):
                 self.assertLess(after, action.index("    - name: Run checks"))
                 setup = action[before:after]
                 self.assertIn("github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository", setup)
-                self.assertIn("inputs.prepared-tools-mode == 'enabled'", setup)
+                self.assertIn("(inputs.prepared-tools-mode == 'enabled' || inputs.prepared-tools-mode == 'with-smith')", setup)
                 self.assertNotIn("vars.", setup)
                 self.assertIn(f"fromJSON(inputs.row).group == '{producer}' && 'suite-producer' || 'suite-consumer'", setup)
                 gates = set(re.findall(r"contains\(fromJSON\(inputs.row\).gates, '([^']+)'\)", setup))

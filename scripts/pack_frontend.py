@@ -568,7 +568,7 @@ class StaticSymbolIndex:
         return ScopedExportIndex() if self._export_index is None else self._export_index
 
 
-def _static_symbol_matches(text: str, pattern: str, starts: dict[str, list[int]],
+def static_symbol_matches(text: str, pattern: str, starts: dict[str, list[int]],
                            symbol: str | None = None) -> list[re.Match[str]]:
     if symbol is None:
         return list(re.finditer(pattern, text))
@@ -608,7 +608,7 @@ def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, 
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate elem scope " + label)
         return matches[0]
@@ -679,7 +679,7 @@ def hook_source_name_compare_scope(text, units, canonical_units, entry, sources,
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate source name compare scope " + label)
         return matches[0]
@@ -751,7 +751,7 @@ def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installe
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate PE fixup step " + label)
         return matches[0]
@@ -865,7 +865,7 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate canonical Nat/List fast value " + label)
         return matches[0]
@@ -982,7 +982,7 @@ def hook_module_lookup(text, units, canonical_units, entry, sources, module="", 
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate module lookup " + label)
         return matches[0]
@@ -1073,7 +1073,7 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate lower local lookup " + label)
         return matches[0]
@@ -1207,7 +1207,7 @@ def hook_module_pure_scopes(
 
     def unique(pattern: str, label: str, *, symbol: str | None = None,
                prefix: str | None = None) -> re.Match[str]:
-        matches = (_static_symbol_matches(text, pattern, static_starts, symbol) if prefix is None
+        matches = (static_symbol_matches(text, pattern, static_starts, symbol) if prefix is None
                    else _literal_prefix_matches(pattern, text, prefix))
         if len(matches) != 1:
             raise RuntimeError(f"missing, malformed or duplicate module pure scope {label}")
@@ -1326,7 +1326,7 @@ def hook_lower_ctor_lookup(text: str, units, canonical_units, entry, sources, mo
 
     def unique(pattern: str, label: str, *, symbol: str | None = None):
         matches = (list(re.finditer(pattern, text)) if symbol is None
-                   else _static_symbol_matches(text, pattern, static_index.starts, symbol))
+                   else static_symbol_matches(text, pattern, static_index.starts, symbol))
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate lower ctor lookup " + label)
         return matches[0]

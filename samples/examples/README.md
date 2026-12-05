@@ -34,6 +34,7 @@ for the combined JSON/CSV/config/filesystem/process tool.
 
 ## Libraries and tools
 
+- [Browser extension](../../docs/tooling.md#package-a-browser-extension) — compare unsigned 64-bit integers from a Chrome or Firefox popup with a checked Ouro library.
 - [`crypto_demo.ouro`](crypto_demo.ouro) — SHA-256 using runtime word operations.
 - [`test_demo.ouro`](test_demo.ouro) — user tests through `ouro1 test`.
 

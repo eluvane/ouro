@@ -154,6 +154,23 @@ This view never replaces checked declarations or diagnostic snapshots. Resource,
 reduction and unsupported residual type-computation failures stop emission.
 The C adapter isolates preparation temporaries per accepted body and retains
 the typed result before releasing that body's temporary arena.
+The packed C driver classifies type globals once for each emission. Runtime
+shims and deferred body preparation use the same classification from the
+accepted program, fuel and lookup environment. Older packed frontends use
+their existing classification and preparation entry points.
+
+For `std/collections.ouro`'s `split_at`, C emission and managed native lowering
+can select the single-pass implementation. The source definition reduces to a
+pair of `take` and `drop`, including for open arguments. The emission pass checks
+the complete selector and both operation types against the registered `Nat`,
+`List` and `Pair` identities. A checked theorem must map `P (reference A n xs)`
+to `P (implementation A n xs)` for every predicate `P` on the result. The
+strict proof check follows that theorem's dependencies. A missing certificate
+or exhausted proof budget uses the original body. Errors from preparing the
+original body still stop emission. The logical reference keeps its two list
+operations for open reduction. Its line-scoped `PERF-024` exception is paired
+with the managed phase test, which requires the single-pass callee in both
+emission paths for the actual standard library.
 
 Executable erasure uses the checked `ouro.erased.apply` and
 `ouro.erased.function` identities. Source acceptance and native replay
@@ -346,6 +363,102 @@ message schedule and round values. The builder resolves the original
 source-owned getter and verifies the installed wrapper. Only the in-place
 hook resolves the private getter. Export aliases require public declarations.
 The SHA-256 algorithm and its inputs stay in Ouro.
+
+### Browser runtime lifetimes
+
+The experimental [browser scalar ABI](../runtime/browser/abi.mjs) admits
+synchronous functions with scalar arguments and results. Its loader accepts a
+compiled WebAssembly module with no imports and exactly the declared function
+exports. A trap or an invalid result encoding retires the instance. Closing the
+instance disables calls through previously returned wrappers.
+
+A synchronous scalar export creates a C heap context before boxing input. It
+computes and validates the result while the context is live, copies the
+scalar, then leaves the context without a survivor. Generated calls use
+`ouro_app`, which can reclaim single-use closures. Handwritten host calls
+borrow reusable closures through `ouro_apply`. The call finishes before any
+host suspension or reentry. A trap can leave an open context and requires
+instance retirement.
+
+The browser builder passes `OURO_EMIT_BROWSER_U64=1` to checked C emission.
+For a library it also passes the count of generated ABI wrappers (1–64).
+The compiler checks and emits every body before selecting the dispatch table.
+Each slot must resolve to exactly one generated wrapper name and retains its
+original getter ID. The linker can then discard code unreachable from these
+wrappers. Diagnostic builds keep the full table.
+The C driver binds a global ID to a word operation using the checked primitive
+key. Its allowlist is shared with the browser runtime. The cached function
+belongs to the static heap. Partial applications and results live in the
+caller's heap context. The runtime validates word representations and constructs
+checked results using the registered `Maybe` and `Bool` layouts. The browser
+mode rejects simultaneous host IO shims. Unsupported operation references fail
+during C compilation. [Operation table](../runtime/browser_u64_ops.h) ·
+[Word implementation](../runtime/browser/u64.c)
+
+The [browser C shim](../runtime/browser/freestanding.c) traps on C diagnostics
+and exit. Its heap growth stays within the maximum configured by the linker.
+A Node diagnostic build with checked two-case ADT code completed 2,050 scoped
+calls. After warmup, live C storage stayed at 48 bytes and linear memory at
+1,245,184 bytes. A request to allocate more bytes than fit in the module
+trapped. The diagnostic build exposed memory and counters to the harness. The
+C live byte counter includes active, suspended and static banks and
+excludes the block cache.
+
+The [C root registration calls](../runtime/ouro_rt.c) are stubs. The
+[browser scheduler](../runtime/browser/tasks.mjs) carries JS-owned values.
+Suspending an Ouro closure or constructor across host calls requires a managed
+heap with roots for values used at allocation points, globals, pending
+continuations, callbacks and host-held values. The
+[Windows managed runtime](architecture.md#windows-heap-and-liveness) implements
+exact roots on its own target.
+
+For local diagnostics, pass `maxTraceEntries` (1 to 1024) to
+`createTaskScheduler`. Recording is off by default. The scheduler owner's
+`drainTrace()` returns the retained events in order and the number dropped
+since the previous drain. Use `traceId(handle)` to correlate an open task with
+its events. Each event contains a scheduler-local task ID, a
+state or queue event, monotonic time in milliseconds, and queue entry and byte
+counts. A terminal failure can carry a scheduler error code. Other provider
+errors appear as `provider-failure`. The diagnostic buffer stores only these
+fields. It can be drained after the scheduler closes.
+
+The [owned-byte adapter](../runtime/browser/bytes.mjs) has access to the
+module-owned linear memory of its instance. This authority belongs to the
+bundled adapter in the `wasm32-browser-bytes-v1` profile. The public interface
+exposes a checked transform and close. The adapter checks the module's memory
+limits, export signatures, and two disjoint fixed transfer windows. It accepts
+an attached view over nonshared bytes. The [C bridge](../runtime/browser/bytes.c)
+copies the input into an Ouro value and checks the length and elements of the
+result while the scope is live. The adapter reads the output through a fresh
+view after the call and returns an independent copy. The packaged loader and
+other code running with the same extension privileges remain trusted.
+
+An application binds one named export for its popup. The background checks
+the browser-supplied extension ID, page URL and, for a tab sender, the top
+frame before it dispatches a call. The message carries decimal strings for
+64-bit words and arrays of octets for byte values. The caller and callee
+copy these arrays at the message boundary. One call may be active per
+listener. [Message protocol](../runtime/browser/webextension/protocol.mjs)
+
+The
+[public digest adapter](../runtime/browser/crypto-provider.mjs) copies an
+accepted `Uint8Array` before it dispatches the task. Its test supplies a
+subrange of nonshared `WebAssembly.Memory`. In Node, `grow(0)` and `grow(1)`
+both detach the previous view. The digest covers the original snapshot
+after growth and overwrite. A later request using the detached view fails.
+
+```sh
+node --test --test-name-pattern 'WASM growth' runtime/browser/crypto-provider.test.mjs
+```
+
+Public JS byte snapshots can create several copies. The C allocator can reuse
+freed storage with its previous contents, and value graph clones can copy
+payloads. Secret handling requires provider-owned storage with instance-scoped
+opaque identities and explicit close or consumption. Raw secret loans must end
+before suspension, reentry or leaving the owning scope. A cleanup guarantee
+requires evidence of every authorized copy, normal and cancellation paths, and
+the wipe in the optimized artifact. Its scope is the owned storage. Browser
+termination and provider-internal copies require separate evidence.
 
 ### Native lowering and PE validation
 

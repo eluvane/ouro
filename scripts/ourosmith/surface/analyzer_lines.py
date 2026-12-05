@@ -46,7 +46,8 @@ def run_checks(run, directory, saved=None):
     # This integration input imports the analyzer's full frontend graph.
     # Keep its compile budget separate from the generated program's deadline.
     compile_timeout = BUILD_TIMEOUT_S
-    actual = run.native(path, units=units, io=True, compile_timeout=compile_timeout, check_source=True)
+    actual = run.native(path, units=units, io=True, compile_timeout=compile_timeout, check_source=True,
+                        optimize_generated=False)
     run.require(actual.ok and actual.stdout == expected and not actual.stderr,
                 "analyzer-lines", expected, run.output(actual))
     run.count("features", "analyzer:line-splitting")

@@ -102,7 +102,16 @@ def surface_tools(args, out, report, *, compiler_only=False):
             overrides = {"ouro1": compiler}
             binaries = {compiler.relative_to(ROOT).as_posix(): args.compiler_digest}
         else:
-            overrides, evidence = prepare_tools(out / "build", compiler)
+            if digest := os.environ.get("OURO_SMITH_TOOL_ARCHIVE_SHA256"):
+                from ci_prepared_tools import consume_smith
+                from ourosmith.surface.parity import verified_stage
+
+                if args.profile == "nightly" and verified_stage()[1] != args.compiler_digest:
+                    raise ValueError("fresh stage compiler differs from the Smith tool producer")
+                overrides, evidence = consume_smith(compiler, digest)
+                report.sections["prepared_tool_archive_sha256"] = digest
+            else:
+                overrides, evidence = prepare_tools(out / "build", compiler)
             report.sections["surface_toolchain"] = evidence
             binaries = binary_state(overrides.values())
         report.sections["provenance"]["binaries"].update(binaries)
@@ -170,9 +179,10 @@ def check_completeness(report: Report, *, layer: str, full_seed_set: bool) -> No
     source = source_inventory()
     problems.extend(compare(source, committed, coverage=coverage if layer == "kernel" else None))
     if layer == "surface" and coverage is not None:
-        from ourosmith.surface.inventory import compare as compare_surface
+        from ourosmith.surface.inventory import compare as compare_surface, seed_case_problems
 
         problems.extend(compare_surface(source["surface"], committed["layers"]["surface"], coverage))
+        problems.extend(seed_case_problems(report.profile, report.seeds, coverage.get("seed_cases")))
     for problem in problems:
         report.gap(layer, "completeness", problem, blocking=True)
     if not full_seed_set:

@@ -7,6 +7,7 @@ fixture checks cross-shard runtime and host declarations without bootstrapping.
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import io
 import os
@@ -14,6 +15,8 @@ import shutil
 import stat
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
 from unittest.mock import patch
 from pathlib import Path
 
@@ -706,10 +709,14 @@ def test_generated_c_exact_write(tmp: Path) -> None:
     from generated_c_shards import write_text_if_changed
 
     path = tmp / "exact-write.c"
+    reference = tmp / "regular-write.c"
+    reference.write_bytes(b"")
+    mode = stat.S_IMODE(reference.stat().st_mode)
     content = "a" * (1024 * 1024) + "\r\n\u00e9\0\udcff\n"
     expected = content.encode("utf-8", errors="surrogateescape")
     assert write_text_if_changed(path, content) == "updated"
     assert path.read_bytes() == expected
+    assert stat.S_IMODE(path.stat().st_mode) == mode
     mtime = path.stat().st_mtime_ns
     assert write_text_if_changed(path, content) == "unchanged"
     assert path.stat().st_mtime_ns == mtime
@@ -719,10 +726,113 @@ def test_generated_c_exact_write(tmp: Path) -> None:
         path.write_bytes(changed)
         assert write_text_if_changed(path, content) == "updated"
         assert path.read_bytes() == expected
+        assert stat.S_IMODE(path.stat().st_mode) == mode
 
     assert write_text_if_changed(path, "") == "updated"
     assert path.read_bytes() == b""
     assert write_text_if_changed(path, "") == "unchanged"
+
+
+def test_generated_c_long_manifest_write(tmp: Path) -> None:
+    from generated_c_shards import write_json_if_changed
+
+    name = "generated-c-shards.manifest.json"
+    padding = 242 - len(str(tmp)) - len(name) - 2
+    folder = tmp / ("d" * max(1, padding))
+    folder.mkdir()
+    path = folder / name
+    path.write_bytes(b"old")
+    replace = os.replace
+
+    def publish(source: Path, destination: Path) -> None:
+        assert destination == path and source.parent == folder
+        assert len(source.name) < len(path.name)
+        assert path.read_bytes() == b"old"
+        replace(source, destination)
+
+    with patch.object(os, "replace", side_effect=publish):
+        assert write_json_if_changed(path, {"kind": "ouro.generated-c-shards.v1"}) == "updated"
+    assert path.read_bytes() == b'{\n  "kind": "ouro.generated-c-shards.v1"\n}\n'
+    assert list(folder.iterdir()) == [path]
+
+
+def test_generated_c_concurrent_write(tmp: Path) -> None:
+    from generated_c_shards import write_bytes_if_changed
+
+    path = tmp / "concurrent-write.c"
+    payloads = (b"\0" * 4096, b"\xff" * 4096)
+    ready = Barrier(len(payloads))
+    publication = Lock()
+    staged = []
+    replace = os.replace
+
+    def publish(source: Path, destination: Path) -> None:
+        ready.wait(timeout=10)
+        with publication:
+            assert source.parent == tmp and destination == path
+            staged.append((source, source.read_bytes()))
+            replace(source, destination)
+
+    with patch.object(os, "replace", side_effect=publish), ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(write_bytes_if_changed, path, payload) for payload in payloads]
+        assert [write.result() for write in writes] == ["updated", "updated"]
+    assert len({source for source, _data in staged}) == len(writes)
+    assert {data for _source, data in staged} == set(payloads)
+    assert path.read_bytes() == staged[-1][1]
+    assert all(not source.exists() for source, _data in staged)
+
+
+def test_generated_c_failed_write(tmp: Path) -> None:
+    from generated_c_shards import write_bytes_if_changed
+
+    folder = tmp / "failed-write"
+    folder.mkdir()
+    path = folder / "shard.c"
+    path.write_bytes(b"old")
+    mtime = path.stat().st_mtime_ns
+    other = folder / ".11111111"
+    other.write_bytes(b"another writer")
+    failure = OSError("replacement denied")
+    with (patch.object(os, "urandom", side_effect=[b"\x11" * 4, b"\x22" * 4]),
+          patch.object(os, "replace", side_effect=failure) as replace):
+        try:
+            write_bytes_if_changed(path, b"new")
+        except OSError as error:
+            assert error is failure
+        else:
+            raise AssertionError("replacement failure was ignored")
+
+    replace.assert_called_once_with(folder / ".22222222", path)
+    assert path.read_bytes() == b"old" and path.stat().st_mtime_ns == mtime
+    assert other.read_bytes() == b"another writer"
+    assert set(folder.iterdir()) == {path, other}
+
+
+def test_generated_c_reports_cleanup_failure(tmp: Path) -> None:
+    from generated_c_shards import write_bytes_if_changed
+
+    path = tmp / "cleanup-failure.c"
+    failure = OSError("replacement denied")
+
+    def deny_cleanup(temporary: Path, *, missing_ok: bool) -> None:
+        assert missing_ok
+        raise PermissionError(errno.EACCES, "cleanup denied", str(temporary))
+
+    with (patch.object(os, "replace", side_effect=failure) as replace,
+          patch.object(Path, "unlink", autospec=True, side_effect=deny_cleanup)):
+        try:
+            write_bytes_if_changed(path, b"new")
+        except OSError as error:
+            assert error is failure and isinstance(error.__cause__, PermissionError)
+            cleanup = error.__cause__
+        else:
+            raise AssertionError("replacement failure was ignored")
+
+    temporary = Path(cleanup.filename)
+    replace.assert_called_once_with(temporary, path)
+    assert temporary.parent == tmp and temporary.read_bytes() == b"new"
+    assert not path.exists()
+    temporary.unlink()
 
 
 def test_generated_c_source_snapshot() -> None:
@@ -803,6 +913,10 @@ def main() -> int:
         test_host_backend_shards(Path(d))
         test_frontend_module_split(Path(d))
         test_generated_c_exact_write(Path(d))
+        test_generated_c_long_manifest_write(Path(d))
+        test_generated_c_concurrent_write(Path(d))
+        test_generated_c_failed_write(Path(d))
+        test_generated_c_reports_cleanup_failure(Path(d))
         test_shard_plan_reuses_payload_bytes(Path(d))
     test_frontend_compact_export_aliases()
     test_backend_cluster_memory_shape()

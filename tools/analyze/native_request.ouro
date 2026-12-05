@@ -225,6 +225,18 @@ inductive NativeAnalyzeRequest : Type :=
   | MkNativeAnalyzeRequest : List String -> List String -> List String
       -> Maybe String -> NativeAnalyzeRequest;
 
+inductive NativeAnalyzeRequestError : Type :=
+  | NativeAnalyzeMissingOptionValue : String -> NativeAnalyzeRequestError
+  | NativeAnalyzeEmptyOptionValue : String -> NativeAnalyzeRequestError
+  | NativeAnalyzeUnsupportedOption : String -> NativeAnalyzeRequestError;
+
+def native_analyze_request_error_message (error : NativeAnalyzeRequestError) : String :=
+    match error with
+    | NativeAnalyzeMissingOptionValue option => str_concat "missing value for " option
+    | NativeAnalyzeEmptyOptionValue option => str_concat "empty value for " option
+    | NativeAnalyzeUnsupportedOption option => str_concat "unsupported analyzer option: " option
+    end;
+
 def native_analyze_request_words (request : NativeAnalyzeRequest) : List String :=
     match request with | MkNativeAnalyzeRequest words _ _ _ => words end;
 
@@ -262,29 +274,29 @@ def native_analyze_canonical_words : List String -> List String :=
           end
     end;
 
-def native_analyze_parse (words : List String) : Either String NativeAnalyzeRequest :=
+def native_analyze_parse (words : List String) : Either NativeAnalyzeRequestError NativeAnalyzeRequest :=
     let expanded : List String := native_analyze_expand_style (native_analyze_canonical_words words) in
     (fix parse (remaining : List String) (rev_flags : List String)
         (rev_scopes : List String) (baseline : Maybe String)
-        : Either String NativeAnalyzeRequest :=
+        : Either NativeAnalyzeRequestError NativeAnalyzeRequest :=
       match remaining with
-      | Nil => Right String NativeAnalyzeRequest (MkNativeAnalyzeRequest expanded
+      | Nil => Right NativeAnalyzeRequestError NativeAnalyzeRequest (MkNativeAnalyzeRequest expanded
           (reverse_lin String rev_flags) (reverse_lin String rev_scopes) baseline)
       | Cons word rest =>
           if elem String str_eq word native_analyze_bool_words then
             parse rest (Cons String word rev_flags) rev_scopes baseline
           else if native_analyze_option_takes_value word then
             match rest with
-            | Nil => Left String NativeAnalyzeRequest (str_concat "missing value for " word)
+            | Nil => Left NativeAnalyzeRequestError NativeAnalyzeRequest (NativeAnalyzeMissingOptionValue word)
             | Cons value tail => if str_null value then
-                Left String NativeAnalyzeRequest (str_concat "empty value for " word)
+                Left NativeAnalyzeRequestError NativeAnalyzeRequest (NativeAnalyzeEmptyOptionValue word)
               else if str_eq word "--scope" then
                 parse tail rev_flags (Cons String value rev_scopes) baseline
               else parse tail (Cons String value (Cons String word rev_flags))
                 rev_scopes (Just String value)
             end
           else if str_starts word "-" then
-            Left String NativeAnalyzeRequest (str_concat "unsupported analyzer option: " word)
+            Left NativeAnalyzeRequestError NativeAnalyzeRequest (NativeAnalyzeUnsupportedOption word)
           else parse rest rev_flags (Cons String word rev_scopes) baseline
       end) expanded [] [] (Nothing String);
 

@@ -24,6 +24,7 @@ for a specific task.
 
 - [Command reference](tooling.md)
 - [Packages](pkg.md)
+- [Build a library for your browser extension](tooling.md#browser-library-build) and [RFC 0006](rfc/README.md#rfc-0006-browser-extension-libraries)
 - [VS Code](../editors/vscode/README.md)
 
 ## Quality
@@ -38,11 +39,12 @@ for a specific task.
 
 - [Architecture](architecture.md) and [feature → test → command map](architecture.md#from-a-feature-to-its-tests)
 - [Optimization contracts and dependencies](research/optimization_contracts.md)
+- [Conversion during source checks](research/cold_conversion.md)
 - [Systems contract support](architecture.md#systems-contract-support)
 - [Canonical source pipeline](canonical_source.md)
 - [Build and bootstrap](build.md)
 - [Compiler checking](kernel_design.md)
-- [Trusted computing base](tcb.md)
+- [Trusted computing base](tcb.md) and [browser runtime lifetimes](tcb.md#browser-runtime-lifetimes)
 - [Core artifacts](kernel_core_artifact.md)
 
 ## Contributing and maintenance

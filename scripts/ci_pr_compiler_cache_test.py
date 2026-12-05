@@ -123,13 +123,75 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
             self.assertIsNone(self.restore())
 
     def test_only_a_completed_earlier_attempt_can_supply_a_rerun(self):
+        self.workspace.mkdir()
+        git = ["git", "-C", str(self.workspace), "-c", "user.name=CI fixture", "-c", "user.email=ci@example.test",
+               "-c", "commit.gpgSign=false"]
+
+        def revision(*argv, data=None):
+            return subprocess.check_output([*git, *argv], input=data, text=True, stderr=subprocess.PIPE).strip()
+
+        def update(path, data):
+            file = self.workspace / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(data, encoding="ascii")
+            revision("add", "--", path)
+            revision("commit", "-m", data)
+            return revision("rev-parse", "HEAD")
+
+        revision("init", "-q")
+        target = update("scripts/ci_pr_resources.py", "budget v1")
+        old_head = update("docs/ci.md", "prior documentation")
+        old_tree = revision("rev-parse", "HEAD^{tree}")
+        tested = revision("commit-tree", old_tree, "-p", target, "-p", old_head, data="original synthetic merge\n")
+        self.pull["head"]["sha"] = update("docs/ci.md", "new documentation")
+        self.pull["base"]["sha"] = target
+        active = update("scripts/ci_pr_resources.py", "new budget")
+        revision("checkout", "--detach", tested)
+        (self.workspace / ".git/shallow").write_text(tested + "\n", encoding="ascii")
+
+        origin = self.artifact["workflow_run"]
+        origin.update(id=50, head_sha=old_head)
+        self.run.update(id=50, head_sha=old_head)
+        self.job.update(run_id=50, head_sha=old_head, started_at="2026-12-05T07:26:43Z", completed_at="2026-12-05T08:01:18Z")
+        self.stamp.update(started_at="2026-12-05T08:01:11Z", completed_at="2026-12-05T08:01:14Z")
+        self.artifact["created_at"] = "2026-12-05T08:01:14Z"
+
+        run_git = subprocess.check_output
+        with patch.dict(os.environ, {"GITHUB_SHA": tested}), patch.object(cache, "_read", side_effect=self.read), \
+                patch.object(cache.subprocess, "check_output", side_effect=lambda argv, **kwargs:
+                             run_git([argv[0], "-C", str(self.workspace), *argv[1:]], **kwargs)):
+            self.assertIsNone(self.restore(), "the current first attempt cannot supply itself")
+            with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+                self.assertEqual(self.restore(), ("50-1", self.digest))
+                self.assertIn("/repos/owner/repo/actions/runs/50/attempts/1", self.calls)
+                self.assertFalse(any("/git/commits/" in path or "/compare/" in path for path in self.calls))
+                for record, key, value in (
+                        (self.run, "run_attempt", 2), (self.job, "run_attempt", 2), (self.job, "run_attempt", None),
+                        (self.job, "head_sha", active), (origin, "head_sha", active),
+                        (self.artifact, "created_at", "2026-12-05T08:00:00Z"),
+                        (self.artifact, "created_at", "2026-12-05T08:01:15Z"), (self.stamp, "conclusion", "failure"),
+                        (self.stamp, "name", self.prefix + self.digest[:-1]), (self.pull, "number", 18),
+                        (os.environ, "GITHUB_SHA", active), (os.environ, "GITHUB_RUN_ATTEMPT", "3")):
+                    with self.subTest(field=key, value=value), patch.dict(record, {key: value}):
+                        self.assertIsNone(self.restore())
+                with patch.dict(self.run, {"head_sha": active}), patch.dict(self.job, {"head_sha": active}), \
+                        patch.dict(origin, {"head_sha": active}):
+                    self.assertIsNone(self.restore(), "an agreeing producer SHA must still identify the checked merge")
+                with patch.dict(self.run, {"head_sha": tested}), patch.dict(self.job, {"head_sha": tested}), \
+                        patch.dict(origin, {"head_sha": tested}):
+                    self.assertEqual(self.restore(), ("50-1", self.digest))
+            with patch.dict(os.environ, {"GITHUB_RUN_ID": "51"}):
+                self.assertIsNone(self.restore(), "a different run lacks the previous attempt's tested SHA")
+
+    def test_native_tool_rerun_still_compares_the_prior_policy_tree(self):
         self.artifact["workflow_run"]["id"] = self.run["id"] = self.job["run_id"] = 50
-        self.assertIsNone(self.lookup())
-        with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
-            self.assertEqual(self.lookup(), ("50-1", self.digest))
-            self.assertIn("/repos/owner/repo/actions/runs/50/attempts/1", self.calls)
-            self.run["run_attempt"] = 2
-            self.assertIsNone(self.lookup())
+        self.job["name"] = "Prepare lint"
+        self.stamp["name"] = "Prepared tool cache " + self.digest
+        with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}), patch.object(cache, "_read", side_effect=self.read), \
+                patch.object(cache, "_local_tree", return_value=self.local):
+            self.assertEqual(self.restore("Prepare lint", "Prepared tool cache "), ("50-1", self.digest))
+            self.old["scripts"] = ("040000", "tree", "9" * 40)
+            self.assertIsNone(self.restore("Prepare lint", "Prepared tool cache "))
 
     def test_authentic_merge_parents_and_divergent_source_without_a_test_merge(self):
         self.run["head_sha"] = self.merge

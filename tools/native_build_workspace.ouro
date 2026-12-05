@@ -9,8 +9,10 @@ import "../std/fs.ouro",
   "../std/text.ouro";
 import "../std/jsonx.ouro" as JsonAccess exposing (jsonx_as_object, jsonx_get);
 
-private def workspace_frame_limit : Nat := mul 16 (mul 1024 1024);
-private def workspace_document_limit : Nat := mul 512 1024;
+private def workspace_bytes_per_kib : Nat := 1024;
+private def workspace_document_limit_kib : Nat := 512;
+private def workspace_frame_limit : Nat := mul 16 (mul workspace_bytes_per_kib workspace_bytes_per_kib);
+private def workspace_document_limit : Nat := mul workspace_document_limit_kib workspace_bytes_per_kib;
 private def workspace_text_limit : Nat := mul 4 workspace_document_limit;
 private def workspace_document_count : Nat := 512;
 
@@ -18,6 +20,37 @@ private def workspace_document_count : Nat := 512;
 private inductive WorkspaceDocument : Type :=
   | WorkspaceText : String -> WorkspaceDocument
   | WorkspaceUnavailable : WorkspaceDocument;
+
+private inductive WorkspaceDecodeError : Type :=
+  | WorkspaceInvalidSnapshotJson : WorkspaceDecodeError
+  | WorkspaceInvalidSnapshotFields : WorkspaceDecodeError
+  | WorkspaceMissingSnapshotKind : WorkspaceDecodeError
+  | WorkspaceUnsupportedSnapshotVersion : WorkspaceDecodeError
+  | WorkspaceInvalidDocumentsArray : WorkspaceDecodeError
+  | WorkspaceDocumentCountExceeded : WorkspaceDecodeError
+  | WorkspaceInvalidDocumentFields : WorkspaceDecodeError
+  | WorkspaceInvalidDocumentPathField : WorkspaceDecodeError
+  | WorkspaceInvalidDocumentTextField : WorkspaceDecodeError
+  | WorkspaceInvalidDocumentPath : String -> WorkspaceDecodeError
+  | WorkspaceDuplicateDocument : String -> WorkspaceDecodeError
+  | WorkspaceTextBudgetExceeded : String -> WorkspaceDecodeError;
+
+private def workspace_decode_error_message (error : WorkspaceDecodeError) : String :=
+  match error with
+  | WorkspaceInvalidSnapshotJson => "invalid workspace snapshot JSON"
+  | WorkspaceInvalidSnapshotFields => "expected exactly two workspace snapshot fields"
+  | WorkspaceMissingSnapshotKind => "expected workspace snapshot kind"
+  | WorkspaceUnsupportedSnapshotVersion => "unsupported workspace snapshot version"
+  | WorkspaceInvalidDocumentsArray => "expected workspace documents array"
+  | WorkspaceDocumentCountExceeded => "too many workspace documents"
+  | WorkspaceInvalidDocumentFields => "expected exactly two workspace document fields"
+  | WorkspaceInvalidDocumentPathField => "expected workspace document path string"
+  | WorkspaceInvalidDocumentTextField => "expected workspace document text string or null"
+  | WorkspaceInvalidDocumentPath path => str_concat "invalid workspace document path: "
+      (WorkspaceJson.gate_json_print (JStr path))
+  | WorkspaceDuplicateDocument path => str_concat "duplicate workspace document: " path
+  | WorkspaceTextBudgetExceeded path => str_concat "workspace text budget exhausted at " path
+  end;
 
 private def workspace_path_bytes (path : String) : Bool :=
   all Nat (fun (byte : Nat) => leb_nat 32 byte) (str_codes path);
@@ -51,25 +84,24 @@ private def workspace_document_value (document : Json) : Maybe WorkspaceDocument
   end;
 
 private def workspace_documents (root : String) (documents : List Json)
-    : Either String (Map WorkspaceDocument) :=
+    : Either WorkspaceDecodeError (Map WorkspaceDocument) :=
   (fix decode (fuel : Nat) (pending : List Json) (total : Nat) (files : Map WorkspaceDocument)
-      : Either String (Map WorkspaceDocument) :=
+      : Either WorkspaceDecodeError (Map WorkspaceDocument) :=
     match pending with
-    | Nil => Right String (Map WorkspaceDocument) files
+    | Nil => Right WorkspaceDecodeError (Map WorkspaceDocument) files
     | Cons document rest => match fuel with
-      | Z => Left String (Map WorkspaceDocument) "too many workspace documents"
+      | Z => Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceDocumentCountExceeded
       | S remaining =>
           if workspace_two_fields document then
             match WorkspaceJson.gate_jsonx_get_string document "path" with
-            | Nothing => Left String (Map WorkspaceDocument) "expected workspace document path string"
+            | Nothing => Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceInvalidDocumentPathField
             | Just path => match workspace_document_value document with
-              | Nothing => Left String (Map WorkspaceDocument) "expected workspace document text string or null"
+              | Nothing => Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceInvalidDocumentTextField
               | Just source =>
                   if notb (workspace_path root path) then
-                    Left String (Map WorkspaceDocument) (str_concat "invalid workspace document path: "
-                      (WorkspaceJson.gate_json_print (JStr path)))
+                    Left WorkspaceDecodeError (Map WorkspaceDocument) (WorkspaceInvalidDocumentPath path)
                   else if map_has WorkspaceDocument path files then
-                    Left String (Map WorkspaceDocument) (str_concat "duplicate workspace document: " path)
+                    Left WorkspaceDecodeError (Map WorkspaceDocument) (WorkspaceDuplicateDocument path)
                   else
                     let width : Nat := match source with
                       | WorkspaceText text => str_len text
@@ -78,30 +110,30 @@ private def workspace_documents (root : String) (documents : List Json)
                     let next : Nat := add total width in
                     if andb (leb_nat width workspace_document_limit) (leb_nat next workspace_text_limit) then
                       decode remaining rest next (map_insert WorkspaceDocument path source files)
-                    else Left String (Map WorkspaceDocument)
-                      (str_concat "workspace text budget exhausted at " path)
+                    else Left WorkspaceDecodeError (Map WorkspaceDocument) (WorkspaceTextBudgetExceeded path)
               end
             end
-          else Left String (Map WorkspaceDocument) "expected exactly two workspace document fields"
+          else Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceInvalidDocumentFields
       end
     end) workspace_document_count documents Z (map_empty WorkspaceDocument);
 
-private def workspace_decode (root : String) (body : String) : Either String (Map WorkspaceDocument) :=
+private def workspace_decode (root : String) (body : String)
+    : Either WorkspaceDecodeError (Map WorkspaceDocument) :=
   match WorkspaceJson.gate_parse_json body with
-  | Nothing => Left String (Map WorkspaceDocument) "invalid workspace snapshot JSON"
+  | Nothing => Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceInvalidSnapshotJson
   | Just packet =>
       if workspace_two_fields packet then
         match WorkspaceJson.gate_jsonx_get_string packet "kind" with
-        | Nothing => Left String (Map WorkspaceDocument) "expected workspace snapshot kind"
+        | Nothing => Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceMissingSnapshotKind
         | Just kind =>
             if str_eq kind "ouro.lsp-workspace.v1" then
               match WorkspaceJson.gate_jsonx_get_array packet "documents" with
-              | Nothing => Left String (Map WorkspaceDocument) "expected workspace documents array"
+              | Nothing => Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceInvalidDocumentsArray
               | Just documents => workspace_documents root documents
               end
-            else Left String (Map WorkspaceDocument) "unsupported workspace snapshot version"
+            else Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceUnsupportedSnapshotVersion
         end
-      else Left String (Map WorkspaceDocument) "expected exactly two workspace snapshot fields"
+      else Left WorkspaceDecodeError (Map WorkspaceDocument) WorkspaceInvalidSnapshotFields
   end;
 
 private def workspace_open_path (path : String) : IO Bool :=
@@ -191,7 +223,8 @@ private def workspace_reader (root : String) (files : Map WorkspaceDocument) (pa
 def native_build_workspace_capture (root : String) (entry : String) (body : String)
     : IO (Either String CollectSnapshot) :=
   match workspace_decode root body with
-  | Left error => io_pure (Either String CollectSnapshot) (Left String CollectSnapshot error)
+  | Left error => io_pure (Either String CollectSnapshot)
+      (Left String CollectSnapshot (workspace_decode_error_message error))
   | Right files => match map_get WorkspaceDocument entry files with
     | Nothing => io_pure (Either String CollectSnapshot)
         (Left String CollectSnapshot (str_concat "workspace snapshot does not contain "

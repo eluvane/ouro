@@ -4,10 +4,236 @@ import "../std/bytes.ouro",
 def quality_bytes_long_tail : List Nat :=
     replicate Nat 255 512;
 
+-- Decimal pairs avoid large unary literals and keep the expected words independent of the endian codecs.
+private def quality_bytes_fixture_decimal (pairs : List Nat) : Nat :=
+    foldl Nat Nat (fun (total : Nat) (pair : Nat) => add (mul total 100) pair) 0 pairs;
+
+private def quality_bytes_u32_be_value : Nat := quality_bytes_fixture_decimal [16, 90, 90, 60];
+
+private def quality_bytes_u32_le_value : Nat := quality_bytes_fixture_decimal [67, 30, 59, 85];
+
+private def quality_bytes_u64_be_value : Nat := quality_bytes_fixture_decimal [7, 26, 23, 85, 97, 90, 38, 28, 56];
+
+private def quality_bytes_u64_le_value : Nat := quality_bytes_fixture_decimal [57, 84, 37, 69, 57, 52, 30, 72, 1];
+
+private def quality_bytes_u32_limit : Nat := pow_nat 2 32;
+
+private def quality_bytes_u64_limit : Nat := pow_nat 2 64;
+
+private def quality_bytes_u64_max : Nat := sub quality_bytes_u64_limit 1;
+
+def quality_checked_bytes_match (expected : List Nat) (result : Either BytesError CheckedBytes) : Bool :=
+    match result with
+    | Left _ => False
+    | Right actual => andb (eq_nat (bytes_length actual) (length Nat expected)) (bytes_eq (bytes_to_list actual) expected)
+    end;
+
+def quality_bytes_word_match (expected : Nat) (result : Either BytesError Nat) : Bool :=
+    match result with | Left _ => False | Right actual => eq_nat actual expected end;
+
+def quality_bytes_error_details (error : BytesError) : Pair Nat Nat :=
+    match error with
+    | BytesInvalidByte offset => MkPair Nat Nat 0 offset
+    | BytesInputLimit offset => MkPair Nat Nat 1 offset
+    | BytesInvalidHexDigit offset => MkPair Nat Nat 2 offset
+    | BytesOddHexLength offset => MkPair Nat Nat 3 offset
+    | BytesOutOfBounds offset => MkPair Nat Nat 4 offset
+    | BytesWordOverflow offset => MkPair Nat Nat 5 offset
+    end;
+
+def quality_bytes_error_match (A : Type) (expected : BytesError) (result : Either BytesError A) : Bool :=
+    match result with
+    | Right _ => False
+    | Left actual =>
+        match quality_bytes_error_details actual with | MkPair actual_kind actual_offset =>
+          match quality_bytes_error_details expected with | MkPair expected_kind expected_offset =>
+            andb (eq_nat actual_kind expected_kind) (eq_nat actual_offset expected_offset)
+          end
+        end
+    end;
+
+private def quality_bytes_narrow_word_tests (input : CheckedBytes) : List Test :=
+    let u16_limit : Nat := pow_nat 2 16 in
+    [ assert_true "checked u8 reads the last byte and rejects the end offset"
+        (andb (quality_bytes_word_match 8 (bytes_read_u8 input 8))
+          (quality_bytes_error_match Nat (BytesOutOfBounds 9) (bytes_read_u8 input 9)))
+    , assert_true "checked u16 reads both byte orders at an odd offset"
+        (andb (quality_bytes_word_match 513 (bytes_read_u16_le input 1))
+          (quality_bytes_word_match 258 (bytes_read_u16_be input 1)))
+    , assert_true "checked u16 reads the last full word and rejects truncation"
+        (andb (quality_bytes_word_match 1800 (bytes_read_u16_be input 7))
+          (quality_bytes_error_match Nat (BytesOutOfBounds 8) (bytes_read_u16_le input 8)))
+    , assert_true "checked u8 writes its largest value in the last byte"
+        (quality_checked_bytes_match [0, 1, 2, 3, 4, 5, 6, 7, 255] (bytes_write_u8 input 8 255))
+    , assert_true "checked u16 writes both byte orders at an odd offset"
+        (andb (quality_checked_bytes_match [0, 4, 3, 3, 4, 5, 6, 7, 8] (bytes_write_u16_le input 1 772))
+          (andb (quality_checked_bytes_match [0, 3, 4, 3, 4, 5, 6, 7, 8] (bytes_write_u16_be input 1 772))
+            (bytes_eq (bytes_to_list input) [0, 1, 2, 3, 4, 5, 6, 7, 8])))
+    , assert_true "checked u16 writes its largest value in the final range"
+        (quality_checked_bytes_match [0, 1, 2, 3, 4, 5, 6, 255, 255]
+          (bytes_write_u16_be input 7 (sub u16_limit 1)))
+    , assert_true "checked u8 and u16 reject the first overlarge values"
+        (andb (quality_bytes_error_match CheckedBytes (BytesWordOverflow 1) (bytes_write_u8 input 1 256))
+          (quality_bytes_error_match CheckedBytes (BytesWordOverflow 1) (bytes_write_u16_le input 1 u16_limit)))
+    , assert_true "checked u8 and u16 writes report bounds before overflow"
+        (andb (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 9) (bytes_write_u8 input 9 256))
+          (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 8) (bytes_write_u16_be input 8 u16_limit)))
+    , assert_true "checked u8 and u16 reject empty ranges"
+        (match bytes_from_list_checked 0 [] with
+        | Left _ => False
+        | Right empty =>
+            andb (quality_bytes_error_match Nat (BytesOutOfBounds 0) (bytes_read_u8 empty 0))
+              (andb (quality_bytes_error_match Nat (BytesOutOfBounds 0) (bytes_read_u16_be empty 0))
+                (andb (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 0) (bytes_write_u8 empty 0 0))
+                  (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 0) (bytes_write_u16_le empty 0 0))))
+        end)
+    ];
+
+def quality_bytes_endian_tests (input : CheckedBytes) : List Test :=
+    [ assert_true "checked u32 reads respect byte order and offset"
+        (andb (quality_bytes_word_match quality_bytes_u32_be_value (bytes_read_u32_be input 1))
+          (quality_bytes_word_match quality_bytes_u32_le_value (bytes_read_u32_le input 1)))
+    , assert_true "checked u64 reads respect byte order and offset"
+        (andb (quality_bytes_word_match quality_bytes_u64_be_value (bytes_read_u64_be input 1))
+          (quality_bytes_word_match quality_bytes_u64_le_value (bytes_read_u64_le input 1)))
+    , assert_true "checked u32 writes preserve bytes outside the extent"
+        (andb (quality_checked_bytes_match [0, 4, 3, 2, 1, 5, 6, 7, 8]
+          (bytes_write_u32_le input 1 quality_bytes_u32_be_value))
+          (quality_checked_bytes_match [0, 4, 3, 2, 1, 5, 6, 7, 8]
+            (bytes_write_u32_be input 1 quality_bytes_u32_le_value)))
+    , assert_true "checked u64 writes preserve byte order and source"
+        (andb (quality_checked_bytes_match [0, 8, 7, 6, 5, 4, 3, 2, 1]
+          (bytes_write_u64_le input 1 quality_bytes_u64_be_value))
+          (andb (quality_checked_bytes_match [0, 8, 7, 6, 5, 4, 3, 2, 1]
+            (bytes_write_u64_be input 1 quality_bytes_u64_le_value))
+            (bytes_eq (bytes_to_list input) [0, 1, 2, 3, 4, 5, 6, 7, 8])))
+    , assert_true "checked u32 stores and reads one in little-endian order"
+        (match bytes_write_u32_le input 1 1 with
+        | Left _ => False
+        | Right written =>
+            andb (bytes_eq (bytes_to_list written) [0, 1, 0, 0, 0, 5, 6, 7, 8])
+              (quality_bytes_word_match 1 (bytes_read_u32_le written 1))
+        end)
+    , assert_true "checked u64 stores and reads one in big-endian order"
+        (match bytes_write_u64_be input 1 1 with
+        | Left _ => False
+        | Right written =>
+            andb (bytes_eq (bytes_to_list written) [0, 0, 0, 0, 0, 0, 0, 0, 1])
+              (quality_bytes_word_match 1 (bytes_read_u64_be written 1))
+        end)
+    , assert_true "checked u32 accepts zero and its largest value"
+        (andb (quality_checked_bytes_match [0, 0, 0, 0, 4, 5, 6, 7, 8] (bytes_write_u32_be input 0 0))
+          (quality_checked_bytes_match [0, 1, 2, 3, 4, 255, 255, 255, 255]
+            (bytes_write_u32_le input 5 (sub quality_bytes_u32_limit 1))))
+    , assert_true "checked u64 round-trips its largest value"
+        (match bytes_write_u64_be input 1 quality_bytes_u64_max with
+        | Left _ => False
+        | Right written => quality_bytes_word_match quality_bytes_u64_max (bytes_read_u64_le written 1)
+        end)
+    , assert_true "checked u32 rejects the first overlarge value"
+        (quality_bytes_error_match CheckedBytes (BytesWordOverflow 2)
+          (bytes_write_u32_le input 2 quality_bytes_u32_limit))
+    , assert_true "checked u64 rejects the first overlarge value"
+        (quality_bytes_error_match CheckedBytes (BytesWordOverflow 1)
+          (bytes_write_u64_be input 1 quality_bytes_u64_limit))
+    , assert_true "checked endian writes report bounds before overflow"
+        (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 2)
+          (bytes_write_u64_be input 2 quality_bytes_u64_limit))
+    , assert_true "checked endian reads reject a truncated word"
+        (quality_bytes_error_match Nat (BytesOutOfBounds 6) (bytes_read_u32_be input 6))
+    , assert_true "checked endian writes reject an extreme offset"
+        (quality_bytes_error_match CheckedBytes (BytesOutOfBounds quality_bytes_u64_max)
+          (bytes_write_u64_be input quality_bytes_u64_max 0))
+    , assert_true "checked slices accept trailing empty and exact slices"
+        (andb (quality_checked_bytes_match [] (bytes_slice_checked input 9 0))
+          (quality_checked_bytes_match [7, 8] (bytes_slice_checked input 7 2)))
+    , assert_true "checked slices reject an empty range beyond the end"
+        (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 10) (bytes_slice_checked input 10 0))
+    , assert_true "checked slices test count before adding it to the offset"
+        (quality_bytes_error_match CheckedBytes (BytesOutOfBounds 1)
+          (bytes_slice_checked input 1 quality_bytes_u64_max))
+    ];
+
+def quality_bytes_strict_tests : List Test :=
+    [ assert_true "checked bytes accept empty input at a zero limit"
+        (quality_checked_bytes_match [] (bytes_from_list_checked 0 []))
+    , assert_true "checked bytes retain the byte range endpoints"
+        (quality_checked_bytes_match [0, 255] (bytes_from_list_checked 2 [0, 255]))
+    , assert_true "checked bytes reject an invalid byte after a valid prefix"
+        (quality_bytes_error_match CheckedBytes (BytesInvalidByte 1)
+          (bytes_from_list_checked 3 [255, 256, 511]))
+    , assert_true "checked bytes reject the first byte over the input limit"
+        (quality_bytes_error_match CheckedBytes (BytesInputLimit 1) (bytes_from_list_checked 1 [0, 255]))
+    , assert_true "checked hex accepts empty input and mixed case"
+        (andb (quality_checked_bytes_match [] (hex_decode_checked 0 ""))
+          (quality_checked_bytes_match [0, 175, 255] (hex_decode_checked 6 "00aFfF")))
+    , assert_true "checked hex encodes validated bytes in lowercase"
+        (match hex_decode_checked 6 "00aFfF" with
+        | Left _ => False
+        | Right value => str_eq (hex_encode_checked value) "00afff"
+        end)
+    , assert_true "checked hex rejects a dangling digit at its byte offset"
+        (quality_bytes_error_match CheckedBytes (BytesOddHexLength 2) (hex_decode_checked 3 "00a"))
+    , assert_true "checked hex rejects an embedded NUL at its byte offset"
+        (quality_bytes_error_match CheckedBytes (BytesInvalidHexDigit 3) (hex_decode_checked 6 "00a\u{0}ff"))
+    , assert_true "checked hex rejects a suffix after a valid prefix"
+        (quality_bytes_error_match CheckedBytes (BytesInvalidHexDigit 4) (hex_decode_checked 6 "00ff x"))
+    , assert_true "checked hex reports the first byte past its input limit"
+        (quality_bytes_error_match CheckedBytes (BytesInputLimit 3) (hex_decode_checked 3 "00ff"))
+    ];
+
+def quality_indexed_bytes_match (size : Nat) (expected : List Nat)
+    (result : Either BytesLengthError (Bytes size)) : Bool :=
+    match result with
+    | Left _ => False
+    | Right indexed =>
+        quality_checked_bytes_match expected (Right BytesError CheckedBytes (bytes_to_checked size indexed))
+    end;
+
+def quality_indexed_bytes_mismatch (size : Nat) (expected_actual : Nat)
+    (result : Either BytesLengthError (Bytes size)) : Bool :=
+    match result with
+    | Right _ => False
+    | Left error => match error with
+      | BytesLengthMismatch expected actual => andb (eq_nat expected size) (eq_nat actual expected_actual)
+      | BytesLengthInputError _ => False
+      end
+    end;
+
+def quality_indexed_bytes_input_error (size : Nat) (expected : BytesError)
+    (result : Either BytesLengthError (Bytes size)) : Bool :=
+    match result with
+    | Right _ => False
+    | Left length_error => match length_error with
+      | BytesLengthMismatch _ _ => False
+      | BytesLengthInputError error => quality_bytes_error_match Unit expected (Left BytesError Unit error)
+      end
+    end;
+
+def quality_indexed_bytes_tests : List Test :=
+    [ assert_true "indexed bytes preserve the exact extent and a zero byte"
+        (quality_indexed_bytes_match 2 [0, 255] (bytes_from_list_exact 2 [0, 255]))
+    , assert_true "indexed bytes accept the empty extent"
+        (quality_indexed_bytes_match 0 [] (bytes_from_list_exact 0 []))
+    , assert_true "short indexed input reports expected and actual lengths"
+        (quality_indexed_bytes_mismatch 2 1 (bytes_from_list_exact 2 [0]))
+    , assert_true "indexed bytes preserve byte range errors"
+        (quality_indexed_bytes_input_error 1 (BytesInvalidByte 0) (bytes_from_list_exact 1 [256]))
+    , assert_true "an indexed list cannot exceed its length budget"
+        (quality_indexed_bytes_input_error 0 (BytesInputLimit 0) (bytes_from_list_exact 0 [0]))
+    , assert_true "refining checked bytes validates the stored length"
+        (match bytes_from_list_checked 2 [0, 255] with
+        | Left _ => False
+        | Right checked =>
+            andb (quality_indexed_bytes_mismatch 1 2 (bytes_with_length 1 checked))
+              (quality_indexed_bytes_match 2 [0, 255] (bytes_with_length 2 checked))
+        end)
+    ];
+
 -- @entry main
 def main : IO Unit :=
-    test_run
-      ([ assert_true "byte equality accepts empty lists"
+    let equality_tests : List Test :=
+      [ assert_true "byte equality accepts empty lists"
           (bytes_eq ([] : List Nat) ([] : List Nat))
       , assert_true "byte equality accepts identical binary values"
           (bytes_eq [0, 1, 127, 128, 255] [0, 1, 127, 128, 255])
@@ -33,4 +259,11 @@ def main : IO Unit :=
       , assert_true "byte equality rejects an early difference with a long tail"
           (notb (bytes_eq (Cons Nat 0 quality_bytes_long_tail)
             (Cons Nat 1 quality_bytes_long_tail)))
-      ] : List Test);
+      ] in
+    let endian_tests : List Test :=
+      match bytes_from_list_checked 9 [0, 1, 2, 3, 4, 5, 6, 7, 8] with
+      | Left _ => [assert_true "construct endian test input" False]
+      | Right input => append Test (quality_bytes_narrow_word_tests input) (quality_bytes_endian_tests input)
+      end in
+    test_run (append Test equality_tests
+      (append Test quality_bytes_strict_tests (append Test endian_tests quality_indexed_bytes_tests)));

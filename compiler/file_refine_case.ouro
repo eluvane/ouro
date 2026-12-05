@@ -111,23 +111,36 @@ def refine_case_motive (fuel : Nat) (sig : CheckEnvironment) (decl : IndDecl)
     | MkIndDecl ind parameters indices sort _ =>
         let nparams : Nat := length Param parameters in
         let nindices : Nat := length CoreTerm indices in
-        let params : List CoreTerm := take CoreTerm nparams args in
-        let patterns : List CoreTerm :=
-          append(CoreTerm, drop CoreTerm nparams args, [scrutinee] : List CoreTerm) in
-        let family : CoreTerm := mk_app (CInd ind)
-          (append(CoreTerm, lift_list nindices params, arg_rels nindices)) in
-        check_bind CoreTerm CoreTerm
-          (instantiate_params_checked_indexed fuel sig params
-            (mk_pis(params_types parameters, mk_pis(indices, CSort sort))))
-          (fun (index_telescope : CoreTerm) =>
+        -- Inspect the index arguments only after the telescope passes its check.
+        let finish (index_arguments : List CoreTerm) (family : CoreTerm)
+            (index_telescope : CoreTerm) : CheckResult CoreTerm :=
             check_bind PiList CoreTerm (peel_pis_checked_indexed sig fuel index_telescope)
               (fun (telescope : PiList) =>
                 match telescope with
                 | MkPiList domains _ =>
+                    let patterns : List CoreTerm :=
+                      append(CoreTerm, index_arguments, [scrutinee] : List CoreTerm) in
                     check_map CoreTerm CoreTerm
-                      (fun (body : CoreTerm) => refine_mk_lams(domains, CLam family body))
+                      (fun (body : CoreTerm) =>
+                        refine_mk_lams domains (CLam (mk_app family (arg_rels nindices)) body))
                       (refine_abstract fuel patterns (S nindices) result Z)
-                end))
+                end) in
+        (fix instantiate (count : Nat) (pending : List CoreTerm) (telescope : CoreTerm)
+            (family : CoreTerm) : CheckResult CoreTerm :=
+          match count with
+          | Z => finish pending family telescope
+          | S remaining =>
+              match pending with
+              | Nil => finish (Nil CoreTerm) family telescope
+              | Cons argument rest =>
+                  check_bind PiParts CoreTerm (pi_view_checked_indexed fuel sig telescope)
+                    (fun (parts : PiParts) =>
+                      match parts with
+                      | MkPi _ codomain => instantiate remaining rest (subst argument codomain)
+                          (CApp family (lift nindices argument))
+                      end)
+              end
+          end) nparams args (mk_pis(params_types parameters, mk_pis(indices, CSort sort))) (CInd ind)
     end;
 
 -- Removing a constructor scope is possible only if its result does not depend

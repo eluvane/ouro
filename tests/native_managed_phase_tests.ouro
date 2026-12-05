@@ -2,8 +2,10 @@
 import "../compiler/native/managed_terms.ouro",
   "../compiler/native/managed_source.ouro",
   "../compiler/driver.ouro",
-  "../std/word.ouro",
-  "native_binary_nat_literal_fixtures.ouro",
+  "../std/word.ouro";
+import "../tools/collect_core.ouro" exposing (collect_fuel, collect_read_checked, collect_snapshot_files, collect_snapshot_with_reader);
+import "compiler_erasure_cases.ouro" exposing (erasure_choice_call_body, erasure_choice_c_body, erasure_choice_runtime_call);
+import "native_binary_nat_literal_fixtures.ouro",
   "native_noescape_closure_fixtures.ouro",
   "native_word_checked_fixtures.ouro",
   "native_string_sum_fixtures.ouro",
@@ -522,8 +524,115 @@ def managed_entry_dispatch_tests (_ : Unit) : List StartupTest :=
      startup_test_assert "partial fallback and saturated first-argument failure retain callback order" (managed_entry_dispatch_rename MkUnit),
      startup_test_assert "both dispatch callers preserve Peano and wider-than-word ID payloads" (managed_entry_dispatch_numeric MkUnit)];
 
+private def managed_split_fuel : Nat := mul 100 200;
+
+private def managed_split_root : String := "split-erasure-root.ouro";
+
+private def managed_split_source : String :=
+    foldr String String prim_string_concat ""
+      [ "import \"std/collections.ouro\";"
+      , "private inductive SplitProbeEqual (Element : Type) (left : Element) : Element -> Type := | SplitProbeRefl : SplitProbeEqual Element left left;"
+      , "private def split_probe_prefix (Element : Type) (count : Nat) (items : List Element) : SplitProbeEqual (List Element) (fst (List Element) (List Element) (split_at Element count items)) (take Element count items) := SplitProbeRefl (List Element) (take Element count items);"
+      , "private def split_probe_suffix (Element : Type) (count : Nat) (items : List Element) : SplitProbeEqual (List Element) (snd (List Element) (List Element) (split_at Element count items)) (drop Element count items) := SplitProbeRefl (List Element) (drop Element count items);"
+      ];
+
+private def managed_split_unit (source : Pair String String) : Pair (List Nat) (List Nat) :=
+    let (MkPair path bytes) := source in compiler_test_unit path bytes;
+
+private def managed_split_worker (logical : CoreTerm) (chooser : CoreTerm) (arguments : List CoreTerm) : Maybe Nat :=
+    let missing : Maybe Nat := Nothing Nat in
+    if let Cons first rest := arguments then
+      if let Cons second tail := (rest : List CoreTerm) then
+        if let Cons proof _ := (tail : List CoreTerm) then
+          if let CConst reference := (first : CoreTerm) then
+            if let CConst implementation := (second : CoreTerm) then
+              if let CConst _ := (proof : CoreTerm) then
+                if andb (notb (eqNat reference implementation))
+                    (eqTerm managed_split_fuel logical
+                      (mk_app chooser [first, second, proof, CRel 2, CRel 1, CRel 0])) then
+                  Just Nat implementation
+                else missing
+              else missing
+            else missing
+          else missing
+        else missing
+      else missing
+    else missing;
+
+private def managed_split_emission_agrees (id : Nat) (implementation : Nat)
+    (original : CoreTerm) (accepted : CoreTerm) (portable : CoreTerm) (managed : CoreTerm) : Bool :=
+    all Bool (fun (valid : Bool) => valid)
+      [ erasure_choice_runtime_call implementation portable
+      , erasure_choice_runtime_call implementation managed
+      , match lower_bodies_equal managed_split_fuel [MkPair Nat CoreTerm id original]
+          [MkPair Nat CoreTerm id accepted] with
+        | Left _ => False | Right _ => True end
+      , match lower_bodies_equal managed_split_fuel [MkPair Nat CoreTerm id original]
+          [MkPair Nat CoreTerm id managed] with
+        | Left error => if let LowerBodyMismatch bad := (error : NativeLowerError)
+            then eqNat bad id else False
+        | Right _ => False end
+      ];
+
+private def managed_split_replacement (checked : CheckedProgram) (id : Nat) (original : CoreTerm)
+    (implementation : Nat) : Bool :=
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries checked) in
+    if let Just accepted := (check_environment_const id environment : Maybe CoreTerm) then
+      if let Just portable := (erasure_choice_c_body managed_split_fuel checked id : Maybe CoreTerm) then
+        match managed_global_body (nat_test_compiler checked) managed_split_fuel id with
+        | Left _ => False
+        | Right managed => managed_split_emission_agrees id implementation original accepted portable managed
+        end
+      else False
+    else False;
+
+private def managed_split_emits (program : CheckedProgram) : Bool :=
+    match lower_recheck_program managed_split_fuel program with
+    | Left _ => False
+    | Right checked => match managed_source_symbol checked (prim_string_to_char_codes "split_at") with
+      | Left _ => False
+      | Right id => match lookup Nat CoreTerm eqNat id (checked_program_cores checked) with
+        | Nothing => False
+        | Just original => match erasure_choice_call_body original with
+          | Nothing => False
+          | Just logical => match app_spine_checked 12 logical with
+            | Normalized spine => match spine with | MkSpine chooser arguments =>
+                match managed_split_worker logical chooser arguments with
+                | Nothing => False
+                | Just implementation => managed_split_replacement checked id original implementation
+                end
+              end
+            | NormalizeExhausted => False
+            | NormalizeMalformed _ => False
+            end
+          end
+        end
+      end
+    end;
+
+private def managed_split_law : IO StartupTest :=
+    let name : String := "stdlib split preserves both open projections and selects the implementation in C and managed emission" in
+    match! collect_snapshot_with_reader collect_read_checked collect_fuel "std/collections.ouro" with
+    | Left error => io_pure StartupTest (StartupTestOf name False error)
+    | Right snapshot =>
+        let files : List (Pair (List Nat) (List Nat)) := map (Pair String String) (Pair (List Nat) (List Nat))
+          managed_split_unit (collect_snapshot_files snapshot) in
+        let root : Pair (List Nat) (List Nat) := compiler_test_unit managed_split_root managed_split_source in
+        match compile_checked_units managed_split_fuel (prim_string_to_char_codes managed_split_root)
+            (Cons (Pair (List Nat) (List Nat)) root files) with
+        | CErr failure =>
+            let (ErrCode code detail) := failure in
+            let diagnostic : String := prim_string_concat
+              (prim_string_concat "source check failed, code=" (prim_string_of_nat code))
+              (prim_string_concat " detail=" (prim_string_of_nat detail)) in
+            io_pure StartupTest (StartupTestOf name False diagnostic)
+        | COk program => io_pure StartupTest (startup_test_assert name (managed_split_emits program))
+        end
+    end;
+
 def main : IO Unit :=
-    startup_test_run (append StartupTest [
+    do let! split_law := managed_split_law;
+       startup_test_run (append StartupTest [
       startup_test_eq "rename remains partial only below its two-argument boundary"
         (prim_string_concat
           (match managed_partial_string_application PrimitiveFileRename [] with | True => "1" | False => "0" end)
@@ -541,7 +650,8 @@ def main : IO Unit :=
       startup_test_eq "pending global exhausts fuel before invoking callback" (managed_phase_probe 2) "resource",
       startup_test_eq "callback failure is preserved before global body evaluation" (managed_phase_probe 3) "callback",
       startup_test_eq "forcing callback preserves first pending metadata failure" (managed_phase_probe 4) "first",
-      startup_test_eq "ordinary wrapper preserves first pending metadata failure" (managed_phase_probe 5) "first"]
+      startup_test_eq "ordinary wrapper preserves first pending metadata failure" (managed_phase_probe 5) "first",
+      split_law]
       (append StartupTest (native_string_sum_tests MkUnit)
         (append StartupTest (checked_word_tests MkUnit)
           (append StartupTest (native_u32_worker_tests MkUnit)

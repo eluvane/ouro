@@ -27,7 +27,7 @@ import bootstrap_compiler as bootstrap
 import native_tool_build as native
 import pack_frontend as packer
 from bootstrap_compiler import _checked_backend_exports
-from pack_frontend import _static_symbol_matches, _static_symbol_starts
+from pack_frontend import static_symbol_matches, _static_symbol_starts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,7 +106,7 @@ def normalize(text, *, units=UNITS, canonical=UNITS, sources=SOURCES,
 class StaticSymbolMatches(unittest.TestCase):
     def assert_match_parity(self, text, pattern, symbol):
         expected = list(re.finditer(pattern, text))
-        actual = _static_symbol_matches(text, pattern, _static_symbol_starts(text), symbol)
+        actual = static_symbol_matches(text, pattern, _static_symbol_starts(text), symbol)
         self.assertEqual([(match.span(), match.group(), match.groups(), match.groupdict()) for match in actual],
                          [(match.span(), match.group(), match.groups(), match.groupdict()) for match in expected])
 
@@ -482,6 +482,13 @@ class ScopedHostExports(unittest.TestCase):
             current_native_scoped_aliases(original, units, units, units[-1], sources)
         with self.assertRaises(RuntimeError):
             current_packed_scoped_aliases(original, UNITS, UNITS, UNITS[-1], SOURCES, "_pl")
+
+    def test_file_status_source_uses_required_host_exports(self):
+        runtime = (ROOT / "runtime/frontend_codegen_selftest.c").read_text(encoding="utf-8")
+        body = runtime.split("static int test_file_read_status_image(", 1)[1].split("\n}", 1)[0]
+        lookups = set(re.findall(r'\bFIND\(lo, "(\w+)"\)', body))
+        self.assertIn("native_build_limits", lookups)
+        self.assertFalse(lookups - (FLAT_FRONTEND_REQUIRED | FHS_REQUIRED))
 
     def test_consumer_owners_follow_repository_import_closures(self):
         import frontend_regen as frontend
@@ -1062,9 +1069,13 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 196)
-        self.assertEqual(len(set(aliases)), 196)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 62)
+        self.assertEqual(len(aliases), 197)
+        self.assertEqual(len(set(aliases)), 197)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 63)
+        plan = "checked_program_c_emission_plan_indexed"
+        self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+                          if alias == plan], [("_pl", plan, ("compiler/checked_program_output.ouro",))])
+        self.assertNotIn(plan, aliases)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
         self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
                          "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",

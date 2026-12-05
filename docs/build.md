@@ -44,9 +44,16 @@ path inputs also reject embedded NUL bytes. The compatibility wrapper forwards
 each collected path as one literal argument, preserving spaces and wildcard
 characters. POSIX retains byte paths and argv.
 
+Reproducible Windows C-host builds use a zero PE link timestamp by default.
+An explicit `SOURCE_DATE_EPOCH` supplies the timestamp to MinGW. The link
+receipt records that setting so changing or removing it triggers a relink.
+
 macOS host executables reserve a 256 MiB main-thread stack at link time through
 Mach-O's `-stack_size`, including historical bootstrap producers. This reserve
 does not depend on changing the stack of the host Python interpreter.
+Reproducible Darwin builds link in a private directory using the final
+executable basename. The macOS linker includes that name in its ad hoc signature.
+The link receipt records the basename before the driver installs the executable.
 The C IO host enables Darwin's extended declarations so no-follow file writes
 retain `O_NOFOLLOW` under the POSIX feature flags. Clang allows bracket nesting
 up to 1024 for generated constructor expressions. The selected flag is part
@@ -58,6 +65,87 @@ Standalone C IO programs make the same adjustment at startup because ELF
 provides no link-time stack reserve. They keep a larger or unlimited soft
 limit and continue with the inherited limit if the operating system rejects
 the adjustment. Address-space and memory-budget limits still apply.
+
+## Browser build inventory
+
+Keep the library build's `manifest.json` and the extension package's `build.json`
+when using the extension packager. Record the Ouro checkout, build arguments,
+and prepared tool installations with the receipts. [Browser build](tooling.md#browser-library-build) ·
+[Extension packaging](tooling.md#package-a-browser-extension)
+
+| Receipt field | Inventory use |
+| --- | --- |
+| `source` and `sourceUnits` | Project-relative entry and checked Ouro import closure, with SHA-256 per file. Include both project and toolchain source units. |
+| `buildInputs` | SHA-256 of the local Python build scripts, selected browser loader, byte bridge template when used, and the exact input to `--abi` under the portable name `requested-abi.json`. |
+| `notices` | Presence and SHA-256 of the checkout's `LICENSE` and the selected SDK's `LICENSE`, `AUTHORS`, and `system/lib/libc/musl/COPYRIGHT`. |
+| `packageLock` | For `--locked`, the version 2 `Ouro.lock` digest and verified tree digests for imported packages. `components` records their locked versions and hashes of recognized LICENSE, COPYING and NOTICE files, including files in subdirectories. Retain the lock and installed trees with their full notices. [Lockfile and verification](pkg.md#lockfile-and-verification) |
+| `checkedC` | Generated C digest, checker fuel and emission options passed to the prepared compiler. For browser libraries, the requested entry count matches the public ABI. |
+| `cInputs.files` and `cInputs.translationUnits` | SHA-256 by logical C source or header path, and the dependency list for each compiled unit. The compiled units include generated checked C and the entry bridge, the Ouro runtime, and selected SDK sources. |
+| `cInputs.clangArgs` and `cInputs.lldArgs` | Ordered compile arguments for each translation unit and ordered link arguments. Paths use the same logical roots as the dependency list. |
+| `toolchain` | Ouro compiler SHA-256, LLVM version and Clang and LLD hashes, Binaryen and Node.js versions and hashes, and the Emscripten version, revision, and compiled source hashes. |
+| `artifacts` | SHA-256 for the library's Wasm, ABI schema, and loader. The Wasm links the selected C objects. The schema and loader stay separate files. |
+| Extension `build.json` | `sha256` lists the packaged payload, including its own WebExtensions `manifest.json` and probe assets. With `--compiler-receipt`, `compilerReceiptSha256` binds the package to the library build receipt. |
+| Application `build.json` | `ouro.browser-extension-app.v1` records the target browser, library profile, compiler receipt digest and hashes of the shipped manifest, application files, runtime modules and Wasm. [Application packaging](tooling.md#package-a-browser-extension) |
+
+Resolve `runtime/` C inputs under the checkout's `runtime/` directory,
+`emscripten/` under the supplied SDK root, and `clang-resource/` under the
+directory reported by `clang --print-resource-dir` from the selected
+toolchain. The `generated/` entries refer to staging files. Rebuilding from
+the recorded inputs recreates them. The following command extracts the
+inventory as JSON from a current receipt.
+
+```sh
+python3 - _build/browser-bool/manifest.json <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    receipt = json.load(stream)
+if receipt["kind"] != "ouro.browser-library.v1":
+    raise SystemExit("expected an Ouro browser library receipt")
+fields = ("target", "source", "sourceUnits", "buildInputs", "notices", "checkedC", "cInputs", "toolchain", "artifacts")
+inventory = {field: receipt[field] for field in fields}
+if "packageLock" in receipt:
+    inventory["packageLock"] = receipt["packageLock"]
+print(json.dumps(inventory, indent=2, sort_keys=True))
+PY
+```
+
+The `ouro/` notice path is relative to the checkout. The `emscripten/` paths
+are relative to the selected SDK. Each entry has a `status` of `present` or
+`missing`. A present entry includes the file's SHA-256 digest. A local build
+can proceed with missing notices. Notice files are limited to 64 KiB. The
+builder rechecks presence and content before publishing.
+
+For the license inventory, associate these files with the notices from the
+exact checkout, vendor trees, and tool installations. Inline code and macros
+from headers can contribute to the linked Wasm.
+
+| Component | Notice to record |
+| --- | --- |
+| Ouro runtime and browser adapters | The [repository license](../LICENSE) identifies `LicenseRef-MoL-1.0`. Use the project and vendored-package notices for their respective source units. |
+| Emscripten sources and sysroot headers | The SDK's `LICENSE` includes MIT and University of Illinois/NCSA texts. Retain it and `AUTHORS` with the per-file notices. The notice in `system/lib/dlmalloc.c` cites CC0 1.0 for Doug Lea's original allocator. Record the notice for that implementation alongside the notices for Emscripten's changes. |
+| musl sources and headers in the SDK | Read `system/lib/libc/musl/COPYRIGHT` for MIT and component notices. The C inventory records both compiled musl units and the sysroot headers used by Clang. Match installed headers to their source in the pinned SDK. |
+| Clang resource headers | Read the notices in the recorded headers. For example, the installed `stdint.h` carries `Apache-2.0 WITH LLVM-exception`. |
+| Host tools | Keep the notices from the selected compiler, LLVM, Binaryen, Python, and Node.js installations with the build records. These tools stay on the build host when packaging the extension. |
+
+The builder reads local sources and invokes the prepared tools. It makes no
+network requests and executes no package-controlled build hooks. Build in a
+fresh output directory with the same inputs to compare the unsigned Wasm,
+ABI, loader, and receipts. Record the Python interpreter and host libraries
+separately when comparing build environments.
+
+The [extension SBOM command](tooling.md#package-a-browser-extension)
+produces a [CycloneDX 1.6](https://cyclonedx.org/docs/1.6/json/) inventory
+for the application directory. It checks each file, including the shipped
+`build.json`, and identifies locked libraries by the tree digests in the compiler
+receipt. Older receipts can lack library versions and notice hashes.
+The formulation lists the checked Ouro source and its imports alongside
+the recorded C sources and headers. Each entry carries its build-input hash.
+The shipped files have their own entries. Link-time section removal can
+discard code from the compiler inputs.
+Compare the receipts to trusted release records and review license terms for
+the complete distribution. A hash identifies the notice text that was read.
 
 ## Native transition baseline
 
@@ -270,7 +358,8 @@ build and cache directories, optional `ccache`, verbosity, and reproducibility
 mode. `--c-only`, `--frontend`, `--dune`, and the Dune cache flags are retired; plain `build`
 selects the current C producer without discovering OCaml tools. Run `config show` to see the effective values.
 The repository and build-driver default is `auto`. Override it with
-`--jobs` or `OURO_JOBS`; hosted PR jobs set `OURO_JOBS=2`.
+`--jobs` or `OURO_JOBS`. Hosted compiler builds resolve the available CPU
+and memory budget before computing bootstrap keys.
 
 Compiler and native tool builds can use the same cache concurrently. LRU
 cleanup runs when that cache has no active build. If permissions prevent
@@ -337,9 +426,11 @@ Standalone tool and stage-loop builds retain their configured worker counts.
 
 ## C bootstrap
 
-Use `OURO_C_BUILD_DIR` for the compiler output directory. For wrapper and tool
-commands, `OURO1_COMPILER` selects an existing compiler. The bootstrap driver
-builds its producer chain from the pinned inputs described below.
+Use `OURO_C_BUILD_DIR` for the compiler output directory. `scripts/ouro1.sh`
+accepts `OURO1_COMPILER` to select an existing compiler. For a native build
+through `scripts/build_tool.sh`, set `OURO_BUILD_TOOL_COMPILER` to the selected
+compiler's executable path. A missing explicit compiler fails the build. The
+bootstrap driver builds its producer chain from the pinned inputs described below.
 The unreferenced `OURO1_OUT_DIR` and `OURO1_OUT` aliases
 are retired. `ouro_build.ensure_fe_link` owns frontend-linker emission;
 the standalone `gen_fe_link.py` copy is retired.
@@ -829,3 +920,132 @@ The harness writes `report.json` and `report.md` to the output directory. A
 `PASS` result means the commands returned their expected exit codes. Use
 [comparable measurements](code_optimization.md#measure-the-effect) for claims
 about performance changes.
+
+### Core conversion experiment
+
+From the repository root, build the comparison probe with an existing bootstrap
+compiler and run both algorithms in the same executable.
+
+```sh
+python3 -B scripts/native_tool_build.py samples/bench/conversion/main.ouro \
+  _build/bench/conversion/probe --compiler _build/c/ouro1 --fuel 16000 \
+  --jobs 1 --opt-level O1
+python3 -B scripts/bench_suite.py --core-conversion _build/bench/conversion/probe \
+  --rounds 20 --samples 5
+```
+
+With a Windows-host compiler, use the `.exe` filenames for both `ouro1` and
+the probe in these commands.
+
+The probe checks `samples/bench/core_suite.ouro` and extracts the declared types
+of `id` and `comp`. It also constructs closed types that exercise dependent Pi
+binders, beta reduction and `let`. Before timing, the compiler validates each
+operand as a type. Verification checks each algorithm against the expected
+verdict and tests the experimental comparator's unsupported and exhausted cases.
+
+The reference is `conv_checked_indexed`. The experimental comparator checks
+scope and syntax, then evaluates heads with closures. It compares exact universe
+levels, bound variables and Pi types. Each Pi introduces one fresh variable for
+both bodies. Global references, inductives and demanded neutral applications
+are outside this experiment. Its fuel limits depth and individual reductions.
+
+Each sample uses a fresh process. The timer starts after corpus preparation and
+includes the command round trip, comparisons, verdict checks and result output.
+The driver alternates engine order and reports raw times, medians and the
+SHA-256 hashes of the executable and source corpus. These
+measurements cover conversion on this corpus. Cold compilation and native
+self-build require separate measurements.
+
+### Conversion queries from source checks
+
+The trace experiment calls the compiler's checked-unit frontend on an ordered
+import closure. Its baseline and observed executables come from one C emission.
+The observer wraps the generated getters for `check_indexed_declaration` and
+`conv_checked_worker`. The latter receives the actual fuel, environment and two
+terms. A trace contains those values, the declaration active at the call and
+the result returned by the worker. Calls outside a declaration have a separate
+count. Universe inclusion and other rules outside this worker retain their own
+compiler paths.
+
+Build the tools with a local producer. Use fresh output directories for each
+corpus or measurement.
+
+```sh
+python3 -B scripts/conversion_trace_build.py --compiler _build/c/ouro1 \
+  --out _build/conversion/tools --fuel 16000 --jobs 4 --opt-level O1
+python3 -B scripts/conversion_trace_corpus.py --tools _build/conversion/tools \
+  --out _build/conversion/corpus
+python3 -B scripts/conversion_trace_corpus.py --tools _build/conversion/tools \
+  --root compiler/lexer.ouro --window-size 32768 --out _build/conversion/lexer
+```
+
+Each root gets a private copy of its source bytes. Both checkers use its
+ordered allowlist. Capture checks their exit codes and complete output, then
+replay recomputes the original worker result. The corpus stores the source
+archive, build and source hashes, completed traces, and the breakdown of
+decisions and fallbacks. Each window runs the complete check. Its receipt
+counts all worker returns and records their ordered outcome digest. Joining
+windows also checks the digest and class counts of the recorded sequence.
+`--query-stride K` records every Kth return starting at the first one.
+The report gives the complete population and the number actually replayed.
+
+For elapsed time, run one series at a time after the builds complete. Each
+round starts a fresh process for the uninstrumented, reference and hybrid
+engines. Six rounds cover every order. The source copy has already been read
+and operating-system file caches remain warm. Per-call clocks and the
+candidate-versus-reference check run separately.
+
+```sh
+python3 -B scripts/conversion_trace_e2e.py --root compiler/lexer.ouro \
+  --baseline _build/conversion/tools/baseline \
+  --instrumented _build/conversion/tools/instrumented \
+  --samples 6 --timeout 180 --memory-mib 3072 --out _build/conversion/lexer-time
+```
+
+On Linux with a delegated systemd user manager, put the entire command in a
+cgroup. For example, prefix a single-core series with
+`systemd-run --user --pipe --wait --collect --quiet -p CPUAffinity=2 -p CPUQuota=100% -p MemoryMax=4G -p MemorySwapMax=0 -p TasksMax=48 --working-directory="$PWD"`.
+Choose a CPU from the host's available set. On 64-bit Windows the following
+command runs the series in one Job with a shared commit limit and affinity.
+The evidence path must be new and its parent must exist.
+
+```powershell
+python -B scripts/conversion_trace_windows.py --cpus 1 --memory-mib 4096 `
+  --reserve-mib 6144 --timeout-seconds 1800 --evidence _build/conversion/lexer-job.json -- `
+  python -B scripts/conversion_trace_e2e.py --root compiler/lexer.ouro `
+  --baseline _build/conversion/tools/baseline.exe `
+  --instrumented _build/conversion/tools/instrumented.exe `
+  --samples 6 --timeout 180 --memory-mib 3072 --out _build/conversion/lexer-time
+```
+
+### Measuring resolver changes in stock P2
+
+Build each source version with `scripts/ouro_build.py build` in its own
+checkout. Keep the two source trees, compiler installations and bootstrap
+work directories until the comparison finishes. Use the same host, C
+compiler, profile, optimization level and resource limits for both. For a
+cold bootstrap, select fresh build, C output and cache directories, pass
+`--no-cache --ccache disabled`, and time the entire build command. Short
+absolute build paths matter on Windows. The tested MinGW GCC wrote a
+259-character dependency path and failed at 260 characters.
+
+The following command takes two installed P2 images and a fixed workload
+checkout. Set `CONTROL_C` and `TREATMENT_C` to the respective C output
+directories. Set `CONTROL_SRC` and `TREATMENT_SRC` to the sources used to
+build them. `WORKLOAD` selects the exact sources to check with both images.
+
+```sh
+python3 -B scripts/conversion_resolver_e2e.py \
+  --product-control "$CONTROL_C/ouro1" --product-control-source "$CONTROL_SRC" \
+  --product-treatment "$TREATMENT_C/ouro1" --product-treatment-source "$TREATMENT_SRC" \
+  --source-dir "$WORKLOAD" --root std/listx.ouro --expect accept --emit-c \
+  --rounds 6 --out _build/conversion/p2-listx
+```
+
+Run the comparison inside the process-group limit used for the series.
+The verifier checks both bootstrap receipts, source snapshots, ABI laws and
+P1/P2 generated C. It compares the complete checked program or first
+refusal before alternating timed checks. Each sample collects the same
+ordered imports and runs the stock checker in a new process. Emitting C
+and comparing artifacts take place outside the timed interval. The report
+retains each sample and its order, output hashes and paired differences.

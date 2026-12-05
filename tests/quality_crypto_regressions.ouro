@@ -37,8 +37,34 @@ private def crypto_sequence : Either Sha256StreamError Sha256Stream :=
       complete
     end;
 
+private def crypto_checked_length_matches (bits : Nat) (expected : List Nat) : Bool :=
+    match be64_len_checked bits with
+    | Left _ => False
+    | Right actual => bytes_eq actual expected
+    end;
+
+private def crypto_rejects_length_at_limit : Bool :=
+    let bits : Nat := pow_nat 2 64 in
+    match be64_len_checked bits with
+    | Left cause =>
+      let (Sha256BitLengthExceeded attempted) := cause in
+      eq_nat attempted bits
+    | Right _ => False
+    end;
+
 private def crypto_state_tests : List Test :=
-    [ assert_true "stream empty update returns the checked state"
+    [ assert_true "SHA-256 length carries into the high word at 512 MiB"
+        (bytes_eq (be64_len (pow_nat 2 32)) [0, 0, 0, 1, 0, 0, 0, 0])
+    -- Hosted C emission evaluates large literals as successor applications.
+    , assert_true "SHA-256 length encodes both words in big-endian order"
+        (match parse_nat "72623859790382856" with
+        | Just bits => crypto_checked_length_matches bits [1, 2, 3, 4, 5, 6, 7, 8]
+        | Nothing => False
+        end)
+    , assert_true "SHA-256 length accepts the largest 64-bit bit count"
+        (crypto_checked_length_matches (sub (pow_nat 2 64) 1) (replicate Nat 255 8))
+    , assert_true "SHA-256 length rejects 2^64 bits" crypto_rejects_length_at_limit
+    , assert_true "stream empty update returns the checked state"
         (crypto_state_matches (sha256_stream_update (crypto_zero_state 0 "") "") 0 "")
     , assert_true "stream short update preserves the hash and exact bytes"
         (crypto_state_matches (sha256_stream_update (crypto_zero_state 0 "") "abc") 3 "abc")

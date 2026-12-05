@@ -132,6 +132,8 @@ def isolated_env() -> dict[str, str]:
         "OURO_BUILD_DIR",
         "OURO_C_BUILD_DIR",
         "OURO_CACHE_DIR",
+        "OURO_BUILD_TOOL_COMPILER",
+        "OURO_PREPARED_TEST_RUNNER",
         "OURO_CI_GATE_NAME",
         "OURO_CI_GATE_OUT",
         "OURO_CI_SHADOW_REPORT",
@@ -326,13 +328,23 @@ def test_seal_parse() -> None:
 
 
 def test_host_stack_link_flags() -> None:
+    normal = build_driver.ResolvedConfig({**build_driver.DEFAULTS, "reproducible": False}, {})
+    reproducible = build_driver.ResolvedConfig({**build_driver.DEFAULTS, "reproducible": True}, {})
     for system, platform, expected in (
         ("nt", "win32", ["-Wl,--stack,2147483648"]),
         ("posix", "darwin", ["-Wl,-stack_size,0x10000000"]),
         ("posix", "linux", []),
     ):
-        with patch.object(build_driver.os, "name", system), patch.object(build_driver.sys, "platform", platform):
-            assert build_driver.host_link_flags() == expected, platform
+        with (patch.object(build_driver.os, "name", system), patch.object(build_driver.sys, "platform", platform),
+              patch.dict(os.environ)):
+            os.environ.pop("SOURCE_DATE_EPOCH", None)
+            assert build_driver.host_link_flags(normal) == expected, platform
+            default = ["-Wl,--no-insert-timestamp"] if system == "nt" else []
+            assert build_driver.host_link_flags(reproducible) == [*default, *expected], platform
+            caller = ["-Wl,--insert-timestamp"]
+            assert build_driver.host_link_flags(reproducible, caller) == [*default, *caller, *expected], platform
+            os.environ["SOURCE_DATE_EPOCH"] = "0"
+            assert build_driver.host_link_flags(reproducible) == expected, platform
 
 
 def test_c_ccache_disabled_skips_discovery() -> None:
@@ -559,6 +571,7 @@ def test_fe_link_reuses_exact_installed_bytes(tmp: Path) -> None:
         assert target.read_bytes() == expected
 
 
+@scheduler_host(2)
 @patch.dict(os.environ, {JOBS_ENV: "2"})
 def test_c_compile_priority_preserves_link_order(tmp: Path) -> None:
     work = tmp / "compile-priority"
@@ -2703,19 +2716,23 @@ def test_frontend_file_status_fault_protocol(tmp: Path) -> None:
         rejected_output.write_bytes(b"invalid mode output")
         rejected(lambda: host.verify_file_status_fault_artifacts(work, report))
         rejected_output.unlink()
-        for phase in ("checked source lowering", "parts shape", "fault reconstruction", "MIR/GC validation", "image emission", "publication"):
+        for phase in ("checked file status source lowering", "parts shape", "fault reconstruction", "MIR/GC validation",
+                      "image emission", "publication"):
             failure_work, _failure_producer, failure_built = prepare("file-status-failure-" + phase.replace("/", "-").replace(" ", "-"))
+            detail = phase + (": lower:mir:resource" if phase == "checked file status source lowering" else "")
+            diagnostic = "FRONTEND_CODEGEN_SELFTEST: FAIL " + detail
 
-            def failed(label, command, _timeout, phase_name=phase):
+            def failed(label, command, _timeout, stderr=diagnostic + "\n"):
                 if label.startswith("file-status-reject-"):
                     return RunResult("ok", 2, "", "", 0, 0, command)
                 assert label == "file-status-0-emit"
-                return RunResult("ok", 1, "", "FRONTEND_CODEGEN_SELFTEST: " + phase_name + "\n", 0, 0, command)
+                return RunResult("ok", 1, "", stderr, 0, 0, command)
 
             rejected(lambda work=failure_work, built=failure_built: host.run_file_status_faults(work, failed, 90, 3, lambda: None, before, built))
             failure_dir = failure_work / "native-file-status-fault"
             failed_report = json.loads((failure_dir / "report.json").read_text(encoding="utf-8"))
             assert failed_report["status"] == "failed" and failed_report["native_executed"] is False
+            assert failed_report["error"] == "file status fault emission failed: 0 (status=ok, exit=1)\n" + diagnostic
             assert failed_report["cases"] == [] and not list(failure_dir.glob("*.exe"))
         bad_output = work / "failed-emission.exe"
         failed_result = RunResult("ok", 1, "", "malformed parts\n", 0, 0)
@@ -3624,8 +3641,6 @@ def test_frontend_native_release_stream_protocol(tmp: Path) -> None:
 
 def test_frontend_host_environment_overlay(tmp: Path) -> None:
     """One fixture's environment cannot change later host invocations."""
-    from types import SimpleNamespace
-
     import frontend_host_suite as host
     from ourosmith.limits import RunBytesResult, RunResult
 
@@ -3633,19 +3648,22 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
     root.mkdir()
     compiler = root / "compiler.exe"
     compiler.write_bytes(b"synthetic seed")
-    args = SimpleNamespace(out=root / "out", compiler=compiler, memory_mib=3072, build_timeout=900,
-                           probe_timeout=30, config=None)
+    out = root / "out"
+    argv = ["--compiler", str(compiler), "--out", str(out), "--opt-level", "O1"]
     before = {"inputs": {"compiler_sha256": host.sha256_file(compiler)}}
     captured = []
 
     def text_run(command, **options):
+        assert command[:4] == [sys.executable, "-B", "-u", str(Path(host.__file__).resolve())]
+        assert options["timeout_s"] == 900 and options["memory_mb"] == 3072
         assert options["env"]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
-        work = Path(command[command.index("--out") + 1])
+        work = Path(command[command.index("--out", command.index("--worker")) + 1])
         host.write_json_atomic(work / "build.json", {})
         (work / "backend.gen.c").write_bytes(b"synthetic generated input")
         return RunResult("ok", 0, "FRONTEND_HOST_BUILD: PASS\n", "", 0, 0, command)
 
     def byte_run(command, **options):
+        assert command == ["synthetic"]
         captured.append(dict(options["env"]))
         assert options["timeout_s"] == 30 and options["memory_mb"] == 3072
         assert options["cwd"] == root and host.os.environ["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
@@ -3674,6 +3692,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
     hosted = ("OURO_TEST_CHECK", "OURO_TEST_BUILD", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER", "OURO_HOSTED_FMT")
     with patch.dict(host.os.environ, {"OURO_TOOLCHAIN_PROTOCOL": "parent value", "PATH": "parent path",
                                      **dict.fromkeys(hosted, "parent hosted command")}), \
+            patch.object(host, "configure_native_stack"), \
             patch.object(host, "pin_one_cpu", return_value=0), patch.object(host, "snapshot", return_value=before), \
             patch.object(host, "require_snapshot"), patch.object(host, "verify_artifacts"), \
             patch.object(host, "probe_cases", return_value=[]), patch.object(host, "run_limited", side_effect=text_run), \
@@ -3687,14 +3706,14 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
             patch.object(host.direct_async, "run_section", return_value={"status": "unavailable"}), \
             patch.object(host.direct_fs_replace, "run_native_section", return_value={"status": "unavailable"}), \
             patch.object(host.direct_fs_read, "run_native_section", return_value={"status": "unavailable"}):
-        assert host.run_suite(args, SimpleNamespace(values={"opt_level": "O1"}), []) == 0
+        assert host.main(argv) == 0
         assert fs_create.call_args.kwargs["parse_bytes"] is process.call_args.kwargs["parse_bytes"]
     assert captured[0]["OURO_TOOLCHAIN_PROTOCOL"] == "owned 雪" and captured[1]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
     assert {key: value for key, value in captured[0].items() if key != "OURO_TOOLCHAIN_PROTOCOL"} == {
         key: value for key, value in captured[1].items() if key != "OURO_TOOLCHAIN_PROTOCOL"}
     assert captured[2]["PATH"] == "" and not set(hosted).intersection(key.upper() for key in captured[2])
     assert captured[3] == captured[1] and captured[3]["PATH"] == "parent path"
-    report = json.loads((args.out / "frontend-host.json").read_text(encoding="utf-8"))
+    report = json.loads((out / "frontend-host.json").read_text(encoding="utf-8"))
     rows = {row["label"]: row for row in report["steps"]}
     assert rows["overlay-denied"]["environment_policy"] == {"PATH": "", **dict.fromkeys(hosted)}
     assert rows["overlay-first"]["environment_overrides"] == {"OURO_TOOLCHAIN_PROTOCOL": "owned 雪"}
@@ -5039,6 +5058,9 @@ def test_native_emit_phases(tmp: Path) -> None:
                 options["stderr"].write(b"fixture compiler failure\n")
             return subprocess.CompletedProcess(argv, 1 if _mode == "compiler" else 0)
 
+        def observed_process(argv, env, output, errors, _error_log, _started, _phase):
+            return process(argv, cwd=native.ROOT, env=env, stdout=output, stderr=errors, check=False).returncode
+
         def uniquify(text, *, _mode=mode):
             if _mode == "uniquify":
                 raise RuntimeError("fixture uniquify failure")
@@ -5067,6 +5089,7 @@ def test_native_emit_phases(tmp: Path) -> None:
              patch.object(native, "current_native_scoped_aliases", side_effect=alias) as aliases, \
              patch.object(native.frontend, "ouro1_cmd", return_value=["fixture-compiler"]), \
              patch.object(native.subprocess, "run", side_effect=process) as commands, \
+             patch.object(native, "_run_observed_emit", side_effect=observed_process) as observed_commands, \
              patch.object(native.packer, "uniquify", side_effect=uniquify) as pack, \
              patch.object(native, "hook_compile_checked_units", side_effect=hook) as hooks, \
              patch.object(native.os, "replace", wraps=native.os.replace) as publish, \
@@ -5090,7 +5113,8 @@ def test_native_emit_phases(tmp: Path) -> None:
                     assert mode == "hooks" and str(error) == "fixture hook failure"
             else:
                 assert mode in ("success", "quiet"), "failed emission stage was accepted"
-            commands.assert_called_once()
+            assert commands.call_count == int(mode == "quiet")
+            assert observed_commands.call_count == int(mode != "quiet")
             assert pack.call_count == (0 if mode in ("compiler", "encoding") else 1)
             if mode in ("compiler", "encoding", "uniquify"):
                 assert source_reads == [], source_reads
@@ -5106,6 +5130,92 @@ def test_native_emit_phases(tmp: Path) -> None:
         assert not list(work.glob("emit.*.c")), "failed or published emission retained a temporary backend"
         expected_opens = ["wb", "r", "wb"]
         assert temporary_opens == expected_opens[:{"compiler": 1, "encoding": 2, "uniquify": 2, "aliases": 2}.get(mode, 3)]
+
+
+def test_native_emit_compiler_observations(tmp: Path) -> None:
+    import native_tool_build as native
+
+    backend = b"/* exact bytes \xc3\xa9 */\r\n/* no final newline */"
+    first = ("compiler-compiled-ok", b" ok\r\n")
+    second = ("compiler-walking-cores", b"ouro1: compiled ok\nouro1: walking cores\r")
+    final = ("compiler-emit-cores", b"ouro1: emit cores=13 names=7")
+    opening = b"\xff" + b"x" * (16 * 1024 - len(b"\xff\r\nouro1: compiled")) + b"\r\nouro1: compiled"
+    legacy = b"older compiler\r\nstderr ending in \xff"
+    child = r"""
+import ast
+from pathlib import Path
+import sys
+import time
+
+opening, phases, backend, returncode = ast.literal_eval(sys.argv[1])
+sys.stderr.buffer.write(opening)
+sys.stderr.buffer.flush()
+for label, fragment in phases:
+    sys.stderr.buffer.write(fragment)
+    sys.stderr.buffer.flush()
+    if label is not None:
+        deadline = time.monotonic() + 5
+        while not Path(label).is_file():
+            if time.monotonic() >= deadline:
+                Path("fixture-marker-timeout").touch()
+                sys.exit(97)
+            time.sleep(0.01)
+sys.stdout.buffer.write(backend)
+sys.exit(returncode)
+"""
+    plans = (
+        ("observed", opening, [first, second, (None, final[1])], (first[0], second[0], final[0]), 0),
+        ("legacy", legacy, [], (), 0),
+        ("rejected", opening, [first, (None, b"failed \xff")], (first[0],), 19),
+        ("interrupted", opening, [first], (first[0],), 0),
+    )
+    for mode, prefix, phases, milestones, returncode in plans:
+        work = tmp / ("native-emit-observer-" + mode)
+        work.mkdir()
+        generated = work / "backend.c"
+        script = [sys.executable, "-B", "-c", child, repr((prefix, phases, backend, returncode))]
+        events = []
+
+        def phase(name, elapsed, *, selected=mode, directory=work, seen=events):
+            seen.append((name, elapsed))
+            if name in (first[0], second[0]):
+                if selected == "interrupted":
+                    raise subprocess.TimeoutExpired("fixture compiler", 0.1)
+                (directory / name).touch()
+
+        def check_backend(temporary, _units, *, source_text):
+            assert temporary.read_bytes() == backend
+            assert source_text.encode() == backend.replace(b"\r\n", b"\n")
+
+        with (patch.object(native, "ROOT", work),
+              patch.object(native.frontend, "ouro1_cmd", return_value=script),
+              patch.object(native.packer, "uniquify", side_effect=lambda text: text),
+              patch.object(native, "hook_emission_scopes", side_effect=lambda text, *_args, **_kwargs: text),
+              patch.object(native, "hook_compile_checked_units", side_effect=check_backend)):
+            try:
+                native.emit(work / "compiler", ["entry.ouro"], 321, generated, phase_callback=phase)
+            except subprocess.TimeoutExpired:
+                assert mode == "interrupted"
+            except RuntimeError as error:
+                assert mode == "rejected" and "emit failed rc=19" in str(error), error
+            else:
+                assert mode in ("observed", "legacy")
+        status = [name for name, elapsed in events if elapsed is None]
+        assert status == (["compiler", "uniquify", "hooks", "publish"] if returncode == 0 and mode != "interrupted"
+                          else ["compiler"])
+        completed = [(name, elapsed) for name, elapsed in events if elapsed is not None]
+        expected = (*milestones, "compiler", "uniquify", "hooks", "publish") if len(status) > 1 else milestones
+        assert tuple(name for name, _ in completed) == expected
+        observed_times = [elapsed for name, elapsed in completed if name in (*milestones, "compiler")]
+        assert observed_times == sorted(observed_times) and all(elapsed >= 0 for elapsed in observed_times)
+        error_log, = work.glob("emit.*.err")
+        assert error_log.read_bytes() == prefix + b"".join(fragment for _, fragment in phases)
+        assert not list(work.glob("emit.*.c"))
+        if len(status) > 1:
+            assert generated.read_bytes() == backend
+        else:
+            assert not generated.exists()
+        assert not (work / "fixture-marker-timeout").exists()
 
 
 def test_windows_quality_manifest_protocol(tmp: Path) -> None:
@@ -5514,6 +5624,54 @@ def test_collected_unit_arguments(tmp: Path) -> None:
     assert result.returncode == 1 and "empty source closure" in result.stderr and forwarded is None, result
 
 
+def test_hosted_build_target_selection(tmp: Path) -> None:
+    repo = tmp / "hosted-build-target"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "out").mkdir()
+    shutil.copyfile(ROOT / "scripts/ouro1.sh", repo / "scripts/ouro1.sh")
+    shutil.copyfile(ROOT / "scripts/python.sh", repo / "scripts/python.sh")
+    compiler = repo / "compiler"
+    compiler.write_bytes(b"#!/bin/sh\nexit 99\n")
+    compiler.chmod(0o755)
+    producer = repo / "out/ouro-native-build"
+    producer.write_bytes(b'#!/bin/sh\nprintf "%s %s\\n" "$1" "${2##*/}"\n#' + b"x" * 4100 + b"\n")
+    producer.chmod(0o755)
+    env = isolated_env()
+    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
+               OURO_C_BUILD_DIR=(repo / "out").as_posix())
+    shell = shutil.which("sh")
+    assert shell, "hosted build target tests require a POSIX shell"
+
+    def invoke(*options: str) -> subprocess.CompletedProcess:
+        return subprocess.run([shell, "scripts/ouro1.sh", "build", "input.ouro", *options],
+                              cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
+
+    for options, status, diagnostic in (
+        (("--target", "wasm64"), 1, "native-build: unsupported target: wasm64"),
+        (("--target", "wasm64", "--target", "x86_64-windows"), 2, "ouro1: duplicate option --target"),
+        (("--backend", "legacy-c", "--backend", "native"), 2, "ouro1: duplicate option --backend"),
+        (("--out", "first.exe", "--out", "second.exe"), 2, "ouro1: duplicate option --out"),
+        (("--target", "--backend", "native"), 2, "ouro1: --target requires a value"),
+        (("--out", ""), 2, "ouro1: --out requires a value"),
+    ):
+        result = invoke(*options)
+        assert (result.returncode, result.stdout, result.stderr) == (status, "", diagnostic + "\n"), result
+
+    default = invoke()
+    assert (default.returncode, default.stdout, default.stderr) == (0, "input.ouro input.exe\n", ""), default
+    explicit = invoke("--backend", "native", "--target", "x86_64-windows", "--out", "selected.exe")
+    assert (explicit.returncode, explicit.stdout, explicit.stderr) == (0, "input.ouro selected.exe\n", ""), explicit
+
+    (repo / "scripts/browser_wasm_build.py").write_text(
+        "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8",
+    )
+    env.update(PYTHON=Path(sys.executable).as_posix(), OURO1_COMPILER="missing-compiler")
+    browser_options = ("--target", "wasm32", "--export", "invert", "--out", "browser output")
+    browser = invoke(*browser_options)
+    assert (browser.returncode, browser.stderr) == (0, ""), browser
+    assert json.loads(browser.stdout) == ["input.ouro", *browser_options], browser
+
+
 def test_build_tool_caller_paths(tmp: Path) -> None:
     repo = tmp / "build-tool-cwd"
     scripts = repo / "scripts"
@@ -5530,20 +5688,79 @@ def test_build_tool_caller_paths(tmp: Path) -> None:
         "raise SystemExit(int(os.environ['BUILD_STATUS']))\n", encoding="utf-8")
     caller = repo / "caller space"
     caller.mkdir()
+    selected = caller / "selected producer"
+    shutil.copy2(compiler, selected)
     log = tmp / "build-argv.json"
     env = isolated_env()
-    env.update(PYTHON=sys.executable, BUILD_ARGV_LOG=str(log), OURO_BUILD_TOOL_MODE="native")
-    for code in (0, 23):
+    env.update(PYTHON=sys.executable, BUILD_ARGV_LOG=str(log), OURO_BUILD_TOOL_MODE="native",
+               OURO1_COMPILER=selected.as_posix())
+    command = ["sh", str(scripts / "build_tool.sh"), "./source.ouro", "out dir/tool"]
+    for code, expected in ((0, compiler), (23, compiler), (23, selected)):
         env["BUILD_STATUS"] = str(code)
-        result = subprocess.run(["sh", str(scripts / "build_tool.sh"), "./source.ouro", "out dir/tool"],
-                                cwd=caller, env=env, capture_output=True, text=True, check=False)
+        if expected == selected:
+            env["OURO_BUILD_TOOL_COMPILER"] = selected.as_posix()
+        result = subprocess.run(command, cwd=caller, env=env, capture_output=True, text=True, timeout=15)
         assert result.returncode == code, result
         # MSYS converts shell paths before invoking the native Python receiver.
         # Both inputs must still bind to the caller, including the spaced output.
-        forwarded = json.loads(log.read_text())[:2]
-        assert all(Path(arg).is_absolute() for arg in forwarded), forwarded
-        assert [Path(arg).resolve() for arg in forwarded] == [
+        forwarded = json.loads(log.read_text())
+        assert forwarded[2] == "--compiler" and (repo / forwarded[3]).resolve() == expected, forwarded
+        assert all(Path(arg).is_absolute() for arg in forwarded[:2]), forwarded
+        assert [Path(arg).resolve() for arg in forwarded[:2]] == [
             (caller / "source.ouro").resolve(), (caller / "out dir/tool").resolve()]
+    log.unlink()
+    for invalid in ("", (caller / "missing").as_posix()):
+        env["OURO_BUILD_TOOL_COMPILER"] = invalid
+        result = subprocess.run(command, cwd=caller, env=env, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 1 and "selected compiler unavailable" in result.stderr, result
+        assert "BOOTSTRAP" not in result.stderr and not log.exists(), result
+
+
+def test_user_test_wrapper_selection(tmp: Path) -> None:
+    repo = tmp / "user-test-wrapper"
+    scripts = repo / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("ouro1.sh", "python.sh"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    log = repo / "verify.json"
+    (scripts / "native_tool_build.py").write_text(
+        'import json, os, sys\nfrom pathlib import Path\n'
+        'Path(os.environ["VERIFY_LOG"]).write_text(json.dumps(sys.argv[1:]))\n'
+        'raise SystemExit(int(os.environ["VERIFY_STATUS"]))\n', encoding="utf-8")
+    compiler = repo / "stage" / "producer"
+    installed = repo / "_build/c/ouro-test"
+    prepared = repo / "prepared tools" / "ouro-test"
+    for path, body in ((compiler, "exit 20"), (installed, "exit 21"), (prepared, 'printf "%s\\n" "$@"; exit 22')):
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    caller = repo / "caller"
+    (caller / "_build").mkdir(parents=True)
+    (caller / "local_test.ouro").touch()
+    (caller / "_build/pruned_test.ouro").touch()
+    env = isolated_env()
+    env.update(PYTHON=sys.executable, OURO1_COMPILER=compiler.as_posix(), VERIFY_LOG=str(log), VERIFY_STATUS="0")
+    command = ["sh", str(scripts / "ouro1.sh"), "test"]
+
+    def launch():
+        return subprocess.run(command, cwd=caller, env=env, text=True, capture_output=True, timeout=15)
+
+    result = launch()
+    assert result.returncode == 21 and not log.exists(), result
+    env["OURO_PREPARED_TEST_RUNNER"] = prepared.as_posix()
+    result = launch()
+    assert result.returncode == 22 and result.stdout.splitlines() == ["./local_test.ouro"], result
+    options = json.loads(log.read_text())
+    assert options[0] == "tools/test/main.ouro" and Path(options[1]).resolve() == prepared, options
+    assert options[2] == "--compiler" and Path(options[3]).resolve() == compiler, options
+    assert options[4:] == ["--verify-published"], options
+    env["VERIFY_STATUS"] = "23"
+    result = launch()
+    assert result.returncode == 125 and not result.stdout, result
+    log.unlink()
+    env["OURO1_COMPILER"] = (repo / "missing").as_posix()
+    result = launch()
+    assert result.returncode == 125 and "prepared compiler unavailable" in result.stderr and not log.exists(), result
 
 
 def test_tool_suite_keeps_installed_images_for_native_verification(tmp: Path, tool: str, entry: str) -> None:
@@ -6135,8 +6352,8 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
     def rejected(operation):
         try:
             operation()
-        except ValueError:
-            pass
+        except ValueError as error:
+            return str(error)
         else:
             raise AssertionError("accepted damaged heap-observer evidence")
 
@@ -6216,6 +6433,34 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
             assert failed["rows"][0]["result"] == host.bytes_run_record(
                 failing_run("heap-observer-allocated-freed-pe", [str(failed_work / "native-heap-observer/allocated-freed.exe")],
                             3, capture_bytes=True))
+        emit_step = "heap-observer-deferred-reused-emit"
+        emission_failures = (
+            ("source-rejected", "ok", 1, "", "failed"),
+            ("emit-timeout", "timeout", -9, "", "failed"),
+            ("empty-output", "ok", 0, "", "did not publish the expected path on stdout"),
+            ("wrong-output", "ok", 0, "wrong.exe\n", "did not publish the expected path on stdout"),
+        )
+
+        def check_emission_failure(name, status, code, stdout, reason):
+            failed_work, failed_built = prepare(name, before)
+            stderr = "n1-host: check failed source:10:39\n" if name == "source-rejected" else ""
+
+            def failing_emit(label, command, timeout, *, capture_bytes=False):
+                if label == emit_step:
+                    return RunResult(status, code, stdout, stderr, 0, 0, command)
+                return run(label, command, timeout, capture_bytes=capture_bytes)
+
+            error = rejected(lambda: host.run_heap_observer(failed_work, failing_emit, 90, 3,
+                                                            lambda: None, before, failed_built))
+            assert error == f"{emit_step} {reason} (status={status}, exit={code}). See {emit_step}.err."
+            failed = json.loads((failed_work / "native-heap-observer/report.json").read_text())
+            assert failed["status"] == "failed" and failed["error"] == error
+            row = failed["rows"][-1]
+            assert row["emission"]["stderr"] == stderr and "result" not in row
+
+        for failure in emission_failures:
+            check_emission_failure(*failure)
+
         bad_stream = asdict(RunBytesResult("ok", 73, b"", b"not empty", 0, 0, []))
         bad_stream["stdout_hex"] = bad_stream.pop("stdout").hex()
         bad_stream["stderr_hex"] = bad_stream.pop("stderr").hex()
@@ -6264,7 +6509,9 @@ def main() -> int:
         test_memory_case_requires_current_watch_report(tmp)
         test_collect_build_protocol(tmp)
         test_collected_unit_arguments(tmp)
+        test_hosted_build_target_selection(tmp)
         test_build_tool_caller_paths(tmp)
+        test_user_test_wrapper_selection(tmp)
         test_tool_suite_keeps_installed_images_for_native_verification(tmp, "fmt", "tools/fmt.ouro")
         test_tool_suite_keeps_installed_images_for_native_verification(tmp, "fix", "tools/fix/main.ouro")
         test_runtime_io_host_selection(tmp)
@@ -6280,6 +6527,7 @@ def main() -> int:
         test_destructive_path_policy(tmp)
         test_native_tool_hooks(tmp)
         test_native_emit_phases(tmp)
+        test_native_emit_compiler_observations(tmp)
         test_windows_quality_manifest_protocol(tmp)
         test_frontend_host_snapshot_reuses_imports(tmp)
         test_frontend_host_worker_jobs(tmp)

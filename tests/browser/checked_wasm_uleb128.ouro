@@ -1,0 +1,67 @@
+import "../../std/types.ouro";
+import "../../std/leb128.ouro";
+
+private def append_digits : List Nat -> List Nat -> List Nat :=
+    fix append (digits : List Nat) (suffix : List Nat) : List Nat :=
+      match digits with
+      | Nil => suffix
+      | Cons digit rest => Cons Nat digit (append rest suffix)
+      end;
+
+private def lower_probe_octet (suffix : List Nat) : List Nat :=
+    match suffix with
+    | Nil => suffix
+    | Cons marker rest => match marker with
+      | Z => suffix
+      | S octet => Cons Nat octet rest
+      end
+    end;
+
+private def encode_result (injected : Bool) (result : Either ByteLeb128Error Uleb128Value) : List Nat :=
+    match result with
+    | Left error => match error with
+      | ByteLeb128Truncated offset => [1, offset]
+      | ByteLeb128TooLong offset => [2, offset]
+      | ByteLeb128Overflow offset => [3, offset]
+      | ByteLeb128NonCanonical offset => [4, offset]
+      | ByteLeb128InvalidOctet offset => [5, offset]
+      end
+    | Right decoded => match decoded with
+      | Uleb128Token count digits suffix =>
+          Cons Nat 0 (Cons Nat count (append_digits digits (if injected then lower_probe_octet suffix else suffix)))
+      end
+    end;
+
+private def inject_probe_octet : Nat -> List Nat -> List Nat :=
+    fix inject (index : Nat) (input : List Nat) : List Nat :=
+      match index with
+      | Z => Cons Nat 256 input
+      | S remaining => match input with
+        | Nil => [256]
+        | Cons first rest => Cons Nat first (inject remaining rest)
+        end
+      end;
+
+private def probe_token (mode : Nat) (offset : Nat) (token : List Nat) : List Nat :=
+    match mode with
+    | Z => encode_result False (uleb128_read_u32 offset token)
+    | S rest => match rest with
+      | Z => encode_result False (uleb128_read_u64 offset token)
+      | S probe => match probe with
+        | Z => match token with
+          | Nil => [6, 0]
+          | Cons index data => encode_result True (uleb128_read_u32 offset (inject_probe_octet index data))
+          end
+        | S _ => [6, 0]
+        end
+      end
+    end;
+
+def probe_uleb128 (input : List Nat) : List Nat :=
+    match input with
+    | Nil => [6, 0]
+    | Cons mode rest => match rest with
+      | Nil => [6, 0]
+      | Cons offset token => probe_token mode offset token
+      end
+    end;

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from dataclasses import replace
 import io
 import json
 import os
@@ -11,14 +12,17 @@ from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_IFDIR
 import subprocess
 import sys
 import tempfile
-from threading import Barrier
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import ci_results
 import compiler_shards
+import native_tool_build
 from compiler_shards import (
-    COMPILER_SHARDS, SHARD_MEMORY_MIB, SHARD_PREWARM_ENV, SHARD_PREWARM_MEMORY_MIB, SHARD_PREWARM_TIMEOUT_S,
+    COMPILER_SHARDS, SHARD_MEMORY_MIB, SHARD_PREWARM_ENV, SHARD_PREWARM_TIMEOUT_S,
+    SUITE_CACHE_MISS_ENV,
 )
 from local_scheduler import CheckoutSnapshot, JOBS_ENV, MEMORY_ENV
 from local_scheduler_test import scheduler_host
@@ -26,7 +30,77 @@ from native_tool_build import COMPILER_SHARD_C_WORKERS_ENV
 from repo_support import hash_json
 
 
+def heap_trace(rows):
+    return "".join(f"OURO_MEM_HEAP label={label} live_bytes=0 total_alloc_bytes={value} reclaimed_bytes=0\n"
+                   for label, value in rows).encode()
+
+
 class CompilerShardTests(unittest.TestCase):
+    def test_preprocessing_profile_measures_repeated_visits_on_the_same_source_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            compiler = root / "compiler"
+            compiler.write_bytes(b"fixture")
+            (root / "leaf.ouro").write_bytes(b"original source")
+            (root / "one.ouro").write_bytes(b'import "leaf.ouro";')
+            (root / "two.ouro").write_bytes(b'import "one.ouro";')
+            postorders = {"one.ouro": ["leaf.ouro", "one.ouro"],
+                          "two.ouro": ["leaf.ouro", "one.ouro", "two.ouro"], "leaf.ouro": ["leaf.ouro"]}
+            totals = {"one.ouro": [40, 48], "two.ouro": [80, 90, 102], "leaf.ouro": [50]}
+
+            def check(command, *, cwd, env, **limits):
+                entry = command[2]
+                units = postorders[entry]
+                self.assertEqual(command, [str(compiler), "check", entry, "999999",
+                                           *(arg for path in units for arg in ("--unit", path))])
+                self.assertEqual(env["OURO_MEM_TRACE"], "1")
+                self.assertEqual(limits, {"timeout_s": SHARD_PREWARM_TIMEOUT_S, "memory_mb": SHARD_MEMORY_MIB})
+                self.assertEqual((cwd / "leaf.ouro").read_bytes(), b"original source")
+                (root / "leaf.ouro").write_bytes(b"modified source")
+                trace = [("before-unit-list", 5), *(("frontend-after-preprocess-unit", value) for value in totals[entry]),
+                         ("frontend-after-preprocess", totals[entry][-1]), ("frontend-after-parse-unit", 1000)]
+                return SimpleNamespace(status="ok", returncode=0, stdout=b"CHECK_OK\n", stderr=heap_trace(trace), elapsed_s=1)
+
+            with patch("ourosmith.limits.run_limited_bytes", side_effect=check):
+                report = compiler_shards.profile_preprocessing(root, compiler, list(postorders))
+            self.assertEqual((report["unit_visits"], report["distinct_units"], report["repeat_visits"],
+                              report["measured_repeat_visits"], report["repeat_allocated_bytes"]), (6, 3, 3, 2, 22))
+            self.assertEqual([(row["unit"], row["visits"], row["measured_repeat_visits"], row["repeat_allocated_bytes"])
+                              for row in report["repeated_units"]], [("leaf.ouro", 3, 1, 12), ("one.ouro", 2, 1, 10)])
+            self.assertEqual([(row["setup_and_root_allocated_bytes"], row["imports_allocated_bytes"])
+                              for row in report["fixtures"]], [(35, 8), (75, 22), (45, 0)])
+            for change, error in (("source", "frozen preprocessing source"), ("compiler", "compiler changed")):
+                def change_after_check(command, *, cwd, change=change, **options):
+                    result = check(command, cwd=cwd, **options)
+                    target = cwd / "leaf.ouro" if change == "source" else compiler
+                    target.write_bytes(b"changed")
+                    return result
+
+                (root / "leaf.ouro").write_bytes(b"original source")
+                with (self.subTest(change=change), patch("ourosmith.limits.run_limited_bytes", side_effect=change_after_check),
+                      self.assertRaisesRegex(ValueError, error)):
+                    compiler_shards.profile_preprocessing(root, compiler, ["one.ouro"])
+            for result in (SimpleNamespace(status="ok", returncode=1, stdout=b"CHECK_OK\n", stderr=b"failure"),
+                           SimpleNamespace(status="ok", returncode=0, stdout=b"", stderr=b"")):
+                with (patch("ourosmith.limits.run_limited_bytes", return_value=result),
+                      self.assertRaisesRegex(ValueError, "one.ouro: compiler check")):
+                    compiler_shards.profile_preprocessing(root, compiler, ["one.ouro"])
+
+    def test_preprocessing_trace_rejects_missing_reordered_and_decreasing_counters(self):
+        before, unit, after = "before-unit-list", "frontend-after-preprocess-unit", "frontend-after-preprocess"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            compiler = root / "compiler"
+            compiler.write_bytes(b"fixture")
+            (root / "test.ouro").write_bytes(b"fixture")
+            for rows in ([], [(before, 0), (after, 5)], [(unit, 0), (before, 4), (after, 5)],
+                         [(before, 8), (unit, 4), (after, 5)], [(before, "unknown"), (unit, 4), (after, 5)],
+                         [(before, 0), ("frontend-after-parse-unit", 3), (unit, 4), (after, 5)]):
+                result = SimpleNamespace(status="ok", returncode=0, stdout=b"CHECK_OK\n", stderr=heap_trace(rows))
+                with (self.subTest(rows=rows), patch("ourosmith.limits.run_limited_bytes", return_value=result),
+                      self.assertRaisesRegex(ValueError, "test.ouro")):
+                    compiler_shards.profile_preprocessing(root, compiler, ["test.ouro"])
+
     def test_cost_balance_requires_one_complete_run_and_preserves_native_assignment(self):
         from ci_gate import compiler_fixture_rows
 
@@ -124,6 +198,14 @@ class CompilerShardTests(unittest.TestCase):
                     balance(root, reports[1:], update_inventory=True)
                 with self.assertRaisesRegex(ValueError, "duplicate"):
                     balance(root, [*reports, first], update_inventory=True)
+                sample, *rest = first_report["fixture_costs"]
+                phases = {**sample, "prewarm_ns": 2, "check_ns": 3, "build_ns": 5}
+                first.write_text(json.dumps({**first_report, "fixture_costs": [phases, *rest]}), encoding="utf-8")
+                self.assertEqual(candidate, balance(root, reports, update_inventory=False))
+                for wrong in ({"build_ns": 6}, {"prewarm_ns": None}, {"check_ns": False}):
+                    first.write_text(json.dumps({**first_report, "fixture_costs": [{**phases, **wrong}, *rest]}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "preparation phases"):
+                        balance(root, reports, update_inventory=False)
                 for change in ({"run_attempt": "2"}, {"revision": "c" * 40}, {"plan_digest": "d" * 64},
                                {"inventory_sha256": "e" * 64}, {"returncode": False}, {"returncode": 1},
                                {"status": "failed"}, {"completed_fixture_ids": []}, {"fixture_costs": []},
@@ -155,6 +237,7 @@ class CompilerShardTests(unittest.TestCase):
             profile = directory.parent / "profile.json"
             self.assertIn("0/16", compiler_shards.collect_results(root, directory, profile))
             self.assertFalse(profile.exists())
+            phases = {"prewarm_ns": 0, "check_ns": 6 * 10**9, "build_ns": 2 * 10**9}
             for index, (gate, entries) in enumerate(plan.items(), 1):
                 owner = f"linux-compiler-{index}"
                 receipt_dir = directory / ("full-result-1-" + owner)
@@ -162,6 +245,8 @@ class CompilerShardTests(unittest.TestCase):
                 costs = [{"fixture": fixture, "prepare_ns": (8 if index in (1, 2, 3) else 1) * 10**9,
                           "run_ns": 10**9, "sampled_peak_rss_kib": (2500 if index == 1 and slot < 2 else 100) * 1024}
                          for slot, fixture in enumerate(entries)]
+                if index == 1:
+                    costs[0].update(phases)
                 shard = {"kind": compiler_shards.FIXTURE_REPORT_KIND, "gate": gate, "status": "pass", "returncode": 0,
                          "run_id": "10", "run_attempt": "1", "revision": "a" * 40, "plan_digest": "b" * 64,
                          "inventory_sha256": digest, "fixture_ids": entries, "completed_fixture_ids": entries, "fixture_costs": costs}
@@ -175,6 +260,9 @@ class CompilerShardTests(unittest.TestCase):
             (directory / "full-result-1-windows-compiler-1").mkdir()
             self.assertIn("Modeled p95", compiler_shards.collect_results(root, directory, profile))
             result = json.loads(profile.read_bytes())
+            samples = result["reports"][0]["fixture_costs"]
+            self.assertEqual({key: samples[0].get(key) for key in phases}, phases)
+            self.assertTrue(phases.keys().isdisjoint(samples[1]))
             model = compiler_shards.compare_shard_counts(root, [profile])
             self.assertEqual(model, result["model"])
             before, after = model["registered"], model["balanced"][-1]
@@ -205,33 +293,473 @@ class CompilerShardTests(unittest.TestCase):
         self.assertEqual(changed.index(entries[3]) % 15, changed.index(entries[15]) % 15)
         self.assertEqual(compiler_shards.balanced_fixture_order(changed, costs, imports), changed)
 
+    def scheduled_receipts(self, root):
+        rows = [(f"case_{index}", f"tests/case_{index}.ouro") for index in range(31)]
+        rows.append(("source_spans", "tests/source_span_tests.ouro"))
+        (root / "tests").mkdir()
+        for _, name in rows:
+            (root / name).touch()
+        catalog = root / "tools/test/suites.ouro"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text("def compiler_check_suite_fixtures : List SuiteFixture :=\n["
+                           + ",\n".join(f'MkSuiteFixture "{name}" "{path}" Z SuiteGoldenNone' for name, path in rows)
+                           + "];\n", encoding="utf-8")
+        plan = compiler_shards.fixture_plan(root)
+        env = {"GITHUB_RUN_ID": "17", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": "a" * 40,
+               ci_results.PLAN_ENV: "b" * 64, ci_results.COMPILER_ENV: "c" * 64}
+        for index, (gate, entries) in enumerate(plan.items(), start=1):
+            group = f"compiler-{index}"
+            profile = {
+                "kind": compiler_shards.FIXTURE_REPORT_KIND, "gate": gate, "status": "pass", "returncode": 0,
+                "fixture_ids": entries, "completed_fixture_ids": entries, "inventory_sha256": hash_json(rows),
+                "run_id": env["GITHUB_RUN_ID"], "run_attempt": env["GITHUB_RUN_ATTEMPT"],
+                "revision": env["GITHUB_SHA"], "plan_digest": env[ci_results.PLAN_ENV],
+                "fixture_costs": [{"fixture": entry, "prepare_ns": 100 if index == 1 else 10, "run_ns": 1}
+                                  for entry in entries],
+            }
+            receipt = {
+                "kind": ci_results.REPORT_KIND, "profile": "nightly", "group": group,
+                "job_id": f"linux-{group}", "workflow_job": "validation", "tested_sha": env["GITHUB_SHA"],
+                "plan_digest": env[ci_results.PLAN_ENV], "pass": True, "preparation": [], "not_run": [],
+                "informational_skips": [], "blocking_failures": [],
+                "build_identity": {"compiler_sha256": env[ci_results.COMPILER_ENV],
+                                   "run_id": env["GITHUB_RUN_ID"], "run_attempt": env["GITHUB_RUN_ATTEMPT"]},
+                "gates": [{"name": gate, "blocking": True, "status": "pass", "returncode": 0,
+                           "fixture_ids": entries, "compiler_shard_profile": profile}],
+            }
+            path = root / "results" / f"full-result-2-linux-{group}" / "ci-summary.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+        return env, plan, catalog
+
+    def test_scheduled_profile_cli_publishes_all_native_reports_and_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env, plan, catalog = self.scheduled_receipts(root)
+            original = catalog.read_bytes()
+            output = root / "profile.json"
+            for name in ("full-result-1-linux-compiler-1", "full-result-2-windows-compiler-16"):
+                (root / "results" / name).mkdir()
+                (root / "results" / name / "ci-summary.json").write_text("invalid JSON", encoding="utf-8")
+            args = ["compiler_shards.py", "--collect-results", str(root / "results"), "--out", str(output)]
+            with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args),
+                  patch.object(compiler_shards, "ROOT", root), patch("ci_results.checked_commit", return_value=env["GITHUB_SHA"]),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                self.assertEqual(compiler_shards.main(), 0)
+            profile = json.loads(output.read_bytes())
+            self.assertIn("16 shards and 32 fixtures", stdout.getvalue())
+            self.assertEqual(profile["kind"], compiler_shards.PROFILE_REPORT_KIND)
+            self.assertEqual(profile["run_attempt"], "2")
+            self.assertEqual([report["fixture_ids"] for report in profile["reports"]], list(plan.values()))
+            candidate = profile["candidate"]
+            self.assertEqual([candidate[gate] for gate in plan],
+                             [shard["fixture_ids"] for shard in profile["model"]["balanced"][-1]["shards"]])
+            heavy = set(plan["compiler-checking-1"])
+            self.assertTrue(all(len(heavy.intersection(entries)) <= 1 for entries in candidate.values()))
+            self.assertEqual(candidate["compiler-checking-16"], plan["compiler-checking-16"])
+            self.assertCountEqual([path for entries in candidate.values() for path in entries],
+                                  [path for entries in plan.values() for path in entries])
+            self.assertEqual(catalog.read_bytes(), original)
+
+    def test_scheduled_profile_does_not_fall_back_without_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env, _, _ = self.scheduled_receipts(root)
+            del env[ci_results.PLAN_ENV]
+            env["GITHUB_EVENT_NAME"] = "schedule"
+            output = root / "profile.json"
+            args = ["compiler_shards.py", "--collect-results", str(root / "results"), "--out", str(output)]
+            with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args),
+                  patch.object(compiler_shards, "ROOT", root), patch("ci_results.checked_commit"),
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(compiler_shards.main(), 1)
+            self.assertIn("requires the Full plan and Linux compiler SHA-256", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_scheduled_profile_rejects_incomplete_or_incompatible_current_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env, plan, _ = self.scheduled_receipts(root)
+            directory = root / "results"
+            first = directory / "full-result-2-linux-compiler-1" / "ci-summary.json"
+            original = first.read_bytes()
+            output = root / "profile.json"
+            collect = compiler_shards.collect_results
+            native_costs = [{"fixture": entry, "check_ns": 3, "build_ns": 4, "run_ns": 5}
+                            for entry in plan["compiler-checking-1"]]
+            with patch("ci_results.checked_commit", return_value=env["GITHUB_SHA"]):
+                with self.assertRaisesRegex(ValueError, "0/16.*attempt 3"):
+                    collect(root, directory, output, {**env, "GITHUB_RUN_ATTEMPT": "3"})
+                first.unlink()
+                with self.assertRaisesRegex(ValueError, "15/16.*missing shards 1"):
+                    collect(root, directory, output, env)
+                for embedded, changes, message in (
+                    (False, {"pass": False}, "failed or incomplete"),
+                    (False, {"plan_digest": "d" * 64}, "wrong report kind"),
+                    (True, {"run_id": "18"}, "differs from the current attempt"),
+                    (True, {"run_attempt": "1"}, "differs from the current attempt"),
+                    (True, {"revision": "d" * 40}, "differs from the current attempt"),
+                    (True, {"inventory_sha256": "d" * 64}, "incompatible compiler shard report"),
+                    (True, {"fixture_costs": None, "timing_error": "stale fixture logs"}, "stale fixture logs"),
+                    (True, {"fixture_costs": None, "native_fixture_costs": native_costs,
+                            "timing_error": "fixture prewarm did not complete"}, "fixture prewarm did not complete"),
+                    (True, {"fixture_costs": None, "native_fixture_costs": native_costs}, "no complete native fixture timings"),
+                    (True, {"fixture_costs": []}, "missing compiler fixture measurements"),
+                ):
+                    with self.subTest(changes=changes):
+                        receipt = json.loads(original)
+                        target = receipt["gates"][0]["compiler_shard_profile"] if embedded else receipt
+                        target.update(changes)
+                        first.write_text(json.dumps(receipt), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, message):
+                            collect(root, directory, output, env)
+                        self.assertFalse(output.exists())
+
     def test_fixture_timings_separate_parallel_prewarm_from_serial_check_build_and_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             index = {"first": "first.ouro", "next": "next.ouro"}
             (root / "next.golden").touch()
             base = 1_000_000_000
+            epoch = 1_700_000_000 * base
+            device = root.stat().st_dev
             for name, offset in (("first.check", 2), ("first.build", 3), ("first.err", 4),
                                  ("next.check", 5), ("next.build", 7), ("next.err", 8), ("next.diff", 9)):
                 artifact = root / name
                 artifact.touch()
-                os.utime(artifact, ns=(base, base + offset * base))
-            options = {"passed": True, "started_ns": base, "finished_ns": 11 * base, "native_ns": 10 * base,
-                       "prewarmed": {"first.ouro": 5 * base, "next.ouro": 4 * base}, "prewarm_ns": 6 * base}
-            phases = compiler_shards.fixture_metrics(root, root, index, **options)
+                os.utime(artifact, ns=(epoch, epoch + offset * base))
+            timing = compiler_shards.FixtureTiming(
+                start=compiler_shards.PhaseClockReading(epoch, base, base, device),
+                finish=compiler_shards.PhaseClockReading(epoch + 10 * base, 11 * base, 11 * base, device),
+                native_interval=(base, 11 * base),
+            )
+            phases = compiler_shards.fixture_metrics(root, root, index, passed=True, timing=timing,
+                                                    prewarmed={"first.ouro": 5 * base, "next.ouro": 4 * base},
+                                                    prewarm_ns=6 * base)
+            self.assertNotIn("native_fixture_costs", phases)
             self.assertEqual(phases["fixture_costs"], [
-                {"fixture": "first.ouro", "prepare_ns": 8 * base, "run_ns": base},
-                {"fixture": "next.ouro", "prepare_ns": 7 * base, "run_ns": 2 * base},
+                {"fixture": "first.ouro", "prewarm_ns": 5 * base, "check_ns": 2 * base, "build_ns": base,
+                 "prepare_ns": 8 * base, "run_ns": base},
+                {"fixture": "next.ouro", "prewarm_ns": 4 * base, "check_ns": base, "build_ns": 2 * base,
+                 "prepare_ns": 7 * base, "run_ns": 2 * base},
             ])
             self.assertEqual((phases["prewarm_s"], phases["prepare_s"], phases["run_s"], phases["native_suite_s"]),
                              (6, 12, 3, 10))
             profiled = compiler_shards.fixture_metrics(
-                root, root, index, **options, prewarm_rss={"first.ouro": 700},
+                root, root, index, passed=True, timing=timing,
+                prewarmed={"first.ouro": 5 * base, "next.ouro": 4 * base}, prewarm_ns=6 * base,
+                prewarm_rss={"first.ouro": 700},
                 rss_samples=[(2 * base, 3 * base, 600), (4 * base, 6 * base, 9000), (6 * base, 7 * base, 450)])
             self.assertEqual([row["sampled_peak_rss_kib"] for row in profiled["fixture_costs"]], [700, 450])
-            stale = compiler_shards.fixture_metrics(root, root, index, **{**options, "started_ns": 5 * base})
-            self.assertIsNone(stale["fixture_costs"])
-            self.assertIn("stale", stale["timing_error"])
+
+    def test_incomplete_prewarm_preserves_only_valid_native_fixture_costs(self):
+        second = 1_000_000_000
+        epoch = 1_700_000_000 * second
+        fixtures = {"first": "first.ouro", "next": "next.ouro"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            finish = compiler_shards.PhaseClockReading(epoch + 10 * second, 11 * second, 11 * second, device)
+            timing = compiler_shards.FixtureTiming(
+                start=compiler_shards.PhaseClockReading(epoch, second, second, device),
+                finish=finish, native_interval=(second, 11 * second),
+            )
+            for name, offset in (("first.check", 2), ("first.build", 3), ("first.err", 4),
+                                 ("next.check", 5), ("next.build", 7), ("next.err", 8)):
+                artifact = root / name
+                artifact.touch()
+                os.utime(artifact, ns=(epoch, epoch + offset * second))
+
+            def measure(current, *, passed=True):
+                return compiler_shards.fixture_metrics(
+                    root, root, fixtures, passed=passed, timing=current, prewarmed=None, prewarm_ns=6 * second,
+                    prewarm_rss={"first.ouro": 9000, "next.ouro": 9001}, rss_samples=[(2 * second, 3 * second, 420)],
+                )
+
+            self.assertEqual(measure(timing), {
+                "fixture_costs": None, "prepare_s": None, "run_s": None,
+                "timing_error": "fixture prewarm did not complete", "prewarm_s": 6, "native_suite_s": 10,
+                "native_fixture_costs": [
+                    {"fixture": "first.ouro", "check_ns": 2 * second, "build_ns": second, "run_ns": second,
+                     "sampled_peak_rss_kib": 420},
+                    {"fixture": "next.ouro", "check_ns": second, "build_ns": 2 * second, "run_ns": second},
+                ],
+            })
+            shifted = replace(timing, finish=replace(finish, mtime_ns=finish.mtime_ns + second))
+            bad_clock = measure(shifted)
+            (root / "next.err").unlink()
+            bad_log = measure(timing)
+            for report, reason in ((bad_clock, "differs from monotonic interval"), (bad_log, "next.err")):
+                self.assertNotIn("native_fixture_costs", report)
+                self.assertIsNone(report["fixture_costs"])
+                self.assertIn(reason, report["timing_error"])
+            with patch.object(compiler_shards, "fixture_phase_costs") as read_phases:
+                failed = measure(timing, passed=False)
+            read_phases.assert_not_called()
+            self.assertNotIn("native_fixture_costs", failed)
+            self.assertIsNone(failed["fixture_costs"])
+
+    def test_fixture_clock_stops_a_sampler_interrupted_during_start(self):
+        stopped = Event()
+        sampler = Mock(ident=1)
+        sampler.start.side_effect = KeyboardInterrupt
+        sampler.join.side_effect = lambda: self.assertTrue(stopped.is_set())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (patch.object(compiler_shards, "Event", return_value=stopped),
+                  patch.object(compiler_shards, "Thread", return_value=sampler),
+                  self.assertRaises(KeyboardInterrupt), compiler_shards.observe_fixture_timing(root, root, {})):
+                self.fail("started the native runner after interruption")
+            sampler.join.assert_called_once_with()
+            self.assertFalse(any(root.glob(".phase-clock-*")))
+
+    def test_fixture_timings_correct_windows_clock_drift(self):
+        second = 1_000_000_000
+        millisecond = 1_000_000
+        epoch, base = 1_700_000_000 * second, second
+        fs_span = 3_646_965_781_500
+        monotonic_min, monotonic_max = 3_647_135_403_200, 3_647_136_007_200
+        elapsed = (monotonic_min + monotonic_max) // 2
+        entries = {"first": "first.ouro", "next": "next.ouro"}
+        first_end = base + 500 * second
+
+        def filesystem_time(offset):
+            return epoch + fs_span * offset // elapsed
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            start_ns, finish_ns = base + millisecond, base + monotonic_min - millisecond
+            timing = compiler_shards.FixtureTiming(
+                start=compiler_shards.PhaseClockReading(epoch, base, base, device),
+                finish=compiler_shards.PhaseClockReading(
+                    epoch + fs_span, base + monotonic_min, base + monotonic_max, device),
+                checkpoints=[
+                    compiler_shards.PhaseClockReading(filesystem_time(offset), base + offset, base + offset, device)
+                    for offset in range(30 * second, elapsed, 30 * second)
+                ],
+                native_interval=(start_ns, finish_ns),
+            )
+            timestamps = dict(zip(("first.check", "first.build", "first.err", "next.check", "next.build", "next.err"),
+                                  (100, 480, 500, 1800, 3000, 3646), strict=True))
+
+            def stamp(path):
+                return filesystem_time(timestamps[path.name] * second), epoch, device, 0, 0
+
+            with patch.object(compiler_shards, "fixture_log_stamp", side_effect=stamp):
+                report = compiler_shards.fixture_metrics(
+                    root, root, entries, passed=True, timing=timing, prewarmed={"first.ouro": second},
+                    prewarm_ns=second, rss_samples=[
+                        (first_end - 250 * millisecond, first_end - 225 * millisecond, 420),
+                        (first_end - 10 * millisecond, first_end - 5 * millisecond, 9000),
+                        (first_end + 5 * millisecond, first_end + 10 * millisecond, 9000),
+                        (first_end + 225 * millisecond, first_end + 250 * millisecond, 380),
+                    ])
+            self.assertIsNone(report["timing_error"])
+            first, next_row = report["fixture_costs"]
+            self.assertEqual([first["sampled_peak_rss_kib"], next_row["sampled_peak_rss_kib"]], [420, 380])
+            for row, expected in ((first, (100 * second - millisecond, 380 * second, 20 * second)),
+                                  (next_row, (1300 * second, 1200 * second, 646 * second))):
+                for key, duration in zip(("check_ns", "build_ns", "run_ns"), expected, strict=True):
+                    self.assertLessEqual(abs(row[key] - duration), 2)
+                self.assertEqual(row["prepare_ns"], row["prewarm_ns"] + row["check_ns"] + row["build_ns"])
+            self.assertEqual(report["native_suite_s"], (finish_ns - start_ns) / second)
+            self.assertAlmostEqual(report["prepare_s"] + report["run_s"] - report["prewarm_s"],
+                                   3646 - millisecond / second, places=8)
+            self.assertLessEqual(report["prepare_s"] + report["run_s"] - report["prewarm_s"], report["native_suite_s"])
+
+    def test_fixture_clock_rss_excludes_scan_crossing_coarse_checkpoint(self):
+        second = 1_000_000_000
+        tick = compiler_shards.PHASE_CLOCK_QUANTUM_NS
+        epoch = 1_700_000_000 * second
+        checkpoint = 30 * second
+        entries = {"first": "first.ouro", "next": "next.ouro"}
+
+        def monotonic(offset):
+            return offset * 10_000_000 // 9_999_534
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            start, middle, finish = [
+                compiler_shards.PhaseClockReading(epoch + offset, monotonic(offset), monotonic(offset), device)
+                for offset in (0, checkpoint, 2 * checkpoint)
+            ]
+            timing = compiler_shards.FixtureTiming(start=start, finish=finish, checkpoints=[middle],
+                                                   native_interval=(start.after_ns, finish.before_ns))
+            for name, offset in (("first.check", 5), ("first.build", 10), ("first.err", 30),
+                                 ("next.check", 40), ("next.build", 50), ("next.err", 58)):
+                artifact = root / name
+                artifact.touch()
+                os.utime(artifact, ns=(epoch, epoch + offset * second))
+
+            old_upper_bound = middle.after_ns + tick
+            actual_boundary = monotonic(checkpoint + tick - 1)
+            scan = (old_upper_bound + 1, old_upper_bound + 5_000_000, 9000)
+            self.assertLess(scan[0], actual_boundary)
+            self.assertLess(actual_boundary, scan[1])
+            costs = compiler_shards.fixture_phase_costs(
+                root, root, entries, timing=timing, prewarmed={},
+                rss_samples=[(20 * second, 21 * second, 420), scan, (31 * second, 32 * second, 380)],
+            )
+            self.assertEqual([row["sampled_peak_rss_kib"] for row in costs], [420, 380])
+            self.assertEqual(costs[0]["prepare_ns"] + costs[0]["run_ns"], middle.midpoint_ns)
+
+    def test_fixture_clock_rejects_bad_intermediate_readings(self):
+        second = 1_000_000_000
+        epoch = 1_700_000_000 * second
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            start, first, next_reading, finish = [
+                compiler_shards.PhaseClockReading(epoch + offset * second, offset * second, offset * second, device)
+                for offset in (0, 30, 60, 90)
+            ]
+            for checkpoints, diagnostic in (
+                ([replace(first, mtime_ns=first.mtime_ns + second), next_reading], "differs from monotonic interval"),
+                ([replace(first, mtime_ns=first.mtime_ns - second), next_reading], "differs from monotonic interval"),
+                ([replace(first, device=device + 1), next_reading], "filesystem changed"),
+                ([next_reading, first], "readings are out of order"),
+                ([replace(first, after_ns=first.before_ns + second), next_reading], "imprecise monotonic"),
+                ([], "missing phase clock checkpoint"),
+            ):
+                with self.subTest(diagnostic=diagnostic, checkpoints=checkpoints):
+                    timing = compiler_shards.FixtureTiming(start=start, finish=finish, checkpoints=checkpoints,
+                                                           native_interval=(0, 90 * second))
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        compiler_shards.fixture_phase_costs(root, root, {}, timing=timing, prewarmed={})
+
+    def test_fixture_clock_rejects_reused_stale_future_unordered_and_missing_logs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            entries = {"case": "case.ouro"}
+            (root / "case.golden").touch()
+            second = 1_000_000_000
+            epoch = 1_700_000_000 * second
+            device = root.stat().st_dev
+            timing = compiler_shards.FixtureTiming(
+                start=compiler_shards.PhaseClockReading(epoch, second, second, device),
+                finish=compiler_shards.PhaseClockReading(epoch + 10 * second, 11 * second, 11 * second, device),
+                checkpoints=[
+                    compiler_shards.PhaseClockReading(epoch + 2 * second, 3 * second, 3 * second, device),
+                    compiler_shards.PhaseClockReading(epoch + 2 * second, 3_010_000_000, 3_010_000_000, device),
+                ],
+                native_interval=(second, 11 * second),
+            )
+            paths = [root / f"case.{suffix}" for suffix in ("check", "build", "err", "diff")]
+
+            def stamp(offsets):
+                for path, offset in zip(paths, offsets, strict=True):
+                    path.touch()
+                    os.utime(path, ns=(epoch, epoch + offset * second))
+
+            def measure():
+                return compiler_shards.fixture_phase_costs(root, root, entries, timing=timing, prewarmed={})
+
+            stamp((2, 2, 2, 2))
+            self.assertEqual(measure(), [{"fixture": "case.ouro", "prewarm_ns": 0, "check_ns": 2 * second,
+                                         "build_ns": 0, "prepare_ns": 2 * second, "run_ns": 0}])
+            timing.previous_logs[paths[1]] = compiler_shards.fixture_log_stamp(paths[1])
+            with self.assertRaisesRegex(ValueError, "reused phase log case.build"):
+                measure()
+            timing.previous_logs.clear()
+
+            for offsets, diagnostic in (
+                ((-1, 3, 5, 6), "stale or out of order"),
+                ((2, 3, 5, 11), "stale or out of order"),
+                ((4, 3, 5, 6), "stale or out of order"),
+                ((2, 3, 5, 4), "stale golden comparison"),
+                ((0, 0, 0, 0), "no measurable fixture duration"),
+            ):
+                with self.subTest(offsets=offsets):
+                    stamp(offsets)
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        measure()
+            paths[-1].unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "case.diff"):
+                measure()
+
+    def test_hosted_child_keeps_verdict_when_phase_clock_jumps_or_fails(self):
+        rows = [(f"case_{number}", f"tests/case_{number}.ouro") for number in range(COMPILER_SHARDS - 1)]
+        rows.append(("source_spans", "tests/source_span_tests.ouro"))
+        child = (
+            "from pathlib import Path\n"
+            "import sys, time\n"
+            "out = Path(sys.argv[1])\n"
+            "for phase in ('check', 'build', 'err'):\n"
+            "    time.sleep(0.03)\n"
+            "    (out / ('case_0.' + phase)).write_bytes(phase.encode())\n"
+            "print('COMPILER_CHECK_OK case_0-run')\n"
+            "print('COMPILER_CHECK_SUITE: PASS rows=1 out=artifacts')\n"
+        )
+        original_read = compiler_shards.read_phase_clock
+        with tempfile.TemporaryDirectory() as temporary, patch("ci_gate.compiler_fixture_rows", return_value=rows):
+            root = Path(temporary)
+            for name, offset, failed_read, diagnostic in (
+                ("valid", 0, 0, None),
+                ("forward", 1_000_000_000, 0, "differs from monotonic interval"),
+                ("backward", -1_000_000_000, 0, "differs from monotonic interval"),
+                ("start-error", 0, 1, "cannot record phase marker"),
+                ("finish-error", 0, 2, "cannot record phase marker"),
+            ):
+                with self.subTest(case=name):
+                    out = root / name
+                    count = 0
+
+                    def read(marker, *, failed_read=failed_read, offset=offset):
+                        nonlocal count
+                        count += 1
+                        if count == failed_read:
+                            raise OSError("cannot record phase marker")
+                        reading = original_read(marker)
+                        delta = offset if count == 2 else 0
+                        return compiler_shards.PhaseClockReading(reading.mtime_ns + delta, reading.before_ns,
+                                                                 reading.after_ns, reading.device)
+
+                    env = {**os.environ, "OURO_TEST_SUITE_DISPLAY_OUT": "artifacts"}
+                    with (patch.object(compiler_shards, "ROOT", root), patch.object(compiler_shards, "read_phase_clock", read),
+                          patch.object(compiler_shards.sys, "stdout", Mock(buffer=io.BytesIO()))):
+                        result = compiler_shards.execute_hosted_shard(
+                            [sys.executable, "-B", "-c", child, str(out)], out, 1, env, {}, 0,
+                        )
+                    report = json.loads((out / "shard.json").read_bytes())
+                    self.assertEqual(result, 0)
+                    self.assertEqual(report["status"], "pass")
+                    self.assertEqual(report["completed_fixture_ids"], [rows[0][1]])
+                    self.assertFalse(any(out.glob(".phase-clock-*")))
+                    if diagnostic is None:
+                        self.assertIsNone(report["timing_error"])
+                        self.assertGreater(report["fixture_costs"][0]["prepare_ns"], 0)
+                    else:
+                        self.assertIn(diagnostic, report["timing_error"])
+                        self.assertIsNone(report["fixture_costs"])
+
+    def test_phase_clock_sampler_failure_cleans_marker_and_preserves_elapsed_time(self):
+        markers = []
+        sampler_failed = Event()
+        original_read = compiler_shards.read_phase_clock
+
+        def read(marker):
+            markers.append(marker)
+            if len(markers) == 3:
+                sampler_failed.set()
+                raise OSError("phase clock checkpoint unavailable")
+            return original_read(marker)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            with (patch.object(compiler_shards, "PHASE_CLOCK_SAMPLE_INTERVAL_S", 0.005),
+                  patch.object(compiler_shards, "read_phase_clock", side_effect=read)):
+                with compiler_shards.observe_fixture_timing(out, out, {}) as timing:
+                    self.assertTrue(sampler_failed.wait(2))
+            self.assertEqual(len(markers), 3)
+            self.assertEqual(len(set(markers)), 1)
+            self.assertEqual(len(timing.checkpoints), 1)
+            self.assertFalse(any(out.glob(".phase-clock-*")))
+            report = compiler_shards.fixture_metrics(out, out, {}, passed=True, timing=timing, prewarmed={}, prewarm_ns=0)
+            self.assertEqual(report["timing_error"], "phase clock checkpoint unavailable")
+            self.assertIsNone(report["fixture_costs"])
+            self.assertGreater(report["native_suite_s"], 0)
 
     def test_bounded_worker_observer_keeps_the_exit_status_and_bytes(self):
         from ourosmith.limits import run_limited_bytes
@@ -350,13 +878,91 @@ class CompilerShardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "prepared test runner inputs differ"):
                 compiler_shards.verify_prepared_runner(runner, runner, compiler)
 
-    @scheduler_host(2)
-    def test_hosted_prewarm_reuses_build_protocol_and_keeps_the_native_verdict(self):
-        rows = [(f"case{index}", f"tests/case{index}.ouro") for index in range(16)]
-        rows.append(("source_spans", "tests/source_span_tests.ouro"))
-        names = ("case0", "case15")
+    def test_windows_prewarm_checks_the_logical_runner_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            out = root / "_build/compiler_check_suite_5"
+            out.mkdir(parents=True)
+            runner = out / "ouro-test-suite.exe"
+            runner.touch()
+            wrapper = root / "scripts/build_tool.sh"
+            wrapper.parent.mkdir()
+            wrapper.touch()
+            env = {"OURO_C_BUILD_DIR": "_build/c", "OURO_TEST_BUILD": str(wrapper), JOBS_ENV: "2", MEMORY_ENV: "6144",
+                   SHARD_PREWARM_ENV: "1", SUITE_CACHE_MISS_ENV: "true", ci_results.PLAN_ENV: "a" * 64,
+                   "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "schedule", "GITHUB_JOB": "validation", "RUNNER_OS": "Windows"}
+            config = Mock()
+            config.get_bool.return_value = True
+            config.path.return_value = root / "_cache/ouro"
+            failed = SimpleNamespace(status="ok", returncode=1, stdout=b"", stderr=b"stale")
+            windows = SimpleNamespace(cpu_affinity_masks=lambda: (1, 2))
+            with (patch.dict(os.environ, env, clear=True), patch.object(compiler_shards, "ROOT", root),
+                  patch.object(sys, "platform", "win32"), patch.dict(sys.modules, {"ourosmith.windows_job": windows}),
+                  patch.object(compiler_shards, "available_memory_mib", return_value=6144),
+                  patch.object(compiler_shards, "bounded_jobs", return_value=2),
+                  patch("ouro_build.load_config", return_value=config), patch("ouro_build.cache_build_access"),
+                  patch("ouro_build.trim_cache"), patch("ourosmith.limits.run_limited_bytes", return_value=failed) as verify,
+                  patch.object(compiler_shards, "execute_hosted_shard", return_value=17) as canonical):
+                self.assertEqual(compiler_shards.run_hosted_shard(runner, out, "5/16"), 17)
+            self.assertEqual(verify.call_args.args[0],
+                             [sys.executable, "scripts/native_tool_build.py", "tools/test/main.ouro",
+                              str(out / "ouro-test-suite"), "--compiler", str(root / "_build/c/ouro1"), "--check"])
+            self.assertEqual(canonical.call_args.args[0][0], str(runner))
+            self.assertIsNone(canonical.call_args.args[4])
 
-        def exercise(fault, expected_warmed):
+    @unittest.skipUnless(os.name == "nt", "Windows log reader cleanup")
+    def test_windows_job_closes_before_joining_a_partially_started_log_pool(self):
+        from ourosmith.limits import run_limited_bytes
+
+        job = Mock(name="fixture")
+        job.name = "fixture"
+        proc = Mock(stdout=io.BytesIO(), stderr=io.BytesIO())
+        proc.poll.side_effect = (None, 1)
+        reader_pool = Mock()
+        reader_pool.submit.side_effect = (Mock(), RuntimeError("no second log reader"))
+
+        @contextlib.contextmanager
+        def pool(*, max_workers):
+            self.assertEqual(max_workers, 2)
+            try:
+                yield reader_pool
+            finally:
+                job.close.assert_called_once()
+                proc.kill.assert_called_once()
+                proc.wait.assert_called_once_with(timeout=10)
+
+        with (patch("ourosmith.windows_job.Job", return_value=job), patch.object(subprocess, "Popen", return_value=proc),
+              patch("ourosmith.limits.ThreadPoolExecutor", side_effect=pool)):
+            result = run_limited_bytes([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=1,
+                                       output_files=(io.BytesIO(), io.BytesIO()))
+        self.assertEqual(result.status, "spawn-error")
+        self.assertIn(b"no second log reader", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows fixture Job Object")
+    def test_windows_prewarm_caps_both_binary_logs_and_keeps_the_exit_code(self):
+        from ourosmith.limits import run_limited_bytes
+        from ourosmith.windows_job import cpu_affinity_masks
+
+        mask = cpu_affinity_masks()[0]
+        output = b"\x00\xff\r\n0123456789"
+        error = b"\xff\x00\r\nabcdefghij"
+        source = f"import sys\nsys.stdout.buffer.write({output!r})\nsys.stderr.buffer.write({error!r})\nsys.exit(125)"
+        for limit, status in ((8, "output-limit"), (32, "ok")):
+            stdout, stderr = io.BytesIO(), io.BytesIO()
+            with self.subTest(limit=limit), patch("ourosmith.limits.LOG_STREAM_LIMIT", limit):
+                result = run_limited_bytes([sys.executable, "-I", "-B", "-S", "-c", source], timeout_s=10,
+                                           memory_mb=256, windows_cpu_mask=mask, output_files=(stdout, stderr))
+                self.assertEqual((result.status, result.returncode), (status, 125))
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), (output[:limit], error[:limit]))
+
+    @scheduler_host(4)
+    def test_hosted_prewarm_reuses_build_protocol_and_keeps_the_native_verdict(self):
+        def exercise(fault, expected_warmed, *, event="pull_request", cache_miss="true", jobs=2,
+                     workers=2, memory=None, host_slots=4):
+            count = max(2, jobs)
+            rows = [(f"case{index}", f"tests/case{index}.ouro") for index in range((count - 1) * 15 + 1)]
+            rows.append(("source_spans", "tests/source_span_tests.ouro"))
+            names = tuple(f"case{index * 15}" for index in range(count))
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 wrapper = (root / "scripts/build_tool.sh").as_posix()
@@ -381,18 +987,23 @@ class CompilerShardTests(unittest.TestCase):
                 config = Mock()
                 config.get_bool.return_value = fault != "disabled"
                 config.path.return_value = cache
-                worker_started = Barrier(2)
+                worker_started = Barrier(workers)
+                dispatch_lock = Lock()
                 built = []
                 env = {
-                    SHARD_PREWARM_ENV: "1", COMPILER_SHARD_C_WORKERS_ENV: "2", JOBS_ENV: "2",
-                    MEMORY_ENV: str(SHARD_PREWARM_MEMORY_MIB - (fault == "budget")),
-                    "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
+                    SHARD_PREWARM_ENV: "1", COMPILER_SHARD_C_WORKERS_ENV: str(jobs), JOBS_ENV: str(jobs),
+                    MEMORY_ENV: str((memory if memory is not None else jobs * SHARD_MEMORY_MIB) - (fault == "budget")),
+                    "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": event,
                     "OURO_TEST_BUILD": wrapper, "OURO_C_BUILD_DIR": compiler_dir,
                     "OURO_JOBS": "1", "OURO_FRONTEND_JOBS": "1", "RAYON_NUM_THREADS": "1",
                 }
+                if fault == "not-enabled":
+                    env.pop(SHARD_PREWARM_ENV)
+                if cache_miss is not None:
+                    env[SUITE_CACHE_MISS_ENV] = cache_miss
                 if fault in {"published", "stale-published"}:
                     env["OURO_CI_PREPARED_TEST"] = "1"
-                native_env = {key: value for key, value in env.items() if key != SHARD_PREWARM_ENV}
+                native_env = {key: value for key, value in env.items() if key not in {SHARD_PREWARM_ENV, SUITE_CACHE_MISS_ENV}}
 
                 def launch(argv, *, cwd, env, **options):
                     self.assertEqual(cwd, root)
@@ -408,7 +1019,7 @@ class CompilerShardTests(unittest.TestCase):
                     if argv[-1] == "--list":
                         self.assertTrue(state["locked"])
                         self.assertEqual(argv, [*command, "--list"])
-                        listing = b"tests/case0.ouro\ntests/case15.ouro\n"
+                        listing = "".join(f"tests/{name}.ouro\n" for name in names).encode()
                         return SimpleNamespace(returncode=0, stderr=b"",
                                                stdout=listing if fault != "inventory" else b"")
                     self.assertFalse(state["locked"])
@@ -429,8 +1040,12 @@ class CompilerShardTests(unittest.TestCase):
                     self.assertTrue(callable(observe_process))
                     self.assertNotIn(COMPILER_SHARD_C_WORKERS_ENV, env)
                     self.assertNotIn(SHARD_PREWARM_ENV, env)
-                    built.append(name)
-                    worker_started.wait(timeout=5)
+                    self.assertNotIn(SUITE_CACHE_MISS_ENV, env)
+                    with dispatch_lock:
+                        first_wave = len(built) < workers
+                        built.append(name)
+                    if first_wave:
+                        worker_started.wait(timeout=5)
                     failed = fault == "worker" and name == names[0]
                     return SimpleNamespace(status="ok", returncode=int(failed),
                                            stdout=b"build output\n", stderr=b"build error\n")
@@ -445,7 +1060,8 @@ class CompilerShardTests(unittest.TestCase):
                                           wait=lambda: result.returncode)
 
                 with (patch.dict(os.environ, env, clear=True), patch.object(compiler_shards, "ROOT", root),
-                      patch.object(compiler_shards.sys, "platform", "linux"),
+                      patch.object(compiler_shards.sys, "platform", "win32" if fault == "windows" else "linux"),
+                      patch("local_scheduler.cpu_capacity", return_value=host_slots),
                       patch.object(compiler_shards.sys, "stdout", Mock(buffer=io.BytesIO())),
                       patch("ouro_build.load_config", return_value=config),
                       patch("ouro_build.cache_build_access", side_effect=cache_access),
@@ -473,8 +1089,9 @@ class CompilerShardTests(unittest.TestCase):
                     report_path = next(out.glob("prewarm-*/prewarm.json"))
                     report = json.loads(report_path.read_text(encoding="utf-8"))
                     self.assertEqual(report["failed"], [names[0]] if fault == "worker" else [])
-                    self.assertEqual(report["schedule"]["peak_tasks"], 2)
-                    self.assertEqual(report["schedule"]["peak_memory_mib"], SHARD_PREWARM_MEMORY_MIB)
+                    self.assertEqual(report["schedule"]["jobs"], workers)
+                    self.assertEqual(report["schedule"]["peak_tasks"], workers)
+                    self.assertEqual(report["schedule"]["peak_memory_mib"], workers * SHARD_MEMORY_MIB)
                     self.assertEqual((report_path.parent / f"{names[0]}.stderr").read_bytes(), b"build error\n")
 
         for fault, expected_warmed in (
@@ -484,6 +1101,54 @@ class CompilerShardTests(unittest.TestCase):
         ):
             with self.subTest(fault=fault):
                 exercise(fault, expected_warmed)
+
+        for event, cache_miss, fault, expected_warmed in (
+            ("push", "true", "published", True), ("push", "true", "not-enabled", False),
+            ("push", "true", "budget", False), ("push", "true", "isolated-shard", False),
+            ("push", None, "none", False), ("push", "false", "none", False),
+            ("pull_request", None, "none", False), ("pull_request", "false", "none", False),
+            ("schedule", "true", "none", True), ("schedule", "true", "windows", False),
+            ("schedule", "false", "none", False),
+        ):
+            with self.subTest(event=event, cache_miss=cache_miss, fault=fault):
+                exercise(fault, expected_warmed, event=event, cache_miss=cache_miss)
+
+        exercise("none", False, jobs=1)
+        exercise("none", True, jobs=4, workers=4)
+        exercise("none", True, jobs=4, workers=3, memory=3 * SHARD_MEMORY_MIB)
+        exercise("none", True, jobs=4, workers=2, host_slots=2)
+
+    @scheduler_host(8)
+    def test_native_c_auto_arguments_share_environment_limit(self):
+        entry = "tests/case.ouro"
+
+        def emission(_compiler, _units, _fuel, generated, *_args, **_kwargs):
+            generated.write_bytes(b"/* C worker probe */\n")
+            return "miss"
+
+        with (tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stderr(io.StringIO()),
+              patch("local_scheduler.cgroup_memory_mib", return_value=4096),
+              patch("local_scheduler.available_memory_mb", return_value=32768),
+              patch("frontend_regen.ouro1_usable", return_value=True),
+              patch.object(native_tool_build, "configure_native_stack"),
+              patch.object(native_tool_build, "tool_inputs", return_value=([entry], {"sources": {}})),
+              patch.object(native_tool_build, "prepare_emission", side_effect=emission),
+              patch("ouro_build.GCS.materialize_generated_c_shards", return_value=([], {})),
+              patch("ouro_build.build_c_executable", side_effect=RuntimeError("recorded C worker count")) as compile_c):
+            directory = Path(temporary)
+            arguments = [entry, str(directory / "case"), "--compiler", str(directory / "ouro1"),
+                         "--no-cache", "--build-dir", str(directory)]
+            parent = {JOBS_ENV: "3", MEMORY_ENV: "3840"}
+            for requested, budget, expected in (
+                ([], {}, 1), (["--jobs", "auto"], {}, 1), (["--jobs", "8"], {}, 8),
+                ([], parent, 2), (["--jobs", "auto"], parent, 2), (["--jobs", "8"], parent, 2),
+            ):
+                with (self.subTest(requested=requested, budget=budget),
+                      patch.dict(os.environ, {"OURO_JOBS": "auto", **budget}, clear=True)):
+                    compile_c.reset_mock()
+                    self.assertEqual(native_tool_build.main([*arguments, *requested]), 1)
+                    compile_c.assert_called_once()
+                    self.assertEqual(compile_c.call_args.kwargs["jobs"], expected)
 
     def test_prewarm_dispatch_preserves_the_native_inventory(self):
         names = ["native_source_debug", "native_codegen_phase", "compiler_module_names", "compiler_abi",
@@ -659,6 +1324,8 @@ class CompilerShardTests(unittest.TestCase):
                     self.assertEqual([int(task.name) for task in schedule.call_args.args[0]], expected_order)
                     self.assertEqual([row["shard"] for row in report["shards"]], shard_order)
                     self.assertEqual([[line] for line in expected], [row["fixture_rows"] for row in report["shards"]])
+                    self.assertTrue(all(row["fixture_costs"] is None for row in report["shards"]))
+                    self.assertTrue(all(row["timing_error"] for row in report["shards"] if row["pass"]))
                     self.assertEqual(len(list(out.glob("*/src/_build/source_spans.progress"))), COMPILER_SHARDS)
                     return report, stdout.getvalue().splitlines(), stderr_bytes.getvalue()
                 finally:

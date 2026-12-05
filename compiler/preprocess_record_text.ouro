@@ -44,30 +44,37 @@ def record_generated_aliases (aliases : ImpReg)
     (reg : RecReg) (bare_atoms : List (List Nat)) (rewritten : List Nat)
     : ImpReg :=
   match reg with
-  | MkRecReg _ recs _ _ =>
-      (fix go (items : List RecInfo) (index : Nat) (result : ImpReg)
-          : ImpReg :=
-        match items with
-        | Nil => result
-        | Cons info rest =>
-            let result1 : ImpReg :=
-              match record_fresh_alias index bare_atoms aliases with
-              | Nothing => result
-              | Just alias => match info with
-                | MkRecInfo owner _ _ _ _ => match result with
-                  | MkImpReg entries rules =>
-                      MkImpReg entries
-                        (append ImpRule
-                          (record_grants_for alias owner
-                            (record_grant_members info) rewritten)
+  | MkRecReg _ recs _ _ => match recs with
+    | Nil => aliases
+    -- Both grant kinds require an '@' in the emitted atom.
+    | Cons _ _ => match memNat 64 rewritten with
+      | False => aliases
+      | True =>
+        (fix go (items : List RecInfo) (index : Nat) (result : ImpReg)
+            : ImpReg :=
+          match items with
+          | Nil => result
+          | Cons info rest =>
+              let result1 : ImpReg :=
+                match record_fresh_alias index bare_atoms aliases with
+                | Nothing => result
+                | Just alias => match info with
+                  | MkRecInfo owner _ _ _ _ => match result with
+                    | MkImpReg entries rules =>
+                        MkImpReg entries
                           (append ImpRule
-                            (record_field_type_grants reg aliases bare_atoms
-                              index info rewritten) rules))
+                            (record_grants_for alias owner
+                              (record_grant_members info) rewritten)
+                            (append ImpRule
+                              (record_field_type_grants reg aliases bare_atoms
+                                index info rewritten) rules))
+                    end
                   end
-                end
-              end in
-            go rest (S index) result1
-        end) recs Z aliases
+                end in
+              go rest (S index) result1
+          end) recs Z aliases
+      end
+    end
   end;
 
 def record_owner_qualifier (reg : RecReg) (current : List Nat)
@@ -621,44 +628,63 @@ def src_has_record_keyword (src : List Nat) : Bool :=
         end
     end) (length Nat src) src False;
 
-def src_has_record_projection (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (previous_ident : Bool) : Bool :=
+private def record_source_probe (include_keyword : Bool) (src : List Nat) : Bool :=
+  (fix go (fuel : Nat) (xs : List Nat) (previous_ident : Bool) (check_keyword : Bool) : Bool :=
     match fuel with
     | Z => False
-    | S remaining =>
-        match xs with
-        | Nil => False
-        | Cons c rest =>
-            match source_is_comment xs with
-            | True => go remaining (source_skip_line rest) False
-            | False =>
-                match source_is_literal_start previous_ident xs with
-                | True => go remaining (source_skip_literal xs) False
-                | False =>
-                    match andb(source_is_ident_start c, notb previous_ident) with
-                    | False => go remaining rest (source_is_ident_char c)
-                    | True =>
+    | S remaining => match xs with
+      | Nil => False
+      | Cons c rest => match eqNat c source_ch_space with
+        | True => go remaining rest False check_keyword
+        | False => match source_is_comment xs with
+          | True => go remaining (source_skip_line rest) False check_keyword
+          | False => match source_is_literal_start previous_ident xs with
+            | True => go remaining (source_skip_literal xs) False check_keyword
+            | False => match source_is_ident_start c with
+              | False => go remaining rest (source_is_ident_char c) check_keyword
+              | True =>
+                  let found : Bool := match check_keyword with
+                    | False => False
+                    | True => match previous_ident with
+                      | False => source_word_at w_record xs
+                      -- After a digit, keyword scanning consumes the whole identifier.
+                      -- Projection scanning can still see a raw string opener inside it.
+                      | True => src_has_record_keyword xs
+                      end
+                    end in
+                  match found with
+                  | True => True
+                  | False => match previous_ident with
+                    | True => go remaining rest True False
+                    | False =>
                         let after : List Nat := source_skip_ident rest in
                         match after with
                         | Nil => False
-                        | Cons dot member =>
-                            match eqNat dot ch_dot_p with
-                            | False => go remaining after True
-                            | True => match member with
-                              | Nil => False
-                              | Cons first _ =>
-                                  match source_is_ident_start first with
-                                  | True => True
-                                  | False => go remaining after True
-                                  end
+                        | Cons dot member => match eqNat dot ch_dot_p with
+                          | False => go remaining after True check_keyword
+                          | True => match member with
+                            | Nil => False
+                            | Cons first _ => match source_is_ident_start first with
+                              | True => True
+                              | False => go remaining after True check_keyword
                               end
                             end
+                          end
                         end
                     end
-                end
+                  end
+              end
             end
+          end
         end
-    end) (length Nat src) src False;
+      end
+    end) (length Nat src) src False include_keyword;
+
+def src_has_record_projection (src : List Nat) : Bool :=
+  record_source_probe False src;
+
+def src_has_record_keyword_or_projection (src : List Nat) : Bool :=
+  record_source_probe True src;
 
 -- @export records_maybe_needed; @doc docs/syntax.md
 def records_maybe_needed (src : List Nat) : Bool :=
