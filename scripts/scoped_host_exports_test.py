@@ -483,6 +483,13 @@ class ScopedHostExports(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             current_packed_scoped_aliases(original, UNITS, UNITS, UNITS[-1], SOURCES, "_pl")
 
+    def test_file_status_source_uses_required_host_exports(self):
+        runtime = (ROOT / "runtime/frontend_codegen_selftest.c").read_text(encoding="utf-8")
+        body = runtime.split("static int test_file_read_status_image(", 1)[1].split("\n}", 1)[0]
+        lookups = set(re.findall(r'\bFIND\(lo, "(\w+)"\)', body))
+        self.assertIn("native_build_limits", lookups)
+        self.assertFalse(lookups - (FLAT_FRONTEND_REQUIRED | FHS_REQUIRED))
+
     def test_consumer_owners_follow_repository_import_closures(self):
         import frontend_regen as frontend
 

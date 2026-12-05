@@ -94,6 +94,7 @@ FHS_REQUIRED = frozenset((
     "mir_reachable",
     "mir_reachable_with",
     "native_build_fuel",
+    "native_build_limits",
     "native_build_load_source",
     "native_build_normalize",
     "native_build_publish_checked",

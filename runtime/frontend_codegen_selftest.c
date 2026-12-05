@@ -2288,8 +2288,8 @@ static int test_file_read_status_image(unsigned long mode, const char *output)
 	ouro_v *unit = test_nil();
 	ouro_v *loaded = ouro_apply(ouro_apply(FIND(lo, "native_build_load_source"),
 		ouro_str("tests/native_managed/source_file_read_status_fault.ouro")), unit);
-	ouro_v *limits = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(8192),
-		ouro_nat(1048576), ouro_nat(4096)});
+	ouro_v *build_limits = FIND(lo, "native_build_limits");
+	ouro_v *limits;
 	ouro_v *input;
 	ouro_v *root;
 	ouro_v *parts;
@@ -2298,6 +2298,11 @@ static int test_file_read_status_image(unsigned long mode, const char *output)
 	ouro_v *lowered;
 	ouro_v *image;
 	ouro_v *published;
+	if (build_limits == 0 || build_limits->tag != 0 || build_limits->n != 3)
+		return test_fail("native build MIR limits shape");
+	/* The checked file action includes the linked runtime in its node count. */
+	limits = ouro_ctor(0, 3, (ouro_v *[]){OURO_F(build_limits, 0),
+		ouro_nat(1048576), ouro_nat(4096)});
 	if (loaded == 0 || loaded->tag != 1 || loaded->n != 1)
 		return test_fail("could not load checked file status source closure");
 	input = OURO_F(loaded, 0);

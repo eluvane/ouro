@@ -167,6 +167,7 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("module_unique_exports", "module_unique_exports", ("compiler/module_registry_base.ouro",)),
     ("name_of_id", "name_of_id", ("compiler/pipeline_support.ouro",)),
     ("native_build_fuel", "native_build_fuel", ("tools/native_build_core.ouro",)),
+    ("native_build_limits", "native_build_limits", ("tools/native_build_core.ouro",)),
     ("native_build_load_source", "native_build_load_source", ("tools/native_build_core.ouro",)),
     ("native_build_normalize", "native_build_normalize", ("tools/native_build_core.ouro",)),
     ("native_build_publish_checked", "native_build_publish_checked", ("tools/native_build_output.ouro",)),
