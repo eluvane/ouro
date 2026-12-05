@@ -2812,6 +2812,23 @@ def test_frontend_native_process_protocol(tmp: Path) -> None:
                  direct.verify_rejection(candidate, expected, output, fallback_mode))
     timed = RunResult("ok", 0, "output.exe\n", "n1-host: lower live=200\n" + telemetry, 0, 0)
     direct.verify_lowering_timings(timed)
+    env_start, env_end, symbol_start, symbol_end = (
+        f"n1-host: lowering-phase=native-prepare-{phase} live=200 total=300\n"
+        for phase in ("environment-start", "environment-end", "symbol-start", "symbol-end")
+    )
+    prepare_start, prepare_return, prepare_end = prepare_lines
+    symbol_pair = symbol_start + symbol_end
+    spelling = "n1-host: native-prepare-spelling calls=2 live=200 total=300\n"
+    nested = (prepare_start + env_start + env_end + symbol_pair + symbol_start + spelling
+              + symbol_end + prepare_return + prepare_end)
+    direct.verify_lowering_timings(replace(timed, stderr=nested))
+    for incomplete in (nested.replace(env_end, ""), nested.replace(env_end, env_end + env_start + env_end),
+                       nested.replace(symbol_start, "", 1), nested.replace(symbol_end, "", 1),
+                       nested.replace(symbol_pair, symbol_end + symbol_start, 1),
+                       nested.replace(symbol_pair, symbol_pair.replace("total=300", "total=?"), 1),
+                       telemetry + symbol_pair, prepare_start + symbol_pair + prepare_return + prepare_end,
+                       prepare_start + env_start + env_end + prepare_return + prepare_end):
+        rejected(lambda text=incomplete: direct.verify_lowering_timings(replace(timed, stderr=text)))
     for changed in (replace(timed, status="timeout"), replace(timed, status="memory"),
                     replace(timed, returncode=1), replace(timed, returncode=False),
                     replace(timed, stderr=""), replace(timed, stderr=telemetry.replace(prepare_lines[1], "")),

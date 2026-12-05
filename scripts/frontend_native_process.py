@@ -121,13 +121,17 @@ def verify_rejection(result, diagnostic, output, scalar_fallback=False):
 
 
 def verify_lowering_timings(result):
-    phases = ("native-prepare-start", "native-prepare-return", "native-prepare-end")
-    lines = [line for line in result.stderr.splitlines(keepends=True)
-             if line.startswith("n1-host: lowering-phase=native-prepare-")]
+    prefix = "n1-host: lowering-phase=native-prepare-"
+    lines = "".join(line for line in result.stderr.splitlines(keepends=True) if line.startswith(prefix))
+
+    def phase(name):
+        return prefix + name + r" live=[0-9]+ total=[0-9]+\n"
+
+    environment = phase("environment-start") + phase("environment-end")
+    symbol = phase("symbol-start") + phase("symbol-end")
+    trace = phase("start") + f"(?:{environment}(?:{symbol})+)?" + phase("return") + phase("end")
     require(result.status == "ok" and type(result.returncode) is int and result.returncode == 0
-            and len(lines) == len(phases)
-            and all(re.fullmatch("n1-host: lowering-phase=" + phase + r" live=[0-9]+ total=[0-9]+\n", line)
-                    for phase, line in zip(phases, lines, strict=True)),
+            and re.fullmatch(trace, lines) is not None,
             "timed native process emission lacks complete ordered prepare telemetry")
 
 
