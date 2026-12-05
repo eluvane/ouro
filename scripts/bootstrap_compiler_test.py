@@ -1370,6 +1370,76 @@ class BootstrapCompilerTests(unittest.TestCase):
                     self.assertFalse(values["cache_enabled"])
                     self.assertEqual(values["ccache"], "disabled")
 
+    def test_darwin_reproducible_link_replaces_stale_stamp_without_clobbering_on_failure(self):
+        cfg = build.ResolvedConfig({**build.DEFAULTS, "reproducible": True, "verbosity": "quiet"}, {})
+        obj = self.root / "main.o"
+        obj.write_bytes(b"object fixture")
+        output = self.root / "first" / "ouro1"
+        output.parent.mkdir()
+        output.write_bytes(b"old signed image")
+        stamp = output.with_name("ouro1.cmdhash")
+        cc, cc_id = "cc", "signed-link-fixture"
+        flags = ["-Wl,-stack_size,0x10000000"]
+        command = [cc, *build.profile_cflags(cfg), *flags, "-o", str(output), str(obj)]
+        write_json_atomic(stamp, {"kind": "ouro.c-link.v2", "target": "signed-link", "output": build.rel(output),
+            "command_hash": build.command_hash(command, cc_id), "command": command, "compiler_id": cc_id,
+            "objects": {build.path_key(obj): sha256_file(obj)}, "output_sha256": sha256_file(output),
+            "bytes": output.stat().st_size})
+        old_stamp = stamp.read_bytes()
+        targets = []
+
+        def fake_link(argv, **_kwargs):
+            path = Path(argv[argv.index("-o") + 1])
+            targets.append(path)
+            path.write_bytes(b"signed basename: " + path.name.encode("ascii"))
+            return subprocess.CompletedProcess(argv, 7 if len(targets) == 1 else 0)
+
+        second = self.root / "second" / "ouro1"
+        with (patch.object(build.sys, "platform", "darwin"), patch.object(build, "host_link_flags", return_value=flags),
+              patch.object(build.subprocess, "run", side_effect=fake_link)):
+            with self.assertRaisesRegex(SystemExit, "^7$"):
+                build.link_c_objects(cfg, cc, cc_id, "signed-link", [obj], output, ())
+            self.assertEqual(output.read_bytes(), b"old signed image")
+            self.assertEqual(stamp.read_bytes(), old_stamp)
+            first = build.link_c_objects(cfg, cc, cc_id, "signed-link", [obj], output, ())
+            self.assertEqual((first["cache"], first["reason"]), ("miss", "stamp-command"))
+            independent = build.link_c_objects(cfg, cc, cc_id, "signed-link", [obj], second, ())
+            warm = build.link_c_objects(cfg, cc, cc_id, "signed-link", [obj], output, ())
+            self.assertEqual((independent["cache"], warm["cache"]), ("miss", "hit"))
+            installed = output.with_name("installed-compiler")
+            shutil.copyfile(output, installed)
+            self.assertEqual(build.link_stamp_digest(installed, stamp, build.command_hash(command, cc_id), [obj],
+                expected_stamp_fields=build.link_stamp_fields(cfg, output)), (first["output_sha256"], "hit"))
+
+        self.assertEqual(output.read_bytes(), b"signed basename: ouro1")
+        self.assertEqual(first["output_sha256"], independent["output_sha256"])
+        self.assertEqual(first["output_sha256"], warm["output_sha256"])
+        self.assertEqual(json.loads(stamp.read_bytes())["linked_basename"], "ouro1")
+        self.assertEqual([path.name for path in targets], ["ouro1"] * 3)
+        self.assertEqual([path.parent.parent for path in targets], [output.parent, output.parent, second.parent])
+        self.assertEqual(len({path.parent for path in targets}), 3)
+        self.assertTrue(all(not path.parent.exists() for path in targets))
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.uname().machine == "arm64", "requires Darwin arm64 signing")
+    def test_darwin_reproducible_links_same_signed_bytes(self):
+        cfg = build.ResolvedConfig({**build.DEFAULTS, "reproducible": True, "verbosity": "quiet"}, {})
+        source, obj = self.root / "main.c", self.root / "main.o"
+        source.write_text("int main(void) { return 0; }\n", encoding="ascii")
+        cc, location = build.locate_cc(cfg)
+        cc_id = build.compiler_id(cc, location=location)
+        subprocess.run([*build.cc_invocation(cc), "-c", str(source), "-o", str(obj)],
+                       check=True, capture_output=True, timeout=30)
+
+        digests = []
+        for directory in ("first", "second"):
+            output = self.root / directory / "ouro1"
+            report = build.link_c_objects(cfg, cc, cc_id, "signed-link", [obj], output, ())
+            self.assertEqual(report["cache"], "miss")
+            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(output)],
+                           check=True, capture_output=True, timeout=30)
+            digests.append(sha256_file(output))
+        self.assertEqual(digests[0], digests[1])
+
     @scheduler_host(20)
     def test_c0_worker_sets_stack_before_parallel_linux_build(self):
         from types import SimpleNamespace

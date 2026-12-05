@@ -1010,7 +1010,8 @@ def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: 
                 or link["cmdhash"] != build.rel(link_stamp)):
             return False
         output_hash, _reason = build.link_stamp_digest(link_image, link_stamp, expected, objects,
-            expected_stamp_fields={"target": "native-tool", "compiler_id": inputs["cc"], "command": command})
+            expected_stamp_fields={"target": "native-tool", "compiler_id": inputs["cc"], "command": command,
+                                   **build.link_stamp_fields(cfg, linked)})
         if output_hash is None or link["output_sha256"] != output_hash:
             return False
         # Reopen both files to detect changes during shard, object, and link validation.

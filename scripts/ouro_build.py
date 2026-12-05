@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import BinaryIO, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -572,6 +573,13 @@ def host_link_flags() -> List[str]:
     return []
 
 
+def link_stamp_fields(cfg: ResolvedConfig, linked: Path) -> dict[str, str]:
+    # Darwin uses the linked basename in the Mach-O UUID and ad-hoc signature.
+    if sys.platform == "darwin" and cfg.get_bool("reproducible"):
+        return {"linked_basename": linked.name}
+    return {}
+
+
 def link_c_objects(
     cfg: ResolvedConfig,
     cc: str,
@@ -588,7 +596,8 @@ def link_c_objects(
     desired_cmd = [cc] + flags + ["-o", str(exe)] + [str(o) for o in objects]
     expected = command_hash(desired_cmd, cc_id)
     stamp = Path(str(exe) + ".cmdhash")
-    output_hash, reason = link_stamp_digest(exe, stamp, expected, objects)
+    stamp_fields = link_stamp_fields(cfg, exe)
+    output_hash, reason = link_stamp_digest(exe, stamp, expected, objects, expected_stamp_fields=stamp_fields)
     if output_hash is not None:
         elapsed = round(time.perf_counter() - t0, 6)
         log(cfg, f"LINK-HIT {rel(exe)}", verbose_only=True)
@@ -602,24 +611,27 @@ def link_c_objects(
             "output_sha256": output_hash,
         }
 
-    token = f"{os.getpid()}.{time.time_ns()}"
-    tmp_exe = exe.with_name(exe.name + f".tmp.{token}" + (".exe" if os.name == "nt" else ""))
-    tmp_exe.unlink(missing_ok=True)
-    cmd = cc_invocation(cc) + flags + ["-o", str(tmp_exe)] + [str(o) for o in objects]
-    log(cfg, f"LINK {rel(exe)}")
-    p = subprocess.run(cmd, cwd=str(ROOT))
-    if p.returncode != 0:
-        tmp_exe.unlink(missing_ok=True)
-        raise SystemExit(p.returncode)
-    if not tmp_exe.exists():
-        raise SystemExit(f"BOOTSTRAP: FAIL linker did not produce {tmp_exe}")
-    try:
-        mode = tmp_exe.stat().st_mode
-        tmp_exe.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    except FileNotFoundError:
-        pass
-    os.replace(tmp_exe, exe)
-    obj_digests = _object_digests(objects)
+    staging = TemporaryDirectory(prefix=".ouro-link-", dir=exe.parent) if stamp_fields else nullcontext()
+    with staging as directory:
+        if directory is not None:
+            tmp_exe = Path(directory) / exe.name
+        else:
+            token = f"{os.getpid()}.{time.time_ns()}"
+            tmp_exe = exe.with_name(exe.name + f".tmp.{token}" + (".exe" if os.name == "nt" else ""))
+            tmp_exe.unlink(missing_ok=True)
+        cmd = cc_invocation(cc) + flags + ["-o", str(tmp_exe)] + [str(o) for o in objects]
+        log(cfg, f"LINK {rel(exe)}")
+        p = subprocess.run(cmd, cwd=str(ROOT))
+        if p.returncode != 0:
+            tmp_exe.unlink(missing_ok=True)
+            raise SystemExit(p.returncode)
+        if not tmp_exe.exists():
+            raise SystemExit(f"BOOTSTRAP: FAIL linker did not produce {tmp_exe}")
+        info = tmp_exe.stat()
+        tmp_exe.chmod(info.st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        output_hash = sha256_file(tmp_exe)
+        obj_digests = _object_digests(objects)
+        os.replace(tmp_exe, exe)
     stamp_data = {
         "kind": "ouro.c-link.v2",
         "target": target_name,
@@ -628,9 +640,10 @@ def link_c_objects(
         "command": desired_cmd,
         "compiler_id": cc_id,
         "objects": obj_digests,
-        "output_sha256": sha256_file(exe),
-        "bytes": exe.stat().st_size,
+        "output_sha256": output_hash,
+        "bytes": info.st_size,
         "updated_at_unix": time.time(),
+        **stamp_fields,
     }
     write_json_atomic(stamp, stamp_data)
     elapsed = round(time.perf_counter() - t0, 6)

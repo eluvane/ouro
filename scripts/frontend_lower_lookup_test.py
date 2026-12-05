@@ -1124,7 +1124,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
             "cflags": ["-O1"], "link_flags": [], "environment": {},
             "sources": {unit: NATIVE.sha256_file(repo / unit)
                         for unit in (*LOCAL_COMPOSED_UNITS, *NATIVE.RUNTIME)}}
-        cfg = SimpleNamespace(get_bool=lambda _name: True, path=lambda _name: repo / "cache")
+        cfg = SimpleNamespace(get_bool=lambda name: name == "cache_enabled", path=lambda _name: repo / "cache")
         directory = repo / "cache/tool"
         directory.mkdir(parents=True, exist_ok=True)
         generated = directory / "tool.gen.c"
