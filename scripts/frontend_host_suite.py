@@ -1161,7 +1161,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
             command.extend(["--host-c-cpu-mask", str(sum(build_cpu_masks))])
         if args.config is not None:
             command.extend(["--config", str(args.config.resolve())])
-        result = run("build", command, args.build_timeout, windows_cpu_masks=build_cpu_masks)
+        result = run("build", command, args.build_timeout, windows_cpu_masks=build_cpu_masks,
+                     environment_overrides={"OURO_MEM_TRACE": "1"} if args.process_api_only else None)
         if not result.ok or not result.stdout.endswith("FRONTEND_HOST_BUILD: PASS\n"):
             raise ValueError(f"host build failed (status={result.status}, exit={result.returncode}); see {work / 'build.err'}")
         if build_cpu_masks:

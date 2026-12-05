@@ -728,12 +728,20 @@ def complete_binary(binary: Path, metadata: Path, key: str, *, inputs: dict | No
         return False
 
 
+EMIT_HEAP_COUNTERS = (
+    rb" live_bytes=[0-9]{1,20} phase_blocks=[0-9]{1,20} perm_blocks=[0-9]{1,20}"
+    rb" static_blocks=[0-9]{1,20} total_alloc_bytes=[0-9]{1,20} reclaimed_bytes=[0-9]{1,20}"
+)
 EMIT_MARKERS = (
+    *((re.compile(rb"OURO_MEM_HEAP label=frontend-after-" + phase.encode("ascii") + EMIT_HEAP_COUNTERS),
+       f"compiler-after-{phase}") for phase in ("preprocess", "parse-units", "resolve-imports", "check-decls")),
     (re.compile(rb"ouro1: compiled ok"), "compiler-compiled-ok"),
     (re.compile(rb"ouro1: walking cores"), "compiler-walking-cores"),
-    (re.compile(rb"ouro1: emit cores=[0-9]+ names=[0-9]+"), "compiler-emit-cores"),
+    (re.compile(rb"ouro1: emit cores=[0-9]{1,10} names=[0-9]{1,10}"), "compiler-emit-cores"),
 )
-EMIT_MARKER_LINE_LIMIT = 64
+# The longest heap label and six 20-digit counters fit on one line.
+EMIT_MARKER_LINE_LIMIT = 260
+EMIT_TRACE_CHUNK_BYTES = 16 * 1024
 
 
 def _run_observed_emit(argv: list[str], env: dict[str, str], output: BinaryIO, errors: BinaryIO, error_log: Path,
@@ -764,7 +772,7 @@ def _run_observed_emit(argv: list[str], env: dict[str, str], output: BinaryIO, e
         try:
             while remaining:
                 exited = process.poll() is not None
-                if chunk := trace.read(16 * 1024):
+                if chunk := trace.read(EMIT_TRACE_CHUNK_BYTES):
                     observe(chunk)
                 elif exited:
                     observe(b"\n")
@@ -779,6 +787,15 @@ def _run_observed_emit(argv: list[str], env: dict[str, str], output: BinaryIO, e
             if process.poll() is None:
                 process.kill()
             raise
+
+
+def _emit_error_tail(error_log: Path) -> str:
+    with error_log.open("rb") as trace:
+        start = max(0, trace.seek(0, os.SEEK_END) - EMIT_TRACE_CHUNK_BYTES)
+        trace.seek(start)
+        text = trace.read(EMIT_TRACE_CHUNK_BYTES).decode("utf-8", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return f"[stderr tail, full log: {error_log}]\n{text}" if start else text
 
 
 def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
@@ -818,7 +835,9 @@ def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
                 else:
                     returncode = _run_observed_emit(argv, env, output, errors, error_log, started, phase_callback)
             if returncode != 0 or temporary.stat().st_size == 0:
-                raise RuntimeError(f"emit failed rc={returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
+                details = (error_log.read_text(encoding="utf-8", errors="replace") if phase_callback is None
+                           else _emit_error_tail(error_log))
+                raise RuntimeError(f"emit failed rc={returncode}: {details}")
             finish_phase("compiler", started)
         started = start_phase("uniquify")
         text = temporary.read_text(encoding="utf-8") if _bootstrap_c is None else decode_source_text(_bootstrap_c)

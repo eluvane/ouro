@@ -999,6 +999,10 @@ During compiler emission, `compiler-compiled-ok` marks source acceptance,
 preparation, and `compiler-emit-cores` precedes C output. Each elapsed time
 runs from compiler start until the supervisor observes that diagnostic in
 stderr. Diagnostics observed together can have the same timestamp.
+The focused Windows process API build also records `compiler-after-preprocess`,
+`compiler-after-parse-units`, `compiler-after-resolve-imports` and
+`compiler-after-check-decls` from P2's heap trace. These times locate work
+before source acceptance. The full stderr is available in the build evidence.
 Each C worker writes a complete `CC` line before invoking the compiler.
 Completed builds record per-object results in `build.json`. A bounded Windows
 process reports all 32 bits of the child exit code, including Windows exception codes.

@@ -3851,6 +3851,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
     def text_run(command, **options):
         assert command[:4] == [sys.executable, "-B", "-u", str(Path(host.__file__).resolve())]
         assert options["timeout_s"] == 900 and options["memory_mb"] == 3072
+        assert options["env"]["OURO_MEM_TRACE"] == ("1" if "--process-api-only" in command else "0")
         assert options["env"]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
         masks = options.get("windows_cpu_masks", ())
         assert command.count("--jobs") == 1 and not any(arg.startswith("--jobs=") for arg in command)
@@ -3866,6 +3867,7 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
 
     def byte_run(command, **options):
         assert command == ["synthetic"]
+        assert options["env"]["OURO_MEM_TRACE"] == "0"
         captured.append(dict(options["env"]))
         assert options["timeout_s"] == 30 and options["memory_mb"] == 3072
         assert options["cwd"] == root and host.os.environ["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
@@ -5392,13 +5394,45 @@ def test_native_emit_compiler_observations(tmp: Path) -> None:
     final = ("compiler-emit-cores", b"ouro1: emit cores=13 names=7")
     opening = b"\xff" + b"x" * (16 * 1024 - len(b"\xff\r\nouro1: compiled")) + b"\r\nouro1: compiled"
     legacy = b"older compiler\r\nstderr ending in \xff"
+    def heap(label, value=b"1"):
+        return (b"OURO_MEM_HEAP label=frontend-after-" + label
+                + (b" live_bytes=%s phase_blocks=%s perm_blocks=%s static_blocks=%s"
+                   b" total_alloc_bytes=%s reclaimed_bytes=%s") % ((value,) * 6))
+
+    preprocess = heap(b"preprocess")
+    parse_units = heap(b"parse-units")
+    resolve = heap(b"resolve-imports", b"18446744073709551615")
+    check = heap(b"check-decls")
+    assert len(resolve) == 260
+    lookalikes = b"\r\n".join((
+        heap(b"preprocess-unit"),
+        heap(b"check-decls-extra"),
+        b"prefix " + check,
+        check + b" reclaimed_bytes=2",
+        b"OURO_MEM_HEAP label=frontend-after-check-decls live_bytes=1",
+        resolve + b"x",
+    )) + b"\r\n"
+    split = 33
+    padding = b"x" * (16 * 1024 - len(lookalikes) - split - 2)
+    heap_opening = lookalikes + padding + b"\r\n" + preprocess[:split]
+    heap_steps = [
+        ("compiler-after-preprocess", preprocess[split:] + b"\r"),
+        ("compiler-after-parse-units", b"\n" + parse_units + b"\n"),
+        ("compiler-after-resolve-imports", resolve + b"\r\n"),
+        ("compiler-after-check-decls", check + b"\n"),
+        (first[0], b"ouro1: compiled ok\n"),
+        second,
+        (None, final[1]),
+    ]
     child = r"""
 import ast
+import os
 from pathlib import Path
 import sys
 import time
 
-opening, phases, backend, returncode = ast.literal_eval(sys.argv[1])
+opening, phases, backend, returncode, trace = ast.literal_eval(sys.argv[1])
+assert os.environ.get("OURO_MEM_TRACE") == trace
 sys.stderr.buffer.write(opening)
 sys.stderr.buffer.flush()
 for label, fragment in phases:
@@ -5416,6 +5450,9 @@ sys.exit(returncode)
 """
     plans = (
         ("observed", opening, [first, second, (None, final[1])], (first[0], second[0], final[0]), 0),
+        ("heap", heap_opening, heap_steps, (*[label for label, _ in heap_steps[:-1]], final[0]), 0),
+        ("missing", resolve + b"\n" + parse_units + b"\n", [], ("compiler-after-resolve-imports",), 0),
+        ("quiet", preprocess + b"\r\n", [], (), 0),
         ("legacy", legacy, [], (), 0),
         ("rejected", opening, [first, (None, b"failed \xff")], (first[0],), 19),
         ("interrupted", opening, [first], (first[0],), 0),
@@ -5424,12 +5461,13 @@ sys.exit(returncode)
         work = tmp / ("native-emit-observer-" + mode)
         work.mkdir()
         generated = work / "backend.c"
-        script = [sys.executable, "-B", "-c", child, repr((prefix, phases, backend, returncode))]
+        trace = "1" if mode in ("heap", "missing") else "0"
+        script = [sys.executable, "-B", "-c", child, repr((prefix, phases, backend, returncode, trace))]
         events = []
 
         def phase(name, elapsed, *, selected=mode, directory=work, seen=events):
             seen.append((name, elapsed))
-            if name in (first[0], second[0]):
+            if name in (first[0], second[0]) or name.startswith("compiler-after-"):
                 if selected == "interrupted":
                     raise subprocess.TimeoutExpired("fixture compiler", 0.1)
                 (directory / name).touch()
@@ -5438,22 +5476,27 @@ sys.exit(returncode)
             assert temporary.read_bytes() == backend
             assert source_text.encode() == backend.replace(b"\r\n", b"\n")
 
-        with (patch.object(native, "ROOT", work),
+        with (patch.dict(os.environ, {"OURO_MEM_TRACE": trace}),
+              patch.object(native, "ROOT", work),
               patch.object(native.frontend, "ouro1_cmd", return_value=script),
               patch.object(native.packer, "uniquify", side_effect=lambda text: text),
               patch.object(native, "hook_emission_scopes", side_effect=lambda text, *_args, **_kwargs: text),
               patch.object(native, "hook_compile_checked_units", side_effect=check_backend)):
             try:
-                native.emit(work / "compiler", ["entry.ouro"], 321, generated, phase_callback=phase)
+                native.emit(work / "compiler", ["entry.ouro"], 321, generated,
+                            phase_callback=None if mode == "quiet" else phase)
             except subprocess.TimeoutExpired:
                 assert mode == "interrupted"
             except RuntimeError as error:
                 assert mode == "rejected" and "emit failed rc=19" in str(error), error
+                assert "[stderr tail, full log: " in str(error) and "failed \ufffd" in str(error)
             else:
-                assert mode in ("observed", "legacy")
+                assert mode in ("observed", "heap", "missing", "quiet", "legacy")
+            assert os.environ.get("OURO_MEM_TRACE") == trace
+        success = returncode == 0 and mode != "interrupted"
         status = [name for name, elapsed in events if elapsed is None]
-        assert status == (["compiler", "uniquify", "hooks", "publish"] if returncode == 0 and mode != "interrupted"
-                          else ["compiler"])
+        started = (["compiler", "uniquify", "hooks", "publish"] if success else ["compiler"])
+        assert status == ([] if mode == "quiet" else started)
         completed = [(name, elapsed) for name, elapsed in events if elapsed is not None]
         expected = (*milestones, "compiler", "uniquify", "hooks", "publish") if len(status) > 1 else milestones
         assert tuple(name for name, _ in completed) == expected
@@ -5462,7 +5505,7 @@ sys.exit(returncode)
         error_log, = work.glob("emit.*.err")
         assert error_log.read_bytes() == prefix + b"".join(fragment for _, fragment in phases)
         assert not list(work.glob("emit.*.c"))
-        if len(status) > 1:
+        if success:
             assert generated.read_bytes() == backend
         else:
             assert not generated.exists()
