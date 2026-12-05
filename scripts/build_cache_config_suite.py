@@ -2706,19 +2706,23 @@ def test_frontend_file_status_fault_protocol(tmp: Path) -> None:
         rejected_output.write_bytes(b"invalid mode output")
         rejected(lambda: host.verify_file_status_fault_artifacts(work, report))
         rejected_output.unlink()
-        for phase in ("checked source lowering", "parts shape", "fault reconstruction", "MIR/GC validation", "image emission", "publication"):
+        for phase in ("checked file status source lowering", "parts shape", "fault reconstruction", "MIR/GC validation",
+                      "image emission", "publication"):
             failure_work, _failure_producer, failure_built = prepare("file-status-failure-" + phase.replace("/", "-").replace(" ", "-"))
+            detail = phase + (": lower:mir:resource" if phase == "checked file status source lowering" else "")
+            diagnostic = "FRONTEND_CODEGEN_SELFTEST: FAIL " + detail
 
-            def failed(label, command, _timeout, phase_name=phase):
+            def failed(label, command, _timeout, stderr=diagnostic + "\n"):
                 if label.startswith("file-status-reject-"):
                     return RunResult("ok", 2, "", "", 0, 0, command)
                 assert label == "file-status-0-emit"
-                return RunResult("ok", 1, "", "FRONTEND_CODEGEN_SELFTEST: " + phase_name + "\n", 0, 0, command)
+                return RunResult("ok", 1, "", stderr, 0, 0, command)
 
             rejected(lambda work=failure_work, built=failure_built: host.run_file_status_faults(work, failed, 90, 3, lambda: None, before, built))
             failure_dir = failure_work / "native-file-status-fault"
             failed_report = json.loads((failure_dir / "report.json").read_text(encoding="utf-8"))
             assert failed_report["status"] == "failed" and failed_report["native_executed"] is False
+            assert failed_report["error"] == "file status fault emission failed: 0 (status=ok, exit=1)\n" + diagnostic
             assert failed_report["cases"] == [] and not list(failure_dir.glob("*.exe"))
         bad_output = work / "failed-emission.exe"
         failed_result = RunResult("ok", 1, "", "malformed parts\n", 0, 0)

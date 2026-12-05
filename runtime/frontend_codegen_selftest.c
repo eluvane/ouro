@@ -2291,8 +2291,16 @@ static int test_file_read_status_image(unsigned long mode, const char *output)
 	root = ouro_apply(ouro_io_prim_req("prim_string_to_char_codes"), root);
 	parts = ouro_apply(ouro_apply(ouro_apply(ouro_apply(FIND(lo, "frontend_host_file_status_parts"),
 		ouro_nat(16000)), limits), root), OURO_F(input, 1));
-	if (parts == 0 || parts->tag != 1 || parts->n != 1)
+	if (parts == 0 || parts->tag != 1 || parts->n != 1) {
+		if (parts != 0 && parts->tag == 0 && parts->n == 1) {
+			ouro_v *reason = ouro_apply(FIND(lo, "managed_driver_source_error"), OURO_F(parts, 0));
+			fputs("FRONTEND_CODEGEN_SELFTEST: FAIL checked file status source lowering: ", stderr);
+			ouro_write_codes(ouro_apply(ouro_io_prim_req("prim_string_to_char_codes"), reason), stderr);
+			fputc('\n', stderr);
+			return 1;
+		}
 		return test_fail("checked file status source lowering");
+	}
 	parts = OURO_F(parts, 0);
 	if (parts == 0 || parts->tag != 0 || parts->n != 3)
 		return test_fail("checked file status parts shape");

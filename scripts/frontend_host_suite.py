@@ -830,7 +830,9 @@ def verify_file_status_fault_emission(result, mode, output):
             or result.stdout != f"FRONTEND_CODEGEN_SELFTEST: passed file-read-status {mode}\n"
             or result.stderr != ""):
         direct_process.require(not output.exists(), "failed file status emission published an image")
-        raise ValueError("file status fault emission failed: " + str(mode))
+        details = f"file status fault emission failed: {mode} (status={result.status}, exit={result.returncode})"
+        stderr = result.stderr.rstrip()
+        raise ValueError(f"{details}\n{stderr}" if stderr else details)
 
 
 def verify_file_status_fault_report(report, lineage):
