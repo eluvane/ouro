@@ -23,6 +23,7 @@ SCOPED_PR_GATES = frozenset({
 PREPARED_JOB_FAMILIES = {
     "prepared-smith": ("smith",),
     "prepared-nightly": ("smith",),
+    "prepared-production-lint": ("production-lint",),
     "prepared-collector": ("collector",),
     "prepared-repo-gate": ("repo-gate",),
     "prepared-test-collector": ("test", "collector"),

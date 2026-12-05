@@ -2295,13 +2295,17 @@ def pr_matrix_contract_failures(content: str) -> list[str]:
                 failures.append(f"{job_id} must not consume the unselected {producer}")
     for producer in sorted(producers):
         family = producer.removeprefix("prepare-")
+        flag = "prepare_" + family.replace("-", "_")
         job = workflow_job(content, producer)
         action = workflow_action_step(job, "./.github/actions/prepare-tools")
         if (workflow_needs(job) != {"paths", "host-compiler"}
-                or workflow_field(job, "if", 4) != "${{ needs.paths.outputs.prepare_" + family.replace("-", "_") + " == 'true' }}"
+                or workflow_field(paths, flag, 6) != "${{ steps.changes.outputs." + flag + " }}"
+                or workflow_field(job, "if", 4) != "${{ needs.paths.outputs." + flag + " == 'true' }}"
+                or workflow_field(action, "id", 8) != "tools"
                 or workflow_field(action, "family", 10) != family
                 or workflow_field(action, "compiler-artifact", 10) != "${{ needs.host-compiler.outputs.artifact }}"
-                or workflow_field(action, "compiler-sha256", 10) != "${{ needs.host-compiler.outputs.sha256 }}"):
+                or workflow_field(action, "compiler-sha256", 10) != "${{ needs.host-compiler.outputs.sha256 }}"
+                or any(workflow_field(job, key, 6) != "${{ steps.tools.outputs." + key + " }}" for key in ("artifact", "sha256"))):
             failures.append(f"{producer} must use the planned family and its verified host compiler")
     producer = workflow_job(content, "stage-fixpoint")
     checks = workflow_action_step(producer, "./.github/actions/pr-compiler-group")
@@ -2360,7 +2364,7 @@ def pr_compiler_action_contract_failures(content: str) -> list[str]:
             or workflow_field(install, "COMPILER_SHA256", 10) != "${{ inputs.compiler-sha256 }}"
             or workflow_field(install, "run", 8) != 'python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"'):
         failures.append("every compiler worker must verify the compiler archive before using restored tool data")
-    for family in ("test", "collector", "repo-gate"):
+    for family in ("test", "collector", "repo-gate", "production-lint"):
         fetch = workflow_step(steps, "Download prepared " + family)
         accept = workflow_step(steps, "Verify and install prepared " + family)
         enabled = "${{ fromJSON(inputs.row)." + family.replace("-", "_") + " }}"
@@ -2371,8 +2375,21 @@ def pr_compiler_action_contract_failures(content: str) -> list[str]:
                 or workflow_field(accept, "GATES", 10) != "${{ toJSON(fromJSON(inputs.row).gates) }}"
                 or workflow_field(accept, "run", 8) != f"python3 scripts/ci_prepared_tools.py import --family {family}"
                 f' --archive _build/ci/prepared/{family}.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"'
-                or not steps.find(install) < steps.find(accept) < steps.find(workflow_step(steps, "Run checks"))):
+                or not steps.find(install) < steps.find(fetch) < steps.find(accept) < steps.find(workflow_step(steps, "Run checks"))):
             failures.append(f"compiler workers must verify the selected {family} archive before checking its gates")
+    production_evidence = workflow_step(steps, "Require prepared production-lint evidence")
+    production_fetch = workflow_step(steps, "Download prepared production-lint")
+    production_import = workflow_step(steps, "Verify and install prepared production-lint")
+    legacy_lint = workflow_step(steps, "Prepare or restore lint")
+    if (workflow_field(production_evidence, "if", 8) != "${{ fromJSON(inputs.row).production_lint }}"
+            or workflow_field(production_evidence, "TOOL_ARTIFACT", 10) != "${{ fromJSON(inputs.prepared-production-lint).artifact }}"
+            or workflow_field(production_evidence, "TOOL_SHA256", 10) != "${{ fromJSON(inputs.prepared-production-lint).sha256 }}"
+            or workflow_field(production_evidence, "run", 8)
+            != '[[ "$TOOL_ARTIFACT" =~ ^prepared-production-lint-"$GITHUB_RUN_ID"-[1-9][0-9]*$ && "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ ]]'
+            or not steps.find(install) < steps.find(production_evidence) < steps.find(production_fetch)
+            or any(workflow_field(step, "continue-on-error", 8) for step in (production_evidence, production_fetch, production_import))
+            or "!fromJSON(inputs.row).production_lint &&" not in workflow_field(legacy_lint, "if", 8)):
+        failures.append("production lint must verify its current run archive before using prepared tools")
     smith = workflow_step(steps, "Download prepared smith")
     checks = workflow_step(steps, "Run checks")
     stage = workflow_step(steps, "Download fixpoint evidence")
@@ -2795,6 +2812,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("fast-host", 'if [ "$CI_GROUP" != fast-host ]; then', 'if [ "$CI_GROUP" = fast-host ]; then'),
         ("quick-firewall", "fromJSON(needs.paths.outputs.direct_matrix)", "fromJSON(needs.paths.outputs.prepared_matrix)"),
         ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-test ]"),
+        ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-production-lint ]"),
         ("quick-firewall", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'", "'enabled'"),
         ("prepared-all", "toJSON(needs.prepare-test.outputs)", "toJSON(needs.prepare-collector.outputs)"),
         ("prepared-test-collector", "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}", "compiler-sha256: ''"),
@@ -2805,6 +2823,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("prepared-collector", "needs: [ paths, host-compiler, prepare-collector ]", "needs: [ paths, host-compiler, prepare-collector, prepare-test ]"),
         ("prepared-repo-gate", "needs.paths.outputs.prepared_repo_gate_matrix", "needs.paths.outputs.prepared_all_matrix"),
         ("prepared-smith", "toJSON(needs.prepare-smith.outputs)", "toJSON(needs.host-compiler.outputs)"),
+        ("prepared-production-lint", "toJSON(needs.prepare-production-lint.outputs)", "toJSON(needs.host-compiler.outputs)"),
+        ("prepare-production-lint", "steps.tools.outputs.sha256", "needs.host-compiler.outputs.sha256"),
         ("stage-fixpoint", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-smith ]"),
         ("stage-fixpoint", "steps.evidence.outputs.sha256", "steps.evidence.outputs.artifact"),
         ("prepared-nightly", "prepare-smith, stage-fixpoint", "prepare-smith"),
@@ -2822,6 +2842,9 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("", "    - name: Verify and install host compiler\n", "    - name: Verify and install host compiler\n      if: false\n"),
         ("", "fromJSON(inputs.prepared-test).sha256", "fromJSON(inputs.prepared-collector).sha256"),
         ("", "TOOL_SHA256: ${{ fromJSON(inputs.prepared-repo-gate).sha256 }}", "TOOL_SHA256: ''"),
+        ("", "!fromJSON(inputs.row).production_lint &&", "true &&"),
+        ("", "    - name: Verify and install prepared production-lint\n",
+         "    - name: Verify and install prepared production-lint\n      continue-on-error: true\n"),
         ("", "fromJSON(inputs.prepared-smith).sha256", "fromJSON(inputs.prepared-test).sha256"),
         ("", ' --artifact "$STAGE_ARTIFACT"', ""),
         ("", "STAGE_SHA256: ${{ fromJSON(inputs.stage-evidence).sha256 }}", "STAGE_SHA256: ''"),
@@ -2837,6 +2860,8 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("native-kernel-regressions", '"prepare-test":{"result":"${{ needs.prepare-test.result }}"}',
                                      '"prepare-test":{"result":"${{ needs.prepare-test.outputs }}"}'),
         ("native-kernel-regressions", "fast-host, ", ""),
+        ("native-kernel-regressions", "prepare-production-lint, ", ""),
+        ("native-kernel-regressions", "prepared-production-lint, ", ""),
         ("native-kernel-regressions", "windows-validation, ", ""),
         ("native-kernel-regressions", "portable-kernel-smoke, ", ""),
         ("paths", "github.event_name == 'push' && 'macos-26-intel'", "github.event_name == 'pull_request' && 'macos-26-intel'"),
@@ -4871,6 +4896,31 @@ def lint_execution_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                 if ([(task.name, task.dependencies) for task in tasks] != expected or snapshot.called
                         or (parts and any(task.max_jobs != 1 or task.memory_for(1) != 3072 for task in tasks))):
                     failures.append(f"hosted lint used the wrong plan at {runner=}, {prepared=}, {cache=}, {jobs=}, {memory=}")
+            budget.return_value = 14015
+            pr_lint = {"GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux", "OURO_CACHE": "1", "OURO_CI_PREPARED_LINT": "1"}
+            digest = ci_results.PREPARED_ENV["production-lint"]
+            for event in ("pull_request", "push"):
+                with patch.dict(os.environ, {**pr_lint, "GITHUB_EVENT_NAME": event,
+                                             "GITHUB_JOB": "prepared-production-lint", digest: "a" * 64}):
+                    schedule_gates(selected, out=root, profile="pr", group=group, jobs=4, fail_fast=False)
+                tasks = run.call_args.args[0]
+                if (len(tasks) != 9 or tasks[0].name != group + "-setup"
+                        or any(task.max_jobs != 1 or task.memory_for(1) != 3072 for task in tasks)):
+                    failures.append(f"{event}: verified production lint did not reserve eight parts at four CPU slots")
+            with patch.dict(os.environ, {**pr_lint, "GITHUB_JOB": "quick-firewall", digest: ""}):
+                schedule_gates(selected, out=root, profile="pr", group=group, jobs=4, fail_fast=False)
+                if [task.name for task in run.call_args.args[0]] != [group]:
+                    failures.append("a direct production lint row used the prepared lane's worker split")
+            for verify_only, archive in (("1", ""), ("1", "invalid"), ("0", "a" * 64)):
+                with patch.dict(os.environ, {**pr_lint, "GITHUB_JOB": "prepared-production-lint",
+                                             "OURO_CI_PREPARED_LINT": verify_only, digest: archive}):
+                    try:
+                        schedule_gates(selected, out=root, profile="pr", group=group, jobs=4, fail_fast=False)
+                    except ValueError as exc:
+                        if "verified tool archive" in str(exc):
+                            continue
+                        raise
+                    failures.append("the prepared production lint lane ran without a verified tool archive")
             manifest_gates = [gate for gate in all_gates if gate.name in {"ergonomics", "imports"}]
             for hosted, expected in (("false", 6144), ("true", 3584)):
                 with patch.dict(os.environ, {"GITHUB_ACTIONS": hosted}):
@@ -4891,8 +4941,9 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
 
     failures = []
     sources = [f"sample-{index}.ouro" for index in range(67)]
-    cases = [(False, jobs, fault) for jobs in (1, 20) for fault in ("", "lint")]
-    cases += [(True, 1, ""), (True, 20, "lint"), (True, 20, ""), (True, 20, "setup")]
+    cases = [("manual", jobs, fault) for jobs in (1, 20) for fault in ("", "lint")]
+    cases += [("nightly", 1, ""), *(("nightly", 20, fault) for fault in ("lint", "", "setup")),
+              *(("pr", 4, fault) for fault in ("lint", "", "setup"))]
     with scheduler_host(20), tempfile.TemporaryDirectory(prefix="ci-lint-workers-") as temporary:
         root = Path(temporary).resolve()
         with (patch(__name__ + ".ROOT", root), patch(__name__ + ".rel", bind_relative_path(root)),
@@ -4901,24 +4952,27 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
               patch(__name__ + ".CheckoutSnapshot") as snapshot,
               patch(__name__ + ".preparation_workspace", return_value=root),
               patch(__name__ + ".copy_prepared_compiler"), patch(__name__ + ".copy_prepared_tool"),
-              patch(__name__ + ".available_memory_mib", return_value=9216),
+              patch(__name__ + ".available_memory_mib") as budget,
               patch("ouro_build.cache_access", side_effect=lambda *_args, **_kwargs: contextlib.nullcontext()),
               contextlib.redirect_stdout(io.StringIO())):
             snapshot.return_value.copy_to.side_effect = lambda path, **_kwargs: path.mkdir()
-            for hosted, jobs, fault in cases:
+            for profile, jobs, fault in cases:
+                hosted = profile != "manual"
                 group = "lint-production-2" if hosted else "lint-production"
-                profile = "nightly" if hosted else "manual"
-                selected = select_group(all_gates, profile, group)
+                selected = select_group(all_gates, "nightly" if hosted else profile, group)
                 names = [gate.name for gate in selected]
-                out = root / ("hosted" if hosted else f"local-{jobs}-{fault}")
+                out = root / f"{profile}-{jobs}-{fault}"
                 snapshot.reset_mock()
-                rendezvous = Barrier(3)
+                memory = 14015 if profile == "pr" else 9216
+                budget.return_value = memory
+                slots = min(jobs, memory // SHARD_MEMORY_MIB)
+                rendezvous = Barrier(slots)
                 arrivals = count()
                 visits: dict[str, list[str]] = {}
                 sandboxes: dict[str, tuple[str, str, str]] = {}
 
                 def mock_gate(gate, *, out, workspace, allocation, visits=visits, sandboxes=sandboxes,
-                              jobs=jobs, arrivals=arrivals, rendezvous=rendezvous, fault=fault):
+                              arrivals=arrivals, rendezvous=rendezvous, fault=fault, slots=slots):
                     started = time.perf_counter()
                     env = env_for(gate, out, workspace, allocation)
                     stage = env.get(LINT_STAGE_ENV)
@@ -4942,7 +4996,7 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                                     or env["TMPDIR"] != env["TMP"] or env["TMPDIR"] != env["TEMP"]):
                                 raise AssertionError("lint worker has invalid scratch paths")
                             (Path(env["TMPDIR"]) / "worker.out").write_text(gate.name, encoding="utf-8")
-                            if jobs == 20 and next(arrivals) < 3:
+                            if slots > 1 and next(arrivals) < slots:
                                 rendezvous.wait(timeout=5)
                             status = int(fault == "lint" and sources[13] in files)
                     log = out / gate.name / "gate.log"
@@ -4954,7 +5008,9 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                             "memory_mib": allocation.memory_mib, "workspace": rel(workspace), "log": rel(log),
                             "process_started_s": started, "process_finished_s": time.perf_counter()}
 
-                with (patch.dict(os.environ, {"GITHUB_ACTIONS": str(hosted).lower()}),
+                with (patch.dict(os.environ, {"GITHUB_ACTIONS": str(hosted).lower(),
+                                              "GITHUB_JOB": "prepared-production-lint" if profile == "pr" else "",
+                                              ci_results.PREPARED_ENV["production-lint"]: "a" * 64 if profile == "pr" else ""}),
                       patch(__name__ + ".run_gate", side_effect=mock_gate)):
                     completed, stats = schedule_gates(selected, out=out, profile=profile, group=group,
                                                         jobs=jobs, fail_fast=False)
@@ -4962,7 +5018,8 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                     failures.append("hosted lint required a checkout copy")
                 if fault == "setup":
                     row = completed.get(group, {})
-                    if row.get("returncode") != 23 or row.get("lint_workers") != [] or len(row.get("lint_workers_not_run", [])) != 6:
+                    if (row.get("returncode") != 23 or row.get("lint_workers") != []
+                            or len(row.get("lint_workers_not_run", [])) != 2 * slots):
                         failures.append("hosted lint accepted missing workers after setup failed")
                     continue
                 denied_gate = "lint-production-2"
@@ -4972,15 +5029,15 @@ def lint_worker_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                         or [name for name in names if completed[name]["returncode"]] != ([denied_gate] if fault else [])):
                     failures.append(f"{group} changed production coverage, order, or verdict at {jobs} jobs")
                     continue
-                if (stats.get("peak_lint_workers") != (1 if jobs == 1 else 3)
-                        or stats["peak_jobs"] > jobs or stats["peak_memory_mib"] > 9216):
+                if (stats.get("peak_lint_workers") != slots
+                        or stats["peak_jobs"] > jobs or stats["peak_memory_mib"] > memory):
                     failures.append(f"{group} ignored the shared worker budget at {jobs} jobs")
                 if (len({completed[name]["workspace"] for name in names}) != len(names)
                         or any(len(set(paths)) != len(visits) for paths in zip(*sandboxes.values(), strict=True))):
                     failures.append(f"{group} shared a writable path at {jobs} jobs")
                 for name in names:
                     row = completed[name]
-                    parts = 1 if jobs == 1 else (6 if hosted else 2)
+                    parts = 1 if jobs == 1 else (2 * slots if hosted else 2)
                     expected_workers = [f"{name}-worker-{part}" for part in range(1, parts + 1)]
                     log = (out / name / "gate.log").read_text(encoding="utf-8")
                     if (row["lint_workers_not_run"] or [worker["name"] for worker in row["lint_workers"]] != expected_workers
@@ -5529,9 +5586,16 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
                     and os.environ.get(SUITE_CACHE_MISS_ENV) == "true"):
                 prewarm_reserve = SHARD_MEMORY_MIB * prewarm_worker_count(bounded_jobs(jobs), memory_mib)
     lint_splits = lint_users if not hosted else set()
-    if (hosted and profile in {"nightly", "manual"} and group and group.startswith("lint-production-")
-            and len(selected) == 1 and group in by_name and runner_os in {"Linux", "Windows"}
-            and os.environ.get("OURO_CI_PREPARED_LINT") == "1" and not os.environ.get("OURO1_COMPILER")
+    lint_shard = group and group.startswith("lint-production-") and len(selected) == 1 and group in by_name
+    prepared_lint = os.environ.get("OURO_CI_PREPARED_LINT") == "1"
+    # A complete pull request plan can select lint without enabling compiler prewarm.
+    prepared_pr_lint = hosted and profile == "pr" and os.environ.get("GITHUB_JOB") == "prepared-production-lint"
+    if prepared_pr_lint:
+        archive = os.environ.get(ci_results.PREPARED_ENV["production-lint"], "")
+        if not (lint_shard and runner_os == "Linux" and prepared_lint and ci_results.SHA256.fullmatch(archive)):
+            raise ValueError("the prepared production-lint job requires one production shard and its verified tool archive")
+    if (hosted and (profile in {"nightly", "manual"} or prepared_pr_lint) and lint_shard
+            and runner_os in {"Linux", "Windows"} and prepared_lint and not os.environ.get("OURO1_COMPILER")
             and bool_env(os.environ.get("OURO_CACHE")) and memory_mib is not None):
         lint_splits = {group}
     lint_parts: dict[str, tuple[str, ...]] = {}

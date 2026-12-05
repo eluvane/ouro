@@ -32,11 +32,12 @@ class FullAdmissionTests(unittest.TestCase):
         cls.docker.mkdir()
         cls.sha = "a" * 40
         producer = {"key_Linux": "1" * 64, "sha256_Linux": "2" * 64,
-                    "key_Windows": "3" * 64, "sha256_Windows": "4" * 64}
-        cls.reference_plan = full_manifest(cls.sha, producer)
+                    "key_Windows": "3" * 64, "sha256_Windows": "4" * 64,
+                    "production_lint_sha256_Linux": "6" * 64, "production_lint_sha256_Windows": "7" * 64}
+        cls.reference_plan = full_manifest(cls.sha, producer, prepared_production_lint="true")
         cls.digest = hash_json(cls.reference_plan)
         cls.reference_needs = {name: {"result": "success", "outputs": {}} for name in FULL_JOBS}
-        cls.reference_needs["groups"]["outputs"] = {"full": "true", "tested_sha": cls.sha}
+        cls.reference_needs["groups"]["outputs"] = {"full": "true", "tested_sha": cls.sha, "prepared_production_lint": "true"}
         cls.reference_needs["host-compiler"]["outputs"] = producer
         cls.reference_needs["manifest"]["outputs"] = {"digest": cls.digest}
         cls.reference_needs["docker-site-editor"]["outputs"] = {"artifact": "full-docker-site-editor-17-1"}
@@ -55,6 +56,9 @@ class FullAdmissionTests(unittest.TestCase):
                            "fixture_ids": coverage["fixture_ids"] if gate.startswith("compiler-checking-") else []}
                           for gate in coverage["gate_ids"]],
             }
+            if group.startswith("lint-production-"):
+                archive = cls.reference_plan["production_lint_sha256"][platform]
+                report["build_identity"]["prepared_tools"] = {"production-lint": archive}
             rows = {row["name"]: row for row in report["gates"]}
             for profile in ("scale", "depth"):
                 gate = "compiler-" + profile
@@ -98,6 +102,65 @@ class FullAdmissionTests(unittest.TestCase):
     def test_complete_prior_attempt(self) -> None:
         self.assertEqual(self.verify(), self.digest)
 
+    def test_exact_production_lint_receipts_for_both_platforms(self) -> None:
+        paths = list(self.reports.glob("*/ci-summary.json"))
+        self.assertEqual(len(paths), 74)
+        reports = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+        prepared = {report["job_id"]: report["build_identity"]["prepared_tools"] for report in reports
+                    if "prepared_tools" in report["build_identity"]}
+        self.assertEqual(prepared, {
+            f"{platform}-lint-production-{index}": {"production-lint": digest}
+            for platform, digest in self.plan["production_lint_sha256"].items() for index in range(1, 5)
+        })
+        self.assertEqual(len(prepared), 8)
+        for platform, other in (("linux", "windows"), ("windows", "linux")):
+            path = self.reports / f"full-result-1-{platform}-lint-production-1" / "ci-summary.json"
+            original = path.read_bytes()
+            self.addCleanup(path.write_bytes, original)
+            report = json.loads(original)
+            report["build_identity"]["prepared_tools"]["production-lint"] = self.plan["production_lint_sha256"][other]
+            path.write_text(json.dumps(report), encoding="utf-8")
+            with self.subTest(platform=platform), self.assertRaisesRegex(ValueError, "build identity"):
+                self.verify()
+            path.write_bytes(original)
+        producer = self.needs["host-compiler"]["outputs"]
+        producer.pop("production_lint_sha256_Windows")
+        with self.assertRaisesRegex(ValueError, "Windows: missing or invalid prepared production lint archive digest"):
+            self.verify()
+
+    def test_disable_cache_retains_full_coverage_without_prepared_lint(self) -> None:
+        selected = selection({"disable_cache": True}, self.sha)
+        self.assertTrue(selected["full"])
+        self.assertFalse(selected["prepared_production_lint"])
+        self.assertEqual(selected["groups"], selection({}, self.sha)["groups"])
+        self.needs["groups"]["outputs"]["prepared_production_lint"] = "false"
+        producer = self.needs["host-compiler"]["outputs"]
+        with self.assertRaisesRegex(ValueError, "unexpected prepared production lint archive digest"):
+            self.verify()
+        for platform in ("Linux", "Windows"):
+            producer.pop(f"production_lint_sha256_{platform}")
+        plan = full_manifest(self.sha, producer, prepared_production_lint="false")
+        self.assertEqual(plan["production_lint_sha256"], {})
+        self.assertEqual(plan["jobs"], self.plan["jobs"])
+        digest = hash_json(plan)
+        self.needs["manifest"]["outputs"]["digest"] = digest
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            for source in self.reports.glob("*/ci-summary.json"):
+                report = json.loads(source.read_text(encoding="utf-8"))
+                report["plan_digest"] = digest
+                report["build_identity"].pop("prepared_tools", None)
+                for gate in report["gates"]:
+                    if "native_policy_source" in gate:
+                        gate["native_policy_source"]["plan_digest"] = digest
+                        command = gate["command"]
+                        command[command.index("--plan-digest") + 1] = digest
+                path = reports / source.parent.name / source.name
+                path.parent.mkdir()
+                path.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(verify_full(plan, self.needs, reports, self.docker, tested_sha=self.sha,
+                                         run_id="17", run_attempt="2"), digest)
+
     def test_missing_and_cancelled_jobs(self) -> None:
         for job in FULL_JOBS:
             for result in ("skipped", "failure", "cancelled"):
@@ -123,7 +186,7 @@ class FullAdmissionTests(unittest.TestCase):
         shards = fixture_plan(ROOT)
         shards["compiler-checking-1"][0] = shards["compiler-checking-2"][0]
         with patch("ci_full.fixture_plan", return_value=shards), self.assertRaises(ValueError):
-            full_manifest(self.sha, self.needs["host-compiler"]["outputs"])
+            full_manifest(self.sha, self.needs["host-compiler"]["outputs"], prepared_production_lint="true")
 
     def test_incomplete_or_replayed_group(self) -> None:
         job = "linux-compiler-1"
@@ -158,52 +221,6 @@ class FullAdmissionTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.verify()
 
-    def test_production_lint_tools_are_prepared_before_the_required_gate(self) -> None:
-        from ci_gate import gates, workflow_field, workflow_job, workflow_step
-
-        workflow = (ROOT / ".github/workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
-        validation = workflow_job(workflow, "validation")
-        names = ("Verify and install host compiler", "Restore production lint tools", "Prepare production lint tools",
-                 "Save prepared production lint tools", "Run profile")
-        positions = [validation.index("- name: " + name + "\n") for name in names]
-        self.assertEqual(positions, sorted(positions))
-        restore, prepare, save, run = [workflow_step(validation, name) for name in names[1:]]
-        self.assertEqual(workflow_field(restore, "if", 8),
-                         "${{ needs.groups.outputs.full == 'true' && startsWith(matrix.group, 'lint-production-') && "
-                         "!inputs.disable_cache && !inputs.independent_bootstrap }}")
-        self.assertNotIn("restore-keys:", restore)
-        self.assertEqual(workflow_field(restore, "key", 10),
-                         "ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-"
-                         "${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}-"
-                         "${{ needs.groups.outputs.suite_cache_digest }}")
-        self.assertEqual(workflow_field(prepare, "if", 8),
-                         "${{ steps.lint-tools-cache.outcome == 'success' && "
-                         "(steps.lint-tools-cache.outputs.cache-matched-key == '' || "
-                         "steps.lint-tools-cache.outputs.cache-hit == 'true') }}")
-        cache_root = workflow_field(prepare, "OURO_CACHE_DIR", 10)
-        self.assertEqual(cache_root, "_cache/lint")
-        for step in (restore, save):
-            self.assertEqual(workflow_field(step, "path", 10), cache_root + "/native-tools")
-        self.assertEqual(workflow_field(save, "key", 10), "${{ steps.lint-tools-cache.outputs.cache-primary-key }}")
-        self.assertEqual(workflow_field(save, "if", 8),
-                         "${{ steps.lint-tools.outcome == 'success' && !inputs.source_sha && "
-                         "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
-                         "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && "
-                         "steps.lint-tools-cache.outputs.cache-primary-key != '' && "
-                         "steps.lint-tools-cache.outputs.cache-matched-key == '' }}")
-        self.assertEqual(workflow_field(run, "OURO_CI_PREPARED_LINT", 10),
-                         "${{ steps.lint-tools.outcome == 'success' && '1' || '0' }}")
-        self.assertEqual(workflow_field(run, "if", 8), "${{ needs.groups.outputs.task == 'validate' }}")
-        command = workflow_field(prepare, "run", 8)
-        self.assertIn('python scripts/native_tool_build.py --compiler "$OURO_C_BUILD_DIR/ouro1"', command)
-        self.assertIn('--tool tools/lint.ouro "$OURO_C_BUILD_DIR/ouro-lint"', command)
-        self.assertIn('--tool tools/pkg/main.ouro "$lint_out/ouro-pkg"', command)
-        output = command.splitlines()[0].removeprefix('lint_out="').removesuffix('"')
-        for gate in gates():
-            if gate.name.startswith("lint-production-"):
-                self.assertEqual(dict(gate.env)["LINT_SUITE_OUT"], output.replace("${GROUP##*-}", gate.name.rsplit("-", 1)[1]))
-
-
 class FullTransferTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -218,13 +235,84 @@ class FullTransferTests(unittest.TestCase):
                          "name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}\npath: _build/ci")
         self.assertEqual(ci_gate.workflow_field(download, "background", 8), "true")
         start = steps.index("Download host compiler")
-        wait = steps.index("Wait for compiler download")
+        wait = steps.index("Wait for build downloads")
         self.assertLess(steps.index("Checkout"), start)
         for independent in ("Set up validation Python", "Restore cache", "Install check tools"):
             self.assertLess(start, steps.index(independent))
             self.assertLess(steps.index(independent), wait)
         self.assertEqual(ci_gate.workflow_step(job, steps[wait]).strip(), "wait-all:")
         self.assertEqual(steps[wait + 1], "Verify and install host compiler")
+
+    def test_production_lint_producer_follows_the_verified_compiler(self) -> None:
+        job = ci_gate.workflow_job(self.workflow, "host-compiler")
+        field, step = ci_gate.workflow_field, ci_gate.workflow_step
+        names = ("Select host compiler worker budget", "Export compiler with bootstrap evidence", "Restore production lint tools",
+                 "Export verified production lint tools", "Wait for compiler upload and lint tool export",
+                 "Bind production lint outputs to this OS and attempt", "Upload verified production lint tools",
+                 "Save prepared production lint tools")
+        positions = [job.index("- name: " + name + "\n") for name in names]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(field(step(job, names[0]), "run", 8), 'python scripts/ci_pr_resources.py >> "$GITHUB_ENV"')
+        restore, export, wait, bind, upload, save = (step(job, name) for name in names[2:])
+        for action in (restore, export):
+            self.assertEqual(field(action, "if", 8), "${{ needs.groups.outputs.prepared_production_lint == 'true' }}")
+        self.assertEqual(field(export, "background", 8), "true")
+        self.assertEqual(wait.strip(), "wait-all:")
+        self.assertEqual(field(export, "run", 8),
+                         'python scripts/ci_prepared_tools.py export --family production-lint '
+                         '--archive _build/ci/prepared/production-lint.zip --tested-sha "$TESTED_SHA" --github-output "$GITHUB_OUTPUT"')
+        self.assertEqual(field(export, "TESTED_SHA", 10), "${{ needs.groups.outputs.tested_sha }}")
+        self.assertEqual(field(export, "OURO_CACHE_DIR", 10), "_cache/lint")
+        self.assertEqual(field(bind, "LINT_ARTIFACT", 10), "${{ steps.lint-bundle.outputs.artifact }}-${{ runner.os }}-${{ runner.arch }}")
+        self.assertEqual(field(bind, "LINT_SHA256", 10), "${{ steps.lint-bundle.outputs.sha256 }}")
+        for platform in ("Linux", "Windows"):
+            for value in ("artifact", "sha256"):
+                self.assertEqual(field(job, f"production_lint_{value}_{platform}", 6),
+                                 "${{ steps.lint-producer.outputs." + f"{value}_{platform}" + " }}")
+        self.assertEqual(field(upload, "name", 10), "${{ steps.lint-producer.outputs[format('artifact_{0}', runner.os)] }}")
+        self.assertEqual(field(upload, "path", 10), "_build/ci/prepared/production-lint.zip")
+        self.assertEqual(field(upload, "if-no-files-found", 10), "error")
+        self.assertNotIn("restore-keys:", restore)
+        self.assertEqual(field(restore, "key", 10), "ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-"
+                         "${{ steps.inputs.outputs.key }}-${{ needs.groups.outputs.suite_cache_digest }}")
+        for action in (restore, save):
+            self.assertEqual(field(action, "path", 10), "_cache/lint/native-tools")
+        self.assertEqual(field(save, "if", 8),
+                         "${{ steps.lint-producer.outcome == 'success' && !inputs.source_sha && "
+                         "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
+                         "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && "
+                         "steps.lint-tools-cache.outputs.cache-primary-key != '' && steps.lint-tools-cache.outputs.cache-matched-key == '' }}")
+        self.assertEqual(field(save, "key", 10), "${{ steps.lint-tools-cache.outputs.cache-primary-key }}")
+
+    def test_only_production_rows_install_the_same_run_packet(self) -> None:
+        job = ci_gate.workflow_job(self.workflow, "validation")
+        field, step = ci_gate.workflow_field, ci_gate.workflow_step
+        names = ("Require this platform's production lint packet", "Download verified production lint tools", "Wait for build downloads",
+                 "Verify and install host compiler", "Verify and install production lint tools", "Run profile")
+        positions = [job.index("- name: " + name + "\n") for name in names]
+        self.assertEqual(positions, sorted(positions))
+        require, download, _wait, _compiler, install, run = (step(job, name) for name in names)
+        self.assertEqual(field(require, "if", 8),
+                         "${{ needs.groups.outputs.prepared_production_lint == 'true' && startsWith(matrix.group, 'lint-production-') }}")
+        self.assertIn('prepared-production-lint-$GITHUB_RUN_ID-${BASH_REMATCH[1]}-$RUNNER_OS-$RUNNER_ARCH', field(require, "run", 8))
+        self.assertIn('^full-host-compiler-$RUNNER_OS-$GITHUB_RUN_ID-([1-9][0-9]*)$', field(require, "run", 8))
+        for action in (download, install):
+            self.assertEqual(field(action, "if", 8), "${{ steps.lint-packet.outcome == 'success' }}")
+            self.assertNotIn("continue-on-error", action)
+        self.assertEqual(field(download, "background", 8), "true")
+        self.assertEqual(field(download, "with", 8),
+                         "name: ${{ needs.host-compiler.outputs[format('production_lint_artifact_{0}', runner.os)] }}\npath: _build/ci/prepared")
+        self.assertEqual(field(install, "LINT_SHA256", 10),
+                         "${{ needs.host-compiler.outputs[format('production_lint_sha256_{0}', runner.os)] }}")
+        self.assertEqual(field(install, "GATE_NAMES", 10), '${{ format(\'["{0}"]\', matrix.group) }}')
+        self.assertEqual(field(install, "TESTED_SHA", 10), "${{ needs.groups.outputs.tested_sha }}")
+        self.assertEqual(field(install, "run", 8),
+                         'python scripts/ci_prepared_tools.py import --family production-lint '
+                         '--archive _build/ci/prepared/production-lint.zip --sha256 "$LINT_SHA256" '
+                         '--gates-json "$GATE_NAMES" --tested-sha "$TESTED_SHA"')
+        self.assertEqual(field(run, "OURO_CI_PREPARED_LINT", 10), "${{ steps.lint-import.outcome == 'success' && '1' || '0' }}")
+        self.assertEqual(field(run, "if", 8), "${{ needs.groups.outputs.task == 'validate' }}")
+        self.assertNotIn("_cache/lint/native-tools", job)
 
     def test_aggregate_downloads_are_isolated_and_join_before_verification(self):
         job = ci_gate.workflow_job(self.workflow, "full-validation")
@@ -278,7 +366,7 @@ class PortableIntelTests(unittest.TestCase):
         inputs = event_inputs(raw, "workflow_dispatch")
         self.assertEqual(selection(inputs, sha), {
             "task": "portable-intel", "profile": "nightly", "groups": [], "platforms": ["macos-26-intel"],
-            "tested_sha": sha, "full": False, "docker": False,
+            "tested_sha": sha, "full": False, "prepared_production_lint": False, "docker": False,
         })
         for event in ("schedule", "push"):
             with self.subTest(event=event), self.assertRaisesRegex(ValueError, "requires a manual dispatch"):

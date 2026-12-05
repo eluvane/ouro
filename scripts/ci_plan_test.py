@@ -239,6 +239,13 @@ def prepared_group_contract_failures(ci) -> list[str]:
         }),
         (("stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"), {"trust": "quick-firewall"}),
         (("ouro-smith",), {"smith": "quick-firewall"}),
+        (("lint-production-1", "fmt"), {
+            "lint-production-1": "quick-firewall", "checks-language-tools": "quick-firewall",
+        }),
+        (("lint-production-1", "lint-production-4", "lint-fixtures", "fmt"), {
+            "lint-production-1": "prepared-production-lint", "lint-production-4": "prepared-production-lint",
+            "lint-fixtures": "quick-firewall", "checks-language-tools": "quick-firewall",
+        }),
     )
     for gates, expected in cases:
         selection = ci.PathSelection("pr", True, False, False, False, (), gates=(*gates, "ci-runner-selftest"))
@@ -269,6 +276,10 @@ def prepared_group_contract_failures(ci) -> list[str]:
                 failures.append("a plan without a shared Smith producer split the local stage and nightly checks")
             if assigned != {**routed, "fast-host": "fast-host"}:
                 failures.append(f"wrong prepared-tool route for {gates} with sharing {mode}: {assigned}")
+            lint = sorted(group for group, owner in routed.items() if owner == "prepared-production-lint")
+            if (plan["prepared_consumers"]["production-lint"] != lint or outputs["prepare_production_lint"] is not bool(lint)
+                    or ("prepare-production-lint" in plan["jobs"]) != bool(lint)):
+                failures.append(f"wrong production lint producer demand for {gates} with sharing {mode}")
             if "trust" in expected:
                 fixpoint, nightly = "stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"
                 workers = {"trust": [fixpoint, nightly]} if "trust" in routed else {"stage-fixpoint": [fixpoint], "smith-nightly": [nightly]}
@@ -549,7 +560,8 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                 failures.append("incorrect gate owners for " + paths[0])
             if ("dependency-review" in plan["jobs"]) != review or outputs["dependency_manifests"] != review:
                 failures.append("incorrect dependency review status for " + paths[0])
-            if outputs["compiler_matrix"]["include"] or any(plan["prepared_consumers"].values()):
+            if (outputs["compiler_matrix"]["include"] or any(plan["prepared_consumers"].values())
+                    or "prepare-production-lint" in plan["jobs"] or outputs["prepare_production_lint"]):
                 failures.append("small host or documentation plan requested a compiler matrix or unused tools")
             if selected.docs and ("api-baseline-drift" not in plan["jobs"]["fast-host"]["gate_ids"]
                                   or "api-baseline-drift" in plan["jobs"]["docs"]["gate_ids"]):
@@ -584,8 +596,11 @@ def hosted_plan_contract_failures(ci) -> list[str]:
             if any(plan["jobs"][f"compiler-{index}"]["fixture_ids"] != ci.compiler_shard_entries(fixture_ids, index)
                    for index in range(1, ci.COMPILER_SHARDS + 1)):
                 failures.append("a planned shard differs from its ordered native fixture inventory")
-            if any(not names for names in plan["prepared_consumers"].values()):
-                failures.append("expanded plan lost a shared tool producer")
+            consumers = plan["prepared_consumers"]
+            production = sorted(gate for gate in required if gate.startswith("lint-production-"))
+            if (any(not names for family, names in consumers.items() if family != "production-lint")
+                    or consumers["production-lint"] != production or outputs["prepare_production_lint"] is not bool(production)):
+                failures.append("expanded plan selected the wrong shared tool producers")
             prepared = [row for owner in PREPARED_JOB_FAMILIES for row in outputs[PR_MATRIX_OUTPUTS[owner]]["include"]]
             if not outputs["direct_matrix"]["include"] or not prepared or outputs["prepared_matrix"]["include"] != prepared:
                 failures.append("expanded plan lost direct routes or the complete prepared matrix")

@@ -412,12 +412,12 @@ in order. `--group lint-production`
 schedules the four production shards in isolated checkouts under the same CPU
 and memory budget. For a local run with the shared prepared toolchain, each
 shard installs its package snapshot once. Workers then process disjoint parts
-of its inventory using private scratch directories. Hosted Linux and Windows
-production shards with a verified tool set also install the snapshot once
-and split their own inventory. Each worker reserves one CPU slot and 3072
-MiB. The gate reports include each worker's result and peak concurrency.
-Cold runs without prepared tools use the ordinary production scan. Both aliases are excluded from
-the hosted matrix inventory.
+of its inventory using private scratch directories. Hosted shards with the
+verified tool set use the same split when at least two CPU slots and 6144 MiB
+are available. Each active worker reserves one slot and 3072 MiB. The gate
+reports record each worker's result and peak concurrency. A shard that prepares
+its own tools runs the ordinary production scan. Both aliases are excluded
+from the hosted matrix inventory.
 
 To compare assignments across the four production lint shards, collect one
 local worker summary on Linux or Windows. Three available CPU slots and
@@ -681,6 +681,14 @@ For a prepared-tool rollback, set the Actions repository variable
 `OURO_CI_PREPARED_TOOLS` to `disabled` before producing a new plan. The
 planner records this mode and routes the same gates and fixtures to build
 their tools locally.
+
+When a PR plan selects at least two production lint shards and tool sharing
+is enabled, one Linux job prepares `ouro-lint`, its three companions and
+`ouro-pkg`. Each selected shard verifies the archive digest, run, producer
+attempt, tested commit, compiler and native receipts before it accepts the
+tools. Its gate report records the archive digest. Other compiler groups can
+start as soon as their own prerequisites finish. A single selected shard
+prepares its tools in its own job.
 
 The default mode, `with-smith`, shares the surface tools when the hosted
 plan selects both Smith profiles. After the host compiler is ready, two Linux
@@ -1576,12 +1584,15 @@ The PR `runtime-io` and `frontend-security` groups first request their own
 archives, then try the `tests` prefix for the same compiler. Kernel checks its own prefix first. Docs can read the
 `checks` archive. Only trusted branch pushes save PR suite caches.
 
-The four production lint shards in a complete Full can share an exact native
-tool cache for their platform, compiler and suite inputs. On a miss, an
-eligible scheduled or manual default-branch run can save the prepared tools
-before it scans production sources. Each shard verifies `ouro-lint`, its
-companions and `ouro-pkg` before its own `--deny` scan. The cache controls
-for cold and independent runs also apply to these tools.
+In a cache-enabled complete Full, each platform's host compiler job prepares
+and verifies the five production lint tools once. It may restore its exact
+native tool cache for that platform, compiler and suite input digest. Only
+an eligible default-branch run can save that cache. The producer publishes a
+run artifact bound to its OS, architecture and compiler attempt. Each of the
+four production shards for that platform checks the package before its own
+`--deny` scan. Full checks all eight gate receipts against the two published
+digests. With `disable_cache`, or when independent bootstrap is selected,
+the jobs prepare their tools locally.
 
 Restored data is followed by the relevant parity, hash, regeneration, or
 compiler-checking validation. Cache state does not establish program acceptance

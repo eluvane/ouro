@@ -363,7 +363,7 @@ class HostedResultTests(unittest.TestCase):
     def test_mixed_matrices_verify_only_their_own_producers(self):
         archives = {family: str(index) * 64 for index, family in enumerate(ci_results.FAMILIES, start=1)}
         gates = ("python-syntax", "fmt", "parity", "github-project-gate", "test", "compiler-boundary",
-                 "compiler-checking-1", "compiler-checking-2")
+                 "compiler-checking-1", "compiler-checking-2", "lint-production-1", "lint-production-4")
         for with_pkg, checks_owner in ((False, "prepared-repo-gate"), (True, "prepared-collector-repo-gate")):
             selected = ci_gate.PathSelection("pr", True, False, False, False, (), reason="matrix contract",
                                              gates=(*gates, "pkg") if with_pkg else gates)
@@ -372,7 +372,8 @@ class HostedResultTests(unittest.TestCase):
                 plan, outputs = ci_gate.hosted_plan(selected, "d" * 40, self.sha, pr_head=None, dependency_review=False)
             expected = {"fast-host": "fast-host", "checks-language-tools": "quick-firewall", "checks-parity": "prepared-collector",
                         "checks": checks_owner, "tests": "prepared-all", "compiler-1": "prepared-test-collector",
-                        "compiler-2": "prepared-test-collector"}
+                        "compiler-2": "prepared-test-collector", "lint-production-1": "prepared-production-lint",
+                        "lint-production-4": "prepared-production-lint"}
             self.assertEqual({name: row["workflow_job"] for name, row in plan["jobs"].items() if row["gate_ids"]}, expected)
             digest = hash_json(plan)
             needs = {name: {"result": "success" if name in {*expected.values(), "paths", "host-compiler"} else "skipped"}
@@ -389,13 +390,16 @@ class HostedResultTests(unittest.TestCase):
                 build = dict(self.report["build_identity"], compiler_sha256=self.archive if job["compiler_required"] else None)
                 if tool_hashes:
                     build["prepared_tools"] = tool_hashes
-                rows = [dict(self.row, name=name, fixture_ids=self.inventory.get(name, []))
-                        for name in ci_results.registered_commands() if name in job["gate_ids"]]
+                rows = [dict(self.row, name=name, command=command, fixture_ids=self.inventory.get(name, []))
+                        for name, command in ci_results.registered_commands().items() if name in job["gate_ids"]]
                 reports[group] = dict(self.report, job_id=group, workflow_job=owner, group=group, plan_digest=digest,
                                       gates=rows, build_identity=build)
                 self.record(reports[group], group=group)
             with self.subTest(checks_owner=checks_owner):
                 self.verify(plan=plan, needs=needs, digest=digest, attempt=2)
+            for producer in ({"result": "failure"}, {"result": "success", "outputs": {"sha256": ""}}):
+                with self.subTest(producer=producer), self.assertRaisesRegex(ValueError, "prepare-production-lint"):
+                    self.verify(plan=plan, needs={**needs, "prepare-production-lint": producer}, digest=digest)
             for owner in ci_results.PREPARED_JOB_FAMILIES:
                 status = "skipped" if owner in expected.values() else "success"
                 with self.subTest(owner=owner), self.assertRaisesRegex(ValueError, "GitHub result"):
@@ -404,6 +408,9 @@ class HostedResultTests(unittest.TestCase):
                 ("checks-parity", {"workflow_job": "prepared-all"}),
                 ("tests", {"gates": list(reversed(reports["tests"]["gates"]))}),
                 ("checks-parity", {"build_identity": {**reports["checks-parity"]["build_identity"], "prepared_tools": archives}}),
+                ("lint-production-1", {"build_identity": {**reports["lint-production-1"]["build_identity"], "prepared_tools": {}}}),
+                ("lint-production-4", {"build_identity": {**reports["lint-production-4"]["build_identity"],
+                                                          "prepared_tools": {"production-lint": archives["collector"]}}}),
             ):
                 self.record({**reports[group], **change}, group=group)
                 with self.subTest(group=group, field=next(iter(change))), self.assertRaises(ValueError):

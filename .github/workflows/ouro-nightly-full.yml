@@ -84,6 +84,7 @@ jobs:
       groups: ${{ steps.select.outputs.groups }}
       platforms: ${{ steps.select.outputs.platforms }}
       full: ${{ steps.select.outputs.full }}
+      prepared_production_lint: ${{ steps.select.outputs.prepared_production_lint }}
       docker: ${{ steps.select.outputs.docker }}
       suite_cache_digest: ${{ steps.suite-cache.outputs.digest }}
     steps:
@@ -140,6 +141,10 @@ jobs:
       sha256_Windows: ${{ steps.producer.outputs.sha256_Windows }}
       artifact_Linux: ${{ steps.producer.outputs.artifact_Linux }}
       artifact_Windows: ${{ steps.producer.outputs.artifact_Windows }}
+      production_lint_artifact_Linux: ${{ steps.lint-producer.outputs.artifact_Linux }}
+      production_lint_artifact_Windows: ${{ steps.lint-producer.outputs.artifact_Windows }}
+      production_lint_sha256_Linux: ${{ steps.lint-producer.outputs.sha256_Linux }}
+      production_lint_sha256_Windows: ${{ steps.lint-producer.outputs.sha256_Windows }}
     permissions:
       contents: read
     steps:
@@ -219,6 +224,7 @@ jobs:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Upload verified compiler
+        background: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: full-host-compiler-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -226,6 +232,25 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+
+      - name: Restore production lint tools
+        id: lint-tools-cache
+        if: ${{ needs.groups.outputs.prepared_production_lint == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache/lint/native-tools
+          key: ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}-${{ needs.groups.outputs.suite_cache_digest }}
+
+      - name: Export verified production lint tools
+        id: lint-bundle
+        if: ${{ needs.groups.outputs.prepared_production_lint == 'true' }}
+        background: true
+        env:
+          OURO_CACHE_DIR: _cache/lint
+          TESTED_SHA: ${{ needs.groups.outputs.tested_sha }}
+        run: >-
+          python scripts/ci_prepared_tools.py export --family production-lint
+          --archive _build/ci/prepared/production-lint.zip --tested-sha "$TESTED_SHA" --github-output "$GITHUB_OUTPUT"
 
       - name: Upload bootstrap reports
         if: always()
@@ -237,6 +262,38 @@ jobs:
             _build/bootstrap/**/*.log
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Wait for compiler upload and lint tool export
+        wait-all:
+
+      - name: Bind production lint outputs to this OS and attempt
+        id: lint-producer
+        if: ${{ steps.lint-bundle.outcome == 'success' }}
+        env:
+          LINT_ARTIFACT: ${{ steps.lint-bundle.outputs.artifact }}-${{ runner.os }}-${{ runner.arch }}
+          LINT_SHA256: ${{ steps.lint-bundle.outputs.sha256 }}
+        run: |
+          printf 'artifact_%s=%s\nsha256_%s=%s\n' "$RUNNER_OS" "$LINT_ARTIFACT" "$RUNNER_OS" "$LINT_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified production lint tools
+        if: ${{ steps.lint-producer.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.lint-producer.outputs[format('artifact_{0}', runner.os)] }}
+          path: _build/ci/prepared/production-lint.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save prepared production lint tools
+        if: >-
+          ${{ steps.lint-producer.outcome == 'success' && !inputs.source_sha &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+          steps.lint-tools-cache.outputs.cache-primary-key != '' && steps.lint-tools-cache.outputs.cache-matched-key == '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache/lint/native-tools
+          key: ${{ steps.lint-tools-cache.outputs.cache-primary-key }}
 
   manifest:
     name: Full coverage manifest
@@ -259,6 +316,7 @@ jobs:
         id: plan
         env:
           FULL_PRODUCER: ${{ toJSON(needs.host-compiler.outputs) }}
+          FULL_PREPARED_PRODUCTION_LINT: ${{ needs.groups.outputs.prepared_production_lint }}
         run: |
           python3 scripts/ci_full.py --manifest
           echo "artifact=full-manifest-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -301,6 +359,31 @@ jobs:
         with:
           name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
           path: _build/ci
+
+      - name: Require this platform's production lint packet
+        id: lint-packet
+        if: ${{ needs.groups.outputs.prepared_production_lint == 'true' && startsWith(matrix.group, 'lint-production-') }}
+        env:
+          HOST_ARTIFACT: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
+          LINT_ARTIFACT: ${{ needs.host-compiler.outputs[format('production_lint_artifact_{0}', runner.os)] }}
+          LINT_SHA256: ${{ needs.host-compiler.outputs[format('production_lint_sha256_{0}', runner.os)] }}
+        run: |
+          if ! [[ $LINT_SHA256 =~ ^[0-9a-f]{64}$ && $HOST_ARTIFACT =~ ^full-host-compiler-$RUNNER_OS-$GITHUB_RUN_ID-([1-9][0-9]*)$ ]]; then
+            echo '::error::Missing compiler attempt or production lint digest for this runner.' >&2
+            exit 1
+          fi
+          if [[ $LINT_ARTIFACT != "prepared-production-lint-$GITHUB_RUN_ID-${BASH_REMATCH[1]}-$RUNNER_OS-$RUNNER_ARCH" ]]; then
+            echo '::error::The production lint artifact must match this compiler producer attempt and platform.' >&2
+            exit 1
+          fi
+
+      - name: Download verified production lint tools
+        if: ${{ steps.lint-packet.outcome == 'success' }}
+        background: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.host-compiler.outputs[format('production_lint_artifact_{0}', runner.os)] }}
+          path: _build/ci/prepared
 
       - name: Set up validation Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -352,7 +435,7 @@ jobs:
           fi
           shellcheck --version
 
-      - name: Wait for compiler download
+      - name: Wait for build downloads
         wait-all:
 
       - name: Verify and install host compiler
@@ -365,41 +448,17 @@ jobs:
         if: ${{ inputs.independent_bootstrap }}
         run: python scripts/ouro_build.py build --verbosity quiet
 
-      - name: Restore production lint tools
-        id: lint-tools-cache
-        if: >-
-          ${{ needs.groups.outputs.full == 'true' && startsWith(matrix.group, 'lint-production-') &&
-          !inputs.disable_cache && !inputs.independent_bootstrap }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: _cache/lint/native-tools
-          key: ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}-${{ needs.groups.outputs.suite_cache_digest }}
-
-      - name: Prepare production lint tools
-        id: lint-tools
-        if: >-
-          ${{ steps.lint-tools-cache.outcome == 'success' &&
-          (steps.lint-tools-cache.outputs.cache-matched-key == '' || steps.lint-tools-cache.outputs.cache-hit == 'true') }}
+      - name: Verify and install production lint tools
+        id: lint-import
+        if: ${{ steps.lint-packet.outcome == 'success' }}
         env:
-          GROUP: ${{ matrix.group }}
-          OURO_CACHE_DIR: _cache/lint
-        run: |
-          lint_out="_build/lint_suite-production-${GROUP##*-}"
-          ulimit -s unlimited 2>/dev/null || true
-          python scripts/native_tool_build.py --compiler "$OURO_C_BUILD_DIR/ouro1" \
-            --tool tools/lint.ouro "$OURO_C_BUILD_DIR/ouro-lint" \
-            --tool tools/pkg/main.ouro "$lint_out/ouro-pkg"
-
-      - name: Save prepared production lint tools
-        if: >-
-          ${{ steps.lint-tools.outcome == 'success' && !inputs.source_sha &&
-          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
-          steps.lint-tools-cache.outputs.cache-primary-key != '' && steps.lint-tools-cache.outputs.cache-matched-key == '' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: _cache/lint/native-tools
-          key: ${{ steps.lint-tools-cache.outputs.cache-primary-key }}
+          LINT_SHA256: ${{ needs.host-compiler.outputs[format('production_lint_sha256_{0}', runner.os)] }}
+          GATE_NAMES: ${{ format('["{0}"]', matrix.group) }}
+          TESTED_SHA: ${{ needs.groups.outputs.tested_sha }}
+        run: >-
+          python scripts/ci_prepared_tools.py import --family production-lint
+          --archive _build/ci/prepared/production-lint.zip --sha256 "$LINT_SHA256"
+          --gates-json "$GATE_NAMES" --tested-sha "$TESTED_SHA"
 
       - name: Run profile
         if: ${{ needs.groups.outputs.task == 'validate' }}
@@ -410,7 +469,7 @@ jobs:
           FULL: ${{ needs.groups.outputs.full }}
           PLAN_DIGEST: ${{ needs.manifest.outputs.digest }}
           COMPILER_SHA256: ${{ needs.host-compiler.outputs[format('sha256_{0}', runner.os)] }}
-          OURO_CI_PREPARED_LINT: ${{ steps.lint-tools.outcome == 'success' && '1' || '0' }}
+          OURO_CI_PREPARED_LINT: ${{ steps.lint-import.outcome == 'success' && '1' || '0' }}
           OURO_CI_SUITE_CACHE_MISS: >-
             ${{ (steps.ouro-cache.outcome == 'success' && steps.ouro-cache.outputs.cache-matched-key == '') ||
             (inputs.disable_cache && !inputs.independent_bootstrap) }}

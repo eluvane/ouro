@@ -52,6 +52,8 @@ jobs:
       direct_required: ${{ steps.changes.outputs.direct_required }}
       direct_matrix: ${{ steps.changes.outputs.direct_matrix }}
       prepared_required: ${{ steps.changes.outputs.prepared_required }}
+      prepared_production_lint_required: ${{ steps.changes.outputs.prepared_production_lint_required }}
+      prepared_production_lint_matrix: ${{ steps.changes.outputs.prepared_production_lint_matrix }}
       prepared_collector_required: ${{ steps.changes.outputs.prepared_collector_required }}
       prepared_collector_matrix: ${{ steps.changes.outputs.prepared_collector_matrix }}
       prepared_repo_gate_required: ${{ steps.changes.outputs.prepared_repo_gate_required }}
@@ -78,6 +80,7 @@ jobs:
       prepare_collector: ${{ steps.changes.outputs.prepare_collector }}
       prepare_repo_gate: ${{ steps.changes.outputs.prepare_repo_gate }}
       prepare_smith: ${{ steps.changes.outputs.prepare_smith }}
+      prepare_production_lint: ${{ steps.changes.outputs.prepare_production_lint }}
       full: ${{ steps.changes.outputs.full }}
       changed_paths: ${{ steps.changes.outputs.changed_paths }}
       selection_key: ${{ steps.changes.outputs.selection_key }}
@@ -528,6 +531,38 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  prepare-production-lint:
+    name: Prepare production lint
+    cache-mode: none
+    needs: [ paths, host-compiler ]
+    if: ${{ needs.paths.outputs.prepare_production_lint == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact: ${{ steps.tools.outputs.artifact }}
+      sha256: ${{ steps.tools.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
+      - name: Prepare verified tools
+        id: tools
+        uses: ./.github/actions/prepare-tools
+        with:
+          family: production-lint
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+
   stage-fixpoint:
     name: Stage fixpoint and generated drift
     permissions:
@@ -622,6 +657,41 @@ jobs:
       - name: Prepared tool cache ${{ steps.compiler.outputs.lint-key }} ${{ steps.compiler.outputs.lint-sha256 }}
         if: ${{ steps.compiler.outputs.lint-key != '' && steps.compiler.outputs.lint-sha256 != '' }}
         run: 'true'
+
+  prepared-production-lint:
+    name: Prepared production lint (${{ matrix.group }})
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-production-lint ]
+    if: ${{ needs.paths.outputs.prepared_production_lint_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.paths.outputs.prepared_production_lint_matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-production-lint: ${{ toJSON(needs.prepare-production-lint.outputs) }}
 
   prepared-collector:
     name: Prepared collector (${{ matrix.group }})
@@ -1045,7 +1115,7 @@ jobs:
   native-kernel-regressions:
     name: Kernel
     cache-mode: none
-    needs: [ paths, fast-host, dependency-review, host-compiler, prepare-test, prepare-collector, prepare-repo-gate, prepare-smith, stage-fixpoint, quick-firewall, prepared-smith, prepared-nightly, prepared-collector, prepared-repo-gate, prepared-test-collector, prepared-collector-repo-gate, prepared-all, kernel-validation, docs, portable-kernel-smoke, windows-validation, editor, site ]
+    needs: [ paths, fast-host, dependency-review, host-compiler, prepare-test, prepare-collector, prepare-repo-gate, prepare-smith, prepare-production-lint, stage-fixpoint, quick-firewall, prepared-production-lint, prepared-smith, prepared-nightly, prepared-collector, prepared-repo-gate, prepared-test-collector, prepared-collector-repo-gate, prepared-all, kernel-validation, docs, portable-kernel-smoke, windows-validation, editor, site ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1098,8 +1168,10 @@ jobs:
              "prepare-collector":{"result":"${{ needs.prepare-collector.result }}"},
              "prepare-repo-gate":{"result":"${{ needs.prepare-repo-gate.result }}"},
              "prepare-smith":{"result":"${{ needs.prepare-smith.result }}"},
+             "prepare-production-lint":{"result":"${{ needs.prepare-production-lint.result }}"},
              "stage-fixpoint":{"result":"${{ needs.stage-fixpoint.result }}"},
              "quick-firewall":{"result":"${{ needs.quick-firewall.result }}"},
+             "prepared-production-lint":{"result":"${{ needs.prepared-production-lint.result }}"},
              "prepared-smith":{"result":"${{ needs.prepared-smith.result }}"},
              "prepared-nightly":{"result":"${{ needs.prepared-nightly.result }}"},
              "prepared-collector":{"result":"${{ needs.prepared-collector.result }}"},
