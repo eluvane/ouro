@@ -147,14 +147,27 @@ def job_inventory(pages, expected):
             group_id = job.get("runner_group_id")
             if group_id is not None and (type(group_id) is not int or group_id < 0):
                 raise ValueError(f"job {job_id}: runner_group_id must be a nonnegative integer")
+            wait_end = row["started_at"]
+            runner_id = job.get("runner_id")
+            # GitHub can repeat the creation timestamp as the start of an unassigned job.
+            if (row["status"] == "completed" and row["conclusion"] == "cancelled"
+                    and type(runner_id) is int and runner_id == 0 and group_id == 0
+                    and job.get("runner_name") == "" and steps == [] and wait_end in (None, created)):
+                wait_end = row["completed_at"]
+                row.update(started_at=None, elapsed_s=0.0)
             jobs[job_id] = {"id": job_id, **row, "created_at": created,
-                            "wait_s": seconds_between(created, row["started_at"]),
+                            "wait_s": seconds_between(created, wait_end),
                             "runner_labels": names(job["labels"], "job labels") if job.get("labels") is not None else None,
                             "runner_group_id": group_id or None,
                             "steps": [timed_row(step) for step in records(steps, "steps")] if steps is not None else None}
     if total is None or len(jobs) > total:
         raise ValueError("jobs pages do not match total_count")
     return jobs, total
+
+
+def cancelled_before_assignment(job):
+    return (job.get("conclusion") == "cancelled" and job.get("started_at") is None
+            and job.get("elapsed_s") == 0)
 
 
 def critical_path(jobs, needs, wall, notes):
@@ -182,7 +195,7 @@ def critical_path(jobs, needs, wall, notes):
     for job_id in order:
         parents = graph[job_id]
         job = jobs[job_id]
-        start = job["completed_at"] if job["conclusion"] == "skipped" else job["started_at"]
+        start = job["started_at"] or job["completed_at"]
         if any(jobs[parent]["completed_at"] > start for parent in parents):
             notes.append(f"Job {job_id} precedes completion of a declared dependency.")
             return None
@@ -213,7 +226,8 @@ def tested_commit_timestamp(run, tested_sha):
 def start_intervals(jobs, origin, inventory, commit_time=None):
     for job in jobs:
         job["time_to_start_s"] = seconds_between(origin, timestamp(job, "started_at"))
-    starts = [job["time_to_start_s"] for job in jobs if job["conclusion"] != "skipped"]
+    starts = [job["time_to_start_s"] for job in jobs
+              if job["conclusion"] != "skipped" and not cancelled_before_assignment(job)]
     first_start = min(starts) if inventory and starts and None not in starts else None
     kernel = [job for job in jobs if job["name"] == "Kernel"]
     required_check = None
@@ -778,18 +792,24 @@ def comparison_metrics(report, notes):
     measures = {}
     gate_owners = {}
     kernel = document(report.get("kernel") or {}, "Kernel timing")
+    jobs = records(report["jobs"], "jobs")
+    kernel_job_id = kernel.get("job_id")
+    kernel_wait = "Kernel creation to start"
+    if kernel_job_id is not None and any(job.get("id") == kernel_job_id and cancelled_before_assignment(job) for job in jobs):
+        kernel_wait = "Kernel creation to cancellation"
     for source, field, name, unit in (
         (kernel, "wall_s", "Time to Kernel completion", "s"), (kernel, "time_to_start_s", "Time to Kernel start", "s"),
         (kernel, "git_commit_to_completion_s", "Git commit timestamp to Kernel completion", "s"),
-        (kernel, "wait_s", "Kernel creation to start", "s"), (kernel, "execution_s", "Kernel execution", "s"),
+        (kernel, "wait_s", kernel_wait, "s"), (kernel, "execution_s", "Kernel execution", "s"),
         (report, "wall_s", "Time to last job completion", "s"), (report, "admission_s", "Time to first job creation", "s"),
         (report, "time_to_first_start_s", "Time to first job start", "s"),
         (report, "runner_minutes", "Total runner execution", "min"),
     ):
         measures["workflow", "", name, unit] = duration(source, field)
-    for job in unique_timings(records(report["jobs"], "jobs"), "jobs", notes):
+    for job in unique_timings(jobs, "jobs", notes):
         name = job["name"]
-        for field, interval in (("time_to_start_s", "Time to start"), ("wait_s", "Creation to start"), ("elapsed_s", "Execution")):
+        wait_label = "Creation to cancellation" if cancelled_before_assignment(job) else "Creation to start"
+        for field, interval in (("time_to_start_s", "Time to start"), ("wait_s", wait_label), ("elapsed_s", "Execution")):
             measures["job", name, interval, "s"] = duration(job, field)
         steps = records(job["steps"], "job steps") if job.get("steps") is not None else []
         for step in unique_timings(steps, f"{name} steps", notes):

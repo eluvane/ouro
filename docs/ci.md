@@ -1622,8 +1622,10 @@ python3 scripts/ci_timing_report.py --quality-log _build/ci/pr-lint-contracts/li
 
 The Actions report separates wall time, time before job creation, per-job
 wait and total runner minutes. Concurrent jobs contribute separately to
-runner minutes. Add `--needs "$NEEDS_JSON"` to identify the observed critical
-path. The file identifies the same run ID, attempt and head SHA and maps
+runner minutes. When GitHub records a cancellation before runner assignment,
+the job contributes its wait through cancellation and zero execution time.
+Add `--needs "$NEEDS_JSON"` to identify the observed critical path. The file
+identifies the same run ID, attempt and head SHA and maps
 each GitHub job ID to its prerequisite IDs. Missing timestamps, missing jobs
 or an incomplete dependency graph leave the affected measures unavailable.
 Use two completed attempts from the same repository, workflow, event, change

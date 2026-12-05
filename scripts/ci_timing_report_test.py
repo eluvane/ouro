@@ -164,6 +164,53 @@ class TimingReportTest(unittest.TestCase):
         self.assertIsNone(incomplete["conclusion"])
         self.assertIsNone(incomplete["jobs"][0]["wait_s"])
 
+    def test_cancelled_before_assignment_counts_wait_until_completion(self):
+        stopped = {**self.rows[1], "conclusion": "cancelled", "completed_at": at(43),
+                   "runner_id": 0, "runner_name": "", "runner_group_id": 0, "steps": []}
+        needs = {**self.identity, "needs": {"10": [], "11": [10]}}
+        for name, started in (("Portable (macos-latest)", at(4)), ("Kernel", None)):
+            with self.subTest(name=name, started=started):
+                row = {**stopped, "name": name, "started_at": started}
+                result = timing.github_timing(self.run, {"total_count": 2, "jobs": [self.rows[0], row]}, needs)
+                job = result["jobs"][1]
+                self.assertEqual((job["conclusion"], job["elapsed_s"], job["wait_s"]), ("cancelled", 0, 39))
+                self.assertIsNone(job["started_at"])
+                self.assertIsNone(job["time_to_start_s"])
+                self.assertEqual((result["wall_s"], result["time_to_first_start_s"], result["runner_minutes"]),
+                                 (43, 6, round(4 / 60, 6)))
+                self.assertEqual(result["job_conclusions"], {"cancelled": 1, "success": 1})
+                self.assertEqual(result["critical_path"],
+                                 {"job_ids": [10, 11], "job_execution_s": 4, "outside_job_execution_s": 39})
+                measures, _ = timing.comparison_metrics(result, [])
+                self.assertEqual(measures["job", name, "Creation to cancellation", "s"], 39)
+                if name == "Kernel":
+                    self.assertEqual(measures["workflow", "", "Kernel creation to cancellation", "s"], 39)
+
+        stopped["started_at"] = stopped["created_at"]
+        result = timing.github_timing(self.run, {"total_count": 1, "jobs": [stopped]})
+        self.assertEqual((result["wall_s"], result["runner_minutes"]), (43, 0))
+        self.assertIsNone(result["time_to_first_start_s"])
+
+    def test_cancelled_jobs_with_work_or_incomplete_runner_metadata_keep_reported_times(self):
+        stopped = {**self.rows[1], "conclusion": "cancelled", "started_at": at(4), "completed_at": at(43),
+                   "runner_id": 0, "runner_name": "", "runner_group_id": 0, "steps": []}
+        for changes in ({"runner_id": 23, "runner_name": "runner", "runner_group_id": 1},
+                        {"steps": self.rows[0]["steps"]}, {"runner_id": None}, {"steps": None}):
+            with self.subTest(changes=changes):
+                result = timing.github_timing(self.run, {"total_count": 1, "jobs": [{**stopped, **changes}]})
+                job = result["jobs"][0]
+                self.assertEqual((job["conclusion"], job["wait_s"], job["elapsed_s"]), ("cancelled", 0, 39))
+                self.assertEqual((result["time_to_first_start_s"], result["runner_minutes"]), (4, 0.65))
+
+        del stopped["runner_id"], stopped["started_at"]
+        result = timing.github_timing(self.run, {"total_count": 1, "jobs": [stopped]})
+        job = result["jobs"][0]
+        self.assertIsNone(job["wait_s"])
+        self.assertIsNone(job["elapsed_s"])
+        self.assertIsNone(result["time_to_first_start_s"])
+        self.assertIsNone(result["runner_minutes"])
+        self.assertEqual(result["wall_s"], 43)
+
     def test_gate_summary_preserves_inclusive_times_and_missing_results(self):
         summary = {"elapsed_s": 12, "pass": False, "preparation": [{"name": "tool", "status": "pass", "elapsed_s": 8}],
                    "run_id": "9", "scheduler": {"peak_jobs": 2}, "build_identity": {"compiler_sha256": "a" * 64},
