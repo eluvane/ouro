@@ -4440,6 +4440,8 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
                   SUITE_CACHE_MISS_ENV: ""}
     cold = {SUITE_CACHE_MISS_ENV: "true"}
     cold_push = {**cold, "GITHUB_EVENT_NAME": "push"}
+    cold_merge = {**cold, "GITHUB_EVENT_NAME": "merge_group"}
+    cold_dispatch = {**cold, "GITHUB_EVENT_NAME": "workflow_dispatch"}
     cold_full = {**cold, "GITHUB_EVENT_NAME": "schedule"}
 
     def observe(gate, *, out, workspace, allocation):
@@ -4471,6 +4473,12 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (16, "pr", True, 4, 16384, cold_push, serial, False),
             (1, "pr", True, 4, 16384, {**cold_push, "RUNNER_OS": "Windows"}, serial, False),
             (1, "pr", True, 4, 16384, {**cold_push, SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
+            (1, "pr", True, 4, 16384, cold_merge, c_four, False),
+            (1, "pr", False, 4, 16384, cold_merge, serial, False),
+            (1, "pr", True, 4, 3584, cold_dispatch, c_two, False),
+            (1, "pr", True, 4, 16384, cold_dispatch, c_four, False),
+            (16, "pr", True, 4, 16384, cold_dispatch, serial, False),
+            (1, "pr", False, 4, 16384, cold_dispatch, serial, False),
             (1, "pr", True, 4, 16384, {**cold, "RUNNER_OS": "macOS"}, serial, False),
             (1, "nightly", False, 4, 16384, cold_full, prewarm_four, True),
             (1, "nightly", False, 4, 16384, {**cold_full, SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
@@ -4494,6 +4502,23 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
                     or any(env[name] != "1" for name in ("OURO_JOBS", "OURO_FRONTEND_JOBS", "RAYON_NUM_THREADS"))):
                 failures.append(f"incorrect C allocation for compiler shard {index} at {profile=}, {routed=}, "
                                 f"{jobs=}, {memory=}, {extra_env=}")
+
+        row = {"name": "compiler-checking-1", "status": "pass", "blocking": True, "returncode": 0}
+        with (patch(__name__ + ".schedule_gates", return_value=({row["name"]: row}, {})) as schedule,
+              patch.object(ci_results, "report_identity", return_value={}), contextlib.redirect_stdout(io.StringIO())):
+            for event, full in (("merge_group", False), ("merge_group", True), ("workflow_dispatch", True)):
+                with patch.dict(os.environ, {**matrix_env, "GITHUB_EVENT_NAME": event}):
+                    for planned in (False, True):
+                        if planned:
+                            key = hosted_selection_key(hosted_pr_selection([], full=full))
+                        else:
+                            key = selection_key(selection_from_json("[]", full=full))
+                        schedule.reset_mock()
+                        status = main(["--profile", "pr", "--group", "compiler-1", "--changed-paths-json", "[]",
+                                       "--selection-key", key, "--out", str(out), "--jobs", "auto",
+                                       *(["--hosted-plan"] if planned else []), *(["--full"] if full else [])])
+                        if status != 0 or schedule.call_count != 1 or schedule.call_args.kwargs["routed_pr"] is not planned:
+                            failures.append(f"incorrect hosted compiler route at {event=}, {full=}, {planned=}")
 
     with (scheduler_host(4), patch.object(native_tool_build, "configure_native_stack"),
           patch.object(native_tool_build, "build_tool", return_value={}) as builder,
@@ -5483,7 +5508,7 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
     memory_mib = available_memory_mib()
     event = os.environ.get("GITHUB_EVENT_NAME")
     runner_os = os.environ.get("RUNNER_OS")
-    routed_compiler = (routed_pr and profile == "pr" and event in {"pull_request", "push"}
+    routed_compiler = (routed_pr and profile == "pr" and event in {"pull_request", "push", "merge_group", "workflow_dispatch"}
                        and runner_os == "Linux")
     full_compiler = (profile in {"nightly", "manual", "kernel"}
                      and event in {"push", "schedule", "workflow_call", "workflow_dispatch"}
@@ -5496,7 +5521,8 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
         candidate = "compiler-checking-" + group.removeprefix("compiler-")
         if candidate in shard_names:
             parallel_c_gate = candidate
-            if runner_os == "Linux" and os.environ.get(SUITE_CACHE_MISS_ENV) == "true":
+            if (runner_os == "Linux" and (full_compiler or event in {"pull_request", "push"})
+                    and os.environ.get(SUITE_CACHE_MISS_ENV) == "true"):
                 prewarm_reserve = SHARD_MEMORY_MIB * prewarm_worker_count(bounded_jobs(jobs), memory_mib)
     lint_splits = lint_users if not hosted else set()
     if (hosted and profile in {"nightly", "manual"} and group and group.startswith("lint-production-")
@@ -5868,10 +5894,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"CI_GATE_SKIP {skip['name']} reason={skip['reason']}")
     try:
         jobs = bounded_jobs(args.jobs) if args.jobs is not None else configured_jobs()
-        routed_push = args.hosted_plan and os.environ.get("GITHUB_EVENT_NAME") == "push"
+        event = os.environ.get("GITHUB_EVENT_NAME")
+        routed_pr = ((args.hosted_plan and event in {"push", "merge_group", "workflow_dispatch"})
+                     or (args.changed_paths_json is not None and not args.full and event in {"pull_request", "push"}))
         completed, scheduler = schedule_gates(selected, out=out, profile=args.profile, group=args.group,
-                                              jobs=jobs, fail_fast=args.fail_fast,
-                                              routed_pr=args.changed_paths_json is not None and (not args.full or routed_push))
+                                              jobs=jobs, fail_fast=args.fail_fast, routed_pr=routed_pr)
     except (OSError, ValueError) as exc:
         print(f"CI_GATE: FAIL scheduling {args.profile}/{args.group or 'all'}: {exc}", file=sys.stderr)
         return 1
