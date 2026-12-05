@@ -825,6 +825,83 @@ class CompilerShardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "prepared test runner inputs differ"):
                 compiler_shards.verify_prepared_runner(runner, runner, compiler)
 
+    def test_windows_prewarm_checks_the_logical_runner_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            out = root / "_build/compiler_check_suite_5"
+            out.mkdir(parents=True)
+            runner = out / "ouro-test-suite.exe"
+            runner.touch()
+            wrapper = root / "scripts/build_tool.sh"
+            wrapper.parent.mkdir()
+            wrapper.touch()
+            env = {"OURO_C_BUILD_DIR": "_build/c", "OURO_TEST_BUILD": str(wrapper), JOBS_ENV: "2", MEMORY_ENV: "6144",
+                   SHARD_PREWARM_ENV: "1", SUITE_CACHE_MISS_ENV: "true", ci_results.PLAN_ENV: "a" * 64,
+                   "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "schedule", "GITHUB_JOB": "validation", "RUNNER_OS": "Windows"}
+            config = Mock()
+            config.get_bool.return_value = True
+            config.path.return_value = root / "_cache/ouro"
+            failed = SimpleNamespace(status="ok", returncode=1, stdout=b"", stderr=b"stale")
+            windows = SimpleNamespace(cpu_affinity_masks=lambda: (1, 2))
+            with (patch.dict(os.environ, env, clear=True), patch.object(compiler_shards, "ROOT", root),
+                  patch.object(sys, "platform", "win32"), patch.dict(sys.modules, {"ourosmith.windows_job": windows}),
+                  patch.object(compiler_shards, "available_memory_mib", return_value=6144),
+                  patch.object(compiler_shards, "bounded_jobs", return_value=2),
+                  patch("ouro_build.load_config", return_value=config), patch("ouro_build.cache_build_access"),
+                  patch("ouro_build.trim_cache"), patch("ourosmith.limits.run_limited_bytes", return_value=failed) as verify,
+                  patch.object(compiler_shards, "execute_hosted_shard", return_value=17) as canonical):
+                self.assertEqual(compiler_shards.run_hosted_shard(runner, out, "5/16"), 17)
+            self.assertEqual(verify.call_args.args[0],
+                             [sys.executable, "scripts/native_tool_build.py", "tools/test/main.ouro",
+                              str(out / "ouro-test-suite"), "--compiler", str(root / "_build/c/ouro1"), "--check"])
+            self.assertEqual(canonical.call_args.args[0][0], str(runner))
+            self.assertIsNone(canonical.call_args.args[4])
+
+    @unittest.skipUnless(os.name == "nt", "Windows log reader cleanup")
+    def test_windows_job_closes_before_joining_a_partially_started_log_pool(self):
+        from ourosmith.limits import run_limited_bytes
+
+        job = Mock(name="fixture")
+        job.name = "fixture"
+        proc = Mock(stdout=io.BytesIO(), stderr=io.BytesIO())
+        proc.poll.side_effect = (None, 1)
+        reader_pool = Mock()
+        reader_pool.submit.side_effect = (Mock(), RuntimeError("no second log reader"))
+
+        @contextlib.contextmanager
+        def pool(*, max_workers):
+            self.assertEqual(max_workers, 2)
+            try:
+                yield reader_pool
+            finally:
+                job.close.assert_called_once()
+                proc.kill.assert_called_once()
+                proc.wait.assert_called_once_with(timeout=10)
+
+        with (patch("ourosmith.windows_job.Job", return_value=job), patch.object(subprocess, "Popen", return_value=proc),
+              patch("ourosmith.limits.ThreadPoolExecutor", side_effect=pool)):
+            result = run_limited_bytes([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=1,
+                                       output_files=(io.BytesIO(), io.BytesIO()))
+        self.assertEqual(result.status, "spawn-error")
+        self.assertIn(b"no second log reader", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows fixture Job Object")
+    def test_windows_prewarm_caps_both_binary_logs_and_keeps_the_exit_code(self):
+        from ourosmith.limits import run_limited_bytes
+        from ourosmith.windows_job import cpu_affinity_masks
+
+        mask = cpu_affinity_masks()[0]
+        output = b"\x00\xff\r\n0123456789"
+        error = b"\xff\x00\r\nabcdefghij"
+        source = f"import sys\nsys.stdout.buffer.write({output!r})\nsys.stderr.buffer.write({error!r})\nsys.exit(125)"
+        for limit, status in ((8, "output-limit"), (32, "ok")):
+            stdout, stderr = io.BytesIO(), io.BytesIO()
+            with self.subTest(limit=limit), patch("ourosmith.limits.LOG_STREAM_LIMIT", limit):
+                result = run_limited_bytes([sys.executable, "-I", "-B", "-S", "-c", source], timeout_s=10,
+                                           memory_mb=256, windows_cpu_mask=mask, output_files=(stdout, stderr))
+                self.assertEqual((result.status, result.returncode), (status, 125))
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), (output[:limit], error[:limit]))
+
     @scheduler_host(4)
     def test_hosted_prewarm_reuses_build_protocol_and_keeps_the_native_verdict(self):
         def exercise(fault, expected_warmed, *, event="pull_request", cache_miss="true", jobs=2,

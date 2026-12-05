@@ -10,6 +10,7 @@ from itertools import pairwise
 import json
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import re
 import shutil
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISREG
@@ -29,6 +30,8 @@ from repo_support import finite_number, hash_json, write_json_atomic
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
+    from ourosmith.limits import RunBytesResult
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER_SHARDS = 16
 SHARD_MEMORY_MIB = 3072
@@ -37,6 +40,7 @@ SHARD_PREWARM_ENV = "OURO_CI_COMPILER_SHARD_PREWARM"
 SUITE_CACHE_MISS_ENV = "OURO_CI_SUITE_CACHE_MISS"
 # Match the compiler fixture timeout in tools/test/process_model.ouro.
 SHARD_PREWARM_TIMEOUT_S = 1800
+WINDOWS_PREWARM_TIMEOUT_S = 1200
 SHARD_REPORT_KIND = "ouro.compiler-shards.v1"
 FIXTURE_REPORT_KIND = "ouro.compiler-shard-result.v1"
 PROFILE_KIND = "ouro.compiler-shard-profile.v1"
@@ -773,51 +777,126 @@ def prewarm_worker_count(jobs: int, memory_mib: int) -> int:
     return min(jobs, memory_mib // SHARD_MEMORY_MIB)
 
 
+def windows_full_prewarm(env: Mapping[str, str]) -> bool:
+    from ci_results import PLAN_ENV, SHA256
+
+    return (env.get("RUNNER_OS") == "Windows" and env.get("GITHUB_JOB") == "validation"
+            and SHA256.fullmatch(env.get(PLAN_ENV, "")) is not None)
+
+
+def prewarm_build_wrapper(env: Mapping[str, str], *, windows: bool) -> str | None:
+    wrapper = env.get("OURO_TEST_BUILD", "")
+    expected = ROOT / "scripts/build_tool.sh"
+    if not windows:
+        return wrapper if wrapper == expected.as_posix() else None
+    try:
+        return expected.as_posix() if Path(wrapper).resolve(strict=True) == expected else None
+    except (OSError, ValueError):
+        return None
+
+
+def _windows_prewarm_command(argv: list[str], env: dict[str, str], output: Path, error: Path, *,
+                             cpu_mask: int, deadline: float, timeout_s: float) -> RunBytesResult:
+    from ourosmith.limits import LOG_STREAM_LIMIT, run_limited_bytes
+
+    with output.open("w+b") as stdout, error.open("w+b") as stderr:
+        remaining = min(timeout_s, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("Windows fixture prewarm deadline expired")
+        result = run_limited_bytes(argv, cwd=ROOT, env=env, timeout_s=remaining, memory_mb=SHARD_MEMORY_MIB,
+                                   windows_cpu_mask=cpu_mask, output_files=(stdout, stderr))
+        stdout.write(result.stdout[:max(0, LOG_STREAM_LIMIT - stdout.tell())])
+        stderr.write(result.stderr[:max(0, LOG_STREAM_LIMIT - stderr.tell())])
+    return result
+
+
 def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, str], logs: Path,
-                      workers: int, prewarm_rss: dict[str, int]) -> dict[str, int] | None:
+                      workers: int, prewarm_rss: dict[str, int], *, deadline: float | None = None) -> dict[str, int] | None:
     from ci_gate import compiler_fixture_rows, compiler_shard_entries
     from native_tool_build import COMPILER_SHARD_C_WORKERS_ENV
     from ourosmith.limits import run_limited_bytes
 
+    masks: tuple[int, ...] = ()
+    if deadline is not None:
+        from ourosmith.windows_job import cpu_affinity_masks
+
+        masks = cpu_affinity_masks()[:workers]
+        if len(masks) < 2:
+            raise ValueError("fewer than two CPUs available for fixture prewarm")
+        workers = len(masks)
     compiler = ROOT / env["OURO_C_BUILD_DIR"] / "ouro1"
     if env.get("OURO_CI_PREPARED_TEST") != "1":
-        verify = [sys.executable, "scripts/native_tool_build.py", "tools/test/main.ouro", command[0],
+        verify = [sys.executable, "scripts/native_tool_build.py", "tools/test/main.ouro", str(out / "ouro-test-suite"),
                   "--compiler", str(compiler), "--check"]
-        with (logs / "runner-check.log").open("wb") as log:
-            verified = subprocess.run(verify, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=60)
-        if verified.returncode:
-            raise ValueError("runner cache evidence differs")
+        output = logs / "runner-check.log"
+        if deadline is None:
+            with output.open("wb") as log:
+                verified = subprocess.run(verify, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=60)
+            if verified.returncode:
+                raise ValueError("runner cache evidence differs")
+        else:
+            checked = _windows_prewarm_command(verify, env, output, logs / "runner-check.stderr",
+                                               cpu_mask=masks[0], deadline=deadline, timeout_s=60)
+            if checked.status != "ok" or checked.returncode != 0:
+                raise ValueError(f"runner cache evidence differs ({checked.status}, rc={checked.returncode})")
 
     names = {path: name for name, path in compiler_fixture_rows(ROOT)}
     entries = compiler_shard_entries(list(names), index)
-    listed = subprocess.run([*command, "--list"], cwd=ROOT, env=env, capture_output=True, timeout=30)
-    if listed.returncode or listed.stderr or listed.stdout.decode("utf-8").splitlines() != entries:
+    inventory = [*command, "--list"]
+    if deadline is None:
+        listed = subprocess.run(inventory, cwd=ROOT, env=env, capture_output=True, timeout=30)
+        valid = listed.returncode == 0 and not listed.stderr and listed.stdout.decode("utf-8").splitlines() == entries
+    else:
+        stdout, stderr = logs / "inventory.stdout", logs / "inventory.stderr"
+        listing = _windows_prewarm_command(inventory, env, stdout, stderr,
+                                           cpu_mask=masks[0], deadline=deadline, timeout_s=30)
+        valid = (listing.status == "ok" and listing.returncode == 0 and stderr.stat().st_size == 0
+                 and stdout.read_text(encoding="utf-8").splitlines() == entries)
+    if not valid:
         raise ValueError("runner fixture inventory differs")
 
     by_name = {names[path]: path for path in entries}
+    workers = min(workers, len(by_name))
+    job_results: dict[str, dict] = {}
+    cpus: SimpleQueue[int] = SimpleQueue()
+    for mask in masks[:workers]:
+        cpus.put(mask)
 
     def build_fixture(task: Task, allocation: Allocation) -> tuple[bool, int, int]:
         worker_env = {**env, **allocation.environment(env)}
         worker_env.pop(COMPILER_SHARD_C_WORKERS_ENV, None)
         name = task.name
         samples = []
+        argv = ["sh", env["OURO_TEST_BUILD"], by_name[name], str(out / f"{name}.exe")]
+        output, error = logs / f"{name}.stdout", logs / f"{name}.stderr"
         started = time.perf_counter_ns()
-        result = run_limited_bytes(["sh", env["OURO_TEST_BUILD"], by_name[name], str(out / f"{name}.exe")],
-                                   cwd=ROOT, env=worker_env, timeout_s=SHARD_PREWARM_TIMEOUT_S,
-                                   memory_mb=allocation.memory_mib, observe_process=lambda pid: _sample_tree(pid, samples))
-        elapsed = time.perf_counter_ns() - started
-        (logs / f"{name}.stdout").write_bytes(result.stdout)
-        (logs / f"{name}.stderr").write_bytes(result.stderr)
+        if deadline is None:
+            result = run_limited_bytes(argv, cwd=ROOT, env=worker_env, timeout_s=SHARD_PREWARM_TIMEOUT_S,
+                                       memory_mb=allocation.memory_mib, observe_process=lambda pid: _sample_tree(pid, samples))
+            elapsed = time.perf_counter_ns() - started
+            output.write_bytes(result.stdout)
+            error.write_bytes(result.stderr)
+        else:
+            mask = cpus.get_nowait()
+            try:
+                result = _windows_prewarm_command(argv, worker_env, output, error, cpu_mask=mask,
+                                                  deadline=deadline, timeout_s=SHARD_PREWARM_TIMEOUT_S)
+            finally:
+                cpus.put(mask)
+            elapsed = time.perf_counter_ns() - started
+            status = "nonzero" if result.status == "ok" and result.returncode != 0 else result.status
+            job_results[name] = {"status": status, "returncode": result.returncode, "cpu_mask": mask,
+                                 "peak_job_commit_mib": result.peak_rss_mb}
         return result.status != "ok" or result.returncode != 0, elapsed, max((sample[2] for sample in samples), default=0)
 
     tasks = [Task(name, max_jobs=1, memory_mib=SHARD_MEMORY_MIB) for name in prewarm_fixture_order(list(by_name))]
-    workers = min(workers, len(tasks))
     results, stats = run_tasks(tasks, jobs=workers, memory_mib=workers * SHARD_MEMORY_MIB, run=build_fixture,
                                stop=lambda result: result[0])
     write_json_atomic(logs / "prewarm.json", {
         "schedule": stats, "failed": [name for name in by_name if name in results and results[name][0]],
         "not_run": [name for name in by_name if name not in results],
         "fixture_prepare_ns": {by_name[name]: elapsed for name, (_, elapsed, _) in results.items()},
+        **({"windows_jobs": job_results} if deadline is not None else {}),
     })
     if len(results) != len(tasks) or any(failed for failed, _, _ in results.values()):
         return None
@@ -1074,16 +1153,24 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
         return status if status >= 0 else 128 - status
     (out / "shard.json").unlink(missing_ok=True)
 
-    if (not warm or not cache_miss or index == COMPILER_SHARDS or sys.platform != "linux"
+    windows = sys.platform == "win32" and windows_full_prewarm(env)
+    logical_runner = out / "ouro-test-suite"
+    expected_runner = logical_runner.with_suffix(".exe") if windows else logical_runner
+    if (not warm or not cache_miss or index == COMPILER_SHARDS
+            or (sys.platform != "linux" and not windows)
             or env.get("GITHUB_ACTIONS") != "true"
             or event not in {"pull_request", "push", "schedule", "workflow_call", "workflow_dispatch"}
             or JOBS_ENV not in env or MEMORY_ENV not in env
-            or out != ROOT / "_build" / f"compiler_check_suite_{index}" or runner != out / "ouro-test-suite"
-            or env.get("OURO_TEST_BUILD") != (ROOT / "scripts/build_tool.sh").as_posix()
+            or out != ROOT / "_build" / f"compiler_check_suite_{index}" or runner != expected_runner
+            or (windows and env.get("OURO_CI_PREPARED_TEST") == "1")
             or env.get("OURO_BUILD_TOOL_MODE", "native") != "native"
             or not env.get("OURO_C_BUILD_DIR")):
         return execute_hosted_shard(command, out, index, env, {}, 0)
+    wrapper = prewarm_build_wrapper(env, windows=windows)
+    if wrapper is None:
+        return execute_hosted_shard(command, out, index, env, {}, 0)
 
+    deadline = time.monotonic() + WINDOWS_PREWARM_TIMEOUT_S if windows else None
     try:
         memory = available_memory_mib()
         jobs = bounded_jobs(positive_integer(env[JOBS_ENV], JOBS_ENV))
@@ -1103,11 +1190,12 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
     try:
         if env.get("OURO_CI_PREPARED_TEST") == "1":
             compiler = ROOT / env["OURO_C_BUILD_DIR"] / "ouro1"
-            verify_prepared_runner(out / "ouro-test-suite", runner, compiler)
+            verify_prepared_runner(logical_runner, runner, compiler)
         try:
             # The verified runner primes shared runtime objects. Hold the lease to prevent eviction.
             with cache_build_access(cfg):
-                prepared = _prewarm_fixtures(command, out, index, env, logs, workers, prewarm_rss)
+                prepared = _prewarm_fixtures(command, out, index, {**env, "OURO_TEST_BUILD": wrapper},
+                                             logs, workers, prewarm_rss, deadline=deadline)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             prepared = None
             with suppress(OSError):

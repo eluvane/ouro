@@ -474,11 +474,14 @@ Linux compiler shards size C object builds to the available CPU and memory on
 both targeted and complete PR plans. Push, merge queue and manual CI runs
 also use that sizing after verifying the hosted plan. Regular Full compiler
 shards use it on Linux and Windows. A C build reserves 2560 MiB plus 512 MiB
-per worker. Two workers need at least 3584 MiB. On a confirmed cold Linux PR,
-push or Full run, independent
-fixtures can prepare their binaries in parallel with one CPU and 3072 MiB each.
-An exact or fallback suite-cache hit skips that preparation. The native
-runner still checks, builds and runs every fixture in order. The dedicated
+per worker. Two workers need at least 3584 MiB. On a confirmed cold Linux PR
+or push, or a cold Linux or Windows Full validation, independent fixtures can
+prepare their binaries in parallel with one CPU and 3072 MiB each. On Windows
+each builder and its descendants share a Job Object pinned to a separate CPU
+with a 3072 MiB commit limit. Preparation has one 20-minute deadline across
+all workers and retains up to 16 MiB per output stream. The native runner
+checks, builds and runs every fixture in order, including after a preparation
+failure. An exact or fallback suite-cache hit skips preparation. The dedicated
 `source_spans` shard uses one slot.
 
 OuroSmith compiler evidence requires all sixteen compiler gate commands and their

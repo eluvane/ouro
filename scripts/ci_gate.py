@@ -34,7 +34,7 @@ from ci_plan import (
 from ci_sample_paths import WORKFLOW_STDLIB_GOLDEN, sample_listing_contract_failures, sample_routes
 from compiler_shards import (
     COMPILER_SHARDS, SHARD_MEMORY_MIB, SHARD_PREWARM_ENV, SHARD_PREWARM_MEMORY_MIB, SUITE_CACHE_MISS_ENV,
-    prewarm_worker_count,
+    prewarm_worker_count, windows_full_prewarm,
 )
 from local_scheduler import Allocation, CheckoutSnapshot, Task, available_memory_mib, bounded_jobs, configured_jobs, job_request, run_tasks
 from native_tool_build import (
@@ -4472,6 +4472,7 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
     cold_merge = {**cold, "GITHUB_EVENT_NAME": "merge_group"}
     cold_dispatch = {**cold, "GITHUB_EVENT_NAME": "workflow_dispatch"}
     cold_full = {**cold, "GITHUB_EVENT_NAME": "schedule"}
+    cold_windows_full = {**cold_full, "RUNNER_OS": "Windows", "GITHUB_JOB": "validation", ci_results.PLAN_ENV: "a" * 64}
 
     def observe(gate, *, out, workspace, allocation):
         return {"name": gate.name, "status": "pass", "blocking": True, "command": gate.cmd,
@@ -4514,6 +4515,12 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (1, "nightly", False, 4, 16384, cold_full, prewarm_four, True),
             (1, "nightly", False, 4, 16384, {**cold_full, SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
             (1, "nightly", False, 4, 16384, {**cold_full, "RUNNER_OS": "Windows"}, c_four, False),
+            (5, "nightly", False, 4, 12435, cold_windows_full, prewarm_four, True),
+            (5, "nightly", False, 4, 6143, cold_windows_full, c_four, False),
+            (5, "nightly", False, 4, 12435, {**cold_windows_full, SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
+            (5, "nightly", False, 4, 12435, {**cold_windows_full, ci_results.PLAN_ENV: "stale"}, c_four, False),
+            (5, "nightly", False, 4, 12435, {**cold_windows_full, "GITHUB_JOB": "checks"}, c_four, False),
+            (16, "nightly", False, 4, 12435, cold_windows_full, serial, False),
             (16, "nightly", False, 4, 16384, cold_full, serial, False),
             (1, "manual", False, 4, 16384, {**cold_full, "GITHUB_EVENT_NAME": "workflow_dispatch"}, prewarm_four, True),
             (1, "kernel", False, 4, 16384, {**cold_full, "GITHUB_ACTIONS": "false"}, serial, False),
@@ -5585,7 +5592,8 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
         candidate = "compiler-checking-" + group.removeprefix("compiler-")
         if candidate in shard_names:
             parallel_c_gate = candidate
-            if (runner_os == "Linux" and (full_compiler or event in {"pull_request", "push"})
+            linux_prewarm = runner_os == "Linux" and (full_compiler or event in {"pull_request", "push"})
+            if ((linux_prewarm or (full_compiler and windows_full_prewarm(os.environ)))
                     and os.environ.get(SUITE_CACHE_MISS_ENV) == "true"):
                 prewarm_reserve = SHARD_MEMORY_MIB * prewarm_worker_count(bounded_jobs(jobs), memory_mib)
     lint_splits = lint_users if not hosted else set()

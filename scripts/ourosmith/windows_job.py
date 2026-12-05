@@ -41,8 +41,19 @@ close_handle = api("CloseHandle", W.BOOL, [W.HANDLE])
 set_information = api("SetInformationJobObject", W.BOOL, [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD])
 
 
+def cpu_affinity_masks() -> tuple[int, ...]:
+    process, system = ctypes.c_size_t(), ctypes.c_size_t()
+    current = api("GetCurrentProcess", W.HANDLE, [])()
+    get_affinity = api("GetProcessAffinityMask", W.BOOL,
+                       [W.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)])
+    checked(get_affinity(current, ctypes.byref(process), ctypes.byref(system)))
+    return tuple(1 << bit for bit in range(process.value.bit_length()) if process.value & (1 << bit))
+
+
 class Job:
-    def __init__(self, memory_mb: int):
+    def __init__(self, memory_mb: int, *, cpu_mask: int | None = None):
+        if cpu_mask is not None and (cpu_mask <= 0 or cpu_mask.bit_count() != 1):
+            raise ValueError("a constrained job requires a single CPU affinity bit")
         self.name = "Local\\OuroSmith-" + uuid.uuid4().hex
         self.handle = checked(api("CreateJobObjectW", W.HANDLE, [ctypes.c_void_p, W.LPCWSTR])(None, self.name))
         self.port = None
@@ -50,6 +61,9 @@ class Job:
             limits = ExtendedLimits()
             # JOB_MEMORY | KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION.
             limits.basic.flags = 0x200 | 0x2000 | 0x400
+            if cpu_mask is not None:
+                limits.basic.flags |= 0x10
+                limits.basic.affinity = cpu_mask
             limits.job_memory = memory_mb * 1024 * 1024
             checked(set_information(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
             self.port = checked(api("CreateIoCompletionPort", W.HANDLE,
