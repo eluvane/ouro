@@ -121,8 +121,9 @@ def _n1_codegen_timing_pattern():
     )
     pe_scans = (
         f"pe-function-scan-{phase} pe_ordinal={ordinal}"
-        for ordinal in (1, 2, 4, 8, 16, 32, 64)
-        for phase in ("start", "end")
+        + (r" pe_symbol=\d+ pe_bytes=[1-9]\d*" if phase == "start" else "")
+        for ordinal in (*range(1, 9), 16, 32, 64)
+        for phase in ("start", "return", "end")
     )
     tail = ("codegen-final-prepare-start", "codegen-final-state-ready",
             "codegen-final-prepare-return", "codegen-final-retain-end",

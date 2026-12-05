@@ -1014,8 +1014,10 @@ through body encoding and assembly. For managed functions the trace includes
 root collection, liveness rounds 1, 2, 4 and subsequent powers of two, and
 the total round count before the host retains the result. Final markers cover
 the last prepare step, PE fixup planning and patch application, and retention
-of their results. The PE function scan records its first call and subsequent
-powers of two. The trace also marks the return from checked code generation and
+of their results. The PE function scan records its first eight calls and later
+powers of two. Each sample marks entry, return and retention. The entry
+includes the function symbol and its encoded size in bytes when both fit a
+host word. The trace also marks the return from checked code generation and
 the final image copy. The bounded-process API build enables these measurements.
 The process API check requires
 ordered prepare start, return and end markers. When the trace includes nested

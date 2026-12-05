@@ -1253,7 +1253,7 @@ ouro_v *ouro_wrap_module_invalid_maps_scope(ouro_v *raw)
 #ifdef OURO_FE_FLAT_EXPORTS
 static void codegen_phase_timing(const char *phase);
 static unsigned long pe_function_scan_timing_sample(void);
-static void pe_function_scan_timing(const char *phase, unsigned long ordinal);
+static void pe_function_scan_timing(const char *phase, unsigned long ordinal, ouro_v *function);
 #endif
 
 /* PE operations borrow immutable caller inputs. Only their complete
@@ -1295,7 +1295,7 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 	if (count == 4)
 		scan_ordinal = pe_function_scan_timing_sample();
 	if (scan_ordinal != 0)
-		pe_function_scan_timing("start", scan_ordinal);
+		pe_function_scan_timing("start", scan_ordinal, args[1]);
 #endif
 	context = ouro_heap_context_enter();
 	result = env->v;
@@ -1304,13 +1304,15 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 #ifdef OURO_FE_FLAT_EXPORTS
 	if (apply_patches)
 		codegen_phase_timing("pe-apply-patches-return");
+	if (scan_ordinal != 0)
+		pe_function_scan_timing("return", scan_ordinal, 0);
 #endif
 	result = ouro_heap_context_leave(context, result);
 #ifdef OURO_FE_FLAT_EXPORTS
 	if (apply_patches)
 		codegen_phase_timing("pe-apply-patches-end");
 	if (scan_ordinal != 0)
-		pe_function_scan_timing("end", scan_ordinal);
+		pe_function_scan_timing("end", scan_ordinal, 0);
 #endif
 	return result;
 }
@@ -2269,14 +2271,21 @@ static unsigned long pe_function_scan_timing_sample(void)
 	if (g_fe_codegen_timing == 0)
 		return 0;
 	ordinal = ++g_pe_function_scan_calls;
-	return (ordinal & (ordinal - 1UL)) == 0 ? ordinal : 0;
+	return ordinal <= 8 || (ordinal & (ordinal - 1UL)) == 0 ? ordinal : 0;
 }
 
-static void pe_function_scan_timing(const char *phase, unsigned long ordinal)
+static void pe_function_scan_timing(const char *phase, unsigned long ordinal, ouro_v *function)
 {
-	char detail[96];
+	char detail[144];
+	unsigned long symbol, bytes;
 
-	snprintf(detail, sizeof detail, "pe-function-scan-%s pe_ordinal=%lu", phase, ordinal);
+	if (function != 0 && function->tag == 0 && function->n == 4 &&
+	    ouro_nat_to_ulong(OURO_F(function, 0), &symbol) &&
+	    ouro_nat_to_ulong(OURO_F(function, 1), &bytes))
+		snprintf(detail, sizeof detail, "pe-function-scan-%s pe_ordinal=%lu pe_symbol=%lu pe_bytes=%lu",
+		         phase, ordinal, symbol, bytes);
+	else
+		snprintf(detail, sizeof detail, "pe-function-scan-%s pe_ordinal=%lu", phase, ordinal);
 	codegen_phase_timing(detail);
 }
 
