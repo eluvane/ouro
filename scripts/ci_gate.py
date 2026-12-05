@@ -1187,6 +1187,7 @@ def hosted_pr_selection(paths: Sequence[str], *, full: bool = False) -> PathSele
         "scripts/frontend_native_parallel", "tools/native_build",
     )) or path in {
         "scripts/windows_targeted.sh", "scripts/frontend_native_process.py", "scripts/native_binary64_suite.py",
+        "scripts/windows_targeted_producer.py", "scripts/windows_targeted_producer_test.py",
         "compiler/pipeline_abi.ouro", "tests/native_binary64_abi_mir_tests.ouro", "tests/compiler_abi_tests.ouro",
         "std/process.ouro", "std/processx.ouro", "std/fs.ouro", "std/io.ouro",
     } for path in selection.paths)
@@ -1835,6 +1836,8 @@ HOST_SUITE_GATES = {
     "scripts/structural_quality_suite.py": ("structural-quality-suite",),
     "scripts/test_selfhost_bootstrap_evidence.py": ("build-cache-config",),
     "scripts/tool_preparation_suite.py": ("lint-fixtures",),
+    "scripts/windows_targeted_producer.py": ("ci-runner-selftest",),
+    "scripts/windows_targeted_producer_test.py": ("ci-runner-selftest",),
 }
 
 
@@ -2920,6 +2923,7 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ["scripts/ci_stage_evidence_test.py"],
         ["scripts/release_admission.py", "--self-test"], ["scripts/local_scheduler_test.py"], ["scripts/ci_timing_report_test.py"],
         ["scripts/lint_shard_timing_test.py"], ["scripts/quality_shadow_test.py"], ["scripts/ci_policy_receipt_test.py"],
+        ["scripts/windows_targeted_producer_test.py"],
     ):
         try:
             result = subprocess.run([sys.executable, "-B", *args], cwd=ROOT, capture_output=True, text=True,

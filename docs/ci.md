@@ -597,8 +597,11 @@ cache. An ARM64 PR can reuse a verified compiler from an earlier run of that
 PR or rebuild on a cache miss.
 When the plan selects `Windows`, that job verifies MinGW GCC 16.1.0, restores
 or builds the Windows compiler, then runs `sh scripts/windows_targeted.sh`.
-It checks native binary64 and its DLL ABI, U64 boundaries shared with the
-browser fixture, and partial application in the U64 C runtime. The process
+The C build of `ouro-native-build.exe` uses the job's CPU and memory allocation.
+Its Windows Job Object limits total process-tree commit and reports the peak in
+MiB. A standalone run without a complete allocation uses one C worker.
+The suite checks native binary64 and its DLL ABI, U64 boundaries shared with
+the browser fixture, and partial application in the U64 C runtime. The process
 tests cover parallel execution and U32 success, launch failure and join failure.
 Each run writes its reports
 under `_build/ci/windows-targeted/run.*`.
