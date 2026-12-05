@@ -6333,7 +6333,8 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
             ("empty-output", "ok", 0, "", "did not publish the expected path on stdout"),
             ("wrong-output", "ok", 0, "wrong.exe\n", "did not publish the expected path on stdout"),
         )
-        for name, status, code, stdout, reason in emission_failures:
+
+        def check_emission_failure(name, status, code, stdout, reason):
             failed_work, failed_built = prepare(name, before)
             stderr = "n1-host: check failed source:10:39\n" if name == "source-rejected" else ""
 
@@ -6349,6 +6350,10 @@ def test_frontend_heap_observer_protocol(tmp: Path) -> None:
             assert failed["status"] == "failed" and failed["error"] == error
             row = failed["rows"][-1]
             assert row["emission"]["stderr"] == stderr and "result" not in row
+
+        for failure in emission_failures:
+            check_emission_failure(*failure)
+
         bad_stream = asdict(RunBytesResult("ok", 73, b"", b"not empty", 0, 0, []))
         bad_stream["stdout_hex"] = bad_stream.pop("stdout").hex()
         bad_stream["stderr_hex"] = bad_stream.pop("stderr").hex()
