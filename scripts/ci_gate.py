@@ -4493,6 +4493,8 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
             (1, "pr", True, 1, 16384, cold, serial, False),
             (1, "pr", True, 3, 16384, cold, prewarm_three, True),
             (1, "pr", True, 4, 16384, {}, c_four, False),
+            (10, "pr", True, 4, 14013, cold, prewarm_four, True),
+            (10, "pr", True, 4, 14013, {SUITE_CACHE_MISS_ENV: "false"}, c_four, False),
             (1, "pr", True, 4, 6144, cold, Allocation(4, 6144), True),
             (1, "pr", True, 4, 9216, cold, Allocation(4, 9216), True),
             (1, "pr", False, 4, 16384, cold, serial, False),
@@ -4535,7 +4537,8 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
         row = {"name": "compiler-checking-1", "status": "pass", "blocking": True, "returncode": 0}
         with (patch(__name__ + ".schedule_gates", return_value=({row["name"]: row}, {})) as schedule,
               patch.object(ci_results, "report_identity", return_value={}), contextlib.redirect_stdout(io.StringIO())):
-            for event, full in (("merge_group", False), ("merge_group", True), ("workflow_dispatch", True)):
+            for event, full in (("pull_request", True), ("push", True), ("merge_group", False),
+                                ("merge_group", True), ("workflow_dispatch", True)):
                 with patch.dict(os.environ, {**matrix_env, "GITHUB_EVENT_NAME": event}):
                     for planned in (False, True):
                         if planned:
@@ -5588,7 +5591,6 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
     lint_splits = lint_users if not hosted else set()
     lint_shard = group and group.startswith("lint-production-") and len(selected) == 1 and group in by_name
     prepared_lint = os.environ.get("OURO_CI_PREPARED_LINT") == "1"
-    # A complete pull request plan can select lint without enabling compiler prewarm.
     prepared_pr_lint = hosted and profile == "pr" and os.environ.get("GITHUB_JOB") == "prepared-production-lint"
     if prepared_pr_lint:
         archive = os.environ.get(ci_results.PREPARED_ENV["production-lint"], "")
@@ -5963,7 +5965,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         jobs = bounded_jobs(args.jobs) if args.jobs is not None else configured_jobs()
         event = os.environ.get("GITHUB_EVENT_NAME")
-        routed_pr = ((args.hosted_plan and event in {"push", "merge_group", "workflow_dispatch"})
+        routed_pr = ((args.hosted_plan and event in {"pull_request", "push", "merge_group", "workflow_dispatch"})
                      or (args.changed_paths_json is not None and not args.full and event in {"pull_request", "push"}))
         completed, scheduler = schedule_gates(selected, out=out, profile=args.profile, group=args.group,
                                               jobs=jobs, fail_fast=args.fail_fast, routed_pr=routed_pr)

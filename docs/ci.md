@@ -470,11 +470,12 @@ use the successful producer's artifact name, including its original attempt.
 Release artifacts use the workflow run ID so branch names containing `/` remain
 valid for uploads and downstream downloads.
 
-Routed Linux PR and push compiler shards size C object builds to the available
-CPU and memory. Merge queues and manual CI runs use the same sizing after
-verifying the hosted plan. Regular Full compiler shards use it on Linux and
-Windows. A C build reserves 2560 MiB plus 512 MiB per worker. Two workers need
-at least 3584 MiB. On a confirmed cold Linux PR, push or Full run, independent
+Linux compiler shards size C object builds to the available CPU and memory on
+both targeted and complete PR plans. Push, merge queue and manual CI runs
+also use that sizing after verifying the hosted plan. Regular Full compiler
+shards use it on Linux and Windows. A C build reserves 2560 MiB plus 512 MiB
+per worker. Two workers need at least 3584 MiB. On a confirmed cold Linux PR,
+push or Full run, independent
 fixtures can prepare their binaries in parallel with one CPU and 3072 MiB each.
 An exact or fallback suite-cache hit skips that preparation. The native
 runner still checks, builds and runs every fixture in order. The dedicated
