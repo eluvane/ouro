@@ -1140,11 +1140,15 @@ class HarnessTests(unittest.TestCase):
             with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
                 barrier = Barrier(2) if jobs == 20 else None
+                tools = {"ouro1": work / "compiler", "ouro-collect": work / "prepared" / "ouro-collect"}
+                cold_dir = (work / "cold-tools").as_posix()
 
                 def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work):
                     self.assertEqual(env["OURO_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_MEMORY_MIB"], "64")
+                    self.assertEqual(env.get("OURO1_COMPILER"), tools["ouro1"].as_posix())
+                    self.assertEqual(env.get("OURO_C_BUILD_DIR"), tools["ouro-collect"].parent.as_posix())
                     self.assertEqual((cwd, timeout_s, memory_mb), (work, 60, 64))
                     if barrier is not None:
                         barrier.wait(timeout=5)
@@ -1153,10 +1157,10 @@ class HarnessTests(unittest.TestCase):
 
                 with patch("ourosmith.surface.run.environment", return_value={}), \
                      patch("ourosmith.surface.run.available_memory_mib", return_value=128), \
-                     patch.object(parity, "environment", return_value={}) as environment, \
+                     patch.object(parity, "environment", return_value={"OURO_C_BUILD_DIR": cold_dir}) as environment, \
                      patch.object(parity, "job_count", return_value=jobs), \
                      patch.object(parity, "run_limited", side_effect=execute) as commands:
-                    runner = SurfaceRunner(report(), work, [1], memory_mb=64, overrides={"ouro1": work / "compiler"})
+                    runner = SurfaceRunner(report(), work, [1], memory_mb=64, overrides=tools)
                     with self.assertRaises(StepFailure) as error:
                         parity.eval_pair(runner, work, [work / "shell", work / "ouro1.sh"], work / "main.ouro", expected)
                 self.assertEqual((error.exception.prop, error.exception.classification), ("eval-parallel", "property-violation"))
@@ -1166,7 +1170,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual((work / "parallel-print.stdout").read_text(encoding="utf-8"), parity.nat_output(2))
                 self.assertEqual((work / "parallel-expr.stdout").read_text(encoding="utf-8"), parity.nat_output(4))
 
-    def test_parity_evals_use_the_selected_shell(self):
+    def test_parity_evals_use_the_selected_shell_and_toolchain(self):
         from ourosmith import host
         from ourosmith.surface import parity
 
@@ -1184,6 +1188,8 @@ class HarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             sh = directory / "wrapper" / "sh"
+            bindings = {"OURO1_COMPILER": (directory / "compiler").as_posix(),
+                        "OURO_C_BUILD_DIR": (directory / "prepared").as_posix()}
             steps = []
 
             def command(argv, _cwd, step, **options):
@@ -1193,10 +1199,11 @@ class HarnessTests(unittest.TestCase):
                 steps.append(step)
                 self.assertEqual(argv[0], sh)
                 self.assertEqual(options["env"]["OURO_POSIX_SH"], sh.as_posix())
+                self.assertEqual({key: options["env"].get(key) for key in bindings}, bindings)
                 self.assertEqual(options["timeout"], 60)
                 return next(eval_results)
 
-            run = SimpleNamespace(overrides={}, input=None, command=command, count=Mock(),
+            run = SimpleNamespace(overrides={}, env=bindings, input=None, command=command, count=Mock(),
                                   accepts=Mock(return_value=core), native=Mock(return_value=RunResult("ok", 0, parity.nat_output(2), "", 0, 0)),
                                   output=lambda result: result.stdout + result.stderr,
                                   require=lambda ok, step, *_details: self.assertTrue(ok, step))
