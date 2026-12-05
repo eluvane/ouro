@@ -44,6 +44,10 @@ path inputs also reject embedded NUL bytes. The compatibility wrapper forwards
 each collected path as one literal argument, preserving spaces and wildcard
 characters. POSIX retains byte paths and argv.
 
+Reproducible Windows C-host builds use a zero PE link timestamp by default.
+An explicit `SOURCE_DATE_EPOCH` supplies the timestamp to MinGW. The link
+receipt records that setting so changing or removing it triggers a relink.
+
 macOS host executables reserve a 256 MiB main-thread stack at link time through
 Mach-O's `-stack_size`, including historical bootstrap producers. This reserve
 does not depend on changing the stack of the host Python interpreter.

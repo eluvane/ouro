@@ -1166,7 +1166,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
             "compiler_id": inputs["cc"], "command": command,
             "command_hash": NATIVE.build.command_hash(command, inputs["cc"]),
             "objects": {NATIVE.build.path_key(obj): NATIVE.sha256_file(obj) for obj in objects},
-            "output_sha256": NATIVE.sha256_file(binary)})
+            "output_sha256": NATIVE.sha256_file(binary), **NATIVE.build.link_stamp_fields(cfg, binary)})
         key = NATIVE.hash_json(inputs)
         record = {"kind": NATIVE.KIND, "key": key, "cache": "hit", "inputs": inputs,
             "binary_sha256": NATIVE.sha256_file(binary), "generated_sha256": NATIVE.sha256_file(generated),

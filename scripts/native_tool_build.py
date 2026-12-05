@@ -239,7 +239,7 @@ def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig
         # platform.machine() is empty on Windows when the harness scrubs
         # PROCESSOR_ARCHITECTURE; Python's build platform remains stable.
         "platform": sys.platform, "machine": sysconfig.get_platform(),
-        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(),
+        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
         "environment": {name: os.environ.get(name, "") for name in
                         ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")},
         "sources": {name: captured[name].sha256 if name in captured else sha256_file(ROOT / name)

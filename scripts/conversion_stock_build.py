@@ -94,7 +94,7 @@ def host_settings(cfg, config_path):
                    "values": cfg.values},
         "object_cflags": [*build.object_profile_cflags(cflags, json.loads(compiler_id)["version"]),
                           *native.EXTRA_CFLAGS],
-        "link_flags": [*cflags, *build.host_link_flags()],
+        "link_flags": [*cflags, *build.host_link_flags(cfg)],
         "include_dirs": list(trace.INCLUDES),
         "jobs": build.jobs_value(cfg),
         "environment": {name: os.environ.get(name, "") for name in

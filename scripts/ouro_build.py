@@ -563,20 +563,26 @@ def compile_c_object(
     }
 
 
-def host_link_flags() -> List[str]:
+def host_link_flags(cfg: ResolvedConfig, extra: Sequence[str] = ()) -> List[str]:
     # PE default stack is 1MiB. ouro1 recursion hits STATUS_STACK_OVERFLOW (0xC00000FD).
     if os.name == "nt":
-        return ["-Wl,--stack,2147483648"]
+        flags = [*extra, "-Wl,--stack,2147483648"]
+        # GNU ld reads an explicit SOURCE_DATE_EPOCH.
+        if cfg.get_bool("reproducible") and "SOURCE_DATE_EPOCH" not in os.environ:
+            flags.insert(0, "-Wl,--no-insert-timestamp")
+        return flags
     if sys.platform == "darwin":
         # Mach-O owns the main-thread reserve; host Python may pin RLIMIT_STACK.
-        return ["-Wl,-stack_size,0x10000000"]
-    return []
+        return [*extra, "-Wl,-stack_size,0x10000000"]
+    return list(extra)
 
 
-def link_stamp_fields(cfg: ResolvedConfig, linked: Path) -> dict[str, str]:
+def link_stamp_fields(cfg: ResolvedConfig, linked: Path) -> dict[str, str | None]:
     # Darwin uses the linked basename in the Mach-O UUID and ad-hoc signature.
     if sys.platform == "darwin" and cfg.get_bool("reproducible"):
         return {"linked_basename": linked.name}
+    if os.name == "nt":
+        return {"source_date_epoch": os.environ.get("SOURCE_DATE_EPOCH")}
     return {}
 
 
@@ -592,7 +598,7 @@ def link_c_objects(
     t0 = time.perf_counter()
     exe = output if output.is_absolute() else ROOT / output
     exe.parent.mkdir(parents=True, exist_ok=True)
-    flags = profile_cflags(cfg) + list(link_flags) + host_link_flags()
+    flags = profile_cflags(cfg) + host_link_flags(cfg, link_flags)
     desired_cmd = [cc] + flags + ["-o", str(exe)] + [str(o) for o in objects]
     expected = command_hash(desired_cmd, cc_id)
     stamp = Path(str(exe) + ".cmdhash")
@@ -611,7 +617,7 @@ def link_c_objects(
             "output_sha256": output_hash,
         }
 
-    staging = TemporaryDirectory(prefix=".ouro-link-", dir=exe.parent) if stamp_fields else nullcontext()
+    staging = TemporaryDirectory(prefix=".ouro-link-", dir=exe.parent) if "linked_basename" in stamp_fields else nullcontext()
     with staging as directory:
         if directory is not None:
             tmp_exe = Path(directory) / exe.name

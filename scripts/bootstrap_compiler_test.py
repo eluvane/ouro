@@ -462,7 +462,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                     "cc_executable": str(cc), "cc_sha256": sha256_file(cc), "stage0": {},
                     "archive_sha256": sha256_file(root / inputs.ARCHIVE),
                     "manifest_sha256": sha256_file(root / inputs.MANIFEST),
-                    "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(),
+                    "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
                     "environment": bootstrap.c_toolchain_environment()}
 
         histories = []
@@ -1439,6 +1439,77 @@ class BootstrapCompilerTests(unittest.TestCase):
                            check=True, capture_output=True, timeout=30)
             digests.append(sha256_file(output))
         self.assertEqual(digests[0], digests[1])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows MinGW linking")
+    def test_windows_reproducible_links_preserve_source_date_epoch(self):
+        cfg = build.ResolvedConfig({**build.DEFAULTS, "cc": "gcc", "reproducible": True, "verbosity": "quiet"}, {})
+        source, obj = self.root / "main.c", self.root / "main.o"
+        source.write_text("int main(void) { return 0; }\n", encoding="ascii")
+        cc, location = build.locate_cc(cfg)
+        cc_id = build.compiler_id(cc, location=location)
+        first = self.root / "first" / "ouro1"
+        second = self.root / "second" / "ouro1"
+        stamp = first.with_suffix(".cmdhash")
+
+        def link(output, config=cfg):
+            return build.link_c_objects(config, cc, cc_id, "pe-link", [obj], output, ())
+
+        def timestamp(output):
+            image = output.read_bytes()
+            self.assertEqual(image[:2], b"MZ")
+            header = int.from_bytes(image[0x3c:0x40], "little")
+            self.assertEqual(image[header:header + 4], b"PE\0\0")
+            return int.from_bytes(image[header + 8:header + 12], "little")
+
+        with patch.dict(os.environ):
+            os.environ.pop("SOURCE_DATE_EPOCH", None)
+            subprocess.run([*build.cc_invocation(cc), "-c", str(source), "-o", str(obj)],
+                           check=True, capture_output=True, timeout=10)
+            default = link(first)
+            self.assertEqual(default["cache"], "miss")
+            self.assertEqual(timestamp(first), 0)
+            self.assertEqual(link(second)["cache"], "miss")
+            self.assertEqual(timestamp(second), 0)
+            self.assertEqual(sha256_file(first), sha256_file(second))
+
+            epoch_a, epoch_b = "1710000000", "1720000000"
+            os.environ["SOURCE_DATE_EPOCH"] = epoch_a
+            explicit_a = link(first)
+            self.assertEqual(explicit_a["cache"], "miss")
+            self.assertEqual(timestamp(first), int(epoch_a))
+            self.assertEqual(link(first)["cache"], "hit")
+            receipt_a = json.loads(stamp.read_bytes())
+            self.assertEqual(receipt_a["source_date_epoch"], epoch_a)
+
+            os.environ["SOURCE_DATE_EPOCH"] = epoch_b
+            explicit_b = link(first)
+            self.assertEqual((explicit_b["cache"], explicit_b["reason"]), ("miss", "stamp-command"))
+            self.assertEqual(timestamp(first), int(epoch_b))
+            self.assertEqual(len({result["output_sha256"] for result in (default, explicit_a, explicit_b)}), 3)
+            legacy = json.loads(stamp.read_bytes())
+            self.assertEqual(legacy["command_hash"], receipt_a["command_hash"])
+            self.assertEqual(legacy.pop("source_date_epoch"), epoch_b)
+            write_json_atomic(stamp, legacy)
+
+            os.environ["SOURCE_DATE_EPOCH"] = epoch_a
+            restored = link(first)
+            self.assertEqual((restored["cache"], restored["reason"]), ("miss", "stamp-command"))
+            self.assertEqual(timestamp(first), int(epoch_a))
+            self.assertEqual(restored["output_sha256"], explicit_a["output_sha256"])
+
+            normal = build.ResolvedConfig({**cfg.values, "reproducible": False}, {})
+            ordinary = self.root / "ordinary" / "ouro1"
+            self.assertEqual(link(ordinary, normal)["cache"], "miss")
+            self.assertEqual(timestamp(ordinary), int(epoch_a))
+            os.environ.pop("SOURCE_DATE_EPOCH")
+            without_epoch = link(ordinary, normal)
+            self.assertEqual((without_epoch["cache"], without_epoch["reason"]), ("miss", "stamp-command"))
+            self.assertNotIn(timestamp(ordinary), (0, int(epoch_a)))
+            old_normal = ordinary.with_suffix(".cmdhash")
+            legacy = json.loads(old_normal.read_bytes())
+            self.assertIsNone(legacy.pop("source_date_epoch"))
+            write_json_atomic(old_normal, legacy)
+            self.assertEqual(link(ordinary, normal)["cache"], "hit")
 
     @scheduler_host(20)
     def test_c0_worker_sets_stack_before_parallel_linux_build(self):

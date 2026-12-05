@@ -211,7 +211,7 @@ def current_inputs(root: Path, cfg, build, *, compact_sources: bool = False) -> 
         "cc": cc, "cc_executable": str(cc_path),
         "cc_id": build.compiler_id(cc, location=location or str(cc_path)), "cc_sha256": sha256_file(cc_path),
         "platform": sys.platform, "machine": sysconfig.get_platform(),
-        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(),
+        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
         "environment": c_toolchain_environment()}
 
 

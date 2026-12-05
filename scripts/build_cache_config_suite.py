@@ -328,13 +328,23 @@ def test_seal_parse() -> None:
 
 
 def test_host_stack_link_flags() -> None:
+    normal = build_driver.ResolvedConfig({**build_driver.DEFAULTS, "reproducible": False}, {})
+    reproducible = build_driver.ResolvedConfig({**build_driver.DEFAULTS, "reproducible": True}, {})
     for system, platform, expected in (
         ("nt", "win32", ["-Wl,--stack,2147483648"]),
         ("posix", "darwin", ["-Wl,-stack_size,0x10000000"]),
         ("posix", "linux", []),
     ):
-        with patch.object(build_driver.os, "name", system), patch.object(build_driver.sys, "platform", platform):
-            assert build_driver.host_link_flags() == expected, platform
+        with (patch.object(build_driver.os, "name", system), patch.object(build_driver.sys, "platform", platform),
+              patch.dict(os.environ)):
+            os.environ.pop("SOURCE_DATE_EPOCH", None)
+            assert build_driver.host_link_flags(normal) == expected, platform
+            default = ["-Wl,--no-insert-timestamp"] if system == "nt" else []
+            assert build_driver.host_link_flags(reproducible) == [*default, *expected], platform
+            caller = ["-Wl,--insert-timestamp"]
+            assert build_driver.host_link_flags(reproducible, caller) == [*default, *caller, *expected], platform
+            os.environ["SOURCE_DATE_EPOCH"] = "0"
+            assert build_driver.host_link_flags(reproducible) == expected, platform
 
 
 def test_c_ccache_disabled_skips_discovery() -> None:
