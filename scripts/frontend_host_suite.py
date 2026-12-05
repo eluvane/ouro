@@ -94,6 +94,29 @@ MIR_VALID = (
 )
 
 
+def _n1_codegen_timing_pattern():
+    def timing(phase):
+        return r"n1-host: timing phase=" + phase + r" elapsed_s=(?:\d+\.\d{3}|unavailable)\n"
+
+    start = (r"n1-host: mir functions=72 live=\d+\n" + timing("mir-check-start")
+             + r"n1-host: mir-check live=\d+\n" + timing("mir-check-end")
+             + timing("gc-infer-start") + r"n1-host: gc-infer live=\d+\n" + timing("gc-infer-end")
+             + timing("gc-annotate-start") + r"n1-host: annotate live=\d+\n" + timing("gc-annotate-end")
+             + timing("gc-check-start") + timing("gc-check-end")
+             + timing("mir-optimize-start") + timing("mir-optimize-end")
+             + timing("codegen-start") + r"n1-host: codegen live=\d+\n")
+    stages = ("step-prepare", "body-start", "blocks-start", "block-start", "body-end",
+              "assemble-start", "assemble-end", "step-retain", "step-end")
+    steps = "".join(
+        timing(f"codegen-step-start ordinal={i} id={i} blocks=1 locals=2 args=0")
+        + "".join(timing(f"codegen-{phase} ordinal={i}" + (" block_ordinal=1 block_id=0"
+                                                         if phase == "block-start" else ""))
+                  for phase in stages)
+        for i in range(1, 25)
+    )
+    return start + steps + timing("codegen-end")
+
+
 def probe_cases():
     cases = [("n1-host-selftest", ["valid"], 0, "N1_HOST_MIR: emitted valid\n", MIR_VALID)]
     cases.append(("n1-host-selftest", ["diagnostic-strings"], 0, "N1_HOST_DIAGNOSTICS: passed\n",
@@ -146,6 +169,8 @@ def probe_cases():
                             "n1-host: timing phase=start-unavailable elapsed_s=unavailable\n"
                             "n1-host: timing phase=sample-unavailable elapsed_s=unavailable\n"
                             "n1-host: timing phase=backward elapsed_s=unavailable\n")))
+    cases.append(("n1-host-selftest", ["codegen-timing"], 0,
+                  "N1_HOST_TIMING: passed codegen-timing\n", _n1_codegen_timing_pattern()))
     for mode in ("all", "order", "survivors", "allocation", "extended", "thunk-cycle", "outer-mark", "perm0"):
         cases.append(("module-pure-scope-selftest", [mode], 0,
                       f"MODULE_PURE_SCOPE_SELFTEST: passed {mode}\n", ""))
@@ -975,7 +1000,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     work = args.out / ("host-" + uuid.uuid4().hex)
     work.mkdir()
-    report = {"kind": KIND, "pass": False, "execution_backend": "generated-c-host",
+    report = {"kind": "ouro.frontend-host-process-api.v1" if args.process_api_only else KIND,
+              "pass": False, "execution_backend": "generated-c-host",
               "native_bootstrap": False, "entry": ENTRY, "work": str(work), "steps": [],
               "workers": 1, "memory_mib": args.memory_mib, "build_timeout_s": args.build_timeout,
               "backend_group_size": BACKEND_GROUP_SIZE,
@@ -1037,34 +1063,40 @@ def run_suite(args, cfg, argv: list[str]) -> int:
         verify_artifacts(work, built)
         report["build"] = built
         report["build_report_sha256"] = sha256_file(work / "build.json")
-        for case in probe_cases():
-            require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
-            verify_artifacts(work, built)
-            name, arguments, _code, _stdout, _stderr = case
-            result = run(arguments[0], [str(executable(work, name)), *arguments], args.probe_timeout)
-            verify_probe(result, case)
+
         def verify_native_inputs():
             require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
             verify_artifacts(work, built)
 
-        report["native_live"] = run_native_live(work, run, args.build_timeout,
-                                               args.probe_timeout, verify_native_inputs, before, built)
-        report["native_raw_fn"] = run_native_raw_fn(work, run, args.build_timeout,
-            args.probe_timeout, verify_native_inputs, before, built)
-        report["native_heap_observer"] = run_heap_observer(work, run, args.build_timeout,
-            args.probe_timeout, verify_native_inputs, before, built)
-        report["native_file_status_fault"] = run_file_status_faults(work, run, args.build_timeout,
-            args.probe_timeout, verify_native_inputs, before, built)
-        report["native_process"] = direct_process.run_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_fs_create"] = direct_fs_create.run_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_async"] = direct_async.run_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_fs_replace"] = direct_fs_replace.run_native_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_fs_read"] = direct_fs_read.run_native_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+        if args.process_api_only:
+            report["process_api"] = direct_process.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes, api_only=True)
+            direct_process.require(report["process_api"].get("kind") == direct_process.API_DIAGNOSTIC_KIND
+                                   and report["process_api"].get("status") == "passed", "direct Windows process API did not pass")
+        else:
+            for case in probe_cases():
+                verify_native_inputs()
+                name, arguments, _code, _stdout, _stderr = case
+                result = run(arguments[0], [str(executable(work, name)), *arguments], args.probe_timeout)
+                verify_probe(result, case)
+            report["native_live"] = run_native_live(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_raw_fn"] = run_native_raw_fn(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_heap_observer"] = run_heap_observer(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_file_status_fault"] = run_file_status_faults(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_process"] = direct_process.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_fs_create"] = direct_fs_create.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_async"] = direct_async.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_fs_replace"] = direct_fs_replace.run_native_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_fs_read"] = direct_fs_read.run_native_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
         report["pass"] = True
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, SystemExit) as error:
         report["error"] = str(error)
@@ -1104,8 +1136,11 @@ def run_suite(args, cfg, argv: list[str]) -> int:
                 report["pass"] = False
                 report["integrity_error"] = str(error)
         write_json_atomic(work / "report.json", report)
-        write_json_atomic(args.out / "frontend-host.json", report)
+        write_json_atomic(args.out / ("process-api.json" if args.process_api_only else "frontend-host.json"), report)
     if report["pass"]:
+        if args.process_api_only:
+            print(f"FRONTEND_PROCESS_API: PASS cases={len(direct_process.API_CASES)} out={work}", flush=True)
+            return 0
         native_status = report["native_process"]["status"]
         fs_status = report["native_fs_create"]["status"]
         async_status = report["native_async"]["status"]
@@ -1118,7 +1153,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
               f"native_fs_create={fs_status} native_async={async_status} native_fs_replace={replace_status} native_fs_read={read_status} "
               f"native_live={live_status} native_raw_fn={raw_fn_status} native_heap_observer={heap_observer_status} out={work}", flush=True)
         return 0
-    print(f"FRONTEND_HOST_SUITE: FAIL {report.get('error', report.get('integrity_error'))}; see {work}", file=sys.stderr, flush=True)
+    label = "FRONTEND_PROCESS_API" if args.process_api_only else "FRONTEND_HOST_SUITE"
+    print(f"{label}: FAIL {report.get('error', report.get('integrity_error'))}; see {work}", file=sys.stderr, flush=True)
     return 1
 
 
@@ -1131,9 +1167,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--memory-mib", type=int, default=3072)
     parser.add_argument("--build-timeout", type=float, default=900)
     parser.add_argument("--probe-timeout", type=float, default=30)
+    parser.add_argument("--process-api-only", action="store_true", help="build and run the direct Windows process API laws")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     build.add_common(parser)
     args = parser.parse_args(argv)
+    if args.process_api_only and sys.platform != "win32":
+        parser.error("--process-api-only requires Windows x86-64")
     if (args.fuel < 1 or args.memory_mib < 1 or any(not math.isfinite(value) or value <= 0
                                                 for value in (args.build_timeout, args.probe_timeout))):
         parser.error("fuel, memory and timeouts must be positive and finite")

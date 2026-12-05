@@ -2205,6 +2205,7 @@ ouro_v *ouro_export_value_fe(int i)
    diagnostic N1 executable explicitly enables these progress messages. */
 static int g_fe_progress;
 static int g_fe_lowering_timings;
+static void (*g_fe_codegen_timing)(const char *);
 static unsigned long g_fe_prepare_depth;
 static unsigned long long g_fe_prepare_spelling_calls;
 
@@ -2216,6 +2217,11 @@ void ouro_fe_set_progress(int enabled)
 void ouro_fe_set_lowering_timings(int enabled)
 {
 	g_fe_lowering_timings = enabled != 0;
+}
+
+void ouro_fe_set_codegen_timings(void (*emit)(const char *))
+{
+	g_fe_codegen_timing = emit;
 }
 
 static void fe_progress(const char *format, ...)
@@ -2770,11 +2776,70 @@ ouro_v *ouro_wrap_mir_check_function(ouro_v *raw)
 
 static ouro_v *g_raw_prepare_step;
 static unsigned long g_prep_count;
+static unsigned long g_codegen_timing_step;
+static unsigned long g_codegen_timing_blocks;
+static int g_codegen_timing_selector_seen;
 
 static int x64enc_dec_nat(ouro_v *v, unsigned long *out);
 static int host_list_collect(ouro_v *list, ouro_v ***out, int *n, int *cons_list);
+static int host_list_next_g(ouro_v ***stack, int *sp, int *scap,
+			    ouro_v **cur, ouro_v **head);
 
 static int cgasm_grow(void **p, int *cap, int n, unsigned long elem);
+
+static void codegen_timing_begin(ouro_v *state)
+{
+	ouro_v *pending;
+	ouro_v *function;
+	ouro_v **stack = 0;
+	ouro_v *length;
+	unsigned long id, blocks, locals, args;
+	int depth = 0;
+	int capacity = 0;
+	int found;
+	char detail[160];
+
+	g_codegen_timing_step = 0;
+	if (g_fe_codegen_timing == 0 || g_prep_count > 24UL ||
+	    state == 0 || state->tag != 0 || state->n != 4)
+		return;
+	pending = OURO_F(state, 1);
+	found = host_list_next_g(&stack, &depth, &capacity, &pending, &function);
+	free(stack);
+	if (found != 1 || function == 0 || function->tag != 0 || function->n != 7)
+		return;
+	length = ouro_fast("length");
+	if (!ouro_nat_to_ulong(OURO_F(function, 0), &id) ||
+	    !ouro_nat_to_ulong(ouro_apply(length, OURO_F(function, 6)), &blocks) ||
+	    !ouro_nat_to_ulong(ouro_apply(length, OURO_F(function, 3)), &locals) ||
+	    !ouro_nat_to_ulong(ouro_apply(length, OURO_F(function, 2)), &args))
+		return;
+	g_codegen_timing_step = g_prep_count;
+	g_codegen_timing_blocks = 0;
+	g_codegen_timing_selector_seen = 0;
+	snprintf(detail, sizeof detail, "codegen-step-start ordinal=%lu id=%lu blocks=%lu locals=%lu args=%lu",
+		g_codegen_timing_step, id, blocks, locals, args);
+	g_fe_codegen_timing(detail);
+}
+
+static void codegen_timing(const char *phase)
+{
+	char detail[128];
+
+	if (g_codegen_timing_step == 0)
+		return;
+	snprintf(detail, sizeof detail, "codegen-%s ordinal=%lu", phase, g_codegen_timing_step);
+	g_fe_codegen_timing(detail);
+}
+
+static void codegen_block_timing(const char *phase, unsigned long ordinal, unsigned long id)
+{
+	char detail[128];
+
+	snprintf(detail, sizeof detail, "codegen-%s ordinal=%lu block_ordinal=%lu block_id=%lu",
+		phase, g_codegen_timing_step, ordinal, id);
+	g_fe_codegen_timing(detail);
+}
 
 static int cgp_walk_bytes(ouro_v *v, unsigned char *dst, unsigned long *off,
 			  unsigned long limit, ouro_v ***stack, int *cap)
@@ -2919,7 +2984,9 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 			g_prep_count, ouro_heap_live_bytes());
 		fflush(stderr);
 	}
+	codegen_timing_begin(state);
 	state = ouro_clone_perm(state);
+	codegen_timing("step-prepare");
 	if (state != 0 && state->tag == 0 && state->n >= 4
 	    && OURO_F(state, 1) != 0
 	    && OURO_F(state, 1)->tag == 0 && OURO_F(state, 1)->n == 0) {
@@ -2928,8 +2995,10 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 		ouro_v *one;
 		ouro_v *fields[4];
 
-		if (encoded == 0)
+		if (encoded == 0) {
+			g_codegen_timing_step = 0;
 			return 0;
+		}
 		one = ouro_ctor(1, 2, (ouro_v *[]){ encoded, nil });
 		fields[0] = OURO_F(state, 0);
 		fields[1] = nil;
@@ -2939,8 +3008,11 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 	}
 	ouro_heap_mark();
 	r = ouro_apply(ouro_apply(g_raw_prepare_step, ouro_get(env, 0)), state);
+	codegen_timing("step-retain");
 	r = ouro_clone_perm(r);
 	ouro_heap_reset();
+	codegen_timing("step-end");
+	g_codegen_timing_step = 0;
 	return r;
 }
 
@@ -4313,12 +4385,17 @@ static ouro_v *cgasm_initial(ouro_env *env, ouro_v *initial)
 {
 	ouro_v *base = ouro_get(env, 0);
 	ouro_v *atoms = ouro_get(env, 1);
-	ouro_v *fast = cgasm_try(atoms, base, initial);
+	ouro_v *result;
 
-	if (fast != 0)
-		return fast;
-	return ouro_apply(ouro_apply(ouro_apply(g_raw_codegen_assemble, atoms),
-				     base), initial);
+	codegen_timing("assemble-start");
+	result = cgasm_try(atoms, base, initial);
+	if (result == 0) {
+		codegen_timing("assemble-fallback");
+		result = ouro_apply(ouro_apply(ouro_apply(g_raw_codegen_assemble, atoms),
+					       base), initial);
+	}
+	codegen_timing("assemble-end");
+	return result;
 }
 
 static ouro_v *cgasm_base(ouro_env *env, ouro_v *base)
@@ -6285,6 +6362,8 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 	unsigned long allocation;
 	unsigned long id;
 	unsigned long site;
+	unsigned long timing_ordinal = 0;
+	int sample_block = 0;
 	ouro_v **insns = 0;
 	ouro_v **annotated = 0;
 	ouro_v *atoms;
@@ -6299,6 +6378,13 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 	    || x64enc_dec_nat(allocv, &allocation) != 0
 	    || x64enc_dec_nat(OURO_F(block, 0), &id) != 0)
 		return 0;
+	if (g_codegen_timing_step != 0) {
+		timing_ordinal = ++g_codegen_timing_blocks;
+		/* Powers of two bound the log even for functions with many blocks. */
+		sample_block = (timing_ordinal & (timing_ordinal - 1UL)) == 0;
+		if (sample_block)
+			codegen_block_timing("block-start", timing_ordinal, id);
+	}
 	if (host_list_collect(OURO_F(block, 1), &insns, &n, &cons_list) != 0) {
 		free(insns);
 		return 0;
@@ -6308,7 +6394,15 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		return 0;
 	}
 	if (block->tag == 0 && block->n == 3 && cgb_may_select(insns, n, OURO_F(block, 2))) {
+		int sample_selector = timing_ordinal != 0 && (sample_block || !g_codegen_timing_selector_seen);
+
+		if (sample_selector) {
+			g_codegen_timing_selector_seen = 1;
+			codegen_block_timing("selector-start", timing_ordinal, id);
+		}
 		part = cgb_select_block(program, slots->source, allocv, facts, blocks, block);
+		if (sample_selector)
+			codegen_block_timing("selector-end", timing_ordinal, id);
 		if (part != 0) {
 			free(insns);
 			return part;
@@ -6694,11 +6788,14 @@ static ouro_v *cgb_emit_body(ouro_v *program, ouro_v *function, ouro_v *frame,
 	if (roots) {
 		ouro_v *analyzed;
 		ouro_v *root_ids;
+
+		codegen_timing("liveness-start");
 		if (cgb_collect_blocks(blocks) != 0)
 			return 0;
 		root_ids = ouro_apply(FIND(lo, "mir_live_roots"), function);
 		analyzed = live_exact(ouro_nat((unsigned long)blocks->count + 1UL),
 				      root_ids, blocks->source);
+		codegen_timing("liveness-end");
 		if (analyzed != 0 && analyzed->tag == 0 && analyzed->n == 1) {
 			ouro_v *error = OURO_F(analyzed, 0);
 			error = ouro_ctor(0, 1, &error); /* NativeMirError */
@@ -6726,6 +6823,7 @@ static ouro_v *cgb_emit_body(ouro_v *program, ouro_v *function, ouro_v *frame,
 		atoms = cgn_cat(atoms, part);
 	}
 	atoms = cgn_cat(atoms, cgn_one(cgn_jump_block(entry)));
+	codegen_timing("blocks-start");
 	if (!roots && cgb_collect_blocks(blocks) != 0)
 		return 0;
 	for (i = 0; i < blocks->count; i++) {
@@ -6755,20 +6853,23 @@ static ouro_v *cgb_body_try(ouro_v *program, ouro_v *function, ouro_v *frame)
 
 static ouro_v *cbody_frame(ouro_env *env, ouro_v *frame)
 {
-	ouro_v *fast = cgb_body_try(ouro_get(env, 1), ouro_get(env, 0), frame);
+	ouro_v *result;
 
-	if (fast != 0) {
+	codegen_timing("body-start");
+	result = cgb_body_try(ouro_get(env, 1), ouro_get(env, 0), frame);
+	if (result != 0) {
 		g_cbody_count++;
 		if (g_cbody_count == 1UL || (g_cbody_count % 25UL) == 0UL)
 			fe_progress("n1-host: body-c %lu\n", g_cbody_count);
-		return fast;
+	} else {
+		g_cbody_fallback++;
+		if (g_cbody_fallback <= 8UL)
+			fe_progress("n1-host: body fallback n=%lu\n", g_cbody_fallback);
+		codegen_timing("body-fallback");
+		result = ouro_apply(ouro_apply(ouro_apply(g_raw_cbody, ouro_get(env, 1)), ouro_get(env, 0)), frame);
 	}
-	g_cbody_fallback++;
-	if (g_cbody_fallback <= 8UL)
-		fe_progress("n1-host: body fallback n=%lu\n",
-			g_cbody_fallback);
-	return ouro_apply(ouro_apply(ouro_apply(g_raw_cbody, ouro_get(env, 1)),
-				     ouro_get(env, 0)), frame);
+	codegen_timing("body-end");
+	return result;
 }
 
 static ouro_v *cbody_function(ouro_env *env, ouro_v *function)

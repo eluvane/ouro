@@ -982,7 +982,7 @@ profile. User-test and stage-loop gates remain separate.
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
 shard manifest and shard contents for all six host images, using one worker,
-`O0`, and the existing 3 GiB/900-second build budget. All 60 host probes remain required.
+`O0`, and the existing 3 GiB/900-second build budget. The suite runs 61 host probes.
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be
 assigned to the last unfinished phase without inferring it from compiler trace.
@@ -995,16 +995,18 @@ The build worker streams each `CC` announcement before invoking the C compiler.
 Completed builds record per-object results in `build.json`.
 The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option records
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
-lowering, MIR, GC, codegen, and publication boundaries. The bounded-process API
-build enables it to locate native-compilation timeouts. Unavailable or backward
-clock samples are reported explicitly; timing never changes acceptance or a
-deadline. A required host probe checks timing output. Ordinary host invocations
-retain their existing diagnostic bytes.
+lowering, MIR, GC, codegen, and publication boundaries. For the first 24 functions,
+codegen also records the function ID, block and local counts, and elapsed time
+through body encoding and assembly. The bounded-process API build enables these
+measurements to locate native-compilation timeouts. The host reports unavailable
+or backward clock samples explicitly. Timed runs use the regular acceptance
+checks and deadlines. A host probe verifies the function count for a deeply
+nested concatenation and the order of the timing records.
 
 On Windows, the required frontend-security host suite also uses its freshly
 built `n1-host` to emit the 53 bounded-process API laws, runtime fixture, and
-denied-commit child as direct PE32+ images. All 60 host probes
-remain required, including reachability/flow-round fuel, error-payload and nested
+denied-commit child as direct PE32+ images. The required host probes cover
+reachability/flow-round fuel, error-payload and nested
 allocation, root clearing, per-declaration source checking, per-contract result
 retention, and PE operation
 lifetime checks, descriptor renumbering, forced codegen fallback, and canonical
@@ -1366,6 +1368,10 @@ cold compiler per selected OS and disables Actions cache restore and save.
 Each group can reuse the verified compiler from its OS producer.
 `independent_bootstrap=true` builds a separate cold compiler in each group.
 Focused and independent runs produce diagnostic evidence.
+
+Use `task=process-api`, `platform=windows`, `family=all` and
+`independent_bootstrap=false` for the bounded process API diagnostic with the
+verified Windows x64 host compiler.
 
 For a cold worker-count comparison, dispatch `task=bootstrap-workers` with
 `family=all` and `platform=linux` or `both`. It requests 2 and 4 workers on

@@ -226,6 +226,44 @@ class FullTransferTests(unittest.TestCase):
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
 
+    def test_select_process_api_only_for_manual_windows_dispatch(self) -> None:
+        sha = "a" * 40
+        raw = '{"task":"process-api","platform":"windows"}'
+        inputs = event_inputs(raw, "workflow_dispatch")
+        for disable_cache in (False, True):
+            selected = selection({**inputs, "disable_cache": disable_cache}, sha)
+            self.assertEqual(selected, {
+                "task": "process-api", "profile": "nightly", "groups": ["process-api"], "platforms": ["windows-latest"],
+                "tested_sha": sha, "full": False, "prepared_production_lint": False, "docker": False,
+            })
+        for event in ("schedule", "push"):
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, "requires a manual dispatch"):
+                event_inputs(raw, event)
+        with self.assertRaisesRegex(ValueError, "platform=windows"):
+            selection({"task": "process-api"}, sha)
+        for extra in ({"platform": "linux"}, {"platform": "both"}, {"family": "lint"}, {"independent_bootstrap": True}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "process-api requires"):
+                selection({**inputs, **extra}, sha)
+        with self.assertRaisesRegex(ValueError, "reusable Full"):
+            selection({**inputs, "source_sha": sha}, sha)
+
+    def test_process_api_uses_the_imported_windows_x64_host_compiler(self) -> None:
+        job = ci_gate.workflow_job(self.workflow, "validation")
+        field, step = ci_gate.workflow_field, ci_gate.workflow_step
+        imported = step(job, "Verify and install host compiler")
+        process_api = step(job, "Run bounded process API diagnostics")
+        task = field(self.workflow.partition("\njobs:\n")[0], "task", 6)
+        self.assertIn("process-api", field(task, "options", 0).strip("[]").split(", "))
+        self.assertLess(job.index(imported), job.index(process_api))
+        self.assertEqual(field(imported, "if", 8), "${{ !inputs.independent_bootstrap }}")
+        self.assertEqual(field(process_api, "if", 8), "${{ needs.groups.outputs.task == 'process-api' }}")
+        self.assertNotIn("continue-on-error", process_api)
+        command = field(process_api, "run", 8)
+        self.assertIn('[ "$RUNNER_OS/$RUNNER_ARCH" != Windows/X64 ]', command)
+        self.assertIn("exit 1", command)
+        self.assertEqual(command.splitlines()[-1], "python scripts/frontend_host_suite.py "
+                         "--compiler _build/c/ouro1 --out _build/frontend_process_api --process-api-only")
+
     def test_compiler_download_finishes_before_authenticated_import(self):
         job = ci_gate.workflow_job(self.workflow, "validation")
         steps = re.findall(r"^      - name: (.+)$", job, re.MULTILINE)

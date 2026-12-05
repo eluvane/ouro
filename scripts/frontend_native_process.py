@@ -26,6 +26,7 @@ from selfhost_module_cache import cached_import_parser
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.frontend-native-process.v1"
+API_DIAGNOSTIC_KIND = "ouro.frontend-native-process-api.v1"
 API = "tests/process_capture_bounded_tests.ouro"
 API_CASES = (
     "child exit 0", "child exit 42", "child exit 73", "child exit 259", "child exit 4294967295",
@@ -1240,8 +1241,10 @@ def inspect_image(path, expected_imports, required_symbols=None):
 
 
 def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs, *,
-                parse_bytes: ImportBytesParser | None = None):
+                parse_bytes: ImportBytesParser | None = None, api_only: bool = False):
     if os.name != "nt":
+        if api_only:
+            raise ValueError("the direct process API diagnostic requires Windows x86-64")
         return {"kind": KIND, "status": "unavailable", "reason": "Windows x86-64 runtime required",
                 "native_bootstrap": False, "rows": [], "helper_rejections": []}
     directory = work / "native-process"
@@ -1251,7 +1254,8 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
     before = source_snapshot(parse_bytes=parse_bytes)
     pinned_producer = sha256_file(producer)
     binaries = {}
-    report = {"kind": KIND, "status": "running", "execution_backend": "direct-windows-pe",
+    report = {"kind": API_DIAGNOSTIC_KIND if api_only else KIND,
+              "status": "running", "execution_backend": "direct-windows-pe",
               "external_supervisor": "python", "native_bootstrap": False,
               "producer": str(producer), "producer_sha256": pinned_producer,
               "inputs": before, "binaries": binaries, "helper_rejections": []}
@@ -1265,14 +1269,15 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
                     "native process image changed: " + entry)
 
     try:
-        for entry in (API, CAPTURE, DENIED):
+        for entry in ((API,) if api_only else (API, CAPTURE, DENIED)):
             unchanged()
             output = directory / (Path(entry).stem + ".exe")
             logical = output.relative_to(ROOT).as_posix()
             timing_args = ["--timings"] if entry == API else []
             result = run("native-build-" + output.stem,
                          [str(producer), *timing_args, entry, logical, *before["closures"][entry]], build_timeout)
-            require(result.ok and result.stdout == logical + "\n", "direct native process build failed: " + entry)
+            require(result.ok, f"direct native process build failed: {entry} (status={result.status}, exit={result.returncode})")
+            require(result.stdout == logical + "\n", "direct native process output path differs: " + entry)
             if entry == API:
                 verify_lowering_timings(result)
             binaries[entry] = {"path": logical, "image": inspect_image(output, IMPORTS[entry])}
@@ -1283,6 +1288,9 @@ def run_section(producer, work, run, build_timeout, probe_timeout, verify_inputs
                               "binary_sha256": binaries[API]["image"]["sha256"], "exit": result.returncode,
                               "stdout": result.stdout, "stderr": result.stderr}
         unchanged()
+        if api_only:
+            report["status"] = "passed"
+            return report
         for name, diagnostic, scalar_fallback in REJECTIONS:
             unchanged()
             entry = rejection_entry(name)

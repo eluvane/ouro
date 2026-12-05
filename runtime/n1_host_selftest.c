@@ -1436,6 +1436,35 @@ static int check_phase_timing(void)
 	return 0;
 }
 
+static int check_codegen_timing(void)
+{
+	ouro_v *mir = probe_mir(0, 0);
+	ouro_v *functions = OURO_F(mir, 0);
+	ouro_v *prototype = OURO_F(functions, 0);
+	ouro_v *image;
+	unsigned long id;
+
+	for (id = 2; id <= 72; id++) {
+		ouro_v *fields[7];
+		char name[24];
+		int i;
+
+		snprintf(name, sizeof name, "probe_%lu", id);
+		fields[0] = ouro_nat(id);
+		fields[1] = codes(name);
+		for (i = 2; i < 7; i++)
+			fields[i] = OURO_F(prototype, i);
+		functions = ouro_ctor(OURO_TAG_CAT, 2,
+			(ouro_v *[]){functions, cons(ouro_ctor(0, 7, fields), nil())});
+	}
+	OURO_F(mir, 0) = functions;
+	ouro_fe_set_progress(0);
+	n1_timing_reset(1);
+	image = emit_mir(mir, 0);
+	n1_timing_reset(0);
+	return image == 0 || image->n < 1 || OURO_F(image, 0) == 0;
+}
+
 int main(int argc, char **argv)
 {
 	ouro_v *image;
@@ -1457,6 +1486,12 @@ int main(int argc, char **argv)
 		result = check_phase_timing();
 		if (result == 0)
 			puts("N1_HOST_TIMING: passed phase-timing");
+		return result;
+	}
+	if (strcmp(mode, "codegen-timing") == 0) {
+		result = check_codegen_timing();
+		if (result == 0)
+			puts("N1_HOST_TIMING: passed codegen-timing");
 		return result;
 	}
 	if (strcmp(mode, "diagnostic-strings") == 0) {

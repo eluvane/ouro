@@ -30,7 +30,7 @@ def event_inputs(raw: str, event: str) -> dict:
         return {}
     inputs = json_object(raw)
     task = inputs.get("task")
-    if task in ("bootstrap-workers", "portable-intel") and event != "workflow_dispatch":
+    if task in ("bootstrap-workers", "portable-intel", "process-api") and event != "workflow_dispatch":
         raise ValueError(f"{task} requires a manual dispatch")
     if event not in {"schedule", "workflow_dispatch"} and "source_sha" not in inputs:
         raise ValueError("the calling workflow must supply its source commit")
@@ -47,6 +47,12 @@ def selection(inputs: dict, tested_sha: str) -> dict:
     profile = inputs.get("profile", "nightly")
     family = inputs.get("family", "all")
     platform = inputs.get("platform", "both")
+    independent = inputs.get("independent_bootstrap", False)
+    disable_cache = inputs.get("disable_cache", False)
+    if type(independent) is not bool:
+        raise ValueError("independent_bootstrap must be a boolean")
+    if type(disable_cache) is not bool:
+        raise ValueError("disable_cache must be a boolean")
     if profile not in {"nightly", "manual", "kernel", "stage-loop"} or platform not in {"both", *PLATFORMS}:
         raise ValueError("unknown Full profile or platform")
     platforms = list(PLATFORMS.values()) if platform == "both" else [PLATFORMS[platform]]
@@ -66,17 +72,15 @@ def selection(inputs: dict, tested_sha: str) -> dict:
         groups, platforms = [], [PLATFORMS["linux"]]
     elif task == "portable-intel" and family == "all" and platform == "both":
         groups, platforms = [], ["macos-26-intel"]
+    elif task == "process-api":
+        if family != "all" or platform != "windows" or independent:
+            raise ValueError("process-api requires family=all, platform=windows and independent_bootstrap=false")
+        groups = [task]
     elif task in {"frontend-security", "clippy-laws", "clippy-precision", "smith-kernel", "api"} and family == "all":
         groups = [] if task == "api" else [task]
     else:
         raise ValueError(f"unknown task or inapplicable validation family: {task!r}, {family!r}")
     whole_profile = task == "validate" and family == "all"
-    independent = inputs.get("independent_bootstrap", False)
-    disable_cache = inputs.get("disable_cache", False)
-    if type(independent) is not bool:
-        raise ValueError("independent_bootstrap must be a boolean")
-    if type(disable_cache) is not bool:
-        raise ValueError("disable_cache must be a boolean")
     full = whole_profile and profile == "nightly" and platform == "both" and not independent
     return {
         "task": task, "profile": profile, "groups": groups,

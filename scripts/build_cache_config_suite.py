@@ -1653,7 +1653,7 @@ def test_frontend_host_protocol(tmp: Path) -> None:
                 "recheck-retained", "recheck-late-invalid", "recheck-missing-bodies", "recheck-zero-fuel",
                 "metadata-parity", "fallback-forward", "root-parity", "root-clear-context",
                 "lower-contract-context", "check-module-context", "pe-operation-context",
-                "mir-bounds-outcomes", "mir-bounds-context", "mir-function-partial", "mir-function-context", "phase-timing",
+                "mir-bounds-outcomes", "mir-bounds-context", "mir-function-partial", "mir-function-context", "phase-timing", "codegen-timing",
                 "all", "order", "survivors", "allocation", "extended", "thunk-cycle", "outer-mark", "perm0",
                 "invalid-arity0", "invalid-arity4", "invalid-arity8", "prefix2", "prefix3")
     assert len(cases) == len(expected) and tuple(case[1][0] for case in host.probe_cases()) == expected
@@ -1746,6 +1746,13 @@ def test_frontend_host_protocol(tmp: Path) -> None:
                       "n1-host: gc-infer live=1\nn1-host: annotate live=1\n"
                       "n1-host: codegen live=1\n", 0, 0)
     host.verify_probe(quiet, cases["valid-quiet"])
+    unexpected_timing = replace(quiet, stderr=quiet.stderr + "n1-host: timing phase=codegen-end elapsed_s=1.000\n")
+    try:
+        host.verify_probe(unexpected_timing, cases["valid-quiet"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("quiet N1 probe accepted codegen timing output")
     quiet_failure = RunResult("ok", 2, "", "n1-host: raw returned an invalid lowering result\n", 0, 0)
     host.verify_probe(quiet_failure, cases["lower-bad-result-quiet"])
     raw = RunResult("ok", 0, "N1_HOST_LOWER: passed lower-raw-order\n", "", 0, 0)
@@ -3030,6 +3037,33 @@ def test_frontend_native_process_protocol(tmp: Path) -> None:
         assert len(checks) == 2
         assert [call.args[1] for call in parses.call_args_list] == [entry, "a.ouro", entry, "b.ouro"]
 
+        diagnostic = root / "api-only"
+        diagnostic.mkdir()
+        labels = []
+
+        def run_api(label, command, timeout):
+            labels.append(label)
+            if label == "native-process-api-laws":
+                assert command == [str(diagnostic / "native-process/probe.exe")] and timeout == 30
+                return api
+            assert label == "native-build-probe" and timeout == 900
+            assert command[:3] == [str(producer), "--timings", entry] and command[4:] == ["b.ouro", entry]
+            (root / command[3]).write_bytes(image)
+            return replace(timed, stdout=command[3] + "\n")
+
+        evidence = direct.run_section(producer, diagnostic, run_api, 900, 30, lambda: None, api_only=True)
+        assert labels == ["native-build-probe", "native-process-api-laws"]
+        assert evidence["kind"] == "ouro.frontend-native-process-api.v1" and evidence["status"] == "passed"
+        assert list(evidence["binaries"]) == [entry] and evidence["api_laws"]["stdout"] == api_output
+        assert evidence == json.loads((diagnostic / "native-process/report.json").read_bytes())
+
+        failed_work = root / "api-timeout"
+        failed_work.mkdir()
+        rejected(lambda: direct.run_section(producer, failed_work,
+            lambda *_: replace(timed, status="timeout"), 900, 30, lambda: None, api_only=True))
+        failed = json.loads((failed_work / "native-process/report.json").read_bytes())
+        assert failed["status"] == "failed" and not failed["binaries"] and "api_laws" not in failed
+
 def test_frontend_native_toolchain_protocol(tmp: Path) -> None:
     """Synthetic source and byte receipts are separate from native stage acceptance."""
     import copy
@@ -3708,6 +3742,20 @@ def test_frontend_host_environment_overlay(tmp: Path) -> None:
             patch.object(host.direct_fs_read, "run_native_section", return_value={"status": "unavailable"}):
         assert host.main(argv) == 0
         assert fs_create.call_args.kwargs["parse_bytes"] is process.call_args.kwargs["parse_bytes"]
+        focused = root / "api-diagnostic"
+        focused_args = [*argv, "--out", str(focused), "--process-api-only"]
+        process.side_effect = None
+        process.return_value = {"kind": host.direct_process.API_DIAGNOSTIC_KIND, "status": "passed"}
+        with patch.object(host.sys, "platform", "win32"):
+            assert host.main(focused_args) == 0
+            assert process.call_args.kwargs["api_only"] is True and fs_create.call_count == 1
+            evidence = json.loads((focused / "process-api.json").read_bytes())
+            assert evidence["kind"] == "ouro.frontend-host-process-api.v1" and evidence["pass"]
+            assert "process_api" in evidence and "native_process" not in evidence
+            process.return_value = {"status": "unavailable"}
+            assert host.main(focused_args) == 1
+        assert not json.loads((focused / "process-api.json").read_bytes())["pass"]
+        assert not (focused / "frontend-host.json").exists()
     assert captured[0]["OURO_TOOLCHAIN_PROTOCOL"] == "owned 雪" and captured[1]["OURO_TOOLCHAIN_PROTOCOL"] == "parent value"
     assert {key: value for key, value in captured[0].items() if key != "OURO_TOOLCHAIN_PROTOCOL"} == {
         key: value for key, value in captured[1].items() if key != "OURO_TOOLCHAIN_PROTOCOL"}

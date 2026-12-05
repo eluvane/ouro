@@ -21,6 +21,7 @@ ouro_v *ouro_export_value(int i);
 void ouro_fe_reset_mir_pins(void);
 void ouro_fe_set_progress(int enabled);
 void ouro_fe_set_lowering_timings(int enabled);
+void ouro_fe_set_codegen_timings(void (*emit)(const char *));
 void ouro_fe_set_check_profile(double (*clock_now)(void));
 
 static int g_n1_timings;
@@ -47,14 +48,6 @@ static double n1_timing_now(void)
 #endif
 }
 
-static void n1_timing_reset(int enabled)
-{
-	g_n1_timings = enabled;
-	ouro_fe_set_lowering_timings(enabled);
-	g_n1_timing_start = enabled ? n1_timing_now() : -1.0;
-	g_n1_timing_last = g_n1_timing_start;
-}
-
 static void n1_timing_at(const char *phase, double now)
 {
 	if (!g_n1_timings)
@@ -73,6 +66,15 @@ static void n1_timing(const char *phase)
 {
 	if (g_n1_timings)
 		n1_timing_at(phase, n1_timing_now());
+}
+
+static void n1_timing_reset(int enabled)
+{
+	g_n1_timings = enabled;
+	ouro_fe_set_lowering_timings(enabled);
+	ouro_fe_set_codegen_timings(enabled ? n1_timing : 0);
+	g_n1_timing_start = enabled ? n1_timing_now() : -1.0;
+	g_n1_timing_last = g_n1_timing_start;
 }
 
 static ouro_v *keep_reset(ouro_v *v)
@@ -265,6 +267,7 @@ static void die_codegen(const char *phase, ouro_v *r)
 
 static unsigned long count_list(ouro_v *xs)
 {
+	ouro_v *root = xs;
 	unsigned long n = 0;
 	ouro_v *stack[64];
 	int sp = 0;
@@ -277,8 +280,13 @@ static unsigned long count_list(ouro_v *xs)
 			continue;
 		}
 		if (xs != 0 && xs->tag == OURO_TAG_CAT && xs->n == 2) {
-			if (sp >= 63)
+			if (sp >= 63) {
+				unsigned long exact;
+
+				if (g_n1_timings && ouro_nat_to_ulong(ouro_apply(ouro_fast("length"), root), &exact))
+					return exact;
 				return n;
+			}
 			stack[sp++] = OURO_F(xs, 1);
 			xs = OURO_F(xs, 0);
 			continue;
