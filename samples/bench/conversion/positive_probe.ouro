@@ -1,0 +1,306 @@
+-- @entry main
+
+import "positive_history.ouro",
+  "../../../compiler/driver.ouro",
+  "../../../std/cli.ouro",
+  "../../../std/io.ouro",
+  "../../../tools/collect_core.ouro",
+  "../../../tools/native_build_args.ouro";
+
+private def positive_probe_same_fact (left : PositiveFunctor) (right : PositiveFunctor) : Bool :=
+  let (MkPositiveFunctor name arity) := left in
+  let (MkPositiveFunctor other_name other_arity) := right in
+  andb (eqNat name other_name) (eqNat arity other_arity);
+
+private def positive_probe_fault (fault : NormalizeFault) : Nat :=
+  match fault with
+  | NormalizeNonFunction => 1 | NormalizeCaseBranchCount => 2 | NormalizeCaseScrutinee => 3
+  | NormalizeCaseInductive => 4 | NormalizeCaseParameters => 5 | NormalizeCaseConstructor => 6
+  | NormalizeCaseArguments => 7 | NormalizeFixArgument => 8 | NormalizeFixArity => 9
+  | NormalizeUnreducedHead => 10 | NormalizeStringBytes => 11 | NormalizeStringArguments => 12
+  | NormalizeUnresolvedLiteral => 13 | NormalizeStringType => 14
+  end;
+
+private def positive_probe_same_result (left : CheckResult (List PositiveFunctor))
+    (right : CheckResult (List PositiveFunctor)) : Bool :=
+  match left, right with
+  | CheckOk known, CheckOk other => list_eq PositiveFunctor positive_probe_same_fact known other
+  | CheckErr failure, CheckErr other =>
+      if let CheckReductionFailure fault := (failure : CheckFailure) then
+        if let CheckReductionFailure other_fault := (other : CheckFailure) then
+          eqNat (positive_probe_fault fault) (positive_probe_fault other_fault)
+        else False
+      else if let CheckResourceLimit := (failure : CheckFailure) then
+        if let CheckResourceLimit := (other : CheckFailure) then True else False
+      else False
+  | CheckOk _, CheckErr _ => False
+  | CheckErr _, CheckOk _ => False
+  end;
+
+private def positive_probe_path (path : PositiveHistoryPath) : Nat :=
+  match path with
+  | PositiveHistoryProofless => 0
+  | PositiveHistoryDescribed => 1
+  | PositiveHistoryEntryLimit => 2
+  | PositiveHistoryReplay => 3
+  end;
+
+private def positive_probe_plain (name : Nat) (constructor : Nat) : Entry :=
+  MkIndEntry name (MkIndDecl name [] [] 0 [MkCtor constructor (CInd name)]);
+
+private def positive_probe_parameter (name : Nat) (constructor : Nat) (annotation : CoreTerm) : Entry :=
+  MkIndEntry name (MkIndDecl name [MkParam 0 annotation] [] 0
+    [MkCtor constructor (CPi annotation (CApp(CInd name, CRel 0)))]);
+
+private def positive_probe_field (name : Nat) (field : CoreTerm) : Entry :=
+  MkIndEntry name (MkIndDecl name [MkParam 0 (CSort 0)] [] 0
+    [MkCtor (add name 1) (CPi (CSort 0) (CPi field (CApp(CInd name, CRel 1))))]);
+
+private def positive_probe_alias (name : Nat) (body : CoreTerm) : Entry :=
+  MkEntry name (CSort 1) (Just CoreTerm body);
+
+private def positive_probe_wide_name : Nat := mul 65536 (mul 65536 (mul 65536 65536));
+
+private def positive_probe_too_large : Nat -> CoreTerm :=
+  fix make (remaining : Nat) : CoreTerm :=
+    match remaining with
+    | Z => CSort 0
+    | S rest => CPi (CSort 0) (make rest)
+    end;
+
+private inductive PositiveProbeLaw : Type :=
+  | PositiveProbeLawOf : String -> Nat -> List Entry -> PositiveHistoryPath
+      -> CheckResult (List PositiveFunctor) -> PositiveProbeLaw;
+
+private def positive_probe_laws : List PositiveProbeLaw :=
+  let empty : CheckResult (List PositiveFunctor) := CheckOk (List PositiveFunctor) [] in
+  let exhausted : CheckResult (List PositiveFunctor) := CheckErr (List PositiveFunctor) CheckResourceLimit in
+  let malformed : CheckResult (List PositiveFunctor) :=
+    CheckErr (List PositiveFunctor) (CheckReductionFailure NormalizeNonFunction) in
+  let box : Entry := positive_probe_parameter 10 11 (CSort 0) in
+  let box_fact : CheckResult (List PositiveFunctor) := CheckOk (List PositiveFunctor) [MkPositiveFunctor 10 1] in
+  let contra : Entry := positive_probe_field 10 (CPi(CRel 0, CSort 0)) in
+  let nested : Entry := positive_probe_field 20 (CApp(CInd 10, CRel 0)) in
+  let nested_facts : CheckResult (List PositiveFunctor) :=
+    CheckOk (List PositiveFunctor) [MkPositiveFunctor 20 1, MkPositiveFunctor 10 1] in
+  let plain : Entry := positive_probe_plain 30 31 in
+  let alias_box : Entry := positive_probe_parameter 40 41 (CConst 50) in
+  let malformed_box : Entry := positive_probe_field 40 (CApp(CSort 0, CRel 0)) in
+  let indexed : Entry := MkIndEntry 40 (MkIndDecl 40 [MkParam 0 (CConst 50)] [CSort 0] 0 []) in
+  let mismatched : Entry := MkIndEntry 10 (MkIndDecl 50 [MkParam 0 (CConst 50)] [] 0 []) in
+  let bound : Entry := MkBoundEntry 10 (CSort 0)
+    (PrimitiveIntrinsicBinding PrimitiveU32Type PrimitiveTypeOnly PrimitiveNoGc (Nothing CoreTerm)) in
+  let role : Entry := MkRoleEntry (PrimitiveRoleOf PrimitiveNatRole
+    (PrimitiveInductiveOf 10 0 0 (CSort 0) [])) in
+  [ PositiveProbeLawOf "empty at zero fuel" 0 [] PositiveHistoryProofless empty
+  , PositiveProbeLawOf "mixed exact entry budget" 3 [plain, bound, role] PositiveHistoryProofless empty
+  , PositiveProbeLawOf "entry budget short by one" 2 [plain, bound, role] PositiveHistoryEntryLimit exhausted
+  , PositiveProbeLawOf "mismatched name skips variance" 1 [mismatched] PositiveHistoryProofless empty
+  , PositiveProbeLawOf "mismatched name still shadows" 600 [box, mismatched] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "certified at conservative floor" 261 [box] PositiveHistoryDescribed box_fact
+  , PositiveProbeLawOf "reference succeeds below floor" 260 [box] PositiveHistoryReplay box_fact
+  , PositiveProbeLawOf "old proof exhausted despite funded entries" 2 [box] PositiveHistoryReplay exhausted
+  , PositiveProbeLawOf "newer entry spends older proof fuel" 5 [box, plain] PositiveHistoryReplay exhausted
+  , PositiveProbeLawOf "same older proof before newer entry" 5 [box] PositiveHistoryReplay box_fact
+  , PositiveProbeLawOf "nested covariance and certificate order" 600 [box, nested] PositiveHistoryDescribed nested_facts
+  , PositiveProbeLawOf "same nested entry sees earlier contravariance" 600 [contra, nested] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "constructor reservations keep known certificates" 600
+      [box, positive_probe_plain 30 10, role] PositiveHistoryDescribed box_fact
+  , PositiveProbeLawOf "an actual entry may reuse a reserved constructor name" 600
+      [box, positive_probe_alias 11 (CSort 0)] PositiveHistoryDescribed box_fact
+  , PositiveProbeLawOf "bound replacement clears dependent certificates" 600
+      [box, nested, bound] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "family replacement clears prior before its proof" 600
+      [box, nested, positive_probe_field 10 (CApp(CInd 20, CRel 0))] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "new variance after shadow" 600 [box, nested, bound, positive_probe_parameter 40 41 (CSort 0)]
+      PositiveHistoryDescribed (CheckOk (List PositiveFunctor) [MkPositiveFunctor 40 1])
+  , PositiveProbeLawOf "indexed refusal needs one proof unit" 2 [indexed] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "indexed refusal with zero proof fuel" 1 [indexed] PositiveHistoryReplay exhausted
+  , PositiveProbeLawOf "unsupported term succeeds against historical alias" 600
+      [positive_probe_alias 50 (CSort 0), alias_box] PositiveHistoryReplay
+      (CheckOk (List PositiveFunctor) [MkPositiveFunctor 40 1])
+  , PositiveProbeLawOf "late alias shadow does not rewrite the earlier proof" 600
+      [positive_probe_alias 50 (CSort 0), alias_box, positive_probe_alias 50 (CConst 50)] PositiveHistoryReplay empty
+  , PositiveProbeLawOf "late alias cannot repair earlier exhaustion" 600
+      [positive_probe_alias 50 (CConst 50), alias_box, positive_probe_alias 50 (CSort 0)] PositiveHistoryReplay exhausted
+  , PositiveProbeLawOf "exact reduction fault before late shadow" 600
+      [malformed_box, positive_probe_alias 40 (CSort 0)] PositiveHistoryReplay malformed
+  , PositiveProbeLawOf "short entry budget precedes reduction fault" 1
+      [malformed_box, positive_probe_alias 40 (CSort 0)] PositiveHistoryEntryLimit exhausted
+  , PositiveProbeLawOf "oversize shape replays" 600
+      [positive_probe_parameter 40 41 (positive_probe_too_large 128)] PositiveHistoryReplay empty
+  , PositiveProbeLawOf "wide fuel and keys preserve distinct names" positive_probe_wide_name
+      [positive_probe_parameter (add positive_probe_wide_name 10) 51 (CSort 0), box] PositiveHistoryDescribed
+      (CheckOk (List PositiveFunctor) [MkPositiveFunctor 10 1, MkPositiveFunctor (add positive_probe_wide_name 10) 1])
+  ];
+
+private def positive_probe_check_law (law : PositiveProbeLaw) : Either String Unit :=
+  let (PositiveProbeLawOf name fuel entries wanted_path expected) := law in
+  let history : PositiveHistory := foldl Entry PositiveHistory positive_history_push positive_history_empty entries in
+  let prefix : List Entry := reverse_lin Entry entries in
+  let reference : CheckResult (List PositiveFunctor) := positive_environment_checked fuel prefix in
+  let (PositiveHistoryAnswered path actual) := positive_history_checked fuel history in
+  if notb (positive_probe_same_result expected reference) then Left String Unit (str_concat name " reference")
+  else if notb (positive_probe_same_result reference actual) then Left String Unit (str_concat name " candidate")
+  else if notb (eqNat (positive_probe_path wanted_path) (positive_probe_path path)) then
+    Left String Unit (str_concat name " path")
+  else Right String Unit MkUnit;
+
+private def positive_probe_fail (message : String) : IO Unit :=
+  do eprintln (str_concat "positive history " message);
+     exit 1;
+
+private def positive_probe_verify : List PositiveProbeLaw -> Nat -> IO Unit :=
+  fix run (laws : List PositiveProbeLaw) (count : Nat) : IO Unit :=
+    match laws with
+    | Nil => println (str_concat "VERIFIED " (str_of_nat count))
+    | Cons law rest => match positive_probe_check_law law with
+        | Left issue => positive_probe_fail issue
+        | Right _ => run rest (add count 1)
+        end
+    end;
+
+private def positive_probe_answer (fuel : Nat) (state : PositiveHistory) : CheckResult (List PositiveFunctor) :=
+  let (PositiveHistoryAnswered _ answer) := positive_history_checked fuel state in answer;
+
+private def positive_probe_scale (State : Type) (query : Nat -> State -> CheckResult (List PositiveFunctor))
+    (push : State -> Entry -> State) (initial : State) (parameterized : Bool) (total : Nat) : Either Nat Nat :=
+  (fix run (remaining : Nat) (fuel : Nat) (name : Nat) (state : State) : Either Nat Nat :=
+    match remaining with
+    | Z => Right Nat Nat total
+    | S rest =>
+        let valid : Bool := match query fuel state with
+          | CheckErr _ => False
+          | CheckOk known => match known with
+              | Nil => orb (notb parameterized) (eqNat name 1)
+              | Cons fact _ => andb parameterized (positive_probe_same_fact fact (MkPositiveFunctor (sub name 2) 1))
+              end
+          end in
+        if valid then
+          let entry : Entry := if parameterized then positive_probe_parameter name (add name 1) (CSort 0)
+            else positive_probe_plain name (add name 1) in
+          run rest (sub fuel 1) (add name 2) (push state entry)
+        else Left Nat Nat name
+    end) total (add 512 (mul 2 total)) 1 initial;
+
+private def positive_probe_benchmark (reference : Bool) (parameterized : Bool) (word : String) : IO Unit :=
+  match str_parse_nat word with
+  | Nothing => positive_probe_fail (str_concat "invalid family count " word)
+  | Just count =>
+      if orb (eqNat count 0) (compiler_lt_nat 100000 count) then
+        positive_probe_fail (str_concat "family count outside 1..100000 " word)
+      else
+        let result : Either Nat Nat := if reference then
+          positive_probe_scale (List Entry) positive_environment_checked
+            (fun (entries : List Entry) (entry : Entry) => Cons Entry entry entries) [] parameterized count
+          else positive_probe_scale PositiveHistory positive_probe_answer
+            positive_history_push positive_history_empty parameterized count in
+        match result with
+        | Left name => positive_probe_fail (str_concat "unexpected benchmark result at family " (str_of_nat name))
+        | Right calls => println (str_concat "RESULT queries=" (str_of_nat calls))
+        end
+  end;
+
+private inductive PositiveProbeCounts : Type :=
+  | PositiveProbeCountsOf : Nat -> Nat -> Nat -> Nat -> Nat -> PositiveProbeCounts;
+
+private def positive_probe_count (counts : PositiveProbeCounts) (ordinal : Nat)
+    (path : PositiveHistoryPath) : PositiveProbeCounts :=
+  let (PositiveProbeCountsOf proofless described replay visits reused) := counts in
+  let next_visits : Nat := add visits ordinal in
+  match path with
+  | PositiveHistoryProofless => PositiveProbeCountsOf (add proofless 1) described replay next_visits (add reused ordinal)
+  | PositiveHistoryDescribed => PositiveProbeCountsOf proofless (add described 1) replay next_visits (add reused ordinal)
+  | PositiveHistoryEntryLimit => PositiveProbeCountsOf proofless described replay next_visits (add reused ordinal)
+  | PositiveHistoryReplay => PositiveProbeCountsOf proofless described (add replay 1) next_visits reused
+  end;
+
+-- A successful file check keeps one entry per item. The declaration loop
+-- passes the predecessor of its current fuel to each inductive check.
+private def positive_probe_prefixes : List Entry -> Nat -> Nat -> List Entry -> PositiveHistory
+    -> PositiveProbeCounts -> Either Nat PositiveProbeCounts :=
+  fix visit (entries : List Entry) (fuel : Nat) (ordinal : Nat) (prefix : List Entry)
+      (history : PositiveHistory) (counts : PositiveProbeCounts) : Either Nat PositiveProbeCounts :=
+    match fuel with
+    | Z => Left Nat PositiveProbeCounts ordinal
+    | S remaining => match entries with
+        | Nil => Right Nat PositiveProbeCounts counts
+        | Cons entry rest =>
+            let checked : Either Nat PositiveProbeCounts :=
+              if let MkIndEntry _ _ := (entry : Entry) then
+                  let (PositiveHistoryAnswered path actual) := positive_history_checked remaining history in
+                  match positive_environment_checked remaining prefix with
+                  | CheckErr _ => Left Nat PositiveProbeCounts ordinal
+                  | CheckOk expected =>
+                      if positive_probe_same_result (CheckOk (List PositiveFunctor) expected) actual then
+                        Right Nat PositiveProbeCounts (positive_probe_count counts ordinal path)
+                      else Left Nat PositiveProbeCounts ordinal
+                  end
+              else Right Nat PositiveProbeCounts counts in
+            match checked with
+            | Left failure => Left Nat PositiveProbeCounts failure
+            | Right next => visit rest remaining (add ordinal 1) (Cons Entry entry prefix)
+                (positive_history_push history entry) next
+            end
+        end
+    end;
+
+private def positive_probe_unit (unit : Pair String String) : Pair (List Nat) (List Nat) :=
+  let (MkPair path source) := unit in
+  MkPair (List Nat) (List Nat) (prim_string_to_char_codes path) (prim_string_to_char_codes source);
+
+private def positive_probe_rooted (root : String) : IO Unit :=
+  match! collect_snapshot_with_reader collect_read_checked collect_fuel root with
+  | Left error => positive_probe_fail (str_cat3 root " " error)
+  | Right snapshot =>
+      let units : List (Pair (List Nat) (List Nat)) :=
+        map (Pair String String) (Pair (List Nat) (List Nat)) positive_probe_unit (collect_snapshot_files snapshot) in
+      let fuel : Nat := native_build_check_default_fuel in
+      match compile_checked_units fuel (prim_string_to_char_codes (collect_snapshot_root snapshot)) units with
+      | CErr error => let (ErrCode code detail) := error in
+          positive_probe_fail (str_concat root
+            (str_cat4 " check code=" (str_of_nat code) " detail=" (str_of_nat detail)))
+      | COk program =>
+          let entries : List Entry := reverse_lin Entry (checked_program_entries program) in
+          match positive_probe_prefixes entries fuel 0 [] positive_history_empty (PositiveProbeCountsOf 0 0 0 0 0) with
+          | Left ordinal => positive_probe_fail (str_cat3 root " replay mismatch at declaration " (str_of_nat ordinal))
+          | Right counts => let (PositiveProbeCountsOf proofless described replay visits reused) := counts in
+              println (str_concat (str_cat4 "ROOTED " root " entries=" (str_of_nat (length Entry entries)))
+                (str_cat4
+                  (str_cat4 " queries=" (str_of_nat (add proofless (add described replay))) " proofless=" (str_of_nat proofless))
+                  (str_cat4 " described=" (str_of_nat described) " replay=" (str_of_nat replay))
+                  (str_cat3 " prefix-entries=" (str_of_nat visits) " reused-prefix-entries=") (str_of_nat reused)))
+          end
+      end
+  end;
+
+private def positive_probe_usage : IO Unit :=
+  do eprintln "usage: positive-probe verify | rooted ROOT.ouro | (reference|incremental) COUNT [--parameterized]";
+     exit 2;
+
+private def positive_probe_command (mode : String) (argument : String) (flags : List String) : IO Unit :=
+  if str_eq mode "rooted" then
+    if nullb String flags then positive_probe_rooted argument else positive_probe_usage
+  else
+    let reference : Bool := str_eq mode "reference" in
+    if orb reference (str_eq mode "incremental") then
+      match flags with
+      | Nil => positive_probe_benchmark reference False argument
+      | Cons flag rest =>
+          if andb (str_eq flag "--parameterized") (nullb String rest) then
+            positive_probe_benchmark reference True argument
+          else positive_probe_usage
+      end
+    else positive_probe_usage;
+
+def main : IO Unit :=
+  match! argv with
+  | Nil => positive_probe_usage
+  | Cons _ arguments => match arguments with
+      | Nil => positive_probe_usage
+      | Cons mode rest => match rest with
+          | Nil => if str_eq mode "verify" then positive_probe_verify positive_probe_laws 0 else positive_probe_usage
+          | Cons argument flags => positive_probe_command mode argument flags
+          end
+      end
+  end;

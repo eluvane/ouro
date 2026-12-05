@@ -86,6 +86,22 @@ status() {
 	return $st
 }
 
+v2_lock_count() {
+	grep -Eq '"lockVersion"[[:space:]]*:[[:space:]]*2[[:space:]]*[,}]' Ouro.lock &&
+		[ "$(grep -Eo '"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"' Ouro.lock | wc -l)" -eq "$1" ]
+}
+
+verify_invalid_lock() {
+	if status "$PKG" verify; then
+		bad "$1" "expected nonzero"
+	elif grep -q 'verify: invalid' "$OUT/last.err"; then
+		ok "$1"
+	else
+		bad "$1" "no report"
+		cat "$OUT/last.err" >&2
+	fi
+}
+
 PROJ="$OUT/proj"
 mkdir -p "$PROJ"
 cd "$PROJ"
@@ -160,7 +176,8 @@ fi
 "$PKG" install >"$OUT/install.log" 2>&1
 if [ -f _ouro_pkgs/greet/src/lib.ouro ] &&
 	[ -f _ouro_pkgs/hello/src/lib.ouro ] &&
-	grep -q '"name":"hello"' Ouro.lock; then
+	grep -q '"name":"hello"' Ouro.lock &&
+	grep -q '"digest":"files=' Ouro.lock && ! grep -q '"lockVersion"' Ouro.lock; then
 	ok install
 else
 	bad install tree
@@ -281,6 +298,185 @@ else
 	fi
 fi
 
+SHA_REG="$OUT/sha-registry"
+SHA_PROJ="$OUT/proj-sha"
+mkdir -p "$SHA_REG/asset" "$SHA_PROJ"
+printf 'seal 1\n\nproject {\n  name = "asset"\n  version = "0.1.0"\n}\n\ndeps {\n}\n' \
+	>"$SHA_REG/asset/Ouro.seal"
+cd "$SHA_PROJ"
+"$PKG" init --name sha-app --registry "$SHA_REG" >"$OUT/sha-tree.log" 2>&1
+"$PKG" add asset --range '^0.1.0' >>"$OUT/sha-tree.log" 2>&1
+mkdir -p _ouro_pkgs/asset
+cp "$SHA_REG/asset/Ouro.seal" _ouro_pkgs/asset/Ouro.seal
+# The rolling digest includes the vendored path rather than the relative package path.
+printf '{"packages":[{"name":"asset","version":"0.1.0","source":"../sha-registry/asset","digest":"files=1,bytes=67,mix=3746045"}]}\n' \
+	>"$OUT/rolling.lock"
+cp "$OUT/rolling.lock" Ouro.lock
+if status "$PKG" verify && cmp -s Ouro.lock "$OUT/rolling.lock" &&
+	status "$PKG" list && cmp -s Ouro.lock "$OUT/rolling.lock"; then
+	ok legacy-lock-read
+else
+	bad legacy-lock-read "legacy read failed or changed lock"
+	cat "$OUT/last.err" >&2
+fi
+if status "$PKG" verify --sha256; then
+	bad verify-requires-sha256 "expected legacy lock rejection"
+elif grep -Fq 'verify: expected Ouro.lock version 2' "$OUT/last.err" &&
+	cmp -s Ouro.lock "$OUT/rolling.lock"; then
+	ok verify-requires-sha256
+else
+	bad verify-requires-sha256 "wrong rejection or lock changed"
+	cat "$OUT/last.err" >&2
+fi
+
+"$PKG" lock --sha256 >>"$OUT/sha-tree.log" 2>&1
+if v2_lock_count 1 &&
+	grep -Fq '"digest":"sha256:3ebfeb080939d3bc21318859823acab5398ecf55d115d00fcae317fb3bd1b2d1"' Ouro.lock &&
+	status "$PKG" verify --sha256; then
+	ok legacy-lock-migrated
+else
+	bad legacy-lock-migrated "expected v2 digest and successful verify"
+	cat Ouro.lock "$OUT/last.err" >&2
+fi
+
+mkdir -p "$SHA_REG/asset/a"
+printf 'note\n' >"$SHA_REG/asset/a-note.txt"
+printf '\000\377\001' >"$SHA_REG/asset/a/payload.bin"
+# Byte order places a-note.txt before a/payload.bin.
+sha_asset='sha256:a21bdf2b83252d7be1177d001bba0b19f36224e2b09c29ffbc28fbcc958414a5'
+"$PKG" update >>"$OUT/sha-tree.log" 2>&1
+if v2_lock_count 1 && grep -Fq "\"digest\":\"$sha_asset\"" Ouro.lock &&
+	cmp -s "$SHA_REG/asset/a/payload.bin" _ouro_pkgs/asset/a/payload.bin && status "$PKG" verify; then
+	ok sha-lock-binary
+else
+	bad sha-lock-binary "expected exact bytes, v2 digest and successful verify"
+	cat Ouro.lock "$OUT/last.err" >&2
+fi
+cp Ouro.lock "$OUT/sha-tree.lock"
+
+printf '\000\376\001' >_ouro_pkgs/asset/a/payload.bin
+if status "$PKG" verify; then
+	bad verify-binary-tampered "expected nonzero"
+elif grep -q 'digest mismatch for asset' "$OUT/last.err"; then
+	ok verify-binary-tampered
+else
+	bad verify-binary-tampered "no digest report"
+	cat "$OUT/last.err" >&2
+fi
+cp "$SHA_REG/asset/a/payload.bin" _ouro_pkgs/asset/a/payload.bin
+if status "$PKG" verify && cmp -s "$OUT/sha-tree.lock" Ouro.lock; then
+	ok verify-binary-restored
+else
+	bad verify-binary-restored "verify failed or changed lock"
+	cat "$OUT/last.err" >&2
+fi
+
+if status "$PKG" install && cmp -s "$OUT/sha-tree.lock" Ouro.lock &&
+	status "$PKG" lock && cmp -s "$OUT/sha-tree.lock" Ouro.lock; then
+	ok sha-lock-retained
+else
+	bad sha-lock-retained "install or lock failed or changed the v2 lock"
+	cat Ouro.lock "$OUT/last.err" >&2
+fi
+
+printf '{"lockVersion":99,"packages":[{"name":"asset","version":"0.1.0","source":"../sha-registry/asset","digest":"%s"}]}\n' \
+	"$sha_asset" >Ouro.lock
+verify_invalid_lock verify-unknown-lock-version
+printf '{"lockVersion":2,"packages":[{"name":"asset","version":"0.1.0","source":"../sha-registry/asset"}]}\n' >Ouro.lock
+verify_invalid_lock verify-lock-missing-sha
+printf '{"packages":[{"name":"asset","version":"0.1.0","source":"../sha-registry/asset","digest":"%s"}]}\n' \
+	"$sha_asset" >Ouro.lock
+verify_invalid_lock verify-unversioned-sha
+cp "$OUT/sha-tree.lock" Ouro.lock
+
+SHA_MIRROR_REG="$OUT/sha-mirror-registry"
+SHA_MIRROR_PROJ="$OUT/proj-sha-mirror"
+mkdir -p "$SHA_MIRROR_REG" "$SHA_MIRROR_PROJ"
+cp -R "$SHA_REG/asset" "$SHA_MIRROR_REG/asset"
+cd "$SHA_MIRROR_PROJ"
+"$PKG" init --name sha-app --registry "$SHA_MIRROR_REG" >"$OUT/sha-mirror.log" 2>&1
+"$PKG" add asset --range '^0.1.0' >>"$OUT/sha-mirror.log" 2>&1
+"$PKG" install --sha256 >>"$OUT/sha-mirror.log" 2>&1
+if cmp -s Ouro.lock "$OUT/sha-tree.lock" &&
+	grep -Eq '"source"[[:space:]]*:[[:space:]]*"asset"' Ouro.lock; then
+	ok sha-lock-portable
+else
+	bad sha-lock-portable "expected identical v2 locks with a registry-relative source"
+	diff -u "$OUT/sha-tree.lock" Ouro.lock >&2 || :
+fi
+
+STAGED_REG="$OUT/staged-registry"
+STAGED_PROJ="$OUT/proj-staged"
+mkdir -p "$STAGED_REG/first" "$STAGED_REG/second" "$STAGED_PROJ"
+printf 'seal 1\n\nproject {\n  name = "first"\n  version = "1.0.0"\n}\n\ndeps {\n  second = "^1.0.0"\n}\n' \
+	>"$STAGED_REG/first/Ouro.seal"
+printf 'seal 1\n\nproject {\n  name = "second"\n  version = "1.0.0"\n}\n\ndeps {\n}\n' \
+	>"$STAGED_REG/second/Ouro.seal"
+printf 'original first\n' >"$STAGED_REG/first/body.txt"
+printf 'original second\n' >"$STAGED_REG/second/body.txt"
+cd "$STAGED_PROJ"
+"$PKG" init --name staged-app --registry "$STAGED_REG" >"$OUT/staged.log" 2>&1
+"$PKG" add first --range '^1.0.0' >>"$OUT/staged.log" 2>&1
+"$PKG" install --sha256 >>"$OUT/staged.log" 2>&1
+cp -R _ouro_pkgs "$OUT/staged-before-vendor"
+cp Ouro.lock "$OUT/staged-before.lock"
+printf 'changed first\n' >"$STAGED_REG/first/body.txt"
+printf 'seal 1\n\nproject {\n  name = "second"\n  version = "2.0.0"\n}\n\ndeps {\n}\n' \
+	>"$STAGED_REG/second/Ouro.seal"
+if status "$PKG" update; then
+	bad update-transitive-failure "expected nonzero"
+elif grep -Fq 'version mismatch for second' "$OUT/last.err" &&
+	cmp -s Ouro.lock "$OUT/staged-before.lock" &&
+	diff -r "$OUT/staged-before-vendor" _ouro_pkgs; then
+	ok update-transitive-failure
+else
+	bad update-transitive-failure "wrong rejection or published files changed"
+	cat "$OUT/last.err" >&2
+fi
+
+case "$(uname -s)" in
+	MINGW*|MSYS*|CYGWIN*)
+		printf 'seal 1\n\nproject {\n  name = "second"\n  version = "1.0.0"\n}\n\ndeps {\n}\n' \
+			>"$STAGED_REG/second/Ouro.seal"
+		printf 'changed second\n' >"$STAGED_REG/second/body.txt"
+		# Windows file opens from Python do not share deletion.
+		if status "$PYTHON" - "$PKG" <<'PY'
+import subprocess
+import sys
+
+with open("Ouro.lock", "rb"):
+    sys.exit(subprocess.run([sys.argv[1], "update"], timeout=30).returncode)
+PY
+		then
+			bad update-lock-rename-rollback "expected nonzero"
+		elif grep -Eq '^filesystem rename status=[0-9]+ failed: Ouro.lock' "$OUT/last.err" &&
+			cmp -s Ouro.lock "$OUT/staged-before.lock" &&
+			diff -r "$OUT/staged-before-vendor" _ouro_pkgs &&
+			[ ! -e .ouro-pkg-update ]; then
+			ok update-lock-rename-rollback
+		else
+			bad update-lock-rename-rollback "wrong rejection or publication was not restored"
+			cat "$OUT/last.err" >&2
+		fi
+		;;
+esac
+
+OVERLAP_REG="$OUT/overlap"
+OVERLAP_PROJ="$OVERLAP_REG/loop"
+mkdir -p "$OVERLAP_PROJ"
+cd "$OVERLAP_PROJ"
+"$PKG" init --name loop --registry "$OVERLAP_REG" >"$OUT/overlap.log" 2>&1
+"$PKG" add loop --range '*' >>"$OUT/overlap.log" 2>&1
+if status "$PKG" install --sha256; then
+	bad install-stage-overlap "expected nonzero"
+elif grep -Fq 'package source overlaps install stage' "$OUT/last.err" &&
+	[ ! -e Ouro.lock ] && [ ! -e _ouro_pkgs ]; then
+	ok install-stage-overlap
+else
+	bad install-stage-overlap "wrong rejection or package files published"
+	cat "$OUT/last.err" >&2
+fi
+
 # A registry update can leave files with no source counterpart.
 EXTRA_REG="$OUT/extra-registry"
 EXTRA_PROJ="$OUT/proj-extra"
@@ -368,30 +564,24 @@ fi
 
 # Registry package directories must be real directories under the registry,
 # never symlinks or Windows reparse-point junctions to host files.
-OUTSIDE_PKG="$OUT/outside-package"
+OUTSIDE_REG="$OUT/outside-registry"
+OUTSIDE_PKG="$OUTSIDE_REG/linked"
 LINK_REG="$OUT/link-registry"
 mkdir -p "$OUTSIDE_PKG/src" "$LINK_REG"
 printf 'seal 1\n\nproject {\n  name = "linked"\n  version = "0.1.0"\n}\n\ndeps {\n}\n' \
 	>"$OUTSIDE_PKG/Ouro.seal"
 printf -- '-- @entry linked\n\ndef linked : Nat := Z;\n' \
 	>"$OUTSIDE_PKG/src/lib.ouro"
-link_made=0
-case "$(uname -s)" in
-	MINGW*|MSYS*|CYGWIN*)
-		if MSYS2_ARG_CONV_EXCL='*' cmd.exe /c mklink /J \
-			"$(cygpath -w "$LINK_REG/linked")" \
-			"$(cygpath -w "$OUTSIDE_PKG")" >"$OUT/link-create.log" 2>&1; then
-			link_made=1
-		fi
-		;;
-	*)
-		if ln -s "$OUTSIDE_PKG" "$LINK_REG/linked" \
-			>"$OUT/link-create.log" 2>&1; then
-			link_made=1
-		fi
-		;;
-esac
-if [ "$link_made" -ne 1 ]; then
+create_pkg_dir_link() {
+	case "$(uname -s)" in
+		MINGW*|MSYS*|CYGWIN*)
+			MSYS2_ARG_CONV_EXCL='*' cmd.exe /c mklink /J \
+				"$(cygpath -w "$1")" "$(cygpath -w "$2")"
+			;;
+		*) ln -s "$2" "$1" ;;
+	esac
+}
+if ! create_pkg_dir_link "$LINK_REG/linked" "$OUTSIDE_PKG" >"$OUT/link-create.log" 2>&1; then
 	bad registry-link-setup "could not create symlink/reparse fixture"
 	cat "$OUT/link-create.log" >&2
 else
@@ -409,6 +599,27 @@ else
 			bad registry-link-rejected "diagnostic missing"
 			cat "$OUT/last.err" >&2
 		fi
+	fi
+fi
+
+VENDOR_LINK_PROJ="$OUT/proj-vendor-link"
+mkdir -p "$VENDOR_LINK_PROJ/_ouro_pkgs"
+if ! create_pkg_dir_link "$VENDOR_LINK_PROJ/_ouro_pkgs/linked" "$OUTSIDE_PKG" \
+	>"$OUT/vendor-link-create.log" 2>&1; then
+	bad vendor-link-setup "could not create symlink/reparse fixture"
+	cat "$OUT/vendor-link-create.log" >&2
+else
+	cd "$VENDOR_LINK_PROJ"
+	"$PKG" init --name vendor-link-app --registry "$OUTSIDE_REG" >"$OUT/vendor-link.log" 2>&1
+	"$PKG" add linked --range '^0.1.0' >>"$OUT/vendor-link.log" 2>&1
+	if status "$PKG" install --sha256; then
+		bad vendor-link-rejected "expected nonzero"
+	elif grep -Fq 'unsafe link/reparse directory:' "$OUT/last.err" &&
+		grep -Fq '_ouro_pkgs/linked' "$OUT/last.err" && [ ! -e Ouro.lock ]; then
+		ok vendor-link-rejected
+	else
+		bad vendor-link-rejected "wrong rejection or lock created"
+		cat "$OUT/last.err" >&2
 	fi
 fi
 
@@ -439,31 +650,13 @@ else
 fi
 
 # Lockfile package names receive the same path-segment validation as manifests.
-printf '{"packages":[{"name":"../escape","version":"0.1.0","source":"x","digest":"x"}]}\n' \
+printf '{"lockVersion":2,"packages":[{"name":"../escape","version":"0.1.0","source":"x","digest":"%s"}]}\n' "$sha_asset" \
 	>"$PROJ2/Ouro.lock"
-if status "$PKG" verify; then
-	bad verify-traversal-lock "expected nonzero"
-else
-	if grep -q 'verify: invalid' "$OUT/last.err"; then
-		ok verify-traversal-lock
-	else
-		bad verify-traversal-lock "no report"
-		cat "$OUT/last.err" >&2
-	fi
-fi
+verify_invalid_lock verify-traversal-lock
 
 # A corrupted lockfile must not look like a successful empty verify.
 printf 'not-json\n' >"$PROJ2/Ouro.lock"
-if status "$PKG" verify; then
-	bad verify-invalid-lock "expected nonzero"
-else
-	if grep -q 'verify: invalid' "$OUT/last.err"; then
-		ok verify-invalid-lock
-	else
-		bad verify-invalid-lock "no report"
-		cat "$OUT/last.err" >&2
-	fi
-fi
+verify_invalid_lock verify-invalid-lock
 
 cd "$ROOT"
 

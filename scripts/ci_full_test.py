@@ -158,6 +158,51 @@ class FullAdmissionTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.verify()
 
+    def test_production_lint_tools_are_prepared_before_the_required_gate(self) -> None:
+        from ci_gate import gates, workflow_field, workflow_job, workflow_step
+
+        workflow = (ROOT / ".github/workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
+        validation = workflow_job(workflow, "validation")
+        names = ("Verify and install host compiler", "Restore production lint tools", "Prepare production lint tools",
+                 "Save prepared production lint tools", "Run profile")
+        positions = [validation.index("- name: " + name + "\n") for name in names]
+        self.assertEqual(positions, sorted(positions))
+        restore, prepare, save, run = [workflow_step(validation, name) for name in names[1:]]
+        self.assertEqual(workflow_field(restore, "if", 8),
+                         "${{ needs.groups.outputs.full == 'true' && startsWith(matrix.group, 'lint-production-') && "
+                         "!inputs.disable_cache && !inputs.independent_bootstrap }}")
+        self.assertNotIn("restore-keys:", restore)
+        self.assertEqual(workflow_field(restore, "key", 10),
+                         "ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-"
+                         "${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}-"
+                         "${{ needs.groups.outputs.suite_cache_digest }}")
+        self.assertEqual(workflow_field(prepare, "if", 8),
+                         "${{ steps.lint-tools-cache.outcome == 'success' && "
+                         "(steps.lint-tools-cache.outputs.cache-matched-key == '' || "
+                         "steps.lint-tools-cache.outputs.cache-hit == 'true') }}")
+        cache_root = workflow_field(prepare, "OURO_CACHE_DIR", 10)
+        self.assertEqual(cache_root, "_cache/lint")
+        for step in (restore, save):
+            self.assertEqual(workflow_field(step, "path", 10), cache_root + "/native-tools")
+        self.assertEqual(workflow_field(save, "key", 10), "${{ steps.lint-tools-cache.outputs.cache-primary-key }}")
+        self.assertEqual(workflow_field(save, "if", 8),
+                         "${{ steps.lint-tools.outcome == 'success' && !inputs.source_sha && "
+                         "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
+                         "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && "
+                         "steps.lint-tools-cache.outputs.cache-primary-key != '' && "
+                         "steps.lint-tools-cache.outputs.cache-matched-key == '' }}")
+        self.assertEqual(workflow_field(run, "OURO_CI_PREPARED_LINT", 10),
+                         "${{ steps.lint-tools.outcome == 'success' && '1' || '0' }}")
+        self.assertEqual(workflow_field(run, "if", 8), "${{ needs.groups.outputs.task == 'validate' }}")
+        command = workflow_field(prepare, "run", 8)
+        self.assertIn('python scripts/native_tool_build.py --compiler "$OURO_C_BUILD_DIR/ouro1"', command)
+        self.assertIn('--tool tools/lint.ouro "$OURO_C_BUILD_DIR/ouro-lint"', command)
+        self.assertIn('--tool tools/pkg/main.ouro "$lint_out/ouro-pkg"', command)
+        output = command.splitlines()[0].removeprefix('lint_out="').removesuffix('"')
+        for gate in gates():
+            if gate.name.startswith("lint-production-"):
+                self.assertEqual(dict(gate.env)["LINT_SUITE_OUT"], output.replace("${GROUP##*-}", gate.name.rsplit("-", 1)[1]))
+
 
 class FullTransferTests(unittest.TestCase):
     @classmethod
@@ -195,21 +240,35 @@ class FullTransferTests(unittest.TestCase):
         self.assertCountEqual(re.findall(r"^      - (.+)$", steps, re.MULTILINE), ["name: " + name for name in expected])
         for name, inputs in expected.items():
             action = ci_gate.workflow_step(steps, name)
-            self.assertCountEqual(re.findall(r"^        ([a-z-]+):", action, re.MULTILINE), ("uses", "with"))
+            fields = ("id", "uses", "with") if name == "Download completed group results" else ("uses", "with")
+            self.assertCountEqual(re.findall(r"^        ([a-z-]+):", action, re.MULTILINE), fields)
             self.assertRegex(ci_gate.workflow_field(action, "uses", 8), r"^actions/download-artifact@[a-f0-9]{40}(?: #.*)?$")
             self.assertEqual(ci_gate.workflow_field(action, "with", 8), inputs)
 
-    def test_shard_summary_runs_only_after_scheduled_full_verification(self):
+    def test_scheduled_shard_measurements_follow_strict_verification(self):
         job = ci_gate.workflow_job(self.workflow, "full-validation")
         proof = ci_gate.workflow_step(job, "Require exact coverage for both platforms")
+        incident = ci_gate.workflow_step(job, "Report incomplete Full")
+        download = ci_gate.workflow_step(job, "Download Linux shard results for diagnostics")
         summary = ci_gate.workflow_step(job, "Report scheduled Linux shard measurements")
-        self.assertTrue(proof and job.index(proof) < job.index(summary))
+        order = [job.index(step) for step in (proof, incident, download, summary)]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(ci_gate.workflow_field(incident, "if", 8), "${{ failure() || cancelled() }}")
+        self.assertEqual(ci_gate.workflow_field(download, "if", 8),
+                         "${{ failure() && !cancelled() && github.event_name == 'schedule' && !inputs.source_sha && "
+                         "steps.checkout.outcome == 'success' && steps.group-results.outcome != 'success' }}")
+        self.assertEqual(ci_gate.workflow_field(download, "with", 8),
+                         "pattern: full-result-${{ github.run_attempt }}-linux-compiler-*\npath: _build/ci/linux-shard-results")
         self.assertEqual(ci_gate.workflow_field(summary, "if", 8),
-                         "${{ success() && github.event_name == 'schedule' && !inputs.source_sha }}")
-        command = ci_gate.workflow_field(summary, "run", 8).splitlines()
-        self.assertEqual(command[0], "if ! python3 scripts/compiler_shards.py --collect-results _build/ci/full-results"
-                                     " --out _build/ci/compiler-shard-profile.json; then")
-        self.assertIn('"$GITHUB_STEP_SUMMARY"', command[1])
+                         "${{ !cancelled() && github.event_name == 'schedule' && !inputs.source_sha }}")
+        self.assertEqual(ci_gate.workflow_field(summary, "OURO_CI_PLAN_DIGEST", 10), "${{ needs.manifest.outputs.digest }}")
+        self.assertEqual(ci_gate.workflow_field(summary, "OURO_CI_COMPILER_SHA256", 10),
+                         "${{ needs.host-compiler.outputs.sha256_Linux }}")
+        self.assertEqual(ci_gate.workflow_field(summary, "RESULTS_DIR", 10),
+                         "${{ steps.group-results.outcome == 'success' && '_build/ci/full-results' || '_build/ci/linux-shard-results' }}")
+        command = ci_gate.workflow_field(summary, "run", 8)
+        self.assertIn('scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out "$path"', command)
+        self.assertIn('"$GITHUB_STEP_SUMMARY"', command)
 
 
 class BootstrapWorkerTests(unittest.TestCase):
@@ -367,7 +426,8 @@ class BootstrapWorkerTests(unittest.TestCase):
 
 
 def evidence_tests() -> None:
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in (FullAdmissionTests, FullTransferTests, BootstrapWorkerTests))
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
+                              for case in (FullAdmissionTests, FullTransferTests, BootstrapWorkerTests))
     if not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful():
         raise ValueError("Full admission self-tests failed")
 

@@ -224,6 +224,10 @@ def module_cache(run, directory):
 
 
 def user_test_runner(run, directory):
+    compiler = run.tool("ouro1").as_posix()
+    runner = run.tool("ouro-test")
+    bindings = {"OURO1_COMPILER": compiler, "OURO_BUILD_TOOL_COMPILER": compiler,
+                "OURO_PREPARED_COLLECTOR": run.tool("ouro-collect").as_posix()}
     count = 2 + run.seed % 4
     files = []
     for failing in (False, True):
@@ -242,27 +246,33 @@ def user_test_runner(run, directory):
         exe = directory / (name + ".exe")
         sh = shell()
         built = run.command([sh, ROOT / "scripts/build_tool.sh", path, exe], ROOT, "test-program-build",
-                            env=environment(build=True, shell_path=sh), timeout=120)
+                            env=environment(build=True, shell_path=sh) | bindings, timeout=120)
         run.require(built.ok, "test-program-build", "exit 0", run.output(built))
         actual = run.command([exe], directory, "test-program-run")
         run.require(actual.returncode == int(failing) and actual.stdout == expected,
                     "test-known-counts", {"exit_code": int(failing), "stdout": expected}, run.output(actual))
         files.append(path)
-    env = environment(build=True)
+    env = environment(build=True) | bindings
     env["OURO_TEST_OUT"] = (directory / "runner-bin").as_posix()
     for name, inputs, rc, fragment in (("pass", files[:1], 0, "test: ok"), ("fail", files, 1, "test: failed")):
-        result = run.command([run.tool("ouro-test"), *inputs], directory, "test-runner-" + name, env=env, timeout=180)
+        result = run.command([runner, *inputs], directory, "test-runner-" + name, env=env, timeout=180)
         run.require(result.returncode == rc and fragment in result.stdout + result.stderr,
                     "test-runner-" + name, {"exit_code": rc, "message": fragment}, run.output(result))
     sh = shell()
+    discovery_env = environment(build=True, shell_path=sh) | bindings
+    logical_runner = runner
+    # A Windows build requested without .exe keeps its receipt under the requested name.
+    if os.name == "nt" and runner.suffix == ".exe" and not runner.with_suffix(".exe.build.json").is_file():
+        logical_runner = runner.with_suffix("")
+    discovery_env["OURO_PREPARED_TEST_RUNNER"] = logical_runner.as_posix()
     discovered = run.command([sh, ROOT / "scripts/ouro1.sh", "test"], directory,
-                             "test-runner-discovery", env=environment(build=True, shell_path=sh), timeout=180)
+                             "test-runner-discovery", env=discovery_env, timeout=180)
     expected_failure = "FAIL run ./failure_test.ouro\ntest: failed\n"
     run.require(discovered.returncode == 1 and discovered.stdout == "ok run ./success_test.ouro\n"
                 and discovered.stderr == expected_failure,
                 "test-runner-discovery", "discover and run the passing and intentionally failing local tests", run.output(discovered))
     write(files[0].with_suffix(".golden"), "deliberately wrong golden\n")
-    result = run.command([run.tool("ouro-test"), files[0]], directory, "test-runner-golden", env=env, timeout=120)
+    result = run.command([runner, files[0]], directory, "test-runner-golden", env=env, timeout=120)
     run.require(result.returncode == 1 and "FAIL golden" in result.stderr, "test-runner-golden", "exit 1, golden mismatch", run.output(result))
 
 

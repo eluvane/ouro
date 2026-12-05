@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field
 from heapq import nlargest
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -24,21 +26,41 @@ from local_scheduler import (
 from repo_support import finite_number, hash_json, write_json_atomic
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER_SHARDS = 16
 SHARD_MEMORY_MIB = 3072
 SHARD_PREWARM_MEMORY_MIB = 2 * SHARD_MEMORY_MIB
 SHARD_PREWARM_ENV = "OURO_CI_COMPILER_SHARD_PREWARM"
+SUITE_CACHE_MISS_ENV = "OURO_CI_SUITE_CACHE_MISS"
 # Match the compiler fixture timeout in tools/test/process_model.ouro.
 SHARD_PREWARM_TIMEOUT_S = 1800
 SHARD_REPORT_KIND = "ouro.compiler-shards.v1"
 FIXTURE_REPORT_KIND = "ouro.compiler-shard-result.v1"
 PROFILE_KIND = "ouro.compiler-shard-profile.v1"
+PROFILE_REPORT_KIND = PROFILE_KIND
 RSS_SAMPLE_INTERVAL_S = 0.5
 TIMING_REPORT_LIMIT = 8
 TIMING_REPORT_MAX_BYTES = 256 * 1024
+# Allow one coarse last-write timestamp tick outside the monotonic sample windows.
+PHASE_CLOCK_QUANTUM_NS = 20_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class PhaseClockReading:
+    mtime_ns: int
+    before_ns: int
+    after_ns: int
+    device: int
+
+
+@dataclass(slots=True)
+class FixtureTiming:
+    start: PhaseClockReading | None = None
+    finish: PhaseClockReading | None = None
+    previous_logs: dict[Path, tuple[int, int, int, int, int]] = field(default_factory=dict)
+    error: str | None = None
 
 
 def fixture_plan(root: Path) -> dict[str, list[str]]:
@@ -47,6 +69,98 @@ def fixture_plan(root: Path) -> dict[str, list[str]]:
     inventory = compiler_fixture_roots(root)
     return {f"compiler-checking-{index}": compiler_shard_entries(inventory, index)
             for index in range(1, COMPILER_SHARDS + 1)}
+
+
+def _preprocess_allocations(entry: str, unit_count: int, trace: bytes) -> list[int]:
+    before = b"before-unit-list"
+    unit = b"frontend-after-preprocess-unit"
+    after = b"frontend-after-preprocess"
+    markers = []
+    for line in trace.splitlines():
+        match = re.fullmatch(rb"OURO_MEM_HEAP label=(\S+) .+ total_alloc_bytes=(\d+) reclaimed_bytes=\d+", line)
+        if match is None:
+            raise ValueError(f"{entry}: unexpected compiler trace: {line[:160]!r}")
+        if match[1] in (before, unit, after):
+            markers.append((match[1], int(match[2])))
+        elif markers and markers[-1][0] != after:
+            raise ValueError(f"{entry}: unexpected phase during preprocessing: {match[1]!r}")
+    if [label for label, _ in markers] != [before, *([unit] * unit_count), after]:
+        raise ValueError(f"{entry}: incomplete or out-of-order preprocessing trace for {unit_count} units")
+    totals = [total for _, total in markers]
+    deltas = [end - start for start, end in pairwise(totals)]
+    if any(delta < 0 for delta in deltas):
+        raise ValueError(f"{entry}: decreasing compiler allocation counter")
+    return deltas[:-1]
+
+
+def profile_preprocessing(root: Path, compiler: Path, entries: Sequence[str]) -> dict:
+    from frontend_regen import capture_unit_inputs, ouro1_cmd
+    from ourosmith.limits import run_limited_bytes
+    from repo_support import decode_source_text, sha256_file
+    from selfhost_module_cache import quoted_import_targets
+
+    entries = [Path(name.replace("\\", "/")).as_posix() for name in entries]
+    if not entries or len(entries) != len(set(entries)):
+        raise ValueError("provide each preprocessing root once")
+    root = root.resolve()
+    compiler = compiler.resolve(strict=True)
+    compiler_hash = sha256_file(compiler)
+    fuel = 999999
+    visits: dict[str, list[int | None]] = {}
+    fixtures = []
+    with tempfile.TemporaryDirectory(prefix="ouro-preprocess-") as temporary:
+        snapshot = Path(temporary)
+
+        def read_source(path: Path) -> bytes:
+            if not path.resolve().is_relative_to(root):
+                raise ValueError(f"preprocessing source outside repository: {path}")
+            return path.read_bytes()
+
+        def freeze_source(data: bytes, name: str) -> list[str]:
+            path = Path(name)
+            if path.anchor or ".." in path.parts:
+                raise ValueError(f"preprocessing profile requires a repository-relative source: {name}")
+            target = snapshot / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            return quoted_import_targets(decode_source_text(data), name)
+
+        closures, sources = capture_unit_inputs(entries, source_root=root, parse_bytes=freeze_source, read_source=read_source)
+        for entry, units in closures.items():
+            command = [*ouro1_cmd(compiler), "check", entry, str(fuel)]
+            for path in units:
+                command.extend(("--unit", path))
+            result = run_limited_bytes(command, cwd=snapshot, env={**os.environ, "OURO_MEM_TRACE": "1"},
+                                       timeout_s=SHARD_PREWARM_TIMEOUT_S, memory_mb=SHARD_MEMORY_MIB)
+            if result.status != "ok" or result.returncode != 0 or result.stdout != b"CHECK_OK\n":
+                raise ValueError(f"{entry}: compiler check {result.status}, exit {result.returncode}: "
+                                 f"{result.stdout[-160:]!r} {result.stderr[-320:]!r}")
+            allocations = _preprocess_allocations(entry, len(units), result.stderr)
+            # The host preprocesses the last --unit first. That delta includes input-list construction and heap setup.
+            for path, allocated in zip(reversed(units), [None, *allocations[1:]], strict=True):
+                visits.setdefault(path, []).append(allocated)
+            fixtures.append({"fixture": entry, "unit_visits": len(units), "check_elapsed_s": result.elapsed_s,
+                             "ordered_inputs_sha256": hash_json([(path, sources[path].sha256) for path in units]),
+                             "setup_and_root_allocated_bytes": allocations[0],
+                             "imports_allocated_bytes": sum(allocations[1:])})
+        for path, digest in sources.items():
+            if sha256_file(snapshot / path) != digest.sha256:
+                raise ValueError(f"{path}: frozen preprocessing source changed during profiling")
+    if sha256_file(compiler) != compiler_hash:
+        raise ValueError("compiler changed during preprocessing profile")
+    repeated = []
+    for path, samples in visits.items():
+        if len(samples) > 1:
+            measured = [size for size in samples[1:] if size is not None]
+            repeated.append({"unit": path, "source_sha256": sources[path].sha256, "visits": len(samples),
+                             "measured_repeat_visits": len(measured), "repeat_allocated_bytes": sum(measured)})
+    repeated.sort(key=lambda row: (-row["repeat_allocated_bytes"], row["unit"]))
+    total = sum(map(len, visits.values()))
+    return {"kind": "ouro.compiler-preprocess-profile.v1", "compiler_sha256": compiler_hash, "fuel": fuel,
+            "unit_visits": total, "distinct_units": len(visits), "repeat_visits": total - len(visits),
+            "measured_repeat_visits": sum(row["measured_repeat_visits"] for row in repeated),
+            "repeat_allocated_bytes": sum(row["repeat_allocated_bytes"] for row in repeated),
+            "fixtures": fixtures, "repeated_units": repeated}
 
 
 def _p95(values: Sequence[int]) -> int:
@@ -148,6 +262,11 @@ def _fixture_costs(shard: dict, expected: list[str], path: Path, rss: dict[str, 
         prepare, run = sample.get("prepare_ns"), sample.get("run_ns")
         if type(prepare) is not int or type(run) is not int or min(prepare, run) < 0 or prepare + run == 0:
             raise ValueError(f"{path}: invalid phase timing for {entry}")
+        fields = ("prewarm_ns", "check_ns", "build_ns")
+        if any(field in sample for field in fields):
+            phases = [sample.get(field) for field in fields]
+            if any(type(value) is not int or value < 0 for value in phases) or sum(phases) != prepare:
+                raise ValueError(f"{path}: preparation phases differ from total for {entry}")
         costs[entry] = prepare + run
         peak = sample.get("sampled_peak_rss_kib")
         if peak is not None:
@@ -250,8 +369,11 @@ def compare_shard_counts(root: Path, paths: Sequence[Path]) -> dict:
     return _work_model(root, _report_records(paths))
 
 
-def collect_results(root: Path, directory: Path, output: Path) -> str:
+def collect_results(root: Path, directory: Path, output: Path, env: Mapping[str, str] | None = None) -> str | int:
     from ci_results import REPORT_KIND, passed_gate
+
+    if env is not None:
+        return _collect_scheduled_results(root, directory, output, env)
 
     candidates = []
     if directory.is_symlink() or not directory.is_dir():
@@ -345,6 +467,61 @@ def rebalance_from_reports(root: Path, paths: Sequence[Path], *, update_inventor
                 temporary.unlink(missing_ok=True)
     return {f"compiler-checking-{index}": compiler_shard_entries(ordered, index)
             for index in range(1, COMPILER_SHARDS + 1)}
+
+
+def _collect_scheduled_results(root: Path, directory: Path, output: Path, env: Mapping[str, str]) -> int:
+    from ci_results import COMPILER_ENV, PLAN_ENV, SHA256, check_report, checked_commit, positive_id
+
+    run_id = positive_id(env.get("GITHUB_RUN_ID", ""))
+    attempt = positive_id(env.get("GITHUB_RUN_ATTEMPT", ""))
+    revision = checked_commit(root, env.get("GITHUB_SHA", ""))
+    digest, compiler = env.get(PLAN_ENV, ""), env.get(COMPILER_ENV, "")
+    if not SHA256.fullmatch(digest) or not SHA256.fullmatch(compiler):
+        raise ValueError("scheduled Linux compiler profile requires the Full plan and Linux compiler SHA-256")
+    if directory.is_symlink():
+        raise ValueError(f"{directory}: expected a results directory")
+    expected = fixture_plan(root)
+    receipts = {index: directory / f"full-result-{attempt}-linux-compiler-{index}" / "ci-summary.json"
+                for index in range(1, COMPILER_SHARDS + 1)}
+    missing = [str(index) for index, path in receipts.items() if not path.is_file()]
+    if missing:
+        raise ValueError(f"{COMPILER_SHARDS - len(missing)}/{COMPILER_SHARDS} Linux compiler shard receipts "
+                         f"for attempt {attempt}; missing shards {', '.join(missing)}")
+    identity = {"run_id": run_id, "run_attempt": attempt, "revision": revision, "plan_digest": digest}
+    records = []
+    for index, path in receipts.items():
+        group = f"compiler-{index}"
+        gate = f"compiler-checking-{index}"
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ValueError(f"{path}: expected a regular result receipt")
+        with path.open("rb") as stream:
+            raw = stream.read(TIMING_REPORT_MAX_BYTES + 1)
+        if len(raw) > TIMING_REPORT_MAX_BYTES:
+            raise ValueError(f"{path}: result receipt exceeds size limit")
+        report = json.loads(raw, object_pairs_hook=_unique_timing_report_fields)
+        if (not isinstance(report, dict) or report.get("workflow_job") != "validation"
+                or report.get("profile") != "nightly" or report.get("group") != group):
+            raise ValueError(f"{path}: expected a nightly compiler group receipt")
+        check_report(report, f"linux-{group}", {"gate_ids": [gate], "fixture_ids": expected[gate]},
+                     tested_sha=revision, plan_digest=digest, run_id=run_id, run_attempt=attempt,
+                     compiler_sha256=compiler)
+        profile = report["gates"][0].get("compiler_shard_profile")
+        if not isinstance(profile, dict) or any(profile.get(key) != value for key, value in identity.items()):
+            raise ValueError(f"{path}: native shard report is missing or differs from the current attempt")
+        if profile.get("gate") != gate:
+            raise ValueError(f"{path}: native profile is for a different gate")
+        if profile.get("timing_error") is not None:
+            raise ValueError(f"{path}: native fixture timing failed: {profile['timing_error']}")
+        if profile.get("fixture_costs") is None:
+            raise ValueError(f"{path}: no complete native fixture timings")
+        records.append((path, profile))
+    model = _work_model(root, records)
+    candidate = {f"compiler-checking-{index}": shard["fixture_ids"]
+                 for index, shard in enumerate(model["balanced"][-1]["shards"], 1)}
+    write_json_atomic(output, {"kind": PROFILE_REPORT_KIND, "platform": "Linux", **identity,
+                               "compiler_sha256": compiler, "reports": [report for _, report in records],
+                               "candidate": candidate, "model": model})
+    return sum(map(len, expected.values()))
 
 
 def _read_shard_timings(path: Path, checks: dict[str, list[str]], inventory_sha256: str,
@@ -455,7 +632,8 @@ def run_shards(runner: Path, out: Path, *, jobs: int, native: bool, probe_failur
         checkout = directory / "src"
         artifacts = checkout / "_build" / "tests"
         stdout_path, stderr_path = directory / "stdout.log", directory / "stderr.log"
-        started_ns = finished_ns = native_ns = 0
+        native_ns = 0
+        timing = FixtureTiming()
         rss_samples = []
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             command = [str(runner), "--native-suite=compiler-checking", f"--out={artifacts.as_posix()}",
@@ -465,13 +643,12 @@ def run_shards(runner: Path, out: Path, *, jobs: int, native: bool, probe_failur
             try:
                 snapshot.copy_to(checkout)
                 env = shard_environment(checkout, artifacts, allocation, tools)
-                started_ns = time.time_ns()
-                native_start = time.perf_counter_ns()
-                with subprocess.Popen(command, cwd=checkout, env=env, stdout=stdout, stderr=stderr) as process:
-                    with _sample_tree(process.pid, rss_samples) if jobs == 1 else nullcontext():
-                        returncode = process.wait()
-                native_ns = time.perf_counter_ns() - native_start
-                finished_ns = time.time_ns()
+                with observe_fixture_timing(checkout, artifacts, fixtures[task.name]) as timing:
+                    native_start = time.perf_counter_ns()
+                    with subprocess.Popen(command, cwd=checkout, env=env, stdout=stdout, stderr=stderr) as process:
+                        with _sample_tree(process.pid, rss_samples) if jobs == 1 else nullcontext():
+                            returncode = process.wait()
+                    native_ns = time.perf_counter_ns() - native_start
             except (OSError, ValueError) as exc:
                 stderr.write(f"COMPILER_CHECK_SUITE: shard {task.name}: {exc}\n".encode())
                 returncode = 1
@@ -485,8 +662,8 @@ def run_shards(runner: Path, out: Path, *, jobs: int, native: bool, probe_failur
                 "elapsed_s": round(time.perf_counter() - shard_started, 6),
                 "stdout": str(stdout_path), "stderr": str(stderr_path), "artifacts": str(artifacts),
                 "fixture_rows": expected, "completed_rows": [row for row in printed if row in expected],
-                **fixture_metrics(checkout, artifacts, fixtures[task.name], passed=passed, started_ns=started_ns,
-                                  finished_ns=finished_ns, native_ns=native_ns, prewarmed={}, prewarm_ns=0, rss_samples=rss_samples)}
+                **fixture_metrics(checkout, artifacts, fixtures[task.name], passed=passed, timing=timing,
+                                  native_ns=native_ns, prewarmed={}, prewarm_ns=0, rss_samples=rss_samples)}
 
     tasks = [Task(name, max_jobs=1, memory_mib=SHARD_MEMORY_MIB) for name in checks]
     memory_mib = available_memory_mib()
@@ -545,7 +722,7 @@ def verify_prepared_runner(logical: Path, runner: Path, compiler: Path) -> None:
 
 def prewarm_fixture_order(names: list[str]) -> list[str]:
     long_builds = {"native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"}
-    # Prioritize these cold builds only while they share a two-worker shard.
+    # Prioritize these cold builds while they share a shard.
     if long_builds.issubset(names):
         return sorted(names, key=lambda name: name not in long_builds)
     return names
@@ -562,12 +739,12 @@ def _sample_tree(pid: int, samples: list[tuple[int, int, int]]):
 
     def observe() -> None:
         while not stopped.wait(RSS_SAMPLE_INTERVAL_S):
-            begin = time.time_ns()
+            begin = time.perf_counter_ns()
             try:
                 rss = tree_rss_kb(pid)
             except OSError:
                 continue
-            end = time.time_ns()
+            end = time.perf_counter_ns()
             if rss > 0 and end >= begin:
                 samples.append((begin, end, rss))
 
@@ -584,8 +761,12 @@ def _sample_tree(pid: int, samples: list[tuple[int, int, int]]):
         thread.join()
 
 
+def prewarm_worker_count(jobs: int, memory_mib: int) -> int:
+    return min(jobs, memory_mib // SHARD_MEMORY_MIB)
+
+
 def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, str], logs: Path,
-                      prewarm_rss: dict[str, int]) -> dict[str, int] | None:
+                      workers: int, prewarm_rss: dict[str, int]) -> dict[str, int] | None:
     from ci_gate import compiler_fixture_rows, compiler_shard_entries
     from native_tool_build import COMPILER_SHARD_C_WORKERS_ENV
     from ourosmith.limits import run_limited_bytes
@@ -608,7 +789,7 @@ def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, 
     by_name = {names[path]: path for path in entries}
 
     def build_fixture(task: Task, allocation: Allocation) -> tuple[bool, int, int]:
-        worker_env = {**env, **allocation.environment()}
+        worker_env = {**env, **allocation.environment(env)}
         worker_env.pop(COMPILER_SHARD_C_WORKERS_ENV, None)
         name = task.name
         samples = []
@@ -622,7 +803,8 @@ def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, 
         return result.status != "ok" or result.returncode != 0, elapsed, max((sample[2] for sample in samples), default=0)
 
     tasks = [Task(name, max_jobs=1, memory_mib=SHARD_MEMORY_MIB) for name in prewarm_fixture_order(list(by_name))]
-    results, stats = run_tasks(tasks, jobs=2, memory_mib=SHARD_PREWARM_MEMORY_MIB, run=build_fixture,
+    workers = min(workers, len(tasks))
+    results, stats = run_tasks(tasks, jobs=workers, memory_mib=workers * SHARD_MEMORY_MIB, run=build_fixture,
                                stop=lambda result: result[0])
     write_json_atomic(logs / "prewarm.json", {
         "schedule": stats, "failed": [name for name in by_name if name in results and results[name][0]],
@@ -635,33 +817,110 @@ def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, 
     return {by_name[name]: elapsed for name, (_, elapsed, _) in results.items()}
 
 
-def fixture_phase_costs(root: Path, out: Path, fixtures: dict[str, str], *, started_ns: int, finished_ns: int,
-                        prewarmed: dict[str, int], prewarm_rss: dict[str, int],
-                        rss_samples: Sequence[tuple[int, int, int]]) -> list[dict]:
+def fixture_log_paths(root: Path, out: Path, name: str, entry: str) -> tuple[Path, ...]:
+    extensions = ("check", "build", "err")
+    if (root / entry).with_suffix(".golden").is_file():
+        extensions += ("diff",)
+    return tuple(out / f"{name}.{extension}" for extension in extensions)
+
+
+def fixture_log_stamp(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat(follow_symlinks=False)
+    if not S_ISREG(info.st_mode):
+        raise ValueError(f"{path}: expected a regular phase log")
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino, info.st_size
+
+
+def read_phase_clock(marker: Path) -> PhaseClockReading:
+    before = time.perf_counter_ns()
+    marker.write_bytes(b"phase clock\n")
+    info = marker.stat()
+    return PhaseClockReading(info.st_mtime_ns, before, time.perf_counter_ns(), info.st_dev)
+
+
+@contextmanager
+def observe_fixture_timing(root: Path, out: Path, fixtures: dict[str, str]) -> Iterator[FixtureTiming]:
+    timing = FixtureTiming()
+    marker = None
+    try:
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            for name, entry in fixtures.items():
+                for path in fixture_log_paths(root, out, name, entry):
+                    with suppress(FileNotFoundError):
+                        timing.previous_logs[path] = fixture_log_stamp(path)
+            descriptor, path = tempfile.mkstemp(prefix=".phase-clock-", dir=out)
+            marker = Path(path)
+            os.close(descriptor)
+            timing.start = read_phase_clock(marker)
+        except (OSError, ValueError) as exc:
+            timing.error = str(exc)
+        yield timing
+        if marker is not None and timing.start is not None:
+            try:
+                timing.finish = read_phase_clock(marker)
+            except OSError as exc:
+                timing.error = str(exc)
+    finally:
+        if marker is not None:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                if timing.error is None:
+                    timing.error = str(exc)
+
+
+def fixture_phase_costs(root: Path, out: Path, fixtures: dict[str, str], *, timing: FixtureTiming,
+                        prewarmed: dict[str, int], prewarm_rss: dict[str, int] | None = None,
+                        rss_samples: Sequence[tuple[int, int, int]] = ()) -> list[dict]:
     """Measure native phases at their log writes before artifact upload changes file timestamps."""
+    if timing.error is not None:
+        raise ValueError(timing.error)
+    start, finish = timing.start, timing.finish
+    if start is None or finish is None:
+        raise ValueError("missing filesystem clock readings")
+    if start.device != finish.device:
+        raise ValueError("filesystem changed between phase clock readings")
+    minimum = finish.before_ns - start.after_ns
+    maximum = finish.after_ns - start.before_ns
+    span = finish.mtime_ns - start.mtime_ns
+    if span < 0 or not minimum - PHASE_CLOCK_QUANTUM_NS <= span <= maximum + PHASE_CLOCK_QUANTUM_NS:
+        raise ValueError(f"filesystem clock span {span} ns differs from monotonic interval {minimum}..{maximum} ns")
+    # Attribute a sample only if its entire scan is inside one fixture on the log clock.
+    earliest_offset = min(start.mtime_ns - start.after_ns, finish.mtime_ns - finish.after_ns) - PHASE_CLOCK_QUANTUM_NS
+    latest_offset = max(start.mtime_ns - start.before_ns, finish.mtime_ns - finish.before_ns) + PHASE_CLOCK_QUANTUM_NS
+    prewarm_rss = prewarm_rss or {}
     costs = []
-    previous = started_ns
+    previous = start.mtime_ns
     for name, entry in fixtures.items():
-        checked, built, completed = ((out / f"{name}.{extension}").stat().st_mtime_ns
-                                     for extension in ("check", "build", "err"))
-        if (root / entry).with_suffix(".golden").is_file():
-            golden = (out / f"{name}.diff").stat().st_mtime_ns
-            if golden < completed:
+        stamps = []
+        for path in fixture_log_paths(root, out, name, entry):
+            stamp = fixture_log_stamp(path)
+            if stamp[2] != start.device:
+                raise ValueError(f"{entry}: phase log {path.name} is on a different filesystem")
+            if timing.previous_logs.get(path) == stamp:
+                raise ValueError(f"{entry}: reused phase log {path.name}")
+            stamps.append(stamp[0])
+        checked, built, completed, *goldens = stamps
+        if goldens:
+            if goldens[0] < completed:
                 raise ValueError(f"{entry}: stale golden comparison")
-            completed = golden
-        if not previous <= checked <= built <= completed <= finished_ns:
+            completed = goldens[0]
+        if not previous <= checked <= built <= completed <= finish.mtime_ns:
             raise ValueError(f"{entry}: fixture log timestamps are stale or out of order")
-        # Discard tree scans that straddle two native fixtures.
-        native_peak = max((rss for begin, end, rss in rss_samples if previous <= begin <= end <= completed), default=0)
+        prewarm = prewarmed.get(entry, 0)
+        native_peak = max((rss for begin, end, rss in rss_samples
+                           if previous <= begin + earliest_offset and end + latest_offset <= completed), default=0)
         peak = max(native_peak, prewarm_rss.get(entry, 0))
-        costs.append({"fixture": entry, "prepare_ns": prewarmed.get(entry, 0) + built - previous, "run_ns": completed - built,
-                      **({"sampled_peak_rss_kib": peak} if peak else {})})
+        costs.append({"fixture": entry, "prewarm_ns": prewarm, "check_ns": checked - previous,
+                      "build_ns": built - checked, "prepare_ns": prewarm + built - previous,
+                      "run_ns": completed - built, **({"sampled_peak_rss_kib": peak} if peak else {})})
         previous = completed
     return costs
 
 
-def fixture_metrics(root: Path, out: Path, fixtures: dict[str, str], *, passed: bool, started_ns: int,
-                    finished_ns: int, native_ns: int, prewarmed: dict[str, int] | None, prewarm_ns: int,
+def fixture_metrics(root: Path, out: Path, fixtures: dict[str, str], *, passed: bool, timing: FixtureTiming,
+                    native_ns: int, prewarmed: dict[str, int] | None, prewarm_ns: int,
                     rss_samples: Sequence[tuple[int, int, int]] = (), prewarm_rss: dict[str, int] | None = None) -> dict:
     report = {"fixture_costs": None, "prepare_s": None, "run_s": None, "timing_error": None,
               "prewarm_s": prewarm_ns / 1e9, "native_suite_s": native_ns / 1e9}
@@ -669,8 +928,8 @@ def fixture_metrics(root: Path, out: Path, fixtures: dict[str, str], *, passed: 
         report["timing_error"] = "fixture prewarm did not complete"
     elif passed:
         try:
-            costs = fixture_phase_costs(root, out, fixtures, started_ns=started_ns, finished_ns=finished_ns,
-                                        prewarmed=prewarmed, prewarm_rss=prewarm_rss or {}, rss_samples=rss_samples)
+            costs = fixture_phase_costs(root, out, fixtures, timing=timing, prewarmed=prewarmed,
+                                        prewarm_rss=prewarm_rss, rss_samples=rss_samples)
         except (OSError, ValueError) as exc:
             report["timing_error"] = str(exc)
         else:
@@ -695,33 +954,31 @@ def execute_hosted_shard(command: list[str], out: Path, index: int, env: dict[st
     completed = []
     printed = 0
     matched = True
-    started_ns = time.time_ns()
-    started = time.perf_counter_ns()
     native_env = env.copy()
     native_env.pop("OURO_CI_PLAN_DIGEST", None)
     rss_samples = []
-    with (subprocess.Popen(command, cwd=ROOT, env=native_env, stdout=subprocess.PIPE) as process,
-          _sample_tree(process.pid, rss_samples)):
-        assert process.stdout is not None
-        for line in process.stdout:
-            sys.stdout.buffer.write(line)
-            sys.stdout.buffer.flush()
-            row = line.decode("utf-8", errors="replace").removesuffix("\n").removesuffix("\r")
-            matched = matched and printed < len(expected) and row == expected[printed]
-            printed += 1
-            if row in protocol:
-                completed.append(protocol[row])
-        code = process.wait()
-    elapsed_ns = time.perf_counter_ns() - started
-    finished_ns = time.time_ns()
+    with observe_fixture_timing(ROOT, out, fixtures) as timing:
+        started = time.perf_counter_ns()
+        with (subprocess.Popen(command, cwd=ROOT, env=native_env, stdout=subprocess.PIPE) as process,
+              _sample_tree(process.pid, rss_samples)):
+            assert process.stdout is not None
+            for line in process.stdout:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+                row = line.decode("utf-8", errors="replace").removesuffix("\n").removesuffix("\r")
+                matched = matched and printed < len(expected) and row == expected[printed]
+                printed += 1
+                if row in protocol:
+                    completed.append(protocol[row])
+            code = process.wait()
+        elapsed_ns = time.perf_counter_ns() - started
     passed = code == 0 and matched and printed == len(expected)
     report = {
         "kind": FIXTURE_REPORT_KIND, "gate": f"compiler-checking-{index}", "status": "pass" if passed else "failed",
         "returncode": code, "inventory_sha256": hash_json(rows), "fixture_ids": entries,
         "completed_fixture_ids": completed,
-        **fixture_metrics(ROOT, out, fixtures, passed=passed, started_ns=started_ns, finished_ns=finished_ns,
-                          native_ns=elapsed_ns, prewarmed=prepared, prewarm_ns=prewarm_ns, prewarm_rss=prewarm_rss,
-                          rss_samples=rss_samples),
+        **fixture_metrics(ROOT, out, fixtures, passed=passed, timing=timing, native_ns=elapsed_ns,
+                          prewarmed=prepared, prewarm_ns=prewarm_ns, prewarm_rss=prewarm_rss, rss_samples=rss_samples),
         "run_id": env.get("GITHUB_RUN_ID"), "run_attempt": env.get("GITHUB_RUN_ATTEMPT"),
         "revision": env.get("GITHUB_SHA"), "plan_digest": env.get("OURO_CI_PLAN_DIGEST"),
     }
@@ -737,6 +994,8 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
 
     env = os.environ.copy()
     warm = env.pop(SHARD_PREWARM_ENV, None) == "1"
+    cache_miss = env.pop(SUITE_CACHE_MISS_ENV, None) == "true"
+    event = env.get("GITHUB_EVENT_NAME")
     command = [str(runner), "--native-suite=compiler-checking", f"--out={out}", f"--shard={shard}"]
     allowed = {f"{index}/{COMPILER_SHARDS}": index for index in range(1, COMPILER_SHARDS + 1)}
     index = allowed.get(shard)
@@ -745,9 +1004,10 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
         return status if status >= 0 else 128 - status
     (out / "shard.json").unlink(missing_ok=True)
 
-    if (not warm or index == COMPILER_SHARDS or sys.platform != "linux"
-            or env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "pull_request"
-            or env.get(JOBS_ENV) != "2" or MEMORY_ENV not in env
+    if (not warm or not cache_miss or index == COMPILER_SHARDS or sys.platform != "linux"
+            or env.get("GITHUB_ACTIONS") != "true"
+            or event not in {"pull_request", "push", "schedule", "workflow_call", "workflow_dispatch"}
+            or JOBS_ENV not in env or MEMORY_ENV not in env
             or out != ROOT / "_build" / f"compiler_check_suite_{index}" or runner != out / "ouro-test-suite"
             or env.get("OURO_TEST_BUILD") != (ROOT / "scripts/build_tool.sh").as_posix()
             or env.get("OURO_BUILD_TOOL_MODE", "native") != "native"
@@ -756,9 +1016,11 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
 
     try:
         memory = available_memory_mib()
+        jobs = bounded_jobs(positive_integer(env[JOBS_ENV], JOBS_ENV))
+        workers = prewarm_worker_count(jobs, memory) if memory is not None else 0
         cfg = load_config(argparse.Namespace())
-        eligible = (bounded_jobs(2) == 2 and memory is not None and memory >= SHARD_PREWARM_MEMORY_MIB
-                    and cfg.get_bool("cache_enabled") and cfg.path("cache_dir").resolve().is_relative_to(ROOT / "_cache"))
+        eligible = (workers >= 2 and cfg.get_bool("cache_enabled")
+                    and cfg.path("cache_dir").resolve().is_relative_to(ROOT / "_cache"))
         logs = Path(tempfile.mkdtemp(prefix="prewarm-", dir=out)) if eligible else None
     except (OSError, ValueError) as exc:
         print(f"COMPILER_CHECK_SUITE: prewarm unavailable: {exc}", file=sys.stderr)
@@ -775,7 +1037,7 @@ def run_hosted_shard(runner: Path, out: Path, shard: str) -> int:
         try:
             # The verified runner primes shared runtime objects. Hold the lease to prevent eviction.
             with cache_build_access(cfg):
-                prepared = _prewarm_fixtures(command, out, index, env, logs, prewarm_rss)
+                prepared = _prewarm_fixtures(command, out, index, env, logs, workers, prewarm_rss)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             prepared = None
             with suppress(OSError):
@@ -794,6 +1056,9 @@ def main() -> int:
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--runner", type=Path)
     modes.add_argument("--fixture-plan", action="store_true", help="print the repository's fixed fixture assignment")
+    modes.add_argument("--profile-preprocess", nargs="+", metavar="SOURCE",
+                       help="measure repeated source visits and preprocessing allocations during compiler checks")
+    parser.add_argument("--compiler", type=Path, help="existing compiler for --profile-preprocess")
     modes.add_argument("--balance-reports", type=Path, nargs="+", metavar="REPORT",
                        help="balance from a full local shards.json or all sixteen hosted shard.json reports")
     modes.add_argument("--compare-shards", type=Path, nargs="+", metavar="REPORT",
@@ -809,24 +1074,38 @@ def main() -> int:
     parser.add_argument("--native", action="store_true")
     parser.add_argument("--suite-probe-failure", action="store_true")
     args = parser.parse_args()
+    if (args.profile_preprocess is None) != (args.compiler is None):
+        parser.error("--profile-preprocess and --compiler must be used together")
     if args.update_inventory and not args.balance_reports:
         parser.error("--update-inventory requires --balance-reports")
-    if args.runner is None and ((args.out is not None and not args.collect_results) or args.prewarm_shard is not None
-                                or args.verify_with is not None or args.native or args.jobs or args.suite_probe_failure):
-        parser.error("runner options cannot be combined with a fixture plan")
-    if args.collect_results and not args.out:
-        parser.error("--collect-results requires --out PROFILE")
+    if args.collect_results is not None and args.out is None:
+        parser.error("--collect-results requires --out")
+    if args.runner is None and ((args.out is not None and args.collect_results is None)
+                                or args.prewarm_shard is not None or args.verify_with is not None
+                                or args.native or args.jobs or args.suite_probe_failure):
+        mode = "preprocessing profile" if args.profile_preprocess else "fixture plan"
+        parser.error(f"runner options cannot be combined with a {mode}")
     if args.prewarm_shard is not None and (args.verify_with is not None or args.native or args.suite_probe_failure
                                           or args.jobs):
         parser.error("--prewarm-shard cannot be combined with --verify-with, --native, --suite-probe-failure, or --jobs")
     try:
-        if args.collect_results:
-            message = collect_results(ROOT, args.collect_results, args.out)
-            print(message)
-            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-                with Path(summary).open("a", encoding="utf-8") as stream:
-                    stream.write("\n" + message + "\n\nReproduce on the tested checkout with "
-                                 "`python3 scripts/compiler_shards.py --collect-results RESULTS --out profile.json`.\n")
+        if args.profile_preprocess:
+            print(json.dumps(profile_preprocessing(ROOT, args.compiler, args.profile_preprocess), indent=2))
+            return 0
+        if args.collect_results is not None:
+            from ci_results import COMPILER_ENV, PLAN_ENV
+
+            env = os.environ
+            if env.get("GITHUB_EVENT_NAME") == "schedule" or (PLAN_ENV in env and COMPILER_ENV in env):
+                count = collect_results(ROOT, args.collect_results, args.out, env)
+                print(f"Linux compiler shard profile covers {COMPILER_SHARDS} shards and {count} fixtures.")
+            else:
+                message = collect_results(ROOT, args.collect_results, args.out)
+                print(message)
+                if summary := env.get("GITHUB_STEP_SUMMARY"):
+                    with Path(summary).open("a", encoding="utf-8") as stream:
+                        stream.write("\n" + message + "\n\nReproduce on the tested checkout with "
+                                     "`python3 scripts/compiler_shards.py --collect-results RESULTS --out profile.json`.\n")
             return 0
         if args.runner is None:
             if args.compare_shards:

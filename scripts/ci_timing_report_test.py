@@ -5,6 +5,7 @@ import base64
 from contextlib import redirect_stdout
 from copy import deepcopy
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -165,9 +166,14 @@ class TimingReportTest(unittest.TestCase):
 
     def test_gate_summary_preserves_inclusive_times_and_missing_results(self):
         summary = {"elapsed_s": 12, "pass": False, "preparation": [{"name": "tool", "status": "pass", "elapsed_s": 8}],
-                   "gates": [{"name": "scan", "status": "fail", "elapsed_s": 9}], "not_run": ["contracts"]}
+                   "run_id": "9", "scheduler": {"peak_jobs": 2}, "build_identity": {"compiler_sha256": "a" * 64},
+                   "gates": [{"name": "scan", "status": "fail", "elapsed_s": 9, "jobs": 2, "memory_mib": 4096,
+                              "sampled_peak_rss_mib": 128.5}], "not_run": ["contracts"]}
         result = timing.gate_timing(summary)
         self.assertEqual(result["elapsed_s"], 12)
+        self.assertEqual(result["gates"], summary["gates"])
+        for field in ("run_id", "scheduler", "build_identity"):
+            self.assertEqual(result[field], summary[field])
         self.assertEqual((result["gates"][0]["elapsed_s"], result["not_run"], result["reported_pass"]), (9, ["contracts"], False))
         native = timing.gate_timing({"gates": [{"name": "x", "status": "pass", "elapsed_ms": 251}]})
         self.assertIsNone(native["elapsed_s"])
@@ -329,6 +335,199 @@ class TimingReportTest(unittest.TestCase):
                                           "status=completed", "per_page=2", timeout=6)
             self.assertIn("CI timing unavailable", target.read_text(encoding="utf-8"))
             self.assertIn("HTTP 403", target.read_text(encoding="utf-8"))
+
+
+class ParentComparisonTest(unittest.TestCase):
+    def setUp(self):
+        self.base_sha, self.candidate_sha = "a" * 40, "b" * 40
+        self.commit = {"sha": self.candidate_sha, "parents": [{"sha": "c" * 40}, {"sha": self.base_sha}]}
+
+    def inputs(self, *, baseline=False):
+        run_id, head, tested, done = (25, "d" * 40, self.base_sha, 40) if baseline else (27, "e" * 40, self.candidate_sha, 35)
+        run = {"id": run_id, "run_attempt": 1, "head_sha": head, "repository": {"id": 3}, "workflow_id": 4,
+               "event": "pull_request", "status": "completed", "conclusion": "success", "created_at": at(0)}
+        jobs = [{"id": idx, "run_id": run_id, "run_attempt": 1, "head_sha": head, "name": job, "status": "completed",
+                 "conclusion": "success", "labels": [label], "created_at": at(2), "started_at": at(start), "completed_at": at(end),
+                 "steps": []} for idx, (job, label, start, end) in enumerate((
+                     ("Checks", "ubuntu-latest", 5, 30), ("Windows", "windows-latest", 5, 28),
+                     ("Kernel", "ubuntu-latest", 32, done), ("Postrun", "ubuntu-latest", 41, 49)), 10)]
+        jobs[0]["steps"] = [{"name": "Run checks", "status": "completed", "conclusion": "success",
+                             "started_at": at(5), "completed_at": at(30 if baseline else 25)}]
+        plan = {"profile": "targeted", "tested_sha": tested, "pr_head_sha": head, "selected_gate_ids": ["scan", "check"],
+                "selected_fixture_ids": ["import-ok"], "jobs": {"checks": {"gate_ids": ["scan", "check"]},
+                                                               "windows-validation": {"gate_ids": []}}}
+        gate = {"kind": "ouro.ci-gate-report.v1", "pass": True, "tested_sha": tested, "job_id": "checks",
+                "plan_digest": timing.hash_json(plan), "build_identity": {"run_id": str(run_id), "run_attempt": "1"},
+                "gates": [{"name": name, "status": "pass", "elapsed_s": 19 if baseline else 16} for name in ("scan", "check")]}
+        return run, {"total_count": len(jobs), "jobs": jobs}, plan, gate
+
+    def sample(self, *, baseline=False, edit=None):
+        run, jobs, plan, receipt = self.inputs(baseline=baseline)
+        if edit:
+            edit(run, jobs, plan, receipt)
+        receipt["plan_digest"] = timing.hash_json(plan)
+        result = timing.github_timing(run, jobs, ci_plan=plan, gate_reports=[receipt])
+        result["supplied_labels"] = {"cache_state": "warm"}
+        return result
+
+    def test_comparison_keeps_kernel_latency_runner_usage_and_work_on_separate_clocks(self):
+        result = timing.compare_timing(self.sample(baseline=True), self.sample(), self.commit)
+        self.assertEqual((result["comparable"], result["parent_index"], result["diagnostics"]), (True, 2, []))
+        self.assertNotEqual(result["candidate"]["head_sha"], result["candidate"]["tested_sha"])
+        metrics = {(row["section"], row["job"], row["measure"]): row for row in result["metrics"]}
+        def values(key):
+            return tuple(metrics[key][side] for side in ("baseline", "candidate", "delta"))
+        self.assertEqual(values(("workflow", "", "Time to Kernel completion")), (40, 35, -5))
+        self.assertEqual(values(("workflow", "", "Time to Kernel start")), (32, 32, 0))
+        self.assertEqual(values(("workflow", "", "Kernel creation to start")), (30, 30, 0))
+        self.assertEqual(values(("workflow", "", "Time to first job start")), (5, 5, 0))
+        self.assertEqual(values(("workflow", "", "Time to last job completion")), (49, 49, 0))
+        self.assertEqual(values(("job", "Checks", "Execution")), (25, 25, 0))
+        self.assertEqual(values(("step", "Checks", "Run checks")), (25, 20, -5))
+        self.assertEqual(values(("gates", "", "scan")), (19, 16, -3))
+
+    def test_git_commit_to_kernel_uses_only_a_timestamp_for_the_tested_commit(self):
+        run, jobs, plan, receipt = self.inputs()
+        commit = {"id": run["head_sha"], "timestamp": "2025-12-31T23:59:50Z"}
+        push = {**run, "event": "push", "head_commit": commit}
+        observed = timing.github_timing(push, jobs)
+        self.assertEqual((observed["kernel"]["git_commit_to_completion_s"], observed["kernel"]["wall_s"]), (45, 35))
+        merged = timing.github_timing({**run, "head_commit": commit}, jobs, ci_plan=plan, gate_reports=[receipt])
+        self.assertEqual(merged["context"]["tested_sha"], self.candidate_sha)
+        self.assertIsNone(merged["kernel"]["git_commit_to_completion_s"])
+        result = timing.compare_timing(observed, merged)
+        row = next(row for row in result["metrics"] if row["measure"] == "Git commit timestamp to Kernel completion")
+        self.assertEqual((row["baseline"], row["candidate"]), (45, None))
+        for stamp in (None, "invalid", at(36)):
+            with self.subTest(timestamp=stamp):
+                data = timing.github_timing({**push, "head_commit": {**commit, "timestamp": stamp}}, jobs)
+                self.assertIsNone(data["kernel"]["git_commit_to_completion_s"])
+        jobs["jobs"][2].update(status="in_progress", conclusion=None, completed_at=None)
+        self.assertIsNone(timing.github_timing(push, jobs)["kernel"]["git_commit_to_completion_s"])
+
+    def test_missing_or_mismatched_identity_withholds_deltas_but_retains_observations(self):
+        baseline = self.sample(baseline=True)
+        for field, value in (("repository_id", 1), ("event", "push"), ("profile", "fast"), ("workload_sha256", None),
+                             ("workflow_id", None)):
+            with self.subTest(field=field):
+                candidate = self.sample()
+                candidate["context"][field] = value
+                result = timing.compare_timing(baseline, candidate, self.commit)
+                self.assertFalse(result["comparable"])
+                self.assertTrue(any(field in note for note in result["diagnostics"]))
+                self.assertTrue(all(row["delta"] is None for row in result["metrics"]))
+                self.assertTrue(any(row["baseline"] and row["candidate"] for row in result["metrics"]))
+        for state in ("cold", "mixed", "unknown", None):
+            candidate = self.sample()
+            candidate["supplied_labels"]["cache_state"] = state
+            self.assertFalse(timing.compare_timing(baseline, candidate, self.commit)["comparable"])
+        for commit in (None, {"sha": self.candidate_sha, "parents": [{"sha": "d" * 40}]}):
+            result = timing.compare_timing(baseline, self.sample(), commit)
+            self.assertFalse(result["comparable"])
+            self.assertIsNone(result["parent_index"])
+        with self.assertRaisesRegex(ValueError, "tested candidate SHA"):
+            timing.compare_timing(baseline, self.sample(), {**self.commit, "sha": "e" * 40})
+
+    def test_runner_classes_follow_jobs_when_the_same_two_hosts_swap_work(self):
+        baseline = self.sample(baseline=True)
+        candidate = self.sample()
+        left, right = candidate["jobs"][:2]
+        left["runner_labels"], right["runner_labels"] = right["runner_labels"], left["runner_labels"]
+        result = timing.compare_timing(baseline, candidate, self.commit)
+        self.assertFalse(result["comparable"])
+        self.assertTrue(any("runner labels" in note and "Checks" in note for note in result["diagnostics"]))
+        del right["runner_labels"]
+        self.assertFalse(timing.compare_timing(baseline, candidate, self.commit)["comparable"])
+        candidate = self.sample()
+        candidate["jobs"][0]["runner_group_id"] = 4
+        result = timing.compare_timing(baseline, candidate, self.commit)
+        self.assertFalse(result["comparable"])
+        self.assertTrue(any("runner group" in note and "Checks" in note for note in result["diagnostics"]))
+
+    def test_workload_covers_external_jobs_and_allows_equivalent_worker_splits(self):
+        def special(_run, _jobs, plan, _receipt):
+            plan["jobs"]["editor"] = {"gate_ids": []}
+
+        def split(_run, page, plan, receipt):
+            plan["jobs"]["checks"] = {"gate_ids": ["scan"]}
+            plan["jobs"]["second-checks"] = {"gate_ids": ["check"]}
+            plan["jobs"]["prepare-smith"] = {"gate_ids": []}
+            receipt["gates"].pop()
+            page["jobs"].append({**page["jobs"][0], "id": 100, "name": "Second checks"})
+            page["total_count"] += 1
+
+        baseline = self.sample(baseline=True)
+        result = timing.compare_timing(baseline, self.sample(edit=special), self.commit)
+        self.assertFalse(result["comparable"])
+        self.assertIn("The attempts have different workload_sha256.", result["diagnostics"])
+        candidate = self.sample(edit=split)
+        candidate["gate_reports"]["second-checks"] = {**candidate["gate_reports"]["checks"],
+                                                      "gates": [{"name": "check", "status": "pass", "elapsed_s": 12}]}
+        split_result = timing.compare_timing(baseline, candidate, self.commit)
+        self.assertTrue(split_result["comparable"])
+        self.assertIn("'Second checks' ran in only one attempt.", split_result["detail_diagnostics"])
+        moved = next(row for row in split_result["metrics"] if row["section"] == "gates" and row["measure"] == "check")
+        self.assertEqual((moved["baseline_job"], moved["candidate_job"], moved["delta"]), ("checks", "second-checks", -7))
+
+    def test_plan_and_gate_identity_cannot_cross_attempts_or_substitute_the_pr_head(self):
+        run, jobs, plan, receipt = self.inputs()
+        unbound = timing.github_timing(run, jobs, ci_plan=plan)
+        self.assertIsNone(unbound["context"]["tested_sha"])
+        self.assertIsNone(unbound["context"]["workload_sha256"])
+        for changes in ({"plan_digest": "f" * 64}, {"tested_sha": run["head_sha"]},
+                        {"build_identity": {"run_id": "26", "run_attempt": "1"}},
+                        {"build_identity": {"run_id": "27", "run_attempt": "2"}}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "differs from the run"):
+                timing.github_timing(run, jobs, ci_plan=plan, gate_reports=[{**receipt, **changes}])
+        with self.assertRaisesRegex(ValueError, "Actions head SHA"):
+            timing.github_timing(run, jobs, ci_plan={**plan, "pr_head_sha": self.base_sha}, gate_reports=[receipt])
+        candidate = self.sample()
+        candidate["kernel"] = None
+        result = timing.compare_timing(self.sample(baseline=True), candidate, self.commit)
+        self.assertFalse(result["comparable"])
+        self.assertTrue(any("Kernel" in note for note in result["diagnostics"]))
+
+    def test_older_saved_reports_recover_kernel_and_job_start_from_timestamps(self):
+        older = json.loads(json.dumps(self.sample(baseline=True), default=timing.datetime.isoformat))
+        for field in ("kernel", "context", "time_to_first_start_s", "gate_reports"):
+            del older[field]
+        for job in older["jobs"]:
+            del job["runner_labels"], job["time_to_start_s"]
+        result = timing.compare_timing(older, self.sample(), self.commit)
+        values = {row["measure"]: row["baseline"] for row in result["metrics"] if row["section"] == "workflow"}
+        self.assertEqual((values["Time to Kernel completion"], values["Time to Kernel start"], values["Time to first job start"]),
+                         (40, 32, 5))
+        self.assertFalse(result["comparable"])
+        self.assertTrue(all(row["delta"] is None for row in result["metrics"]))
+
+    def test_cli_round_trip_emits_json_and_github_markdown_for_saved_attempts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            def save(name, data):
+                path = directory / name
+                path.write_text(json.dumps(data), encoding="utf-8")
+                return str(path)
+            for role in ("baseline", "candidate"):
+                run, jobs, plan, gate = self.inputs(baseline=role == "baseline")
+                args = ["--run", save("run", run), "--jobs", save("jobs", jobs),
+                        "--gate-report", save("gate", gate), "--cache-state", "warm"]
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(timing.main(args), 0)
+                legacy = json.loads(output.getvalue())
+                self.assertEqual(legacy["gate_report_identity"]["tested_sha"], gate["tested_sha"])
+                self.assertIsNone(legacy["context"]["workload_sha256"])
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(timing.main([*args, "--ci-plan", save("plan", plan)]), 0)
+                save(role, json.loads(output.getvalue()))
+            pair = ["--candidate", str(directory / "candidate"), "--baseline", str(directory / "baseline"),
+                    "--candidate-commit", save("commit", self.commit)]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(timing.main(pair), 0)
+            self.assertTrue(json.loads(output.getvalue())["comparable"])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(timing.main([*pair, "--format", "markdown"]), 0)
+            self.assertIn("Time to Kernel completion</code> | 40 s | 35 s | -5 s", output.getvalue())
+            self.assertIn("checks / scan", output.getvalue())
 
 
 if __name__ == "__main__":

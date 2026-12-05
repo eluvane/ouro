@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 from tempfile import TemporaryDirectory
 from textwrap import indent
 from unittest.mock import patch
 
-from ci_plan import coverage_jobs
+from ci_plan import PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, compiler_workflow_job, coverage_jobs
+from ci_prepared_tools import FAMILIES, consumes
 from local_scheduler_test import scheduler_host
 from repo_support import hash_json
 
@@ -203,10 +207,325 @@ def hosted_pr_cache_contract_failures(ci) -> list[str]:
     return issues
 
 
+def prepared_group_contract_failures(ci) -> list[str]:
+    failures = []
+    gates = {gate for names in ci.HOSTED_PR_GROUPS.values() for gate in names}
+    if any(consumes("test", gate) and not consumes("collector", gate) for gate in gates):
+        failures.append("a test runner consumer has no collector dependency")
+    empty_demand = dict.fromkeys(FAMILIES, ())
+    for demand in ({family: () for family in FAMILIES if family != "smith"}, {**empty_demand, "unknown": ()}):
+        try:
+            compiler_workflow_job("tests", demand)
+        except ValueError:
+            continue
+        failures.append("planner accepted a different prepared tool family inventory")
+    for families in (("test",), ("test", "repo-gate")):
+        demand = {family: ["tests"] if family in families else [] for family in FAMILIES}
+        try:
+            compiler_workflow_job("tests", demand)
+        except ValueError:
+            continue
+        failures.append(f"planner accepted unsupported tools {families}")
+    cases = (
+        (("github-workflow-gate", "compiler-boundary", "test", "parity"), {
+            "checks": "prepared-repo-gate", "tests": "prepared-collector-repo-gate", "checks-parity": "prepared-collector",
+        }),
+        (("github-workflow-gate", "pkg", "compiler-boundary", "test", "parity", "runtime-io", "memory-budget"), {
+            "checks": "prepared-collector-repo-gate", "tests": "prepared-all", "checks-parity": "prepared-collector",
+            "runtime-io": "prepared-test-collector", "analysis": "quick-firewall",
+        }),
+        (("ouro-smith", "stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"), {
+            "smith": "quick-firewall", "trust": "quick-firewall",
+        }),
+        (("stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"), {"trust": "quick-firewall"}),
+        (("ouro-smith",), {"smith": "quick-firewall"}),
+    )
+    for gates, expected in cases:
+        selection = ci.PathSelection("pr", True, False, False, False, (), gates=(*gates, "ci-runner-selftest"))
+        for mode in ("enabled", "with-smith", "disabled"):
+            with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": mode}), patch.object(ci, "compiler_input_key", return_value="b" * 64):
+                plan, outputs = ci.hosted_plan(selection, "1" * 40, "2" * 40, pr_head=None, dependency_review=False)
+            assigned = {}
+            for owner, output in PR_MATRIX_OUTPUTS.items():
+                rows = outputs[output]["include"]
+                flag = output.removesuffix("_matrix") + "_required"
+                if outputs[flag] is not bool(rows) or plan["selection_flags"][flag] is not bool(rows):
+                    failures.append(f"{output}: wrong selection flag")
+                for row in rows:
+                    group = row["group"]
+                    families = PREPARED_JOB_FAMILIES.get(owner, ())
+                    if (group in assigned or plan["jobs"][group]["workflow_job"] != owner or row["gates"] != plan["jobs"][group]["gate_ids"]
+                            or row["prepared_tools_mode"] != mode
+                            or any(row[family.replace("-", "_")] is not (family in families)
+                                   or (group in plan["prepared_consumers"][family]) != (family in families)
+                                   for family in FAMILIES)):
+                        failures.append(f"{group}: duplicate, misplaced or incomplete matrix row")
+                    assigned[group] = owner
+            routed = dict.fromkeys(expected, "quick-firewall") if mode == "disabled" else dict(expected)
+            if mode == "with-smith" and "trust" in expected and "smith" in expected:
+                del routed["trust"]
+                routed.update({"smith": "prepared-smith", "stage-fixpoint": "stage-fixpoint", "smith-nightly": "prepared-nightly"})
+            elif "trust" in expected and plan["jobs"]["trust"]["gate_ids"] != sorted(ci.NIGHTLY_GROUPS["trust"]):
+                failures.append("a plan without a shared Smith producer split the local stage and nightly checks")
+            if assigned != {**routed, "fast-host": "fast-host"}:
+                failures.append(f"wrong prepared-tool route for {gates} with sharing {mode}: {assigned}")
+            if "trust" in expected:
+                fixpoint, nightly = "stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"
+                workers = {"trust": [fixpoint, nightly]} if "trust" in routed else {"stage-fixpoint": [fixpoint], "smith-nightly": [nightly]}
+                with patch.object(ci, "hosted_pr_selection", return_value=selection), patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": mode}):
+                    for group, gate_ids in workers.items():
+                        output = StringIO()
+                        with redirect_stdout(output):
+                            rc = ci.main(["--profile", "pr", "--group", group, "--hosted-plan", "--changed-paths-json", "[]",
+                                          "--selection-key", plan["selection_key"], "--list"])
+                        if rc or [line.split()[1] for line in output.getvalue().splitlines()] != gate_ids:
+                            failures.append(f"{group}: worker did not select its planned trust gates in {mode} mode")
+    return failures
+
+
+def suite_cache_workflow_failures(ci) -> list[str]:
+    github = ci.ROOT / ".github"
+    pr = (github / "workflows/ouro-pr.yml").read_text(encoding="utf-8")
+    full = (github / "workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
+    compiler_action = (github / "actions/pr-compiler-group/action.yml").read_text(encoding="utf-8")
+    compiler_steps = indent(ci.workflow_field(ci.workflow_field(compiler_action, "runs", 0), "steps", 0), "      ")
+    failures = []
+    for content, producer, checkout, select in (
+        (pr, "paths", "Checkout", "Select jobs"),
+        (full, "groups", "Checkout caller revision", "Resolve immutable commit and validation inventory"),
+    ):
+        job = ci.workflow_job(content, producer)
+        digest = ci.workflow_step(job, "Hash tracked suite inputs")
+        if (ci.workflow_field(job, "suite_cache_digest", 6) != "${{ steps.suite-cache.outputs.digest }}"
+                or ci.workflow_field(digest, "id", 8) != "suite-cache"
+                or ci.workflow_field(digest, "uses", 8) != "./.github/actions/suite-cache-key"
+                or not job.find(ci.workflow_step(job, checkout)) < job.find(digest) < job.find(ci.workflow_step(job, select))):
+            failures.append(f"{producer}: worker cache keys must use the shared digest from the tested checkout")
+    for worker in sorted(PR_MATRIX_OUTPUTS.keys() - {"fast-host"}):
+        action = ci.workflow_action_step(ci.workflow_job(pr, worker), "./.github/actions/pr-compiler-group")
+        for field, value in (
+            ("suite-cache-digest", "needs.paths.outputs.suite_cache_digest"),
+            ("compiler-key", "needs.host-compiler.outputs.key"),
+            ("worker-budget", "vars.OURO_PR_JOBS || 'auto'"),
+        ):
+            if ci.workflow_field(action, field, 10) != "${{ " + value + " }}":
+                failures.append(f"{worker}: missing compiler action input {field}")
+    budget = ci.workflow_step(compiler_steps, "Select Linux worker budget")
+    if ci.workflow_field(budget, "OURO_JOBS", 10) != "${{ inputs.worker-budget }}":
+        failures.append("Compiler worker budget must come from the workflow caller")
+    pr_restore = ci.workflow_step(compiler_steps, "Restore cache")
+    docs_restore = ci.workflow_step(ci.workflow_job(pr, "docs"), "Restore docs tools")
+    kernel = ci.workflow_job(pr, "kernel-validation")
+    kernel_restore = ci.workflow_step(kernel, "Restore cache")
+    full_validation = ci.workflow_job(full, "validation")
+    full_restore = ci.workflow_step(full_validation, "Restore cache")
+    if ci.workflow_field(full_restore, "if", 8) != "${{ !inputs.disable_cache && !inputs.independent_bootstrap }}":
+        failures.append("Full suite cache restore must respect cold runs")
+    branch_miss = ("(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
+                   " && steps.ouro-cache.outputs.cache-hit != 'true'")
+    for name, job, trigger in (
+        ("kernel", kernel, "github.event_name == 'push'"),
+        ("Full", full_validation, "!inputs.disable_cache && !inputs.independent_bootstrap && !inputs.source_sha &&"
+         " (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"),
+    ):
+        scan = ci.workflow_step(job, "Check suite cache files")
+        save = ci.workflow_step(job, "Save cache")
+        if (ci.workflow_field(scan, "if", 8) != "${{ " + trigger + " && " + branch_miss + " }}"
+                or ci.workflow_field(scan, "id", 8) != "suite-cache-files"
+                or ci.workflow_field(scan, "uses", 8) != "./.github/actions/suite-cache-files"
+                or job.find(scan) >= job.find(save)
+                or ci.workflow_field(save, "if", 8) != "${{ steps.suite-cache-files.outputs.present == 'true' }}"
+                or ci.workflow_field(save, "path", 10) != "_cache/ouro"
+                or ci.workflow_field(save, "key", 10) != "${{ steps.ouro-cache.outputs.cache-primary-key }}"):
+            failures.append(f"{name}: suite cache writes require an allowed trigger, a cache miss and a populated cache")
+    for name, restore, source, additional_prefix in (
+        ("compiler validation", pr_restore, "inputs.suite-cache-digest", "\n${{ env.TESTS_CACHE_PREFIX }}"),
+        ("docs", docs_restore, "needs.paths.outputs.suite_cache_digest", ""),
+        ("kernel", kernel_restore, "needs.paths.outputs.suite_cache_digest", ""),
+        ("Full", full_restore, "needs.groups.outputs.suite_cache_digest", ""),
+    ):
+        if (ci.workflow_field(restore, "key", 10) != "${{ env.SUITE_CACHE_PREFIX }}${{ " + source + " }}"
+                or ci.workflow_field(restore, "restore-keys", 10) != "${{ env.SUITE_CACHE_PREFIX }}" + additional_prefix):
+            failures.append(f"{name}: suite restore must use the exact source digest and scoped prefixes")
+    pr_prefix = ci.workflow_field(pr_restore, "SUITE_CACHE_PREFIX", 10)
+    tests_prefix = ci.workflow_field(pr_restore, "TESTS_CACHE_PREFIX", 10)
+    pr_group = "${{ fromJSON(inputs.row).group }}"
+    pr_host = "${{ inputs.compiler-key }}"
+    linux_prefix = "ouro-pr-suite-v3-${{ runner.os }}-${{ runner.arch }}-"
+    if (pr_prefix != linux_prefix + pr_group + "." + pr_host + "."
+            or tests_prefix != ("${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security')"
+                                " && format('ouro-pr-suite-v3-{0}-{1}-tests.{2}.', runner.os, runner.arch, inputs.compiler-key) || '' }}")
+            or ci.workflow_field(docs_restore, "SUITE_CACHE_PREFIX", 10) != linux_prefix + "checks.${{ needs.host-compiler.outputs.key }}."
+            or ci.workflow_field(kernel_restore, "SUITE_CACHE_PREFIX", 10) != linux_prefix + "kernel.${{ needs.host-compiler.outputs.key }}."):
+        failures.append("PR cache writers must use their own group and share only the intended fallback")
+    full_prefix = ci.workflow_field(full_restore, "SUITE_CACHE_PREFIX", 10)
+    group = "${{ matrix.group }}"
+    host = "${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}"
+    if full_prefix != ("ouro-full-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.groups.outputs.profile }}."
+                       + group + "." + host + "."):
+        failures.append("Full cache fallback must use the current OS, architecture, profile, group and compiler input key")
+    checks = full_prefix.replace(group, "checks").replace(host, "a" * 64)
+    for changed in (
+        full_prefix.replace(group, "checks-quality").replace(host, "a" * 64),
+        full_prefix.replace(group, "checks").replace(host, "b" * 64),
+    ):
+        if changed.startswith(checks):
+            failures.append("Full cache fallback can match a different group or compiler input key")
+    return failures
+
+
+def suite_cache_digest_failures(ci) -> list[str]:
+    from ourosmith.host import shell
+    from ourosmith.limits import clean_env
+
+    action = (ci.ROOT / ".github/actions/suite-cache-key/action.yml").read_text(encoding="utf-8")
+    steps = ci.workflow_field(ci.workflow_field(action, "runs", 0), "steps", 0)
+    command = ci.workflow_field(steps, "run", 2)
+    files = (".gitattributes", "Ouro.seal", "scripts/input.py", "compiler/input.ouro", "runtime/input.c", "tools/input.ouro",
+             "tests/input.ouro", "std/input.ouro", "samples/examples/test_demo.ouro", "quality/smith/input.json",
+             "docs/generated_artifact_hashes.sha256")
+    failures = []
+    env = clean_env()
+
+    def git(directory, *args):
+        command = ["git", "-c", "user.name=Suite cache fixture", "-c", "user.email=fixture@example.invalid",
+                   "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args]
+        return subprocess.run(command, cwd=directory, env=env, capture_output=True, timeout=15, check=True).stdout
+
+    try:
+        sh = shell()
+        bash = sh.with_name("bash" + sh.suffix)
+        env["PATH"] = str(bash.parent) + os.pathsep + env.get("PATH", "")
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout, second = root / "first checkout", root / "second checkout"
+            checkout.mkdir()
+            git(checkout, "init", "--quiet", "--template=")
+
+            def commit():
+                git(checkout, "add", "-A")
+                git(checkout, "commit", "--quiet", "-m", "Suite cache fixture")
+                return git(checkout, "rev-parse", "HEAD").decode("ascii").strip()
+
+            def digest(directory, head):
+                output = root / "digest"
+                output.unlink(missing_ok=True)
+                result = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", command], cwd=directory,
+                                        env=dict(env, GITHUB_SHA=head, GITHUB_OUTPUT=output.as_posix()),
+                                        capture_output=True, text=True, timeout=15, check=False)
+                return result, output.read_text(encoding="utf-8") if output.is_file() else ""
+
+            contents = {".gitignore": b"__pycache__/\n", ".gitattributes": b"*.ouro text eol=lf\n"}
+            for name in (*files, "docs/ignored.md", ".gitignore"):
+                path = checkout / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents.get(name, b"initial\n"))
+            head = commit()
+            git(checkout, "tag", "-a", "-m", "Suite cache fixture", "release-fixture", head)
+            tag_sha = git(checkout, "rev-parse", "refs/tags/release-fixture").decode("ascii").strip()
+            git(checkout, "worktree", "add", "--quiet", "--detach", str(second), tag_sha)
+            expected = "digest=" + sha256(git(checkout, "ls-tree", "-rz", head, "--", *files)).hexdigest() + "\n"
+            for worktree in (checkout, second):
+                result, output = digest(worktree, head)
+                if result.returncode or output != expected:
+                    return [f"Suite cache digest failed for {worktree.name}: {result.stderr.strip() or repr(output)}"]
+            result, output = digest(second, tag_sha)
+            if result.returncode or output != expected:
+                failures.append(f"Annotated release tag did not yield its commit's suite digest: {result.stderr.strip()}")
+            bytecode = second / "scripts/__pycache__/input.pyc"
+            bytecode.parent.mkdir()
+            bytecode.write_bytes(b"runner-specific bytecode")
+            result, output = digest(second, head)
+            if result.returncode or output != expected:
+                failures.append("Ignored bytecode changed the suite input digest")
+            (checkout / "docs/ignored.md").write_bytes(b"out of scope\n")
+            result, output = digest(checkout, commit())
+            if result.returncode or output != expected:
+                failures.append("An unrelated tracked change changed the suite input digest")
+            tracked = checkout / "scripts/input.py"
+            renamed = checkout / "scripts/renamed input.py"
+            for name, change in (
+                ("sample edit", lambda: (checkout / "samples/examples/test_demo.ouro").write_bytes(b"changed sample\n")),
+                ("attributes edit", lambda: (checkout / ".gitattributes").write_bytes(b"*.ouro text eol=crlf\n")),
+                ("edit", lambda: tracked.write_bytes(b"changed input\n")),
+                ("rename", lambda: tracked.rename(renamed)),
+                ("deletion", renamed.unlink),
+            ):
+                change()
+                result, output = digest(checkout, commit())
+                if result.returncode or not re.fullmatch(r"digest=[a-f0-9]{64}\n", output) or output == expected:
+                    failures.append(f"Tracked {name} did not produce a new suite input digest")
+                expected = output
+            result, output = digest(checkout, head)
+            if result.returncode == 0 or output or "checkout does not match" not in result.stderr:
+                failures.append("The suite digest accepted a checkout for a different commit")
+            for event_sha in ("", "HEAD", "--help", "f" * 40):
+                result, output = digest(checkout, event_sha)
+                if result.returncode == 0 or output:
+                    failures.append(f"The suite digest accepted an invalid event SHA: {event_sha!r}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        failures.append(f"Suite cache digest test failed: {exc}")
+    return failures
+
+
+def suite_cache_files_failures(ci) -> list[str]:
+    from ourosmith.host import shell
+    from ourosmith.limits import clean_env
+
+    action = (ci.ROOT / ".github/actions/suite-cache-files/action.yml").read_text(encoding="utf-8")
+    steps = ci.workflow_field(ci.workflow_field(action, "runs", 0), "steps", 0)
+    command = ci.workflow_field(steps, "run", 2)
+    failures = []
+    try:
+        sh = shell()
+        bash = sh.with_name("bash" + sh.suffix)
+        env = clean_env()
+        if os.name == "nt":
+            git_bash = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
+            if git_bash.is_file():
+                bash = git_bash
+            env["MSYS"] = "winsymlinks:sys"
+        env["PATH"] = str(bash.parent) + os.pathsep + env.get("PATH", "")
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cache = root / "_cache/ouro"
+            output = root / "present"
+            env["GITHUB_OUTPUT"] = output.as_posix()
+
+            def run(script):
+                return subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                      cwd=root, env=env, capture_output=True, text=True, timeout=15, check=False)
+
+            def check(name, present, preamble=""):
+                output.unlink(missing_ok=True)
+                result = run(preamble + command)
+                actual = output.read_text(encoding="utf-8") if output.is_file() else ""
+                if result.returncode or actual != "present=" + present + "\n":
+                    failures.append(f"Suite cache file check {name}: {result.stderr.strip() or repr(actual)}")
+
+            check("without a directory", "false")
+            nested = cache / "nested"
+            nested.mkdir(parents=True)
+            check("without files", "false")
+            link = run("ln -s missing _cache/ouro/dangling && test -L _cache/ouro/dangling")
+            if link.returncode:
+                failures.append(f"Cannot create dangling suite cache fixture link: {link.stderr.strip()}")
+            else:
+                check("with only a dangling link", "false")
+            (nested / "binary").write_bytes(b"regular cache file")
+            check("with a regular file", "true")
+            check("after a search error", "false", "find() { return 73; }\n")
+    except (OSError, subprocess.SubprocessError) as exc:
+        failures.append(f"Suite cache file check failed: {exc}")
+    return failures
+
+
 def hosted_plan_contract_failures(ci) -> list[str]:
-    failures = hosted_policy_scheduler_failures(ci)
+    failures = hosted_policy_scheduler_failures(ci) + prepared_group_contract_failures(ci)
     failures.extend(hosted_pr_cache_contract_failures(ci))
-    failures.extend(prepared_group_contract_failures(ci))
+    failures.extend(suite_cache_workflow_failures(ci))
+    failures.extend(suite_cache_digest_failures(ci))
+    failures.extend(suite_cache_files_failures(ci))
     base, tested, source = (digit * 40 for digit in "123")
     fast_inventory = [gate for names in ci.FAST_HOST_GROUPS.values() for gate in names]
     if len(fast_inventory) != len(set(fast_inventory)) or set(fast_inventory) != ci.PR_COMPILER_FREE_GATES:
@@ -218,7 +537,7 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         (["scripts/ourosmith/producer_selftest.py"], {"fast-host", "host-smith"}, False),
     )
     with (patch.object(ci, "compiler_input_key", return_value="b" * 64),
-          patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "enabled"})):
+          patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "with-smith"})):
         for paths, required, review in cases:
             selected = ci.hosted_pr_selection(paths)
             plan, outputs = ci.hosted_plan(selected, base, tested, pr_head=source, dependency_review=review)
@@ -267,10 +586,12 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                 failures.append("a planned shard differs from its ordered native fixture inventory")
             if any(not names for names in plan["prepared_consumers"].values()):
                 failures.append("expanded plan lost a shared tool producer")
-            for lane, prepared in (("direct_matrix", False), ("prepared_matrix", True)):
-                rows = outputs[lane]["include"]
-                if not rows or any(any(row[key] for key in ("test", "collector", "repo_gate")) != prepared for row in rows):
-                    failures.append(f"{lane} must include exactly the groups with matching shared tool demand")
+            for owner, matrix in PR_MATRIX_OUTPUTS.items():
+                for row in outputs[matrix]["include"]:
+                    group = row["group"]
+                    consumers = {f for f in FAMILIES if group in plan["prepared_consumers"][f]}
+                    if consumers != set(PREPARED_JOB_FAMILIES.get(owner, ())):
+                        failures.append(f"{matrix}: wrong producer dependencies for {group}")
         for mode in ("disabled", "invalid"):
             with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": mode}):
                 try:
@@ -282,7 +603,7 @@ def hosted_plan_contract_failures(ci) -> list[str]:
             if (mode != "disabled" or rollback["prepared_tools_mode"] != mode
                     or any(rollback["prepared_consumers"].values()) or routed["prepared_required"]
                     or any(job.startswith("prepare-") for job in rollback["jobs"]) or hash_json(rollback) == hash_json(plan)
-                    or any(rollback[field] != plan[field] for field in ("selected_gate_ids", "selected_fixture_ids"))):
+                    or any(rollback[field] != plan[field] for field in ("selected_gate_ids", "selected_fixture_ids", "smith_surface_seed_cases"))):
                 failures.append("prepared-tools mode accepted an invalid setting or changed required coverage")
         with (patch.object(ci, "plan_pull_request", return_value=ci.PathSelection(
                 "changed", True, False, False, False, ("tools/lines.ouro",), gates=("structural-quality",))),
@@ -355,57 +676,6 @@ def hosted_plan_contract_failures(ci) -> list[str]:
         except ValueError:
             continue
         failures.append("invalid gate or fixture ownership passed plan validation")
-    return failures
-
-
-def prepared_group_contract_failures(ci) -> list[str]:
-    from ci_plan import PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, compiler_workflow_job
-    from ci_prepared_tools import FAMILIES, consumes
-
-    failures = []
-    gates = {gate for names in ci.HOSTED_PR_GROUPS.values() for gate in names}
-    if any(consumes("test", gate) and not consumes("collector", gate) for gate in gates):
-        failures.append("a test runner consumer has no collector dependency")
-    for unsupported in (("test",), ("test", "repo-gate")):
-        demand = {family: ["tests"] if family in unsupported else [] for family in FAMILIES}
-        try:
-            compiler_workflow_job("tests", demand)
-        except ValueError:
-            continue
-        failures.append(f"the planner accepted unsupported prepared tools {unsupported}")
-    cases = (
-        (("github-workflow-gate", "pkg", "compiler-boundary", "test", "parity", "runtime-io", "memory-budget"), {
-            "checks": "prepared-collector-repo-gate", "tests": "prepared-all", "checks-parity": "prepared-collector",
-            "runtime-io": "prepared-test-collector", "analysis": "quick-firewall",
-        }),
-        (("github-workflow-gate", "compiler-boundary", "test", "parity"), {
-            "checks": "prepared-repo-gate", "tests": "prepared-collector-repo-gate", "checks-parity": "prepared-collector",
-        }),
-    )
-    for names, expected in cases:
-        selected = ci.PathSelection("changed", True, False, False, False, (), gates=(*names, "ci-runner-selftest"))
-        for mode in ("enabled", "disabled"):
-            with (patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": mode}),
-                  patch.object(ci, "compiler_input_key", return_value="b" * 64)):
-                plan, outputs = ci.hosted_plan(selected, "1" * 40, "2" * 40, pr_head=None, dependency_review=False)
-            assigned = {}
-            for workflow, output in PR_MATRIX_OUTPUTS.items():
-                rows = outputs[output]["include"]
-                flag = output.removesuffix("_matrix") + "_required"
-                if plan["selection_flags"][flag] is not bool(rows) or outputs[flag] is not bool(rows):
-                    failures.append(f"incorrect selection flag for {workflow}")
-                for row in rows:
-                    group = row["group"]
-                    families = set(PREPARED_JOB_FAMILIES.get(workflow, ()))
-                    if (group in assigned or row["gates"] != plan["jobs"][group]["gate_ids"]
-                            or plan["jobs"][group]["workflow_job"] != workflow or any(
-                                row[family.replace("-", "_")] is not (family in families) or
-                                (group in plan["prepared_consumers"][family]) != (family in families) for family in FAMILIES)):
-                        failures.append(f"{group} has missing, duplicated or unrelated prepared tool work")
-                    assigned[group] = workflow
-            required = expected if mode == "enabled" else dict.fromkeys(expected, "quick-firewall")
-            if assigned != {**required, "fast-host": "fast-host"}:
-                failures.append(f"incorrect exact prepared tool matrix for {names} with {mode} sharing")
     return failures
 
 

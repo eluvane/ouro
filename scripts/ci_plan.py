@@ -21,37 +21,42 @@ SCOPED_PR_GATES = frozenset({
 
 # Every group that consumes the test runner also consumes its collector.
 PREPARED_JOB_FAMILIES = {
+    "prepared-smith": ("smith",),
+    "prepared-nightly": ("smith",),
     "prepared-collector": ("collector",),
     "prepared-repo-gate": ("repo-gate",),
     "prepared-test-collector": ("test", "collector"),
     "prepared-collector-repo-gate": ("collector", "repo-gate"),
     "prepared-all": ("test", "collector", "repo-gate"),
 }
+_PREPARED_FAMILIES = frozenset(family for families in PREPARED_JOB_FAMILIES.values() for family in families)
 PR_MATRIX_OUTPUTS = {
-    "fast-host": "fast_matrix", "quick-firewall": "direct_matrix",
+    "fast-host": "fast_matrix", "quick-firewall": "direct_matrix", "stage-fixpoint": "stage_fixpoint_matrix",
     **{job: job.replace("-", "_") + "_matrix" for job in PREPARED_JOB_FAMILIES},
 }
 PR_WORKFLOW_JOBS = frozenset({
     "paths", "host-compiler", "dependency-review", "docs", "kernel-validation", "site", "editor",
     "portable-kernel-smoke", "windows-validation", *PR_MATRIX_OUTPUTS,
-    *(f"prepare-{family}" for family in PREPARED_JOB_FAMILIES["prepared-all"]),
+    *(f"prepare-{family}" for family in _PREPARED_FAMILIES),
 })
 
 
 def compiler_workflow_job(group: str, demand: Mapping[str, Sequence[str]]) -> str:
-    if demand.keys() != set(PREPARED_JOB_FAMILIES["prepared-all"]):
+    if demand.keys() != _PREPARED_FAMILIES:
         raise ValueError(f"{group}: invalid prepared tool family inventory")
     families = {family for family, groups in demand.items() if group in groups}
     if not families:
-        return "quick-firewall"
+        return "stage-fixpoint" if group == "stage-fixpoint" else "quick-firewall"
+    if families == {"smith"}:
+        return "prepared-nightly" if group == "smith-nightly" else "prepared-smith"
     for job, required in PREPARED_JOB_FAMILIES.items():
         if families == set(required):
             return job
     raise ValueError(f"{group}: unsupported prepared tool combination {sorted(families)}")
 
 
-def pr_matrix_row(group: str, gate_ids: Sequence[str], demand: Mapping[str, Sequence[str]]) -> dict:
-    return {"group": group, "gates": list(gate_ids),
+def pr_matrix_row(group: str, gate_ids: Sequence[str], demand: Mapping[str, Sequence[str]], mode: str) -> dict:
+    return {"group": group, "gates": list(gate_ids), "prepared_tools_mode": mode,
             **{family.replace("-", "_"): group in groups for family, groups in demand.items()}}
 
 
@@ -107,6 +112,22 @@ def positive_id(value: str | int) -> str:
 
 def policy_digest(root: Path, paths: Iterable[str]) -> str:
     return hash_json({path: sha256_file(root / path) for path in sorted(set(paths))})
+
+
+def smith_surface_cases(gates: Iterable[str]) -> dict[str, list[str]]:
+    selected = set(gates).intersection(("ouro-smith", "ouro-smith-nightly"))
+    if not selected:
+        return {}
+    from ouro_smith import PROFILES
+    from ourosmith.surface.inventory import seed_case_ids
+
+    cases = {}
+    for gate in sorted(selected):
+        profile = "pr" if gate == "ouro-smith" else "nightly"
+        config = PROFILES[profile]
+        seeds = range(config["seed_base"], config["seed_base"] + config["seeds"])
+        cases[gate] = list(seed_case_ids(profile, seeds))
+    return cases
 
 
 def coverage_jobs(gate_owners: Mapping[str, Sequence[str]],

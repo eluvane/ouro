@@ -60,17 +60,18 @@ lint_stage=${OURO_CI_LINT_STAGE:-}
 case "$lint_stage" in
 '') ;;
 setup|worker)
-	if [ "$phase" != production ] || [ -z "$shard" ] || [ "${OURO_CI_PREPARED_LINT:-}" != 1 ]; then
-		echo "LINT_SUITE: FAIL local production stage requires a prepared production shard" >&2
+	if [ "$phase" != production ] || [ -z "$shard" ] || [ "${OURO_CI_PREPARED_LINT:-}" != 1 ] ||
+		[ -z "${OURO_CI_LINT_WORK_DIR:-}" ]; then
+		echo "LINT_SUITE: FAIL production stage requires a prepared shard and a work directory" >&2
 		exit 2
 	fi
 	if [ "$lint_stage" = worker ] && [ -z "${OURO_CI_LINT_SUBSHARD:-}" ]; then
-		echo "LINT_SUITE: FAIL local production worker requires a subshard" >&2
+		echo "LINT_SUITE: FAIL production worker requires a subshard" >&2
 		exit 2
 	fi
 	;;
 *)
-	echo "LINT_SUITE: FAIL invalid local production stage $lint_stage" >&2
+	echo "LINT_SUITE: FAIL invalid production stage $lint_stage" >&2
 	exit 2
 	;;
 esac
@@ -155,6 +156,10 @@ if [ "$lint_stage" != worker ]; then
 	mkdir -p "$out"
 fi
 out=$(CDPATH='' cd "$out" && pwd)
+stage_out="$out"
+if [ -n "$lint_stage" ]; then
+	stage_out=$(CDPATH='' cd "$OURO_CI_LINT_WORK_DIR" && pwd)
+fi
 quality_inputs="$out/quality-input-tests"
 quality_diagnostics="$out/quality-diagnostic-tests"
 semantic_perf="$out/clippy-semantic-performance"
@@ -192,7 +197,7 @@ elif [ "$phase" = production ] && [ "$lint_stage" != worker ]; then
 	fi
 	"$PYTHON" "$ROOT/scripts/native_tool_build.py" \
 		--compiler "$compiler" \
-		--batch-report "$out/tool-preparation.json" \
+		--batch-report "$stage_out/tool-preparation.json" \
 		--tool tools/pkg/main.ouro "$pkg" \
 		"$@"
 fi
@@ -483,13 +488,13 @@ echo "=== native lint production sources ==="
 # that symlink, so runtime is linked the same way.
 case "$lint_stage" in
 setup)
-	production="$out/production"
+	production="$stage_out/production"
 	mkdir "$production"
 	;;
 worker)
-	production="$out/production"
+	production="$stage_out/production"
 	if [ ! -f "$production/.ready" ]; then
-		echo "LINT_SUITE: FAIL local production package snapshot is incomplete" >&2
+		echo "LINT_SUITE: FAIL production package snapshot is incomplete" >&2
 		exit 1
 	fi
 	;;
@@ -503,7 +508,7 @@ if [ "$lint_stage" != worker ]; then
 	(
 		cd "$production/samples/pkg/app"
 		"$pkg" install
-	) >"$out/production-package.log" 2>&1
+	) >"$stage_out/production-package.log" 2>&1
 fi
 if [ "$lint_stage" = setup ]; then
 	touch "$production/.ready"

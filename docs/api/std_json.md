@@ -2,7 +2,7 @@
 
 Parse and print JSON. Prefixed helper names reduce collisions in plain imports.
 
-Declarations: 33.
+Declarations: 40.
 
 ## inductive ParseR
 
@@ -27,6 +27,14 @@ def eqNat (n : Nat) (m : Nat) : Bool
 ```ouro
 def lebNat (n : Nat) (m : Nat) : Bool
 ```
+
+## def json_lookup
+
+```ouro
+def json_lookup (value : Json) (key : String) : Maybe Json
+```
+
+A present null value returns Just JNull.
 
 ## def json_ch_at
 
@@ -184,6 +192,22 @@ def json_consume_digits (s : String) (start : Nat) : Nat
 def parse_num (s : String) (i : Nat) : ParseR
 ```
 
+## def json_number_valid
+
+```ouro
+def json_number_valid (lexeme : String) : Bool
+```
+
+Check the complete JSON number lexeme, without whitespace.
+
+## def json_number_to_nat
+
+```ouro
+def json_number_to_nat (maximum : Nat) (lexeme : String) : Maybe Nat
+```
+
+Accept an unsigned integer lexeme within the inclusive maximum.
+
 ## def parse_head
 
 ```ouro
@@ -215,3 +239,36 @@ def parse_json (s : String) : Maybe Json
 ```ouro
 def json_roundtrip_ok (s : String) : Bool
 ```
+
+## inductive JsonCodecLimits
+
+```ouro
+inductive JsonCodecLimits : Type
+```
+
+Limits in order: wire bytes, depth, total values, decoded bytes per string or key, bytes per number lexeme, fields per object, and work. Root depth is one and keys do not count as values. Work charges one unit per wire byte and one plus the shorter key length for each key comparison.
+
+## inductive JsonCodecError
+
+```ouro
+inductive JsonCodecError : Type
+```
+
+The payload is a zero-based byte offset in the input or output.
+
+## def parse_json_checked
+
+```ouro
+def parse_json_checked (limits : JsonCodecLimits) (source : String) : Either JsonCodecError Json
+```
+
+Decode one UTF-8 JSON value with unique keys and depth at most json_max_depth.
+
+## def json_print_checked
+
+```ouro
+def json_print_checked (limits : JsonCodecLimits) (value : Json)
+    : Either JsonCodecError (List Nat)
+```
+
+Return complete UTF-8 bytes after validating the value and quotas.

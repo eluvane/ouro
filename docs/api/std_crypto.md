@@ -2,7 +2,7 @@
 
 SHA-256 digests and HMAC-SHA256 message authentication in Ouro. Both use the 32-bit operations in `std/word.ouro`.
 
-Declarations: 43.
+Declarations: 47.
 
 ## def n64
 
@@ -88,17 +88,35 @@ def take_fuel (A : Type) : Nat -> List A -> List A
 def drop_fuel (A : Type) : Nat -> List A -> List A
 ```
 
+## inductive Sha256Error
+
+```ouro
+inductive Sha256Error : Type
+```
+
 ## def be64_len
 
 ```ouro
 def be64_len (bitlen : Nat) : List Nat
 ```
 
+Encode the low 64 bits as eight big-endian bytes.
+
+## def be64_len_checked
+
+```ouro
+def be64_len_checked (bitlen : Nat) : Either Sha256Error (List Nat)
+```
+
+Reject lengths that cannot fit in the SHA-256 padding field.
+
 ## def sha256_pad
 
 ```ouro
 def sha256_pad (bs : List Nat) : List Nat
 ```
+
+SHA-256 defines padding for input shorter than 2^64 bits.
 
 ## def ch32
 
@@ -190,6 +208,14 @@ def sha_blocks : Nat -> List Nat -> ShaSt -> ShaSt
 def sha256_bytes (bs : List Nat) : List Nat
 ```
 
+## def sha256_bytes_checked
+
+```ouro
+def sha256_bytes_checked (bs : List Nat) : Either Sha256Error (List Nat)
+```
+
+Check the bit length before building the padded message.
+
 ## def sha256
 
 ```ouro
@@ -207,6 +233,14 @@ def key_block (key : List Nat) : List Nat
 ```ouro
 def hmac_sha256_bytes (key : List Nat) (msg : List Nat) : List Nat
 ```
+
+## def hmac_sha256_bytes_checked
+
+```ouro
+def hmac_sha256_bytes_checked (key : List Nat) (msg : List Nat) : Either Sha256Error (List Nat)
+```
+
+The inner hash length includes the 64-byte key block.
 
 ## def hmac_sha256
 
@@ -236,7 +270,7 @@ A stream state stores the total byte count, eight hash words, and a binary tail 
 def sha256_stream_byte_limit : Nat
 ```
 
-The existing length encoder retains only 32 bit-length bits.
+Stream updates and finalization enforce this separate byte limit.
 
 ## def sha256_stream_init
 

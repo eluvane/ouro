@@ -114,7 +114,13 @@ esac
 
 C_BUILD_DIR="${OURO_C_BUILD_DIR:-_build/c}"
 OURO1="$C_BUILD_DIR/ouro1"
-if [ ! -x "$OURO1" ]; then
+if [ "${OURO_BUILD_TOOL_COMPILER+x}" = x ]; then
+	OURO1=$OURO_BUILD_TOOL_COMPILER
+	if [ ! -f "$OURO1" ] || [ ! -x "$OURO1" ]; then
+		echo "BUILD_TOOL: FAIL selected compiler unavailable: $OURO1" >&2
+		exit 1
+	fi
+elif [ ! -x "$OURO1" ]; then
 	echo "BOOTSTRAP_BUILD_REQUIRED compiler=$OURO1" >&2
 	if ! sh "$ROOT/scripts/bootstrap.sh"; then
 		echo "BOOTSTRAP_BUILD_FAILED compiler=$OURO1" >&2

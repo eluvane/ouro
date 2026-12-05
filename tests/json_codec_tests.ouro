@@ -1,0 +1,128 @@
+import "../std/json.ouro", "../std/test.ouro";
+
+private def json_codec_test_limits : JsonCodecLimits :=
+    MkJsonCodecLimits 128 8 16 32 32 8 256;
+
+private def json_codec_test_print (limits : JsonCodecLimits) (value : Json) (expected : String) : Bool :=
+    match json_print_checked limits value with
+    | Left _ => False
+    | Right bytes => prim_string_eq (prim_string_of_char_codes bytes) expected
+    end;
+
+private def json_codec_test_roundtrip (source : String) (expected : String) : Bool :=
+    match parse_json_checked json_codec_test_limits source with
+    | Left _ => False
+    | Right value => json_codec_test_print json_codec_test_limits value expected
+    end;
+
+private def json_codec_error_tag (error : JsonCodecError) : Pair Nat Nat :=
+    match error with
+    | JsonSyntax offset => MkPair Nat Nat 1 offset
+    | JsonTrailingData offset => MkPair Nat Nat 2 offset
+    | JsonInvalidUtf8 offset => MkPair Nat Nat 3 offset
+    | JsonInvalidNumber offset => MkPair Nat Nat 4 offset
+    | JsonDuplicateKey offset => MkPair Nat Nat 5 offset
+    | JsonDepthLimit offset => MkPair Nat Nat 6 offset
+    | JsonByteLimit offset => MkPair Nat Nat 7 offset
+    | JsonNodeLimit offset => MkPair Nat Nat 8 offset
+    | JsonStringLimit offset => MkPair Nat Nat 9 offset
+    | JsonNumberLimit offset => MkPair Nat Nat 10 offset
+    | JsonFieldLimit offset => MkPair Nat Nat 11 offset
+    | JsonWorkLimit offset => MkPair Nat Nat 12 offset
+    end;
+
+private def json_codec_test_error (A : Type) (result : Either JsonCodecError A)
+    (tag : Nat) (offset : Nat) : Bool :=
+    match result with
+    | Right _ => False
+    | Left error =>
+      let (MkPair actual_tag actual_offset) := json_codec_error_tag error in
+      andb (eq_nat tag actual_tag) (eq_nat offset actual_offset)
+    end;
+
+private def json_codec_test_depth : Bool :=
+    let shallow : JsonCodecLimits := MkJsonCodecLimits 16 1 4 8 8 2 32 in
+    let boundary : JsonCodecLimits := MkJsonCodecLimits 16 2 4 8 8 2 32 in
+    let value : Json := JArr ([JNull] : List Json) in
+    andb (json_codec_test_error (List Nat) (json_print_checked shallow value) 6 1)
+      (json_codec_test_print boundary value "[null]");
+
+private def json_codec_test_number : Bool :=
+    andb
+      (all String json_number_valid
+        (["0", "-0", "16", "0.5", "-0.5E-02", "9007199254740993"] : List String))
+      (all String (fun (text : String) => notb (json_number_valid text))
+        (["", "-", "01", "-01", "+1", "1.", "1e", "1e+", "1  ", "null", "0,1", "NaN"] : List String));
+
+private def json_codec_test_nat : Bool :=
+    let fits : Bool :=
+      match json_number_to_nat 255 "255" with
+      | Just value => eq_nat value 255
+      | Nothing => False
+      end in
+    andb fits
+      (all String (fun (text : String) =>
+        match json_number_to_nat 255 text with
+        | Nothing => True
+        | Just _ => False
+        end) (["256", "00", "-0", "1.0", "1e0", " 1", ""] : List String));
+
+def json_codec_tests : List Test :=
+    ([ assert_true "checked printer rejects depth exhaustion and accepts the boundary"
+          json_codec_test_depth
+     , assert_true "checks the full number grammar" json_codec_test_number
+     , assert_true "converts only in-range unsigned integer lexemes" json_codec_test_nat
+     , assert_true "unchecked number cannot inject a second array item into checked output"
+         (json_codec_test_error (List Nat)
+           (json_print_checked json_codec_test_limits (JArr ([JNum "0,1"] : List Json))) 4 1)
+     , assert_true "keeps large number and exponent lexemes through a checked round trip"
+         (json_codec_test_roundtrip " [9007199254740993,-0.5E-02] " "[9007199254740993,-0.5E-02]")
+     , assert_true "checked decoder rejects trailing data"
+         (json_codec_test_error Json (parse_json_checked json_codec_test_limits "null x") 2 5)
+     , assert_true "checked decoder rejects trailing commas"
+         (json_codec_test_error Json (parse_json_checked json_codec_test_limits "[0, ]") 1 4)
+     , assert_true "checked decoder rejects Unicode surrogate without a pair"
+         (json_codec_test_error Json (parse_json_checked json_codec_test_limits "\"\\uD800\"") 1 7)
+     , assert_true "checked decoder rejects overlong UTF-8"
+         (json_codec_test_error Json
+           (parse_json_checked json_codec_test_limits
+             (prim_string_of_char_codes ([34, 192, 128, 34] : List Nat))) 3 1)
+     , assert_true "checked decoder preserves valid UTF-8 bytes"
+         (let source : String := prim_string_of_char_codes ([34, 240, 159, 152, 128, 34] : List Nat) in
+          json_codec_test_roundtrip source source)
+     , assert_true "checked round trip preserves embedded NUL and following text"
+         (json_codec_test_roundtrip "\"a\\u0000b\"" "\"a\\u0000b\"")
+     , assert_true "checked decoder rejects escape-equivalent keys"
+         (json_codec_test_error Json
+           (parse_json_checked json_codec_test_limits "{\"a\":1,\"\\u0061\":2}") 5 7)
+     , assert_true "checked decoder accepts the same key in distinct objects"
+         (json_codec_test_roundtrip "[{\"a\":1},{\"a\":2}]" "[{\"a\":1},{\"a\":2}]")
+     , assert_true "checked encoder rejects duplicate keys"
+         (json_codec_test_error (List Nat)
+           (json_print_checked json_codec_test_limits
+             (JObj ([MkPair String Json "a" JNull, MkPair String Json "a" JNull] : List (Pair String Json))))
+           5 10)
+     , assert_true "encoder counts escaped output bytes"
+         (let value : Json := JStr (prim_string_of_char_codes ([1] : List Nat)) in
+          andb
+            (json_codec_test_error (List Nat)
+              (json_print_checked (MkJsonCodecLimits 7 1 1 1 1 1 16) value) 7 7)
+            (json_codec_test_print (MkJsonCodecLimits 8 1 1 1 1 1 16) value "\"\\u0001\""))
+     , assert_true "input byte limit includes surrounding whitespace"
+         (json_codec_test_error Json (parse_json_checked (MkJsonCodecLimits 4 4 4 4 4 4 32) "null ") 7 4)
+     , assert_true "checked decoder reports depth exhaustion"
+         (json_codec_test_error Json (parse_json_checked (MkJsonCodecLimits 16 1 4 4 4 4 32) "[0]") 6 1)
+     , assert_true "checked decoder counts nodes across siblings"
+         (json_codec_test_error Json (parse_json_checked (MkJsonCodecLimits 16 4 3 4 4 4 32) "[[0],0]") 8 5)
+     , assert_true "checked decoder bounds decoded string length"
+         (json_codec_test_error Json
+           (parse_json_checked (MkJsonCodecLimits 16 4 4 1 4 4 32) "\"a\\u0062\"") 9 0)
+     , assert_true "checked decoder bounds number lexeme length"
+         (json_codec_test_error Json (parse_json_checked (MkJsonCodecLimits 16 4 4 4 2 4 32) "1e2") 10 0)
+     , assert_true "checked decoder bounds fields per object"
+         (json_codec_test_error Json
+           (parse_json_checked (MkJsonCodecLimits 16 4 4 4 4 1 32) "{\"a\":0,\"b\":1}") 11 7)
+     , assert_true "duplicate key checks consume work"
+         (json_codec_test_error Json
+           (parse_json_checked (MkJsonCodecLimits 16 4 4 4 4 4 13) "{\"a\":0,\"b\":1}") 12 7)
+     ] : List Test);

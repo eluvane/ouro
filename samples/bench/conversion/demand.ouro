@@ -1,0 +1,167 @@
+import "../../../compiler/core.ouro",
+  "../../../std/result.ouro";
+
+inductive DemandVerdict : Type :=
+  | DemandEqual : DemandVerdict
+  | DemandUnequal : DemandVerdict
+  | DemandUnsupported : DemandVerdict
+  | DemandExhausted : DemandVerdict;
+
+private inductive DemandFault : Type :=
+  | DemandOutsideFragment : DemandFault
+  | DemandFuelSpent : DemandFault;
+
+private inductive DemandClosure : Type :=
+  | DemandSuspension : CoreTerm -> List DemandClosure -> DemandClosure
+  | DemandLevel : Nat -> DemandClosure;
+
+private inductive DemandHead : Type :=
+  | DemandHeadSort : Nat -> DemandHead
+  | DemandHeadPi : CoreTerm -> CoreTerm -> List DemandClosure -> DemandHead
+  | DemandHeadRel : Nat -> DemandHead;
+
+private def demand_unsupported (A : Type) : Either DemandFault A :=
+  Left DemandFault A DemandOutsideFragment;
+
+private def demand_exhausted (A : Type) : Either DemandFault A :=
+  Left DemandFault A DemandFuelSpent;
+
+private def demand_fault_verdict (fault : DemandFault) : DemandVerdict :=
+  match fault with
+  | DemandOutsideFragment => DemandUnsupported
+  | DemandFuelSpent => DemandExhausted
+  end;
+
+private def demand_check_input : Nat -> Nat -> CoreTerm -> Either DemandFault Unit :=
+  fix demand_check_input (fuel : Nat) (depth : Nat) (term : CoreTerm)
+      : Either DemandFault Unit :=
+    match fuel with
+    | Z => demand_exhausted Unit
+    | S remaining =>
+        match term with
+        | CRel index => result_require DemandFault DemandOutsideFragment (compiler_lt_nat index depth)
+        | CSort _ => Right DemandFault Unit MkUnit
+        | CPi domain codomain =>
+            result_bind DemandFault Unit Unit (demand_check_input remaining depth domain)
+              (fun (_ : Unit) => demand_check_input remaining (S depth) codomain)
+        | CLam annotation body =>
+            result_bind DemandFault Unit Unit (demand_check_input remaining depth annotation)
+              (fun (_ : Unit) => demand_check_input remaining (S depth) body)
+        | CApp function argument =>
+            result_bind DemandFault Unit Unit (demand_check_input remaining depth function)
+              (fun (_ : Unit) => demand_check_input remaining depth argument)
+        | CLetIn value annotation body =>
+            result_bind DemandFault Unit Unit (demand_check_input remaining depth value)
+              (fun (_ : Unit) =>
+                result_bind DemandFault Unit Unit (demand_check_input remaining depth annotation)
+                  (fun (_ : Unit) => demand_check_input remaining (S depth) body))
+        | CConst _ => demand_unsupported Unit
+        | CInd _ => demand_unsupported Unit
+        | CConstruct _ _ _ => demand_unsupported Unit
+        | CCase _ _ _ _ => demand_unsupported Unit
+        | CFix _ _ _ _ _ => demand_unsupported Unit
+        | CStrLit _ _ => demand_unsupported Unit
+        | CStrBytes _ _ => demand_unsupported Unit
+        end
+    end;
+
+private def demand_accept_head (head : DemandHead) (arguments : List DemandClosure)
+    : Either DemandFault DemandHead :=
+  match arguments with
+  | Nil => Right DemandFault DemandHead head
+  | Cons _ _ => demand_unsupported DemandHead
+  end;
+
+private def demand_whnf : Nat -> DemandClosure -> List DemandClosure -> Either DemandFault DemandHead :=
+  fix demand_whnf (fuel : Nat) (closure : DemandClosure) (arguments : List DemandClosure)
+      : Either DemandFault DemandHead :=
+    match fuel with
+    | Z => demand_exhausted DemandHead
+    | S remaining =>
+        match closure with
+        | DemandLevel level => demand_accept_head (DemandHeadRel level) arguments
+        | DemandSuspension term environment =>
+            match term with
+            | CRel index =>
+                match compiler_nth DemandClosure environment index with
+                | Nothing => demand_unsupported DemandHead
+                | Just value => demand_whnf remaining value arguments
+                end
+            | CSort level => demand_accept_head (DemandHeadSort level) arguments
+            | CPi domain codomain => demand_accept_head (DemandHeadPi domain codomain environment) arguments
+            | CLam _ body =>
+                match arguments with
+                | Nil => demand_unsupported DemandHead
+                | Cons argument rest =>
+                    demand_whnf remaining (DemandSuspension body (Cons DemandClosure argument environment)) rest
+                end
+            | CApp function argument =>
+                demand_whnf remaining (DemandSuspension function environment)
+                  (Cons DemandClosure (DemandSuspension argument environment) arguments)
+            | CLetIn value _ body =>
+                demand_whnf remaining
+                  (DemandSuspension body (Cons DemandClosure (DemandSuspension value environment) environment)) arguments
+            | CConst _ => demand_unsupported DemandHead
+            | CInd _ => demand_unsupported DemandHead
+            | CConstruct _ _ _ => demand_unsupported DemandHead
+            | CCase _ _ _ _ => demand_unsupported DemandHead
+            | CFix _ _ _ _ _ => demand_unsupported DemandHead
+            | CStrLit _ _ => demand_unsupported DemandHead
+            | CStrBytes _ _ => demand_unsupported DemandHead
+            end
+        end
+    end;
+
+private def demand_compare_nats (left : Nat) (right : Nat) : DemandVerdict :=
+  if eqNat left right then DemandEqual else DemandUnequal;
+
+private def demand_compare_closures : Nat -> Nat -> DemandClosure -> DemandClosure -> DemandVerdict :=
+  fix demand_compare_closures (fuel : Nat) (level : Nat) (left : DemandClosure) (right : DemandClosure)
+      : DemandVerdict :=
+    match fuel with
+    | Z => DemandExhausted
+    | S remaining =>
+        match demand_whnf fuel left [] with
+        | Left fault => demand_fault_verdict fault
+        | Right left_head =>
+            match demand_whnf fuel right [] with
+            | Left fault => demand_fault_verdict fault
+            | Right right_head =>
+                match left_head, right_head with
+                | DemandHeadSort first, DemandHeadSort second => demand_compare_nats first second
+                | DemandHeadRel first, DemandHeadRel second => demand_compare_nats first second
+                | DemandHeadPi left_domain left_body left_env, DemandHeadPi right_domain right_body right_env =>
+                    match demand_compare_closures remaining level
+                        (DemandSuspension left_domain left_env) (DemandSuspension right_domain right_env) with
+                    | DemandEqual =>
+                        let fresh : DemandClosure := DemandLevel level in
+                        demand_compare_closures remaining (S level)
+                          (DemandSuspension left_body (Cons DemandClosure fresh left_env))
+                          (DemandSuspension right_body (Cons DemandClosure fresh right_env))
+                    | DemandUnequal => DemandUnequal
+                    | DemandUnsupported => DemandUnsupported
+                    | DemandExhausted => DemandExhausted
+                    end
+                | DemandHeadSort _, DemandHeadRel _ => DemandUnequal
+                | DemandHeadSort _, DemandHeadPi _ _ _ => DemandUnequal
+                | DemandHeadRel _, DemandHeadSort _ => DemandUnequal
+                | DemandHeadRel _, DemandHeadPi _ _ _ => DemandUnequal
+                | DemandHeadPi _ _ _, DemandHeadSort _ => DemandUnequal
+                | DemandHeadPi _ _ _, DemandHeadRel _ => DemandUnequal
+                end
+            end
+        end
+    end;
+
+-- Compare closed types accepted by the source checker. Check syntax and scope
+-- even in terms skipped by reduction. Fuel bounds input depth, comparison
+-- descent, and each weak-head run independently.
+def demand_compare (fuel : Nat) (left : CoreTerm) (right : CoreTerm) : DemandVerdict :=
+  match demand_check_input fuel Z left with
+  | Left fault => demand_fault_verdict fault
+  | Right _ =>
+      match demand_check_input fuel Z right with
+      | Left fault => demand_fault_verdict fault
+      | Right _ => demand_compare_closures fuel Z (DemandSuspension left []) (DemandSuspension right [])
+      end
+  end;

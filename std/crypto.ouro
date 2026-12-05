@@ -68,27 +68,39 @@ def drop_fuel (A : Type) : Nat -> List A -> List A :=
       end
     end;
 
-def be64_len (bitlen : Nat) : List Nat :=
-    [ Z
-    , Z
-    , Z
-    , Z
-    , w32_b0 bitlen
-    , w32_b1 bitlen
-    , w32_b2 bitlen
-    , w32_b3 bitlen
-    ];
+inductive Sha256Error : Type :=
+  | Sha256BitLengthExceeded : Nat -> Sha256Error;
 
+private def be64_split (bitlen : Nat) : Pair Nat (List Nat) :=
+    (fix split (width : Nat) (remaining : Nat) (bytes : List Nat) : Pair Nat (List Nat) :=
+      match width with
+      | Z => MkPair Nat (List Nat) remaining bytes
+      | S rest => match divmod_nat remaining n256 with
+        | MkPair quotient byte => split rest quotient (Cons Nat byte bytes)
+        end
+      end) 8 bitlen (Nil Nat);
+
+-- Encode the low 64 bits as eight big-endian bytes.
+def be64_len (bitlen : Nat) : List Nat :=
+    snd Nat (List Nat) (be64_split bitlen);
+
+-- Reject lengths that cannot fit in the SHA-256 padding field.
+def be64_len_checked (bitlen : Nat) : Either Sha256Error (List Nat) :=
+    let (MkPair remaining bytes) := be64_split bitlen in
+    match remaining with
+    | Z => Right Sha256Error (List Nat) bytes
+    | S _ => Left Sha256Error (List Nat) (Sha256BitLengthExceeded bitlen)
+    end;
+
+private def sha256_pad_with_length (bs : List Nat) (byte_count : Nat) (length_bytes : List Nat) : List Nat :=
+    let rem : Nat := mod_nat (S byte_count) n64 in
+    let zeros : Nat := if leb_nat rem n56 then sub n56 rem else add (sub n64 rem) n56 in
+    append Nat (append Nat (append Nat bs [b80]) (replicate Nat Z zeros)) length_bytes;
+
+-- SHA-256 defines padding for input shorter than 2^64 bits.
 def sha256_pad (bs : List Nat) : List Nat :=
     let n : Nat := length Nat bs in
-    let with1 : List Nat := append Nat bs [b80] in
-    let rem : Nat := mod_nat(length Nat with1, n64) in
-    let zeros : Nat :=
-      match leb_nat rem n56 with
-      | True => sub n56 rem
-      | False => add(sub n64 rem, n56)
-      end in
-    append(Nat, append Nat with1 (replicate Nat Z zeros), be64_len (mul n 8));
+    sha256_pad_with_length bs n (be64_len (mul 8 n));
 
 def ch32 (e : Nat) (f : Nat) (g : Nat) : Nat :=
     xor32(and32 e f, and32(not32 e, g));
@@ -218,10 +230,20 @@ def sha_blocks : Nat -> List Nat -> ShaSt -> ShaSt :=
       end
     end;
 
-def sha256_bytes (bs : List Nat) : List Nat :=
-    let padded : List Nat := sha256_pad bs in
+private def sha256_padded_digest (padded : List Nat) : List Nat :=
     let blocks : Nat := add(1, div_nat(length Nat padded, n64)) in
     sha_to_bytes (sha_blocks blocks padded (sha_from_list sha256_iv));
+
+def sha256_bytes (bs : List Nat) : List Nat :=
+    sha256_padded_digest (sha256_pad bs);
+
+-- Check the bit length before building the padded message.
+def sha256_bytes_checked (bs : List Nat) : Either Sha256Error (List Nat) :=
+    let? (Left, Right) : Either Sha256Error (List Nat) do
+      let n : Nat := length Nat bs;
+      let length_bytes : List Nat := (be64_len_checked (mul 8 n))?;
+      sha256_padded_digest (sha256_pad_with_length bs n length_bytes)
+    end;
 
 def sha256 (s : String) : String :=
     str_of_codes (hex_encode (sha256_bytes (str_codes s)));
@@ -240,6 +262,18 @@ def hmac_sha256_bytes (key : List Nat) (msg : List Nat) : List Nat :=
     let opad : List Nat := zip_with Nat Nat Nat xor_byte k (replicate Nat b5c n64) in
     sha256_bytes (append Nat opad (sha256_bytes (append Nat ipad msg)));
 
+-- The inner hash length includes the 64-byte key block.
+def hmac_sha256_bytes_checked (key : List Nat) (msg : List Nat) : Either Sha256Error (List Nat) :=
+    match be64_len_checked (mul 8 (length Nat key)) with
+    | Left cause => Left Sha256Error (List Nat) cause
+    | Right _ =>
+      let inner_bits : Nat := mul 8 (add n64 (length Nat msg)) in
+      match be64_len_checked inner_bits with
+      | Left cause => Left Sha256Error (List Nat) cause
+      | Right _ => Right Sha256Error (List Nat) (hmac_sha256_bytes key msg)
+      end
+    end;
+
 def hmac_sha256 (key : String) (msg : String) : String :=
     str_of_codes (hex_encode (hmac_sha256_bytes(str_codes key, str_codes msg)));
 
@@ -254,7 +288,7 @@ inductive Sha256StreamError : Type :=
 inductive Sha256Stream : Type :=
   | Sha256StreamOf : Nat -> ShaSt -> String -> Sha256Stream;
 
--- The existing length encoder retains only 32 bit-length bits.
+-- Stream updates and finalization enforce this separate byte limit.
 def sha256_stream_byte_limit : Nat := pow_nat 2 29;
 
 def sha256_stream_init : Sha256Stream :=
@@ -362,7 +396,7 @@ def sha256_stream_final (state : Sha256Stream) : Either Sha256StreamError String
           if leb_nat rem n56 then sub n56 rem else add (sub n64 rem) n56;
         -- Padding includes the length of blocks already compressed.
         let padded : List Nat :=
-          append Nat (append Nat with1 (replicate Nat Z zeros)) (be64_len (mul count 8));
+          append Nat (append Nat with1 (replicate Nat Z zeros)) (be64_len (mul 8 count));
         str_of_codes (hex_encode (sha_to_bytes (sha_blocks 2 padded hash)))
       end
     end;

@@ -31,6 +31,9 @@ requires the exact decimal checksum with LF, empty stderr, and exit 0 from
 every process. Use --pair-with to add a separately recorded build. The
 default is three warmups and twenty fresh-process samples per variant.
 
+Run --core-conversion EXECUTABLE to measure the prebuilt Core conversion probe.
+Use --rounds and --samples to set the fixture rounds and measured pairs.
+
 Quality cases use one warmup and five fresh-process measurements by default.
 The JSON report retains all samples and median wall/CPU/peak memory, with
 unavailable counters represented as null. POSIX RSS is the maximum descendant
@@ -47,6 +50,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import struct
@@ -55,7 +59,9 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from queue import Empty, Queue
+from threading import Thread
+from typing import Any, Callable, Optional, Sequence
 
 from repo_support import bind_relative_path, finite_number, sha256_bytes, sha256_file, write_json_atomic
 
@@ -1112,7 +1118,153 @@ def quality_selftest() -> int:
     return 0 if result.wasSuccessful() else 1
 
 
+CONVERSION_SOURCE = ROOT / "samples/bench/core_suite.ouro"
+CONVERSION_ENGINES = ("reference", "demand")
+CONVERSION_TIMEOUT_S = 30
+CONVERSION_LINE_LIMIT = 128
+CONVERSION_VERIFIED = re.compile(rb"VERIFIED ([0-9]+) ([0-9]+) ([0-9]+)\r?\n")
+CONVERSION_RESULT = re.compile(rb"RESULT ([0-9]+) ([0-9]+)\r?\n")
+
+
+def conversion_positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def conversion_process(executable: Path, rounds: int, mode: str) -> tuple[bytes, int]:
+    deadline = time.monotonic() + CONVERSION_TIMEOUT_S
+    process = subprocess.Popen(
+        [str(executable), "--rounds", str(rounds)], cwd=ROOT,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
+    assert stdin is not None and stdout is not None and stderr is not None
+    events: Queue[tuple[bytes, int] | bytes | Exception] = Queue()
+    command = mode.encode("ascii") + b"\n"
+
+    def read_reply() -> tuple[bytes, int]:
+        with stdin, stdout:
+            ready = stdout.readline(CONVERSION_LINE_LIMIT)
+            if ready not in (b"READY\n", b"READY\r\n"):
+                raise ValueError(f"expected READY, received {ready!r}")
+            started = time.perf_counter_ns() if mode != "verify" else None
+            stdin.write(command)
+            stdin.flush()
+            reply = stdout.readline(CONVERSION_LINE_LIMIT)
+            elapsed_ns = time.perf_counter_ns() - started if started is not None else 0
+            if stdout.read(1):
+                raise ValueError("unexpected stdout after the result line")
+            return reply, elapsed_ns
+
+    def read_stderr() -> bytes:
+        with stderr:
+            return stderr.readline(CONVERSION_LINE_LIMIT)
+
+    def publish(read: Callable[[], tuple[bytes, int] | bytes]) -> None:
+        try:
+            events.put(read())
+        except (OSError, ValueError) as error:
+            events.put(error)
+
+    try:
+        for read in (read_reply, read_stderr):
+            Thread(target=publish, args=(read,), daemon=True).start()
+        reply = None
+        failure = None
+        for _ in range(2):
+            event = events.get(timeout=max(0, deadline - time.monotonic()))
+            if isinstance(event, bytes):
+                if event:
+                    detail = event.rstrip(b"\r\n")
+                    raise ValueError(f"{mode} produced unexpected stderr {detail!r}")
+            elif isinstance(event, Exception):
+                failure = event
+                if process.poll() is None:
+                    process.kill()
+            else:
+                reply = event
+        if failure is not None:
+            raise ValueError(f"{mode} failed ({failure})") from failure
+        status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        if status != 0:
+            raise ValueError(f"{mode} exited with status {status}")
+    except (Empty, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"{mode} exceeded the {CONVERSION_TIMEOUT_S} s process timeout") from error
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=1)
+    assert reply is not None
+    return reply
+
+
+def conversion_counts(mode: str, pattern: re.Pattern[bytes], reply: bytes) -> tuple[int, ...]:
+    match = pattern.fullmatch(reply)
+    if match is None:
+        raise ValueError(f"{mode} returned a malformed reply {reply!r}")
+    return tuple(int(field) for field in match.groups())
+
+
+def conversion_measure(executable: Path, rounds: int, samples: int) -> None:
+    import statistics
+
+    input_hashes = {path: sha256_file(path) for path in (executable, CONVERSION_SOURCE)}
+    reply, _ = conversion_process(executable, rounds, "verify")
+    cases, equal, boundaries = conversion_counts("verify", CONVERSION_VERIFIED, reply)
+    if equal == 0 or equal >= cases or boundaries == 0:
+        raise ValueError(f"verify reported {cases} cases, {equal} equal pairs and {boundaries} boundary cases")
+    expected = (cases * rounds, equal * rounds)
+
+    def run_engine(mode: str) -> int:
+        reply, elapsed_ns = conversion_process(executable, rounds, mode)
+        actual = conversion_counts(mode, CONVERSION_RESULT, reply)
+        if actual != expected:
+            raise ValueError(f"{mode} reported totals {actual}, expected {expected}")
+        return elapsed_ns
+
+    timings: dict[str, list[int]] = {mode: [] for mode in CONVERSION_ENGINES}
+    for mode in CONVERSION_ENGINES:
+        run_engine(mode)
+    for index in range(samples):
+        order = CONVERSION_ENGINES if index % 2 == 0 else CONVERSION_ENGINES[::-1]
+        for mode in order:
+            timings[mode].append(run_engine(mode))
+
+    for path, digest in input_hashes.items():
+        if sha256_file(path) != digest:
+            raise ValueError(f"input changed during the benchmark ({path})")
+
+    print("Wall time covers sending the command after READY through receipt of the result line.")
+    print(f"rounds={rounds} pairs={samples} cases={cases} equal={equal} boundary_cases={boundaries}")
+    print(f"executable_sha256={input_hashes[executable]} source_sha256={input_hashes[CONVERSION_SOURCE]}")
+    for mode in CONVERSION_ENGINES:
+        times = timings[mode]
+        print(f"{mode} samples_ns={times} median_ns={statistics.median(times)}")
+
+
+def conversion_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(__file__).name} --core-conversion",
+        description="Measure fresh processes running the two Core conversion engines.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("executable", type=Path, metavar="EXECUTABLE")
+    parser.add_argument("--rounds", type=conversion_positive_int, default=20, help="fixture rounds per process")
+    parser.add_argument("--samples", type=conversion_positive_int, default=5, help="measured engine pairs")
+    args = parser.parse_args(argv)
+    try:
+        conversion_measure(args.executable.resolve(strict=True), args.rounds, args.samples)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"Conversion benchmark failed ({error}).", file=sys.stderr)
+        return 1
+    return 0
+
+
 def dispatch(argv: Sequence[str]) -> int:
+    if argv and argv[0] == "--core-conversion":
+        return conversion_main(argv[1:])
     if argv and argv[0] == "--quality-sample":
         if len(argv) != 3:
             return 2

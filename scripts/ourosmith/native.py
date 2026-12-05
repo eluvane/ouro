@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -38,12 +39,17 @@ def source_inputs(entry, *, parse_bytes: ImportBytesParser | None = None):
     if not units or units[-1] != entry or len(set(units)) != len(units):
         raise ValueError("native driver source collection is empty, duplicated, or has the wrong entry")
     source_names = {name for closure in closures.values() for name in closure}
-    names = source_names | set(BUILD_INPUTS) | set(RUNTIME)
-    names.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "runtime").glob("*.h"))
-    if any(not (ROOT / name).resolve().is_relative_to(ROOT) for name in names):
-        raise ValueError("native driver input escapes the repository")
+    headers = {path.relative_to(ROOT).as_posix() for path in (ROOT / "runtime").glob("*.h")}
+    names = sorted(source_names | set(BUILD_INPUTS) | set(RUNTIME) | headers)
+    # Captured sources must still exist. realpath keeps link loops as OSError on Python 3.11 and 3.12.
+    # Other inputs report read errors after all paths pass the checkout check.
+    for name in names:
+        path = ROOT / name
+        resolved = Path(os.path.realpath(path, strict=True)) if name in source_names else path.resolve()
+        if not resolved.is_relative_to(ROOT):
+            raise ValueError("native driver input escapes the repository")
     return units, {name: captured[name].sha256 if name in source_names else digest(ROOT / name)
-                   for name in sorted(names)}
+                   for name in names}
 
 
 def receipt_for(executable, entry, compiler, *, parse_bytes: ImportBytesParser | None = None):

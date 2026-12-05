@@ -1,0 +1,67 @@
+-- @entry main
+
+import "../../../compiler/module_names_base.ouro",
+  "../../../std/natx.ouro",
+  "../../../std/test.ouro";
+
+private def invalid_maps_probe_key (expected : Nat) (result : Maybe Nat) : Bool :=
+  match result with
+  | Nothing => False
+  | Just key => eqNat expected key
+  end;
+
+private def invalid_maps_probe_accepts (result : Maybe Nat) : Bool :=
+  match result with
+  | Nothing => True
+  | Just _ => False
+  end;
+
+-- The suffix index inserts the last error row first.
+private def invalid_maps_probe_rotation (first : Nat) (second : Nat) (third : Nat) : Bool :=
+  let errors : List (Pair Nat Nat) :=
+    [MkPair Nat Nat first 5, MkPair Nat Nat second 6, MkPair Nat Nat third 5] in
+  let find (key : Nat) : Maybe Nat := module_invalid_maps [] [MkPair Nat Nat key 0] errors in
+  andb (all Nat (fun (key : Nat) => invalid_maps_probe_key key (find key)) [1, 2, 3])
+    (invalid_maps_probe_accepts (find 4));
+
+private def invalid_maps_probe_wide_overlap : Bool :=
+  let high : Nat := mul (pow_nat 2 32) (pow_nat 2 32) in
+  let wide : Nat := add high 7 in
+  invalid_maps_probe_key wide
+    (module_invalid_maps []
+      [MkPair Nat Nat 7 0, MkPair Nat Nat (add wide 1) 0, MkPair Nat Nat wide 0]
+      [MkPair Nat Nat 99 0, MkPair Nat Nat (S (add high 6)) 5,
+       MkPair Nat Nat (add wide 2) 6]);
+
+def main : IO Unit := test_run
+  [assert_true "disjoint maps accept both resolution error codes"
+     (invalid_maps_probe_accepts
+       (module_invalid_maps [MkPair Nat Nat 1 11] [MkPair Nat Nat 2 22]
+         [MkPair Nat Nat 3 5, MkPair Nat Nat 4 6])),
+   assert_true "right rotation preserves all hits and a miss" (invalid_maps_probe_rotation 1 2 3),
+   assert_true "left rotation preserves all hits and a miss" (invalid_maps_probe_rotation 3 2 1),
+   assert_true "left-right rotation preserves all hits and a miss" (invalid_maps_probe_rotation 2 1 3),
+   assert_true "right-left rotation preserves all hits and a miss" (invalid_maps_probe_rotation 2 3 1),
+   assert_true "head duplicates precede reference and error duplicates"
+     (invalid_maps_probe_key 4
+       (module_invalid_maps [MkPair Nat Nat 4 40, MkPair Nat Nat 4 41]
+         [MkPair Nat Nat 1 10, MkPair Nat Nat 1 11] [MkPair Nat Nat 3 5, MkPair Nat Nat 3 6])),
+   assert_true "reference duplicates use the earliest original row before checking errors"
+     (invalid_maps_probe_key 1
+       (module_invalid_maps []
+         [MkPair Nat Nat 1 0, MkPair Nat Nat 2 0, MkPair Nat Nat 2 0, MkPair Nat Nat 1 0]
+         [MkPair Nat Nat 3 5, MkPair Nat Nat 2 6, MkPair Nat Nat 3 0])),
+   assert_true "error duplicates precede overlapping keys and invalid codes"
+     (invalid_maps_probe_key 8
+       (module_invalid_maps [] [MkPair Nat Nat 7 0, MkPair Nat Nat 8 0]
+         [MkPair Nat Nat 8 5, MkPair Nat Nat 6 0, MkPair Nat Nat 7 5,
+          MkPair Nat Nat 7 6, MkPair Nat Nat 8 6])),
+   assert_true "overlap follows reference order and precedes invalid error codes"
+     (invalid_maps_probe_key 9
+       (module_invalid_maps [] [MkPair Nat Nat 9 0, MkPair Nat Nat 3 0]
+         [MkPair Nat Nat 3 5, MkPair Nat Nat 4 0, MkPair Nat Nat 9 6])),
+   assert_true "a missing reference leaves the first invalid error code"
+     (invalid_maps_probe_key 9
+       (module_invalid_maps [] [MkPair Nat Nat 7 0]
+         [MkPair Nat Nat 1 5, MkPair Nat Nat 9 0, MkPair Nat Nat 3 4])),
+   assert_true "overlap preserves complete wide Nat keys" invalid_maps_probe_wide_overlap];

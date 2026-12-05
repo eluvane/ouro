@@ -1,0 +1,171 @@
+import "types.ouro";
+
+inductive HexDecodeError : Type :=
+  | HexInvalidDigit : Nat -> HexDecodeError
+  | HexOddLength : Nat -> HexDecodeError
+  | HexInputLimit : Nat -> HexDecodeError;
+
+private def hex_drop_one (value : Nat) : Nat :=
+    match value with | Z => Z | S rest => rest end;
+
+private def hex_drop_three (value : Nat) : Nat :=
+    match value with
+    | Z => Z
+    | S first => match first with
+      | Z => Z
+      | S second => hex_drop_one second
+      end
+    end;
+
+private def hex_drop_four (value : Nat) : Nat :=
+    hex_drop_one (hex_drop_three value);
+
+private def hex_drop_eight (value : Nat) : Nat :=
+    hex_drop_four (hex_drop_four value);
+
+private def hex_drop_sixteen (value : Nat) : Nat :=
+    hex_drop_eight (hex_drop_eight value);
+
+private def hex_add_four (value : Nat) : Nat :=
+    S (S (S (S value)));
+
+-- Use constructor zero so packed small naturals can share the successor cache.
+private def hex_small_chain : Nat -> Nat :=
+    fix build (value : Nat) : Nat :=
+      match value with | Z => Z | S rest => S (build rest) end;
+
+private def hex_letter_value (letter : Nat) : Maybe Nat :=
+    match hex_drop_one (hex_drop_four letter) with
+    | Z => Just Nat (S (S (hex_add_four (hex_add_four (hex_small_chain letter)))))
+    | S _ => Nothing Nat
+    end;
+
+-- Return 0..15 for an ASCII hexadecimal digit in either case.
+def hex_digit_value (code : Nat) : Maybe Nat :=
+    match hex_drop_three (hex_drop_four (hex_drop_eight (hex_drop_sixteen (hex_drop_sixteen code)))) with
+    | Z => Nothing Nat
+    | S digit => match hex_drop_one (hex_drop_eight digit) with
+      | Z => Just Nat digit
+      | S _ => match hex_drop_sixteen digit with
+        | Z => Nothing Nat
+        | S upper => match hex_letter_value upper with
+          | Just value => Just Nat value
+          | Nothing => match hex_drop_three (hex_drop_four (hex_drop_eight (hex_drop_sixteen upper))) with
+            | Z => Nothing Nat
+            | S lower => hex_letter_value lower
+            end
+          end
+        end
+      end
+    end;
+
+private def hex_octet (high : Nat) (low : Nat) : Nat :=
+    (fix pack (left : Nat) (value : Nat) : Nat :=
+      match left with
+      | Z => value
+      | S rest => pack rest (hex_add_four (hex_add_four (hex_add_four (hex_add_four value))))
+      end) high (hex_small_chain low);
+
+private inductive HexOutput : Type :=
+  | HexEmpty : HexOutput
+  | HexOctet : Nat -> HexOutput
+  | HexJoined : HexOutput -> HexOutput -> HexOutput;
+
+private inductive HexPairFault : Type :=
+  | HexFirstInvalid : HexPairFault
+  | HexSecondInvalid : HexPairFault
+  | HexUnmatched : HexPairFault;
+
+private inductive HexScan : Type :=
+  | HexFull : List Nat -> HexOutput -> HexScan
+  | HexEnd : List Nat -> HexOutput -> HexScan
+  | HexFault : HexPairFault -> List Nat -> HexScan;
+
+private def hex_scan_pair (input : List Nat) : HexScan :=
+    match input with
+    | Nil => HexEnd [] HexEmpty
+    | Cons first after_first => match hex_digit_value first with
+      | Nothing => HexFault HexFirstInvalid []
+      | Just high => match after_first with
+        | Nil => HexFault HexUnmatched []
+        | Cons second rest => match hex_digit_value second with
+          | Nothing => HexFault HexSecondInvalid []
+          | Just low => HexFull rest (HexOctet (hex_octet high low))
+          end
+        end
+      end
+    end;
+
+private def hex_join (depth : Nat) (left : HexOutput) (right : HexScan) : HexScan :=
+    match right with
+    | HexFull rest output => HexFull rest (HexJoined left output)
+    | HexEnd powers output => HexEnd (Cons Nat depth powers) (HexJoined left output)
+    | HexFault kind powers => HexFault kind (Cons Nat depth powers)
+    end;
+
+private def hex_scan_blocks : Nat -> List Nat -> HexScan :=
+    fix scan (depth : Nat) (input : List Nat) : HexScan :=
+      match depth with
+      | Z => hex_scan_pair input
+      | S smaller =>
+          let left : HexScan := scan smaller input in
+          match left with
+          | HexFull rest output => hex_join smaller output (scan smaller rest)
+          | HexEnd _ _ => left
+          | HexFault _ _ => left
+        end
+      end;
+
+private def hex_advance_power : Nat -> Nat -> Nat :=
+    fix advance (power : Nat) (start : Nat) : Nat :=
+      match power with
+      | Z => S start
+      | S lower => match lower with
+        | Z => S (S start)
+        | S next => match next with
+          | Z => hex_add_four start
+          | S _ => advance lower (advance lower start)
+          end
+        end
+      end;
+
+private def hex_position (encoded : Bool) (powers : List Nat) : Nat :=
+    (fix position (pending : List Nat) (start : Nat) : Nat :=
+      match pending with
+      | Nil => start
+      | Cons power rest =>
+          let exponent : Nat := if encoded then S power else power in
+          position rest (hex_advance_power exponent start)
+      end) powers Z;
+
+private def hex_collect : HexOutput -> List Nat -> List Nat :=
+    fix collect (tree : HexOutput) (suffix : List Nat) : List Nat :=
+      match tree with
+      | HexEmpty => suffix
+      | HexOctet byte => Cons Nat byte suffix
+      | HexJoined left right => collect left (collect right suffix)
+      end;
+
+private def hex_decode_blocks (depth : Nat) (input : List Nat) : Either HexDecodeError (Pair Nat (List Nat)) :=
+    match hex_scan_blocks depth input with
+    | HexFault kind powers =>
+        let offset : Nat := hex_position True powers in
+        let error : HexDecodeError := match kind with
+          | HexFirstInvalid => HexInvalidDigit offset
+          | HexSecondInvalid => HexInvalidDigit (S offset)
+          | HexUnmatched => HexOddLength offset
+          end in
+        Left HexDecodeError (Pair Nat (List Nat)) error
+    | HexEnd powers output => Right HexDecodeError (Pair Nat (List Nat))
+        (MkPair Nat (List Nat) (hex_position False powers) (hex_collect output []))
+    | HexFull rest output => match rest with
+      | Nil => Right HexDecodeError (Pair Nat (List Nat))
+          (MkPair Nat (List Nat) (hex_advance_power depth Z) (hex_collect output []))
+      | Cons _ _ => Left HexDecodeError (Pair Nat (List Nat)) (HexInputLimit (hex_advance_power (S depth) Z))
+      end
+    end;
+
+-- Decode at most 4,096 ASCII bytes and return the decoded length and bytes.
+-- Error offsets count encoded input bytes.
+def hex_decode_ascii_4k (input : List Nat) : Either HexDecodeError (Pair Nat (List Nat)) :=
+    hex_decode_blocks 11 input;

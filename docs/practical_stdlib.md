@@ -14,6 +14,9 @@ Choose a module by task. Look up exact signatures in the
 | Shared types and results | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `std/result.ouro` |
 | Lists and iterators | `std/collections.ouro`, `std/iter.ouro`, `std/range.ouro` |
 | Text and numbers | `std/string.ouro`, `std/text.ouro`, `std/num.ouro`, `std/utf8_scalar.ouro` |
+| Bounded counts by domain | `std/natx.ouro` |
+| Checked bytes, views, hexadecimal and sequential binary reads | `std/bytes.ouro`, `std/byte_view.ouro`, `std/hex.ouro`, `std/byte_cursor.ouro`, `std/leb128.ouro` |
+| Validate an octet list against the browser's 16 KiB limit | `std/byte_validation.ouro` |
 | SHA-256 and HMAC | `std/crypto.ouro` |
 | CLI and configuration | `std/args.ouro`, `std/cli.ouro`, `std/config.ouro`, `std/configx.ouro` |
 | IO and runtime actions | `std/io.ouro`, `std/runtime.ouro` |
@@ -170,6 +173,116 @@ even number of hexadecimal digits, in either case, and preserves decoded zero
 bytes. Empty input returns `Just ""`. Invalid characters, including whitespace,
 and odd-length input return `Nothing`; they are not removed before decoding.
 
+## Checked bytes
+
+Portable code can import `std/byte_validation.ouro` and call
+`byte_validate_16k values` on a `List Nat`. It returns the exact length
+on success, including `Right 0` for an empty list. A value above 255
+returns `ByteValidationInvalidOctet offset`. A list with 16,384 valid
+octets followed by another element returns `ByteValidationInputLimit 16384`,
+regardless of that next element's value. Offsets start at zero.
+
+`std/byte_view.ouro` provides immutable views over a validated list.
+`byte_view_from_list` checks the input once, up to 16,384 octets, and returns
+a `CheckedByteView`. Given `[10, 20, 30]`, a slice at offset 1 with count 2
+reads as `20` at relative index 0 and `30` at index 1. Slices share the
+original list. Creating one checks its bounds without visiting the source
+octets. Reading an element walks the list to its absolute position.
+
+Use `byte_view_slice_exact view offset count` when the caller needs
+`ByteView count` in a signature. `byte_view_as_checked count exact` recovers
+the dynamic view. A zero-length slice at the end is valid. Reading at the end
+returns `ByteViewIndexOutOfBounds index extent`. An invalid slice returns
+`ByteViewSliceOutOfBounds offset count extent`, relative to its parent.
+
+For hexadecimal text supplied as ASCII bytes, import `std/hex.ouro`.
+`hex_decode_ascii_4k` accepts up to 4,096 encoded digits and returns
+the decoded length and bytes. For example, `[48, 48, 97, 70]` (`00aF`)
+decodes to two bytes, `[0, 175]`. `HexInvalidDigit` identifies the first
+non-hexadecimal byte and `HexOddLength` identifies the last unpaired
+digit. An extra element after 4,096 valid digits yields `HexInputLimit 4096`.
+All three errors use zero-based offsets into the encoded input. To decode
+more data in successive calls, split the input at even offsets and add the
+start offset of each chunk to any reported error.
+
+`std/bytes.ouro` provides `CheckedBytes`, an immutable list with a validated
+byte range and exact length. Use `bytes_from_list_checked limit values` for
+a list of `Nat` values. It rejects the first element outside `0..255` or
+the first element beyond `limit`. `bytes_length` reports the number of bytes,
+and `bytes_to_list` returns their values.
+
+`Bytes size` carries the same checked bytes with an exact length in its type.
+Use `bytes_with_length size checked` to compare the requested length with the
+stored length. A mismatch returns `BytesLengthMismatch expected actual`.
+`bytes_from_list_exact size values` uses `size` as the validation budget.
+It reports an invalid byte or an input-limit error through `BytesLengthInputError`.
+A valid short list returns `BytesLengthMismatch`. Use `bytes_to_checked size value`
+to pass an indexed value to a codec. Both types store their bytes in an immutable list.
+
+`hex_decode_checked limit text` accepts complete pairs of ASCII hexadecimal
+digits in either case. The limit counts bytes in the encoded input.
+`BytesError` carries a zero-based offset. `BytesOddHexLength` points to
+the unmatched digit. `hex_encode_checked` produces lowercase hexadecimal.
+
+Use `bytes_read_u8` and `bytes_write_u8` for a single byte at an offset.
+The 16-, 32- and 64-bit functions take the byte order in their name, for
+example `bytes_read_u16_be` and `bytes_write_u16_le`. All readers and writers
+require the entire range to fit, including at unaligned offsets. Readers
+return exact `Nat` values. Writers check the range before the value, reject
+values outside the selected width, and return a new sequence. A
+zero-length `bytes_slice_checked` at the end succeeds.
+
+For sequential reads, import `std/byte_cursor.ouro` and start with
+`byte_cursor_from_checked bytes`. A successful read returns the exact
+unsigned value and a new cursor sharing the unread suffix. The previous
+cursor remains valid. The 16-, 32- and 64-bit readers take `ByteBigEndian`
+or `ByteLittleEndian`. A short read or advance returns
+`ByteCursorTruncated offset requested remaining`.
+
+`byte_cursor_read_uleb128_u32` and `byte_cursor_read_uleb128_u64` read
+canonical unsigned LEB128 and return an exact `Nat` with the next cursor.
+A missing byte, a redundant final zero group, and excess bits in the final
+group each have a distinct error and an absolute byte offset. A continuation
+in byte five for U32 or byte ten for U64 is too long. Excess payload bits
+take precedence when both rules fail. When the value is a length prefix,
+pass it to `byte_cursor_advance` on the returned cursor to check that the
+payload fits.
+
+For portable code, import `std/leb128.ouro` directly. Call
+`uleb128_read_u32 offset input` or `uleb128_read_u64 offset input` with a
+`List Nat`. The offset is the absolute position of its first element, used
+in errors. Each function reads at most five or ten elements respectively.
+A successful `Uleb128Token consumed digits suffix` gives the number of
+bytes read, the base-128 digits from least to most significant, and the
+untouched tail. For example, input `[172, 2, 99]` consumes two bytes,
+returns digits `[44, 2]` for the value 300, and leaves `[99]`.
+An element above 255 within the token returns `ByteLeb128InvalidOctet`.
+
+```ouro
+import "../std/bytes.ouro";
+
+def read_network_word (text : String) : Either BytesError Nat :=
+    match hex_decode_checked 8 text with
+    | Left error => Left BytesError Nat error
+    | Right bytes => bytes_read_u32_be bytes 0
+    end;
+```
+
+`read_network_word "01020304"` returns `Right 16909060`.
+
+## One-shot SHA-256 and HMAC
+
+`std/crypto.ouro` writes the SHA-256 message bit length as eight big-endian
+bytes. `sha256` and `hmac_sha256` return lowercase hex for whole `String`
+inputs. `sha256_bytes` and `hmac_sha256_bytes` return 32 bytes and require each
+hashed input to be shorter than `2^64` bits. For HMAC, this includes the key
+and the message with its 64-byte inner key block.
+
+Use `sha256_bytes_checked` and `hmac_sha256_bytes_checked` to enforce the
+length requirement. They return `Left (Sha256BitLengthExceeded bits)` with
+the attempted hash input length before building the padded message.
+`be64_len_checked` checks the same limit for a bit count directly.
+
 ## Incremental SHA-256
 
 `std/crypto.ouro` provides a pure incremental digest over binary `String`
@@ -195,17 +308,15 @@ update and finalization recheck the count, word ranges and tail shape;
 these checks do not establish the history of a caller-constructed state.
 Finalization leaves the immutable state reusable.
 
-The total must stay below `sha256_stream_byte_limit` (512 MiB). The shared
-length encoder retains only the low 32 bit-length bits, so reaching the limit
-returns `Sha256StreamByteLimitExceeded` with the attempted total. Invalid
+The total must stay below `sha256_stream_byte_limit` (512 MiB). Reaching the
+limit returns `Sha256StreamByteLimitExceeded` with the attempted total. Invalid
 state shape returns `Sha256StreamInvalidState`; use
 `sha256_stream_error_code` or `sha256_stream_error_message` to report it.
 
 Update reads complete 64-byte blocks directly from the input strings and packs
 16 big-endian words per block. Finalization builds a bounded byte list for padding.
 This API does not read files or bound the caller's chunk allocation, cumulative
-allocations or runtime heap. Existing `sha256` and `hmac_sha256` retain their
-whole-input APIs.
+allocations or runtime heap.
 
 ## Lists and data
 
@@ -332,10 +443,41 @@ nonempty list, the result is an element of that list, regardless of `fallback`.
 The lower-level `minimum_nat` and `maximum_nat` helpers retain their seeded-fold
 behavior.
 
+`runtime/word_u64_ops.ouro` provides checked and wrapping arithmetic on
+machine-word values. Checked arithmetic returns `Maybe MachineU64`.
+See the [browser library example](tooling.md#browser-library-build) for a
+checked multiplication exported to JavaScript.
+
 `std/format.ouro` renders bases 2 through 36 with `show_nat_base`, using lowercase
 letters for digits above 9. Other bases use decimal rendering. `show_hex`,
 `show_oct`, and `show_bin` add their respective prefixes. `fib_nat` in
 `std/natx.ouro` uses one addition per index step and retains the full `Nat` range.
+
+### Bounded counts
+
+`BoundedNat Domain limit` stores an immutable count from zero through `limit`.
+Use a distinct type for each domain. `bounded_nat_from_nat` checks the bound
+before constructing the count. `bounded_nat_add` requires the same domain and
+limit on both operands and checks the sum against that limit. Both operations
+return `Left` with `BoundedNatLimitExceeded limit value` if the value exceeds
+the limit.
+`bounded_nat_to_nat` reads the count as a plain `Nat`.
+
+```ouro
+import "../std/natx.ouro";
+
+inductive ByteUnit : Type := | ByteUnitTag : ByteUnit;
+inductive PixelUnit : Type := | PixelUnitTag : PixelUnit;
+
+def bytes_at_limit : Either BoundedNatError (BoundedNat ByteUnit 64) :=
+    bounded_nat_from_nat ByteUnit 64 64;
+
+def add_buffer_counts (header : BoundedNat ByteUnit 64) (body : BoundedNat ByteUnit 64)
+    : Either BoundedNatError (BoundedNat ByteUnit 64) :=
+    bounded_nat_add ByteUnit 64 header body;
+```
+
+A `BoundedNat PixelUnit 64` cannot be passed to `add_buffer_counts`.
 
 ## Filesystem, workspace, and config
 
@@ -479,6 +621,26 @@ object keys. It uses the short JSON escapes where available and `\u00xx` for
 the remaining control bytes. `parse_json` and `json_print` preserve the
 spelling of numbers with an exponent, such as `-0.5E-02`.
 
+Use `parse_json_checked` and `json_print_checked` at a wire boundary.
+`MkJsonCodecLimits` takes limits for wire bytes, depth, total values, decoded
+bytes per string or key, bytes per number lexeme, fields per object, and work
+in that order. Root depth is one, with a ceiling of 128. Object keys count
+toward the field limit. Work counts one unit per wire byte and one plus the
+shorter key length for each key comparison.
+
+```ouro
+let limits : JsonCodecLimits := MkJsonCodecLimits 4096 16 256 512 64 32 8192 in
+parse_json_checked limits text
+```
+
+Both functions require valid UTF-8 and unique object keys. Errors carry
+zero-based byte offsets. The printer returns complete UTF-8 bytes on success.
+`json_print_fuel` and `json_print` can substitute `null` at their depth limit.
+`json_number_valid` checks the full number grammar and `json_number_to_nat`
+converts unsigned integer lexemes with an inclusive bound.
+`json_lookup` returns the first matching field, including `Just JNull` for a
+present null.
+
 `std/tablex.ouro` validates required columns and projects them in the requested
 order.
 
@@ -489,6 +651,30 @@ tablex_csv_project_required text ["name", "status"]
 A header-only table is accepted when it contains every required column.
 An empty table provides no header. `table_cell` returns `Nothing` when a data
 row is shorter than the named column.
+
+## JSON-RPC
+
+Use `rpc_parse_checked limits text` from `std/jsonrpc.ouro` to decode a
+JSON-RPC 2.0 body with explicit JSON limits. `RpcJsonError` reports a codec
+failure and `RpcEnvelopeError` reports a protocol failure. For a value already
+decoded by a JSON parser, `rpc_decode_envelope` checks the JSON-RPC structure.
+`rpc_frame` and `rpc_take` handle LSP `Content-Length` framing separately.
+
+A request with no `id` is an `RpcNotification`. A request with `id: null` is
+an `RpcRequest` with `RpcNullId`. Numeric IDs retain their JSON spelling.
+Omitted parameters become `RpcNoParams`, and present parameters must be an
+array or object. A response must include its ID and exactly one of `result`
+and `error`. Error codes use signed decimal integer syntax. An error's `data`
+can be omitted or explicitly `null`. A batch must contain at least one item
+and contain either calls or responses. A batch error identifies the first
+invalid item by its zero-based index.
+
+For a client that issues unique string IDs, `rpc_correlate_responses pending
+envelope` consumes matching responses in any order and returns the remaining
+pending IDs. Apply the result only on success. Unknown or repeated IDs fail
+correlation. Numeric and null IDs decode as valid protocol values and fail the
+string-ID correlation policy. The client must keep its pending set current
+and reserve retired IDs against reuse across timeouts and reconnects.
 
 ## Current executable path
 

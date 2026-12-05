@@ -7,6 +7,31 @@ from ourosmith import ROOT
 from ourosmith.surface import forms, gen, mutate
 
 
+def seed_mutations(profile, index, seed):
+    if index < 2 or (profile == "nightly" and index % 20 == 0):
+        return mutate.mutations(seed)
+    return ()
+
+
+def seed_case_ids(profile, seeds):
+    for index, seed in enumerate(seeds):
+        case = f"{index}/surface-{seed}"
+        yield case
+        for mutation in seed_mutations(profile, index, seed):
+            yield f"{case}-{mutation.name}"
+
+
+def seed_case_problems(profile, seeds, observed):
+    if not isinstance(observed, dict):
+        return ["surface seed case coverage is missing"]
+    expected = set(seed_case_ids(profile, seeds))
+    missing = sorted(expected - observed.keys())
+    unexpected = sorted(observed.keys() - expected)
+    repeated = sorted(case for case, count in observed.items() if type(count) is not int or count != 1)
+    return [f"surface seed cases {label} ({len(cases)}): {', '.join(cases[:5])}"
+            for label, cases in (("missing", missing), ("unexpected", unexpected), ("invalid count", repeated)) if cases]
+
+
 def constructor_reader(path, *, text=None):
     if text is None:
         text = (ROOT / path).read_text(encoding="utf-8")

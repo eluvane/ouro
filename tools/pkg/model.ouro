@@ -110,13 +110,20 @@ def pkg_range_ok (range : String) : Bool :=
     andb (notb (str_null (str_trim range)))
       (pkg_range_known (sv_range_parse range));
 
+inductive PkgVersionError : Type :=
+  | PkgVersionMismatch : String -> String -> String -> PkgVersionError;
+
+def pkg_version_error_message (error : PkgVersionError) : String :=
+    match error with
+    | PkgVersionMismatch name range version =>
+        str_cat3 (str_concat "version mismatch for " name)
+          (str_concat ": want " range) (str_concat ", found " version)
+    end;
+
 def pkg_version_range_checked (name : String) (range : String) (version : String)
-    : Either String Unit :=
-    if sv_matches range version then Right String Unit MkUnit
-    else
-      Left String Unit
-        (str_cat3 (str_concat "version mismatch for " name)
-          (str_concat ": want " range) (str_concat ", found " version));
+    : Either PkgVersionError Unit :=
+    if sv_matches range version then Right PkgVersionError Unit MkUnit
+    else Left PkgVersionError Unit (PkgVersionMismatch name range version);
 
 -- This ordered rolling digest detects installed-file drift; it is not a
 -- signature. Keep 31 * acc within the host Nat range. Build the modulus from
@@ -165,6 +172,13 @@ def locked_digest (l : Locked) : String :=
     let (MkLocked _ _ _ d) := l in
     d;
 
+def pkg_locked_digest_is_sha256 (l : Locked) : Bool :=
+    let text : String := locked_digest l in
+    if andb (eq_nat (str_len text) 71) (str_starts text "sha256:") then
+      all Nat (fun (c : Nat) => orb (is_digit c) (between 97 102 c))
+        (str_codes (str_slice text 7 64))
+    else False;
+
 def locked_to_json (l : Locked) : Json :=
     let (MkLocked n v s d) := l in
     let fields : List (Pair String Json) :=
@@ -174,11 +188,63 @@ def locked_to_json (l : Locked) : Json :=
       , MkPair String Json "digest" (JStr d) ] in
     JObj fields;
 
+private def lock_packages_field (ls : List Locked) : Pair String Json :=
+    MkPair String Json "packages" (JArr (map Locked Json locked_to_json ls));
+
+private def lock_unique_strings : List String -> Bool :=
+    fix unique (names : List String) : Bool :=
+      match names with
+      | Nil => True
+      | Cons name rest =>
+          if any String (str_eq name) rest then False else unique rest
+      end;
+
+private def lock_unique_names (ls : List Locked) : Bool :=
+    lock_unique_strings (map Locked String (fun (entry : Locked) => str_lower (locked_name entry)) ls);
+
+private def lock_v2_name_ok (name : String) : Bool :=
+    if pkg_ident_ok name then
+      let stem : String := str_lower (match str_index name "." with
+        | Nothing => name
+        | Just index => str_slice name Z index
+        end) in
+      let device : Bool := any String (str_eq stem) ["con", "prn", "aux", "nul"] in
+      let numbered : Bool := andb (eq_nat (str_len stem) 4)
+        (andb (orb (str_starts stem "com") (str_starts stem "lpt"))
+          (between 49 57 (prim_string_byte_at stem 3))) in
+      notb (orb device numbered)
+    else False;
+
 def lock_render (ls : List Locked) : String :=
-    let fields : List (Pair String Json) :=
-      [ MkPair String Json "packages"
-          (JArr (map Locked Json locked_to_json ls)) ] in
-    str_concat(gate_json_print (JObj fields), "\n");
+    str_concat (gate_json_print (JObj [lock_packages_field ls])) "\n";
+
+inductive PkgLockError : Type :=
+  | PkgLockInvalidName : String -> PkgLockError
+  | PkgLockInvalidDigest : String -> PkgLockError
+  | PkgLockDuplicateNames : PkgLockError;
+
+def pkg_lock_error_message (error : PkgLockError) : String :=
+    match error with
+    | PkgLockInvalidName name => str_concat "invalid package name " name
+    | PkgLockInvalidDigest name => str_concat "invalid SHA-256 digest for " name
+    | PkgLockDuplicateNames => "duplicate package names in lock"
+    end;
+
+def pkg_lock_render_sha256 (ls : List Locked) : Either PkgLockError String :=
+    match find Locked (fun (entry : Locked) => notb (lock_v2_name_ok (locked_name entry))) ls with
+    | Just invalid => Left PkgLockError String (PkgLockInvalidName (locked_name invalid))
+    | Nothing =>
+        if lock_unique_names ls then
+          match find Locked (fun (entry : Locked) => notb (pkg_locked_digest_is_sha256 entry)) ls with
+          | Just invalid => Left PkgLockError String (PkgLockInvalidDigest (locked_name invalid))
+          | Nothing =>
+              let fields : List (Pair String Json) :=
+                [ MkPair String Json "lockVersion" (JNum "2")
+                , lock_packages_field ls ] in
+              Right PkgLockError String (str_concat (gate_json_print (JObj fields)) "\n")
+          end
+        else Left PkgLockError String PkgLockDuplicateNames
+    end;
 
 def locked_of_json (j : Json) : Locked :=
     MkLocked (json_field_str j "name" "")
@@ -195,29 +261,76 @@ private def locked_json_fields_ok (j : Json) : Bool :=
         end)
       ["name", "version", "source", "digest"];
 
-def lock_parse (text : String) : Maybe (List Locked) :=
-    let? (Nothing, Just) : Maybe (List Locked) do
+private def lock_v2 (j : Json) : Maybe Bool :=
+    match json_obj_get j "lockVersion" with
+    | Nothing => Just Bool False
+    | Just value =>
+        match value with
+        | JNum version => if str_eq version "2" then Just Bool True else Nothing Bool
+        | JNull => Nothing Bool
+        | JBool _ => Nothing Bool
+        | JStr _ => Nothing Bool
+        | JArr _ => Nothing Bool
+        | JObj _ => Nothing Bool
+        end
+    end;
+
+private def lock_unique_json : Nat -> Json -> Bool :=
+    fix unique (fuel : Nat) (value : Json) : Bool :=
+      match fuel with
+      | Z => False
+      | S rest =>
+          match value with
+          | JArr entries => all Json (fun (entry : Json) => unique rest entry) entries
+          | JObj fields =>
+              if lock_unique_strings (map (Pair String Json) String (fst String Json) fields) then
+                all (Pair String Json) (fun (field : Pair String Json) => unique rest (snd String Json field)) fields
+              else False
+          | JNull => True
+          | JBool _ => True
+          | JNum _ => True
+          | JStr _ => True
+          end
+      end;
+
+private def lock_entry_ok (versioned : Bool) (l : Locked) : Bool :=
+    if versioned then andb (lock_v2_name_ok (locked_name l)) (pkg_locked_digest_is_sha256 l)
+    else andb (pkg_ident_ok (locked_name l)) (notb (str_starts (locked_digest l) "sha256:"));
+
+def lock_parse_versioned (text : String) : Maybe (Pair Bool (List Locked)) :=
+    let? (Nothing, Just) : Maybe (Pair Bool (List Locked)) do
       let parsed : Json := (gate_parse_json text)?;
+      let versioned : Bool := (lock_v2 parsed)?;
       let entries : List Json := (gate_jsonx_get_array parsed "packages")?;
-      (if all Json locked_json_fields_ok entries then
+      (let unique_fields : Bool := if versioned then lock_unique_json (S (str_len text)) parsed else True in
+       if andb unique_fields (all Json locked_json_fields_ok entries) then
         let locked : List Locked := map Json Locked locked_of_json entries in
-        if all Locked (fun (l : Locked) => pkg_ident_ok (locked_name l)) locked then
-          Just (List Locked) locked
-        else Nothing (List Locked)
-      else Nothing (List Locked))?
+        let unique_names : Bool := if versioned then lock_unique_names locked else True in
+        if andb unique_names (all Locked (lock_entry_ok versioned) locked) then
+          Just (Pair Bool (List Locked)) (MkPair Bool (List Locked) versioned locked)
+        else Nothing (Pair Bool (List Locked))
+      else Nothing (Pair Bool (List Locked)))?
+    end;
+
+def lock_parse (text : String) : Maybe (List Locked) :=
+    match lock_parse_versioned text with
+    | Nothing => Nothing (List Locked)
+    | Just parsed =>
+        let (MkPair _ locked) := parsed in
+        Just (List Locked) locked
     end;
 
 def lock_find (ls : List Locked) (name : String) : Maybe Locked :=
     find Locked (fun (l : Locked) => str_eq(locked_name l, name)) ls;
 
 def lock_request_checked (ls : List Locked) (name : String) (range : String)
-    : Either String (Maybe Locked) :=
+    : Either PkgVersionError (Maybe Locked) :=
     match lock_find ls name with
-    | Nothing => Right String (Maybe Locked) (Nothing Locked)
+    | Nothing => Right PkgVersionError (Maybe Locked) (Nothing Locked)
     | Just selected =>
         match pkg_version_range_checked name range (locked_version selected) with
-        | Left message => Left String (Maybe Locked) message
-        | Right _ => Right String (Maybe Locked) (Just Locked selected)
+        | Left error => Left PkgVersionError (Maybe Locked) error
+        | Right _ => Right PkgVersionError (Maybe Locked) (Just Locked selected)
         end
     end;
 
@@ -241,7 +354,7 @@ def resolve_version (name : String) (range : String) (p : Pkg) : Resolved :=
       if str_eq(name, pkg_name p) then
         match pkg_version_range_checked name range (pkg_version p) with
         | Right _ => ROk p
-        | Left message => RErr message
+        | Left error => RErr (pkg_version_error_message error)
         end
       else
         RErr (str_cat3 "manifest name mismatch: requested " name

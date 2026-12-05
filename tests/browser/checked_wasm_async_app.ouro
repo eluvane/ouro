@@ -1,0 +1,158 @@
+import "../../std/natx.ouro";
+
+private inductive DigestContext : Type :=
+  | DigestContextTag : DigestContext;
+
+private inductive DigestState : Type :=
+  | Ready : DigestState
+  | Awaiting : BoundedNat DigestContext 16 -> DigestState;
+
+private inductive DigestEvent : Type :=
+  | Submit : Nat -> Nat -> List Nat -> DigestEvent
+  | Completed : Nat -> List Nat -> DigestEvent
+  | Cancelled : Nat -> DigestEvent
+  | Failed : Nat -> DigestEvent
+  | Malformed : DigestEvent;
+
+private def decode_digest_event (tag : Nat) (fields : List Nat) : DigestEvent :=
+  match fields with
+  | Nil => Malformed
+  | Cons context payload => match tag with
+    | Z => match payload with
+      | Nil => Malformed
+      | Cons visibility message => Submit context visibility message
+      end
+    | S completed_tag => match completed_tag with
+      | Z => Completed context payload
+      | S terminal_tag => match payload with
+        | Cons _ _ => Malformed
+        | Nil => match terminal_tag with
+          | Z => Cancelled context
+          | S failed_tag => match failed_tag with
+            | Z => Failed context
+            | S _ => Malformed
+            end
+          end
+        end
+      end
+    end
+  end;
+
+private def same_nat : Nat -> Nat -> Bool :=
+  fix same_nat (left : Nat) (right : Nat) : Bool :=
+    match left with
+    | Z => match right with | Z => True | S _ => False end
+    | S left_tail => match right with
+      | Z => False
+      | S right_tail => same_nat left_tail right_tail
+      end
+    end;
+
+private def drop_four (bytes : List Nat) : Maybe (List Nat) :=
+  match bytes with
+  | Nil => Nothing (List Nat)
+  | Cons _ first => match first with
+    | Nil => Nothing (List Nat)
+    | Cons _ second => match second with
+      | Nil => Nothing (List Nat)
+      | Cons _ third => match third with
+        | Nil => Nothing (List Nat)
+        | Cons _ rest => Just (List Nat) rest
+        end
+      end
+    end
+  end;
+
+-- Consume four bytes per recursive call to stay within the browser stack.
+private def check_groups (allow_short : Bool) : Nat -> List Nat -> Bool :=
+  fix check_groups (groups : Nat) (bytes : List Nat) : Bool :=
+    match groups with
+    | Z => match bytes with | Nil => True | Cons _ _ => False end
+    | S remaining => match drop_four bytes with
+      | Nothing => allow_short
+      | Just rest => check_groups remaining rest
+      end
+    end;
+
+private def decode_context (context : Nat) : Maybe (BoundedNat DigestContext 16) :=
+  match context with
+  | Z => Nothing (BoundedNat DigestContext 16)
+  | S _ => match bounded_nat_from_nat DigestContext 16 context with
+    | Left _ => Nothing (BoundedNat DigestContext 16)
+    | Right count => Just (BoundedNat DigestContext 16) count
+    end
+  end;
+
+private def can_submit (message : List Nat) : Bool :=
+  match message with
+  | Nil => False
+  | Cons _ _ => check_groups True 16 message
+  end;
+
+private def reject_digest : List Nat := [0];
+
+private def update_digest (state : DigestState) (event : DigestEvent) : List Nat :=
+  match state with
+  | Ready => match event with
+    | Submit context visibility message => match decode_context context with
+      | Nothing => reject_digest
+      | Just count => match same_nat visibility 1 with
+        | False => reject_digest
+        | True => match can_submit message with
+          | False => reject_digest
+          | True => Cons Nat 1 (Cons Nat (bounded_nat_to_nat DigestContext 16 count) message)
+          end
+        end
+      end
+    | Completed _ _ => reject_digest
+    | Cancelled _ => reject_digest
+    | Failed _ => reject_digest
+    | Malformed => reject_digest
+    end
+  | Awaiting context =>
+    let expected : Nat := bounded_nat_to_nat DigestContext 16 context in
+    match event with
+    | Completed current digest => match same_nat expected current with
+      | False => reject_digest
+      | True => match check_groups False 8 digest with
+        | False => reject_digest
+        | True => Cons Nat 2 digest
+        end
+      end
+    | Cancelled current => match same_nat expected current with
+      | True => [3]
+      | False => reject_digest
+      end
+    | Failed current => match same_nat expected current with
+      | True => [4]
+      | False => reject_digest
+      end
+    | Submit _ _ _ => reject_digest
+    | Malformed => reject_digest
+    end
+  end;
+
+-- The host saves the pending context as bytes between calls.
+def step_digest (frame : List Nat) : List Nat :=
+  match frame with
+  | Nil => reject_digest
+  | Cons state rest => match rest with
+    | Nil => reject_digest
+    | Cons context input => match input with
+      | Nil => reject_digest
+      | Cons tag fields => match state with
+        | Z => match context with
+          | Z => update_digest Ready (decode_digest_event tag fields)
+          | S _ => reject_digest
+          end
+        | S pending_tag => match pending_tag with
+          | Z => match decode_context context with
+            | Nothing => reject_digest
+            | Just count => update_digest (Awaiting count) (decode_digest_event tag fields)
+            end
+          | S _ => reject_digest
+          end
+        end
+      end
+    end
+  end;

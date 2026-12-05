@@ -384,7 +384,8 @@ def run_family(run, directory, family, saved=None):
     run.count("features", "stdlib:" + family)
 
 
-def run_expressions(run, directory, recipe, rows, modules, property_name, *, saved=None, definitions=""):
+def run_expressions(run, directory, recipe, rows, modules, property_name, *, saved=None, definitions="",
+                    optimize_generated=True):
     from frontend_regen import collect_units
 
     source_root = run.overrides.get("source-root", ROOT)
@@ -401,6 +402,7 @@ def run_expressions(run, directory, recipe, rows, modules, property_name, *, sav
     path.write_text(imports + source, encoding="utf-8", newline="\n")
     units = collect_units(path.as_posix(), parse_bytes=run.import_parser)
     compile_timeout = BUILD_TIMEOUT_S
-    actual = run.native(path, units=units, io=True, compile_timeout=compile_timeout, check_source=True)
+    actual = run.native(path, units=units, io=True, compile_timeout=compile_timeout, check_source=True,
+                        optimize_generated=optimize_generated)
     run.require(actual.ok and actual.stdout == expected and not actual.stderr,
                 property_name, expected, run.output(actual))

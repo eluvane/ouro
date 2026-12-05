@@ -9,6 +9,7 @@ import subprocess
 import sys
 import uuid
 from contextlib import nullcontext
+from dataclasses import replace
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -44,6 +45,8 @@ def build_native(args: argparse.Namespace, *, opt_level: str = "O1") -> dict:
             objects.append(obj)
             reports.append(report)
     stack = ["-Wl,--stack,134217728"] if os.name == "nt" else []
+    if getattr(args, "no_optimize_generated", False):
+        profile_flags = build.profile_cflags(replace(cfg, values={**cfg.values, "opt_level": "O0"}))
     command = [*build.cc_invocation(cc), *profile_flags,
                "-Werror=implicit-function-declaration", *stack,
                "-I", str(ROOT / "runtime"), "-o", str(args.output),
@@ -70,6 +73,7 @@ def main() -> int:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--cc", required=True)
     parser.add_argument("--opt-level", choices=("O1", "O2"), default="O1")
+    parser.add_argument("--no-optimize-generated", action="store_true", help="compile the generated C at -O0")
     parser.add_argument("--no-cache", dest="cache", action="store_false", default=True)
     args = parser.parse_args()
     try:

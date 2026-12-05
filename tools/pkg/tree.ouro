@@ -1,0 +1,83 @@
+import "model.ouro",
+  "content_digest.ouro",
+  "../../std/fs_walk.ouro";
+import "../native_release_model.ouro" as Release exposing (native_release_path_valid);
+import "../quality/order.ouro" as PkgOrder;
+
+private inductive PkgTreeHash : Type :=
+  | PkgRolling : Digest -> PkgTreeHash
+  | PkgSha256 : PkgContentDigest -> PkgTreeHash;
+
+private def pkg_content_result (A : Type) (path : String) (value : Either PkgContentError A)
+    : Either FsError A :=
+    match value with
+    | Left error => Left FsError A (FsOperationFailed (pkg_content_error_message error) path)
+    | Right result => Right FsError A result
+    end;
+
+private def pkg_tree_step (root : String) (logical_root : String) (file : String)
+    (state : PkgTreeHash) (body : String) : Either FsError PkgTreeHash :=
+    let relative : String := path_relative root file in
+    if notb (str_eq file (fs_child root relative)) then
+      Left FsError PkgTreeHash (FsOperationFailed "invalid package file name" file)
+    else
+    match state with
+    | PkgRolling digest =>
+        let key : String := fs_child logical_root relative in
+        Right FsError PkgTreeHash (PkgRolling (digest_step digest key body))
+    | PkgSha256 digest =>
+        if Release.native_release_path_valid relative then
+          mapRight FsError PkgContentDigest PkgTreeHash PkgSha256
+            (pkg_content_result PkgContentDigest file (pkg_content_step digest relative body))
+        else Left FsError PkgTreeHash (FsOperationFailed "invalid package file name" file)
+    end;
+
+private def pkg_tree_file (root : String) (logical_root : String) (destination : Maybe String)
+    (state : Either FsError PkgTreeHash) (file : String) : IO (Either FsError PkgTreeHash) :=
+    match state with
+    | Left error => fs_err PkgTreeHash error
+    | Right current =>
+        match! fs_read_checked file with
+        | Left error => fs_err PkgTreeHash error
+        | Right body =>
+            match pkg_tree_step root logical_root file current body with
+            | Left error => fs_err PkgTreeHash error
+            | Right next =>
+                match destination with
+                | Nothing => fs_ok PkgTreeHash next
+                | Just dir =>
+                    match! fs_write_checked (fs_child dir (path_relative root file)) body with
+                    | Left error => fs_err PkgTreeHash error
+                    | Right _ => fs_ok PkgTreeHash next
+                    end
+                end
+            end
+        end
+    end;
+
+private def pkg_tree_finish (root : String) (state : Either FsError PkgTreeHash) : Either FsError String :=
+    match state with
+    | Left error => Left FsError String error
+    | Right digest =>
+        match digest with
+        | PkgRolling value => Right FsError String (digest_show value)
+        | PkgSha256 value => pkg_content_result String root (pkg_content_finish value)
+        end
+    end;
+
+def pkg_tree_walked (use_sha : Bool) (root : String) (logical_root : String)
+    (destination : Maybe String) (walked : FsWalkResult)
+    : IO (Either FsError String) :=
+    match walked with
+    | FsWalkComplete files =>
+        let initial : Either FsError PkgTreeHash :=
+          if use_sha then mapRight FsError PkgContentDigest PkgTreeHash PkgSha256
+            (pkg_content_result PkgContentDigest root pkg_content_empty)
+          else Right FsError PkgTreeHash (PkgRolling digest_empty) in
+        do let! state := io_fold String (Either FsError PkgTreeHash)
+             (pkg_tree_file root logical_root destination) initial (PkgOrder.quality_sort String str_le files);
+           io_pure (Either FsError String) (pkg_tree_finish root state)
+    | FsWalkTruncated _ => fs_err String (FsOperationFailed "walk" (fs_walk_message walked))
+    | FsWalkUnreadable _ => fs_err String (FsOperationFailed "walk" (fs_walk_message walked))
+    | FsWalkUnsafe _ => fs_err String (FsOperationFailed "walk" (fs_walk_message walked))
+    end;

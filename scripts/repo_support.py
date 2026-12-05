@@ -13,6 +13,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -109,13 +110,38 @@ def resolve_repo_path(root: Path, value: str) -> Path:
     return root / path
 
 
+def _darwin_available_memory_mb() -> int | None:
+    try:
+        stats = subprocess.check_output(
+            ("/usr/bin/vm_stat",), encoding="ascii", stderr=subprocess.DEVNULL, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    header, _, rows = stats.partition("\n")
+    page_size_field = re.fullmatch(r"Mach Virtual Memory Statistics: \(page size of ([0-9]{1,9}) bytes\)", header)
+    if page_size_field is None:
+        return None
+    page_size = int(page_size_field[1])
+    if page_size < 4096 or page_size & (page_size - 1):
+        return None
+    pages = 0
+    # vm_stat prints speculative pages separately from free pages.
+    for kind in ("free", "inactive", "speculative"):
+        counts = re.findall(rf"^Pages {kind}:[ \t]*([0-9]{{1,20}})\.[ \t]*$", rows, re.MULTILINE)
+        if len(counts) != 1:
+            return None
+        pages += int(counts[0])
+    return pages * page_size // (1024 * 1024)
+
+
 def available_memory_mb() -> int | None:
     """Best-effort available physical memory in MiB, or None when unknown.
 
-    Stdlib only: reads /proc/meminfo on Linux, GlobalMemoryStatusEx on Windows,
-    and SC_AVPHYS_PAGES elsewhere. Returning None means "no information", and
-    callers must then leave their configured concurrency untouched.
+    Uses vm_stat on macOS, /proc/meminfo on Linux, GlobalMemoryStatusEx on
+    Windows, and SC_AVPHYS_PAGES elsewhere.
     """
+    if sys.platform == "darwin":
+        return _darwin_available_memory_mb()
     try:
         meminfo = Path("/proc/meminfo")
         if meminfo.is_file():

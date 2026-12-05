@@ -332,7 +332,7 @@ def check_production_sweep_reuse(tmp: Path) -> None:
     import analyze_bounded as bounded
     import analyze_production_suite as production
 
-    root = tmp / "sweep-workspace"
+    root = (tmp / "sweep-workspace").resolve()
     (root / "src").mkdir(parents=True)
     source = root / "src/input.ouro"
     binary = root / "drive"
@@ -417,10 +417,12 @@ def check_production_sweep_reuse(tmp: Path) -> None:
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ouro-quality-host-contract-") as directory:
-        check_host_quality_retirement(Path(directory))
-        check_lint_launcher_protocol(Path(directory))
-        check_structured_result_protocol(Path(directory))
-        check_production_sweep_reuse(Path(directory))
+        tmp = Path(directory)
+        check_host_quality_retirement(tmp)
+        check_lint_launcher_protocol(tmp)
+        check_structured_result_protocol(tmp)
+        # A Windows temporary path can use a short name.
+        check_production_sweep_reuse(tmp / ".." / tmp.name)
     if sys.argv[1:] == ["--host-quality-only"]:
         print("HOST_QUALITY_CONTRACTS: PASS")
         return 0

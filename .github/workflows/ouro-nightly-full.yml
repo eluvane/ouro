@@ -64,7 +64,7 @@ env:
   OURO_CI: "1"
   OURO_REPRODUCIBLE: "1"
   OURO_PACK_STRICT: "1"
-  OURO_JOBS: "10"
+  OURO_JOBS: "auto"
   OURO_CACHE_DIR: _cache/ouro
   OURO_BUILD_DIR: _build
   OURO_C_BUILD_DIR: _build/c
@@ -85,12 +85,18 @@ jobs:
       platforms: ${{ steps.select.outputs.platforms }}
       full: ${{ steps.select.outputs.full }}
       docker: ${{ steps.select.outputs.docker }}
+      suite_cache_digest: ${{ steps.suite-cache.outputs.digest }}
     steps:
       - name: Checkout caller revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Hash tracked suite inputs
+        id: suite-cache
+        if: ${{ !inputs.disable_cache && !inputs.independent_bootstrap && inputs.task != 'api' && inputs.task != 'bootstrap-workers' }}
+        uses: ./.github/actions/suite-cache-key
 
       - name: Resolve immutable commit and validation inventory
         id: select
@@ -152,6 +158,9 @@ jobs:
       - name: Verify Windows gcc
         if: ${{ runner.os == 'Windows' }}
         run: bash scripts/ci_windows_gcc.sh verify
+
+      - name: Select host compiler worker budget
+        run: python scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
       - name: Identify compiler inputs
         id: inputs
@@ -303,15 +312,20 @@ jobs:
         if: ${{ runner.os == 'Windows' }}
         run: bash scripts/ci_windows_gcc.sh verify
 
+      - name: Select validation worker budget
+        run: python scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
       - name: Restore cache
         if: ${{ !inputs.disable_cache && !inputs.independent_bootstrap }}
         id: ouro-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          SUITE_CACHE_PREFIX: ouro-full-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.groups.outputs.profile }}.${{ matrix.group }}.${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}.
         with:
           path: _cache/ouro
-          key: ouro-full-${{ runner.os }}-${{ runner.arch }}-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
+          key: ${{ env.SUITE_CACHE_PREFIX }}${{ needs.groups.outputs.suite_cache_digest }}
           restore-keys: |
-            ouro-full-${{ runner.os }}-${{ runner.arch }}-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-
+            ${{ env.SUITE_CACHE_PREFIX }}
 
       - name: Disable independent bootstrap caches
         if: ${{ inputs.independent_bootstrap }}
@@ -349,6 +363,42 @@ jobs:
         if: ${{ inputs.independent_bootstrap }}
         run: python scripts/ouro_build.py build --verbosity quiet
 
+      - name: Restore production lint tools
+        id: lint-tools-cache
+        if: >-
+          ${{ needs.groups.outputs.full == 'true' && startsWith(matrix.group, 'lint-production-') &&
+          !inputs.disable_cache && !inputs.independent_bootstrap }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache/lint/native-tools
+          key: ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}-${{ needs.groups.outputs.suite_cache_digest }}
+
+      - name: Prepare production lint tools
+        id: lint-tools
+        if: >-
+          ${{ steps.lint-tools-cache.outcome == 'success' &&
+          (steps.lint-tools-cache.outputs.cache-matched-key == '' || steps.lint-tools-cache.outputs.cache-hit == 'true') }}
+        env:
+          GROUP: ${{ matrix.group }}
+          OURO_CACHE_DIR: _cache/lint
+        run: |
+          lint_out="_build/lint_suite-production-${GROUP##*-}"
+          ulimit -s unlimited 2>/dev/null || true
+          python scripts/native_tool_build.py --compiler "$OURO_C_BUILD_DIR/ouro1" \
+            --tool tools/lint.ouro "$OURO_C_BUILD_DIR/ouro-lint" \
+            --tool tools/pkg/main.ouro "$lint_out/ouro-pkg"
+
+      - name: Save prepared production lint tools
+        if: >-
+          ${{ steps.lint-tools.outcome == 'success' && !inputs.source_sha &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+          steps.lint-tools-cache.outputs.cache-primary-key != '' && steps.lint-tools-cache.outputs.cache-matched-key == '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache/lint/native-tools
+          key: ${{ steps.lint-tools-cache.outputs.cache-primary-key }}
+
       - name: Run profile
         if: ${{ needs.groups.outputs.task == 'validate' }}
         id: gates
@@ -358,6 +408,10 @@ jobs:
           FULL: ${{ needs.groups.outputs.full }}
           PLAN_DIGEST: ${{ needs.manifest.outputs.digest }}
           COMPILER_SHA256: ${{ needs.host-compiler.outputs[format('sha256_{0}', runner.os)] }}
+          OURO_CI_PREPARED_LINT: ${{ steps.lint-tools.outcome == 'success' && '1' || '0' }}
+          OURO_CI_SUITE_CACHE_MISS: >-
+            ${{ (steps.ouro-cache.outcome == 'success' && steps.ouro-cache.outputs.cache-matched-key == '') ||
+            (inputs.disable_cache && !inputs.independent_bootstrap) }}
         run: |
           if [ "$FULL" = true ]; then
             export OURO_CI_PLAN_DIGEST="$PLAN_DIGEST"
@@ -394,11 +448,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Save cache
+      - name: Check suite cache files
         if: >-
           ${{ !inputs.disable_cache && !inputs.independent_bootstrap && !inputs.source_sha &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.ouro-cache.outputs.cache-hit != 'true' }}
+        id: suite-cache-files
+        uses: ./.github/actions/suite-cache-files
+
+      - name: Save cache
+        if: ${{ steps.suite-cache-files.outputs.present == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: _cache/ouro
@@ -681,6 +740,7 @@ jobs:
       manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -708,6 +768,7 @@ jobs:
 
       - parallel:
           - name: Download completed group results
+            id: group-results
             uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
             with:
               pattern: full-result-*
@@ -725,15 +786,49 @@ jobs:
           FULL_NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_full.py --verify
 
-      - name: Report scheduled Linux shard measurements
-        if: ${{ success() && github.event_name == 'schedule' && !inputs.source_sha }}
-        run: |
-          if ! python3 scripts/compiler_shards.py --collect-results _build/ci/full-results --out _build/ci/compiler-shard-profile.json; then
-            echo 'Linux compiler shard timing could not be collected. See this step for the diagnostic.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Report incomplete Full
         if: ${{ failure() || cancelled() }}
         env:
           FULL_NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_full_health.py incident
+
+      - name: Download Linux shard results for diagnostics
+        if: >-
+          ${{ failure() && !cancelled() && github.event_name == 'schedule' && !inputs.source_sha &&
+          steps.checkout.outcome == 'success' && steps.group-results.outcome != 'success' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: full-result-${{ github.run_attempt }}-linux-compiler-*
+          path: _build/ci/linux-shard-results
+
+      - name: Report scheduled Linux shard measurements
+        if: ${{ !cancelled() && github.event_name == 'schedule' && !inputs.source_sha }}
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          RESULTS_DIR: ${{ steps.group-results.outcome == 'success' && '_build/ci/full-results' || '_build/ci/linux-shard-results' }}
+          OURO_CI_PLAN_DIGEST: ${{ needs.manifest.outputs.digest }}
+          OURO_CI_COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256_Linux }}
+        run: |
+          if [ "$CHECKOUT" != success ]; then
+            echo 'Linux compiler shard profile incomplete. Checkout did not succeed.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          path="_build/ci/compiler-shard-profile-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          if message=$(python3 scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out "$path" 2>&1); then
+            {
+              printf '%s\n\n' "$message"
+              printf '%s\n\n%s\n' 'Reproduce on the tested checkout.' '```sh'
+              printf 'gh run download %s --repo %s --pattern "full-result-%s-linux-compiler-*" --dir full-results\n' \
+                "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ATTEMPT"
+              printf 'GITHUB_RUN_ID=%s GITHUB_RUN_ATTEMPT=%s GITHUB_SHA=%s \\\n' \
+                "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
+              printf '  OURO_CI_PLAN_DIGEST=%s OURO_CI_COMPILER_SHA256=%s \\\n' \
+                "$OURO_CI_PLAN_DIGEST" "$OURO_CI_COMPILER_SHA256"
+              printf '%s\n' '  python3 scripts/compiler_shards.py --collect-results full-results --out compiler-shard-profile.json' '```' ''
+              printf '%s\n' '<details>' '<summary>Verified profile and candidate layout</summary>' '' '```json'
+              cat "$path"
+              printf '%s\n' '```' '</details>'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '%s\n\n%s\n' 'Linux compiler shard profile incomplete.' "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi

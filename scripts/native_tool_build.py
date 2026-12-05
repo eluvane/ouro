@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import frontend_regen as frontend
 import ouro_build as build
 import pack_frontend as packer
-from local_scheduler import JOBS_ENV, MEMORY_ENV, available_memory_mib
+from local_scheduler import JOBS_ENV, MEMORY_ENV, available_memory_mib, bounded_jobs, positive_integer
 from pack_frontend import _static_symbol_matches
 from repo_support import (
     configure_native_stack, decode_source_text, hash_json, read_json_object_or_none,
@@ -980,21 +980,24 @@ def complete_tool(binary: Path, metadata: Path, key: str, directory: Path,
 
 
 def _compiler_shard_c_workers() -> int | None:
-    workers = os.environ.get(COMPILER_SHARD_C_WORKERS_ENV)
-    if workers is None:
+    requested = os.environ.get(COMPILER_SHARD_C_WORKERS_ENV)
+    if requested is None:
         return None
+    workers = positive_integer(requested, COMPILER_SHARD_C_WORKERS_ENV)
     memory = available_memory_mib() if MEMORY_ENV in os.environ else None
-    if (workers != "2" or os.environ.get(JOBS_ENV) != workers
-            or memory is None or memory < COMPILER_SHARD_C_MEMORY_MIB):
-        raise ValueError(f"compiler shard C workers require two scheduler slots and {COMPILER_SHARD_C_MEMORY_MIB} MiB")
-    return 2
+    required_memory = C_BUILD_BASE_MEMORY_MIB + workers * C_WORKER_MEMORY_MIB
+    if (workers < 2 or JOBS_ENV not in os.environ or bounded_jobs(workers) != workers
+            or memory is None or memory < required_memory):
+        raise ValueError(f"compiler shard C workers require {workers} scheduler slots and {required_memory} MiB")
+    return workers
 
 
 def _c_worker_count(cfg: build.ResolvedConfig, *, explicit_jobs: bool, compiler_shard_workers: int | None = None) -> int:
     if compiler_shard_workers is not None and not explicit_jobs:
         return compiler_shard_workers
     jobs = build.jobs_value(cfg)
-    if MEMORY_ENV not in os.environ and (explicit_jobs or jobs == 1):
+    explicit_count = explicit_jobs and cfg.values["jobs"] != "auto"
+    if MEMORY_ENV not in os.environ and (explicit_count or jobs == 1):
         return jobs
     memory = available_memory_mib()
     if memory is None:

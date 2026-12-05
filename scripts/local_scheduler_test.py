@@ -6,12 +6,14 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import ci_pr_resources
 import local_scheduler as scheduler
+import repo_support
 
 
 @contextmanager
@@ -100,6 +102,37 @@ class CgroupTests(unittest.TestCase):
 
 
 class AllocationTests(unittest.TestCase):
+    @scheduler_host(2)
+    def test_busy_resource_group_leaves_the_other_slot_available(self):
+        from threading import Event
+
+        started = Event()
+        release = Event()
+        finished = Event()
+        tasks = [scheduler.Task("first", max_jobs=1, resource_group="compile"),
+                 scheduler.Task("second", max_jobs=1, resource_group="compile"),
+                 scheduler.Task("short", max_jobs=1), scheduler.Task("peer", max_jobs=1),
+                 scheduler.Task("dependent", dependencies=("first",), max_jobs=1)]
+
+        def execute(task, _allocation):
+            if task.name == "first":
+                started.set()
+                self.assertTrue(release.wait(timeout=5))
+                finished.set()
+            elif task.name == "second":
+                self.assertTrue(finished.is_set())
+            elif task.name == "short":
+                self.assertTrue(started.wait(timeout=5))
+            elif task.name == "peer":
+                self.assertFalse(finished.is_set())
+                release.set()
+            return task.name
+
+        results, stats = scheduler.run_tasks(tasks, jobs=2, memory_mib=2048, run=execute,
+                                             failed=lambda name: name == "first")
+        self.assertEqual(set(results), {"first", "second", "short", "peer"})
+        self.assertEqual(stats["peak_tasks"], 2)
+
     def test_nested_requests_fit_the_parent_and_host(self):
         with scheduler_host(4), patch.dict(os.environ, {scheduler.JOBS_ENV: "2", scheduler.MEMORY_ENV: "512"}):
             task = scheduler.Task("child", memory_mib=128)
@@ -144,12 +177,48 @@ class AllocationTests(unittest.TestCase):
                     bootstrap_compiler.allocated_memory()
 
 
+class DarwinMemoryTests(unittest.TestCase):
+    VM_STAT = (
+        "Mach Virtual Memory Statistics: (page size of {size} bytes)\n"
+        "Pages free:                   262144.\n"
+        "Pages active:                1310720.\n"
+        "Pages inactive:               655360.\n"
+        "Pages speculative:            131072.\n"
+        "Pages purgeable:               131072.\n"
+        "Pages purged:                10485760.\n"
+        "Pages occupied by compressor:  65536.\n"
+    )
+
+    def test_available_memory_uses_the_host_page_size(self):
+        for size, expected in ((4096, 4096), (16384, 16384)):
+            with (self.subTest(size=size), patch.object(repo_support.sys, "platform", "darwin"),
+                  patch.object(subprocess, "check_output", return_value=self.VM_STAT.format(size=size)) as probe):
+                self.assertEqual(repo_support.available_memory_mb(), expected)
+                probe.assert_called_once_with(("/usr/bin/vm_stat",), encoding="ascii",
+                                              stderr=subprocess.DEVNULL, timeout=2)
+
+    def test_incomplete_or_invalid_memory_snapshot_is_unknown(self):
+        stats = self.VM_STAT.format(size=16384)
+        for output in ("", self.VM_STAT.format(size=0), self.VM_STAT.format(size=5000),
+                       stats.replace("Pages speculative:", "invalid:"),
+                       stats.replace("655360.", "-1."), stats + "Pages free: 1.\n"):
+            with (self.subTest(output=output), patch.object(repo_support.sys, "platform", "darwin"),
+                  patch.object(subprocess, "check_output", return_value=output)):
+                self.assertIsNone(repo_support.available_memory_mb())
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired("/usr/bin/vm_stat", 2),
+                        subprocess.CalledProcessError(1, "/usr/bin/vm_stat")):
+            with (self.subTest(failure=failure), patch.object(repo_support.sys, "platform", "darwin"),
+                  patch.object(subprocess, "check_output", side_effect=failure)):
+                self.assertIsNone(repo_support.available_memory_mb())
+
+
 class HostedPrResourceTests(unittest.TestCase):
     def test_linux_jobs_select_the_budget_before_using_the_compiler(self):
         import ci_gate
 
         workflow = (ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
-        for name in ("host-compiler", "fast-host", "prepare-test", "prepare-collector", "prepare-repo-gate", "kernel-validation", "docs"):
+        for name in ("host-compiler", "fast-host", "prepare-test", "prepare-collector", "prepare-repo-gate",
+                     "prepare-smith", "kernel-validation", "docs"):
             with self.subTest(job=name):
                 job = ci_gate.workflow_job(workflow, name)
                 self.assertEqual(ci_gate.workflow_field(job, "runs-on", 4), "ubuntu-latest")
@@ -162,12 +231,33 @@ class HostedPrResourceTests(unittest.TestCase):
         self.assertNotIn("vars.", composite)
         self.assertIn("OURO_JOBS: ${{ inputs.worker-budget }}", composite)
         self.assertEqual(ci_gate.pr_matrix_contract_failures(workflow), [])
-        for name in ("windows-validation", "portable-kernel-smoke"):
-            self.assertNotIn("ci_pr_resources.py", ci_gate.workflow_job(workflow, name))
+        for job_name, budget_name, python, consumer in (
+                ("windows-validation", "Select Windows worker budget", "python", "Identify compiler inputs"),
+                ("portable-kernel-smoke", "Select macOS worker budget", "python3", "Identify portable compiler inputs")):
+            with self.subTest(job=job_name):
+                job = ci_gate.workflow_job(workflow, job_name)
+                self.assertLess(job.index("- name: " + budget_name), job.index("- name: " + consumer))
+                budget = ci_gate.workflow_step(job, budget_name)
+                self.assertEqual(ci_gate.workflow_field(budget, "OURO_JOBS", 10), "${{ vars.OURO_PR_JOBS || 'auto' }}")
+                self.assertEqual(ci_gate.workflow_field(budget, "run", 8), f'{python} scripts/ci_pr_resources.py >> "$GITHUB_ENV"')
+
+    def test_full_and_release_resolve_the_host_budget_before_builds_and_imports(self):
+        import ci_gate
+
+        for file, job_name, budget_name, consumer in (
+                ("ouro-nightly-full.yml", "host-compiler", "Select host compiler worker budget", "Identify compiler inputs"),
+                ("ouro-nightly-full.yml", "validation", "Select validation worker budget", "Verify and install host compiler"),
+                ("ouro-release.yml", "toolchain", "Select toolchain worker budget", "Build and verify compact toolchain archives")):
+            with self.subTest(job=job_name):
+                workflow = (ci_gate.ROOT / ".github/workflows" / file).read_text(encoding="utf-8")
+                job = ci_gate.workflow_job(workflow, job_name)
+                self.assertLess(job.index("- name: " + budget_name), job.index("- name: " + consumer))
+                budget = ci_gate.workflow_step(job, budget_name)
+                self.assertEqual(ci_gate.workflow_field(budget, "run", 8), 'python scripts/ci_pr_resources.py >> "$GITHUB_ENV"')
 
     @contextmanager
-    def runner(self, cpu, physical, *, quota=None, env=None):
-        with (patch.dict(os.environ, env or {}, clear=True), patch.object(ci_pr_resources.sys, "platform", "linux"),
+    def runner(self, cpu, physical, *, quota=None, env=None, platform="linux"):
+        with (patch.dict(os.environ, env or {}, clear=True), patch.object(ci_pr_resources.sys, "platform", platform),
               patch.object(scheduler, "cpu_capacity", return_value=cpu),
               patch.object(scheduler, "cgroup_memory_mib", return_value=quota),
               patch.object(scheduler, "available_memory_mb", return_value=physical),
@@ -175,12 +265,25 @@ class HostedPrResourceTests(unittest.TestCase):
             yield
 
     def test_auto_workers_fit_effective_cpu_and_memory(self):
-        cases = ((8, 16384, None, 4, 15360), (2, 16384, None, 2, 15360), (1, 16384, None, 1, 15360),
-                 (4, 8192, 7168, 4, 6144), (4, 8192, 7167, 3, 6143), (4, 8192, 4096, 1, 3072),
+        cases = ((8, 16384, None, 8, 15360), (48, 49152, None, 20, 48128),
+                 (2, 16384, None, 2, 15360), (1, 16384, None, 1, 15360),
+                 (8, 8192, 7168, 4, 6144), (8, 8192, 7167, 3, 6143), (8, 8192, 4096, 1, 3072),
                  (4, None, 7168, 4, 6144), (4, 2048, None, 1, 2048))
         for cpu, physical, quota, jobs, budget in cases:
             with self.subTest(cpu=cpu, physical=physical, quota=quota), self.runner(cpu, physical, quota=quota):
                 self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(jobs, budget))
+
+    def test_macos_and_windows_auto_use_observed_cpu_and_memory(self):
+        for platform, cpu, physical, jobs, budget in (
+                ("darwin", 8, 18432, 8, 17408), ("darwin", 3, 8192, 3, 7168),
+                ("win32", 12, 7168, 4, 6144), ("win32", 1, 512, 1, 512)):
+            with self.subTest(platform=platform, cpu=cpu), self.runner(cpu, physical, platform=platform):
+                self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(jobs, budget))
+
+    def test_unknown_darwin_memory_can_use_a_parent_allocation(self):
+        limits = {scheduler.JOBS_ENV: "2", scheduler.MEMORY_ENV: "512"}
+        with self.runner(8, None, env=limits, platform="darwin"):
+            self.assertEqual(ci_pr_resources.hosted_allocation(), scheduler.Allocation(1, 512))
 
     def test_explicit_and_parent_worker_limits_reach_nested_tools_and_bootstrap(self):
         import bootstrap_compiler
@@ -204,6 +307,8 @@ class HostedPrResourceTests(unittest.TestCase):
             self.assertEqual(ci_pr_resources.hosted_allocation().jobs, 2)
         with self.runner(8, 32768, env={"OURO_JOBS": "6"}):
             self.assertEqual(ci_pr_resources.hosted_allocation().jobs, 6)
+        with self.runner(48, 65536, env={"OURO_JOBS": "999"}):
+            self.assertEqual(ci_pr_resources.hosted_allocation().jobs, scheduler.MAX_CPU_SLOTS)
 
     def test_parent_memory_respects_current_host_and_cgroup_without_a_second_reserve(self):
         for physical, quota, jobs, budget in ((8192, None, 4, 6144), (4096, 8192, 2, 4096),
@@ -214,12 +319,12 @@ class HostedPrResourceTests(unittest.TestCase):
 
     def test_invalid_budget_or_wrong_platform_emits_no_environment(self):
         for physical, quota, env, platform, message in (
-                (None, None, {}, "linux", "memory is unknown"), (8192, 0, {}, "linux", "no memory"),
+                (None, None, {}, "linux", "memory is unknown"), (None, None, {}, "darwin", "memory is unknown"),
+                (None, None, {}, "win32", "memory is unknown"), (8192, 0, {}, "linux", "no memory"),
                 (8192, None, {"OURO_JOBS": "bad"}, "linux", "OURO_JOBS"),
                 (8192, None, {"OURO_FRONTEND_JOBS": "bad"}, "linux", "OURO_FRONTEND_JOBS"),
-                (8192, None, {}, "darwin", "Linux runner")):
-            with self.subTest(message=message), self.runner(4, physical, quota=quota, env=env), patch.object(
-                    ci_pr_resources.sys, "platform", platform):
+                (8192, None, {}, "freebsd14", "unsupported hosted CI platform")):
+            with self.subTest(message=message), self.runner(4, physical, quota=quota, env=env, platform=platform):
                 output, log = StringIO(), StringIO()
                 with redirect_stdout(output), redirect_stderr(log):
                     self.assertEqual(ci_pr_resources.main([]), 1)

@@ -155,9 +155,13 @@ def bounded_jobs(requested: int) -> int:
     return min(requested, MAX_CPU_SLOTS, cpu_capacity()) if requested > 1 else requested
 
 
+def job_request(value: str) -> int:
+    return MAX_CPU_SLOTS if value == "auto" else int(value)
+
+
 def configured_jobs() -> int:
     value = os.environ.get("OURO_JOBS", str(DEFAULT_JOBS))
-    return bounded_jobs((os.cpu_count() or 1) if value == "auto" else positive_integer(value, "OURO_JOBS"))
+    return bounded_jobs(MAX_CPU_SLOTS if value == "auto" else positive_integer(value, "OURO_JOBS"))
 
 
 def available_memory_mib(*, minimum_mib: int = 1, only_if_limited: bool = False) -> int | None:
@@ -179,6 +183,8 @@ def available_memory_mib(*, minimum_mib: int = 1, only_if_limited: bool = False)
 
 @dataclass(frozen=True)
 class Task:
+    """Tasks in the same named resource group run one at a time."""
+
     name: str
     dependencies: tuple[str, ...] = ()
     max_jobs: int | None = None
@@ -186,6 +192,7 @@ class Task:
     base_memory_mib: int = 0
     preferred_jobs: int = 1
     preferred_parallel_memory_mib: int = 0
+    resource_group: str | None = None
 
     def memory_for(self, jobs: int) -> int:
         return self.base_memory_mib + jobs * self.memory_mib
@@ -257,14 +264,18 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
             free_memory = (memory_mib - sum(allocation.memory_mib for _, allocation in active.values())
                            if memory_mib is not None else float("inf"))
             ready = {}
+            busy_groups = {task.resource_group for task, _ in active.values() if task.resource_group is not None}
             if not stopped:
                 for task in pending.values():
                     if (task.memory_for(1) <= free_memory
+                            and task.resource_group not in busy_groups
                             and all(name in results for name in task.dependencies)):
                         slots = min(free_jobs, task.max_jobs or jobs, task.preferred_jobs)
                         while task.memory_for(slots) > free_memory:
                             slots -= 1
                         ready[task] = slots
+                        if task.resource_group is not None:
+                            busy_groups.add(task.resource_group)
                         free_jobs -= slots
                         free_memory -= task.memory_for(slots)
                         if not free_jobs or free_memory < minimum_task_memory:
@@ -287,7 +298,7 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
                     free_memory -= extra_memory
                 allocation = Allocation(slots, task_memory)
                 future = pool.submit(execute, task, allocation)
-                active[future] = task.name, allocation
+                active[future] = task, allocation
                 del pending[task.name]
             if not active:
                 if pending and not stopped:
@@ -297,11 +308,11 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
             blocked = set()
             for future in tuple(active):
                 if future in complete:
-                    name, _ = active.pop(future)
+                    task, _ = active.pop(future)
                     result = future.result()
-                    results[name] = result
+                    results[task.name] = result
                     if failed is not None and failed(result):
-                        blocked.add(name)
+                        blocked.add(task.name)
                     stopped = stopped or (stop is not None and stop(result))
             while blocked and (rejected := [task.name for task in pending.values()
                                             if blocked.intersection(task.dependencies)]):

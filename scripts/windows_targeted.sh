@@ -32,10 +32,24 @@ check_binary64() {
         return "$status"
     fi
 }
+check_exit() {
+    "$PYTHON" -c '
+import subprocess, sys
+image, expected = sys.argv[1:]
+status = subprocess.run([image], timeout=10).returncode
+if status != int(expected):
+    raise SystemExit(f"WINDOWS_TARGETED: FAIL {image} exited with {status}, expected {expected}")
+' "$1" "$2"
+}
 "$producer" tests/native_managed/source_binary64.ouro "$work/binary64.exe"
 check_binary64 binary64
 "$producer" tests/native_managed/source_binary64_abi.ouro "$work/binary64-abi.exe"
 check_binary64 binary64-abi --abi-cc "$cc"
+"$producer" tests/native_managed/source_browser_u64.ouro "$work/browser-u64.exe"
+check_exit "$work/browser-u64.exe" 42
+"$cc" -std=c11 -O1 -I runtime tests/browser/u64_runtime_test.c runtime/ouro_rt.c \
+    runtime/browser/u64.c -o "$work/browser-u64-runtime.exe"
+check_exit "$work/browser-u64-runtime.exe" 0
 "$producer" tests/native_managed/process_parallel.ouro "$work/parallel.exe"
 "$PYTHON" scripts/frontend_native_parallel.py --binary "$work/parallel.exe" --out "$work/process"
 

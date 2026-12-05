@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 import warnings
 import zipfile
+from argparse import Namespace
 
 import ci_gate
 import ci_prepared_tools as prepared
@@ -25,6 +26,7 @@ class PreparedToolTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.env = {"GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "10", "GITHUB_REPOSITORY_ID": "20",
                     "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40, "GITHUB_WORKFLOW_SHA": "b" * 40,
+                    "GITHUB_REF": "refs/pull/41/merge",
                     "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/ouro-pr.yml@refs/heads/main",
                     "GITHUB_ENV": str(self.root / "job-env"), "ImageOS": "ubuntu26", "ImageVersion": "20261129.15.1"}
         self.enterContext(patch.dict(os.environ, self.env))
@@ -55,8 +57,10 @@ class PreparedToolTests(unittest.TestCase):
             ci_gate.Gate("runtime-io", [], ("pr",), env=(("RUNTIME_IO_OUT", "_build/runtime_io"),)),
             ci_gate.Gate("parity", [], ("pr",)), ci_gate.Gate("compiler-boundary", [], ("pr",)),
         ]))
-        for family in prepared.FAMILIES:
-            entry, _ = prepared.family_tool(family)
+        from ourosmith.host import scheduled_tool_builds
+
+        entries = {entry for family in prepared.FAMILIES for entry, _ in prepared.family_entries(family)}
+        for entry in entries | {task.name for task, _, _ in scheduled_tool_builds()}:
             path = self.root / entry
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(entry, encoding="utf-8")
@@ -74,7 +78,7 @@ class PreparedToolTests(unittest.TestCase):
 
     def build(self, args, **_kwargs):
         binary = Path(str(args.output) + (".exe" if os.name == "nt" else ""))
-        binary.write_bytes(b"fixture tool " + args.entry.encode())
+        binary.write_bytes((b"fixture tool " + args.entry.encode()) * 400)
         binary.chmod(0o755)
         _, inputs = self.inputs(args.entry, self.compiler, 60000, None)
         receipt = {"kind": native.KIND, "key": hash_json(inputs), "inputs": inputs,
@@ -125,6 +129,8 @@ class PreparedToolTests(unittest.TestCase):
         mode, download, verify, inputs, lookup, reuse, build, upload, stage, marker = steps
         for step in (download, verify, upload):
             self.assertEqual(field(step, "if", 6), "${{ inputs.mode == 'producer' }}")
+        self.assertIn('producer/test|producer/collector|producer/repo-gate|producer/smith)\n'
+                      '    test -n "$COMPILER_ARTIFACT" ;;', field(mode, "run", 6))
         self.assertIn('test "${OURO_CI_VERIFIED_COMPILER_SHA256:-}" = "$COMPILER_SHA256"', field(mode, "run", 6))
         self.assertRegex(field(download, "uses", 6), r"^actions/download-artifact@[0-9a-f]{40}(?: # .+)?$")
         self.assertEqual(field(download, "name", 8), "${{ inputs.compiler-artifact }}")
@@ -133,7 +139,9 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(field(verify, "run", 6),
                          'python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"')
         self.assertEqual(field(inputs, "if", 6),
-                         "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}")
+                         "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+                         "inputs.family != 'smith' }}")
+        self.assertNotIn("smith", prepared.CACHE_FAMILIES)
         self.assertEqual(field(lookup, "if", 6), "${{ steps.inputs.outputs.key != '' }}")
         self.assertEqual(field(lookup, "OURO_CACHE_READ_TOKEN", 8), "${{ github.token }}")
         self.assertEqual(action.count("${{ github.token }}"), 1)
@@ -159,19 +167,43 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(field(marker, "if", 6), "${{ steps.staged.outputs.path != '' }}")
         self.assertEqual(field(marker, "name", 8), "${{ steps.inputs.outputs.marker }}")
         self.assertEqual(field(marker, "path", 8), "${{ steps.staged.outputs.path }}")
+        workflow = source.parents[2] / "workflows/ouro-pr.yml"
+        producer = ci_gate.workflow_job(workflow.read_text(encoding="utf-8"), "prepare-smith")
+        self.assertEqual(ci_gate.workflow_needs(producer), {"paths", "host-compiler"})
+        self.assertEqual(field(producer, "if", 4), "${{ needs.paths.outputs.prepare_smith == 'true' }}")
+        self.assertEqual(field(producer, "cache-mode", 4), "none")
+        prepare = ci_gate.workflow_step(producer, "Prepare verified tools")
+        self.assertEqual(field(prepare, "uses", 8), "./.github/actions/prepare-tools")
+        self.assertEqual(field(prepare, "with", 8), "family: smith\n"
+                         "compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}\n"
+                         "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}")
+        self.assertEqual(field(producer, "outputs", 4), "artifact: ${{ steps.tools.outputs.artifact }}\n"
+                         "sha256: ${{ steps.tools.outputs.sha256 }}")
+        diagnostics = ci_gate.workflow_step(producer, "Upload Smith build timings")
+        self.assertLess(producer.index(prepare), producer.index(diagnostics))
+        self.assertEqual(field(diagnostics, "if-no-files-found", 10), "error")
+        self.assertEqual(field(diagnostics, "path", 10).splitlines(), ["_build/ci/prepared/smith-build/tool-schedule.json",
+                                                                       "_build/ci/prepared/smith-build/tool-fingerprints.json"])
 
     def test_only_shared_selected_families_get_producers(self):
         jobs = {"tests": ["test", "runtime-io", "compiler-boundary"], "docs": ["github-workflow-gate"]}
-        self.assertEqual(prepared.prepared_families(jobs), {"test": [], "collector": [], "repo-gate": ["docs", "tests"]})
+        self.assertEqual(prepared.prepared_families(jobs), {"test": [], "collector": [], "repo-gate": ["docs", "tests"], "smith": []})
         jobs.update({"shard": ["compiler-checking-16"], "parity": ["parity"], "editor": [],
                      "analysis": ["analyze-precision"], "lint": ["lint-clippy"], "packages": ["pkg"],
                      "inventory": ["host-bound-inventory"]})
         self.assertEqual(prepared.prepared_families(jobs), {"test": ["shard", "tests"],
                          "collector": ["analysis", "lint", "packages", "parity", "shard", "tests"],
-                         "repo-gate": ["docs", "inventory", "tests"]})
+                         "repo-gate": ["docs", "inventory", "tests"], "smith": []})
+        jobs["smith"] = ["ouro-smith"]
+        self.assertEqual(prepared.prepared_families(jobs, mode="with-smith")["smith"], [])
+        jobs["trust"] = ["stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"]
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(prepared.prepared_tools_mode(), "with-smith")
+        self.assertEqual(prepared.prepared_families(jobs)["smith"], ["smith", "trust"])
+        self.assertEqual(prepared.prepared_families(jobs, mode="enabled")["smith"], [])
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "disabled"}):
             self.assertEqual(prepared.prepared_families(jobs, mode=prepared.prepared_tools_mode()),
-                             {"test": [], "collector": [], "repo-gate": []})
+                             {"test": [], "collector": [], "repo-gate": [], "smith": []})
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "typo"}), self.assertRaises(ValueError):
             prepared.prepared_tools_mode()
         with self.assertRaises(ValueError):
@@ -189,6 +221,156 @@ class PreparedToolTests(unittest.TestCase):
             self.assertEqual((self.root / "_build/test_suite" / filename).read_bytes(),
                              (self.root / "_build/runtime_io" / filename).read_bytes())
         self.builder.assert_called_once()
+
+    def test_smith_profiles_consume_one_source_bound_bundle_after_stage_admission(self):
+        import ouro_smith
+        from ourosmith import host, provenance
+        from ourosmith.report import Report
+        from ourosmith.surface import parity
+
+        self.compiler.write_bytes(b"compiler fixture" * 400)
+        self.identity["binary_sha256"] = sha256_file(self.compiler)
+        self.packet = self.packet.with_name("smith.zip")
+        for module in (host, provenance, parity, ouro_smith):
+            self.enterContext(patch.object(module, "ROOT", self.root))
+
+        def produce(_out, compiler):
+            directory = self.root / "_build/smith-tools"
+            directory.mkdir(exist_ok=True)
+            for task, name, _ in host.scheduled_tool_builds():
+                self.build(prepared.tool_request(task.name, directory / name, compiler))
+            tools = {"ouro1": compiler, **{"ouro-" + tool: host.binary("ouro-" + tool, directory=directory)
+                                          for tool in host.TOOLS}}
+            return tools, host.toolchain_evidence(compiler, tools)
+
+        with patch.object(host, "prepare_tools", side_effect=produce) as build:
+            digest = self.export()
+            build.assert_called_once()
+        fingerprints = json.loads((self.packet.parent / "smith-build/tool-fingerprints.json").read_bytes())
+        self.assertEqual((fingerprints["kind"], fingerprints["repository_id"], fingerprints["run_id"],
+                          fingerprints["attempt"], fingerprints["tested_sha"], fingerprints["pull_request"]),
+                         (prepared.SMITH_FINGERPRINTS, "20", "10", 1, "a" * 40, "41"))
+        self.assertEqual(fingerprints["compiler_sha256"], self.identity["binary_sha256"])
+        self.assertEqual(fingerprints["host_sha256"], hash_json(prepared.runtime_host(self.target)))
+        with zipfile.ZipFile(self.packet) as archive:
+            receipts = {path.removesuffix(".build.json"): json.loads(archive.read(path))
+                        for path in archive.namelist() if path.endswith(".build.json")}
+        self.assertEqual(fingerprints["members"], {name: {"build_key": row["key"], "binary_sha256": row["binary_sha256"]}
+                                                   for name, row in receipts.items()})
+        original_outputs = self.output.read_bytes()
+        with (patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}), patch.object(host, "prepare_tools", side_effect=produce),
+              patch.object(prepared, "write_json_atomic", side_effect=OSError("fingerprint write failed"))):
+            self.cli("export", "--github-output", str(self.output), expected=1, message="fingerprint write failed")
+        self.assertEqual(sha256_file(self.packet), digest)
+        self.assertEqual(self.output.read_bytes(), original_outputs)
+        self.enterContext(patch.dict(os.environ, {"OURO_SMITH_TOOL_ARCHIVE_SHA256": digest}))
+        rebuild = self.enterContext(patch.object(ouro_smith, "prepare_tools", side_effect=AssertionError("unexpected rebuild")))
+        stage = self.root / "_build/stage_loop"
+        stage.mkdir()
+        record = {"stages": 2, "pass": True, "frontend_eq": True, "backend_eq": True,
+                  "artifacts": {"binary_sha256": self.identity["binary_sha256"]}}
+        (stage / "ouro1_stage2").write_bytes(self.compiler.read_bytes())
+        proof = stage / "result.json"
+        proof.write_text(json.dumps(record))
+
+        def consume(profile):
+            report = Report(profile=profile, generator_hash="test", seeds=[1], command="test")
+            report.sections["provenance"] = {"binaries": {}}
+            args = Namespace(profile=profile, compiler=self.compiler)
+            return ouro_smith.surface_tools(args, self.root / profile, report), report
+
+        ordinary, pr = consume("pr")
+        nightly, extended = consume("nightly")
+        self.assertFalse(pr.skips or extended.skips, (pr.skips, extended.skips))
+        self.assertEqual(set(ordinary), {"ouro1", *("ouro-" + tool for tool in host.TOOLS)})
+        self.assertEqual(ordinary, nightly)
+        self.assertEqual(pr.sections["surface_toolchain"], extended.sections["surface_toolchain"])
+        self.assertEqual(pr.sections["prepared_tool_archive_sha256"], digest)
+        proof.write_text(json.dumps({**record, "frontend_eq": False}))
+        self.assertIsNone(consume("nightly")[0])
+        different = b"different valid stage"
+        (stage / "ouro1_stage2").write_bytes(different)
+        proof.write_text(json.dumps({**record, "artifacts": {"binary_sha256": sha256_bytes(different)}}))
+        self.assertIn("differs from the Smith tool producer", consume("nightly")[1].skips[0]["why"])
+        filename = "ouro-fix-check" + (".exe" if os.name == "nt" else "")
+        companion = ordinary["ouro-fix"].parent / filename
+        companion.chmod(0o755)
+        companion.write_bytes(b"changed companion")
+        self.assertIsNone(consume("pr")[0])
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "99"}):
+            self.assertIn("workflow", consume("pr")[1].skips[0]["why"])
+        rebuild.assert_not_called()
+
+    def test_compare_smith_counts_distinct_run_inputs_outputs_and_missing_companions(self):
+        from ourosmith.host import scheduled_tool_builds
+
+        previous = self.root / "previous.json"
+        current = self.root / "current.json"
+        members = {name: {"build_key": "a" * 64, "binary_sha256": "b" * 64}
+                   for _, name, _ in scheduled_tool_builds()}
+        base = {"kind": prepared.SMITH_FINGERPRINTS, "repository_id": "17", "run_id": "21", "attempt": 1,
+                "tested_sha": "e" * 40, "pull_request": "41", "compiler_key": "c" * 64, "members": members}
+        previous.write_text(json.dumps(base))
+        candidate = {**base, "run_id": "22", "pull_request": "42"}
+
+        def compare(record, *, error=None):
+            current.write_text(json.dumps(record))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = prepared.main(["compare-smith", str(previous), str(current)])
+            if error:
+                self.assertEqual(code, 1)
+                self.assertIn(error, stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                return None
+            self.assertEqual(code, 0, stderr.getvalue())
+            return json.loads(stdout.getvalue())
+
+        full = compare(candidate)
+        self.assertEqual(full["build_keys"]["overlap"], "full")
+        self.assertEqual(len(full["build_keys"]["matched"]), 7)
+        self.assertEqual(full["binary_hashes"]["overlap"], "full")
+        self.assertEqual(full["producer"]["compiler_key"], "matched")
+        self.assertEqual(full["producer"]["host_sha256"], "unknown")
+        self.assertEqual([run["pull_request"] for run in full["runs"]], ["41", "42"])
+        members["ouro-fix-check"]["build_key"] = "d" * 64
+        members["ouro-test"]["binary_sha256"] = "f" * 64
+        partial = compare(candidate)
+        self.assertEqual(partial["build_keys"]["overlap"], "partial")
+        self.assertEqual(set(partial["build_keys"]["different"]), {"fix", "fmt"})
+        self.assertEqual(partial["binary_hashes"]["different"], ["test"])
+        del members["ouro-fix-check"]
+        incomplete = compare(candidate)
+        self.assertEqual(incomplete["build_keys"]["overlap"], "incomplete")
+        self.assertEqual(set(incomplete["build_keys"]["unknown"]), {"fix", "fmt"})
+        self.assertEqual(incomplete["build_keys"]["missing_members"], ["ouro-fix-check"])
+        self.assertEqual(len(incomplete["build_keys"]["matched"]), 5)
+        for row in members.values():
+            row["build_key"] = "0" * 64
+        different = compare(candidate)["build_keys"]
+        self.assertEqual(different["overlap"], "none")
+        self.assertEqual(different["missing_members"], ["ouro-fix-check"])
+        compare({**candidate, "run_id": 21, "attempt": 2}, error="distinct runs")
+        compare({**candidate, "repository_id": "31"}, error="same repository")
+        members["ouro-test"]["build_key"] = "bad"
+        compare(candidate, error="invalid Smith fingerprint digest: ouro-test")
+        self.builder.assert_not_called()
+
+    def test_failed_smith_export_removes_old_fingerprints(self):
+        self.packet = self.packet.with_name("smith.zip")
+        path = self.packet.parent / "smith-build/tool-fingerprints.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}")
+        with patch.object(prepared, "compiler_origin", side_effect=ValueError("wrong compiler")):
+            self.cli("export", "--github-output", str(self.output), expected=1, message="wrong compiler")
+        self.assertFalse(path.exists())
+        self.assertFalse(self.output.exists())
+
+    def test_oversized_archive_fails_before_unpack(self):
+        self.export()
+        with patch.object(prepared, "MAX_ARCHIVE_BYTES", self.packet.stat().st_size - 1):
+            self.consume(expected=1, message="size limit")
+        self.assertFalse((self.root / "job-env").exists())
 
     def test_collector_and_repo_gate_use_the_compiler_directory(self):
         fingerprints = []

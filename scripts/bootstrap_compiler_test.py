@@ -43,7 +43,7 @@ class BootstrapCompilerTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="ouro-bootstrap-contract-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.work = self.root / "work"
         self.work.mkdir()
         self.events = []

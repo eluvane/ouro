@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 
 from ci_plan import (
     PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, PR_WORKFLOW_JOBS, SCOPED_PR_GATES,
-    checked_commit, compiler_workflow_job, json_object, planned_command, positive_id, pr_matrix_row, scoped_commands,
+    checked_commit, compiler_workflow_job, coverage_jobs, json_object, planned_command, positive_id, pr_matrix_row,
+    scoped_commands, smith_surface_cases,
 )
 import ci_policy_receipt
 from ci_prepared_tools import FAMILIES, PREPARED_ENV, prepared_families
@@ -26,9 +27,12 @@ PLAN_ENV = "OURO_CI_PLAN_DIGEST"
 JOB_ENV = "OURO_CI_RESULT_JOB"
 COMPILER_ENV = "OURO_CI_COMPILER_SHA256"
 VERIFIED_COMPILER_ENV = "OURO_CI_VERIFIED_COMPILER_SHA256"
+STAGE_ENV = "OURO_CI_STAGE_SHA256"
+VERIFIED_STAGE_ENV = "OURO_CI_VERIFIED_STAGE_SHA256"
 SELECTION_FLAGS = {
     "core", "docs", "kernel", "editor", "site", "host_compiler", "portable", "windows", "full", "dependency_manifests",
-    "fast_required", "compiler_matrix_required", "direct_required", "prepared_required", "python_lint", "shell_lint",
+    "compiler_matrix_required", "prepared_required", "python_lint", "shell_lint",
+    *(name.removesuffix("_matrix") + "_required" for name in PR_MATRIX_OUTPUTS.values()),
     *(f"prepare_{family.replace('-', '_')}" for family in FAMILIES),
     *(job.replace("-", "_") + "_required" for job in PREPARED_JOB_FAMILIES),
 }
@@ -56,11 +60,15 @@ def report_identity(root: Path) -> dict:
     compiler = os.environ.get(COMPILER_ENV) or None
     if not SHA256.fullmatch(digest) or not job or not job.isprintable():
         raise ValueError("hosted gate results require a plan digest and a logical job ID")
-    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]*", workflow_job):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", workflow_job):
         raise ValueError("hosted gate results require the GitHub workflow job ID")
     prepared = {family: os.environ[key] for family, key in PREPARED_ENV.items() if os.environ.get(key)}
     if compiler != (os.environ.get(VERIFIED_COMPILER_ENV) or None):
         raise ValueError("the verified compiler import differs from the job's compiler archive")
+    stage = os.environ.get(STAGE_ENV) or None
+    if (stage != (os.environ.get(VERIFIED_STAGE_ENV) or None) or bool(stage) != (workflow_job == "prepared-nightly")
+            or (stage and not SHA256.fullmatch(stage))):
+        raise ValueError("the verified stage import differs from the planned fixpoint archive")
     if (compiler is not None and not SHA256.fullmatch(compiler)) or any(not SHA256.fullmatch(v) for v in prepared.values()):
         raise ValueError("invalid verified build archive SHA-256")
     return {
@@ -68,7 +76,8 @@ def report_identity(root: Path) -> dict:
         "tested_sha": checked_commit(root, os.environ.get("GITHUB_SHA", "")),
         "build_identity": {"run_id": positive_id(os.environ.get("GITHUB_RUN_ID", "")),
                            "run_attempt": positive_id(os.environ.get("GITHUB_RUN_ATTEMPT", "")),
-                           "compiler_sha256": compiler, **({"prepared_tools": prepared} if prepared else {})},
+                           "compiler_sha256": compiler, **({"prepared_tools": prepared} if prepared else {}),
+                           **({"stage_archive_sha256": stage} if stage else {})},
     }
 
 
@@ -86,7 +95,8 @@ def exact(actual: set[str], expected: set[str], label: str) -> None:
         raise ValueError(f"{label}: missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
 
 
-def completed_fixture_report(path: Path, gate: str, expected: list[str], inventory_digest: str, env: dict[str, str]) -> dict:
+def completed_fixture_report(path: Path, gate: str, expected: list[str], inventory_digest: str,
+                             env: dict[str, str]) -> dict:
     from compiler_shards import FIXTURE_REPORT_KIND
 
     if path.is_symlink() or not path.is_file():
@@ -244,6 +254,25 @@ def check_commands(gates: list[dict], planned: dict, runner_python: object, test
             check_quality_cases(row.get("quality_cases"), gate, expected, tested_sha)
 
 
+def smith_bundle_result(path: Path, gate: str, digest: str) -> dict:
+    from ourosmith.report import REPORT_KIND as SMITH_REPORT_KIND
+
+    report = read_result(path)
+    profile = "pr" if gate == "ouro-smith" else "nightly"
+    sections = report.get("sections")
+    if (report.get("kind") != SMITH_REPORT_KIND or report.get("profile") != profile or report.get("pass") is not True
+            or not isinstance(sections, dict) or sections.get("prepared_tool_archive_sha256") != digest):
+        raise ValueError(f"{path}: Smith report differs from the selected profile or tool archive")
+    observed = report
+    for field in ("summary", "layers", "surface", "coverage", "seed_cases"):
+        observed = observed.get(field) if isinstance(observed, dict) else None
+    expected = smith_surface_cases([gate])[gate]
+    if (not isinstance(observed, dict) or set(observed) != set(expected)
+            or any(type(count) is not int or count != 1 for count in observed.values())):
+        raise ValueError(f"{path}: Smith report has missing, repeated or unexpected surface seed cases")
+    return {"prepared_tool_archive_sha256": digest, "surface_seed_cases_sha256": hash_json(sorted(observed))}
+
+
 def check_policy_sources(gates: list[dict], *, plan_digest: str, tested_sha: str, run_id: str, run_attempt: str) -> None:
     rows = {row["name"]: row for row in gates}
     parent = rows.get("host-bound-inventory")
@@ -276,9 +305,11 @@ def check_policy_sources(gates: list[dict], *, plan_digest: str, tested_sha: str
 
 def check_report(report: dict, job_id: str, selected: dict, *, tested_sha: str, plan_digest: str,
                  run_id: str | int, run_attempt: str | int, compiler_sha256: str | None = None,
-                 prepared_tools: dict[str, str] | None = None) -> None:
+                 prepared_tools: dict[str, str] | None = None, surface_cases: dict[str, list[str]] | None = None,
+                 stage_sha256: str | None = None) -> None:
     identity = {"run_id": positive_id(run_id), "run_attempt": positive_id(run_attempt),
-                "compiler_sha256": compiler_sha256, **({"prepared_tools": prepared_tools} if prepared_tools else {})}
+                "compiler_sha256": compiler_sha256, **({"prepared_tools": prepared_tools} if prepared_tools else {}),
+                **({"stage_archive_sha256": stage_sha256} if stage_sha256 else {})}
     if (report.get("kind") != REPORT_KIND or report.get("job_id") != job_id
             or report.get("tested_sha") != tested_sha or report.get("plan_digest") != plan_digest
             or report.get("build_identity") != identity):
@@ -300,6 +331,13 @@ def check_report(report: dict, job_id: str, selected: dict, *, tested_sha: str, 
                          run_id=identity["run_id"], run_attempt=identity["run_attempt"])
     fixture_ids = []
     for row in gates:
+        smith_archive = (prepared_tools or {}).get("smith") if row["name"] in {"ouro-smith", "ouro-smith-nightly"} else None
+        if row.get("prepared_tool_archive_sha256") != smith_archive:
+            raise ValueError(f"{job_id}/{row['name']}: Smith archive differs from the planned producer")
+        if smith_archive:
+            expected_cases = (surface_cases or {}).get(row["name"])
+            if not expected_cases or row.get("surface_seed_cases_sha256") != hash_json(sorted(expected_cases)):
+                raise ValueError(f"{job_id}/{row['name']}: Smith surface seed cases differ from the plan")
         observed = row.get("fixture_ids", [])
         observed_ids = ids(observed, f"{job_id}/{row['name']} fixtures")
         if row["name"].startswith("compiler-checking-") != bool(observed_ids):
@@ -335,64 +373,58 @@ def result_files(directory: Path, expected: set[str], run_attempt: str | int, *,
 
 
 def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]]) -> None:
-    from ci_gate import FAST_HOST_GROUPS, HOSTED_PR_GROUPS, KERNEL_EXTRA_GROUPS, PathSelection, hosted_gate_owners
+    from ci_gate import FAST_HOST_GROUPS, HOSTED_PR_GROUPS, KERNEL_EXTRA_GROUPS, SHARED_TRUST_GROUPS, PathSelection, hosted_gate_owners
     from compiler_shards import fixture_plan
 
     flags = plan["selection_flags"]
     gates = set(plan["selected_gate_ids"])
     if flags["kernel"]:
         gates.difference_update(KERNEL_EXTRA_GROUPS["checks"])
-    selected = PathSelection(mode="pr", core=flags["core"], docs=flags["docs"], kernel=flags["kernel"], editor=flags["editor"],
-                             paths=(), gates=tuple(sorted(gates)), portable=flags["portable"])
-    gate_owners = hosted_gate_owners(selected)
-    jobs = plan["jobs"]
-    services = {"host-compiler": selected.host_compiler, "dependency-review": flags["dependency_manifests"],
-                "editor": flags["editor"], "site": flags["site"], "windows-validation": flags["windows"],
-                "portable-kernel-smoke": flags["portable"], **{f"prepare-{family}": bool(groups) for family, groups in demand.items()}}
-    if flags["host_compiler"] is not selected.host_compiler:
+    selection = PathSelection("pr", flags["core"], flags["docs"], flags["kernel"], flags["editor"], (),
+                              gates=tuple(sorted(gates)), portable=flags["portable"])
+    if selection.host_compiler is not flags["host_compiler"]:
         raise ValueError("Host compiler selection differs from the planned gates")
-    exact(set(jobs), {"paths", *gate_owners, *(name for name, required in services.items() if required)}, "logical PR jobs")
+    owners = hosted_gate_owners(selection, mode=plan["prepared_tools_mode"])
+    services = {"paths": True, "host-compiler": selection.host_compiler, "dependency-review": flags["dependency_manifests"],
+                "site": flags["site"], "editor": flags["editor"], "portable-kernel-smoke": flags["portable"],
+                "windows-validation": flags["windows"], **{f"prepare-{family}": bool(groups) for family, groups in demand.items()}}
     fixtures = fixture_plan(ROOT) if any(name.startswith("compiler-checking-") for name in gates) else {}
+    coverage = coverage_jobs({**owners, **{name: () for name, selected in services.items() if selected}}, fixtures)
+    exact(set(plan["jobs"]), set(coverage), "logical PR jobs")
     matrices = {workflow: {} for workflow in PR_MATRIX_OUTPUTS}
-    for name, job in jobs.items():
-        gate_ids = job["gate_ids"]
-        if gate_ids != sorted(gate_owners.get(name, ())):
-            raise ValueError(f"{name}: gates differ from their registered logical group")
-        expected_fixtures = [fixture for gate in gate_ids for fixture in fixtures.get(gate, ())]
-        if job["fixture_ids"] != expected_fixtures:
-            raise ValueError(f"{name}: fixture assignment or order differs from the native shard")
+    for name, expected in coverage.items():
+        job = plan["jobs"][name]
+        if any(job[key] != values for key, values in expected.items()):
+            raise ValueError(f"{name}: gate or ordered fixture assignment differs from the registry")
         owner = name
-        if name in HOSTED_PR_GROUPS:
+        if name in HOSTED_PR_GROUPS or name in SHARED_TRUST_GROUPS:
             owner = compiler_workflow_job(name, demand)
             if name in FAST_HOST_GROUPS:
                 if owner != "quick-firewall":
-                    raise ValueError(f"{name}: Fast cannot consume a prepared compiler tool")
+                    raise ValueError(f"{name}: Fast cannot consume prepared tools")
                 owner = "fast-host"
-            matrices[owner][name] = pr_matrix_row(name, gate_ids, demand)
+            matrices[owner][name] = pr_matrix_row(name, expected["gate_ids"], demand, plan["prepared_tools_mode"])
         elif any(name in groups for groups in demand.values()):
-            raise ValueError(f"{name}: prepared tool consumer has no routed matrix")
-        compiler_required = (owner in PREPARED_JOB_FAMILIES or owner in {"quick-firewall", "docs", "kernel-validation"}
-                             or name.startswith("prepare-"))
-        if job["workflow_job"] != owner or job["compiler_required"] is not compiler_required:
-            raise ValueError(f"{name}: expected workflow job {owner} and compiler_required={compiler_required}")
-    prepared = any(matrices[job] for job in PREPARED_JOB_FAMILIES)
-    if (flags["prepared_required"] is not prepared
-            or flags["compiler_matrix_required"] is not (bool(matrices["quick-firewall"]) or prepared)):
-        raise ValueError("compiler matrix selection flags differ from the selected groups")
+            raise ValueError(f"{name}: prepared tool consumer has no matrix")
+        compiler = (name in owners and name not in FAST_HOST_GROUPS) or name.startswith("prepare-")
+        if job["workflow_job"] != owner or job["compiler_required"] is not compiler:
+            raise ValueError(f"{name}: expected workflow job {owner} and compiler_required={compiler}")
+    active = {owner for owner, rows in matrices.items() if rows}
+    if (flags["prepared_required"] is not bool(active - {"fast-host", "quick-firewall", "stage-fixpoint"})
+            or flags["compiler_matrix_required"] is not bool(active - {"fast-host"})):
+        raise ValueError("compiler matrix selection differs from the selected groups")
     for owner, output in PR_MATRIX_OUTPUTS.items():
-        groups = matrices[owner]
-        if flags[output.removesuffix("_matrix") + "_required"] is not bool(groups):
-            raise ValueError(f"{owner}: required flag differs from the planned matrix")
+        if flags[output.removesuffix("_matrix") + "_required"] is not (owner in active):
+            raise ValueError(f"{output}: required flag differs from the planned matrix")
         if not isinstance(outputs.get(output), str):
             raise ValueError(f"Paths did not publish {output}")
         matrix = json_object(outputs[output])
         rows = matrix.get("include")
         if set(matrix) != {"include"} or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise ValueError(f"{output}: expected only an include array of logical groups")
-        exact(ids([row.get("group") for row in rows], output), set(groups), output)
+            raise ValueError(f"{output}: expected only an include array")
+        exact(ids([row.get("group") for row in rows], output), set(matrices[owner]), output)
         for row in rows:
-            # Python equality treats integer 0 and 1 as boolean tool flags.
-            if hash_json(row) != hash_json(groups[row["group"]]):
+            if hash_json(row) != hash_json(matrices[owner][row["group"]]):
                 raise ValueError(f"{output}/{row['group']}: gates, order or tool dependencies differ from the plan")
 
 
@@ -458,6 +490,8 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
     for name, job in jobs.items():
         if job.get("planned_commands", {}) != {gate: commands[gate] for gate in job["gate_ids"] if gate in commands}:
             raise ValueError(f"{name}: planned commands differ from the selected quality scope")
+    if plan.get("smith_surface_seed_cases", {}) != smith_surface_cases(gates):
+        raise ValueError("planned Smith surface seed cases differ from the selected profiles")
     for label, selected_ids in (("jobs", set(jobs)), ("gates", set(gates))):
         omitted = plan[f"not_applicable_{label}"]
         if (not isinstance(omitted, dict) or selected_ids.intersection(omitted)
@@ -508,7 +542,17 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
                 raise ValueError(f"{producer}: missing tool archive digest")
             for consumer in consumers:
                 tools[consumer][family] = archive
-    for name, (attempt, path) in result_files(reports, report_jobs, run_attempt).items():
+    files = result_files(reports, report_jobs, run_attempt)
+    stage = None
+    if "stage-fixpoint" in required:
+        outputs = needs["stage-fixpoint"].get("outputs")
+        stage_attempt = files["stage-fixpoint"][0]
+        stage = outputs.get("sha256") if isinstance(outputs, dict) else None
+        if (not isinstance(stage, str) or not SHA256.fullmatch(stage)
+                or outputs.get("artifact") != f"ci-fixpoint-{positive_id(run_id)}-{stage_attempt}"
+                or files["smith-nightly"][0] < stage_attempt):
+            raise ValueError("stage-fixpoint did not export the archive for the reported producer attempt")
+    for name, (attempt, path) in files.items():
         job = jobs[name]
         report = read_result(path)
         if report.get("workflow_job") != job["workflow_job"]:
@@ -518,7 +562,8 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
             raise ValueError(f"{name}: result belongs to a different profile or group")
         check_report(report, name, job, tested_sha=tested_sha, plan_digest=digest, run_id=run_id,
                      run_attempt=attempt, compiler_sha256=compiler if job["compiler_required"] else None,
-                     prepared_tools=tools[name])
+                     prepared_tools=tools[name], surface_cases=plan.get("smith_surface_seed_cases"),
+                     stage_sha256=stage if job["workflow_job"] == "prepared-nightly" else None)
         selected = set(job["gate_ids"])
         # The plan sorts IDs. The runner appends scoped PR gates after the registry gates.
         gate_order = [gate for gate in registered_commands() if gate in selected]

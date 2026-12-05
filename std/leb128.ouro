@@ -1,0 +1,122 @@
+import "types.ouro";
+
+-- Errors carry the absolute byte offset. At the width limit, overflow takes
+-- precedence over a continuation bit.
+inductive ByteLeb128Error : Type :=
+  | ByteLeb128Truncated : Nat -> ByteLeb128Error
+  | ByteLeb128TooLong : Nat -> ByteLeb128Error
+  | ByteLeb128Overflow : Nat -> ByteLeb128Error
+  | ByteLeb128NonCanonical : Nat -> ByteLeb128Error
+  | ByteLeb128InvalidOctet : Nat -> ByteLeb128Error;
+
+-- The fields are the consumed byte count, payload digits from least to most
+-- significant, and the unchanged unread suffix.
+inductive Uleb128Value : Type :=
+  | Uleb128Token : Nat -> List Nat -> List Nat -> Uleb128Value;
+
+private def sub_three (value : Nat) : Nat :=
+    match value with
+    | Z => Z
+    | S first => match first with
+      | Z => Z
+      | S second => match second with
+        | Z => Z
+        | S rest => rest
+        end
+      end
+    end;
+
+private def sub_four (value : Nat) : Nat :=
+    match sub_three value with | Z => Z | S rest => rest end;
+
+private def sub_sixteen (value : Nat) : Nat :=
+    sub_four (sub_four (sub_four (sub_four value)));
+
+private def sub_sixty_four (value : Nat) : Nat :=
+    sub_sixteen (sub_sixteen (sub_sixteen (sub_sixteen value)));
+
+-- Subtract 127 in bounded steps. A remaining successor carries the payload.
+private def peel_128 (value : Nat) : Maybe Nat :=
+    let after_sixty_four : Nat := sub_sixty_four value in
+    let after_sixteens : Nat := sub_sixteen (sub_sixteen (sub_sixteen after_sixty_four)) in
+    let after_fours : Nat := sub_four (sub_four (sub_four after_sixteens)) in
+    match sub_three after_fours with
+    | Z => Nothing Nat
+    | S rest => Just Nat rest
+    end;
+
+private inductive Octet : Type :=
+  | OctetPayload : Nat -> Bool -> Octet
+  | OctetInvalid : Octet;
+
+private def classify_octet (value : Nat) : Octet :=
+    match peel_128 value with
+    | Nothing => OctetPayload value False
+    | Just payload => match peel_128 payload with
+      | Nothing => OctetPayload payload True
+      | Just _ => OctetInvalid
+      end
+    end;
+
+private def exceeds_limit : Nat -> Nat -> Bool :=
+    fix exceeds (limit : Nat) (value : Nat) : Bool :=
+      match value with
+      | Z => False
+      | S rest => match limit with
+        | Z => True
+        | S remaining => exceeds remaining rest
+        end
+      end;
+
+private def redundant_last (offset : Nat) (payload : Nat) : Bool :=
+    match offset with
+    | Z => False
+    | S _ => match payload with
+      | Z => True
+      | S _ => False
+      end
+    end;
+
+private def absolute_offset : Nat -> Nat -> Nat :=
+    fix advance (relative : Nat) (start : Nat) : Nat :=
+      match relative with
+      | Z => start
+      | S rest => advance rest (S start)
+      end;
+
+private def read_uleb128 (later_groups : Nat) (final_limit : Nat) (start : Nat) (input : List Nat)
+    : Either ByteLeb128Error Uleb128Value :=
+    (fix read (later : Nat) (offset : Nat) (pending : List Nat) : Either ByteLeb128Error Uleb128Value :=
+      match pending with
+      | Nil => Left ByteLeb128Error Uleb128Value (ByteLeb128Truncated (absolute_offset offset start))
+      | Cons byte tail => match classify_octet byte with
+        | OctetInvalid => Left ByteLeb128Error Uleb128Value (ByteLeb128InvalidOctet (absolute_offset offset start))
+        | OctetPayload payload continuing =>
+            let overflow : Bool := match later with
+              | Z => exceeds_limit final_limit payload
+              | S _ => False
+              end in
+            if overflow then Left ByteLeb128Error Uleb128Value (ByteLeb128Overflow (absolute_offset offset start))
+            else if continuing then
+              match later with
+              | Z => Left ByteLeb128Error Uleb128Value (ByteLeb128TooLong (absolute_offset offset start))
+              | S remaining => match read remaining (S offset) tail with
+                | Left error => Left ByteLeb128Error Uleb128Value error
+                | Right decoded => match decoded with
+                  | Uleb128Token consumed digits suffix => Right ByteLeb128Error Uleb128Value
+                      (Uleb128Token consumed (Cons Nat payload digits) suffix)
+                  end
+                end
+              end
+            else if redundant_last offset payload then
+              Left ByteLeb128Error Uleb128Value (ByteLeb128NonCanonical (absolute_offset offset start))
+            else Right ByteLeb128Error Uleb128Value
+              (Uleb128Token (S offset) [payload] tail)
+        end
+      end) later_groups Z input;
+
+def uleb128_read_u32 (offset : Nat) (input : List Nat) : Either ByteLeb128Error Uleb128Value :=
+    read_uleb128 4 15 offset input;
+
+def uleb128_read_u64 (offset : Nat) (input : List Nat) : Either ByteLeb128Error Uleb128Value :=
+    read_uleb128 9 1 offset input;

@@ -100,6 +100,10 @@ def profile_problems(report, profile, current, *, root=None):
                                         surface=profile != "kernel", native_drivers=drivers,
                                         surface_toolchain=sections.get("surface_toolchain"), root=root))
     if profile != "kernel":
+        from ourosmith.surface.inventory import seed_case_problems
+
+        surface_cases = layers.get("surface", {}).get("coverage", {}).get("seed_cases")
+        problems.extend(seed_case_problems(profile, seeds, surface_cases))
         stage = sections.get("stage_parity", {})
         proof = read(root / "_build/stage_loop/result.json")
         if stage.get("status") == "unavailable" and profile == "pr" and not proof:

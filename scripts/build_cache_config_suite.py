@@ -132,6 +132,8 @@ def isolated_env() -> dict[str, str]:
         "OURO_BUILD_DIR",
         "OURO_C_BUILD_DIR",
         "OURO_CACHE_DIR",
+        "OURO_BUILD_TOOL_COMPILER",
+        "OURO_PREPARED_TEST_RUNNER",
         "OURO_CI_GATE_NAME",
         "OURO_CI_GATE_OUT",
         "OURO_CI_SHADOW_REPORT",
@@ -559,6 +561,7 @@ def test_fe_link_reuses_exact_installed_bytes(tmp: Path) -> None:
         assert target.read_bytes() == expected
 
 
+@scheduler_host(2)
 @patch.dict(os.environ, {JOBS_ENV: "2"})
 def test_c_compile_priority_preserves_link_order(tmp: Path) -> None:
     work = tmp / "compile-priority"
@@ -5514,6 +5517,54 @@ def test_collected_unit_arguments(tmp: Path) -> None:
     assert result.returncode == 1 and "empty source closure" in result.stderr and forwarded is None, result
 
 
+def test_hosted_build_target_selection(tmp: Path) -> None:
+    repo = tmp / "hosted-build-target"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "out").mkdir()
+    shutil.copyfile(ROOT / "scripts/ouro1.sh", repo / "scripts/ouro1.sh")
+    shutil.copyfile(ROOT / "scripts/python.sh", repo / "scripts/python.sh")
+    compiler = repo / "compiler"
+    compiler.write_bytes(b"#!/bin/sh\nexit 99\n")
+    compiler.chmod(0o755)
+    producer = repo / "out/ouro-native-build"
+    producer.write_bytes(b'#!/bin/sh\nprintf "%s %s\\n" "$1" "${2##*/}"\n#' + b"x" * 4100 + b"\n")
+    producer.chmod(0o755)
+    env = isolated_env()
+    env.update(OURO_ROOT=repo.as_posix(), OURO1_COMPILER=compiler.as_posix(),
+               OURO_C_BUILD_DIR=(repo / "out").as_posix())
+    shell = shutil.which("sh")
+    assert shell, "hosted build target tests require a POSIX shell"
+
+    def invoke(*options: str) -> subprocess.CompletedProcess:
+        return subprocess.run([shell, "scripts/ouro1.sh", "build", "input.ouro", *options],
+                              cwd=repo, env=env, text=True, capture_output=True, timeout=30, check=False)
+
+    for options, status, diagnostic in (
+        (("--target", "wasm64"), 1, "native-build: unsupported target: wasm64"),
+        (("--target", "wasm64", "--target", "x86_64-windows"), 2, "ouro1: duplicate option --target"),
+        (("--backend", "legacy-c", "--backend", "native"), 2, "ouro1: duplicate option --backend"),
+        (("--out", "first.exe", "--out", "second.exe"), 2, "ouro1: duplicate option --out"),
+        (("--target", "--backend", "native"), 2, "ouro1: --target requires a value"),
+        (("--out", ""), 2, "ouro1: --out requires a value"),
+    ):
+        result = invoke(*options)
+        assert (result.returncode, result.stdout, result.stderr) == (status, "", diagnostic + "\n"), result
+
+    default = invoke()
+    assert (default.returncode, default.stdout, default.stderr) == (0, "input.ouro input.exe\n", ""), default
+    explicit = invoke("--backend", "native", "--target", "x86_64-windows", "--out", "selected.exe")
+    assert (explicit.returncode, explicit.stdout, explicit.stderr) == (0, "input.ouro selected.exe\n", ""), explicit
+
+    (repo / "scripts/browser_wasm_build.py").write_text(
+        "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8",
+    )
+    env.update(PYTHON=Path(sys.executable).as_posix(), OURO1_COMPILER="missing-compiler")
+    browser_options = ("--target", "wasm32", "--export", "invert", "--out", "browser output")
+    browser = invoke(*browser_options)
+    assert (browser.returncode, browser.stderr) == (0, ""), browser
+    assert json.loads(browser.stdout) == ["input.ouro", *browser_options], browser
+
+
 def test_build_tool_caller_paths(tmp: Path) -> None:
     repo = tmp / "build-tool-cwd"
     scripts = repo / "scripts"
@@ -5530,20 +5581,79 @@ def test_build_tool_caller_paths(tmp: Path) -> None:
         "raise SystemExit(int(os.environ['BUILD_STATUS']))\n", encoding="utf-8")
     caller = repo / "caller space"
     caller.mkdir()
+    selected = caller / "selected producer"
+    shutil.copy2(compiler, selected)
     log = tmp / "build-argv.json"
     env = isolated_env()
-    env.update(PYTHON=sys.executable, BUILD_ARGV_LOG=str(log), OURO_BUILD_TOOL_MODE="native")
-    for code in (0, 23):
+    env.update(PYTHON=sys.executable, BUILD_ARGV_LOG=str(log), OURO_BUILD_TOOL_MODE="native",
+               OURO1_COMPILER=selected.as_posix())
+    command = ["sh", str(scripts / "build_tool.sh"), "./source.ouro", "out dir/tool"]
+    for code, expected in ((0, compiler), (23, compiler), (23, selected)):
         env["BUILD_STATUS"] = str(code)
-        result = subprocess.run(["sh", str(scripts / "build_tool.sh"), "./source.ouro", "out dir/tool"],
-                                cwd=caller, env=env, capture_output=True, text=True, check=False)
+        if expected == selected:
+            env["OURO_BUILD_TOOL_COMPILER"] = selected.as_posix()
+        result = subprocess.run(command, cwd=caller, env=env, capture_output=True, text=True, timeout=15)
         assert result.returncode == code, result
         # MSYS converts shell paths before invoking the native Python receiver.
         # Both inputs must still bind to the caller, including the spaced output.
-        forwarded = json.loads(log.read_text())[:2]
-        assert all(Path(arg).is_absolute() for arg in forwarded), forwarded
-        assert [Path(arg).resolve() for arg in forwarded] == [
+        forwarded = json.loads(log.read_text())
+        assert forwarded[2] == "--compiler" and (repo / forwarded[3]).resolve() == expected, forwarded
+        assert all(Path(arg).is_absolute() for arg in forwarded[:2]), forwarded
+        assert [Path(arg).resolve() for arg in forwarded[:2]] == [
             (caller / "source.ouro").resolve(), (caller / "out dir/tool").resolve()]
+    log.unlink()
+    for invalid in ("", (caller / "missing").as_posix()):
+        env["OURO_BUILD_TOOL_COMPILER"] = invalid
+        result = subprocess.run(command, cwd=caller, env=env, capture_output=True, text=True, timeout=15)
+        assert result.returncode == 1 and "selected compiler unavailable" in result.stderr, result
+        assert "BOOTSTRAP" not in result.stderr and not log.exists(), result
+
+
+def test_user_test_wrapper_selection(tmp: Path) -> None:
+    repo = tmp / "user-test-wrapper"
+    scripts = repo / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("ouro1.sh", "python.sh"):
+        shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+    log = repo / "verify.json"
+    (scripts / "native_tool_build.py").write_text(
+        'import json, os, sys\nfrom pathlib import Path\n'
+        'Path(os.environ["VERIFY_LOG"]).write_text(json.dumps(sys.argv[1:]))\n'
+        'raise SystemExit(int(os.environ["VERIFY_STATUS"]))\n', encoding="utf-8")
+    compiler = repo / "stage" / "producer"
+    installed = repo / "_build/c/ouro-test"
+    prepared = repo / "prepared tools" / "ouro-test"
+    for path, body in ((compiler, "exit 20"), (installed, "exit 21"), (prepared, 'printf "%s\\n" "$@"; exit 22')):
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    caller = repo / "caller"
+    (caller / "_build").mkdir(parents=True)
+    (caller / "local_test.ouro").touch()
+    (caller / "_build/pruned_test.ouro").touch()
+    env = isolated_env()
+    env.update(PYTHON=sys.executable, OURO1_COMPILER=compiler.as_posix(), VERIFY_LOG=str(log), VERIFY_STATUS="0")
+    command = ["sh", str(scripts / "ouro1.sh"), "test"]
+
+    def launch():
+        return subprocess.run(command, cwd=caller, env=env, text=True, capture_output=True, timeout=15)
+
+    result = launch()
+    assert result.returncode == 21 and not log.exists(), result
+    env["OURO_PREPARED_TEST_RUNNER"] = prepared.as_posix()
+    result = launch()
+    assert result.returncode == 22 and result.stdout.splitlines() == ["./local_test.ouro"], result
+    options = json.loads(log.read_text())
+    assert options[0] == "tools/test/main.ouro" and Path(options[1]).resolve() == prepared, options
+    assert options[2] == "--compiler" and Path(options[3]).resolve() == compiler, options
+    assert options[4:] == ["--verify-published"], options
+    env["VERIFY_STATUS"] = "23"
+    result = launch()
+    assert result.returncode == 125 and not result.stdout, result
+    log.unlink()
+    env["OURO1_COMPILER"] = (repo / "missing").as_posix()
+    result = launch()
+    assert result.returncode == 125 and "prepared compiler unavailable" in result.stderr and not log.exists(), result
 
 
 def test_tool_suite_keeps_installed_images_for_native_verification(tmp: Path, tool: str, entry: str) -> None:
@@ -6264,7 +6374,9 @@ def main() -> int:
         test_memory_case_requires_current_watch_report(tmp)
         test_collect_build_protocol(tmp)
         test_collected_unit_arguments(tmp)
+        test_hosted_build_target_selection(tmp)
         test_build_tool_caller_paths(tmp)
+        test_user_test_wrapper_selection(tmp)
         test_tool_suite_keeps_installed_images_for_native_verification(tmp, "fmt", "tools/fmt.ouro")
         test_tool_suite_keeps_installed_images_for_native_verification(tmp, "fix", "tools/fix/main.ouro")
         test_runtime_io_host_selection(tmp)
