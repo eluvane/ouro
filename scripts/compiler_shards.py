@@ -842,7 +842,9 @@ def _prewarm_fixtures(command: list[str], out: Path, index: int, env: dict[str, 
             if verified.returncode:
                 raise ValueError("runner cache evidence differs")
         else:
-            checked = _windows_prewarm_command(verify, env, output, logs / "runner-check.stderr",
+            verify_env = {**env, **Allocation(1, SHARD_MEMORY_MIB).environment(env)}
+            verify_env.pop(COMPILER_SHARD_C_WORKERS_ENV, None)
+            checked = _windows_prewarm_command(verify, verify_env, output, logs / "runner-check.stderr",
                                                cpu_mask=masks[0], deadline=deadline, timeout_s=60)
             if checked.status != "ok" or checked.returncode != 0:
                 raise ValueError(f"runner cache evidence differs ({checked.status}, rc={checked.returncode})")

@@ -888,20 +888,32 @@ class CompilerShardTests(unittest.TestCase):
             wrapper = root / "scripts/build_tool.sh"
             wrapper.parent.mkdir()
             wrapper.touch()
-            env = {"OURO_C_BUILD_DIR": "_build/c", "OURO_TEST_BUILD": str(wrapper), JOBS_ENV: "2", MEMORY_ENV: "6144",
+            env = {"OURO_C_BUILD_DIR": "_build/c", "OURO_TEST_BUILD": str(wrapper), JOBS_ENV: "4", MEMORY_ENV: "12288",
+                   COMPILER_SHARD_C_WORKERS_ENV: "4",
                    SHARD_PREWARM_ENV: "1", SUITE_CACHE_MISS_ENV: "true", ci_results.PLAN_ENV: "a" * 64,
                    "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "schedule", "GITHUB_JOB": "validation", "RUNNER_OS": "Windows"}
             config = Mock()
             config.get_bool.return_value = True
             config.path.return_value = root / "_cache/ouro"
-            failed = SimpleNamespace(status="ok", returncode=1, stdout=b"", stderr=b"stale")
-            windows = SimpleNamespace(cpu_affinity_masks=lambda: (1, 2))
+            windows = SimpleNamespace(cpu_affinity_masks=lambda: (1, 2, 4, 8))
+
+            def check(argv, *, env, **_):
+                with (patch.dict(os.environ, env, clear=True), patch("local_scheduler.cpu_capacity", return_value=1),
+                      contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    try:
+                        code = native_tool_build.main(argv[2:])
+                    except SystemExit as error:
+                        code = error.code
+                return SimpleNamespace(status="ok", returncode=code, stdout=b"", stderr=stderr.getvalue().encode())
+
             with (patch.dict(os.environ, env, clear=True), patch.object(compiler_shards, "ROOT", root),
                   patch.object(sys, "platform", "win32"), patch.dict(sys.modules, {"ourosmith.windows_job": windows}),
-                  patch.object(compiler_shards, "available_memory_mib", return_value=6144),
-                  patch.object(compiler_shards, "bounded_jobs", return_value=2),
+                  patch.object(compiler_shards, "available_memory_mib", return_value=12288),
+                  patch.object(compiler_shards, "bounded_jobs", return_value=4),
+                  patch.object(native_tool_build, "configure_native_stack"),
+                  patch.object(native_tool_build, "build_tool", return_value={"current": False}) as receipt,
                   patch("ouro_build.load_config", return_value=config), patch("ouro_build.cache_build_access"),
-                  patch("ouro_build.trim_cache"), patch("ourosmith.limits.run_limited_bytes", return_value=failed) as verify,
+                  patch("ouro_build.trim_cache"), patch("ourosmith.limits.run_limited_bytes", side_effect=check) as verify,
                   patch.object(compiler_shards, "execute_hosted_shard", return_value=17) as canonical):
                 self.assertEqual(compiler_shards.run_hosted_shard(runner, out, "5/16"), 17)
                 diagnostic = dict(env, FULL="false", GITHUB_EVENT_NAME="workflow_dispatch", COMPILER_SHA256="b" * 64)
@@ -909,10 +921,18 @@ class CompilerShardTests(unittest.TestCase):
                 with patch.dict(os.environ, diagnostic, clear=True):
                     self.assertEqual(compiler_shards.run_hosted_shard(runner, out, "5/16"), 17)
             self.assertEqual(verify.call_count, 2)
+            self.assertEqual(receipt.call_count, 2)
+            for attempt in verify.call_args_list:
+                child = attempt.kwargs["env"]
+                self.assertEqual((child[JOBS_ENV], child[MEMORY_ENV]), ("1", "3072"))
+                self.assertNotIn(COMPILER_SHARD_C_WORKERS_ENV, child)
+            self.assertEqual([log.read_text(encoding="utf-8") for log in out.glob("prewarm-*/fallback.log")],
+                             ["runner cache evidence differs (ok, rc=1)\n"] * 2)
             self.assertEqual(verify.call_args.args[0],
                              [sys.executable, "scripts/native_tool_build.py", "tools/test/main.ouro",
                               str(out / "ouro-test-suite"), "--compiler", str(root / "_build/c/ouro1"), "--check"])
             self.assertEqual(canonical.call_args.args[0][0], str(runner))
+            self.assertEqual(canonical.call_args.args[3][COMPILER_SHARD_C_WORKERS_ENV], "4")
             self.assertIsNone(canonical.call_args.args[4])
 
     @unittest.skipUnless(os.name == "nt", "Windows log reader cleanup")
