@@ -1388,7 +1388,11 @@ Focused and independent runs produce diagnostic evidence.
 
 Use `task=process-api`, `platform=windows`, `family=all` and
 `independent_bootstrap=false` for the bounded process API diagnostic with the
-verified Windows x64 host compiler.
+verified Windows x64 host compiler. It checks the full import closure of
+`tests/frontend_process_api_codegen.ouro` and builds the production
+`n1-host` from `runtime/n1_host_main.c`. The build report must identify
+that executable and its generated C shards. The host then compiles the
+53-law program from source and runs the resulting PE under the usual limits.
 
 For a cold worker-count comparison, dispatch `task=bootstrap-workers` with
 `family=all` and `platform=linux` or `both`. It requests 2 and 4 workers on

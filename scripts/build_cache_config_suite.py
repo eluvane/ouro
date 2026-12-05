@@ -1863,21 +1863,60 @@ def test_frontend_host_protocol(tmp: Path) -> None:
         frontend_c=None, backend_c=generated, out_dir=work / "generated-c-shards", label_prefix="host-fixture",
         backend_group_size=host.BACKEND_GROUP_SIZE, backend_export_suffix="")
     manifest = work / "generated-c-shards/generated-c-shards.manifest.json"
-    report = {"kind": host.KIND + ".build", "generated_sha256": host.sha256_file(generated), "binaries": {},
+    inputs = work / "inputs-before.json"
+    full_inputs = {"units": [host.ENTRY], "inputs": {"entry": host.ENTRY}, "host_targets": list(host.HOST_MAINS)}
+    host.write_json_atomic(inputs, full_inputs)
+    report = {"kind": host.KIND + ".build", "entry": host.ENTRY, "inputs_report_sha256": host.sha256_file(inputs),
+              "generated_sha256": host.sha256_file(generated), "binaries": {},
               "generated_c_shards": shards, "shard_manifest_sha256": host.sha256_file(manifest)}
     for name in host.HOST_MAINS:
         binary = host.executable(work, name)
         binary.write_bytes(b"current linked fixture")
         report["binaries"][name] = {"sha256": host.sha256_file(binary)}
+
+    def reject_receipt(candidate, diagnostic, **options):
+        try:
+            host.verify_artifacts(work, candidate, **options)
+        except ValueError as error:
+            assert str(error) == diagnostic
+        else:
+            raise AssertionError("invalid host receipt accepted: " + diagnostic)
+
     host.verify_artifacts(work, report)
-    incomplete = {**report, "binaries": {name: row for name, row in report["binaries"].items()
-                                       if name != "module-pure-scope-selftest"}}
-    try:
-        host.verify_artifacts(work, incomplete)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("missing module pure scope executable accepted")
+    fields = {"entry", "inputs_report_sha256"}
+    legacy = {key: value for key, value in report.items() if key not in fields}
+    host.write_json_atomic(inputs, {key: value for key, value in full_inputs.items() if key != "host_targets"})
+    host.verify_artifacts(work, legacy)
+    build_receipt = work / "build.json"
+    host.write_json_atomic(build_receipt, legacy)
+    build_bytes = build_receipt.read_bytes()
+    build_digest = host.sha256_bytes(build_bytes)
+    host.verify_artifacts(work, legacy, build_report_sha256=build_digest)
+    build_receipt.write_bytes(build_bytes + b"\n")
+    reject_receipt(legacy, "host build receipt changed", build_report_sha256=build_digest)
+    incomplete = {name: row for name, row in report["binaries"].items() if name != "module-pure-scope-selftest"}
+    reject_receipt({**legacy, "binaries": incomplete}, "incomplete host build report")
+    host.write_json_atomic(inputs, full_inputs)
+    reject_receipt(legacy, "incomplete host build report", inputs_report_sha256=report["inputs_report_sha256"])
+    reject_receipt({**legacy, "entry": host.ENTRY}, "host build input receipt changed")
+    reject_receipt({**legacy, "inputs_report_sha256": report["inputs_report_sha256"]}, "incomplete host build report")
+    api_entry = host.PROCESS_API_ENTRY
+    api_inputs = {"units": [api_entry], "inputs": {"entry": api_entry}, "host_targets": ["n1-host"]}
+    host.write_json_atomic(inputs, api_inputs)
+    api_digest = host.sha256_file(inputs)
+    api = {**report, "entry": api_entry, "inputs_report_sha256": api_digest,
+           "binaries": {"n1-host": report["binaries"]["n1-host"]}}
+    host.verify_artifacts(work, api, process_api_only=True, inputs_report_sha256=api_digest)
+    reject_receipt(api, "incomplete host build report")
+    reject_receipt({**api, "entry": host.ENTRY, "binaries": report["binaries"]},
+                   "host build inputs differ from the selected mode")
+    reject_receipt({**api, "binaries": report["binaries"]}, "incomplete host build report", process_api_only=True)
+    reject_receipt({key: value for key, value in api.items() if key not in fields},
+                   "incomplete host build report", process_api_only=True)
+    inputs.write_bytes(inputs.read_bytes() + b"\n")
+    reject_receipt({**api, "inputs_report_sha256": host.sha256_file(inputs)}, "host build input receipt changed",
+                   process_api_only=True, inputs_report_sha256=api_digest)
+    host.write_json_atomic(inputs, full_inputs)
     for changed in (work / "generated-c-shards/backend_u__shards.h", manifest, generated):
         original = changed.read_bytes()
         changed.write_bytes(original + b"\n/* changed artifact */\n")
@@ -1917,7 +1956,7 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
 
     compiler = tmp / "snapshot-producer.exe"
     compiler.write_bytes(b"snapshot protocol producer")
-    args = argparse.Namespace(compiler=compiler, config=None, fuel=200000)
+    args = argparse.Namespace(compiler=compiler, config=None, fuel=200000, process_api_only=False)
     cfg = host.build.load_config(argparse.Namespace(cc=sys.executable))
     shared = "std/types.ouro"
     source = host.ROOT / shared
@@ -1959,6 +1998,13 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
             assert read_source(path) == case_contents[os.fspath(path)]
         assert case_reads == list(case_contents)
     assert shared in before["inputs"]["sources"] and shared in before["native_process"]["sources"]
+    focused = host.snapshot(argparse.Namespace(**{**vars(args), "process_api_only": True}), cfg)
+    full_prefix_end = before["units"].index("tools/native_build_core.ouro") + 1
+    assert focused["units"] == [*before["units"][:full_prefix_end], host.PROCESS_API_ENTRY]
+    assert focused["inputs"]["entry"] == host.PROCESS_API_ENTRY and focused["host_targets"] == ["n1-host"]
+    assert before["inputs"]["entry"] == host.ENTRY and before["host_targets"] == list(host.HOST_MAINS)
+    assert "tests/native_file_fixtures.ouro" not in focused["inputs"]["sources"]
+    assert focused["native_process"] == before["native_process"]
     expected_reads = {os.fspath(host.ROOT / name) for section in before.values() if isinstance(section, dict)
                       for name in section["sources"] if name.endswith(".ouro")}
     parse_bytes = module_cache.cached_import_parser()
@@ -2099,6 +2145,7 @@ def test_frontend_host_snapshot_reuses_imports(tmp: Path) -> None:
 @patch.dict(os.environ, {JOBS_ENV: "6"})
 def test_frontend_host_worker_jobs(tmp: Path) -> None:
     """Resolved worker scheduling must agree with its bound configuration."""
+    from copy import copy
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -2164,15 +2211,16 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
         main.parent.mkdir(parents=True, exist_ok=True)
         main.write_text("void worker_jobs_protocol(void) {}\n", encoding="utf-8")
 
-    def configuration_snapshot(_args, current, **_kwargs):
-        return {"units": [host.ENTRY], "values": current.values,
+    def configuration_snapshot(current_args, current, **_kwargs):
+        entry, targets = host.host_build_scope(current_args.process_api_only)
+        return {"units": [entry], "host_targets": list(targets), "inputs": {"entry": entry}, "values": current.values,
                 "cflags": host.build.profile_cflags(current)}
 
     before = configuration_snapshot(args, cfg)
     (args.out / "inputs-before.json").write_text(json.dumps(before), encoding="utf-8")
 
     def emit(_compiler, _units, _fuel, output, **_kwargs):
-        output.write_text("void worker_jobs_generated(void) {}\n", encoding="utf-8")
+        output.write_text('switch (n) { case 0: return "production_lookup"; }\n', encoding="utf-8")
 
     def materialize(**options):
         manifest = options["out_dir"] / "generated-c-shards.manifest.json"
@@ -2213,14 +2261,74 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
         assert shard_checks.call_count >= len(host.HOST_MAINS)
         compiled.reset_mock()
         emitted.reset_mock()
-        try:
-            host.build_worker(args, replace(cfg, values={**cfg.values, "jobs": 1}))
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("worker configuration differs from bound snapshot")
+        focused = copy(args)
+        focused.process_api_only = True
+        for worker_args, worker_cfg in ((args, replace(cfg, values={**cfg.values, "jobs": 1})), (focused, cfg)):
+            try:
+                host.build_worker(worker_args, worker_cfg)
+            except ValueError as error:
+                assert str(error) == "source, producer, C compiler or build configuration changed during the suite"
+            else:
+                raise AssertionError("worker accepted a snapshot for a different configuration or mode")
         compiled.assert_not_called()
         emitted.assert_not_called()
+
+        focused.out = root / "focused-worker"
+        focused.out.mkdir()
+        (root / host.HOST_MAINS["n1-host"]).write_text('FIND(lo, "production_lookup");\n', encoding="utf-8")
+        (root / host.HOST_MAINS["frontend-codegen-selftest"]).write_text(
+            'FIND(lo, "fixture_only_lookup");\n', encoding="utf-8")
+        host.write_json_atomic(focused.out / "inputs-before.json", configuration_snapshot(focused, cfg))
+        host.build_worker(focused, cfg)
+        emitted.assert_called_once()
+        assert emitted.call_args.args[:3] == (focused.compiler, [host.PROCESS_API_ENTRY], 200000)
+        compiled.assert_called_once()
+        assert compiled.call_args.kwargs["output"] == host.executable(focused.out, "n1-host")
+        assert compiled.call_args.kwargs["sources"][-1][0] == "runtime/n1_host_main.c"
+        receipt = json.loads((focused.out / "build.json").read_bytes())
+        assert receipt["entry"] == host.PROCESS_API_ENTRY and set(receipt["binaries"]) == {"n1-host"}
+        assert receipt["inputs_report_sha256"] == host.sha256_file(focused.out / "inputs-before.json")
+
+
+def test_frontend_process_api_export_owners() -> None:
+    import frontend_regen
+    import scoped_host_export_consumers as consumers
+    from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES
+    from scoped_host_exports_test import source as export_fixture
+
+    entry = consumers.PROCESS_API_ENTRY
+    units = frontend_regen.collect_units_many([entry])[entry]
+    sources = {unit: (ROOT / unit).read_text(encoding="utf-8-sig") for unit in units}
+    ordinals = {unit: index for index, unit in enumerate(units)}
+    required = consumers.FLAT_FRONTEND_REQUIRED | consumers.N1_HOST_REQUIRED
+    aliases_by_owner: dict[str, set[str]] = {}
+    originals = {}
+    for alias, source_name, owners in FLAT_HOST_EXPORT_ROUTES:
+        present = [name for name in owners if name in ordinals]
+        if alias in required:
+            owner, = present
+            aliases_by_owner.setdefault(owner, set()).add(alias)
+        if present:
+            owner, = present
+            original = source_name if owner == entry else f"_ouro_m_{ordinals[owner]}_{source_name}"
+            originals[original] = None
+    assert set().union(*aliases_by_owner.values()) == required
+    raw = export_fixture([(name, index) for index, name in enumerate(originals, 1)])
+    installed = consumers.current_native_scoped_aliases(raw, units, units, entry, sources)
+    installed_names = set(re.findall(r'case\s+\d+:\s*return\s+"([^"]+)"', installed))
+    assert required <= installed_names
+    assert {"frontend_host_file_status_parts", "native_file_read_status_fixture"}.isdisjoint(installed_names)
+    assert consumers.current_native_scoped_original(installed, units, units, entry, sources) == raw
+    for wrapper, text in ((consumers.current_native_scoped_aliases, raw),
+                          (consumers.current_native_scoped_original, installed)):
+        for owner, aliases in aliases_by_owner.items():
+            missing = [unit for unit in units if unit != owner]
+            try:
+                wrapper(text, missing, missing, entry, sources)
+            except RuntimeError as error:
+                assert str(error) == "missing or ambiguous mandatory consumer owner " + min(aliases)
+            else:
+                raise AssertionError("missing process API export owner accepted: " + owner)
 
 
 def test_frontend_native_live_protocol(tmp: Path) -> None:
@@ -6676,6 +6784,7 @@ def main() -> int:
         test_frontend_host_snapshot_reuses_imports(tmp)
         test_frontend_host_worker_jobs(tmp)
         test_frontend_host_protocol(tmp)
+        test_frontend_process_api_export_owners()
         test_frontend_native_live_protocol(tmp)
         test_frontend_raw_fn_protocol(tmp)
         test_frontend_heap_observer_protocol(tmp)
