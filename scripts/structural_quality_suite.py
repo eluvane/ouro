@@ -266,6 +266,58 @@ def main : Nat := choose True;
 """})
         self.assertTrue(report['pass'], report['findings'])
 
+    def test_ouro_ascription_keeps_called_definitions_reachable(self):
+        report = scan({'compiler/ascription.ouro': """private def sum (left right : Nat) : Nat := add left right;
+private def choose (left right : Nat) : Nat := (sum left right : Nat);
+private def count : Nat := 7;
+private def family (index : Nat) : Type := Nat;
+private def unused (value : Nat) : Nat := mul 3 value;
+def main (left right : Nat) (callback : family (count : Nat) -> Nat) : Nat := (choose left right : Nat);
+"""})
+        self.assertTrue(report['complete'], report['issues'])
+        self.assertFalse(report['pass'])
+        self.assertEqual([(f['symbol'], f['severity'], f['classification'])
+                          for f in report['findings'] if f['rule_id'] == 'STRUCT_UNUSED_DEF'],
+                         [('unused', 'error', None)])
+
+    def test_ouro_grouped_parameters_do_not_reference_shadowed_globals(self):
+        report = scan({'compiler/bindings.ouro': """private def header_arg : Nat := 7;
+private def pi_arg : Nat := 8;
+private def lambda_arg : Nat := 9;
+private def helper_arg : Nat := 10;
+private def fix_arg : Nat := 11;
+def main (header_arg header_peer : Nat) : (pi_arg pi_peer : Nat) (pi_last : Nat) -> Nat :=
+    fun leading (lambda_arg lambda_peer : Nat) =>
+      let sum (helper_arg helper_peer : Nat) (extra : Nat) : Nat :=
+        add helper_arg (add helper_peer extra) in
+      (fix run (fix_arg fix_peer : Nat) (offset : Nat) : Nat := sum fix_arg fix_peer offset)
+        (add header_arg leading) (add header_peer lambda_arg) lambda_peer;
+"""})
+        self.assertTrue(report['complete'], report['issues'])
+        self.assertEqual([f['symbol'] for f in report['findings'] if f['rule_id'] == 'STRUCT_UNUSED_DEF'],
+                         ['header_arg', 'pi_arg', 'lambda_arg', 'helper_arg', 'fix_arg'])
+
+    def test_ouro_clone_fingerprints_keep_ascribed_global_targets_rigid(self):
+        report = scan({'tools/ascription.ouro': """def starting_value : Nat := 7;
+def increment (value : Nat) : Nat := add value 3;
+def decrement (value : Nat) : Nat := sub value 4;
+-- @entry first
+def first (enabled : Bool) : Nat :=
+    if enabled then (increment starting_value : Nat) else (add 9 starting_value);
+-- @entry second
+def second (enabled : Bool) : Nat :=
+    if enabled then (decrement starting_value : Nat) else (add 9 starting_value);
+-- @entry third
+def third (left right : Nat) : Nat :=
+    if eqNat left right then (add left right : Nat) else 0;
+-- @entry fourth
+def fourth (first_arg second_arg : Nat) : Nat :=
+    if eqNat first_arg second_arg then (add first_arg second_arg : Nat) else 0;
+"""})
+        self.assertTrue(report['complete'], report['issues'])
+        self.assertEqual([f['members'] for f in report['findings'] if f['rule_id'] == DUP],
+                         [['tools/ascription.ouro#third', 'tools/ascription.ouro#fourth']])
+
     def test_ouro_if_let_keeps_constructor_identity(self):
         report = scan({'tools/bindings.ouro': """inductive Choice : Type :=
     | One : Nat -> Choice | Two : Nat -> Choice;
