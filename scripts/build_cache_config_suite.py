@@ -347,6 +347,25 @@ def test_host_stack_link_flags() -> None:
             assert build_driver.host_link_flags(reproducible) == expected, platform
 
 
+def test_c_build_log_writes_complete_lines() -> None:
+    normal = build_driver.ResolvedConfig({"verbosity": "normal"}, {})
+    quiet = build_driver.ResolvedConfig({"verbosity": "quiet"}, {})
+    verbose = build_driver.ResolvedConfig({"verbosity": "verbose"}, {})
+    with patch.object(sys, "stdout") as stdout, patch.object(sys, "stderr") as stderr:
+        build_driver.log(normal, "CC left.c -> left.o")
+        build_driver.log(normal, "CC right.c -> right.o")
+        build_driver.log(normal, "CC-HIT hidden.c", verbose_only=True)
+        build_driver.log(quiet, "LINK hidden.exe")
+        build_driver.log(verbose, "CC-HIT verbose.c", verbose_only=True)
+        assert [write.args for write in stdout.write.call_args_list] == [
+            ("CC left.c -> left.o\n",),
+            ("CC right.c -> right.o\n",),
+            ("CC-HIT verbose.c\n",),
+        ]
+        stdout.flush.assert_not_called()
+        stderr.write.assert_not_called()
+
+
 def test_c_ccache_disabled_skips_discovery() -> None:
     cc = "fixture-cc"
     with patch.object(build_driver.shutil, "which", return_value=None) as discover:
@@ -6618,6 +6637,7 @@ def main() -> int:
     test_selfhost_bootstrap_evidence.run()
     test_seal_parse()
     test_host_stack_link_flags()
+    test_c_build_log_writes_complete_lines()
     test_c_ccache_disabled_skips_discovery()
     with tempfile.TemporaryDirectory(prefix="ouro-build-suite-") as d:
         tmp = Path(d).resolve()

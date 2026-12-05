@@ -33,6 +33,7 @@ from repo_support import bind_relative_path, decode_source_text, relative_path, 
 
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=False)
+_LOG_LOCK = Lock()
 
 # Local helper module.  Keep source-backed imports so copied repos shard with
 # their own generator-cache policy.
@@ -199,7 +200,10 @@ def log(cfg: ResolvedConfig, msg: str, *, verbose_only: bool = False) -> None:
         return
     if verbose_only and cfg.values["verbosity"] != "verbose":
         return
-    print(msg)
+    stream = sys.stdout
+    if stream is not None:
+        with _LOG_LOCK:
+            stream.write(f"{msg}\n")
 
 
 def run(cmd: Sequence[str], *, cwd: Path = ROOT, env: Optional[Mapping[str, str]] = None) -> None:
