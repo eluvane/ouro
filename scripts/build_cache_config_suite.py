@@ -5042,6 +5042,9 @@ def test_native_emit_phases(tmp: Path) -> None:
                 options["stderr"].write(b"fixture compiler failure\n")
             return subprocess.CompletedProcess(argv, 1 if _mode == "compiler" else 0)
 
+        def observed_process(argv, env, output, errors, _error_log, _started, _phase):
+            return process(argv, cwd=native.ROOT, env=env, stdout=output, stderr=errors, check=False).returncode
+
         def uniquify(text, *, _mode=mode):
             if _mode == "uniquify":
                 raise RuntimeError("fixture uniquify failure")
@@ -5070,6 +5073,7 @@ def test_native_emit_phases(tmp: Path) -> None:
              patch.object(native, "current_native_scoped_aliases", side_effect=alias) as aliases, \
              patch.object(native.frontend, "ouro1_cmd", return_value=["fixture-compiler"]), \
              patch.object(native.subprocess, "run", side_effect=process) as commands, \
+             patch.object(native, "_run_observed_emit", side_effect=observed_process) as observed_commands, \
              patch.object(native.packer, "uniquify", side_effect=uniquify) as pack, \
              patch.object(native, "hook_compile_checked_units", side_effect=hook) as hooks, \
              patch.object(native.os, "replace", wraps=native.os.replace) as publish, \
@@ -5093,7 +5097,8 @@ def test_native_emit_phases(tmp: Path) -> None:
                     assert mode == "hooks" and str(error) == "fixture hook failure"
             else:
                 assert mode in ("success", "quiet"), "failed emission stage was accepted"
-            commands.assert_called_once()
+            assert commands.call_count == int(mode == "quiet")
+            assert observed_commands.call_count == int(mode != "quiet")
             assert pack.call_count == (0 if mode in ("compiler", "encoding") else 1)
             if mode in ("compiler", "encoding", "uniquify"):
                 assert source_reads == [], source_reads
@@ -5109,6 +5114,92 @@ def test_native_emit_phases(tmp: Path) -> None:
         assert not list(work.glob("emit.*.c")), "failed or published emission retained a temporary backend"
         expected_opens = ["wb", "r", "wb"]
         assert temporary_opens == expected_opens[:{"compiler": 1, "encoding": 2, "uniquify": 2, "aliases": 2}.get(mode, 3)]
+
+
+def test_native_emit_compiler_observations(tmp: Path) -> None:
+    import native_tool_build as native
+
+    backend = b"/* exact bytes \xc3\xa9 */\r\n/* no final newline */"
+    first = ("compiler-compiled-ok", b" ok\r\n")
+    second = ("compiler-walking-cores", b"ouro1: compiled ok\nouro1: walking cores\r")
+    final = ("compiler-emit-cores", b"ouro1: emit cores=13 names=7")
+    opening = b"\xff" + b"x" * (16 * 1024 - len(b"\xff\r\nouro1: compiled")) + b"\r\nouro1: compiled"
+    legacy = b"older compiler\r\nstderr ending in \xff"
+    child = r"""
+import ast
+from pathlib import Path
+import sys
+import time
+
+opening, phases, backend, returncode = ast.literal_eval(sys.argv[1])
+sys.stderr.buffer.write(opening)
+sys.stderr.buffer.flush()
+for label, fragment in phases:
+    sys.stderr.buffer.write(fragment)
+    sys.stderr.buffer.flush()
+    if label is not None:
+        deadline = time.monotonic() + 5
+        while not Path(label).is_file():
+            if time.monotonic() >= deadline:
+                Path("fixture-marker-timeout").touch()
+                sys.exit(97)
+            time.sleep(0.01)
+sys.stdout.buffer.write(backend)
+sys.exit(returncode)
+"""
+    plans = (
+        ("observed", opening, [first, second, (None, final[1])], (first[0], second[0], final[0]), 0),
+        ("legacy", legacy, [], (), 0),
+        ("rejected", opening, [first, (None, b"failed \xff")], (first[0],), 19),
+        ("interrupted", opening, [first], (first[0],), 0),
+    )
+    for mode, prefix, phases, milestones, returncode in plans:
+        work = tmp / ("native-emit-observer-" + mode)
+        work.mkdir()
+        generated = work / "backend.c"
+        script = [sys.executable, "-B", "-c", child, repr((prefix, phases, backend, returncode))]
+        events = []
+
+        def phase(name, elapsed, *, selected=mode, directory=work, seen=events):
+            seen.append((name, elapsed))
+            if name in (first[0], second[0]):
+                if selected == "interrupted":
+                    raise subprocess.TimeoutExpired("fixture compiler", 0.1)
+                (directory / name).touch()
+
+        def check_backend(temporary, _units, *, source_text):
+            assert temporary.read_bytes() == backend
+            assert source_text.encode() == backend.replace(b"\r\n", b"\n")
+
+        with (patch.object(native, "ROOT", work),
+              patch.object(native.frontend, "ouro1_cmd", return_value=script),
+              patch.object(native.packer, "uniquify", side_effect=lambda text: text),
+              patch.object(native, "hook_emission_scopes", side_effect=lambda text, *_args, **_kwargs: text),
+              patch.object(native, "hook_compile_checked_units", side_effect=check_backend)):
+            try:
+                native.emit(work / "compiler", ["entry.ouro"], 321, generated, phase_callback=phase)
+            except subprocess.TimeoutExpired:
+                assert mode == "interrupted"
+            except RuntimeError as error:
+                assert mode == "rejected" and "emit failed rc=19" in str(error), error
+            else:
+                assert mode in ("observed", "legacy")
+        status = [name for name, elapsed in events if elapsed is None]
+        assert status == (["compiler", "uniquify", "hooks", "publish"] if returncode == 0 and mode != "interrupted"
+                          else ["compiler"])
+        completed = [(name, elapsed) for name, elapsed in events if elapsed is not None]
+        expected = (*milestones, "compiler", "uniquify", "hooks", "publish") if len(status) > 1 else milestones
+        assert tuple(name for name, _ in completed) == expected
+        observed_times = [elapsed for name, elapsed in completed if name in (*milestones, "compiler")]
+        assert observed_times == sorted(observed_times) and all(elapsed >= 0 for elapsed in observed_times)
+        error_log, = work.glob("emit.*.err")
+        assert error_log.read_bytes() == prefix + b"".join(fragment for _, fragment in phases)
+        assert not list(work.glob("emit.*.c"))
+        if len(status) > 1:
+            assert generated.read_bytes() == backend
+        else:
+            assert not generated.exists()
+        assert not (work / "fixture-marker-timeout").exists()
 
 
 def test_windows_quality_manifest_protocol(tmp: Path) -> None:
@@ -6420,6 +6511,7 @@ def main() -> int:
         test_destructive_path_policy(tmp)
         test_native_tool_hooks(tmp)
         test_native_emit_phases(tmp)
+        test_native_emit_compiler_observations(tmp)
         test_windows_quality_manifest_protocol(tmp)
         test_frontend_host_snapshot_reuses_imports(tmp)
         test_frontend_host_worker_jobs(tmp)

@@ -35,6 +35,7 @@ from selfhost_module_cache import cached_import_parser, quoted_import_targets
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.native-tool-build.v1"
@@ -726,6 +727,59 @@ def complete_binary(binary: Path, metadata: Path, key: str, *, inputs: dict | No
         return False
 
 
+EMIT_MARKERS = (
+    (re.compile(rb"ouro1: compiled ok"), "compiler-compiled-ok"),
+    (re.compile(rb"ouro1: walking cores"), "compiler-walking-cores"),
+    (re.compile(rb"ouro1: emit cores=[0-9]+ names=[0-9]+"), "compiler-emit-cores"),
+)
+EMIT_MARKER_LINE_LIMIT = 64
+
+
+def _run_observed_emit(argv: list[str], env: dict[str, str], output: BinaryIO, errors: BinaryIO, error_log: Path,
+                       started: float, phase_callback: Callable[[str, float | None], None]) -> int:
+    """Report cumulative marker times while the compiler writes both streams to files."""
+    remaining = EMIT_MARKERS
+    pending = b""
+
+    def observe(data: bytes) -> None:
+        nonlocal remaining, pending
+        observed = time.perf_counter() - started
+        *lines, pending = (pending + data).replace(b"\r", b"\n").split(b"\n")
+        # Keep one extra byte so a long line cannot become a marker.
+        pending = pending[:EMIT_MARKER_LINE_LIMIT + 1]
+        for line in lines:
+            if len(line) > EMIT_MARKER_LINE_LIMIT:
+                continue
+            for index, (marker, name) in enumerate(remaining):
+                if marker.fullmatch(line):
+                    phase_callback(name, observed)
+                    remaining = remaining[index + 1:]
+                    break
+            if not remaining:
+                break
+
+    with (error_log.open("rb", buffering=0) as trace,
+          subprocess.Popen(argv, cwd=ROOT, env=env, stdout=output, stderr=errors) as process):
+        try:
+            while remaining:
+                exited = process.poll() is not None
+                if chunk := trace.read(16 * 1024):
+                    observe(chunk)
+                elif exited:
+                    observe(b"\n")
+                    break
+                else:
+                    try:
+                        process.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+            return process.wait()
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            raise
+
+
 def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
          phase_callback: Callable[[str, float | None], None] | None = None,
          parse_bytes: frontend.ImportBytesParser | None = None,
@@ -751,9 +805,12 @@ def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
             env = dict(os.environ, **emission_environment())
             started = start_phase("compiler")
             with temporary.open("wb") as output, error_log.open("wb") as errors:
-                result = subprocess.run(argv, cwd=ROOT, env=env, stdout=output, stderr=errors, check=False)
-            if result.returncode != 0 or temporary.stat().st_size == 0:
-                raise RuntimeError(f"emit failed rc={result.returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
+                if phase_callback is None:
+                    returncode = subprocess.run(argv, cwd=ROOT, env=env, stdout=output, stderr=errors, check=False).returncode
+                else:
+                    returncode = _run_observed_emit(argv, env, output, errors, error_log, started, phase_callback)
+            if returncode != 0 or temporary.stat().st_size == 0:
+                raise RuntimeError(f"emit failed rc={returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
             finish_phase("compiler", started)
         started = start_phase("uniquify")
         text = temporary.read_text(encoding="utf-8") if _bootstrap_c is None else decode_source_text(_bootstrap_c)

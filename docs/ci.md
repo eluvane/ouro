@@ -965,6 +965,11 @@ shard manifest and shard contents for all six host images, using one worker,
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be
 assigned to the last unfinished phase without inferring it from compiler trace.
+During compiler emission, `compiler-compiled-ok` marks source acceptance,
+`compiler-walking-cores` marks the start of the core walk after checked body
+preparation, and `compiler-emit-cores` precedes C output. Each elapsed time
+runs from compiler start until the supervisor observes that diagnostic in
+stderr. Diagnostics observed together can have the same timestamp.
 The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option records
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
 lowering, MIR, GC, codegen, and publication boundaries. The bounded-process API
