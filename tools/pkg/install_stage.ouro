@@ -1,0 +1,139 @@
+import "../../std/workspace.ouro";
+import "../../std/pathx.ouro" as PkgPath exposing (path_basename);
+import "publication.ouro" as Publication exposing
+  (PkgPublication, PkgPublished, PkgPublishFailed, PkgPublishRecovery, pkg_packages_dir, pkg_stage_prefix);
+import "model.ouro" as Model exposing (pkg_lock_name);
+
+private def pkg_stage_result (result : Publication.PkgPublication) : IO Publication.PkgPublication :=
+    io_pure Publication.PkgPublication result;
+
+private def pkg_stage_failed (error : FsError) : IO Publication.PkgPublication :=
+    pkg_stage_result (Publication.PkgPublishFailed (fs_error_message error));
+
+private def pkg_stage_is_absent (kind : FsPathKind) : Bool :=
+    match kind with
+    | FsPathUnavailable => True
+    | FsRegularFile => False
+    | FsDirectory => False
+    | FsUnsafeEntry => False
+    end;
+
+private def pkg_stage_is_directory (kind : FsPathKind) : Bool :=
+    match kind with
+    | FsPathUnavailable => False
+    | FsRegularFile => False
+    | FsDirectory => True
+    | FsUnsafeEntry => False
+    end;
+
+private def pkg_stage_is_file (kind : FsPathKind) : Bool :=
+    match kind with
+    | FsPathUnavailable => False
+    | FsRegularFile => True
+    | FsDirectory => False
+    | FsUnsafeEntry => False
+    end;
+
+private def pkg_stage_new_dir (path : String) : IO (Either FsError Unit) :=
+    match! fs_kind_checked path with
+    | Left error => fs_err Unit error
+    | Right prior => if pkg_stage_is_absent prior then
+        match! fs_mkdir_p_checked path with
+        | Left error => fs_err Unit error
+        | Right _ => match! fs_kind_checked path with
+            | Left error => fs_err Unit error
+            | Right created => if pkg_stage_is_directory created then fs_ok Unit MkUnit
+                else fs_err Unit (FsExpectedDirectory path)
+            end
+        end
+      else fs_err Unit (FsOperationFailed "install stage already exists" path)
+    end;
+
+private def pkg_stage_remove_dir (stage : String) : IO (Either FsError Unit) :=
+    match! fs_kind_checked stage with
+    | Left error => fs_err Unit error
+    | Right kind => if pkg_stage_is_directory kind then fsx_remove_tree_checked stage
+        else fs_err Unit (FsExpectedDirectory stage)
+    end;
+
+private def pkg_stage_remove_anchor (anchor : String) : IO (Either FsError Unit) :=
+    match! fs_kind_checked anchor with
+    | Left error => fs_err Unit error
+    | Right kind => if pkg_stage_is_file kind then
+        match! fs_read_checked anchor with
+        | Left error => fs_err Unit error
+        | Right body => if str_null body then fsx_remove_if_exists anchor
+            else fs_err Unit (FsOperationFailed "install stage anchor changed" anchor)
+        end
+      else fs_err Unit (FsExpectedFile anchor)
+    end;
+
+private def pkg_stage_after_cleanup (result : Publication.PkgPublication) (cleanup : IO (Either FsError Unit))
+    : IO Publication.PkgPublication :=
+    match! cleanup with
+    | Right _ => pkg_stage_result result
+    | Left error =>
+        let failure : String := str_concat "install cleanup failed: " (fs_error_message error) in
+        pkg_stage_result
+          (match result with
+          | Publication.PkgPublished => Publication.PkgPublishRecovery (str_concat "package lock committed\n" failure)
+          | Publication.PkgPublishFailed message => Publication.PkgPublishFailed (str_cat3 message "\n" failure)
+          | Publication.PkgPublishRecovery message => Publication.PkgPublishRecovery (str_cat3 message "\n" failure)
+          end)
+    end;
+
+private def pkg_stage_populate (action : String -> IO Publication.PkgPublication) (stage : String)
+    : IO Publication.PkgPublication :=
+    match! pkg_stage_new_dir (Publication.pkg_packages_dir stage) with
+    | Left error => pkg_stage_failed error
+    | Right _ => action stage
+    end;
+
+private def pkg_stage_run (action : String -> IO Publication.PkgPublication) (stage : String)
+    : IO Publication.PkgPublication :=
+    match! pkg_stage_new_dir stage with
+    | Left error => pkg_stage_failed error
+    | Right _ => match! pkg_stage_populate action stage with
+        | Publication.PkgPublished => pkg_stage_after_cleanup Publication.PkgPublished (pkg_stage_remove_dir stage)
+        | Publication.PkgPublishFailed message =>
+            pkg_stage_after_cleanup (Publication.PkgPublishFailed message) (pkg_stage_remove_dir stage)
+        -- The publication may no longer own the original stage path.
+        | Publication.PkgPublishRecovery message => pkg_stage_result (Publication.PkgPublishRecovery message)
+        end
+    end;
+
+private def pkg_stage_reserved (action : String -> IO Publication.PkgPublication) (project : String)
+    (anchor : String) : IO Publication.PkgPublication :=
+    let name : String := PkgPath.path_basename anchor in
+    let expected : String := if str_ends project "/" then str_concat project name else fs_child project name in
+    do let! resolved := prim_fs_realpath anchor;
+       if str_eq resolved expected then
+         let stage : String := str_concat Publication.pkg_stage_prefix name in
+         do let! result := pkg_stage_run action stage;
+            pkg_stage_after_cleanup result (pkg_stage_remove_anchor (fs_child "." name))
+       else pkg_stage_failed (FsOperationFailed "install stage anchor escaped project" anchor);
+
+def pkg_with_install_stage (action : String -> IO Publication.PkgPublication) : IO Publication.PkgPublication :=
+    do let! project := prim_fs_realpath ".";
+       if str_null project then pkg_stage_failed (FsOperationFailed "resolve install project" ".")
+       else
+         -- Keep the exclusive file reservation while using its separate directory.
+         do let! anchor := prim_fs_temp_file_in ".";
+            if str_null anchor then pkg_stage_failed (FsOperationFailed "reserve install stage" ".")
+            else pkg_stage_reserved action project anchor;
+
+def pkg_stage_write_lock (stage : String) (expected : String) : IO (Either FsError Unit) :=
+    let path : String := fs_child stage Model.pkg_lock_name in
+    match! fs_kind_checked path with
+    | Left error => fs_err Unit error
+    | Right kind => if pkg_stage_is_absent kind then
+        match! fs_write_checked path expected with
+        | Left error => fs_err Unit error
+        | Right _ => match! fs_read_checked path with
+            | Left error => fs_err Unit error
+            | Right observed => if str_eq expected observed then fs_ok Unit MkUnit
+                else fs_err Unit (FsOperationFailed "verify staged lock bytes" path)
+            end
+        end
+      else fs_err Unit (FsOperationFailed "staged package lock already exists" path)
+    end;

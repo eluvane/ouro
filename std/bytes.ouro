@@ -1,6 +1,7 @@
 -- Encode bytes as hexadecimal or Base64. The hexadecimal decoder returns
 -- `Nothing` for invalid input. The Base64 helpers also look up individual
 -- alphabet symbols.
+-- `CheckedBytes` holds validated bytes in an immutable list with its length.
 
 import "parse.ouro";
 
@@ -110,3 +111,171 @@ def xor_bytes : List Nat -> List Nat -> List Nat :=
     zip_with Nat Nat Nat xor_byte;
 
 def bytes_eq : List Nat -> List Nat -> Bool := eq_nat_list;
+
+inductive BytesError : Type :=
+  | BytesInvalidByte : Nat -> BytesError
+  | BytesInputLimit : Nat -> BytesError
+  | BytesInvalidHexDigit : Nat -> BytesError
+  | BytesOddHexLength : Nat -> BytesError
+  | BytesOutOfBounds : Nat -> BytesError
+  | BytesWordOverflow : Nat -> BytesError;
+
+private inductive CheckedBytesStorage : Type :=
+  | CheckedBytesList : Nat -> List Nat -> CheckedBytesStorage;
+
+def CheckedBytes : Type := CheckedBytesStorage;
+
+def bytes_from_list_checked (max_bytes : Nat) (input : List Nat) : Either BytesError CheckedBytes :=
+    (fix scan (pending : List Nat) (offset : Nat) (remaining : Nat) : Either BytesError CheckedBytes :=
+      match pending with
+      | Nil => Right BytesError CheckedBytes (CheckedBytesList offset input)
+      | Cons byte rest => match remaining with
+        | Z => Left BytesError CheckedBytes (BytesInputLimit offset)
+        | S budget =>
+            if ltb_nat byte n256 then scan rest (S offset) budget
+            else Left BytesError CheckedBytes (BytesInvalidByte offset)
+        end
+      end) input Z max_bytes;
+
+def bytes_to_list (input : CheckedBytes) : List Nat :=
+    match input with | CheckedBytesList _ values => values end;
+
+def bytes_length (input : CheckedBytes) : Nat :=
+    match input with | CheckedBytesList extent _ => extent end;
+
+inductive BytesLengthError : Type :=
+  | BytesLengthMismatch : Nat -> Nat -> BytesLengthError
+  | BytesLengthInputError : BytesError -> BytesLengthError;
+
+private inductive IndexedBytesStorage (size : Nat) : Type :=
+  | IndexedBytesValue : CheckedBytes -> IndexedBytesStorage size;
+
+-- The checked value retains the runtime length after index erasure.
+def Bytes (size : Nat) : Type := IndexedBytesStorage size;
+
+def bytes_with_length (size : Nat) (input : CheckedBytes) : Either BytesLengthError (Bytes size) :=
+    let actual : Nat := bytes_length input in
+    if eq_nat actual size then Right BytesLengthError (Bytes size) (IndexedBytesValue size input)
+    else Left BytesLengthError (Bytes size) (BytesLengthMismatch size actual);
+
+-- Stop at the first byte beyond the expected length.
+def bytes_from_list_exact (size : Nat) (input : List Nat) : Either BytesLengthError (Bytes size) :=
+    match bytes_from_list_checked size input with
+    | Left error => Left BytesLengthError (Bytes size) (BytesLengthInputError error)
+    | Right checked => bytes_with_length size checked
+    end;
+
+def bytes_to_checked (size : Nat) (input : Bytes size) : CheckedBytes :=
+    match input with | IndexedBytesValue checked => checked end;
+
+private def bytes_range_valid (extent : Nat) (offset : Nat) (count : Nat) : Bool :=
+    -- Check the start before subtracting because Nat subtraction saturates.
+    if leb_nat offset extent then leb_nat count (sub extent offset) else False;
+
+def bytes_slice_checked (input : CheckedBytes) (offset : Nat) (count : Nat) : Either BytesError CheckedBytes :=
+    if bytes_range_valid (bytes_length input) offset count then
+      Right BytesError CheckedBytes (CheckedBytesList count (take Nat count (drop Nat offset (bytes_to_list input))))
+    else Left BytesError CheckedBytes (BytesOutOfBounds offset);
+
+-- The limit and error offsets count encoded input bytes. An odd-length error
+-- points to the final unmatched digit.
+def hex_decode_checked (max_input_bytes : Nat) (input : String) : Either BytesError CheckedBytes :=
+    let size : Nat := prim_string_length input in
+    if ltb_nat max_input_bytes size then Left BytesError CheckedBytes (BytesInputLimit max_input_bytes)
+    else
+      (fix decode (remaining : Nat) (offset : Nat) (count : Nat) (reversed : List Nat)
+          : Either BytesError CheckedBytes :=
+        match remaining with
+        | Z => Right BytesError CheckedBytes (CheckedBytesList count (reverse_lin Nat reversed))
+        | S rest => match hex_nibble (prim_string_byte_at input offset) with
+          | Nothing => Left BytesError CheckedBytes (BytesInvalidHexDigit offset)
+          | Just hi => match rest with
+            | Z => Left BytesError CheckedBytes (BytesOddHexLength offset)
+            | S more => match hex_nibble (prim_string_byte_at input (S offset)) with
+              | Nothing => Left BytesError CheckedBytes (BytesInvalidHexDigit (S offset))
+              | Just lo => decode more (S (S offset)) (S count) (Cons Nat (add (mul hi 16) lo) reversed)
+              end
+            end
+          end
+        end) size Z Z [];
+
+def hex_encode_checked (input : CheckedBytes) : String :=
+    str_of_codes (hex_encode (bytes_to_list input));
+
+private def bytes_read_word (width : Nat) (little_endian : Bool) (input : CheckedBytes) (offset : Nat)
+    : Either BytesError Nat :=
+    match bytes_slice_checked input offset width with
+    | Left error => Left BytesError Nat error
+    | Right slice =>
+        let values : List Nat := bytes_to_list slice in
+        let ordered : List Nat := if little_endian then reverse_lin Nat values else values in
+        Right BytesError Nat (foldl Nat Nat (fun (word : Nat) (byte : Nat) => add (mul n256 word) byte) Z ordered)
+    end;
+
+def bytes_read_u8 (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 1 False input offset;
+
+def bytes_read_u16_le (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 2 True input offset;
+
+def bytes_read_u16_be (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 2 False input offset;
+
+def bytes_read_u32_le (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 4 True input offset;
+
+def bytes_read_u32_be (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 4 False input offset;
+
+def bytes_read_u64_le (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 8 True input offset;
+
+def bytes_read_u64_be (input : CheckedBytes) (offset : Nat) : Either BytesError Nat :=
+    bytes_read_word 8 False input offset;
+
+private def bytes_write_word (width : Nat) (little_endian : Bool) (input : CheckedBytes) (offset : Nat)
+    (value : Nat) : Either BytesError CheckedBytes :=
+    let extent : Nat := bytes_length input in
+    if bytes_range_valid extent offset width then
+      let encoding : Maybe (List Nat) :=
+        (fix encode (remaining : Nat) (word : Nat) (digits : List Nat) : Maybe (List Nat) :=
+          match remaining with
+          | Z => match word with
+            | Z => Just (List Nat) digits
+            | S _ => Nothing (List Nat)
+            end
+          | S rest => match divmod_nat word n256 with
+            | MkPair quotient byte => encode rest quotient (Cons Nat byte digits)
+            end
+          end) width value [] in
+      match encoding with
+      | Nothing => Left BytesError CheckedBytes (BytesWordOverflow offset)
+      | Just big_endian =>
+          let payload : List Nat := if little_endian then reverse_lin Nat big_endian else big_endian in
+          let values : List Nat := bytes_to_list input in
+          let prefix : List Nat := take Nat offset values in
+          let suffix : List Nat := drop Nat (add offset width) values in
+          Right BytesError CheckedBytes (CheckedBytesList extent (append Nat prefix (append Nat payload suffix)))
+      end
+    else Left BytesError CheckedBytes (BytesOutOfBounds offset);
+
+def bytes_write_u8 (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 1 False input offset value;
+
+def bytes_write_u16_le (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 2 True input offset value;
+
+def bytes_write_u16_be (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 2 False input offset value;
+
+def bytes_write_u32_le (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 4 True input offset value;
+
+def bytes_write_u32_be (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 4 False input offset value;
+
+def bytes_write_u64_le (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 8 True input offset value;
+
+def bytes_write_u64_be (input : CheckedBytes) (offset : Nat) (value : Nat) : Either BytesError CheckedBytes :=
+    bytes_write_word 8 False input offset value;

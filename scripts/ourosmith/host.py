@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from local_scheduler import (
     JOBS_ENV, MEMORY_ENV, Allocation, Task, available_memory_mib, bounded_jobs, configured_jobs, positive_integer,
@@ -15,6 +16,9 @@ from local_scheduler import (
 from ourosmith import ROOT
 from ourosmith.limits import clean_env, run_limited
 from repo_support import write_json_atomic
+
+if TYPE_CHECKING:
+    from ouro_build import ResolvedConfig
 
 TOOLS = ("collect", "fmt", "fix", "lint", "doc", "lsp", "test")
 BUILD_MEMORY_MB = 3072
@@ -27,7 +31,7 @@ def build_memory_mib() -> int:
     return min(BUILD_MEMORY_MB, positive_integer(ceiling, MEMORY_ENV))
 
 
-def build_config():
+def build_config() -> ResolvedConfig:
     from types import SimpleNamespace
     import ouro_build
 
@@ -62,10 +66,11 @@ def job_count() -> int:
     return min(configured_jobs(), max(1, available))
 
 
-def environment(*, jobs: int | None = None, build: bool = False, shell_path: Path | None = None) -> dict[str, str]:
+def environment(*, jobs: int | None = None, build: bool = False, shell_path: Path | None = None,
+                config: ResolvedConfig | None = None) -> dict[str, str]:
     jobs = job_count() if jobs is None else bounded_jobs(jobs)
     env = clean_env()
-    cfg = build_config()
+    cfg = build_config() if config is None else config
     env.update({"OURO_ROOT": ROOT.as_posix(), "OURO_JOBS": str(jobs),
                 "OURO_FRONTEND_JOBS": str(jobs), "OURO_REPRODUCIBLE": "1",
                 "OURO_TEST_CHECK": (ROOT / "scripts/ouro1.sh").as_posix(),

@@ -9,13 +9,14 @@ import time
 from functools import partial
 from pathlib import Path
 
-from local_scheduler import Task, available_memory_mib, run_tasks
-from ourosmith import ROOT
+from local_scheduler import Allocation, Task, available_memory_mib, run_tasks
+from ourosmith import ROOT, host
 from ourosmith.host import binary, environment, job_count
 from ourosmith.limits import RunResult, run_limited
 from ourosmith.report import Finding, Report, finding_size
 from ourosmith.surface import gen
 from ourosmith.surface.mutate import Mutation, mutations
+from ourosmith.surface.recipe_pool import LARGE_RECIPES, measure_recipe_pool, overlap_enabled
 
 
 def checked_program_snapshot(path: Path) -> str:
@@ -41,9 +42,17 @@ def _checked_emit_accepted(stderr: str) -> bool:
     return stderr.split("\n")[:-1].count("CHECK_OK") == 1
 
 
+class _SurfaceHost:
+    def __init__(self):
+        self.config = host.build_config()
+        self.env = environment(config=self.config)
+        self.cc = shutil.which("gcc") or shutil.which("cc")
+
+
 class SurfaceRunner:
     def __init__(self, report: Report, work: Path, seeds: list[int], *, depth=4, timeout=20, memory_mb=1024, shrink_budget=40,
-                 overrides=None, native_work=None, bound_tools_only=False, allocation=None, import_parser=None):
+                 overrides=None, native_work=None, bound_tools_only=False, allocation=None, import_parser=None,
+                 host_setup: _SurfaceHost | None = None):
         self.report, self.work, self.seeds = report, work.resolve(), seeds
         self.depth, self.timeout, self.memory_mb = depth, timeout, memory_mb
         self.allocation = allocation
@@ -53,9 +62,10 @@ class SurfaceRunner:
             raise ValueError(f"surface command needs {memory_mb} MiB, budget is {self.memory_budget_mib} MiB")
         self.shrink_budget = shrink_budget
         self.summary = report.layer("surface")
-        self.coverage = {"features": {}, "negative_kinds": {}, "properties": {}}
+        self.coverage = {"features": {}, "negative_kinds": {}, "properties": {}, "seed_cases": {}}
         self.summary.coverage = self.coverage
-        self.env = dict(environment())
+        self._host = _SurfaceHost() if host_setup is None else host_setup
+        self.env = self._host.env.copy()
         if allocation is not None:
             self.env.update(allocation.environment())
         self.overrides = overrides or {}
@@ -72,7 +82,7 @@ class SurfaceRunner:
             self.env["OURO_HOSTED_FMT"] = self.overrides["ouro-fmt"].as_posix()
         self.runtime_printer = self.overrides.get("runtime-printer", ROOT / "runtime/ouro_eval_main.c")
         self.module_cache = self.overrides.get("module-cache", ROOT / "scripts/selfhost_module_cache.py")
-        self.cc = shutil.which("gcc") or shutil.which("cc")
+        self.cc = self._host.cc
         self.sequence = 0
         self.seed = 0
         self.case_id = ""
@@ -83,7 +93,7 @@ class SurfaceRunner:
             return self.overrides[name]
         if self.bound_tools_only:
             raise StepFailure("surface-tool", "prepared tool", name, "oracle-unavailable")
-        return binary(name)
+        return binary(name, directory=self._host.config.path("c_build_dir"))
 
     def count(self, group, name):
         counts = self.coverage[group]
@@ -125,7 +135,8 @@ class SurfaceRunner:
             probe_report = Report(profile=self.report.profile, generator_hash=self.report.generator_hash, seeds=[self.seed], command="shrink")
             probe = SurfaceRunner(probe_report, self.work / "shrink", [self.seed], depth=self.depth,
                                   timeout=self.timeout, memory_mb=self.memory_mb, shrink_budget=0, overrides=self.overrides,
-                                  native_work=self.native_work, bound_tools_only=self.bound_tools_only, allocation=self.allocation)
+                                  native_work=self.native_work, bound_tools_only=self.bound_tools_only,
+                                  allocation=self.allocation, host_setup=self._host)
             probe.seed, probe.case_id = self.seed, self.case_id
 
             def still_fails(candidate):
@@ -190,9 +201,7 @@ class SurfaceRunner:
         return self.command(args, path.parent, "emit-c", env=emit_env, timeout=timeout)
 
     def native(self, path: Path, *, units=(), io=False, arguments=(), env=None, stdin=None, compile_timeout=None,
-               check_source=False):
-        from ourosmith.host import build_config
-
+               check_source=False, optimize_generated=True):
         units = tuple(units)
         if self.cc is None:
             if check_source:
@@ -253,13 +262,16 @@ class SurfaceRunner:
         emitted.write_text(generated, encoding="utf-8")
         exe = path.with_suffix(".exe")
         main = ROOT / "runtime/ouro_prog_main.c" if io else self.runtime_printer
-        cache = [] if build_config().get_bool("cache_enabled") else ["--no-cache"]
+        options = [] if self._host.config.get_bool("cache_enabled") else ["--no-cache"]
+        if not optimize_generated:
+            options.append("--no-optimize-generated")
         # The SHA-256 vectors must finish within the same runtime deadline as other recipes.
-        optimization = ["--opt-level", "O2"] if crypto else []
+        if crypto:
+            options.extend(("--opt-level", "O2"))
         result = self.command([sys.executable, ROOT / "scripts/ourosmith/surface/native_compile.py", emitted,
                                "--cc", self.cc, "--main", main, "--output", exe,
                                "--object-dir", self.native_work, "--report", path.with_suffix(".native-build.json"),
-                               *cache, *optimization], path.parent, "native-compile", timeout=compile_timeout)
+                               *options], path.parent, "native-compile", timeout=compile_timeout)
         self.require(result.ok, "native-compile", "exit 0", self.output(result))
         return self.command([exe, *arguments], path.parent, "native-run", env=env, stdin=stdin)
 
@@ -356,6 +368,8 @@ class SurfaceRunner:
             self.record(failure)
 
     def run_seed(self, index, seed):
+        from ourosmith.surface.inventory import seed_mutations
+
         self.seed, self.case_id = seed, f"surface-{seed}"
         expr = gen.generate(seed, self.depth)
         self.input = {"ast": expr.json(), "source": gen.program(expr), "expected": gen.evaluate(expr)}
@@ -364,12 +378,15 @@ class SurfaceRunner:
             self.positive(expr)
         except StepFailure as failure:
             self.record(failure, expr)
-        if index < 2 or (self.report.profile == "nightly" and index % 20 == 0):
-            for mutation in mutations(seed):
-                try:
-                    self.negative(mutation)
-                except StepFailure as failure:
-                    self.record(failure)
+        else:
+            self.count("seed_cases", f"{index}/surface-{seed}")
+        for mutation in seed_mutations(self.report.profile, index, seed):
+            try:
+                self.negative(mutation)
+            except StepFailure as failure:
+                self.record(failure)
+            else:
+                self.count("seed_cases", f"{index}/surface-{seed}-{mutation.name}")
 
     def seed_report(self, item, allocation=None):
         index, seed = item
@@ -378,7 +395,7 @@ class SurfaceRunner:
         worker = SurfaceRunner(report, self.work / "seeds" / f"{index}-{seed}", [seed], depth=self.depth,
                                timeout=self.timeout, memory_mb=self.memory_mb, shrink_budget=self.shrink_budget,
                                overrides=self.overrides, native_work=self.native_work, bound_tools_only=self.bound_tools_only,
-                               allocation=allocation)
+                               allocation=allocation, host_setup=self._host)
         worker.run_seed(index, seed)
         return report
 
@@ -391,7 +408,7 @@ class SurfaceRunner:
         worker = SurfaceRunner(report, self.work / "recipes" / str(index), [self.seed], depth=self.depth,
                                timeout=self.timeout, memory_mb=self.memory_mb, shrink_budget=self.shrink_budget,
                                overrides=self.overrides, native_work=self.native_work, bound_tools_only=self.bound_tools_only,
-                               allocation=allocation, import_parser=import_parser)
+                               allocation=allocation, import_parser=import_parser, host_setup=self._host)
         worker.seed = self.seed
         started = time.perf_counter()
         run_tools(worker, only=name)
@@ -418,28 +435,44 @@ class SurfaceRunner:
             self.report.sections[name] = value
         self.report.timing.update(report.timing)
 
-    def _parallel_reports(self, phase, items, run):
-        tasks = [Task(str(index), max_jobs=1, memory_mib=self.memory_mb) for index in range(len(items))]
-        results, stats = run_tasks(
-            tasks, jobs=job_count(), memory_mib=self.memory_budget_mib,
-            run=lambda task, allocation: run(items[int(task.name)], allocation))
+    def worker_jobs(self):
+        jobs = job_count()
+        return min(jobs, self.allocation.jobs) if self.allocation else jobs
+
+    def _parallel_reports(self, phase, items, run, *, large_recipes=()):
+        tasks = []
+        for index, (_, value) in enumerate(items):
+            large = value in large_recipes
+            tasks.append(Task(str(index), max_jobs=1, memory_mib=self.memory_mb,
+                              base_memory_mib=self.memory_mb if large else 0,
+                              resource_group="large-compile" if large else None))
+
+        def execute(task, allocation):
+            # The extra reservation covers compiler descendants. Child limits stay at one command budget.
+            return run(items[int(task.name)], Allocation(allocation.jobs, self.memory_mb))
+
+        results, stats = run_tasks(tasks, jobs=self.worker_jobs(), memory_mib=self.memory_budget_mib, run=execute)
         self.report.timing.update({f"surface.{phase}.scheduler.{name}": value
                                    for name, value in stats.items() if value is not None})
-        return [results[task.name] for task in tasks]
+        return {item: results[task.name] for item, task in zip(items, tasks, strict=True)}
 
     def run_recipes(self):
         from ourosmith.surface.tools import PROPERTIES
         from selfhost_module_cache import cached_import_parser
 
-        # These recipes share build outputs or exercise the full job budget.
-        serial = {"user_test_runner", "compiler_parity", "selftest_missing_golden", "analyzer_lines", "parser_contract",
-                  "import_modules", "module_cache"}
+        serial = {"user_test_runner", "compiler_parity", "selftest_missing_golden", "import_modules", "module_cache"}
         items = [(index, test.__name__) for index, test in enumerate(PROPERTIES)]
+        overlap = overlap_enabled(self.worker_jobs(), self.memory_budget_mib, self.memory_mb)
+        if not overlap:
+            serial.update(LARGE_RECIPES)
         independent = [item for item in items if item[1] not in serial]
+        independent.sort(key=lambda item: item[1] not in LARGE_RECIPES)
         run_recipe = partial(self.recipe_report, import_parser=cached_import_parser())
-        reports = iter(self._parallel_reports("recipes", independent, run_recipe))
+        schedule = partial(self._parallel_reports, "recipes", independent, large_recipes=LARGE_RECIPES)
+        reports = measure_recipe_pool(schedule, run_recipe, self.report.timing) if overlap else schedule(run_recipe)
+        self.report.timing["surface.recipes.scheduler.overlap_enabled"] = int(overlap)
         for item in items:
-            report = run_recipe(item) if item[1] in serial else next(reports)
+            report = run_recipe(item, self.allocation) if item[1] in serial else reports[item]
             self.merge_seed(report)
 
     def run(self):
@@ -450,7 +483,8 @@ class SurfaceRunner:
 
             run_forms(self)
             self.run_recipes()
-        for report in self._parallel_reports("seeds", list(enumerate(self.seeds[1:], 1)), self.seed_report):
+        reports = self._parallel_reports("seeds", list(enumerate(self.seeds[1:], 1)), self.seed_report)
+        for report in reports.values():
             self.merge_seed(report)
         from ourosmith.surface.corpus import load
 

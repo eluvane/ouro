@@ -27,11 +27,237 @@ reports as incomplete validation.
 | Public API fingerprints | `python3 scripts/api_baseline_regen_test.py` and `python3 scripts/api_baseline_regen.py --check` |
 | Packages / LSP | `sh scripts/pkg_suite.sh` / `sh scripts/lsp_suite.sh` |
 | Runtime and IO / samples | `sh scripts/runtime_io_suite.sh` / `sh scripts/samples_suite.sh` |
+| Browser runtime and extension packaging | `node --test --test-concurrency=1 --test-timeout=15000 "runtime/browser/**/*.test.mjs" "tests/browser/**/*.test.mjs"` |
+| Checked browser Wasm build | [Prepared-tool smoke test](#checked-browser-wasm-build) |
 | User test runner | `sh scripts/test_suite.sh` |
 | Compiler checking | `sh scripts/test_suite.sh --compiler-checking` and `python3 scripts/ci_gate.py --profile kernel --out _build/ci/kernel` |
 | Prepared stage inputs | `python3 scripts/compiler_stage_contract_suite.py --compiler _build/c/ouro1` |
 | Generated API reference | Regenerate through [Build](build.md#generated-artifacts-and-stage-loop), then `sh scripts/doc_suite.sh` |
 | Bootstrap or stage0 | [Stage-loop profile](#local-profiles); see [promotion](build.md#generated-artifacts-and-stage-loop) |
+
+### Checked browser Wasm build
+
+Run the source, ABI, package integrity, and publication unit tests with Python.
+
+```sh
+python3 -B -m unittest discover -s scripts -p browser_wasm_build_test.py
+```
+
+After [building the maximum extension](tooling.md#package-a-browser-extension),
+run the packaged form in each installed browser. The runner verifies the
+package and compiler receipts, submits values above `2^53`, and checks that
+a valid submission still works after rejecting a value outside the U64 range.
+
+```sh
+python3 -B tests/browser/run_extension_app.py --engine chromium --executable "$CHROMIUM" \
+  _build/maximum-chrome _build/browser-maximum/manifest.json
+python3 -B tests/browser/run_extension_app.py --engine firefox --executable "$FIREFOX" \
+  _build/maximum-firefox _build/browser-maximum/manifest.json
+```
+
+For the first form submission in Chromium, add
+`--cold-navigation-report _build/maximum-first-result.json`. Supply a new
+output path. The report records two intervals for one fresh profile. The
+first starts when Playwright launches Chromium and ends when it discovers
+the extension worker. The second runs from popup navigation until Playwright
+confirms the displayed result, including its input automation. File staging
+and Playwright startup precede both intervals.
+
+For Firefox, add `--firefox-xpi-report _build/maximum-firefox-first-result.json`.
+The first interval runs from launching Firefox until Marionette returns a new
+WebDriver session. The second runs from requesting temporary XPI installation
+until Marionette reads the first expected form result. It includes the test
+extension opening the page through `onInstalled` and the automated form input.
+The runner writes the report after all submissions and shutdown succeed.
+
+To measure a warm round trip, open the packaged maximum popup in a Chromium
+tab. Run the following in that page's console. Keep the page in the foreground.
+It performs nine warmups, measures 31 sequential calls and checks every reply.
+Form rendering and input automation are outside the timed interval.
+
+```js
+const { requestExtensionCall } = await import("./webextension/protocol.mjs");
+const pairs = [["9007199254740992", "9007199254740993"], ["18446744073709551615", "0"], ["13", "4"]];
+const samples = [];
+for (let i = 0; i < 40; i++) {
+  const args = pairs[i % pairs.length];
+  const expected = BigInt(args[0]) > BigInt(args[1]) ? args[0] : args[1];
+  const start = performance.now();
+  const reply = await requestExtensionCall(chrome.runtime, `m${i}`, "maximum_u64", args);
+  const elapsed = performance.now() - start;
+  if (reply !== expected) throw new Error("unexpected maximum");
+  if (i >= 9) samples.push(elapsed);
+}
+const ranked = [...samples].sort((a, b) => a - b);
+console.log({ samplesMs: samples, medianMs: ranked[15], p95Ms: ranked[29] });
+```
+
+For a comparison, retain both package receipts, the browser version, sample
+order and raw times. Use the same Wasm, ABI, inputs and foreground conditions.
+
+Run the smoke test offline with a prepared Ouro compiler, LLVM binaries,
+Emscripten installation, `wasm-opt`, and Node.js.
+
+```sh
+python3 scripts/browser_wasm_build_test.py --compiler "$OURO1" --llvm-bin "$LLVM_BIN" \
+  --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT"
+```
+
+The full smoke test includes the unit tests, compares repeated builds and a project copied to another directory,
+runs scalar and byte exports in Node.js,
+and checks rejection of invalid sources before publication. Add `--bytes-only`
+to check the byte profile from an external project and the standard ULEB128
+decoder against an independent BigInt oracle. The decoder fixture uses
+`--optimize-size`, verifies its debug map against the linked module, and
+reads one token from a 16 KiB input while checking the entire unread suffix.
+The separate octet validation fixture scans all 16,384 elements, checks the
+exact length and error offsets, and exercises the first element beyond the limit.
+The hexadecimal fixture checks the full 4,096-digit limit with mixed-case
+input, lowercase `f` digits and zeros. It also checks error offsets
+and reassembles a 16 KiB input in four calls to the same Wasm instance.
+The byte-view fixture reads near the end of a 16 KiB owner, checks nested
+indexed slices against JavaScript subarrays and reads the parent and a
+sibling after the nested slice. A checked call to the unsupported String
+length primitive must name `ouro.string.length` at C compilation.
+Add `--arithmetic-only` to compare the 13 supported U64 operations with
+JavaScript BigInt. The test checks that a library can import unused shift
+declarations. Calling a shift must identify the unsupported primitive, and
+declaring the wrong count type must fail in the Ouro checker. Use a prepared
+compiler with the current browser U64 diagnostics for this check. The full test also checks a
+closure across timer completion and cancellation, and packed bytes across
+Wasm memory growth. These two lifetime checks use diagnostic builds.
+
+To measure the validator's heap use, add `--byte-heap-report _build/byte-heap.json`
+to the prepared-tools command. Supply a new output path. This builds a separate
+diagnostic module with the ordinary checked entry and byte bridge. Each workload
+runs four times in a fresh Node.js Wasm instance. The report records cumulative
+Ouro allocations, live arena bytes and linear memory size before and after each
+call. The first call includes initialization. The other three must return the
+expected value and restore the previous live-byte count after the call releases
+its scope. The allocation counter includes temporaries reclaimed during the call.
+
+To run those lifetime checks on the same artifacts in Node.js and Chromium,
+add `--conformance-only --conformance-out _build/browser-conformance` to
+the prepared-tools command above. Then run the installed browser with its own
+sandbox and a temporary extension profile.
+
+```sh
+python3 -B tests/browser/run_chromium_extension.py _build/browser-conformance \
+  --wasm-conformance --executable "$CHROMIUM"
+```
+
+The Firefox runner uses the browser's built-in Marionette driver and a fresh
+offline profile. It installs a temporary test extension with an extra background
+module that opens the packaged page. The driver reads the result from that page.
+
+```sh
+python3 -B tests/browser/run_firefox_extension.py _build/browser-firefox \
+  _build/browser-bool/manifest.json --executable "$FIREFOX"
+python3 -B tests/browser/run_firefox_extension.py _build/browser-conformance \
+  --wasm-conformance --executable "$FIREFOX"
+```
+
+To exercise 100 Chromium service-worker restarts, use a packaged library and
+its compiler receipt. The runner waits for the previous worker to stop and
+requires a matching reply to one request after each restart.
+
+```sh
+python3 -B tests/browser/run_chromium_extension.py _build/browser-chrome \
+  _build/browser-bool/manifest.json --executable "$CHROMIUM" --restart-stress
+```
+
+Use `--pending-restart` in place of `--restart-stress` to interrupt one
+suspended task. The sender must observe the old message channel closing.
+The runner then confirms a fresh worker context and one new Wasm result.
+
+To measure delivery after worker shutdown, use `--cold-worker` on a verified
+Chromium probe package.
+
+```sh
+python3 -B tests/browser/measure_extension.py chrome _build/browser-chrome \
+  _build/browser-bool/manifest.json --executable "$CHROMIUM" --cold-worker
+```
+
+Each of the 31 samples starts on an open extension page after the previous
+worker stops. Timing covers message delivery, worker startup, loading and
+calling the packaged Wasm, and receipt of the checked reply. The report
+retains the individual times in order and gives the median and nearest-rank
+p95. The browser process and its caches are shared across the samples.
+
+Exercise the Fetch adapter with a local HTTP server in either installed browser.
+The runner creates a temporary extension that can connect to one loopback
+port. The server checks the exact requests and the extension checks the response
+or typed failure for each one. Add `--concurrent` to start eight Fetch tasks.
+The server holds one response until a later request has completed, and the
+extension checks that every task gets the right response. To exercise the
+checked Ouro application, pass the prepared conformance directory with
+`--checked-conformance`. The extension rejects a mismatched echo, hashes the
+correct response using WebCrypto, and commits the digest to IndexedDB. A new
+page context reads the digest and its revision after reload. The server
+checks that the read triggers no additional request.
+
+```sh
+python3 -B tests/browser/run_loopback_extension.py --engine chromium --executable "$CHROMIUM"
+python3 -B tests/browser/run_loopback_extension.py --engine firefox --executable "$FIREFOX"
+python3 -B tests/browser/run_loopback_extension.py --engine chromium --executable "$CHROMIUM" \
+  --checked-conformance _build/browser-conformance
+```
+
+Measure a prepared module with a public input fixture. The command checks
+the compiler receipt and the result of every call and prints a JSON report.
+For example, after the [byte-profile build](tooling.md#pass-bytes-between-ouro-and-an-extension) run
+
+```sh
+node scripts/browser_wasm_measure.mjs _build/browser-bytes tests/browser/checked_wasm_bytes_probe.json
+```
+
+The reported compile and bind times cover the Node.js adapter. The report
+includes all 31 batch means in observation order, plus their median and p95.
+Each byte batch scales down as
+the payload grows so that the local check stays bounded.
+
+For an installed-browser measurement use the matching extension package and
+compiler receipt from the [packaging example](tooling.md#browser-extension-probe).
+
+The size check reads the unpacked probe and its receipt without starting a browser.
+
+```sh
+python3 -B tests/browser/measure_extension.py chrome _build/browser-chrome \
+  _build/browser-bool/manifest.json --package-budget
+```
+
+This profile allows up to 2 MiB of uncompressed Wasm and 256 KiB of
+uncompressed JavaScript across the shipped scripts. An unrecorded asset
+or exceeded limit fails the check. The JSON report lists the raw and gzip-9
+sizes of each file. Use `firefox` for its corresponding package.
+
+```sh
+python3 -B tests/browser/measure_extension.py chrome _build/browser-chrome \
+  _build/browser-bool/manifest.json --executable "$CHROMIUM" > _build/chromium-measure.json
+python3 -B tests/browser/measure_extension.py firefox _build/browser-firefox \
+  _build/browser-bool/manifest.json --executable "$FIREFOX" > _build/firefox-measure.json
+```
+
+The runner loads a measurement page in a temporary extension. The JSON report
+records the first local Wasm read, compilation, instantiation with ABI checks,
+and checked call. It also records the bind time and total checked call time for
+31 fresh instances of the same compiled module. Each call uses the packaged
+input and checks the expected result. Calibration aims for an 8 ms batch, with
+caps of 32,768 calls and 256 KiB of input plus result bytes. It checks a 64 ms
+calibration budget between batches. The report records the stopping condition.
+Compare batches using the reported call count. Single operations can fall below
+the browser's timer resolution.
+The report includes artifact sizes before and after gzip level 9, hashes, host
+versions, arguments supplied by the runner, and the target's declared memory limits.
+The Chromium report also identifies the Playwright version that supplies its
+default flags. Browser process startup,
+power conditions, and live heap require separate measurements.
+
+On Windows or Linux, add `--browser-rss` to the Chromium measurement to sample
+resident memory for the browser process and its descendants during the
+workload. The report records the requested 50 ms interval and the highest
+sum observed. Shared pages can count in several processes. Peaks between
+samples and allocations during browser startup are outside this measurement.
 
 ## Local profiles
 
@@ -44,7 +270,7 @@ tools, incomplete results, and skipped checks cannot establish a passing run.
 The normal pull-request profile is:
 
 ```sh
-python3 scripts/ci_gate.py --profile pr --jobs 20 --out _build/ci/pr
+python3 scripts/ci_gate.py --profile pr --jobs auto --out _build/ci/pr
 ```
 
 Other profiles are narrower or heavier:
@@ -186,10 +412,12 @@ in order. `--group lint-production`
 schedules the four production shards in isolated checkouts under the same CPU
 and memory budget. For a local run with the shared prepared toolchain, each
 shard installs its package snapshot once. Workers then process disjoint parts
-of its inventory using private scratch directories. Each worker reserves one
-CPU slot and 3072 MiB. The four gate reports include the worker results, and
-the scheduler reports peak worker concurrency. Both aliases are excluded from
-the hosted matrix inventory.
+of its inventory using private scratch directories. Hosted shards with the
+verified tool set use the same split when at least two CPU slots and 6144 MiB
+are available. Each active worker reserves one slot and 3072 MiB. The gate
+reports record each worker's result and peak concurrency. A shard that prepares
+its own tools runs the ordinary production scan. Both aliases are excluded
+from the hosted matrix inventory.
 
 To compare assignments across the four production lint shards, collect one
 local worker summary on Linux or Windows. Three available CPU slots and
@@ -242,12 +470,21 @@ use the successful producer's artifact name, including its original attempt.
 Release artifacts use the workflow run ID so branch names containing `/` remain
 valid for uploads and downstream downloads.
 
-On Linux pull requests, a routed regular compiler shard can use two C object
-workers when the scheduler has at least two slots and 3584 MiB available.
-Fixture execution and frontend work use one slot. A smaller or unknown memory
-budget uses one C worker. The source-spans shard also uses one C worker.
-With 6144 MiB available, two workers can prepare fixture binaries in the build
-cache before the native runner checks, builds, and runs each fixture in order.
+Linux compiler shards size C object builds to the available CPU and memory on
+both targeted and complete PR plans. Push, merge queue and manual CI runs
+also use that sizing after verifying the hosted plan. Regular Full compiler
+shards use it on Linux and Windows. A C build reserves 2560 MiB plus 512 MiB
+per worker. Two workers need at least 3584 MiB. On a confirmed cold Linux PR
+or push, or a cold Linux or Windows Full validation, independent fixtures can
+prepare their binaries in parallel with one CPU and 3072 MiB each. A manual
+Windows run of one compiler group can use the same allocation after importing
+the verified compiler for that platform. It publishes the selected group report.
+On Windows each builder and its descendants share a Job Object pinned to a
+separate CPU with a 3072 MiB commit limit. Preparation has one 20-minute
+deadline across all workers and retains up to 16 MiB per output stream.
+The native runner checks, builds and runs every fixture in order, including
+after a preparation failure. An exact or fallback suite-cache hit skips
+preparation. The dedicated `source_spans` shard uses one slot.
 
 OuroSmith compiler evidence requires all sixteen compiler gate commands and their
 source-bound receipts. The shard runners must agree on the full inventory and
@@ -329,7 +566,7 @@ profile runs `language-speed-simplicity` and `fix` in separate jobs. The manual
 profile runs both in `checks`.
 The PR, nightly and manual profiles isolate parity and syntax quality in their respective
 checks groups, with the existing gate commands and per-program limits.
-The `trust` job runs stage-loop fixpoint/drift and then the nightly OuroSmith
+In Full, the `trust` job runs stage-loop fixpoint/drift and then the nightly OuroSmith
 corpus in the same checkout. Full also runs the PR corpus (seeds 1–40) in
 `smith-pr` on both hosts and runs the harness self-tests in `smith-selftest`.
 The local PR `smith` group runs the same blocking self-tests before its generated
@@ -355,21 +592,25 @@ waits only for the producers in its plan. A group that needs `test` and
 `collector` can start even when `repo-gate` is still running. Before installing
 each tool, the job verifies its archive digest, host, compiler receipt and inputs.
 
-Linux PR compiler jobs choose a worker count from the available CPU and memory
-before computing cache keys or running tools. They keep each gate's own worker
-and memory limits. The automatic budget allows up to four workers. Set the
-repository variable `OURO_PR_JOBS` to a smaller positive count for a comparison
-or rollback. The selected count is part of the bootstrap cache identity.
-
 When portable checks are selected, `fast-host` checks Python syntax on Linux.
 `PR (checker)` verifies the imported compiler with the build driver and runs
 `kernel_hardening_suite.py`. Its report is in the `checker-Linux` artifact.
-`Portable (macos-latest)` starts after `Paths` and runs the same hardening suite
-after building or verifying `ouro1` with its [macOS bootstrap cache](#caches).
+The portable job starts after `Paths`. It builds or verifies `ouro1` with its
+[macOS bootstrap cache](#caches) and runs the same hardening suite. Branch
+pushes use the `macos-26-intel` runner pool. Pull requests, merge groups and
+manual runs use `macos-latest` on ARM64. A push warms the Intel bootstrap
+cache. An ARM64 PR can reuse a verified compiler from an earlier run of that
+PR or rebuild on a cache miss.
 When the plan selects `Windows`, that job verifies MinGW GCC 16.1.0, restores
 or builds the Windows compiler, then runs `sh scripts/windows_targeted.sh`.
-It checks native binary64 and its DLL ABI, parallel processes, and the U32
-success, launch-failure and join-failure cases. Each run writes its reports
+The C build of `ouro-native-build.exe` uses the job's CPU and memory allocation.
+Its Windows Job Object limits total process-tree commit. The report records
+`PeakJobMemoryUsed` in MiB, which can include a denied allocation. A standalone
+run without a complete allocation uses one C worker.
+The suite checks native binary64 and its DLL ABI, U64 boundaries shared with
+the browser fixture, and partial application in the U64 C runtime. The process
+tests cover parallel execution and U32 success, launch failure and join failure.
+Each run writes its reports
 under `_build/ci/windows-targeted/run.*`.
 macOS keeps the inherited Python stack when the host CPython build rejects
 `setrlimit(RLIMIT_STACK)`. Darwin also rejects finite `RLIMIT_AS` (EINVAL);
@@ -384,7 +625,9 @@ inputs select all sixteen compiler shards, as do unclassified changes.
 
 The `Kernel` check runs after all CI branches, including failed ones. It
 matches the plan digest and tested SHA, the expected GitHub job results,
-and the exact job, gate and fixture IDs reported for each group. A missing,
+and the exact job, gate and fixture IDs reported for each group. It checks the
+published matrices against the gate registry, native shard inventory and tool
+demand. Each report must name its planned GitHub job and logical group. A missing,
 duplicate, failed, cancelled or skipped required result blocks the aggregate.
 On a partial rerun, the verifier selects the latest available group report
 within that run and checks its attempt, plan and compiler identity.
@@ -443,8 +686,63 @@ Keep release publication gated on a complete Full result during rollback.
 For a prepared-tool rollback, set the Actions repository variable
 `OURO_CI_PREPARED_TOOLS` to `disabled` before producing a new plan. The
 planner records this mode and routes the same gates and fixtures to build
-their tools locally. The default `enabled` mode fails if a selected bundle
-cannot be verified.
+their tools locally.
+
+When a PR plan selects at least two production lint shards and tool sharing
+is enabled, one Linux job prepares `ouro-lint`, its three companions and
+`ouro-pkg`. Each selected shard verifies the archive digest, run, producer
+attempt, tested commit, compiler and native receipts before it accepts the
+tools. Its gate report records the archive digest. Other compiler groups can
+start as soon as their own prerequisites finish. A single selected shard
+prepares its tools in its own job.
+
+The default mode, `with-smith`, shares the surface tools when the hosted
+plan selects both Smith profiles. After the host compiler is ready, two Linux
+jobs can start. One builds the seven tools and their companions. The other
+runs the stage-loop fixpoint and generated drift checks. Each profile checks
+the archive digest, workflow origin, host compiler, source manifests and native
+build receipts before running the tools. Nightly Smith also requires the fresh
+stage-loop binary to match its tool producer. The gate report records the
+consumed archive digest. A failed verification fails the gate.
+PR Smith can start as soon as the tools are ready. Nightly Smith also waits for
+the fixpoint producer. Its handoff contains the final executable and the passing
+drift report with the stage result. The consumer checks the producer digest,
+workflow, attempt, tested commit, plan, stage input signature and verified host
+compiler before installing the stage for parity checks. A partial rerun can
+use the successful producer from an earlier attempt of the same run.
+The `smith-tool-build-<run-id>-<attempt>` artifact contains the schedule and
+`tool-fingerprints.json`. To check whether any of the seven tools and its
+companions had identical build inputs across two runs, compare their saved files.
+The report distinguishes build keys, binary hashes and missing evidence.
+
+```sh
+python3 scripts/ci_prepared_tools.py compare-smith "$BASELINE_FINGERPRINTS" "$CURRENT_FINGERPRINTS"
+```
+
+Set `OURO_CI_PREPARED_TOOLS=enabled` to build Smith tools in each profile. Compare it
+with `with-smith` on the same candidate and cache state. Both modes run the
+PR and nightly seed ranges selected by the plan. With local tool preparation,
+the `trust` job runs the fresh fixpoint and nightly Smith in the same checkout.
+For shared tools, measure elapsed time from host compiler completion until
+nightly Smith finishes, including queue time and both artifact transfers.
+
+For each selected surface profile, the PR plan lists generated seed and
+mutation IDs under `smith_surface_seed_cases`. In the Smith report the
+matching counts are under `summary.layers.surface.coverage.seed_cases`.
+Recipes, forms and retained corpus have their own coverage checks.
+
+Hosted compiler builds select a worker budget before calculating their keys.
+The default `auto` uses the CPU and memory available to the job on Linux,
+macOS and Windows. Full validation and Release toolchain builds use the same
+selection. A parent allocation and the scheduler ceiling still apply.
+On macOS, `vm_stat` reports overlapping sets of reclaimable pages. The
+selector adds the largest count to the number of free pages. Without a parent
+allocation, `auto` takes up to three more samples at one-second intervals if
+the first positive budget limits the usable CPU slots. With a numeric job cap,
+it only retries a positive budget below the 3072 MiB bootstrap minimum. The
+selector reports the samples and uses the latest available measurement.
+The PR workflow also accepts the repository variable `OURO_PR_JOBS` as a
+lower cap. The budget step reports the CPU slots and MiB shared by children.
 
 For `pull_request` runs, `checks-language-tools` runs the selected
 `language-speed-simplicity`, `fmt`, and `fix` gates in registry order in one
@@ -466,9 +764,14 @@ Before a selected host compiler build, `Paths` runs
 `python3 scripts/pack_frontend.py --selftest`. A core plan that needs the
 compiler also runs `python3 scripts/clippy_import_gap.py --self-test`.
 `fast-host` installs Ruff or ShellCheck when the plan selects its respective
-gate. The `direct_matrix` and `prepared_matrix` outputs list groups that need
-the host compiler. These groups restore the suite cache and download, verify,
-and install the compiler artifact.
+gate. The `browser-js` gate runs the offline JavaScript tests with Node.js 22
+or newer. The `browser-build-unit` gate runs the offline Python suite for
+the Wasm builder, package locks, extension artifact verification and Firefox
+workspace cleanup.
+The local PR `checks` group includes both gates.
+The `direct_matrix` output lists compiler groups with no shared tool producer.
+Each `prepared_*_matrix` lists groups that need the same producers.
+Both kinds restore the suite cache and download, verify and install the compiler.
 
 The following inputs have mapped consumers in `scripts/ci_gate.py`.
 
@@ -478,6 +781,9 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 | Package manager | Package suite, user tests, memory budgets and release packaging |
 | LSP implementation | LSP protocol, memory budgets and OuroSmith |
 | Documentation generator | Documentation, memory budgets and OuroSmith. The shared document model also selects LSP. |
+| Browser extension packager, measurement tool and browser JS test files | Browser JavaScript tests in `fast-host` |
+| Browser Wasm builder, package lock reader, extension artifact verification and measurement, Chromium and Firefox runners and their tests | Browser build unit tests in `fast-host`, Python syntax and lint, host-bound inventory and structural quality |
+| Loopback smoke runner | Python syntax and lint, host-bound inventory and structural quality |
 | Registered suite fixtures and launchers | Their consuming suites, including analyzer precision, C static analysis, memory budgets or structural quality as applicable |
 | GitHub issue forms, Dependabot configuration, PR template and review ownership | Project policy and documentation checks |
 | License | Project policy, documentation and release packaging |
@@ -532,6 +838,10 @@ requires the same digest. Invalid JSON, an empty selected group, or disagreement
 with the producer is an error. `Kernel` still requires every selected job to
 succeed; a skipped required job or failed/cancelled matrix cannot satisfy it.
 Do not require individual dynamic matrix names in branch protection.
+
+On a push to `main`, a cancelled Portable job makes `Report Portable
+cancellation` eligible to run. The report marks the cancellation as a failure
+when its runner starts.
 
 The GitHub job summary lists selected groups and gates. Runner availability
 determines start times. Full creates a job for each selected group and OS.
@@ -629,15 +939,41 @@ within a shard. The two-worker RSS estimate sums its two largest sampled peaks.
 Queue time, runner setup and overlap during prewarming require separate
 measurements.
 
-Scheduled Full summarizes the current and candidate layout after exact coverage
-passes. To reproduce the comparison, extract the individual result receipts
-from one hosted CI or Full attempt into `RESULTS_DIR` and run the following
-commands on the tested revision. Collection requires all sixteen Linux shard
-receipts from the same attempt.
+Scheduled Full summarizes the current and candidate layouts when all sixteen
+Linux compiler shards provide receipts for the same attempt, revision, plan
+and compiler. A failure in another group still fails Full. Its job summary
+includes the download command for the matching archives. Extract the receipts
+into `RESULTS_DIR` and run the comparison on the tested revision.
 
 ```sh
 python3 scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out profile.json
 python3 scripts/compiler_shards.py --compare-shards profile.json
+```
+
+The collected profile preserves each fixture's prewarm, check, build and
+execution times in nanoseconds when the shard provides them. Older shard
+receipts contain only preparation and execution. Check and build intervals end
+at their native log writes. During a shard, the supervisor samples the log
+filesystem clock against the monotonic clock every 30 seconds. Adjacent
+samples must agree within their measurement windows and a 20 ms timestamp
+tick. The supervisor uses those samples to estimate monotonic phase times.
+An invalid clock interval leaves the fixture timings unavailable and the
+report records the reason.
+The execution interval includes golden comparison when present. Per-fixture
+prewarm work can overlap. Use the shard's `prewarm_s` for elapsed prewarm time.
+When preparation stops early, a passing native run can still report its check,
+build and execution times in `native_fixture_costs`. The full profile collector
+requires complete preparation evidence for each shard.
+
+To measure repeated preprocessing, pass fixture roots and an existing compiler.
+Each root gets a separate checked invocation with its ordered imports. The report
+counts repeated visits to identical source files and attributes allocator bytes
+to imports using the compiler's trace. The first unit includes setup and is
+reported separately. `check_elapsed_s` covers the full check.
+
+```sh
+python3 scripts/compiler_shards.py --compiler _build/c/ouro1 --profile-preprocess \
+  tests/compiler_process_binding_tests.ouro tests/native_realpath_probe_strings.ouro
 ```
 
 The command uses the configured bootstrap in `OURO_C_BUILD_DIR`, runs builds
@@ -647,23 +983,53 @@ profile. User-test and stage-loop gates remain separate.
 
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
-shard manifest and shard contents for all six host images, using one worker,
-`O0`, and the existing 3 GiB/900-second build budget. All 60 host probes remain required.
+shard manifest and shard contents for all six host images. The build uses `O0`
+and has one 900-second deadline and a 3 GiB memory limit. On hosted Windows,
+`--jobs auto` can use up to three allocated CPUs to compile independent C
+objects. Each C worker requires 1 GiB of the build budget. The build and all
+its descendants share a Windows Job Object with the selected CPU affinity and
+commit limit. The source compiler and subsequent native probes each run on one
+CPU. The serial build remains available with `--jobs 1`. The host report records
+each probe listed by `probe_cases()` in `scripts/frontend_host_suite.py`.
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be
 assigned to the last unfinished phase without inferring it from compiler trace.
+During compiler emission, `compiler-compiled-ok` marks source acceptance,
+`compiler-walking-cores` marks the start of the core walk after checked body
+preparation, and `compiler-emit-cores` precedes C output. Each elapsed time
+runs from compiler start until the supervisor observes that diagnostic in
+stderr. Diagnostics observed together can have the same timestamp.
+The focused Windows process API build also records `compiler-after-preprocess`,
+`compiler-after-parse-units`, `compiler-after-resolve-imports` and
+`compiler-after-check-decls` from P2's heap trace. These times locate work
+before source acceptance. The full stderr is available in the build evidence.
+Each C worker writes a complete `CC` line before invoking the compiler.
+Completed builds record per-object results in `build.json`. A bounded Windows
+process reports all 32 bits of the child exit code, including Windows exception codes.
 The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option records
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
-lowering, MIR, GC, codegen, and publication boundaries. The bounded-process API
-build enables it to locate native-compilation timeouts. Unavailable or backward
-clock samples are reported explicitly; timing never changes acceptance or a
-deadline. A required host probe checks timing output. Ordinary host invocations
-retain their existing diagnostic bytes.
+lowering, MIR, GC, codegen, and publication boundaries. For the first 24 functions,
+codegen also records the function ID, block and local counts, and elapsed time
+through body encoding and assembly. For managed functions the trace includes
+root collection, liveness rounds 1, 2, 4 and subsequent powers of two, and
+the total round count before the host retains the result. Final markers cover
+the last prepare step, PE fixup planning and patch application, and retention
+of their results. The PE function scan records its first eight calls and later
+powers of two. Each sample marks entry, return and retention. The entry
+includes the function symbol and its encoded size in bytes when both fit a
+host word. The trace also marks the return from checked code generation and
+the final image copy. The bounded-process API build enables these measurements.
+The process API check requires
+ordered prepare start, return and end markers. When the trace includes nested
+events, it checks the environment pair and every symbol lookup pair.
+The host reports unavailable or backward clock samples explicitly. Timed runs
+use the regular acceptance checks and deadlines. A host probe verifies the
+function count for a deeply nested concatenation and the order of the timing records.
 
 On Windows, the required frontend-security host suite also uses its freshly
 built `n1-host` to emit the 53 bounded-process API laws, runtime fixture, and
-denied-commit child as direct PE32+ images. All 60 host probes
-remain required, including reachability/flow-round fuel, error-payload and nested
+denied-commit child as direct PE32+ images. The required host probes cover
+reachability/flow-round fuel, error-payload and nested
 allocation, root clearing, per-declaration source checking, per-contract result
 retention, and PE operation
 lifetime checks, descriptor renumbering, forced codegen fallback, and canonical
@@ -998,14 +1364,15 @@ Host-script retirement follows the evidence rules in
 | [Release](../.github/workflows/ouro-release.yml) | Admits five host toolchains for tag drafts and snapshots. See [Releasing](releasing.md#github-release). |
 | [Pages](../.github/workflows/ouro-pages.yml) | Builds selected site changes and deploys a successful build from `main`. |
 
-Full runs daily at 02:17 UTC. The default **Full → Run workflow** selection is
+Full runs daily at 02:17 UTC. The scheduled Release starts six hours later to
+reduce competition between their runner queues. The default **Full → Run workflow** selection is
 `task=validate`, `profile=nightly`, `family=all`, `platform=both`. Each OS
 exports a verified compiler. The coverage manifest binds the tested commit,
 compiler keys and archive digests to the planned gates and fixtures. The
 aggregate checks each group report and the Docker source hashes. A successful
 complete run returns `tested_sha`, `manifest_sha256` and `complete=true`.
 
-At 03:17 UTC, the scheduled Release workflow independently checks Full on the
+At 08:17 UTC, the scheduled Release workflow independently checks Full on the
 default branch. `Scheduled Full health` reports the last completed run and
 any newer queued or running attempt. It fails if the last completed run failed
 or was cancelled, if proof for its exact SHA and attempt is missing, or if the
@@ -1018,21 +1385,37 @@ For diagnostics, select a profile (`nightly`, `manual`, `kernel` or
 `stage-loop`), a named group or lint family, and `linux`, `windows` or
 `both`. For example, `task=validate`, `profile=nightly`, `family=lint`
 runs the lint groups. With `family=all`, the alternative tasks are
-`frontend-security`, `clippy-laws`, `clippy-precision`, `smith-kernel` and
-`api`. The API task produces a review patch. `disable_cache=true` builds one
+`frontend-security`, `clippy-laws`, `clippy-precision`, `smith-kernel`,
+`api` and `bootstrap-workers`. The API task produces a review patch. `disable_cache=true` builds one
 cold compiler per selected OS and disables Actions cache restore and save.
 Each group can reuse the verified compiler from its OS producer.
 `independent_bootstrap=true` builds a separate cold compiler in each group.
 Focused and independent runs produce diagnostic evidence.
 
+Use `task=process-api`, `platform=windows`, `family=all` and
+`independent_bootstrap=false` for the bounded process API diagnostic with the
+verified Windows x64 host compiler. It checks the full import closure of
+`tests/frontend_process_api_codegen.ouro` and builds the production
+`n1-host` from `runtime/n1_host_main.c`. The build report must identify
+that executable and its generated C shards. The host then compiles the
+53-law program from source and runs the resulting PE under the usual limits.
+
 For a cold worker-count comparison, dispatch `task=bootstrap-workers` with
 `family=all` and `platform=linux` or `both`. It requests 2 and 4 workers on
 separate fresh Linux runners at the same commit, with caching disabled. The
-comparison requires both allocations and matching generated C. It reports
+comparison requires both allocations, matching runner and build inputs,
+and matching generated C. It reports
 build wall time, historical and P1/P2 spans, and sampled peak process-tree RSS.
 To inspect a completed pair offline, unpack `bootstrap-workers-<run-id>-<attempt>-2`
 and `bootstrap-workers-<run-id>-<attempt>-4` into `DIR_TWO` and `DIR_FOUR`, then run
 `python3 scripts/ci_bootstrap_workers.py compare "$DIR_TWO" "$DIR_FOUR"`.
+
+Dispatch `task=portable-intel` on the branch under review with `family=all`
+and `platform=both`. One `macos-26-intel` runner builds the dispatch commit
+from cold inputs and runs the same kernel hardening checks as Portable.
+The summary records the commit, architecture, build time and kernel result.
+The `portable-intel-<run-id>-<attempt>` artifact contains the timing and
+validation reports.
 
 `Editor` validates `editors/vscode/`. Its npm manifest and lockfile also select
 the repository version and release packaging checks. `Site` validates `site/`
@@ -1187,14 +1570,20 @@ the input manifest, and the P1/P2 generated C referenced by the receipt. The
 build driver verifies the evidence before reusing the compiler. It builds a
 current compiler when reuse is unavailable. Portable uses the same input
 identity in its macOS cache key.
+On Apple Silicon, Portable links the same object twice in separate directories,
+verifies both signatures with `codesign`, and compares the executable hashes.
 
 Pushes to `main` and `master` may restore or save the branch's compiler cache.
 On a pull request, Linux, macOS and Windows look for an artifact from a
 successful compiler job in a previous attempt or run. The job must belong to
-the same pull request and use matching build policy and input keys. CI reads
+the same repository and pull request. The workflow, platform, build policy,
+compiler inputs and historical key must match. CI reads
 the artifact by its GitHub ID, verifies the archive and payload digests, and
 checks the compiler receipt and P1/P2 evidence against the current checkout.
-Missing evidence triggers a build. The build driver reports verified reuse as
+For a rerun of the same PR workflow, CI can use the merge commit retained
+by GitHub for that run. It verifies the local checkout, the producer job and
+the marker upload from the previous attempt.
+Unavailable or rejected evidence triggers a build. The build driver reports verified reuse as
 `BOOTSTRAP: current compiler unchanged; checked successor reused`.
 
 An executable-bit change to an offline reporting command such as
@@ -1227,9 +1616,36 @@ from a successful first CI attempt on a push to `main` or `master` in the same
 repository. An unavailable digest or a mismatch triggers a build from the
 pinned inputs.
 
-The pull request `runtime-io` and `frontend-security` jobs restore the existing
-`tests` suite cache under `_cache/ouro`. Kernel tries its own suite cache prefix
-first. Only trusted branch pushes save these whole-directory caches.
+To check historical reuse, start with a successful first push attempt that
+saved the cache and published `bootstrap-history-<historical-key>-<packet-sha256>`.
+Open the compiler job for a later pull request on the same platform. It must
+have the same historical key and need a new current compiler. In its report
+artifact, `build-timing.json` must show `historical.cache` as `hit`,
+`historical.source` as `verified_runner_packet`, a positive
+`historical.restored_bytes`, and the packet digest from the push.
+Check the matching bootstrap `report.json` for reused C0 and bridge stages
+and completed P1/P2. Compare the compiler job elapsed time with a cold
+build on the same runner type.
+
+Paths and Full selection each compute one digest from the tracked suite inputs
+of the tested commit. Matrix jobs receive this digest from the selector.
+Suite keys include the runner OS, architecture, group and host compiler input
+key. Full also includes its profile. A Full fallback stays in the same group
+and compiler configuration.
+
+The PR `runtime-io` and `frontend-security` groups first request their own
+archives, then try the `tests` prefix for the same compiler. Kernel checks its own prefix first. Docs can read the
+`checks` archive. Only trusted branch pushes save PR suite caches.
+
+In a cache-enabled complete Full, each platform's host compiler job prepares
+and verifies the five production lint tools once. It may restore its exact
+native tool cache for that platform, compiler and suite input digest. Only
+an eligible default-branch run can save that cache. The producer publishes a
+run artifact bound to its OS, architecture and compiler attempt. Each of the
+four production shards for that platform checks the package before its own
+`--deny` scan. Full checks all eight gate receipts against the two published
+digests. With `disable_cache`, or when independent bootstrap is selected,
+the jobs prepare their tools locally.
 
 Restored data is followed by the relevant parity, hash, regeneration, or
 compiler-checking validation. Cache state does not establish program acceptance
@@ -1276,8 +1692,10 @@ python3 scripts/ci_timing_report.py --quality-log _build/ci/pr-lint-contracts/li
 
 The Actions report separates wall time, time before job creation, per-job
 wait and total runner minutes. Concurrent jobs contribute separately to
-runner minutes. Add `--needs "$NEEDS_JSON"` to identify the observed critical
-path. The file identifies the same run ID, attempt and head SHA and maps
+runner minutes. When GitHub records a cancellation before runner assignment,
+the job contributes its wait through cancellation and zero execution time.
+Add `--needs "$NEEDS_JSON"` to identify the observed critical path. The file
+identifies the same run ID, attempt and head SHA and maps
 each GitHub job ID to its prerequisite IDs. Missing timestamps, missing jobs
 or an incomplete dependency graph leave the affected measures unavailable.
 Use two completed attempts from the same repository, workflow, event, change
@@ -1293,6 +1711,27 @@ Its `exclusive_phases_s` partitions elapsed time into observed stage windows,
 verification where measured, and the remaining time. The quality report
 records `raw_rc` as `1` for the expected rejection of the ambiguous declaration.
 The gate also checks its diagnostic.
+
+For a gate summary, `--gate` retains the reported build identity, scheduler
+budget, per-gate CPU slots, memory allocation and sampled peak RSS where
+available. CPU slots measure allocations. Peak RSS is a sampled observation.
+
+To compare a candidate with its parent, save a timing report for each attempt
+using its run response, jobs, CI plan and at least one matching gate summary.
+Set the cache class to the observed value for each run. Supply the Git commit
+record for the tested candidate, including its parents. For a PR, this can be
+the merge commit. The Markdown report measures time from the workflow attempt
+to the required `Kernel` check. When the run also supplies a Git commit
+timestamp for the tested SHA, it reports the interval from that timestamp to
+`Kernel` completion. Incomplete or incompatible evidence
+leaves the delta unavailable. Job creation to start can include dependency waits.
+
+```sh
+python3 scripts/ci_timing_report.py --run "$RUN_JSON" --jobs "$JOBS_JSON" --ci-plan "$PLAN_JSON" \
+  --gate-report "$GATE_SUMMARY" --cache-state "$CACHE_STATE" > "$ATTEMPT_REPORT"
+python3 scripts/ci_timing_report.py --baseline "$PARENT_REPORT" --candidate "$CANDIDATE_REPORT" \
+  --candidate-commit "$COMMIT_JSON" --format markdown
+```
 
 Use the local timing runner for small command latency work:
 

@@ -2,7 +2,7 @@
 
 JSON-RPC framing is byte-exact: Content-Length counts the body after the blank header line. Malformed envelopes decode to neutral fields so servers can still return protocol errors.
 
-Declarations: 32.
+Declarations: 43.
 
 ## def rpc_crlf
 
@@ -134,7 +134,7 @@ def rpc_id (msg : Json) : Json
 def rpc_is_notification (msg : Json) : Bool
 ```
 
-A notification is a request without an id.
+Test for an absent ID after validating the request envelope.
 
 ## def rpc_obj
 
@@ -209,3 +209,76 @@ def rpc_err_invalid_params : Json
 ```ouro
 def rpc_err_internal : Json
 ```
+
+## inductive RpcId
+
+```ouro
+inductive RpcId : Type
+```
+
+## inductive RpcParams
+
+```ouro
+inductive RpcParams : Type
+```
+
+## inductive RpcErrorObject
+
+```ouro
+inductive RpcErrorObject : Type
+```
+
+## inductive RpcMessage
+
+```ouro
+inductive RpcMessage : Type
+```
+
+## inductive RpcEnvelope
+
+```ouro
+inductive RpcEnvelope : Type
+```
+
+## inductive RpcDecodeError
+
+```ouro
+inductive RpcDecodeError : Type
+```
+
+## def rpc_decode_envelope
+
+```ouro
+def rpc_decode_envelope (value : Json) : Either RpcDecodeError RpcEnvelope
+```
+
+Check the envelope of an already decoded JSON value.
+
+## inductive RpcParseError
+
+```ouro
+inductive RpcParseError : Type
+```
+
+## def rpc_parse_checked
+
+```ouro
+def rpc_parse_checked (limits : JsonCodecLimits) (input : String) : Either RpcParseError RpcEnvelope
+```
+
+Decode one complete JSON-RPC envelope from a body without transport headers.
+
+## inductive RpcCorrelationError
+
+```ouro
+inductive RpcCorrelationError : Type
+```
+
+## def rpc_correlate_responses
+
+```ouro
+def rpc_correlate_responses (pending : List String) (envelope : RpcEnvelope)
+    : Either RpcCorrelationError (List String)
+```
+
+The client uses unique string IDs. Retired IDs cannot be issued again.

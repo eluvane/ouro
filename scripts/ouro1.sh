@@ -32,6 +32,7 @@ usage() {
 		"  ouro1 doc [--check] [--out DIR] FILE..." \
 		"  ouro1 lsp   (language server on stdio)" \
 		"  ouro1 build FILE.ouro [--backend native] [--target x86_64-windows] [--out FILE]" \
+		"  ouro1 build FILE.ouro --target wasm32 (--export NAME | --abi FILE) --out DIR [browser toolchain options]" \
 		"  ouro1 build [--profile dev|release]" "  ouro1 run FILE.ouro" \
 		"  ouro1 build|check|run --program NAME ..." \
 		"  ouro1 cache status|clean" "  ouro1 config show"
@@ -58,7 +59,20 @@ case "$cmd" in
 	build|cache|config|clean)
 		program_build=0
 		if [ "$cmd" = build ]; then
+			previous=""
 			for arg do
+				if [ "$previous" = --target ] && [ "$arg" = wasm32 ]; then
+					shift
+					# shellcheck source=scripts/python.sh
+					. "$ROOT/scripts/python.sh"
+					if [ -z "${PYTHON:-}" ]; then
+						echo "OURO1: FAIL no working Python for browser build" >&2
+						exit 127
+					fi
+					cd "$OLDPWD_OURO"
+					exec "$PYTHON" -B "$ROOT/scripts/browser_wasm_build.py" "$@"
+				fi
+				previous=$arg
 				case "$arg" in
 				*.ouro) program_build=1 ;;
 				esac
@@ -132,13 +146,18 @@ export OURO_C_BUILD_DIR="$C_BUILD_DIR"
 COMPILER="${OURO1_COMPILER:-$C_BUILD_DIR/ouro1}"
 prepared_lint=0
 prepared_check=0
+require_prepared_compiler() {
+	if [ -z "${OURO1_COMPILER:-}" ] || [ ! -f "$COMPILER" ] || [ ! -x "$COMPILER" ]; then
+		echo "$1: prepared compiler unavailable: $COMPILER" >&2
+		exit 125
+	fi
+}
 if [ "$cmd" = check ] && [ "${OURO_PREPARED_COLLECTOR+x}" = x ]; then
 	prepared_check=1
 	# A missing prepared tool is an infrastructure failure, including in negative tests.
-	if [ -z "${OURO1_COMPILER:-}" ] || [ ! -f "$COMPILER" ] || [ ! -x "$COMPILER" ]; then
-		echo "CHECK_FAIL: prepared compiler unavailable: $COMPILER" >&2
-		exit 125
-	fi
+	require_prepared_compiler CHECK_FAIL
+elif [ "$cmd" = test ] && [ "${OURO_PREPARED_TEST_RUNNER+x}" = x ]; then
+	require_prepared_compiler TEST_FAIL
 elif [ "$cmd" = lint ] && [ "${OURO_CI_PREPARED_LINT:-}" = 1 ]; then
 	prepared_lint=1
 else
@@ -406,15 +425,13 @@ EOF
 		while [ "$#" -gt 0 ]; do
 			case "$1" in
 			--backend|--target|--out)
-				if [ -n "$program" ]; then
-					case "${2:-}" in
-					''|-*) echo "ouro1: $1 requires a value" >&2; exit 2 ;;
-					esac
-					case " $seen_build_options " in
-					*" $1 "*) echo "ouro1: duplicate option $1" >&2; exit 2 ;;
-					esac
-					seen_build_options="$seen_build_options $1"
-				fi
+				case "${2:-}" in
+				''|-*) echo "ouro1: $1 requires a value" >&2; exit 2 ;;
+				esac
+				case " $seen_build_options " in
+				*" $1 "*) echo "ouro1: duplicate option $1" >&2; exit 2 ;;
+				esac
+				seen_build_options="$seen_build_options $1"
 				case "$1" in
 				--backend) backend=${2:-} ;;
 				--target) target=${2:-} ;;
@@ -967,7 +984,17 @@ EOF
 			export OURO_TEST_CHECK OURO_TEST_BUILD OURO_HOSTED_COMPILER_WRAPPER
 		fi
 		BIN="$C_BUILD_DIR/ouro-test"
-		if [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/test" "$ROOT/std/test.ouro" \
+		if [ "${OURO_PREPARED_TEST_RUNNER+x}" = x ]; then
+			BIN=$OURO_PREPARED_TEST_RUNNER
+			# shellcheck source=scripts/python.sh
+			. "$ROOT/scripts/python.sh"
+			if [ -z "$BIN" ] || [ -z "${PYTHON:-}" ]; then
+				echo "TEST_FAIL: prepared test runner verification needs a runner path and Python" >&2
+				exit 125
+			fi
+			"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/test/main.ouro "$BIN" \
+				--compiler "$COMPILER" --verify-published >/dev/null || exit 125
+		elif [ ! -x "$BIN" ] || [ -n "$(find "$ROOT/tools/test" "$ROOT/std/test.ouro" \
 			-newer "$BIN" -print -quit 2>/dev/null)" ]; then
 			mkdir -p "$C_BUILD_DIR"
 			if ! sh "$ROOT/scripts/build_tool.sh" tools/test/main.ouro "$BIN" \

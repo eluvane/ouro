@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import errno
 import hashlib
 import io
 import itertools
@@ -189,6 +190,20 @@ class ProducerTests(unittest.TestCase):
             self.assertEqual(program.run([], "second", 1), result)
             self.assertEqual(parse.call_count, 2)
 
+            dependency = root / "tests/dependency.ouro"
+            realpath = os.path.realpath
+
+            def link_loop(path, *, strict=False):
+                if strict and Path(path) == dependency:
+                    raise OSError(errno.ELOOP, "symbolic link loop", str(path))
+                return realpath(path, strict=strict)
+
+            with (patch.object(os.path, "realpath", link_loop),
+                  self.assertRaisesRegex(ValueError, "changed before execution") as failed):
+                program.run([], "loop", 1)
+            self.assertIn(dependency.name, str(failed.exception))
+            self.assertEqual(Path(failed.exception.__cause__.filename), dependency)
+
             def change_during_run(*_args, **_kwargs):
                 drift()
                 return result
@@ -319,6 +334,26 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(source_inputs(entry), (units, {**sources, shared: hashlib.sha256(updated).hexdigest()}))
                 self.assertCountEqual(reads, list(inputs))
 
+    def test_source_inputs_reject_removed_captured_sources_in_path_order(self):
+        import frontend_regen
+        import native_tool_build
+        from ourosmith.native import SMITH_ENTRY
+
+        with self.verification_fixture(SMITH_ENTRY) as (root, *_):
+            capture = frontend_regen.capture_unit_inputs
+
+            def remove_after_capture(*args, **kwargs):
+                result = capture(*args, **kwargs)
+                (root / "tests/dependency.ouro").unlink()
+                (root / SMITH_ENTRY).unlink()
+                return result
+
+            with (patch.object(frontend_regen, "capture_unit_inputs", side_effect=remove_after_capture),
+                  patch.object(native_tool_build, "BUILD_INPUTS", ("a-missing-helper.py",)),
+                  self.assertRaises(FileNotFoundError) as missing):
+                source_inputs(SMITH_ENTRY)
+            self.assertEqual(Path(missing.exception.filename), root / SMITH_ENTRY)
+
     @contextlib.contextmanager
     def surface_native_fixture(self):
         import ouro_build as build
@@ -368,13 +403,26 @@ class ProducerTests(unittest.TestCase):
             self.assertEqual(len(links), 2)
             for command in links:
                 self.assertIn(str(args.generated), command)
-                self.assertIn("-O1", command)
+                self.assertEqual([arg for arg in command if arg.startswith("-O")], ["-O1"])
                 self.assertIn("-Werror=implicit-function-declaration", command)
                 self.assertNotIn(str(args.main), command)
                 self.assertEqual([arg for arg in command if arg.startswith("-Wl,--stack,")],
                                  ["-Wl,--stack,134217728"] if os.name == "nt" else [])
             self.assertEqual(log.read_text(encoding="utf-8").count("COMPILE "), 3)
             self.assertEqual(log.read_text(encoding="utf-8").count("LINK "), 2)
+
+            with patch.object(native.sys, "argv", [
+                "native_compile.py", str(args.generated), "--cc", args.cc, "--main", str(args.main),
+                "--output", str(args.output), "--object-dir", str(args.object_dir), "--report", str(args.report),
+                "--no-optimize-generated",
+            ]):
+                self.assertEqual(native.main(), 0)
+            unoptimized = json.loads(args.report.read_bytes())
+            self.assertEqual([arg for arg in unoptimized["command"] if arg.startswith("-O")], ["-O0"])
+            self.assertEqual([row["cache"] for row in unoptimized["runtime"]], ["hit"] * 3)
+            for row in unoptimized["runtime"]:
+                stamp = json.loads((args.generated.parent / row["cmdhash"]).read_bytes())
+                self.assertEqual([arg for arg in stamp["command"] if arg.startswith("-O")], ["-O1"])
 
     def test_surface_runtime_cache_rechecks_sources_headers_objects_and_compiler(self):
         with self.surface_native_fixture() as (native, args, _log):

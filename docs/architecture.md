@@ -161,10 +161,12 @@ and collector scratch retain their separate `VirtualAlloc` ownership.
 
 Call-graph checks propagate allocation effects; backward liveness
 clears dead managed slots before allocation and calls that may collect.
-Liveness computes ordered per-block GEN/KILL and successor summaries once, then
-iterates over previous-round facts. It preserves the exact fixed point, fact
-ordering, unknown-edge errors and fuel exhaustion; incomplete facts cannot
-authorize removing roots. Indexed MIR loads and stores read the object owner
+Liveness resolves successor IDs in block order and computes GEN and KILL once
+per block. Each Jacobi round reads the previous round's facts. When an ordered
+fact changes, the next round revisits its predecessors. The solver returns
+the confirming round's facts in block order after their sets stop growing.
+Unknown edges and exhausted fuel return errors before roots can be removed.
+Indexed MIR loads and stores read the object owner
 and unsigned byte offset separately. Liveness retains the owner through
 preceding safepoints. The temporary machine address exists only during the
 memory instruction.

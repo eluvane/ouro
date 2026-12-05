@@ -387,19 +387,233 @@ def erasure_telescope_rejects_axiom : Bool :=
     erasure_telescope_rejected (prim_string_concat erasure_telescope_keep
       "axiom assumption : Number; def witness : Number := assumption; def result : Number := keep witness Zero;");
 
+private def erasure_case_failed_at (expected : Nat) (at : Nat) (failure : CompError) : Bool :=
+    let (ErrCode code name) := failure in
+    andb (eqNat code expected) (eqNat name at);
+
+private def erasure_plan_rejects_host_root (program : CheckedProgram) (name : Nat) : Bool :=
+    match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+    | CErr _ => False
+    | COk plan => let (MkPair _ finish) := plan in
+        match finish MkUnit with
+        | COk _ => False
+        | CErr failure => erasure_case_failed_at 47 name failure
+        end
+    end;
+
 private def erasure_telescope_rejects_c_host_root (entry : String) : Bool :=
     match erasure_telescope_compile (prim_string_concat (prim_string_concat "def " entry)
       " : Number -> Number := erased_function Number (fun (_proof : Number) => Number) (fun (_proof : Number) => Zero);") with
     | CErr _ => False
-    | COk program => match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
-        whnf_checked_indexed erasure_case_fuel program with
-      | COk _ => False
-      | CErr failure => if let ErrCode code name := (failure : CompError) then
-          andb (eqNat code 47) (eqNat name (erasure_telescope_get program entry))
-        else False
-      end
+    | COk program =>
+        let name : Nat := erasure_telescope_get program entry in
+        let malformed (_ : Nat) (_ : CheckEnvironment) (_ : CoreTerm) : NormalizeResult CoreTerm :=
+          NormalizeMalformed CoreTerm NormalizeCaseArguments in
+        let standalone : Bool := match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
+            malformed erasure_case_fuel program with
+          | COk _ => False
+          | CErr failure => erasure_case_failed_at 47 name failure
+          end in
+        let classify_first : Bool := match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+            malformed erasure_case_fuel program with
+          | COk _ => False
+          | CErr failure => erasure_case_failed_at 49 0 failure
+          end in
+        andb standalone (andb classify_first (erasure_plan_rejects_host_root program name))
     end;
 
 def erasure_telescope_rejects_c_entry : Bool := erasure_telescope_rejects_c_host_root "main";
 
 def erasure_telescope_rejects_c_eval : Bool := erasure_telescope_rejects_c_host_root "__ouro_eval";
+
+def erasure_plan_defers_body_failure : Bool :=
+    let body : String := foldr Nat String
+      (fun (_ : Nat) (tail : String) => prim_string_concat "Next (" (prim_string_concat tail ")"))
+      "Zero" (replicate Nat 0 20) in
+    let source : String := prim_string_concat (prim_string_concat "def first_body : Number := " body)
+      (prim_string_concat "; def second_body : Number := " (prim_string_concat body ";")) in
+    match erasure_telescope_compile source with
+    | CErr _ => False
+    | COk program => match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed 12 program with
+      | CErr _ => False
+      | COk plan => let (MkPair _ finish) := plan in
+          match finish MkUnit with
+          | COk _ => False
+          | CErr failure => erasure_case_failed_at 44 (erasure_telescope_get program "first_body") failure
+          end
+      end
+    end;
+
+def erasure_choice_call_body (term : CoreTerm) : Maybe CoreTerm :=
+    if let CLam _ first := term then
+      if let CLam _ second := (first : CoreTerm) then
+        if let CLam _ body := (second : CoreTerm) then Just CoreTerm body else Nothing CoreTerm
+      else Nothing CoreTerm
+    else Nothing CoreTerm;
+
+def erasure_choice_c_body (fuel : Nat) (program : CheckedProgram) (name : Nat) : Maybe CoreTerm :=
+    match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed fuel program with
+    | CErr _ => Nothing CoreTerm
+    | COk bodies => lookup Nat CoreTerm eqNat name bodies
+    end;
+
+def erasure_choice_runtime_call (callee : Nat) (term : CoreTerm) : Bool :=
+    if let JLam count inner := (extract_term term : JsIR) then
+      if let JLam items body := (inner : JsIR) then
+        if let JApp partial actual_items := (body : JsIR) then
+          if let JApp function actual_count := (partial : JsIR) then
+            all Bool (fun (valid : Bool) => valid)
+              [erasure_case_global_ir callee function, erasure_case_variable_ir count actual_count,
+               erasure_case_variable_ir items actual_items]
+          else False
+        else False
+      else False
+    else False;
+
+private def erasure_choice_checked_call (original : CoreTerm) (prepared : CoreTerm) : Bool :=
+    match erasure_choice_call_body original with
+    | Nothing => False
+    | Just logical => match erasure_choice_call_body prepared with
+      | Nothing => False
+      | Just emitted => eqTerm erasure_case_fuel logical emitted
+      end
+    end;
+
+private def erasure_choice_source : List String :=
+    [ "inductive Count : Type := | Start : Count | Advance : Count -> Count; representation Count := \"ouro.nat\";"
+    , "inductive Chain (Element : Type) : Type := | End : Chain Element | Link : Element -> Chain Element -> Chain Element; representation Chain := \"ouro.list\";"
+    , "inductive Couple (First : Type) (Second : Type) : Type := | Both : First -> Second -> Couple First Second; representation Couple := \"ouro.pair\";"
+    , "def Route : Type1 := (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element);"
+    , "def earlier (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := Both (Chain Element) (Chain Element) items (End Element);"
+    , "def later (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := let kept : Chain Element := items in Both (Chain Element) (Chain Element) kept (End Element);"
+    , "def different (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := Both (Chain Element) (Chain Element) (End Element) items;"
+    , "def Agreement (first : Route) (second : Route) : Type1 := (Element : Type) -> (depth : Count) -> (items : Chain Element) -> (Motive : Couple (Chain Element) (Chain Element) -> Type) -> Motive (first Element depth items) -> Motive (second Element depth items);"
+    , "def agrees (Element : Type) (depth : Count) (items : Chain Element) (Motive : Couple (Chain Element) (Chain Element) -> Type) : Motive (earlier Element depth items) -> Motive (later Element depth items) := fun (given : Motive (earlier Element depth items)) => given;"
+    , "def self_agrees (Element : Type) (depth : Count) (items : Chain Element) (Motive : Couple (Chain Element) (Chain Element) -> Type) : Motive (earlier Element depth items) -> Motive (earlier Element depth items) := fun (given : Motive (earlier Element depth items)) => given;"
+    , "def certify (first : (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element))"
+    , "(second : (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element))"
+    , "(_proof : (Element : Type) -> (depth : Count) -> (items : Chain Element) -> (Motive : Couple (Chain Element) (Chain Element) -> Type) -> Motive (first Element depth items) -> Motive (second Element depth items))"
+    , ": (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element) := first;"
+    , "def second_choice (first : (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element))"
+    , "(second : (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element))"
+    , "(_proof : (Element : Type) -> (depth : Count) -> (items : Chain Element) -> (Motive : Couple (Chain Element) (Chain Element) -> Type) -> Motive (first Element depth items) -> Motive (second Element depth items))"
+    , ": (Element : Type) -> Count -> Chain Element -> Couple (Chain Element) (Chain Element) := second;"
+    , "def unrelated (first : Route) (second : Route) (_proof : Agreement earlier later) : Route := first;"
+    , "axiom assumption : Agreement earlier different;"
+    , "def borrowed (Element : Type) (depth : Count) (items : Chain Element) (Motive : Couple (Chain Element) (Chain Element) -> Type) : Motive (earlier Element depth items) -> Motive (different Element depth items) := assumption Element depth items Motive;"
+    , "inductive Lookalike (First : Type) (Second : Type) : Type := | BothOther : First -> Second -> Lookalike First Second;"
+    , "def earlier_other (Element : Type) (depth : Count) (items : Chain Element) : Lookalike (Chain Element) (Chain Element) := BothOther (Chain Element) (Chain Element) items (End Element);"
+    , "def later_other (Element : Type) (depth : Count) (items : Chain Element) : Lookalike (Chain Element) (Chain Element) := let kept : Chain Element := items in BothOther (Chain Element) (Chain Element) kept (End Element);"
+    , "def agrees_other (Element : Type) (depth : Count) (items : Chain Element) (Motive : Lookalike (Chain Element) (Chain Element) -> Type) : Motive (earlier_other Element depth items) -> Motive (later_other Element depth items) := fun (given : Motive (earlier_other Element depth items)) => given;"
+    , "def certify_other (first : (Element : Type) -> Count -> Chain Element -> Lookalike (Chain Element) (Chain Element))"
+    , "(second : (Element : Type) -> Count -> Chain Element -> Lookalike (Chain Element) (Chain Element))"
+    , "(_proof : (Element : Type) -> (depth : Count) -> (items : Chain Element) -> (Motive : Lookalike (Chain Element) (Chain Element) -> Type) -> Motive (first Element depth items) -> Motive (second Element depth items))"
+    , ": (Element : Type) -> Count -> Chain Element -> Lookalike (Chain Element) (Chain Element) := first;"
+    , "def selected (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := certify earlier later agrees Element depth items;"
+    , "def choose_second (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := second_choice earlier later agrees Element depth items;"
+    , "def changed_argument (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := certify earlier later agrees Element (Advance depth) items;"
+    , "def mismatched_proof (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := certify earlier later self_agrees Element depth items;"
+    , "def different_chooser (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := unrelated earlier different agrees Element depth items;"
+    , "def assumed_proof (Element : Type) (depth : Count) (items : Chain Element) : Couple (Chain Element) (Chain Element) := certify earlier different borrowed Element depth items;"
+    , "def unregistered_pair (Element : Type) (depth : Count) (items : Chain Element) : Lookalike (Chain Element) (Chain Element) := certify_other earlier_other later_other agrees_other Element depth items;"
+    ];
+
+private def erasure_choice_program : CompResult CheckedProgram :=
+    compile_checked_source erasure_case_fuel
+      (prim_string_to_char_codes (foldr String String prim_string_concat "" erasure_choice_source));
+
+private def erasure_plan_matches_output (program : CheckedProgram) (types : List Nat)
+    (bodies : List (Pair Nat CoreTerm)) : Bool :=
+    let same (left : Pair Nat CoreTerm) (right : Pair Nat CoreTerm) : Bool :=
+      let (MkPair left_name left_body) := left in
+      let (MkPair right_name right_body) := right in
+      andb (eqNat left_name right_name) (eqTerm erasure_case_fuel left_body right_body) in
+    match checked_program_type_globals_indexed whnf_checked_indexed erasure_case_fuel program with
+    | CErr _ => False
+    | COk expected_types => match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+        | CErr _ => False
+        | COk expected_bodies =>
+            let matched : List Bool := zip_with (Pair Nat CoreTerm) (Pair Nat CoreTerm) Bool same expected_bodies bodies in
+            andb (primitive_bytes_equal expected_types types)
+              (andb (eqNat (length (Pair Nat CoreTerm) expected_bodies) (length (Pair Nat CoreTerm) bodies))
+                (all Bool (fun (equal : Bool) => equal) matched))
+        end
+    end;
+
+private def erasure_choice_uses_later (program : CheckedProgram) (bodies : List (Pair Nat CoreTerm)) : Bool :=
+    let selected : Nat := erasure_telescope_get program "selected" in
+    let later : Nat := erasure_telescope_get program "later" in
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    match lookup Nat CoreTerm eqNat selected (checked_program_cores program) with
+    | Nothing => False
+    | Just original => match check_environment_const selected environment with
+        | Nothing => False
+        | Just accepted => match lookup Nat CoreTerm eqNat selected bodies with
+            | Nothing => False
+            | Just emitted => andb (eqTerm erasure_case_fuel original accepted)
+                (andb (erasure_choice_runtime_call later emitted)
+                  (notb (erasure_choice_checked_call original emitted)))
+            end
+        end
+    end;
+
+def erasure_choice_selects_checked_route : Bool :=
+    match erasure_choice_program with
+    | CErr _ => False
+    | COk program => match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+      | CErr _ => False
+      | COk plan => let (MkPair types finish) := plan in
+          match finish MkUnit with
+          | CErr _ => False
+          | COk bodies => andb (erasure_plan_matches_output program types bodies)
+              (erasure_choice_uses_later program bodies)
+          end
+      end
+    end;
+
+def erasure_choice_preserves_unlicensed_calls : Bool :=
+    match erasure_choice_program with
+    | CErr _ => False
+    | COk program =>
+        match checked_program_emission_cores_indexed erasure_prepare_closed_indexed whnf_checked_indexed
+            erasure_case_fuel program with
+        | CErr _ => False
+        | COk bodies => all String (fun (name : String) =>
+            let id : Nat := erasure_telescope_get program name in
+            match lookup Nat CoreTerm eqNat id (checked_program_cores program) with
+            | Nothing => False
+            | Just original => match lookup Nat CoreTerm eqNat id bodies with
+              | Nothing => False
+              | Just prepared => erasure_choice_checked_call original prepared
+              end
+            end)
+          ["choose_second", "changed_argument", "mismatched_proof", "different_chooser", "assumed_proof", "unregistered_pair"]
+        end
+    end;
+
+def erasure_choice_preserves_fuel_failure : Bool :=
+    match erasure_choice_program with
+    | CErr _ => False
+    | COk program =>
+        let id : Nat := erasure_telescope_get program "selected" in
+        let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+        match check_environment_const id environment with
+        | Nothing => False
+        | Just original =>
+            let prepare (fuel : Nat) : CheckResult CoreTerm :=
+              erasure_prepare_closed_indexed fuel environment (Nil Nat) original in
+            andb (match prepare 0 with
+              | CheckErr failure => if let CheckResourceLimit := (failure : CheckFailure) then True else False
+              | CheckOk _ => False
+              end)
+              (any Nat (fun (fuel : Nat) => match prepare fuel with
+                | CheckErr _ => False
+                | CheckOk prepared => erasure_choice_checked_call original prepared
+                end) [12, 20, 40])
+        end
+    end;

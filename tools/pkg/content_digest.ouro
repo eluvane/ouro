@@ -1,0 +1,65 @@
+import "../../std/crypto.ouro";
+
+inductive PkgContentError : Type :=
+  | PkgContentLengthExceeded : Nat -> PkgContentError
+  | PkgContentShaError : Sha256StreamError -> PkgContentError;
+
+private inductive PkgContentStorage : Type :=
+  | PkgContentStream : Sha256Stream -> PkgContentStorage;
+
+def PkgContentDigest : Type := PkgContentStorage;
+
+def pkg_content_error_message (cause : PkgContentError) : String :=
+    match cause with
+    | PkgContentLengthExceeded count =>
+        str_cat4 "package transcript byte count " (str_of_nat count)
+          " must be below " (str_of_nat sha256_stream_byte_limit)
+    | PkgContentShaError error => sha256_stream_error_message error
+    end;
+
+private def pkg_content_sha (A : Type) (result : Either Sha256StreamError A)
+    : Either PkgContentError A :=
+    match result with
+    | Left error =>
+        match error with
+        | Sha256StreamByteLimitExceeded count => Left PkgContentError A (PkgContentLengthExceeded count)
+        | Sha256StreamInvalidState => Left PkgContentError A (PkgContentShaError error)
+        end
+    | Right value => Right PkgContentError A value
+    end;
+
+def pkg_content_empty : Either PkgContentError PkgContentDigest :=
+    let? (Left, Right) : Either PkgContentError PkgContentDigest do
+      let state : Sha256Stream := (pkg_content_sha Sha256Stream
+        (sha256_stream_update sha256_stream_init "ouro-pkg-tree-v2\n"))?;
+      PkgContentStream state
+    end;
+
+-- Call in byte order with relative UTF-8 paths that use `/`.
+def pkg_content_step (digest : PkgContentDigest) (path : String) (body : String)
+    : Either PkgContentError PkgContentDigest :=
+    let (PkgContentStream state) := digest in
+    let (Sha256StreamOf count _ _) := state in
+    let path_bytes : Nat := str_len path in
+    let body_bytes : Nat := str_len body in
+    let path_header : String := str_concat (str_of_nat path_bytes) ":" in
+    let body_header : String := str_concat (str_of_nat body_bytes) ":" in
+    -- Report the size of the whole frame and reject it before hashing any part.
+    let total : Nat := add (add count (add (str_len path_header) path_bytes))
+      (add (str_len body_header) body_bytes) in
+    if ltb_nat total sha256_stream_byte_limit then
+      let? (Left, Right) : Either PkgContentError PkgContentDigest do
+        let path_size : Sha256Stream := (pkg_content_sha Sha256Stream (sha256_stream_update state path_header))?;
+        let path_data : Sha256Stream := (pkg_content_sha Sha256Stream (sha256_stream_update path_size path))?;
+        let body_size : Sha256Stream := (pkg_content_sha Sha256Stream (sha256_stream_update path_data body_header))?;
+        let body_data : Sha256Stream := (pkg_content_sha Sha256Stream (sha256_stream_update body_size body))?;
+        PkgContentStream body_data
+      end
+    else Left PkgContentError PkgContentDigest (PkgContentLengthExceeded total);
+
+def pkg_content_finish (digest : PkgContentDigest) : Either PkgContentError String :=
+    let (PkgContentStream state) := digest in
+    let? (Left, Right) : Either PkgContentError String do
+      let hex : String := (pkg_content_sha String (sha256_stream_final state))?;
+      str_concat "sha256:" hex
+    end;

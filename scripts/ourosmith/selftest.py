@@ -291,11 +291,14 @@ class HarnessTests(unittest.TestCase):
     def test_large_recipe_keeps_runtime_deadline(self):
         from ourosmith.surface.analyzer_lines import program, run_checks as analyzer_checks
         from ourosmith.surface.library import run_expressions
+        from ourosmith.surface.parser import run_checks as parser_checks
         from ourosmith.surface.run import StepFailure, SurfaceRunner
 
-        recipes = ((program(1)[1], analyzer_checks),
+        saved = {"source": 'def main : IO Unit := println "saved";', "expected_stdout": "saved\n"}
+        recipes = ((program(1)[1], analyzer_checks, True),
+                   ("saved\n", lambda run, directory: parser_checks(run, directory, saved), True),
                    ("saved\n", lambda run, directory: run_expressions(
-                       run, directory, "stdlib_protocols", [('"saved"', "saved")], ["std/json.ouro"], "stdlib-protocols")))
+                       run, directory, "stdlib_protocols", [('"saved"', "saved")], ["std/json.ouro"], "stdlib-protocols"), False))
         expected = ""
         hanging = False
         preparation_hanging = False
@@ -304,7 +307,7 @@ class HarnessTests(unittest.TestCase):
         def execute(argv, *, timeout_s, **_kwargs):
             phase = ("check-emit-c" if "--emit-c" in argv else "check" if "check" in argv else
                      "native-compile" if any(arg.endswith("/surface/native_compile.py") for arg in argv) else "native-run")
-            calls.append((phase, timeout_s))
+            calls.append((phase, timeout_s, "--no-optimize-generated" in argv))
             duration = (901 if preparation_hanging else 61) if phase != "native-run" else 21 if hanging else 1
             status = "timeout" if duration > timeout_s else "ok"
             stdout = ({"check": "CHECK_OK\n", "check-emit-c": "/* checked source */\n", "native-run": expected}).get(phase, "")
@@ -319,12 +322,13 @@ class HarnessTests(unittest.TestCase):
              patch("ourosmith.surface.run.run_limited", side_effect=execute):
             runner = SurfaceRunner(report(), Path(directory), [1], timeout=20)
             runner.seed, runner.cc = 1, "cc"
-            for recipe_expected, run_checks in recipes:
+            for recipe_expected, run_checks, unoptimized in recipes:
                 expected = recipe_expected
                 calls.clear()
                 hanging = False
                 run_checks(runner, Path(directory))
-                self.assertEqual(calls, [("check-emit-c", 900), ("native-compile", 900), ("native-run", 20)])
+                self.assertEqual(calls, [("check-emit-c", 900, False), ("native-compile", 900, unoptimized),
+                                         ("native-run", 20, False)])
                 self.assertEqual(runner.timeout, 20)
                 with self.assertRaises(StepFailure) as ordinary:
                     runner.check(Path(directory) / "main.ouro", artifact=False)
@@ -344,7 +348,7 @@ class HarnessTests(unittest.TestCase):
                 analyzer_checks(runner, Path(directory))
             self.assertEqual((unavailable.exception.prop, unavailable.exception.classification),
                              ("native-compile", "oracle-unavailable"))
-            self.assertEqual(calls, [("check", 900)])
+            self.assertEqual(calls, [("check", 900, False)])
 
     def test_crypto_scopes_follow_combined_checker_acceptance(self):
         from ourosmith.surface.run import StepFailure, SurfaceRunner
@@ -838,6 +842,63 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual(check.call_count, 1)
                     self.assertNotIn("saved", check.call_args.kwargs)
 
+    def test_surface_seed_coverage_rejects_missing_duplicate_and_reset_ordinals(self):
+        from ourosmith.surface.inventory import seed_case_problems
+        from ourosmith.surface.run import SurfaceRunner
+
+        seeds = list(range(100000, 100022))
+        for profile, mutated in (("pr", {0, 1}), ("nightly", {0, 1, 20})):
+            value = Report(profile=profile, generator_hash="selftest", seeds=seeds, command="test")
+            with patch("ourosmith.surface.run.environment", return_value={}):
+                runner = SurfaceRunner(value, ROOT / "_build/smith/selftest", seeds, overrides={"ouro1": Path("unused")})
+            with patch.object(runner, "positive"), patch.object(runner, "negative"):
+                for index, seed in enumerate(seeds):
+                    runner.run_seed(index, seed)
+            cases = runner.coverage["seed_cases"]
+            self.assertEqual({int(case.split("/")[0]) for case in cases if case.endswith("-lex-fuel")}, mutated)
+            self.assertEqual(seed_case_problems(profile, seeds, cases), [])
+            for count in (True, 2):
+                self.assertTrue(seed_case_problems(profile, seeds, {**cases, "0/surface-100000": count}))
+            changed = cases.copy()
+            changed["0/surface-100020"] = changed.pop("20/surface-100020")
+            problems = seed_case_problems(profile, seeds, changed)
+            self.assertTrue(any("missing" in item for item in problems))
+            self.assertTrue(any("unexpected" in item for item in problems))
+
+    @scheduler_host(2)
+    def test_surface_workers_keep_profile_settings_and_separate_allocations(self):
+        from local_scheduler import Allocation, MEMORY_ENV
+        from ourosmith import host
+        from ourosmith.surface.run import SurfaceRunner
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(host, "shell", return_value=Path(sys.executable)),
+              patch("ourosmith.surface.run.shutil.which") as find_cc,
+              patch.object(host, "build_config", wraps=host.build_config) as load,
+              patch.object(SurfaceRunner, "run_seed", autospec=True) as sample):
+            work = Path(directory)
+            roots = {}
+            for name, cache in (("first", "0"), ("second", "1")):
+                find_cc.return_value = name + "-cc"
+                with patch.dict(os.environ, {"OURO_C_BUILD_DIR": str(work / name), "OURO_CACHE": cache}):
+                    roots[name] = SurfaceRunner(report(), work / name, [1], memory_mb=1,
+                                                overrides={"ouro1": work / "ouro1"})
+            roots["first"].env["SMITH_PRIVATE"] = "parent"
+            for index, (name, jobs, memory) in enumerate((("first", 1, 16), ("first", 2, 32), ("second", 1, 16))):
+                roots[name].seed_report((index, index), Allocation(jobs, memory))
+                worker = sample.call_args.args[0]
+                self.assertNotIn("SMITH_PRIVATE", worker.env)
+                worker.env["SMITH_PRIVATE"] = "child"
+                self.assertEqual(worker.env["OURO_HOSTED_FMT"], (work / name / "ouro-fmt").as_posix())
+                self.assertEqual((worker.env[JOBS_ENV], worker.env[MEMORY_ENV]), (str(jobs), str(memory)))
+                with patch.object(worker, "command", return_value=RunResult("ok", 0, "output", "", 0, 0)) as command:
+                    worker.native(work / "main.ouro")
+                argv = command.call_args_list[1].args[0]
+                self.assertEqual((argv[argv.index("--cc") + 1], "--no-cache" in argv), (name + "-cc", name == "first"))
+            self.assertEqual(roots["first"].env["SMITH_PRIVATE"], "parent")
+            self.assertEqual(find_cc.call_count, 2)
+            self.assertEqual(load.call_count, 2)
+
     @scheduler_host(2)
     def test_parallel_surface_results_preserve_order_and_failures(self):
         import threading
@@ -956,6 +1017,118 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting surface report section"):
             runner.merge_seed(conflict)
 
+    @scheduler_host(3)
+    def test_large_recipe_group_bounds_children_and_measures_paired_processes(self):
+        import threading
+        from local_scheduler import MEMORY_ENV, Allocation
+        from ourosmith.surface import recipe_pool
+        from ourosmith.surface.run import StepFailure, SurfaceRunner
+
+        large = {"parser_contract", "analyzer_lines"}
+        exclusive = {"compiler_parity", "module_cache", "import_modules", "user_test_runner", "selftest_missing_golden"}
+        names = ["ordinary", "module_cache", "parser_contract", "compiler_parity", "analyzer_lines",
+                 "import_modules", "user_test_runner", "selftest_missing_golden"]
+        lease = Allocation(3, 12288)
+        active = set()
+        lock = threading.Lock()
+        sampled = {name: threading.Event() for name in large}
+        reads = dict.fromkeys(large, 0)
+
+        def read_rss(pid):
+            self.assertEqual(pid, os.getpid())
+            with lock:
+                paired = large.intersection(active)
+                if not paired or "ordinary" not in active:
+                    return 0
+                name, = paired
+                reads[name] += 1
+                if reads[name] == 4:
+                    sampled[name].set()
+                if name == "analyzer_lines":
+                    if reads[name] % 2:
+                        raise OSError("unavailable process table")
+                    return 0
+                return 1536 * 1024
+
+        def recipe(worker, *, only):
+            with lock:
+                if only in exclusive or (only in large and not overlap):
+                    self.assertFalse(active)
+                if only in large:
+                    self.assertFalse(large.intersection(active))
+                self.assertFalse(exclusive.intersection(active))
+                active.add(only)
+            try:
+                shared = only == "ordinary" or (only in large and overlap)
+                self.assertEqual(worker.allocation, Allocation(1, 2048) if shared else lease)
+                if shared:
+                    worker.command(["bounded-child"], worker.work, only, env={JOBS_ENV: "20", MEMORY_ENV: "24000"})
+                if overlap and only in large:
+                    self.assertTrue(sampled[only].wait(timeout=5))
+                if overlap and only == "ordinary":
+                    for name in ("parser_contract", "analyzer_lines"):
+                        self.assertTrue(sampled[name].wait(timeout=5))
+                worker.case_id, worker.input = only, {"recipe": only}
+                worker.summary.cases += 1
+                worker.count("features", only)
+                worker.record(StepFailure(only, "expected", "injected failure"))
+            finally:
+                with lock:
+                    active.remove(only)
+
+        def child(_argv, *, env, memory_mb, **_kwargs):
+            self.assertEqual((env["OURO_JOBS"], env[JOBS_ENV], env[MEMORY_ENV], memory_mb), ("1", "1", "2048", 2048))
+            return RunResult("ok", 0, "", "", 0, 0)
+
+        reports = []
+        with (tempfile.TemporaryDirectory() as folder,
+              patch("ourosmith.surface.run.environment", return_value={}),
+              patch("ourosmith.surface.run.job_count", return_value=3),
+              patch("ourosmith.surface.run.run_limited", side_effect=child),
+              patch("ourosmith.surface.tools.PROPERTIES", [SimpleNamespace(__name__=name) for name in names]),
+              patch("ourosmith.surface.tools.run_tools", side_effect=recipe),
+              patch.object(recipe_pool, "sys", SimpleNamespace(platform="linux")),
+              patch.object(recipe_pool, "available_memory_mib", return_value=12288),
+              patch.object(recipe_pool, "tree_rss_kb", side_effect=read_rss)):
+            for overlap in (False, True):
+                value = report()
+                with patch.dict(os.environ, {"OURO_SMITH_RECIPE_OVERLAP": str(int(overlap))}):
+                    runner = SurfaceRunner(value, Path(folder) / str(overlap), [1], memory_mb=2048,
+                                           allocation=lease, overrides={"ouro1": Path("unused")})
+                    runner.run_recipes()
+                self.assertEqual([finding.prop for finding in value.findings], names)
+                self.assertEqual(value.timing["surface.recipes.scheduler.overlap_enabled"], int(overlap))
+                reports.append(value)
+        self.assertEqual(reports[0].fingerprint(), reports[1].fingerprint())
+        timing = reports[1].timing
+        self.assertEqual(timing["surface.recipes.scheduler.peak_memory_mib"], 6144)
+        self.assertEqual(timing["surface.recipes.scheduler.peak_jobs"], 2)
+        for name in large:
+            self.assertEqual(timing[f"surface.recipe.{name}.overlapping_recipes"], 1)
+        self.assertGreater(timing["surface.recipe.parser_contract.paired_rss_samples"], 0)
+        self.assertEqual(timing["surface.recipe.parser_contract.paired_peak_tree_rss_mib"], 1536)
+        self.assertEqual(timing["surface.recipe.analyzer_lines.paired_rss_samples"], 0)
+        self.assertGreater(timing["surface.recipe.analyzer_lines.paired_rss_unavailable_samples"], 0)
+        self.assertNotIn("surface.recipe.analyzer_lines.paired_peak_tree_rss_mib", timing)
+
+    def test_large_recipe_overlap_requires_explicit_mode_and_known_budget(self):
+        from ourosmith.surface.recipe_pool import overlap_enabled
+
+        with (patch.dict(os.environ),
+              patch("ourosmith.surface.recipe_pool.available_memory_mib", return_value=6144) as available):
+            os.environ.pop("OURO_SMITH_RECIPE_OVERLAP", None)
+            self.assertFalse(overlap_enabled(3, 12288, 2048))
+            os.environ["OURO_SMITH_RECIPE_OVERLAP"] = "1"
+            for jobs, memory in ((1, 12288), (2, None), (3, 6143)):
+                self.assertFalse(overlap_enabled(jobs, memory, 2048))
+            self.assertTrue(overlap_enabled(2, 6144, 2048))
+            for current in (6143, None):
+                available.return_value = current
+                self.assertFalse(overlap_enabled(2, 6144, 2048))
+            os.environ["OURO_SMITH_RECIPE_OVERLAP"] = "unknown"
+            with self.assertRaisesRegex(ValueError, "OURO_SMITH_RECIPE_OVERLAP"):
+                overlap_enabled(3, 12288, 2048)
+
     @scheduler_host(2)
     def test_eval_pair_keeps_child_budgets_and_detects_same_wrong_output(self):
         from threading import Barrier
@@ -967,11 +1140,15 @@ class HarnessTests(unittest.TestCase):
             with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
                 barrier = Barrier(2) if jobs == 20 else None
+                tools = {"ouro1": work / "compiler", "ouro-collect": work / "prepared" / "ouro-collect"}
+                cold_dir = (work / "cold-tools").as_posix()
 
-                def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work):
+                def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work, tools=tools):
                     self.assertEqual(env["OURO_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_MEMORY_MIB"], "64")
+                    self.assertEqual(env.get("OURO1_COMPILER"), tools["ouro1"].as_posix())
+                    self.assertEqual(env.get("OURO_C_BUILD_DIR"), tools["ouro-collect"].parent.as_posix())
                     self.assertEqual((cwd, timeout_s, memory_mb), (work, 60, 64))
                     if barrier is not None:
                         barrier.wait(timeout=5)
@@ -980,10 +1157,10 @@ class HarnessTests(unittest.TestCase):
 
                 with patch("ourosmith.surface.run.environment", return_value={}), \
                      patch("ourosmith.surface.run.available_memory_mib", return_value=128), \
-                     patch.object(parity, "environment", return_value={}) as environment, \
+                     patch.object(parity, "environment", return_value={"OURO_C_BUILD_DIR": cold_dir}) as environment, \
                      patch.object(parity, "job_count", return_value=jobs), \
                      patch.object(parity, "run_limited", side_effect=execute) as commands:
-                    runner = SurfaceRunner(report(), work, [1], memory_mb=64, overrides={"ouro1": work / "compiler"})
+                    runner = SurfaceRunner(report(), work, [1], memory_mb=64, overrides=tools)
                     with self.assertRaises(StepFailure) as error:
                         parity.eval_pair(runner, work, [work / "shell", work / "ouro1.sh"], work / "main.ouro", expected)
                 self.assertEqual((error.exception.prop, error.exception.classification), ("eval-parallel", "property-violation"))
@@ -993,7 +1170,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual((work / "parallel-print.stdout").read_text(encoding="utf-8"), parity.nat_output(2))
                 self.assertEqual((work / "parallel-expr.stdout").read_text(encoding="utf-8"), parity.nat_output(4))
 
-    def test_parity_evals_use_the_selected_shell(self):
+    def test_parity_evals_use_the_selected_shell_and_toolchain(self):
         from ourosmith import host
         from ourosmith.surface import parity
 
@@ -1011,6 +1188,8 @@ class HarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             sh = directory / "wrapper" / "sh"
+            bindings = {"OURO1_COMPILER": (directory / "compiler").as_posix(),
+                        "OURO_C_BUILD_DIR": (directory / "prepared").as_posix()}
             steps = []
 
             def command(argv, _cwd, step, **options):
@@ -1020,10 +1199,11 @@ class HarnessTests(unittest.TestCase):
                 steps.append(step)
                 self.assertEqual(argv[0], sh)
                 self.assertEqual(options["env"]["OURO_POSIX_SH"], sh.as_posix())
+                self.assertEqual({key: options["env"].get(key) for key in bindings}, bindings)
                 self.assertEqual(options["timeout"], 60)
                 return next(eval_results)
 
-            run = SimpleNamespace(overrides={}, input=None, command=command, count=Mock(),
+            run = SimpleNamespace(overrides={}, env=bindings, input=None, command=command, count=Mock(),
                                   accepts=Mock(return_value=core), native=Mock(return_value=RunResult("ok", 0, parity.nat_output(2), "", 0, 0)),
                                   output=lambda result: result.stdout + result.stderr,
                                   require=lambda ok, step, *_details: self.assertTrue(ok, step))
@@ -1783,13 +1963,18 @@ class HarnessTests(unittest.TestCase):
             result(1, "ok run ./success_test.ouro\n", "FAIL run ./failure_test.ouro\ntest: failed\n"),
             result(1, stderr="FAIL golden\n"),
         ])
-        run = SimpleNamespace(seed=4, command=command, require=lambda ok, step, *_details: self.assertTrue(ok, step),
-                              tool=lambda name: name, output=lambda child: child.stdout + child.stderr)
         work = (ROOT / "_build").resolve()
         self.assertEqual(work.parent, ROOT)
         work.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=work, prefix="smith-launch-") as temporary:
             directory = Path(temporary)
+            logical_runner = directory / "tools" / "ouro-test"
+            runner = logical_runner.with_suffix(".exe") if os.name == "nt" else logical_runner
+            selected = {"ouro1": directory / "producer" / "stage-two", "ouro-test": runner,
+                        "ouro-collect": directory / "collector" / "ouro-collect"}
+            run = SimpleNamespace(seed=4, command=command, tool=selected.__getitem__,
+                                  require=lambda ok, step, *_details: self.assertTrue(ok, step),
+                                  output=lambda child: child.stdout + child.stderr)
             discover = Mock(side_effect=[directory / f"shell-{i}" / "sh" for i in range(7)])
             with patch.object(host, "shell", discover), patch.object(tools, "shell", discover):
                 tools.user_test_runner(run, directory)
@@ -1801,6 +1986,24 @@ class HarnessTests(unittest.TestCase):
             child = call.kwargs["env"]
             self.assertEqual(child["OURO_POSIX_SH"], sh.as_posix())
             self.assertEqual(child["PATH"].split(os.pathsep)[1], str(sh.parent))
+        builds = [call for call in command.call_args_list if call.args[2] == "test-program-build"]
+        runs = [call for call in command.call_args_list if call.args[2].startswith("test-runner-")]
+        self.assertEqual([call.args[2] for call in runs], ["test-runner-pass", "test-runner-fail",
+                                                           "test-runner-discovery", "test-runner-golden"])
+        for call in builds + runs:
+            child = call.kwargs["env"]
+            self.assertEqual(child["OURO_BUILD_TOOL_COMPILER"], selected["ouro1"].as_posix())
+        for call in runs:
+            child = call.kwargs["env"]
+            self.assertEqual(child["OURO1_COMPILER"], selected["ouro1"].as_posix())
+            self.assertEqual(child["OURO_PREPARED_COLLECTOR"], selected["ouro-collect"].as_posix())
+            if call.args[2] == "test-runner-discovery":
+                self.assertEqual(call.args[0][1:], [ROOT / "scripts/ouro1.sh", "test"])
+                self.assertEqual(child["OURO_PREPARED_TEST_RUNNER"], logical_runner.as_posix())
+                self.assertNotIn("OURO_TEST_OUT", child)
+            else:
+                self.assertEqual(call.args[0][0], runner)
+                self.assertEqual(child["OURO_TEST_OUT"], (directory / "runner-bin").as_posix())
 
     def test_surface_evaluator_and_shrink(self):
         from ourosmith.surface import gen
@@ -1906,6 +2109,34 @@ class LimitTests(unittest.TestCase):
         result = run_limited([str(ROOT / "_build/smith/absent-executable")], timeout_s=1, memory_mb=64)
         self.assertEqual(result.classify(), "spawn-error")
 
+    @unittest.skipUnless(os.name == "nt", "Windows Job exit status")
+    def test_windows_job_preserves_full_exit_status_and_binary_logs(self):
+        from ourosmith.windows_job import Job, cpu_affinity_masks
+
+        python = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S"]
+        mask = cpu_affinity_masks()[0]
+        source = """
+import ctypes
+import sys
+sys.stdout.buffer.write(b"stdout\\x00\\xff\\r\\n")
+sys.stderr.buffer.write(b"stderr\\x00\\xff\\r\\n")
+sys.stdout.flush()
+sys.stderr.flush()
+exit_process = ctypes.WinDLL("kernel32").ExitProcess
+exit_process.argtypes = [ctypes.c_uint32]
+exit_process.restype = None
+exit_process(int(sys.argv[1]))
+"""
+        with contextlib.closing(Job(96, cpu_mask=mask)) as group:
+            for code in (259, 0x7FFF_FFFF, 0x8000_0000, 0xC000_0005, 0xFFFF_FFFF):
+                with self.subTest(code=hex(code)):
+                    stdout, stderr = io.BytesIO(), io.BytesIO()
+                    result = run_limited_bytes([*python, "-c", source, str(code)], timeout_s=4, memory_mb=64,
+                                               shared_job=group.name, windows_cpu_mask=mask, output_files=(stdout, stderr))
+                    self.assertEqual((result.status, result.returncode), ("ok", code), result)
+                    self.assertEqual(stdout.getvalue(), b"stdout\x00\xff\r\n")
+                    self.assertEqual(stderr.getvalue(), b"stderr\x00\xff\r\n")
+
     @unittest.skipUnless(os.name == "nt", "Windows shared job limits")
     def test_shared_job_keeps_command_limit_and_aggregate_limit(self):
         from ourosmith.windows_job import Job
@@ -1923,6 +2154,101 @@ class LimitTests(unittest.TestCase):
                     self.assertEqual(large.classify(), "memory", large)
                 finally:
                     group.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
+    def test_windows_cpu_subset_bounds_worker_and_nested_emitter(self):
+        from ourosmith.windows_job import cpu_affinity_masks
+
+        available = cpu_affinity_masks()
+        if len(available) < 2:
+            self.skipTest("two permitted CPUs are required")
+        masks = (available[0], available[-1])
+        first = (masks[0],)
+        scripts = ROOT / "scripts"
+        python = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S"]
+        read_affinity = (f"import sys; sys.path.insert(0, {str(scripts)!r}); "
+                         "from ourosmith.windows_job import cpu_affinity_masks; print(cpu_affinity_masks(), flush=True)")
+        probe = [*python, "-c", read_affinity]
+        emitter = [*python, "-c", f"import subprocess\n{read_affinity}\nsubprocess.run({probe!r}, check=True, timeout=5)"]
+        launcher = [*python, str(scripts / "ourosmith/exec_child.py")]
+        worker = f"""
+import subprocess
+import sys
+import tempfile
+from contextlib import closing
+sys.path.insert(0, {str(scripts)!r})
+from ourosmith.windows_job import Job, _job_limits, cpu_affinity_masks, single_cpu_phase
+limits = _job_limits(None)
+assert limits.basic.affinity == {sum(masks)} and limits.basic.flags == 0x6610
+assert limits.job_memory == 128 * 1024 * 1024
+assert cpu_affinity_masks() == {masks!r}
+with single_cpu_phase(), closing(Job(64, cpu_mask={masks[0]})) as nested:
+    assert cpu_affinity_masks() == {first!r}
+    with tempfile.TemporaryFile() as output:
+        subprocess.run({launcher!r} + [nested.name] + {emitter!r}, stdout=output, timeout=8, check=True)
+        output.seek(0)
+        assert output.read().splitlines() == [{repr(first).encode()!r}] * 2
+assert cpu_affinity_masks() == {masks!r}
+try:
+    with single_cpu_phase():
+        assert cpu_affinity_masks() == {first!r}
+        raise LookupError("phase failure")
+except LookupError:
+    assert cpu_affinity_masks() == {masks!r}
+subprocess.run({probe!r}, check=True, timeout=5)
+"""
+        result = run_limited([*python, "-c", worker], timeout_s=15, memory_mb=128, windows_cpu_masks=masks)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.stdout.strip(), repr(masks))
+        self.assertGreater(result.peak_rss_mb, 0)
+        self.assertLessEqual(result.peak_rss_mb, 128)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
+    def test_windows_cpu_subset_rejects_invalid_masks_and_legacy_multi_bit(self):
+        from ourosmith.limits import _run_limited
+        from ourosmith.windows_job import Job, cpu_affinity_masks
+
+        with patch("ourosmith.windows_job._processor_group_count", return_value=2):
+            self.assertEqual(cpu_affinity_masks(single_group_only=True), ())
+            with self.assertRaisesRegex(OSError, "one active processor group"):
+                Job(64, cpu_masks=(1, 2))
+        available = cpu_affinity_masks()
+        first = available[0]
+        outside = 1 << available[-1].bit_length()
+        for masks in ((), [first], (first, first), (0,), (-1,), (3,), (True,), (outside,)):
+            with self.subTest(masks=masks), self.assertRaises(ValueError):
+                run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_masks=masks)
+        with self.assertRaisesRegex(ValueError, "single CPU affinity bit"):
+            Job(64, cpu_mask=3)
+        with self.assertRaisesRegex(ValueError, "single CPU affinity bit"):
+            run_limited_bytes([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=3)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            _run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=first, windows_cpu_masks=(first,))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
+    def test_windows_cpu_subset_fails_before_launch_when_job_readback_differs(self):
+        import ctypes
+
+        from ourosmith import windows_job
+
+        set_information = windows_job.set_information
+
+        def apply_smaller_limit(handle, kind, data, size):
+            if kind == windows_job.JOB_EXTENDED_LIMITS:
+                ctypes.cast(data, ctypes.POINTER(windows_job.ExtendedLimits)).contents.job_memory -= windows_job.MIB
+            return set_information(handle, kind, data, size)
+
+        with (patch.object(windows_job, "set_information", side_effect=apply_smaller_limit),
+              patch("ourosmith.limits.subprocess.Popen") as launch):
+            result = run_limited([sys.executable], timeout_s=1, memory_mb=64,
+                                 windows_cpu_masks=windows_job.cpu_affinity_masks()[:1])
+        self.assertEqual(result.status, "spawn-error")
+        self.assertIn("did not apply the requested Job CPU affinity and memory limits", result.stderr)
+        launch.assert_not_called()
+
+    def test_windows_cpu_subset_requires_windows(self):
+        with patch("ourosmith.limits.os.name", "posix"), self.assertRaisesRegex(ValueError, "affinity requires Windows"):
+            run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_masks=(1,))
 
     @unittest.skipUnless(os.name == "nt", "Windows shared job limits")
     def test_shared_job_bounds_combined_memory_of_peer_commands(self):

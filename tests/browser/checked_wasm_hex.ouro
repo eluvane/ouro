@@ -1,0 +1,64 @@
+import "../../std/types.ouro";
+import "../../std/hex.ouro" as Hex;
+
+-- Balanced peeling keeps the count and offset checks off a linear stack.
+private def drop_power : Nat -> Nat -> Nat :=
+    fix drop (power : Nat) (value : Nat) : Nat :=
+      match value with
+      | Z => Z
+      | S rest => match power with
+        | Z => rest
+        | S smaller => drop smaller (drop smaller value)
+        end
+      end;
+
+private def before_power : Nat -> Nat -> Nat :=
+    fix before (power : Nat) (value : Nat) : Nat :=
+      match power with
+      | Z => value
+      | S smaller => before smaller (drop_power smaller value)
+      end;
+
+private def prepend_powers : Nat -> Nat -> List Nat -> List Nat :=
+    fix prepend (power : Nat) (value : Nat) (suffix : List Nat) : List Nat :=
+      match value with
+      | Z => suffix
+      | S before => match power with
+        | Z => match before with | Z => Cons Nat 0 suffix | S _ => Cons Nat 254 suffix end
+        | S smaller => match before_power power value with
+          | Z => prepend smaller value suffix
+          | S rest => Cons Nat power (prepend smaller rest suffix)
+          end
+        end
+      end;
+
+-- NUL followed by 1 inserts a Nat that cannot cross the byte ABI.
+private def hex_input (input : List Nat) : List Nat :=
+    match input with
+    | Nil => input
+    | Cons first tail => match first with
+      | S _ => input
+      | Z => match tail with
+        | Nil => input
+        | Cons selector suffix => match selector with
+          | Z => input
+          | S previous => match previous with
+            | Z => Cons Nat 256 suffix
+            | S _ => input
+            end
+          end
+        end
+      end
+    end;
+
+def probe_hex (input : List Nat) : List Nat :=
+    match Hex.hex_decode_ascii_4k (hex_input input) with
+    | Left error => match error with
+      | Hex.HexInvalidDigit offset => Cons Nat 1 (prepend_powers 12 offset (Nil Nat))
+      | Hex.HexOddLength offset => Cons Nat 2 (prepend_powers 12 offset (Nil Nat))
+      | Hex.HexInputLimit offset => Cons Nat 3 (prepend_powers 12 offset (Nil Nat))
+      end
+    | Right decoded => match decoded with
+      | MkPair length octets => Cons Nat 0 (prepend_powers 12 length (Cons Nat 255 octets))
+      end
+    end;

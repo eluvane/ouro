@@ -746,6 +746,14 @@ def record_test_scanners : List Test :=
     , assert_true "projection fastpath ignores quoted raw and commented text"
         (notb (any String (fun (source : String) => src_has_record_projection (str_codes source))
           (["\"Unknown.Shared\"", "r#\"Unknown.Shared\npoint.x\"#", "-- Unknown.Shared"] : List String)))
+    , assert_true "joint record probe finds keywords and projections"
+        (all String (fun (text : String) => src_has_record_keyword_or_projection (str_codes text))
+          (["0record", "name'.field", "-- record\npoint.x", "0x10 val.field", "   alias.field",
+            "0ar#\"raw\"record\"#", "0x10 record R"] : List String))
+    , assert_true "joint record probe preserves digit and literal boundaries"
+        (notb (any String (fun (text : String) => src_has_record_keyword_or_projection (str_codes text))
+          (["", "1x.y", "'a'.field", "   'a'.field", "recorded", "r#\"record Unknown.Shared\"#",
+            "0ar#\"raw\"quoted.x\"#"] : List String)))
     , assert_true "empty record registry still validates unknown projections"
         (match preprocess_records (str_codes "def value : Type := Unknown.Shared;") with
          | PrepOk _ => False
@@ -833,6 +841,20 @@ def record_test_scanners : List Test :=
          | Nothing => False
          | Just alias => source_bytes_equal alias (str_codes "_ouro_t_0_1")
          end)
+    , assert_true "record grants preserve imports when the output has no separator"
+        (let alias : List Nat := str_codes "A" in
+         let owner : List Nat := str_codes "a.ouro" in
+         let imports : ImpReg := MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
+           [alias] [MkPair (List Nat) (List Nat) alias owner]) [ImpPlain owner] in
+         let granted : ImpReg := record_generated_aliases imports record_test_registry []
+           (str_codes "def v := _ouro_r_0_0 Point _ouro_t_0_0 t0;") in
+         let (MkImpReg _ rules) := granted in
+         if let Cons prior rest := (rules : List ImpRule) then
+           if let ImpPlain path := prior then
+             andb(source_bytes_equal path owner,
+               andb(eqNat (length ImpRule rest) Z, name_in alias (imp_reg_names granted)))
+           else False
+         else False)
     , assert_true "internal alias discovery requires an exact code atom"
         (andb (record_marker_present (str_codes "_ouro_r_0_0")
             (str_codes "_ouro_r_0_0@Point_x"))

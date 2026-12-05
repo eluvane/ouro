@@ -30,22 +30,6 @@ def pkg_existing_dir_real (path : String) : IO (Either String String) :=
             io_pure (Either String String)
               (Left String String (pkg_path_error "expected directory" path)));
 
-def pkg_dir_made (path : String) (made : Either FsError Unit)
-    : IO (Either String String) :=
-    match made with
-    | Left e => io_pure (Either String String)
-        (Left String String (fs_error_message e))
-    | Right _ => pkg_existing_dir_real path
-    end;
-
-def pkg_prepare_dir_real (path : String) : IO (Either String String) :=
-    io_bind Nat (Either String String) (prim_fs_kind path)
-      (fun (kind : Nat) =>
-        if eq_nat kind Z then
-          io_bind (Either FsError Unit) (Either String String)
-            (fs_mkdir_p_checked path) (pkg_dir_made path)
-        else pkg_existing_dir_real path);
-
 def pkg_source_finish (root_real : String) (src : String)
     (src_result : Either String String) : IO (Either String String) :=
     match src_result with
@@ -111,7 +95,8 @@ def PkgVendorInventory : Type := Pair String (List String);
 def pkg_vendor_walk_ok (dest : String) (root_real : String)
     (dest_real : String) : IO (Either String PkgVendorInventory) :=
     if path_under root_real dest_real then
-      io_bind FsWalkResult (Either String PkgVendorInventory) (fs_walk_checked dest)
+      io_bind FsWalkResult (Either String PkgVendorInventory)
+        (fs_walk_checked_go fs_walk_fuel dest_real ([dest] : List String) (Nil String))
         (fun (walked : FsWalkResult) =>
           if let FsWalkComplete files := walked then
             io_pure (Either String PkgVendorInventory)
@@ -123,28 +108,86 @@ def pkg_vendor_walk_ok (dest : String) (root_real : String)
       io_pure (Either String PkgVendorInventory)
         (Left String PkgVendorInventory (pkg_path_error "vendor directory escapes _ouro_pkgs" dest));
 
-def pkg_vendor_dest (dest : String) (root_real : String)
-    (dest_result : Either String String) : IO (Either String PkgVendorInventory) :=
-    match dest_result with
-    | Left msg => io_pure(Either String PkgVendorInventory, Left String PkgVendorInventory msg)
-    | Right dest_real => pkg_vendor_walk_ok dest root_real dest_real
+-- An unavailable kind can mean access failed. Check the parent for the entry.
+-- The host checks access and lists entries separately. It cannot report a partial list.
+private def pkg_vendor_absent (parent : String) (name : String)
+    : IO (Either String (Maybe String)) :=
+    do let! readable := prim_fs_listable parent;
+       if readable then
+         match! fs_list_checked parent with
+         | Left error => io_pure (Either String (Maybe String))
+             (Left String (Maybe String) (fs_error_message error))
+         | Right names =>
+             if ltb_nat fs_walk_fuel (length String names) then
+               io_pure (Either String (Maybe String))
+                 (Left String (Maybe String) (fs_walk_message (FsWalkTruncated parent)))
+             else
+               let folded : String := str_lower name in
+               if any String (fun (entry : String) => str_eq folded (str_lower entry)) names then
+                 io_pure (Either String (Maybe String))
+                   (Left String (Maybe String)
+                     (pkg_path_error "could not inspect vendor directory" (fs_child parent name)))
+               else io_pure (Either String (Maybe String)) (Right String (Maybe String) (Nothing String))
+         end
+       else io_pure (Either String (Maybe String))
+         (Left String (Maybe String) (fs_walk_message (FsWalkUnreadable parent)));
+
+private def pkg_vendor_dir_existing (parent : String) (name : String)
+    : IO (Either String (Maybe String)) :=
+    let path : String := fs_child parent name in
+    match! fs_kind_checked path with
+    | Left error => io_pure (Either String (Maybe String))
+        (Left String (Maybe String) (fs_error_message error))
+    | Right kind =>
+        match kind with
+        | FsPathUnavailable => pkg_vendor_absent parent name
+        | FsRegularFile => io_pure (Either String (Maybe String))
+            (Left String (Maybe String) (pkg_path_error "expected directory" path))
+        | FsUnsafeEntry => io_pure (Either String (Maybe String))
+            (Left String (Maybe String) (pkg_path_error "unsafe link/reparse directory" path))
+        | FsDirectory =>
+            match! pkg_existing_dir_real path with
+            | Left message => io_pure (Either String (Maybe String))
+                (Left String (Maybe String) message)
+            | Right resolved =>
+                if andb (path_under parent resolved) (notb (str_eq parent resolved)) then
+                  io_pure (Either String (Maybe String)) (Right String (Maybe String) (Just String resolved))
+                else io_pure (Either String (Maybe String))
+                  (Left String (Maybe String) (pkg_path_error "vendor directory escapes its parent" path))
+            end
+        end
     end;
 
-def pkg_vendor_root (name : String) (root_result : Either String String)
-    : IO (Either String PkgVendorInventory) :=
-    match root_result with
-    | Left msg => io_pure(Either String PkgVendorInventory, Left String PkgVendorInventory msg)
-    | Right root_real =>
-        let dest : String := pkg_vendor_path name in
-        io_bind (Either String String) (Either String PkgVendorInventory)
-          (pkg_prepare_dir_real dest) (pkg_vendor_dest dest root_real)
+private def pkg_vendor_existing_at (root : String) (name : String)
+    : IO (Either String (List String)) :=
+    match! pkg_vendor_dir_existing root name with
+    | Left message => io_pure (Either String (List String)) (Left String (List String) message)
+    | Right dest =>
+        match dest with
+        | Nothing => io_pure (Either String (List String)) (Right String (List String) (Nil String))
+        | Just dest_real =>
+            match! pkg_vendor_walk_ok (pkg_vendor_path name) root dest_real with
+            | Left message => io_pure (Either String (List String)) (Left String (List String) message)
+            | Right inventory =>
+                let (MkPair _ files) := inventory in
+                io_pure (Either String (List String)) (Right String (List String) files)
+            end
+        end
     end;
 
-def pkg_vendor_ready (name : String) : IO (Either String PkgVendorInventory) :=
+def pkg_vendor_existing (name : String) : IO (Either String (List String)) :=
     if pkg_ident_ok name then
-      io_bind (Either String String) (Either String PkgVendorInventory)
-        (pkg_prepare_dir_real "_ouro_pkgs")
-        (pkg_vendor_root name)
-    else
-      io_pure (Either String PkgVendorInventory)
-        (Left String PkgVendorInventory (pkg_path_error "invalid package name" name));
+      match! pkg_existing_dir_real "." with
+      | Left message => io_pure (Either String (List String)) (Left String (List String) message)
+      | Right project =>
+          match! pkg_vendor_dir_existing project "_ouro_pkgs" with
+          | Left message => io_pure (Either String (List String)) (Left String (List String) message)
+          | Right root =>
+              match root with
+              | Nothing => io_pure (Either String (List String)) (Right String (List String) (Nil String))
+              | Just root_real => pkg_vendor_existing_at root_real name
+              end
+          end
+      end
+    else io_pure (Either String (List String))
+      (Left String (List String) (pkg_path_error "invalid package name" name));

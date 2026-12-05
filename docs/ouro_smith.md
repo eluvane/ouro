@@ -28,7 +28,10 @@ Profiles use the Ouro checker. Missing tools, exhausted resources, incomplete
 protocols, and stale build receipts prevent a passing report.
 
 Surface samples compile their generated C and link and execute a fresh program
-on every probe. Only the unchanged runtime translation units use the existing
+on every probe. The parser contract and analyzer line-splitting probes compile
+their generated C at `-O0` and their runtime objects at `-O1`. Crypto probes
+use `-O2` for both. Other probes compile at `-O1`.
+Only the unchanged runtime translation units use the existing
 verified C object cache, shared across recipe and seed workers. Its keys include
 the selected C compiler bytes, flags, source and header dependencies; object and
 depfile hashes are checked before reuse. `OURO_CACHE=0` uses fresh object paths.
@@ -43,6 +46,11 @@ The PR profile uses 40 seeds; kernel uses 100; nightly uses 400 with deeper
 terms. `--seed N` chooses the start of the range, `--seeds N` changes its size,
 and `--seed-list 1,7,23` selects specific cases. A custom seed selection is a
 focused run; it does not establish full-profile strategy coverage.
+
+Full surface profiles count each successful generated seed case and mutation
+by its zero-based position in the profile and its seed. Completeness checks
+the exact case IDs and requires one observation per ID. Both profiles mutate
+their first two seeds. Nightly also mutates every twentieth position.
 
 | Layer | Expectations |
 | --- | --- |
@@ -167,6 +175,9 @@ the run.
 Hosted surface checks use the selected producer and the prepared collector and
 formatter from the source-bound tool map. They retain the ordinary runtime
 deadline; helper preparation stays outside those commands.
+The user test runner recipe builds both fixtures with the selected producer.
+For default discovery, `ouro1 test` verifies the prepared runner against that
+producer before searching the fixture directory and running its tests.
 
 Generated manifest suites run disjoint prefix batches against the same complete
 manifest. Batches contain at most 29 IDs to leave deadline headroom for
@@ -184,13 +195,30 @@ Surface expression samples and independent tool recipes use the same worker
 count in separate pools. Each worker owns its files and report; results merge
 in seed or recipe order. Recipes that invoke wrappers with shared build
 outputs run serially after the independent recipes.
-The analyzer line scanner also runs serially so its large dependency graph
-does not compete with other compilation tasks. Its typecheck and compilation
+The parser contract and analyzer line scanner also run serially by default.
+The analyzer's typecheck and compilation
 phases, and those of the stdlib and IO integration recipes, use the same
 900-second preparation deadline as native law drivers for their complete
 dependency graphs. Small generated checker cases still use `--timeout`.
 Generated programs retain the ordinary runtime deadline. Command logs record
 each phase's deadline, duration, and peak memory.
+
+For a Linux resource experiment, set `OURO_SMITH_RECIPE_OVERLAP=1`.
+With at least two CPU slots and three times the per-command memory limit
+(6144 MiB at the default 2048 MiB), the scheduler can run one of
+`parser_contract` and `analyzer_lines` alongside ordinary recipes. These two
+recipes take turns. The default is `0`.
+
+```sh
+OURO_SCHEDULER_JOBS=2 OURO_SCHEDULER_MEMORY_MIB=6144 OURO_SMITH_RECIPE_OVERLAP=1 \
+  python3 scripts/ouro_smith.py --profile pr --out _build/smith/pr-overlap
+```
+
+Compare runs of the same profile, compiler and seed range in separate output
+directories. Under `timing_s`, check `surface.recipes.scheduler.overlap_enabled`
+and each large recipe's `overlapping_recipes`, `paired_rss_samples` and
+`paired_peak_tree_rss_mib`. The peak covers the Smith process tree during
+sampled overlap. It is absent when no valid sample was collected.
 
 The harness self-test exercises actual memory exhaustion and descendant
 termination, protocol validation, saved-input replay, and failure reporting.

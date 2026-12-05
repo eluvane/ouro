@@ -1,0 +1,61 @@
+import "../std/natx.ouro", "../runtime/checked_erasure.ouro";
+
+private inductive ByteUnit : Type :=
+  | ByteUnitTag : ByteUnit;
+
+private inductive PixelUnit : Type :=
+  | PixelUnitTag : PixelUnit;
+
+private def bounded_nat_is_value (Domain : Type) (limit : Nat) (expected : Nat)
+    (result : Either BoundedNatError (BoundedNat Domain limit)) : Bool :=
+    match result with
+    | Left _ => False
+    | Right value => eq_nat (bounded_nat_to_nat Domain limit value) expected
+    end;
+
+private def bounded_nat_is_error (limit : Nat) (expected : Nat)
+    (result : Either BoundedNatError (BoundedNat ByteUnit limit)) : Bool :=
+    match result with
+    | Left error => match error with
+      | BoundedNatLimitExceeded bound value => andb (eq_nat bound limit) (eq_nat value expected)
+      end
+    | Right _ => False
+    end;
+
+def bounded_nat_zero_accepted : Bool :=
+    bounded_nat_is_value ByteUnit 0 0 (bounded_nat_from_nat ByteUnit 0 0);
+
+def bounded_nat_limit_accepted : Bool :=
+    bounded_nat_is_value PixelUnit 5 5 (bounded_nat_from_nat PixelUnit 5 5);
+
+def bounded_nat_above_limit_rejected : Bool :=
+    bounded_nat_is_error 5 6 (bounded_nat_from_nat ByteUnit 5 6);
+
+def bounded_nat_addition_limits : Bool :=
+    match bounded_nat_from_nat ByteUnit 5 2 with
+    | Left _ => False
+    | Right first => match bounded_nat_from_nat ByteUnit 5 3 with
+      | Left _ => False
+      | Right second =>
+          andb (bounded_nat_is_value ByteUnit 5 5 (bounded_nat_add ByteUnit 5 first second))
+            (andb (bounded_nat_is_error 5 6 (bounded_nat_add ByteUnit 5 second second))
+              (andb (eq_nat (bounded_nat_to_nat ByteUnit 5 first) 2)
+                    (eq_nat (bounded_nat_to_nat ByteUnit 5 second) 3)))
+      end
+    end;
+
+private def bounded_nat_keep_source (limit : Nat) (count : BoundedNat ByteUnit limit)
+    : BoundedNat ByteUnit limit := count;
+
+private def bounded_nat_keep_projected : (limit : Nat) -> BoundedNat ByteUnit limit -> BoundedNat ByteUnit limit :=
+    erased_function Nat (fun (limit : Nat) => BoundedNat ByteUnit limit -> BoundedNat ByteUnit limit)
+      (fun (limit : Nat) (count : BoundedNat ByteUnit limit) => count);
+
+def bounded_nat_erasure_preserves_count : Bool :=
+    match bounded_nat_from_nat ByteUnit 5 5 with
+    | Left _ => False
+    | Right count =>
+        let source : Nat := bounded_nat_to_nat ByteUnit 5 (bounded_nat_keep_source 5 count) in
+        let projected : Nat := bounded_nat_to_nat ByteUnit 5 (bounded_nat_keep_projected 5 count) in
+        andb (eq_nat source 5) (eq_nat projected source)
+    end;

@@ -1,0 +1,201 @@
+import "byte_validation.ouro";
+
+-- Errors carry the requested range or index and the current view length.
+inductive ByteViewError : Type :=
+  | ByteViewSliceOutOfBounds : Nat -> Nat -> Nat -> ByteViewError
+  | ByteViewIndexOutOfBounds : Nat -> Nat -> ByteViewError;
+
+-- Sparse bounds let the runtime release validation work and retain the owner.
+private inductive ByteViewStorage : Type :=
+  | ByteViewOf : List Nat -> Pair (List Nat) (List Nat) -> ByteViewStorage;
+
+-- Every subview retains the original validated byte list.
+def CheckedByteView : Type := ByteViewStorage;
+
+private inductive IndexedByteViewStorage (size : Nat) : Type :=
+  | IndexedByteViewValue : CheckedByteView -> IndexedByteViewStorage size;
+
+-- The checked view retains the runtime length after index erasure.
+def ByteView (size : Nat) : Type := IndexedByteViewStorage size;
+
+private def byte_view_nat_drop_four (value : Nat) : Nat :=
+    match value with
+    | Z => Z
+    | S first => match first with
+      | Z => Z
+      | S second => match second with
+        | Z => Z
+        | S third => match third with | Z => Z | S rest => rest end
+        end
+      end
+    end;
+
+private def byte_view_nat_drop_power : Nat -> Nat -> Nat :=
+    fix drop (power : Nat) (value : Nat) : Nat :=
+      match value with
+      | Z => Z
+      | S rest => match power with
+        | Z => rest
+        | S lower => match lower with
+          | Z => match rest with | Z => Z | S next => next end
+          | S next => match next with
+            | Z => byte_view_nat_drop_four value
+            | S _ => drop lower (drop lower value)
+            end
+          end
+        end
+      end;
+
+-- A successor carries the exact remainder after subtracting 2^power.
+private def byte_view_before_power : Nat -> Nat -> Nat :=
+    fix drop (power : Nat) (value : Nat) : Nat :=
+      match value with
+      | Z => Z
+      | S _ => match power with
+        | Z => value
+        | S lower => drop lower (byte_view_nat_drop_power lower value)
+        end
+      end;
+
+private def byte_view_low_powers : Nat -> Nat -> List Nat :=
+    fix split (power : Nat) (value : Nat) : List Nat :=
+      match value with
+      | Z => []
+      | S _ => match power with
+        | Z => [Z]
+        | S lower => match byte_view_before_power power value with
+          | Z => split lower value
+          | S rest => Cons Nat power (split lower rest)
+          end
+        end
+      end;
+
+private def byte_view_powers (value : Nat) : Maybe (List Nat) :=
+    match byte_view_before_power 14 value with
+    | Z => Just (List Nat) (byte_view_low_powers 13 value)
+    | S rest => match rest with
+      | Z => Just (List Nat) [14]
+      | S _ => Nothing (List Nat)
+      end
+    end;
+
+private def byte_view_subtract : List Nat -> Nat -> Maybe Nat :=
+    fix subtract (powers : List Nat) (value : Nat) : Maybe Nat :=
+      match powers with
+      | Nil => Just Nat value
+      | Cons power rest => match byte_view_before_power power value with
+        | Z => Nothing Nat
+        | S remainder => subtract rest remainder
+        end
+      end;
+
+private def byte_view_add_offset (origin : List Nat) (offset : List Nat) : Maybe (List Nat) :=
+    match origin with
+    | Nil => Just (List Nat) offset
+    | Cons _ _ => match offset with
+      | Nil => Just (List Nat) origin
+      | Cons _ _ => byte_view_powers (byte_position_of_powers offset (byte_position_of_powers origin Z))
+      end
+    end;
+
+private def byte_view_drop_four (input : List Nat) : List Nat :=
+    match input with
+    | Nil => input
+    | Cons _ first => match first with
+      | Nil => first
+      | Cons _ second => match second with
+        | Nil => second
+        | Cons _ third => match third with | Nil => third | Cons _ rest => rest end
+        end
+      end
+    end;
+
+private def byte_view_drop_power : Nat -> List Nat -> List Nat :=
+    fix drop (power : Nat) (input : List Nat) : List Nat :=
+      match power with
+      | Z => match input with | Nil => input | Cons _ rest => rest end
+      | S lower => match lower with
+        | Z => match input with
+          | Nil => input
+          | Cons _ first => match first with | Nil => first | Cons _ rest => rest end
+          end
+        | S next => match next with
+          | Z => byte_view_drop_four input
+          | S _ => drop lower (drop lower input)
+          end
+        end
+      end;
+
+private def byte_view_seek : List Nat -> List Nat -> List Nat :=
+    fix seek (powers : List Nat) (pending : List Nat) : List Nat :=
+      match powers with
+      | Nil => pending
+      | Cons power rest => seek rest (byte_view_drop_power power pending)
+      end;
+
+def byte_view_from_list (input : List Nat) : Either ByteValidationError CheckedByteView :=
+    match byte_validate_16k input with
+    | Left error => Left ByteValidationError CheckedByteView error
+    | Right extent => match byte_view_powers extent with
+      | Nothing => Left ByteValidationError CheckedByteView (ByteValidationInputLimit extent)
+      | Just span => Right ByteValidationError CheckedByteView
+          (ByteViewOf input (MkPair (List Nat) (List Nat) [] span))
+      end
+    end;
+
+def byte_view_length (view : CheckedByteView) : Nat :=
+    match view with | ByteViewOf _ range =>
+      match range with | MkPair _ span => byte_position_of_powers span Z end
+    end;
+
+def byte_view_slice (view : CheckedByteView) (offset : Nat) (count : Nat) : Either ByteViewError CheckedByteView :=
+    let (ByteViewOf owner range) := view in
+    let (MkPair origin span) := range in
+    let extent : Nat := byte_position_of_powers span Z in
+    let error : ByteViewError := ByteViewSliceOutOfBounds offset count extent in
+    match byte_view_powers offset with
+    | Nothing => Left ByteViewError CheckedByteView error
+    | Just start => match byte_view_subtract start extent with
+      | Nothing => Left ByteViewError CheckedByteView error
+      | Just remaining => match byte_view_powers count with
+        | Nothing => Left ByteViewError CheckedByteView error
+        | Just width => match byte_view_subtract width remaining with
+          | Nothing => Left ByteViewError CheckedByteView error
+          | Just _ => match byte_view_add_offset origin start with
+            | Nothing => Left ByteViewError CheckedByteView error
+            | Just absolute => Right ByteViewError CheckedByteView
+                (ByteViewOf owner (MkPair (List Nat) (List Nat) absolute width))
+            end
+          end
+        end
+      end
+    end;
+
+def byte_view_slice_exact (view : CheckedByteView) (offset : Nat) (count : Nat)
+    : Either ByteViewError (ByteView count) :=
+    match byte_view_slice view offset count with
+    | Left error => Left ByteViewError (ByteView count) error
+    | Right slice => Right ByteViewError (ByteView count) (IndexedByteViewValue count slice)
+    end;
+
+def byte_view_as_checked (size : Nat) (view : ByteView size) : CheckedByteView :=
+    match view with | IndexedByteViewValue checked => checked end;
+
+def byte_view_read (view : CheckedByteView) (index : Nat) : Either ByteViewError Nat :=
+    let (ByteViewOf owner range) := view in
+    let (MkPair origin span) := range in
+    let extent : Nat := byte_position_of_powers span Z in
+    let error : ByteViewError := ByteViewIndexOutOfBounds index extent in
+    match byte_view_powers index with
+    | Nothing => Left ByteViewError Nat error
+    | Just offset => match byte_view_subtract offset extent with
+      | Nothing => Left ByteViewError Nat error
+      | Just remaining => match remaining with
+        | Z => Left ByteViewError Nat error
+        | S _ => match byte_view_seek offset (byte_view_seek origin owner) with
+          | Nil => Left ByteViewError Nat error
+          | Cons byte _ => Right ByteViewError Nat byte
+          end
+        end
+      end
+    end;

@@ -2,7 +2,7 @@
 
 Nat helpers are built from prelude primitives to avoid giant Peano literals.
 
-Declarations: 36.
+Declarations: 41.
 
 ## def eq_nat
 
@@ -220,4 +220,41 @@ def coprime (a : Nat) (b : Nat) : Bool
 
 ```ouro
 def eq_nat_list : List Nat -> List Nat -> Bool
+```
+
+## def BoundedNat
+
+```ouro
+def BoundedNat (Domain : Type) (limit : Nat) : Type
+```
+
+An immutable count in Domain with an inclusive upper bound.
+
+## inductive BoundedNatError
+
+```ouro
+inductive BoundedNatError : Type
+```
+
+BoundedNatLimitExceeded carries the limit followed by the rejected value or sum.
+
+## def bounded_nat_from_nat
+
+```ouro
+def bounded_nat_from_nat (Domain : Type) (limit : Nat) (value : Nat)
+    : Either BoundedNatError (BoundedNat Domain limit)
+```
+
+## def bounded_nat_to_nat
+
+```ouro
+def bounded_nat_to_nat (Domain : Type) (limit : Nat) (value : BoundedNat Domain limit) : Nat
+```
+
+## def bounded_nat_add
+
+```ouro
+def bounded_nat_add (Domain : Type) (limit : Nat)
+    (left : BoundedNat Domain limit) (right : BoundedNat Domain limit)
+    : Either BoundedNatError (BoundedNat Domain limit)
 ```

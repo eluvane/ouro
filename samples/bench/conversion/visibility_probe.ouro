@@ -1,0 +1,113 @@
+-- @entry main
+
+import "../../../compiler/module_registry.ouro",
+  "../../../std/collections.ouro",
+  "../../../std/test.ouro",
+  "visibility.ouro";
+
+private def visibility_head_equal (left : Pair Nat Nat) (right : Pair Nat Nat) : Bool :=
+  let (MkPair name symbol) := left in
+  let (MkPair other_name other_symbol) := right in
+  andb(eq_nat name other_name, eq_nat symbol other_symbol);
+
+private def visibility_heads_equal : List (Pair Nat Nat) -> List (Pair Nat Nat) -> Bool :=
+  list_eq (Pair Nat Nat) visibility_head_equal;
+
+private def visibility_subset_heads : Bool :=
+  let members : List ModuleMember :=
+    [MkModuleMember 1 7 70 False, MkModuleMember 2 7 90 True,
+      MkModuleMember 1 8 80 True, MkModuleMember 1 7 71 True,
+      MkModuleMember 3 8 81 False, MkModuleMember 1 0 0 True] in
+  let requests : List (List Nat) := [[], [99], [8, 8, 99], [Z, 7, 7], [7, 8, 0]] in
+  let expected : List (Pair Nat Nat) := [MkPair Nat Nat 7 70, MkPair Nat Nat 7 71, MkPair Nat Nat 0 0] in
+  andb(visibility_heads_equal (visibility_heads 1 [Z, 7, 7] members) expected,
+    andb(visibility_heads_equal (visibility_heads 9 [7, 8] members) [],
+      all (List Nat) (fun (names : List Nat) =>
+        visibility_heads_equal (visibility_heads 1 names members)
+          (module_heads 1 names members)) requests));
+
+private def visibility_wide_heads : Bool :=
+  let base : Nat := mul (pow_nat 2 32) (pow_nat 2 32) in
+  let owner : Nat := add base 3 in
+  let name : Nat := add base 7 in
+  let symbol : Nat := add base 8 in
+  let members : List ModuleMember :=
+    [MkModuleMember 3 name 70 True, MkModuleMember owner 7 71 True,
+      MkModuleMember (S (add base 2)) name symbol False,
+      MkModuleMember owner (S (add base 6)) Z True,
+      MkModuleMember owner (add base 9) 4 True] in
+  let names : List Nat := [S (add base 6), S (add base 6), add base 10] in
+  let expected : List (Pair Nat Nat) := [MkPair Nat Nat name symbol, MkPair Nat Nat name Z] in
+  let all_names : List Nat := module_all_names members in
+  andb(visibility_heads_equal (visibility_heads owner names members) expected,
+    andb(visibility_heads_equal (visibility_heads owner names members)
+        (module_heads owner names members),
+      visibility_heads_equal (visibility_heads owner all_names members)
+        (module_heads owner all_names members)));
+
+private def visibility_rewrite_error (code : Nat) (detail : Nat)
+    (result : ResolveResult (List Decl)) : Bool :=
+  match result with
+  | RErr actual at => andb(eq_nat actual code, eq_nat at detail)
+  | ROk _ => False
+  end;
+
+private def visibility_rewrite_value (expected : Nat) (result : ResolveResult (List Decl)) : Bool :=
+  match result with
+  | RErr _ _ => False
+  | ROk decls => match decls with
+    | Nil => False
+    | Cons decl rest =>
+        if let DDef name typ body marked params := (decl : Decl) then
+          let sort : Bool := if let ESort level := (typ : Expr) then eq_nat level 0 else False in
+          let value : Bool := if let EVar resolved := (body : Expr) then eq_nat resolved expected else False in
+          andb(eq_nat name 70, andb(sort, andb(value, andb(eq_nat marked 0,
+            andb(nullb DefParam params, nullb Decl rest)))))
+        else False
+    end
+  end;
+
+private def visibility_rewrite_scope (use_candidate : Bool) : Bool :=
+  let units : List SrcUnit := [mk_src_unit 1 [] [], mk_src_unit 2 [] []] in
+  let members : List ModuleMember :=
+    [MkModuleMember 1 7 70 False, MkModuleMember 2 7 71 True,
+      MkModuleMember 2 8 80 True, MkModuleMember 3 8 81 True,
+      MkModuleMember 2 14 140 False] in
+  let exports : List (Pair Nat Nat) := [MkPair Nat Nat 7 71, MkPair Nat Nat 8 80,
+    MkPair Nat Nat 8 81] in
+  let names : List Nat := module_all_names members in
+  let spelling : List Nat := [65] in
+  let aliases : List (Pair (List Nat) Nat) := [MkPair (List Nat) Nat spelling 2] in
+  let rules : List ModuleRule := [ModulePlain 2] in
+  let intern : InternState := MkIntern
+    [MkPair (List Nat) Nat spelling 20, MkPair (List Nat) Nat [118] 8,
+      MkPair (List Nat) Nat [112] 14] 102 [] 0 in
+  let markers : List (Pair (List Nat) Nat) :=
+    [MkPair (List Nat) Nat [65, 64, 118] 100, MkPair (List Nat) Nat [65, 64, 112] 101] in
+  let (MkModuleMaps original_heads refs errors) := module_scope_maps 1 names members exports in
+  let heads : List (Pair Nat Nat) :=
+    if use_candidate then visibility_heads 1 names members else original_heads in
+  let (MkModuleMaps final_heads final_refs final_errors) := module_marker_maps
+    units [] [MkModuleAliasUnit 1 aliases rules] intern 1 [2, 3] aliases rules members
+    exports True markers (MkModuleMaps heads refs errors) in
+  let opens : List ModuleOpen := module_opens_for units intern 1 rules members aliases in
+  let rewrite (fuel : Nat) (body : Expr) : ResolveResult (List Decl) :=
+    module_rewrite_decls_with_opens_pure fuel final_heads final_refs final_errors opens [100, 101]
+      [] [] 0 [DDef 7 (ESort 0) body 0 []] in
+  let outcomes : List Bool :=
+    [visibility_rewrite_value 70 (rewrite 32 (EOpen 20 (EVar 7))),
+      visibility_rewrite_value 80 (rewrite 32 (EOpen 20 (EVar 8))),
+      visibility_rewrite_value 80 (rewrite 32 (EVar 100)),
+      visibility_rewrite_error 6 8 (rewrite 32 (EVar 8)),
+      visibility_rewrite_error 5 14 (rewrite 32 (EOpen 20 (EVar 14))),
+      visibility_rewrite_error 5 101 (rewrite 32 (EVar 101)),
+      visibility_rewrite_error 8 99 (rewrite 32 (EOpen 99 (EVar 8))),
+      visibility_rewrite_error 7 0 (rewrite 0 (EVar 7))] in
+  all Bool (fun (matches : Bool) => matches) outcomes;
+
+def main : IO Unit :=
+  test_run
+    [assert_true "visibility head subsets preserve order and duplicates" visibility_subset_heads,
+      assert_true "visibility heads preserve wide identifiers" visibility_wide_heads,
+      assert_true "visibility heads preserve scoped rewrites and failures"
+        (andb(visibility_rewrite_scope False, visibility_rewrite_scope True))];

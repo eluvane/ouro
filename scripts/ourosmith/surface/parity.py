@@ -60,28 +60,46 @@ def inputs(seed):
         yield case
 
 
+def _require_stage(condition, prop, expected, actual):
+    if not condition:
+        raise ValueError(f"{prop}: expected {expected}, got {actual}")
+
+
+def verified_stage(require=_require_stage):
+    directory = ROOT / "_build/stage_loop"
+    proof = directory / "result.json"
+    record = json.loads(proof.read_text(encoding="utf-8"))
+    number = record.get("stages") if isinstance(record, dict) else None
+    require(type(number) is int and 1 <= number <= 32, "stage-fixpoint-proof", "valid recorded stage number", number)
+    path = directory / f"ouro1_stage{number}"
+    artifacts = record.get("artifacts")
+    valid = (all(record.get(key) is True for key in ("pass", "frontend_eq", "backend_eq"))
+             and isinstance(artifacts, dict) and path.is_file() and sha256_file(path) == artifacts.get("binary_sha256"))
+    require(valid, "stage-fixpoint-proof", "binary matches recorded FE+BE fixpoint", str(path))
+    return path, artifacts["binary_sha256"]
+
+
 def stage(run):
-    proof = ROOT / "_build/stage_loop/result.json"
-    if not proof.is_file():
+    if not (ROOT / "_build/stage_loop/result.json").is_file():
         run.report.sections["stage_parity"] = {"status": "unavailable", "reason": "no recorded stage fixpoint"}
         run.require(run.report.profile != "nightly", "stage-fixpoint-required", "recorded nightly fixpoint", "unavailable")
         return None
-    record = json.loads(proof.read_text(encoding="utf-8"))
-    number = record.get("stages")
-    run.require(type(number) is int and 1 <= number <= 32, "stage-fixpoint-proof", "valid recorded stage number", number)
-    path = ROOT / f"_build/stage_loop/ouro1_stage{number}"
-    valid = all(record.get(key) is True for key in ("pass", "frontend_eq", "backend_eq"))
-    valid = valid and path.is_file() and sha256_file(path) == record.get("artifacts", {}).get("binary_sha256")
-    run.require(valid, "stage-fixpoint-proof", "binary matches recorded FE+BE fixpoint", str(path))
+    path, digest = verified_stage(run.require)
     run.report.sections["stage_parity"] = {"status": "exercised", "binary": path.relative_to(ROOT).as_posix(),
-                                          "sha256": record["artifacts"]["binary_sha256"]}
+                                          "sha256": digest}
     return path
+
+
+def _eval_environment(run, shell_path, *, jobs=None):
+    # A prepared collector can live outside the configured C build directory.
+    bindings = {key: run.env[key] for key in ("OURO1_COMPILER", "OURO_C_BUILD_DIR") if key in run.env}
+    return {**environment(jobs=jobs, build=True, shell_path=shell_path), **bindings}
 
 
 def eval_pair(run, directory, wrapper, path, first):
     modes = {"print": ("--print", "result"), "expr": ("--eval", first["successor"] + " result")}
     tasks = [Task(name, max_jobs=1, memory_mib=run.memory_mb) for name in modes]
-    env = environment(jobs=1, build=True, shell_path=wrapper[0])
+    env = _eval_environment(run, wrapper[0], jobs=1)
 
     def execute(task, allocation):
         argv = [*(part.as_posix() for part in wrapper), "eval", path.as_posix(), *modes[task.name],
@@ -155,7 +173,7 @@ def run_checks(run, directory, saved=None):
         for mode, expression, value in (("--print", "result", case["expected"]),
                                          ("--eval", case["successor"] + " result", case["expected"] + 1)):
             result = run.command([*wrapper, "eval", path, mode, expression, "--type", case["type_name"], "--fuel", "999999"],
-                                 work, "eval-reference", env=environment(build=True, shell_path=sh), timeout=60)
+                                 work, "eval-reference", env=_eval_environment(run, sh), timeout=60)
             run.require(result.ok and result.stdout == nat_output(value), "eval-reference", nat_output(value), run.output(result))
         run.count("features", "parity:" + case["name"])
     first = next(case for case in cases if "expected" in case)
@@ -168,7 +186,7 @@ def run_checks(run, directory, saved=None):
                 ([path, "--eval", "missing_symbol", "--fuel", "999999"], 1, "CErr code=2")]
     for args, code, diagnostic in failures:
         result = run.command([*wrapper, "eval", *args], directory, "eval-negative",
-                             env=environment(build=True, shell_path=sh), timeout=60)
+                             env=_eval_environment(run, sh), timeout=60)
         run.require(result.returncode == code and diagnostic in result.stderr and not result.stdout,
                     "eval-negative", {"exit_code": code, "diagnostic": diagnostic}, run.output(result))
 

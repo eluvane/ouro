@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Check that callers cannot fabricate checked inputs."""
+"""Check trusted compiler inputs and checked emission."""
 from __future__ import annotations
 
 import argparse
+import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -62,6 +64,30 @@ IMMUTABLE_INDEX_CASES = (
      "tests/native_managed/reject/source_immutable_index_extent.ouro"),
 )
 
+BOUNDED_NAT_CASES = (
+    ("bounded-nat-private-constructor", 95, "",
+     "tests/native_managed/reject/source_bounded_nat_constructor.ouro"),
+    ("bounded-nat-domain-mismatch", 41, "add_bytes_and_pixels",
+     "tests/native_managed/reject/source_bounded_nat_domain.ouro"),
+    ("bounded-nat-limit-mismatch", 41, "add_different_byte_limits",
+     "tests/native_managed/reject/source_bounded_nat_limit.ouro"),
+)
+
+CHECKED_BYTES_CASES = (
+    ("byte-cursor-private-constructor", 95, "",
+     "tests/native_managed/reject/source_byte_cursor_constructor.ouro"),
+    ("indexed-bytes-private-constructor", 95, "",
+     "tests/native_managed/reject/source_indexed_bytes_constructor.ouro"),
+    ("indexed-bytes-extent-mismatch", 41, "retag_byte_extent",
+     "tests/native_managed/reject/source_indexed_bytes_extent.ouro"),
+    ("byte-view-private-owner", 95, "",
+     "tests/native_managed/reject/source_byte_view_owner.ouro"),
+    ("indexed-byte-view-private-constructor", 95, "",
+     "tests/native_managed/reject/source_indexed_byte_view_constructor.ouro"),
+    ("indexed-byte-view-extent-mismatch", 41, "retag_view_extent",
+     "tests/native_managed/reject/source_indexed_byte_view_extent.ouro"),
+)
+
 
 def check_cases(compiler: Path) -> None:
     output = ROOT / "_build"
@@ -72,7 +98,7 @@ def check_cases(compiler: Path) -> None:
             fixture = Path(temporary) / f"{name}.ouro"
             fixture.write_text(source, encoding="utf-8")
             cases.append((name, code, declaration, fixture.relative_to(ROOT).as_posix()))
-        for name, code, declaration, entry in (*cases, *IMMUTABLE_INDEX_CASES):
+        for name, code, declaration, entry in (*cases, *IMMUTABLE_INDEX_CASES, *BOUNDED_NAT_CASES, *CHECKED_BYTES_CASES):
             command = [*ouro1_cmd(compiler), "check", entry, "60000"]
             for unit in collect_units(entry):
                 command.extend(("--unit", unit))
@@ -87,12 +113,88 @@ def check_cases(compiler: Path) -> None:
             print(f"COMPILER_STAGE_CONTRACTS: OK {name} code={code}", flush=True)
 
 
+def read_c_exports(source: bytes) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+    bodies, marker, table = source.partition(b"int ouro_export_count(void){return ")
+    count = re.match(rb"(\d+);\}", table)
+    names = re.findall(rb'case (\d+): return "([^"\n]+)";', table)
+    values = re.findall(rb"case (\d+): return (ouro_g\d+)\(\);", table)
+    if not marker or count is None or len(names) != int(count[1]) or len(names) != len(values):
+        raise AssertionError("invalid emitted C export table")
+    rows = []
+    for index, ((name_slot, name), (value_slot, symbol)) in enumerate(zip(names, values, strict=True)):
+        if int(name_slot) != index or int(value_slot) != index:
+            raise AssertionError("emitted export name and value slots differ")
+        rows.append((name, symbol))
+    return bodies, rows
+
+
+def check_browser_export_dispatch(compiler: Path) -> None:
+    output = ROOT / "_build"
+    output.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="compiler-browser-exports-", dir=output) as temporary:
+        source = Path(temporary) / "library.ouro"
+        entry = source.relative_to(ROOT).as_posix()
+        source.write_text(
+            "inductive Flag : Type := | Off : Flag | On : Flag;\n"
+            "def ouro_browser_typed_entry_1 (value : Flag) : Flag := value;\n"
+            "def unused : Flag := Off;\n"
+            "def ouro_browser_typed_entry (value : Flag) : Flag := value;\n",
+            encoding="utf-8",
+        )
+        command = [*ouro1_cmd(compiler), "check", entry, "60000", "--emit-c", "--unit", entry]
+        count_env = "OURO_EMIT_BROWSER_ENTRY_COUNT"
+        browser_env = "OURO_EMIT_BROWSER_U64"
+        clean_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("OURO_EMIT_")}
+
+        def emit(*, browser: bool = True, count: int | None = None) -> subprocess.CompletedProcess[bytes]:
+            env = clean_env.copy()
+            if browser:
+                env[browser_env] = "1"
+            if count is not None:
+                env[count_env] = str(count)
+            return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=20)
+
+        ordinary = emit(browser=False)
+        full = emit()
+        ordinary.check_returncode()
+        full.check_returncode()
+        bodies, rows = read_c_exports(full.stdout)
+        if read_c_exports(ordinary.stdout)[1] != rows or [name for name, _ in rows] != [
+            b"ouro_browser_typed_entry_1", b"unused", b"ouro_browser_typed_entry",
+        ]:
+            raise AssertionError("ordinary and unfiltered browser emission must preserve all export rows")
+        expected = (rows[2], rows[0])
+        for count in (1, 2):
+            filtered = emit(count=count)
+            filtered.check_returncode()
+            if read_c_exports(filtered.stdout) != (bodies, list(expected[:count])):
+                raise AssertionError(f"filtering {count} browser entries changed their symbols or emitted bodies")
+
+        missing = emit(count=3)
+        if (missing.returncode != 1 or missing.stdout != bodies
+                or b"missing checked browser entry ouro_browser_typed_entry_2" not in missing.stderr):
+            raise AssertionError(f"missing browser entry did not fail emission: {missing.stderr!r}")
+        outside_browser = emit(browser=False, count=1)
+        if outside_browser.returncode != 2 or outside_browser.stdout or count_env.encode() not in outside_browser.stderr:
+            raise AssertionError(f"browser export filtering was accepted outside browser mode: {outside_browser.stderr!r}")
+
+        with source.open("a", encoding="utf-8") as text:
+            text.write("def invalid_unused : Flag := Type;\n")
+        for count in (None, 1):
+            invalid = emit(count=count)
+            if invalid.returncode != 1 or invalid.stdout or b"type mismatch in invalid_unused" not in invalid.stderr:
+                raise AssertionError(f"unchecked unused definition was accepted: {invalid.stderr!r}")
+    print("COMPILER_STAGE_CONTRACTS: OK browser-export-dispatch", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
     args = parser.parse_args()
     configure_native_stack()
-    check_cases(args.compiler.resolve())
+    compiler = args.compiler.resolve()
+    check_cases(compiler)
+    check_browser_export_dispatch(compiler)
     return 0
 
 

@@ -22,6 +22,7 @@ import frontend_regen
 import pack_frontend
 
 from build_cache_config_suite import counts
+from local_scheduler import MEMORY_ENV, MIB, Allocation
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_FRONTEND_TUS = len(frontend_regen.FRONTEND_TUS)
@@ -248,6 +249,54 @@ assert resource.getrlimit(resource.RLIMIT_AS) == address_space
         (hard, hard, hard),
     ):
         run(ROOT, [sys.executable, "-c", code, str(soft), str(cap), str(expected)], os.environ.copy())
+
+
+def test_frontend_emitter_memory_limits(tmp: Path) -> None:
+    cgroup = tmp / "frontend-cgroup"
+    cgroup.mkdir()
+    (cgroup / "memory.current").write_text(str(256 * MIB), encoding="ascii")
+    seed = tmp / "frontend-seed.py"
+    seed.write_bytes(b"")
+    args = ["--ouro1", str(seed), "--out", str(tmp / "frontend.c"),
+            "--work", str(tmp / "frontend-work"), "--no-cache"]
+    inherited = Allocation(8, 4096).environment({MEMORY_ENV: "2048"})
+    cases = (
+        ("one worker", 1280, 32768, {}, [], 1),
+        ("two workers", 3072, 32768, {}, [], 2),
+        ("four workers", 4608, 32768, {}, [], 4),
+        ("inherited allocation", 4608, 32768, inherited, [], 2),
+        ("cgroup below parent allocation", 3072, 32768, {MEMORY_ENV: "8192"}, [], 2),
+        ("host throttle disabled", 3072, 32768, {"OURO_MEM_AWARE_JOBS": "0"}, [], 2),
+        ("explicit count clamped", 3072, 32768, {"OURO_FRONTEND_JOBS": "1"}, ["--jobs", "4"], 2),
+        ("automatic CLI count clamped", 3072, 32768, {"OURO_FRONTEND_JOBS": "1"}, ["--jobs", "auto"], 2),
+        ("worker estimate override", 3072, 32768, {"OURO_FRONTEND_WORKER_MB": "512"}, ["--jobs", "4"], 4),
+        ("host reserve override", None, 4096, {"OURO_MEM_RESERVE_MB": "2048"}, [], 2),
+        ("unlimited cgroup without host throttle", None, 4096, {"OURO_MEM_AWARE_JOBS": "0"}, [], 8),
+    )
+    graph = {root: [] for _tag, _mod, root, _file in frontend_regen.FRONTEND_TUS}
+    module_cache = {"summary": {"direct_hits": 0, "direct_misses": 0}}
+    planned = LookupError("frontend worker count captured")
+    with (patch.object(frontend_regen.os, "cpu_count", return_value=8),
+          patch("local_scheduler.cpu_capacity", return_value=8),
+          patch("local_scheduler.cgroup_directories", return_value=[("cgroup2", cgroup)]),
+          patch("repo_support.available_memory_mb") as available,
+          patch.object(frontend_regen, "configure_native_stack"),
+          patch.object(frontend_regen, "all_frontend_inputs", return_value=(graph, {}, "test")),
+          patch.object(frontend_regen.SMC, "materialize_module_artifacts", return_value=module_cache),
+          patch.object(frontend_regen, "_emit_units", side_effect=planned) as emit,
+          redirect_stdout(StringIO())):
+        for label, limit, host, settings, options, expected in cases:
+            (cgroup / "memory.max").write_text("max" if limit is None else str(limit * MIB), encoding="ascii")
+            available.return_value = host
+            emit.reset_mock()
+            with patch.dict(os.environ, {"OURO_FRONTEND_JOBS": "auto", **settings}, clear=True):
+                try:
+                    frontend_regen.main([*args, *options])
+                except LookupError as error:
+                    assert error is planned, label
+                else:
+                    raise AssertionError(f"emission did not start for {label}")
+            assert emit.call_count == 1 and emit.call_args.args[1] == expected, label
 
 
 def test_frontend_final_and_tu_cache(tmp: Path) -> None:
@@ -763,6 +812,7 @@ def main() -> int:
         tmp = Path(d)
         test_strict_packer(tmp)
         test_multi_piece_packer_output(tmp)
+        test_frontend_emitter_memory_limits(tmp)
         test_frontend_final_and_tu_cache(tmp)
         test_stage_loop_input_fast_path(tmp)
         test_stage_loop_seed_staging(tmp / "stage_seed_fixture")

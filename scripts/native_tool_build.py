@@ -23,8 +23,8 @@ from typing import TYPE_CHECKING, NamedTuple
 import frontend_regen as frontend
 import ouro_build as build
 import pack_frontend as packer
-from local_scheduler import JOBS_ENV, MEMORY_ENV, available_memory_mib
-from pack_frontend import _static_symbol_matches
+from local_scheduler import JOBS_ENV, MEMORY_ENV, available_memory_mib, bounded_jobs, positive_integer
+from pack_frontend import static_symbol_matches
 from repo_support import (
     configure_native_stack, decode_source_text, hash_json, read_json_object_or_none,
     sha256_bytes, sha256_file, write_json_atomic,
@@ -35,6 +35,7 @@ from selfhost_module_cache import cached_import_parser, quoted_import_targets
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.native-tool-build.v1"
@@ -159,6 +160,7 @@ HOST_HOOKS = (
     ("codegen_assemble", "ouro_wrap_codegen_assemble", ("compiler/native/codegen_assembly.ouro",)),
     ("mir_live_facts", "ouro_wrap_mir_live_facts", ("compiler/native/mir_live.ouro",)),
     ("mir_live_summary_step", "ouro_wrap_mir_live_summary_step", ("compiler/native/mir_live.ouro",)),
+    ("mir_live_sparse_round", "ouro_wrap_mir_live_summary_step", ("compiler/native/mir_live.ouro",)),
     ("codegen_parts", "ouro_wrap_codegen_parts", ("compiler/native/codegen_model.ouro",)),
     ("codegen_live_instructions", "ouro_wrap_codegen_live_instructions", ("compiler/native/codegen_ops.ouro",)),
     ("codegen_clear_dead_roots", "ouro_wrap_codegen_clear_dead_roots", ("compiler/native/codegen_roots.ouro",)),
@@ -238,7 +240,7 @@ def tool_inputs(entry: str, compiler: Path, fuel: int, cfg: build.ResolvedConfig
         # platform.machine() is empty on Windows when the harness scrubs
         # PROCESSOR_ARCHITECTURE; Python's build platform remains stable.
         "platform": sys.platform, "machine": sysconfig.get_platform(),
-        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(),
+        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
         "environment": {name: os.environ.get(name, "") for name in
                         ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH")},
         "sources": {name: captured[name].sha256 if name in captured else sha256_file(ROOT / name)
@@ -362,20 +364,20 @@ def verify_installed_getter(text: str, export_name: str, getter: str, replacemen
     starts = view["static_index"].starts
     # The static index covers C identifiers. Retain full regex matching for
     # non-ASCII IDs accepted by the existing digit patterns.
-    definitions = _static_symbol_matches(text,
+    definitions = static_symbol_matches(text,
         rf"\bstatic\s+ouro_v\s*\*\s*{re.escape(getter)}(?:_d[0-9]+)?\s*\([^;{{]*\)\s*\{{", starts, symbol)
     cache = "ouro_c" + getter[len("ouro_g"):]
     cache_symbol = cache if symbol is not None else None
-    caches = _static_symbol_matches(text,
+    caches = static_symbol_matches(text,
         rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", starts, cache_symbol)
     if (len(definitions) != 1 or len(caches) != 1
-            or len(_static_symbol_matches(text, re.escape(f"static ouro_v *{cache};"), starts, cache_symbol)) != 1
-            or len(_static_symbol_matches(text, re.escape(replacement), starts, symbol)) != 1
+            or len(static_symbol_matches(text, re.escape(f"static ouro_v *{cache};"), starts, cache_symbol)) != 1
+            or len(static_symbol_matches(text, re.escape(replacement), starts, symbol)) != 1
             or text.count(declaration, 0, view["preamble_end"]) != 1):
         raise RuntimeError(f"missing, malformed or duplicate installed {export_name} getter")
 
 
-def _named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
+def named_getter_parts(getter: str, wrapper: str) -> tuple[str, str, str]:
     gid = getter[len("ouro_g"):]
     head = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
             f"if(ouro_c{gid}==0){{ouro_static_begin();ouro_c{gid}=")
@@ -405,7 +407,7 @@ def hook_named_getter(text: str, export_name: str, wrapper: str, *, installed: b
         if value_match is None:
             raise RuntimeError(f"generated C has no {export_name} export value")
         getter = value_match.group(1)
-    raw, replacement, decl = _named_getter_parts(getter, wrapper)
+    raw, replacement, decl = named_getter_parts(getter, wrapper)
     if installed:
         verify_installed_getter(text, export_name, getter, replacement, decl, _view=_view,
                                 scoped=scoped_getter is not None)
@@ -432,7 +434,7 @@ def _install_named_getters(text: str, hooks: list[tuple[str, str]]) -> str:
         if not getters:
             raise RuntimeError(f"generated C has no {name} export value")
         getter = getters[0]
-        raw, replacement, decl = _named_getter_parts(getter, wrapper)
+        raw, replacement, decl = named_getter_parts(getter, wrapper)
         # Aliased exports consume successive raw bodies in hook order.
         previous = last_end.get(getter, 0)
         if getter.isascii():
@@ -726,10 +728,83 @@ def complete_binary(binary: Path, metadata: Path, key: str, *, inputs: dict | No
         return False
 
 
+EMIT_HEAP_COUNTERS = (
+    rb" live_bytes=[0-9]{1,20} phase_blocks=[0-9]{1,20} perm_blocks=[0-9]{1,20}"
+    rb" static_blocks=[0-9]{1,20} total_alloc_bytes=[0-9]{1,20} reclaimed_bytes=[0-9]{1,20}"
+)
+EMIT_MARKERS = (
+    *((re.compile(rb"OURO_MEM_HEAP label=frontend-after-" + phase.encode("ascii") + EMIT_HEAP_COUNTERS),
+       f"compiler-after-{phase}") for phase in ("preprocess", "parse-units", "resolve-imports", "check-decls")),
+    (re.compile(rb"ouro1: compiled ok"), "compiler-compiled-ok"),
+    (re.compile(rb"ouro1: walking cores"), "compiler-walking-cores"),
+    (re.compile(rb"ouro1: emit cores=[0-9]{1,10} names=[0-9]{1,10}"), "compiler-emit-cores"),
+)
+# The longest heap label and six 20-digit counters fit on one line.
+EMIT_MARKER_LINE_LIMIT = 260
+EMIT_TRACE_CHUNK_BYTES = 16 * 1024
+
+
+def _run_observed_emit(argv: list[str], env: dict[str, str], output: BinaryIO, errors: BinaryIO, error_log: Path,
+                       started: float, phase_callback: Callable[[str, float | None], None]) -> int:
+    """Report cumulative marker times while the compiler writes both streams to files."""
+    remaining = EMIT_MARKERS
+    pending = b""
+
+    def observe(data: bytes) -> None:
+        nonlocal remaining, pending
+        observed = time.perf_counter() - started
+        *lines, pending = (pending + data).replace(b"\r", b"\n").split(b"\n")
+        # Keep one extra byte so a long line cannot become a marker.
+        pending = pending[:EMIT_MARKER_LINE_LIMIT + 1]
+        for line in lines:
+            if len(line) > EMIT_MARKER_LINE_LIMIT:
+                continue
+            for index, (marker, name) in enumerate(remaining):
+                if marker.fullmatch(line):
+                    phase_callback(name, observed)
+                    remaining = remaining[index + 1:]
+                    break
+            if not remaining:
+                break
+
+    with (error_log.open("rb", buffering=0) as trace,
+          subprocess.Popen(argv, cwd=ROOT, env=env, stdout=output, stderr=errors) as process):
+        try:
+            while remaining:
+                exited = process.poll() is not None
+                if chunk := trace.read(EMIT_TRACE_CHUNK_BYTES):
+                    observe(chunk)
+                elif exited:
+                    observe(b"\n")
+                    break
+                else:
+                    try:
+                        process.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+            return process.wait()
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            raise
+
+
+def _emit_error_tail(error_log: Path) -> str:
+    with error_log.open("rb") as trace:
+        start = max(0, trace.seek(0, os.SEEK_END) - EMIT_TRACE_CHUNK_BYTES)
+        trace.seek(start)
+        text = trace.read(EMIT_TRACE_CHUNK_BYTES).decode("utf-8", errors="replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return f"[stderr tail, full log: {error_log}]\n{text}" if start else text
+
+
 def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
          phase_callback: Callable[[str, float | None], None] | None = None,
          parse_bytes: frontend.ImportBytesParser | None = None,
+         windows_job_name: str | None = None,
          _bootstrap_c: bytes | None = None) -> None:
+    if windows_job_name is not None and (os.name != "nt" or not windows_job_name or _bootstrap_c is not None):
+        raise ValueError("a named Windows Job requires a Windows compiler invocation")
     token = f"{os.getpid()}.{time.time_ns()}"
     temporary = generated.with_name(f"emit.{token}.c")
     error_log = generated.with_name(f"emit.{token}.err")
@@ -748,12 +823,21 @@ def emit(compiler: Path, units: list[str], fuel: int, generated: Path, *,
             argv = [*frontend.ouro1_cmd(compiler), units[-1], str(fuel)]
             for unit in units:
                 argv.extend(("--unit", unit))
+            if windows_job_name is not None:
+                launcher = Path(__file__).with_name("ourosmith") / "exec_child.py"
+                argv = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S",
+                        str(launcher), windows_job_name, *argv]
             env = dict(os.environ, **emission_environment())
             started = start_phase("compiler")
             with temporary.open("wb") as output, error_log.open("wb") as errors:
-                result = subprocess.run(argv, cwd=ROOT, env=env, stdout=output, stderr=errors, check=False)
-            if result.returncode != 0 or temporary.stat().st_size == 0:
-                raise RuntimeError(f"emit failed rc={result.returncode}: {error_log.read_text(encoding='utf-8', errors='replace')}")
+                if phase_callback is None:
+                    returncode = subprocess.run(argv, cwd=ROOT, env=env, stdout=output, stderr=errors, check=False).returncode
+                else:
+                    returncode = _run_observed_emit(argv, env, output, errors, error_log, started, phase_callback)
+            if returncode != 0 or temporary.stat().st_size == 0:
+                details = (error_log.read_text(encoding="utf-8", errors="replace") if phase_callback is None
+                           else _emit_error_tail(error_log))
+                raise RuntimeError(f"emit failed rc={returncode}: {details}")
             finish_phase("compiler", started)
         started = start_phase("uniquify")
         text = temporary.read_text(encoding="utf-8") if _bootstrap_c is None else decode_source_text(_bootstrap_c)
@@ -953,7 +1037,8 @@ def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: 
                 or link["cmdhash"] != build.rel(link_stamp)):
             return False
         output_hash, _reason = build.link_stamp_digest(link_image, link_stamp, expected, objects,
-            expected_stamp_fields={"target": "native-tool", "compiler_id": inputs["cc"], "command": command})
+            expected_stamp_fields={"target": "native-tool", "compiler_id": inputs["cc"], "command": command,
+                                   **build.link_stamp_fields(cfg, linked)})
         if output_hash is None or link["output_sha256"] != output_hash:
             return False
         # Reopen both files to detect changes during shard, object, and link validation.
@@ -980,21 +1065,24 @@ def complete_tool(binary: Path, metadata: Path, key: str, directory: Path,
 
 
 def _compiler_shard_c_workers() -> int | None:
-    workers = os.environ.get(COMPILER_SHARD_C_WORKERS_ENV)
-    if workers is None:
+    requested = os.environ.get(COMPILER_SHARD_C_WORKERS_ENV)
+    if requested is None:
         return None
+    workers = positive_integer(requested, COMPILER_SHARD_C_WORKERS_ENV)
     memory = available_memory_mib() if MEMORY_ENV in os.environ else None
-    if (workers != "2" or os.environ.get(JOBS_ENV) != workers
-            or memory is None or memory < COMPILER_SHARD_C_MEMORY_MIB):
-        raise ValueError(f"compiler shard C workers require two scheduler slots and {COMPILER_SHARD_C_MEMORY_MIB} MiB")
-    return 2
+    required_memory = C_BUILD_BASE_MEMORY_MIB + workers * C_WORKER_MEMORY_MIB
+    if (workers < 2 or JOBS_ENV not in os.environ or bounded_jobs(workers) != workers
+            or memory is None or memory < required_memory):
+        raise ValueError(f"compiler shard C workers require {workers} scheduler slots and {required_memory} MiB")
+    return workers
 
 
 def _c_worker_count(cfg: build.ResolvedConfig, *, explicit_jobs: bool, compiler_shard_workers: int | None = None) -> int:
     if compiler_shard_workers is not None and not explicit_jobs:
         return compiler_shard_workers
     jobs = build.jobs_value(cfg)
-    if MEMORY_ENV not in os.environ and (explicit_jobs or jobs == 1):
+    explicit_count = explicit_jobs and cfg.values["jobs"] != "auto"
+    if MEMORY_ENV not in os.environ and (explicit_count or jobs == 1):
         return jobs
     memory = available_memory_mib()
     if memory is None:

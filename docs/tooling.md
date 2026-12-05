@@ -60,9 +60,11 @@ sh scripts/ouro1.sh build --profile dev
 sh scripts/ouro1.sh build --profile release
 ```
 
-`legacy-c` and non-`x86_64-windows` targets are rejected. The wrapper treats
-`build` as program compile when any argument ends with `.ouro`; otherwise it
-forwards to the toolchain driver. `ouro1 run FILE.ouro` compiles to
+The native program path accepts the `native` backend and `x86_64-windows`
+target. Each native program build option requires a value and may appear once.
+The wrapper treats `build` as program compile when any argument ends with
+`.ouro`; otherwise it forwards to the toolchain driver. `ouro1 run FILE.ouro`
+compiles to
 `_build/native/run/<stem>.exe` and executes that image. Run it on Windows x86-64.
 
 [Build](build.md#host-bound-build-boundary) owns output publication and host
@@ -153,6 +155,323 @@ explicitly. The standalone hosted LSP keeps its existing compatibility behavior.
 For native `coil pkg [PACKAGE_ARG ...]`, provisioning, forwarding and hosted
 checker refusal rules are in the [package guide](pkg.md#commands).
 
+
+## Browser library build
+
+Use the hosted wrapper with `--target wasm32` to build an experimental browser
+library. For a single unary export the default signature is `Bool -> Bool`. Use
+`--signature u64` for a `U64 -> U64` export with exact JavaScript `BigInt`
+arguments and results. Provide a prepared Ouro C compiler, the pinned LLVM
+and Emscripten inputs, and the Binaryen validator.
+
+```sh
+sh scripts/ouro1.sh build tests/browser/checked_wasm_bool.ouro --target wasm32 \
+  --export invert --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" \
+  --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT" --out _build/browser-bool
+
+sh scripts/ouro1.sh build tests/browser/checked_wasm_u64.ouro --target wasm32 \
+  --signature u64 --export identity_u64 --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" \
+  --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT" --out _build/browser-u64
+```
+
+Use `--abi FILE` to declare several exports or a function with multiple
+arguments. The v1 schema accepts closed libraries with up to 64 named exports.
+Each export takes up to 32 `bool` or `u64` arguments and returns one of those
+types. An empty parameter list exports a checked value as a zero-argument
+function. The compiler checks every declaration against the named Ouro value.
+
+```sh
+sh scripts/ouro1.sh build tests/browser/checked_wasm_library.ouro --target wasm32 \
+  --abi tests/browser/checked_wasm_library_abi.json --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" \
+  --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT" --out _build/browser-library
+```
+
+After loading this library, `library.exports.choose(true, 9007199254740993n, 0n)`
+returns `9007199254740993n`. See the [ABI declaration](../tests/browser/checked_wasm_library_abi.json)
+and its [Ouro definitions](../tests/browser/checked_wasm_library.ouro).
+
+For a project outside the Ouro checkout, pass `--project-root` and the path to
+its entry file. Imports are relative to the file that contains them. The project
+root reserves `std/` and `runtime/` for the toolchain's modules. For an entry in
+`src/main.ouro`, use `import "../std/types.ouro";` for the standard Bool type
+and `import "helper.ouro";` for a file alongside the entry.
+
+For installed packages, first write a [version 2 package lock](pkg.md#lockfile-and-verification).
+Add `--locked` to the browser build to check each imported package's complete
+installed tree, including its binary assets. The compiler receipt records the
+lockfile SHA-256 and the package digests. This offline check uses the local
+`_ouro_pkgs/` directory. Its limits are 256 KiB for the lockfile, 1,024 tree
+entries and 64 MiB of file bytes across checked packages, and 512 UTF-8 bytes
+per project-relative path. Each package must contain a regular `Ouro.seal`.
+
+```sh
+sh scripts/ouro1.sh build "$PROJECT/src/main.ouro" --project-root "$PROJECT" --target wasm32 \
+  --export invert --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" \
+  --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT" --out "$PROJECT/build/browser"
+```
+
+Import `MachineU64` from `runtime/word_u64.ouro` in browser programs. The native
+`U64` type aliases the same registered type. Import
+`runtime/word_u64_ops.ouro` for arithmetic. For example, an entry in
+`src/main.ouro` can expose checked multiplication with a caller-provided fallback.
+
+```ouro
+import "../std/types.ouro", "../runtime/word_u64.ouro";
+import "../runtime/word_u64_ops.ouro" as Word;
+
+def product_or (left : MachineU64) (right : MachineU64) (fallback : MachineU64) : MachineU64 :=
+    match Word.u64_mul_checked left right with
+    | Just value => value
+    | Nothing => fallback
+    end;
+```
+
+Declare this export with three `u64` parameters and a `u64` result using
+`--abi`. The current C driver supports wrapping addition, subtraction and
+multiplication, checked addition, subtraction, multiplication, division and
+remainder, bitwise AND, OR and XOR, equality and unsigned less-than. Checked
+overflow, underflow, and a zero divisor return `Nothing`. The build receipt's
+`target.supported_intrinsics` lists the operations available with that compiler.
+Older prepared compilers retain scalar transfer only. Shifts and word
+conversions need separate lowering. For a checked U64 operation without a
+browser implementation, the current emitter includes its canonical key in
+the C diagnostic, for example `unsupported browser U64 primitive ouro.u64.shr`.
+
+Large decimal and hexadecimal `Nat` literals can exhaust memory in the C
+backend. The checked term for a literal such as `0x0102_0304` expands to
+successor applications at execution time. For large public word inputs, pass
+a `BigInt` through the `u64` ABI. The native C regression fixtures construct
+large `Nat` boundaries from small operands using packed prelude arithmetic.
+
+Run `python -B scripts/browser_wasm_build.py` with the arguments after `build`
+when using the builder directly on Windows.
+
+The output directory must be new. It receives the library `module.wasm`, its
+schema `abi.json`, the JavaScript loader `abi.mjs`, and their hashes in
+`manifest.json`. The receipt also lists the Ouro sources and records the
+C sources and headers Clang reported for each translation unit. The builder
+hashes those inputs before compilation, checks the compiler's dependency list,
+and rechecks their bytes before linking. It also rechecks the prepared tool
+executables before publishing. Each publication attempt checks the recorded
+build scripts, loader, byte bridge template and requested ABI when present.
+Subprocesses use a restricted environment, and Clang uses explicit flags
+with default configuration files disabled. A detected change fails the build.
+The C input paths identify generated files, runtime sources, SDK files, or
+Clang resources. Consumers accept compiler receipts up to 1 MiB. The
+[browser target proposal](rfc/README.md#rfc-0006-browser-extension-libraries)
+records the toolchain versions and profile limits.
+
+When an export fails its requested signature, the builder reports the source
+file, export name, and expected Ouro type alongside the checker diagnostic.
+A uniquely located declaration also gets a one-based line and UTF-8 byte
+column in the captured source.
+If a nested import is missing or exceeds a source-collection limit, the
+diagnostic shows the import path from the entry file to the failing source.
+For example, an import of `std/bytes.ouro` reaches the native runtime through
+`std/string.ouro` and exceeds the browser's 32-file limit. For byte lists
+in the browser profile, use `std/byte_validation.ouro` to validate octets,
+`std/hex.ouro` to decode ASCII hex, or `std/leb128.ouro` to read an
+unsigned LEB128 value.
+
+To reduce the shipped Wasm size, add `--optimize-size` to
+`ouro1 build FILE.ouro --target wasm32`. This selects Clang `-Oz` and
+LLD `--strip-all`. The default is `-O2` with `--strip-debug`. Both modes
+record the flags in the compiler receipt. Stripping removes internal symbol
+names. With `--debug-map`, public export indices refer to the final Wasm.
+
+Add `--debug-map` to the build command to write `debug-map.json` in the output
+directory. For each public export, it records the name's zero-based, half-open
+UTF-8 byte range in the captured Ouro source. It also records the one-based line
+and UTF-8 byte column, the checked entry and C bridge names, and the Wasm export
+name and function index. The map includes the source and module SHA-256 values.
+A build with this option requires a unique public declaration and Wasm function
+index for each mapped export. The owned-bytes profile maps the requested Ouro
+name to `invoke_bytes`. Keep the map in the local build directory when packaging
+an extension.
+
+### Use an Ouro function in your extension
+
+Copy `module.wasm`, `abi.json`, and `abi.mjs` from the build directory next to your popup's
+JavaScript module. Keep your extension's own HTML and manifest. Its extension
+page CSP needs `'wasm-unsafe-eval'` in `script-src` to compile local Wasm.
+For example, the popup can call the checked `invert` export from the build above.
+
+```js
+import { compileBrowserModule, instantiateBrowserExports } from "./abi.mjs";
+
+async function localAsset(name) {
+  const response = await fetch(new URL(name, import.meta.url));
+  if (!response.ok) throw new Error(`Failed to load ${name}`);
+  return response;
+}
+
+const [schema, bytes] = await Promise.all([
+  localAsset("abi.json").then(response => response.json()),
+  localAsset("module.wasm").then(response => response.arrayBuffer()),
+]);
+const module = await compileBrowserModule(new Uint8Array(bytes));
+const library = instantiateBrowserExports(schema, module);
+try {
+  document.querySelector("output").textContent = String(library.exports.invert(true));
+} finally {
+  library.close();
+}
+```
+
+In a popup containing `<output></output>`, the module displays `false`.
+
+### Pass bytes between Ouro and an extension
+
+Use the owned-byte profile for a checked `List Nat -> List Nat` export.
+The loader accepts one `Uint8Array` and returns a fresh `Uint8Array`.
+Each side of the call has a 16 KiB limit. The result must contain values
+from 0 through 255. An invalid element or oversized result fails the call.
+
+```sh
+sh scripts/ouro1.sh build tests/browser/checked_wasm_bytes.ouro --target wasm32 \
+  --signature bytes --export increment_first --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" \
+  --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT" --out _build/browser-bytes
+```
+
+Load the three files from this build with the same popup code above.
+Call `library.exports.increment_first(Uint8Array.of(10, 0, 255))` to obtain
+`Uint8Array.of(11, 0, 255)`. Later calls and writes to the input do not change
+that result. Keep the loader from the same build with the Wasm module.
+
+## Package a browser extension
+
+The `app` packager combines a checked library with your own popup, background
+module and local assets. The maximum example compares two unsigned 64-bit
+integers in Ouro. Its popup sends the decimal strings to the background and
+displays the returned value. [Application source](../samples/examples/browser_maximum/app/popup.mjs) ·
+[Ouro export](../samples/examples/browser_maximum/maximum.ouro)
+
+```sh
+sample=samples/examples/browser_maximum
+sh scripts/ouro1.sh build "$sample/maximum.ouro" --target wasm32 --abi "$sample/exports.json" \
+  --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" --emscripten-root "$EMSCRIPTEN_ROOT" \
+  --wasm-opt "$WASM_OPT" --out _build/browser-maximum
+node scripts/browser_extension.mjs app chrome _build/browser-maximum "$sample/app" _build/maximum-chrome
+node scripts/browser_extension.mjs app firefox _build/browser-maximum "$sample/app" _build/maximum-firefox
+```
+
+Start with a new output directory. The application directory contains
+`popup.html`, `popup.mjs`, `background.mjs` and `app.json`. Set the extension
+name and version in `app.json` and list any extra local assets there. For
+example, `{"name":"Unsigned integer maximum","version":"1.0.0","assets":["popup.css"]}`
+includes the popup stylesheet. The packager verifies the compiler receipt,
+the ABI and the exact loader, generates the Manifest V3 background entry for
+the selected browser, and records the package hashes in `build.json`. This
+profile requests zero browser or host permissions.
+
+Select `"adapters": ["dom"]` in `app.json` to use `bindTextForm` from
+`./webextension/dom.mjs`. Pass a form, its named text inputs, its submit
+button and its output element. The handler receives a frozen snapshot of the
+input strings and returns a string or a promise of one. While it runs, the
+button is disabled. The adapter writes the result or the supplied error text
+as literal text. Call the returned function to remove the binding.
+[Form example](../samples/examples/browser_maximum/app/popup.mjs)
+
+To use the public WebCrypto provider or ordinary IndexedDB, select the
+corresponding adapters in `app.json`. The packager includes the scheduler
+automatically for either provider, or you can select `tasks` on its own.
+
+```json
+{
+  "name": "Public digest",
+  "version": "1.0",
+  "adapters": ["crypto-provider", "storage"]
+}
+```
+
+Import the selected modules from `./webextension/crypto-provider.mjs`,
+`./webextension/storage.mjs` and `./webextension/tasks.mjs`. Create a
+scheduler with `createTaskScheduler()`. Pass `scheduler.grant("Crypto")`
+to `createPublicCryptoProvider` in its `authority` field. For
+`createBrowserStorage`, pass `scheduler.grant("Storage")` and a database name.
+`digestPublic`, `read` and `compareAndSwap` return task descriptions. Use
+`start`, `join` and `closeTask` on the same scheduler. A completed
+compare-and-swap can report a revision conflict. [Digest and storage example](../tests/browser/extension_host_conformance.mjs)
+
+Register the message listener at background startup. Bind the allowed page and
+the export name in the background module. The binding reuses its verified ABI
+and compiled module until the background context closes. Each call checks its
+inputs, creates a fresh Wasm instance and closes it after execution.
+[Background module](../samples/examples/browser_maximum/app/background.mjs)
+
+`requestExtensionCall(runtime, id, name, args)` sends a correlated request
+from that page. Use a unique lowercase alphanumeric ID of up to 32 characters.
+Pass 64-bit integers as canonical decimal strings and bytes as dense arrays
+of octets. Calls accept up to 32 arguments and 16 KiB of octets in total.
+A second request while the first is running receives `busy`. A lost message
+channel rejects the pending request. The client can display the result with
+`textContent`. The two contexts exchange independent public values.
+
+To inventory an unsigned application package, run the SBOM command with
+the original compiler receipt. Write its output outside the package.
+
+```sh
+node scripts/browser_extension.mjs sbom _build/maximum-chrome _build/browser-maximum/manifest.json \
+  > _build/maximum-chrome.cdx.json
+```
+
+The command compares the actual files with the package receipt and the
+library artifacts with the compiler receipt. It writes a CycloneDX 1.6
+document to stdout on success. The document includes each shipped file's
+SHA-256, the recorded build tools and available information on locked
+dependencies. [Build and license inventory](build.md#browser-build-inventory)
+
+## Browser extension probe
+
+The experimental probe packages a trusted scalar or owned-byte WASM library and its ABI v1
+schema as an unpacked Manifest V3 extension. It uses a service worker in Chrome
+and an event page in Firefox. The package uses local assets and requests no
+extension or host permissions.
+
+Supply a probe JSON file with `export`, `arguments` and `result` fields.
+Encode `u64` and `i64` as decimal strings, owned bytes as arrays of octets,
+and `null` for a void result. Owned-byte packages require the compiler receipt.
+The checked Bool fixture uses public values.
+
+```json
+{"export":"invert","arguments":[true],"result":false}
+```
+
+Package the output from the [browser library build](#browser-library-build)
+with Node.js. The parent of each output directory must exist.
+
+```sh
+node scripts/browser_extension.mjs chrome _build/browser-bool/module.wasm _build/browser-bool/abi.json \
+  tests/browser/checked_wasm_bool_probe.json _build/browser-chrome --compiler-receipt _build/browser-bool/manifest.json
+node scripts/browser_extension.mjs firefox _build/browser-bool/module.wasm _build/browser-bool/abi.json \
+  tests/browser/checked_wasm_bool_probe.json _build/browser-firefox --compiler-receipt _build/browser-bool/manifest.json
+node --test tests/browser/webextension.test.mjs
+```
+
+The packager checks the WASM import and export surface and rejects a start
+section. It copies the module and schema byte for byte and records SHA-256
+digests of the bundled files in `build.json`. When packaging a checked Ouro
+build, add `--compiler-receipt BUILD_DIR/manifest.json` to verify the module,
+schema and recorded loader digests against the compiler's receipt. Keep it with the test
+results.
+
+Use **Load unpacked** in `chrome://extensions` for Chrome. In Firefox, use
+**Load Temporary Add-on** in `about:debugging#/runtime/this-firefox` and select
+the Firefox package's `manifest.json`. Open the toolbar popup. A test driver
+can also open `webextension/probe.html` as a top-level extension page. The page
+displays `PASS` when the export matches its expected result and the background
+rejects a message with an unsupported version. A failed stage displays a
+fixed error code. Record the full browser version, compiler build information
+and `build.json` with actual browser results.
+
+With Python Playwright and its Chromium build already available, run the
+same popup and a service worker restart in a temporary browser profile.
+
+```sh
+python3 -B tests/browser/run_chromium_extension.py _build/browser-chrome _build/browser-bool/manifest.json
+```
+
+Use `--executable` to select an installed Chromium binary.
 
 ## Standalone native tools
 

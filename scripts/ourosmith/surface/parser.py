@@ -41,7 +41,7 @@ def printer(type_name):
     if type_name == "Bool":
         return "show_bool"
     if type_name == "Expr":
-        return "(fun (child : Expr) => observe_expr remaining child)"
+        return "observe_child"
     # Compound payloads not constructed by this recipe still need exhaustive
     # matches, but their contents are irrelevant to its expected observations.
     if "Pair" in type_name:
@@ -65,7 +65,9 @@ def definitions():
         arms.append(f"| {constructor} {' '.join(names)} => {expression}")
     return ("def observe_expr : Nat -> Expr -> String :=\n"
             "fix observe_expr (fuel : Nat) (expr : Expr) : String := match fuel with\n"
-            '| Z => "exhausted"\n| S remaining => match expr with\n'
+            '| Z => "exhausted"\n| S remaining =>\n'
+            "  let observe_child (child : Expr) : String := observe_expr remaining child in\n"
+            "  match expr with\n"
             + "\n".join(arms) + "\nend end;\n" + '''
 def observe_parse (result : ParseResult Value) : String :=
   match result with
@@ -77,6 +79,9 @@ def observe_parse (result : ParseResult Value) : String :=
           (str_concat ":" (show_list Nat show_nat (map Token Nat token_tag rest)))
       end
   end;
+
+def observe_tokens (pos : Nat) (tokens : List Token) : String :=
+  observe_parse (parse 300 MExpr tokens pos (VNat 0));
 ''')
 
 
@@ -137,12 +142,12 @@ def rows(seed):
     ]
     for body, expected in cases:
         token_list = "([" + ", ".join(f"({token})" for token in [*body, "TSemi"]) + "] : List Token)"
-        observations.append((f"observe_parse (parse 300 MExpr {token_list} {n} (VNat 0))", f"{expected}:{n + len(body)}:[11]"))
+        observations.append((f"observe_tokens {n} {token_list}", f"{expected}:{n + len(body)}:[11]"))
     for body in ([], ["TNat 1", "TDotDot"], ["TNat 1", "TDotDotEq"],
                  ["TNat 1", "TArrow"], ["TLparen", "TNat 1"], ["TKeyword kwFun"],
                  [f"TIdent {n}", "TCoalesce"]):
         token_list = "([" + ", ".join(f"({token})" for token in body) + "] : List Token)"
-        observations.append((f"observe_parse (parse 300 MExpr {token_list} {n} (VNat 0))", f"error:{n + len(body)}"))
+        observations.append((f"observe_tokens {n} {token_list}", f"error:{n + len(body)}"))
     observations.append((f"observe_expr 40 (ESpan {n} {n + 3} (ESpan {n + 1} {n + 2} (ENat {n})))",
                          f"ESpan({n},{n + 3},ESpan({n + 1},{n + 2},ENat({n})))"))
     # The public source fuel also bounds lexing. Exercise the resolver's own
@@ -162,7 +167,7 @@ def rows(seed):
 def run_checks(run, directory, saved=None):
     run_expressions(run, directory, "parser_contract", rows(run.seed),
                     ("compiler/parser_parse.ouro", "compiler/pipeline.ouro"), "parser-contract",
-                    saved=saved, definitions=definitions())
+                    saved=saved, definitions=definitions(), optimize_generated=False)
     run.count("features", "parser:abi-and-grammar")
     if saved is None or "module_rewrite_decls 0" in saved.get("source", ""):
         run.count("features", "module-resolution-fuel")

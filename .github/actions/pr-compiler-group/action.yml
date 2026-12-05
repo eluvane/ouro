@@ -7,6 +7,9 @@ inputs:
   worker-budget:
     description: Requested worker count or automatic selection
     required: true
+  suite-cache-digest:
+    description: Digest of tracked suite inputs from the Paths job
+    required: true
   changed-paths:
     description: JSON list of paths used to reproduce the selection
     required: true
@@ -28,6 +31,9 @@ inputs:
   compiler-sha256:
     description: Host compiler SHA-256 from the producer
     required: true
+  compiler-key:
+    description: Compiler input key from the producer
+    required: true
   prepared-tools-mode:
     description: Whether the workflow enables prepared tools
     required: true
@@ -39,6 +45,15 @@ inputs:
     default: '{}'
   prepared-repo-gate:
     description: Repository policy tool producer artifact name and SHA-256 as JSON
+    default: '{}'
+  prepared-smith:
+    description: Smith tool producer artifact name and SHA-256 as JSON
+    default: '{}'
+  prepared-production-lint:
+    description: Production lint tool producer artifact name and SHA-256 as JSON
+    default: '{}'
+  stage-evidence:
+    description: Fixpoint producer artifact name and SHA-256 as JSON
     default: '{}'
 outputs:
   analyzer-key:
@@ -62,14 +77,9 @@ runs:
         OURO_JOBS: ${{ inputs.worker-budget }}
       run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
 
-    - name: Inspect toolchain and checkout inputs
-      id: checkout-inputs
+    - name: Show host toolchain
       shell: bash
-      env:
-        SUITE_HASH: ${{ hashFiles('Ouro.seal', 'scripts/**', 'compiler/**', 'runtime/**', 'tools/**', 'tests/**', 'std/**', 'quality/smith/**', 'docs/generated_artifact_hashes.sha256') }}
       run: |
-        test -n "$SUITE_HASH"
-        echo "sha256=$SUITE_HASH" >> "$GITHUB_OUTPUT"
         python3 --version
         cc --version || true
 
@@ -84,6 +94,23 @@ runs:
         COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
       shell: bash
       run: python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"
+
+    - name: Download fixpoint evidence
+      if: ${{ fromJSON(inputs.row).group == 'smith-nightly' }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ fromJSON(inputs.stage-evidence).artifact }}
+        path: _build/ci
+
+    - name: Verify and install fixpoint evidence
+      if: ${{ fromJSON(inputs.row).group == 'smith-nightly' }}
+      env:
+        STAGE_ARTIFACT: ${{ fromJSON(inputs.stage-evidence).artifact }}
+        STAGE_SHA256: ${{ fromJSON(inputs.stage-evidence).sha256 }}
+        OURO_CI_PLAN_DIGEST: ${{ inputs.plan-digest }}
+        OURO_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+      shell: bash
+      run: python3 scripts/ci_stage_evidence.py import --archive _build/ci/fixpoint.zip --sha256 "$STAGE_SHA256" --artifact "$STAGE_ARTIFACT"
 
     - name: Download prepared test
       if: ${{ fromJSON(inputs.row).test }}
@@ -115,6 +142,13 @@ runs:
       shell: bash
       run: python3 scripts/ci_prepared_tools.py import --family collector --archive _build/ci/prepared/collector.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
 
+    - name: Download prepared smith
+      if: ${{ fromJSON(inputs.row).smith }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ fromJSON(inputs.prepared-smith).artifact }}
+        path: _build/ci/prepared
+
     - name: Download prepared repo-gate
       if: ${{ fromJSON(inputs.row).repo_gate }}
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -130,11 +164,35 @@ runs:
       shell: bash
       run: python3 scripts/ci_prepared_tools.py import --family repo-gate --archive _build/ci/prepared/repo-gate.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
 
+    - name: Require prepared production-lint evidence
+      if: ${{ fromJSON(inputs.row).production_lint }}
+      env:
+        TOOL_ARTIFACT: ${{ fromJSON(inputs.prepared-production-lint).artifact }}
+        TOOL_SHA256: ${{ fromJSON(inputs.prepared-production-lint).sha256 }}
+      shell: bash
+      run: |
+        [[ "$TOOL_ARTIFACT" =~ ^prepared-production-lint-"$GITHUB_RUN_ID"-[1-9][0-9]*$ && "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+
+    - name: Download prepared production-lint
+      if: ${{ fromJSON(inputs.row).production_lint }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: ${{ fromJSON(inputs.prepared-production-lint).artifact }}
+        path: _build/ci/prepared
+
+    - name: Verify and install prepared production-lint
+      if: ${{ fromJSON(inputs.row).production_lint }}
+      env:
+        TOOL_SHA256: ${{ fromJSON(inputs.prepared-production-lint).sha256 }}
+        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
+      shell: bash
+      run: python3 scripts/ci_prepared_tools.py import --family production-lint --archive _build/ci/prepared/production-lint.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
+
     - name: Prepare or restore analyzer-drive
       id: analyzer-cache
       if: >-
         ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-           inputs.prepared-tools-mode == 'enabled' &&
+           (inputs.prepared-tools-mode == 'enabled' || inputs.prepared-tools-mode == 'with-smith') &&
            (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
             contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
             contains(fromJSON(inputs.row).gates, 'fix')) }}
@@ -156,7 +214,8 @@ runs:
       id: lint-cache
       if: >-
         ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-           inputs.prepared-tools-mode == 'enabled' &&
+           !fromJSON(inputs.row).production_lint &&
+           (inputs.prepared-tools-mode == 'enabled' || inputs.prepared-tools-mode == 'with-smith') &&
            (contains(fromJSON(inputs.row).gates, 'lint-fixtures') ||
             contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
             contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts') ||
@@ -180,12 +239,14 @@ runs:
       id: ouro-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       env:
-        SUITE_CACHE_GROUP: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && 'tests' || fromJSON(inputs.row).group }}
+        SUITE_CACHE_PREFIX: ouro-pr-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(inputs.row).group }}.${{ inputs.compiler-key }}.
+        TESTS_CACHE_PREFIX: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && format('ouro-pr-suite-v3-{0}-{1}-tests.{2}.', runner.os, runner.arch, inputs.compiler-key) || '' }}
       with:
         path: _cache/ouro
-        key: ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-${{ steps.checkout-inputs.outputs.sha256 }}
+        key: ${{ env.SUITE_CACHE_PREFIX }}${{ inputs.suite-cache-digest }}
         restore-keys: |
-          ouro-pr-suite-v2-${{ env.SUITE_CACHE_GROUP }}-${{ runner.os }}-
+          ${{ env.SUITE_CACHE_PREFIX }}
+          ${{ env.TESTS_CACHE_PREFIX }}
 
     - name: Verify Linux portable build
       if: ${{ fromJSON(inputs.row).group == 'checker' && inputs.portable == 'true' }}
@@ -202,6 +263,10 @@ runs:
         OURO_CI_PLAN_DIGEST: ${{ inputs.plan-digest }}
         OURO_CI_RESULT_JOB: ${{ fromJSON(inputs.row).group }}
         OURO_CI_COMPILER_SHA256: ${{ inputs.compiler-sha256 }}
+        OURO_CI_SUITE_CACHE_MISS: ${{ steps.ouro-cache.outcome == 'success' && steps.ouro-cache.outputs.cache-matched-key == '' }}
+        OURO_CI_PREPARED_TOOLS: ${{ fromJSON(inputs.row).prepared_tools_mode }}
+        OURO_CI_PREPARED_SMITH_SHA256: ${{ fromJSON(inputs.prepared-smith).sha256 }}
+        OURO_CI_STAGE_SHA256: ${{ fromJSON(inputs.stage-evidence).sha256 }}
         OURO_CI_SHADOW_REPORT: >-
           ${{ (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
                contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
@@ -238,8 +303,13 @@ runs:
         if-no-files-found: ${{ steps.checks.outcome == 'success' && 'error' || 'warn' }}
         retention-days: 30
 
-    - name: Save cache
+    - name: Check suite cache files
       if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.ouro-cache.outputs.cache-hit != 'true' }}
+      id: suite-cache-files
+      uses: ./.github/actions/suite-cache-files
+
+    - name: Save cache
+      if: ${{ steps.suite-cache-files.outputs.present == 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: _cache/ouro

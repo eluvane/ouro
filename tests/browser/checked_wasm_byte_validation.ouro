@@ -1,0 +1,74 @@
+import "../../std/types.ouro";
+import "../../std/byte_validation.ouro";
+
+-- Splitting each power keeps the Nat check's stack logarithmic.
+private def peel_power : Nat -> Nat -> Maybe Nat :=
+    fix peel (power : Nat) (value : Nat) : Maybe Nat :=
+      match power with
+      | Z => match value with
+        | Z => Nothing Nat
+        | S rest => Just Nat rest
+        end
+      | S smaller => match peel smaller value with
+        | Nothing => Nothing Nat
+        | Just rest => peel smaller rest
+        end
+      end;
+
+private def count_powers : Nat -> Nat -> List Nat :=
+    fix collect (power : Nat) (value : Nat) : List Nat :=
+      match value with
+      | Z => Nil Nat
+      | S before => match power with
+        | Z => match before with | Z => [0] | S _ => [255] end
+        | S smaller => match peel_power power value with
+          | Nothing => collect smaller value
+          | Just rest => Cons Nat power (collect smaller rest)
+          end
+        end
+      end;
+
+private def with_zeros : Nat -> List Nat -> List Nat :=
+    fix prepend (power : Nat) (suffix : List Nat) : List Nat :=
+      match power with
+      | Z => Cons Nat Z suffix
+      | S smaller => prepend smaller (prepend smaller suffix)
+      end;
+
+private def prefix_zeros : List Nat -> List Nat -> List Nat :=
+    fix prepend (powers : List Nat) (suffix : List Nat) : List Nat :=
+      match powers with
+      | Nil => suffix
+      | Cons power rest => with_zeros power (prepend rest suffix)
+      end;
+
+-- Selectors 1 through 4 construct inputs beyond the byte ABI's domain.
+private def validation_input (input : List Nat) : List Nat :=
+    match input with
+    | Nil => input
+    | Cons first tail => match first with
+      | Z => input
+      | S mode => match mode with
+        | Z => Cons Nat 256 tail
+        | S next => match next with
+          | Z => prefix_zeros [13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] (Cons Nat 256 tail)
+          | S control => match control with
+            | Z => Cons Nat 64 input
+            | S unread => match unread with
+              | Z => with_zeros 14 (Cons Nat 256 tail)
+              | S _ => input
+              end
+            end
+          end
+        end
+      end
+    end;
+
+def probe_byte_validation (input : List Nat) : List Nat :=
+    match byte_validate_16k (validation_input input) with
+    | Left error => match error with
+      | ByteValidationInvalidOctet offset => Cons Nat 1 (count_powers 14 offset)
+      | ByteValidationInputLimit offset => Cons Nat 2 (count_powers 14 offset)
+      end
+    | Right length => Cons Nat 0 (count_powers 14 length)
+    end;

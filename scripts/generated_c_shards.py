@@ -118,9 +118,28 @@ def write_bytes_if_changed(path: Path, data: bytes) -> str:
                         return "unchanged"
         except OSError:
             pass
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}.{time.time_ns()}")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    # Keep the name short for Windows and use the normal mode for new artifacts.
+    for _ in range(10):
+        temporary = path.with_name("." + os.urandom(4).hex())
+        if temporary == path:
+            continue
+        try:
+            output = temporary.open("xb")
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError(f"Could not create a temporary file for {path}")
+    try:
+        with output:
+            output.write(data)
+        os.replace(temporary, path)
+    except BaseException as error:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            raise error from cleanup_error
+        raise
     return "updated"
 
 

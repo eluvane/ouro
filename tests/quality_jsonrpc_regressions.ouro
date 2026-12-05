@@ -31,8 +31,231 @@ def quality_jsonrpc_rejected (buffer : String) : Bool :=
     | Just _ => False
     end;
 
+def quality_jsonrpc_valid (source : String) (check : RpcEnvelope -> Bool) : Bool :=
+    match parse_json source with
+    | Nothing => False
+    | Just message =>
+      match rpc_decode_envelope message with
+      | Left _ => False
+      | Right envelope => check envelope
+      end
+    end;
+
+def quality_jsonrpc_invalid (source : String) (check : RpcDecodeError -> Bool) : Bool :=
+    match parse_json source with
+    | Nothing => False
+    | Just message =>
+      match rpc_decode_envelope message with
+      | Left error => check error
+      | Right _ => False
+      end
+    end;
+
+def quality_jsonrpc_invalid_member (name : String) (error : RpcDecodeError) : Bool :=
+    if let RpcInvalidMember member := error then str_eq member name else False;
+
+def quality_jsonrpc_missing_member (name : String) (error : RpcDecodeError) : Bool :=
+    if let RpcMissingMember member := error then str_eq member name else False;
+
+def quality_jsonrpc_single (check : RpcMessage -> Bool) (envelope : RpcEnvelope) : Bool :=
+    if let RpcSingle message := envelope then check message else False;
+
+def quality_jsonrpc_error_body (body : RpcErrorObject) : Bool :=
+    match body with
+    | MkRpcErrorObject code detail context =>
+      andb (str_eq code "-32700") (andb (str_eq detail "Parse error")
+        (maybe Json Bool False (fun (value : Json) => if let JNull := value then True else False) context))
+    end;
+
+def quality_jsonrpc_notification : Test :=
+    let message : Json := rpc_notify "ping" (JObj (Nil (Pair String Json))) in
+    assert_true("missing id is a notification",
+      andb (rpc_is_notification message)
+        (if let Right envelope := rpc_decode_envelope message then
+           quality_jsonrpc_single (fun (item : RpcMessage) =>
+             if let RpcNotification method params := item then
+               if let RpcNamedParams _ := params then str_eq method "ping" else False
+             else False) envelope
+         else False));
+
+def quality_jsonrpc_null_request : Test :=
+    let message : Json := rpc_request JNull "ping" (JArr (Nil Json)) in
+    assert_true("explicit null id is a request",
+      andb (notb (rpc_is_notification message))
+        (if let Right envelope := rpc_decode_envelope message then
+           quality_jsonrpc_single (fun (item : RpcMessage) =>
+             if let RpcRequest id method params := item then
+               andb (str_eq method "ping")
+                 (if let RpcNullId := id then if let RpcPositionalParams _ := params then True else False
+                  else False)
+             else False) envelope
+         else False));
+
+def quality_jsonrpc_correlation (source : String)
+    (check : Either RpcCorrelationError (List String) -> Bool) : Bool :=
+    quality_jsonrpc_valid source (fun (envelope : RpcEnvelope) =>
+      check (rpc_correlate_responses (["first", "second", "third"] : List String) envelope));
+
+def quality_jsonrpc_codec_limits : JsonCodecLimits := MkJsonCodecLimits 256 8 64 64 64 16 1024;
+
+def quality_jsonrpc_envelopes : List Test :=
+    ([ quality_jsonrpc_notification
+    , quality_jsonrpc_null_request
+    , assert_true("malformed id is present", notb (rpc_is_notification (rpc_request (JBool True) "ping" JNull)))
+    , assert_true("notification with omitted params", quality_jsonrpc_valid
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+        (quality_jsonrpc_single (fun (message : RpcMessage) =>
+          if let RpcNotification _ params := message then
+            if let RpcNoParams := params then True else False
+          else False)))
+    , assert_true("exact numeric request id", quality_jsonrpc_valid
+        "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993e-1,\"method\":\"ping\"}"
+        (quality_jsonrpc_single (fun (message : RpcMessage) =>
+          if let RpcRequest id _ _ := message then
+            if let RpcNumberId lexeme := id then str_eq lexeme "9007199254740993e-1" else False
+          else False)))
+    , assert_true("null result is present", quality_jsonrpc_valid
+        "{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"result\":null}"
+        (quality_jsonrpc_single (fun (message : RpcMessage) =>
+          if let RpcSuccess id result := message then
+            if let RpcStringId key := id then
+              if let JNull := result then str_eq key "first" else False
+            else False
+          else False)))
+    , assert_true("error response preserves null id and data", quality_jsonrpc_valid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\",\"data\":null}}"
+        (quality_jsonrpc_single (fun (message : RpcMessage) =>
+          if let RpcErrorResponse id body := message then
+            if let RpcNullId := id then quality_jsonrpc_error_body body else False
+          else False)))
+    , assert_true("request and notification batch", quality_jsonrpc_valid
+        "[{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}]"
+        (fun (envelope : RpcEnvelope) =>
+          if let RpcBatch first rest := envelope then
+            if let RpcRequest _ _ _ := first then
+              if let Cons second tail := rest then
+                if let RpcNotification _ _ := second then if let Nil := tail then True else False
+                else False
+              else False
+            else False
+          else False))
+    , assert_true("missing version", quality_jsonrpc_invalid
+        "{\"method\":\"ping\"}" (quality_jsonrpc_missing_member "jsonrpc"))
+    , assert_true("wrong version", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"1.0\",\"method\":\"ping\"}" (quality_jsonrpc_invalid_member "jsonrpc"))
+    , assert_true("null version", quality_jsonrpc_invalid
+        "{\"jsonrpc\":null,\"method\":\"ping\"}" (quality_jsonrpc_invalid_member "jsonrpc"))
+    , assert_true("duplicate decoded member", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"\\u0069d\":1,\"method\":\"ping\"}"
+        (fun (error : RpcDecodeError) => if let RpcDuplicateMember := error then True else False))
+    , assert_true("method must be a string", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"method\":2}" (quality_jsonrpc_invalid_member "method"))
+    , assert_true("params cannot be null", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":null}" (quality_jsonrpc_invalid_member "params"))
+    , assert_true("params cannot be scalar", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":3}" (quality_jsonrpc_invalid_member "params"))
+    , assert_true("id cannot be boolean", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":false}" (quality_jsonrpc_invalid_member "id"))
+    , assert_true("id number lexeme must be valid", match rpc_decode_envelope
+        (rpc_request (JNum "01") "ping" (JArr (Nil Json))) with
+        | Left error => quality_jsonrpc_invalid_member "id" error
+        | Right _ => False
+        end)
+    , assert_true("response id required", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"result\":null}" (quality_jsonrpc_missing_member "id"))
+    , assert_true("response body required", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null}" (quality_jsonrpc_missing_member "result or error"))
+    , assert_true("result and error conflict even when null", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null,\"error\":null}"
+        (fun (error : RpcDecodeError) => if let RpcConflictingMembers := error then True else False))
+    , assert_true("request cannot carry result", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"result\":null}"
+        (fun (error : RpcDecodeError) => if let RpcConflictingMembers := error then True else False))
+    , assert_true("error object required", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":null}" (quality_jsonrpc_invalid_member "error"))
+    , assert_true("error code required", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"message\":\"bad\"}}"
+        (quality_jsonrpc_missing_member "code"))
+    , assert_true("error code must be integer", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":1.5,\"message\":\"bad\"}}"
+        (quality_jsonrpc_invalid_member "code"))
+    , assert_true("error message must be a string", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":1,\"message\":null}}"
+        (quality_jsonrpc_invalid_member "message"))
+    , assert_true("duplicate error member", quality_jsonrpc_invalid
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":1,\"code\":2,\"message\":\"bad\"}}"
+        (fun (error : RpcDecodeError) => if let RpcDuplicateMember := error then True else False))
+    , assert_true("empty batch", quality_jsonrpc_invalid "[]"
+        (fun (error : RpcDecodeError) => if let RpcEmptyBatch := error then True else False))
+    , assert_true("nested batch identifies item index", quality_jsonrpc_invalid
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"ping\"},[]]"
+        (fun (error : RpcDecodeError) =>
+          if let RpcInvalidBatchItem index cause := error then
+            if let RpcExpectedObject := cause then eq_nat index 1 else False
+          else False))
+    , assert_true("mixed batch identifies item index", quality_jsonrpc_invalid
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}]"
+        (fun (error : RpcDecodeError) => if let RpcMixedBatch index := error then eq_nat index 1 else False))
+    , assert_true("out-of-order responses consume matching pending ids", quality_jsonrpc_correlation
+        "[{\"jsonrpc\":\"2.0\",\"id\":\"third\",\"result\":null},{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"error\":{\"code\":1,\"message\":\"bad\"}}]"
+        (fun (result : Either RpcCorrelationError (List String)) =>
+          if let Right pending := result then
+            if let Cons id rest := pending then if let Nil := rest then str_eq id "second" else False
+            else False
+          else False))
+    , assert_true("repeated response id", quality_jsonrpc_correlation
+        "[{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"result\":null},{\"jsonrpc\":\"2.0\",\"id\":\"first\",\"result\":2}]"
+        (fun (result : Either RpcCorrelationError (List String)) =>
+          if let Left error := result then if let RpcRepeatedResponseId := error then True else False
+          else False))
+    , assert_true("unknown response id", quality_jsonrpc_correlation
+        "{\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":null}"
+        (fun (result : Either RpcCorrelationError (List String)) =>
+          if let Left error := result then if let RpcUnknownResponseId := error then True else False
+          else False))
+    , assert_true("valid numeric id is unsupported by client policy", quality_jsonrpc_correlation
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+        (fun (result : Either RpcCorrelationError (List String)) =>
+          if let Left error := result then if let RpcUnsupportedResponseId := error then True else False
+          else False))
+    , assert_true("notifications cannot be correlated as responses", quality_jsonrpc_correlation
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+        (fun (result : Either RpcCorrelationError (List String)) =>
+          if let Left error := result then if let RpcExpectedResponse := error then True else False
+          else False))
+    , assert_true("checked text preserves null request id",
+        if let Right envelope :=
+          rpc_parse_checked quality_jsonrpc_codec_limits "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":null}"
+        then quality_jsonrpc_single (fun (message : RpcMessage) =>
+          if let RpcRequest id _ params := message then
+            if let RpcNullId := id then if let RpcNoParams := params then True else False
+            else False
+          else False) envelope
+        else False)
+    , assert_true("checked text enforces JSON limits",
+        if let Left error := rpc_parse_checked (MkJsonCodecLimits 1 8 64 64 64 16 1024)
+          "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":null}"
+        then if let RpcJsonError _ := error then True else False
+        else False)
+    , assert_true("checked text rejects trailing garbage",
+        if let Left error :=
+          rpc_parse_checked quality_jsonrpc_codec_limits "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}x"
+        then if let RpcJsonError _ := error then True else False
+        else False)
+    , assert_true("checked text rejects duplicate params keys",
+        if let Left error := rpc_parse_checked quality_jsonrpc_codec_limits
+          "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":{\"key\":0,\"key\":1}}"
+        then if let RpcJsonError _ := error then True else False
+        else False)
+    , assert_true("checked text distinguishes envelope errors",
+        if let Left error := rpc_parse_checked quality_jsonrpc_codec_limits "[]" then
+          if let RpcEnvelopeError cause := error then if let RpcEmptyBatch := cause then True else False
+          else False
+        else False)
+    ] : List Test);
+
 def main : IO Unit :=
-    test_run
+    test_run (append Test
       ([ assert_true("single length", quality_jsonrpc_length "Content-Length: 3" 3)
        , assert_true("length after other header", quality_jsonrpc_length
            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 3" 3)
@@ -75,4 +298,4 @@ def main : IO Unit :=
            "Content-Length: 3\r\nContent-Length: 5\r\n\r\nabcde")
        , assert_eq("outbound frame bytes", rpc_frame "{}", "Content-Length: 2\r\n\r\n{}")
        , assert_eq("outbound UTF8 frame bytes", rpc_frame "雪", "Content-Length: 3\r\n\r\n雪")
-       ] : List Test);
+       ] : List Test) quality_jsonrpc_envelopes);

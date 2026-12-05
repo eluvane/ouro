@@ -274,12 +274,17 @@ def checked_program_type_globals
 
 -- Production normalization shares one lookup environment across every global
 -- and every binder in its type. The injected raw entry point remains available.
+private def checked_program_type_globals_in_environment
+    (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
+    (fuel : Nat) (program : CheckedProgram) (environment : CheckEnvironment) : CompResult (List Nat) :=
+    checked_program_type_globals_using
+      (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program;
+
 def checked_program_type_globals_indexed
     (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
     (fuel : Nat) (program : CheckedProgram) : CompResult (List Nat) :=
     let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
-    checked_program_type_globals_using
-      (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program;
+    checked_program_type_globals_in_environment normalize fuel program environment;
 
 -- The C host reads program and eval entries without a checked call site.
 private def checked_c_erasure_entry (fuel : Nat) (environment : CheckEnvironment)
@@ -298,20 +303,16 @@ private def checked_c_erasure_entry (fuel : Nat) (environment : CheckEnvironment
 
 -- The prepared bodies belong only to emission. The original declarations,
 -- bindings and cores remain the checked program's acceptance and dump inputs.
-def checked_program_emission_cores_indexed
+private def checked_c_emission_cores_using
     (prepare : Nat -> CheckEnvironment -> List Nat -> CoreTerm -> CheckResult CoreTerm)
-    (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
-    (fuel : Nat) (program : CheckedProgram) : CompResult (List (Pair Nat CoreTerm)) :=
-    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    (fuel : Nat) (program : CheckedProgram) (environment : CheckEnvironment)
+    (type_globals : Unit -> CompResult (List Nat)) : CompResult (List (Pair Nat CoreTerm)) :=
     let (MkIntern names _ _ _) := checked_program_intern program in
     let host_entry : List Nat -> CompResult Unit := checked_c_erasure_entry fuel environment names in
     let entries : CompResult Unit :=
       literal_bind Unit Unit (host_entry [109, 97, 105, 110])
         (fun (_ : Unit) => host_entry [95, 95, 111, 117, 114, 111, 95, 101, 118, 97, 108]) in
-    let types_result : CompResult (List Nat) :=
-      literal_bind Unit (List Nat) entries
-        (fun (_ : Unit) => checked_program_type_globals_using
-          (fun (budget : Nat) (typ : CoreTerm) => normalize budget environment typ) fuel program) in
+    let types_result : CompResult (List Nat) := literal_bind Unit (List Nat) entries type_globals in
     literal_bind (List Nat) (List (Pair Nat CoreTerm)) types_result
       (fun (types : List Nat) =>
         let prepare_body : CoreTerm -> CheckResult CoreTerm := prepare fuel environment types in
@@ -328,6 +329,29 @@ def checked_program_emission_cores_indexed
                   (visit tail)
               end end
           end) (checked_program_cores program));
+
+def checked_program_emission_cores_indexed
+    (prepare : Nat -> CheckEnvironment -> List Nat -> CoreTerm -> CheckResult CoreTerm)
+    (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
+    (fuel : Nat) (program : CheckedProgram) : CompResult (List (Pair Nat CoreTerm)) :=
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    checked_c_emission_cores_using prepare fuel program environment
+      (fun (_ : Unit) => checked_program_type_globals_in_environment normalize fuel program environment);
+
+-- The host needs the classified IDs before it prepares the cores.
+def checked_program_c_emission_plan_indexed
+    (prepare : Nat -> CheckEnvironment -> List Nat -> CoreTerm -> CheckResult CoreTerm)
+    (normalize : Nat -> CheckEnvironment -> CoreTerm -> NormalizeResult CoreTerm)
+    (fuel : Nat) (program : CheckedProgram)
+    : CompResult (Pair (List Nat) (Unit -> CompResult (List (Pair Nat CoreTerm)))) :=
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    literal_map (List Nat) (Pair (List Nat) (Unit -> CompResult (List (Pair Nat CoreTerm))))
+      (fun (types : List Nat) =>
+        let finish (_ : Unit) : CompResult (List (Pair Nat CoreTerm)) :=
+          checked_c_emission_cores_using prepare fuel program environment
+            (fun (_ : Unit) => COk (List Nat) types) in
+        MkPair (List Nat) (Unit -> CompResult (List (Pair Nat CoreTerm))) types finish)
+      (checked_program_type_globals_in_environment normalize fuel program environment);
 
 -- Checked identities select the C host's String and supported IO operations.
 -- Other native operations retain their exact keys and fail explicitly when

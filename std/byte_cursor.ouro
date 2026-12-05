@@ -1,0 +1,102 @@
+import "bytes.ouro", "leb128.ouro";
+
+inductive ByteOrder : Type :=
+  | ByteBigEndian : ByteOrder
+  | ByteLittleEndian : ByteOrder;
+
+-- Truncation reports the starting offset, requested bytes, and remaining bytes.
+inductive ByteCursorError : Type :=
+  | ByteCursorTruncated : Nat -> Nat -> Nat -> ByteCursorError;
+
+private inductive ByteCursorStorage : Type :=
+  | ByteCursorTail : Nat -> Nat -> List Nat -> ByteCursorStorage;
+
+-- A cursor shares the unread suffix of its input. Earlier cursors remain usable.
+def ByteCursor : Type := ByteCursorStorage;
+
+def byte_cursor_from_checked (input : CheckedBytes) : ByteCursor :=
+    ByteCursorTail Z (bytes_length input) (bytes_to_list input);
+
+def byte_cursor_offset (cursor : ByteCursor) : Nat :=
+    match cursor with | ByteCursorTail offset _ _ => offset end;
+
+def byte_cursor_remaining (cursor : ByteCursor) : Nat :=
+    match cursor with | ByteCursorTail _ remaining _ => remaining end;
+
+def byte_cursor_advance (cursor : ByteCursor) (count : Nat) : Either ByteCursorError ByteCursor :=
+    let (ByteCursorTail offset remaining values) := cursor in
+    if leb_nat count remaining then
+      Right ByteCursorError ByteCursor
+        (ByteCursorTail (add offset count) (sub remaining count) (drop Nat count values))
+    else Left ByteCursorError ByteCursor (ByteCursorTruncated offset count remaining);
+
+-- Double with exact Nat addition so a wide word needs no machine-width multiply.
+private def byte_cursor_append_bits (width : Nat) (word : Nat) (payload : Nat) : Nat :=
+    let shifted : Nat := (fix shift (bits : Nat) (value : Nat) : Nat :=
+      match bits with
+      | Z => value
+      | S rest => shift rest (add value value)
+      end) width word in
+    add shifted payload;
+
+private def byte_cursor_read_word (cursor : ByteCursor) (width : Nat) (order : ByteOrder)
+    : Either ByteCursorError (Pair Nat ByteCursor) :=
+    let (ByteCursorTail offset remaining values) := cursor in
+    let error : ByteCursorError := ByteCursorTruncated offset width remaining in
+    if leb_nat width remaining then
+      (fix read (left : Nat) (pending : List Nat) (word : Nat)
+          : Either ByteCursorError (Pair Nat ByteCursor) :=
+        match left with
+        | Z => Right ByteCursorError (Pair Nat ByteCursor)
+            (MkPair Nat ByteCursor word (ByteCursorTail (add offset width) (sub remaining width) pending))
+        | S rest => match pending with
+          | Nil => Left ByteCursorError (Pair Nat ByteCursor) error
+          | Cons byte tail => match order with
+            | ByteBigEndian => read rest tail (byte_cursor_append_bits 8 word byte)
+            | ByteLittleEndian => match read rest tail Z with
+              | Left cause => Left ByteCursorError (Pair Nat ByteCursor) cause
+              | Right result => match result with | MkPair higher next =>
+                  Right ByteCursorError (Pair Nat ByteCursor)
+                    (MkPair Nat ByteCursor (byte_cursor_append_bits 8 higher byte) next)
+                end
+              end
+            end
+          end
+        end) width values Z
+    else Left ByteCursorError (Pair Nat ByteCursor) error;
+
+def byte_cursor_read_u8 (cursor : ByteCursor) : Either ByteCursorError (Pair Nat ByteCursor) :=
+    byte_cursor_read_word cursor 1 ByteBigEndian;
+
+def byte_cursor_read_u16 (cursor : ByteCursor) (order : ByteOrder)
+    : Either ByteCursorError (Pair Nat ByteCursor) :=
+    byte_cursor_read_word cursor 2 order;
+
+def byte_cursor_read_u32 (cursor : ByteCursor) (order : ByteOrder)
+    : Either ByteCursorError (Pair Nat ByteCursor) :=
+    byte_cursor_read_word cursor 4 order;
+
+def byte_cursor_read_u64 (cursor : ByteCursor) (order : ByteOrder)
+    : Either ByteCursorError (Pair Nat ByteCursor) :=
+    byte_cursor_read_word cursor 8 order;
+
+private def byte_cursor_read_uleb128 (cursor : ByteCursor)
+    (reader : Nat -> List Nat -> Either ByteLeb128Error Uleb128Value)
+    : Either ByteLeb128Error (Pair Nat ByteCursor) :=
+    let (ByteCursorTail offset remaining values) := cursor in
+    match reader offset values with
+    | Left error => Left ByteLeb128Error (Pair Nat ByteCursor) error
+    | Right token => match token with
+      | Uleb128Token consumed digits suffix =>
+          let word : Nat := foldr Nat Nat
+            (fun (digit : Nat) (higher : Nat) => byte_cursor_append_bits 7 higher digit) Z digits in
+          let next : ByteCursor := ByteCursorTail (add offset consumed) (sub remaining consumed) suffix in
+          Right ByteLeb128Error (Pair Nat ByteCursor) (MkPair Nat ByteCursor word next)
+      end
+    end;
+
+def byte_cursor_read_uleb128_u32 (cursor : ByteCursor) : Either ByteLeb128Error (Pair Nat ByteCursor) :=
+    byte_cursor_read_uleb128 cursor uleb128_read_u32;
+
+def byte_cursor_read_uleb128_u64 (cursor : ByteCursor) : Either ByteLeb128Error (Pair Nat ByteCursor) :=
+    byte_cursor_read_uleb128 cursor uleb128_read_u64;

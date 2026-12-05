@@ -65,6 +65,11 @@ class BoundedProcessTests(unittest.TestCase):
         self.assertEqual(result["status"], "invalid-encoding")
         self.assertEqual(result["stdout"], "\ufffd")
 
+    def test_byte_capture_keeps_line_endings_and_nontext(self) -> None:
+        result = self.python("import os; os.write(1, bytes([13, 10, 0])); os.write(2, bytes([255]))",
+                             capture_bytes=True)
+        self.assertEqual((result["status"], result["stdout"], result["stderr"]), ("ok", b"\r\n\0", b"\xff"))
+
     def test_timeout_terminates_the_command(self) -> None:
         started = time.monotonic()
         result = self.python("import time; time.sleep(30)", timeout_seconds=0.15)
@@ -91,6 +96,7 @@ class BoundedProcessTests(unittest.TestCase):
         for options in ({"timeout_seconds": 0}, {"timeout_seconds": float("inf")},
                         {"timeout_seconds": float("nan")}, {"timeout_seconds": True},
                         {"max_output_bytes": 0}, {"max_output_bytes": 2.5},
+                        {"max_file_bytes": 0}, {"max_file_bytes": True},
                         {"memory_mib": 0}, {"memory_mib": float("inf")},
                         {"env": {"BAD": 12}}):
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -116,6 +122,19 @@ class BoundedProcessTests(unittest.TestCase):
             result = run_bounded(command, cwd=root, timeout_seconds=3, max_output_bytes=1024)
             self.assertNotEqual(result["returncode"], 0)
             self.assertLessEqual((root / "capture.bin").stat().st_size, 1024 * 1024)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file-size limits")
+    def test_artifact_and_pipe_limits_are_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = "from pathlib import Path; Path('artifact').write_bytes(bytes(1048577)); print('four')"
+            command = [sys.executable, "-c", script]
+            result = run_bounded(command, root, max_output_bytes=4, max_file_bytes=1048577, capture_bytes=True)
+            self.assertEqual((result["status"], result["stdout"]), ("output-limit", b"four"))
+            self.assertEqual((root / "artifact").stat().st_size, 1048577)
+            result = run_bounded(command, root, max_output_bytes=4096, max_file_bytes=4096)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual((root / "artifact").stat().st_size, 4096)
 
     @unittest.skipUnless(os.name == "posix", "POSIX process groups")
     def test_descendant_holding_pipes_is_stopped_on_timeout(self) -> None:

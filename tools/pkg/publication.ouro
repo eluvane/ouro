@@ -1,0 +1,267 @@
+import "../../std/fs.ouro",
+  "../../std/listx.ouro",
+  "../../std/stringx.ouro",
+  "model.ouro";
+
+def pkg_stage_prefix : String := ".ouro-pkg-stage-";
+
+private def pkg_publication_root : String := ".ouro-pkg-update";
+
+def pkg_packages_dir (stage : String) : String :=
+    fs_child stage "packages";
+
+def pkg_stage_package (stage : String) (name : String) : String :=
+    fs_child (pkg_packages_dir stage) name;
+
+def pkg_claimed_package (name : String) : String :=
+    pkg_stage_package pkg_publication_root name;
+
+def pkg_readable_publication : IO (Either String Unit) :=
+    match! fs_kind_checked pkg_publication_root with
+    | Left error => io_pure (Either String Unit) (Left String Unit (fs_error_message error))
+    | Right kind =>
+        let blocked : IO (Either String Unit) := io_pure (Either String Unit) (Left String Unit
+          (str_concat "package publication in progress or requires recovery: " pkg_publication_root)) in
+        match kind with
+        | FsPathUnavailable => io_pure (Either String Unit) (Right String Unit MkUnit)
+        | FsRegularFile => blocked
+        | FsDirectory => blocked
+        | FsUnsafeEntry => blocked
+        end
+    end;
+
+inductive PkgPublication : Type :=
+  | PkgPublished : PkgPublication
+  | PkgPublishFailed : String -> PkgPublication
+  | PkgPublishRecovery : String -> PkgPublication;
+
+private def pkg_publication_result (result : PkgPublication) : IO PkgPublication :=
+    io_pure PkgPublication result;
+
+private def pkg_publication_fail (error : FsError) : IO PkgPublication :=
+    pkg_publication_result (PkgPublishFailed (fs_error_message error));
+
+private def pkg_expect_directory (path : String) : IO (Either FsError Unit) :=
+    match! fs_kind_checked path with
+    | Left error => fs_err Unit error
+    | Right kind =>
+        let expected : IO (Either FsError Unit) := fs_err Unit (FsExpectedDirectory path) in
+        match kind with
+        | FsPathUnavailable => expected
+        | FsRegularFile => expected
+        | FsDirectory => fs_ok Unit MkUnit
+        | FsUnsafeEntry => expected
+        end
+    end;
+
+private def pkg_expect_absent (path : String) : IO (Either FsError Unit) :=
+    match! fs_kind_checked path with
+    | Left error => fs_err Unit error
+    | Right kind =>
+        let occupied : IO (Either FsError Unit) :=
+          fs_err Unit (FsOperationFailed "publication target already exists" path) in
+        match kind with
+        | FsPathUnavailable => fs_ok Unit MkUnit
+        | FsRegularFile => occupied
+        | FsDirectory => occupied
+        | FsUnsafeEntry => occupied
+        end
+    end;
+
+private def pkg_publication_list (path : String) : IO (Either FsError (List String)) :=
+    do let! readable := prim_fs_listable path;
+       if readable then
+         do let! names := fs_list path;
+            fs_ok (List String) names
+       else fs_err (List String) (FsOperationFailed "list publication directory" path);
+
+private def pkg_move_directory (source : String) (target : String)
+    : IO (Either FsError Unit) :=
+    match! pkg_expect_directory source with
+    | Left error => fs_err Unit error
+    | Right _ => match! pkg_expect_absent target with
+        | Left error => fs_err Unit error
+        | Right _ =>
+            do let! status := prim_fs_rename source target;
+               if eq_nat status Z then fs_ok Unit MkUnit
+               else fs_err Unit (FsOperationFailed
+                 (str_concat "rename directory status=" (prim_string_of_nat status)) target)
+        end
+    end;
+
+private def pkg_backup_root : String := fs_child pkg_publication_root "previous";
+
+private def pkg_recovery (failure : String) (error : FsError) : IO PkgPublication :=
+    pkg_publication_result (PkgPublishRecovery
+      (str_cat3 failure (str_concat "\nretained " pkg_publication_root)
+        (str_concat ": " (fs_error_message error))));
+
+private def pkg_restore (result : PkgPublication) (action : IO (Either FsError Unit))
+    : IO PkgPublication :=
+    match! action with
+    | Right _ => pkg_publication_result result
+    | Left error =>
+        let status : String := match result with
+          | PkgPublished => "package lock committed"
+          | PkgPublishFailed message => message
+          | PkgPublishRecovery message => message
+          end in
+        pkg_recovery status error
+    end;
+
+private def pkg_commit_lock : IO PkgPublication :=
+    match! fs_rename_checked (fs_child pkg_publication_root pkg_lock_name) pkg_lock_name with
+    | Left error => pkg_publication_fail error
+    | Right _ => pkg_publication_result PkgPublished
+    end;
+
+-- Reverse moves in order of completion on a checked failure. Keep all
+-- remaining backups when a restoration fails.
+private def pkg_with_moved_directory (source : String) (target : String)
+    (next : Unit -> IO PkgPublication) : IO PkgPublication :=
+    match! pkg_move_directory source target with
+    | Left error => pkg_publication_fail error
+    | Right _ => match! next MkUnit with
+        | PkgPublished => pkg_publication_result PkgPublished
+        | PkgPublishFailed error => pkg_restore (PkgPublishFailed error)
+            (pkg_move_directory target source)
+        | PkgPublishRecovery error => pkg_restore (PkgPublishRecovery error)
+            (pkg_move_directory target source)
+        end
+    end;
+
+private def pkg_publish_packages : List String -> List String -> IO PkgPublication :=
+  fix publish (names : List String) (existing : List String) : IO PkgPublication :=
+    match names with
+    | Nil => pkg_commit_lock
+    | Cons name rest =>
+        let live : String := pkg_vendor_path name in
+        let replace (_ : Unit) : IO PkgPublication := pkg_with_moved_directory
+          (pkg_claimed_package name) live
+          (fun (_ : Unit) => publish rest existing) in
+        if any String (str_eq name) existing then
+          pkg_with_moved_directory live (fs_child pkg_backup_root name) replace
+        else replace MkUnit
+    end;
+
+private def pkg_publish_vendor (names : List String) : IO PkgPublication :=
+    match names with
+    | Nil => pkg_commit_lock
+    | Cons _ _ => match! fs_kind_checked "_ouro_pkgs" with
+        | Left error => pkg_publication_fail error
+        | Right kind => match kind with
+            | FsPathUnavailable => pkg_with_moved_directory
+                (pkg_packages_dir pkg_publication_root) "_ouro_pkgs"
+                (fun (_ : Unit) => pkg_commit_lock)
+            | FsDirectory => match! pkg_publication_list "_ouro_pkgs" with
+                | Left error => pkg_publication_fail error
+                | Right existing => pkg_publish_packages names existing
+                end
+            | FsRegularFile => pkg_publication_fail (FsExpectedDirectory "_ouro_pkgs")
+            | FsUnsafeEntry => pkg_publication_fail (FsExpectedDirectory "_ouro_pkgs")
+            end
+        end
+    end;
+
+private def pkg_validate_staged_packages (stage : String) (names : List String)
+    : IO (Either FsError Unit) :=
+    io_fold String (Either FsError Unit)
+      (fun (result : Either FsError Unit) (name : String) =>
+        match result with
+        | Left error => fs_err Unit error
+        | Right _ => pkg_expect_directory (pkg_stage_package stage name)
+        end)
+      (Right FsError Unit MkUnit) names;
+
+private def pkg_validate_stage (stage : String) (names : List String) : IO (Either FsError Unit) :=
+    match! pkg_expect_directory stage with
+    | Left error => fs_err Unit error
+    | Right _ =>
+      let lock : String := fs_child stage pkg_lock_name in
+      match! fs_kind_checked lock with
+        | Left error => fs_err Unit error
+        | Right kind =>
+            let expected : IO (Either FsError Unit) := fs_err Unit (FsExpectedFile lock) in
+            match kind with
+            | FsPathUnavailable => expected
+            | FsRegularFile =>
+                let packages : String := pkg_packages_dir stage in
+                match! pkg_expect_directory packages with
+                | Left error => fs_err Unit error
+                | Right _ => match! pkg_publication_list packages with
+                    | Left error => fs_err Unit error
+                    | Right staged => if andb
+                        (eq_nat (length String staged) (length String names))
+                        (all String (fun (name : String) => any String (str_eq name) staged) names) then
+                        pkg_validate_staged_packages stage names
+                      else fs_err Unit (FsOperationFailed "unexpected staged package entries" packages)
+                    end
+                end
+            | FsDirectory => expected
+            | FsUnsafeEntry => expected
+            end
+      end
+    end;
+
+private def pkg_stage_name_ok (stage : String) : Bool :=
+    let suffix : String := str_drop stage (str_len pkg_stage_prefix) in
+    andb (str_starts stage pkg_stage_prefix)
+      (andb (notb (str_null suffix))
+        (all Nat (fun (code : Nat) => orb (is_alnum code) (eq_nat code 95)) (str_codes suffix)));
+
+private def pkg_names_unique : List String -> Bool :=
+  fix unique (names : List String) : Bool :=
+    match names with
+    | Nil => True
+    | Cons name rest =>
+        andb (pkg_ident_ok name)
+          (if any String (fun (other : String) => str_eq (str_lower name) (str_lower other)) rest
+           then False else unique rest)
+    end;
+
+private def pkg_publish_validated (names : List String) (validate : Unit -> IO (Either String Unit))
+    : IO PkgPublication :=
+    match! validate MkUnit with
+    | Left error => pkg_publication_result (PkgPublishFailed error)
+    | Right _ => pkg_publish_vendor names
+    end;
+
+private def pkg_publish_claimed (names : List String) (validate : Unit -> IO (Either String Unit))
+    : IO PkgPublication :=
+    match! fs_kind_checked pkg_lock_name with
+    | Left error => pkg_publication_fail error
+    | Right kind => match kind with
+        | FsDirectory => pkg_publication_fail (FsExpectedFile pkg_lock_name)
+        | FsUnsafeEntry => pkg_publication_fail (FsExpectedFile pkg_lock_name)
+        | FsRegularFile => pkg_publish_validated names validate
+        | FsPathUnavailable => pkg_publish_validated names validate
+        end
+    end;
+
+-- The caller owns a fresh stage in the project directory. Cooperating writers
+-- hold the claim while the lock and vendor paths are updated. Readers can
+-- observe the individual renames. Process termination can leave the claim.
+def pkg_publish_staged (stage : String) (names : List String)
+    (validate : Unit -> IO (Either String Unit)) : IO PkgPublication :=
+    if andb (pkg_stage_name_ok stage) (pkg_names_unique names) then
+      match! pkg_validate_stage stage names with
+      | Left error => pkg_publication_fail error
+      | Right _ =>
+          let prior : String := fs_child stage "previous" in
+          match! pkg_expect_absent prior with
+          | Left error => pkg_publication_fail error
+          | Right _ => match! fs_mkdir_p_checked prior with
+              | Left error => pkg_publication_fail error
+              | Right _ =>
+                -- Keep the claim populated so a competing rename cannot replace it.
+                match! pkg_move_directory stage pkg_publication_root with
+                  | Left error => pkg_publication_fail error
+                  | Right _ =>
+                      do let! result := pkg_publish_claimed names validate;
+                         if let PkgPublishRecovery _ := result then pkg_publication_result result
+                         else pkg_restore result (pkg_move_directory pkg_publication_root stage)
+                  end
+              end
+          end
+      end
+    else pkg_publication_result (PkgPublishFailed "invalid publication stage or package names");

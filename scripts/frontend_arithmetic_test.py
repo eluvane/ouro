@@ -30,6 +30,20 @@ EQUALITY_UNITS = (*COMPARE_UNITS[:-1], packer.NAT_EQUALITY_OWNER, UNITS[-1])
 EQUALITY_SOURCES = {**COMPARE_SOURCES, packer.NAT_EQUALITY_OWNER:
                     (ROOT / packer.NAT_EQUALITY_OWNER).read_text(encoding="utf-8")}
 EQUALITY_SOURCES[UNITS[-1]] = 'import "../compiler/base.ouro";\nprivate def trigger : Nat := Z;\n'
+DROP_UNITS = (*COMPARE_UNITS[:-1], packer.PE_UNWIND_OWNER, UNITS[-1])
+DROP_SOURCES = {**COMPARE_SOURCES, packer.PE_UNWIND_OWNER:
+                (ROOT / packer.PE_UNWIND_OWNER).read_text(encoding="utf-8")}
+DROP_SOURCES[UNITS[-1]] = 'import "../compiler/native/pe_unwind.ouro";\nprivate def trigger : Nat := Z;\n'
+DROP_GID = 301
+DROP_HELPERS = """\
+static ouro_v *ouro_f1_0_GID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_get(env,0);}
+static ouro_v *ouro_t1_0_0_2_0_GID_(ouro_env *env,ouro_v *arg){(void)arg;(void)env;return ouro_ctor(0,0,0);}
+static ouro_v *ouro_f0_2_0_0_2_0_GID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_app(ouro_app(ouro_get(env,5),ouro_get(env,3)),ouro_get(env,0));}
+static ouro_v *ouro_f2_0_0_2_0_GID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_clos(ouro_f0_2_0_0_2_0_GID_,env);}
+static ouro_v *ouro_f0_2_0_GID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_case(ouro_get(env,0),2,(ouro_v *[]){ouro_thunk(ouro_t1_0_0_2_0_GID_,env),ouro_clos(ouro_f2_0_0_2_0_GID_,env)});}
+static ouro_v *ouro_f2_0_GID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_clos(ouro_f0_2_0_GID_,env);}
+static ouro_v *ouro_fGID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_case(ouro_get(env,0),2,(ouro_v *[]){ouro_clos(ouro_f1_0_GID_,env),ouro_clos(ouro_f2_0_GID_,env)});}
+""".replace("GID", str(DROP_GID))
 
 
 append_helpers = lookup_controls.append_helpers
@@ -37,7 +51,7 @@ elem_helpers = lookup_controls.elem_helpers
 
 
 def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow=False,
-                      comparison=False, equality=False, elem_scoped=False):
+                      comparison=False, equality=False, elem_scoped=False, drop=False):
     bindings = [("add", 31), ("mul", 41)]
     if comparison or equality:
         bindings.append(("compareNat", 71))
@@ -50,11 +64,17 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
     if comparison or equality:
         bindings.extend((("elem", 201), ("orb", 211)))
         owners.update(elem=2, orb=1)
+    if drop:
+        bindings.append(("drop", DROP_GID))
+        owners["drop"] = 2
     rows = [(f"_ouro_m_{owners[name]}_{name}" if qualified else name, gid + offset)
             for name, gid in bindings]
     if shadow:
-        rows.append(("eqNat", 101 + offset) if equality else
-                    ("compareNat", 81 + offset) if comparison else ("add", 51 + offset))
+        if drop:
+            rows.append(("drop", 311 + offset))
+        else:
+            rows.append(("eqNat", 101 + offset) if equality else
+                        ("compareNat", 81 + offset) if comparison else ("add", 51 + offset))
     text = export_source(rows, module, arities={gid: 1 if name.endswith("length") else 3 if name.endswith("elem") else 2
                                               for name, gid in rows})
     if comparison or equality:
@@ -75,12 +95,19 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
                         append_helpers(gid) + f"static ouro_v *ouro_c{gid};", 1)
     text = text.replace(f"ouro_c{gid}=ouro_clos(ouro_f{gid}_,env);",
                         f"ouro_c{gid}=ouro_fix(ouro_f{gid}_,env);", 1)
+    if drop:
+        gid = DROP_GID + offset
+        text = re.sub(rf"^static ouro_v \*ouro_f(?:0_)?{gid}_\([^\n]*\n", "", text, flags=re.MULTILINE)
+        text = text.replace(f"static ouro_v *ouro_c{gid};",
+                            DROP_HELPERS.replace(str(DROP_GID), str(gid)) + f"static ouro_v *ouro_c{gid};", 1)
+        text = text.replace(f"ouro_c{gid}=ouro_clos(ouro_f{gid}_,env);",
+                            f"ouro_c{gid}=ouro_fix(ouro_f{gid}_,env);", 1)
     if fast:
         for name, unshifted in bindings:
             if name in ("elem", "orb"):
                 continue
             gid = unshifted + offset
-            initializer = "fix" if name == "append" else "clos"
+            initializer = "fix" if name in ("append", "drop") else "clos"
             start = (f"static ouro_v *ouro_g{gid}(void){{ouro_env *env=0;(void)env;"
                      f"if(ouro_c{gid}==0){{ouro_static_begin();ouro_c{gid}=ouro_{initializer}(ouro_f{gid}_,env);"
                      f"ouro_static_end();}}return ouro_c{gid};}}")
@@ -1348,6 +1375,86 @@ class PreludeListAppendControls(unittest.TestCase):
         self.assertEqual(hook(fast + append_helpers(171)), fast)
         comments = "/* ouro_f171_ */\n// ouro_f0_0_2_0_171_\n"
         self.assertEqual(hook(fast + comments, installed=True), fast + comments)
+
+
+class ListDropTests(unittest.TestCase):
+    def install(self, text, *, sources=DROP_SOURCES, module="", installed=False):
+        return hook(text, units=DROP_UNITS, canonical=DROP_UNITS, sources=sources, module=module, installed=installed)
+
+    def test_drop_requires_flat_pe_closure_and_keeps_user_homonym(self):
+        raw = arithmetic_source(comparison=True, drop=True, shadow=True)
+        sources = {**DROP_SOURCES, UNITS[-1]: DROP_SOURCES[UNITS[-1]]
+                   + "def drop (n : Nat) (xs : List Nat) : List Nat := xs;\n"}
+        result = self.install(raw, sources=sources)
+        self.assertIn(f'ouro_c{DROP_GID}=ouro_fast("drop")', result)
+        self.assertIn("ouro_c311=ouro_clos(ouro_f311_,env)", result)
+        self.assertNotIn("ouro_t1_0_0_2_0_301_", result)
+        self.assertEqual(self.install(result, sources=sources, installed=True), result)
+
+        plain = arithmetic_source(comparison=True, drop=True)
+        self.assertIn(f"ouro_c{DROP_GID}=ouro_fix", comparison_hook(plain))
+        packed = arithmetic_source("_lo", comparison=True, drop=True)
+        self.assertIn(f"ouro_c{DROP_GID}=ouro_fix", self.install(packed, module="_lo"))
+        no_data = arithmetic_source()
+        units = (*UNITS[:-1], packer.PE_UNWIND_OWNER, UNITS[-1])
+        sources = {**SOURCES, packer.PE_UNWIND_OWNER: DROP_SOURCES[packer.PE_UNWIND_OWNER]}
+        self.assertEqual(hook(no_data, units=units, canonical=units, sources=sources), hook(no_data))
+
+    def test_drop_rechecks_source_and_representations(self):
+        raw = arithmetic_source(comparison=True, drop=True)
+        for owner, old, new in (
+            ("std/data.ouro", "drop n' xs'", "drop n' xs"),
+            ("std/data.ouro", "def drop (", "private def drop ("),
+            ("std/data.ouro", 'import "prelude.ouro";', 'import "types.ouro";'),
+            ("std/types.ouro", '"ouro.list"', '"user.list"'),
+            ("std/types.ouro", '"ouro.nat"', '"user.nat"'),
+        ):
+            source = DROP_SOURCES[owner]
+            self.assertIn(old, source)
+            with self.subTest(source=new), self.assertRaises(RuntimeError):
+                self.install(raw, sources={**DROP_SOURCES, owner: source.replace(old, new, 1)})
+
+    def test_drop_rejects_malformed_owner_getter_and_helper_family(self):
+        raw = arithmetic_source(comparison=True, drop=True)
+        thunk = DROP_HELPERS.splitlines(keepends=True)[1]
+        invalid = (
+            raw.replace('"_ouro_m_2_drop"', '"drop"'),
+            raw.replace('"_ouro_m_2_drop"', '"_ouro_m_1_drop"'),
+            raw.replace('"_ouro_m_2_drop"', '"_ouro_m_02_drop"'),
+            raw.replace(f"return ouro_g{DROP_GID}();", "return ouro_g171();"),
+            raw.replace(f"ouro_c{DROP_GID}=ouro_fix", f"ouro_c{DROP_GID}=ouro_clos"),
+            raw.replace(DROP_HELPERS, DROP_HELPERS.replace("ouro_get(env,5)", "ouro_get(env,4)")),
+            raw.replace(thunk, thunk.replace("ouro_ctor(0,0,0)", "ouro_ctor(1,0,0)")),
+            raw.replace(thunk, ""),
+            raw + thunk,
+            raw + f"ouro_v *other(void){{return ouro_f{DROP_GID}_(0,0);}}\n",
+        )
+        for text in invalid:
+            with self.subTest(text=text[-120:]), self.assertRaises(RuntimeError):
+                self.install(text)
+
+    def test_drop_rejects_unproven_raw_and_invalid_installed_getters(self):
+        raw = arithmetic_source(comparison=True, drop=True)
+        result = self.install(raw)
+        with self.assertRaisesRegex(RuntimeError, "unexpected canonical list drop fast getter"):
+            self.install(result)
+        for text in (
+            raw,
+            result.replace('ouro_fast("drop")', 'ouro_fast("append")'),
+            result.replace('"_ouro_m_2_drop"', '"drop"'),
+            result + DROP_HELPERS,
+            result + '\nouro_v *other(void){return ouro_fast ( "drop" );}\n',
+        ):
+            with self.subTest(text=text[-120:]), self.assertRaises(RuntimeError):
+                self.install(text, installed=True)
+        with self.assertRaises(RuntimeError):
+            comparison_hook(result, installed=True)
+        plain = export_source((("drop", DROP_GID),), arities={DROP_GID: 2})
+        only = (UNITS[-1],)
+        self.assertEqual(hook(plain, units=only, canonical=only, sources={only[0]: ""}), plain)
+        with self.assertRaises(RuntimeError):
+            hook(plain + '\nouro_v *other(void){return ouro_fast("drop");}\n',
+                 units=only, canonical=only, sources={only[0]: ""})
 
 
 if __name__ == "__main__":

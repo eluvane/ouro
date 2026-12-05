@@ -1,0 +1,50 @@
+import "../tools/pkg/content_digest.ouro",
+  "../std/test.ouro";
+
+private def pkg_content_assert (name : String) (result : Either PkgContentError String) (expected : String)
+    : Test :=
+    match result with
+    | Left error => test_fail name (pkg_content_error_message error)
+    | Right digest => assert_eq name digest expected
+    end;
+
+private def pkg_content_empty_result : Either PkgContentError String :=
+    let? (Left, Right) : Either PkgContentError String do
+      let empty : PkgContentDigest := pkg_content_empty?;
+      let digest : String := (pkg_content_finish empty)?;
+      digest
+    end;
+
+private def pkg_content_multifile_result : Either PkgContentError String :=
+    let? (Left, Right) : Either PkgContentError String do
+      let empty : PkgContentDigest := pkg_content_empty?;
+      let first : PkgContentDigest := (pkg_content_step empty "nested/empty" "")?;
+      let path : String := str_of_codes [122, 47, 195, 169, 46, 111, 117, 114, 111];
+      let body : String := str_of_codes (append Nat [0, 255, 128, 58, 13, 10] (replicate Nat 97 70));
+      let second : PkgContentDigest := (pkg_content_step first path body)?;
+      let digest : String := (pkg_content_finish second)?;
+      digest
+    end;
+
+private def pkg_content_single_result (path : String) (body : String) : Either PkgContentError String :=
+    let? (Left, Right) : Either PkgContentError String do
+      let empty : PkgContentDigest := pkg_content_empty?;
+      let framed : PkgContentDigest := (pkg_content_step empty path body)?;
+      let digest : String := (pkg_content_finish framed)?;
+      digest
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    test_run
+      [ assert_true "string codes preserve raw byte values"
+          (bytes_eq (str_codes (str_of_codes [0, 255, 128, 13, 10])) [0, 255, 128, 13, 10])
+      , pkg_content_assert "empty package hashes the format prefix" pkg_content_empty_result
+          "sha256:3a2d2456a9f060f0dddb65d22c3ab6957e7f7220f967fb2e95afdf36615675e3"
+      , pkg_content_assert "package hashes sorted UTF-8 paths and raw bodies across blocks" pkg_content_multifile_result
+          "sha256:3e2151abea2757028d6be07a41e5e03c6842fcfa781377e866318a47d8e39f97"
+      , pkg_content_assert "package frames a path followed by a longer body" (pkg_content_single_result "a" "1b")
+          "sha256:e2512c2b3adc6483050cca95435a59056cd354c921737ac6eca2789c5344fd1d"
+      , pkg_content_assert "package frames a longer path followed by a body" (pkg_content_single_result "a1" "b")
+          "sha256:11ee15ead279f6c2dfc2c4bc73cd088dcb0d16b9f0a9cd025a79145365f8b629"
+      ];

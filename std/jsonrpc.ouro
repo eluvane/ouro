@@ -6,7 +6,9 @@ import "json.ouro",
   "parse.ouro",
   "string_prims.ouro";
 import "jsonx.ouro" as JsonAccess exposing
-  (jsonx_as_object, jsonx_get, jsonx_as_array, jsonx_as_string, jsonx_object);
+  (jsonx_as_object, jsonx_as_array, jsonx_as_string, jsonx_object);
+import "collections.ouro" as Collections exposing (list_remove, list_try_fold_result);
+import "result.ouro" as Result exposing (result_bind, result_from_maybe, result_map);
 
 def rpc_crlf : String := "\r\n";
 
@@ -69,7 +71,7 @@ def json_pairs (j : Json) : List (Pair String Json) :=
 -- Envelope accessors. A missing or mistyped field reads as the neutral value
 -- rather than failing, because a server must answer malformed input too.
 def json_obj_get (j : Json) (k : String) : Maybe Json :=
-    JsonAccess.jsonx_get j k;
+    json_lookup j k;
 
 def json_items (j : Json) : List Json :=
     fromMaybe (List Json) (Nil Json) (JsonAccess.jsonx_as_array j);
@@ -104,16 +106,15 @@ def rpc_params (msg : Json) : Json := json_field msg "params";
 
 def rpc_id (msg : Json) : Json := json_field msg "id";
 
--- A notification is a request without an id.
-def rpc_is_notification (msg : Json) : Bool :=
-    match json_field msg "id" with
-    | JNull => True
-    | JBool _ => False
-    | JNum _ => False
-    | JStr _ => False
-    | JArr _ => False
-    | JObj _ => False
+private def rpc_has_value (field : Maybe Json) : Bool :=
+    match field with
+    | Nothing => False
+    | Just _ => True
     end;
+
+-- Test for an absent ID after validating the request envelope.
+def rpc_is_notification (msg : Json) : Bool :=
+    notb (rpc_has_value (json_obj_get msg "id"));
 
 def rpc_obj (fields : List (Pair String Json)) : Json := JsonAccess.jsonx_object fields;
 
@@ -171,3 +172,246 @@ def rpc_err_method_not_found : Json := JNum "-32601";
 def rpc_err_invalid_params : Json := JNum "-32602";
 
 def rpc_err_internal : Json := JNum "-32603";
+
+inductive RpcId : Type :=
+  | RpcNullId : RpcId
+  | RpcStringId : String -> RpcId
+  | RpcNumberId : String -> RpcId;
+
+inductive RpcParams : Type :=
+  | RpcNoParams : RpcParams
+  | RpcPositionalParams : List Json -> RpcParams
+  | RpcNamedParams : List (Pair String Json) -> RpcParams;
+
+inductive RpcErrorObject : Type :=
+  | MkRpcErrorObject : String -> String -> Maybe Json -> RpcErrorObject;
+
+inductive RpcMessage : Type :=
+  | RpcRequest : RpcId -> String -> RpcParams -> RpcMessage
+  | RpcNotification : String -> RpcParams -> RpcMessage
+  | RpcSuccess : RpcId -> Json -> RpcMessage
+  | RpcErrorResponse : RpcId -> RpcErrorObject -> RpcMessage;
+
+inductive RpcEnvelope : Type :=
+  | RpcSingle : RpcMessage -> RpcEnvelope
+  | RpcBatch : RpcMessage -> List RpcMessage -> RpcEnvelope;
+
+inductive RpcDecodeError : Type :=
+  | RpcExpectedObject : RpcDecodeError
+  | RpcDuplicateMember : RpcDecodeError
+  | RpcMissingMember : String -> RpcDecodeError
+  | RpcInvalidMember : String -> RpcDecodeError
+  | RpcConflictingMembers : RpcDecodeError
+  | RpcEmptyBatch : RpcDecodeError
+  | RpcMixedBatch : Nat -> RpcDecodeError
+  | RpcInvalidBatchItem : Nat -> RpcDecodeError -> RpcDecodeError;
+
+private def rpc_duplicate_members (fields : List (Pair String Json)) : Bool :=
+    (fix scan (remaining : List (Pair String Json)) (seen : List String) : Bool :=
+      match remaining with
+      | Nil => False
+      | Cons field rest =>
+        match field with
+        | MkPair key _ =>
+          if mem String prim_string_eq key seen then True else scan rest (Cons String key seen)
+        end
+      end) fields (Nil String);
+
+private def rpc_required_member (value : Json) (name : String) : Either RpcDecodeError Json :=
+    Result.result_from_maybe RpcDecodeError Json (RpcMissingMember name) (json_lookup value name);
+
+private def rpc_required_string (value : Json) (name : String) : Either RpcDecodeError String :=
+    Result.result_bind RpcDecodeError Json String (rpc_required_member value name)
+      (fun (member : Json) =>
+        if let JStr text := member then Right RpcDecodeError String text
+        else Left RpcDecodeError String (RpcInvalidMember name));
+
+private def rpc_decode_id (value : Json) : Either RpcDecodeError RpcId :=
+    match value with
+    | JNull => Right RpcDecodeError RpcId RpcNullId
+    | JStr id => Right RpcDecodeError RpcId (RpcStringId id)
+    | JNum lexeme =>
+      if json_number_valid lexeme then Right RpcDecodeError RpcId (RpcNumberId lexeme)
+      else Left RpcDecodeError RpcId (RpcInvalidMember "id")
+    | JBool _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
+    | JArr _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
+    | JObj _ => Left RpcDecodeError RpcId (RpcInvalidMember "id")
+    end;
+
+private def rpc_decode_params (value : Maybe Json) : Either RpcDecodeError RpcParams :=
+    match value with
+    | Nothing => Right RpcDecodeError RpcParams RpcNoParams
+    | Just params =>
+      match params with
+      | JArr items => Right RpcDecodeError RpcParams (RpcPositionalParams items)
+      | JObj fields => Right RpcDecodeError RpcParams (RpcNamedParams fields)
+      | JNull => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
+      | JBool _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
+      | JNum _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
+      | JStr _ => Left RpcDecodeError RpcParams (RpcInvalidMember "params")
+      end
+    end;
+
+private def rpc_error_code_valid (lexeme : String) : Bool :=
+    let start : Nat := if eq_nat (json_ch_at lexeme 0) 45 then 1 else 0 in
+    if eq_nat (json_consume_digits lexeme start) (prim_string_length lexeme) then json_number_valid lexeme
+    else False;
+
+private def rpc_decode_error_object (value : Json) : Either RpcDecodeError RpcErrorObject :=
+    if let JObj fields := value then
+      if rpc_duplicate_members fields then Left RpcDecodeError RpcErrorObject RpcDuplicateMember
+      else
+        Result.result_bind RpcDecodeError Json RpcErrorObject (rpc_required_member value "code")
+          (fun (code : Json) =>
+            if let JNum lexeme := code then
+              if rpc_error_code_valid lexeme then
+                Result.result_map RpcDecodeError String RpcErrorObject
+                  (fun (message : String) => MkRpcErrorObject lexeme message (json_lookup value "data"))
+                  (rpc_required_string value "message")
+              else Left RpcDecodeError RpcErrorObject (RpcInvalidMember "code")
+            else Left RpcDecodeError RpcErrorObject (RpcInvalidMember "code"))
+    else Left RpcDecodeError RpcErrorObject (RpcInvalidMember "error");
+
+private def rpc_decode_request (message : Json) : Either RpcDecodeError RpcMessage :=
+    Result.result_bind RpcDecodeError String RpcMessage (rpc_required_string message "method")
+      (fun (method : String) =>
+        Result.result_bind RpcDecodeError RpcParams RpcMessage
+          (rpc_decode_params (json_lookup message "params"))
+          (fun (params : RpcParams) =>
+            match json_lookup message "id" with
+            | Nothing => Right RpcDecodeError RpcMessage (RpcNotification method params)
+            | Just raw_id =>
+              Result.result_map RpcDecodeError RpcId RpcMessage
+                (fun (id : RpcId) => RpcRequest id method params) (rpc_decode_id raw_id)
+            end));
+
+private def rpc_decode_response (message : Json) (result : Maybe Json) (error : Maybe Json)
+    : Either RpcDecodeError RpcMessage :=
+    Result.result_bind RpcDecodeError Json RpcMessage (rpc_required_member message "id")
+      (fun (raw_id : Json) =>
+        Result.result_bind RpcDecodeError RpcId RpcMessage (rpc_decode_id raw_id)
+          (fun (id : RpcId) =>
+            match result with
+            | Nothing =>
+              match error with
+              | Nothing => Left RpcDecodeError RpcMessage (RpcMissingMember "result or error")
+              | Just body => Result.result_map RpcDecodeError RpcErrorObject RpcMessage
+                  (RpcErrorResponse id) (rpc_decode_error_object body)
+              end
+            | Just value =>
+              match error with
+              | Nothing => Right RpcDecodeError RpcMessage (RpcSuccess id value)
+              | Just _ => Left RpcDecodeError RpcMessage RpcConflictingMembers
+              end
+            end));
+
+private def rpc_decode_message (value : Json) : Either RpcDecodeError RpcMessage :=
+    if let JObj fields := value then
+      if rpc_duplicate_members fields then Left RpcDecodeError RpcMessage RpcDuplicateMember
+      else
+        Result.result_bind RpcDecodeError String RpcMessage (rpc_required_string value "jsonrpc")
+          (fun (version : String) =>
+            if prim_string_eq version "2.0" then
+              let result : Maybe Json := json_lookup value "result" in
+              let error : Maybe Json := json_lookup value "error" in
+              match json_lookup value "method" with
+              | Just _ =>
+                if orb (rpc_has_value result) (rpc_has_value error) then
+                  Left RpcDecodeError RpcMessage RpcConflictingMembers
+                else rpc_decode_request value
+              | Nothing =>
+                if rpc_has_value (json_lookup value "params") then
+                  Left RpcDecodeError RpcMessage RpcConflictingMembers
+                else rpc_decode_response value result error
+              end
+            else Left RpcDecodeError RpcMessage (RpcInvalidMember "jsonrpc"))
+    else Left RpcDecodeError RpcMessage RpcExpectedObject;
+
+private def rpc_message_is_call (message : RpcMessage) : Bool :=
+    match message with
+    | RpcRequest _ _ _ => True
+    | RpcNotification _ _ => True
+    | RpcSuccess _ _ => False
+    | RpcErrorResponse _ _ => False
+    end;
+
+private def rpc_decode_batch (items : List Json) : Either RpcDecodeError RpcEnvelope :=
+    match items with
+    | Nil => Left RpcDecodeError RpcEnvelope RpcEmptyBatch
+    | Cons first rest =>
+      match rpc_decode_message first with
+      | Left error => Left RpcDecodeError RpcEnvelope (RpcInvalidBatchItem 0 error)
+      | Right message =>
+        let is_call : Bool := rpc_message_is_call message in
+        let decode_rest : List Json -> Nat -> Either RpcDecodeError (List RpcMessage) :=
+          fix scan (remaining : List Json) (index : Nat) : Either RpcDecodeError (List RpcMessage) :=
+            match remaining with
+            | Nil => Right RpcDecodeError (List RpcMessage) (Nil RpcMessage)
+            | Cons item tail =>
+              match rpc_decode_message item with
+              | Left error => Left RpcDecodeError (List RpcMessage) (RpcInvalidBatchItem index error)
+              | Right next =>
+                let next_is_call : Bool := rpc_message_is_call next in
+                if (if is_call then next_is_call else notb next_is_call) then
+                  Result.result_map RpcDecodeError (List RpcMessage) (List RpcMessage)
+                    (Cons RpcMessage next) (scan tail (S index))
+                else Left RpcDecodeError (List RpcMessage) (RpcMixedBatch index)
+              end
+            end in
+        Result.result_map RpcDecodeError (List RpcMessage) RpcEnvelope (RpcBatch message) (decode_rest rest 1)
+      end
+    end;
+
+-- Check the envelope of an already decoded JSON value.
+def rpc_decode_envelope (value : Json) : Either RpcDecodeError RpcEnvelope :=
+    if let JArr items := value then rpc_decode_batch items
+    else Result.result_map RpcDecodeError RpcMessage RpcEnvelope RpcSingle (rpc_decode_message value);
+
+inductive RpcParseError : Type :=
+  | RpcJsonError : JsonCodecError -> RpcParseError
+  | RpcEnvelopeError : RpcDecodeError -> RpcParseError;
+
+-- Decode one complete JSON-RPC envelope from a body without transport headers.
+def rpc_parse_checked (limits : JsonCodecLimits) (input : String) : Either RpcParseError RpcEnvelope :=
+    match parse_json_checked limits input with
+    | Left error => Left RpcParseError RpcEnvelope (RpcJsonError error)
+    | Right value =>
+      match rpc_decode_envelope value with
+      | Left error => Left RpcParseError RpcEnvelope (RpcEnvelopeError error)
+      | Right envelope => Right RpcParseError RpcEnvelope envelope
+      end
+    end;
+
+inductive RpcCorrelationError : Type :=
+  | RpcExpectedResponse : RpcCorrelationError
+  | RpcUnsupportedResponseId : RpcCorrelationError
+  | RpcUnknownResponseId : RpcCorrelationError
+  | RpcRepeatedResponseId : RpcCorrelationError;
+
+private def rpc_correlate_id (pending : List String) (remaining : List String) (id : RpcId)
+    : Either RpcCorrelationError (List String) :=
+    if let RpcStringId key := id then
+      if mem String prim_string_eq key remaining then
+        Right RpcCorrelationError (List String) (Collections.list_remove String prim_string_eq key remaining)
+      else
+        if mem String prim_string_eq key pending then Left RpcCorrelationError (List String) RpcRepeatedResponseId
+        else Left RpcCorrelationError (List String) RpcUnknownResponseId
+    else Left RpcCorrelationError (List String) RpcUnsupportedResponseId;
+
+-- The client uses unique string IDs. Retired IDs cannot be issued again.
+def rpc_correlate_responses (pending : List String) (envelope : RpcEnvelope)
+    : Either RpcCorrelationError (List String) :=
+    let correlate : List String -> RpcMessage -> Either RpcCorrelationError (List String) :=
+      fun (remaining : List String) (message : RpcMessage) =>
+        match message with
+        | RpcSuccess id _ => rpc_correlate_id pending remaining id
+        | RpcErrorResponse id _ => rpc_correlate_id pending remaining id
+        | RpcRequest _ _ _ => Left RpcCorrelationError (List String) RpcExpectedResponse
+        | RpcNotification _ _ => Left RpcCorrelationError (List String) RpcExpectedResponse
+        end in
+    match envelope with
+    | RpcSingle message => correlate pending message
+    | RpcBatch first rest =>
+      Collections.list_try_fold_result RpcCorrelationError RpcMessage (List String) correlate pending
+        (Cons RpcMessage first rest)
+    end;

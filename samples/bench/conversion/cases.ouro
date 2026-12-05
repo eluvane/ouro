@@ -1,0 +1,94 @@
+import "../../../compiler/checked_program.ouro",
+  "../../../compiler/file_check_environment.ouro",
+  "../../../compiler/source_text.ouro",
+  "../../../std/string_prims.ouro",
+  "demand.ouro";
+
+inductive ConversionCase : Type :=
+  | ConversionCaseOf : String -> CoreTerm -> CoreTerm -> Bool -> ConversionCase;
+
+inductive ConversionBoundary : Type :=
+  | ConversionBoundaryOf : String -> Nat -> CoreTerm -> CoreTerm -> DemandVerdict -> ConversionBoundary;
+
+private def conversion_checked_type (environment : CheckEnvironment) (names : List (Pair (List Nat) Nat))
+    (name : String) : Maybe CoreTerm :=
+    match source_lookup_id names (prim_string_to_char_codes name) with
+    | Nothing => Nothing CoreTerm
+    | Just identifier => check_environment_type identifier environment
+    end;
+
+private def conversion_beta_alias (annotation : CoreTerm) (term : CoreTerm) : CoreTerm :=
+    CApp (CLam annotation (CRel 0)) term;
+
+private def conversion_nested_beta : Nat -> CoreTerm :=
+  fix nest (depth : Nat) : CoreTerm :=
+    match depth with
+    | Z => CSort 0
+    | S remaining => conversion_beta_alias (CSort 1) (nest remaining)
+    end;
+
+def conversion_cases (program : CheckedProgram) (environment : CheckEnvironment) : Maybe (List ConversionCase) :=
+    let (MkIntern names _ _ _) := checked_program_intern program in
+    match conversion_checked_type environment names "id", conversion_checked_type environment names "comp" with
+    | Just identity_type, Just composition_type =>
+        let dependent : CoreTerm := CPi (CSort 0) (CRel 0) in
+        let outer_type : CoreTerm := CPi (CSort 0) (CPi (CSort 0) (CRel 1)) in
+        let inner_type : CoreTerm := CPi (CSort 0) (CPi (CSort 0) (CRel 0)) in
+        -- The alias must still name the first type after the inner Pi adds a binder.
+        let let_outer : CoreTerm := CPi (CSort 0)
+          (CLetIn (CRel 0) (CSort 0) (CPi (CSort 0) (CRel 1))) in
+        let beta_outer : CoreTerm := CPi (CSort 0)
+          (CApp (CLam (CSort 0) (CPi (CSort 0) (CRel 1))) (CRel 0)) in
+        let nested_beta : CoreTerm := conversion_nested_beta 24 in
+        Just (List ConversionCase)
+          [ ConversionCaseOf "checked-id" identity_type identity_type True
+          , ConversionCaseOf "checked-comp" composition_type composition_type True
+          , ConversionCaseOf "checked-id-beta" identity_type
+              (conversion_beta_alias (CSort 1) identity_type) True
+          , ConversionCaseOf "checked-comp-let-beta" composition_type
+              (CLetIn composition_type (CSort 1) (conversion_beta_alias (CSort 1) (CRel 0))) True
+          , ConversionCaseOf "checked-id-comp" identity_type composition_type False
+          , ConversionCaseOf "sort-mismatch" (CSort 0) (CSort 1) False
+          , ConversionCaseOf "sort-pi-mismatch" (CSort 0) identity_type False
+          , ConversionCaseOf "pi-domain-beta" dependent
+              (CPi (conversion_beta_alias (CSort 1) (CSort 0)) (CRel 0)) True
+          , ConversionCaseOf "pi-codomain-beta" dependent
+              (CPi (CSort 0) (conversion_beta_alias (CSort 0) (CRel 0))) True
+          , ConversionCaseOf "pi-let-weakening" outer_type let_outer True
+          , ConversionCaseOf "pi-beta-weakening" beta_outer let_outer True
+          , ConversionCaseOf "pi-codomain-mismatch" beta_outer inner_type False
+          , ConversionCaseOf "beta-spine" outer_type
+              (CPi (CSort 0) (CPi (CSort 0)
+                (CApp (CApp (CLam (CSort 0) (CLam (CSort 0) (CRel 1))) (CRel 1)) (CRel 0)))) True
+          , ConversionCaseOf "nested-beta" (CSort 0) nested_beta True
+          , ConversionCaseOf "unused-beta-argument" identity_type
+              (CApp (CLam (CSort 1) identity_type) nested_beta) True
+          , ConversionCaseOf "pi-domain-mismatch" (CPi (CSort 0) nested_beta) (CPi (CSort 1) nested_beta) False
+          ]
+    | Nothing, Nothing => Nothing (List ConversionCase)
+    | Nothing, Just _ => Nothing (List ConversionCase)
+    | Just _, Nothing => Nothing (List ConversionCase)
+    end;
+
+def conversion_boundaries : List ConversionBoundary :=
+    let boundary_fuel : Nat := 64 in
+    let free_under_pi : CoreTerm := CPi (CSort 0) (CPi (CSort 0) (CRel 2)) in
+    let neutral_application : CoreTerm := CPi (CPi (CSort 0) (CSort 0))
+      (CPi (CSort 0) (CApp (CRel 1) (CRel 0))) in
+    let final_lambda : CoreTerm := CLam (CSort 0) (CRel 0) in
+    let beta_sort : CoreTerm := conversion_beta_alias (CSort 1) (CSort 0) in
+    [ ConversionBoundaryOf "unsupported-constant" boundary_fuel (CConst 0) (CConst 0) DemandUnsupported
+    , ConversionBoundaryOf "unsupported-unused-let-value" boundary_fuel (CSort 0)
+        (CLetIn (CInd 0) (CSort 1) (CSort 0)) DemandUnsupported
+    , ConversionBoundaryOf "unsupported-lambda-annotation" boundary_fuel (CSort 0)
+        (CApp (CLam (CConst 0) (CSort 0)) (CSort 0)) DemandUnsupported
+    , ConversionBoundaryOf "free-variable-below-pi" boundary_fuel free_under_pi free_under_pi DemandUnsupported
+    , ConversionBoundaryOf "free-variable-in-let-value" boundary_fuel (CSort 0)
+        (CLetIn (CRel 0) (CSort 1) (CSort 0)) DemandUnsupported
+    , ConversionBoundaryOf "neutral-application" boundary_fuel neutral_application neutral_application DemandUnsupported
+    , ConversionBoundaryOf "final-lambda" boundary_fuel final_lambda final_lambda DemandUnsupported
+    , ConversionBoundaryOf "zero-fuel" 0 (CSort 0) (CSort 0) DemandExhausted
+    , ConversionBoundaryOf "input-fuel-exhaustion" 1 (CSort 0) (conversion_nested_beta 2) DemandExhausted
+    , ConversionBoundaryOf "reduction-fuel-exhaustion" 3 (CSort 0) beta_sort DemandExhausted
+    , ConversionBoundaryOf "reduction-within-fuel" 4 (CSort 0) beta_sort DemandEqual
+    ];

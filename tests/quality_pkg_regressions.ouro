@@ -7,11 +7,40 @@ def quality_pkg_lock_rejects (text : String) : Bool :=
     | Just _ => False
     end;
 
+private def quality_pkg_lock_text (locked : List Locked) : String :=
+    match pkg_lock_render_sha256 locked with
+    | Left error => pkg_lock_error_message error
+    | Right text => text
+    end;
+
 def quality_pkg_lock_rendered (text : String) : String :=
     match lock_parse text with
     | Nothing => "invalid lock"
-    | Just locked => lock_render locked
+    | Just locked => quality_pkg_lock_text locked
     end;
+
+private def quality_pkg_lock_entries (text : String) : String :=
+    match lock_parse text with
+    | Nothing => "invalid lock"
+    | Just locked => gate_json_print (JArr (map Locked Json locked_to_json locked))
+    end;
+
+private def quality_pkg_empty_lock_version (text : String) : String :=
+    match lock_parse_versioned text with
+    | Nothing => "invalid lock"
+    | Just parsed =>
+        let (MkPair versioned entries) := parsed in
+        match entries with
+        | Nil => if versioned then "v2" else "legacy"
+        | Cons _ _ => "nonempty lock"
+        end
+    end;
+
+private def quality_pkg_sha_a : String :=
+    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+private def quality_pkg_sha_b : String :=
+    "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 def quality_pkg_lock_fields : List (Pair String Json) :=
     [ MkPair String Json "name" (JStr "hello")
@@ -36,21 +65,81 @@ def quality_pkg_lock_wrong_types_rejected (key : String) : Bool :=
         quality_pkg_lock_rejects (quality_pkg_lock_with_field key value))
       [JNull, JBool True, JNum "1", JArr (Nil Json), JObj (Nil (Pair String Json))];
 
+private def quality_pkg_lock_prefixed (fields : String) (digest : String) : String :=
+    str_cat3 "{" fields (str_tail (quality_pkg_lock_with_field "digest" (JStr digest)));
+
+private def quality_pkg_locked (name : String) : Locked :=
+    MkLocked name "0.1.0" "registry/hello" quality_pkg_sha_a;
+
+private def quality_pkg_v2_input (entries : List Locked) : String :=
+    gate_json_print (JObj
+      [ MkPair String Json "lockVersion" (JNum "2")
+      , MkPair String Json "packages" (JArr (map Locked Json locked_to_json entries)) ]);
+
 -- @entry main
 def main : IO Unit := test_run
-    [ assert_eq "empty package lock remains valid"
-        (quality_pkg_lock_rendered "{\"packages\":[]}") "{\"packages\":[]}\n"
+    [ assert_eq "legacy rendering preserves the empty package lock"
+        (lock_render (Nil Locked)) "{\"packages\":[]}\n"
+    , assert_eq "empty legacy package lock retains its format"
+        (quality_pkg_empty_lock_version "{\"packages\":[]}") "legacy"
+    , assert_eq "explicit SHA-256 rendering uses version 2 for an empty package lock"
+        (quality_pkg_lock_text (Nil Locked)) "{\"lockVersion\":2,\"packages\":[]}\n"
+    , assert_eq "empty version 2 package lock retains its format"
+        (quality_pkg_empty_lock_version "{\"lockVersion\":2,\"packages\":[]}") "v2"
     , assert_eq "generated package lock roundtrip preserves identities and order"
-        (quality_pkg_lock_rendered (lock_render
-          [MkLocked "greet" "0.1.0" "registry/greet" "greet digest",
-           MkLocked "hello" "0.0.0" "registry/hello" "hello digest"]))
-        "{\"packages\":[{\"name\":\"greet\",\"version\":\"0.1.0\",\"source\":\"registry/greet\",\"digest\":\"greet digest\"},{\"name\":\"hello\",\"version\":\"0.0.0\",\"source\":\"registry/hello\",\"digest\":\"hello digest\"}]}\n"
-    , assert_eq "package lock accepts explicit empty strings in opaque fields"
-        (quality_pkg_lock_rendered "{\"packages\":[{\"name\":\"hello\",\"version\":\"0.0.0\",\"source\":\"\",\"digest\":\"\"}]}")
-        "{\"packages\":[{\"name\":\"hello\",\"version\":\"0.0.0\",\"source\":\"\",\"digest\":\"\"}]}\n"
+        (quality_pkg_lock_rendered (quality_pkg_lock_text
+          [MkLocked "greet" "0.1.0" "registry/greet" quality_pkg_sha_a,
+           MkLocked "hello" "0.0.0" "registry/hello" quality_pkg_sha_b]))
+        (str_cat3 "{\"lockVersion\":2,\"packages\":[{\"name\":\"greet\",\"version\":\"0.1.0\",\"source\":\"registry/greet\",\"digest\":\""
+          quality_pkg_sha_a
+          (str_cat3 "\"},{\"name\":\"hello\",\"version\":\"0.0.0\",\"source\":\"registry/hello\",\"digest\":\"" quality_pkg_sha_b "\"}]}\n"))
+    , assert_eq "legacy package lock preserves explicit empty opaque fields"
+        (quality_pkg_lock_entries "{\"packages\":[{\"name\":\"hello\",\"version\":\"0.0.0\",\"source\":\"\",\"digest\":\"\"}]}")
+        "[{\"name\":\"hello\",\"version\":\"0.0.0\",\"source\":\"\",\"digest\":\"\"}]"
     , assert_eq "package lock ignores extra fields without changing retained values"
-        (quality_pkg_lock_rendered "{\"extra\":true,\"packages\":[{\"name\":\"hello\",\"version\":\"0.1.0\",\"source\":\"registry/hello\",\"digest\":\"files=0,bytes=0,mix=1\",\"extra\":[]}]}")
-        "{\"packages\":[{\"name\":\"hello\",\"version\":\"0.1.0\",\"source\":\"registry/hello\",\"digest\":\"files=0,bytes=0,mix=1\"}]}\n"
+        (quality_pkg_lock_entries "{\"extra\":true,\"packages\":[{\"name\":\"hello\",\"version\":\"0.1.0\",\"source\":\"registry/hello\",\"digest\":\"files=0,bytes=0,mix=1\",\"extra\":[]}]}")
+        "[{\"name\":\"hello\",\"version\":\"0.1.0\",\"source\":\"registry/hello\",\"digest\":\"files=0,bytes=0,mix=1\"}]"
+    , assert_eq "version 2 rendering rejects legacy digests"
+        (quality_pkg_lock_text [MkLocked "hello" "0.1.0" "registry/hello" "files=0,bytes=0,mix=1"])
+        "invalid SHA-256 digest for hello"
+    , assert_true "versionless locks reject SHA-256 tags"
+        (andb (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "" quality_pkg_sha_a))
+          (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "" "sha256:invalid")))
+    , assert_true "wrong lock versions and types are rejected"
+        (all String
+          (fun (version : String) => quality_pkg_lock_rejects
+            (quality_pkg_lock_prefixed (str_cat3 "\"lockVersion\":" version ",") quality_pkg_sha_a))
+          ["1", "3", "2.0", "2e0", "\"2\"", "null", "true", "[]", "{}"])
+    , assert_true "repeated lock versions are rejected"
+        (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "\"lockVersion\":2,\"lockVersion\":2," quality_pkg_sha_a))
+    , assert_true "version 2 rejects repeated package arrays"
+        (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "\"lockVersion\":2,\"packages\":[]," quality_pkg_sha_a))
+    , assert_true "version 2 rejects repeated digest fields"
+        (quality_pkg_lock_rejects (str_cat3 "{\"lockVersion\":2,\"packages\":[{\"digest\":\"" quality_pkg_sha_b
+          (str_cat3 "\",\"name\":\"hello\",\"version\":\"0.1.0\",\"source\":\"registry/hello\",\"digest\":\"" quality_pkg_sha_a "\"}]}")))
+    , assert_true "version 2 rejects repeated keys in extra objects"
+        (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "\"lockVersion\":2,\"extra\":[{\"x\":1,\"x\":2}]," quality_pkg_sha_a))
+    , assert_true "version 2 accepts extra objects with distinct keys"
+        (notb (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "\"lockVersion\":2,\"extra\":[{\"x\":1,\"y\":2}]," quality_pkg_sha_a)))
+    , assert_true "legacy locks still accept repeated fields"
+        (notb (quality_pkg_lock_rejects (quality_pkg_lock_prefixed "\"packages\":[]," "legacy")))
+    , assert_true "version 2 parsing rejects repeated package names ignoring ASCII case"
+        (all String (fun (name : String) => quality_pkg_lock_rejects
+          (quality_pkg_v2_input [quality_pkg_locked "hello", quality_pkg_locked name])) ["hello", "Hello"])
+    , assert_eq "version 2 rendering rejects repeated package names ignoring ASCII case"
+        (quality_pkg_lock_text [quality_pkg_locked "hello", quality_pkg_locked "HELLO"])
+        "duplicate package names in lock"
+    , assert_true "version 2 parsing rejects unsafe and reserved package names"
+        (all String (fun (name : String) => quality_pkg_lock_rejects
+          (quality_pkg_v2_input [quality_pkg_locked name])) ["../escape", "CON.txt", "com1", "LpT9"])
+    , assert_eq "version 2 rendering rejects reserved package names"
+        (quality_pkg_lock_text [quality_pkg_locked "NuL.txt"])
+        "invalid package name NuL.txt"
+    , assert_true "version 2 only accepts canonical SHA-256 digests"
+        (all String
+          (fun (digest : String) => quality_pkg_lock_rejects (quality_pkg_lock_prefixed "\"lockVersion\":2," digest))
+          ["", "files=0,bytes=0,mix=1", str_slice quality_pkg_sha_a 0 70, str_snoc quality_pkg_sha_a 97,
+           str_concat "sha256:A" (str_slice quality_pkg_sha_a 8 63), str_concat "sha256:g" (str_slice quality_pkg_sha_a 8 63)])
     , assert_true "missing lock name is invalid"
         (quality_pkg_lock_rejects "{\"packages\":[{\"version\":\"0.1.0\",\"source\":\"registry/hello\",\"digest\":\"files=0,bytes=0,mix=1\"}]}")
     , assert_true "missing lock version is not replaced by zero"

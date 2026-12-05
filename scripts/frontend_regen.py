@@ -24,7 +24,7 @@ from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, 
 import pack_frontend as packer
 import compact_source
 
-from local_scheduler import MEMORY_ENV, available_memory_mib, bounded_jobs
+from local_scheduler import MEMORY_ENV, available_memory_mib, bounded_jobs, cgroup_memory_mib, job_request
 from repo_support import read_required_text
 from repo_support import hash_json, Timer
 from repo_support import bool_env
@@ -996,13 +996,13 @@ def regenerate(
 ) -> dict:
     total = Timer()
     work.mkdir(parents=True, exist_ok=True)
-    # Each emitter holds a frontend arena. Use its memory estimate for the
-    # scheduler budget and for host throttling when enabled.
+    # A parent budget or cgroup limit still applies without host RAM throttling.
     worker_memory_mib = env_int("OURO_FRONTEND_WORKER_MB", 1024)
     initial_jobs = jobs - 1 if wait_for_abi_slot is not None else jobs
     jobs = bounded_jobs(jobs)
-    if MEMORY_ENV in os.environ:
-        jobs = min(jobs, max(1, available_memory_mib() // worker_memory_mib))
+    memory_mib = available_memory_mib() if MEMORY_ENV in os.environ else cgroup_memory_mib()
+    if memory_mib is not None:
+        jobs = min(jobs, max(1, memory_mib // worker_memory_mib))
     jobs, throttle_note = memory_aware_jobs(
         jobs,
         per_worker_mb=worker_memory_mib,
@@ -1254,7 +1254,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--work", default=os.environ.get("FRONTEND_WORK", str(ROOT / "_build/fe")))
     ap.add_argument("--cache-root", default=os.environ.get("OURO_CACHE_DIR", str(ROOT / "_cache/ouro")))
     ap.add_argument("--report", default=os.environ.get("FRONTEND_REPORT"))
-    ap.add_argument("--jobs", type=int, default=jobs_from_env())
+    ap.add_argument("--jobs", type=job_request, default=jobs_from_env(), metavar="N|auto")
     cache_group = ap.add_mutually_exclusive_group()
     cache_group.add_argument("--cache", dest="cache_enabled", action="store_true")
     cache_group.add_argument("--no-cache", dest="cache_enabled", action="store_false")

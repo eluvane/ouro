@@ -1,0 +1,232 @@
+import "cases.ouro",
+  "demand.ouro",
+  "../../../compiler/driver.ouro",
+  "../../../compiler/file_elab.ouro",
+  "../../../std/cli.ouro",
+  "../../../std/fs.ouro",
+  "../../../std/io.ouro";
+
+private def conversion_source_path : String := "samples/bench/core_suite.ouro";
+private def conversion_fuel : Nat := mul 32 32;
+
+private def conversion_error (phase : String) (name : String) (detail : String) : String :=
+    str_cat4 phase " " name (str_concat ": " detail);
+
+private def conversion_fail (message : String) : IO Unit :=
+    do eprintln message; exit 1;
+
+private def conversion_rounds_option (arguments : List String) : Either CliError Nat :=
+    let usage : CliError := CliUsage (cli_usage "conversion" "[--rounds N]") in
+    let words : List String := tail String arguments in
+    match words with
+    | Nil => Right CliError Nat 3
+    | Cons option rest =>
+        let has_single_value : Bool := match rest with
+          | Nil => False
+          | Cons _ extra => nullb String extra
+          end in
+        match andb (str_eq option "--rounds") has_single_value with
+        | True =>
+            match cli_required_nat (cli_parse (Nil String) words) "rounds" with
+            | Left failure => Left CliError Nat failure
+            | Right rounds => match rounds with
+                | Z => Left CliError Nat (CliBadNat "rounds" "0")
+                | S _ => Right CliError Nat rounds
+                end
+            end
+        | False => Left CliError Nat usage
+        end
+    end;
+
+private def conversion_fault_name (fault : NormalizeFault) : String :=
+    match fault with
+    | NormalizeNonFunction => "non-function"
+    | NormalizeCaseBranchCount => "case branch count"
+    | NormalizeCaseScrutinee => "case scrutinee"
+    | NormalizeCaseInductive => "case inductive"
+    | NormalizeCaseParameters => "case parameters"
+    | NormalizeCaseConstructor => "case constructor"
+    | NormalizeCaseArguments => "case arguments"
+    | NormalizeFixArgument => "fix argument"
+    | NormalizeFixArity => "fix arity"
+    | NormalizeUnreducedHead => "unreduced head"
+    | NormalizeStringBytes => "string bytes"
+    | NormalizeStringArguments => "string arguments"
+    | NormalizeUnresolvedLiteral => "unresolved literal"
+    | NormalizeStringType => "string type"
+    end;
+
+private def conversion_type_failure (phase : String) (name : String)
+    (failure : CheckFailure) : String :=
+    let detail : String := match failure with
+      | CheckTypeFailure _ => "type failure"
+      | CheckMalformedCore _ => "malformed Core"
+      | CheckReductionFailure fault => conversion_fault_name fault
+      | CheckResourceLimit => "resource limit"
+      | CheckUnsupported _ => "unsupported input"
+      | CheckCancelled => "cancelled"
+      | CheckInternalFailure _ => "internal failure"
+      | CheckPrimitiveFailure _ => "primitive failure"
+      end in
+    conversion_error phase name (str_cat3 detail " code=" (str_of_nat (check_failure_code 1 failure)));
+
+private def conversion_check_types (environment : CheckEnvironment)
+    : List ConversionCase -> Either String Unit :=
+    fix check_types (cases : List ConversionCase) : Either String Unit :=
+      match cases with
+      | Nil => Right String Unit MkUnit
+      | Cons candidate rest =>
+          let (ConversionCaseOf name left_term right_term _expected) := candidate in
+          match is_type_checked_indexed conversion_fuel environment left_term with
+          | CheckErr failure => Left String Unit (conversion_type_failure "check left type" name failure)
+          | CheckOk _ => match is_type_checked_indexed conversion_fuel environment right_term with
+              | CheckErr failure => Left String Unit (conversion_type_failure "check right type" name failure)
+              | CheckOk _ => check_types rest
+              end
+          end
+      end;
+
+private def conversion_bool_name (value : Bool) : String :=
+    match value with | True => "equal" | False => "unequal" end;
+
+private def conversion_verdict_name (verdict : DemandVerdict) : String :=
+    match verdict with
+    | DemandEqual => "equal"
+    | DemandUnequal => "unequal"
+    | DemandUnsupported => "unsupported"
+    | DemandExhausted => "exhausted"
+    end;
+
+private def conversion_expect (phase : String) (name : String) (expected : Bool)
+    (actual : Bool) : Either String Bool :=
+    match compiler_bool_equal expected actual with
+    | True => Right String Bool actual
+    | False => Left String Bool (conversion_error phase name
+        (str_cat4 "expected " (conversion_bool_name expected) ", got " (conversion_bool_name actual)))
+    end;
+
+private def conversion_reference (environment : CheckEnvironment)
+    (candidate : ConversionCase) : Either String Bool :=
+    let (ConversionCaseOf name left_term right_term expected) := candidate in
+    match conv_checked_indexed conversion_fuel environment left_term right_term with
+    | Normalized actual => conversion_expect "reference" name expected actual
+    | NormalizeExhausted => Left String Bool (conversion_error "reference" name "exhausted")
+    | NormalizeMalformed fault => Left String Bool (conversion_error "reference" name
+        (str_concat "malformed: " (conversion_fault_name fault)))
+    end;
+
+private def conversion_demand (candidate : ConversionCase) : Either String Bool :=
+    let (ConversionCaseOf name left_term right_term expected) := candidate in
+    match demand_compare conversion_fuel left_term right_term with
+    | DemandEqual => conversion_expect "demand" name expected True
+    | DemandUnequal => conversion_expect "demand" name expected False
+    | DemandUnsupported => Left String Bool (conversion_error "demand" name "unsupported")
+    | DemandExhausted => Left String Bool (conversion_error "demand" name "exhausted")
+    end;
+
+private def conversion_count (engine : ConversionCase -> Either String Bool)
+    : List ConversionCase -> Nat -> Nat -> Either String (Pair Nat Nat) :=
+    fix count (cases : List ConversionCase) (total : Nat) (equal : Nat)
+        : Either String (Pair Nat Nat) :=
+      match cases with
+      | Nil => Right String (Pair Nat Nat) (MkPair Nat Nat total equal)
+      | Cons candidate rest => match engine candidate with
+          | Left failure => Left String (Pair Nat Nat) failure
+          | Right actual =>
+              let next_equal : Nat := match actual with | True => add equal 1 | False => equal end in
+              count rest (add total 1) next_equal
+          end
+      end;
+
+private def conversion_run (engine : ConversionCase -> Either String Bool)
+    (cases : List ConversionCase) (rounds : Nat) : IO Unit :=
+    let repeat : Nat -> Nat -> Nat -> Either String (Pair Nat Nat) :=
+      fix repeat (remaining : Nat) (total : Nat) (equal : Nat) : Either String (Pair Nat Nat) :=
+        match remaining with
+        | Z => Right String (Pair Nat Nat) (MkPair Nat Nat total equal)
+        | S next => match conversion_count engine cases total equal with
+            | Left failure => Left String (Pair Nat Nat) failure
+            | Right progress => let (MkPair comparisons matches) := progress in repeat next comparisons matches
+            end
+        end in
+    match repeat rounds 0 0 with
+    | Left failure => conversion_fail failure
+    | Right progress => let (MkPair comparisons matches) := progress in
+        println (str_cat4 "RESULT " (str_of_nat comparisons) " " (str_of_nat matches))
+    end;
+
+private def conversion_check_boundaries : List ConversionBoundary -> Nat -> Either String Nat :=
+    fix check_boundaries (boundaries : List ConversionBoundary) (count : Nat) : Either String Nat :=
+      match boundaries with
+      | Nil => Right String Nat count
+      | Cons boundary rest =>
+          let (ConversionBoundaryOf name fuel left_term right_term expected) := boundary in
+          let actual : String := conversion_verdict_name (demand_compare fuel left_term right_term) in
+          let wanted : String := conversion_verdict_name expected in
+          match str_eq wanted actual with
+          | True => check_boundaries rest (add count 1)
+          | False => Left String Nat (conversion_error "boundary" name
+              (str_cat4 "expected " wanted ", got " actual))
+          end
+      end;
+
+private def conversion_verify (environment : CheckEnvironment) (cases : List ConversionCase) : IO Unit :=
+    let verify (candidate : ConversionCase) : Either String Bool :=
+        result_bind String Bool Bool (conversion_reference environment candidate)
+          (fun (_reference : Bool) => conversion_demand candidate) in
+    match conversion_count verify cases 0 0 with
+    | Left failure => conversion_fail failure
+    | Right progress =>
+        let (MkPair comparisons matches) := progress in
+        match conversion_check_boundaries conversion_boundaries 0 with
+        | Left failure => conversion_fail failure
+        | Right boundaries => println
+            (str_concat (str_cat4 "VERIFIED " (str_of_nat comparisons) " " (str_of_nat matches))
+              (str_concat " " (str_of_nat boundaries)))
+        end
+    end;
+
+private def conversion_wait (environment : CheckEnvironment) (cases : List ConversionCase)
+    (rounds : Nat) : IO Unit :=
+    do println "READY";
+       flush;
+       let! mode := readLine;
+       if str_eq mode "verify" then conversion_verify environment cases
+       else if str_eq mode "reference" then conversion_run (conversion_reference environment) cases rounds
+       else if str_eq mode "demand" then conversion_run conversion_demand cases rounds
+       else conversion_fail (conversion_error "mode" mode "expected verify, reference, or demand");
+
+private def conversion_prepare (program : CheckedProgram) (rounds : Nat) : IO Unit :=
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    match conversion_cases program environment with
+    | Nothing => conversion_fail (conversion_error "corpus" conversion_source_path "case construction failed")
+    | Just cases => match cases with
+        | Nil => conversion_fail (conversion_error "corpus" conversion_source_path "no cases")
+        | Cons _ _ =>
+            match conversion_check_types environment cases with
+            | Left failure => conversion_fail failure
+            | Right _ => conversion_wait environment cases rounds
+            end
+        end
+    end;
+
+private def conversion_compile (source : String) (rounds : Nat) : IO Unit :=
+    match compile_checked_source (mul 64 64) (prim_string_to_char_codes source) with
+    | CErr failure => let (ErrCode code detail) := failure in
+        conversion_fail (conversion_error "compile" conversion_source_path
+          (str_cat4 "code=" (str_of_nat code) " detail=" (str_of_nat detail)))
+    | COk program => conversion_prepare program rounds
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    do let! arguments := argv;
+       match conversion_rounds_option arguments with
+       | Left failure => conversion_fail (str_concat "arguments: " (cli_error_message failure))
+       | Right rounds =>
+           do let! source := fs_read_checked conversion_source_path;
+              match source with
+              | Left failure => conversion_fail (str_concat "read source: " (fs_error_message failure))
+              | Right contents => conversion_compile contents rounds
+              end
+       end;
