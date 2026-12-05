@@ -326,6 +326,11 @@ allocations or runtime heap.
 
 Use `std/collections.ouro` when a program needs common list operations that are intentionally outside the small prelude: `nth_maybe`, `filter_map`, `map_indexed`, `indexed`, `find_index`, `split_at`, `chunks_of`, `list_take_last`, `list_drop_last`, `adjacent_pairs`, `dedup_adjacent`, `partition_map`, and `list_collect_results`.
 
+`split_at A n xs` returns the first `n` items and the remaining list. For a
+count beyond the end, the prefix is the whole list and the suffix is empty.
+Its projections reduce to `take A n xs` and `drop A n xs` even when `n` and
+`xs` are variables. This lets proofs use reflexivity for either projection.
+
 `list_windows A width xs` returns overlapping, complete windows. Width zero,
 an empty input, and a width larger than the input return `[]`; for example,
 width two on `[1, 2, 3]` returns `[[1, 2], [2, 3]]`. `adjacent_pairs` returns

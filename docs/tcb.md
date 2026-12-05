@@ -155,6 +155,19 @@ reduction and unsupported residual type-computation failures stop emission.
 The C adapter isolates preparation temporaries per accepted body and retains
 the typed result before releasing that body's temporary arena.
 
+For `std/collections.ouro`'s `split_at`, C emission and managed native lowering
+can select the single-pass implementation. The source definition reduces to a
+pair of `take` and `drop`, including for open arguments. The emission pass checks
+the complete selector and both operation types against the registered `Nat`,
+`List` and `Pair` identities. A checked theorem must map `P (reference A n xs)`
+to `P (implementation A n xs)` for every predicate `P` on the result. The
+strict proof check follows that theorem's dependencies. A missing certificate
+or exhausted proof budget uses the original body. Errors from preparing the
+original body still stop emission. The logical reference keeps its two list
+operations for open reduction. Its line-scoped `PERF-024` exception is paired
+with the managed phase test, which requires the single-pass callee in both
+emission paths for the actual standard library.
+
 Executable erasure uses the checked `ouro.erased.apply` and
 `ouro.erased.function` identities. Source acceptance and native replay
 check all reached bodies. A relevance walk rejects runtime occurrences of

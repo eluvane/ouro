@@ -129,6 +129,9 @@ PASS checked named erasure rejects unused partial calls
 PASS checked named erasure rejects a transitive witness axiom
 PASS checked named erasure cannot serve as an unchecked C entry
 PASS checked named erasure cannot serve as an unchecked C eval root
+PASS checked execution selects a certified alternative only for emission
+PASS checked execution retains calls without an admissible alternative
+PASS checked execution retains the checked call when optional proof fuel runs out
 PASS path-only DFS matches full closure order across diamond and duplicate edges
 PASS path-only DFS keeps first duplicate unit lookup
 PASS path-only DFS does not visit unreachable missing or cyclic units
