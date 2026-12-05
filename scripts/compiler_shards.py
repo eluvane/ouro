@@ -40,6 +40,7 @@ SHARD_REPORT_KIND = "ouro.compiler-shards.v1"
 FIXTURE_REPORT_KIND = "ouro.compiler-shard-result.v1"
 PROFILE_KIND = "ouro.compiler-shard-profile.v1"
 PROFILE_REPORT_KIND = PROFILE_KIND
+PREPARATION_PHASE_FIELDS = ("prewarm_ns", "check_ns", "build_ns")
 RSS_SAMPLE_INTERVAL_S = 0.5
 TIMING_REPORT_LIMIT = 8
 TIMING_REPORT_MAX_BYTES = 256 * 1024
@@ -262,9 +263,8 @@ def _fixture_costs(shard: dict, expected: list[str], path: Path, rss: dict[str, 
         prepare, run = sample.get("prepare_ns"), sample.get("run_ns")
         if type(prepare) is not int or type(run) is not int or min(prepare, run) < 0 or prepare + run == 0:
             raise ValueError(f"{path}: invalid phase timing for {entry}")
-        fields = ("prewarm_ns", "check_ns", "build_ns")
-        if any(field in sample for field in fields):
-            phases = [sample.get(field) for field in fields]
+        if any(field in sample for field in PREPARATION_PHASE_FIELDS):
+            phases = [sample.get(field) for field in PREPARATION_PHASE_FIELDS]
             if any(type(value) is not int or value < 0 for value in phases) or sum(phases) != prepare:
                 raise ValueError(f"{path}: preparation phases differ from total for {entry}")
         costs[entry] = prepare + run
@@ -428,9 +428,10 @@ def collect_results(root: Path, directory: Path, output: Path, env: Mapping[str,
                                                                 "revision", "plan_digest", "inventory_sha256", "fixture_ids",
                                                                 "completed_fixture_ids", "fixture_costs")}))
     model = _work_model(root, records)
+    cost_fields = ("fixture", *PREPARATION_PHASE_FIELDS, "prepare_ns", "run_ns", "sampled_peak_rss_kib")
     for _, shard in records:
-        shard["fixture_costs"] = [{key: sample[key] for key in ("fixture", "prepare_ns", "run_ns", "sampled_peak_rss_kib")
-                                   if key in sample} for sample in shard["fixture_costs"]]
+        shard["fixture_costs"] = [{key: sample[key] for key in cost_fields if key in sample}
+                                  for sample in shard["fixture_costs"]]
     write_json_atomic(output, {"kind": PROFILE_KIND, "compiler_sha256": compiler_sha256,
                                "reports": [shard for _, shard in records], "model": model})
     before, after = model["registered"], model["balanced"][-1]

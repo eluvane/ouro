@@ -931,8 +931,10 @@ python3 scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out profil
 python3 scripts/compiler_shards.py --compare-shards profile.json
 ```
 
-Each new fixture timing records prewarm, check, build and execution separately
-in nanoseconds. Check and build intervals end at their native log writes.
+The collected profile preserves each fixture's prewarm, check, build and
+execution times in nanoseconds when the shard provides them. Older shard
+receipts contain only preparation and execution. Check and build intervals end
+at their native log writes.
 The execution interval includes golden comparison when present. Per-fixture
 prewarm work can overlap. Use the shard's `prewarm_s` for elapsed prewarm time.
 

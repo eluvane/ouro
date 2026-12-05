@@ -236,6 +236,7 @@ class CompilerShardTests(unittest.TestCase):
             profile = directory.parent / "profile.json"
             self.assertIn("0/16", compiler_shards.collect_results(root, directory, profile))
             self.assertFalse(profile.exists())
+            phases = {"prewarm_ns": 0, "check_ns": 6 * 10**9, "build_ns": 2 * 10**9}
             for index, (gate, entries) in enumerate(plan.items(), 1):
                 owner = f"linux-compiler-{index}"
                 receipt_dir = directory / ("full-result-1-" + owner)
@@ -243,6 +244,8 @@ class CompilerShardTests(unittest.TestCase):
                 costs = [{"fixture": fixture, "prepare_ns": (8 if index in (1, 2, 3) else 1) * 10**9,
                           "run_ns": 10**9, "sampled_peak_rss_kib": (2500 if index == 1 and slot < 2 else 100) * 1024}
                          for slot, fixture in enumerate(entries)]
+                if index == 1:
+                    costs[0].update(phases)
                 shard = {"kind": compiler_shards.FIXTURE_REPORT_KIND, "gate": gate, "status": "pass", "returncode": 0,
                          "run_id": "10", "run_attempt": "1", "revision": "a" * 40, "plan_digest": "b" * 64,
                          "inventory_sha256": digest, "fixture_ids": entries, "completed_fixture_ids": entries, "fixture_costs": costs}
@@ -256,6 +259,9 @@ class CompilerShardTests(unittest.TestCase):
             (directory / "full-result-1-windows-compiler-1").mkdir()
             self.assertIn("Modeled p95", compiler_shards.collect_results(root, directory, profile))
             result = json.loads(profile.read_bytes())
+            samples = result["reports"][0]["fixture_costs"]
+            self.assertEqual({key: samples[0].get(key) for key in phases}, phases)
+            self.assertTrue(phases.keys().isdisjoint(samples[1]))
             model = compiler_shards.compare_shard_counts(root, [profile])
             self.assertEqual(model, result["model"])
             before, after = model["registered"], model["balanced"][-1]
