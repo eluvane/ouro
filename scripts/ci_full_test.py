@@ -271,6 +271,58 @@ class FullTransferTests(unittest.TestCase):
         self.assertIn('"$GITHUB_STEP_SUMMARY"', command)
 
 
+class PortableIntelTests(unittest.TestCase):
+    def test_select_only_the_manual_intel_diagnostic(self) -> None:
+        sha = "a" * 40
+        raw = '{"task":"portable-intel"}'
+        inputs = event_inputs(raw, "workflow_dispatch")
+        self.assertEqual(selection(inputs, sha), {
+            "task": "portable-intel", "profile": "nightly", "groups": [], "platforms": ["macos-26-intel"],
+            "tested_sha": sha, "full": False, "docker": False,
+        })
+        for event in ("schedule", "push"):
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, "requires a manual dispatch"):
+                event_inputs(raw, event)
+        for extra in ({"source_sha": sha}, {"family": "trust"}, {"platform": "linux"}, {"platform": "windows"}):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                selection({**inputs, **extra}, sha)
+
+    def test_intel_diagnostic_runs_the_portable_checks_at_the_triggering_commit(self) -> None:
+        from ci_gate import workflow_field, workflow_job, workflow_needs, workflow_step
+
+        full = (ROOT / ".github/workflows/ouro-nightly-full.yml").read_text(encoding="utf-8")
+        ci = (ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8")
+        diagnostic = workflow_job(full, "portable-intel")
+        portable = workflow_job(ci, "portable-kernel-smoke")
+        self.assertEqual(workflow_needs(diagnostic), {"groups"})
+        self.assertEqual(workflow_field(diagnostic, "if", 4),
+                         "${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && "
+                         "inputs.task == 'portable-intel' && needs.groups.outputs.task == 'portable-intel' }}")
+        self.assertEqual(workflow_field(diagnostic, "runs-on", 4), "macos-26-intel")
+        self.assertEqual(workflow_field(diagnostic, "permissions", 4), "contents: read")
+        self.assertEqual(workflow_field(diagnostic, "cache-mode", 4), "none")
+        self.assertNotRegex(diagnostic, r"actions/cache|pr-compiler-cache|continue-on-error")
+        self.assertNotIn("portable-intel", workflow_needs(workflow_job(full, "full-validation")))
+        self.assertEqual(workflow_field(workflow_step(diagnostic, "Checkout"), "ref", 10), "${{ github.sha }}")
+        identity = workflow_field(workflow_step(diagnostic, "Verify the Intel checkout"), "run", 8)
+        for check in ("$RUNNER_ARCH != X64", "$(uname -m) != x86_64", '$(git rev-parse HEAD) != "$GITHUB_SHA"'):
+            self.assertIn(check, identity)
+
+        build = workflow_step(diagnostic, "Build and verify the portable compiler")
+        suite = workflow_step(diagnostic, "Run portable kernel hardening")
+        self.assertEqual(workflow_field(build, "OURO_CACHE", 10), '"0"')
+        self.assertEqual(workflow_field(build, "run", 8),
+                         workflow_field(workflow_step(portable, "Run checks"), "run", 8).splitlines()[-1])
+        self.assertEqual(workflow_field(suite, "run", 8),
+                         workflow_field(workflow_step(portable, "Run portable kernel hardening"), "run", 8))
+        for step in (build, suite):
+            self.assertEqual(workflow_field(step, "if", 8), "")
+        budget = "Select macOS worker budget"
+        self.assertEqual(workflow_step(diagnostic, budget).strip(), workflow_step(portable, budget).strip())
+        self.assertEqual(workflow_field(workflow_step(diagnostic, "Upload portable reports"), "name", 10),
+                         "portable-intel-${{ github.run_id }}-${{ github.run_attempt }}")
+
+
 class BootstrapWorkerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -427,7 +479,7 @@ class BootstrapWorkerTests(unittest.TestCase):
 
 def evidence_tests() -> None:
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case)
-                              for case in (FullAdmissionTests, FullTransferTests, BootstrapWorkerTests))
+                              for case in (FullAdmissionTests, FullTransferTests, PortableIntelTests, BootstrapWorkerTests))
     if not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful():
         raise ValueError("Full admission self-tests failed")
 

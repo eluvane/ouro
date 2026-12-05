@@ -25,7 +25,7 @@ on:
         description: Validation or a focused diagnostic
         type: choice
         default: validate
-        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api, bootstrap-workers]
+        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api, bootstrap-workers, portable-intel]
       profile:
         description: Gate registry for validation
         type: choice
@@ -95,7 +95,9 @@ jobs:
 
       - name: Hash tracked suite inputs
         id: suite-cache
-        if: ${{ !inputs.disable_cache && !inputs.independent_bootstrap && inputs.task != 'api' && inputs.task != 'bootstrap-workers' }}
+        if: >-
+          ${{ !inputs.disable_cache && !inputs.independent_bootstrap && inputs.task != 'api' &&
+          inputs.task != 'bootstrap-workers' && inputs.task != 'portable-intel' }}
         uses: ./.github/actions/suite-cache-key
 
       - name: Resolve immutable commit and validation inventory
@@ -635,6 +637,88 @@ jobs:
             _build/doc_suite
             _build/bootstrap/**/*.json
             _build/bootstrap/**/*.log
+
+  portable-intel:
+    name: Intel Portable diagnostic
+    needs: groups
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha &&
+      inputs.task == 'portable-intel' && needs.groups.outputs.task == 'portable-intel' }}
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    cache-mode: none
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the Intel checkout
+        run: |
+          if [[ $RUNNER_OS != macOS || $RUNNER_ARCH != X64 || $(uname -m) != x86_64 ]]; then
+            echo '::error::Portable requires native Intel macOS.' >&2
+            exit 1
+          fi
+          if [[ $(git rev-parse HEAD) != "$GITHUB_SHA" ]]; then
+            echo '::error::Portable checkout differs from the dispatch commit.' >&2
+            exit 1
+          fi
+          sw_vers
+
+      - name: Select macOS worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
+      - name: Build and verify the portable compiler
+        id: build
+        env:
+          OURO_CACHE: "0"
+        run: python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
+
+      - name: Run portable kernel hardening
+        id: hardening
+        run: python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler
+
+      - name: Summarize portable validation
+        if: always()
+        env:
+          BUILD_RESULT: ${{ steps.build.outcome }}
+          KERNEL_RESULT: ${{ steps.hardening.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+
+          print("### Intel Portable\n")
+          print(f"Commit `{os.environ['GITHUB_SHA']}` on `{os.environ['RUNNER_ARCH']}`.\n")
+          print(f"Compiler build {os.environ['BUILD_RESULT']}.\n")
+          print(f"Kernel hardening {os.environ['KERNEL_RESULT']}.\n")
+          timing = Path("_build/bootstrap/build-timing.json")
+          if os.environ["BUILD_RESULT"] == "success" or timing.is_file():
+              elapsed = json.loads(timing.read_text(encoding="utf-8"))["elapsed_s"]
+              print(f"Build wall time {elapsed:.2f} s.")
+          if os.environ["KERNEL_RESULT"] == "success":
+              report = Path("_build/portable_compiler/kernel-hardening.json")
+              if json.loads(report.read_text(encoding="utf-8"))["pass"] is not True:
+                  raise SystemExit("The kernel hardening report did not record a pass.")
+          PY
+
+      - name: Upload portable reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: portable-intel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            _build/bootstrap/build-timing.json
+            _build/bootstrap/*/report.json
+            _build/portable_compiler/kernel-hardening.json
+          if-no-files-found: ${{ steps.build.outcome == 'success' && steps.hardening.outcome == 'success' && 'error' || 'ignore' }}
+          retention-days: 14
 
   docker-site-editor:
     name: Docker (site and editor)

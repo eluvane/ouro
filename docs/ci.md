@@ -470,11 +470,12 @@ use the successful producer's artifact name, including its original attempt.
 Release artifacts use the workflow run ID so branch names containing `/` remain
 valid for uploads and downstream downloads.
 
-Routed Linux PR and push compiler shards and regular Full compiler shards
-on Linux and Windows size their C object builds to the available CPU and
-memory. A C build reserves 2560 MiB plus 512 MiB per worker. Two workers
-need at least 3584 MiB. On a confirmed cold Linux run, independent fixtures
-can prepare their binaries in parallel with one CPU and 3072 MiB each.
+Routed Linux PR and push compiler shards size C object builds to the available
+CPU and memory. Merge queues and manual CI runs use the same sizing after
+verifying the hosted plan. Regular Full compiler shards use it on Linux and
+Windows. A C build reserves 2560 MiB plus 512 MiB per worker. Two workers need
+at least 3584 MiB. On a confirmed cold Linux PR, push or Full run, independent
+fixtures can prepare their binaries in parallel with one CPU and 3072 MiB each.
 An exact or fallback suite-cache hit skips that preparation. The native
 runner still checks, builds and runs every fixture in order. The dedicated
 `source_spans` shard uses one slot.
@@ -1336,6 +1337,13 @@ build wall time, historical and P1/P2 spans, and sampled peak process-tree RSS.
 To inspect a completed pair offline, unpack `bootstrap-workers-<run-id>-<attempt>-2`
 and `bootstrap-workers-<run-id>-<attempt>-4` into `DIR_TWO` and `DIR_FOUR`, then run
 `python3 scripts/ci_bootstrap_workers.py compare "$DIR_TWO" "$DIR_FOUR"`.
+
+Dispatch `task=portable-intel` on the branch under review with `family=all`
+and `platform=both`. One `macos-26-intel` runner builds the dispatch commit
+from cold inputs and runs the same kernel hardening checks as Portable.
+The summary records the commit, architecture, build time and kernel result.
+The `portable-intel-<run-id>-<attempt>` artifact contains the timing and
+validation reports.
 
 `Editor` validates `editors/vscode/`. Its npm manifest and lockfile also select
 the repository version and release packaging checks. `Site` validates `site/`

@@ -29,8 +29,9 @@ def event_inputs(raw: str, event: str) -> dict:
     if event == "schedule" and raw.strip() in {"", "null"}:
         return {}
     inputs = json_object(raw)
-    if inputs.get("task") == "bootstrap-workers" and event != "workflow_dispatch":
-        raise ValueError("bootstrap-workers requires a manual dispatch")
+    task = inputs.get("task")
+    if task in ("bootstrap-workers", "portable-intel") and event != "workflow_dispatch":
+        raise ValueError(f"{task} requires a manual dispatch")
     if event not in {"schedule", "workflow_dispatch"} and "source_sha" not in inputs:
         raise ValueError("the calling workflow must supply its source commit")
     return inputs
@@ -48,6 +49,7 @@ def selection(inputs: dict, tested_sha: str) -> dict:
     platform = inputs.get("platform", "both")
     if profile not in {"nightly", "manual", "kernel", "stage-loop"} or platform not in {"both", *PLATFORMS}:
         raise ValueError("unknown Full profile or platform")
+    platforms = list(PLATFORMS.values()) if platform == "both" else [PLATFORMS[platform]]
     inventory = ci_gate.PROFILE_GROUPS[profile]
     if task == "validate":
         if family == "all":
@@ -61,7 +63,9 @@ def selection(inputs: dict, tested_sha: str) -> dict:
         if not groups:
             raise ValueError(f"{profile}: family {family!r} selected no validation groups")
     elif task == "bootstrap-workers" and family == "all" and platform != "windows":
-        groups, platform = [], "linux"
+        groups, platforms = [], [PLATFORMS["linux"]]
+    elif task == "portable-intel" and family == "all" and platform == "both":
+        groups, platforms = [], ["macos-26-intel"]
     elif task in {"frontend-security", "clippy-laws", "clippy-precision", "smith-kernel", "api"} and family == "all":
         groups = [] if task == "api" else [task]
     else:
@@ -72,7 +76,7 @@ def selection(inputs: dict, tested_sha: str) -> dict:
         raise ValueError("independent_bootstrap must be a boolean")
     return {
         "task": task, "profile": profile, "groups": groups,
-        "platforms": list(PLATFORMS.values()) if platform == "both" else [PLATFORMS[platform]],
+        "platforms": platforms,
         "tested_sha": tested_sha,
         "full": whole_profile and profile == "nightly" and platform == "both" and not independent,
         "docker": whole_profile and profile in {"manual", "nightly"} and platform != "windows",
