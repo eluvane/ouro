@@ -1069,8 +1069,8 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 196)
-        self.assertEqual(len(set(aliases)), 196)
+        self.assertEqual(len(aliases), 197)
+        self.assertEqual(len(set(aliases)), 197)
         self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 63)
         plan = "checked_program_c_emission_plan_indexed"
         self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
