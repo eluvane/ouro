@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import http.client
 import json
@@ -65,9 +66,15 @@ def _read(path):
     return github_json(path, token=os.environ.get("OURO_CACHE_READ_TOKEN", "")) or {}
 
 
-def _local_tree(ignored) -> dict:
-    if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != os.environ["GITHUB_SHA"]:
+def _checked_revision() -> str:
+    tested = os.environ["GITHUB_SHA"]
+    if not COMMIT.fullmatch(tested) or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != tested:
         raise ValueError("checkout differs from the tested revision")
+    return tested
+
+
+def _local_tree(ignored) -> dict:
+    _checked_revision()
     return _local_entries("HEAD", ignored)
 
 
@@ -145,7 +152,26 @@ def _policy_matches(base, tested, pull, local, ignored):
     return False
 
 
-def _seal(base, run, attempt, job_names, prefix):
+def _rerun_policy_matches(source: str) -> bool:
+    tested = _checked_revision()
+    commit = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "commit", tested])
+    headers = commit.split(b"\n\n", 1)[0].splitlines()
+    parents = [line.removeprefix(b"parent ").decode("ascii") for line in headers if line.startswith(b"parent ")]
+    return (len(parents) == 2 and parents[0] != parents[1] and all(COMMIT.fullmatch(sha) for sha in parents)
+            and source in (tested, parents[1]))
+
+
+def _marker_in_seal(artifact, job, attempt, seal):
+    if job.get("run_attempt") != attempt or job.get("head_sha") != artifact["workflow_run"]["head_sha"]:
+        return False
+    timestamps = [datetime.fromisoformat(value) for value in (job["started_at"], seal["started_at"], artifact["created_at"],
+                                                             seal["completed_at"], job["completed_at"])]
+    started, sealing, uploaded, sealed, finished = timestamps
+    return (all(value.tzinfo is not None for value in timestamps) and started <= sealing <= uploaded <= sealed <= finished
+            and uploaded < finished)
+
+
+def _seal(base, run, attempt, job_names, prefix, *, rerun_marker=None):
     for page in range(1, 7):
         result = _read(f"{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={JOB_PAGE_SIZE}&page={page}")
         jobs = result.get("jobs")
@@ -155,10 +181,12 @@ def _seal(base, run, attempt, job_names, prefix):
             if (job.get("name") not in job_names or job.get("run_id") != run or job.get("run_attempt", attempt) != attempt
                     or job.get("status") != "completed" or job.get("conclusion") != "success"):
                 continue
-            seals = [step["name"][len(prefix):] for step in job["steps"] if step.get("status") == "completed"
+            seals = [step for step in job["steps"] if step.get("status") == "completed"
                      and step.get("conclusion") == "success" and step["name"].startswith(prefix)]
-            if len(seals) == 1 and DIGEST.fullmatch(seals[0]):
-                return seals[0]
+            if len(seals) == 1:
+                digest = seals[0]["name"][len(prefix):]
+                if DIGEST.fullmatch(digest) and (rerun_marker is None or _marker_in_seal(rerun_marker, job, attempt, seals[0])):
+                    return digest
         if len(jobs) < JOB_PAGE_SIZE:
             break
     return None
@@ -205,13 +233,21 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
                      and all(pull[side]["repo"]["id"] == ctx.repository_id for side in ("base", "head"))]
             if len(pulls) != 1 or len(run["pull_requests"]) != 1:
                 continue
-            digest = _seal(base, run_id, attempt, job_names, step_prefix)
-            if digest:
+            rerun = bool(compiler) and run_id == ctx.run_id
+            if rerun and origin.get("head_sha") != run["head_sha"]:
+                continue
+            digest = _seal(base, run_id, attempt, job_names, step_prefix, rerun_marker=artifact if rerun else None)
+            if not digest:
+                continue
+            if rerun:
+                matches = _rerun_policy_matches(run["head_sha"])
+            else:
                 if local is None:
                     local = _local_tree(ignored)
-                if _policy_matches(base, run["head_sha"], pulls[0], local, ignored):
-                    return ctx, run_id, attempt, digest, artifact
-                print(f"PR_CACHE: run {run_id}, attempt {attempt}: producer revision or build policy differs", file=sys.stderr)
+                matches = _policy_matches(base, run["head_sha"], pulls[0], local, ignored)
+            if matches:
+                return ctx, run_id, attempt, digest, artifact
+            print(f"PR_CACHE: run {run_id}, attempt {attempt}: producer revision or build policy differs", file=sys.stderr)
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             continue
     print("PR_CACHE: no matching completed producer passed the origin checks", file=sys.stderr)

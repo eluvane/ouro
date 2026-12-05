@@ -1537,6 +1537,8 @@ the input manifest, and the P1/P2 generated C referenced by the receipt. The
 build driver verifies the evidence before reusing the compiler. It builds a
 current compiler when reuse is unavailable. Portable uses the same input
 identity in its macOS cache key.
+On Apple Silicon, Portable links the same object twice in separate directories,
+verifies both signatures with `codesign`, and compares the executable hashes.
 
 Pushes to `main` and `master` may restore or save the branch's compiler cache.
 On a pull request, Linux, macOS and Windows look for an artifact from a
@@ -1545,6 +1547,9 @@ the same repository and pull request. The workflow, platform, build policy,
 compiler inputs and historical key must match. CI reads
 the artifact by its GitHub ID, verifies the archive and payload digests, and
 checks the compiler receipt and P1/P2 evidence against the current checkout.
+For a rerun of the same PR workflow, CI can use the merge commit retained
+by GitHub for that run. It verifies the local checkout, the producer job and
+the marker upload from the previous attempt.
 Unavailable or rejected evidence triggers a build. The build driver reports verified reuse as
 `BOOTSTRAP: current compiler unchanged; checked successor reused`.
 
