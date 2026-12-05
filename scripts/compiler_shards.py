@@ -1077,17 +1077,22 @@ def fixture_metrics(root: Path, out: Path, fixtures: dict[str, str], *, passed: 
               "prewarm_s": prewarm_ns / 1e9, "native_suite_s": (native_finish - native_start) / 1e9}
     if prewarmed is None:
         report["timing_error"] = "fixture prewarm did not complete"
-    elif passed:
+    if passed:
         try:
-            costs = fixture_phase_costs(root, out, fixtures, timing=timing, prewarmed=prewarmed,
-                                        prewarm_rss=prewarm_rss, rss_samples=rss_samples)
+            costs = fixture_phase_costs(root, out, fixtures, timing=timing, prewarmed=prewarmed or {},
+                                        prewarm_rss=prewarm_rss if prewarmed is not None else None,
+                                        rss_samples=rss_samples)
         except (OSError, ValueError) as exc:
             report["timing_error"] = str(exc)
         else:
-            # Fixture work can overlap during prewarm. The shard pays that elapsed time once.
-            native_prepare = sum(row["prepare_ns"] - prewarmed.get(row["fixture"], 0) for row in costs)
-            report.update(fixture_costs=costs, prepare_s=(prewarm_ns + native_prepare) / 1e9,
-                          run_s=sum(row["run_ns"] for row in costs) / 1e9)
+            if prewarmed is None:
+                native_fields = ("fixture", "check_ns", "build_ns", "run_ns", "sampled_peak_rss_kib")
+                report["native_fixture_costs"] = [{key: row[key] for key in native_fields if key in row} for row in costs]
+            else:
+                # Fixture work can overlap during prewarm. The shard pays that elapsed time once.
+                native_prepare = sum(row["prepare_ns"] - prewarmed.get(row["fixture"], 0) for row in costs)
+                report.update(fixture_costs=costs, prepare_s=(prewarm_ns + native_prepare) / 1e9,
+                              run_s=sum(row["run_ns"] for row in costs) / 1e9)
     return report
 
 

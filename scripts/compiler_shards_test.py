@@ -379,12 +379,14 @@ class CompilerShardTests(unittest.TestCase):
     def test_scheduled_profile_rejects_incomplete_or_incompatible_current_receipts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            env, _, _ = self.scheduled_receipts(root)
+            env, plan, _ = self.scheduled_receipts(root)
             directory = root / "results"
             first = directory / "full-result-2-linux-compiler-1" / "ci-summary.json"
             original = first.read_bytes()
             output = root / "profile.json"
             collect = compiler_shards.collect_results
+            native_costs = [{"fixture": entry, "check_ns": 3, "build_ns": 4, "run_ns": 5}
+                            for entry in plan["compiler-checking-1"]]
             with patch("ci_results.checked_commit", return_value=env["GITHUB_SHA"]):
                 with self.assertRaisesRegex(ValueError, "0/16.*attempt 3"):
                     collect(root, directory, output, {**env, "GITHUB_RUN_ATTEMPT": "3"})
@@ -399,6 +401,9 @@ class CompilerShardTests(unittest.TestCase):
                     (True, {"revision": "d" * 40}, "differs from the current attempt"),
                     (True, {"inventory_sha256": "d" * 64}, "incompatible compiler shard report"),
                     (True, {"fixture_costs": None, "timing_error": "stale fixture logs"}, "stale fixture logs"),
+                    (True, {"fixture_costs": None, "native_fixture_costs": native_costs,
+                            "timing_error": "fixture prewarm did not complete"}, "fixture prewarm did not complete"),
+                    (True, {"fixture_costs": None, "native_fixture_costs": native_costs}, "no complete native fixture timings"),
                     (True, {"fixture_costs": []}, "missing compiler fixture measurements"),
                 ):
                     with self.subTest(changes=changes):
@@ -431,6 +436,7 @@ class CompilerShardTests(unittest.TestCase):
             phases = compiler_shards.fixture_metrics(root, root, index, passed=True, timing=timing,
                                                     prewarmed={"first.ouro": 5 * base, "next.ouro": 4 * base},
                                                     prewarm_ns=6 * base)
+            self.assertNotIn("native_fixture_costs", phases)
             self.assertEqual(phases["fixture_costs"], [
                 {"fixture": "first.ouro", "prewarm_ns": 5 * base, "check_ns": 2 * base, "build_ns": base,
                  "prepare_ns": 8 * base, "run_ns": base},
@@ -445,6 +451,53 @@ class CompilerShardTests(unittest.TestCase):
                 prewarm_rss={"first.ouro": 700},
                 rss_samples=[(2 * base, 3 * base, 600), (4 * base, 6 * base, 9000), (6 * base, 7 * base, 450)])
             self.assertEqual([row["sampled_peak_rss_kib"] for row in profiled["fixture_costs"]], [700, 450])
+
+    def test_incomplete_prewarm_preserves_only_valid_native_fixture_costs(self):
+        second = 1_000_000_000
+        epoch = 1_700_000_000 * second
+        fixtures = {"first": "first.ouro", "next": "next.ouro"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            device = root.stat().st_dev
+            finish = compiler_shards.PhaseClockReading(epoch + 10 * second, 11 * second, 11 * second, device)
+            timing = compiler_shards.FixtureTiming(
+                start=compiler_shards.PhaseClockReading(epoch, second, second, device),
+                finish=finish, native_interval=(second, 11 * second),
+            )
+            for name, offset in (("first.check", 2), ("first.build", 3), ("first.err", 4),
+                                 ("next.check", 5), ("next.build", 7), ("next.err", 8)):
+                artifact = root / name
+                artifact.touch()
+                os.utime(artifact, ns=(epoch, epoch + offset * second))
+
+            def measure(current, *, passed=True):
+                return compiler_shards.fixture_metrics(
+                    root, root, fixtures, passed=passed, timing=current, prewarmed=None, prewarm_ns=6 * second,
+                    prewarm_rss={"first.ouro": 9000, "next.ouro": 9001}, rss_samples=[(2 * second, 3 * second, 420)],
+                )
+
+            self.assertEqual(measure(timing), {
+                "fixture_costs": None, "prepare_s": None, "run_s": None,
+                "timing_error": "fixture prewarm did not complete", "prewarm_s": 6, "native_suite_s": 10,
+                "native_fixture_costs": [
+                    {"fixture": "first.ouro", "check_ns": 2 * second, "build_ns": second, "run_ns": second,
+                     "sampled_peak_rss_kib": 420},
+                    {"fixture": "next.ouro", "check_ns": second, "build_ns": 2 * second, "run_ns": second},
+                ],
+            })
+            shifted = replace(timing, finish=replace(finish, mtime_ns=finish.mtime_ns + second))
+            bad_clock = measure(shifted)
+            (root / "next.err").unlink()
+            bad_log = measure(timing)
+            for report, reason in ((bad_clock, "differs from monotonic interval"), (bad_log, "next.err")):
+                self.assertNotIn("native_fixture_costs", report)
+                self.assertIsNone(report["fixture_costs"])
+                self.assertIn(reason, report["timing_error"])
+            with patch.object(compiler_shards, "fixture_phase_costs") as read_phases:
+                failed = measure(timing, passed=False)
+            read_phases.assert_not_called()
+            self.assertNotIn("native_fixture_costs", failed)
+            self.assertIsNone(failed["fixture_costs"])
 
     def test_fixture_clock_stops_a_sampler_interrupted_during_start(self):
         stopped = Event()

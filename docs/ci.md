@@ -959,6 +959,9 @@ An invalid clock interval leaves the fixture timings unavailable and the
 report records the reason.
 The execution interval includes golden comparison when present. Per-fixture
 prewarm work can overlap. Use the shard's `prewarm_s` for elapsed prewarm time.
+When preparation stops early, a passing native run can still report its check,
+build and execution times in `native_fixture_costs`. The full profile collector
+requires complete preparation evidence for each shard.
 
 To measure repeated preprocessing, pass fixture roots and an existing compiler.
 Each root gets a separate checked invocation with its ordered imports. The report
