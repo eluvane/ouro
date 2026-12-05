@@ -222,6 +222,8 @@ PACKED_ONLY_FRONTEND_EXPORT_ROUTES = (
     ("_lo", "env_indIds", "env_indIds", ("compiler/lower_env.ouro",)),
     ("_lo", "env_ctors", "env_ctors", ("compiler/lower_env.ouro",)),
     ("_lo", "env_declTypes", "env_declTypes", ("compiler/lower_env.ouro",)),
+    ("_pl", "checked_program_c_emission_plan_indexed", "checked_program_c_emission_plan_indexed",
+     ("compiler/checked_program_output.ouro",)),
 )
 
 PACKED_FRONTEND_EXPORT_ROUTES = (

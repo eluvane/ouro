@@ -488,16 +488,54 @@ static ouro_v *emission_prepare_fuel(ouro_env *env, ouro_v *fuel)
 	return ouro_clos(emission_prepare_environment, ouro_cons(fuel, env));
 }
 
-ouro_v *ouro_fe_checked_emission_cores(ouro_v *fuel)
+static ouro_v *checked_emission_apply(ouro_v *fn, ouro_v *fuel)
 {
-	ouro_v *fn;
-	if (g_last_checked_program == 0)
-		return cerr(49, 0);
-	fn = ouro_apply(FIND(pl, "checked_program_emission_cores_indexed"),
-			ouro_clos(emission_prepare_fuel,
-				ouro_cons(FIND(pl, "erasure_prepare_closed_indexed"), 0)));
+	fn = ouro_apply(fn, ouro_clos(emission_prepare_fuel,
+		ouro_cons(FIND(pl, "erasure_prepare_closed_indexed"), 0)));
 	fn = ouro_apply(fn, FIND(fc, "whnf_checked_indexed"));
 	return ouro_apply(ouro_apply(fn, fuel), g_last_checked_program);
+}
+
+ouro_v *ouro_fe_checked_emission_cores(ouro_v *fuel)
+{
+	if (g_last_checked_program == 0)
+		return cerr(49, 0);
+	return checked_emission_apply(FIND(pl, "checked_program_emission_cores_indexed"), fuel);
+}
+
+ouro_v *ouro_fe_checked_emission_plan(ouro_v *fuel, ouro_v **prepare_cores)
+{
+	*prepare_cores = 0;
+#ifdef OURO_FE_FLAT_EXPORTS
+	return ouro_fe_checked_type_globals(fuel);
+#else
+	ouro_v *fn, *result, *plan, *types, *finish;
+	if (g_last_checked_program == 0)
+		return cerr(49, 0);
+	fn = FIND_OPTIONAL(pl, "checked_program_c_emission_plan_indexed");
+	if (fn == 0)
+		return ouro_fe_checked_type_globals(fuel);
+	result = checked_emission_apply(fn, fuel);
+	if (result == 0 || result->n != 1)
+		goto invalid_plan;
+	if (result->tag == 0)
+		return result;
+	if (result->tag != 1)
+		goto invalid_plan;
+	plan = OURO_F(result, 0);
+	if (plan == 0 || plan->tag != 0 || plan->n != 2)
+		goto invalid_plan;
+	types = OURO_F(plan, 0);
+	finish = OURO_F(plan, 1);
+	if (types == 0 || finish == 0 || finish->tag != OURO_TAG_CLOS)
+		goto invalid_plan;
+	*prepare_cores = finish;
+	return ouro_ctor(1, 1, &types);
+
+invalid_plan:
+	fputs("ouro1: frontend glue invalid checked C emission plan\n", stderr);
+	return cerr(49, 0);
+#endif
 }
 
 /* The C host retains the checked value but does not interpret its entries.

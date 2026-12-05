@@ -387,22 +387,64 @@ def erasure_telescope_rejects_axiom : Bool :=
     erasure_telescope_rejected (prim_string_concat erasure_telescope_keep
       "axiom assumption : Number; def witness : Number := assumption; def result : Number := keep witness Zero;");
 
+private def erasure_case_failed_at (expected : Nat) (at : Nat) (failure : CompError) : Bool :=
+    let (ErrCode code name) := failure in
+    andb (eqNat code expected) (eqNat name at);
+
+private def erasure_plan_rejects_host_root (program : CheckedProgram) (name : Nat) : Bool :=
+    match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+    | CErr _ => False
+    | COk plan => let (MkPair _ finish) := plan in
+        match finish MkUnit with
+        | COk _ => False
+        | CErr failure => erasure_case_failed_at 47 name failure
+        end
+    end;
+
 private def erasure_telescope_rejects_c_host_root (entry : String) : Bool :=
     match erasure_telescope_compile (prim_string_concat (prim_string_concat "def " entry)
       " : Number -> Number := erased_function Number (fun (_proof : Number) => Number) (fun (_proof : Number) => Zero);") with
     | CErr _ => False
-    | COk program => match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
-        whnf_checked_indexed erasure_case_fuel program with
-      | COk _ => False
-      | CErr failure => if let ErrCode code name := (failure : CompError) then
-          andb (eqNat code 47) (eqNat name (erasure_telescope_get program entry))
-        else False
-      end
+    | COk program =>
+        let name : Nat := erasure_telescope_get program entry in
+        let malformed (_ : Nat) (_ : CheckEnvironment) (_ : CoreTerm) : NormalizeResult CoreTerm :=
+          NormalizeMalformed CoreTerm NormalizeCaseArguments in
+        let standalone : Bool := match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
+            malformed erasure_case_fuel program with
+          | COk _ => False
+          | CErr failure => erasure_case_failed_at 47 name failure
+          end in
+        let classify_first : Bool := match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+            malformed erasure_case_fuel program with
+          | COk _ => False
+          | CErr failure => erasure_case_failed_at 49 0 failure
+          end in
+        andb standalone (andb classify_first (erasure_plan_rejects_host_root program name))
     end;
 
 def erasure_telescope_rejects_c_entry : Bool := erasure_telescope_rejects_c_host_root "main";
 
 def erasure_telescope_rejects_c_eval : Bool := erasure_telescope_rejects_c_host_root "__ouro_eval";
+
+def erasure_plan_defers_body_failure : Bool :=
+    let body : String := foldr Nat String
+      (fun (_ : Nat) (tail : String) => prim_string_concat "Next (" (prim_string_concat tail ")"))
+      "Zero" (replicate Nat 0 20) in
+    let source : String := prim_string_concat (prim_string_concat "def first_body : Number := " body)
+      (prim_string_concat "; def second_body : Number := " (prim_string_concat body ";")) in
+    match erasure_telescope_compile source with
+    | CErr _ => False
+    | COk program => match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed 12 program with
+      | CErr _ => False
+      | COk plan => let (MkPair _ finish) := plan in
+          match finish MkUnit with
+          | COk _ => False
+          | CErr failure => erasure_case_failed_at 44 (erasure_telescope_get program "first_body") failure
+          end
+      end
+    end;
 
 def erasure_choice_call_body (term : CoreTerm) : Maybe CoreTerm :=
     if let CLam _ first := term then
@@ -483,24 +525,54 @@ private def erasure_choice_program : CompResult CheckedProgram :=
     compile_checked_source erasure_case_fuel
       (prim_string_to_char_codes (foldr String String prim_string_concat "" erasure_choice_source));
 
+private def erasure_plan_matches_output (program : CheckedProgram) (types : List Nat)
+    (bodies : List (Pair Nat CoreTerm)) : Bool :=
+    let same (left : Pair Nat CoreTerm) (right : Pair Nat CoreTerm) : Bool :=
+      let (MkPair left_name left_body) := left in
+      let (MkPair right_name right_body) := right in
+      andb (eqNat left_name right_name) (eqTerm erasure_case_fuel left_body right_body) in
+    match checked_program_type_globals_indexed whnf_checked_indexed erasure_case_fuel program with
+    | CErr _ => False
+    | COk expected_types => match checked_program_emission_cores_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+        | CErr _ => False
+        | COk expected_bodies =>
+            let matched : List Bool := zip_with (Pair Nat CoreTerm) (Pair Nat CoreTerm) Bool same expected_bodies bodies in
+            andb (primitive_bytes_equal expected_types types)
+              (andb (eqNat (length (Pair Nat CoreTerm) expected_bodies) (length (Pair Nat CoreTerm) bodies))
+                (all Bool (fun (equal : Bool) => equal) matched))
+        end
+    end;
+
+private def erasure_choice_uses_later (program : CheckedProgram) (bodies : List (Pair Nat CoreTerm)) : Bool :=
+    let selected : Nat := erasure_telescope_get program "selected" in
+    let later : Nat := erasure_telescope_get program "later" in
+    let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
+    match lookup Nat CoreTerm eqNat selected (checked_program_cores program) with
+    | Nothing => False
+    | Just original => match check_environment_const selected environment with
+        | Nothing => False
+        | Just accepted => match lookup Nat CoreTerm eqNat selected bodies with
+            | Nothing => False
+            | Just emitted => andb (eqTerm erasure_case_fuel original accepted)
+                (andb (erasure_choice_runtime_call later emitted)
+                  (notb (erasure_choice_checked_call original emitted)))
+            end
+        end
+    end;
+
 def erasure_choice_selects_checked_route : Bool :=
     match erasure_choice_program with
     | CErr _ => False
-    | COk program =>
-      let selected : Nat := erasure_telescope_get program "selected" in
-      let later : Nat := erasure_telescope_get program "later" in
-      let environment : CheckEnvironment := check_environment_from_entries (checked_program_entries program) in
-      match lookup Nat CoreTerm eqNat selected (checked_program_cores program) with
-      | Nothing => False
-      | Just original => match check_environment_const selected environment with
-        | Nothing => False
-        | Just accepted => match erasure_choice_c_body erasure_case_fuel program selected with
-          | Nothing => False
-          | Just emitted => andb (eqTerm erasure_case_fuel original accepted)
-              (andb (erasure_choice_runtime_call later emitted)
-                (notb (erasure_choice_checked_call original emitted)))
+    | COk program => match checked_program_c_emission_plan_indexed erasure_prepare_closed_indexed
+        whnf_checked_indexed erasure_case_fuel program with
+      | CErr _ => False
+      | COk plan => let (MkPair types finish) := plan in
+          match finish MkUnit with
+          | CErr _ => False
+          | COk bodies => andb (erasure_plan_matches_output program types bodies)
+              (erasure_choice_uses_later program bodies)
           end
-        end
       end
     end;
 

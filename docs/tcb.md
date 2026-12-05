@@ -154,6 +154,10 @@ This view never replaces checked declarations or diagnostic snapshots. Resource,
 reduction and unsupported residual type-computation failures stop emission.
 The C adapter isolates preparation temporaries per accepted body and retains
 the typed result before releasing that body's temporary arena.
+The packed C driver classifies type globals once for each emission. Runtime
+shims and deferred body preparation use the same classification from the
+accepted program, fuel and lookup environment. Older packed frontends use
+their existing classification and preparation entry points.
 
 For `std/collections.ouro`'s `split_at`, C emission and managed native lowering
 can select the single-pass implementation. The source definition reduces to a

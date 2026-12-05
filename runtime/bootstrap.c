@@ -1137,6 +1137,7 @@ int main(int argc, char **argv)
 		ouro_v *type_ids_v;
 		ouro_v *bindings_v;
 		ouro_v *metadata;
+		ouro_v *prepare_cores;
 		ouro_v *emit_g;
 		ouro_v *emit_f;
 		ouro_v *emit_ex_names;
@@ -1169,7 +1170,7 @@ int main(int argc, char **argv)
 			goto backend_done;
 		}
 		/* Retain checked metadata before dropping the frontend phase. */
-		metadata = ouro_fe_checked_type_globals(ouro_nat(fuel));
+		metadata = ouro_fe_checked_emission_plan(ouro_nat(fuel), &prepare_cores);
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked type-global classification failed\n", stderr);
 			report_checked_error(metadata);
@@ -1190,7 +1191,8 @@ int main(int argc, char **argv)
 			intern_perm = ouro_clone_perm(ouro_fe_last_intern());
 		names_descending = recover_names_from_intern(
 			ouro_fe_last_intern(), &tab, &ntab);
-		metadata = ouro_fe_checked_emission_cores(ouro_nat(fuel));
+		metadata = prepare_cores == 0 ? ouro_fe_checked_emission_cores(ouro_nat(fuel))
+			: ouro_apply(prepare_cores, ouro_ctor(0, 0, 0));
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked erasure preparation failed\n", stderr);
 			report_checked_error(metadata);
