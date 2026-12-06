@@ -1,8 +1,12 @@
 export const measurementSampleCount = 31;
+const maxCallsPerSample = 128;
+const targetBytesPerSample = 256 * 1024;
 
 export function measurementCallsPerSample({ args, expected }) {
   const bytesPerCall = expected instanceof Uint8Array ? args[0].byteLength + expected.byteLength : 0;
-  return bytesPerCall ? Math.min(128, Math.max(1, Math.floor(256 * 1024 / bytesPerCall))) : 128;
+  return bytesPerCall
+    ? Math.min(maxCallsPerSample, Math.max(1, Math.floor(targetBytesPerSample / bytesPerCall)))
+    : maxCallsPerSample;
 }
 
 export function summarizeSamples(samples) {

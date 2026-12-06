@@ -200,18 +200,18 @@ private def sys_with_permission (state : SysCheckState) (position : Nat) (name :
 private def sys_check_access (storage : SysStorage) (initialized : Nat) (access : SysAccess)
     : Either SystemsBufferIssue SysCheckedAccess :=
     let layout : SystemsBufferLayout := SysStorage_layout storage in
-    let extent : Nat := SysStorage_extent storage in
+    let element_count : Nat := SysStorage_extent storage in
     let checked (index : Nat) (prefix : Nat) (instruction : Nat -> SystemsBufferInstruction)
         : Either SystemsBufferIssue SysCheckedAccess :=
-      let offset : Nat := mul index (systems_buffer_stride layout) in
+      let byte_offset : Nat := mul index (systems_buffer_stride layout) in
       Right SystemsBufferIssue SysCheckedAccess
-        (MkSysCheckedAccess prefix (SysExecuteAccess (SysStorage_identity storage) (instruction offset))) in
+        (MkSysCheckedAccess prefix (SysExecuteAccess (SysStorage_identity storage) (instruction byte_offset))) in
     match access with
-    | SysLoad index => match systems_buffer_check_read extent initialized index with
+    | SysLoad index => match systems_buffer_check_read element_count initialized index with
       | Left issue => Left SystemsBufferIssue SysCheckedAccess issue
       | Right _ => checked index initialized SystemsBufferLoadAt
       end
-    | SysStore index value => match systems_buffer_check_write layout extent initialized index value with
+    | SysStore index value => match systems_buffer_check_write layout element_count initialized index value with
       | Left issue => Left SystemsBufferIssue SysCheckedAccess issue
       | Right prefix => checked index prefix (fun (offset : Nat) => SystemsBufferStoreAt offset value)
       end
@@ -276,14 +276,14 @@ private def sys_check : Nat -> List SysOp -> SysScope -> Nat -> SysCheckState ->
               | SysWithBuffer name layout count body => sys_with_fresh state position name (fun (_ : Unit) =>
                   match systems_buffer_check_extent layout count with
                   | Left issue => sys_reject Sys position (SysInvalidExtent name issue)
-                  | Right capacity =>
-                      let live_bytes : Nat := add (SysCheckState_live_bytes state) capacity in
+                  | Right byte_capacity =>
+                      let live_bytes : Nat := add (SysCheckState_live_bytes state) byte_capacity in
                       if leb_nat live_bytes systems_buffer_max_bytes then
-                        let buffer : SysBufferState := MkSysBufferState (MkSysStorage name layout count capacity)
+                        let buffer : SysBufferState := MkSysBufferState (MkSysStorage name layout count byte_capacity)
                           Z (SysOwnedAt name) [] in
                         let next : SysCheckState := MkSysCheckState (S name) live_bytes
                           (Cons SysBufferState buffer (SysCheckState_buffers state))
-                          (Cons SystemsInstruction (SysAllocate name layout capacity) code) in
+                          (Cons SystemsInstruction (SysAllocate name layout byte_capacity) code) in
                         check remaining body (SysBufferScope name rest scope) next_position next
                       else sys_reject Sys position (SysLiveByteLimit name)
                   end)

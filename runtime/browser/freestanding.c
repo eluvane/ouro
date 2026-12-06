@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* The scalar module has no host streams. */
+/* Browser modules have no host streams. */
 FILE *const stdout = NULL;
 FILE *const stderr = NULL;
 

@@ -209,7 +209,7 @@ export async function compileBrowserModule(source) {
     throw new BrowserAbiError("module", "could not compile WASM library", cause);
   }
 
-  // The engine validated the sections in this private snapshot. A library starts on its first call.
+  // Scan the engine-validated snapshot. A start section would run code during instantiation.
   let offset = WASM_HEADER.length;
   while (offset < bytes.length) {
     if (bytes[offset++] === 8) {

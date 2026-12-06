@@ -170,7 +170,7 @@ def summarize_line(report: Report, *, prefix: str = "OURO_SMITH") -> str:
 
 
 def finding_size(value: Any) -> int:
-    """Size metric shared by the shrinker and the report: serialized JSON length."""
+    """Count code points in strings or in the compact JSON for other inputs."""
     if isinstance(value, str):
         return len(value)
     return len(json.dumps(value, sort_keys=True, separators=(",", ":")))

@@ -1,5 +1,5 @@
--- Machine IR for the Windows x64 backend. Nat below names compiler objects;
--- language Nat is not a machine integer and must be lowered separately.
+-- Machine IR for the x86-64 backends. Nat fields hold compiler quantities,
+-- such as IDs and limits. Source Nat values are lowered separately.
 import "pe_model.ouro",
   "../base.ouro",
   "../file_check_environment.ouro",
@@ -51,8 +51,8 @@ inductive MirCallTarget : Type :=
   | MirDirect : Nat -> MirCallTarget
   | MirIndirect : MirSignature -> MirValue -> MirCallTarget;
 
--- Memory operations and indirect-call signatures are raw unsafe assertions.
--- They neither establish object bounds/lifetimes nor change checker authority.
+-- Loads and stores require live storage covering the full access. Indirect
+-- calls require a live target with the declared signature.
 inductive MirInstruction : Type :=
   | MirMove : Nat -> MirValue -> MirInstruction
   | MirBinaryOp : Nat -> MirBinary -> MirValue -> MirValue -> MirInstruction
@@ -60,8 +60,8 @@ inductive MirInstruction : Type :=
   | MirConvert : Nat -> MirConversion -> MirValue -> MirInstruction
   | MirLoad : Nat -> MirValue -> X64Displacement -> MirInstruction
   | MirStore : MirValue -> X64Displacement -> MirValue -> MirInstruction
-  -- Indexed access reads an owner and a USize byte offset separately. Its
-  -- transient machine address is never a MIR value or a managed-to-raw cast.
+  -- Indexed access takes a raw base or managed owner and a USize byte offset.
+  -- Code generation computes the transient address inside the instruction.
   | MirLoadAt : Nat -> MirValue -> MirValue -> MirInstruction
   | MirStoreAt : MirValue -> MirValue -> MirValue -> MirInstruction
   | MirAddress : Nat -> Nat -> MirInstruction
@@ -88,10 +88,10 @@ inductive MirFunction : Type :=
   | MirFunctionDef : Nat -> List Nat -> List MirLocal -> List MirLocal
       -> Maybe MirType -> Nat -> List MirBlock -> MirFunction;
 
+-- True selects writable storage. Emission aligns each object to 8 bytes.
 inductive MirData : Type :=
   | MirDataDef : Nat -> Bool -> List Nat -> MirData;
 
--- Data's Bool is True for writable storage; each object is aligned to 8 bytes.
 inductive MirExtern : Type :=
   | MirExternDef : MirGc -> Nat -> List Nat -> MirSignature -> MirExtern
   | MirExternBinary64Def : MirGc -> Nat -> List Nat -> MirSignature -> MirExtern;

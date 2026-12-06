@@ -81,6 +81,10 @@ Keep `wrapper-only` paths limited to CLI compatibility and delegate policy
 logic to its owner. Record the concrete host capability or reviewed trust or
 parity blocker for every `not-removable` path before considering removal.
 
+The host inventory includes the [Markdown prose gate](ci.md#validation-matrix)
+and its tests. The gate uses Git and Python to check repository documentation
+before compiler tools are available.
+
 ### Retirement checks
 
 The `control-plane-native` profile covers docs, project, and workflow checks,

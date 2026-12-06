@@ -750,6 +750,31 @@ a scheduler or streaming pipeline.
 The [runtime contract](effects_design.md#networking) defines Windows transport,
 response/error fields, and C-host behavior.
 
+On the C path, [validate-http](../samples/examples/validate_http.ouro) serves
+`POST /validate` on `127.0.0.1`. It validates the JSON field `port` as an integer
+from 1 to 65535. Build and run it from the repository root with a current C
+compiler. If the compiler predates the loopback intrinsic, rebuild it first
+with `sh scripts/bootstrap.sh`.
+
+```sh
+sh scripts/build_tool.sh samples/examples/validate_http.ouro _build/validate-http
+_build/validate-http 8080 1
+```
+
+Within five seconds, send a request from another terminal:
+
+```sh
+curl -sS --json '{"port":8080}' http://127.0.0.1:8080/validate
+```
+
+The response is `200` with `{"ok":true}`. Malformed JSON returns `400`, an
+invalid `port` returns `422`, and a body over 4096 bytes returns `413`. The
+service exits after accepting one connection in this example. Pass `0` for
+the port to let the OS choose it; the bound address is printed to stdout.
+See the [loopback contract](effects_design.md#inbound-loopback-service) for
+limits. To run the local network check, use
+`python scripts/http_loopback_suite.py _build/validate-http`.
+
 ## Validation and reports
 
 Use `std/validation.ouro` to collect user-facing errors. Each check passed to

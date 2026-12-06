@@ -41,6 +41,7 @@ jobs:
     outputs:
       core: ${{ steps.changes.outputs.core }}
       docs: ${{ steps.changes.outputs.docs }}
+      docs_text: ${{ steps.changes.outputs.docs_text }}
       kernel: ${{ steps.changes.outputs.kernel }}
       editor: ${{ steps.changes.outputs.editor }}
       site: ${{ steps.changes.outputs.site }}
@@ -207,9 +208,18 @@ jobs:
           key: ${{ steps.inputs.outputs.key }}
           historical-key: ${{ steps.inputs.outputs.historical_key }}
 
+      - name: Restore exact compiler for documentation
+        id: docs-compiler
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id && needs.paths.outputs.core == 'false' && needs.paths.outputs.docs == 'true' && steps.pr-compiler-cache.outputs.verified != 'true' }}
+        env:
+          OURO_CACHE_READ_TOKEN: ${{ github.token }}
+          PR_COMPILER_KEY: ${{ steps.inputs.outputs.key }}
+          PR_HISTORICAL_KEY: ${{ steps.inputs.outputs.historical_key }}
+        run: python3 scripts/ci_pr_compiler_cache.py restore-main >> "$GITHUB_OUTPUT"
+
       - name: Restore historical bootstrap stages
         id: historical-cache
-        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' && steps.pr-compiler-cache.outputs.verified != 'true' }}
+        if: ${{ github.event.repository.visibility == 'public' && steps.compiler-cache.outputs.cache-hit != 'true' && steps.pr-compiler-cache.outputs.verified != 'true' && steps.docs-compiler.outputs.verified != 'true' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bootstrap-historical/${{ steps.inputs.outputs.historical_key }}.zip
@@ -225,6 +235,7 @@ jobs:
         run: python3 scripts/ci_historical_cache.py verify >> "$GITHUB_OUTPUT"
 
       - name: Build and verify host compiler
+        if: ${{ steps.docs-compiler.outputs.verified != 'true' }}
         env:
           COMPILER_CACHE_HIT: ${{ steps.compiler-cache.outputs.cache-hit == 'true' || steps.pr-compiler-cache.outputs.verified == 'true' }}
           OURO_BOOTSTRAP_HISTORY_SHA256: ${{ steps.historical-origin.outputs.verified_sha256 }}
@@ -294,6 +305,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Seal main compiler ${{ steps.inputs.outputs.key }} ${{ steps.inputs.outputs.historical_key }} ${{ steps.bundle.outputs.sha256 }}
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && github.run_attempt == '1' }}
+        run: echo 'Verified compiler archive published'
+
       - name: Seal PR compiler ${{ steps.inputs.outputs.key }} ${{ steps.inputs.outputs.historical_key }} ${{ steps.bundle.outputs.sha256 }}
         if: ${{ steps.pr-compiler-cache.outcome == 'success' && steps.pr-compiler-cache.outputs.verified != 'true' }}
         uses: ./.github/actions/pr-compiler-cache
@@ -342,6 +357,7 @@ jobs:
           CHANGED_PATHS: ${{ needs.paths.outputs.changed_paths }}
           SELECTION_KEY: ${{ needs.paths.outputs.selection_key }}
           FULL: ${{ needs.paths.outputs.full }}
+          DOCS_TEXT: ${{ needs.paths.outputs.docs_text }}
           CI_GROUP: ${{ matrix.group }}
           OURO_CI_PREPARED_TOOLS: ${{ matrix.prepared_tools_mode }}
           OURO_CI_PLAN_DIGEST: ${{ needs.paths.outputs.plan_digest }}
@@ -350,6 +366,9 @@ jobs:
           selection_options=()
           if [ "$FULL" = true ]; then
             selection_options=(--full)
+          fi
+          if [ "$DOCS_TEXT" = true ]; then
+            selection_options+=(--docs-text)
           fi
           if [ "$CI_GROUP" != fast-host ]; then
             selection_options+=(--fail-fast)
@@ -595,6 +614,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -645,6 +665,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -687,6 +708,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -723,6 +745,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -763,6 +786,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -798,6 +822,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -810,7 +835,7 @@ jobs:
       contents: read
       actions: read
     needs: [ paths, host-compiler, prepare-smith, stage-fixpoint ]
-    if: ${{ needs.paths.outputs.prepared_nightly_required == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.paths.outputs.prepared_nightly_required == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -833,6 +858,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -870,6 +896,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -907,6 +934,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -944,6 +972,7 @@ jobs:
           changed-paths: ${{ needs.paths.outputs.changed_paths }}
           selection-key: ${{ needs.paths.outputs.selection_key }}
           full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
           portable: ${{ needs.paths.outputs.portable }}
           plan-digest: ${{ needs.paths.outputs.plan_digest }}
           compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
@@ -1080,6 +1109,7 @@ jobs:
           CHANGED_PATHS: ${{ needs.paths.outputs.changed_paths }}
           SELECTION_KEY: ${{ needs.paths.outputs.selection_key }}
           FULL: ${{ needs.paths.outputs.full }}
+          DOCS_TEXT: ${{ needs.paths.outputs.docs_text }}
           OURO_CI_PLAN_DIGEST: ${{ needs.paths.outputs.plan_digest }}
           OURO_CI_RESULT_JOB: docs
           OURO_CI_COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256 }}
@@ -1087,6 +1117,9 @@ jobs:
           selection_options=()
           if [ "$FULL" = true ]; then
             selection_options=(--full)
+          fi
+          if [ "$DOCS_TEXT" = true ]; then
+            selection_options+=(--docs-text)
           fi
           python3 scripts/ci_gate.py --profile pr --group docs --hosted-plan --changed-paths-json "$CHANGED_PATHS" --selection-key "$SELECTION_KEY" "${selection_options[@]}" --out _build/ci/docs
 

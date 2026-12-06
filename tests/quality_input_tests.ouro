@@ -245,8 +245,8 @@ def qit_finish (rows : List (Pair String Bool)) : IO Unit :=
 
 def qit_run (requested_root : String) : IO Unit :=
     let root : String := quality_normalize_path requested_root in
-    let a : String := quality_child root "a.ouro" in
-    let b : String := quality_child root "b.ouro" in
+    let empty_path : String := quality_child root "a.ouro" in
+    let comment_path : String := quality_child root "b.ouro" in
     let non_source : String := quality_child root "note.txt" in
     let missing : String := quality_child root "missing.ouro" in
     let ignored_dir : String := quality_child root "_build" in
@@ -255,57 +255,57 @@ def qit_run (requested_root : String) : IO Unit :=
     do prim_fs_mkdir root;
        prim_fs_mkdir ignored_dir;
        prim_fs_mkdir empty_dir;
-       prim_fs_write_file a "";
-       prim_fs_write_file b "-- a source with no declarations\n";
+       prim_fs_write_file empty_path "";
+       prim_fs_write_file comment_path "-- a source with no declarations\n";
        prim_fs_write_file non_source "not selected\n";
        prim_fs_write_file explicit "-- explicitly selected generated-path input\n";
        let! completed := quality_walk_go quality_skip_dir qit_keep Z
          (Nil String) (Nil String);
        let! exhausted := quality_walk_go quality_skip_dir qit_keep Z
-         (singleton String a) (singleton String b);
+         (singleton String empty_path) (singleton String comment_path);
        let! exact := quality_walk_go quality_skip_dir qit_keep (S Z)
-         (singleton String a) (Nil String);
+         (singleton String empty_path) (Nil String);
        let! one_short := quality_walk_go quality_skip_dir qit_keep (S Z)
-         ([a, b] : List String) (Nil String);
+         ([empty_path, comment_path] : List String) (Nil String);
        let! selected := quality_inventory quality_skip_dir qit_keep
          (singleton String root);
        let! repeated := quality_inventory quality_skip_dir qit_keep
-         ([b, a, b, a] : List String);
+         ([comment_path, empty_path, comment_path, empty_path] : List String);
        let! aliases := quality_inventory quality_skip_dir qit_keep
-         ([a, quality_child root "./a.ouro", quality_child root "empty/../a.ouro"] : List String);
-       let! canonical_failure := quality_unique_files ([a, missing] : List String);
+         ([empty_path, quality_child root "./a.ouro", quality_child root "empty/../a.ouro"] : List String);
+       let! canonical_failure := quality_unique_files ([empty_path, missing] : List String);
        let! stable_aliases := quality_unique_files
-         ([b, quality_child root "./a.ouro", a, b] : List String);
+         ([comment_path, quality_child root "./a.ouro", empty_path, comment_path] : List String);
        let! explicit_input := quality_inventory quality_skip_dir qit_keep
          (singleton String explicit);
        let! no_roots := quality_inventory quality_skip_dir qit_keep (Nil String);
        let! empty_scope := quality_inventory quality_skip_dir qit_keep
          (singleton String empty_dir);
        let! filtered := quality_inventory quality_skip_dir
-         (fun (_path : String) => False) (singleton String a);
+         (fun (_path : String) => False) (singleton String empty_path);
        let! bad_root := quality_inventory quality_skip_dir qit_keep
          (singleton String missing);
        let! mixed_roots := quality_inventory quality_skip_dir qit_keep
-         ([a, missing] : List String);
+         ([empty_path, missing] : List String);
        let! ignored_suffix := quality_inventory quality_skip_dir qit_keep
          (singleton String non_source);
-       let! empty_source := quality_read_file a;
-       let! text_source := quality_read_file b;
+       let! empty_source := quality_read_file empty_path;
+       let! text_source := quality_read_file comment_path;
        let! missing_source := quality_read_file missing;
        let! directory_source := quality_read_file root;
        qit_finish
          [ qit_row "zero budget with no pending work is complete"
              (qit_files(Nil String, completed))
          , qit_row "zero budget cannot publish an accumulated partial inventory"
-             (qit_error(QualityWalkExhausted a, exhausted))
+             (qit_error(QualityWalkExhausted empty_path, exhausted))
          , qit_row "exactly enough budget is accepted"
-             (qit_files(singleton String a, exact))
+             (qit_files(singleton String empty_path, exact))
          , qit_row "one pending file makes exhaustion an error"
-             (qit_error(QualityWalkExhausted b, one_short))
+             (qit_error(QualityWalkExhausted comment_path, one_short))
          , qit_row "directory selection is sorted and excludes build directories"
-             (qit_files([a, b] : List String, selected))
+             (qit_files([empty_path, comment_path] : List String, selected))
          , qit_row "repeated scopes are analyzed once"
-             (qit_files([a, b] : List String, repeated))
+             (qit_files([empty_path, comment_path] : List String, repeated))
          , qit_row "lexical aliases retain one deterministic source spelling"
              (qit_files(singleton(String, quality_child root "./a.ouro"), aliases))
          , qit_row "canonicalization failure cannot publish partial input"
@@ -337,7 +337,7 @@ def qit_run (requested_root : String) : IO Unit :=
          , qit_row "equal sort keys retain their original order"
              qit_order_stable
          , qit_row "canonical groups retain first spelling and original order"
-             (qit_files([b, quality_child root "./a.ouro"] : List String, stable_aliases))
+             (qit_files([comment_path, quality_child root "./a.ouro"] : List String, stable_aliases))
          , qit_row "raw multiline markers and code are not policy or declarations"
              qit_raw_authority_mask
          , qit_row "definition boundaries preserve finding order, locations and witnesses"

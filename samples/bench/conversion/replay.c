@@ -13,14 +13,15 @@
 
 ouro_v *ouro_trace_lookup(const char *name);
 
-enum { MAX_NODES = 1048576, MAX_QUERIES = 1048576, MAX_PAYLOAD = 1048576 };
+enum { MAX_NODES = 1048576, MAX_QUERIES = 1048576, MAX_PAYLOAD_BYTES = 1048576 };
+#define MAX_INPUT_BYTES UINT64_C(268435456)
 enum replay_mode { VERIFY, REFERENCE, CANDIDATE, HYBRID_RESULT };
 
 static FILE *input;
 static uint64_t bytes_read;
 static uint32_t node_count, query_count;
 static ouro_v **nodes;
-static size_t capacity;
+static size_t node_capacity;
 static uint32_t verdicts[4];
 static ouro_v *reference_fn, *candidate_fn;
 
@@ -31,23 +32,23 @@ static void fail(const char *reason)
 	exit(1);
 }
 
-static void read_exact(void *out, size_t length)
+static void read_exact(void *out, size_t byte_count)
 {
-	if (length > UINT64_C(268435456) - bytes_read)
+	if (byte_count > MAX_INPUT_BYTES - bytes_read)
 		fail("input byte limit exceeded");
-	if (length && fread(out, 1, length, input) != length)
+	if (byte_count && fread(out, 1, byte_count, input) != byte_count)
 		fail(ferror(input) ? "input read failed" : "truncated input");
-	bytes_read += length;
+	bytes_read += byte_count;
 }
 
-static unsigned char byte(void)
+static unsigned char read_byte(void)
 {
 	unsigned char value;
 	read_exact(&value, 1);
 	return value;
 }
 
-static uint32_t word(void)
+static uint32_t read_u32_le(void)
 {
 	unsigned char data[4];
 	read_exact(data, sizeof(data));
@@ -57,7 +58,7 @@ static uint32_t word(void)
 
 static ouro_v *read_ref(void)
 {
-	uint32_t id = word();
+	uint32_t id = read_u32_le();
 	if (!id || id > node_count)
 		fail("invalid node reference");
 	return nodes[id - 1];
@@ -65,58 +66,69 @@ static ouro_v *read_ref(void)
 
 static ouro_v *read_node(void)
 {
-	uint32_t encoded = word(), n = word();
-	int64_t tag = encoded <= INT32_MAX ? (int64_t)encoded : (int64_t)encoded - INT64_C(4294967296);
-	ouro_v *v, **children;
-	unsigned char *bytes;
-	uint32_t *limbs, i;
-	if (n > INT_MAX)
+	uint32_t encoded_tag = read_u32_le();
+	uint32_t size_or_nat = read_u32_le();
+	int64_t tag = encoded_tag <= INT32_MAX ? (int64_t)encoded_tag :
+		(int64_t)encoded_tag - INT64_C(4294967296);
+	ouro_v *node;
+	uint32_t *limbs, limb_count, i;
+
+	if (size_or_nat > INT_MAX)
 		fail("invalid node size");
 	if (tag == OURO_TAG_NAT)
-		return ouro_nat(n);
+		return ouro_nat(size_or_nat);
 	if (tag >= 0 || tag == OURO_TAG_CAT) {
-		if ((tag == OURO_TAG_CAT && n != 2) || n > MAX_PAYLOAD / sizeof(uint32_t))
+		uint32_t field_count = size_or_nat;
+		ouro_v **children;
+
+		if ((tag == OURO_TAG_CAT && field_count != 2) ||
+		    field_count > MAX_PAYLOAD_BYTES / sizeof(uint32_t))
 			fail("invalid constructor field count");
-		children = n ? malloc((size_t)n * sizeof(*children)) : NULL;
-		if (n && !children)
+		children = field_count ? malloc((size_t)field_count * sizeof(*children)) : NULL;
+		if (field_count && !children)
 			fail("constructor allocation failed");
-		for (i = 0; i < n; ++i)
+		for (i = 0; i < field_count; ++i)
 			children[i] = read_ref();
-		v = ouro_ctor((int)tag, (int)n, children);
+		node = ouro_ctor((int)tag, (int)field_count, children);
 		free(children);
-		return v;
+		return node;
 	}
 	if (tag == OURO_TAG_STR || tag == OURO_TAG_BYTES) {
-		if (n > MAX_PAYLOAD)
+		uint32_t byte_count = size_or_nat;
+		unsigned char *bytes;
+
+		if (byte_count > MAX_PAYLOAD_BYTES)
 			fail("byte value too large");
 		if (tag == OURO_TAG_STR) {
-			unsigned char present = byte();
-			if (present == 0 && n == 0)
+			unsigned char present = read_byte();
+			if (present == 0 && byte_count == 0)
 				return ouro_str(NULL);
 			if (present != 1)
 				fail("invalid string presence flag");
 		}
-		bytes = malloc((size_t)n + 1);
+		bytes = malloc((size_t)byte_count + 1);
 		if (!bytes)
 			fail("byte allocation failed");
-		read_exact(bytes, n);
-		v = tag == OURO_TAG_STR ? ouro_str_copy_prefix((const char *)bytes, n) : ouro_packed(bytes, n);
+		read_exact(bytes, byte_count);
+		node = tag == OURO_TAG_STR ? ouro_str_copy_prefix((const char *)bytes, byte_count) :
+			ouro_packed(bytes, byte_count);
 		free(bytes);
-		return v;
+		return node;
 	}
-	if (tag != OURO_TAG_BIG_NAT || !n || n > MAX_PAYLOAD / sizeof(uint32_t))
+	limb_count = size_or_nat;
+	if (tag != OURO_TAG_BIG_NAT || !limb_count || limb_count > MAX_PAYLOAD_BYTES / sizeof(uint32_t))
 		fail("unsupported runtime value");
 	/* Packed Nats wider than 64 bits have no public scalar constructor. */
-	v = ouro_alloc((unsigned long)(sizeof(*v) + n * sizeof(*limbs)));
-	v->tag = OURO_TAG_BIG_NAT;
-	v->n = (int)n;
-	v->u.inl[0] = v->u.inl[1] = NULL;
-	limbs = (uint32_t *)(v + 1);
-	for (i = 0; i < n; ++i)
-		limbs[i] = word();
-	if (!limbs[n - 1] || (n == 1 && limbs[0] <= INT_MAX))
+	node = ouro_alloc((unsigned long)(sizeof(*node) + limb_count * sizeof(*limbs)));
+	node->tag = OURO_TAG_BIG_NAT;
+	node->n = (int)limb_count;
+	node->u.inl[0] = node->u.inl[1] = NULL;
+	limbs = (uint32_t *)(node + 1);
+	for (i = 0; i < limb_count; ++i)
+		limbs[i] = read_u32_le();
+	if (!limbs[limb_count - 1] || (limb_count == 1 && limbs[0] <= INT_MAX))
 		fail("noncanonical large Nat");
-	return v;
+	return node;
 }
 
 static void append_node(void)
@@ -124,9 +136,9 @@ static void append_node(void)
 	ouro_v **grown;
 	if (node_count >= MAX_NODES)
 		fail("node limit exceeded");
-	if (node_count == capacity) {
-		capacity = capacity ? capacity * 2 : 256;
-		grown = realloc(nodes, capacity * sizeof(*nodes));
+	if (node_count == node_capacity) {
+		node_capacity = node_capacity ? node_capacity * 2 : 256;
+		grown = realloc(nodes, node_capacity * sizeof(*nodes));
 		if (!grown)
 			fail("node table allocation failed");
 		nodes = grown;
@@ -252,7 +264,7 @@ int main(int argc, char **argv)
 	candidate_fn = ouro_trace_lookup("trace_candidate");
 	if (!reference_fn || !candidate_fn)
 		fail("missing conversion export");
-	while ((kind = byte()) != 'E') {
+	while ((kind = read_byte()) != 'E') {
 		if (kind == 'N')
 			append_node();
 		else if (kind == 'Q')
@@ -260,8 +272,8 @@ int main(int argc, char **argv)
 		else
 			fail("unknown replay record");
 	}
-	final_nodes = word();
-	final_queries = word();
+	final_nodes = read_u32_le();
+	final_queries = read_u32_le();
 	if (final_nodes != node_count || final_queries != query_count)
 		fail("trailer count mismatch");
 	if (fgetc(input) != EOF || ferror(input))

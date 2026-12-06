@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       source_sha:
-        description: Immutable caller commit to validate
+        description: Full SHA of the commit checked out by the calling workflow
         required: true
         type: string
     outputs:
@@ -17,7 +17,7 @@ on:
         description: SHA-256 of the completed coverage manifest
         value: ${{ jobs.full-validation.outputs.manifest_sha256 }}
       complete:
-        description: Every required job, gate and fixture passed
+        description: Set to true after Full verifies all required jobs, gates, fixtures and Docker evidence
         value: ${{ jobs.full-validation.outputs.complete }}
   workflow_dispatch:
     inputs:
@@ -41,7 +41,7 @@ on:
         default: both
         options: [both, linux, windows]
       disable_cache:
-        description: Build one cold compiler per OS and start suites without restored caches
+        description: Skip Actions caches. For shared bootstrap, build one cold compiler per selected OS.
         type: boolean
         default: false
       independent_bootstrap:
@@ -72,6 +72,38 @@ env:
   OURO_STAGE_MAX: "3"
 
 jobs:
+  scheduled-macos:
+    name: Scheduled macOS (${{ matrix.os }})
+    if: ${{ github.event_name == 'schedule' && !inputs.source_sha }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    cache-mode: none
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-26-intel]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build verified compiler
+        run: python3 scripts/ouro_build.py build --verbosity normal
+
+      - name: Run portable kernel hardening
+        run: python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler
+
+      - name: Upload macOS reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: scheduled-portable-${{ matrix.os }}
+          path: |
+            _build/portable_compiler/
+            _build/bootstrap/*/report.json
+
   groups:
     name: Select Full or diagnostics
     runs-on: ubuntu-latest

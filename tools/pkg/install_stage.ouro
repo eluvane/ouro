@@ -10,7 +10,7 @@ private def pkg_stage_result (result : Publication.PkgPublication) : IO Publicat
 private def pkg_stage_failed (error : FsError) : IO Publication.PkgPublication :=
     pkg_stage_result (Publication.PkgPublishFailed (fs_error_message error));
 
-private def pkg_stage_is_absent (kind : FsPathKind) : Bool :=
+private def pkg_stage_kind_unavailable (kind : FsPathKind) : Bool :=
     match kind with
     | FsPathUnavailable => True
     | FsRegularFile => False
@@ -37,7 +37,7 @@ private def pkg_stage_is_file (kind : FsPathKind) : Bool :=
 private def pkg_stage_new_dir (path : String) : IO (Either FsError Unit) :=
     match! fs_kind_checked path with
     | Left error => fs_err Unit error
-    | Right prior => if pkg_stage_is_absent prior then
+    | Right prior => if pkg_stage_kind_unavailable prior then
         match! fs_mkdir_p_checked path with
         | Left error => fs_err Unit error
         | Right _ => match! fs_kind_checked path with
@@ -97,7 +97,7 @@ private def pkg_stage_run (action : String -> IO Publication.PkgPublication) (st
         | Publication.PkgPublished => pkg_stage_after_cleanup Publication.PkgPublished (pkg_stage_remove_dir stage)
         | Publication.PkgPublishFailed message =>
             pkg_stage_after_cleanup (Publication.PkgPublishFailed message) (pkg_stage_remove_dir stage)
-        -- The publication may no longer own the original stage path.
+        -- Keep the stage for recovery. Publication may have moved it to .ouro-pkg-update.
         | Publication.PkgPublishRecovery message => pkg_stage_result (Publication.PkgPublishRecovery message)
         end
     end;
@@ -126,7 +126,7 @@ def pkg_stage_write_lock (stage : String) (expected : String) : IO (Either FsErr
     let path : String := fs_child stage Model.pkg_lock_name in
     match! fs_kind_checked path with
     | Left error => fs_err Unit error
-    | Right kind => if pkg_stage_is_absent kind then
+    | Right kind => if pkg_stage_kind_unavailable kind then
         match! fs_write_checked path expected with
         | Left error => fs_err Unit error
         | Right _ => match! fs_read_checked path with

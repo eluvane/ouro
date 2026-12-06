@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Byte-exact native-session observer; never an analyzer or clean-partial fallback."""
+"""Check native worker session framing and compare snapshots byte for byte."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ PROOF_BUDGET = 500_000
 
 
 class SessionFailure(ValueError):
-    """Confirmed frames are retained for inspection, not published as success."""
+    """Invalid session capture with frames parsed before the failure."""
     def __init__(self, message: str, completed: list[bytes]):
         super().__init__(message)
         self.completed = tuple(completed)
@@ -30,32 +30,32 @@ class Reader:
         end = self.data.find(b"\n", self.offset)
         if end < 0:
             raise ValueError("truncated line")
-        result = self.data[self.offset:end]
+        line = self.data[self.offset:end]
         self.offset = end + 1
-        return result
+        return line
 
     def expect(self, expected: bytes) -> None:
         if self.line() != expected:
             raise ValueError(f"expected {expected!r}")
 
     def number(self, maximum: int) -> int:
-        value = self.line()
-        if (not value or not value.isdigit() or len(value) > len(str(maximum))
-                or (value != b"0" and value.startswith(b"0"))):
+        digits = self.line()
+        if (not digits or not digits.isdigit() or len(digits) > len(str(maximum))
+                or (digits != b"0" and digits.startswith(b"0"))):
             raise ValueError("noncanonical or oversized count")
-        result = int(value)
-        if result > maximum:
+        count = int(digits)
+        if count > maximum:
             raise ValueError("count exceeds bound")
-        return result
+        return count
 
     def blob(self) -> bytes:
-        size = self.number(len(self.data) - self.offset)
-        end = self.offset + size
+        byte_count = self.number(len(self.data) - self.offset)
+        end = self.offset + byte_count
         if end >= len(self.data) or self.data[end:end + 1] != b"\n":
             raise ValueError("truncated byte frame or missing delimiter")
-        result = self.data[self.offset:end]
+        payload = self.data[self.offset:end]
         self.offset = end + 1
-        return result
+        return payload
 
     def snapshot(self) -> tuple[bytes, bool]:
         start = self.offset
@@ -121,30 +121,30 @@ def session_prefix(data: bytes, paths: list[str], returncode: int,
         reader.expect(MAGIC)
         if reader.number(len(paths)) != len(paths):
             raise ValueError("request count mismatch")
-        passed = True
+        all_snapshots_ok = True
         while True:
             marker = reader.line()
             if marker == b"done":
                 break
             if marker != b"root" or len(completed) >= len(paths):
                 raise ValueError("unknown or extra frame")
-            expected = len(completed)
-            if reader.number(len(paths) - 1) != expected:
+            expected_request_id = len(completed)
+            if reader.number(len(paths) - 1) != expected_request_id:
                 raise ValueError("duplicate, missing or reordered request ID")
-            if reader.blob() != paths[expected].encode("utf-8"):
+            if reader.blob() != paths[expected_request_id].encode("utf-8"):
                 raise ValueError("root identity mismatch")
-            frame, ok = reader.snapshot()
+            frame, snapshot_ok = reader.snapshot()
             completed.append(frame)
-            passed = passed and ok
+            all_snapshots_ok = all_snapshots_ok and snapshot_ok
         if reader.number(len(paths)) != len(completed) or not completed:
             raise ValueError("completion count mismatch or no progress")
-        status = reader.line()
+        footer_status = reader.line()
         reader.finish()
         recycled = len(completed) < len(paths)
-        expected_status = b"error" if not passed else (b"recycle" if recycled else b"ok")
-        if status != expected_status:
+        expected_status = b"error" if not all_snapshots_ok else (b"recycle" if recycled else b"ok")
+        if footer_status != expected_status:
             raise ValueError("inconsistent final status")
-        if stderr or returncode != (0 if passed else 1):
+        if stderr or returncode != (0 if all_snapshots_ok else 1):
             raise ValueError("worker crash, unexpected stderr or inconsistent exit status")
         return SessionPrefix(tuple(completed), recycled)
     except ValueError as error:

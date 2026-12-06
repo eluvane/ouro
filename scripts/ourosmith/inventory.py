@@ -49,6 +49,7 @@ EXTERNAL = {
     "CheckUnsupported": "compiler_module_tests", "CheckCancelled": "compiler_module_tests",
     "CheckInternalFailure": "compiler_module_tests", "CheckPrimitiveFailure": "compiler_primitive_binding_tests",
     "PrimitiveFileReadStatus": "compiler_file_read_status_binding_tests",
+    "PrimitiveLoopbackServe": "compiler_http_binding_tests",
     "PrimitiveProcessBounded": "compiler_process_bounded_registry_tests",
     "PrimitiveProcessBoundedAt": "compiler_process_bounded_registry_tests",
 }

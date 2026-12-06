@@ -252,59 +252,59 @@ def run_measured(
     sample_interval_s: float,
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    before = 0
+    children_maxrss_before = 0
     if resource_mod is not None:
-        before = resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss
+        children_maxrss_before = resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss
     proc_available = Path("/proc").is_dir() or os.name == "nt"
-    peak_tree_kb = 0
+    tree_peak_kib = 0
     popen_kwargs: dict[str, Any] = {}
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         popen_kwargs["start_new_session"] = True
-    p = subprocess.Popen(list(command), cwd=str(cwd), **popen_kwargs)
+    process = subprocess.Popen(list(command), cwd=str(cwd), **popen_kwargs)
     terminated_for_budget = False
     try:
-        while p.poll() is None:
+        while process.poll() is None:
             if proc_available:
-                current_tree_kb = tree_rss_kb(p.pid)
-                peak_tree_kb = max(peak_tree_kb, current_tree_kb)
-                if budget_kb is not None and current_tree_kb > budget_kb:
+                tree_rss_kib = tree_rss_kb(process.pid)
+                tree_peak_kib = max(tree_peak_kib, tree_rss_kib)
+                if budget_kb is not None and tree_rss_kib > budget_kb:
                     terminated_for_budget = True
-                    terminate_process_tree(p)
+                    terminate_process_tree(process)
                     break
             time.sleep(sample_interval_s)
         if proc_available:
-            peak_tree_kb = max(peak_tree_kb, tree_rss_kb(p.pid))
+            tree_peak_kib = max(tree_peak_kib, tree_rss_kb(process.pid))
     finally:
-        rc = int(p.wait())
-    child_peak_kb = 0
+        returncode = int(process.wait())
+    children_peak_delta_kib = 0
     if resource_mod is not None:
-        after = resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss
-        child_peak_kb = max(0, rusage_kb(after) - rusage_kb(before))
+        children_maxrss_after = resource_mod.getrusage(resource_mod.RUSAGE_CHILDREN).ru_maxrss
+        children_peak_delta_kib = max(0, rusage_kb(children_maxrss_after) - rusage_kb(children_maxrss_before))
     # ru_maxrss is a high-water mark, so subtraction may be zero after a larger
     # earlier child.  In a one-command watch process it is still a useful
     # fallback, while /proc or Win32 sampling gives process-tree attribution.
-    peak_kb = peak_tree_kb if proc_available and peak_tree_kb > 0 else child_peak_kb
-    elapsed = time.perf_counter() - started
+    peak_rss_kib = tree_peak_kib if proc_available and tree_peak_kib > 0 else children_peak_delta_kib
+    elapsed_s = time.perf_counter() - started
     budget_status = "unbudgeted"
     if budget_kb is not None:
-        budget_status = "pass" if peak_kb <= budget_kb and rc == 0 else "fail"
+        budget_status = "pass" if peak_rss_kib <= budget_kb and returncode == 0 else "fail"
     return {
         "kind": REPORT_KIND,
         "label": label,
         "command": list(command),
         "cwd": str(cwd),
-        "returncode": rc,
-        "elapsed_s": round(elapsed, 6),
-        "peak_rss_kb": int(peak_kb),
-        "peak_rss_mib": round(peak_kb / 1024.0, 3),
+        "returncode": returncode,
+        "elapsed_s": round(elapsed_s, 6),
+        "peak_rss_kb": int(peak_rss_kib),
+        "peak_rss_mib": round(peak_rss_kib / 1024.0, 3),
         "budget_kb": budget_kb,
         "budget_mib": None if budget_kb is None else round(budget_kb / 1024.0, 3),
         "budget_status": budget_status,
         "measurement": {
-            "proc_tree_peak_kb": int(peak_tree_kb),
-            "rusage_children_delta_kb": int(child_peak_kb),
+            "proc_tree_peak_kb": int(tree_peak_kib),
+            "rusage_children_delta_kb": int(children_peak_delta_kib),
             "sample_interval_s": sample_interval_s,
             "proc_tree_available": proc_available,
             "terminated_for_budget": terminated_for_budget,

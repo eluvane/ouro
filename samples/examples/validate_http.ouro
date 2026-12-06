@@ -1,0 +1,52 @@
+import "validate_http_handler.ouro", "../../std/http_server.ouro", "../../std/parse.ouro";
+
+private def validate_http_bound (port : Nat) : IO Unit :=
+    do prim_stdout_write (str_cat3 "http://127.0.0.1:" (str_of_nat port) "\n");
+       prim_stdout_flush;
+
+private def validate_http_usage : IO Unit :=
+    do prim_stderr_write "usage: validate-http PORT CONNECTIONS\n";
+       prim_exit 2;
+
+private def validate_http_start (port : Nat) (connections : Nat) : IO Unit :=
+    do let! result := http_serve_loopback port connections validate_http_bound validate_http_handle;
+       match result with
+       | Right _ => io_pure Unit MkUnit
+       | Left error =>
+           match error with
+           | HttpInvalidConfig => validate_http_usage
+           | HttpAcceptTimeout => io_bind Unit Unit (prim_stderr_write "validate-http: accept timed out\n")
+               (fun (_ : Unit) => prim_exit 1)
+           | HttpTransportError => io_bind Unit Unit (prim_stderr_write "validate-http: transport failed\n")
+               (fun (_ : Unit) => prim_exit 1)
+           end
+       end;
+
+private def validate_http_args (args : List String) : IO Unit :=
+    match args with
+    | Nil => validate_http_usage
+    | Cons port remaining =>
+        match remaining with
+        | Nil => validate_http_usage
+        | Cons connections extra =>
+            match extra with
+            | Cons _ _ => validate_http_usage
+            | Nil =>
+                match parse_nat port with
+                | Nothing => validate_http_usage
+                | Just number => match parse_nat connections with
+                  | Nothing => validate_http_usage
+                  | Just count => validate_http_start number count
+                  end
+                end
+            end
+        end
+    end;
+
+-- @entry main
+def main : IO Unit :=
+    do let! args := prim_argv;
+       match args with
+       | Nil => validate_http_usage
+       | Cons _ values => validate_http_args values
+       end;

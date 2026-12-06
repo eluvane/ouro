@@ -106,7 +106,7 @@ def rpc_params (msg : Json) : Json := json_field msg "params";
 
 def rpc_id (msg : Json) : Json := json_field msg "id";
 
-private def rpc_has_value (field : Maybe Json) : Bool :=
+private def rpc_member_present (field : Maybe Json) : Bool :=
     match field with
     | Nothing => False
     | Just _ => True
@@ -114,7 +114,7 @@ private def rpc_has_value (field : Maybe Json) : Bool :=
 
 -- Test for an absent ID after validating the request envelope.
 def rpc_is_notification (msg : Json) : Bool :=
-    notb (rpc_has_value (json_obj_get msg "id"));
+    notb (rpc_member_present (json_obj_get msg "id"));
 
 def rpc_obj (fields : List (Pair String Json)) : Json := JsonAccess.jsonx_object fields;
 
@@ -316,11 +316,11 @@ private def rpc_decode_message (value : Json) : Either RpcDecodeError RpcMessage
               let error : Maybe Json := json_lookup value "error" in
               match json_lookup value "method" with
               | Just _ =>
-                if orb (rpc_has_value result) (rpc_has_value error) then
+                if orb (rpc_member_present result) (rpc_member_present error) then
                   Left RpcDecodeError RpcMessage RpcConflictingMembers
                 else rpc_decode_request value
               | Nothing =>
-                if rpc_has_value (json_lookup value "params") then
+                if rpc_member_present (json_lookup value "params") then
                   Left RpcDecodeError RpcMessage RpcConflictingMembers
                 else rpc_decode_response value result error
               end
@@ -388,13 +388,13 @@ inductive RpcCorrelationError : Type :=
   | RpcUnknownResponseId : RpcCorrelationError
   | RpcRepeatedResponseId : RpcCorrelationError;
 
-private def rpc_correlate_id (pending : List String) (remaining : List String) (id : RpcId)
+private def rpc_correlate_id (initial_pending : List String) (remaining : List String) (id : RpcId)
     : Either RpcCorrelationError (List String) :=
     if let RpcStringId key := id then
       if mem String prim_string_eq key remaining then
         Right RpcCorrelationError (List String) (Collections.list_remove String prim_string_eq key remaining)
       else
-        if mem String prim_string_eq key pending then Left RpcCorrelationError (List String) RpcRepeatedResponseId
+        if mem String prim_string_eq key initial_pending then Left RpcCorrelationError (List String) RpcRepeatedResponseId
         else Left RpcCorrelationError (List String) RpcUnknownResponseId
     else Left RpcCorrelationError (List String) RpcUnsupportedResponseId;
 

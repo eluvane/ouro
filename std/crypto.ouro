@@ -72,10 +72,10 @@ inductive Sha256Error : Type :=
   | Sha256BitLengthExceeded : Nat -> Sha256Error;
 
 private def be64_split (bitlen : Nat) : Pair Nat (List Nat) :=
-    (fix split (width : Nat) (remaining : Nat) (bytes : List Nat) : Pair Nat (List Nat) :=
-      match width with
-      | Z => MkPair Nat (List Nat) remaining bytes
-      | S rest => match divmod_nat remaining n256 with
+    (fix split (bytes_left : Nat) (high_bits : Nat) (bytes : List Nat) : Pair Nat (List Nat) :=
+      match bytes_left with
+      | Z => MkPair Nat (List Nat) high_bits bytes
+      | S rest => match divmod_nat high_bits n256 with
         | MkPair quotient byte => split rest quotient (Cons Nat byte bytes)
         end
       end) 8 bitlen (Nil Nat);
@@ -86,8 +86,8 @@ def be64_len (bitlen : Nat) : List Nat :=
 
 -- Reject lengths that cannot fit in the SHA-256 padding field.
 def be64_len_checked (bitlen : Nat) : Either Sha256Error (List Nat) :=
-    let (MkPair remaining bytes) := be64_split bitlen in
-    match remaining with
+    let (MkPair high_bits bytes) := be64_split bitlen in
+    match high_bits with
     | Z => Right Sha256Error (List Nat) bytes
     | S _ => Left Sha256Error (List Nat) (Sha256BitLengthExceeded bitlen)
     end;
@@ -173,7 +173,7 @@ def sha_to_bytes (st : ShaSt) : List Nat :=
 def w_at (ws : List Nat) (i : Nat) : Nat := nth Nat Z i ws;
 
 def w_extend (w0 : List Nat) : List Nat :=
-    -- Backward offsets before the start of a short schedule select its first word.
+    -- Missing offsets use the first word of the initial schedule, or zero when it is empty.
     let first : Nat := head Nat Z w0 in
     (fix go (fuel : Nat) (recent : List Nat) : List Nat :=
       match fuel with
@@ -196,18 +196,18 @@ def sha_round (k : Nat) (w : Nat) (st : ShaSt) : ShaSt :=
     end;
 
 private def sha_compress_words (st : ShaSt) (block_words : List Nat) : ShaSt :=
-    let w : List Nat := w_extend block_words in
-    let mid : ShaSt :=
-      (fix go (fuel : Nat) (keys : List Nat) (words : List Nat) (cur : ShaSt) : ShaSt :=
-        match fuel with
-        | Z => cur
-        | S fuel2 =>
-          go fuel2 (tail Nat keys) (tail Nat words)
-            (sha_round(head Nat Z keys, head Nat Z words, cur))
-        end) n64 sha256_k w st in
+    let schedule : List Nat := w_extend block_words in
+    let round_state : ShaSt :=
+      (fix compress (rounds_left : Nat) (constants : List Nat) (words : List Nat) (state : ShaSt) : ShaSt :=
+        match rounds_left with
+        | Z => state
+        | S rest =>
+          compress rest (tail Nat constants) (tail Nat words)
+            (sha_round(head Nat Z constants, head Nat Z words, state))
+        end) n64 sha256_k schedule st in
     match st with
     | MkSha a0 b0 c0 d0 e0 f0 g0 h0 =>
-      match mid with
+      match round_state with
       | MkSha a b c d e f g h =>
         MkSha (add32 a0 a) (add32 b0 b) (add32 c0 c) (add32 d0 d)
           (add32 e0 e) (add32 f0 f) (add32 g0 g) (add32 h0 h)
@@ -390,13 +390,13 @@ def sha256_stream_final (state : Sha256Stream) : Either Sha256StreamError String
     | Sha256StreamOf _ hash tail =>
       let? (Left, Right) : Either Sha256StreamError String do
         let count : Nat := (sha256_stream_checked_count state)?;
-        let with1 : List Nat := append Nat (str_codes tail) [b80];
-        let rem : Nat := length Nat with1;
+        let marked_tail : List Nat := append Nat (str_codes tail) [b80];
+        let marked_bytes : Nat := length Nat marked_tail;
         let zeros : Nat :=
-          if leb_nat rem n56 then sub n56 rem else add (sub n64 rem) n56;
+          if leb_nat marked_bytes n56 then sub n56 marked_bytes else add (sub n64 marked_bytes) n56;
         -- Padding includes the length of blocks already compressed.
         let padded : List Nat :=
-          append Nat (append Nat with1 (replicate Nat Z zeros)) (be64_len (mul 8 count));
+          append Nat (append Nat marked_tail (replicate Nat Z zeros)) (be64_len (mul 8 count));
         str_of_codes (hex_encode (sha_to_bytes (sha_blocks 2 padded hash)))
       end
     end;

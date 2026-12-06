@@ -1,6 +1,5 @@
--- Cost smells of the extracted runtime: allocations a definition repeats on
--- every iteration or evaluation although the value never changes. The rules
--- read shapes only; they never estimate how often a path runs.
+-- Inspect runtime AST shapes and path facts for avoidable allocations,
+-- repeated computation and full list walks.
 
 -- @entry analyze_perf
 
@@ -48,8 +47,8 @@ def perf_ctors (i : PerfIds) : List Nat :=
 -- literal rebuilt inside a fix body (fix, value); append on a parameter fed
 -- back into the recursion (fix, head, parameter); length compared with a
 -- constant (Z) or scrutinised (S Z); the same conversion of the same
--- binding on one path (head, value, count); strict boolean operator
--- whose operand nests control flow or a recursive call (operator).
+-- binding on one path (head, value, count); strict boolean operator with
+-- a recursive call only in the first operand (operator).
 inductive PerfIssue : Type :=
   | ILiteralInLoop : Nat -> Nat -> PerfIssue
   | IAccumulatorAppend : Nat -> Nat -> Nat -> PerfIssue
@@ -275,11 +274,8 @@ def perf_length_scrut (ids : PerfIds) (bound : List Nat) (scrut : Ast)
 def perf_calls_any (recs : List Nat) (a : Ast) : Bool :=
     any Nat (fun (r : Nat) => ast_calls r a) recs;
 
--- andb and orb evaluate both operands. House style puts a cheap test first
--- and the recursive call second (`andb (is_zero x) (go rest)`). A recursive
--- call in the first operand with a non-recursive second is the smell: the
--- cheap test never gets to skip the walk. Nested match and two recursive
--- operands (tree equality) are ordinary.
+-- `andb` and `orb` evaluate both operands. A conditional can skip the
+-- recursive call when the other operand determines the result.
 def perf_strict_operand (ids : PerfIds) (recs : List Nat) (a : Ast) : List PerfIssue :=
     if perf_head_in(perf_bool_ops ids, a) then
       match ast_args a with
@@ -684,9 +680,7 @@ def perf_conversion_issues (ids : PerfIds) (ctor_like : List Nat) (params : List
     (core : Ast) : List PerfIssue :=
     perf_conversion_issues_with_locals True ids ctor_like params core;
 
--- Leading parameter lambdas and the root fix telescope.
--- Bytes and ASCII codes are rebuilt as small Peano chains; naming each one
--- is not a win. Literals above 255 inside a fix are.
+-- Keep byte-sized literals out of the loop warning even at a lower threshold.
 def perf_byte_max : Nat := 255;
 
 def perf_literal_issue (thresh : Nat) (recs : List Nat) (n : Nat) : List PerfIssue :=
@@ -784,8 +778,8 @@ def perf_root (a : Ast) : Ast :=
     | S _ => perf_root_fix a
     end;
 
--- thresh: smallest literal reported inside a fix body. A definition whose
--- whole body is a literal names that literal and is the fix for the smell.
+-- A loop literal must reach `thresh` and exceed `perf_byte_max`.
+-- Naming a literal in its own definition exempts it from the warning.
 def analyze_perf_for_audit (audit : Bool) (ids : PerfIds) (ctor_like : List Nat)
     (thresh : Nat) (cons_head : Nat) (definitions : Maybe SourceNameIndex) (a : Ast)
     : List PerfIssue :=

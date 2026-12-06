@@ -72,11 +72,11 @@ class DocumentationNavigation {
       return;
     }
     const link = event?.currentTarget?.closest('a[href]');
-    const hash = link?.getAttribute('href');
+    const href = link?.getAttribute('href');
     let target = null;
-    if (hash?.startsWith('#') && hash.length > 1) {
-      const id = this.doc.defaultView.CSS.escape(hash.slice(1));
-      target = this.doc.querySelector(`#${id}`);
+    if (href?.startsWith('#') && href.length > 1) {
+      const escaped_id = this.doc.defaultView.CSS.escape(href.slice(1));
+      target = this.doc.querySelector(`#${escaped_id}`);
     }
     if (target) {
       // Preserve native fragment scrolling, including reduced-motion behavior.

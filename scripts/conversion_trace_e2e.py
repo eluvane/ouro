@@ -75,33 +75,33 @@ def engine_stats(path: Path, mode: str, *, clocked: bool) -> dict:
         row = json.loads(data.decode("ascii"), parse_int=trace.parse_int, object_pairs_hook=unique_fields)
         trace.require(isinstance(row, dict) and row.keys() == STATS_FIELDS and row["kind"] == STATS_KIND
                       and row["mode"] == mode, "invalid statistics kind, fields or mode")
-        queries, calls = row["queries"], row["reference_calls"]
-        candidate, outcomes = row["candidate"], row["outcomes"]
-        trace.require(uint64(queries) and uint64(calls) and counter_list(candidate, len(CANDIDATE))
-                      and counter_list(outcomes, len(OUTCOMES)), "invalid statistics counters")
-        trace.require(sum(outcomes) == queries, "outcome counters do not sum to queries")
-        trace.require(sum(candidate) == (0 if mode == "reference" else queries),
+        queries, reference_calls = row["queries"], row["reference_calls"]
+        candidate_counts, outcome_counts = row["candidate"], row["outcomes"]
+        trace.require(uint64(queries) and uint64(reference_calls) and counter_list(candidate_counts, len(CANDIDATE))
+                      and counter_list(outcome_counts, len(OUTCOMES)), "invalid statistics counters")
+        trace.require(sum(outcome_counts) == queries, "outcome counters do not sum to queries")
+        trace.require(sum(candidate_counts) == (0 if mode == "reference" else queries),
                       "candidate counters do not match engine mode and queries")
-        fallback = candidate[2] + candidate[3]
-        trace.require(calls == (fallback if mode == "hybrid" else queries),
+        fallbacks = candidate_counts[2] + candidate_counts[3]
+        trace.require(reference_calls == (fallbacks if mode == "hybrid" else queries),
                       "reference calls do not match engine mode and fallbacks")
-        trace.require(candidate[0] <= outcomes[0] and candidate[1] <= outcomes[1],
+        trace.require(candidate_counts[0] <= outcome_counts[0] and candidate_counts[1] <= outcome_counts[1],
                       "candidate decisions exceed matching outcomes")
         digest = row["digest"]
         trace.require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{16}", digest) is not None
                       and (queries > 0 or digest == FNV_OFFSET), "invalid outcome digest")
-        timing = row["timing_ns"]
+        timing_ns = row["timing_ns"]
         if clocked:
-            trace.require(counter_list(timing, 2) and (mode != "reference" or timing[1] == 0)
-                          and (queries > 0 or timing == [0, 0]), "invalid diagnostic timing counters")
+            trace.require(counter_list(timing_ns, 2) and (mode != "reference" or timing_ns[1] == 0)
+                          and (queries > 0 or timing_ns == [0, 0]), "invalid diagnostic timing counters")
         else:
-            trace.require(timing is None, "unexpected per-call timing in an unclocked run")
+            trace.require(timing_ns is None, "unexpected per-call timing in an unclocked run")
     except FileNotFoundError as error:
         raise ValueError(f"{path.name}: missing engine statistics, so query coverage is unavailable") from error
     except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{path.name}: {error}") from error
-    return {**row, "candidate": dict(zip(CANDIDATE, candidate, strict=True)),
-            "outcomes": dict(zip(OUTCOMES, outcomes, strict=True))}
+    return {**row, "candidate": dict(zip(CANDIDATE, candidate_counts, strict=True)),
+            "outcomes": dict(zip(OUTCOMES, outcome_counts, strict=True))}
 
 
 def measurement_host() -> dict:

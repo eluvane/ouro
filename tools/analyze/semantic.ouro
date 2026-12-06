@@ -9,10 +9,10 @@ import "../../std/data.ouro",
   "../../std/natx.ouro",
   "ast.ouro";
 
--- literal or successor chain above the threshold (value); scrutinee that
--- nests a match, let, lambda, fix, handle or do (Z); lambda nesting depth;
--- one-arm match whose body is a Bool constructor (Z); definition with two or
--- more parameters that its body never mentions (parameter count).
+-- Large literal or long successor chain (value or length), control flow at
+-- the root of a scrutinee (Z), lambda nesting (depth), a one-arm match with a
+-- Bool constructor body (Z), or two or more retained parameters whose ids
+-- never appear in the body (parameter count).
 inductive SemIssue : Type :=
   | IMagicNat : Nat -> SemIssue
   | IComplexScrut : Nat -> SemIssue
@@ -46,9 +46,7 @@ def sem_nests_control (a : Ast) : Bool :=
         (orb (ast_is tag_fix a)
           (orb(ast_is tag_handle a, ast_is tag_do a))));
 
--- Application spines and ascriptions are ordinary scrutinees. Only the
--- peeled head counts: `match (f (match ...))` is an application, not a
--- nested match.
+-- Strip type ascriptions and inspect only the scrutinee's outer expression.
 def sem_complex_scrut (s : Ast) : Bool := sem_nests_control (ast_peel_ascribe s);
 
 def sem_bool_body (bool_ids : List Nat) (body : Ast) : Bool :=
@@ -57,8 +55,7 @@ def sem_bool_body (bool_ids : List Nat) (body : Ast) : Bool :=
     | Nothing => False
     end;
 
--- Exactly one arm, and it returns a Bool constructor: the other constructor
--- has no arm, so the predicate is partial.
+-- A one-arm match returning a Bool constructor is a possible partial predicate.
 def sem_partial_eq (bool_ids : List Nat) (branches : Ast) : Bool :=
     if let ABranch _ _ body rest := branches then
       andb(ast_is tag_no_branch rest, sem_bool_body bool_ids body)
@@ -70,13 +67,11 @@ def sem_match_issues (bool_ids : List Nat) (scrut : Ast) (branches : Ast)
       (if sem_complex_scrut scrut then sem_icons(IComplexScrut Z, sem_inil) else sem_inil)
       (if sem_partial_eq bool_ids branches then sem_icons(IPartialEq Z, sem_inil) else sem_inil);
 
--- Unnamed Nat literals at or below this are bytes or ASCII codes. Fuels
--- and other named quantities live in a definition.
+-- Allow unnamed literals in the byte range.
 def sem_lit_limit : Nat := 255;
 
--- Magic literals and long successor chains report once per spine and do not
--- descend into the reported chain. `thresh` is the successor-chain limit;
--- decimal literals use `sem_lit_limit`.
+-- A reported successor chain covers its inner applications too, so skip
+-- those applications to avoid duplicate findings.
 def sem_walk (thresh : Nat) (succ : Nat) (bool_ids : List Nat)
     : Ast -> List SemIssue :=
   fun (root : Ast) =>
@@ -144,7 +139,6 @@ def sem_lam_depth : Ast -> Nat :=
           else maximum_nat Z (map Ast Nat descend (ast_children a))
       end) (ast_size root) root;
 
--- Leading lambda parameters, then a fix telescope; the body is what remains.
 def sem_two_or_more (xs : List Nat) : Bool :=
     match xs with
     | Nil => False
@@ -155,8 +149,7 @@ def sem_two_or_more (xs : List Nat) : Bool :=
         end
     end;
 
--- Two or more parameters and a body that mentions none of them.
--- Discard ids (`_` / leading underscore) are intentional and do not count.
+-- Exclude anonymous parameters and names marked as discards.
 def sem_kept_params (discards : List Nat) (params : List Nat) : List Nat :=
     filter Nat (fun (id : Nat) =>
       match id with
@@ -164,6 +157,8 @@ def sem_kept_params (discards : List Nat) (params : List Nat) : List Nat :=
       | S _ => notb (mem Nat eq_nat id discards)
       end) params;
 
+-- Report a definition with at least two retained parameters when the body
+-- contains no variable with any of those ids.
 def sem_odd_identity (discards : List Nat) (a : Ast) : List SemIssue :=
     let params : List Nat := sem_kept_params(discards, ast_params a) in
     if sem_two_or_more params then
@@ -188,8 +183,8 @@ def sem_lam_issues (max_lam : Nat) (a : Ast) : List SemIssue :=
     let depth : Nat := sem_lam_depth (ast_core_body a) in
     if ltb_nat max_lam depth then sem_icons(ILambdaNest depth, sem_inil) else sem_inil;
 
--- thresh: largest literal or successor chain that is not magic; succ: id of
--- the successor constructor (Z when absent); bool_ids: True/False ids.
+-- `thresh` limits successor-chain length. Literal values use `sem_lit_limit`.
+-- `succ` is the successor constructor id, with Z for an absent constructor.
 def analyze_semantic (thresh : Nat) (max_lam : Nat) (succ : Nat)
     (bool_ids : List Nat) (discards : List Nat) (a : Ast) : List SemIssue :=
     let smells : List SemIssue :=

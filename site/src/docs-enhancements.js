@@ -1,4 +1,4 @@
-// Display tokens follow the repository's Ouro syntax and editor grammar.
+// Update these display tokens when docs/syntax.md adds syntax used in examples.
 const OURO_TOKENS_RE = /(?<comment>--[^\r\n]*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:def|axiom|inductive|record|effect|import|where|match|with|end|do|handle|perform|let|in|fix|fun|as|open|intrinsic|extern|representation)\b!?)|(?<type>\b[A-Z][\w']*\b)|(?<number>\b\d+\b)|(?<operator>:=|->|=>|<-|\|>|[|:;,])/gu;
 const TERMINAL_TOKENS_RE = /(?<string>"(?:\\.|[^"\\])*"|'[^']*')|(?<comment>^\s*#[^\r\n]*)|(?<keyword>^(?:git|cd|sh)\b)|(?<option>--[\w-]+)/gmu;
 const REGEXP_SPECIAL_RE = /[.*+?^${}()|[\]\\]/gu;
@@ -28,24 +28,24 @@ function highlight_code(code, language) {
   code.replaceChildren(fragment);
 }
 
-function mark_text_node(node, offset, matches) {
+function mark_text_node(node, block_offset, matches) {
   const source = node.textContent;
   const fragment = document.createDocumentFragment();
-  let cursor = 0;
+  let unmarked_from = 0;
   for (const match of matches) {
-    const start = Math.max(0, match.index - offset);
-    const end = Math.min(source.length, match.index + match[0].length - offset);
+    const start = Math.max(0, match.index - block_offset);
+    const end = Math.min(source.length, match.index + match[0].length - block_offset);
     if (start < end) {
-      fragment.append(source.slice(cursor, start));
+      fragment.append(source.slice(unmarked_from, start));
       const mark = document.createElement('mark');
       mark.dataset.searchMatch = '';
       mark.textContent = source.slice(start, end);
       fragment.append(mark);
-      cursor = end;
+      unmarked_from = end;
     }
   }
-  if (cursor > 0) {
-    fragment.append(source.slice(cursor));
+  if (unmarked_from > 0) {
+    fragment.append(source.slice(unmarked_from));
     node.replaceWith(fragment);
   }
 }
@@ -60,15 +60,16 @@ function highlight_block(block, pattern) {
     },
   });
   const nodes = [];
-  let source = '';
+  let block_text = '';
   while (walker.nextNode()) {
     const node = walker.currentNode;
-    nodes.push({ node, offset: source.length });
-    source += node.textContent;
+    nodes.push({ node, block_offset: block_text.length });
+    block_text += node.textContent;
   }
-  const matches = Array.from(source.matchAll(pattern));
-  for (const { node, offset } of nodes) {
-    mark_text_node(node, offset, matches);
+  // Match across inline markup, then mark the matching slice of each text node.
+  const matches = Array.from(block_text.matchAll(pattern));
+  for (const { node, block_offset } of nodes) {
+    mark_text_node(node, block_offset, matches);
   }
 }
 

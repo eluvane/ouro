@@ -121,17 +121,17 @@ def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha25
     reason = "packet_unreadable"
     try:
         with ExitStack() as stack:
-            source = stack.enter_context(packet.open("rb"))
+            packet_stream = stack.enter_context(packet.open("rb"))
             staged = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
             # The recorded digest and extracted producers must refer to the same bytes.
-            verified = stack.enter_context(tempfile.TemporaryFile(dir=staged))
-            packet_sha256 = copy_hash(source, verified)
+            packet_snapshot = stack.enter_context(tempfile.TemporaryFile(dir=staged))
+            packet_sha256 = copy_hash(packet_stream, packet_snapshot)
             if expected_sha256 is not None and packet_sha256 != expected_sha256:
                 return miss("packet_digest_mismatch")
-            packet_bytes = verified.tell() if timing is not None else 0
-            verified.seek(0)
+            packet_bytes = packet_snapshot.tell() if timing is not None else 0
+            packet_snapshot.seek(0)
             reason = "archive_invalid"
-            archive = stack.enter_context(zipfile.ZipFile(verified))
+            archive = stack.enter_context(zipfile.ZipFile(packet_snapshot))
             members = archive.infolist()
             payloads = payload_names(snapshot)
             if (sorted(info.filename for info in members) != sorted((*METADATA, *payloads))
@@ -150,8 +150,8 @@ def restore(packet: Path, work: Path, snapshot: dict, key_for, *, expected_sha25
             for name, expected in zip(payloads, payload_hashes(phases), strict=True):
                 target = staged / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(name) as source, target.open("xb") as output:
-                    if copy_hash(source, output) != expected:
+                with archive.open(name) as member_stream, target.open("xb") as output:
+                    if copy_hash(member_stream, output) != expected:
                         return miss("payload_digest_mismatch")
                 if name.endswith("/ouro1"):
                     if target.stat().st_size <= 4096:

@@ -68,8 +68,8 @@ private def exceeds_limit : Nat -> Nat -> Bool :=
         end
       end;
 
-private def redundant_last (offset : Nat) (payload : Nat) : Bool :=
-    match offset with
+private def redundant_last (relative_offset : Nat) (payload : Nat) : Bool :=
+    match relative_offset with
     | Z => False
     | S _ => match payload with
       | Z => True
@@ -84,23 +84,23 @@ private def absolute_offset : Nat -> Nat -> Nat :=
       | S rest => advance rest (S start)
       end;
 
-private def read_uleb128 (later_groups : Nat) (final_limit : Nat) (start : Nat) (input : List Nat)
+private def read_uleb128 (later_groups : Nat) (max_final_payload : Nat) (start : Nat) (input : List Nat)
     : Either ByteLeb128Error Uleb128Value :=
-    (fix read (later : Nat) (offset : Nat) (pending : List Nat) : Either ByteLeb128Error Uleb128Value :=
+    (fix read (later : Nat) (relative_offset : Nat) (pending : List Nat) : Either ByteLeb128Error Uleb128Value :=
       match pending with
-      | Nil => Left ByteLeb128Error Uleb128Value (ByteLeb128Truncated (absolute_offset offset start))
+      | Nil => Left ByteLeb128Error Uleb128Value (ByteLeb128Truncated (absolute_offset relative_offset start))
       | Cons byte tail => match classify_octet byte with
-        | OctetInvalid => Left ByteLeb128Error Uleb128Value (ByteLeb128InvalidOctet (absolute_offset offset start))
+        | OctetInvalid => Left ByteLeb128Error Uleb128Value (ByteLeb128InvalidOctet (absolute_offset relative_offset start))
         | OctetPayload payload continuing =>
             let overflow : Bool := match later with
-              | Z => exceeds_limit final_limit payload
+              | Z => exceeds_limit max_final_payload payload
               | S _ => False
               end in
-            if overflow then Left ByteLeb128Error Uleb128Value (ByteLeb128Overflow (absolute_offset offset start))
+            if overflow then Left ByteLeb128Error Uleb128Value (ByteLeb128Overflow (absolute_offset relative_offset start))
             else if continuing then
               match later with
-              | Z => Left ByteLeb128Error Uleb128Value (ByteLeb128TooLong (absolute_offset offset start))
-              | S remaining => match read remaining (S offset) tail with
+              | Z => Left ByteLeb128Error Uleb128Value (ByteLeb128TooLong (absolute_offset relative_offset start))
+              | S remaining => match read remaining (S relative_offset) tail with
                 | Left error => Left ByteLeb128Error Uleb128Value error
                 | Right decoded => match decoded with
                   | Uleb128Token consumed digits suffix => Right ByteLeb128Error Uleb128Value
@@ -108,10 +108,10 @@ private def read_uleb128 (later_groups : Nat) (final_limit : Nat) (start : Nat) 
                   end
                 end
               end
-            else if redundant_last offset payload then
-              Left ByteLeb128Error Uleb128Value (ByteLeb128NonCanonical (absolute_offset offset start))
+            else if redundant_last relative_offset payload then
+              Left ByteLeb128Error Uleb128Value (ByteLeb128NonCanonical (absolute_offset relative_offset start))
             else Right ByteLeb128Error Uleb128Value
-              (Uleb128Token (S offset) [payload] tail)
+              (Uleb128Token (S relative_offset) [payload] tail)
         end
       end) later_groups Z input;
 

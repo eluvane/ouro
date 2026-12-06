@@ -174,6 +174,17 @@ test('network rejects a non-Network grant before invoking either adapter', (t) =
   assert.equal(calls, 0);
 });
 
+test('Fetch reads empty response chunks until EOF', async (t) => {
+  const { scheduler, transport } = fixture(t, {
+    maxResponseBytes: 3,
+    fetchImpl: () => new Response(body([[], [0xe2], [], [0x82, 0xac], []])),
+  });
+  assert.deepEqual(await scheduler.join(transport.request('rpc')), {
+    state: 'completed',
+    value: { kind: 'response', status: 200, headers: [], text: '€' },
+  });
+});
+
 test('Fetch distinguishes HTTP status, redirects, transport errors, UTF-8 and limits', async (t) => {
   let cancellations = 0;
   const deferredRead = () => { cancellations += 1; };

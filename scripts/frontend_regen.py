@@ -379,17 +379,17 @@ SourceBytesReader = Callable[[Path], bytes]
 
 def import_targets(path: str, *, parse_bytes: Optional[ImportBytesParser] = None,
                    source_root: Path | None = None, read_source: SourceBytesReader | None = None) -> List[str]:
-    p = (ROOT if source_root is None else source_root) / path
-    if not p.is_file():
+    source_path = (ROOT if source_root is None else source_root) / path
+    if not source_path.is_file():
         raise SystemExit(f"FRONTEND_REGEN: FAIL missing {path}")
     if parse_bytes is not None or read_source is not None:
         try:
-            data = p.read_bytes() if read_source is None else read_source(p)
-            return (parse_bytes(data, path) if parse_bytes is not None
-                    else SMC.quoted_import_targets(decode_source_text(data), path))
+            source_bytes = source_path.read_bytes() if read_source is None else read_source(source_path)
+            return (parse_bytes(source_bytes, path) if parse_bytes is not None
+                    else SMC.quoted_import_targets(decode_source_text(source_bytes), path))
         except (OSError, UnicodeError) as exc:
-            raise SystemExit(f"FRONTEND_REGEN: FAIL unreadable {p}: {exc}") from exc
-    return SMC.quoted_import_targets(read_required_text(p, "FRONTEND_REGEN"), path)
+            raise SystemExit(f"FRONTEND_REGEN: FAIL unreadable {source_path}: {exc}") from exc
+    return SMC.quoted_import_targets(read_required_text(source_path, "FRONTEND_REGEN"), path)
 
 
 def iter_unit_closures(
@@ -553,7 +553,7 @@ def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = Fal
                 }
                 for tag, mod, root, _file in FRONTEND_TUS
             ],
-            "digests": {k: asdict(v) for k, v in digests.items()},
+            "digests": {name: asdict(file_digest) for name, file_digest in digests.items()},
             "lower_ctor_lookup": lower_ctor_lookup_binding(
                 *LOWER_CTOR_LOOKUP_TU, unit_graph[LOWER_CTOR_LOOKUP_TU[2]], digests),
             **_source_scope_contracts(digests),
@@ -869,10 +869,10 @@ def emit_one(
         env["OURO_EMIT_SCOPED_ARITHMETIC"] = "1"
         env["WSLENV"] = (env.get("WSLENV", "") + ":OURO_EMIT_SCOPED_ARITHMETIC").lstrip(":")
     with tmp_out.open("wb") as stdout, tmp_err.open("wb") as stderr:
-        p = subprocess.run(cmd, cwd=str(ROOT), env=env, stdin=stdin, stdout=stdout, stderr=stderr)
-    if p.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+        emission = subprocess.run(cmd, cwd=str(ROOT), env=env, stdin=stdin, stdout=stdout, stderr=stderr)
+    if emission.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
         tail = tmp_err.read_bytes()[-1200:].decode("utf-8", errors="replace") if tmp_err.exists() else ""
-        raise RuntimeError(f"emit {root} module={mod} failed status={p.returncode}\n{tail}")
+        raise RuntimeError(f"emit {root} module={mod} failed status={emission.returncode}\n{tail}")
     pure_scopes = {unit.replace("\\", "/") for unit in units}.intersection(packer.MODULE_PURE_SCOPE_OWNERS)
     rewrite = not historical_bridge or bool(pure_scopes) or any(
         binding["selected"] for binding in (lookup, module_lookup, local_lookup, source_name_compare, elem))
@@ -1185,10 +1185,10 @@ def regenerate(
             output_status = "updated"
     else:
         pack_status = "miss" if cache_enabled else "disabled"
-        tmp = out_c.with_name(out_c.name + f".tmp.{os.getpid()}")
-        tmp.unlink(missing_ok=True)
-        run_pack(pieces, tmp, parser_min_ordinal=parser_min_ordinal, stdin=child_stdin)
-        output_status = install_if_changed(tmp, out_c)
+        staged_c = out_c.with_name(out_c.name + f".tmp.{os.getpid()}")
+        staged_c.unlink(missing_ok=True)
+        run_pack(pieces, staged_c, parser_min_ordinal=parser_min_ordinal, stdin=child_stdin)
+        output_status = install_if_changed(staged_c, out_c)
         if cache_enabled:
             copy_atomic(out_c, pack_cache)
             record_cached_output(pack_cache, pkey)

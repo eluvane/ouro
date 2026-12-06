@@ -733,14 +733,14 @@ private def json_invalid_utf8 (s : String) (len : Nat) : Maybe Nat :=
 private def json_check_unique_key (key : String) (offset : Nat)
     : List String -> Nat -> Either JsonCodecError Nat :=
     let len : Nat := prim_string_length key in
-    fix check (seen : List String) (work : Nat) : Either JsonCodecError Nat :=
+    fix check (seen : List String) (work_left : Nat) : Either JsonCodecError Nat :=
       match seen with
-      | Nil => Right JsonCodecError Nat work
+      | Nil => Right JsonCodecError Nat work_left
       | Cons previous rest =>
         let cost : Nat := S (minNat len (prim_string_length previous)) in
-        if ltb_nat work cost then Left JsonCodecError Nat (JsonWorkLimit offset)
+        if ltb_nat work_left cost then Left JsonCodecError Nat (JsonWorkLimit offset)
         else if prim_string_eq key previous then Left JsonCodecError Nat (JsonDuplicateKey offset)
-        else check rest (sub work cost)
+        else check rest (sub work_left cost)
       end;
 
 private def json_check_token_size (string_bytes : Nat) (number_bytes : Nat)
@@ -765,9 +765,9 @@ private inductive JsonDecoded : Type :=
 
 private def JsonParsed : Type := Either JsonCodecError JsonDecoded;
 
-private def json_codec_parsed (value : Json) (offset : Nat) (nodes : Nat) (work : Nat)
+private def json_codec_parsed (value : Json) (offset : Nat) (nodes_left : Nat) (work_left : Nat)
     : JsonParsed :=
-    Right JsonCodecError JsonDecoded (MkJsonDecoded value offset nodes work);
+    Right JsonCodecError JsonDecoded (MkJsonDecoded value offset nodes_left work_left);
 
 private def json_codec_parse_error (error : JsonCodecError) : JsonParsed :=
     Left JsonCodecError JsonDecoded error;
@@ -795,12 +795,12 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
             if eqNat (json_ch_at input first) ch_rbrack then
               json_codec_parsed (JArr (Nil Json)) (add first 1) child_nodes work
             else
-              (fix items (fuel : Nat) (item_start : Nat) (left : Nat) (budget : Nat)
+              (fix items (fuel : Nat) (item_start : Nat) (available_nodes : Nat) (available_work : Nat)
                   (acc : List Json) : JsonParsed :=
                 match fuel with
                 | Z => json_codec_parse_error (JsonSyntax item_start)
                 | S rest =>
-                  match parse child_depth item_start left budget with
+                  match parse child_depth item_start available_nodes available_work with
                   | Left error => json_codec_parse_error error
                   | Right parsed =>
                     let (MkJsonDecoded value next nodes_left work_left) := parsed in
@@ -819,8 +819,8 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
             if eqNat (json_ch_at input first) ch_rbrace then
               json_codec_parsed (JObj (Nil (Pair String Json))) (add first 1) child_nodes work
             else
-              (fix members (remaining_fields : Nat) (field_start : Nat) (left : Nat) (budget : Nat)
-                  (seen : List String) (acc : List (Pair String Json)) : JsonParsed :=
+              (fix members (remaining_fields : Nat) (field_start : Nat) (available_nodes : Nat)
+                  (available_work : Nat) (seen : List String) (acc : List (Pair String Json)) : JsonParsed :=
                 let key_start : Nat := skip_ws len input field_start in
                 match remaining_fields with
                 | Z => json_codec_parse_error (JsonFieldLimit key_start)
@@ -834,10 +834,10 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
                       json_codec_parse_error (JsonStringLimit key_start)
                     else if notb (eqNat (json_ch_at input colon) ch_colon) then
                       json_codec_parse_error (JsonSyntax colon)
-                    else match json_check_unique_key key key_start seen budget with
+                    else match json_check_unique_key key key_start seen available_work with
                       | Left error => json_codec_parse_error error
-                      | Right next_budget =>
-                        match parse child_depth (add colon 1) left next_budget with
+                      | Right work_after_key =>
+                        match parse child_depth (add colon 1) available_nodes work_after_key with
                         | Left error => json_codec_parse_error error
                         | Right parsed =>
                           let (MkJsonDecoded value after_value nodes_left work_left) := parsed in
@@ -890,18 +890,18 @@ private def JsonPrinted : Type := Either JsonCodecError JsonPrintCursor;
 private def json_codec_print_error (error : JsonCodecError) : JsonPrinted :=
     Left JsonCodecError JsonPrintCursor error;
 
-private def json_codec_printed (offset : Nat) (nodes : Nat) (work : Nat)
+private def json_codec_printed (offset : Nat) (nodes_left : Nat) (work_left : Nat)
     (parts : JsonPrintParts) : JsonPrinted :=
-    Right JsonCodecError JsonPrintCursor (MkJsonPrintCursor offset nodes work parts);
+    Right JsonCodecError JsonPrintCursor (MkJsonPrintCursor offset nodes_left work_left parts);
 
-private def json_emit (bytes : Nat) (cursor : JsonPrintCursor) (fragment : String) : JsonPrinted :=
-    let (MkJsonPrintCursor offset nodes work parts) := cursor in
-    let size : Nat := prim_string_length fragment in
-    let next : Nat := add offset size in
-    if eqNat size Z then Right JsonCodecError JsonPrintCursor cursor
-    else if ltb_nat bytes next then json_codec_print_error (JsonByteLimit bytes)
-    else if ltb_nat work size then json_codec_print_error (JsonWorkLimit (add offset work))
-    else json_codec_printed next nodes (sub work size) (json_print_push parts fragment);
+private def json_emit (max_bytes : Nat) (cursor : JsonPrintCursor) (fragment : String) : JsonPrinted :=
+    let (MkJsonPrintCursor offset nodes_left work_left parts) := cursor in
+    let fragment_bytes : Nat := prim_string_length fragment in
+    let end_offset : Nat := add offset fragment_bytes in
+    if eqNat fragment_bytes Z then Right JsonCodecError JsonPrintCursor cursor
+    else if ltb_nat max_bytes end_offset then json_codec_print_error (JsonByteLimit max_bytes)
+    else if ltb_nat work_left fragment_bytes then json_codec_print_error (JsonWorkLimit (add offset work_left))
+    else json_codec_printed end_offset nodes_left (sub work_left fragment_bytes) (json_print_push parts fragment);
 
 private def json_escape_slice (input : String) (start : Nat) (size : Nat) : String :=
     prim_string_of_char_codes
@@ -980,11 +980,11 @@ private def json_print_bounded (bytes : Nat) (string_bytes : Nat) (number_bytes 
             | Left error => json_codec_print_error error
             | Right opened =>
               (fix loop (remaining : List (Pair String Json)) (current : JsonPrintCursor)
-                  (left : Nat) (seen : List String) (separator : String) : JsonPrinted :=
+                  (remaining_fields : Nat) (seen : List String) (separator : String) : JsonPrinted :=
                 match remaining with
                 | Nil => json_emit bytes current "}"
                 | Cons member rest =>
-                  match left with
+                  match remaining_fields with
                   | Z =>
                     let (MkJsonPrintCursor at _ _ _) := current in
                     json_codec_print_error (JsonFieldLimit at)
@@ -997,11 +997,11 @@ private def json_print_bounded (bytes : Nat) (string_bytes : Nat) (number_bytes 
                       | Left error => json_codec_print_error error
                       | Right named =>
                         let (MkJsonPrintCursor start _ _ _) := ready in
-                        let (MkJsonPrintCursor at nodes_left budget output) := named in
-                        match json_check_unique_key key start seen budget with
+                        let (MkJsonPrintCursor at nodes_left work_left output) := named in
+                        match json_check_unique_key key start seen work_left with
                         | Left error => json_codec_print_error error
-                        | Right budget_left =>
-                          let unique : JsonPrintCursor := MkJsonPrintCursor at nodes_left budget_left output in
+                        | Right work_after_key =>
+                          let unique : JsonPrintCursor := MkJsonPrintCursor at nodes_left work_after_key output in
                           match json_emit bytes unique ":" with
                           | Left error => json_codec_print_error error
                           | Right value_start => match render child_depth value_start item with

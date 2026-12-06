@@ -63,6 +63,27 @@ private def quality_lsp_rename_not_advertised : Bool :=
       end
     else False;
 
+private def quality_lsp_notification_params : Bool :=
+    let method : String := "initialized" in
+    all Json (fun (msg : Json) => andb (lsp_message_valid msg) (lsp_message_is_notification msg))
+      [ rpc_obj [rpc_version_field, MkPair String Json "method" (JStr method)]
+      , rpc_notify method (JArr [])
+      , rpc_notify method (JObj []) ];
+
+private def quality_lsp_request_without_params : Bool :=
+    let msg : Json := rpc_obj
+      [ rpc_version_field
+      , MkPair String Json "id" JNull
+      , MkPair String Json "method" (JStr "shutdown") ] in
+    andb (lsp_message_valid msg) (notb (lsp_message_is_notification msg));
+
+private def quality_lsp_invalid_params : Bool :=
+    let id : Json := json_num 42 in
+    all Json (fun (params : Json) =>
+      let msg : Json := rpc_request id "initialize" params in
+      andb (notb (lsp_message_valid msg)) (str_eq (json_print (lsp_message_error_id msg)) "42"))
+      [JBool False, JNull, JNum "0", JStr ""];
+
 def quality_lsp_symbol_group_order : Bool :=
     let symbol (path : String) (name : String) : Sym :=
       MkSym path (MkDecl "def" name "" [] 1) in
@@ -273,6 +294,11 @@ def quality_lsp_regression_laws : List Test :=
           word_at (lsp_line_at (str_lines text) 0) 0 99)
     , assert_true "formatting wire bytes keep the original range and line endings" quality_lsp_format_wire
     , assert_true "initialize omits the rename capability" quality_lsp_rename_not_advertised
+    , assert_true "LSP accepts notifications with omitted or structured params" quality_lsp_notification_params
+    , assert_true "LSP accepts a request with omitted params and a null ID" quality_lsp_request_without_params
+    , assert_true "LSP rejects scalar params and retains the error reply ID" quality_lsp_invalid_params
+    , assert_true "LSP rejects explicit null params in a notification"
+        (notb (lsp_message_valid (rpc_notify "initialized" JNull)))
     , assert_true "symbol groups retain file order and duplicate declarations" quality_lsp_symbol_group_order
     , assert_eq "joining rewritten fragments preserves empty and binary pieces"
         (lsp_concat_runs ["", "import ", "\"a.ouro\"", str_of_codes [0, 255], "\r\n"])

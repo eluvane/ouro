@@ -47,24 +47,24 @@ def cgroup_directories(controller: str, proc: Path | None = None) -> Iterator[tu
         mounts = (proc / "mountinfo").read_text(encoding="utf-8", errors="surrogateescape").splitlines()
     except FileNotFoundError:
         return
-    member = {}
+    membership_by_kind = {}
     for row in memberships:
         parts = row.split(":", 2)
         if len(parts) == 3 and parts[2].startswith("/"):
             if not parts[1]:
-                member["cgroup2"] = PurePosixPath(parts[2])
+                membership_by_kind["cgroup2"] = PurePosixPath(parts[2])
             elif controller in parts[1].split(","):
-                member["cgroup"] = PurePosixPath(parts[2])
+                membership_by_kind["cgroup"] = PurePosixPath(parts[2])
     for row in mounts:
         mount, _, filesystem = row.partition(" - ")
-        fields, fs = mount.split(), filesystem.split()
-        if len(fields) < 5 or len(fs) < 3 or fs[0] not in member:
+        mount_fields, fs = mount.split(), filesystem.split()
+        if len(mount_fields) < 5 or len(fs) < 3 or fs[0] not in membership_by_kind:
             continue
         if fs[0] == "cgroup" and controller not in fs[2].split(","):
             continue
         root, destination = [re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), field)
-                             for field in fields[3:5]]
-        membership = member[fs[0]]
+                             for field in mount_fields[3:5]]
+        membership = membership_by_kind[fs[0]]
         # A private cgroup namespace reports membership relative to its own root.
         relative = membership.relative_to(root) if membership.is_relative_to(root) else membership.relative_to("/")
         mountpoint = Path(destination)
@@ -225,24 +225,24 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
     imposed_memory = available_memory_mib(only_if_limited=True)
     if imposed_memory is not None:
         memory_mib = min(memory_mib, imposed_memory) if memory_mib is not None else imposed_memory
-    minimum_task_memory = float("inf")
+    minimum_task_memory_mib = float("inf")
     for task in tasks:
         if not all(name in pending for name in task.dependencies):
             raise ValueError(f"{task.name}: unknown scheduler dependency")
-        task_memory = task.memory_for(1)
-        if (task.memory_mib < 0 or task.base_memory_mib < 0 or task_memory < 1 or task.preferred_jobs < 1
+        task_memory_mib = task.memory_for(1)
+        if (task.memory_mib < 0 or task.base_memory_mib < 0 or task_memory_mib < 1 or task.preferred_jobs < 1
                 or task.preferred_parallel_memory_mib < 0
                 or (task.max_jobs is not None and task.max_jobs < 1)):
             raise ValueError(f"{task.name}: invalid CPU or memory request")
-        if memory_mib is not None and task_memory > memory_mib:
-            raise ValueError(f"{task.name}: needs at least {task_memory} MiB, budget is {memory_mib} MiB")
-        minimum_task_memory = min(minimum_task_memory, task_memory)
+        if memory_mib is not None and task_memory_mib > memory_mib:
+            raise ValueError(f"{task.name}: needs at least {task_memory_mib} MiB, budget is {memory_mib} MiB")
+        minimum_task_memory_mib = min(minimum_task_memory_mib, task_memory_mib)
 
     started = time.perf_counter()
     stats = {"jobs": jobs, "memory_mib": memory_mib, "peak_tasks": 0, "peak_jobs": 0, "peak_memory_mib": 0}
     results = {}
     active = {}
-    stopped = False
+    admissions_stopped = False
     running = {}
     lock = Lock()
 
@@ -261,47 +261,47 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
     with ThreadPoolExecutor(max_workers=min(jobs, max(1, len(tasks)))) as pool:
         while pending or active:
             free_jobs = jobs - sum(allocation.jobs for _, allocation in active.values())
-            free_memory = (memory_mib - sum(allocation.memory_mib for _, allocation in active.values())
-                           if memory_mib is not None else float("inf"))
+            free_memory_mib = (memory_mib - sum(allocation.memory_mib for _, allocation in active.values())
+                               if memory_mib is not None else float("inf"))
             ready = {}
             busy_groups = {task.resource_group for task, _ in active.values() if task.resource_group is not None}
-            if not stopped:
+            if not admissions_stopped:
                 for task in pending.values():
-                    if (task.memory_for(1) <= free_memory
+                    if (task.memory_for(1) <= free_memory_mib
                             and task.resource_group not in busy_groups
                             and all(name in results for name in task.dependencies)):
                         slots = min(free_jobs, task.max_jobs or jobs, task.preferred_jobs)
-                        while task.memory_for(slots) > free_memory:
+                        while task.memory_for(slots) > free_memory_mib:
                             slots -= 1
                         ready[task] = slots
                         if task.resource_group is not None:
                             busy_groups.add(task.resource_group)
                         free_jobs -= slots
-                        free_memory -= task.memory_for(slots)
-                        if not free_jobs or free_memory < minimum_task_memory:
+                        free_memory_mib -= task.memory_for(slots)
+                        if not free_jobs or free_memory_mib < minimum_task_memory_mib:
                             break
             while free_jobs and ready:
-                previous = free_jobs
+                free_jobs_before = free_jobs
                 for task, slots in ready.items():
-                    if free_jobs and slots < (task.max_jobs or jobs) and task.memory_mib <= free_memory:
+                    if free_jobs and slots < (task.max_jobs or jobs) and task.memory_mib <= free_memory_mib:
                         ready[task] += 1
                         free_jobs -= 1
-                        free_memory -= task.memory_mib
-                if free_jobs == previous:
+                        free_memory_mib -= task.memory_mib
+                if free_jobs == free_jobs_before:
                     break
             # An optional reserve must leave room for every task already admitted.
             for task, slots in ready.items():
-                task_memory = task.memory_for(slots)
-                extra_memory = task.preferred_parallel_memory_mib - task_memory
-                if memory_mib is not None and slots > 1 and 0 < extra_memory <= free_memory:
-                    task_memory += extra_memory
-                    free_memory -= extra_memory
-                allocation = Allocation(slots, task_memory)
+                task_memory_mib = task.memory_for(slots)
+                extra_memory_mib = task.preferred_parallel_memory_mib - task_memory_mib
+                if memory_mib is not None and slots > 1 and 0 < extra_memory_mib <= free_memory_mib:
+                    task_memory_mib += extra_memory_mib
+                    free_memory_mib -= extra_memory_mib
+                allocation = Allocation(slots, task_memory_mib)
                 future = pool.submit(execute, task, allocation)
                 active[future] = task, allocation
                 del pending[task.name]
             if not active:
-                if pending and not stopped:
+                if pending and not admissions_stopped:
                     raise ValueError(f"scheduler dependency cycle: {', '.join(pending)}")
                 break
             complete, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -313,7 +313,7 @@ def run_tasks(tasks, *, jobs, memory_mib, run, stop=None, failed=None):
                     results[task.name] = result
                     if failed is not None and failed(result):
                         blocked.add(task.name)
-                    stopped = stopped or (stop is not None and stop(result))
+                    admissions_stopped = admissions_stopped or (stop is not None and stop(result))
             while blocked and (rejected := [task.name for task in pending.values()
                                             if blocked.intersection(task.dependencies)]):
                 blocked.update(rejected)

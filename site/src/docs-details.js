@@ -1,5 +1,5 @@
-// biome-ignore lint/nursery/noRestrictedDependencies: JQHTML boots through jQuery
-// biome-ignore lint/style/useNamingConvention: $ is the jQuery binding JQHTML init expects
+// biome-ignore lint/nursery/noRestrictedDependencies: the component root and event handlers use JQHTML's jQuery interface
+// biome-ignore lint/style/useNamingConvention: $ is the conventional jQuery binding
 import $ from 'jquery/dist/jquery.slim.js';
 import { copy_text, highlight_code } from './docs-enhancements.js';
 
@@ -24,18 +24,18 @@ class DocumentationDetails {
   }
 
   setup_code_copy() {
-    this.$.find('.docs-code').each((_, code_elem) => {
-      const pre_block = $(code_elem);
-      if (pre_block.parent().hasClass('docs-example')) {
+    this.$.find('.docs-code').each((_, pre_element) => {
+      const pre = $(pre_element);
+      if (pre.parent().hasClass('docs-example')) {
         return;
       }
-      const code = code_elem.querySelector('code');
+      const code = pre_element.querySelector('code');
       if (!code) {
         return;
       }
-      const language = code_elem.dataset.language || 'ouro';
+      const language = pre_element.dataset.language || 'ouro';
       highlight_code(code, language);
-      pre_block.wrap('<div class="docs-example"></div>');
+      pre.wrap('<div class="docs-example"></div>');
       const toolbar = $('<div class="docs-code__toolbar" data-search-ignore></div>');
       let label = 'example.ouro';
       if (language === 'terminal') {
@@ -47,7 +47,7 @@ class DocumentationDetails {
         '<span class="site-icon site-icon--copy" aria-hidden="true"></span></button>',
       );
       toolbar.append(copy_btn);
-      pre_block.before(toolbar);
+      pre.before(toolbar);
     });
 
     this.$.on('click.code_copy', '.docs-code__copy', async (event) => {

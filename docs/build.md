@@ -348,8 +348,9 @@ See [Packages](pkg.md) for the seal syntax. Configuration precedence is:
 command line > environment > project configuration > built-in defaults
 ```
 
-The parser accepts `project`, `build`, `cache`, `deps`, `registry`, and `trust`
-blocks and rejects unknown blocks or keys. Remove the retired `build.dune`
+The build driver's seal parser accepts `project`, `build`, `cache`, `deps`,
+`registry`, `trust`, and `programs` blocks. It rejects unknown blocks and
+unrecognized keys in blocks with fixed fields. Remove the retired `build.dune`
 and `cache.dune` keys from older projects. Trust-key migration and the meaning
 of declared trust are covered by [TCB](tcb.md).
 
@@ -361,8 +362,11 @@ The repository and build-driver default is `auto`. Override it with
 `--jobs` or `OURO_JOBS`. Hosted compiler builds resolve the available CPU
 and memory budget before computing bootstrap keys.
 
-Compiler and native tool builds can use the same cache concurrently. LRU
-cleanup runs when that cache has no active build. If permissions prevent
+Compiler and native tool builds can use the same cache concurrently. For the
+Ouro build cache, `cache.size` sets the LRU limit in MiB. Use an integer or a
+nonnegative integer with the `mb` suffix. The seal value `"2048mb"` gives a
+limit of 2 GiB. A zero or negative limit disables automatic LRU cleanup.
+Cleanup runs when that cache has no active build. If permissions prevent
 eviction of an entry, automatic cleanup reports it and tries other entries.
 `cache clean` waits for active builds to finish before removing the cache.
 

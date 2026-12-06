@@ -70,7 +70,7 @@ test('search spans syntax tokens and inline markup, then restores the original s
   assert.equal(code.innerHTML, original_markup);
 });
 
-test('search is literal, case insensitive and safe for HTML-looking input', () => {
+test('search ignores case and treats markup and regex characters as literal text', () => {
   const section = document.createElement('section');
   const paragraph = document.createElement('p');
   paragraph.textContent = 'Nat NAT nat .* [a] <img src=x> İ next';

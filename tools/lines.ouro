@@ -5,6 +5,7 @@
 import "selftest_fs.ouro",
   "../std/io.ouro",
   "../std/fs.ouro",
+  "../std/fs_walk.ouro",
   "../std/args.ouro",
   "../std/processx.ouro",
   "../std/process.ouro",
@@ -93,9 +94,17 @@ def stat_field (name : String) (n : Nat) : String :=
 def display_path (path : String) : String :=
     path_normalize path;
 
+-- A following segment proves the row ended with LF.
 def text_lines_for_stats (text : String) : List String :=
-    if str_null text then Nil String
-    else if str_ends text "\n" then init(String, str_lines text) else str_lines text;
+    (fix scan (rows : List String) : List String :=
+      match rows with
+      | Nil => rows
+      | Cons row rest => match rest with
+        | Nil => if str_null row then Nil String else rows
+        | Cons _ _ =>
+            Cons String (fromMaybe String row (str_strip_suffix row "\r")) (scan rest)
+        end
+      end) (str_lines text);
 
 def line_contains (needle : Maybe String) (line : String) : Bool :=
     match needle with
@@ -181,11 +190,21 @@ def analyze_file (opts : LinesOpts) (state : LinesState) (path : String)
            io_pure(LinesState, state_add_stats state stats)
     end
 
+private def walk_files_for_stats (walked : FsWalkResult) : Either String (List String) :=
+    if let FsWalkComplete files := walked then Right String (List String) files
+    else Left String (List String) (fs_walk_message walked);
+
 def analyze_walk_files (opts : LinesOpts) (state : LinesState)
     (root : String) : IO LinesState :=
-    do let! files0 := fs_walk root;
-       let files : List String := str_sort (filter String (keep_walk_file opts) files0) in
-       io_fold String LinesState (analyze_file opts) state files
+    do let! walked := fs_walk_checked root;
+       match walk_files_for_stats walked with
+       | Left error =>
+           do process_err_line (str_concat "error: " error);
+              io_pure LinesState (state_fail state)
+       | Right paths =>
+           let files : List String := str_sort (filter String (keep_walk_file opts) paths) in
+           io_fold String LinesState (analyze_file opts) state files
+       end
 
 def analyze_existing_path (opts : LinesOpts) (state : LinesState)
     (path : String) : IO LinesState :=
@@ -206,34 +225,33 @@ def opts_of_args (a : Args) : LinesOpts :=
     MkLinesOpts (args_flag a "summary") (args_opt a "ext")
       (args_opt a "contains");
 
-def parse_error (a : Args) : Maybe String :=
+private def lines_switches : List String :=
+    [ "summary", "selftest", "selftest-probe-failure" ];
+
+private def parse_error (raw : List String) (a : Args) : Maybe String :=
     if args_flag a "ext" then Just String "error: option requires value: --ext"
     else
       if args_flag a "contains" then Just String "error: option requires value: --contains"
-      else Nothing String;
+      else if args_argv_options_complete lines_switches raw then Nothing String
+      else if args_argv_options_complete lines_switches (init String raw) then
+        Just String (str_concat "error: option requires value: " (last String "" raw))
+      else Just String "error: option requires value";
 
 def finish (opts : LinesOpts) (state : LinesState) : IO Unit :=
     do io_when(lines_summary opts, process_out_line (summary_row opts state));
        (if state_ok state then process_exit Z else process_exit (S Z))
 
 def run_lines (a : Args) : IO Unit :=
-    match parse_error a with
-    | Just err =>
-        do process_err_line err;
-           process_err_line lines_usage;
+    match args_positional a with
+    | Nil =>
+        do process_err_line lines_usage;
            process_exit (S Z)
-    | Nothing =>
-        match args_positional a with
-        | Nil =>
-            do process_err_line lines_usage;
-               process_exit (S Z)
-        | Cons _ _ =>
-            let opts : LinesOpts := opts_of_args a in
-            do let! state :=
-                 io_fold String LinesState (analyze_path opts) state_zero
-                   (args_positional a);
-               finish opts state
-        end
+    | Cons _ _ =>
+        let opts : LinesOpts := opts_of_args a in
+        do let! state :=
+             io_fold String LinesState (analyze_path opts) state_zero
+               (args_positional a);
+           finish opts state
     end;
 
 inductive LinesSelftestCase : Type :=
@@ -320,12 +338,13 @@ def lines_selftest_setup (fixture : String) : IO Unit :=
        selftest_mkdir nested;
        selftest_write(fs_child fixture "sample.ouro", "alpha\n\nbeta token\n");
        selftest_write(fs_child fixture "extra.md", "docs\n");
-       selftest_write(fs_child fixture "skip.txt", "ignored\n");
+       selftest_write(fs_child fixture "skip.txt", "alpha\r\n\r\n\r\r\n\r");
        selftest_write(fs_child nested "child.py", "nested token\n")
 
 
 def lines_selftest_cases (fixture : String) : List LinesSelftestCase :=
     let sample : String := fs_child fixture "sample.ouro" in
+    let crlf : String := fs_child fixture "skip.txt" in
     let missing : String := fs_child fixture "missing.ouro" in
     let sample_display_path : String := display_path sample in
     [ MkLinesSelftestCase "no_args" (S Z) (Nil String) ""
@@ -335,6 +354,9 @@ def lines_selftest_cases (fixture : String) : List LinesSelftestCase :=
     , MkLinesSelftestCase "file" Z ([ sample ] : List String)
         (str_cat3 "path=" sample_display_path
           " lines=3 bytes=18 empty=1 non_empty=2\n") ""
+    , MkLinesSelftestCase "crlf" Z ([ crlf ] : List String)
+        (str_cat3 "path=" (display_path crlf)
+          " lines=4 bytes=13 empty=1 non_empty=3\n") ""
     , MkLinesSelftestCase "contains" Z
         ([ "--contains", "token", sample ] : List String)
         (str_cat3 "path=" sample_display_path
@@ -346,6 +368,12 @@ def lines_selftest_cases (fixture : String) : List LinesSelftestCase :=
         ([ "--ext", ".md", fixture ] : List String)
         (str_cat3 "path=" (display_path (fs_child fixture "extra.md"))
           " lines=1 bytes=5 empty=0 non_empty=1\n") ""
+    , MkLinesSelftestCase "ext_missing_value" (S Z)
+        ([ sample, "--ext" ] : List String) ""
+        (str_cat3 "error: option requires value: --ext\n" lines_usage "\n")
+    , MkLinesSelftestCase "contains_missing_value" (S Z)
+        ([ sample, "--contains" ] : List String) ""
+        (str_cat3 "error: option requires value: --contains\n" lines_usage "\n")
     , MkLinesSelftestCase "dir_summary" Z
         ([ "--summary", fixture ] : List String)
         "summary files=3 lines=5 bytes=36 empty=1 non_empty=4\n" ""
@@ -475,6 +503,23 @@ def finish_lines_selftest (out : String) (results : List LinesSelftestResult)
                   " out=" display_out));
             process_exit (S Z))
 
+private def lines_selftest_incomplete_walk (fixture : String) : IO LinesSelftestResult :=
+    let name : String := "incomplete_walk" in
+    let sample : String := fs_child fixture "sample.ouro" in
+    let next : String := fs_child fixture "extra.md" in
+    let expected : String := str_concat "filesystem walk limit reached at: " next in
+    do let! root := prim_fs_realpath fixture;
+       let! walked := fs_walk_checked_go 1 root ([sample, next] : List String) (Nil String);
+       let passed : Bool := match walk_files_for_stats walked with
+         | Left error => str_eq error expected
+         | Right _ => False
+         end;
+       let issue : String := if passed then "" else "expected a walk limit error";
+       if passed then process_out_line (str_concat "LINES_OK " name)
+       else process_err_line (str_cat4 "LINES_FAIL " name " " issue);
+       io_pure LinesSelftestResult
+         (MkLinesSelftestResult name passed (if passed then Z else S Z) issue)
+
 
 def run_lines_selftest (exe : String) (a : Args) : IO Unit :=
     let out : String := args_opt_or a "out" "_build/lines_suite" in
@@ -483,14 +528,18 @@ def run_lines_selftest (exe : String) (a : Args) : IO Unit :=
        lines_selftest_setup fixture;
        let! results := run_lines_selftest_cases exe out
          (args_flag a "selftest-probe-failure") (lines_selftest_cases fixture);
-       finish_lines_selftest out results
-
-
-def lines_switches : List String :=
-    [ "summary", "selftest", "selftest-probe-failure" ];
+       let! walk_failure := lines_selftest_incomplete_walk fixture;
+       finish_lines_selftest out (snoc LinesSelftestResult results walk_failure)
 
 
 def main : IO Unit :=
     do let! raw := process_argv;
        let a : Args := args_of_argv_bools lines_switches raw in
-       if args_flag a "selftest" then run_lines_selftest(nth String "" Z raw, a) else run_lines a
+       match parse_error raw a with
+       | Just error =>
+           do process_err_line error;
+              process_err_line lines_usage;
+              process_exit (S Z)
+       | Nothing =>
+           if args_flag a "selftest" then run_lines_selftest(nth String "" Z raw, a) else run_lines a
+       end

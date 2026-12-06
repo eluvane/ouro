@@ -1,7 +1,7 @@
 const HALF = 0.5;
 const FULL_TURN = Math.PI * 2;
 const HALF_TURN_DEGREES = 180;
-const DEGREES = HALF_TURN_DEGREES / Math.PI;
+const DEGREES_PER_RADIAN = HALF_TURN_DEGREES / Math.PI;
 const PATH_STEP = 3;
 const MAX_TURN_RADIUS = 100;
 const TURN_RADIUS_RATIO = 0.25;
@@ -18,8 +18,8 @@ const LOOKAHEAD = 400;
 const TRAIL_PADDING = 200;
 const DEFAULT_TRAIL = 1000;
 const MIN_SEGMENT = 0.001;
-const MIN_SPEED = 110;
-const SPEED_RANGE = 80;
+const MIN_SPEED_PX_PER_SECOND = 110;
+const SPEED_RANGE_PX_PER_SECOND = 80;
 const SPEED_EASING = 2;
 const MIN_PACE_SECONDS = 3;
 const PACE_RANGE_SECONDS = 4;
@@ -106,7 +106,9 @@ function snake_path(width, height, inset, { trail = DEFAULT_TRAIL, random = Math
     bounds: { left, top, right: width - left, bottom: height - top, width: width - left * 2, height: height - top * 2 },
     points: [{ x: width * HALF, y: height * HALF, distance: 0 }],
     length: 0, head: 0, heading: random() * FULL_TURN, random,
-    trail: trail + TRAIL_PADDING, speed: MIN_SPEED, target_speed: MIN_SPEED,
+    trail: trail + TRAIL_PADDING,
+    speed: MIN_SPEED_PX_PER_SECOND,
+    target_speed: MIN_SPEED_PX_PER_SECOND,
     pace_time: 0,
   };
   path.turn_radius = Math.min(MAX_TURN_RADIUS, path.bounds.width * TURN_RADIUS_RATIO, path.bounds.height * TURN_RADIUS_RATIO);
@@ -115,16 +117,17 @@ function snake_path(width, height, inset, { trail = DEFAULT_TRAIL, random = Math
   return path;
 }
 
-function advance_snake_path(path, delta) {
-  path.pace_time -= delta;
+function advance_snake_path(path, delta_seconds) {
+  path.pace_time -= delta_seconds;
   if (path.pace_time <= 0) {
-    path.target_speed = MIN_SPEED + path.random() * SPEED_RANGE;
+    path.target_speed = MIN_SPEED_PX_PER_SECOND + path.random() * SPEED_RANGE_PX_PER_SECOND;
     path.pace_time = MIN_PACE_SECONDS + path.random() * PACE_RANGE_SECONDS;
   }
-  path.speed += (path.target_speed - path.speed) * (1 - Math.exp(-SPEED_EASING * delta));
-  path.head = Math.min(path.length, path.head + path.speed * delta);
+  path.speed += (path.target_speed - path.speed) * (1 - Math.exp(-SPEED_EASING * delta_seconds));
+  path.head = Math.min(path.length, path.head + path.speed * delta_seconds);
   extend_path(path, path.head + LOOKAHEAD);
   let discard = 0;
+  // Retain one point before the trail cutoff for interpolation.
   while (discard + 1 < path.points.length && path.points[discard + 1].distance < path.head - path.trail) {
     discard += 1;
   }
@@ -134,12 +137,12 @@ function advance_snake_path(path, delta) {
 }
 
 function snake_point(path, distance) {
-  const offset = Math.max(path.points[0].distance, Math.min(path.length, distance));
+  const clamped_distance = Math.max(path.points[0].distance, Math.min(path.length, distance));
   let low = 0;
   let high = path.points.length - 1;
   while (high - low > 1) {
     const middle = Math.floor((low + high) * HALF);
-    if (path.points[middle].distance <= offset) {
+    if (path.points[middle].distance <= clamped_distance) {
       low = middle;
     } else {
       high = middle;
@@ -147,14 +150,14 @@ function snake_point(path, distance) {
   }
   const start = path.points[low];
   const end = path.points[high];
-  let mix = 0;
+  let segment_fraction = 0;
   if (end.distance > start.distance) {
-    mix = (offset - start.distance) / (end.distance - start.distance);
+    segment_fraction = (clamped_distance - start.distance) / (end.distance - start.distance);
   }
   return {
-    x: start.x + (end.x - start.x) * mix,
-    y: start.y + (end.y - start.y) * mix,
-    angle: Math.atan2(end.y - start.y, end.x - start.x) * DEGREES,
+    x: start.x + (end.x - start.x) * segment_fraction,
+    y: start.y + (end.y - start.y) * segment_fraction,
+    angle: Math.atan2(end.y - start.y, end.x - start.x) * DEGREES_PER_RADIAN,
   };
 }
 

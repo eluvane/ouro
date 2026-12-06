@@ -1,7 +1,7 @@
--- Complexity metrics weight branching structure, never naming or formatting.
--- Cyclomatic: one plus matches, arms, handler clauses, and nested fixes.
--- Cognitive: each match or handle adds its nesting level plus one, each arm
--- adds its nesting level (at least one), fixes and matches deepen nesting.
+-- Cyclomatic complexity is one plus branch points, arms, and nested fixes.
+-- Matches, if, if let, coalescing, and handlers count as branch points.
+-- Cognitive complexity adds the nesting level plus one for each branch point
+-- and the nesting level (at least one) for each arm.
 
 -- @entry complexity_metrics
 -- @entry cx_cyclomatic
@@ -52,7 +52,8 @@ def cx_arm_weight (nest : Nat) : Nat :=
     | S _ => nest
     end;
 
--- Threaded accumulator walk; children sit one level deeper.
+-- AST depth grows at every child. Cognitive nesting grows on branch paths
+-- and in fix bodies.
 private def cx_visit_with_fuel (initial_fuel : Nat) : Ast -> Nat -> Nat -> CxAcc -> CxAcc :=
   fun (root : Ast) (initial_depth : Nat) (initial_nest : Nat) (initial_acc : CxAcc) =>
     (fix cx_visit (fuel : Nat) (node : Ast) (depth : Nat) (nest : Nat) (acc0 : CxAcc) : CxAcc :=
@@ -126,10 +127,12 @@ def cx_count_params : Ast -> Nat :=
 
 -- The definition's own fix is its body, not a nested one.
 def complexity_metrics_with_fuel (fuel : Nat) (a : Ast) : CxMetrics :=
-    let (MkCxAcc m b f n d g) := cx_visit_with_fuel fuel a (S Z) Z cx_zero in
-    let nested : Nat :=
-      if ast_is_fix_body a then pred f else f in
-    MkCxMetrics (S (add(m, add b nested))) g (cx_count_params a) n d;
+    let (MkCxAcc branch_points arms fixes nodes depth cognitive) :=
+      cx_visit_with_fuel fuel a (S Z) Z cx_zero in
+    let nested_fixes : Nat :=
+      if ast_is_fix_body a then pred fixes else fixes in
+    MkCxMetrics (S (add(branch_points, add arms nested_fixes))) cognitive (cx_count_params a)
+      nodes depth;
 
 def complexity_metrics (a : Ast) : CxMetrics :=
     complexity_metrics_with_fuel (ast_size a) a;

@@ -206,7 +206,8 @@ static const char *lookup_name(const struct intern_name *tab, int n,
 	return first < n && tab[first].id == id ? tab[first].s : 0;
 }
 
-static int browser_entry_count(const char *text)
+/* An unset value keeps all exports. Invalid input returns -1. */
+static int parse_browser_entry_count(const char *text)
 {
 	int count = 0;
 	if (text == 0)
@@ -224,33 +225,33 @@ static int browser_entry_count(const char *text)
 }
 
 static int select_browser_entries(const struct core_body *bodies, ouro_v *const *ids,
-				  int n, int count, struct core_body *entries,
+				  int body_count, int entry_count, struct core_body *entries,
 				  ouro_v **entry_ids)
 {
 	int slot;
-	for (slot = 0; slot < count; slot++) {
-		char expected[MAX_NAME];
-		int found = -1;
+	for (slot = 0; slot < entry_count; slot++) {
+		char wrapper_name[MAX_NAME];
+		int body_index = -1;
 		int i;
 		if (slot == 0)
-			strcpy(expected, BROWSER_ENTRY_WRAPPER);
+			strcpy(wrapper_name, BROWSER_ENTRY_WRAPPER);
 		else
-			snprintf(expected, sizeof expected, "%s_%d", BROWSER_ENTRY_WRAPPER, slot);
-		for (i = 0; i < n; i++) {
-			if (bodies[i].name == 0 || strcmp(bodies[i].name, expected) != 0)
+			snprintf(wrapper_name, sizeof wrapper_name, "%s_%d", BROWSER_ENTRY_WRAPPER, slot);
+		for (i = 0; i < body_count; i++) {
+			if (bodies[i].name == 0 || strcmp(bodies[i].name, wrapper_name) != 0)
 				continue;
-			if (found >= 0) {
-				fprintf(stderr, "ouro1: duplicate checked browser entry %s\n", expected);
+			if (body_index >= 0) {
+				fprintf(stderr, "ouro1: duplicate checked browser entry %s\n", wrapper_name);
 				return 0;
 			}
-			found = i;
+			body_index = i;
 		}
-		if (found < 0) {
-			fprintf(stderr, "ouro1: missing checked browser entry %s\n", expected);
+		if (body_index < 0) {
+			fprintf(stderr, "ouro1: missing checked browser entry %s\n", wrapper_name);
 			return 0;
 		}
-		entries[slot] = bodies[found];
-		entry_ids[slot] = ids[found];
+		entries[slot] = bodies[body_index];
+		entry_ids[slot] = ids[body_index];
 	}
 	return 1;
 }
@@ -515,7 +516,7 @@ static int shim_id_order(const void *left, const void *right)
 	return (left_id > right_id) - (left_id < right_id);
 }
 
-static int browser_u64_binding(const char *key, unsigned long length)
+static int is_supported_browser_u64_key(const char *key, unsigned long length)
 {
 #define MATCH_BROWSER_U64(_operation, allowed) \
 	if (length == sizeof(allowed) - 1 && memcmp(key, allowed, sizeof(allowed) - 1) == 0) \
@@ -525,17 +526,17 @@ static int browser_u64_binding(const char *key, unsigned long length)
 	return 0;
 }
 
-static int emit_browser_u64_shims(ouro_v *bindings, ouro_v *const *ids, int nids)
+static int emit_browser_u64_shims(ouro_v *bindings, ouro_v *const *body_ids, int body_count)
 {
 	static const char word_prefix[] = "ouro.u64.";
 	static const char string_prefix[] = "prim_string_";
-	int declared = 0;
+	int primitive_declared = 0;
 	while (!list_done(bindings)) {
 		ouro_v *pair;
 		unsigned long id;
 		unsigned long length;
 		unsigned long key_offset = 0;
-		const char *unavailable = NULL;
+		const char *unavailable_message = NULL;
 		char *key;
 		if (bindings->tag != 1 || bindings->n != 2 ||
 		    (pair = OURO_F(bindings, 0)) == 0 || pair->n != 2) {
@@ -544,10 +545,10 @@ static int emit_browser_u64_shims(ouro_v *bindings, ouro_v *const *ids, int nids
 		}
 		id = as_nat(OURO_F(pair, 0));
 		key = codes_to_heap(OURO_F(pair, 1), &length);
-		if (browser_u64_binding(key, length)) {
-			if (!declared) {
+		if (is_supported_browser_u64_key(key, length)) {
+			if (!primitive_declared) {
 				fputs("ouro_v *ouro_browser_u64_primitive(const char *key);\n", stdout);
-				declared = 1;
+				primitive_declared = 1;
 			}
 			printf("static ouro_v *ouro_c%lu;\n", id);
 			printf("static ouro_v *ouro_g%lu(void){if(ouro_c%lu==0){ouro_static_begin();"
@@ -556,19 +557,20 @@ static int emit_browser_u64_shims(ouro_v *bindings, ouro_v *const *ids, int nids
 			printf(");ouro_static_end();}return ouro_c%lu;}\n", id);
 		} else if (length >= sizeof word_prefix &&
 			   memcmp(key, word_prefix, sizeof word_prefix - 1) == 0) {
-			unavailable = "unsupported browser U64 primitive ";
+			unavailable_message = "unsupported browser U64 primitive ";
 		} else if (length >= sizeof string_prefix &&
 			   memcmp(key, string_prefix, sizeof string_prefix - 1) == 0) {
-			unavailable = "unsupported browser String primitive ouro.string.";
+			unavailable_message = "unsupported browser String primitive ouro.string.";
 			key_offset = sizeof string_prefix - 1;
 		}
-		if (unavailable != NULL) {
-			int body = 0;
-			while (body < nids && as_nat(ids[body]) != id)
-				body++;
-			if (body == nids) {
+		if (unavailable_message != NULL) {
+			/* A checked body supplies its own getter. */
+			int body_index = 0;
+			while (body_index < body_count && as_nat(body_ids[body_index]) != id)
+				body_index++;
+			if (body_index == body_count) {
 				printf("static ouro_v *ouro_g%lu(void) __attribute__((unavailable(\"%s\" ",
-				       id, unavailable);
+				       id, unavailable_message);
 				shim_emit_c_string(key + key_offset, length - key_offset);
 				fputs(")));\n", stdout);
 			}
@@ -967,9 +969,9 @@ int main(int argc, char **argv)
 	int check_only = 0;
 	int emit_c = 0;
 	int emit_c_after_checks = 0;
-	const char *browser_u64_mode = getenv("OURO_EMIT_BROWSER_U64");
-	int browser_u64 = browser_u64_mode != 0 && strcmp(browser_u64_mode, "1") == 0;
-	int browser_entries = browser_entry_count(getenv("OURO_EMIT_BROWSER_ENTRY_COUNT"));
+	const char *browser_u64_setting = getenv("OURO_EMIT_BROWSER_U64");
+	int emit_browser_u64 = browser_u64_setting != 0 && strcmp(browser_u64_setting, "1") == 0;
+	int browser_entry_count = parse_browser_entry_count(getenv("OURO_EMIT_BROWSER_ENTRY_COUNT"));
 	const char *file = 0;
 	const char *mod = "";
 	const char *checked_out = 0;
@@ -1028,11 +1030,11 @@ int main(int argc, char **argv)
 			emit_c_after_checks ? "--emit-c-after-checks" : "--emit-c");
 		return 2;
 	}
-	if (browser_u64 && (!emit_c || getenv("OURO_EMIT_IO_SHIMS") != 0)) {
+	if (emit_browser_u64 && (!emit_c || getenv("OURO_EMIT_IO_SHIMS") != 0)) {
 		fputs("ouro1: browser U64 requires checked C emission without host IO shims\n", stderr);
 		return 2;
 	}
-	if (browser_entries < 0 || (browser_entries > 0 && !browser_u64)) {
+	if (browser_entry_count < 0 || (browser_entry_count > 0 && !emit_browser_u64)) {
 		fputs("ouro1: OURO_EMIT_BROWSER_ENTRY_COUNT requires a count from 1 to 64 and browser U64 emission\n",
 		      stderr);
 		return 2;
@@ -1270,7 +1272,7 @@ int main(int argc, char **argv)
 
 		fprintf(stderr, "ouro1: emit cores=%d names=%d\n", n, ntab);
 
-		if (browser_u64)
+		if (emit_browser_u64)
 			fputs("#define OURO_BROWSER_U64_V1 1\n", stdout);
 		ouro_write_codes(hdr, stdout);
 		for (i = 0; i < n; i++) {
@@ -1278,15 +1280,13 @@ int main(int argc, char **argv)
 			ouro_heap_reset();
 		}
 
-		/* Standalone-program mode: bind runtime axioms and string
-		   literals to the C host. Off by default so stage emission
-		   stays byte-identical; scripts/build_tool.sh turns it on. */
-		if (browser_u64) {
+		if (emit_browser_u64) {
 			if (!emit_browser_u64_shims(bindings_v, ids, n)) {
 				backend_failed = 1;
 				goto backend_done;
 			}
 		} else if (getenv("OURO_EMIT_IO_SHIMS") != 0) {
+			/* C host bindings are opt-in so ordinary stage emission stays byte-identical. */
 			emit_runtime_shims(intern_perm, ids, n, type_ids_v, bindings_v);
 		}
 
@@ -1296,7 +1296,7 @@ int main(int argc, char **argv)
 						     names_descending);
 			bodies[i].name = nm;
 			/* Scoped operations use source ownership. Browser operations use checked bindings. */
-			if (!browser_u64 && nm != 0 && is_fast(nm) &&
+			if (!emit_browser_u64 && nm != 0 && is_fast(nm) &&
 			    !(getenv("OURO_EMIT_SCOPED_ARITHMETIC") != 0 &&
 			      (strcmp(nm, "add") == 0 || strcmp(nm, "mul") == 0 ||
 			       strcmp(nm, "sub") == 0 ||
@@ -1335,15 +1335,15 @@ int main(int argc, char **argv)
 		export_rows = bodies;
 		export_ids = ids;
 		export_count = n;
-		if (browser_entries > 0) {
-			if (!select_browser_entries(bodies, ids, n, browser_entries,
+		if (browser_entry_count > 0) {
+			if (!select_browser_entries(bodies, ids, n, browser_entry_count,
 						    browser_export_rows, browser_export_ids)) {
 				backend_failed = 1;
 				goto backend_done;
 			}
 			export_rows = browser_export_rows;
 			export_ids = browser_export_ids;
-			export_count = browser_entries;
+			export_count = browser_entry_count;
 		}
 
 		ouro_write_codes(count_open, stdout);

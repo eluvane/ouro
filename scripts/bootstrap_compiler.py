@@ -63,6 +63,7 @@ HELPERS = (*HISTORICAL_HELPERS, "scripts/native_tool_build.py")
 RUNTIME = (
     "runtime/bootstrap.c", "runtime/frontend_link.c", "runtime/ouro_rt.c", "runtime/ouro_rt.h",
     "runtime/ouro_host_values.h", "runtime/ouro_io.c", "runtime/ouro_io.h", "runtime/ouro_prog_main.c",
+    "runtime/ouro_loopback.c", "runtime/ouro_loopback.h",
 )
 ABI_ROOT = "tests/compiler_abi_tests.ouro"
 ABI_CHECK_LABEL = "accept-" + Path(ABI_ROOT).stem

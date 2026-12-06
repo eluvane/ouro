@@ -61,14 +61,80 @@ def uri_codes_valid : List Nat -> Bool :=
 def uri_windows_drive_path (p : String) : String :=
     if andb(str_starts p "/", path_has_drive (str_drop(p, S Z))) then str_drop(p, S Z) else p;
 
-def uri_file_path (uri : String) : Maybe String :=
+private def lsp_unc_component (part : String) : Bool :=
+    andb (notb (str_null part))
+      (andb (notb (str_eq part ".")) (notb (str_eq part "..")));
+
+private def lsp_unc_host (host : String) : Bool :=
+    andb (lsp_unc_component host)
+      (all Nat (fun (byte : Nat) =>
+        orb (is_alnum byte) (orb (leb_nat 128 byte) (elem Nat eq_nat byte [45, 46, 95])))
+        (str_codes host));
+
+-- Split the authority and share before decoding separators.
+private def lsp_unc_parts (decode : String -> String) (path : String)
+    : Maybe (Pair String String) :=
+    match str_split_first path "/" with
+    | Nothing => Nothing (Pair String String)
+    | Just parts =>
+        let (MkPair raw_host rest) := parts in
+        let raw_share : String := str_before rest "/" in
+        let host : String := decode raw_host in
+        let share : String := decode raw_share in
+        if andb (lsp_unc_host host) (andb (lsp_unc_component share)
+          (notb (orb (str_contains share "/") (str_contains share "\\")))) then
+          Just (Pair String String) (MkPair String String (str_cat4 "//" host "/" share)
+            (decode (str_drop rest (str_len raw_share))))
+        else Nothing (Pair String String)
+    end;
+
+private def lsp_native_unc_parts (path : String) : Maybe (Pair String String) :=
+    match str_strip_prefix (path_from_host path) "//" with
+    | Nothing => Nothing (Pair String String)
+    | Just rest => lsp_unc_parts (fun (part : String) => part) rest
+    end;
+
+-- Resolve dot segments within the share, which is the Windows volume root.
+private def lsp_join_unc (share : String) (suffix : String) : String :=
+    let tail : String := path_normalize (str_concat "/" suffix) in
+    if str_eq tail "/" then share else str_concat share tail;
+
+private def lsp_local_uri_path (rest : String) : Maybe String :=
+    let path : String := uri_windows_drive_path (uri_decode rest) in
+    if path_is_abs path then Just (String, path_normalize path) else Nothing String;
+
+private def lsp_unc_uri_path (share : String) (rest : String) : Maybe String :=
+    let network : String := str_strip_prefix rest "//" ?? rest in
+    match lsp_unc_parts uri_decode network with
+    | Nothing => Nothing String
+    | Just parts =>
+        let (MkPair candidate suffix) := parts in
+        if str_eq (str_lower candidate) (str_lower share) then
+          Just String (lsp_join_unc share suffix)
+        else Nothing String
+    end;
+
+-- A canonical UNC workspace root selects remote file URI support.
+def uri_file_path (root : String) (uri : String) : Maybe String :=
     if let Just rest := str_strip_prefix uri "file://" then
       if andb (uri_codes_valid (str_codes rest))
         (andb (notb (str_contains rest "#")) (notb (str_contains rest "?"))) then
-        let path : String := uri_windows_drive_path (uri_decode rest) in
-        if path_is_abs path then Just(String, path_normalize path) else Nothing String
+        if andb (str_starts rest "/") (notb (str_starts rest "//")) then
+          lsp_local_uri_path rest
+        else match lsp_native_unc_parts root with
+          | Nothing => lsp_local_uri_path rest
+          | Just parts => lsp_unc_uri_path (fst String String parts) rest
+        end
       else Nothing String
     else Nothing String;
+
+def lsp_resolve_import_path (base : String) (spelling : String) : String :=
+    match lsp_native_unc_parts base with
+    | Nothing => path_resolve_from_file base spelling
+    | Just parts =>
+        let (MkPair share suffix) := parts in
+        lsp_join_unc share (str_cat3 (path_dirname suffix) "/" spelling)
+    end;
 
 def uri_path_byte (byte : Nat) : String :=
     if
@@ -84,7 +150,10 @@ def path_to_uri (path : String) : String :=
     let normalized : String := path_from_host path in
     let encoded : String := str_join ""
       (map Nat String uri_path_byte (str_codes normalized)) in
-    if str_starts normalized "/" then str_concat "file://" encoded else str_cat3 "file://" "/" encoded;
+    if let Just _ := lsp_native_unc_parts normalized then
+      str_concat "file://" (str_drop encoded 2)
+    else if str_starts normalized "/" then str_concat "file://" encoded
+    else str_cat3 "file://" "/" encoded;
 
 -- A following str_lines segment proves that this line ended with LF.
 -- Only then can a final CR belong to CRLF.

@@ -5,8 +5,6 @@
 
 import "format.ouro";
 
--- Reuse `ch_comma` from `std/char.ouro` to avoid a duplicate name under plain imports.
-
 inductive CsvCell : Type :=
   | MkCell : String -> CsvCell;
 
@@ -36,36 +34,37 @@ def csv_split_row (s : String) : List String :=
   match orb(str_contains s "\"", str_contains s (str_of_codes [ch_nul])) with
   | False => str_split s ch_comma
   | True =>
-    (fix go (fuel : Nat) (cs : List Nat) (cur : List Nat) (in_q : Bool) (acc : List String) : List String :=
+    (fix scan (fuel : Nat) (pending : List Nat) (reversed_field : List Nat) (in_quotes : Bool)
+        (reversed_fields : List String) : List String :=
       match fuel with
-      | Z => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat cur)) acc)
-      | S fuel2 =>
-        match cs with
-        | Nil => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat cur)) acc)
-        | Cons c rest =>
-          match in_q with
+      | Z => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
+      | S remaining_fuel =>
+        match pending with
+        | Nil => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
+        | Cons byte rest =>
+          match in_quotes with
           | True =>
-            match eq_nat c ch_quote with
+            match eq_nat byte ch_quote with
             | True =>
               match rest with
-              | Cons c2 rest2 =>
-                match eq_nat c2 ch_quote with
-                | True => go fuel2 rest2 (Cons Nat ch_quote cur) True acc
-                | False => go fuel2 rest cur False acc
+              | Cons next_byte after_next =>
+                match eq_nat next_byte ch_quote with
+                | True => scan remaining_fuel after_next (Cons Nat ch_quote reversed_field) True reversed_fields
+                | False => scan remaining_fuel rest reversed_field False reversed_fields
                 end
-              | Nil => go fuel2 rest cur False acc
+              | Nil => scan remaining_fuel rest reversed_field False reversed_fields
               end
-            | False => go fuel2 rest (Cons Nat c cur) True acc
+            | False => scan remaining_fuel rest (Cons Nat byte reversed_field) True reversed_fields
             end
           | False =>
-            match eq_nat c ch_quote with
-            | True => go fuel2 rest cur True acc
+            match eq_nat byte ch_quote with
+            | True => scan remaining_fuel rest reversed_field True reversed_fields
             | False =>
-              match eq_nat c ch_comma with
+              match eq_nat byte ch_comma with
               | True =>
-                go fuel2 rest (Nil Nat) False
-                  (Cons String (str_of_codes (reverse_lin Nat cur)) acc)
-              | False => go fuel2 rest (Cons Nat c cur) False acc
+                scan remaining_fuel rest (Nil Nat) False
+                  (Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
+              | False => scan remaining_fuel rest (Cons Nat byte reversed_field) False reversed_fields
               end
             end
           end

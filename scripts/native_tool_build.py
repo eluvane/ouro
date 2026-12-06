@@ -52,7 +52,8 @@ C_WORKER_MEMORY_MIB = 512
 COMPILER_SHARD_C_WORKERS_ENV = "OURO_CI_COMPILER_SHARD_C_WORKERS"
 COMPILER_SHARD_C_MEMORY_MIB = C_BUILD_BASE_MEMORY_MIB + 2 * C_WORKER_MEMORY_MIB
 RUNTIME = ("runtime/ouro_rt.c", "runtime/ouro_io.c", "runtime/ouro_prog_main.c",
-           "runtime/frontend_link.c")
+           "runtime/frontend_link.c", "runtime/ouro_loopback.c")
+LOOPBACK_LIBRARIES = ("-lws2_32",) if os.name == "nt" else ()
 BUILD_INPUTS = (
     "scripts/build_tool.sh", "scripts/native_tool_build.py", "scripts/ouro_build.py",
     "scripts/generated_c_shards.py",
@@ -66,7 +67,7 @@ BUILD_INPUTS = (
 SHARD_GROUP_SIZE = 256
 SHARD_SETTINGS = {"backend_group_size": SHARD_GROUP_SIZE, "schema": "v1",
                   "backend_export_suffix": "", "backend_only": True}
-EXTRA_CFLAGS = ("-Werror=implicit-function-declaration", "-DOURO_FE_FLAT_EXPORTS")
+EXTRA_CFLAGS = ("-Werror=implicit-function-declaration", "-DOURO_FE_FLAT_EXPORTS", "-DOURO_ENABLE_LOOPBACK")
 EMIT_MODES = {"OURO_EMIT_IO_SHIMS": "1", "OURO_EMIT_SCOPED_ARITHMETIC": "1"}
 
 # Transitional C-host quality commands accept UTF-8 paths, including argv.
@@ -1029,7 +1030,8 @@ def build_artifacts_current(directory: Path, cfg: build.ResolvedConfig, inputs: 
         linked = directory / "tool.link.exe" if embedded else cached_binary
         link_stamp = Path(str(linked) + ".cmdhash")
         link = built["link"]
-        command = [cc, *inputs["cflags"], *inputs["link_flags"], "-o", str(linked), *(str(obj) for obj in objects)]
+        command = [cc, *inputs["cflags"], *inputs["link_flags"], "-o", str(linked),
+                   *(str(obj) for obj in objects), *LOOPBACK_LIBRARIES]
         expected = build.command_hash(command, inputs["cc"])
         # An installed copy retains link proof even if its cached image was evicted.
         link_image = linked if embedded else binary
@@ -1288,6 +1290,7 @@ def _build_tool(args: argparse.Namespace, cfg: build.ResolvedConfig, *,
                         output=linked,
                         object_dir=tool_object_dir(cfg, inputs, directory, isolated=isolated),
                         include_dirs=[ROOT / "runtime"], extra_cflags=EXTRA_CFLAGS,
+                        link_libraries=LOOPBACK_LIBRARIES,
                         jobs=_c_worker_count(cfg, explicit_jobs=getattr(args, "jobs", None) is not None,
                                              compiler_shard_workers=getattr(args, "compiler_shard_c_workers", None)),
                         generated_c_shards=shard_report,

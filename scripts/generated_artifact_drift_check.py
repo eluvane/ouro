@@ -111,20 +111,22 @@ def current_reference(seed: Path, cfg) -> tuple[dict[str, Path], dict[str, Any],
     receipt = seed.with_name("ouro1.bootstrap.json")
     if not bootstrap.installed_current(seed, receipt, selected):
         raise ValueError("current compiler or complete P1/P2 evidence does not match current inputs")
-    data = read_json_object_or_none(receipt)
-    if data is None:
+    receipt_fields = read_json_object_or_none(receipt)
+    if receipt_fields is None:
         raise ValueError("current compiler receipt became unreadable")
-    work = Path(data["work"])
+    work = Path(receipt_fields["work"])
     if work.parent != cfg.path("build_dir") / "bootstrap":
         raise ValueError("current compiler evidence must be in the configured bootstrap directory")
-    paths = [seed, receipt, work / "report.json", work / "inputs.json",
-             *(work / "out" / phase / name for phase in ("p1", "p2") for name in ("driver_u.c", "backend_u.c"))]
-    if any(parent.is_symlink() for path in paths for parent in (path, *path.parents) if parent != ROOT):
+    evidence_paths = [
+        seed, receipt, work / "report.json", work / "inputs.json",
+        *(work / "out" / phase / name for phase in ("p1", "p2") for name in ("driver_u.c", "backend_u.c")),
+    ]
+    if any(parent.is_symlink() for path in evidence_paths for parent in (path, *path.parents) if parent != ROOT):
         raise ValueError("current compiler evidence must use regular configured paths")
     reference = work / "out/p2"
-    paths = {name: reference / name for name in ("driver_u.c", "backend_u.c")}
+    reference_paths = {name: reference / name for name in ("driver_u.c", "backend_u.c")}
     evidence = {"binary": seed, "receipt": receipt, "report": work / "report.json", "inputs": work / "inputs.json"}
-    return (paths, selected, {name: sha256_file(path) for name, path in paths.items()},
+    return (reference_paths, selected, {name: sha256_file(path) for name, path in reference_paths.items()},
             {name: sha256_file(path) for name, path in evidence.items()})
 
 
@@ -221,29 +223,30 @@ def frontend_regen_check(
             return issues, data
         data.update({"out": rel(published_out), "report": rel(published_report)})
     expected = reference["driver_u.c"]
-    promoted = promotion_bytes(raw)
+    normalized_output = promotion_bytes(raw)
     reference_bytes = expected.read_bytes()
     normalized_reference = promotion_bytes(reference_bytes)
-    promoted_hash = out_hash if promoted is raw else hashlib.sha256(promoted).hexdigest()
+    normalized_output_hash = (out_hash if normalized_output is raw
+                              else hashlib.sha256(normalized_output).hexdigest())
     reference_hash = hashlib.sha256(reference_bytes).hexdigest()
     normalized_reference_hash = (reference_hash if normalized_reference is reference_bytes
                                  else hashlib.sha256(normalized_reference).hexdigest())
     data.update({
         "regenerated_sha256": out_hash,
-        "promotion_normalized_sha256": promoted_hash,
+        "promotion_normalized_sha256": normalized_output_hash,
         "reference": rel(expected),
         "reference_sha256": reference_hash,
         "reference_promotion_normalized_sha256": normalized_reference_hash,
         "bytes": len(raw),
-        "promotion_normalized_bytes": len(promoted),
+        "promotion_normalized_bytes": len(normalized_output),
     })
-    if promoted != normalized_reference:
+    if normalized_output != normalized_reference:
         issues.append({
             "reason": "frontend generated artifact drift",
             "regenerated": rel(published_out),
             "reference": rel(expected),
             "regenerated_sha256": out_hash,
-            "promotion_normalized_sha256": promoted_hash,
+            "promotion_normalized_sha256": normalized_output_hash,
             "reference_sha256": reference_hash,
         })
     return issues, data
@@ -298,32 +301,33 @@ def stage_loop_check(
             continue
         raw = regenerated.read_bytes()
         # Promotion uses universal-newline text reads and an LF binary writer.
-        promoted = promotion_bytes(raw)
+        normalized_output = promotion_bytes(raw)
         reference_bytes = expected.read_bytes()
         normalized_reference = promotion_bytes(reference_bytes)
-        rh = hashlib.sha256(raw).hexdigest()
-        ph = rh if promoted is raw else hashlib.sha256(promoted).hexdigest()
+        raw_hash = hashlib.sha256(raw).hexdigest()
+        normalized_output_hash = (raw_hash if normalized_output is raw
+                                  else hashlib.sha256(normalized_output).hexdigest())
         reference_hash = hashlib.sha256(reference_bytes).hexdigest()
         normalized_reference_hash = (reference_hash if normalized_reference is reference_bytes
                                      else hashlib.sha256(normalized_reference).hexdigest())
-        same = promoted == normalized_reference
+        same = normalized_output == normalized_reference
         comparisons.append({
             "artifact": name,
             "regenerated": rel(regenerated),
             "reference": rel(expected),
-            "regenerated_sha256": rh,
-            "promotion_normalized_sha256": ph,
+            "regenerated_sha256": raw_hash,
+            "promotion_normalized_sha256": normalized_output_hash,
             "reference_sha256": reference_hash,
             "reference_promotion_normalized_sha256": normalized_reference_hash,
-            "promotion_normalized": raw != promoted,
+            "promotion_normalized": raw != normalized_output,
             "pass": same,
         })
         if not same:
             issues.append({
                 "reason": "stage-loop generated artifact drift",
                 "artifact": name,
-                "regenerated_sha256": rh,
-                "promotion_normalized_sha256": ph,
+                "regenerated_sha256": raw_hash,
+                "promotion_normalized_sha256": normalized_output_hash,
                 "reference_sha256": reference_hash,
             })
     data["reference_artifact_comparisons"] = comparisons

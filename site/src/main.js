@@ -30,6 +30,10 @@ init($, {
 
 const page = document.documentElement;
 let current_component = null;
+let navigation_version = 0;
+let pending_boot = Promise.resolve();
+let active_view_transition = null;
+let fading_app = null;
 
 function normalize_path(pathname) {
   const trimmed = pathname
@@ -41,15 +45,15 @@ function normalize_path(pathname) {
   return trimmed;
 }
 
-function get_component_for_path(pathname) {
-  const clean_path = normalize_path(pathname);
-  const clean_docs = normalize_path(site_config.docs_url);
-  const clean_home = normalize_path(site_config.home_url);
+function component_name_for_path(pathname) {
+  const path = normalize_path(pathname);
+  const docs_path = normalize_path(site_config.docs_url);
+  const home_path = normalize_path(site_config.home_url);
 
-  if (clean_path === clean_docs || clean_path.startsWith(`${clean_docs}/`)) {
+  if (path === docs_path || path.startsWith(`${docs_path}/`)) {
     return 'Documentation_App';
   }
-  if (clean_path === clean_home || clean_path === '' || clean_path === '/') {
+  if (path === home_path || path === '/') {
     return 'Site_App';
   }
   return null;
@@ -65,14 +69,51 @@ const titles = new Map([
   ['Site_App', 'Ouro — dependently typed language and toolchain'],
 ]);
 
-async function render_page_component(target_component, hash) {
+function fragment_target() {
+  const fragment = globalThis.location.hash.slice(1);
+  if (!fragment) {
+    return null;
+  }
+  let id;
+  try {
+    id = decodeURIComponent(fragment);
+  } catch {
+    return null;
+  }
+  return document.querySelector(`#${CSS.escape(id)}`);
+}
+
+async function scroll_page(version, page_changed) {
+  await document.fonts.ready;
+  if (version !== navigation_version) {
+    return;
+  }
+  const target = fragment_target();
+  if (target && page_changed) {
+    target.scrollIntoView({ behavior: 'instant' });
+  } else if (target) {
+    target.scrollIntoView();
+  } else if (page_changed) {
+    globalThis.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+  }
+}
+
+async function render_page_component(target_component, version) {
+  if (version !== navigation_version) {
+    return;
+  }
   const loader = component_loaders.get(target_component);
   if (!loader) {
     throw new Error(`Unknown component: ${target_component}`);
   }
 
-  const entry = await loader();
-  entry.components.forEach(register);
+  const component_module = await loader();
+  // Finish the previous document boot before replacing its root.
+  await pending_boot;
+  if (version !== navigation_version) {
+    return;
+  }
+  component_module.components.forEach(register);
 
   const title = titles.get(target_component);
   if (title) {
@@ -81,9 +122,9 @@ async function render_page_component(target_component, hash) {
 
   const old_app = document.querySelector('#app');
   if (old_app) {
-    const comp = $(old_app).data('_component');
-    if (comp && typeof comp.stop === 'function') {
-      comp.stop();
+    const mounted_component = $(old_app).data('_component');
+    if (mounted_component && typeof mounted_component.stop === 'function') {
+      mounted_component.stop();
     }
   }
 
@@ -98,67 +139,72 @@ async function render_page_component(target_component, hash) {
     document.body.appendChild(new_app);
   }
 
-  await boot();
-  await document.fonts.ready;
   current_component = target_component;
+  const mounted = Promise.resolve().then(boot);
+  pending_boot = mounted.catch(() => {
+    current_component = null;
+  });
+  await mounted;
+  await scroll_page(version, true);
+}
 
-  if (hash) {
-    const target = document.querySelector(hash);
-    if (target) {
-      target.scrollIntoView({ behavior: 'instant' });
+function restore_fade() {
+  if (fading_app) {
+    fading_app.style.opacity = '';
+    fading_app = null;
+  }
+}
+
+async function transition_to(target_component) {
+  navigation_version += 1;
+  const version = navigation_version;
+  active_view_transition?.skipTransition();
+  active_view_transition = null;
+  restore_fade();
+
+  if (current_component === target_component) {
+    await pending_boot;
+    if (version !== navigation_version) {
+      return;
+    }
+    if (current_component === target_component) {
+      await scroll_page(version, false);
       return;
     }
   }
-  globalThis.scrollTo({ top: 0, left: 0, behavior: 'instant' });
-}
 
-async function transition_to(target_component, hash) {
-  if (current_component === target_component) {
-    if (hash) {
-      const target = document.querySelector(hash);
-      if (target) {
-        target.scrollIntoView();
+  if (globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    await render_page_component(target_component, version);
+    return;
+  }
+
+  if (typeof document.startViewTransition === 'function') {
+    const transition = document.startViewTransition(() =>
+      render_page_component(target_component, version),
+    );
+    active_view_transition = transition;
+    try {
+      await transition.finished;
+    } finally {
+      if (active_view_transition === transition) {
+        active_view_transition = null;
       }
     }
     return;
   }
 
-  if (globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    await render_page_component(target_component, hash);
-    return;
+  fading_app = document.querySelector('#app');
+  if (fading_app) {
+    fading_app.style.opacity = '0';
+    await new Promise((resolve) => setTimeout(resolve, FALLBACK_FADE_DURATION_MS));
   }
-
-  if (typeof document.startViewTransition === 'function') {
-    const transition = document.startViewTransition(async () => {
-      await render_page_component(target_component, hash);
-    });
-    await transition.finished;
-  } else {
-    const app = document.querySelector('#app');
-    if (app) {
-      app.style.opacity = '0';
-      await new Promise((resolve) =>
-        setTimeout(resolve, FALLBACK_FADE_DURATION_MS),
-      );
-    }
-    await render_page_component(target_component, hash);
-    const updated_app = document.querySelector('#app');
-    if (updated_app) {
-      updated_app.style.opacity = '1';
+  try {
+    await render_page_component(target_component, version);
+  } finally {
+    if (version === navigation_version) {
+      restore_fade();
     }
   }
-}
-
-async function navigate(to_url) {
-  const url = new URL(to_url, globalThis.location.href);
-  const target_component = get_component_for_path(url.pathname);
-  if (!target_component) {
-    globalThis.location.href = to_url;
-    return;
-  }
-
-  globalThis.history.pushState(null, '', to_url);
-  await transition_to(target_component, url.hash);
 }
 
 document.addEventListener('click', (event) => {
@@ -196,35 +242,35 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  const target_component = get_component_for_path(url.pathname);
+  const target_component = component_name_for_path(url.pathname);
   if (!target_component) {
     return;
   }
 
   event.preventDefault();
-  navigate(url.pathname + url.search + url.hash);
+  globalThis.history.pushState(null, '', url.pathname + url.search + url.hash);
+  transition_to(target_component);
 });
 
 globalThis.addEventListener('popstate', () => {
-  const target_component = get_component_for_path(
-    globalThis.location.pathname,
-  );
+  const target_component = component_name_for_path(globalThis.location.pathname);
   if (target_component) {
-    transition_to(target_component, globalThis.location.hash);
+    transition_to(target_component);
   }
 });
 
 page.classList.add('is-loading');
+const initial_navigation = navigation_version;
 
 try {
   const initial_app = document.querySelector('#app');
   let initial_component = initial_app?.dataset.componentInitName;
   if (!initial_component) {
     initial_component =
-      get_component_for_path(globalThis.location.pathname) || 'Site_App';
+      component_name_for_path(globalThis.location.pathname) || 'Site_App';
   }
 
-  await render_page_component(initial_component, globalThis.location.hash);
+  await render_page_component(initial_component, initial_navigation);
 
   const preload_all = () => {
     const load_docs = component_loaders.get('Documentation_App');
@@ -244,7 +290,7 @@ try {
   }
 } catch {
   const app = document.querySelector('#app');
-  if (app !== null) {
+  if (initial_navigation === navigation_version && app !== null) {
     app.textContent =
       'The page could not start. Check the browser console for details.';
   }

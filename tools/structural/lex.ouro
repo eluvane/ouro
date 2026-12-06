@@ -1,6 +1,5 @@
--- Lossless lexical regions for Ouro, shell, C and OCaml sources.
--- Mirrors structural_quality.lex exactly, including here-documents, nested
--- OCaml comments, quote-in-identifier rules and all three failure messages.
+-- Lexical regions for the repository structural gate. Parity tests compare
+-- tokens, comments, and errors with structural_quality_legacy.lex.
 
 import "stext.ouro",
   "../../std/data.ouro";
@@ -64,8 +63,7 @@ def st_seq_width (s : String) (slen : Nat) (pos : Nat) : Nat :=
     let width : Nat := st_utf8_len (prim_string_byte_at s pos) in
     if eq_nat width 0 then 1 else if leb_nat(add pos width, slen) then width else 1;
 
--- Scalar count of a byte slice; continuation bytes (128-191) are free.
--- Token start/end mirror Python str indices exactly on validated UTF-8.
+-- Count scalars in a valid UTF-8 slice with scalar-aligned bounds.
 def st_count_scalars (s : String) : Nat -> Nat -> Nat -> Nat :=
     fix go (fuel : Nat) (p : Nat) (stop : Nat) : Nat :=
       match fuel with
@@ -559,15 +557,14 @@ def st_scalar_tokens (source : String) (tokens : List STTok) : List STTok :=
     (fix convert (remaining : List STTok) (byte_pos : Nat) (scalar_pos : Nat) : List STTok :=
       match remaining with
       | Nil => []
-      | Cons token rest => let (MkSTTok text start stop line) := token in
-        let begin : Nat := add scalar_pos
-          (st_count_scalars source (add(sub start byte_pos, 1)) byte_pos start) in
-        let finish : Nat := add begin
-          (st_count_scalars source (add(sub stop start, 1)) start stop) in
-        Cons(STTok, MkSTTok text begin finish line, convert rest stop finish)
+      | Cons token rest => let (MkSTTok text byte_start byte_end line) := token in
+        let scalar_start : Nat := add scalar_pos
+          (st_count_scalars source (add(sub byte_start byte_pos, 1)) byte_pos byte_start) in
+        let scalar_end : Nat := add scalar_start
+          (st_count_scalars source (add(sub byte_end byte_start, 1)) byte_start byte_end) in
+        Cons(STTok, MkSTTok text scalar_start scalar_end line, convert rest byte_end scalar_end)
       end) tokens 0 0;
 
--- The driver only threads state; every region loop lives in a helper.
 private def st_lex_bytes_go (s : String) (slen : Nat) (language : String)
     : Nat -> Nat -> Nat -> List STTok -> List (Pair Nat String)
     -> List (Pair String Bool)
@@ -588,7 +585,7 @@ private def st_lex_bytes_go (s : String) (slen : Nat) (language : String)
           end
       end;
 
--- Token offsets are byte indices. Token text and line numbers match st_lex.
+-- Half-open token ranges use byte offsets. Token text and line numbers match st_lex.
 def st_lex_byte_offsets (source : String) (language : String)
     : Either StLexError (Pair (List STTok) (List (Pair Nat String))) :=
     let slen : Nat := prim_string_length source in

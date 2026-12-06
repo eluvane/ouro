@@ -92,20 +92,20 @@ async function measure(artifactDir, probePath) {
   const spec = decodeProbe(schema, wireProbe);
   const callsPerSample = measurementCallsPerSample(spec);
   const warmupCalls = Math.min(maxWarmupCalls, callsPerSample * 8);
-  const compileStart = performance.now();
+  const compileStartMs = performance.now();
   const module = await adapter.compileBrowserModule(wasm);
-  const compileMs = performance.now() - compileStart;
-  const instantiateStart = performance.now();
+  const compileMs = performance.now() - compileStartMs;
+  const instantiateStartMs = performance.now();
   const instance = adapter.instantiateBrowserExports(schema, module);
-  const instantiateMs = performance.now() - instantiateStart;
+  const instantiateMs = performance.now() - instantiateStartMs;
   const run = instance.exports[spec.name];
-  const samples = [];
+  const batchMeansUsPerCall = [];
   try {
     repeatCall(run, spec, warmupCalls);
     for (let sample = 0; sample < measurementSampleCount; sample += 1) {
-      const start = performance.now();
+      const sampleStartMs = performance.now();
       repeatCall(run, spec, callsPerSample);
-      samples.push((performance.now() - start) * 1000 / callsPerSample);
+      batchMeansUsPerCall.push((performance.now() - sampleStartMs) * 1000 / callsPerSample);
     }
   } finally {
     instance.close();
@@ -130,7 +130,7 @@ async function measure(artifactDir, probePath) {
       warmupCalls,
       sampleCount: measurementSampleCount,
       callsPerSample,
-      batchMeanMicrosecondsPerCall: summarizeSamples(samples),
+      batchMeanMicrosecondsPerCall: summarizeSamples(batchMeansUsPerCall),
     },
   };
 }

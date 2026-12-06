@@ -9,7 +9,7 @@ Work through these six modules in order. First
 | [`02_nat.ouro`](02_nat.ouro) | Inductive natural numbers |
 | [`03_list.ouro`](03_list.ouro) | Polymorphic lists |
 | [`04_holes.ouro`](04_holes.ouro) | Named holes and goal diagnostics |
-| [`05_fix.ouro`](05_fix.ouro) | Structural recursion |
+| [`05_fix.ouro`](05_fix.ouro) | Pattern matching on natural numbers |
 | [`06_effects.ouro`](06_effects.ouro) | Experimental one-shot effects |
 
 `04_holes.ouro` is intentionally incomplete and demonstrates the unresolved
