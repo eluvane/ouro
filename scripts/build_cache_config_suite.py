@@ -24,6 +24,10 @@ from local_scheduler import JOBS_ENV, MEMORY_ENV
 from local_scheduler_test import scheduler_host
 
 ROOT = Path(__file__).resolve().parents[1]
+NATIVE_TOOL_RUNTIME_SOURCES = (
+    "runtime/ouro_rt.c", "runtime/ouro_io.c", "runtime/ouro_prog_main.c",
+    "runtime/frontend_link.c", "runtime/ouro_loopback.c",
+)
 
 
 def copy_repo(dst: Path) -> None:
@@ -50,7 +54,7 @@ def shrink_stage0_generated_c(repo: Path) -> None:
 def write_fake_cc(path: Path) -> None:
     path.write_text(
         r'''#!/usr/bin/env python3
-import hashlib, os, re, stat, sys
+import hashlib, json, os, re, stat, sys
 from pathlib import Path
 
 log = Path(os.environ["FAKE_CC_LOG"])
@@ -115,7 +119,7 @@ for a in args:
 outp.write_text("#!/bin/sh\n# fake linked executable\nexit 0\n" + "\n".join(payload), encoding="utf-8")
 outp.chmod(outp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 with log.open("a", encoding="utf-8") as f:
-    f.write("LINK " + str(outp) + "\n")
+    f.write("LINK " + json.dumps(args) + "\n")
 ''',
         encoding="utf-8",
     )
@@ -808,8 +812,8 @@ print("int main(void) { return 0; }")
     first_receipt = json.loads((repo / "_build/tool-test.build.json").read_text(encoding="utf-8"))
     assert set(first_receipt["inputs"]) == INPUT_FIELDS, "native tool build and its strict receipt consumer disagree"
     baseline = counts(cc_log)
-    # Generated tool plus runtime, IO, entry point and frontend-link objects.
-    assert baseline == (5, 1), baseline
+    object_count = 1 + len(NATIVE_TOOL_RUNTIME_SOURCES)
+    assert baseline == (object_count, 1), baseline
     binary = repo / ("_build/tool-test.exe" if os.name == "nt" else "_build/tool-test")
     baseline_bytes = binary.read_bytes()
     baseline_time = binary.stat().st_mtime_ns
@@ -910,18 +914,18 @@ print("int main(void) { return 0; }")
     before_cc = counts(cc_log)
     fakecc.write_text(fakecc.read_text() + "\n# changed compiler, same version string\n", encoding="utf-8")
     invoke()
-    assert counts(cc_log) == (before_cc[0] + 5, before_cc[1] + 1), "compiler content must invalidate common objects too"
+    assert counts(cc_log) == (before_cc[0] + object_count, before_cc[1] + 1), "compiler content must invalidate common objects too"
     before_flags = counts(cc_log)
     invoke(options=("--opt", "O2"))
-    assert counts(cc_log) == (before_flags[0] + 5, before_flags[1] + 1), "flags must invalidate the installed binary"
+    assert counts(cc_log) == (before_flags[0] + object_count, before_flags[1] + 1), "flags must invalidate the installed binary"
     invoke(options=("--opt", "O2"))
     invoke()
-    assert counts(cc_log) == (before_flags[0] + 5, before_flags[1] + 1), "both flag variants should remain reusable"
+    assert counts(cc_log) == (before_flags[0] + object_count, before_flags[1] + 1), "both flag variants should remain reusable"
 
     before_uncached = counts(cc_log)
     invoke(options=("--no-cache",))
     invoke(options=("--no-cache",))
-    assert counts(cc_log) == (before_uncached[0] + 10, before_uncached[1] + 2)
+    assert counts(cc_log) == (before_uncached[0] + 2 * object_count, before_uncached[1] + 2)
     entry.write_text(entry.read_text() + "\n-- invalidate\n", encoding="utf-8")
     env["FAKE_EMIT_FAIL"] = "1"
     invoke(failure=True)
@@ -1027,7 +1031,7 @@ raise SystemExit(native.main())
     invoke()
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["cache"] == "miss" and receipt["emission_cache"] == "hit"
-    assert emission_count() == 1 and counts(cc_log) == (5, 1)
+    assert emission_count() == 1 and counts(cc_log) == (1 + len(NATIVE_TOOL_RUNTIME_SOURCES), 1)
     assert shard.read_bytes() == shard_bytes and emission_path.read_bytes() == original_emission
     assert receipt["generated_sha256"] == sha256_file(generated)
     assert receipt["build"]["generated_c_shards"]["manifest_cache"] == "miss"
@@ -1245,11 +1249,30 @@ print("ouro_v *ouro_export_value(int i){switch(i){case 0:return ouro_g513();defa
     assert manifest[:2] == ["shard-dependency.ouro", entry.name], manifest
     shards = first["build"]["generated_c_shards"]
     assert shards["settings"]["backend_group_size"] == 256 and shards["settings"]["backend_export_suffix"] == ""
-    assert shards["summary"]["compile_shards"] == 4 and counts(cc_log) == (8, 1), first
-    assert first["build"]["sources"][-4:][0]["source"] == "runtime/ouro_rt.c"
+    assert shards["summary"]["compile_shards"] == 4
+    runtime_sources = first["build"]["sources"][4:]
+    assert [row["source"] for row in runtime_sources] == list(NATIVE_TOOL_RUNTIME_SOURCES)
+    assert counts(cc_log) == (4 + len(NATIVE_TOOL_RUNTIME_SOURCES), 1), first
+    link_stamp = repo / first["build"]["link"]["cmdhash"]
+    link_record = json.loads(link_stamp.read_bytes())
+    link_invocations = [json.loads(line.removeprefix("LINK ")) for line in cc_log.read_text(encoding="utf-8").splitlines()
+                        if line.startswith("LINK ")]
+    assert len(link_invocations) == 1
+    expected_link_inputs = [str(repo / path) for path in first["build"]["objects"]]
+    if os.name == "nt":
+        expected_link_inputs.append("-lws2_32")
+    for command in (link_record["command"], link_invocations[0]):
+        assert command[command.index("-o") + 2:] == expected_link_inputs
     baseline = counts(cc_log)
     invoke("--check")
     assert "installed-hit" in invoke().stdout and counts(cc_log) == baseline
+    if os.name == "nt":
+        original_stamp = link_stamp.read_bytes()
+        link_record["command"].pop()
+        link_stamp.write_text(json.dumps(link_record), encoding="utf-8")
+        invoke("--check", failure=True)
+        assert counts(cc_log) == baseline
+        link_stamp.write_bytes(original_stamp)
     original_receipt = receipt_path.read_bytes()
     for cache_value in (True, 1, "unknown"):
         forged = json.loads(original_receipt)
@@ -2278,9 +2301,11 @@ def test_frontend_host_worker_jobs(tmp: Path) -> None:
         for call, name in zip(compiled.call_args_list, host.HOST_MAINS, strict=True):
             expected_flags = ["-Werror=implicit-function-declaration", "-DOURO_FE_FLAT_EXPORTS"]
             expected_source_flags = {}
+            sources = [label for label, _path in call.kwargs["sources"]]
+            assert "runtime/ouro_loopback.c" not in sources and not call.kwargs.get("link_libraries")
             if name == "module-pure-scope-selftest":
                 expected_source_flags = {host.HOST_MAINS[name]: ("-DOURO_MODULE_PURE_SCOPES=1",)}
-                assert [label for label, _path in call.kwargs["sources"]] == [
+                assert sources == [
                     "runtime/ouro_rt.c", "runtime/ouro_io.c", "runtime/frontend_link.c",
                     "runtime/module_pure_scope_selftest.c"]
             assert call.kwargs["extra_cflags"] == expected_flags

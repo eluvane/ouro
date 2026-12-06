@@ -352,7 +352,7 @@ def build_worker(args, cfg) -> None:
     if c_cpu_masks:
         report["host_c_cpu_bits"] = [mask.bit_length() - 1 for mask in c_cpu_masks]
     common = [*shard_sources, *((name, ROOT / name) for name in native.RUNTIME
-                               if name != "runtime/ouro_prog_main.c")]
+                               if name not in ("runtime/ouro_prog_main.c", "runtime/ouro_loopback.c"))]
     for name, main in host_mains.items():
         require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
         require_generated_shards(work, report)
