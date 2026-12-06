@@ -358,6 +358,7 @@ Other.smith_negative_body "qualified" typ body fault
         for primitive, owner in (("PrimitiveStdoutWrite", "compiler_primitive_registry_tests"),
                                  ("PrimitiveFileRename", "compiler_primitive_registry_tests"),
                                  ("PrimitiveFileReplace", "compiler_primitive_registry_tests"),
+                                 ("PrimitiveLoopbackServe", "compiler_http_binding_tests"),
                                  ("PrimitiveProcessBounded", "compiler_process_bounded_registry_tests"),
                                  ("PrimitiveProcessBoundedAt", "compiler_process_bounded_registry_tests")):
             self.assertEqual(kernel["external_owners"][primitive], "tests/" + owner + ".ouro")

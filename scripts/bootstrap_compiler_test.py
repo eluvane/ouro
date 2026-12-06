@@ -2495,7 +2495,12 @@ class BootstrapCompilerTests(unittest.TestCase):
                 restore = historical[0]
                 self.assertIn("uses: actions/cache/restore@", restore)
                 self.assertTrue({path, key} <= {line.strip() for line in restore.splitlines()})
-                self.assertEqual(ci_gate.workflow_field(restore, "if", 8), "${{ " + public + " && " + miss + " }}")
+                restore_guards = [public, miss]
+                if job == "host-compiler":
+                    restore_guards.append("steps.docs-compiler.outputs.verified != 'true'")
+                    docs_restore = next(step for step in steps if "id: docs-compiler\n" in step)
+                    self.assertLess(steps.index(docs_restore), steps.index(restore))
+                self.assertEqual(ci_gate.workflow_field(restore, "if", 8), "${{ " + " && ".join(restore_guards) + " }}")
                 self.assertEqual(restore.split("restore-keys: |", 1)[1].strip(), prefix)
                 verify = next(step for step in steps if "scripts/ci_historical_cache.py verify" in step)
                 build_step = next(step for step in steps if "scripts/ouro_build.py build" in step)
@@ -2599,20 +2604,36 @@ class BootstrapCompilerTests(unittest.TestCase):
         job = ci_gate.workflow_job(workflow, "host-compiler")
         steps = job.split("      - name: ")[1:]
         restore = next(step for step in steps if "id: pr-compiler-cache\n" in step)
+        docs_restore = next(step for step in steps if "id: docs-compiler\n" in step)
         build = next(step for step in steps if "scripts/ouro_build.py build" in step)
         export = next(step for step in steps if "id: bundle\n" in step)
         upload = next(step for step in steps if step.startswith("Upload verified compiler\n"))
+        main_seal = next(step for step in steps if step.startswith("Seal main compiler "))
         seal = steps[-1]
         self.assertIn("github.event.pull_request.head.repo.id == github.event.repository.id", ci_gate.workflow_field(restore, "if", 8))
-        self.assertLess(steps.index(restore), steps.index(build))
+        self.assertEqual(ci_gate.workflow_field(docs_restore, "if", 8),
+                         "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id"
+                         " && needs.paths.outputs.core == 'false' && needs.paths.outputs.docs == 'true'"
+                         " && steps.pr-compiler-cache.outputs.verified != 'true' }}")
+        self.assertEqual(ci_gate.workflow_field(docs_restore, "run", 8),
+                         'python3 scripts/ci_pr_compiler_cache.py restore-main >> "$GITHUB_OUTPUT"')
+        self.assertEqual(ci_gate.workflow_field(build, "if", 8), "${{ steps.docs-compiler.outputs.verified != 'true' }}")
+        self.assertLess(steps.index(restore), steps.index(docs_restore))
+        self.assertLess(steps.index(docs_restore), steps.index(build))
         self.assertLess(steps.index(build), steps.index(export))
         self.assertLess(steps.index(export), steps.index(upload))
-        self.assertLess(steps.index(upload), steps.index(seal))
-        for step in (build, export, upload):
+        self.assertLess(steps.index(upload), steps.index(main_seal))
+        self.assertLess(steps.index(main_seal), steps.index(seal))
+        for step in (export, upload):
             self.assertFalse(ci_gate.workflow_field(step, "if", 8))
         self.assertIn("--compiler-artifact export", export)
         self.assertEqual(ci_gate.workflow_field(upload, "path", 10), "_build/ci/host-compiler.tar.gz")
         self.assertEqual(ci_gate.workflow_field(upload, "name", 10), "host-compiler-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertEqual(main_seal.splitlines()[0], "Seal main compiler ${{ steps.inputs.outputs.key }}"
+                         " ${{ steps.inputs.outputs.historical_key }} ${{ steps.bundle.outputs.sha256 }}")
+        self.assertEqual(ci_gate.workflow_field(main_seal, "if", 8),
+                         "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
+                         " && github.run_attempt == '1' }}")
         self.assertEqual(ci_gate.workflow_field(seal, "compiler-sha256", 10), "${{ steps.bundle.outputs.sha256 }}")
         self.assertEqual(ci_gate.workflow_field(seal, "mode", 10), "save")
         self.assertEqual(ci_gate.workflow_field(seal, "if", 8),

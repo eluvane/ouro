@@ -80,7 +80,7 @@ function fragment_target() {
   } catch {
     return null;
   }
-  return document.getElementById(id);
+  return document.querySelector(`#${CSS.escape(id)}`);
 }
 
 async function scroll_page(version, page_changed) {
@@ -89,8 +89,10 @@ async function scroll_page(version, page_changed) {
     return;
   }
   const target = fragment_target();
-  if (target) {
-    target.scrollIntoView(page_changed ? { behavior: 'instant' } : undefined);
+  if (target && page_changed) {
+    target.scrollIntoView({ behavior: 'instant' });
+  } else if (target) {
+    target.scrollIntoView();
   } else if (page_changed) {
     globalThis.scrollTo({ top: 0, left: 0, behavior: 'instant' });
   }
@@ -154,7 +156,8 @@ function restore_fade() {
 }
 
 async function transition_to(target_component) {
-  const version = ++navigation_version;
+  navigation_version += 1;
+  const version = navigation_version;
   active_view_transition?.skipTransition();
   active_view_transition = null;
   restore_fade();
@@ -204,18 +207,6 @@ async function transition_to(target_component) {
   }
 }
 
-async function navigate(to_url) {
-  const url = new URL(to_url, globalThis.location.href);
-  const target_component = component_name_for_path(url.pathname);
-  if (!target_component) {
-    globalThis.location.href = to_url;
-    return;
-  }
-
-  globalThis.history.pushState(null, '', to_url);
-  await transition_to(target_component);
-}
-
 document.addEventListener('click', (event) => {
   if (event.defaultPrevented) {
     return;
@@ -257,20 +248,19 @@ document.addEventListener('click', (event) => {
   }
 
   event.preventDefault();
-  navigate(url.pathname + url.search + url.hash);
+  globalThis.history.pushState(null, '', url.pathname + url.search + url.hash);
+  transition_to(target_component);
 });
 
 globalThis.addEventListener('popstate', () => {
-  const target_component = component_name_for_path(
-    globalThis.location.pathname,
-  );
+  const target_component = component_name_for_path(globalThis.location.pathname);
   if (target_component) {
     transition_to(target_component);
   }
 });
 
 page.classList.add('is-loading');
-const initial_navigation = ++navigation_version;
+const initial_navigation = navigation_version;
 
 try {
   const initial_app = document.querySelector('#app');

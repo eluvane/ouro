@@ -626,8 +626,8 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                 tool = ci.hosted_pr_selection([path])
                 tool_plan, _ = ci.hosted_plan(tool, base, tested, pr_head=source, dependency_review=False)
                 mixed = ci.hosted_pr_selection([path, "runtime/ouro_io.c"])
-            required |= {"compiler-checking-1", "lint-changed-fast", "ouro-smith", "syntax-quality-firewall"}
-            if (not required <= set(tool_plan["selected_gate_ids"]) or unrelated & set(tool.gates)
+            expected_gates = required | {"compiler-checking-1", "lint-changed-fast", "ouro-smith", "syntax-quality-firewall"}
+            if (not expected_gates <= set(tool_plan["selected_gate_ids"]) or unrelated & set(tool.gates)
                     or tool.expanded or tool.windows or tool.portable or "ouro-smith-nightly" in tool.gates):
                 failures.append(f"incorrect affected tool route: {path}")
             if not mixed.windows or not mixed.portable or "runtime-io" not in mixed.gates:

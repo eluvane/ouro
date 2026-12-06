@@ -21,28 +21,33 @@ function deferred() {
 	return { promise, resolve };
 }
 
-function fixture({ start = () => {}, stop = () => {} } = {}) {
+function fixture({ start, stop } = {}) {
 	const activeClients = new Set();
 	const errors = [];
 	let clientCount = 0;
 	let restart;
 	class LanguageClient {
-		id = ++clientCount;
+		constructor() {
+			clientCount += 1;
+			this.id = clientCount;
+		}
 
 		async start() {
-			await start(this.id);
+			await start?.(this.id);
 			activeClients.add(this.id);
 		}
 
 		async stop() {
-			await stop(this.id);
+			await stop?.(this.id);
 			activeClients.delete(this.id);
 		}
 	}
 	const vscode = {
 		commands: {
 			registerCommand(name, callback) {
-				assert.equal(name, "ouro.restartServer");
+				if (name !== "ouro.restartServer") {
+					throw new Error(`unexpected command: ${name}`);
+				}
 				restart = callback;
 			},
 		},
@@ -60,7 +65,7 @@ function fixture({ start = () => {}, stop = () => {} } = {}) {
 	};
 	const modules = new Map([
 		["vscode", vscode],
-		["vscode-languageclient/node", { LanguageClient }],
+		["vscode-languageclient/node", Object.fromEntries([["LanguageClient", LanguageClient]])],
 	]);
 	const extension = {};
 	loadExtension(extension, (name) => modules.get(name) ?? extensionRequire(name));
@@ -168,7 +173,7 @@ test("deactivation can retry stopping a client after a restart fails to stop it"
 		},
 	});
 	await host.activate();
-	await assert.rejects(host.restart(), /could not stop/);
+	await assert.rejects(host.restart(), { message: "could not stop" });
 	assert.deepEqual([...host.activeClients], [1]);
 	await host.deactivate();
 	assert.equal(stopCount, 2);

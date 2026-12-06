@@ -35,7 +35,9 @@ function fixture({
   const scrolls = [];
   const fades = [];
   const transitions = [];
-  const sections = new Map(ids.map((id) => [id, {
+  const escaped_ids = new Map([['文:1', '文\\:1'], ['123:chapter', '\\31 23\\:chapter']]);
+  const escape_id = (id) => escaped_ids.get(id) ?? id;
+  const sections = new Map(ids.map((id) => [`#${escape_id(id)}`, {
     scrollIntoView: () => { scrolls.push(id); },
   }]));
   const make_app = (component) => ({
@@ -48,10 +50,11 @@ function fixture({
     fonts: { ready: Promise.resolve() },
     documentElement: { classList: { add() {}, remove() {} } },
     querySelector(selector) {
-      assert.equal(selector, '#app');
-      return app;
+      if (selector === '#app') {
+        return app;
+      }
+      return sections.get(selector) ?? null;
     },
-    getElementById(id) { return sections.get(id) ?? null; },
     createElement() { return make_app(); },
     addEventListener(name, callback) { handlers.set(name, callback); },
   };
@@ -73,7 +76,7 @@ function fixture({
   }
 
   const ready = entry.runInNewContext({
-    document, location, URL,
+    document, location, URL, CSS: { escape: escape_id },
     site_config: { home_url: '/', docs_url: '/docs/' },
     history: { pushState(_state, _title, url) { location.href = new URL(url, location).href; } },
     addEventListener(name, callback) { handlers.set(name, callback); },
