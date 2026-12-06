@@ -15,13 +15,67 @@ def native_file_fixture (mode : Nat) (parts : ManagedProgramParts) : Either Nati
               (Cons MirData (MirDataDef(startup_fault_counter base, True, pe_zeros 192)) data) libraries entry end)
           (file_fault_wrappers base mode symbols)) end;
 
+private def file_fault_direct_targets (function : MirFunction) : List Nat :=
+    match function with | MirFunctionDef _ _ _ _ _ _ blocks =>
+      concat_map MirBlock Nat (fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ =>
+        foldr MirInstruction (List Nat) (fun (instruction : MirInstruction) (targets : List Nat) =>
+          if let MirCall _ _ call _ := (instruction : MirInstruction) then
+            if let MirDirect id := (call : MirCallTarget) then Cons Nat id targets else targets
+          else targets) ([] : List Nat) instructions end) blocks end;
+
+private def file_fault_target_slot (symbols : List Nat) (slot : Nat) (target : Nat) : Bool :=
+    match startup_fault_target symbols target with | Nothing => False | Just index => eqNat slot index end;
+
+private def file_fault_caller (contracts : List LowerContract) (has_targets : List Nat -> Bool)
+    (functions : List MirFunction) : Either NativeLowerError MirFunction :=
+    lower_single MirFunction (filter MirFunction (fun (function : MirFunction) =>
+      match lower_find_contract (mir_function_id function) contracts with
+      | Just _ => False | Nothing => has_targets (file_fault_direct_targets function) end) functions);
+
+private def file_fault_check_routes (base : Nat) (symbols : List Nat) (wrapped : Bool) (slots : List Nat)
+    (original : MirFunction) (functions : List MirFunction) : Either NativeLowerError Unit :=
+    let id : Nat := mir_function_id original in
+    match mir_find_function id functions with | Nothing => Left NativeLowerError Unit (LowerUnknownGlobal id)
+    | Just rewritten =>
+      let before : List Nat := file_fault_direct_targets original in
+      let after : List Nat := file_fault_direct_targets rewritten in
+      lower_require (all Nat (fun (slot : Nat) =>
+        let is_original : Nat -> Bool := file_fault_target_slot symbols slot in
+        let count : Nat := length Nat (filter Nat is_original before) in
+        let direct : Nat := length Nat (filter Nat is_original after) in
+        let wrappers : Nat := length Nat (filter Nat (eqNat (add base slot)) after) in
+        andb (ltb_nat 0 count) (if wrapped then andb (eqNat direct 0) (eqNat wrappers count)
+          else andb (eqNat direct count) (eqNat wrappers 0))) slots) (LowerInvalidCall id) end;
+
+private def file_read_status_check_scope (base : Nat) (checked : CheckedProgram) (contracts : List LowerContract)
+    (symbols : List Nat) (read : MirFunction) (original : List MirFunction) (rewritten : List MirFunction)
+    : Either NativeLowerError Unit :=
+    lower_bind Unit Unit (file_fault_check_routes base symbols True [0,1,2,3,5,7,9] read rewritten)
+      (fun (_ : Unit) => lower_bind Nat Unit
+        (managed_source_symbol checked (managed_startup_helper_name ManagedStartupArgvOpen))
+        (fun (argv_open : Nat) => lower_bind MirFunction Unit
+          (file_fault_caller contracts (mir_has argv_open) original)
+          (fun (argv : MirFunction) => file_fault_check_routes base symbols False [0,1] argv rewritten)));
+
 def native_file_read_status_fixture (mode : Nat) (parts : ManagedProgramParts) : Either NativeLowerError MirProgram :=
     match parts with | ManagedProgramOf checked contracts program =>
       let base : Nat := S (foldr Nat Nat maxNat 0 (mir_global_ids program)) in
-      lower_bind (List Nat) MirProgram (file_fault_symbols checked) (fun (symbols : List Nat) =>
-        lower_map (List MirFunction) MirProgram (fun (wrappers : List MirFunction) =>
-          match program with | MirProgramDef functions data libraries entry =>
-            MirProgramDef (append MirFunction wrappers
-              (map MirFunction MirFunction (startup_fault_function base symbols contracts) functions))
-              (Cons MirData (MirDataDef(startup_fault_counter base, True, pe_zeros 192)) data) libraries entry end)
-          (file_read_status_fault_wrappers base mode symbols)) end;
+      match program with | MirProgramDef functions data libraries entry =>
+        lower_bind (List Nat) MirProgram (file_fault_symbols checked) (fun (symbols : List Nat) =>
+          -- The open, length and read calls belong to one generated action.
+          lower_bind MirFunction MirProgram
+            (file_fault_caller contracts (fun (targets : List Nat) =>
+              all Nat (fun (slot : Nat) => any Nat (file_fault_target_slot symbols slot) targets) [3,5,7]) functions)
+            (fun (read : MirFunction) =>
+              let read_id : Nat := mir_function_id read in
+              let rewritten : List MirFunction := map MirFunction MirFunction (fun (function : MirFunction) =>
+                native_fixture_rewrite_function
+                  (startup_fault_instruction base symbols (eqNat read_id (mir_function_id function))) function) functions in
+              let scope_check : Either NativeLowerError Unit := match mode with
+                | Z => file_read_status_check_scope base checked contracts symbols read functions rewritten
+                | S _ => Right NativeLowerError Unit MkUnit end in
+              lower_bind Unit MirProgram scope_check (fun (_ : Unit) =>
+                lower_map (List MirFunction) MirProgram (fun (wrappers : List MirFunction) =>
+                  MirProgramDef (append MirFunction wrappers rewritten)
+                    (Cons MirData (MirDataDef(startup_fault_counter base, True, pe_zeros 192)) data) libraries entry)
+                  (file_read_status_fault_wrappers base mode symbols)))) end end;

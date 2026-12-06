@@ -58,11 +58,11 @@ Import resolution bounds graph traversal with `resolve_imports_fuel`; the
 default budget is 256. Ordinary declarations are collected structurally and do
 not consume this graph budget. Exhaustion reports the next unit path rather
 than returning a partial closure.
-The `resolve_imports_with_sources` walk records each declaration with its
-owning canonical unit ID. One final reversal puts dependencies before their
-importers and restores source order within each unit. The declaration
-projection and `resolve_imports_fuel` retain the existing order, cycle,
-missing-unit and exhaustion results.
+`resolve_imports_with_sources` and `resolve_import_paths` share the graph walk.
+Source resolution records each declaration with its owning canonical unit ID.
+One final reversal puts dependencies before their importers and restores
+source order within each unit. `resolve_imports_fuel` projects the ordered
+declarations and propagates cycle, missing-unit and exhaustion results.
 [Compiler checking](kernel_design.md) defines the complete declaration plan
 and import-closure checks.
 
@@ -161,10 +161,12 @@ and collector scratch retain their separate `VirtualAlloc` ownership.
 
 Call-graph checks propagate allocation effects; backward liveness
 clears dead managed slots before allocation and calls that may collect.
-Liveness computes ordered per-block GEN/KILL and successor summaries once, then
-iterates over previous-round facts. It preserves the exact fixed point, fact
-ordering, unknown-edge errors and fuel exhaustion; incomplete facts cannot
-authorize removing roots. Indexed MIR loads and stores read the object owner
+Liveness resolves successor IDs in block order and computes GEN and KILL once
+per block. Each Jacobi round reads the previous round's facts. When an ordered
+fact changes, the next round revisits its predecessors. The solver returns
+the confirming round's facts in block order after their sets stop growing.
+Unknown edges and exhausted fuel return errors before roots can be removed.
+Indexed MIR loads and stores read the object owner
 and unsigned byte offset separately. Liveness retains the owner through
 preceding safepoints. The temporary machine address exists only during the
 memory instruction.

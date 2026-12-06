@@ -10,14 +10,26 @@ import argparse
 import hashlib
 import json
 import math
+import ntpath
 import os
 import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Sequence
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def windows_reserved_name(name: str) -> bool:
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(name)
+    return PureWindowsPath(name).is_reserved()
 
 
 def configure_native_stack() -> None:
@@ -119,14 +131,24 @@ def _darwin_available_memory_mb() -> int | None:
     page_size = int(page_size_field[1])
     if page_size < 4096 or page_size & (page_size - 1):
         return None
-    pages = 0
-    # vm_stat prints speculative pages separately from free pages.
-    for kind in ("free", "inactive", "speculative"):
-        counts = re.findall(rf"^Pages {kind}:[ \t]*([0-9]{{1,20}})\.[ \t]*$", rows, re.MULTILINE)
+    required = ("Pages free", "Pages inactive", "Pages speculative")
+    optional = ("File-backed pages", "Pages purgeable")
+    pages = {}
+    for label in (*required, *optional):
+        counts = re.findall(rf"^{label}:([^\n]*)$", rows, re.MULTILINE)
+        if not counts and label in optional:
+            continue
         if len(counts) != 1:
             return None
-        pages += int(counts[0])
-    return pages * page_size // (1024 * 1024)
+        count = re.fullmatch(r"[ \t]*([0-9]{1,20})\.[ \t]*", counts[0])
+        if count is None:
+            return None
+        pages[label] = int(count[1])
+    # vm_stat separates free from speculative pages. The reclaimable pools can
+    # overlap, and dirty file-backed pages can require writeback.
+    reclaimable = max(pages["Pages inactive"] + pages["Pages speculative"],
+                      pages.get("File-backed pages", 0), pages.get("Pages purgeable", 0))
+    return (pages["Pages free"] + reclaimable) * page_size // (1024 * 1024)
 
 
 def available_memory_mb() -> int | None:

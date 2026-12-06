@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 from functools import cache
 import json
@@ -24,14 +25,18 @@ import fs_read_suite as direct_fs_read
 import ouro_build as build
 from frontend_regen import ImportBytesParser, SourceBytesReader, capture_unit_inputs
 from kernel_scale import pin_one_cpu
+from local_scheduler import JOBS_ENV, MEMORY_ENV, bounded_jobs, positive_integer
 from ourosmith.limits import run_limited, run_limited_bytes
 from repo_support import configure_native_stack, decode_source_text, sha256_bytes, sha256_file, write_json_atomic
+from scoped_host_export_consumers import PROCESS_API_ENTRY
 from selfhost_module_cache import cached_import_parser
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.frontend-host-suite.v1"
 ENTRY = "tests/frontend_host_codegen.ouro"
 BACKEND_GROUP_SIZE = 256
+HOST_C_WORKER_MEMORY_MIB = 1024
+MAX_HOST_C_WORKERS = 3
 HOST_MAINS = {
     "n1-host-selftest": "runtime/n1_host_selftest.c",
     "frontend-link-selftest": "runtime/frontend_link_selftest.c",
@@ -77,7 +82,7 @@ SUPERVISOR_INPUTS = (
     "scripts/frontend_host_suite.py", "scripts/frontend_native_process.py", "scripts/frontend_native_fs_create.py",
     "scripts/generated_c_shards.py",
     "scripts/frontend_native_async.py", "scripts/fs_replace_suite.py", "scripts/fs_read_suite.py", "scripts/frontend_security_suite.sh",
-    "scripts/kernel_scale.py", "scripts/ourosmith/host.py", "scripts/ourosmith/limits.py",
+    "scripts/kernel_scale.py", "scripts/local_scheduler.py", "scripts/ourosmith/host.py", "scripts/ourosmith/limits.py",
     "scripts/ourosmith/exec_child.py", "scripts/ourosmith/windows_job.py",
     "scripts/ourosmith/__init__.py", "runtime/ouro_host_selftest.h", *HOST_MAINS.values(),
 )
@@ -92,6 +97,40 @@ MIR_VALID = (
     r"n1-host: codegen live=\d+\n" + ASSEMBLE +
     r"n1-host: body-c 1\nn1-host: finish-c functions=1 bytes=\d+\n"
 )
+
+
+def _n1_codegen_timing_pattern():
+    def timing(phase):
+        return r"n1-host: timing phase=" + phase + r" elapsed_s=(?:\d+\.\d{3}|unavailable)\n"
+
+    start = (r"n1-host: mir functions=72 live=\d+\n" + timing("mir-check-start")
+             + r"n1-host: mir-check live=\d+\n" + timing("mir-check-end")
+             + timing("gc-infer-start") + r"n1-host: gc-infer live=\d+\n" + timing("gc-infer-end")
+             + timing("gc-annotate-start") + r"n1-host: annotate live=\d+\n" + timing("gc-annotate-end")
+             + timing("gc-check-start") + timing("gc-check-end")
+             + timing("mir-optimize-start") + timing("mir-optimize-end")
+             + timing("codegen-start") + r"n1-host: codegen live=\d+\n")
+    stages = ("step-prepare", "body-start", "blocks-start", "block-start", "body-end",
+              "assemble-start", "assemble-end", "step-retain", "step-end")
+    steps = "".join(
+        timing(f"codegen-step-start ordinal={i} id={i} blocks=1 locals=2 args=0")
+        + "".join(timing(f"codegen-{phase} ordinal={i}" + (" block_ordinal=1 block_id=0"
+                                                         if phase == "block-start" else ""))
+                  for phase in stages)
+        for i in range(1, 25)
+    )
+    pe_scans = (
+        f"pe-function-scan-{phase} pe_ordinal={ordinal}"
+        + (r" pe_symbol=\d+ pe_bytes=[1-9]\d*" if phase == "start" else "")
+        for ordinal in (*range(1, 9), 16, 32, 64)
+        for phase in ("start", "return", "end")
+    )
+    tail = ("codegen-final-prepare-start", "codegen-final-state-ready",
+            "codegen-final-prepare-return", "codegen-final-retain-end",
+            "pe-plan-fixups-start", "pe-plan-fixups-return", "pe-plan-fixups-end",
+            "pe-apply-patches-start", "pe-apply-patches-return", "pe-apply-patches-end",
+            *pe_scans, "codegen-checked-return", "codegen-keep-reset-start", "codegen-end")
+    return start + steps + "".join(timing(phase) for phase in tail)
 
 
 def probe_cases():
@@ -146,6 +185,8 @@ def probe_cases():
                             "n1-host: timing phase=start-unavailable elapsed_s=unavailable\n"
                             "n1-host: timing phase=sample-unavailable elapsed_s=unavailable\n"
                             "n1-host: timing phase=backward elapsed_s=unavailable\n")))
+    cases.append(("n1-host-selftest", ["codegen-timing"], 0,
+                  "N1_HOST_TIMING: passed codegen-timing\n", _n1_codegen_timing_pattern()))
     for mode in ("all", "order", "survivors", "allocation", "extended", "thunk-cycle", "outer-mark", "perm0"):
         cases.append(("module-pure-scope-selftest", [mode], 0,
                       f"MODULE_PURE_SCOPE_SELFTEST: passed {mode}\n", ""))
@@ -165,6 +206,12 @@ def verify_probe(result, case) -> None:
         raise ValueError(f"{argv[0]}: unexpected protocol (status={result.status}, exit={result.returncode})")
 
 
+def host_build_scope(process_api_only: bool) -> tuple[str, dict[str, str]]:
+    if process_api_only:
+        return PROCESS_API_ENTRY, {"n1-host": HOST_MAINS["n1-host"]}
+    return ENTRY, HOST_MAINS
+
+
 def snapshot(args, cfg, *, parse_bytes: ImportBytesParser | None = None) -> dict:
     if parse_bytes is None:
         parse_bytes = cached_import_parser()
@@ -175,7 +222,8 @@ def snapshot(args, cfg, *, parse_bytes: ImportBytesParser | None = None) -> dict
         return Path(spelling).read_bytes()
 
     source_options = {"parse_bytes": parse_bytes, "read_source": lambda path: read_source_bytes(os.fspath(path))}
-    units, inputs = native.tool_inputs(ENTRY, args.compiler, args.fuel, cfg, **source_options)
+    entry, host_mains = host_build_scope(args.process_api_only)
+    units, inputs = native.tool_inputs(entry, args.compiler, args.fuel, cfg, **source_options)
     for name in SUPERVISOR_INPUTS:
         inputs["sources"][name] = sha256_file(ROOT / name)
     config = (args.config or ROOT / "Ouro.seal").resolve()
@@ -183,7 +231,8 @@ def snapshot(args, cfg, *, parse_bytes: ImportBytesParser | None = None) -> dict
     runtime_entry = "tests/native_managed/runtime.ouro"
     runtime_closures, runtime_sources = capture_unit_inputs((runtime_entry,), **source_options)
     runtime_units = runtime_closures[runtime_entry]
-    captured = {"units": units, "inputs": inputs, "selected_compiler": str(args.compiler.resolve()),
+    captured = {"units": units, "host_targets": list(host_mains), "inputs": inputs,
+                "selected_compiler": str(args.compiler.resolve()),
                 "native_file_status_fault": file_status_fault_snapshot(**source_options),
                 "native_heap_observer": heap_observer_source_snapshot(**source_options),
                 "native_process": direct_process.source_snapshot(**source_options),
@@ -227,43 +276,84 @@ def require_generated_shards(work: Path, report: dict) -> None:
         raise ValueError("generated host shards changed: " + reason)
 
 
+def host_c_cpu_masks(requested_jobs: str | None, memory_mib: int) -> tuple[int, ...]:
+    if (requested_jobs != "auto" or sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or JOBS_ENV not in os.environ or MEMORY_ENV not in os.environ):
+        return ()
+    slots = bounded_jobs(positive_integer(os.environ[JOBS_ENV], JOBS_ENV))
+    reserved_memory = positive_integer(os.environ[MEMORY_ENV], MEMORY_ENV)
+    # Reserve one complete serial build tree per C worker within the job limit.
+    workers = min(slots, min(memory_mib, reserved_memory) // HOST_C_WORKER_MEMORY_MIB, MAX_HOST_C_WORKERS)
+    if workers < 2:
+        return ()
+
+    from ourosmith.windows_job import cpu_affinity_masks
+
+    masks = cpu_affinity_masks(single_group_only=True)[:workers]
+    return masks if len(masks) >= 2 else ()
+
+
 def build_worker(args, cfg) -> None:
     work = args.out
-    before = json.loads((work / "inputs-before.json").read_text(encoding="utf-8"))
+    entry, host_mains = host_build_scope(args.process_api_only)
     parse_bytes = cached_import_parser()
-    require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
     generated = work / "backend.gen.c"
-    print("FRONTEND_HOST_BUILD: emit current backend", flush=True)
+    c_workers = build.jobs_value(cfg)
+    c_cpu_masks = ()
+    emit_affinity = nullcontext()
+    if args.host_c_cpu_mask is not None:
+        from ourosmith.windows_job import Job, cpu_affinity_masks, single_cpu_phase
+
+        c_cpu_masks = cpu_affinity_masks()
+        if (len(c_cpu_masks) != c_workers or sum(c_cpu_masks) != args.host_c_cpu_mask
+                or c_cpu_masks != host_c_cpu_masks("auto", args.memory_mib)):
+            raise ValueError("host C worker count or affinity differs from the assigned allocation")
+        emit_affinity = single_cpu_phase()
 
     def emit_phase(name: str, elapsed: float | None) -> None:
         event = "start" if elapsed is None else f"done elapsed_s={elapsed:.3f}"
         print(f"FRONTEND_HOST_EMIT: phase={name} {event}", flush=True)
 
-    native.emit(args.compiler, before["units"], args.fuel, generated, phase_callback=emit_phase, parse_bytes=parse_bytes)
-    print("FRONTEND_HOST_BUILD: backend emitted", flush=True)
-    exports = set(re.findall(r'case\s+\d+:\s*return\s+"([^"]+)"', generated.read_text(encoding="utf-8")))
-    required = set()
-    for source in HOST_MAINS.values():
-        required.update(re.findall(r'(?:find_export|export_value)\("([^"]+)"',
-                                   (ROOT / source).read_text(encoding="utf-8")))
-        required.update(re.findall(r'FIND\(lo,\s*"([^"]+)"',
-                                   (ROOT / source).read_text(encoding="utf-8")))
-    missing = required - exports
-    if missing:
-        raise ValueError("fresh backend lacks required host exports: " + ", ".join(sorted(missing)))
-    generated_hash = sha256_file(generated)
-    shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
-        frontend_c=None, backend_c=generated, out_dir=work / "generated-c-shards",
-        label_prefix="frontend-host", cache_enabled=False, backend_group_size=BACKEND_GROUP_SIZE,
-        backend_export_suffix="", report_path=work / "generated-c-shards-report.json")
-    if generated_hash != sha256_file(generated):
-        raise ValueError("generated backend changed during sharding")
-    report = {"kind": KIND + ".build", "generated_sha256": generated_hash, "binaries": {},
-              "generated_c_shards": shard_report,
+    with emit_affinity:
+        before_bytes = (work / "inputs-before.json").read_bytes()
+        before = json.loads(before_bytes)
+        require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
+        print("FRONTEND_HOST_BUILD: emit current backend", flush=True)
+        # A child inherits the wider job mask. The emitter needs its own single-CPU job.
+        emitter_job = closing(Job(args.memory_mib, cpu_mask=c_cpu_masks[0])) if c_cpu_masks else nullcontext()
+        with emitter_job as job:
+            emit_options = {"windows_job_name": job.name} if job is not None else {}
+            native.emit(args.compiler, before["units"], args.fuel, generated, phase_callback=emit_phase,
+                        parse_bytes=parse_bytes, **emit_options)
+            if job is not None and job.memory()[0]:
+                raise ValueError("host backend emitter exceeded the job memory limit")
+        print("FRONTEND_HOST_BUILD: backend emitted", flush=True)
+        exports = set(re.findall(r'case\s+\d+:\s*return\s+"([^"]+)"', generated.read_text(encoding="utf-8")))
+        required = set()
+        for source in host_mains.values():
+            required.update(re.findall(r'(?:find_export|export_value)\("([^"]+)"',
+                                       (ROOT / source).read_text(encoding="utf-8")))
+            required.update(re.findall(r'FIND\(lo,\s*"([^"]+)"',
+                                       (ROOT / source).read_text(encoding="utf-8")))
+        missing = required - exports
+        if missing:
+            raise ValueError("fresh backend lacks required host exports: " + ", ".join(sorted(missing)))
+        generated_hash = sha256_file(generated)
+        shard_sources, shard_report = build.GCS.materialize_generated_c_shards(
+            frontend_c=None, backend_c=generated, out_dir=work / "generated-c-shards",
+            label_prefix="frontend-host", cache_enabled=False, backend_group_size=BACKEND_GROUP_SIZE,
+            backend_export_suffix="", report_path=work / "generated-c-shards-report.json")
+        if generated_hash != sha256_file(generated):
+            raise ValueError("generated backend changed during sharding")
+    report = {"kind": KIND + ".build", "entry": entry, "inputs_report_sha256": sha256_bytes(before_bytes),
+              "generated_sha256": generated_hash, "binaries": {},
+              "generated_c_shards": shard_report, "host_c_workers": c_workers,
               "shard_manifest_sha256": sha256_file(work / "generated-c-shards/generated-c-shards.manifest.json")}
+    if c_cpu_masks:
+        report["host_c_cpu_bits"] = [mask.bit_length() - 1 for mask in c_cpu_masks]
     common = [*shard_sources, *((name, ROOT / name) for name in native.RUNTIME
                                if name != "runtime/ouro_prog_main.c")]
-    for name, main in HOST_MAINS.items():
+    for name, main in host_mains.items():
         require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
         require_generated_shards(work, report)
         # Identical common sources share only this fresh invocation's checked objects.
@@ -275,7 +365,7 @@ def build_worker(args, cfg) -> None:
                          if name == "module-pure-scope-selftest" else {})
         result = build.build_c_executable(cfg, name="frontend-host", sources=[*sources, (main, ROOT / main)],
             output=executable(work, name), object_dir=work / "objects", include_dirs=[ROOT / "runtime"],
-            extra_cflags=extra_cflags, source_cflags=source_cflags, jobs=build.jobs_value(cfg),
+            extra_cflags=extra_cflags, source_cflags=source_cflags, jobs=c_workers,
             generated_c_shards=shard_report)
         report["binaries"][name] = {"sha256": sha256_file(executable(work, name)), "build": result}
     require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
@@ -286,9 +376,25 @@ def build_worker(args, cfg) -> None:
     print("FRONTEND_HOST_BUILD: PASS", flush=True)
 
 
-def verify_artifacts(work: Path, report: dict) -> None:
-    if report.get("kind") != KIND + ".build" or set(report.get("binaries", {})) != set(HOST_MAINS):
+def verify_artifacts(work: Path, report: dict, *, process_api_only: bool = False,
+                     inputs_report_sha256: str | None = None, build_report_sha256: str | None = None) -> None:
+    entry, host_mains = host_build_scope(process_api_only)
+    if report.get("kind") != KIND + ".build" or set(report.get("binaries", {})) != set(host_mains):
         raise ValueError("incomplete host build report")
+    # Historical full receipts can predate the binding. The live caller supplies its expected digest.
+    if (process_api_only or inputs_report_sha256 is not None
+            or "entry" in report or "inputs_report_sha256" in report):
+        if report.get("entry") != entry:
+            raise ValueError("incomplete host build report")
+        before_bytes = (work / "inputs-before.json").read_bytes()
+        digest = sha256_bytes(before_bytes)
+        if (report.get("inputs_report_sha256") != digest
+                or (inputs_report_sha256 is not None and inputs_report_sha256 != digest)):
+            raise ValueError("host build input receipt changed")
+        before = json.loads(before_bytes)
+        if (before["inputs"]["entry"] != entry or before["units"][-1:] != [entry]
+                or before["host_targets"] != list(host_mains)):
+            raise ValueError("host build inputs differ from the selected mode")
     if report["generated_sha256"] != sha256_file(work / "backend.gen.c"):
         raise ValueError("generated backend changed after emission")
     require_generated_shards(work, report)
@@ -296,6 +402,8 @@ def verify_artifacts(work: Path, report: dict) -> None:
         binary = executable(work, name)
         if not binary.is_file() or binary.stat().st_size == 0 or sha256_file(binary) != row["sha256"]:
             raise ValueError("host executable missing or changed: " + name)
+    if build_report_sha256 is not None and sha256_file(work / "build.json") != build_report_sha256:
+        raise ValueError("host build receipt changed")
 
 
 def native_live_image(path, mode):
@@ -464,7 +572,7 @@ def verify_heap_observer_artifacts(work, report):
                                and row["result"].get("argv") == [str(output)]
                                and row.get("streams") == heap_observer_streams(work, case, row["result"]),
                                "heap observer image/source/byte protocol differs: " + case)
-        verify_native_raw_fn_emission(row["emission"], logical, len(units))
+        verify_native_raw_fn_emission(row["emission"], logical, len(units), step=f"heap-observer-{case}-emit")
         verify_heap_observer_result(row["result"], code, stdout)
     rejections = report.get("rejections", [])
     direct_process.require([row.get("case") for row in rejections] == [name for name, _diagnostic, _fallback in HEAP_OBSERVER_REJECTIONS],
@@ -518,10 +626,10 @@ def run_heap_observer(work, run, build_timeout, probe_timeout, verify_inputs, be
             row = {"case": case, "entry": entry, "cwd": str(ROOT)}
             report["rows"].append(row)
             write_json_atomic(directory / "report.json", report)
-            row["emission"] = asdict(run("heap-observer-" + case + "-emit",
-                [lineage["producer"], entry, logical, *units], build_timeout))
+            emit_step = f"heap-observer-{case}-emit"
+            row["emission"] = asdict(run(emit_step, [lineage["producer"], entry, logical, *units], build_timeout))
             write_json_atomic(directory / "report.json", report)
-            verify_native_raw_fn_emission(row["emission"], logical, len(units))
+            verify_native_raw_fn_emission(row["emission"], logical, len(units), step=emit_step)
             row["image"] = heap_observer_image(output, case)
             unchanged()
             row["result"] = bytes_run_record(run("heap-observer-" + case + "-pe", [str(output)], probe_timeout, capture_bytes=True))
@@ -595,13 +703,19 @@ def native_raw_fn_lineage(work, before, built):
             "inputs_report_sha256": inputs_sha256, "build_report_sha256": build_sha256}
 
 
-def verify_native_raw_fn_emission(result, output, units):
-    direct_process.require(result.get("status") == "ok" and type(result.get("returncode")) is int
-                           and result["returncode"] == 0 and result.get("stdout") == output + "\n",
-                           "RawFn producer failed or published a different path")
+def verify_native_raw_fn_emission(result, output, units, *, step: str | None = None):
+    status = result.get("status")
+    returncode = result.get("returncode")
+    operation = step if step is not None else f"Native source emission for {output}"
+    log = f"{step}.err" if step is not None else "the compiler stderr"
+    details = f"(status={status}, exit={returncode}). See {log}."
+    direct_process.require(status == "ok" and type(returncode) is int and returncode == 0,
+                           f"{operation} failed {details}")
+    direct_process.require(result.get("stdout") == output + "\n",
+                           f"{operation} did not publish the expected path on stdout {details}")
     text = result.get("stderr")
     direct_process.require(isinstance(text, str) and " failed " not in text and "managed miss" not in text,
-                           "RawFn producer skipped the managed path")
+                           f"{operation} did not use the managed compiler path. See {log}.")
     patterns = (rf"n1-host: check units={units} live=[0-9]+", r"n1-host: CHECK_OK live=[0-9]+ total=[0-9]+",
                 r"n1-host: recheck live=[0-9]+", r"n1-host: RECHECK_OK live=[0-9]+",
                 r"n1-host: TYPES_OK live=[0-9]+", r"n1-host: BUILD_OK live=[0-9]+",
@@ -613,7 +727,7 @@ def verify_native_raw_fn_emission(result, output, units):
     for pattern in patterns:
         matches = list(re.finditer("^" + pattern + "$", text, re.MULTILINE))
         direct_process.require(len(matches) == 1 and matches[0].start() > previous,
-                               "RawFn check/recheck/managed/MIR/GC/publish phases differ")
+                               f"{operation} reported missing, duplicate or out-of-order compiler phases. See {log}.")
         previous = matches[0].start()
 
 
@@ -672,7 +786,7 @@ def verify_native_raw_fn_report(report, lineage, work):
                                and emission.get("argv") == [lineage["producer"], entry, logical, *units]
                                and result.get("argv") == [str(output)]
                                and image == native_raw_fn_image(output, case), "RawFn runtime/PE protocol differs: " + case)
-        verify_native_raw_fn_emission(emission, logical, len(units))
+        verify_native_raw_fn_emission(emission, logical, len(units), step=f"raw-fn-{case}-emit")
 
 
 def verify_native_raw_fn_artifacts(work, report):
@@ -716,8 +830,9 @@ def run_native_raw_fn(work, run, build_timeout, probe_timeout, verify_inputs, be
             output = directory / (case + ".exe")
             logical = output.relative_to(ROOT).as_posix()
             units = lineage["runtime_inputs"]["closures"][entry]
-            emitted = run("raw-fn-" + case + "-emit", [lineage["producer"], entry, logical, *units], build_timeout)
-            verify_native_raw_fn_emission(asdict(emitted), logical, len(units))
+            emit_step = f"raw-fn-{case}-emit"
+            emitted = run(emit_step, [lineage["producer"], entry, logical, *units], build_timeout)
+            verify_native_raw_fn_emission(asdict(emitted), logical, len(units), step=emit_step)
             image = native_raw_fn_image(output, case)
             unchanged()
             direct_process.require(native_raw_fn_image(output, case) == image, "RawFn image changed before execution")
@@ -823,7 +938,9 @@ def verify_file_status_fault_emission(result, mode, output):
             or result.stdout != f"FRONTEND_CODEGEN_SELFTEST: passed file-read-status {mode}\n"
             or result.stderr != ""):
         direct_process.require(not output.exists(), "failed file status emission published an image")
-        raise ValueError("file status fault emission failed: " + str(mode))
+        details = f"file status fault emission failed: {mode} (status={result.status}, exit={result.returncode})"
+        stderr = result.stderr.rstrip()
+        raise ValueError(f"{details}\n{stderr}" if stderr else details)
 
 
 def verify_file_status_fault_report(report, lineage):
@@ -966,20 +1083,32 @@ def run_suite(args, cfg, argv: list[str]) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     work = args.out / ("host-" + uuid.uuid4().hex)
     work.mkdir()
-    report = {"kind": KIND, "pass": False, "execution_backend": "generated-c-host",
-              "native_bootstrap": False, "entry": ENTRY, "work": str(work), "steps": [],
+    entry, _host_mains = host_build_scope(args.process_api_only)
+    report = {"kind": "ouro.frontend-host-process-api.v1" if args.process_api_only else KIND,
+              "pass": False, "execution_backend": "generated-c-host",
+              "native_bootstrap": False, "entry": entry, "work": str(work), "steps": [],
               "workers": 1, "memory_mib": args.memory_mib, "build_timeout_s": args.build_timeout,
               "backend_group_size": BACKEND_GROUP_SIZE,
               "probe_timeout_s": args.probe_timeout,
               "producer": {"path": str(args.compiler), "selection": "caller-supplied --compiler; lineage not attested"}}
     before = None
     built = None
+    inputs_report_sha256 = None
+    build_report_sha256 = None
     parse_bytes = cached_import_parser()
     try:
-        report["cpu"] = pin_one_cpu()
+        build_cpu_masks = host_c_cpu_masks(args.requested_jobs, args.memory_mib)
+        c_workers = max(1, len(build_cpu_masks))
+        report["host_c_workers"] = c_workers
+        if build_cpu_masks:
+            report["host_c_cpu_bits"] = [mask.bit_length() - 1 for mask in build_cpu_masks]
+        else:
+            report["cpu"] = pin_one_cpu()
+            report["host_c_cpu_bits"] = report["cpu"]
         before = snapshot(args, cfg, parse_bytes=parse_bytes)
         report["producer"]["sha256"] = before["inputs"]["compiler_sha256"]
         write_json_atomic(work / "inputs-before.json", before)
+        inputs_report_sha256 = sha256_file(work / "inputs-before.json")
         env = dict(os.environ, OURO_JOBS="1", OURO_FRONTEND_JOBS="1", OURO_CACHE="0",
                    OURO_CCACHE="disabled", OURO_MEM_TRACE="0", PYTHONDONTWRITEBYTECODE="1")
         temporary = work / "tmp"
@@ -987,7 +1116,7 @@ def run_suite(args, cfg, argv: list[str]) -> int:
         env.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
 
         def run(label: str, command: list[str], timeout: float, *, cwd: Path = ROOT, capture_bytes: bool = False,
-                environment_overrides: dict[str, str | None] | None = None):
+                environment_overrides: dict[str, str | None] | None = None, windows_cpu_masks: tuple[int, ...] = ()):
             print("FRONTEND_HOST_SUITE:", label, flush=True)
             runner = run_limited_bytes if capture_bytes else run_limited
             selected_env = env
@@ -1000,7 +1129,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
                     raise ValueError("child environment override names overlap")
                 selected_env = {key: value for key, value in env.items() if key.upper() not in keys}
                 selected_env.update({key: value for key, value in environment_overrides.items() if value is not None})
-            result = runner(command, cwd=cwd, env=selected_env, timeout_s=timeout, memory_mb=args.memory_mib)
+            options = {"windows_cpu_masks": windows_cpu_masks} if windows_cpu_masks else {}
+            result = runner(command, cwd=cwd, env=selected_env, timeout_s=timeout, memory_mb=args.memory_mib, **options)
             row = {"label": label, "cwd": str(cwd), **(bytes_run_record(result) if capture_bytes else asdict(result))}
             if environment_overrides is not None:
                 row["environment_overrides"] = dict(environment_overrides)
@@ -1016,46 +1146,73 @@ def run_suite(args, cfg, argv: list[str]) -> int:
             report["steps"].append(row)
             return result
 
-        command = [sys.executable, "-B", str(Path(__file__).resolve()), *argv,
+        worker_args = []
+        original_args = iter(argv)
+        for argument in original_args:
+            option, equals, _ = argument.partition("=")
+            if option.startswith("--j") and "--jobs".startswith(option):
+                if not equals:
+                    next(original_args)
+            else:
+                worker_args.append(argument)
+        command = [sys.executable, "-B", "-u", str(Path(__file__).resolve()), *worker_args,
                    "--worker", "--compiler", str(args.compiler), "--out", str(work),
-                   "--jobs", "1", "--no-cache", "--ccache", "disabled", "--opt-level", str(cfg.values["opt_level"])]
+                   "--jobs", str(c_workers), "--no-cache", "--ccache", "disabled", "--opt-level", str(cfg.values["opt_level"])]
+        if build_cpu_masks:
+            command.extend(["--host-c-cpu-mask", str(sum(build_cpu_masks))])
         if args.config is not None:
             command.extend(["--config", str(args.config.resolve())])
-        result = run("build", command, args.build_timeout)
+        result = run("build", command, args.build_timeout, windows_cpu_masks=build_cpu_masks,
+                     environment_overrides={"OURO_MEM_TRACE": "1"} if args.process_api_only else None)
         if not result.ok or not result.stdout.endswith("FRONTEND_HOST_BUILD: PASS\n"):
             raise ValueError(f"host build failed (status={result.status}, exit={result.returncode}); see {work / 'build.err'}")
-        built = json.loads((work / "build.json").read_text(encoding="utf-8"))
-        verify_artifacts(work, built)
+        if build_cpu_masks:
+            report["cpu"] = pin_one_cpu()
+        build_bytes = (work / "build.json").read_bytes()
+        build_report_sha256 = sha256_bytes(build_bytes)
+        built = json.loads(build_bytes.decode("utf-8"))
+        verify_artifacts(work, built, process_api_only=args.process_api_only,
+                         inputs_report_sha256=inputs_report_sha256, build_report_sha256=build_report_sha256)
+        if build_cpu_masks and (built.get("host_c_workers") != c_workers
+                                or built.get("host_c_cpu_bits") != report["host_c_cpu_bits"]):
+            raise ValueError("host build report differs from the C worker allocation")
         report["build"] = built
-        report["build_report_sha256"] = sha256_file(work / "build.json")
-        for case in probe_cases():
-            require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
-            verify_artifacts(work, built)
-            name, arguments, _code, _stdout, _stderr = case
-            result = run(arguments[0], [str(executable(work, name)), *arguments], args.probe_timeout)
-            verify_probe(result, case)
+        report["build_report_sha256"] = build_report_sha256
+
         def verify_native_inputs():
             require_snapshot(args, cfg, before, parse_bytes=parse_bytes)
-            verify_artifacts(work, built)
+            verify_artifacts(work, built, process_api_only=args.process_api_only,
+                             inputs_report_sha256=inputs_report_sha256, build_report_sha256=build_report_sha256)
 
-        report["native_live"] = run_native_live(work, run, args.build_timeout,
-                                               args.probe_timeout, verify_native_inputs, before, built)
-        report["native_raw_fn"] = run_native_raw_fn(work, run, args.build_timeout,
-            args.probe_timeout, verify_native_inputs, before, built)
-        report["native_heap_observer"] = run_heap_observer(work, run, args.build_timeout,
-            args.probe_timeout, verify_native_inputs, before, built)
-        report["native_file_status_fault"] = run_file_status_faults(work, run, args.build_timeout,
-            args.probe_timeout, verify_native_inputs, before, built)
-        report["native_process"] = direct_process.run_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_fs_create"] = direct_fs_create.run_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_async"] = direct_async.run_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_fs_replace"] = direct_fs_replace.run_native_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
-        report["native_fs_read"] = direct_fs_read.run_native_section(executable(work, "n1-host"), work, run,
-            args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+        if args.process_api_only:
+            report["process_api"] = direct_process.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes, api_only=True)
+            direct_process.require(report["process_api"].get("kind") == direct_process.API_DIAGNOSTIC_KIND
+                                   and report["process_api"].get("status") == "passed", "direct Windows process API did not pass")
+        else:
+            for case in probe_cases():
+                verify_native_inputs()
+                name, arguments, _code, _stdout, _stderr = case
+                result = run(arguments[0], [str(executable(work, name)), *arguments], args.probe_timeout)
+                verify_probe(result, case)
+            report["native_live"] = run_native_live(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_raw_fn"] = run_native_raw_fn(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_heap_observer"] = run_heap_observer(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_file_status_fault"] = run_file_status_faults(work, run, args.build_timeout,
+                args.probe_timeout, verify_native_inputs, before, built)
+            report["native_process"] = direct_process.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_fs_create"] = direct_fs_create.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_async"] = direct_async.run_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, args.probe_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_fs_replace"] = direct_fs_replace.run_native_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
+            report["native_fs_read"] = direct_fs_read.run_native_section(executable(work, "n1-host"), work, run,
+                args.build_timeout, verify_native_inputs, parse_bytes=parse_bytes)
         report["pass"] = True
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, SystemExit) as error:
         report["error"] = str(error)
@@ -1069,7 +1226,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
                 if after != before:
                     raise ValueError("source, producer or C build inputs changed")
                 if built is not None:
-                    verify_artifacts(work, built)
+                    verify_artifacts(work, built, process_api_only=args.process_api_only,
+                                     inputs_report_sha256=inputs_report_sha256, build_report_sha256=build_report_sha256)
                     report["generated_sha256_after"] = sha256_file(work / "backend.gen.c")
                     if report.get("native_live", {}).get("status") == "pass":
                         verify_native_live_artifacts(work, report["native_live"])
@@ -1095,8 +1253,11 @@ def run_suite(args, cfg, argv: list[str]) -> int:
                 report["pass"] = False
                 report["integrity_error"] = str(error)
         write_json_atomic(work / "report.json", report)
-        write_json_atomic(args.out / "frontend-host.json", report)
+        write_json_atomic(args.out / ("process-api.json" if args.process_api_only else "frontend-host.json"), report)
     if report["pass"]:
+        if args.process_api_only:
+            print(f"FRONTEND_PROCESS_API: PASS cases={len(direct_process.API_CASES)} out={work}", flush=True)
+            return 0
         native_status = report["native_process"]["status"]
         fs_status = report["native_fs_create"]["status"]
         async_status = report["native_async"]["status"]
@@ -1109,7 +1270,8 @@ def run_suite(args, cfg, argv: list[str]) -> int:
               f"native_fs_create={fs_status} native_async={async_status} native_fs_replace={replace_status} native_fs_read={read_status} "
               f"native_live={live_status} native_raw_fn={raw_fn_status} native_heap_observer={heap_observer_status} out={work}", flush=True)
         return 0
-    print(f"FRONTEND_HOST_SUITE: FAIL {report.get('error', report.get('integrity_error'))}; see {work}", file=sys.stderr, flush=True)
+    label = "FRONTEND_PROCESS_API" if args.process_api_only else "FRONTEND_HOST_SUITE"
+    print(f"{label}: FAIL {report.get('error', report.get('integrity_error'))}; see {work}", file=sys.stderr, flush=True)
     return 1
 
 
@@ -1122,9 +1284,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--memory-mib", type=int, default=3072)
     parser.add_argument("--build-timeout", type=float, default=900)
     parser.add_argument("--probe-timeout", type=float, default=30)
+    parser.add_argument("--process-api-only", action="store_true", help="build and run the direct Windows process API laws")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--host-c-cpu-mask", type=int, help=argparse.SUPPRESS)
     build.add_common(parser)
     args = parser.parse_args(argv)
+    if args.process_api_only and sys.platform != "win32":
+        parser.error("--process-api-only requires Windows x86-64")
+    if args.host_c_cpu_mask is not None and (not args.worker or sys.platform != "win32"):
+        parser.error("host C affinity requires a Windows build worker")
     if (args.fuel < 1 or args.memory_mib < 1 or any(not math.isfinite(value) or value <= 0
                                                 for value in (args.build_timeout, args.probe_timeout))):
         parser.error("fuel, memory and timeouts must be positive and finite")
@@ -1133,6 +1301,7 @@ def main(argv: list[str] | None = None) -> int:
         args.config = (ROOT / args.config).resolve()
     if os.name == "nt" and not args.compiler.is_file() and Path(str(args.compiler) + ".exe").is_file():
         args.compiler = Path(str(args.compiler) + ".exe")
+    args.requested_jobs = args.jobs
     args.jobs = (args.jobs or "1") if args.worker else "1"
     args.cache_enabled, args.ccache = False, "disabled"
     args.opt_level = args.opt_level or "O0"

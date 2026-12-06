@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 from repo_support import hash_json, sha256_file
@@ -13,15 +14,23 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+SCOPED_PR_GATES = frozenset({
+    "lint-changed-fast", "lint-semantic-contracts", "analyze-precision-affected",
+    "compiler-depth-contracts",
+})
+
+# Every group that consumes the test runner also consumes its collector.
 PREPARED_JOB_FAMILIES = {
     "prepared-smith": ("smith",),
     "prepared-nightly": ("smith",),
+    "prepared-production-lint": ("production-lint",),
     "prepared-collector": ("collector",),
     "prepared-repo-gate": ("repo-gate",),
     "prepared-test-collector": ("test", "collector"),
     "prepared-collector-repo-gate": ("collector", "repo-gate"),
     "prepared-all": ("test", "collector", "repo-gate"),
 }
+_PREPARED_FAMILIES = frozenset(family for families in PREPARED_JOB_FAMILIES.values() for family in families)
 PR_MATRIX_OUTPUTS = {
     "fast-host": "fast_matrix", "quick-firewall": "direct_matrix", "stage-fixpoint": "stage_fixpoint_matrix",
     **{job: job.replace("-", "_") + "_matrix" for job in PREPARED_JOB_FAMILIES},
@@ -29,11 +38,13 @@ PR_MATRIX_OUTPUTS = {
 PR_WORKFLOW_JOBS = frozenset({
     "paths", "host-compiler", "dependency-review", "docs", "kernel-validation", "site", "editor",
     "portable-kernel-smoke", "windows-validation", *PR_MATRIX_OUTPUTS,
-    *(f"prepare-{family}" for families in PREPARED_JOB_FAMILIES.values() for family in families),
+    *(f"prepare-{family}" for family in _PREPARED_FAMILIES),
 })
 
 
 def compiler_workflow_job(group: str, demand: Mapping[str, Sequence[str]]) -> str:
+    if demand.keys() != _PREPARED_FAMILIES:
+        raise ValueError(f"{group}: invalid prepared tool family inventory")
     families = {family for family, groups in demand.items() if group in groups}
     if not families:
         return "stage-fixpoint" if group == "stage-fixpoint" else "quick-firewall"
@@ -48,6 +59,23 @@ def compiler_workflow_job(group: str, demand: Mapping[str, Sequence[str]]) -> st
 def pr_matrix_row(group: str, gate_ids: Sequence[str], demand: Mapping[str, Sequence[str]], mode: str) -> dict:
     return {"group": group, "gates": list(gate_ids), "prepared_tools_mode": mode,
             **{family.replace("-", "_"): group in groups for family, groups in demand.items()}}
+
+
+def planned_command(command: Sequence[str]) -> list[str]:
+    return ["python" if command[0] == sys.executable else command[0], *command[1:]]
+
+
+def scoped_commands(gate_ids: Iterable[str], lint_sources: Sequence[str], analyzer_families: Sequence[str],
+                    analyzer_cores: Sequence[str] = ()) -> dict[str, list[str]]:
+    commands = {
+        "lint-changed-fast": ["sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--family", "style", "--", *lint_sources],
+        "lint-semantic-contracts": ["sh", "scripts/lint_suite.sh", "--phase=contracts"],
+        "analyze-precision-affected": ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts",
+                                       *(f"--family={family}" for family in analyzer_families), *(f"--core={core}" for core in analyzer_cores)],
+        "compiler-depth-contracts": ["python", "scripts/kernel_scale.py", "--profile", "depth", "--scope", "contracts",
+                                     "--out", "_build/kernel_scale/depth-contracts"],
+    }
+    return {name: commands[name] for name in gate_ids if name in SCOPED_PR_GATES}
 
 
 def json_object(text: str) -> dict:

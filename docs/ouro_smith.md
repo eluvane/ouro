@@ -29,7 +29,8 @@ protocols, and stale build receipts prevent a passing report.
 
 Surface samples compile their generated C and link and execute a fresh program
 on every probe. The parser contract and analyzer line-splitting probes compile
-their generated C at `-O0`. Other probes and the runtime objects use `-O1`.
+their generated C at `-O0` and their runtime objects at `-O1`. Crypto probes
+use `-O2` for both. Other probes compile at `-O1`.
 Only the unchanged runtime translation units use the existing
 verified C object cache, shared across recipe and seed workers. Its keys include
 the selected C compiler bytes, flags, source and header dependencies; object and

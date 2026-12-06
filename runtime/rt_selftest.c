@@ -2,7 +2,7 @@
    It covers environment indices, recursive closures and global caches.
    Global caches require static storage because ouro_app can reclaim a
    newly allocated phase closure on its first call. */
-#include "ouro_rt.h"
+#include "ouro_host_values.h"
 
 #include <stdio.h>
 #include <limits.h>
@@ -843,6 +843,75 @@ static void check_list_length(void)
 	                  ouro_nat_u64(UINT64_C(4294967296)), "list length beyond Word32");
 }
 
+static void require_drop(int ok, const char *label)
+{
+	if (!ok) {
+		fprintf(stderr, "rt_selftest: drop %s\n", label);
+		exit(1);
+	}
+}
+
+static void check_list_drop(void)
+{
+	static const unsigned char codes[] = {7, 0, 255, 17};
+	static const unsigned char chunk[512] = {0};
+	ouro_v *nil = ouro_ctor(0, 0, 0);
+	ouro_v *packed = ouro_packed(codes, sizeof codes);
+	ouro_v *empty = ouro_packed(codes, 0);
+	ouro_v *opaque = list_append_payload("opaque", 7);
+	ouro_v *list = ouro_ctor(1, 2, (ouro_v *[]){opaque, packed});
+	ouro_v *drop = ouro_fast("drop");
+	ouro_v *zero = ouro_apply(drop, nil);
+	ouro_v *one = ouro_apply(drop, ouro_nat(1));
+	ouro_v *mixed_count = ouro_ctor(1, 1, (ouro_v *[]){ouro_nat(2)});
+	ouro_v *wide_count = ouro_ctor(1, 1, (ouro_v *[]){nat_power_two(64)});
+	ouro_v *boundary = ouro_apply(drop, ouro_nat(sizeof codes));
+	ouro_v *suffix, *rope, *retained;
+	ouro_heap_context *context;
+	unsigned long long before;
+	unsigned long i;
+
+	require_drop(ouro_apply(zero, opaque) == opaque && ouro_apply(zero, 0) == 0, "zero identity");
+	require_drop(ouro_apply(one, list) == packed && ouro_apply(one, nil) == nil, "partial reuse and Cons tail");
+	require_drop(ouro_apply(ouro_apply(drop, ouro_ctor(1, 1, &opaque)), nil) == nil,
+	             "Nil leaves the count predecessor unobserved");
+	suffix = ouro_apply(boundary, packed);
+	require_drop(suffix != 0 && suffix->tag == OURO_TAG_BYTES && suffix->n == 0 &&
+	             suffix->u.s == packed->u.s + sizeof codes,
+	             "packed boundary");
+	suffix = ouro_apply(ouro_apply(drop, mixed_count), append_list(empty, list));
+	require_list_append_codes(suffix, codes + 2, 2, "drop mixed count and CAT");
+	suffix = ouro_apply(boundary, append_list(packed, list));
+	require_drop(suffix != 0 && suffix->tag == OURO_TAG_CAT && OURO_F(suffix, 1) == list && OURO_F(suffix, 0) != 0 &&
+	             OURO_F(suffix, 0)->tag == OURO_TAG_BYTES && OURO_F(suffix, 0)->n == 0, "CAT boundary");
+	suffix = ouro_apply(boundary, ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){packed, nil}));
+	require_drop(suffix != 0 && suffix->tag == OURO_TAG_CAT && OURO_F(suffix, 1) == nil && OURO_F(suffix, 0) != 0 &&
+	             OURO_F(suffix, 0)->tag == OURO_TAG_BYTES && OURO_F(suffix, 0)->n == 0,
+	             "packed boundary with a Nil right branch");
+	require_drop(ouro_apply(ouro_apply(drop, ouro_nat_u64(UINT64_C(4294967297))), list) == nil &&
+	             ouro_apply(ouro_apply(drop, wide_count), list) == nil, "wide counts");
+	rope = packed;
+	for (i = 0; i < 80UL; i++)
+		rope = append_list(rope, packed);
+	suffix = ouro_apply(ouro_apply(drop, ouro_nat(80UL * sizeof codes + 1UL)), rope);
+	require_list_append_codes(suffix, codes + 1, sizeof codes - 1, "drop deep CAT");
+	rope = ouro_packed(chunk, sizeof chunk);
+	retained = ouro_apply(drop, ouro_nat(sizeof chunk - 1UL));
+	before = ouro_heap_total_alloc_bytes();
+	suffix = ouro_apply(retained, rope);
+	require_drop(suffix != 0 && suffix->tag == OURO_TAG_BYTES && suffix->n == 1 &&
+	             suffix->u.s == rope->u.s + sizeof chunk - 1 &&
+	             ouro_heap_total_alloc_bytes() - before <= 2 * sizeof(ouro_v), "packed skip allocation");
+	context = ouro_heap_context_enter();
+	retained = ouro_app(ouro_app(drop, ouro_nat(2)), ouro_packed(codes, sizeof codes));
+	retained = ouro_heap_context_leave(context, retained);
+	require_list_append_codes(retained, codes + 2, 2, "drop retained suffix");
+	context = ouro_heap_context_enter();
+	retained = ouro_apply(drop, ouro_ctor(1, 1, (ouro_v *[]){ouro_nat(1)}));
+	retained = ouro_heap_context_leave(context, retained);
+	require_list_append_codes(ouro_apply(retained, packed), codes + 2, 2, "drop retained partial");
+}
+
 static ouro_v *nat_predecessor(ouro_env *env, ouro_v *value)
 {
 	(void)env;
@@ -1333,9 +1402,85 @@ static void check_static_nat_pack(void)
 	require_static_pack(value, "1099511693312", "chain past the packing budget");
 }
 
+static void require_core_walk(int condition, const char *label)
+{
+	if (!condition) {
+		fprintf(stderr, "rt_selftest: %s\n", label);
+		exit(1);
+	}
+}
+
+static void require_core_error(const char *error, const char *expected)
+{
+	require_core_walk(error && strcmp(error, expected) == 0, expected);
+}
+
+static void check_bootstrap_cores(void)
+{
+	enum { length = 32769 };
+	struct core_row {
+		ouro_v id, emitted_id, pair, emitted_pair, cell, emitted_cell;
+	};
+	struct core_row *rows = calloc(length, sizeof *rows);
+	ouro_v **ids = malloc(length * sizeof *ids);
+	struct core_body *bodies = malloc(length * sizeof *bodies);
+	ouro_v nil = {0}, original_term = {0}, prepared_term = {0};
+	ouro_v rope = {OURO_TAG_CAT, 2, {{0}}};
+	ouro_v *last, *emitted_last;
+	int i, count;
+	require_core_walk(rows && ids && bodies, "core walk fixture allocation failed");
+	for (i = length - 1; i >= 0; i--) {
+		struct core_row *r = &rows[i];
+		r->id = (ouro_v){OURO_TAG_NAT, i, {{0}}};
+		r->emitted_id = r->id;
+		r->pair = (ouro_v){0, 2, {{&r->id, &original_term}}};
+		r->emitted_pair = (ouro_v){0, 2, {{&r->emitted_id, &prepared_term}}};
+		r->cell = (ouro_v){1, 2, {{&r->pair, i + 1 == length ? &nil : &rows[i + 1].cell}}};
+		r->emitted_cell = (ouro_v){1, 2, {{&r->emitted_pair, i + 1 == length ? &nil : &rows[i + 1].emitted_cell}}};
+	}
+	OURO_F(&rows[length / 2 - 1].emitted_cell, 1) = &nil;
+	OURO_F(&rope, 0) = &rows[0].emitted_cell;
+	OURO_F(&rope, 1) = &rows[length / 2].emitted_cell;
+	require_core_walk(!checked_core_count(&rows[0].cell, &count) && count == length,
+		"long checked core count");
+	require_core_walk(!collect_emission_cores(&rows[0].cell, &rope, count, ids, bodies, 0),
+		"long prepared core list");
+	for (i = 0; i < length; i++)
+		require_core_walk(ids[i] == &rows[i].emitted_id && bodies[i].term == &prepared_term,
+			"prepared core order or body");
+	require_core_walk(!checked_core_count(&nil, &count) && count == 0 &&
+		!collect_emission_cores(&nil, &nil, 0, 0, 0, 0), "empty core tables");
+	last = &rows[length - 1].cell;
+	emitted_last = &rows[length - 1].emitted_cell;
+	require_core_error(collect_emission_cores(last, &nil, 1, ids, bodies, 0),
+		"checked and prepared core counts differ");
+	require_core_error(collect_emission_cores(&nil, emitted_last, 0, ids, bodies, 0),
+		"checked and prepared core counts differ");
+	rows[length - 1].emitted_id.n--;
+	require_core_error(collect_emission_cores(last, emitted_last, 1, ids, bodies, 0),
+		"checked and prepared core IDs differ");
+	rows[length - 1].emitted_id.n++;
+	OURO_F(last, 1) = &rows[length - 2].cell;
+	require_core_error(checked_core_count(last, &count), "cycle in core list");
+	OURO_F(last, 1) = &nil;
+	OURO_F(&rope, 0) = &nil;
+	OURO_F(&rope, 1) = &rope;
+	require_core_error(collect_emission_cores(last, &rope, 1, ids, bodies, 0), "cycle in core list");
+	OURO_F(emitted_last, 0) = &nil;
+	require_core_error(collect_emission_cores(last, emitted_last, 1, ids, bodies, 0),
+		"core pair expected");
+	free(bodies);
+	free(ids);
+	free(rows);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2) {
+		if (strcmp(argv[1], "bootstrap-cores") == 0) {
+			check_bootstrap_cores();
+			return 0;
+		}
 		ouro_v *invalid = strstr(argv[1], "-null") != 0 ? 0 : ouro_nat(0);
 		if (strncmp(argv[1], "alloc-overflow-", 15) == 0) {
 			(void)ouro_heap_context_enter();
@@ -1360,6 +1505,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	check_context_block_sizes();
+	check_bootstrap_cores();
 	check_unary_chain_cache();
 	ouro_show_line(ouro_g_four());
 	check_phase_apply();
@@ -1370,6 +1516,7 @@ int main(int argc, char **argv)
 	check_packed_membership();
 	check_list_append();
 	check_list_length();
+	check_list_drop();
 	check_packed_clone_lifetime(ouro_clone_perm);
 	check_packed_clone_lifetime(ouro_clone_perm_with_stack_scratch);
 	check_string_literal_clone();

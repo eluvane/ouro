@@ -154,6 +154,23 @@ This view never replaces checked declarations or diagnostic snapshots. Resource,
 reduction and unsupported residual type-computation failures stop emission.
 The C adapter isolates preparation temporaries per accepted body and retains
 the typed result before releasing that body's temporary arena.
+The packed C driver classifies type globals once for each emission. Runtime
+shims and deferred body preparation use the same classification from the
+accepted program, fuel and lookup environment. Older packed frontends use
+their existing classification and preparation entry points.
+
+For `std/collections.ouro`'s `split_at`, C emission and managed native lowering
+can select the single-pass implementation. The source definition reduces to a
+pair of `take` and `drop`, including for open arguments. The emission pass checks
+the complete selector and both operation types against the registered `Nat`,
+`List` and `Pair` identities. A checked theorem must map `P (reference A n xs)`
+to `P (implementation A n xs)` for every predicate `P` on the result. The
+strict proof check follows that theorem's dependencies. A missing certificate
+or exhausted proof budget uses the original body. Errors from preparing the
+original body still stop emission. The logical reference keeps its two list
+operations for open reduction. Its line-scoped `PERF-024` exception is paired
+with the managed phase test, which requires the single-pass callee in both
+emission paths for the actual standard library.
 
 Executable erasure uses the checked `ouro.erased.apply` and
 `ouro.erased.function` identities. Source acceptance and native replay
@@ -534,11 +551,11 @@ C wraps around `mir_gc_infer`, `mir_gc_annotate`, `mir_gc_check`,
 `codegen_instruction`, `codegen_block`, and `codegen_body` substitute
 equivalent host walks for the same Ouro functions so a compiler-sized
 image can finish on the C-hosted producer. Liveness facts are computed by the
-canonical Ouro solver in a nested allocation context; its complete facts or
-typed error are retained before temporary storage is released. Each
-Jacobi round similarly retains its complete typed result before releasing
-round-local storage; frozen input facts, summary order, convergence and fuel
-remain in the canonical solver. Accelerated
+canonical Ouro solver in a nested allocation context. The host retains its
+complete facts or typed error before releasing temporary storage. The same
+two-argument lifetime wrapper retains the result of each Jacobi round. Ouro
+resolves edges, schedules predecessors, reads frozen input facts and checks
+convergence and fuel. Accelerated
 function emission runs that same liveness check first for managed-root
 functions, preserving unknown-edge and convergence-budget failures.
 The wraps around `codegen_live_instructions` and `codegen_clear_dead_roots`
@@ -621,6 +638,13 @@ The installer checks exact source bodies and imports, ordered source owners,
 distinct getters, caches, the required value curry parameters, and complete generated helper
 families before publication. Imported private scopes retain the same Nat/List
 binding; user definitions with the same names retain their own bodies.
+The flat C build of the PE writer binds the canonical `std/data.ouro` list
+`drop` after checking its source and generated getter. The C runtime advances
+an immutable list cursor iteratively and can skip a packed byte range in one
+step. Zero preserves the original list. The runtime must preserve the suffix
+for ordinary constructors, packed bytes and concatenations, including counts
+larger than a host word. The PE writer still checks the original section
+bounds and the prolog at the resulting cursor.
 The installer removes the replaced canonical function bodies only when no
 remaining generated code refers to them. Raw and already-bound producer forms
 must satisfy the same contract. Cache keys bind the selected source owners and

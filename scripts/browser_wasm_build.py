@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -25,7 +25,7 @@ from browser_wasm_bindings import (
 from browser_wasm_target import (
     BROWSER_WASM_BYTES_TARGET, BROWSER_WASM_SCALAR_TARGET, BROWSER_WASM_TARGET, BROWSER_WASM_U64_TARGET, BrowserWasmTarget,
 )
-from repo_support import decode_source_text, sha256_bytes
+from repo_support import decode_source_text, sha256_bytes, windows_reserved_name
 from repo_support import sha256_file as digest
 from selfhost_module_cache import collect_units, quoted_import_targets
 from ourosmith.limits import clean_env
@@ -240,7 +240,7 @@ def browser_import_target(importer: str, spelling: str, *, root_name: str = "rep
             if not parts:
                 raise BrowserBuildError(f"{label}: path crosses the {root_name} root")
             parts.pop()
-        elif part.endswith((".", " ")) or PureWindowsPath(part).is_reserved():
+        elif part.endswith((".", " ")) or windows_reserved_name(part):
             raise BrowserBuildError(f"{label}: invalid path component {part!r}")
         else:
             parts.append(part)

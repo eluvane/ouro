@@ -224,6 +224,7 @@ class ProducerTests(unittest.TestCase):
         entry = native.SMITH_ENTRY
         with self.verification_fixture(entry) as (root, compiler, executable, drift, parse):
             output = executable.rename(executable.with_suffix(".exe")) if os.name == "nt" else executable
+            installed_receipt = {"binary_sha256": digest(output)}
             args = argparse.Namespace(entry=entry, compiler=compiler, output=output, check=False, fuel=16000)
             cfg = ResolvedConfig({**DEFAULTS, "cache_enabled": True, "cache_dir": str(root / "cache")}, {})
             (root / (output.name + ".sources")).write_text(
@@ -233,7 +234,7 @@ class ProducerTests(unittest.TestCase):
                   patch.object(tool_build.build, "load_config", return_value=cfg),
                   patch.object(tool_build.build, "locate_cc", return_value=(str(compiler), None)),
                   patch.object(tool_build.build, "compiler_id", return_value="fixture"),
-                  patch.object(tool_build, "complete_tool", return_value={}) as installed,
+                  patch.object(tool_build, "complete_tool", return_value=installed_receipt) as installed,
                   contextlib.redirect_stdout(io.StringIO())):
                 report = tool_build.build_tool(args)
                 self.assertEqual(report["cache"], "installed-hit")
@@ -241,7 +242,7 @@ class ProducerTests(unittest.TestCase):
 
                 def change_after_capture(*_args, **_kwargs):
                     drift()
-                    return {}
+                    return installed_receipt
 
                 installed.side_effect = change_after_capture
                 with self.assertRaisesRegex(ValueError, "changed before completion"):
@@ -674,6 +675,8 @@ class ProducerTests(unittest.TestCase):
 
     def test_tool_builds_use_explicit_producer_and_stable_scoped_paths(self):
         import ouro_build
+        from local_scheduler import Allocation
+        from local_scheduler_test import scheduler_host
 
         with self.fixture() as fixture:
             calls = []
@@ -705,16 +708,19 @@ class ProducerTests(unittest.TestCase):
 
             cfg = ouro_build.ResolvedConfig(
                 dict(ouro_build.DEFAULTS, build_dir=fixture.directory, cache_dir=fixture.directory / "cache"), {})
-            with patch.object(host, "build_config", return_value=cfg), \
-                 patch.object(host, "job_count", side_effect=(1, 20, 2, 1, 20)), \
-                 patch.object(host, "available_memory_mib", side_effect=(32768, 32768, 6144, 32768, 32768)), \
+
+            def prepare(phase, jobs, memory_mib):
+                with patch.dict(os.environ, Allocation(jobs, memory_mib).environment()), patch.object(host, "job_count", return_value=jobs):
+                    return host.prepare_tools(fixture.directory / phase, fixture.compiler)
+
+            with scheduler_host(20), patch.object(host, "build_config", return_value=cfg), \
                  patch.object(host, "build_command", side_effect=build):
-                first = host.prepare_tools(fixture.directory / "first", fixture.compiler)
-                second = host.prepare_tools(fixture.directory / "parallel", fixture.compiler)
-                hosted = host.prepare_tools(fixture.directory / "hosted", fixture.compiler)
+                first = prepare("first", 1, 32768)
+                second = prepare("parallel", 20, 32768)
+                hosted = prepare("hosted", 2, 6144)
                 for workers in (1, 20):
                     with self.assertRaisesRegex(ValueError, "ouro-fix-check: injected companion failure"):
-                        host.prepare_tools(fixture.directory / f"failure-{workers}", fixture.compiler)
+                        prepare(f"failure-{workers}", workers, 32768)
             self.assertEqual(first, second)
             self.assertEqual(first, hosted)
             self.assertGreater(len(scheduled), len(host.TOOLS))

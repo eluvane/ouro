@@ -25,7 +25,7 @@ on:
         description: Validation or a focused diagnostic
         type: choice
         default: validate
-        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api, bootstrap-workers]
+        options: [validate, frontend-security, clippy-laws, clippy-precision, smith-kernel, api, bootstrap-workers, portable-intel, process-api]
       profile:
         description: Gate registry for validation
         type: choice
@@ -77,6 +77,7 @@ jobs:
     if: ${{ github.event_name == 'schedule' && !inputs.source_sha }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    cache-mode: none
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +108,7 @@ jobs:
     name: Select Full or diagnostics
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     outputs:
       tested_sha: ${{ steps.select.outputs.tested_sha }}
       task: ${{ steps.select.outputs.task }}
@@ -114,6 +116,7 @@ jobs:
       groups: ${{ steps.select.outputs.groups }}
       platforms: ${{ steps.select.outputs.platforms }}
       full: ${{ steps.select.outputs.full }}
+      prepared_production_lint: ${{ steps.select.outputs.prepared_production_lint }}
       docker: ${{ steps.select.outputs.docker }}
       suite_cache_digest: ${{ steps.suite-cache.outputs.digest }}
     steps:
@@ -125,7 +128,9 @@ jobs:
 
       - name: Hash tracked suite inputs
         id: suite-cache
-        if: ${{ !inputs.disable_cache && !inputs.independent_bootstrap && inputs.task != 'api' && inputs.task != 'bootstrap-workers' }}
+        if: >-
+          ${{ !inputs.disable_cache && !inputs.independent_bootstrap && inputs.task != 'api' &&
+          inputs.task != 'bootstrap-workers' && inputs.task != 'portable-intel' }}
         uses: ./.github/actions/suite-cache-key
 
       - name: Resolve immutable commit and validation inventory
@@ -145,8 +150,8 @@ jobs:
         if: ${{ steps.clippy-source.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: clippy-source-${{ steps.select.outputs.tested_sha }}-${{ github.run_attempt }}
           compression-level: 0
+          name: clippy-source-${{ steps.select.outputs.tested_sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ouro-clippy-source.tar.gz
           if-no-files-found: error
           retention-days: 1
@@ -168,6 +173,10 @@ jobs:
       sha256_Windows: ${{ steps.producer.outputs.sha256_Windows }}
       artifact_Linux: ${{ steps.producer.outputs.artifact_Linux }}
       artifact_Windows: ${{ steps.producer.outputs.artifact_Windows }}
+      production_lint_artifact_Linux: ${{ steps.lint-producer.outputs.artifact_Linux }}
+      production_lint_artifact_Windows: ${{ steps.lint-producer.outputs.artifact_Windows }}
+      production_lint_sha256_Linux: ${{ steps.lint-producer.outputs.sha256_Linux }}
+      production_lint_sha256_Windows: ${{ steps.lint-producer.outputs.sha256_Windows }}
     permissions:
       contents: read
     steps:
@@ -247,6 +256,7 @@ jobs:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
       - name: Upload verified compiler
+        background: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: full-host-compiler-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -254,6 +264,25 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+
+      - name: Restore production lint tools
+        id: lint-tools-cache
+        if: ${{ needs.groups.outputs.prepared_production_lint == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache/lint/native-tools
+          key: ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.key }}-${{ needs.groups.outputs.suite_cache_digest }}
+
+      - name: Export verified production lint tools
+        id: lint-bundle
+        if: ${{ needs.groups.outputs.prepared_production_lint == 'true' }}
+        background: true
+        env:
+          OURO_CACHE_DIR: _cache/lint
+          TESTED_SHA: ${{ needs.groups.outputs.tested_sha }}
+        run: >-
+          python scripts/ci_prepared_tools.py export --family production-lint
+          --archive _build/ci/prepared/production-lint.zip --tested-sha "$TESTED_SHA" --github-output "$GITHUB_OUTPUT"
 
       - name: Upload bootstrap reports
         if: always()
@@ -266,12 +295,45 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      - name: Wait for compiler upload and lint tool export
+        wait-all:
+
+      - name: Bind production lint outputs to this OS and attempt
+        id: lint-producer
+        if: ${{ steps.lint-bundle.outcome == 'success' }}
+        env:
+          LINT_ARTIFACT: ${{ steps.lint-bundle.outputs.artifact }}-${{ runner.os }}-${{ runner.arch }}
+          LINT_SHA256: ${{ steps.lint-bundle.outputs.sha256 }}
+        run: |
+          printf 'artifact_%s=%s\nsha256_%s=%s\n' "$RUNNER_OS" "$LINT_ARTIFACT" "$RUNNER_OS" "$LINT_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified production lint tools
+        if: ${{ steps.lint-producer.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.lint-producer.outputs[format('artifact_{0}', runner.os)] }}
+          path: _build/ci/prepared/production-lint.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save prepared production lint tools
+        if: >-
+          ${{ steps.lint-producer.outcome == 'success' && !inputs.source_sha &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+          steps.lint-tools-cache.outputs.cache-primary-key != '' && steps.lint-tools-cache.outputs.cache-matched-key == '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: _cache/lint/native-tools
+          key: ${{ steps.lint-tools-cache.outputs.cache-primary-key }}
+
   manifest:
     name: Full coverage manifest
     needs: [groups, host-compiler]
     if: ${{ needs.groups.outputs.full == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     outputs:
       digest: ${{ steps.plan.outputs.digest }}
       artifact: ${{ steps.plan.outputs.artifact }}
@@ -286,6 +348,7 @@ jobs:
         id: plan
         env:
           FULL_PRODUCER: ${{ toJSON(needs.host-compiler.outputs) }}
+          FULL_PREPARED_PRODUCTION_LINT: ${{ needs.groups.outputs.prepared_production_lint }}
         run: |
           python3 scripts/ci_full.py --manifest
           echo "artifact=full-manifest-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -320,6 +383,39 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Download host compiler
+        if: ${{ !inputs.independent_bootstrap }}
+        background: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
+          path: _build/ci
+
+      - name: Require this platform's production lint packet
+        id: lint-packet
+        if: ${{ needs.groups.outputs.prepared_production_lint == 'true' && startsWith(matrix.group, 'lint-production-') }}
+        env:
+          HOST_ARTIFACT: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
+          LINT_ARTIFACT: ${{ needs.host-compiler.outputs[format('production_lint_artifact_{0}', runner.os)] }}
+          LINT_SHA256: ${{ needs.host-compiler.outputs[format('production_lint_sha256_{0}', runner.os)] }}
+        run: |
+          if ! [[ $LINT_SHA256 =~ ^[0-9a-f]{64}$ && $HOST_ARTIFACT =~ ^full-host-compiler-$RUNNER_OS-$GITHUB_RUN_ID-([1-9][0-9]*)$ ]]; then
+            echo '::error::Missing compiler attempt or production lint digest for this runner.' >&2
+            exit 1
+          fi
+          if [[ $LINT_ARTIFACT != "prepared-production-lint-$GITHUB_RUN_ID-${BASH_REMATCH[1]}-$RUNNER_OS-$RUNNER_ARCH" ]]; then
+            echo '::error::The production lint artifact must match this compiler producer attempt and platform.' >&2
+            exit 1
+          fi
+
+      - name: Download verified production lint tools
+        if: ${{ steps.lint-packet.outcome == 'success' }}
+        background: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.host-compiler.outputs[format('production_lint_artifact_{0}', runner.os)] }}
+          path: _build/ci/prepared
 
       - name: Set up validation Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -371,12 +467,8 @@ jobs:
           fi
           shellcheck --version
 
-      - name: Download host compiler
-        if: ${{ !inputs.independent_bootstrap }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.host-compiler.outputs[format('artifact_{0}', runner.os)] }}
-          path: _build/ci
+      - name: Wait for build downloads
+        wait-all:
 
       - name: Verify and install host compiler
         if: ${{ !inputs.independent_bootstrap }}
@@ -388,41 +480,17 @@ jobs:
         if: ${{ inputs.independent_bootstrap }}
         run: python scripts/ouro_build.py build --verbosity quiet
 
-      - name: Restore production lint tools
-        id: lint-tools-cache
-        if: >-
-          ${{ needs.groups.outputs.full == 'true' && startsWith(matrix.group, 'lint-production-') &&
-          !inputs.disable_cache && !inputs.independent_bootstrap }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: _cache/lint/native-tools
-          key: ouro-full-lint-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.host-compiler.outputs[format('key_{0}', runner.os)] }}-${{ needs.groups.outputs.suite_cache_digest }}
-
-      - name: Prepare production lint tools
-        id: lint-tools
-        if: >-
-          ${{ steps.lint-tools-cache.outcome == 'success' &&
-          (steps.lint-tools-cache.outputs.cache-matched-key == '' || steps.lint-tools-cache.outputs.cache-hit == 'true') }}
+      - name: Verify and install production lint tools
+        id: lint-import
+        if: ${{ steps.lint-packet.outcome == 'success' }}
         env:
-          GROUP: ${{ matrix.group }}
-          OURO_CACHE_DIR: _cache/lint
-        run: |
-          lint_out="_build/lint_suite-production-${GROUP##*-}"
-          ulimit -s unlimited 2>/dev/null || true
-          python scripts/native_tool_build.py --compiler "$OURO_C_BUILD_DIR/ouro1" \
-            --tool tools/lint.ouro "$OURO_C_BUILD_DIR/ouro-lint" \
-            --tool tools/pkg/main.ouro "$lint_out/ouro-pkg"
-
-      - name: Save prepared production lint tools
-        if: >-
-          ${{ steps.lint-tools.outcome == 'success' && !inputs.source_sha &&
-          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
-          steps.lint-tools-cache.outputs.cache-primary-key != '' && steps.lint-tools-cache.outputs.cache-matched-key == '' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: _cache/lint/native-tools
-          key: ${{ steps.lint-tools-cache.outputs.cache-primary-key }}
+          LINT_SHA256: ${{ needs.host-compiler.outputs[format('production_lint_sha256_{0}', runner.os)] }}
+          GATE_NAMES: ${{ format('["{0}"]', matrix.group) }}
+          TESTED_SHA: ${{ needs.groups.outputs.tested_sha }}
+        run: >-
+          python scripts/ci_prepared_tools.py import --family production-lint
+          --archive _build/ci/prepared/production-lint.zip --sha256 "$LINT_SHA256"
+          --gates-json "$GATE_NAMES" --tested-sha "$TESTED_SHA"
 
       - name: Run profile
         if: ${{ needs.groups.outputs.task == 'validate' }}
@@ -433,7 +501,7 @@ jobs:
           FULL: ${{ needs.groups.outputs.full }}
           PLAN_DIGEST: ${{ needs.manifest.outputs.digest }}
           COMPILER_SHA256: ${{ needs.host-compiler.outputs[format('sha256_{0}', runner.os)] }}
-          OURO_CI_PREPARED_LINT: ${{ steps.lint-tools.outcome == 'success' && '1' || '0' }}
+          OURO_CI_PREPARED_LINT: ${{ steps.lint-import.outcome == 'success' && '1' || '0' }}
           OURO_CI_SUITE_CACHE_MISS: >-
             ${{ (steps.ouro-cache.outcome == 'success' && steps.ouro-cache.outputs.cache-matched-key == '') ||
             (inputs.disable_cache && !inputs.independent_bootstrap) }}
@@ -451,6 +519,15 @@ jobs:
         env:
           FRONTEND_SECURITY_OUT: _build/frontend_security
         run: sh scripts/frontend_security_suite.sh
+
+      - name: Run bounded process API diagnostics
+        if: ${{ needs.groups.outputs.task == 'process-api' }}
+        run: |
+          if [ "$RUNNER_OS/$RUNNER_ARCH" != Windows/X64 ]; then
+            echo '::error::Process API diagnostics require a Windows x64 runner.' >&2
+            exit 1
+          fi
+          python scripts/frontend_host_suite.py --compiler _build/c/ouro1 --out _build/frontend_process_api --process-api-only --jobs auto
 
       - name: Run Clippy semantic laws
         if: ${{ needs.groups.outputs.task == 'clippy-laws' }}
@@ -490,6 +567,7 @@ jobs:
 
       - name: Upload reports
         if: always()
+        id: reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: full-${{ needs.groups.outputs.profile }}-${{ matrix.group }}-${{ runner.os }}-${{ github.run_attempt }}
@@ -507,12 +585,20 @@ jobs:
             _build/**/*.md
             _build/**/gate.log
 
+      - name: Report failed validation gates
+        if: ${{ failure() }}
+        env:
+          CHECK_GROUP: ${{ matrix.group }}
+          REPORT_ARTIFACT: ${{ steps.reports.outputs.artifact-url }}
+        run: python scripts/ci_full_health.py incident --report _build/ci/full-group/ci-summary.json
+
   bootstrap-workers:
     name: Cold bootstrap (${{ matrix.workers }} workers)
     needs: groups
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && needs.groups.outputs.task == 'bootstrap-workers' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    cache-mode: none
     strategy:
       fail-fast: false
       matrix:
@@ -545,6 +631,7 @@ jobs:
     needs: bootstrap-workers
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    cache-mode: none
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -567,6 +654,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha && inputs.task == 'api' && needs.groups.outputs.task == 'api' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    cache-mode: read
     permissions:
       contents: read
     steps:
@@ -650,6 +738,88 @@ jobs:
             _build/bootstrap/**/*.json
             _build/bootstrap/**/*.log
 
+  portable-intel:
+    name: Intel Portable diagnostic
+    needs: groups
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' && !inputs.source_sha &&
+      inputs.task == 'portable-intel' && needs.groups.outputs.task == 'portable-intel' }}
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    cache-mode: none
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the Intel checkout
+        run: |
+          if [[ $RUNNER_OS != macOS || $RUNNER_ARCH != X64 || $(uname -m) != x86_64 ]]; then
+            echo '::error::Portable requires native Intel macOS.' >&2
+            exit 1
+          fi
+          if [[ $(git rev-parse HEAD) != "$GITHUB_SHA" ]]; then
+            echo '::error::Portable checkout differs from the dispatch commit.' >&2
+            exit 1
+          fi
+          sw_vers
+
+      - name: Select macOS worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
+      - name: Build and verify the portable compiler
+        id: build
+        env:
+          OURO_CACHE: "0"
+        run: python3 scripts/ouro_build.py build --verbosity normal --bootstrap-report _build/bootstrap/build-timing.json
+
+      - name: Run portable kernel hardening
+        id: hardening
+        run: python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler
+
+      - name: Summarize portable validation
+        if: always()
+        env:
+          BUILD_RESULT: ${{ steps.build.outcome }}
+          KERNEL_RESULT: ${{ steps.hardening.outcome }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+
+          print("### Intel Portable\n")
+          print(f"Commit `{os.environ['GITHUB_SHA']}` on `{os.environ['RUNNER_ARCH']}`.\n")
+          print(f"Compiler build {os.environ['BUILD_RESULT']}.\n")
+          print(f"Kernel hardening {os.environ['KERNEL_RESULT']}.\n")
+          timing = Path("_build/bootstrap/build-timing.json")
+          if os.environ["BUILD_RESULT"] == "success" or timing.is_file():
+              elapsed = json.loads(timing.read_text(encoding="utf-8"))["elapsed_s"]
+              print(f"Build wall time {elapsed:.2f} s.")
+          if os.environ["KERNEL_RESULT"] == "success":
+              report = Path("_build/portable_compiler/kernel-hardening.json")
+              if json.loads(report.read_text(encoding="utf-8"))["pass"] is not True:
+                  raise SystemExit("The kernel hardening report did not record a pass.")
+          PY
+
+      - name: Upload portable reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: portable-intel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            _build/bootstrap/build-timing.json
+            _build/bootstrap/*/report.json
+            _build/portable_compiler/kernel-hardening.json
+          if-no-files-found: ${{ steps.build.outcome == 'success' && steps.hardening.outcome == 'success' && 'error' || 'ignore' }}
+          retention-days: 14
+
   docker-site-editor:
     name: Docker (site and editor)
     needs: groups
@@ -658,6 +828,7 @@ jobs:
       artifact: ${{ steps.proof.outputs.artifact }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    cache-mode: none
     permissions:
       contents: read
     steps:
@@ -746,13 +917,20 @@ jobs:
       inputs.family == 'all' && !inputs.independent_bootstrap)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    cache-mode: none
     outputs:
       complete: ${{ steps.verify.outputs.complete }}
       tested_sha: ${{ steps.verify.outputs.tested_sha }}
       manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
     steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Require completed Full jobs
-        id: require-full
         env:
           SELECTION: ${{ needs.groups.result }}
           COMPILERS: ${{ needs.host-compiler.result }}
@@ -766,32 +944,25 @@ jobs:
           test "$VALIDATION" = success
           test "$DOCKER" = success
 
-      - name: Checkout
-        id: checkout
-        if: ${{ success() || (!cancelled() && github.event_name == 'schedule') }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
       - name: Download required manifest
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ needs.manifest.outputs.artifact }}
           path: _build/ci
 
-      - name: Download completed group results
-        if: ${{ success() || (!cancelled() && github.event_name == 'schedule' && steps.checkout.outcome == 'success') }}
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: ${{ steps.require-full.outcome == 'success' && 'full-result-*' || format('full-result-{0}-linux-compiler-*', github.run_attempt) }}
-          path: _build/ci/full-results
+      - parallel:
+          - name: Download completed group results
+            id: group-results
+            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+            with:
+              pattern: full-result-*
+              path: _build/ci/full-results
 
-      - name: Download Docker result
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ needs.docker-site-editor.outputs.artifact }}
-          path: _build/ci/full-docker
+          - name: Download Docker result
+            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+            with:
+              name: ${{ needs.docker-site-editor.outputs.artifact }}
+              path: _build/ci/full-docker
 
       - name: Require exact coverage for both platforms
         id: verify
@@ -799,10 +970,26 @@ jobs:
           FULL_NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_full.py --verify
 
+      - name: Report incomplete Full
+        if: ${{ failure() || cancelled() }}
+        env:
+          FULL_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_full_health.py incident
+
+      - name: Download Linux shard results for diagnostics
+        if: >-
+          ${{ failure() && !cancelled() && github.event_name == 'schedule' && !inputs.source_sha &&
+          steps.checkout.outcome == 'success' && steps.group-results.outcome != 'success' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: full-result-${{ github.run_attempt }}-linux-compiler-*
+          path: _build/ci/linux-shard-results
+
       - name: Report scheduled Linux shard measurements
         if: ${{ !cancelled() && github.event_name == 'schedule' && !inputs.source_sha }}
         env:
           CHECKOUT: ${{ steps.checkout.outcome }}
+          RESULTS_DIR: ${{ steps.group-results.outcome == 'success' && '_build/ci/full-results' || '_build/ci/linux-shard-results' }}
           OURO_CI_PLAN_DIGEST: ${{ needs.manifest.outputs.digest }}
           OURO_CI_COMPILER_SHA256: ${{ needs.host-compiler.outputs.sha256_Linux }}
         run: |
@@ -811,7 +998,7 @@ jobs:
             exit 0
           fi
           path="_build/ci/compiler-shard-profile-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
-          if message=$(python3 scripts/compiler_shards.py --collect-results _build/ci/full-results --out "$path" 2>&1); then
+          if message=$(python3 scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out "$path" 2>&1); then
             {
               printf '%s\n\n' "$message"
               printf '%s\n\n%s\n' 'Reproduce on the tested checkout.' '```sh'

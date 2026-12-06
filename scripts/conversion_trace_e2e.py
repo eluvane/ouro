@@ -100,7 +100,8 @@ def engine_stats(path: Path, mode: str, *, clocked: bool) -> dict:
         raise ValueError(f"{path.name}: missing engine statistics, so query coverage is unavailable") from error
     except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{path.name}: {error}") from error
-    return {**row, "candidate": dict(zip(CANDIDATE, candidate_counts)), "outcomes": dict(zip(OUTCOMES, outcome_counts))}
+    return {**row, "candidate": dict(zip(CANDIDATE, candidate_counts, strict=True)),
+            "outcomes": dict(zip(OUTCOMES, outcome_counts, strict=True))}
 
 
 def measurement_host() -> dict:

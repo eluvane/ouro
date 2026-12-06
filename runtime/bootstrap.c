@@ -206,11 +206,6 @@ static const char *lookup_name(const struct intern_name *tab, int n,
 	return first < n && tab[first].id == id ? tab[first].s : 0;
 }
 
-struct core_body {
-	ouro_v *term;
-	const char *name; /* Borrowed from the C name table. */
-};
-
 /* An unset value keeps all exports. Invalid input returns -1. */
 static int parse_browser_entry_count(const char *text)
 {
@@ -1136,16 +1131,15 @@ int main(int argc, char **argv)
 	{
 		ouro_v **ids = 0;
 		struct core_body *bodies = 0;
-		ouro_v *stack[256];
-		ouro_v *cur;
+		ouro_v *checked_cores = OURO_F(res, 0);
 		ouro_v *intern_perm = 0;
-		int sp = 0;
 		int n = 0;
-		int cap = 64;
+		const char *core_error;
 		ouro_v *extract_with;
 		ouro_v *type_ids_v;
 		ouro_v *bindings_v;
 		ouro_v *metadata;
+		ouro_v *prepare_cores;
 		ouro_v *emit_g;
 		ouro_v *emit_f;
 		ouro_v *emit_ex_names;
@@ -1171,8 +1165,14 @@ int main(int argc, char **argv)
 		ouro_v **export_ids;
 		int export_count;
 
+		core_error = checked_core_count(checked_cores, &n);
+		if (core_error) {
+			fprintf(stderr, "ouro1: %s\n", core_error);
+			backend_failed = 1;
+			goto backend_done;
+		}
 		/* Retain checked metadata before dropping the frontend phase. */
-		metadata = ouro_fe_checked_type_globals(ouro_nat(fuel));
+		metadata = ouro_fe_checked_emission_plan(ouro_nat(fuel), &prepare_cores);
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked type-global classification failed\n", stderr);
 			report_checked_error(metadata);
@@ -1193,7 +1193,8 @@ int main(int argc, char **argv)
 			intern_perm = ouro_clone_perm(ouro_fe_last_intern());
 		names_descending = recover_names_from_intern(
 			ouro_fe_last_intern(), &tab, &ntab);
-		metadata = ouro_fe_checked_emission_cores(ouro_nat(fuel));
+		metadata = prepare_cores == 0 ? ouro_fe_checked_emission_cores(ouro_nat(fuel))
+			: ouro_apply(prepare_cores, ouro_ctor(0, 0, 0));
 		if (metadata == 0 || metadata->tag != 1 || metadata->n != 1) {
 			fputs("ouro1: checked erasure preparation failed\n", stderr);
 			report_checked_error(metadata);
@@ -1206,96 +1207,31 @@ int main(int argc, char **argv)
 			backend_failed = 1;
 			goto backend_done;
 		}
+		fputs("ouro1: walking cores\n", stderr);
+		if ((size_t)n > SIZE_MAX / sizeof *ids || (size_t)n > SIZE_MAX / sizeof *bodies) {
+			fputs("ouro1: core tables exceed host allocation range\n", stderr);
+			backend_failed = 1;
+			goto backend_done;
+		}
+		if (n) {
+			ids = malloc((size_t)n * sizeof *ids);
+			bodies = malloc((size_t)n * sizeof *bodies);
+		}
+		if (n && (!ids || !bodies)) {
+			fputs("ouro1: out of memory\n", stderr);
+			backend_failed = 1;
+			goto backend_done;
+		}
+		/* Checked erasure preserves each ID and its position. Only the
+		   permanent prepared bodies may survive the frontend phase. */
+		core_error = collect_emission_cores(checked_cores, cores, n, ids, bodies, stderr);
+		if (core_error) {
+			fprintf(stderr, "ouro1: %s\n", core_error);
+			backend_failed = 1;
+			goto backend_done;
+		}
 		ouro_heap_discard_phase();
 		ouro_heap_report("after-phase-discard");
-		fputs("ouro1: walking cores\n", stderr);
-
-		ids = (ouro_v **)malloc(sizeof(ouro_v *) * (unsigned)cap);
-		if (ids == 0) {
-			fputs("ouro1: out of memory\n", stderr);
-			backend_failed = 1;
-			goto backend_done;
-		}
-		bodies = (struct core_body *)malloc(
-			sizeof(*bodies) * (unsigned)cap);
-		if (bodies == 0) {
-			fputs("ouro1: out of memory\n", stderr);
-			backend_failed = 1;
-			goto backend_done;
-		}
-		stack[sp++] = cores;
-		while (sp > 0) {
-			cur = stack[--sp];
-			if (list_done(cur))
-				continue;
-			if (cur->tag == OURO_TAG_CAT && cur->n == 2) {
-				if (sp + 2 > 256) {
-					fputs("ouro1: cores nest too deep\n", stderr);
-					backend_failed = 1;
-					goto backend_done;
-				}
-				stack[sp++] = OURO_F(cur, 1);
-				stack[sp++] = OURO_F(cur, 0);
-				continue;
-			}
-			if (cur->tag == 1 && cur->n == 2) {
-				ouro_v *pair = OURO_F(cur, 0);
-				if (pair == 0 || pair->n < 2) {
-					fputs("ouro1: core pair expected\n", stderr);
-					backend_failed = 1;
-					goto backend_done;
-				}
-				if (n == cap) {
-					ouro_v **grown_ids;
-					struct core_body *grown_bodies;
-					if (n > 20000) {
-						fprintf(stderr,
-							"ouro1: too many cores n=%d (cycle?)\n",
-							n);
-						backend_failed = 1;
-						goto backend_done;
-					}
-					cap *= 2;
-					grown_ids = (ouro_v **)realloc(
-						ids, sizeof(ouro_v *) * (unsigned)cap);
-					if (grown_ids == 0) {
-						fputs("ouro1: out of memory\n", stderr);
-						backend_failed = 1;
-						goto backend_done;
-					}
-					ids = grown_ids;
-					grown_bodies = (struct core_body *)realloc(
-						bodies, sizeof(*bodies) * (unsigned)cap);
-					if (grown_bodies == 0) {
-						fputs("ouro1: out of memory\n", stderr);
-						backend_failed = 1;
-						goto backend_done;
-					}
-					bodies = grown_bodies;
-				}
-				ids[n] = OURO_F(pair, 0);
-				bodies[n].term = OURO_F(pair, 1);
-				n++;
-				if ((n & 63) == 0) {
-					fprintf(stderr, "ouro1: walk n=%d sp=%d\n", n, sp);
-					fflush(stderr);
-				}
-				if (n > 5000) {
-					fprintf(stderr,
-						"ouro1: abort walk n=%d (cycle?)\n", n);
-					backend_failed = 1;
-					goto backend_done;
-				}
-				stack[sp++] = OURO_F(cur, 1);
-				continue;
-			}
-			fputs("ouro1: cores is not a list\n", stderr);
-			if (cur)
-				fprintf(stderr, "ouro1: bad core cell tag=%d n=%d\n",
-					cur->tag, cur->n);
-			backend_failed = 1;
-			goto backend_done;
-		}
 		fprintf(stderr, "ouro1: walked cores n=%d\n", n);
 
 		extract_with = find_in("extract_term_with", ouro_export_count_be(),
@@ -1418,7 +1354,7 @@ int main(int argc, char **argv)
 		ouro_write_codes(name_open, stdout);
 		fwrite(mod, 1, strlen(mod), stdout);
 		ouro_write_codes(switch_sig, stdout);
-		for (i = 0; i < export_count; i += 64) {
+		for (i = 0; i < export_count;) {
 			int count = export_count - i < 64 ? export_count - i : 64;
 			ouro_v *pieces = export_pieces_chunk(export_ids, i, count, dummy);
 			ouro_v *names = names_list(export_rows + i, export_ids + i, count);
@@ -1427,12 +1363,13 @@ int main(int argc, char **argv)
 				ouro_nat((unsigned long)i));
 			ouro_write_codes(chunk, stdout);
 			ouro_heap_reset();
+			i += count;
 		}
 		ouro_write_codes(name_end, stdout);
 		ouro_write_codes(val_open, stdout);
 		fwrite(mod, 1, strlen(mod), stdout);
 		ouro_write_codes(switch_sig, stdout);
-		for (i = 0; i < export_count; i += 64) {
+		for (i = 0; i < export_count;) {
 			int count = export_count - i < 64 ? export_count - i : 64;
 			ouro_v *pieces = export_pieces_chunk(export_ids, i, count, dummy);
 			ouro_v *chunk = ouro_apply(
@@ -1440,6 +1377,7 @@ int main(int argc, char **argv)
 				ouro_nat((unsigned long)i));
 			ouro_write_codes(chunk, stdout);
 			ouro_heap_reset();
+			i += count;
 		}
 		ouro_write_codes(val_end, stdout);
 		ouro_gc_collect();

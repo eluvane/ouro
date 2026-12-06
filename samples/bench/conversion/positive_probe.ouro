@@ -5,7 +5,8 @@ import "positive_history.ouro",
   "../../../std/cli.ouro",
   "../../../std/io.ouro",
   "../../../tools/collect_core.ouro",
-  "../../../tools/native_build_args.ouro";
+  "../../../tools/native_build_args.ouro",
+  "source_units.ouro";
 
 private def positive_probe_same_fact (left : PositiveFunctor) (right : PositiveFunctor) : Bool :=
   let (MkPositiveFunctor name arity) := left in
@@ -59,7 +60,11 @@ private def positive_probe_field (name : Nat) (field : CoreTerm) : Entry :=
 private def positive_probe_alias (name : Nat) (body : CoreTerm) : Entry :=
   MkEntry name (CSort 1) (Just CoreTerm body);
 
-private def positive_probe_wide_name : Nat := mul 65536 (mul 65536 (mul 65536 65536));
+private def positive_probe_wide_factor : Nat := 65536;
+
+private def positive_probe_wide_name : Nat :=
+  mul positive_probe_wide_factor (mul positive_probe_wide_factor
+    (mul positive_probe_wide_factor positive_probe_wide_factor));
 
 private def positive_probe_too_large : Nat -> CoreTerm :=
   fix make (remaining : Nat) : CoreTerm :=
@@ -71,6 +76,10 @@ private def positive_probe_too_large : Nat -> CoreTerm :=
 private inductive PositiveProbeLaw : Type :=
   | PositiveProbeLawOf : String -> Nat -> List Entry -> PositiveHistoryPath
       -> CheckResult (List PositiveFunctor) -> PositiveProbeLaw;
+
+private def positive_probe_certificate_floor : Nat := 261;
+private def positive_probe_below_certificate_floor : Nat := 260;
+private def positive_probe_law_fuel : Nat := 600;
 
 private def positive_probe_laws : List PositiveProbeLaw :=
   let empty : CheckResult (List PositiveFunctor) := CheckOk (List PositiveFunctor) [] in
@@ -96,38 +105,44 @@ private def positive_probe_laws : List PositiveProbeLaw :=
   , PositiveProbeLawOf "mixed exact entry budget" 3 [plain, bound, role] PositiveHistoryProofless empty
   , PositiveProbeLawOf "entry budget short by one" 2 [plain, bound, role] PositiveHistoryEntryLimit exhausted
   , PositiveProbeLawOf "mismatched name skips variance" 1 [mismatched] PositiveHistoryProofless empty
-  , PositiveProbeLawOf "mismatched name still shadows" 600 [box, mismatched] PositiveHistoryDescribed empty
-  , PositiveProbeLawOf "certified at conservative floor" 261 [box] PositiveHistoryDescribed box_fact
-  , PositiveProbeLawOf "reference succeeds below floor" 260 [box] PositiveHistoryReplay box_fact
+  , PositiveProbeLawOf "mismatched name still shadows" positive_probe_law_fuel
+      [box, mismatched] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "certified at conservative floor" positive_probe_certificate_floor
+      [box] PositiveHistoryDescribed box_fact
+  , PositiveProbeLawOf "reference succeeds below floor" positive_probe_below_certificate_floor
+      [box] PositiveHistoryReplay box_fact
   , PositiveProbeLawOf "old proof exhausted despite funded entries" 2 [box] PositiveHistoryReplay exhausted
   , PositiveProbeLawOf "newer entry spends older proof fuel" 5 [box, plain] PositiveHistoryReplay exhausted
   , PositiveProbeLawOf "same older proof before newer entry" 5 [box] PositiveHistoryReplay box_fact
-  , PositiveProbeLawOf "nested covariance and certificate order" 600 [box, nested] PositiveHistoryDescribed nested_facts
-  , PositiveProbeLawOf "same nested entry sees earlier contravariance" 600 [contra, nested] PositiveHistoryDescribed empty
-  , PositiveProbeLawOf "constructor reservations keep known certificates" 600
+  , PositiveProbeLawOf "nested covariance and certificate order" positive_probe_law_fuel
+      [box, nested] PositiveHistoryDescribed nested_facts
+  , PositiveProbeLawOf "same nested entry sees earlier contravariance" positive_probe_law_fuel
+      [contra, nested] PositiveHistoryDescribed empty
+  , PositiveProbeLawOf "constructor reservations keep known certificates" positive_probe_law_fuel
       [box, positive_probe_plain 30 10, role] PositiveHistoryDescribed box_fact
-  , PositiveProbeLawOf "an actual entry may reuse a reserved constructor name" 600
+  , PositiveProbeLawOf "an actual entry may reuse a reserved constructor name" positive_probe_law_fuel
       [box, positive_probe_alias 11 (CSort 0)] PositiveHistoryDescribed box_fact
-  , PositiveProbeLawOf "bound replacement clears dependent certificates" 600
+  , PositiveProbeLawOf "bound replacement clears dependent certificates" positive_probe_law_fuel
       [box, nested, bound] PositiveHistoryDescribed empty
-  , PositiveProbeLawOf "family replacement clears prior before its proof" 600
+  , PositiveProbeLawOf "family replacement clears prior before its proof" positive_probe_law_fuel
       [box, nested, positive_probe_field 10 (CApp(CInd 20, CRel 0))] PositiveHistoryDescribed empty
-  , PositiveProbeLawOf "new variance after shadow" 600 [box, nested, bound, positive_probe_parameter 40 41 (CSort 0)]
-      PositiveHistoryDescribed (CheckOk (List PositiveFunctor) [MkPositiveFunctor 40 1])
+  , PositiveProbeLawOf "new variance after shadow" positive_probe_law_fuel
+      [box, nested, bound, positive_probe_parameter 40 41 (CSort 0)] PositiveHistoryDescribed
+      (CheckOk (List PositiveFunctor) [MkPositiveFunctor 40 1])
   , PositiveProbeLawOf "indexed refusal needs one proof unit" 2 [indexed] PositiveHistoryDescribed empty
   , PositiveProbeLawOf "indexed refusal with zero proof fuel" 1 [indexed] PositiveHistoryReplay exhausted
-  , PositiveProbeLawOf "unsupported term succeeds against historical alias" 600
+  , PositiveProbeLawOf "unsupported term succeeds against historical alias" positive_probe_law_fuel
       [positive_probe_alias 50 (CSort 0), alias_box] PositiveHistoryReplay
       (CheckOk (List PositiveFunctor) [MkPositiveFunctor 40 1])
-  , PositiveProbeLawOf "late alias shadow does not rewrite the earlier proof" 600
+  , PositiveProbeLawOf "late alias shadow does not rewrite the earlier proof" positive_probe_law_fuel
       [positive_probe_alias 50 (CSort 0), alias_box, positive_probe_alias 50 (CConst 50)] PositiveHistoryReplay empty
-  , PositiveProbeLawOf "late alias cannot repair earlier exhaustion" 600
+  , PositiveProbeLawOf "late alias cannot repair earlier exhaustion" positive_probe_law_fuel
       [positive_probe_alias 50 (CConst 50), alias_box, positive_probe_alias 50 (CSort 0)] PositiveHistoryReplay exhausted
-  , PositiveProbeLawOf "exact reduction fault before late shadow" 600
+  , PositiveProbeLawOf "exact reduction fault before late shadow" positive_probe_law_fuel
       [malformed_box, positive_probe_alias 40 (CSort 0)] PositiveHistoryReplay malformed
   , PositiveProbeLawOf "short entry budget precedes reduction fault" 1
       [malformed_box, positive_probe_alias 40 (CSort 0)] PositiveHistoryEntryLimit exhausted
-  , PositiveProbeLawOf "oversize shape replays" 600
+  , PositiveProbeLawOf "oversize shape replays" positive_probe_law_fuel
       [positive_probe_parameter 40 41 (positive_probe_too_large 128)] PositiveHistoryReplay empty
   , PositiveProbeLawOf "wide fuel and keys preserve distinct names" positive_probe_wide_name
       [positive_probe_parameter (add positive_probe_wide_name 10) 51 (CSort 0), box] PositiveHistoryDescribed
@@ -163,6 +178,8 @@ private def positive_probe_verify : List PositiveProbeLaw -> Nat -> IO Unit :=
 private def positive_probe_answer (fuel : Nat) (state : PositiveHistory) : CheckResult (List PositiveFunctor) :=
   let (PositiveHistoryAnswered _ answer) := positive_history_checked fuel state in answer;
 
+private def positive_probe_scale_base_fuel : Nat := 512;
+
 private def positive_probe_scale (State : Type) (query : Nat -> State -> CheckResult (List PositiveFunctor))
     (push : State -> Entry -> State) (initial : State) (parameterized : Bool) (total : Nat) : Either Nat Nat :=
   (fix run (remaining : Nat) (fuel : Nat) (name : Nat) (state : State) : Either Nat Nat :=
@@ -181,13 +198,15 @@ private def positive_probe_scale (State : Type) (query : Nat -> State -> CheckRe
             else positive_probe_plain name (add name 1) in
           run rest (sub fuel 1) (add name 2) (push state entry)
         else Left Nat Nat name
-    end) total (add 512 (mul 2 total)) 1 initial;
+    end) total (add positive_probe_scale_base_fuel (mul 2 total)) 1 initial;
+
+private def positive_probe_family_limit : Nat := 100000;
 
 private def positive_probe_benchmark (reference : Bool) (parameterized : Bool) (word : String) : IO Unit :=
   match str_parse_nat word with
   | Nothing => positive_probe_fail (str_concat "invalid family count " word)
   | Just count =>
-      if orb (eqNat count 0) (compiler_lt_nat 100000 count) then
+      if orb (eqNat count 0) (compiler_lt_nat positive_probe_family_limit count) then
         positive_probe_fail (str_concat "family count outside 1..100000 " word)
       else
         let result : Either Nat Nat := if reference then
@@ -245,24 +264,20 @@ private def positive_probe_prefixes : List Entry -> Nat -> Nat -> List Entry -> 
         end
     end;
 
-private def positive_probe_unit (unit : Pair String String) : Pair (List Nat) (List Nat) :=
-  let (MkPair path source) := unit in
-  MkPair (List Nat) (List Nat) (prim_string_to_char_codes path) (prim_string_to_char_codes source);
-
 private def positive_probe_rooted (root : String) : IO Unit :=
   match! collect_snapshot_with_reader collect_read_checked collect_fuel root with
   | Left error => positive_probe_fail (str_cat3 root " " error)
   | Right snapshot =>
-      let units : List (Pair (List Nat) (List Nat)) :=
-        map (Pair String String) (Pair (List Nat) (List Nat)) positive_probe_unit (collect_snapshot_files snapshot) in
-      let fuel : Nat := native_build_check_default_fuel in
-      match compile_checked_units fuel (prim_string_to_char_codes (collect_snapshot_root snapshot)) units with
+      let units : List (Pair (List Nat) (List Nat)) := conversion_source_units (collect_snapshot_files snapshot) in
+      match compile_checked_units native_build_check_default_fuel
+          (prim_string_to_char_codes (collect_snapshot_root snapshot)) units with
       | CErr error => let (ErrCode code detail) := error in
           positive_probe_fail (str_concat root
             (str_cat4 " check code=" (str_of_nat code) " detail=" (str_of_nat detail)))
       | COk program =>
           let entries : List Entry := reverse_lin Entry (checked_program_entries program) in
-          match positive_probe_prefixes entries fuel 0 [] positive_history_empty (PositiveProbeCountsOf 0 0 0 0 0) with
+          match positive_probe_prefixes entries native_build_check_default_fuel 0 []
+              positive_history_empty (PositiveProbeCountsOf 0 0 0 0 0) with
           | Left ordinal => positive_probe_fail (str_cat3 root " replay mismatch at declaration " (str_of_nat ordinal))
           | Right counts => let (PositiveProbeCountsOf proofless described replay visits reused) := counts in
               println (str_concat (str_cat4 "ROOTED " root " entries=" (str_of_nat (length Entry entries)))

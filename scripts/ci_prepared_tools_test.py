@@ -28,7 +28,7 @@ class PreparedToolTests(unittest.TestCase):
                     "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40, "GITHUB_WORKFLOW_SHA": "b" * 40,
                     "GITHUB_REF": "refs/pull/41/merge",
                     "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/ouro-pr.yml@refs/heads/main",
-                    "GITHUB_ENV": str(self.root / "job-env")}
+                    "GITHUB_ENV": str(self.root / "job-env"), "ImageOS": "ubuntu26", "ImageVersion": "20261129.15.1"}
         self.enterContext(patch.dict(os.environ, self.env))
         self.enterContext(patch.object(prepared, "ROOT", self.root))
         self.enterContext(patch.object(ci_gate, "ROOT", self.root))
@@ -41,15 +41,23 @@ class PreparedToolTests(unittest.TestCase):
         self.compiler.parent.mkdir(parents=True)
         self.compiler.write_bytes(b"fixture compiler")
         self.compiler.chmod(0o755)
-        self.identity = {"key": "c" * 64, "binary_sha256": sha256_file(self.compiler),
-                         "receipt_sha256": "d" * 64, "host": {"image": "fixture"}}
-        self.enterContext(patch.object(prepared, "compiler_origin", return_value=(self.compiler, self.identity)))
+        self.identity = {"key": "c" * 64, "binary_sha256": sha256_file(self.compiler), "receipt_sha256": "d" * 64}
+        self.target = {"platform": "linux", "machine": "linux-x86_64"}
+        self.enterContext(patch.object(prepared.platform, "libc_ver", return_value=("glibc", "2.43")))
+        self.host = {"image": self.env["ImageVersion"], "image_os": "ubuntu26", "python": "3.14.4",
+                     "tools": {"as": "1" * 64, "ld": "2" * 64}}
+        self.enterContext(patch.object(prepared, "host_identity", return_value=self.host))
+        self.enterContext(patch.object(prepared, "compiler_origin", side_effect=lambda:
+                                      (self.compiler, {**self.identity, "host": prepared.runtime_host(self.target)})))
+        self.cc_sha256 = "e" * 64
         self.builder = self.enterContext(patch.object(native, "build_tool", side_effect=self.build))
         self.enterContext(patch("ouro_build.load_config"))
         self.enterContext(patch.object(ci_gate, "gates", return_value=[
             ci_gate.Gate("test", [], ("pr",), env=(("TEST_SUITE_OUT", "_build/test_suite"),)),
             ci_gate.Gate("runtime-io", [], ("pr",), env=(("RUNTIME_IO_OUT", "_build/runtime_io"),)),
             ci_gate.Gate("parity", [], ("pr",)), ci_gate.Gate("compiler-boundary", [], ("pr",)),
+            *(ci_gate.Gate(f"lint-production-{index}", [], ("nightly",),
+                           env=(("LINT_SUITE_OUT", f"_build/lint_suite-production-{index}"),)) for index in range(1, 5)),
         ]))
         from ourosmith.host import scheduled_tool_builds
 
@@ -67,7 +75,7 @@ class PreparedToolTests(unittest.TestCase):
     def inputs(self, entry, compiler, fuel, _cfg, **_kwargs):
         units, sources = self.sources(entry)
         return units, {"kind": native.KIND, "entry": entry, "fuel": fuel, "compiler_sha256": sha256_file(compiler),
-                       "cc": "cc fixture", "cc_sha256": "e" * 64, "platform": "test", "machine": "test",
+                       "cc": "cc fixture", "cc_sha256": self.cc_sha256, "platform": "test", "machine": "test",
                        "cflags": [], "link_flags": [], "environment": {}, "sources": sources}
 
     def build(self, args, **_kwargs):
@@ -80,6 +88,14 @@ class PreparedToolTests(unittest.TestCase):
         Path(str(args.output) + ".build.json").write_text(json.dumps(receipt), encoding="utf-8")
         Path(str(args.output) + ".sources").write_text(args.entry + "\n", encoding="utf-8")
         return receipt
+
+    def build_family(self, args, **_kwargs):
+        entry = self.root / args.entry
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(args.entry, encoding="utf-8")
+        for companion, name in native.tool_companions(args.entry):
+            self.build_family(prepared.tool_request(companion, args.output.parent / name, self.compiler))
+        return self.build(args)
 
     def cli(self, action, *options, expected=0, message=""):
         error = io.StringIO()
@@ -112,41 +128,83 @@ class PreparedToolTests(unittest.TestCase):
         action = source.read_text(encoding="utf-8")
         field = ci_gate.workflow_field
         outputs = field(action, "outputs", 0)
-        for key in ("artifact", "sha256"):
-            self.assertEqual(field(field(outputs, key, 0), "value", 0), "${{ steps.bundle.outputs." + key + " }}")
-        self.assertNotRegex(action, r"(?m)^\s+(?:if|continue-on-error|run-id|github-token|repository):")
+        artifact = "${{ steps.reuse.outputs.artifact || steps.bundle.outputs.artifact }}"
+        self.assertEqual(field(field(outputs, "artifact", 0), "value", 0),
+                         "${{ inputs.mode == 'producer' && (steps.reuse.outputs.artifact || steps.bundle.outputs.artifact) || '' }}")
+        self.assertEqual(field(field(outputs, "sha256", 0), "value", 0), "${{ steps.reuse.outputs.sha256 || steps.bundle.outputs.sha256 }}")
+        self.assertEqual(field(field(outputs, "cache-published", 0), "value", 0), "${{ steps.marker.outcome == 'success' }}")
+        self.assertNotRegex(action, r"(?m)^\s+(?:continue-on-error|run-id|github-token|repository|restore-keys):")
+        self.assertNotIn("actions/cache/", action)
         steps = re.split(r"^    - name: [^\n]*\n", action, flags=re.MULTILINE)[1:]
-        self.assertEqual(len(steps), 4)
-        download, verify, build, upload = steps
+        mode, download, verify, inputs, lookup, reuse, build, upload, stage, marker = steps
+        for step in (download, verify, upload):
+            self.assertEqual(field(step, "if", 6), "${{ inputs.mode == 'producer' }}")
+        self.assertIn('producer/test|producer/collector|producer/repo-gate|producer/smith|producer/production-lint)\n'
+                      '    test -n "$COMPILER_ARTIFACT" ;;', field(mode, "run", 6))
+        self.assertIn('test "${OURO_CI_VERIFIED_COMPILER_SHA256:-}" = "$COMPILER_SHA256"', field(mode, "run", 6))
         self.assertRegex(field(download, "uses", 6), r"^actions/download-artifact@[0-9a-f]{40}(?: # .+)?$")
         self.assertEqual(field(download, "name", 8), "${{ inputs.compiler-artifact }}")
         self.assertEqual(field(download, "path", 8), "_build/ci")
         self.assertEqual(field(verify, "COMPILER_SHA256", 8), "${{ inputs.compiler-sha256 }}")
         self.assertEqual(field(verify, "run", 6),
                          'python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"')
+        self.assertEqual(field(inputs, "if", 6),
+                         "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+                         "inputs.family != 'smith' && inputs.family != 'production-lint' }}")
+        self.assertNotIn("smith", prepared.CACHE_FAMILIES)
+        self.assertEqual(field(lookup, "if", 6), "${{ steps.inputs.outputs.key != '' }}")
+        self.assertEqual(field(lookup, "OURO_CACHE_READ_TOKEN", 8), "${{ github.token }}")
+        self.assertEqual(action.count("${{ github.token }}"), 1)
+        self.assertEqual(field(reuse, "if", 6), "${{ steps.prior.outputs.origin != '' }}")
+        self.assertEqual(field(reuse, "PR_TOOL_DIGEST", 8), "${{ steps.prior.outputs.sha256 }}")
+        self.assertEqual(field(reuse, "PR_TOOL_ORIGIN", 8), "${{ steps.prior.outputs.origin }}")
+        for step, command in ((inputs, "key"), (lookup, "lookup"), (reuse, "reuse"), (stage, "stage")):
+            self.assertEqual(field(step, "run", 6), f'python3 scripts/ci_pr_tool_cache.py {command} --family "$FAMILY"')
         self.assertEqual(field(build, "id", 6), "bundle")
+        self.assertEqual(field(build, "if", 6), "${{ steps.reuse.outputs.sha256 == '' && (inputs.mode == 'producer' || "
+                         "(inputs.mode == 'suite-producer' && steps.inputs.outputs.key != '')) }}")
         self.assertEqual(field(build, "FAMILY", 8), "${{ inputs.family }}")
-        self.assertEqual(field(build, "run", 6), 'python3 scripts/ci_prepared_tools.py export --family "$FAMILY" '
-                         '--archive "_build/ci/prepared/$FAMILY.zip" --github-output "$GITHUB_OUTPUT"')
+        self.assertEqual(field(build, "run", 6).splitlines(), [
+            'OURO_CACHE_DIR=$(mktemp -d "$RUNNER_TEMP/ouro-pr-tool-build.XXXXXXXX")', "export OURO_CACHE_DIR",
+            'python3 scripts/ci_prepared_tools.py export --family "$FAMILY" --archive "_build/ci/prepared/$FAMILY.zip" '
+            '--github-output "$GITHUB_OUTPUT"'])
         self.assertRegex(field(upload, "uses", 6), r"^actions/upload-artifact@[0-9a-f]{40}(?: # .+)?$")
-        self.assertEqual(field(upload, "name", 8), "${{ steps.bundle.outputs.artifact }}")
+        self.assertEqual(field(upload, "name", 8), artifact)
         self.assertEqual(field(upload, "path", 8), "_build/ci/prepared/${{ inputs.family }}.zip")
         self.assertEqual(field(upload, "if-no-files-found", 8), "error")
+        self.assertEqual(field(stage, "if", 6), "${{ steps.inputs.outputs.key != '' && steps.bundle.outputs.sha256 != '' }}")
+        self.assertEqual(field(stage, "PR_TOOL_DIGEST", 8), "${{ steps.bundle.outputs.sha256 }}")
+        self.assertEqual(field(marker, "if", 6), "${{ steps.staged.outputs.path != '' }}")
+        self.assertEqual(field(marker, "name", 8), "${{ steps.inputs.outputs.marker }}")
+        self.assertEqual(field(marker, "path", 8), "${{ steps.staged.outputs.path }}")
         workflow = source.parents[2] / "workflows/ouro-pr.yml"
         producer = ci_gate.workflow_job(workflow.read_text(encoding="utf-8"), "prepare-smith")
+        self.assertEqual(ci_gate.workflow_needs(producer), {"paths", "host-compiler"})
+        self.assertEqual(field(producer, "if", 4), "${{ needs.paths.outputs.prepare_smith == 'true' }}")
+        self.assertEqual(field(producer, "cache-mode", 4), "none")
+        prepare = ci_gate.workflow_step(producer, "Prepare verified tools")
+        self.assertEqual(field(prepare, "uses", 8), "./.github/actions/prepare-tools")
+        self.assertEqual(field(prepare, "with", 8), "family: smith\n"
+                         "compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}\n"
+                         "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}")
+        self.assertEqual(field(producer, "outputs", 4), "artifact: ${{ steps.tools.outputs.artifact }}\n"
+                         "sha256: ${{ steps.tools.outputs.sha256 }}")
         diagnostics = ci_gate.workflow_step(producer, "Upload Smith build timings")
+        self.assertLess(producer.index(prepare), producer.index(diagnostics))
+        self.assertEqual(field(diagnostics, "if-no-files-found", 10), "error")
         self.assertEqual(field(diagnostics, "path", 10).splitlines(), ["_build/ci/prepared/smith-build/tool-schedule.json",
                                                                        "_build/ci/prepared/smith-build/tool-fingerprints.json"])
 
     def test_only_shared_selected_families_get_producers(self):
         jobs = {"tests": ["test", "runtime-io", "compiler-boundary"], "docs": ["github-workflow-gate"]}
-        self.assertEqual(prepared.prepared_families(jobs), {"test": [], "collector": [], "repo-gate": ["docs", "tests"], "smith": []})
+        self.assertEqual(prepared.prepared_families(jobs), {"test": [], "collector": [],
+                         "repo-gate": ["docs", "tests"], "smith": [], "production-lint": []})
         jobs.update({"shard": ["compiler-checking-16"], "parity": ["parity"], "editor": [],
                      "analysis": ["analyze-precision"], "lint": ["lint-clippy"], "packages": ["pkg"],
                      "inventory": ["host-bound-inventory"]})
         self.assertEqual(prepared.prepared_families(jobs), {"test": ["shard", "tests"],
                          "collector": ["analysis", "lint", "packages", "parity", "shard", "tests"],
-                         "repo-gate": ["docs", "inventory", "tests"], "smith": []})
+                         "repo-gate": ["docs", "inventory", "tests"], "smith": [], "production-lint": []})
         jobs["smith"] = ["ouro-smith"]
         self.assertEqual(prepared.prepared_families(jobs, mode="with-smith")["smith"], [])
         jobs["trust"] = ["stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"]
@@ -156,7 +214,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(prepared.prepared_families(jobs, mode="enabled")["smith"], [])
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "disabled"}):
             self.assertEqual(prepared.prepared_families(jobs, mode=prepared.prepared_tools_mode()),
-                             {"test": [], "collector": [], "repo-gate": [], "smith": []})
+                             {"test": [], "collector": [], "repo-gate": [], "smith": [], "production-lint": []})
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "typo"}), self.assertRaises(ValueError):
             prepared.prepared_tools_mode()
         with self.assertRaises(ValueError):
@@ -204,7 +262,7 @@ class PreparedToolTests(unittest.TestCase):
                           fingerprints["attempt"], fingerprints["tested_sha"], fingerprints["pull_request"]),
                          (prepared.SMITH_FINGERPRINTS, "20", "10", 1, "a" * 40, "41"))
         self.assertEqual(fingerprints["compiler_sha256"], self.identity["binary_sha256"])
-        self.assertEqual(fingerprints["host_sha256"], hash_json(self.identity["host"]))
+        self.assertEqual(fingerprints["host_sha256"], hash_json(prepared.runtime_host(self.target)))
         with zipfile.ZipFile(self.packet) as archive:
             receipts = {path.removesuffix(".build.json"): json.loads(archive.read(path))
                         for path in archive.namelist() if path.endswith(".build.json")}
@@ -338,13 +396,179 @@ class PreparedToolTests(unittest.TestCase):
                                     for filename in prepared.payload_files(entry, name)))
         self.assertEqual((self.root / "job-env").read_text().splitlines(), fingerprints)
 
+    def test_optional_suite_packets_verify_the_whole_tool_before_enabling_consumers(self):
+        self.builder.side_effect = self.build_family
+        environment = self.root / "job-env"
+        for family, gate, flag in (("lint", "lint-fixtures", "OURO_PR_LINT_TOOLS"),
+                                   ("analyzer-drive", "analyze-precision-affected", "OURO_PR_ANALYZER_DRIVE")):
+            with self.subTest(family=family), patch.object(ci_gate, "gates", return_value=[
+                    ci_gate.Gate("lint-fixtures", [], ("pr",)), ci_gate.Gate("compiler-checking-1", [], ("pr",))]):
+                environment.unlink(missing_ok=True)
+                self.packet = self.packet.with_name(family + ".zip")
+                digest = self.export()
+                self.consume(gates='["compiler-checking-1"]', expected=1, message="no selected gate")
+                self.consume(gates=json.dumps([gate]), digest="0" * 64, expected=1, message="producer output")
+                self.assertFalse(environment.exists())
+                original = self.packet.read_bytes()
+                members = {info.filename: data for info, data in self.members()}
+                entry, name = prepared.family_tool(family)
+                companion = next(reversed(prepared.payload_files(entry, name)))
+                del members[companion]
+                self.replace_members(members.items())
+                self.consume(gates=json.dumps([gate]), expected=1)
+                self.assertFalse(environment.exists())
+                self.packet.write_bytes(original)
+                self.consume(gates=json.dumps([gate]), digest=digest)
+                self.assertEqual(environment.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix()])
+                self.assertTrue(all((self.compiler.parent / member).is_file() for member in prepared.payload_files(entry, name)))
+        self.assertEqual(self.builder.call_count, 2)
+
+    def production_lint_packet(self):
+        self.packet = self.packet.with_name("production-lint.zip")
+        self.builder.side_effect = self.build_family
+        return '_build/lint_suite-production-2', '["lint-production-2"]'
+
+    def test_production_lint_round_trip_installs_five_tools_at_their_consumers(self):
+        out, gates = self.production_lint_packet()
+        self.assertNotIn("production-lint", prepared.CACHE_FAMILIES)
+        rows = {"one": ["lint-production-1"], "two": ["lint-production-2"],
+                "others": ["lint-fixtures", "lint-production-5", "lint-clippy"]}
+        self.assertEqual(prepared.prepared_families(rows)["production-lint"], ["one", "two"])
+        digest = self.export()
+        self.assertEqual(self.output.read_text().splitlines(),
+                         ["sha256=" + digest, "artifact=prepared-production-lint-10-1"])
+        roots = [(row.args[0].entry, row.args[0].output.name) for row in self.builder.call_args_list]
+        self.assertEqual(roots, [("tools/lint.ouro", "ouro-lint"), ("tools/pkg/main.ouro", "ouro-pkg")])
+        suffix = ".exe" if os.name == "nt" else ""
+        names = ("ouro-lint", "ouro-lint-style", "ouro-clippy-grade-firewall", "ouro-clippy-structural", "ouro-pkg")
+        members = {info.filename: data for info, data in self.members()}
+        self.assertEqual(set(members), {prepared.METADATA} | {
+            name + extension for name in names for extension in (suffix, ".sources", ".build.json")})
+        workflow = json.loads(members[prepared.METADATA])["origin"]["workflow"]
+        self.assertEqual(workflow["tested_sha"], self.env["GITHUB_SHA"])
+        with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+            self.consume(digest=digest, gates=gates)
+        for name in names:
+            directory = self.root / out if name == "ouro-pkg" else self.compiler.parent
+            for extension in (suffix, ".sources", ".build.json"):
+                filename = name + extension
+                self.assertEqual((directory / filename).read_bytes(), members[filename])
+            if suffix:
+                self.assertFalse((directory / name).exists())
+        self.assertFalse((self.compiler.parent / ("ouro-pkg" + suffix)).exists())
+        self.assertFalse((self.root / "_build/lint_suite-production-1").exists())
+        self.assertEqual((self.root / "job-env").read_text().splitlines(),
+                         [f"OURO_CI_PREPARED_PRODUCTION_LINT_SHA256={digest}", "OURO_CI_PREPARED_LINT=1"])
+        self.assertEqual(self.builder.call_count, 2)
+
+    def test_production_lint_appends_flags_without_changing_existing_env_bytes(self):
+        _out, gates = self.production_lint_packet()
+        digest = self.export()
+        environment = self.root / "job-env"
+        existing = b"FIRST=keep\r\nSECOND=keep\nLAST=keep"
+        environment.write_bytes(existing)
+        self.consume(digest=digest, gates=gates)
+        flags = f"OURO_CI_PREPARED_PRODUCTION_LINT_SHA256={digest}\nOURO_CI_PREPARED_LINT=1\n"
+        self.assertEqual(environment.read_bytes(), existing + b"\n" + flags.encode("ascii"))
+
+    def test_production_lint_seals_explicit_tested_commit_and_workflow_origin(self):
+        _out, gates = self.production_lint_packet()
+        event_sha, tested_commit = self.env["GITHUB_SHA"], "e" * 40
+        other_tag, other_commit = "f" * 40, "d" * 40
+        checkout = tested_commit
+
+        def revision(command, **_kwargs):
+            requested = command[-1].removesuffix("^{commit}")
+            resolved = tested_commit if requested in (event_sha, other_tag) else requested
+            return f"{checkout}\n{resolved}\n"
+
+        with patch("ci_plan.subprocess.check_output", side_effect=revision):
+            self.cli("export", "--github-output", str(self.output), "--tested-sha", tested_commit)
+            digest = sha256_file(self.packet)
+            record = json.loads({info.filename: data for info, data in self.members()}[prepared.METADATA])
+            self.assertEqual(record["origin"]["workflow"]["tested_sha"], tested_commit)
+            self.assertEqual(record["origin"]["workflow"]["GITHUB_SHA"], event_sha)
+            for wrong_sha in (other_commit, other_tag, event_sha):
+                with self.subTest(wrong_sha=wrong_sha):
+                    self.cli("import", "--sha256", digest, "--gates-json", gates, "--tested-sha", wrong_sha,
+                             expected=1, message="must match the resolved GitHub event commit")
+            with patch.dict(os.environ, {"GITHUB_SHA": other_tag}):
+                self.cli("import", "--sha256", digest, "--gates-json", gates, "--tested-sha", tested_commit,
+                         expected=1, message="workflow or family differs")
+            checkout = other_commit
+            self.cli("export", "--github-output", str(self.output), "--tested-sha", other_commit,
+                     expected=1, message="checked-out commit differs from the event commit")
+            self.cli("import", "--sha256", digest, "--gates-json", gates, "--tested-sha", other_commit,
+                     expected=1, message="checked-out commit differs from the event commit")
+            self.assertEqual(sha256_file(self.packet), digest)
+            self.assertFalse((self.root / "job-env").exists())
+            checkout = tested_commit
+            self.consume(digest=digest, gates=gates)
+            self.packet = self.packet.with_name("test.zip")
+            self.cli("export", "--github-output", str(self.output), expected=1,
+                     message="checked out revision differs from the workflow SHA")
+            self.cli("export", "--github-output", str(self.output), "--tested-sha", tested_commit,
+                     expected=1, message="only supported by production-lint")
+        self.assertEqual(self.builder.call_count, 2)
+
+    def test_production_lint_refuses_tampering_and_rolls_back_both_install_targets(self):
+        out, gates = self.production_lint_packet()
+        digest = self.export()
+        members = {info.filename: data for info, data in self.members()}
+        previous = {}
+        for name in members.keys() - {prepared.METADATA}:
+            directory = self.root / out if name.startswith("ouro-pkg") else self.compiler.parent
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / name
+            previous[path] = ("previous " + name).encode()
+            path.write_bytes(previous[path])
+        environment = self.root / "job-env"
+        environment.write_text("OTHER=kept\n", encoding="utf-8")
+        self.consume(digest="bad", gates=gates, expected=1, message="invalid prepared tool producer SHA-256")
+        self.consume(digest=digest, gates='["test"]', expected=1, message="no selected gate")
+        with patch.dict(self.target, {"platform": "win32"}):
+            self.consume(digest=digest, gates=gates, expected=1, message="host ABI differs")
+        with patch.dict(self.identity, {"receipt_sha256": "9" * 64}):
+            self.consume(digest=digest, gates=gates, expected=1, message="compiler inputs, binary or receipt differ")
+        raw = self.packet.read_bytes()
+        metadata = json.loads(members[prepared.METADATA])
+        name = "ouro-pkg.sources"
+        members[name] = b"wrong package closure\n"
+        metadata["files"][name] = sha256_bytes(members[name])
+        members[prepared.METADATA] = json.dumps(metadata).encode()
+        self.replace_members(members.items())
+        self.consume(gates=gates, expected=1, message="prepared tool receipt differs")
+        self.packet.write_bytes(raw)
+        verify = native.verify_published_tool
+
+        def fail_on_installed_package(args, **kwargs):
+            if args.output == self.root / out / "ouro-pkg":
+                raise ValueError("package changed after install")
+            return verify(args, **kwargs)
+
+        with patch.object(native, "verify_published_tool", side_effect=fail_on_installed_package):
+            self.consume(digest=digest, gates=gates, expected=1, message="package changed after install")
+        self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+        replace = Path.replace
+
+        def fail_on_env_replace(path, target):
+            if target == environment:
+                raise OSError("job environment write failed")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", fail_on_env_replace):
+            self.consume(digest=digest, gates=gates, expected=1, message="job environment write failed")
+        self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+        self.assertEqual(environment.read_text(), "OTHER=kept\n")
+        self.assertEqual(self.builder.call_count, 2)
+
     def test_foreign_revision_run_host_and_digest_cannot_install_or_rebuild(self):
         self.export()
         for key in ("GITHUB_RUN_ID", "GITHUB_REPOSITORY_ID", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_SHA"):
             value = "c" * 40 if "SHA" in key else "99"
             with self.subTest(key=key), patch.dict(os.environ, {key: value}):
                 self.consume(expected=1)
-        with patch.dict(self.identity, {"host": {"image": "other"}}):
+        with patch.dict(os.environ, {"ImageOS": "ubuntu24"}):
             self.consume(expected=1, message="host")
         with patch.dict(self.identity, {"receipt_sha256": "a" * 64}):
             self.consume(expected=1, message="compiler")
@@ -357,6 +581,49 @@ class PreparedToolTests(unittest.TestCase):
         self.consume(expected=1, message="manifest differs")
         self.assertFalse((self.root / "_build/test_suite").exists())
         self.builder.assert_called_once()
+
+    def test_patch_images_can_run_the_same_binary_but_a_different_abi_or_cc_cannot(self):
+        digest = self.export()
+        with zipfile.ZipFile(self.packet) as archive:
+            metadata = json.loads(archive.read(prepared.METADATA))
+        self.assertEqual(metadata["producer_host"], self.host)
+        with (patch.dict(os.environ, {"ImageVersion": "20261122.9.1"}),
+              patch.dict(self.host, {"image": "20261122.9.1", "tools": {"as": "3" * 64, "ld": "4" * 64}})):
+            with patch.dict(self.target, {"platform": "darwin"}):
+                self.consume(digest=digest, expected=1, message="host ABI")
+            with patch.dict(self.target, {"machine": "linux-aarch64"}):
+                self.consume(digest=digest, expected=1, message="host ABI")
+            with patch.object(prepared.platform, "libc_ver", return_value=("glibc", "2.42")):
+                self.consume(digest=digest, expected=1, message="host ABI")
+            with patch.object(prepared.platform, "libc_ver", return_value=("", "")):
+                self.consume(digest=digest, expected=1, message="C runtime version")
+            with patch.object(self, "cc_sha256", "9" * 64):
+                self.consume(digest=digest, expected=1, message="receipt differs")
+            self.assertFalse((self.root / "job-env").exists())
+            self.consume(digest=digest)
+            self.packet = self.packet.with_name("collector.zip")
+            collector_digest = self.export()
+        self.consume(digest=collector_digest, gates='["parity"]')
+        self.assertEqual(self.builder.call_count, 2)
+
+    def test_producer_host_evidence_must_be_complete_and_stable_during_export(self):
+        digest = self.export()
+        original = self.packet.read_bytes()
+        metadata = {info.filename: data for info, data in self.members()}
+        row = json.loads(metadata[prepared.METADATA])
+        del row["producer_host"]["tools"]["as"]
+        self.replace_members({**metadata, prepared.METADATA: json.dumps(row).encode()}.items())
+        self.consume(expected=1, message="producer host evidence")
+        row["producer_host"]["tools"]["as"] = None
+        self.replace_members({**metadata, prepared.METADATA: json.dumps(row).encode()}.items())
+        self.consume(expected=1, message="producer as has no SHA-256")
+        self.packet.write_bytes(original)
+        output = self.output.read_bytes()
+        with patch.object(prepared, "host_identity", side_effect=[self.host, {**self.host, "image": "changed"}]):
+            self.cli("export", "--github-output", str(self.output), expected=1, message="host changed")
+        self.assertEqual(self.output.read_bytes(), output)
+        self.assertFalse((self.root / "job-env").exists())
+        self.assertEqual(sha256_file(self.packet), digest)
 
     def test_exact_members_reject_missing_extra_duplicate_alias_and_symlink(self):
         self.export()
@@ -411,8 +678,8 @@ class PreparedToolTests(unittest.TestCase):
         old_output = self.output.read_bytes()
         write_packet = prepared.write_packet
 
-        def change_source(*args):
-            result = write_packet(*args)
+        def change_source(*args, **kwargs):
+            result = write_packet(*args, **kwargs)
             (self.root / "tools/test/main.ouro").write_text("changed", encoding="utf-8")
             return result
 
@@ -425,11 +692,11 @@ class PreparedToolTests(unittest.TestCase):
         digest = self.export()
         write_packet = prepared.write_packet
 
-        def change_receipt(packet, source, *args):
+        def change_receipt(packet, source, *args, **kwargs):
             receipt = source / "ouro-test-suite.build.json"
             row = json.loads(receipt.read_text(encoding="utf-8"))
             receipt.write_text(json.dumps({**row, "generated_sha256": "wrong"}), encoding="utf-8")
-            return write_packet(packet, source, *args)
+            return write_packet(packet, source, *args, **kwargs)
 
         with patch.object(prepared, "write_packet", side_effect=change_receipt):
             self.cli("export", "--github-output", str(self.output), expected=1, message="receipt changed")

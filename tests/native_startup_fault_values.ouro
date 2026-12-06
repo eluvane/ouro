@@ -35,14 +35,19 @@ def native_fixture_fault_instruction (release_index : Nat) (collect_index : Nat)
     | MirLoadAt _ _ _ => instruction | MirStoreAt _ _ _ => instruction | MirAddress _ _ => instruction
     | MirPointerAdd _ _ _ => instruction | MirManagedContext _ => instruction end;
 
+def native_fixture_rewrite_function (rewrite : MirInstruction -> MirInstruction)
+    (function : MirFunction) : MirFunction :=
+    match function with | MirFunctionDef id name arguments locals result entry blocks =>
+      MirFunctionDef id name arguments locals result entry
+        (map MirBlock MirBlock (fun (block : MirBlock) => match block with | MirBlockDef label instructions terminator =>
+          MirBlockDef label (map MirInstruction MirInstruction rewrite instructions) terminator end) blocks) end;
+
 def native_fixture_fault_function (release_index : Nat) (collect_index : Nat)
     (base : Nat) (symbols : List Nat) (contracts : List LowerContract)
     (function : MirFunction) : MirFunction :=
-    match function with | MirFunctionDef id name arguments locals result entry blocks =>
-      let managed : Bool := match lower_find_contract id contracts with | Nothing => True | Just _ => False end in
-      MirFunctionDef id name arguments locals result entry
-        (map MirBlock MirBlock (fun (block : MirBlock) => match block with | MirBlockDef label instructions terminator =>
-          MirBlockDef label (map MirInstruction MirInstruction (native_fixture_fault_instruction release_index collect_index base symbols managed) instructions) terminator end) blocks) end;
+    let managed : Bool := match lower_find_contract (mir_function_id function) contracts with
+      | Nothing => True | Just _ => False end in
+    native_fixture_rewrite_function (native_fixture_fault_instruction release_index collect_index base symbols managed) function;
 
 def startup_fault_call (typ : MirType) (id : Nat) (arguments : List MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

@@ -772,10 +772,11 @@ EOF
 		lint_timing_phase=
 		lint_timing_finish() {
 			if [ -n "$lint_timing_phase" ]; then
-				quality_timing_finish lint-changed "$lint_timing_phase" lint "$1" "$lint_phase_started"
+				quality_timing_finish "$OURO_CI_GATE_NAME" "$lint_timing_phase" lint "$1" "$lint_phase_started"
 			fi
 		}
-		if [ "${OURO_CI_GATE_NAME:-}" = lint-changed ]; then
+		case "${OURO_CI_GATE_NAME:-}" in
+		lint-changed|lint-changed-fast)
 			# shellcheck source=scripts/python.sh
 			. "$ROOT/scripts/python.sh"
 			[ -n "${PYTHON:-}" ] || { echo "LINT_FAIL: no working Python" >&2; exit 127; }
@@ -784,7 +785,8 @@ EOF
 			lint_timing_phase=prepare
 			lint_phase_started=$(quality_clock_ms)
 			trap 'lint_timing_finish "$?"' EXIT
-		fi
+			;;
+		esac
 		need_style=1
 		need_semantic=1
 		families_explicit=0

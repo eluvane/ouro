@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Verify the checked browser build with prepared offline tools."""
 
 import argparse
@@ -809,7 +808,7 @@ class BrowserSourceTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve(strict=True)
 
     def write(self, name, data):
         path = self.root / name
@@ -870,6 +869,7 @@ class BrowserSourceTests(unittest.TestCase):
             ("../../checkout/entry.ouro", "crosses the repository root"),
             ("/root.ouro", "expected a relative .ouro path"),
             ("C:/root.ouro", "expected a relative .ouro path"),
+            ("nested/NUL.ouro", "invalid path component"),
             ("native.c", "expected a relative .ouro path"),
             ("a" * browser.MAX_SOURCE_PATH_BYTES + ".ouro", "expected a relative .ouro path"),
             ("missing.ouro", "source extension/missing.ouro"),

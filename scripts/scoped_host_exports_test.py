@@ -27,7 +27,7 @@ import bootstrap_compiler as bootstrap
 import native_tool_build as native
 import pack_frontend as packer
 from bootstrap_compiler import _checked_backend_exports
-from pack_frontend import _static_symbol_matches, _static_symbol_starts
+from pack_frontend import static_symbol_matches, _static_symbol_starts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -106,7 +106,7 @@ def normalize(text, *, units=UNITS, canonical=UNITS, sources=SOURCES,
 class StaticSymbolMatches(unittest.TestCase):
     def assert_match_parity(self, text, pattern, symbol):
         expected = list(re.finditer(pattern, text))
-        actual = _static_symbol_matches(text, pattern, _static_symbol_starts(text), symbol)
+        actual = static_symbol_matches(text, pattern, _static_symbol_starts(text), symbol)
         self.assertEqual([(match.span(), match.group(), match.groups(), match.groupdict()) for match in actual],
                          [(match.span(), match.group(), match.groups(), match.groupdict()) for match in expected])
 
@@ -482,6 +482,29 @@ class ScopedHostExports(unittest.TestCase):
             current_native_scoped_aliases(original, units, units, units[-1], sources)
         with self.assertRaises(RuntimeError):
             current_packed_scoped_aliases(original, UNITS, UNITS, UNITS[-1], SOURCES, "_pl")
+
+    def test_file_status_source_uses_required_host_exports(self):
+        runtime = (ROOT / "runtime/frontend_codegen_selftest.c").read_text(encoding="utf-8")
+        body = runtime.split("static int test_file_read_status_image(", 1)[1].split("\n}", 1)[0]
+        lookups = set(re.findall(r'\bFIND\(lo, "(\w+)"\)', body))
+        self.assertIn("native_build_limits", lookups)
+        self.assertFalse(lookups - (FLAT_FRONTEND_REQUIRED | FHS_REQUIRED))
+
+    def test_consumer_owners_follow_repository_import_closures(self):
+        import frontend_regen as frontend
+
+        packed = [(suffix, root) for _tag, suffix, root, _file in frontend.FRONTEND_TUS]
+        flat = {
+            "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+            "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
+        }
+        closures = frontend.collect_units_many([*(root for _suffix, root in packed), *flat])
+        for suffix, root in packed:
+            with self.subTest(root=root):
+                _packed_routes(suffix, root, closures[root])
+        for root, required in flat.items():
+            with self.subTest(root=root):
+                _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, closures[root])
 
     def test_stage_loop_backend_closes_the_c_driver_lookups_before_publication(self):
         import stage_loop
@@ -944,13 +967,12 @@ class ScopedHostExports(unittest.TestCase):
                     normalize(source(((name, 7),)), units=units, canonical=units, sources=sources, routes=route)
 
     def test_frontend_link_lookups_have_routes_in_each_mode(self):
-        import frontend_regen as frontend
-
         runtime = (ROOT / "runtime/frontend_link.c").read_text(encoding="utf-8")
         conditions = re.compile(
             r"(?ms)^#(ifdef|ifndef) OURO_FE_FLAT_EXPORTS\n"
             r"(.*?)(?:^#else\n(.*?))?^#endif\b")
         lookup = re.compile(r'\bFIND(?:_OPTIONAL)?\(\s*(\w+)\s*,\s*"(\w+)"\s*\)')
+        lower_projections = re.compile(r'\bprojections\[LOWER_INDEX_COUNT\]\s*=\s*\{([^}]+)\}')
         flat_aliases = dict(re.findall(
             r'if \(strcmp\(name, "(\w+)"\) == 0\)\s*return "(\w+)";', runtime))
         packed_routes = {(module, alias) for module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES}
@@ -960,25 +982,16 @@ class ScopedHostExports(unittest.TestCase):
                     branch[2] if (branch[1] == "ifdef") == flat else branch[3] or ""), runtime)
                 self.assertNotRegex(active, r"(?m)^#(?:if|ifdef|ifndef|elif|else|endif)\b")
                 lookups = lookup.findall(active)
+                projections = lower_projections.search(active)
+                if projections is not None:
+                    self.assertIn("FIND_OPTIONAL(lo, projections[i])", active)
+                    lookups.extend(("lo", name) for name in re.findall(r'"(\w+)"', projections[1]))
                 self.assertTrue(lookups)
                 if flat:
                     self.assertFalse({flat_aliases.get(name, name) for _module, name in lookups}
                                      - FLAT_FRONTEND_REQUIRED)
                 else:
                     self.assertFalse({("_" + module, name) for module, name in lookups} - packed_routes)
-
-        packed = [(suffix, root) for _tag, suffix, root, _file in frontend.FRONTEND_TUS]
-        flat_required = {
-            "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
-            "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
-        }
-        closures = frontend.collect_units_many([*(root for _suffix, root in packed), *flat_required])
-        for suffix, root in packed:
-            with self.subTest(root=root):
-                _packed_routes(suffix, root, closures[root])
-        for root, required in flat_required.items():
-            with self.subTest(root=root):
-                _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, closures[root])
 
     def test_preflight_routes_bind_the_compiler_getters(self):
         owner, entry = "compiler/compiler.ouro", UNITS[-1]
@@ -1001,6 +1014,25 @@ class ScopedHostExports(unittest.TestCase):
                     self.assertIsNotNone(match)
                     self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
                 self.assertEqual(normalize(installed, installed=True, **options), installed)
+
+    def test_lower_environment_routes_bind_the_lowerer_getters(self):
+        owner, homonym, entry = "compiler/lower_env.ouro", "tools/analyze/drive_env.ouro", "compiler/lower.ouro"
+        units = (owner, homonym, entry)
+        sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
+        names = ("env_constIds", "env_indIds", "env_ctors", "env_declTypes")
+        self.assertTrue(set(names).isdisjoint(FLAT_FRONTEND_REQUIRED))
+        self.assertTrue(set(names).isdisjoint(alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES))
+        rows = tuple((f"_ouro_m_0_{name}", getter) for getter, name in enumerate(names, 7))
+        original = source(rows + (("_ouro_m_1_env_ctors", 17), ("lower_expr_env2_with_cause", 20)), "_lo")
+        installed = current_packed_scoped_aliases(original, units, units, entry, sources, "_lo")
+        self.assertEqual(current_packed_scoped_aliases(installed, units, units, entry, sources, "_lo",
+                                                       installed=True), installed)
+        for getter, name in enumerate(names, 7):
+            match = re.search(rf'case (\d+):return "{name}";', installed)
+            self.assertIsNotNone(match)
+            self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
+        self.assertIn('case 4:return "_ouro_m_1_env_ctors";', installed)
+        self.assertIn("case 4:return ouro_g17();", installed)
 
     def test_decl_type_routes_bind_the_pipeline_support_getters(self):
         owner, homonym, entry = "compiler/pipeline_support.ouro", "tests/homonym.ouro", UNITS[-1]
@@ -1037,9 +1069,13 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 196)
-        self.assertEqual(len(set(aliases)), 196)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 58)
+        self.assertEqual(len(aliases), 198)
+        self.assertEqual(len(set(aliases)), 198)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 63)
+        plan = "checked_program_c_emission_plan_indexed"
+        self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
+                          if alias == plan], [("_pl", plan, ("compiler/checked_program_output.ouro",))])
+        self.assertNotIn(plan, aliases)
         self.assertFalse({"expect_tag", "expect_keyword"}.intersection(aliases))
         self.assertTrue({"codegen_block_selector", "codegen_optimize", "managed_parallel_u32_worker", "managed_parallel_u32_validate_worker",
                          "compile_checked_from_decls_with_origin", "compile_checked_from_decls_with_source_packet",
@@ -1379,6 +1415,22 @@ class FlatIntegration(unittest.TestCase):
             if name in FLAT_NAMES:
                 gid = 31 + FLAT_NAMES.index(name) * 97
                 self.assertEqual(result.count(f"ouro_c{gid}={wrapper}(ouro_clos("), 1)
+
+    def test_installed_liveness_aliases_reject_swapped_getters(self):
+        result, _, error = self.emit_control()
+        self.assertIsNone(error)
+        installed = result.decode()
+        units = list(FLAT_UNITS)
+        closure = fixture_scope_closure(FLAT_UNITS, FLAT_SOURCES)
+        summary = FLAT_NAMES.index("mir_live_summary_step")
+        sparse = FLAT_NAMES.index("mir_live_sparse_round")
+        with patch.object(native.frontend, "collect_units_many", side_effect=closure):
+            self.assertEqual(native.hook_emission_scopes(installed, units, installed=True), installed)
+            for index, wrong in ((summary, sparse), (sparse, summary)):
+                row = f"case {len(FLAT_ROWS) + index}:return "
+                tampered = installed.replace(f"{row}ouro_g{31 + index * 97}();", f"{row}ouro_g{31 + wrong * 97}();")
+                with self.assertRaisesRegex(RuntimeError, "^conflicting installed alias getter$"):
+                    native.hook_emission_scopes(tampered, units, installed=True)
 
     def test_private_missing_wrong_ordinal_and_closure_never_publish(self):
         private = {**FLAT_SOURCES, FLAT_OWNER: FLAT_SOURCES[FLAT_OWNER].replace("def mir_live_facts",

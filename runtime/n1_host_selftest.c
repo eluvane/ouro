@@ -906,8 +906,9 @@ static int check_managed_handoff(void)
 	ouro_heap_context *inner = ouro_heap_context_enter();
 	ouro_v *unused = lower_unused_graph(12);
 	ouro_v *mir = lower_handoff_mir();
-	ouro_v *checked = ouro_ctor(0, 3, (ouro_v *[]){unused, unused, OURO_F(mir, 1)});
+	ouro_v *checked = ouro_ctor(0, 3, (ouro_v *[]){find_export("empty_intern"), nil(), unused});
 	ouro_v *parts = ouro_ctor(0, 3, (ouro_v *[]){checked, unused, mir});
+	ouro_v *worker = unused;
 	ouro_v *retained;
 	ouro_v *actual;
 	ouro_v *data;
@@ -919,7 +920,9 @@ static int check_managed_handoff(void)
 	unsigned long long before = ouro_heap_total_alloc_bytes();
 	int i;
 
-	mir = keep_managed_mir(parts);
+	mir = keep_managed_mir(parts, &worker);
+	if (worker != 0)
+		return lower_probe_fail("non-parallel managed handoff produced a worker");
 	if (ouro_heap_total_alloc_bytes() - before > 65536ULL)
 		return lower_probe_fail("managed handoff copied unused source or contracts");
 	mir = ouro_heap_context_leave(inner, mir);
@@ -1433,9 +1436,40 @@ static int check_phase_timing(void)
 	return 0;
 }
 
+static int check_codegen_timing(void)
+{
+	ouro_v *mir = probe_mir(0, 0);
+	ouro_v *functions = OURO_F(mir, 0);
+	ouro_v *prototype = OURO_F(functions, 0);
+	ouro_v *image;
+	unsigned long id;
+
+	for (id = 2; id <= 72; id++) {
+		ouro_v *fields[7];
+		char name[24];
+		int i;
+
+		snprintf(name, sizeof name, "probe_%lu", id);
+		fields[0] = ouro_nat(id);
+		fields[1] = codes(name);
+		for (i = 2; i < 7; i++)
+			fields[i] = OURO_F(prototype, i);
+		functions = ouro_ctor(OURO_TAG_CAT, 2,
+			(ouro_v *[]){functions, cons(ouro_ctor(0, 7, fields), nil())});
+	}
+	OURO_F(mir, 0) = functions;
+	ouro_fe_set_progress(0);
+	n1_timing_reset(1);
+	image = emit_mir(mir, 0);
+	n1_timing_reset(0);
+	return image == 0 || image->n < 1 || OURO_F(image, 0) == 0;
+}
+
 int main(int argc, char **argv)
 {
 	ouro_v *image;
+	ouro_v *mir;
+	ouro_v *worker = 0;
 	int result;
 	const char *mode;
 	if (argc != 2)
@@ -1452,6 +1486,12 @@ int main(int argc, char **argv)
 		result = check_phase_timing();
 		if (result == 0)
 			puts("N1_HOST_TIMING: passed phase-timing");
+		return result;
+	}
+	if (strcmp(mode, "codegen-timing") == 0) {
+		result = check_codegen_timing();
+		if (result == 0)
+			puts("N1_HOST_TIMING: passed codegen-timing");
 		return result;
 	}
 	if (strcmp(mode, "diagnostic-strings") == 0) {
@@ -1527,8 +1567,15 @@ int main(int argc, char **argv)
 	if (strcmp(mode, "valid") != 0 &&
 	    strcmp(mode, "uninitialized") != 0 && strcmp(mode, "bad-return") != 0)
 		return 2;
-	image = emit_mir(probe_mir(strcmp(mode, "uninitialized") == 0,
-		strcmp(mode, "bad-return") == 0));
+	mir = probe_mir(strcmp(mode, "uninitialized") == 0, strcmp(mode, "bad-return") == 0);
+	if (strcmp(argv[1], "valid") == 0) {
+		/* The worker ID must be outside the static Nat cache. */
+		worker = ouro_nat(4097);
+		OURO_F(OURO_F(OURO_F(mir, 0), 0), 0) = worker;
+		OURO_F(mir, 3) = worker;
+		mir = keep_mir(mir, &worker);
+	}
+	image = emit_mir(mir, worker);
 	if (image == 0 || image->n < 1 || OURO_F(image, 0) == 0)
 		return 1;
 	printf("N1_HOST_MIR: emitted %s\n", argv[1]);

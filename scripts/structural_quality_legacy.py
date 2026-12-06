@@ -305,8 +305,69 @@ def pairs(tokens):
     return links if not stack else {}
 
 
+def _ouro_binder_name(token):
+    return token not in RESERVED and IDENT.fullmatch(token) is not None
+
+
+def _ouro_typed_binders(tokens):
+    links = pairs(tokens)
+    candidates = {}
+    for opening, closing in links.items():
+        if tokens[opening] != "(":
+            continue
+        first = opening + 1
+        colon = first
+        while colon < closing and _ouro_binder_name(tokens[colon]):
+            colon += 1
+        if first < colon < closing and tokens[colon] == ":":
+            candidates[opening] = tokens[first:colon]
+    if not candidates:
+        return {}
+
+    # Typed groups bind in parameter telescopes and at the head of a dependent arrow.
+    typed = {}
+    expression_starts = {"(", "[", ",", ";", ":", ":=", "->", "=>", "<-", "?", "!",
+                         "if", "then", "else", "in", "match", "do", "handle"}
+    for i, lexeme in enumerate(tokens):
+        if lexeme == "fun":
+            next_param = i + 1
+        elif lexeme in {"def", "inductive", "record", "effect", "let", "fix"}:
+            if lexeme == "let" and i and tokens[i - 1] == "if":
+                continue
+            name = i + 1
+            if name < len(tokens) and tokens[name] in {"!", "rec"}:
+                name += 1
+            if name >= len(tokens) or not _ouro_binder_name(tokens[name]):
+                continue
+            next_param = name + 1
+            if lexeme == "effect" and next_param < len(tokens) and tokens[next_param] == "where":
+                next_param += 1
+        elif i in candidates and (i == 0 or tokens[i - 1] in expression_starts):
+            telescope, tail = {}, i
+            while tail in candidates:
+                telescope[tail] = candidates[tail]
+                tail = links[tail] + 1
+            if tail < len(tokens) and tokens[tail] == "->":
+                typed.update(telescope)
+            continue
+        else:
+            continue
+
+        while next_param < len(tokens):
+            if next_param in links and tokens[next_param] in {"(", "{"}:
+                if next_param in candidates:
+                    typed[next_param] = candidates[next_param]
+                next_param = links[next_param] + 1
+            elif lexeme == "fun" and _ouro_binder_name(tokens[next_param]):
+                next_param += 1
+            else:
+                break
+    return typed
+
+
 def binders(tokens, language):
     bound = []
+    typed = _ouro_typed_binders(tokens) if language == "ouro" else {}
     if language in {'c', 'h'}:
         types = {'char', 'int', 'long', 'short', 'float', 'double', 'size_t', 'ouro_v', 'ouro_env'}
         for i, lexeme in enumerate(tokens):
@@ -328,12 +389,7 @@ def binders(tokens, language):
             if j < len(tokens) and IDENT.fullmatch(tokens[j]) and tokens[j] not in RESERVED:
                 bound.append(tokens[j])
         if lexeme == "(" and language == "ouro":
-            j, group = i + 1, []
-            while j < len(tokens) and IDENT.fullmatch(tokens[j]) and tokens[j] not in RESERVED:
-                group.append(tokens[j])
-                j += 1
-            if j < len(tokens) and tokens[j] == ":":
-                bound.extend(group)
+            bound.extend(typed.get(i, ()))
         if lexeme == "|" and language == "ouro":
             j = i + 2  # constructor identity is rigid
             while j < len(tokens) and tokens[j] != "=>":

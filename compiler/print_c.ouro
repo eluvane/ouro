@@ -267,39 +267,32 @@ def reshape_ctor_app (j : JsIR) : Maybe JsIR :=
         | JStrBytes _ => Nothing JsIR
         end) j;
 
--- Function names come from the position in the tree, not from binder ids:
--- extract.ouro restarts its name counter per match arm, so sibling arms share
--- ids (both arms of std append bind the same id). Each index is terminated by
--- '_', which keeps the encoding injective.
-def show_path : List Nat -> List Nat :=
-  fix show_path (p : List Nat) : List Nat :=
-    match p with
-    | Nil => Nil Nat
-    | Cons i p' =>
-        let tail : List Nat := Cons Nat 95 (show_path p') in
-        match i with
-        | Z => Cons Nat 48 tail
-        | S _ => showNat_go i i tail
-        end
+-- Both emission walks prepend the same index to the encoded parent path.
+-- The '_' preserves index boundaries without re-encoding the parent path.
+def prepend_c_path (index : Nat) (parent : List Nat) : List Nat :=
+    let tail : List Nat := Cons Nat 95 parent in
+    match index with
+    | Z => Cons Nat 48 tail
+    | S _ => showNat_go index index tail
     end;
 
 def emit_fn (path : List Nat) (body : List Nat) : List Nat :=
     append Nat c_f_open
-      (append Nat (show_path path)
+      (append Nat path
         (append Nat c_f_sig (append Nat body c_f_end)));
 
 def emit_clos (path : List Nat) : List Nat :=
-    append Nat c_clos (append Nat (show_path path) c_env_end);
+    append Nat c_clos (append Nat path c_env_end);
 
 def emit_fix (path : List Nat) : List Nat :=
-    append Nat c_fix (append Nat (show_path path) c_env_end);
+    append Nat c_fix (append Nat path c_env_end);
 
 def emit_thunk (path : List Nat) : List Nat :=
-    append Nat c_thunk (append Nat (show_path path) c_env_end);
+    append Nat c_thunk (append Nat path c_env_end);
 
 def emit_tfn (path : List Nat) (body : List Nat) : List Nat :=
     append Nat c_t_open
-      (append Nat (show_path path)
+      (append Nat path
         (append Nat c_t_sig (append Nat body c_f_end)));
 
 -- Branch arity is encoded by the branch itself: extract.ouro emits one lambda
@@ -378,7 +371,7 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                   (append Nat (emit_clos path)
                     (append Nat c_comma
                       (append Nat
-                        (emit fuel' (EIr stack (Cons Nat Z path) val) False)
+                        (emit fuel' (EIr stack (prepend_c_path Z path) val) False)
                         c_rparen)))
             | JFix _fid _params _body => emit_fix path
             | JCtor _ind tag args =>
@@ -404,10 +397,10 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                 | Nothing =>
                     append Nat c_app
                       (append Nat
-                        (emit fuel' (EIr stack (Cons Nat Z path) f) True)
+                        (emit fuel' (EIr stack (prepend_c_path Z path) f) True)
                         (append Nat c_comma
                           (append Nat
-                            (emit fuel' (EIr stack (Cons Nat (S Z) path) a) False)
+                            (emit fuel' (EIr stack (prepend_c_path (S Z) path) a) False)
                             c_rparen)))
                 end
             | JSwitch scrut _ars bs =>
@@ -415,12 +408,12 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                 | Nil =>
                     append Nat c_case
                       (append Nat
-                        (emit fuel' (EIr stack (Cons Nat Z path) scrut) False)
+                        (emit fuel' (EIr stack (prepend_c_path Z path) scrut) False)
                         c_zero_args)
                 | Cons b0 bs0 =>
                     append Nat c_case
                       (append Nat
-                        (emit fuel' (EIr stack (Cons Nat Z path) scrut) False)
+                        (emit fuel' (EIr stack (prepend_c_path Z path) scrut) False)
                         (append Nat c_comma
                           (append Nat (showNat (length(JsIR, Cons JsIR b0 bs0)))
                             (append Nat c_comma
@@ -437,10 +430,10 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
             | Nil => Nil Nat
             | Cons x xs' =>
                 match xs' with
-                | Nil => emit fuel' (EIr stack (Cons Nat i path) x) False
+                | Nil => emit fuel' (EIr stack (prepend_c_path i path) x) False
                 | Cons y ys =>
                     append Nat
-                      (emit fuel' (EIr stack (Cons Nat i path) x) False)
+                      (emit fuel' (EIr stack (prepend_c_path i path) x) False)
                       (append Nat c_comma
                         (emit fuel' (EArgs stack path (S i) (Cons JsIR y ys)) False))
                 end
@@ -452,18 +445,18 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                 match xs' with
                 | Nil =>
                     match is_lam x with
-                    | True => emit fuel' (EIr stack (Cons Nat i path) x) False
-                    | False => emit_thunk (Cons Nat i path)
+                    | True => emit fuel' (EIr stack (prepend_c_path i path) x) False
+                    | False => emit_thunk (prepend_c_path i path)
                     end
                 | Cons y ys =>
                     match is_lam x with
                     | True =>
                         append Nat
-                          (emit fuel' (EIr stack (Cons Nat i path) x) False)
+                          (emit fuel' (EIr stack (prepend_c_path i path) x) False)
                           (append Nat c_comma
                             (emit fuel' (EBranches stack path (S i) (Cons JsIR y ys)) False))
                     | False =>
-                        append Nat (emit_thunk (Cons Nat i path))
+                        append Nat (emit_thunk (prepend_c_path i path))
                           (append Nat c_comma
                             (emit fuel' (EBranches stack path (S i) (Cons JsIR y ys)) False))
                     end
@@ -506,14 +499,14 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
             | JErr _ => Nil Nat
             | JLam n body =>
                 let inner : List Nat := Cons Nat n stack in
-                let bpath : List Nat := Cons Nat Z path in
+                let bpath : List Nat := prepend_c_path Z path in
                 append Nat (emit fuel' (DIr inner bpath body) False)
                   (emit_fn(path, emit_work(big_fuel, EIr inner bpath body)))
             | JLet n val body =>
                 let inner : List Nat := Cons Nat n stack in
-                let bpath : List Nat := Cons Nat (S Z) path in
+                let bpath : List Nat := prepend_c_path (S Z) path in
                 append Nat
-                  (emit fuel' (DIr stack (Cons Nat Z path) val) False)
+                  (emit fuel' (DIr stack (prepend_c_path Z path) val) False)
                   (append Nat (emit fuel' (DIr inner bpath body) False)
                     (emit_fn path
                       (emit_work(big_fuel, EIr inner bpath body))))
@@ -523,14 +516,14 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                 | Just k => emit fuel' (DIr stack path k) False
                 | Nothing =>
                     append Nat
-                      (emit fuel' (DIr stack (Cons Nat Z path) f) True)
-                      (emit fuel' (DIr stack (Cons Nat (S Z) path) a) False)
+                      (emit fuel' (DIr stack (prepend_c_path Z path) f) True)
+                      (emit fuel' (DIr stack (prepend_c_path (S Z) path) a) False)
                 end
             | JCtor _ind _tag args =>
                 emit fuel' (DList stack path Z args) False
             | JSwitch scrut _ars bs =>
                 append Nat
-                  (emit fuel' (DIr stack (Cons Nat Z path) scrut) False)
+                  (emit fuel' (DIr stack (prepend_c_path Z path) scrut) False)
                   (emit fuel' (DBranches stack path (S Z) bs) False)
             | JFix fid params body =>
                 emit fuel' (DIr (Cons Nat fid stack) path (lams_of_params params body)) False
@@ -540,7 +533,7 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
             | Nil => Nil Nat
             | Cons x xs' =>
                 append Nat
-                  (emit fuel' (DIr stack (Cons Nat i path) x) False)
+                  (emit fuel' (DIr stack (prepend_c_path i path) x) False)
                   (emit fuel' (DList stack path (S i) xs') False)
             end
         | DBranches stack path i xs =>
@@ -550,14 +543,14 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                 match is_lam x with
                 | True =>
                     append Nat
-                      (emit fuel' (DIr stack (Cons Nat i path) x) False)
+                      (emit fuel' (DIr stack (prepend_c_path i path) x) False)
                       (emit fuel' (DBranches stack path (S i) xs') False)
                 | False =>
                     append Nat
-                      (emit fuel' (DIr stack (Cons Nat i path) x) False)
+                      (emit fuel' (DIr stack (prepend_c_path i path) x) False)
                       (append Nat
-                        (emit_tfn (Cons Nat i path)
-                          (emit_work(big_fuel, EIr stack (Cons Nat i path) x)))
+                        (emit_tfn (prepend_c_path i path)
+                          (emit_work(big_fuel, EIr stack (prepend_c_path i path) x)))
                         (emit fuel' (DBranches stack path (S i) xs') False))
                 end
             end
@@ -579,7 +572,7 @@ def emit_fwds : List (Pair Nat JsIR) -> List Nat :=
 
 -- Root path is the global id, so function names cannot collide across pieces.
 def emit_global (id : Nat) (ir : JsIR) : List Nat :=
-    let root : List Nat := [id] in
+    let root : List Nat := prepend_c_path id (Nil Nat) in
     let shown : List Nat := showNat id in
     append Nat (emit_defs_work(big_fuel, DIr (Nil Nat) root ir))
       (append Nat c_cache

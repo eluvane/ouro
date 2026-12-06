@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import stat
 import subprocess
@@ -25,9 +26,13 @@ if TYPE_CHECKING:
     from selfhost_module_cache import ImportBytesParser
 
 ROOT = Path(__file__).resolve().parents[1]
-KIND = "ouro.ci-prepared-tool.v1"
-FAMILIES = ("test", "collector", "repo-gate", "smith")
+KIND = "ouro.ci-prepared-tool.v2"
+PRODUCTION_LINT = "production-lint"
+FAMILIES = ("test", "collector", "repo-gate", "smith", PRODUCTION_LINT)
 DEFAULT_MODE = "with-smith"
+CACHE_TOOLS = {"analyzer-drive": ("tools/analyze/drive_main.ouro", "ouro-analyze-drive"),
+               "lint": ("tools/lint.ouro", "ouro-lint")}
+CACHE_FAMILIES = tuple(family for family in (*FAMILIES, *CACHE_TOOLS) if family not in ("smith", PRODUCTION_LINT))
 PREPARED_ENV = {family: f"OURO_CI_PREPARED_{family.replace('-', '_').upper()}_SHA256" for family in FAMILIES}
 REPO_GATES = {"github-workflow-gate", "github-project-gate", "host-bound-inventory", "compiler-boundary", "docs-examples"}
 COLLECTOR_GATES = {"analyze-precision", "lint-clippy", "parity", "pkg"}
@@ -38,6 +43,13 @@ SMITH_PRODUCER_HASHES = ("compiler_key", "compiler_sha256", "compiler_receipt_sh
 
 
 def consumes(family: str, gate: str) -> bool:
+    if family == "analyzer-drive":
+        return gate in {"analyze-precision", "analyze-precision-affected", "fix"}
+    if family == PRODUCTION_LINT:
+        return bool(re.fullmatch(r"lint-production-[1-4]", gate))
+    if family == "lint":
+        return gate in {"lint-fixtures", "lint-clippy", "lint-semantic-contracts", "fix"} or bool(
+            re.fullmatch(r"lint-production-[1-4]", gate))
     if family == "smith":
         return gate in {"ouro-smith", "ouro-smith-nightly"}
     if family == "repo-gate":
@@ -69,6 +81,8 @@ def prepared_families(job_gates: dict[str, Sequence[str]], *, mode: str = DEFAUL
 def family_tool(family: str) -> tuple[str, str]:
     from ci_gate import COLLECTOR_PREPARATION, HOST_TOOLS, TEST_RUNNER_PREPARATION
 
+    if family in CACHE_TOOLS:
+        return CACHE_TOOLS[family]
     if family == "repo-gate":
         return "tools/repo_gate/main.ouro", "ouro-repo-gate"
     key = {"collector": COLLECTOR_PREPARATION, "test": TEST_RUNNER_PREPARATION}[family]
@@ -92,6 +106,8 @@ def payload_files(entry: str, name: str) -> dict[str, bool]:
 
 
 def family_entries(family: str) -> list[tuple[str, str]]:
+    if family == PRODUCTION_LINT:
+        return [family_tool("lint"), ("tools/pkg/main.ouro", "ouro-pkg")]
     if family == "smith":
         from ourosmith.host import TOOLS, tool_entry
 
@@ -204,7 +220,7 @@ def build_path(path: Path) -> Path:
     return path
 
 
-def workflow_origin() -> tuple[dict, int]:
+def workflow_origin(*, family: str | None = None, tested_sha: str | None = None) -> tuple[dict, int]:
     env = os.environ
     origin = {key: env[key] for key in ("GITHUB_RUN_ID", "GITHUB_REPOSITORY_ID", "GITHUB_SHA",
                                         "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF")}
@@ -213,9 +229,26 @@ def workflow_origin() -> tuple[dict, int]:
         raise ValueError("prepared tools require the current workflow run, revision and attempt")
     for key in ("GITHUB_RUN_ID", "GITHUB_REPOSITORY_ID"):
         positive_id(origin[key])
-    if checked_commit(ROOT, origin["GITHUB_SHA"]) != origin["GITHUB_SHA"]:
+    commit = checked_commit(ROOT, origin["GITHUB_SHA"])
+    if family == PRODUCTION_LINT:
+        if tested_sha is not None and tested_sha != commit:
+            raise ValueError("--tested-sha must match the resolved GitHub event commit")
+        origin["tested_sha"] = commit
+    elif commit != origin["GITHUB_SHA"]:
         raise ValueError("checked out revision differs from the workflow SHA")
     return origin, int(positive_id(env["GITHUB_RUN_ATTEMPT"]))
+
+
+def runtime_host(selected: dict) -> dict:
+    host = {"image_os": os.environ.get("ImageOS"), "platform": selected["platform"], "machine": selected["machine"]}
+    if not all(host.values()):
+        raise ValueError("prepared tools require the host OS and architecture")
+    if host["platform"] == "linux":
+        name, version = platform.libc_ver()
+        if not name or not version:
+            raise ValueError("prepared tools require the Linux C runtime version")
+        host["libc"] = {"name": name, "version": version}
+    return host
 
 
 def compiler_origin() -> tuple[Path, dict]:
@@ -234,14 +267,15 @@ def compiler_origin() -> tuple[Path, dict]:
     if not bootstrap_compiler.installed_current(compiler, receipt, selected):
         raise ValueError("prepared tool compiler or bootstrap evidence differs from current inputs")
     return compiler, {"key": hash_json(selected), "binary_sha256": sha256_file(compiler),
-                      "receipt_sha256": sha256_file(receipt), "host": host_identity()}
+                      "receipt_sha256": sha256_file(receipt), "host": runtime_host(selected)}
 
 
 def tool_request(entry: str, binary: Path, compiler: Path) -> argparse.Namespace:
     return argparse.Namespace(entry=entry, output=binary, compiler=compiler, fuel=60000, check=False)
 
 
-def write_packet(packet: Path, source: Path, files: dict[str, bool], origin: dict, attempt: int) -> str:
+def write_packet(packet: Path, source: Path, files: dict[str, bool], origin: dict, attempt: int, *,
+                 producer_host: dict) -> str:
     hashes = {}
     with zipfile.ZipFile(packet, "x") as archive:
         for name in files:
@@ -250,13 +284,38 @@ def write_packet(packet: Path, source: Path, files: dict[str, bool], origin: dic
                 raise ValueError("missing prepared tool file: " + name)
             with path.open("rb") as stream, archive.open(name, "w") as member:
                 hashes[name] = copy_hash(stream, member)
-        metadata = {"kind": KIND, "origin": origin, "attempt": attempt, "files": hashes}
+        metadata = {"kind": KIND, "origin": origin, "attempt": attempt, "files": hashes, "producer_host": producer_host}
         archive.writestr(METADATA, json.dumps(metadata, sort_keys=True))
     return sha256_file(packet)
 
 
+def verify_packet_origin(metadata: dict, origin: dict, producer_host: dict | None) -> None:
+    recorded = metadata["origin"]
+    if (not isinstance(recorded, dict) or recorded.keys() != origin.keys() or recorded["family"] != origin["family"]
+            or recorded["workflow"] != origin["workflow"]):
+        raise ValueError("prepared tool workflow or family differs")
+    compiler = recorded["compiler"]
+    if not isinstance(compiler, dict) or compiler.get("host") != origin["compiler"]["host"]:
+        raise ValueError("prepared tool host ABI differs")
+    if compiler != origin["compiler"]:
+        raise ValueError("prepared tool compiler inputs, binary or receipt differ")
+    # The image and linker hashes identify the producer. Consumers execute the linked binary on the checked ABI.
+    built_on = metadata["producer_host"]
+    if (not isinstance(built_on, dict) or set(built_on) != {"image", "image_os", "python", "tools"}
+            or built_on["image_os"] != compiler["host"]["image_os"]
+            or not all(isinstance(built_on[key], str) and built_on[key] for key in ("image", "python"))
+            or not isinstance(built_on["tools"], dict) or set(built_on["tools"]) != {"as", "ld"}
+            or (producer_host is not None and built_on != producer_host)):
+        raise ValueError("prepared tool producer host evidence differs")
+    for name, digest in built_on["tools"].items():
+        if digest is None and compiler["host"]["platform"] != "linux":
+            continue
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"prepared tool producer {name} has no SHA-256")
+
+
 def read_packet(packet: Path, digest: str, stage: Path, origin: dict, attempt: int,
-                compiler: Path, *, parse_bytes: ImportBytesParser) -> tuple[dict[str, bool], int]:
+                compiler: Path, *, parse_bytes: ImportBytesParser, producer_host: dict | None = None) -> tuple[dict[str, bool], int]:
     from native_tool_build import verify_published_tool
 
     if not re.fullmatch("[0-9a-f]{64}", digest):
@@ -287,11 +346,11 @@ def read_packet(packet: Path, digest: str, stage: Path, origin: dict, attempt: i
                 raise ValueError("invalid prepared tool metadata size")
             metadata = json_object(archive.read(METADATA).decode("utf-8"))
             # A partial rerun can consume its successful producer's earlier attempt.
-            if (set(metadata) != {"kind", "origin", "attempt", "files"}
-                    or metadata["kind"] != KIND or metadata["origin"] != origin
+            if (set(metadata) != {"kind", "origin", "attempt", "files", "producer_host"} or metadata["kind"] != KIND
                     or type(metadata["attempt"]) is not int or not 1 <= metadata["attempt"] <= attempt
                     or not isinstance(metadata["files"], dict) or metadata["files"].keys() != files.keys()):
-                raise ValueError("prepared tool workflow, host, compiler, family or manifest differs")
+                raise ValueError("prepared tool manifest differs")
+            verify_packet_origin(metadata, origin, producer_host)
             for filename, executable in files.items():
                 path = stage / filename
                 with archive.open(filename) as member, path.open("xb") as output:
@@ -310,6 +369,7 @@ def export_tool(family: str, packet: Path, compiler: Path, origin: dict, attempt
 
     with tempfile.TemporaryDirectory(dir=packet.parent) as temporary, ExitStack() as locks:
         stage = Path(temporary)
+        producer_host = host_identity()
         if family == "smith":
             from ouro_build import cache_access
             from ourosmith.host import prepare_tools
@@ -318,20 +378,26 @@ def export_tool(family: str, packet: Path, compiler: Path, origin: dict, attempt
             source = tools["ouro-test"].parent
             locks.enter_context(cache_access(source))
         else:
-            entry, name = family_tool(family)
-            report = build_tool(tool_request(entry, stage / name, compiler), parse_bytes=parse_bytes)
+            reports = {name: build_tool(tool_request(entry, stage / name, compiler), parse_bytes=parse_bytes)
+                       for entry, name in family_entries(family)}
             source = stage
         candidate = stage / packet.name
-        digest = write_packet(candidate, source, family_files(family), origin, attempt)
+        digest = write_packet(candidate, source, family_files(family), origin, attempt, producer_host=producer_host)
         verified = stage / "verified"
         verified.mkdir()
-        _files, archive_bytes = read_packet(candidate, digest, verified, origin, attempt, compiler, parse_bytes=parse_bytes)
+        _files, archive_bytes = read_packet(candidate, digest, verified, origin, attempt, compiler, parse_bytes=parse_bytes,
+                                            producer_host=producer_host)
         if family == "smith":
             fingerprints = smith_fingerprints(verified, origin, attempt, evidence)
-        elif hash_json(read_json_object_or_none(verified / (name + ".build.json"))) != hash_json(report):
+        elif any(hash_json(read_json_object_or_none(verified / (name + ".build.json"))) != hash_json(report)
+                 for name, report in reports.items()):
             raise ValueError("published receipt changed after the native build")
-        if compiler_origin()[1] != origin["compiler"]:
+        if compiler_origin()[1] != origin["compiler"] or host_identity() != producer_host:
             raise ValueError("compiler or host changed during prepared tool publication")
+        if family == PRODUCTION_LINT:
+            workflow = origin["workflow"]
+            if workflow_origin(family=family, tested_sha=workflow["tested_sha"]) != (workflow, attempt):
+                raise ValueError("workflow origin changed during prepared tool publication")
         with ExitStack() as rollback:
             if family == "smith":
                 path = build_path(packet.parent / "smith-build/tool-fingerprints.json")
@@ -374,35 +440,44 @@ def consume_smith(compiler: Path, digest: str) -> tuple[dict[str, Path], dict]:
 
 
 def destinations(family: str, gate_names: Sequence[str], compiler: Path) -> list[Path]:
-    from ci_gate import gates
+    from ci_gate import SCOPED_PR_GATES, gates
 
     known = {gate.name: gate for gate in gates()}
-    if (not isinstance(gate_names, list) or not all(isinstance(gate, str) and gate in known for gate in gate_names)
+    valid_names = known.keys() | SCOPED_PR_GATES
+    if (not isinstance(gate_names, list) or not all(isinstance(gate, str) and gate in valid_names for gate in gate_names)
             or len(set(gate_names)) != len(gate_names)):
         raise ValueError("prepared tool consumers must be an array of distinct selected gates")
-    selected = [known[name] for name in gate_names if consumes(family, name)]
+    selected = [name for name in gate_names if consumes(family, name)]
     if not selected:
         raise ValueError("no selected gate consumes prepared tool family " + family)
-    if family != "test":
+    if family not in ("test", PRODUCTION_LINT):
         return [compiler.parent]
+    keys = ("LINT_SUITE_OUT",) if family == PRODUCTION_LINT else ("TEST_SUITE_OUT", "SAMPLES_SUITE_OUT", "RUNTIME_IO_OUT")
     paths = []
-    for gate in selected:
-        env = dict(gate.env)
-        path, = [env[key] for key in ("TEST_SUITE_OUT", "SAMPLES_SUITE_OUT", "RUNTIME_IO_OUT") if key in env]
+    for name in selected:
+        env = dict(known[name].env)
+        path, = [env[key] for key in keys if key in env]
         paths.append(build_path(Path(path)))
     return sorted(set(paths))
 
 
-def install_tool(family: str, stage: Path, files: dict[str, bool], outputs: Sequence[Path], compiler: Path, *,
+def install_tool(origin: dict, digest: str, stage: Path, outputs: Sequence[Path], compiler: Path, *,
                  parse_bytes: ImportBytesParser) -> None:
     from ci_gate import copy_prepared_tool
     from native_tool_build import OUTPUT_LOCK_SUFFIX, verify_published_tool
     from ouro_build import cache_access
 
-    entry, name = family_tool(family)
+    family = origin["family"]
+    if family == PRODUCTION_LINT:
+        lint, pkg = family_entries(family)
+        installs = [(compiler.parent, lint), *((output, pkg) for output in outputs)]
+    else:
+        tool = family_tool(family)
+        installs = [(output, tool) for output in outputs]
+    rows = [(output, entry, name, payload_files(entry, name)) for output, (entry, name) in installs]
     # Restore every previous output if a later sidecar or gate installation fails.
     with ExitStack() as locks, ExitStack() as rollback:
-        targets = sorted(build_path(directory / filename) for directory in outputs
+        targets = sorted(build_path(directory / filename) for directory, _entry, _name, files in rows
                          for filename, executable in files.items() if executable)
         for target in targets:
             alternate = target.with_suffix("") if target.suffix == ".exe" else target.with_name(target.name + ".exe")
@@ -411,7 +486,7 @@ def install_tool(family: str, stage: Path, files: dict[str, bool], outputs: Sequ
             build_path(target.with_name(f".{target.name}{OUTPUT_LOCK_SUFFIX}"))
             locks.enter_context(cache_access(target, exclusive=True, lock_suffix=OUTPUT_LOCK_SUFFIX,
                                              resolve_target=False))
-        for index, output in enumerate(outputs):
+        for index, (output, entry, name, files) in enumerate(rows):
             output.mkdir(parents=True, exist_ok=True)
             candidate = stage / f"install-{index}"
             copy_prepared_tool(stage / name, candidate / name, entry=entry, compiler=compiler, parse_bytes=parse_bytes)
@@ -427,6 +502,25 @@ def install_tool(family: str, stage: Path, files: dict[str, bool], outputs: Sequ
                     rollback.callback(target.unlink, missing_ok=True)
                 (candidate / filename).replace(target)
             verify_published_tool(tool_request(entry, output / name, compiler), parse_bytes=parse_bytes)
+        if family == PRODUCTION_LINT:
+            workflow = origin["workflow"]
+            if workflow_origin(family=family, tested_sha=workflow["tested_sha"])[0] != workflow:
+                raise ValueError("workflow origin changed during prepared tool installation")
+            if compiler_origin() != (compiler, origin["compiler"]):
+                raise ValueError("compiler or host changed during prepared tool installation")
+            env = Path(os.environ["GITHUB_ENV"])
+            try:
+                previous = env.read_bytes()
+            except FileNotFoundError:
+                previous = b""
+            if previous and not previous.endswith(b"\n"):
+                previous += b"\n"
+            flags = f"{PREPARED_ENV[family]}={digest}\nOURO_CI_PREPARED_LINT=1\n".encode("ascii")
+            env.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=env.parent) as temp_env:
+                pending = Path(temp_env) / env.name
+                pending.write_bytes(previous + flags)
+                pending.replace(env)
         rollback.pop_all()
 
 
@@ -439,8 +533,10 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("baseline", type=Path)
     compare.add_argument("current", type=Path)
     for sub in (export, consume):
-        sub.add_argument("--family", choices=FAMILIES if sub is export else tuple(f for f in FAMILIES if f != "smith"), required=True)
+        families = (*CACHE_FAMILIES, PRODUCTION_LINT, "smith") if sub is export else (*CACHE_FAMILIES, PRODUCTION_LINT)
+        sub.add_argument("--family", choices=families, required=True)
         sub.add_argument("--archive", required=True, type=Path)
+        sub.add_argument("--tested-sha")
     export.add_argument("--github-output", required=True, type=Path)
     consume.add_argument("--sha256", required=True)
     consume.add_argument("--gates-json", required=True)
@@ -450,13 +546,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "compare-smith":
             print(json.dumps(compare_smith_fingerprints(args.baseline, args.current), indent=2, sort_keys=True))
             return 0
+        if args.tested_sha is not None and args.family != PRODUCTION_LINT:
+            raise ValueError("--tested-sha is only supported by production-lint")
         packet = build_path(args.archive)
         if packet.name != args.family + ".zip":
             raise ValueError("prepared archive filename must match its selected family")
         if args.action == "export" and args.family == "smith":
             build_path(packet.parent / "smith-build/tool-fingerprints.json").unlink(missing_ok=True)
         configure_native_stack()
-        workflow, attempt = workflow_origin()
+        workflow, attempt = workflow_origin(family=args.family, tested_sha=args.tested_sha)
         compiler, identity = compiler_origin()
         origin = {"workflow": workflow, "compiler": identity, "family": args.family}
         parse_bytes = cached_import_parser()
@@ -470,12 +568,17 @@ def main(argv: list[str] | None = None) -> int:
             digest = args.sha256
             with tempfile.TemporaryDirectory(dir=packet.parent) as temporary:
                 stage = Path(temporary)
-                files, archive_bytes = read_packet(packet, digest, stage, origin, attempt, compiler, parse_bytes=parse_bytes)
-                install_tool(args.family, stage, files, outputs, compiler, parse_bytes=parse_bytes)
-            with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
-                env.write(f"{PREPARED_ENV[args.family]}={digest}\n")
-                if args.family == "test":
-                    env.write("OURO_CI_PREPARED_TEST=1\n")
+                _files, archive_bytes = read_packet(packet, digest, stage, origin, attempt, compiler, parse_bytes=parse_bytes)
+                install_tool(origin, digest, stage, outputs, compiler, parse_bytes=parse_bytes)
+            if args.family != PRODUCTION_LINT:
+                with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+                    if args.family in CACHE_TOOLS:
+                        flag = "OURO_PR_ANALYZER_DRIVE" if args.family == "analyzer-drive" else "OURO_PR_LINT_TOOLS"
+                        env.write(f"{flag}={compiler.parent.as_posix()}\n")
+                    else:
+                        env.write(f"{PREPARED_ENV[args.family]}={digest}\n")
+                    if args.family == "test":
+                        env.write("OURO_CI_PREPARED_TEST=1\n")
         print(f"CI_PREPARED_TOOLS action={args.action} family={args.family} bytes={archive_bytes} "
               f"elapsed_s={time.perf_counter() - started:.3f} compiler_key={identity['key']} sha256={digest}")
     except (OSError, EOFError, KeyError, TypeError, RuntimeError, ValueError, subprocess.SubprocessError,

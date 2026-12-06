@@ -10,11 +10,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import structural_quality as structural
 from bootstrap_compiler import HELPERS
 from redundant_work_fix import _candidate
-from structural_quality_python_work import PYTHON_WORK_RULES, python_redundant_work
+from structural_quality_python_work import PYTHON_WORK_RULES, _bound_names, python_redundant_work
 from syntax_quality_fix import NativeLiteralFacts, validate_literal_report
 
 
@@ -164,6 +165,34 @@ class PythonWorkPrecision(unittest.TestCase):
         source = "values = [1] + [2]\n"
         self.assertEqual(python_redundant_work("fixture.py", source, tree=ast.parse(source)),
                          python_redundant_work("fixture.py", source))
+
+    def test_bound_names_use_one_walk(self):
+        tree = ast.parse("""import package.module
+import inner.module as renamed
+from toolkit import direct
+from toolkit import exported as aliased
+from maybe import *
+
+class Holder:
+    def update(self, position, /, value, *rest, mode=None, **options):
+        for slot in positions:
+            try:
+                result = external(value)
+            except Failure as caught:
+                del obsolete
+            except AnotherFailure:
+                pass
+        return result
+
+async def publish(channel):
+    数据 = await send(channel)
+""")
+        with patch.object(ast, "walk", wraps=ast.walk) as walk:
+            names = _bound_names(tree)
+        walk.assert_called_once_with(tree)
+        self.assertEqual(names, {"package", "renamed", "direct", "aliased", "*", "Holder", "update",
+                                 "self", "position", "value", "rest", "mode", "options", "slot", "result",
+                                 "caught", "obsolete", "publish", "channel", "数据"})
 
 
 def literal_report(text, spans, lines):

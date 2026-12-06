@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from repo_support import hash_json, read_json_value, sha256_file, write_json_atomic
+from repo_support import require as native_require
 
 try:
     import resource
@@ -605,11 +606,6 @@ def build_report(
     report["tests"] = normalize_tests(result, test_records)
     finalize_report(report, stage_loop_result=result, run_stage_loop=run_stage_loop_flag, stage_loop_read_error=read_error, generated_changes=generated_changes(root))
     return report, 0 if report["summary"]["status"] == "pass" else 1
-
-
-def native_require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
 
 
 def native_path(root: Path, name: Any) -> Path:

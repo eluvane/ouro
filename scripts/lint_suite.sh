@@ -46,7 +46,7 @@ fi
 . "$ROOT/scripts/quality_timing.sh"
 quality_shadow_report=
 case "$phase:${OURO_CI_GATE_NAME:-lint-clippy}" in
-all:lint-clippy|clippy:lint-clippy|contracts:lint-clippy)
+all:lint-clippy|clippy:lint-clippy|contracts:lint-clippy|contracts:lint-semantic-contracts)
 	quality_shadow_init lint "$phase"
 	;;
 esac
@@ -74,7 +74,7 @@ setup|worker)
 esac
 
 if [ "$phase" = all ] || [ "$phase" = fixtures ]; then
-	"$PYTHON" "$ROOT/scripts/quality_shadow_test.py"
+	"$PYTHON" "$ROOT/scripts/quality_shadow_test.py" QualityShadowTests
 	"$PYTHON" "$ROOT/scripts/tool_preparation_suite.py"
 	"$PYTHON" "$ROOT/scripts/bench_suite.py" --quality-selftest
 	"$PYTHON" "$ROOT/tests/clippy_semantic/session_protocol.py" --selftest
@@ -100,13 +100,27 @@ clippy_timing_finish() {
 
 BIN="${OURO_C_BUILD_DIR:-_build/c}/ouro-lint"
 compiler="${BIN%/*}/ouro1"
+suite_lint=0
+if [ -n "${OURO_PR_LINT_TOOLS:-}" ] && [ -z "${OURO1_COMPILER:-}" ] && [ "${OURO_CACHE:-}" != 0 ] &&
+	[ "$(CDPATH='' cd "${BIN%/*}" 2>/dev/null && pwd -P)" = "$OURO_PR_LINT_TOOLS" ]; then
+	suite_lint=1
+fi
+
+prepare_lint_tool() {
+	if [ "$suite_lint" = 1 ]; then
+		"$PYTHON" "$ROOT/scripts/native_tool_build.py" "$1" "$2" --compiler "$compiler" --verify-published
+	else
+		OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" "$1" "$2"
+	fi
+}
+
 # The builder checks the complete source/compiler/build receipt. A short mtime
 # list misses changes to imports and build-owned Windows process metadata.
 if [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 	clippy_timing_start
 	lint_prepare_start=$(quality_clock_ms)
 	clippy_prepare_status=0
-	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/clippy/main.ouro \
+	prepare_lint_tool tools/clippy/main.ouro \
 		"${OURO_C_BUILD_DIR:-_build/c}/ouro-clippy-grade-firewall" || clippy_prepare_status=$?
 	clippy_timing_finish clippy-prepare "$clippy_prepare_status"
 	quality_timing_finish lint prepare clippy-reporter "$clippy_prepare_status" "$lint_prepare_start"
@@ -114,7 +128,7 @@ if [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 elif [ "${OURO_CI_PREPARED_LINT:-}" != 1 ]; then
 	lint_prepare_start=$(quality_clock_ms)
 	lint_prepare_status=0
-	OURO_BUILD_TOOL_MODE=native sh "$ROOT/scripts/build_tool.sh" tools/lint.ouro "$BIN" || lint_prepare_status=$?
+	prepare_lint_tool tools/lint.ouro "$BIN" || lint_prepare_status=$?
 	quality_timing_finish lint prepare lint-bundle "$lint_prepare_status" "$lint_prepare_start"
 	[ "$lint_prepare_status" -eq 0 ] || exit "$lint_prepare_status"
 fi
@@ -122,7 +136,7 @@ fi
 lint_launcher_prepared=${OURO_CI_PREPARED_LINT:-0}
 # The normal launcher check needs cache artifacts. Reuse the published receipt
 # when the suite and the launcher select the same compiler and build directory.
-if [ "${OURO_CACHE:-}" = 0 ] && [ -n "${OURO_C_BUILD_DIR:-}" ] && [ -z "${OURO1_COMPILER:-}" ]; then
+if [ "$suite_lint" = 1 ] || { [ "${OURO_CACHE:-}" = 0 ] && [ -n "${OURO_C_BUILD_DIR:-}" ] && [ -z "${OURO1_COMPILER:-}" ]; }; then
 	lint_launcher_prepared=1
 fi
 
@@ -154,7 +168,7 @@ if [ "$phase" = all ] || [ "$phase" = fixtures ]; then
 # Batch tool preparation uses the bootstrap compiler and validates each
 # binary against its complete content receipt.
 set --
-if [ "${OURO_CACHE:-}" = 0 ]; then
+if [ "${OURO_CACHE:-}" = 0 ] || [ "$suite_lint" = 1 ]; then
 	# The lint build already published this worker as a transitive companion.
 	"$PYTHON" "$ROOT/scripts/native_tool_build.py" tools/clippy/structural_main.ouro "$session_worker" \
 		--compiler "$compiler" --verify-published
@@ -520,36 +534,49 @@ fi
 production_started=$(quality_clock_ms)
 production_status=0
 run_suite_lint --deny "$@" || production_status=$?
-quality_timing_finish lint run "production-${shard:-all}" "$production_status" "$production_started"
+production_case="production-${shard:-all}"
+if [ "$lint_stage" = worker ]; then
+	production_case="$production_case-worker-$OURO_CI_LINT_SUBSHARD"
+fi
+quality_timing_finish lint run "$production_case" "$production_status" "$production_started"
 [ "$production_status" -eq 0 ] || exit "$production_status"
 fi
 
 if [ "$phase" = all ] || [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
-	for fixture in distinct ambiguous; do
-		source_path="tests/clippy_semantic/lsp_declarations/$fixture.ouro"
-		result="$out/lsp-declarations-$fixture"
+	check_semantic_fixture() {
+		fixture=$1
+		source_path="tests/clippy_semantic/$2.ouro"
+		diagnostic=${3:-}
+		detail=${4:-}
+		result="$out/$fixture"
 		started=$(quality_clock_ms)
 		status=0
 		"$PYTHON" "$ROOT/scripts/clippy_grade_firewall.py" --profile strict --lint-companion \
 			--scope "$source_path" >"$result.out" 2>"$result.err" || status=$?
-		quality_timing_finish lint run "lsp-declarations-$fixture" "$status" "$started"
-		if [ "$fixture" = distinct ]; then
+		quality_timing_finish lint run "$fixture" "$status" "$started"
+		if [ -z "$diagnostic" ]; then
 			if [ "$status" -eq 0 ] && [ ! -s "$result.out" ] && [ ! -s "$result.err" ]; then
-				quality_shadow_observe "lsp-declarations-$fixture" passed "$status"
-				continue
+				quality_shadow_observe "$fixture" passed "$status"
+				return
 			fi
 		elif [ "$status" -eq 1 ] && [ ! -s "$result.err" ] &&
 			[ "$(grep -Ec ': [a-z]+\[OURO-' "$result.out")" -eq 1 ] &&
-			grep -F "$source_path:1:1: fatal[OURO-CLIPPY-FRONTEND-001]" "$result.out" |
-			grep -F 'ambiguous or unsorted semantic declarations' >/dev/null; then
-			quality_shadow_observe "lsp-declarations-$fixture" passed "$status"
-			continue
+			grep -F "$source_path:" "$result.out" | grep -F "$diagnostic" | grep -F "$detail" >/dev/null; then
+			quality_shadow_observe "$fixture" passed "$status"
+			return
 		fi
-		quality_shadow_observe "lsp-declarations-$fixture" failed "$status"
+		quality_shadow_observe "$fixture" failed "$status"
 		cat "$result.out" "$result.err" >&2
-		echo "LINT_SUITE: FAIL LSP declaration fixture $source_path exit=$status" >&2
+		echo "LINT_SUITE: FAIL semantic fixture $source_path exit=$status" >&2
 		exit 1
-	done
+	}
+	check_semantic_fixture lsp-declarations-distinct lsp_declarations/distinct
+	check_semantic_fixture lsp-declarations-ambiguous lsp_declarations/ambiguous \
+		':1:1: fatal[OURO-CLIPPY-FRONTEND-001]' 'ambiguous or unsorted semantic declarations'
+	check_semantic_fixture pure-parse-match fixtures/pure-parse-match
+	check_semantic_fixture pure-parse-nat-discard fixtures/pure-parse-nat-discard ': deny[OURO-CLIPPY-ERROR-004]'
+	check_semantic_fixture unresolved-callee fixtures/unresolved-callee \
+		':1:1: fatal[OURO-CLIPPY-FRONTEND-001]' 'unresolved executable declaration: no_such_function'
 fi
 
 if [ "$phase" = all ] || [ "$phase" = clippy ]; then

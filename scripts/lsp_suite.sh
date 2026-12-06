@@ -623,12 +623,14 @@ if grep -q '"id":201,"result":{"contents".*def lsp_group_right' "$OUT/group-impo
 else
 	bad group-import-index "second dependency missing from hover or definition"
 fi
-if "$PYTHON" - "$OUT/group-imports.jsonl" <<'PY'
-import json
+if "$PYTHON" - "$OUT/group-imports.out" <<'PY'
 import pathlib
 import sys
 
-rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
+sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+from ourosmith.surface.tools import responses
+
+rows = responses(pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8"))
 matches = [row["result"] for row in rows if row.get("id") == 204]
 assert len(matches) == 1, matches
 names = [item["name"] for item in matches[0]]

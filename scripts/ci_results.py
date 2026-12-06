@@ -2,19 +2,25 @@
 from __future__ import annotations
 
 import argparse
+from functools import cache
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
 import sys
+from typing import TYPE_CHECKING
 
 from ci_plan import (
-    PR_MATRIX_OUTPUTS, PR_WORKFLOW_JOBS, checked_commit, compiler_workflow_job, coverage_jobs, json_object, positive_id, pr_matrix_row,
-    smith_surface_cases,
+    PREPARED_JOB_FAMILIES, PR_MATRIX_OUTPUTS, PR_WORKFLOW_JOBS, SCOPED_PR_GATES,
+    checked_commit, compiler_workflow_job, coverage_jobs, json_object, planned_command, positive_id, pr_matrix_row,
+    scoped_commands, smith_surface_cases,
 )
 import ci_policy_receipt
 from ci_prepared_tools import FAMILIES, PREPARED_ENV, prepared_families
-from repo_support import hash_json
+from repo_support import hash_json, sha256_bytes
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 REPORT_KIND = "ouro.ci-gate-report.v1"
 PLAN_ENV = "OURO_CI_PLAN_DIGEST"
@@ -28,9 +34,15 @@ SELECTION_FLAGS = {
     "compiler_matrix_required", "prepared_required", "python_lint", "shell_lint",
     *(name.removesuffix("_matrix") + "_required" for name in PR_MATRIX_OUTPUTS.values()),
     *(f"prepare_{family.replace('-', '_')}" for family in FAMILIES),
+    *(job.replace("-", "_") + "_required" for job in PREPARED_JOB_FAMILIES),
 }
 SHA256 = re.compile(r"[0-9a-f]{64}")
 ROOT = Path(__file__).resolve().parents[1]
+KERNEL_SCALE_GATES = {
+    f"compiler-{profile}{suffix}": (profile, scope)
+    for profile in ("scale", "depth") for suffix, scope in (("", "full"), ("-contracts", "contracts"))
+}
+QUALITY_CASE_GATES = {"lint-semantic-contracts": "lint", "analyze-precision-affected": "analyze-precision"}
 
 
 def read_result(path: Path) -> dict:
@@ -44,10 +56,10 @@ def report_identity(root: Path) -> dict:
     if not any(key in os.environ for key in (PLAN_ENV, JOB_ENV, COMPILER_ENV)):
         return {}
     digest, job = os.environ.get(PLAN_ENV, ""), os.environ.get(JOB_ENV, "")
+    workflow_job = os.environ.get("GITHUB_JOB", "")
     compiler = os.environ.get(COMPILER_ENV) or None
     if not SHA256.fullmatch(digest) or not job or not job.isprintable():
         raise ValueError("hosted gate results require a plan digest and a logical job ID")
-    workflow_job = os.environ.get("GITHUB_JOB", "")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", workflow_job):
         raise ValueError("hosted gate results require the GitHub workflow job ID")
     prepared = {family: os.environ[key] for family, key in PREPARED_ENV.items() if os.environ.get(key)}
@@ -110,6 +122,136 @@ def completed_fixtures(path: Path, gate: str, expected: list[str], inventory_dig
 def passed_gate(row: dict) -> bool:
     return (row.get("blocking") is True and row.get("status") == "pass"
             and type(row.get("returncode")) is int and row["returncode"] == 0)
+
+
+def quality_report_path(workspace: Path, gate: str, env: Mapping[str, str]) -> Path:
+    job = env.get(JOB_ENV, "")
+    path = workspace.resolve() / "_build/ci" / f"shadow-{job}" / "contracts-shadow.json"
+    if (gate not in QUALITY_CASE_GATES or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", job)
+            or not SHA256.fullmatch(env.get(PLAN_ENV, "")) or Path(env.get("OURO_CI_SHADOW_REPORT", "")) != path
+            or path.resolve() != path):
+        raise ValueError(f"{gate}: invalid quality report path for the planned job")
+    return path
+
+
+def check_quality_cases(report: object, gate: str, command: list[str], tested_sha: str) -> None:
+    import quality_shadow
+
+    suite = QUALITY_CASE_GATES[gate]
+    if (not isinstance(report, dict) or report.get("kind") != quality_shadow.REPORT_KIND
+            or report.get("suite") != suite or report.get("profile") != "contracts"
+            or report.get("github_sha") != tested_sha or report.get("status") != "passed"
+            or not isinstance(report.get("cases"), dict)):
+        raise ValueError(f"{gate}: no passing case report for the selected scope and commit")
+    cases = report["cases"]
+    expected = quality_shadow.EXPECTED["lint"] if suite == "lint" else quality_shadow.analyzer_cases(
+        [arg.removeprefix("--family=") for arg in command if arg.startswith("--family=")],
+        [arg.removeprefix("--core=") for arg in command if arg.startswith("--core=")],
+    )
+    exact(set(cases), set(expected), f"{gate} native cases")
+    for name, code in expected.items():
+        row = cases[name]
+        if (not isinstance(row, dict) or row.get("status") != "passed" or type(row.get("expected_exit_code")) is not int
+                or type(row.get("actual_exit_code")) is not int or row["actual_exit_code"] != code or row["expected_exit_code"] != code
+                or type(row.get("elapsed_ms")) is not int or row["elapsed_ms"] < 0):
+            raise ValueError(f"{gate}/{name}: missing terminal observation with exit {code}")
+
+
+def quality_case_results(workspace: Path, gate: str, command: list[str], env: Mapping[str, str]) -> dict:
+    path = ci_policy_receipt.regular_file(quality_report_path(workspace, gate, env))
+    report = read_result(path)
+    tested_sha = env.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[a-f0-9]{40}", tested_sha):
+        raise ValueError(f"{gate}: missing tested commit for native cases")
+    check_quality_cases(report, gate, command, tested_sha)
+    return report
+
+
+def kernel_scale_scope(workspace: Path, gate: str) -> dict:
+    import kernel_scale
+
+    profile, scope = KERNEL_SCALE_GATES[gate]
+    path = workspace.resolve() / "_build/kernel_scale" / gate.removeprefix("compiler-") / "report.json"
+    kind = kernel_scale.CONTRACT_KIND if scope == "contracts" else kernel_scale.REPORT_KIND
+    try:
+        data = ci_policy_receipt.regular_file(path).read_bytes()
+        report = json_object(data.decode("utf-8"))
+        evaluation = report["evaluation"]
+        checks = evaluation["checks"]
+        if (report.get("kind") != kind or report.get("profile") != profile or report.get("scope") != scope
+                or report.get("pass") is not True or evaluation["pass"] is not True or evaluation["failures"] != []
+                or not isinstance(checks, dict) or not {"report_domain", "current_inputs", "source_check", "actual_build"} <= checks.keys()
+                or not all(value is True for value in checks.values())):
+            raise ValueError("kernel profile, scope or terminal evaluation differs")
+        executable = (workspace / report["build"]["executable"]).resolve()
+        groups = [(report, scope)]
+        if scope == "full":
+            groups.append((report["contracts"], "contracts"))
+        for group, group_scope in groups:
+            probes = kernel_scale.probe_checks(group, profile, group_scope, executable)
+            prefix = "" if group_scope == scope else "contracts_"
+            failed = [key for key, passed in probes.items() if not passed or checks.get(prefix + key) is not True]
+            if failed:
+                raise ValueError(f"incomplete {group_scope} probes: {sorted(failed)}")
+        return {"kind": kind, "profile": profile, "scope": scope, "report_sha256": sha256_bytes(data),
+                "cases": [[row["operation"], row["depth"]] for row in report["rows"]]}
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError(f"{path}: invalid native kernel evidence: {exc}") from exc
+
+
+def check_kernel_scale_scope(row: dict) -> None:
+    import kernel_scale
+
+    gate = row["name"]
+    profile, scope = KERNEL_SCALE_GATES[gate]
+    kind = kernel_scale.CONTRACT_KIND if scope == "contracts" else kernel_scale.REPORT_KIND
+    evidence = row.get("kernel_scale_scope")
+    if (not isinstance(evidence, dict) or evidence.get("kind") != kind or evidence.get("scope") != scope
+            or evidence.get("profile") != profile or not isinstance(evidence.get("report_sha256"), str)
+            or not SHA256.fullmatch(evidence["report_sha256"])
+            or evidence.get("cases") != [list(case) for case in kernel_scale.expected_cases(profile, scope)]
+            or any(type(depth) is not int for _, depth in evidence["cases"])):
+        raise ValueError(f"{gate}: missing or incomplete native {profile}/{scope} result")
+
+
+@cache
+def registered_commands() -> dict[str, list[str]]:
+    from ci_gate import gates
+
+    return {gate.name: planned_command(gate.cmd) for gate in gates()}
+
+
+def check_commands(gates: list[dict], planned: dict, runner_python: object, tested_sha: str) -> None:
+    if not isinstance(planned, dict):
+        raise ValueError("planned commands must map gate IDs to argument lists")
+    exact(set(planned), {row["name"] for row in gates} & SCOPED_PR_GATES, "planned commands")
+    for row in gates:
+        gate = row["name"]
+        if gate in planned:
+            expected = planned[gate]
+        elif gate in KERNEL_SCALE_GATES or gate == "analyze-precision" or gate.startswith("lint"):
+            expected = registered_commands().get(gate)
+        else:
+            continue
+        if not isinstance(expected, list) or not expected or not all(isinstance(arg, str) and arg for arg in expected):
+            raise ValueError(f"{gate}: invalid planned command")
+        actual = row.get("command")
+        if gate in KERNEL_SCALE_GATES:
+            check_kernel_scale_scope(row)
+            if (expected[0] != "python" or not isinstance(runner_python, str)
+                    or not (PurePosixPath(runner_python).is_absolute() or PureWindowsPath(runner_python).is_absolute())):
+                raise ValueError(f"{gate}: missing absolute Python interpreter from the worker")
+            expected = [runner_python, *expected[1:]]
+        elif expected[0] != "sh":
+            raise ValueError(f"{gate}: invalid shell in planned command")
+        elif gate == "lint-changed":
+            if not isinstance(actual, list) or not ids(actual[len(expected):], "changed lint sources"):
+                raise ValueError(f"{gate}: missing changed lint sources")
+            actual = actual[:len(expected)]
+        if actual != expected:
+            raise ValueError(f"{gate}: executed command differs from the planned arguments")
+        if gate in QUALITY_CASE_GATES:
+            check_quality_cases(row.get("quality_cases"), gate, expected, tested_sha)
 
 
 def smith_bundle_result(path: Path, gate: str, digest: str) -> dict:
@@ -182,6 +324,7 @@ def check_report(report: dict, job_id: str, selected: dict, *, tested_sha: str, 
         raise ValueError(f"{job_id}: a required gate or preparation has no passing terminal result")
     gate_ids = ids([row.get("name") for row in gates], f"{job_id} gates")
     exact(gate_ids, ids(selected["gate_ids"], f"{job_id} planned gates"), f"{job_id} gates")
+    check_commands(gates, selected.get("planned_commands", {}), report.get("runner_python"), tested_sha)
     if gate_ids.intersection(ids([row.get("name") for row in preparation], f"{job_id} preparation")):
         raise ValueError(f"{job_id}: a preparation repeated a selected gate ID")
     check_policy_sources(gates, plan_digest=plan_digest, tested_sha=tested_sha,
@@ -203,7 +346,7 @@ def check_report(report: dict, job_id: str, selected: dict, *, tested_sha: str, 
     exact(ids(fixture_ids, f"{job_id} fixtures"), ids(selected["fixture_ids"], f"{job_id} planned fixtures"),
           f"{job_id} fixtures")
     if fixture_ids != selected["fixture_ids"]:
-        raise ValueError(f"{job_id}: fixture order differs from the native shard")
+        raise ValueError(f"{job_id}: compiler fixture order differs from the plan")
 
 
 def result_files(directory: Path, expected: set[str], run_attempt: str | int, *,
@@ -271,8 +414,10 @@ def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]]) -
             or flags["compiler_matrix_required"] is not bool(active - {"fast-host"})):
         raise ValueError("compiler matrix selection differs from the selected groups")
     for owner, output in PR_MATRIX_OUTPUTS.items():
-        if flags[output.removesuffix("_matrix") + "_required"] is not (owner in active) or not isinstance(outputs.get(output), str):
-            raise ValueError(f"{output}: missing matrix or incorrect selection flag")
+        if flags[output.removesuffix("_matrix") + "_required"] is not (owner in active):
+            raise ValueError(f"{output}: required flag differs from the planned matrix")
+        if not isinstance(outputs.get(output), str):
+            raise ValueError(f"Paths did not publish {output}")
         matrix = json_object(outputs[output])
         rows = matrix.get("include")
         if set(matrix) != {"include"} or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
@@ -280,7 +425,7 @@ def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]]) -
         exact(ids([row.get("group") for row in rows], output), set(matrices[owner]), output)
         for row in rows:
             if hash_json(row) != hash_json(matrices[owner][row["group"]]):
-                raise ValueError(f"{output}/{row['group']}: invalid gates or tool flags")
+                raise ValueError(f"{output}/{row['group']}: gates, order or tool dependencies differ from the plan")
 
 
 def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_sha: str,
@@ -324,6 +469,27 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
     for label, assigned in (("gate", gates), ("fixture", fixtures)):
         selected = ids(plan[f"selected_{label}_ids"], f"selected {label} IDs")
         exact(ids(assigned, f"assigned {label} IDs"), selected, f"planned {label} coverage")
+    flags = plan["selection_flags"]
+    if not isinstance(flags, dict):
+        raise ValueError("plan has no selection flags")
+    scoped = SCOPED_PR_GATES.intersection(gates)
+    if scoped:
+        if flags.get("full") is not False:
+            raise ValueError("the complete plan cannot use scoped PR quality checks")
+        sources = plan.get("lint_sources", [])
+        families = plan.get("analyzer_families", [])
+        cores = plan["analyzer_cores"] if "analyze-precision-affected" in scoped else []
+        if not ids(sources, "changed lint sources") and "lint-changed-fast" in scoped:
+            raise ValueError("the scoped lint command requires changed sources")
+        if not ids(families, "affected analyzer families") and "analyze-precision-affected" in scoped:
+            raise ValueError("the scoped analyzer command requires affected families")
+        ids(cores, "affected analyzer core fixtures")
+        commands = scoped_commands(scoped, sources, families, cores)
+    else:
+        commands = {}
+    for name, job in jobs.items():
+        if job.get("planned_commands", {}) != {gate: commands[gate] for gate in job["gate_ids"] if gate in commands}:
+            raise ValueError(f"{name}: planned commands differ from the selected quality scope")
     if plan.get("smith_surface_seed_cases", {}) != smith_surface_cases(gates):
         raise ValueError("planned Smith surface seed cases differ from the selected profiles")
     for label, selected_ids in (("jobs", set(jobs)), ("gates", set(gates))):
@@ -344,9 +510,6 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
             or plan_outputs.get("plan_digest") != digest or plan_outputs.get("selection_key") != plan["selection_key"]
             or plan_outputs.get("compiler_input_key", "") != (plan["compiler_input_key"] or "")):
         raise ValueError("Paths did not produce the selected plan")
-    flags = plan["selection_flags"]
-    if not isinstance(flags, dict):
-        raise ValueError("plan has no selection flags")
     exact(set(flags), SELECTION_FLAGS, "selection flags")
     for name, selected in flags.items():
         if type(selected) is not bool or plan_outputs.get(name) != ("true" if selected else "false"):
@@ -401,6 +564,12 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
                      run_attempt=attempt, compiler_sha256=compiler if job["compiler_required"] else None,
                      prepared_tools=tools[name], surface_cases=plan.get("smith_surface_seed_cases"),
                      stage_sha256=stage if job["workflow_job"] == "prepared-nightly" else None)
+        selected = set(job["gate_ids"])
+        # The plan sorts IDs. The runner appends scoped PR gates after the registry gates.
+        gate_order = [gate for gate in registered_commands() if gate in selected]
+        gate_order.extend(sorted(selected & SCOPED_PR_GATES))
+        if [row["name"] for row in report["gates"]] != gate_order:
+            raise ValueError(f"{name}: gate result order differs from the runner registry")
 
 
 def main(argv: list[str] | None = None) -> int:

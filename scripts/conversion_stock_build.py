@@ -94,7 +94,7 @@ def host_settings(cfg, config_path):
                    "values": cfg.values},
         "object_cflags": [*build.object_profile_cflags(cflags, json.loads(compiler_id)["version"]),
                           *native.EXTRA_CFLAGS],
-        "link_flags": [*cflags, *build.host_link_flags()],
+        "link_flags": [*cflags, *build.host_link_flags(cfg)],
         "include_dirs": list(trace.INCLUDES),
         "jobs": build.jobs_value(cfg),
         "environment": {name: os.environ.get(name, "") for name in
@@ -108,7 +108,7 @@ def compiled_inputs(name, result, sources, expected):
     if [row["label"] for row in rows] != [label for label, _ in sources]:
         raise RuntimeError(f"{name}: compiled sources differ from the stock build plan")
     inputs = {}
-    for row, (_, path) in zip(rows, sources):
+    for row, (_, path) in zip(rows, sources, strict=True):
         key = build.path_key(path)
         stamp = read_json_object(ROOT / row["cmdhash"])
         dependencies = stamp.get("dependencies")

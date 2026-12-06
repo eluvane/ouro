@@ -54,20 +54,97 @@ def find_index (A : Type) (p : A -> Bool) (xs : List A) : Maybe Nat :=
       end
     end) xs Z;
 
-def split_at (A : Type) (n : Nat) (xs : List A) : Pair (List A) (List A) :=
+private def split_at_reference (A : Type) (n : Nat) (xs : List A) : Pair (List A) (List A) :=
+    -- ouro-clippy:disable=OURO-CLIPPY-PERF-024 reason=Logical split specification. The emission tests require split_prefix in both backends.
     MkPair(List A, List A, take A n xs, drop A n xs);
+
+private def split_prefix (A : Type) : Nat -> List A -> Pair (List A) (List A) :=
+    fix go (count : Nat) (items : List A) : Pair (List A) (List A) :=
+      match count with
+      | Z => MkPair (List A) (List A) (Nil A) items
+      | S remaining =>
+        match items with
+        | Nil => MkPair (List A) (List A) (Nil A) (Nil A)
+        | Cons first rest =>
+          let split : Pair (List A) (List A) := go remaining rest in
+          MkPair (List A) (List A)
+            (Cons A first (fst (List A) (List A) split))
+            (snd (List A) (List A) split)
+        end
+      end;
+
+private inductive SplitAtEqual (A : Type) (left : A) : A -> Type :=
+  | SplitAtRefl : SplitAtEqual A left left;
+
+private def split_at_congruence (A : Type) (transform : A -> A)
+    (left : A) (right : A) (equal : SplitAtEqual A left right)
+    : SplitAtEqual A (transform left) (transform right) :=
+    match equal with
+    | SplitAtRefl => SplitAtRefl A (transform left)
+    end;
+
+private def split_at_transport (A : Type) (P : A -> Type)
+    (left : A) (right : A) (equal : SplitAtEqual A left right) : P left -> P right :=
+    match equal with
+    | SplitAtRefl => fun (proof : P left) => proof
+    end;
+
+private def split_at_pair_equal (A : Type) : (n : Nat) -> (xs : List A) ->
+    SplitAtEqual (Pair (List A) (List A)) (split_at_reference A n xs) (split_prefix A n xs) :=
+    fix prove (n : Nat) : (xs : List A) ->
+        SplitAtEqual (Pair (List A) (List A)) (split_at_reference A n xs) (split_prefix A n xs) :=
+      match n with
+      | Z => fun (xs : List A) =>
+          SplitAtRefl (Pair (List A) (List A)) (split_at_reference A Z xs)
+      | S remaining =>
+          fun (xs : List A) =>
+            match xs with
+            | Nil => SplitAtRefl (Pair (List A) (List A))
+                (split_at_reference A (S remaining) (Nil A))
+            | Cons first rest =>
+                split_at_congruence (Pair (List A) (List A))
+                  (fun (split : Pair (List A) (List A)) =>
+                    MkPair (List A) (List A)
+                      (Cons A first (fst (List A) (List A) split))
+                      (snd (List A) (List A) split))
+                  (split_at_reference A remaining rest) (split_prefix A remaining rest)
+                  (prove remaining rest)
+            end
+      end;
+
+private def split_at_agreement (A : Type) (n : Nat) (xs : List A)
+    (P : Pair (List A) (List A) -> Type)
+    : P (split_at_reference A n xs) -> P (split_prefix A n xs) :=
+    split_at_transport (Pair (List A) (List A)) P
+      (split_at_reference A n xs) (split_prefix A n xs) (split_at_pair_equal A n xs);
+
+-- Reduction sees the reference. The agreement validates the execution choice.
+private def split_at_choose
+    (reference : (A : Type) -> Nat -> List A -> Pair (List A) (List A))
+    (implementation : (A : Type) -> Nat -> List A -> Pair (List A) (List A))
+    (_agreement : (A : Type) -> (n : Nat) -> (xs : List A) ->
+        (P : Pair (List A) (List A) -> Type) -> P (reference A n xs) -> P (implementation A n xs))
+    : (A : Type) -> Nat -> List A -> Pair (List A) (List A) :=
+    reference;
+
+def split_at (A : Type) (n : Nat) (xs : List A) : Pair (List A) (List A) :=
+    split_at_choose split_at_reference split_prefix split_at_agreement A n xs;
 
 def chunks_of (A : Type) (n : Nat) (xs : List A) : List (List A) :=
     match n with
     | Z => Nil (List A)
-    | S _ =>
+    | S width =>
       (fix chunks_of_go (fuel : Nat) (ys : List A) : List (List A) :=
         match fuel with
         | Z => Nil (List A)
         | S fuel2 =>
           match ys with
           | Nil => Nil (List A)
-          | Cons _ _ => Cons(List A, take A n ys, chunks_of_go(fuel2, drop A n ys))
+          | Cons first rest =>
+            -- Keep both list heads visible before the split reduces.
+            let split : Pair (List A) (List A) := split_prefix A width rest in
+            Cons (List A) (Cons A first (fst (List A) (List A) split))
+              (chunks_of_go fuel2 (snd (List A) (List A) split))
           end
         end) (S (length A xs)) xs
     end;

@@ -345,8 +345,12 @@ cp "$SHA_REG/asset/Ouro.seal" _ouro_pkgs/asset/Ouro.seal
 printf '{"packages":[{"name":"asset","version":"0.1.0","source":"../sha-registry/asset","digest":"files=1,bytes=67,mix=3746045"}]}\n' \
 	>"$OUT/rolling.lock"
 cp "$OUT/rolling.lock" Ouro.lock
-if status "$PKG" verify && cmp -s Ouro.lock "$OUT/rolling.lock" &&
-	status "$PKG" list && cmp -s Ouro.lock "$OUT/rolling.lock"; then
+lock_check_status=0
+{
+	status "$PKG" verify && cmp -s Ouro.lock "$OUT/rolling.lock" &&
+		status "$PKG" list && cmp -s Ouro.lock "$OUT/rolling.lock"
+} || lock_check_status=$?
+if [ "$lock_check_status" -eq 0 ]; then
 	ok legacy-lock-read
 else
 	bad legacy-lock-read "legacy read failed or changed lock"
@@ -363,9 +367,13 @@ else
 fi
 
 "$PKG" lock --sha256 >>"$OUT/sha-tree.log" 2>&1
-if v2_lock_count 1 &&
-	grep -Fq '"digest":"sha256:3ebfeb080939d3bc21318859823acab5398ecf55d115d00fcae317fb3bd1b2d1"' Ouro.lock &&
-	status "$PKG" verify --sha256; then
+lock_check_status=0
+{
+	v2_lock_count 1 &&
+		grep -Fq '"digest":"sha256:3ebfeb080939d3bc21318859823acab5398ecf55d115d00fcae317fb3bd1b2d1"' Ouro.lock &&
+		status "$PKG" verify --sha256
+} || lock_check_status=$?
+if [ "$lock_check_status" -eq 0 ]; then
 	ok legacy-lock-migrated
 else
 	bad legacy-lock-migrated "expected v2 digest and successful verify"

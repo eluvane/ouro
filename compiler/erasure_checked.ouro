@@ -4,7 +4,8 @@ import "../std/listx.ouro",
   "erasure.ouro",
   "execution_erasure.ouro",
   "file_refine_scope.ouro",
-  "file_check_result.ouro";
+  "file_check_result.ouro",
+  "primitive_roles.ouro";
 
 -- Let values remain raw until a type probe needs them. Eager lifting of
 -- repeated references would copy their computation graph at every binder.
@@ -345,6 +346,8 @@ def erasure_argument_indexed (fuel : Nat) (environment : CheckEnvironment)
 private def erasure_prepare_indexed (environment : CheckEnvironment) (types : List Nat)
     (named_erasure : Bool)
     : Nat -> ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm :=
+  let find_site : CoreTerm -> Maybe ExecutionErasedCall :=
+    execution_erasure_site (execution_erasure_marker environment) in
   fix prepare (fuel : Nat) (scope : ErasureScope) (binders : List BEntry)
       (term : CoreTerm) : CheckResult CoreTerm :=
     match fuel with
@@ -368,7 +371,7 @@ private def erasure_prepare_indexed (environment : CheckEnvironment) (types : Li
         | CLam typ body => check_bind CoreTerm CoreTerm (annotation typ)
             (fun (normal : CoreTerm) => check_map(CoreTerm, CoreTerm,
               fun (prepared : CoreTerm) => CLam normal prepared, assume typ normal body))
-        | CApp function argument => match execution_erasure_site (execution_erasure_marker environment) term with
+        | CApp function argument => match find_site term with
             | Nothing =>
                 let ordinary (_ : Unit) : CheckResult CoreTerm :=
                   check_bind CoreTerm CoreTerm (erasure_argument_indexed next environment types scope binders argument)
@@ -417,6 +420,116 @@ private def erasure_prepare_indexed (environment : CheckEnvironment) (types : Li
         end
     end;
 
+private inductive ErasureSplitChoice : Type :=
+  | ErasureSplitChoiceOf : Nat -> Nat -> Nat -> Nat -> ErasureSplitChoice;
+
+private def erasure_split_apply (head : CoreTerm) (offset : Nat) : CoreTerm :=
+    CApp (CApp (CApp head (CRel (add offset 2))) (CRel (S offset))) (CRel offset);
+
+private def erasure_split_argument (arguments : List CoreTerm) (index : Nat) : Maybe Nat :=
+    if let Just argument := (compiler_nth CoreTerm arguments index : Maybe CoreTerm) then
+      if let CConst name := (argument : CoreTerm) then Just Nat name else Nothing Nat
+    else Nothing Nat;
+
+private def erasure_split_choice (fuel : Nat) (call : CoreTerm) : Maybe ErasureSplitChoice :=
+    let miss : Maybe ErasureSplitChoice := Nothing ErasureSplitChoice in
+    if let Normalized spine := (app_spine_checked (minNat fuel 7) call : NormalizeResult Spine) then
+      let (MkSpine head arguments) := spine in
+      if let CConst chooser := (head : CoreTerm) then
+        if let Just reference := (erasure_split_argument arguments 0 : Maybe Nat) then
+          if let Just implementation := (erasure_split_argument arguments 1 : Maybe Nat) then
+            if let Just witness := (erasure_split_argument arguments 2 : Maybe Nat) then
+              let selected : CoreTerm := CApp (CApp (CApp head (CConst reference))
+                (CConst implementation)) (CConst witness) in
+              if eqTerm fuel call (erasure_split_apply selected 0) then
+                Just ErasureSplitChoice (ErasureSplitChoiceOf chooser reference implementation witness)
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
+private def erasure_split_chooser (body : CoreTerm) : Bool :=
+    if let CLam _ after_reference := (body : CoreTerm) then
+      if let CLam _ after_implementation := (after_reference : CoreTerm) then
+        if let CLam _ result := (after_implementation : CoreTerm) then
+          eqTerm 1 result (CRel 2)
+        else False
+      else False
+    else False;
+
+private def erasure_split_definition_type (environment : CheckEnvironment) (name : Nat) : Maybe CoreTerm :=
+    if let Just entry := (check_environment_lookup name environment : Maybe Entry) then
+      if let MkEntry _ annotation value := (entry : Entry) then
+        mapMaybe CoreTerm CoreTerm (fun (_ : CoreTerm) => annotation) value
+      else Nothing CoreTerm
+    else Nothing CoreTerm;
+
+private def erasure_split_certificate (fuel : Nat) (environment : CheckEnvironment)
+    (choice : ErasureSplitChoice) (chooser_body : CoreTerm)
+    (type_parameter : CoreTerm) (count : CoreTerm) (items : CoreTerm) : Bool :=
+    let (ErasureSplitChoiceOf chooser reference implementation witness) := choice in
+    let roles : List PrimitiveRoleBinding := primitive_roles_environment
+      (take Entry (minNat fuel checker_input_work_limit) (check_environment_entries environment)) in
+    let role_id (kind : PrimitiveRole) : Maybe Nat :=
+      mapMaybe PrimitiveRoleBinding Nat primitive_role_id
+        (find PrimitiveRoleBinding (fun (binding : PrimitiveRoleBinding) =>
+          primitive_role_equal kind (primitive_role_kind binding)) roles) in
+    if let Just natural := (role_id PrimitiveNatRole : Maybe Nat) then
+      if let Just list := (role_id PrimitiveListRole : Maybe Nat) then
+        if let Just pair := (role_id PrimitivePairRole : Maybe Nat) then
+          let list_type : CoreTerm := CApp (CInd list) (CRel 2) in
+          let result : CoreTerm := CApp (CApp (CInd pair) list_type) list_type in
+          let telescope : List CoreTerm := [CSort 0, CInd natural, CApp (CInd list) (CRel 1)] in
+          let operation : CoreTerm := mk_pis telescope result in
+          -- The motive and premise shift the three operation arguments by one and two slots.
+          let agreement (reference_head : CoreTerm) (implementation_head : CoreTerm) : CoreTerm :=
+            mk_pis telescope (CPi (CPi result (CSort 0))
+              (CPi (CApp (CRel 0) (erasure_split_apply reference_head 1))
+                (CApp (CRel 1) (erasure_split_apply implementation_head 2)))) in
+          let certificate : CoreTerm := agreement (CConst reference) (CConst implementation) in
+          -- The premise uses the first chooser binder. The result uses the second after one more shift.
+          let local_agreement : CoreTerm := agreement (CRel 5) (CRel 5) in
+          let chooser_type : CoreTerm := CPi operation (CPi operation (CPi local_agreement operation)) in
+          let chooser_term : CoreTerm := CLam operation (CLam operation (CLam local_agreement (CRel 2))) in
+          let has_type (name : Nat) (expected : CoreTerm) : Bool :=
+            maybe CoreTerm Bool False (eqTerm fuel expected) (erasure_split_definition_type environment name) in
+          let root : CoreTerm := mk_pis [type_parameter, count, items] result in
+          if andb (eqTerm fuel chooser_body chooser_term) (has_type chooser chooser_type) then
+            if andb (eqTerm fuel root operation) (andb (has_type reference operation)
+                (andb (has_type implementation operation) (has_type witness certificate))) then
+              match check_strict_proof_dependencies fuel environment (CConst witness) with
+              | Right _ => True
+              | Left _ => False
+              end
+            else False
+          else False
+        else False
+      else False
+    else False;
+
+private def erasure_certified_split (fuel : Nat) (environment : CheckEnvironment)
+    (term : CoreTerm) : Maybe CoreTerm :=
+    let miss : Maybe CoreTerm := Nothing CoreTerm in
+    if let CLam type_parameter after_type := (term : CoreTerm) then
+      if let CLam count after_count := (after_type : CoreTerm) then
+        if let CLam items call := (after_count : CoreTerm) then
+          if let Just choice := (erasure_split_choice fuel call : Maybe ErasureSplitChoice) then
+            let (ErasureSplitChoiceOf chooser _ implementation _) := choice in
+            if let Just body := (check_environment_const chooser environment : Maybe CoreTerm) then
+              if erasure_split_chooser body then
+                if erasure_split_certificate fuel environment choice body type_parameter count items then
+                  Just CoreTerm (CLam type_parameter (CLam count (CLam items
+                    (erasure_split_apply (CConst implementation) 0))))
+                else miss
+              else miss
+            else miss
+          else miss
+        else miss
+      else miss
+    else miss;
+
 private def erasure_prepare_telescope
     (prepare : ErasureScope -> List BEntry -> CoreTerm -> CheckResult CoreTerm)
     (annotation : ErasureScope -> CoreTerm -> CheckResult CoreTerm)
@@ -446,7 +559,7 @@ def erasure_prepare_closed_indexed (fuel : Nat) (environment : CheckEnvironment)
       erasure_prepare_indexed environment types named_erasure fuel in
     let scope : ErasureScope :=
       MkErasureScope (refine_scope_from_context (Nil CoreTerm)) (Nil (Maybe CoreTerm)) in
-    fun (term : CoreTerm) =>
+    let prepare_closed (term : CoreTerm) : CheckResult CoreTerm :=
       if named_erasure then
         check_bind (Maybe ExecutionErasureTelescope) CoreTerm
           (execution_erasure_telescope (fun (name : Nat) => memNat name markers) fuel term)
@@ -456,4 +569,16 @@ def erasure_prepare_closed_indexed (fuel : Nat) (environment : CheckEnvironment)
                 erasure_prepare_telescope prepare (erasure_annotation_indexed fuel environment)
                   parameters body scope (Nil BEntry)
             end)
-      else prepare scope (Nil BEntry) term;
+      else prepare scope (Nil BEntry) term in
+    fun (term : CoreTerm) =>
+      match erasure_certified_split fuel environment term with
+      | Nothing => prepare_closed term
+      | Just executable =>
+          -- An execution choice must preserve errors from the original erasure.
+          let original : CheckResult CoreTerm := prepare_closed term in
+          if let CheckOk _ := (original : CheckResult CoreTerm) then
+            if let CheckOk prepared := (prepare_closed executable : CheckResult CoreTerm) then
+              CheckOk CoreTerm prepared
+            else original
+          else original
+      end;

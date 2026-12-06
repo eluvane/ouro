@@ -16,7 +16,7 @@ import conversion_trace_build as trace
 from conversion_lower_binding import lower_ctor_treatment
 from conversion_stock_check import read_hashed_object
 from conversion_trace_compare import MAX_ARCHIVE_BYTES, read_bounded
-from native_tool_build import _named_getter_parts
+from native_tool_build import named_getter_parts
 from repo_support import decode_source_text, hash_json, sha256_bytes, sha256_file, write_json_atomic
 from scoped_host_export_consumers import current_native_scoped_original
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_getters
@@ -81,7 +81,7 @@ def visibility_treatment(text: str, units: list[str], entry: str, sources: dict)
     for name in HEADS:
         scoped = getters[name]
         trace.verify_phase_arity(text, starts, name, scoped.removeprefix("ouro_g"), 3)
-        getter_definition = _named_getter_parts(scoped, "unused")[0]
+        getter_definition = named_getter_parts(scoped, "unused")[0]
         trace.native.verify_installed_getter(text, name, scoped, getter_definition, include, scoped=True)
         getter_definitions[name] = getter_definition
     control_definition = getter_definitions["module_heads"]
