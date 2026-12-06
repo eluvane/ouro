@@ -7,7 +7,8 @@ import "workflow_surface.ouro",
 def workflow_selftest_good : String :=
     str_unlines
       [ "name: Fixture", "on:", "  push:", "permissions:", "  contents: read"
-      , "concurrency:", "  group: fixture", "jobs:", "  check:", "    runs-on: ubuntu-latest"
+      , "concurrency:", "  group: fixture", "  cancel-in-progress: false"
+      , "jobs:", "  check:", "    runs-on: ubuntu-latest"
       , "    steps:", "      - name: Check", "        uses: ./.github/actions/prepare-tools"
       , "      - name: Report", "        uses: actions/upload-artifact@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       , "        with:", "          path: report.json", "" ];
@@ -30,12 +31,36 @@ def workflow_selftest_flow_trigger : String :=
 
 
 def workflow_selftest_ci : String :=
-    str_concat (str_replace workflow_selftest_good "  push:" "  pull_request:\n  merge_group:")
+    let base : String := str_replace workflow_selftest_good "  push:" "  pull_request:\n  merge_group:\n  workflow_dispatch:" in
+    str_concat (str_replace base "cancel-in-progress: false" "cancel-in-progress: true")
       (str_unlines
-        [ "  dependency-review:", "    runs-on: ubuntu-latest", "    permissions:"
+        [ "  paths:", "    runs-on: ubuntu-latest", "    steps:", "      - run: echo plan"
+        , "  dependency-review:", "    runs-on: ubuntu-latest", "    permissions:"
         , "      contents: read", "      pull-requests: read", "    steps:"
         , "      - name: Review", "        uses: actions/dependency-review-action@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        , "        with:", "          fail-on-severity: moderate" ]);
+        , "        with:", "          fail-on-severity: moderate"
+        , "  host-compiler:", "    if: ${{ needs.paths.outputs.host_compiler == 'true' }}"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo compiler"
+        , "  fast-host:", "    needs: paths", "    if: ${{ needs.paths.outputs.fast_required == 'true' }}"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo text"
+        , "  docs:", "    if: ${{ needs.paths.outputs.core != 'true' && needs.paths.outputs.docs == 'true' }}"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo docs"
+        , "  windows-validation:", "    if: ${{ needs.paths.outputs.windows == 'true' }}"
+        , "    runs-on: windows-latest", "    steps:", "      - run: echo windows"
+        , "  portable-kernel-smoke:", "    if: ${{ needs.paths.outputs.portable == 'true' }}"
+        , "    runs-on: macos-latest", "    steps:", "      - run: echo portable"
+        , "  prepared-nightly:"
+        , "    if: ${{ github.event_name == 'workflow_dispatch' && needs.paths.outputs.prepared_nightly_required == 'true' }}"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: echo nightly"
+        , "  native-kernel-regressions:", "    name: Kernel", "    if: ${{ always() }}"
+        , "    needs: [paths, check, dependency-review, host-compiler, fast-host, docs, windows-validation, portable-kernel-smoke, prepared-nightly]"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - name: Require every selected validation job"
+        , "        if: ${{ always() }}", "        env:"
+        , "          PLAN_DIGEST: ${{ needs.paths.outputs.plan_digest }}", "          JOB_RESULTS: ${{ toJSON(needs) }}"
+        , "        run: python3 scripts/ci_results.py verify --plan _build/ci/plan/plan.json --reports _build/ci/results --digest \"$PLAN_DIGEST\" --tested-sha \"$GITHUB_SHA\" --needs-env JOB_RESULTS"
+        , "  report-portable-cancellation:", "    needs: portable-kernel-smoke"
+        , "    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.portable-kernel-smoke.result == 'cancelled' }}"
+        , "    runs-on: ubuntu-latest", "    steps:", "      - run: exit 1" ]);
 
 
 def workflow_selftest_full : String :=
@@ -44,7 +69,13 @@ def workflow_selftest_full : String :=
       , "    inputs:", "      source_sha:", "        type: string", "        required: true" ] in
     str_concat (str_replace workflow_selftest_good "  push:" events)
       (str_unlines
-        [ "  validation:", "    runs-on: ubuntu-latest", "    steps:", "      - run: echo validation"
+        [ "  scheduled-macos:", "    if: ${{ github.event_name == 'schedule' && !inputs.source_sha }}"
+        , "    runs-on: ${{ matrix.os }}", "    strategy:", "      matrix:", "        os: [macos-latest, macos-26-intel]"
+        , "    steps:", "      - name: Build verified compiler"
+        , "        run: python3 scripts/ouro_build.py build --verbosity normal"
+        , "      - name: Run portable kernel hardening"
+        , "        run: python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler"
+        , "  validation:", "    runs-on: ubuntu-latest", "    steps:", "      - run: echo validation"
         , "  full-validation:", "    needs: validation", "    runs-on: ubuntu-latest", "    steps:"
         , "      - run: echo full-validation" ]);
 
@@ -170,6 +201,7 @@ def workflow_selftest_release_edits : List WorkflowFixtureEdit :=
     , MkWorkflowFixtureEdit "inputs.snapshot && !inputs.package_only" "inputs.snapshot" write
     , MkWorkflowFixtureEdit "--draft \\" "--draft=false \\" write
     , MkWorkflowFixtureEdit "      attestations: write" "      attestations: read" "release attestation must"
+    , MkWorkflowFixtureEdit "cancel-in-progress: false" "cancel-in-progress: true" "required workflow field concurrency/cancel-in-progress"
     , MkWorkflowFixtureEdit "subject-checksums: archive-SHA256SUMS" "subject-path: archive-SHA256SUMS" write
     , MkWorkflowFixtureEdit "      - name: Checkout" "      - parallel:\n          - run: echo fixture\n      - name: Checkout" write
     ];
@@ -183,10 +215,18 @@ def workflow_selftest_routes (issues : List GateIssue) : List GateIssue :=
       , MkWorkflowFixtureEdit "dependency-review-action@" "checkout@" "CI must run dependency review"
       , MkWorkflowFixtureEdit "fail-on-severity: moderate" "fail-on-severity: high" "CI must run dependency review"
       , MkWorkflowFixtureEdit "pull-requests: read" "pull-requests: none" "required workflow field jobs/dependency-review"
+      , MkWorkflowFixtureEdit "github.event_name == 'workflow_dispatch' && " "" "required workflow field jobs/prepared-nightly/if"
+      , MkWorkflowFixtureEdit "    needs: paths" "    needs: [paths, host-compiler]" "required workflow field jobs/fast-host/needs"
+      , MkWorkflowFixtureEdit "needs.paths.outputs.windows == 'true'" "always()" "required workflow field jobs/windows-validation/if"
+      , MkWorkflowFixtureEdit ", portable-kernel-smoke, prepared-nightly]" ", prepared-nightly]" "Kernel must require every validation job"
+      , MkWorkflowFixtureEdit "JOB_RESULTS: ${{ toJSON(needs) }}" "JOB_RESULTS: ${{ toJSON(inputs) }}" "required workflow field jobs/native-kernel-regressions/steps/"
+      , MkWorkflowFixtureEdit "needs.portable-kernel-smoke.result == 'cancelled'" "false" "required workflow field jobs/report-portable-cancellation/if"
       ] after_artifact in
     let after_full : List GateIssue := workflow_selftest_edits "ouro-nightly-full.yml" workflow_selftest_full
       [ MkWorkflowFixtureEdit "  workflow_dispatch:" "  push:" "missing required workflow mapping: on/workflow_dispatch"
       , MkWorkflowFixtureEdit "required: true" "required: false" "required workflow field on/workflow_call/inputs/source_sha/required"
+      , MkWorkflowFixtureEdit "[macos-latest, macos-26-intel]" "[macos-latest]" "Scheduled macOS must use"
+      , MkWorkflowFixtureEdit "      - name: Run portable kernel hardening" "      - name: Run portable kernel hardening\n        if: false" "required workflow step jobs/scheduled-macos/steps/"
       ] after_pr in
     let after_composite : List GateIssue := workflow_selftest_edits ".github/actions/fixture/action.yml" workflow_selftest_composite
       [ MkWorkflowFixtureEdit "using: composite" "using: node20" "required workflow field runs/using"

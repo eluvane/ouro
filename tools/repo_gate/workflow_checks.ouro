@@ -419,20 +419,75 @@ def workflow_needs_match (entries : List WorkflowEntry) (path : String) (wanted 
     end;
 
 
+private def workflow_required_step (path : String) (entries : List WorkflowEntry)
+    (steps : String) (name : String) (fields : List (Pair String String))
+    (issues : List GateIssue) : List GateIssue :=
+    let matches : List String := filter String (fun (step : String) =>
+      workflow_field_equals entries (workflow_child_path step "name") name)
+      (workflow_step_paths entries steps) in
+    let issue : String := str_cat4 "required workflow step " steps "/" name in
+    if notb (eq_nat (length String matches) 1) then workflow_issue_add issue path issues else
+    let step : String := head String "" matches in
+    let keys : List String := filter_map (Pair String String) String
+      (fun (field : Pair String String) =>
+        let key : String := fst String String field in
+        if str_contains key "/" then Nothing String else Just String key) fields in
+    if notb (list_eq String str_eq (str_sort (workflow_step_keys entries step))
+      (str_sort (Cons String "name" keys))) then workflow_issue_add issue path issues else
+    workflow_required_fields path entries
+      (map (Pair String String) (Pair String String) (fun (field : Pair String String) =>
+        let (MkPair key value) := field in MkPair String String (workflow_child_path step key) value) fields) issues;
+
+
+private def workflow_ci_kernel_issues (path : String) (entries : List WorkflowEntry)
+    (issues : List GateIssue) : List GateIssue :=
+    let jobs : List String := filter_map WorkflowEntry String (fun (entry : WorkflowEntry) =>
+      if notb (workflow_entry_is_field entry) then Nothing String else
+      match str_strip_prefix (workflow_entry_path entry) "jobs/" with
+      | Nothing => Nothing String
+      | Just name => if orb (str_contains name "/")
+          (elem String str_eq name ["native-kernel-regressions", "report-portable-cancellation"])
+        then Nothing String else Just String name
+      end) entries in
+    let dependencies : List GateIssue := if workflow_needs_match entries "jobs/native-kernel-regressions/needs" jobs then issues
+      else workflow_issue_add "Kernel must require every validation job" path issues in
+    workflow_required_step path entries "jobs/native-kernel-regressions/steps" "Require every selected validation job"
+      [ MkPair String String "if" "${{ always() }}"
+      , MkPair String String "env" ""
+      , MkPair String String "env/PLAN_DIGEST" "${{ needs.paths.outputs.plan_digest }}"
+      , MkPair String String "env/JOB_RESULTS" "${{ toJSON(needs) }}"
+      , MkPair String String "run" "python3 scripts/ci_results.py verify --plan _build/ci/plan/plan.json --reports _build/ci/results --digest \"$PLAN_DIGEST\" --tested-sha \"$GITHUB_SHA\" --needs-env JOB_RESULTS"
+      ] dependencies;
+
+
 def workflow_ci_route_issues (path : String) (entries : List WorkflowEntry)
     (issues : List GateIssue) : List GateIssue :=
     let required : List GateIssue := workflow_required_fields path entries
       [ MkPair String String "on/pull_request" "", MkPair String String "on/merge_group" ""
+      , MkPair String String "on/workflow_dispatch" ""
+      , MkPair String String "concurrency/cancel-in-progress" "true"
       , MkPair String String "jobs/dependency-review/permissions/contents" "read"
       , MkPair String String "jobs/dependency-review/permissions/pull-requests" "read"
+      , MkPair String String "jobs/host-compiler/if" "${{ needs.paths.outputs.host_compiler == 'true' }}"
+      , MkPair String String "jobs/fast-host/needs" "paths"
+      , MkPair String String "jobs/fast-host/if" "${{ needs.paths.outputs.fast_required == 'true' }}"
+      , MkPair String String "jobs/docs/if" "${{ needs.paths.outputs.core != 'true' && needs.paths.outputs.docs == 'true' }}"
+      , MkPair String String "jobs/windows-validation/if" "${{ needs.paths.outputs.windows == 'true' }}"
+      , MkPair String String "jobs/portable-kernel-smoke/if" "${{ needs.paths.outputs.portable == 'true' }}"
+      , MkPair String String "jobs/prepared-nightly/if" "${{ github.event_name == 'workflow_dispatch' && needs.paths.outputs.prepared_nightly_required == 'true' }}"
+      , MkPair String String "jobs/native-kernel-regressions/name" "Kernel"
+      , MkPair String String "jobs/native-kernel-regressions/if" "${{ always() }}"
+      , MkPair String String "jobs/report-portable-cancellation/needs" "portable-kernel-smoke"
+      , MkPair String String "jobs/report-portable-cancellation/if" "${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.portable-kernel-smoke.result == 'cancelled' }}"
       ] issues in
+    let verified : List GateIssue := workflow_ci_kernel_issues path entries required in
     let actions : List WorkflowEntry := filter WorkflowEntry
       (workflow_step_field "jobs/dependency-review/steps" "uses") entries in
     let review : WorkflowEntry -> Bool := fun (entry : WorkflowEntry) =>
       andb (str_starts (workflow_scalar_unquote (workflow_entry_value entry)) "actions/dependency-review-action@")
         (workflow_field_equals entries (workflow_child_path (path_dirname (workflow_entry_path entry)) "with/fail-on-severity") "moderate") in
-    if any WorkflowEntry review actions then required else
-      workflow_issue_add "CI must run dependency review with the moderate severity threshold" path required;
+    if any WorkflowEntry review actions then verified else
+      workflow_issue_add "CI must run dependency review with the moderate severity threshold" path verified;
 
 
 def workflow_release_route_issues (path : String) (entries : List WorkflowEntry)
@@ -446,6 +501,7 @@ def workflow_release_route_issues (path : String) (entries : List WorkflowEntry)
       , MkPair String String "jobs/assemble-release-files/outputs/checksums_base64" "${{ steps.seal.outputs.checksums_base64 }}"
       , MkPair String String "jobs/assemble-release-files/outputs/checksums_sha256" "${{ steps.seal.outputs.checksums_sha256 }}"
       , MkPair String String "jobs/publish/env/SOURCE_SHA" sha
+      , MkPair String String "concurrency/cancel-in-progress" "false"
       ] issues in
     let dependencies : List (Pair String (List String)) :=
       [ MkPair String (List String) "jobs/full/needs" ["candidate"]
@@ -461,18 +517,33 @@ def workflow_release_route_issues (path : String) (entries : List WorkflowEntry)
       required dependencies;
 
 
+private def workflow_full_route_issues (path : String) (entries : List WorkflowEntry)
+    (issues : List GateIssue) : List GateIssue :=
+    let required : List GateIssue := workflow_required_fields path entries
+      [ MkPair String String "on/schedule" "", MkPair String String "on/workflow_dispatch" ""
+      , MkPair String String "on/workflow_call/inputs/source_sha/type" "string"
+      , MkPair String String "on/workflow_call/inputs/source_sha/required" "true"
+      , MkPair String String "concurrency/cancel-in-progress" "false"
+      , MkPair String String "jobs/validation" "", MkPair String String "jobs/full-validation" ""
+      , MkPair String String "jobs/scheduled-macos/if" "${{ github.event_name == 'schedule' && !inputs.source_sha }}"
+      , MkPair String String "jobs/scheduled-macos/runs-on" "${{ matrix.os }}"
+      ] issues in
+    let matrix : List GateIssue := if workflow_needs_match entries "jobs/scheduled-macos/strategy/matrix/os"
+      ["macos-latest", "macos-26-intel"] then required
+      else workflow_issue_add "Scheduled macOS must use the Apple Silicon and Intel runners" path required in
+    let steps : String := "jobs/scheduled-macos/steps" in
+    let compiler : List GateIssue := workflow_required_step path entries steps "Build verified compiler"
+      [MkPair String String "run" "python3 scripts/ouro_build.py build --verbosity normal"] matrix in
+    workflow_required_step path entries steps "Run portable kernel hardening"
+      [MkPair String String "run" "python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler"] compiler;
+
+
 def workflow_route_issues (path : String) (entries : List WorkflowEntry)
     (issues : List GateIssue) : List GateIssue :=
     let name : String := path_basename path in
     if str_eq name "ouro-pr.yml" then workflow_ci_route_issues path entries issues
     else if str_eq name "ouro-release.yml" then workflow_release_route_issues path entries issues
-    else if str_eq name "ouro-nightly-full.yml" then
-      workflow_required_fields path entries
-        [ MkPair String String "on/schedule" "", MkPair String String "on/workflow_dispatch" ""
-        , MkPair String String "on/workflow_call/inputs/source_sha/type" "string"
-        , MkPair String String "on/workflow_call/inputs/source_sha/required" "true"
-        , MkPair String String "jobs/validation" "", MkPair String String "jobs/full-validation" ""
-        ] issues
+    else if str_eq name "ouro-nightly-full.yml" then workflow_full_route_issues path entries issues
     else issues;
 
 

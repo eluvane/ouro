@@ -30,7 +30,7 @@ VERIFIED_COMPILER_ENV = "OURO_CI_VERIFIED_COMPILER_SHA256"
 STAGE_ENV = "OURO_CI_STAGE_SHA256"
 VERIFIED_STAGE_ENV = "OURO_CI_VERIFIED_STAGE_SHA256"
 SELECTION_FLAGS = {
-    "core", "docs", "kernel", "editor", "site", "host_compiler", "portable", "windows", "full", "dependency_manifests",
+    "core", "docs", "docs_text", "kernel", "editor", "site", "host_compiler", "portable", "windows", "full", "dependency_manifests",
     "compiler_matrix_required", "prepared_required", "python_lint", "shell_lint",
     *(name.removesuffix("_matrix") + "_required" for name in PR_MATRIX_OUTPUTS.values()),
     *(f"prepare_{family.replace('-', '_')}" for family in FAMILIES),
@@ -472,6 +472,12 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
     flags = plan["selection_flags"]
     if not isinstance(flags, dict):
         raise ValueError("plan has no selection flags")
+    if "ouro-smith-nightly" in gates and flags.get("full") is not True:
+        raise ValueError("Nightly Smith requires an explicit full plan")
+    if ("docs-text" in gates) != bool(flags.get("docs_text")) or (
+        flags.get("docs_text") and (flags.get("full") or flags.get("host_compiler"))
+    ):
+        raise ValueError("a verified text-only change requires the compiler-free documentation check")
     scoped = SCOPED_PR_GATES.intersection(gates)
     if scoped:
         if flags.get("full") is not False:
@@ -481,9 +487,10 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
         cores = plan["analyzer_cores"] if "analyze-precision-affected" in scoped else []
         if not ids(sources, "changed lint sources") and "lint-changed-fast" in scoped:
             raise ValueError("the scoped lint command requires changed sources")
-        if not ids(families, "affected analyzer families") and "analyze-precision-affected" in scoped:
-            raise ValueError("the scoped analyzer command requires affected families")
-        ids(cores, "affected analyzer core fixtures")
+        planned_families = ids(families, "affected analyzer families")
+        planned_cores = ids(cores, "affected analyzer core fixtures")
+        if "analyze-precision-affected" in scoped and not (planned_families or planned_cores):
+            raise ValueError("the scoped analyzer command requires affected families or core fixtures")
         commands = scoped_commands(scoped, sources, families, cores)
     else:
         commands = {}
