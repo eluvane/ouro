@@ -49,6 +49,10 @@ or 1 for invalid JSON. `fs scan` emits its report on stdout and exits 0 for
 a complete walk or 1 for a returned incomplete walk. `run echo` writes a
 JSON process report and exits with the status in that report.
 
+If a selected field contains a tab or line break, `csv tsv` reports the path
+and projected row number on stderr and exits 1 before writing TSV. The
+header counts as row 1.
+
 ## Writing a similar tool
 
 Use [`std/cli.ouro`](practical_stdlib.md#cli-arguments) for typed arguments,

@@ -347,46 +347,26 @@ def abi_resolver_diamond_order : Bool :=
        mk_src_unit 2 [DAxiom 9 (ESort 0), DImport 4] [],
        mk_src_unit 3 [DImport 4, DAxiom 10 (ESort 0)] [],
        mk_src_unit 4 [DAxiom 11 (ESort 0)] [],
-       mk_src_unit 4 [DImport 99, DAxiom 12 (ESort 0)] [],
        mk_src_unit 5 [DImport 4] []] in
-    let expected_names : List Nat := [11, 9, 10, 7, 8] in
-    let expected_owners : List (Maybe Nat) := [Just Nat 4, Just Nat 2,
-      Just Nat 3, Just Nat 1, Just Nat 1] in
-    let source_order (sources : List SourceDecl) (names : List Nat)
-        (owners : List (Maybe Nat)) : Bool :=
-        andb (abi_resolver_names (source_decl_values sources) names)
-          (abi_resolver_owners sources owners) in
     let mode : SourceRMode := SourceVisit (MkPair Nat (List Nat) 1 [])
       (SourceStOf [5] [SourceDeclOf (Nothing Nat) (DAxiom 12 (ESort 0))]) in
     andb (match resolve_imports units 1 with
       | RErr _ _ => False
-      | ROk ordered => abi_resolver_names ordered expected_names
+      | ROk ordered => abi_resolver_names ordered [11, 9, 10, 7, 8]
       end)
-      (andb
-        (match resolve_import_paths units 1 with
+      (andb (match resolve_import_paths units 1 with
         | RErr _ _ => False
         | ROk paths => source_bytes_equal paths [4, 2, 3, 5, 1]
         end)
-        (andb (match resolve_imports_with_sources units 1 with
-          | RErr _ _ => False
-          | ROk sources => source_order sources expected_names expected_owners
-          end)
-          (andb
-            (match run_with_sources resolve_imports_cap units
-                (SourceVisit (MkPair Nat (List Nat) 1 []) (SourceStOf [] [])) with
-            | RErr _ _ => False
-            | ROk state => match state with
-              | SourceStOf _ sources => source_order sources expected_names expected_owners
-              end
-            end)
-            (match run_with_sources resolve_imports_cap units mode with
-            | RErr _ _ => False
-            | ROk state => match state with
-              | SourceStOf paths sources => andb (source_bytes_equal paths [1, 3, 2, 4, 5])
-                  (source_order sources (Cons Nat 12 expected_names)
-                    (Cons (Maybe Nat) (Nothing Nat) expected_owners))
-              end
-            end))));
+        (match run_with_sources resolve_imports_cap units mode with
+        | RErr _ _ => False
+        | ROk state => match state with
+          | SourceStOf paths sources => andb (source_bytes_equal paths [1, 3, 2, 4, 5])
+              (andb (abi_resolver_names (source_decl_values sources) [12, 11, 9, 10, 7, 8])
+                (abi_resolver_owners sources [Nothing Nat, Just Nat 4, Just Nat 2,
+                  Just Nat 3, Just Nat 1, Just Nat 1]))
+          end
+        end));
 
 def abi_import_path_results_equal (left : ResolveResult (List Nat))
     (right : ResolveResult (List Nat)) : Bool :=
@@ -464,17 +444,12 @@ def abi_import_paths_cycles : Bool :=
          mk_src_unit 3 [DImport 2] []] 1 (RErr (List Nat) errCycle 2));
 
 def abi_import_paths_failure_order : Bool :=
-    let missing_first : List SrcUnit :=
+    andb (abi_import_paths_case
       [mk_src_unit 1 [DImport 3, DImport 2] [],
-       mk_src_unit 2 [DImport 1] []] in
-    let cycle_first : List SrcUnit :=
-      [mk_src_unit 1 [DImport 2, DImport 3] [],
-       mk_src_unit 2 [DImport 1] []] in
-    andb
-      (andb (abi_import_paths_case missing_first 1 (RErr (List Nat) errMissing 3))
-        (abi_resolver_failure resolve_imports_cap missing_first errMissing 3))
-      (andb (abi_import_paths_case cycle_first 1 (RErr (List Nat) errCycle 1))
-        (abi_resolver_failure resolve_imports_cap cycle_first errCycle 1));
+       mk_src_unit 2 [DImport 1] []] 1 (RErr (List Nat) errMissing 3))
+      (abi_import_paths_case
+        [mk_src_unit 1 [DImport 2, DImport 3] [],
+         mk_src_unit 2 [DImport 1] []] 1 (RErr (List Nat) errCycle 1));
 
 def abi_import_paths_fuel_boundaries : Bool :=
     let units : List SrcUnit :=
@@ -1056,10 +1031,6 @@ def abi_laws : List AbiLaw :=
     , MkAbiLaw "checked named erasure rejects a transitive witness axiom" erasure_telescope_rejects_axiom
     , MkAbiLaw "checked named erasure cannot serve as an unchecked C entry" erasure_telescope_rejects_c_entry
     , MkAbiLaw "checked named erasure cannot serve as an unchecked C eval root" erasure_telescope_rejects_c_eval
-    , MkAbiLaw "checked execution selects a certified alternative only for emission" erasure_choice_selects_checked_route
-    , MkAbiLaw "checked C emission preserves the first body failure after classification" erasure_plan_defers_body_failure
-    , MkAbiLaw "checked execution retains calls without an admissible alternative" erasure_choice_preserves_unlicensed_calls
-    , MkAbiLaw "checked execution retains the checked call when optional proof fuel runs out" erasure_choice_preserves_fuel_failure
     , MkAbiLaw "path-only DFS matches full closure order across diamond and duplicate edges"
         abi_import_paths_diamond
     , MkAbiLaw "path-only DFS keeps first duplicate unit lookup"

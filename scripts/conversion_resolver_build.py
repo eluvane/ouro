@@ -16,7 +16,7 @@ import conversion_trace_build as trace
 from conversion_lower_binding import lower_ctor_treatment
 from conversion_stock_check import read_hashed_object
 from conversion_trace_compare import MAX_ARCHIVE_BYTES, read_bounded
-from native_tool_build import named_getter_parts
+from native_tool_build import _named_getter_parts
 from repo_support import decode_source_text, hash_json, sha256_bytes, sha256_file, write_json_atomic
 from scoped_host_export_consumers import current_native_scoped_original
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_getters
@@ -76,37 +76,37 @@ def visibility_treatment(text: str, units: list[str], entry: str, sources: dict)
     include = '#include "ouro_rt.h"\n'
     getter = getters["module_heads"]
     candidate = getters["visibility_heads"]
-    bodies = {}
+    getter_definitions = {}
     starts = trace.native.packer.StaticSymbolIndex(text).starts
     for name in HEADS:
         scoped = getters[name]
         trace.verify_phase_arity(text, starts, name, scoped.removeprefix("ouro_g"), 3)
-        body = named_getter_parts(scoped, "unused")[0]
-        trace.native.verify_installed_getter(text, name, scoped, body, include, scoped=True)
-        bodies[name] = body
-    raw = bodies["module_heads"]
-    old_callback = f"ouro_f{getter.removeprefix('ouro_g')}_"
-    closure = f"ouro_clos({old_callback},env)"
-    query.require(raw.count(closure) == 1, "unexpected canonical visibility closure")
-    reference = re.compile(rf"\b{old_callback}\b")
-    definition = f"static ouro_v *{old_callback}(ouro_env *env0,ouro_v *arg)"
-    applications = []
+        getter_definition = _named_getter_parts(scoped, "unused")[0]
+        trace.native.verify_installed_getter(text, name, scoped, getter_definition, include, scoped=True)
+        getter_definitions[name] = getter_definition
+    control_definition = getter_definitions["module_heads"]
+    control_callback = f"ouro_f{getter.removeprefix('ouro_g')}_"
+    closure = f"ouro_clos({control_callback},env)"
+    query.require(control_definition.count(closure) == 1, "unexpected canonical visibility closure")
+    reference = re.compile(rf"\b{control_callback}\b")
+    callback_definition = f"static ouro_v *{control_callback}(ouro_env *env0,ouro_v *arg)"
+    internal_callers = []
     for line in text.splitlines():
-        if reference.search(line) and line != raw:
-            query.require(line.startswith(definition) and len(reference.findall(line)) == 1,
+        if reference.search(line) and line != control_definition:
+            query.require(line.startswith(callback_definition) and len(reference.findall(line)) == 1,
                           "visibility code bypasses its canonical getter")
         if getter + "()" in line and line.startswith("static ouro_v *ouro_"):
             caller = re.match(r"static ouro_v \*(ouro_[ft][0-9_]+)\(", line)
             if caller:
-                applications.append(caller[1])
-    query.require(bool(applications), "no internal application of the visibility getter")
-    replacement = raw.replace(closure, f"{candidate}()", 1)
-    updated = text.replace(raw, replacement, 1)
-    trace.native.verify_installed_getter(updated, "module_heads", getter, replacement, include, scoped=True)
-    query.require(updated.replace(replacement, raw, 1) == text, "unexpected visibility emission change")
+                internal_callers.append(caller[1])
+    query.require(bool(internal_callers), "no internal application of the visibility getter")
+    treatment_definition = control_definition.replace(closure, f"{candidate}()", 1)
+    updated = text.replace(control_definition, treatment_definition, 1)
+    trace.native.verify_installed_getter(updated, "module_heads", getter, treatment_definition, include, scoped=True)
+    query.require(updated.replace(treatment_definition, control_definition, 1) == text, "unexpected visibility emission change")
     return updated, {"name": "module_heads", "owner": HEADS["module_heads"], "getter": getter,
                      "candidate": "visibility_heads", "candidate_owner": HEADS["visibility_heads"],
-                     "candidate_getter": candidate, "arity": 3, "internal_callers": applications}
+                     "candidate_getter": candidate, "arity": 3, "internal_callers": internal_callers}
 
 
 def emission_text(data: bytes) -> tuple[str, str]:

@@ -24,10 +24,10 @@ def _resource_limits(memory_mib: int, timeout_seconds: float, max_file_bytes: in
             hard = min(hard, previous_hard)
         resource.setrlimit(which, (min(soft, hard), hard))
 
-    memory = memory_mib * 1024 * 1024
-    lower_limit(resource.RLIMIT_AS, memory, memory)
-    cpu = max(1, math.ceil(timeout_seconds))
-    lower_limit(resource.RLIMIT_CPU, cpu, cpu + 1)
+    memory_bytes = memory_mib * 1024 * 1024
+    lower_limit(resource.RLIMIT_AS, memory_bytes, memory_bytes)
+    cpu_seconds = max(1, math.ceil(timeout_seconds))
+    lower_limit(resource.RLIMIT_CPU, cpu_seconds, cpu_seconds + 1)
     lower_limit(resource.RLIMIT_FSIZE, max_file_bytes, max_file_bytes)
 
 
@@ -45,11 +45,11 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
                 max_output_bytes: int = 2 * 1024 * 1024,
                 memory_mib: int = 512, *, env: dict[str, str] | None = None,
                 capture_bytes: bool = False, max_file_bytes: int | None = None) -> dict:
-    """Capture at most the shared output budget and terminate on any bound.
+    """Capture stdout and stderr under one byte budget.
 
-    POSIX limits address space/CPU, each output file, and the process group.
-    Windows reuses the repository Job Object launcher for memory and process
-    trees; per-file limits remain POSIX-only. No shell is involved.
+    Output overflow and the wall timeout stop capture. POSIX applies address
+    space, CPU time and per-file size limits and cleans up the process group.
+    On Windows, a Job Object limits memory and terminates its members at cleanup.
     """
     if (isinstance(argv, (str, bytes)) or not argv
             or any(not isinstance(argument, (str, os.PathLike)) or not str(argument) for argument in argv)):
@@ -69,9 +69,9 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
               "memory_enforced": os.name in {"posix", "nt"},
               "descendants_enforced": os.name in {"posix", "nt"},
               "file_size_enforced": os.name == "posix"}
-    file_limit = max(1024 * 1024, max_output_bytes) if max_file_bytes is None else max_file_bytes
+    file_limit_bytes = max(1024 * 1024, max_output_bytes) if max_file_bytes is None else max_file_bytes
     options = {"start_new_session": True,
-               "preexec_fn": lambda: _resource_limits(memory_mib, timeout_seconds, file_limit)} if os.name == "posix" else {}
+               "preexec_fn": lambda: _resource_limits(memory_mib, timeout_seconds, file_limit_bytes)} if os.name == "posix" else {}
     child_env = {**clean_env(), **(env or {}), "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1"}
     command = list(map(str, argv))
     job = None
@@ -104,17 +104,17 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
     lock = threading.Lock()
     overflow = threading.Event()
     failed_read = threading.Event()
-    total = 0
+    captured_bytes = 0
 
     def drain(stream, name: str) -> None:
-        nonlocal total
+        nonlocal captured_bytes
         try:
             while chunk := stream.read1(4096):
                 with lock:
-                    remaining = max(0, max_output_bytes - total)
-                    output[name].extend(chunk[:remaining])
-                    total += min(len(chunk), remaining)
-                    if len(chunk) > remaining:
+                    remaining_bytes = max(0, max_output_bytes - captured_bytes)
+                    output[name].extend(chunk[:remaining_bytes])
+                    captured_bytes += min(len(chunk), remaining_bytes)
+                    if len(chunk) > remaining_bytes:
                         overflow.set()
                         return
         except (OSError, ValueError):
@@ -166,14 +166,14 @@ def run_bounded(argv: Sequence[str], cwd: Path, timeout_seconds: float = 20,
         status = "failed"
     result.update(status=status, returncode=process.returncode,
                   output_truncated=overflow.is_set())
-    for name, data in output.items():
+    for name, stream_bytes in output.items():
         if capture_bytes:
-            result[name] = bytes(data)
+            result[name] = bytes(stream_bytes)
             continue
         try:
-            text = bytes(data).decode("utf-8")
+            text = bytes(stream_bytes).decode("utf-8")
         except UnicodeDecodeError:
-            text = bytes(data).decode("utf-8", errors="replace")
+            text = bytes(stream_bytes).decode("utf-8", errors="replace")
             result["status"] = "invalid-encoding"
         result[name] = text.replace("\r\n", "\n")
     return result

@@ -6,7 +6,7 @@ Browse declaration signatures and source comments by module. `ouro doc` generate
 - [std/assoc.ouro](std_assoc.md) — 22 declarations
 - [std/async.ouro](std_async.md) — 2 declarations
 - [std/byte_cursor.ouro](std_byte_cursor.md) — 13 declarations
-- [std/byte_validation.ouro](std_byte_validation.md) — 3 declarations
+- [std/byte_validation.ouro](std_byte_validation.md) — 2 declarations
 - [std/byte_view.ouro](std_byte_view.md) — 9 declarations
 - [std/bytes.ouro](std_bytes.md) — 48 declarations
 - [std/char.ouro](std_char.md) — 72 declarations
@@ -32,6 +32,8 @@ Browse declaration signatures and source comments by module. `ouro doc` generate
 - [std/gate/share.ouro](std_gate_share.md) — 25 declarations
 - [std/hex.ouro](std_hex.md) — 3 declarations
 - [std/http.ouro](std_http.md) — 27 declarations
+- [std/http_request.ouro](std_http_request.md) — 4 declarations
+- [std/http_server.ouro](std_http_server.md) — 2 declarations
 - [std/import_alias_demo.ouro](std_import_alias_demo.md) — 2 declarations
 - [std/io.ouro](std_io.md) — 26 declarations
 - [std/io_hype_inline.ouro](std_io_hype_inline.md) — 2 declarations

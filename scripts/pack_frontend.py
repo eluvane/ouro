@@ -312,25 +312,6 @@ def append (A : Type) : List A -> List A -> List A :=
 )
 
 
-PE_UNWIND_OWNER = "compiler/native/pe_unwind.ouro"
-LIST_DROP_SOURCE_SHAPES = (
-    *PRELUDE_LIST_LENGTH_SOURCE_SHAPES[:4],
-    (NAT_COMPARE_OWNER, "def", "drop", """
-def drop (A : Type) : Nat -> List A -> List A :=
-    fix drop (n : Nat) : List A -> List A :=
-      match n with
-      | Z => fun (xs : List A) => xs
-      | S n' =>
-        fun (xs : List A) =>
-          match xs with
-          | Nil => Nil A
-          | Cons _ xs' => drop n' xs'
-          end
-      end;
-"""),
-)
-
-
 SOURCE_NAME_COMPARE_OWNER = "compiler/source_name_index.ouro"
 SOURCE_NAME_COMPARE_SOURCE_SHAPES = (
     *PRELUDE_LIST_LENGTH_SOURCE_SHAPES[:4],
@@ -587,7 +568,7 @@ class StaticSymbolIndex:
         return ScopedExportIndex() if self._export_index is None else self._export_index
 
 
-def static_symbol_matches(text: str, pattern: str, starts: dict[str, list[int]],
+def _static_symbol_matches(text: str, pattern: str, starts: dict[str, list[int]],
                            symbol: str | None = None) -> list[re.Match[str]]:
     if symbol is None:
         return list(re.finditer(pattern, text))
@@ -627,7 +608,7 @@ def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, 
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate elem scope " + label)
         return matches[0]
@@ -698,7 +679,7 @@ def hook_source_name_compare_scope(text, units, canonical_units, entry, sources,
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate source name compare scope " + label)
         return matches[0]
@@ -770,7 +751,7 @@ def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installe
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate PE fixup step " + label)
         return matches[0]
@@ -850,38 +831,11 @@ def prelude_arithmetic_source_contract(sources, *, token_cache=None):
             raise RuntimeError("Nat equality source imports changed")
 
 
-def _curry_helper_body(function, result):
-    return (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-            f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {result};}}")
-
-
-def _list_drop_helper_bodies(gid):
-    nil = f"ouro_t1_0_0_2_0_{gid}_"
-    cons = f"ouro_f2_0_0_2_0_{gid}_"
-    zero = f"ouro_f1_0_{gid}_"
-    successor = f"ouro_f2_0_{gid}_"
-    results = {
-        zero: "ouro_get(env,0)",
-        f"ouro_f0_2_0_0_2_0_{gid}_": "ouro_app(ouro_app(ouro_get(env,5),ouro_get(env,3)),ouro_get(env,0))",
-        cons: f"ouro_clos(ouro_f0_2_0_0_2_0_{gid}_,env)",
-        f"ouro_f0_2_0_{gid}_": ("ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
-                              f"ouro_thunk({nil},env),ouro_clos({cons},env)}})"),
-        successor: f"ouro_clos(ouro_f0_2_0_{gid}_,env)",
-        f"ouro_f{gid}_": ("ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
-                         f"ouro_clos({zero},env),ouro_clos({successor},env)}})"),
-    }
-    return {**{function: _curry_helper_body(function, result) for function, result in results.items()},
-            nil: (f"static ouro_v *{nil}(ouro_env *env,ouro_v *arg){{"
-                  "(void)arg;(void)env;return ouro_ctor(0,0,0);}")}
-
-
 def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                            module="", *, installed=False, static_index: StaticSymbolIndex | None = None):
-    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|length|append|drop)"\s*\)'
+    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|length|append)"\s*\)'
     value_routes = (*PRELUDE_ARITHMETIC_ROUTES, PRELUDE_LIST_LENGTH_ROUTE[:2],
                     PRELUDE_LIST_APPEND_ROUTE[:2])
-    if not module and PE_UNWIND_OWNER in units:
-        value_routes += (("drop", NAT_COMPARE_OWNER),)
     selected = tuple((name, owner) for name, owner in value_routes if owner in units)
     names = tuple(name for name, _owner in selected)
     if not selected:
@@ -893,11 +847,6 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
     routes = tuple((name, name, (owner,)) for name, owner in selected)
     getters = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
                                          export_index=static_index.exports)
-    if "drop" in names:
-        labels = static_index.exports.tables_for(text, module).labels
-        if f"_ouro_m_{units.index(NAT_COMPARE_OWNER)}_drop" not in labels:
-            raise RuntimeError("missing scoped canonical list drop export")
-        require_source_shapes(sources, LIST_DROP_SOURCE_SHAPES, "list drop", token_cache=static_index.shape_tokens)
     getter_symbols = set(getters.values())
     if set(getters) != set(names) or len(getter_symbols) != len(names):
         raise RuntimeError("missing or aliased canonical Nat/List fast value dependency")
@@ -916,7 +865,7 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate canonical Nat/List fast value " + label)
         return matches[0]
@@ -938,8 +887,6 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
         removed_families.append(family)
         helpers = helpers_by_getter[gid]
         already_fast = text.count(fast) == 1
-        if name == "drop" and already_fast and not installed:
-            raise RuntimeError("unexpected canonical list drop fast getter in raw emission")
         if already_fast and not helpers:
             continue
         if installed:
@@ -948,12 +895,11 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                   f"if({cache}==0){{ouro_static_begin();{cache}=")
         tail = f";ouro_static_end();}}return {cache};}}"
         if not already_fast:
-            initializer = (re.escape(f"ouro_fix(ouro_f{gid}_,env)") if name in ("append", "drop") else
+            initializer = (re.escape(f"ouro_fix(ouro_f{gid}_,env)") if name == "append" else
                            rf"ouro_(?:clos|fix)\(ouro_f{re.escape(gid)}_,env\)")
             raw = unique(re.escape(header) + initializer
                          + re.escape(tail), name + " getter", symbol=getter)
             replacements.append((raw.start(), raw.end(), fast))
-        exact_bodies = {}
         if name == "append":
             # append matches xs before capturing ys in either constructor arm.
             expected = {
@@ -967,9 +913,12 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                     "ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
                     f"ouro_clos(ouro_f1_0_{gid}_,env),ouro_clos(ouro_f2_0_{gid}_,env)}})"),
             }
-            exact_bodies = {function: _curry_helper_body(function, result) for function, result in expected.items()}
-        elif name == "drop":
-            exact_bodies = _list_drop_helper_bodies(gid)
+            if len(helpers) != len(expected) or set(helpers) != set(expected):
+                raise RuntimeError("missing or duplicate canonical Nat/List fast value append helper family")
+            for function, result in expected.items():
+                body = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
+                        f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {result};}}")
+                unique(r"(?m)^" + re.escape(body) + r"\r?\n", "append helper body", symbol=function)
         else:
             arity = PRELUDE_LIST_LENGTH_ROUTE[2] if name == PRELUDE_LIST_LENGTH_ROUTE[0] else 2
             for step in range(arity):
@@ -987,12 +936,9 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                                rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{re.escape(suffix)}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
                                text) is not None:
                     raise RuntimeError("extra canonical Nat/List fast value curry parameter")
-        if exact_bodies and (len(helpers) != len(exact_bodies) or set(helpers) != set(exact_bodies)):
-            raise RuntimeError("missing or duplicate canonical Nat/List fast value " + name + " helper family")
         for helper in helpers:
-            pattern = (r"(?m)^" + re.escape(exact_bodies[helper]) + r"\r?\n" if exact_bodies else
-                       rf"(?m)^static ouro_v \*{re.escape(helper)}\([^;\n]*\)\{{[^\n]*\}}\r?\n")
-            body = unique(pattern, name + " helper body", symbol=helper)
+            body = unique(rf"(?m)^static ouro_v \*{re.escape(helper)}\([^;\n]*\)\{{[^\n]*\}}\r?\n",
+                          name + " helper body", symbol=helper)
             try:
                 tokens, _comments = lex(body.group(), "c")
                 values = [token.value for token in tokens]
@@ -1036,7 +982,7 @@ def hook_module_lookup(text, units, canonical_units, entry, sources, module="", 
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate module lookup " + label)
         return matches[0]
@@ -1127,7 +1073,7 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
     static_starts = static_index.starts
 
     def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
+        matches = _static_symbol_matches(text, pattern, static_starts, symbol)
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate lower local lookup " + label)
         return matches[0]
@@ -1261,7 +1207,7 @@ def hook_module_pure_scopes(
 
     def unique(pattern: str, label: str, *, symbol: str | None = None,
                prefix: str | None = None) -> re.Match[str]:
-        matches = (static_symbol_matches(text, pattern, static_starts, symbol) if prefix is None
+        matches = (_static_symbol_matches(text, pattern, static_starts, symbol) if prefix is None
                    else _literal_prefix_matches(pattern, text, prefix))
         if len(matches) != 1:
             raise RuntimeError(f"missing, malformed or duplicate module pure scope {label}")
@@ -1380,7 +1326,7 @@ def hook_lower_ctor_lookup(text: str, units, canonical_units, entry, sources, mo
 
     def unique(pattern: str, label: str, *, symbol: str | None = None):
         matches = (list(re.finditer(pattern, text)) if symbol is None
-                   else static_symbol_matches(text, pattern, static_index.starts, symbol))
+                   else _static_symbol_matches(text, pattern, static_index.starts, symbol))
         if len(matches) != 1:
             raise RuntimeError("missing, malformed or duplicate lower ctor lookup " + label)
         return matches[0]
@@ -1870,23 +1816,15 @@ def _ctor_field_spans(
     return fields, end + 1
 
 
-_CTOR_FIELD_PREFIX_LIMIT = len("ouro_app(ouro_err(5)") + 1
-_CTOR_FIELD_WHITESPACE = re.compile(r"\s")
-
-
 def _compact_field_prefix(src: str, start: int, end: int) -> str:
     # Erasure predicates need a short prefix; one extra non-space character
     # distinguishes a complete dummy constructor from a longer expression.
-    if 0 <= start <= end <= len(src):
-        raw_prefix = src[start:min(end, start + _CTOR_FIELD_PREFIX_LIMIT)]
-        if not _CTOR_FIELD_WHITESPACE.search(raw_prefix):
-            return raw_prefix
     prefix: list[str] = []
     for index in range(start, end):
         char = src[index]
         if not char.isspace():
             prefix.append(char)
-            if len(prefix) == _CTOR_FIELD_PREFIX_LIMIT:
+            if len(prefix) == len("ouro_app(ouro_err(5)") + 1:
                 break
     return "".join(prefix)
 
@@ -2168,17 +2106,6 @@ def _ctor_span_checks() -> list[tuple[str, bool]]:
     ]
     checks = [(name, strip_ctor_type_fields(src, flag) == (expected, count))
               for name, src, flag, expected, count in cases]
-    type_app = "ouro_app(ouro_err(5)"
-    prefix_source = "x" + type_app + "\udcff" + "tail"
-    spaced_prefix_source = "x" + "\u2003".join(type_app) + "\udcff" + "tail"
-    checks.extend((
-        ("constructor prefix stops at the field boundary",
-         _compact_field_prefix(prefix_source, 1, 1 + len(type_app)) == type_app),
-        ("constructor prefix retains one extra character",
-         _compact_field_prefix(prefix_source, 1, len(prefix_source)) == type_app + "\udcff"),
-        ("constructor prefix compacts Unicode whitespace to the same limit",
-         _compact_field_prefix(spaced_prefix_source, 1, len(spaced_prefix_source)) == type_app + "\udcff"),
-    ))
     clean = "ouro_nat(7)"
     levels = 96
     for _ in range(levels):

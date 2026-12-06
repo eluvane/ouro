@@ -667,15 +667,16 @@ def posix_wrapper_text() -> str:
 def windows_wrapper_text() -> str:
     return (
         "@echo off\r\n"
-        "setlocal\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
         'set "OURO_ROOT=%~dp0.."\r\n'
         'set "OURO1_COMPILER=%~dp0ouro1.exe"\r\n'
-        'if exist "%OURO_ROOT%\\scripts\\ouro1.sh" (\r\n'
-        "  where bash >nul 2>&1 && (\r\n"
-        '    bash "%OURO_ROOT%\\scripts\\ouro1.sh" %*\r\n'
-        "    exit /b %ERRORLEVEL%\r\n"
-        "  )\r\n"
-        ")\r\n"
+        'if not exist "%OURO_ROOT%\\scripts\\ouro1.sh" goto :compiler\r\n'
+        "where bash >nul 2>&1 || goto :compiler\r\n"
+        # An inherited ERRORLEVEL value would hide cmd.exe's exit status.
+        'set "ERRORLEVEL="\r\n'
+        'bash "%OURO_ROOT%\\scripts\\ouro1.sh" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n"
+        ":compiler\r\n"
         '"%OURO1_COMPILER%" %*\r\n'
     )
 

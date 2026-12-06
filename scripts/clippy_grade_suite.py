@@ -293,7 +293,7 @@ def source_policy_cases(out: Path) -> list[str]:
     return failures
 
 
-def structural_fact_cases(out: Path, timings: PhaseTimings) -> tuple[list[str], Path]:
+def structural_fact_cases(out: Path) -> list[str]:
     """Launch the native fixture oracle; Python does not build semantic facts."""
     from clippy_grade_firewall import _native_env
     from ourosmith.host import prepare_entry
@@ -311,9 +311,9 @@ def structural_fact_cases(out: Path, timings: PhaseTimings) -> tuple[list[str], 
     (work / "inventory.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
     failures: list[str] = []
-    laws = prepare_semantic_laws(timings)
-    result = run_limited([str(laws), "--suite", "structural-facts", str(work)],
-                         cwd=ROOT, env=_native_env(), timeout_s=1800, memory_mb=3072)
+    executable = prepare_entry("tests/clippy_structural_facts.ouro", "ouro-clippy-structural-facts")
+    result = run_limited([str(executable), str(work)], cwd=ROOT, env=_native_env(),
+                         timeout_s=1800, memory_mb=3072)
     (out / "structural-facts.stdout").write_text(result.stdout, encoding="utf-8")
     (out / "structural-facts.stderr").write_text(result.stderr, encoding="utf-8")
     if result.returncode != 0 or result.stderr or "CLIPPY_STRUCTURAL_FACTS: OK cases=" not in result.stdout:
@@ -326,7 +326,7 @@ def structural_fact_cases(out: Path, timings: PhaseTimings) -> tuple[list[str], 
     (out / "grade-invariants.stderr").write_text(grade_result.stderr, encoding="utf-8")
     if grade_result.returncode != 0 or grade_result.stderr or "CLIPPY_GRADE_INVARIANTS: OK" not in grade_result.stdout:
         failures.append("native clippy grade-cone invariants did not pass")
-    return failures, laws
+    return failures
 
 
 def frontend_policy_cases(out: Path) -> list[str]:
@@ -608,13 +608,7 @@ def semantic_alias_cases(out: Path, worker: Optional[Path] = None) -> list[str]:
         ])
 
 
-def prepare_semantic_laws(timings: PhaseTimings) -> Path:
-    from ourosmith.host import prepare_entry
-
-    return timings.run("prepare-laws", prepare_entry, "tests/clippy_semantic/laws.ouro", "ouro-clippy-laws")
-
-
-def semantic_law_cases(out: Path, timings: PhaseTimings, laws: Optional[Path] = None) -> list[str]:
+def semantic_law_cases(out: Path, timings: PhaseTimings) -> list[str]:
     """Native proof/contract/resource laws; host code only launches and reports."""
     from clippy_grade_firewall import _native_env
     from ourosmith.host import prepare_entry
@@ -639,8 +633,7 @@ def semantic_law_cases(out: Path, timings: PhaseTimings, laws: Optional[Path] = 
 
     failures: list[str] = []
     rows: list[dict[str, Any]] = []
-    if laws is None:
-        laws = prepare_semantic_laws(timings)
+    laws = timings.run("prepare-laws", prepare_entry, "tests/clippy_semantic/laws.ouro", "ouro-clippy-laws")
     for name in ("proofs", "contracts", "resources", "lifetime", "precision", "process_status"):
         entry = "tests/clippy_semantic/" + name + ".ouro"
         executable = laws
@@ -722,8 +715,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"CLIPPY_GRADE_SUITE: FAIL {exc}", file=sys.stderr)
         return 1
     bad_root, good_root, expected_bad = timings.run("materialize-fixtures", materialize_fixtures, manifest, out / "fixtures")
-    failures, laws = timings.run("structural-facts", structural_fact_cases, out, timings)
-    failures.extend(timings.run("semantic-laws", semantic_law_cases, out, timings, laws))
+    failures = timings.run("structural-facts", structural_fact_cases, out)
+    failures.extend(timings.run("semantic-laws", semantic_law_cases, out, timings))
     worker = None
     fail_closed_failures = None
     if args.prepared_firewall_dir is not None or os.environ.get("OURO_CI_GATE_NAME") in {"lint", "lint-clippy"}:

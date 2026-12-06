@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Exercise owner binding against saved trace and native log fixtures."""
 
 from contextlib import redirect_stderr

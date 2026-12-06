@@ -74,51 +74,6 @@ def live_summary_lookup_parity (facts : List MirBlockFact) (blocks : List MirBlo
 -- A direct literal evaluates a successor chain in the C host.
 private def live_summary_wide_id : Nat := S (pow_nat 2 64);
 
-private def live_summary_expected (fuel : Nat) (roots : List Nat) (blocks : List MirBlock)
-    (expected : Either MirError (List MirBlockFact)) : Bool :=
-    andb (live_exact_result (mir_live_facts fuel roots blocks) expected)
-      (live_exact_result (live_reference_facts fuel roots blocks) expected);
-
--- In round 3, block 0 gains roots while block 1 changes only their order.
--- The confirming round must read the new order from block 1.
-private def live_summary_order_change : Test :=
-    let roots : List Nat := [1,2] in
-    let blocks : List MirBlock := [
-      MirBlockDef 0 [] (MirJump 1), MirBlockDef 1 [] (MirBranch (MirUse 0) 2 3),
-      MirBlockDef 2 [MirStore(MirUse 1, codegen_disp 0, MirUse 2)] MirTrap,
-      MirBlockDef 3 [] (MirJump 4), MirBlockDef 4 [] (MirReturn (Just(MirValue, MirUse 1)))
-    ] in
-    assert_true "A change in root order reaches predecessors in the confirming round"
-      (andb (live_summary_expected 3 roots blocks (Left MirError (List MirBlockFact) MirResourceExhausted))
-        (live_summary_expected 4 roots blocks (Right MirError (List MirBlockFact)
-          [MirFact 0 [2,1], MirFact 1 [2,1], MirFact 2 [1,2], MirFact 3 [1], MirFact 4 [1]])));
-
-private def live_summary_wide_merge : Test :=
-    let wide : Nat := live_summary_wide_id in
-    let duplicate : Nat := add wide Z in
-    let next : Nat := S wide in
-    let roots : List Nat := [wide,1,next,duplicate,1] in
-    let zero : MirValue := mir_fixture_nat MirManagedPtr 0 in
-    let blocks : List MirBlock := [
-      MirBlockDef 8 [MirMove(wide, zero), MirMove(duplicate, zero)] (MirBranch (MirUse next) 3 11),
-      MirBlockDef 3 [MirMove(next, MirUse duplicate)] (MirJump 8),
-      MirBlockDef 11 [MirStore(MirUse 1, codegen_disp 0, MirUse next)] (MirReturn (Just(MirValue, MirUse wide)))
-    ] in
-    assert_true "A merge and backedge preserve ordered wide roots across duplicate kills"
-      (andb (live_summary_expected 3 roots blocks (Left MirError (List MirBlockFact) MirResourceExhausted))
-        (live_summary_expected 4 roots blocks
-          (Right MirError (List MirBlockFact) [MirFact 8 [1,next], MirFact 3 [wide,1], MirFact 11 [1,next,wide]])));
-
-private def live_summary_wide_missing : Test :=
-    let wide : Nat := live_summary_wide_id in
-    let blocks : List MirBlock := [
-      MirBlockDef 3 [] (MirJump 1), MirBlockDef 1 [] (MirBranch (MirUse 0) wide (S wide)),
-      MirBlockDef 2 [] (MirJump 99)
-    ] in
-    assert_true "A missing wide successor reports its full ID and the first edge"
-      (andb (live_summary_expected 0 [] blocks (Left MirError (List MirBlockFact) MirResourceExhausted))
-        (live_summary_expected 1 [] blocks (Left MirError (List MirBlockFact) (MirUnknownBlock wide))));
-
 def live_summary_index_facts : List MirBlockFact := [
     MirFact 3 [2,0,2], MirFact 1 [1,0], MirFact 3 [5], MirFact 0 [],
     MirFact live_summary_wide_id [4,0,4], MirFact(S (S Z), [5,1]), MirFact(add 2 Z, [0]),
@@ -158,9 +113,6 @@ def live_summary_tests : List Test := [
     assert_true "Empty and duplicate root declarations preserve exact complete facts"
       (andb (live_summary_parity 10 [] live_test_backedges)
         (live_summary_parity 10 [0,0,1,2,3,4,5] live_test_branch)),
-    live_summary_order_change,
-    live_summary_wide_merge,
-    live_summary_wide_missing,
     assert_true "Scale keeps exact fuel boundary and fact order in both block orders"
       (all Nat (fun (fuel : Nat) => andb (live_summary_parity fuel live_test_roots live_summary_scale)
         (live_summary_parity fuel live_test_roots (reverse MirBlock live_summary_scale))) ([0,1,39,40,41,42] : List Nat)),

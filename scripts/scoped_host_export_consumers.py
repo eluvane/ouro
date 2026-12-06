@@ -1,10 +1,8 @@
-from scoped_host_export_routes import (
-    BACKEND_EXPORT_ROUTES, FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES, PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
-)
+#!/usr/bin/env python3
+from scoped_host_export_routes import BACKEND_EXPORT_ROUTES, FLAT_HOST_EXPORT_ROUTES, PACKED_FRONTEND_EXPORT_ROUTES
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_aliases, scoped_host_export_original
 
 BACKEND_ROOT = "compiler/backend.ouro"
-PROCESS_API_ENTRY = "tests/frontend_process_api_codegen.ouro"
 
 N1_HOST_REQUIRED = frozenset((
     "checked_program_intern",
@@ -95,7 +93,6 @@ FHS_REQUIRED = frozenset((
     "mir_reachable",
     "mir_reachable_with",
     "native_build_fuel",
-    "native_build_limits",
     "native_build_load_source",
     "native_build_normalize",
     "native_build_publish_checked",
@@ -123,10 +120,8 @@ FHS_REQUIRED = frozenset((
 
 FLAT_FRONTEND_REQUIRED = frozenset(
     {"elaborate_surfaces": "driver_elaborate_surfaces", "elaborate_fuel": "elaborate"}.get(alias, alias)
-    for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
-    if (module, alias, name, owners) not in PACKED_ONLY_FRONTEND_EXPORT_ROUTES
+    for _module, alias, _name, _owners in PACKED_FRONTEND_EXPORT_ROUTES
 ) | frozenset((
-    # Native callbacks live in the flat host cone, outside the split lowerer.
     "codegen_block_selector",
     "codegen_clear_dead_roots",
     "codegen_live_instructions",
@@ -158,11 +153,6 @@ PACKED_ROOTS = {
     "_fc": "compiler/file_elab.ouro", "_pi": "compiler/preprocess_import.ouro",
     "_pr": "compiler/preprocess_record.ouro", "_pl": "compiler/pipeline.ouro",
 }
-NATIVE_HOST_REQUIRED = {
-    "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
-    "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
-    PROCESS_API_ENTRY: FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
-}
 
 
 def _require_consumers(routes, required, units):
@@ -183,7 +173,10 @@ def current_backend_scoped_aliases(text, units, canonical_units, sources, *, ins
 
 def current_native_scoped_aliases(text, units, canonical_units, entry, sources, *, installed=False,
                                   export_index: ScopedExportIndex | None = None):
-    required = NATIVE_HOST_REQUIRED.get(entry, frozenset())
+    required = {
+        "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+        "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
+    }.get(entry, frozenset())
     _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, units)
     return scoped_host_export_aliases(text, units, canonical_units, entry, sources,
                                       FLAT_HOST_EXPORT_ROUTES, installed=installed, export_index=export_index)
@@ -191,7 +184,10 @@ def current_native_scoped_aliases(text, units, canonical_units, entry, sources, 
 
 def current_native_scoped_original(text, units, canonical_units, entry, sources, *,
                                    export_index: ScopedExportIndex | None = None):
-    required = NATIVE_HOST_REQUIRED.get(entry, frozenset())
+    required = {
+        "tools/native_build.ouro": FLAT_FRONTEND_REQUIRED | N1_HOST_REQUIRED,
+        "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
+    }.get(entry, frozenset())
     _require_consumers(FLAT_HOST_EXPORT_ROUTES, required, units)
     return scoped_host_export_original(text, units, canonical_units, entry, sources,
                                        FLAT_HOST_EXPORT_ROUTES, export_index=export_index)

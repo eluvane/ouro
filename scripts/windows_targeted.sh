@@ -18,8 +18,8 @@ mkdir -p _build/ci/windows-targeted
 work=$(mktemp -d _build/ci/windows-targeted/run.XXXXXX)
 compiler=${OURO_C_BUILD_DIR:-_build/c}/ouro1
 producer=$work/ouro-native-build.exe
-"$PYTHON" scripts/windows_targeted_producer.py "$producer" --compiler "$compiler"
 export OURO_SCHEDULER_JOBS=1 OURO_JOBS=1 OURO_FRONTEND_JOBS=1 RAYON_NUM_THREADS=1
+"$PYTHON" scripts/native_tool_build.py tools/native_build.ouro "$producer" --compiler "$compiler" --jobs 1
 
 check_binary64() {
     name=$1

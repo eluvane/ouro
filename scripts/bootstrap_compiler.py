@@ -63,6 +63,7 @@ HELPERS = (*HISTORICAL_HELPERS, "scripts/native_tool_build.py")
 RUNTIME = (
     "runtime/bootstrap.c", "runtime/frontend_link.c", "runtime/ouro_rt.c", "runtime/ouro_rt.h",
     "runtime/ouro_host_values.h", "runtime/ouro_io.c", "runtime/ouro_io.h", "runtime/ouro_prog_main.c",
+    "runtime/ouro_loopback.c", "runtime/ouro_loopback.h",
 )
 ABI_ROOT = "tests/compiler_abi_tests.ouro"
 ABI_CHECK_LABEL = "accept-" + Path(ABI_ROOT).stem
@@ -129,10 +130,6 @@ PASS checked named erasure rejects unused partial calls
 PASS checked named erasure rejects a transitive witness axiom
 PASS checked named erasure cannot serve as an unchecked C entry
 PASS checked named erasure cannot serve as an unchecked C eval root
-PASS checked execution selects a certified alternative only for emission
-PASS checked C emission preserves the first body failure after classification
-PASS checked execution retains calls without an admissible alternative
-PASS checked execution retains the checked call when optional proof fuel runs out
 PASS path-only DFS matches full closure order across diamond and duplicate edges
 PASS path-only DFS keeps first duplicate unit lookup
 PASS path-only DFS does not visit unreachable missing or cyclic units
@@ -211,7 +208,7 @@ def current_inputs(root: Path, cfg, build, *, compact_sources: bool = False) -> 
         "cc": cc, "cc_executable": str(cc_path),
         "cc_id": build.compiler_id(cc, location=location or str(cc_path)), "cc_sha256": sha256_file(cc_path),
         "platform": sys.platform, "machine": sysconfig.get_platform(),
-        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(cfg),
+        "cflags": build.profile_cflags(cfg), "link_flags": build.host_link_flags(),
         "environment": c_toolchain_environment()}
 
 

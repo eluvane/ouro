@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Check returned conversion values from the experimental hybrid engine."""
 from __future__ import annotations
 
@@ -90,7 +91,7 @@ class ConversionLiveResultTests(unittest.TestCase):
         stats = engine_stats(self.stats_path, "hybrid", clocked=False)
         self.assertEqual(stats["queries"], self.fixture.queries)
         self.assertEqual(stats["reference_calls"], 3)
-        self.assertEqual(stats["candidate"], dict(zip(CANDIDATE, counts, strict=True)))
+        self.assertEqual(stats["candidate"], dict(zip(CANDIDATE, counts)))
         self.assertEqual(stats["outcomes"], {name: oracle_codes.count(index) for index, name in enumerate(OUTCOMES)})
         digest = int(FNV_OFFSET, 16)
         for outcome in oracle_codes:

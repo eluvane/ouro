@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Exercise corpus selection, replay evidence and source archives offline."""
 from __future__ import annotations
 
@@ -200,7 +201,7 @@ class CorpusTests(unittest.TestCase):
             (("population", "digest"), "0" * 16, "query population changed"),
             (("population", "start"), 5, "window gap or excess at query 4"),
         ):
-            def change(report, start, field=field, value=value):
+            def change(report, start):
                 if start == 4:
                     for key in field[:-1]:
                         report = report[key]

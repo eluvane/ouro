@@ -488,54 +488,16 @@ static ouro_v *emission_prepare_fuel(ouro_env *env, ouro_v *fuel)
 	return ouro_clos(emission_prepare_environment, ouro_cons(fuel, env));
 }
 
-static ouro_v *checked_emission_apply(ouro_v *fn, ouro_v *fuel)
-{
-	fn = ouro_apply(fn, ouro_clos(emission_prepare_fuel,
-		ouro_cons(FIND(pl, "erasure_prepare_closed_indexed"), 0)));
-	fn = ouro_apply(fn, FIND(fc, "whnf_checked_indexed"));
-	return ouro_apply(ouro_apply(fn, fuel), g_last_checked_program);
-}
-
 ouro_v *ouro_fe_checked_emission_cores(ouro_v *fuel)
 {
+	ouro_v *fn;
 	if (g_last_checked_program == 0)
 		return cerr(49, 0);
-	return checked_emission_apply(FIND(pl, "checked_program_emission_cores_indexed"), fuel);
-}
-
-ouro_v *ouro_fe_checked_emission_plan(ouro_v *fuel, ouro_v **prepare_cores)
-{
-	*prepare_cores = 0;
-#ifdef OURO_FE_FLAT_EXPORTS
-	return ouro_fe_checked_type_globals(fuel);
-#else
-	ouro_v *fn, *result, *plan, *types, *finish;
-	if (g_last_checked_program == 0)
-		return cerr(49, 0);
-	fn = FIND_OPTIONAL(pl, "checked_program_c_emission_plan_indexed");
-	if (fn == 0)
-		return ouro_fe_checked_type_globals(fuel);
-	result = checked_emission_apply(fn, fuel);
-	if (result == 0 || result->n != 1)
-		goto invalid_plan;
-	if (result->tag == 0)
-		return result;
-	if (result->tag != 1)
-		goto invalid_plan;
-	plan = OURO_F(result, 0);
-	if (plan == 0 || plan->tag != 0 || plan->n != 2)
-		goto invalid_plan;
-	types = OURO_F(plan, 0);
-	finish = OURO_F(plan, 1);
-	if (types == 0 || finish == 0 || finish->tag != OURO_TAG_CLOS)
-		goto invalid_plan;
-	*prepare_cores = finish;
-	return ouro_ctor(1, 1, &types);
-
-invalid_plan:
-	fputs("ouro1: frontend glue invalid checked C emission plan\n", stderr);
-	return cerr(49, 0);
-#endif
+	fn = ouro_apply(FIND(pl, "checked_program_emission_cores_indexed"),
+			ouro_clos(emission_prepare_fuel,
+				ouro_cons(FIND(pl, "erasure_prepare_closed_indexed"), 0)));
+	fn = ouro_apply(fn, FIND(fc, "whnf_checked_indexed"));
+	return ouro_apply(ouro_apply(fn, fuel), g_last_checked_program);
 }
 
 /* The C host retains the checked value but does not interpret its entries.
@@ -1250,12 +1212,6 @@ ouro_v *ouro_wrap_module_invalid_maps_scope(ouro_v *raw)
 	return ouro_clos(module_pure_scope_body2_prefix_last, ouro_cons(raw, 0));
 }
 
-#ifdef OURO_FE_FLAT_EXPORTS
-static void codegen_phase_timing(const char *phase);
-static unsigned long pe_function_scan_timing_sample(void);
-static void pe_function_scan_timing(const char *phase, unsigned long ordinal, ouro_v *function);
-#endif
-
 /* PE operations borrow immutable caller inputs. Only their complete
    canonical results cross this boundary; traversal and encoding temporaries
    must not accumulate over thousands of fixups and function records. */
@@ -1266,10 +1222,6 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 	ouro_v *result;
 	ouro_heap_context *context;
 	int count = 0;
-#ifdef OURO_FE_FLAT_EXPORTS
-	int apply_patches;
-	unsigned long scan_ordinal = 0;
-#endif
 	if (!ouro_nat_to_ulong(ouro_get(env, 0), &remaining) || remaining < 1 || remaining > 5) {
 		fputs("ouro_rt: invalid PE lifetime arity\n", stderr);
 		exit(1);
@@ -1287,34 +1239,11 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 		args[count++] = env->v;
 		env = env->next;
 	}
-#ifdef OURO_FE_FLAT_EXPORTS
-	/* Two arguments identify pe_apply_patches. Four identify pe_function_scan. */
-	apply_patches = count == 2;
-	if (apply_patches)
-		codegen_phase_timing("pe-apply-patches-start");
-	if (count == 4)
-		scan_ordinal = pe_function_scan_timing_sample();
-	if (scan_ordinal != 0)
-		pe_function_scan_timing("start", scan_ordinal, args[1]);
-#endif
 	context = ouro_heap_context_enter();
 	result = env->v;
 	while (count > 0)
 		result = ouro_apply(result, args[--count]);
-#ifdef OURO_FE_FLAT_EXPORTS
-	if (apply_patches)
-		codegen_phase_timing("pe-apply-patches-return");
-	if (scan_ordinal != 0)
-		pe_function_scan_timing("return", scan_ordinal, 0);
-#endif
-	result = ouro_heap_context_leave(context, result);
-#ifdef OURO_FE_FLAT_EXPORTS
-	if (apply_patches)
-		codegen_phase_timing("pe-apply-patches-end");
-	if (scan_ordinal != 0)
-		pe_function_scan_timing("end", scan_ordinal, 0);
-#endif
-	return result;
+	return ouro_heap_context_leave(context, result);
 }
 
 ouro_v *ouro_wrap_pe_word32(ouro_v *raw)
@@ -2238,8 +2167,6 @@ ouro_v *ouro_export_value_fe(int i)
    diagnostic N1 executable explicitly enables these progress messages. */
 static int g_fe_progress;
 static int g_fe_lowering_timings;
-static void (*g_fe_codegen_timing)(const char *);
-static unsigned long g_pe_function_scan_calls;
 static unsigned long g_fe_prepare_depth;
 static unsigned long long g_fe_prepare_spelling_calls;
 
@@ -2251,42 +2178,6 @@ void ouro_fe_set_progress(int enabled)
 void ouro_fe_set_lowering_timings(int enabled)
 {
 	g_fe_lowering_timings = enabled != 0;
-}
-
-void ouro_fe_set_codegen_timings(void (*emit)(const char *))
-{
-	g_fe_codegen_timing = emit;
-}
-
-static void codegen_phase_timing(const char *phase)
-{
-	if (g_fe_codegen_timing != 0)
-		g_fe_codegen_timing(phase);
-}
-
-static unsigned long pe_function_scan_timing_sample(void)
-{
-	unsigned long ordinal;
-
-	if (g_fe_codegen_timing == 0)
-		return 0;
-	ordinal = ++g_pe_function_scan_calls;
-	return ordinal <= 8 || (ordinal & (ordinal - 1UL)) == 0 ? ordinal : 0;
-}
-
-static void pe_function_scan_timing(const char *phase, unsigned long ordinal, ouro_v *function)
-{
-	char detail[144];
-	unsigned long symbol, bytes;
-
-	if (function != 0 && function->tag == 0 && function->n == 4 &&
-	    ouro_nat_to_ulong(OURO_F(function, 0), &symbol) &&
-	    ouro_nat_to_ulong(OURO_F(function, 1), &bytes))
-		snprintf(detail, sizeof detail, "pe-function-scan-%s pe_ordinal=%lu pe_symbol=%lu pe_bytes=%lu",
-		         phase, ordinal, symbol, bytes);
-	else
-		snprintf(detail, sizeof detail, "pe-function-scan-%s pe_ordinal=%lu", phase, ordinal);
-	codegen_phase_timing(detail);
 }
 
 static void fe_progress(const char *format, ...)
@@ -2841,83 +2732,11 @@ ouro_v *ouro_wrap_mir_check_function(ouro_v *raw)
 
 static ouro_v *g_raw_prepare_step;
 static unsigned long g_prep_count;
-static unsigned long g_codegen_timing_step;
-static unsigned long g_codegen_timing_blocks;
-/* Zero disables round timing outside an active liveness call. */
-static unsigned long g_codegen_timing_live_next_round;
-static int g_codegen_timing_selector_seen;
 
 static int x64enc_dec_nat(ouro_v *v, unsigned long *out);
 static int host_list_collect(ouro_v *list, ouro_v ***out, int *n, int *cons_list);
-static int host_list_next_g(ouro_v ***stack, int *sp, int *scap,
-			    ouro_v **cur, ouro_v **head);
 
 static int cgasm_grow(void **p, int *cap, int n, unsigned long elem);
-
-static void codegen_timing_begin(ouro_v *state)
-{
-	ouro_v *pending;
-	ouro_v *function;
-	ouro_v **stack = 0;
-	ouro_v *length;
-	unsigned long id, blocks, locals, args;
-	int depth = 0;
-	int capacity = 0;
-	int found;
-	char detail[160];
-
-	g_codegen_timing_step = 0;
-	if (g_fe_codegen_timing == 0 || g_prep_count > 24UL ||
-	    state == 0 || state->tag != 0 || state->n != 4)
-		return;
-	pending = OURO_F(state, 1);
-	found = host_list_next_g(&stack, &depth, &capacity, &pending, &function);
-	free(stack);
-	if (found != 1 || function == 0 || function->tag != 0 || function->n != 7)
-		return;
-	length = ouro_fast("length");
-	if (!ouro_nat_to_ulong(OURO_F(function, 0), &id) ||
-	    !ouro_nat_to_ulong(ouro_apply(length, OURO_F(function, 6)), &blocks) ||
-	    !ouro_nat_to_ulong(ouro_apply(length, OURO_F(function, 3)), &locals) ||
-	    !ouro_nat_to_ulong(ouro_apply(length, OURO_F(function, 2)), &args))
-		return;
-	g_codegen_timing_step = g_prep_count;
-	g_codegen_timing_blocks = 0;
-	g_codegen_timing_selector_seen = 0;
-	snprintf(detail, sizeof detail, "codegen-step-start ordinal=%lu id=%lu blocks=%lu locals=%lu args=%lu",
-		g_codegen_timing_step, id, blocks, locals, args);
-	g_fe_codegen_timing(detail);
-}
-
-static void codegen_timing(const char *phase)
-{
-	char detail[128];
-
-	if (g_codegen_timing_step == 0)
-		return;
-	snprintf(detail, sizeof detail, "codegen-%s ordinal=%lu", phase, g_codegen_timing_step);
-	g_fe_codegen_timing(detail);
-}
-
-static void codegen_block_timing(const char *phase, unsigned long ordinal, unsigned long id)
-{
-	char detail[128];
-
-	snprintf(detail, sizeof detail, "codegen-%s ordinal=%lu block_ordinal=%lu block_id=%lu",
-		phase, g_codegen_timing_step, ordinal, id);
-	g_fe_codegen_timing(detail);
-}
-
-static void codegen_liveness_timing(const char *phase, unsigned long round)
-{
-	char detail[128];
-
-	if (g_codegen_timing_step == 0)
-		return;
-	snprintf(detail, sizeof detail, "codegen-liveness-%s ordinal=%lu round=%lu",
-		phase, g_codegen_timing_step, round);
-	g_fe_codegen_timing(detail);
-}
 
 static int cgp_walk_bytes(ouro_v *v, unsigned char *dst, unsigned long *off,
 			  unsigned long limit, ouro_v ***stack, int *cap)
@@ -3055,7 +2874,6 @@ done:
 static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 {
 	ouro_v *r;
-	int final = 0;
 
 	g_prep_count++;
 	if ((g_prep_count % 25UL) == 0UL) {
@@ -3063,26 +2881,17 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 			g_prep_count, ouro_heap_live_bytes());
 		fflush(stderr);
 	}
-	codegen_timing_begin(state);
 	state = ouro_clone_perm(state);
-	codegen_timing("step-prepare");
 	if (state != 0 && state->tag == 0 && state->n >= 4
 	    && OURO_F(state, 1) != 0
 	    && OURO_F(state, 1)->tag == 0 && OURO_F(state, 1)->n == 0) {
-		ouro_v *encoded;
-		ouro_v *nil;
+		ouro_v *encoded = cgp_concat_functions(OURO_F(state, 3));
+		ouro_v *nil = ouro_ctor(0, 0, 0);
 		ouro_v *one;
 		ouro_v *fields[4];
 
-		final = 1;
-		g_pe_function_scan_calls = 0;
-		codegen_phase_timing("codegen-final-prepare-start");
-		encoded = cgp_concat_functions(OURO_F(state, 3));
-		nil = ouro_ctor(0, 0, 0);
-		if (encoded == 0) {
-			g_codegen_timing_step = 0;
+		if (encoded == 0)
 			return 0;
-		}
 		one = ouro_ctor(1, 2, (ouro_v *[]){ encoded, nil });
 		fields[0] = OURO_F(state, 0);
 		fields[1] = nil;
@@ -3091,18 +2900,9 @@ static ouro_v *ps_state(ouro_env *env, ouro_v *state)
 		state = ouro_ctor(0, 4, fields);
 	}
 	ouro_heap_mark();
-	if (final)
-		codegen_phase_timing("codegen-final-state-ready");
 	r = ouro_apply(ouro_apply(g_raw_prepare_step, ouro_get(env, 0)), state);
-	if (final)
-		codegen_phase_timing("codegen-final-prepare-return");
-	codegen_timing("step-retain");
 	r = ouro_clone_perm(r);
 	ouro_heap_reset();
-	if (final)
-		codegen_phase_timing("codegen-final-retain-end");
-	codegen_timing("step-end");
-	g_codegen_timing_step = 0;
 	return r;
 }
 
@@ -4475,17 +4275,12 @@ static ouro_v *cgasm_initial(ouro_env *env, ouro_v *initial)
 {
 	ouro_v *base = ouro_get(env, 0);
 	ouro_v *atoms = ouro_get(env, 1);
-	ouro_v *result;
+	ouro_v *fast = cgasm_try(atoms, base, initial);
 
-	codegen_timing("assemble-start");
-	result = cgasm_try(atoms, base, initial);
-	if (result == 0) {
-		codegen_timing("assemble-fallback");
-		result = ouro_apply(ouro_apply(ouro_apply(g_raw_codegen_assemble, atoms),
-					       base), initial);
-	}
-	codegen_timing("assemble-end");
-	return result;
+	if (fast != 0)
+		return fast;
+	return ouro_apply(ouro_apply(ouro_apply(g_raw_codegen_assemble, atoms),
+				     base), initial);
 }
 
 static ouro_v *cgasm_base(ouro_env *env, ouro_v *base)
@@ -4586,19 +4381,7 @@ static ouro_v *live_exact(ouro_v *fuel, ouro_v *roots, ouro_v *blocks)
 {
 	ouro_heap_context *context = ouro_heap_context_enter();
 	ouro_v *raw = g_raw_live_facts != 0 ? g_raw_live_facts : FIND(lo, "mir_live_facts");
-	ouro_v *result;
-	unsigned long previous_round = g_codegen_timing_live_next_round;
-	int timed = g_codegen_timing_step != 0;
-
-	if (timed)
-		g_codegen_timing_live_next_round = 1UL;
-	result = ouro_apply(ouro_apply(ouro_apply(raw, fuel), roots), blocks);
-	if (timed) {
-		unsigned long rounds = g_codegen_timing_live_next_round - 1UL;
-
-		g_codegen_timing_live_next_round = previous_round;
-		codegen_liveness_timing("retain-start", rounds);
-	}
+	ouro_v *result = ouro_apply(ouro_apply(ouro_apply(raw, fuel), roots), blocks);
 	return ouro_heap_context_leave(context, result);
 }
 
@@ -4606,24 +4389,10 @@ static ouro_v *live_exact(ouro_v *fuel, ouro_v *roots, ouro_v *blocks)
    Its captures remain in the caller while only the round's temporaries die. */
 static ouro_v *live_summary_blocks(ouro_env *env, ouro_v *summaries)
 {
-	ouro_heap_context *context;
-	ouro_v *result;
-	unsigned long round = 0;
-
-	if (g_codegen_timing_step != 0 && g_codegen_timing_live_next_round != 0UL) {
-		unsigned long next = g_codegen_timing_live_next_round++;
-
-		if ((next & (next - 1UL)) == 0UL)
-			round = next;
-	}
-	if (round != 0UL)
-		codegen_liveness_timing("round-start", round);
-	context = ouro_heap_context_enter();
-	result = ouro_apply(ouro_apply(ouro_get(env, 1), ouro_get(env, 0)), summaries);
-	result = ouro_heap_context_leave(context, result);
-	if (round != 0UL)
-		codegen_liveness_timing("round-end", round);
-	return result;
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *result = ouro_apply(ouro_apply(ouro_get(env, 1),
+		ouro_get(env, 0)), summaries);
+	return ouro_heap_context_leave(context, result);
 }
 
 static ouro_v *live_summary_facts(ouro_env *env, ouro_v *facts)
@@ -6478,8 +6247,6 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 	unsigned long allocation;
 	unsigned long id;
 	unsigned long site;
-	unsigned long timing_ordinal = 0;
-	int sample_block = 0;
 	ouro_v **insns = 0;
 	ouro_v **annotated = 0;
 	ouro_v *atoms;
@@ -6494,13 +6261,6 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 	    || x64enc_dec_nat(allocv, &allocation) != 0
 	    || x64enc_dec_nat(OURO_F(block, 0), &id) != 0)
 		return 0;
-	if (g_codegen_timing_step != 0) {
-		timing_ordinal = ++g_codegen_timing_blocks;
-		/* Powers of two bound the log even for functions with many blocks. */
-		sample_block = (timing_ordinal & (timing_ordinal - 1UL)) == 0;
-		if (sample_block)
-			codegen_block_timing("block-start", timing_ordinal, id);
-	}
 	if (host_list_collect(OURO_F(block, 1), &insns, &n, &cons_list) != 0) {
 		free(insns);
 		return 0;
@@ -6510,15 +6270,7 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		return 0;
 	}
 	if (block->tag == 0 && block->n == 3 && cgb_may_select(insns, n, OURO_F(block, 2))) {
-		int sample_selector = timing_ordinal != 0 && (sample_block || !g_codegen_timing_selector_seen);
-
-		if (sample_selector) {
-			g_codegen_timing_selector_seen = 1;
-			codegen_block_timing("selector-start", timing_ordinal, id);
-		}
 		part = cgb_select_block(program, slots->source, allocv, facts, blocks, block);
-		if (sample_selector)
-			codegen_block_timing("selector-end", timing_ordinal, id);
 		if (part != 0) {
 			free(insns);
 			return part;
@@ -6904,16 +6656,11 @@ static ouro_v *cgb_emit_body(ouro_v *program, ouro_v *function, ouro_v *frame,
 	if (roots) {
 		ouro_v *analyzed;
 		ouro_v *root_ids;
-
-		codegen_timing("liveness-start");
 		if (cgb_collect_blocks(blocks) != 0)
 			return 0;
-		codegen_timing("liveness-roots-start");
 		root_ids = ouro_apply(FIND(lo, "mir_live_roots"), function);
-		codegen_timing("liveness-roots-end");
 		analyzed = live_exact(ouro_nat((unsigned long)blocks->count + 1UL),
 				      root_ids, blocks->source);
-		codegen_timing("liveness-end");
 		if (analyzed != 0 && analyzed->tag == 0 && analyzed->n == 1) {
 			ouro_v *error = OURO_F(analyzed, 0);
 			error = ouro_ctor(0, 1, &error); /* NativeMirError */
@@ -6941,7 +6688,6 @@ static ouro_v *cgb_emit_body(ouro_v *program, ouro_v *function, ouro_v *frame,
 		atoms = cgn_cat(atoms, part);
 	}
 	atoms = cgn_cat(atoms, cgn_one(cgn_jump_block(entry)));
-	codegen_timing("blocks-start");
 	if (!roots && cgb_collect_blocks(blocks) != 0)
 		return 0;
 	for (i = 0; i < blocks->count; i++) {
@@ -6971,23 +6717,20 @@ static ouro_v *cgb_body_try(ouro_v *program, ouro_v *function, ouro_v *frame)
 
 static ouro_v *cbody_frame(ouro_env *env, ouro_v *frame)
 {
-	ouro_v *result;
+	ouro_v *fast = cgb_body_try(ouro_get(env, 1), ouro_get(env, 0), frame);
 
-	codegen_timing("body-start");
-	result = cgb_body_try(ouro_get(env, 1), ouro_get(env, 0), frame);
-	if (result != 0) {
+	if (fast != 0) {
 		g_cbody_count++;
 		if (g_cbody_count == 1UL || (g_cbody_count % 25UL) == 0UL)
 			fe_progress("n1-host: body-c %lu\n", g_cbody_count);
-	} else {
-		g_cbody_fallback++;
-		if (g_cbody_fallback <= 8UL)
-			fe_progress("n1-host: body fallback n=%lu\n", g_cbody_fallback);
-		codegen_timing("body-fallback");
-		result = ouro_apply(ouro_apply(ouro_apply(g_raw_cbody, ouro_get(env, 1)), ouro_get(env, 0)), frame);
+		return fast;
 	}
-	codegen_timing("body-end");
-	return result;
+	g_cbody_fallback++;
+	if (g_cbody_fallback <= 8UL)
+		fe_progress("n1-host: body fallback n=%lu\n",
+			g_cbody_fallback);
+	return ouro_apply(ouro_apply(ouro_apply(g_raw_cbody, ouro_get(env, 1)),
+				     ouro_get(env, 0)), frame);
 }
 
 static ouro_v *cbody_function(ouro_env *env, ouro_v *function)
@@ -7735,20 +7478,13 @@ ouro_v *ouro_wrap_pe_run_byte_check(ouro_v *raw)
    The curried caller and all four immutable arguments keep their own banks. */
 static ouro_v *pe_plan_fixups_work(ouro_env *env, ouro_v *fixups)
 {
-	ouro_heap_context *context;
-	ouro_v *result;
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *result = ouro_get(env, 3);
 	int i;
-
-	codegen_phase_timing("pe-plan-fixups-start");
-	context = ouro_heap_context_enter();
-	result = ouro_get(env, 3);
 	for (i = 2; i >= 0; i--)
 		result = ouro_apply(result, ouro_get(env, i));
 	result = ouro_apply(result, fixups);
-	codegen_phase_timing("pe-plan-fixups-return");
-	result = ouro_heap_context_leave(context, result);
-	codegen_phase_timing("pe-plan-fixups-end");
-	return result;
+	return ouro_heap_context_leave(context, result);
 }
 
 static ouro_v *pe_plan_imports(ouro_env *env, ouro_v *imports)

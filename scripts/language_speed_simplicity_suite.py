@@ -226,8 +226,7 @@ exit "$PROTOCOL_STATUS"
     command = ["sh", "-c", f'exec sh "$1" lint {forwarded}',
                "lint-launcher-protocol", str(scripts / "ouro1.sh")]
     for status, stdout, stderr, expected_status in cases:
-        env = {**os.environ, **argument_env, "OURO_CI_GATE_NAME": "",
-               "OURO_ROOT": str(root), "OURO_C_BUILD_DIR": str(bindir),
+        env = {**os.environ, **argument_env, "OURO_ROOT": str(root), "OURO_C_BUILD_DIR": str(bindir),
                "OURO1_COMPILER": str(compiler), "PROTOCOL_ARGS": str(root / "argv"),
                "PROTOCOL_CWD": str(root / "cwd"), "PROTOCOL_STATUS": str(status),
                "PROTOCOL_STDOUT": stdout, "PROTOCOL_STDERR": stderr}
@@ -452,9 +451,8 @@ def main() -> int:
          (fmt_inputs / "clean.golden").as_posix()], env=native_build_env)
     c_build_dir = build_config().path("c_build_dir")
     # The builder adds the Windows executable suffix and writes the receipt for the logical path.
-    for tool in ("collect", "test"):
-        run(["sh", "scripts/build_tool.sh", tool_entry(tool), (c_build_dir / f"ouro-{tool}").as_posix()],
-            env={**native_build_env, "OURO_C_BUILD_DIR": c_build_dir.as_posix()})
+    run(["sh", "scripts/build_tool.sh", tool_entry("test"), (c_build_dir / "ouro-test").as_posix()],
+        env={**native_build_env, "OURO_C_BUILD_DIR": c_build_dir.as_posix()})
     manifest_cmd = [
         "sh", "scripts/ouro1.sh", "test",
         "--manifest=" + (fixtures / "manifest.tsv").as_posix(),

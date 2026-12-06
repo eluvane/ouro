@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 
 from contextlib import ExitStack
 import json
@@ -115,7 +116,7 @@ class ProfileTests(unittest.TestCase):
     def reject(self):
         self.exit_code = 1
         self.verdict_stderr = (f"lib/types.ouro: type mismatch\nconversion trace: {self.root}: "
-                               "compiler rejected code=41 detail=15\n").encode()
+                               "compiler rejected code=41 detail=15\n").encode("utf-8")
 
     def launch(self, argv, cwd, *, timeout_seconds, memory_mib, max_output_bytes, env, capture_bytes):
         self.assertEqual((timeout_seconds, memory_mib, max_output_bytes, capture_bytes), (3.5, 96, 2 * 1024**2, True))
@@ -296,7 +297,7 @@ class ProfileTests(unittest.TestCase):
         for index, (changes, reason) in enumerate(cases):
             with self.subTest(reason=reason):
                 self.out = self.work / f"out-{index}"
-                self.rewrite = lambda label, result, changes=changes: {**result, **changes} if label == "phases" else result
+                self.rewrite = lambda label, result: {**result, **changes} if label == "phases" else result
                 with self.assertRaisesRegex(ValueError, reason):
                     self.profile()
                 self.assertEqual(self.report()["error"]["phase"], "phases")

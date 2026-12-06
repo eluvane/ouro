@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Observe the transitional C writer with exact bytes and bounded processes."""
+"""Observe transitional C writes and backup copies with exact bytes."""
 from __future__ import annotations
 
 import argparse
@@ -41,6 +41,14 @@ TRANSFER_CASES = (
     ("write-close-error", "write-close-error", 73, "close", (1, 0, 1), None, b""),
 )
 MALFORMED_CASES = ("no-arguments", "unknown-mode", "missing-path", "extra-argument")
+COPY_PAYLOAD = PAYLOAD * 1200
+COPY_CASES = (
+    ("backup-binary", "backup", COPY_PAYLOAD, 0, None, b"updated", COPY_PAYLOAD),
+    ("backup-empty", "backup", b"", 0, None, b"updated", b""),
+    ("backup-open-error", "backup-open-error", PAYLOAD, 73, "open destination", PAYLOAD, PRIOR),
+    ("backup-close-error", "backup-close-error", PAYLOAD, 73, "close destination", PAYLOAD, PAYLOAD),
+    ("backup-write-close-error", "backup-write-close-error", PAYLOAD, 73, "write", PAYLOAD, b""),
+)
 
 
 def input_snapshot(compiler):
@@ -235,8 +243,27 @@ def run_suite(producer, output):
                 raise ValueError("malformed write-driver arguments changed target")
             row.update(status="pass", target_hex=PRIOR.hex())
             print(f"FS_WRITE_OK {name}", flush=True)
+
+        for name, mode, initial, code, phase, after_source, after_backup in COPY_CASES:
+            source = output / f"{name}.bin"
+            backup = source.with_suffix(".bin.bak")
+            source.write_bytes(initial)
+            backup.write_bytes(PRIOR)
+            result, row = invoke(name, [driver, mode, source, backup], CASE_TIMEOUT_S, "checks")
+            end = "\r\n" if os.name == "nt" else "\n"
+            stderr = (b"" if phase is None else
+                      f"ouro run: fs_copy_file: {phase} failed: {source} -> {backup}{end}".encode())
+            if (result.status != "ok" or type(result.returncode) is not int or result.returncode != code
+                    or result.stdout != b"" or result.stderr != stderr):
+                raise ValueError(f"C copy {name}: exact status or raw streams differ")
+            if source.read_bytes() != after_source or backup.read_bytes() != after_backup:
+                raise ValueError(f"C copy {name}: original or backup bytes differ")
+            row.update(status="pass", source_sha256=sha256_file(source), backup_sha256=sha256_file(backup))
+            print(f"FS_WRITE_OK {name}", flush=True)
+
         expected_names = [case[0] for case in TRANSFER_CASES] + ["missing-parent"]
         expected_names += [mechanism + "-empty", mechanism + "-nonempty", *MALFORMED_CASES]
+        expected_names += [case[0] for case in COPY_CASES]
         if [row["name"] for row in report["checks"]] != expected_names:
             raise ValueError("C writer observations are missing, reordered or duplicated")
         if time.monotonic() > deadline:

@@ -111,7 +111,7 @@ def lsp_drop (s : Lsp) (uri : String) : Lsp :=
 def lsp_shutdown (s : Lsp) : Lsp :=
     MkLsp(lsp_docs s, lsp_docs_bytes s, lsp_root s, True, [], lsp_versions s);
 
--- Positions. LSP counts lines and characters from zero.
+-- Positions use zero-based lines and UTF-16 code unit offsets within each line.
 def lsp_pos (line : Nat) (character : Nat) : Json :=
     let fields : List (Pair String Json) :=
       [ MkPair String Json "line" (json_num line)
@@ -179,6 +179,93 @@ private def lsp_position_lines (text : String) (line : Nat) : List String :=
 
 def word_at (text : String) (line : Nat) (col : Nat) : String :=
     lsp_word_at_line (lsp_line_at (lsp_position_lines text line) line) col;
+
+def lsp_bare_word_at (text : String) (line : Nat) (col : Nat) : String :=
+    let source_line : String := lsp_line_at (lsp_position_lines text line) line in
+    match lsp_byte_column source_line col with
+    | Nothing => ""
+    | Just column =>
+        let (MkPair first last) := lsp_word_bounds source_line column in
+        let before : String := str_take source_line first in
+        let after : String := str_drop source_line last in
+        if orb (str_ends before ".") (str_starts after ".") then ""
+        else str_slice source_line first (sub last first)
+    end;
+
+private def lsp_private_name (name : String) : List FxTok -> Bool :=
+    fix scan (tokens : List FxTok) : Bool :=
+      match tokens with
+      | Cons first rest =>
+          let declared_here : Bool := match rest with
+            | Cons kind (Cons declared _) =>
+                andb (fx_is_word first "private")
+                  (andb (fx_is_word declared name) (str_set_mem (fx_tok_text kind) doc_kinds))
+            | _ => False
+            end in
+          if declared_here then True else scan rest
+      | Nil => False
+      end;
+
+private def lsp_declaration_start (token : FxTok) (rest : List FxTok) : Bool :=
+    let head_token : FxTok := if fx_is_word token "private" then head FxTok fx_no_tok rest else token in
+    orb (fx_has_code token fx_c_import) (str_set_mem (fx_tok_text head_token) doc_kinds);
+
+private def lsp_parameter_type_follows : List FxTok -> Bool :=
+    fix scan (tokens : List FxTok) : Bool :=
+      match tokens with
+      | Nil => False
+      | Cons token rest =>
+          if fx_is_word token ":" then True
+          else if fx_is_ident token then scan rest else False
+      end;
+
+-- The symbol index has no lexical scopes. Skip a selection if a local binder may own the name.
+private def lsp_reference_unshadowed (name : String) (line : Nat) (column : Nat)
+    (tokens : List FxTok) : Bool :=
+    (fix scan (pending : List FxTok) (previous : FxTok) (in_import : Bool)
+        (in_pattern : Bool) (parameter_names : Bool) (shadowed : Bool) : Bool :=
+      match pending with
+      | Nil => False
+      | Cons token rest =>
+          -- A semicolon can separate actions in the same scope.
+          if fx_has_code token fx_c_semi then scan rest token False False False shadowed
+          else if andb (fx_has_code previous fx_c_semi) (lsp_declaration_start token rest) then
+            scan rest token (fx_has_code token fx_c_import) False False False
+          else
+            let spelling_matches : Bool := fx_is_word token name in
+            let is_binder : Bool := if spelling_matches then
+                orb in_pattern
+                  (orb (fx_has_code previous fx_c_fun)
+                    (orb (fx_has_code previous fx_c_fix)
+                      (andb parameter_names (lsp_parameter_type_follows rest))))
+              else False in
+            let imported : Bool := orb in_import (fx_has_code token fx_c_import) in
+            let before : Nat := fx_tok_col token in
+            let after : Nat := add before (sub (fx_tok_end token) (fx_tok_start token)) in
+            let on_word : Bool := andb spelling_matches
+              (andb (eq_nat (fx_tok_line token) line) (andb (leb_nat before column) (leb_nat column after))) in
+            if on_word then notb (orb imported (orb shadowed is_binder))
+            else if ltb_nat line (fx_tok_line token) then False
+            else
+              let pattern : Bool := if orb (fx_is_word token ":")
+                  (orb (fx_is_word token ":=") (orb (fx_is_word token "=>") (fx_is_word token "<-"))) then False
+                else orb in_pattern (orb (fx_has_code token fx_c_bar)
+                  (orb (fx_has_code token fx_c_let) (fx_has_code token fx_c_let_bang))) in
+              let parameters : Bool := orb (orb (fx_is_word token "(") (fx_is_word token "{"))
+                (andb parameter_names (orb (fx_is_ident token) (fx_is_word token "=>"))) in
+              scan rest token imported pattern parameters (orb shadowed is_binder)
+      end) tokens fx_no_tok False False False False;
+
+def lsp_selection_reference (text : String) (line : Nat) (col : Nat) (name : String) : Bool :=
+    let source_line : String := lsp_line_at (lsp_position_lines text line) line in
+    match lsp_byte_column source_line col with
+    | Nothing => False
+    | Just column =>
+        let tokens : List FxTok := fx_lex text in
+        if str_contains text "private" then
+          andb (notb (lsp_private_name name tokens)) (lsp_reference_unshadowed name (S line) column tokens)
+        else lsp_reference_unshadowed name (S line) column tokens
+    end;
 
 -- Completion uses the prefix up to the cursor, not the whole identifier.
 def prefix_in_line (line : String) (col : Nat) : String :=
@@ -634,17 +721,25 @@ def lsp_message_error_id (msg : Json) : Json :=
     if lsp_message_id_valid id then id else JNull;
 
 def lsp_message_is_notification (msg : Json) : Bool :=
-    match json_obj_get msg "id" with
-    | Nothing => True
-    | Just _ => False
-    end;
+    rpc_is_notification msg;
 
 def lsp_message_valid (msg : Json) : Bool :=
     if let JObj _ := msg then
       let method_ok : Bool :=
         if let JStr _ := json_field msg "method" then True else False in
+      let params_ok : Bool := match json_obj_get msg "params" with
+        | Nothing => True
+        | Just params => match params with
+          | JArr _ => True
+          | JObj _ => True
+          | JNull => False
+          | JBool _ => False
+          | JNum _ => False
+          | JStr _ => False
+          end
+        end in
       andb (str_eq(json_field_str msg "jsonrpc" "", "2.0"))
-        (andb method_ok (lsp_message_id_valid (rpc_id msg)))
+        (andb method_ok (andb params_ok (lsp_message_id_valid (rpc_id msg))))
     else False;
 
 -- The server reads two forms of checker diagnostics.
@@ -685,6 +780,10 @@ private def loc_parse_parts (parts : List String) : Maybe Loc :=
           | Just c => Just(Loc, MkLoc(path, sub(l, S Z), sub(c, S Z)))
           end
       end;
+
+-- Zero-based, saturating: the compiler counts from one.
+def loc_parse (tok : String) : Maybe Loc :=
+    loc_parse_parts (str_split_str tok ":");
 
 def diag_of_ouro_line (line : String) : Maybe (Pair Loc Json) :=
     let ws : List String := str_words line in

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Check Windows conversion workload limits with small child processes."""
 from __future__ import annotations
 

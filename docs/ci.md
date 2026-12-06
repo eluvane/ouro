@@ -300,8 +300,8 @@ The group names are `checks`, `checks-parity`, `checks-quality`, `analysis`, `ch
 `analyzer-lint`, `lint`,
 `tests`, `smith`, `samples-1`, `samples-2`, and `compiler-1` through
 `compiler-16`. Substitute the selected name after `--group`. The routed PR
-matrix can also select `checks-language-tools`, `lint-contracts` and the
-fixture or production lint groups described below.
+matrix can also select `checks-language-tools`, `lint-fixtures`, and
+`lint-clippy` as described below.
 
 `--group` supports PR, nightly, manual, kernel, stage-loop, docs, and kernel-extra profiles.
 `--list-groups` prints the selected profile's complete group list as JSON.
@@ -358,34 +358,25 @@ separate local checkouts. The hosted group inventory and nightly stage-to-Smith
 dependency retain their existing order.
 The runner rejects a group
 inventory that omits, duplicates, or invents a gate; its self-test also checks
-complete matrix coverage and the affected-path routing contracts. `analysis`
-owns memory budgets, C analysis and LSP. `checker` owns hardening, scale and
-depth. With a known PR diff, `analyzer-lint` runs `lint-changed-fast` on
-changed `.ouro` files from the production inventory. For a change confined to
-`tools/analyze/errors.ouro`, CI runs these lint and precision commands.
+complete matrix coverage and the affected-path routing contracts. The
+`analysis` group owns memory budgets, C analysis, and LSP; `checker` owns
+hardening, scale, and depth. In PR validation, `analyzer` owns analyzer
+precision and `analyzer-lint` owns `lint-changed`. They run in separate jobs,
+each with a 120-minute limit. On a PR, `lint-changed` runs
+`ouro1 lint --deny` over the changed `.ouro` files that the complete suite's
+production sweep would select from `std/`, `compiler/`, `tools/`, and
+`samples/`. It reads the directory and file exclusions from
+`tools/lint_worker.ouro` and `tools/quality/source.ouro`; the package sample
+stays with the complete suite because it needs a vendored snapshot. Findings
+that a change causes in unchanged files are covered by Full. Without a routing
+plan, `lint-changed` is reported as skipped.
 
-```sh
-sh scripts/ouro1.sh lint --deny --family language --family style -- tools/analyze/errors.ouro
-sh scripts/lint_suite.sh --phase=contracts
-sh scripts/analyze_precision_suite.sh --profile=contracts --family=errors
-```
-
-Changes to analyzer rules or their inputs select blocking positive and
-negative fixtures in `analyzer` (`analyze-precision-affected`). Shared analyzer
-code or facts select `--family=all`. The gate adds the native precision suites
-whose inputs changed. For example, changes to shared analyzer code and the
-frontend helpers, host, imports and style suite roots select the following command.
-
-```sh
-sh scripts/analyze_precision_suite.sh --profile=contracts --family=all \
-  --core=frontend_helpers --core=host --core=imports --core=style
-```
-
-The `lint-semantic-contracts` gate in `lint-contracts` accepts distinct
-declaration types and rejects the ambiguous declaration with its required
-diagnostic. Changes to a lint rule or fixture also select its owning
-`lint-fixtures` or `lint-clippy` phase. `lint-clippy` covers the declaration
-pair when selected.
+Changes to mapped semantic fixtures, grade manifests and their launchers select
+the `lint-fixtures` or `lint-clippy` group that consumes them. Shared fixtures,
+the lint driver and Clippy implementation changes select both. Each group runs its
+canonical `scripts/lint_suite.sh` phase. The same rule applies when other
+changed paths require broad validation. An unclassified semantic fixture or
+an unavailable PR diff selects both phases.
 
 The complete Full profile schedules `lint-fixtures`, `lint-production-1`
 through `lint-production-4`, and
@@ -412,42 +403,27 @@ in order. `--group lint-production`
 schedules the four production shards in isolated checkouts under the same CPU
 and memory budget. For a local run with the shared prepared toolchain, each
 shard installs its package snapshot once. Workers then process disjoint parts
-of its inventory using private scratch directories. Hosted shards with the
-verified tool set use the same split when at least two CPU slots and 6144 MiB
-are available. Each active worker reserves one slot and 3072 MiB. The gate
-reports record each worker's result and peak concurrency. A shard that prepares
-its own tools runs the ordinary production scan. Both aliases are excluded
-from the hosted matrix inventory.
-
-To compare assignments across the four production lint shards, collect one
-local worker summary on Linux or Windows. Three available CPU slots and
-9216 MiB allow more than one subshard per group.
-
-```sh
-python3 scripts/ci_gate.py --profile manual --group lint-production --jobs 4
-python3 scripts/lint_shard_timing.py _build/ci/manual/lint-production/ci-summary.json
-```
-
-The offline proposal lists the original native `--shard` and worker
-`OURO_CI_LINT_SUBSHARD` for each assignment. It requires successful results,
-process intervals and sampled process-tree RSS for every subshard of the same
-run. The model sums sequential worker time within each group. It proposes a
-change only if the longest modeled group gets shorter and the sum of the four
-groups' sampled memory peaks does not rise. Review the native selectors before
-changing the CI assignment.
-
+of its inventory using private scratch directories. Hosted Linux and Windows
+production shards with a verified tool set also install the snapshot once
+and split their own inventory. Each worker reserves one CPU slot and 3072
+MiB. The gate reports include each worker's result and peak concurrency.
+Cold runs without prepared tools use the ordinary production scan. Both aliases are excluded from
+the hosted matrix inventory.
 `lint_suite.sh` without arguments or with `--phase=production` retains the
 complete unsharded production sweep.
 The local PR `lint` group and `sh scripts/lint_suite.sh` without arguments run
 the complete suite.
 
-Affected precision always checks positive and negative contracts and trust
-cases, a fact dump and rejection of an incomplete native unit alongside the
-selected rule families. Full runs extended precision and the repository-wide
-production lint and analyzer sweeps. Hosted lint and precision contract runs
-upload `contracts-shadow.json` as `ci-shadow-<attempt>-<group>`. The gate
-log's `QUALITY_TIMING` rows record the suite, preparation or execution phase,
-case, exit status and elapsed milliseconds.
+For a shadow comparison of lint or analyzer precision, run
+`sh scripts/lint_suite.sh --phase=contracts` and
+`sh scripts/analyze_precision_suite.sh --profile=contracts`. The lint
+contracts include acceptance of distinct declaration types and rejection of
+an ambiguous unqualified declaration. The precision contracts exercise the
+positive and negative trust and contract diagnostics. Hosted `lint-clippy`
+and `analyze-precision` record these cases during their full runs and upload
+`contracts-shadow.json` as `ci-shadow-<attempt>-<group>`. In the gate log,
+`QUALITY_TIMING` records the suite, preparation or execution phase, case,
+exit status and elapsed milliseconds.
 
 Local `ergonomics` and `imports` use one CPU slot and 3072 MiB per manifest
 batch. Invalid or missing reports fail the suite. Each batch uses its own
@@ -460,7 +436,8 @@ host-inventory report. Failure to remove a report stops execution; a directory
 at a report path is never removed. Listing profiles does not change reports.
 PR and Full validation jobs allow 120 minutes for the complete group;
 per-program execution and memory limits remain separate. Independent PR matrix
-groups finish when a sibling fails. The aggregate requires all selected jobs to succeed. Fast
+groups finish when a sibling fails. Each group retains its fail-fast command,
+and the aggregate requires every selected validation job to succeed. Fast
 groups run directly on Linux while a plan that needs Ouro starts one `Host compiler`
 job. It restores or builds the compiler with its complete bootstrap evidence
 and publishes a workflow-local artifact. Each
@@ -470,21 +447,14 @@ use the successful producer's artifact name, including its original attempt.
 Release artifacts use the workflow run ID so branch names containing `/` remain
 valid for uploads and downstream downloads.
 
-Linux compiler shards size C object builds to the available CPU and memory on
-both targeted and complete PR plans. Push, merge queue and manual CI runs
-also use that sizing after verifying the hosted plan. Regular Full compiler
-shards use it on Linux and Windows. A C build reserves 2560 MiB plus 512 MiB
-per worker. Two workers need at least 3584 MiB. On a confirmed cold Linux PR
-or push, or a cold Linux or Windows Full validation, independent fixtures can
-prepare their binaries in parallel with one CPU and 3072 MiB each. A manual
-Windows run of one compiler group can use the same allocation after importing
-the verified compiler for that platform. It publishes the selected group report.
-On Windows each builder and its descendants share a Job Object pinned to a
-separate CPU with a 3072 MiB commit limit. Preparation has one 20-minute
-deadline across all workers and retains up to 16 MiB per output stream.
-The native runner checks, builds and runs every fixture in order, including
-after a preparation failure. An exact or fallback suite-cache hit skips
-preparation. The dedicated `source_spans` shard uses one slot.
+Routed Linux PR and push compiler shards and regular Full compiler shards
+on Linux and Windows size their C object builds to the available CPU and
+memory. A C build reserves 2560 MiB plus 512 MiB per worker. Two workers
+need at least 3584 MiB. On a confirmed cold Linux run, independent fixtures
+can prepare their binaries in parallel with one CPU and 3072 MiB each.
+An exact or fallback suite-cache hit skips that preparation. The native
+runner still checks, builds and runs every fixture in order. The dedicated
+`source_spans` shard uses one slot.
 
 OuroSmith compiler evidence requires all sixteen compiler gate commands and their
 source-bound receipts. The shard runners must agree on the full inventory and
@@ -582,15 +552,13 @@ minimum is 3072 MiB. Child processes keep their existing limits.
 `Paths` writes `_build/ci/plan.json` and uploads it as
 `ci-plan-<run-id>-<attempt>`. The plan identifies the tested commit, selected
 jobs, gates and compiler fixtures, and records the reasons for omitted work.
-For each scoped check, its job's `planned_commands` entry contains the exact
-argument list. For `lint-changed-fast` this includes every selected production file.
 Fast groups run the CI routing self-test and selected host checks independently
 of the shared compiler. Groups in `quick-firewall` can start as soon as
 `Host compiler` is ready. For each of `test`, `collector` and `repo-gate`,
-two or more consumer groups select one producer. Each prepared validation job
-waits only for the producers in its plan. A group that needs `test` and
-`collector` can start even when `repo-gate` is still running. Before installing
-each tool, the job verifies its archive digest, host, compiler receipt and inputs.
+two or more consumer groups select one producer. A prepared group waits only
+for its selected producers. For example, a collector-only group does not wait
+for the test runner or the repository policy tool. It verifies each requested
+archive digest, host, compiler receipt and tool inputs before installation.
 
 When portable checks are selected, `fast-host` checks Python syntax on Linux.
 `PR (checker)` verifies the imported compiler with the build driver and runs
@@ -603,12 +571,8 @@ cache. An ARM64 PR can reuse a verified compiler from an earlier run of that
 PR or rebuild on a cache miss.
 When the plan selects `Windows`, that job verifies MinGW GCC 16.1.0, restores
 or builds the Windows compiler, then runs `sh scripts/windows_targeted.sh`.
-The C build of `ouro-native-build.exe` uses the job's CPU and memory allocation.
-Its Windows Job Object limits total process-tree commit. The report records
-`PeakJobMemoryUsed` in MiB, which can include a denied allocation. A standalone
-run without a complete allocation uses one C worker.
-The suite checks native binary64 and its DLL ABI, U64 boundaries shared with
-the browser fixture, and partial application in the U64 C runtime. The process
+It checks native binary64 and its DLL ABI, U64 boundaries shared with the
+browser fixture, and partial application in the U64 C runtime. The process
 tests cover parallel execution and U32 success, launch failure and join failure.
 Each run writes its reports
 under `_build/ci/windows-targeted/run.*`.
@@ -625,28 +589,32 @@ inputs select all sixteen compiler shards, as do unclassified changes.
 
 The `Kernel` check runs after all CI branches, including failed ones. It
 matches the plan digest and tested SHA, the expected GitHub job results,
-and the exact job, gate and fixture IDs reported for each group. It checks the
+and the exact gate and fixture IDs reported for each group. It checks the
 published matrices against the gate registry, native shard inventory and tool
 demand. Each report must name its planned GitHub job and logical group. A missing,
 duplicate, failed, cancelled or skipped required result blocks the aggregate.
 On a partial rerun, the verifier selects the latest available group report
 within that run and checks its attempt, plan and compiler identity.
-On a failed push to `main`, the `Kernel` summary identifies failed gates and
-their logs when matching reports are available.
 
-The `main protection` ruleset (ID `22976202`) requires `Kernel` from GitHub
-Actions (app ID `15368`). Branches must be up to date before merging. The
-merge queue is disabled. CI also accepts `merge_group` events.
+The recommended required check is `Kernel` from GitHub Actions. Its name is
+stable across path selections and merge groups. Changing the live branch
+ruleset requires separate maintainer approval. Keep the existing required
+check active until the replacement protects the same branches and rejects an
+incomplete run.
 
-Changes confined to root Markdown or ordinary Markdown under `docs/` use the
-`docs` profile. This runs workflow and project policy, API baseline drift,
-documentation generation checks and documentation examples. In hosted CI the
-Fast group checks the API baseline and the Docs job runs the other gates.
-The same profile covers the generated API index and pages matching a current standard-library
-module. The documentation suite compares their contents with the generator's
-output. Unknown API pages, the stage0 hash manifest and trust or build design
-documents expand PR validation. CI and release documents have the additional
-checks below. Mixed changes combine the selected checks.
+In hosted CI, root Markdown (including `AGENTS.md`) and Markdown under `docs/`
+select documentation checks rather than the expanded PR matrix. The Fast group
+checks the API baseline. The Docs job still needs the verified host compiler for
+native workflow policy, project policy, links and example synchronization.
+For same-repository documentation-only PRs, CI can skip the compiler build by
+importing an exact archive from a successful default-branch CI push. The
+producer must match the workflow and input keys. The archive must pass the
+usual hash and bootstrap verification. If no archive qualifies, CI builds the
+compiler. All documentation checks run against the tested revision.
+Documentation-only changes run the generator check when they touch a recognized
+page or index under `docs/api/`. Unknown API pages and the stage0 hash manifest retain expanded PR
+validation. CI and release documents have the additional checks below. Mixed
+changes combine the selected checks.
 
 ```sh
 python3 scripts/ci_gate.py --profile docs --out _build/ci/docs
@@ -658,13 +626,28 @@ python3 scripts/ci_gate.py --profile docs --out _build/ci/docs
 group, it uses the group's base and tested SHA. A push to `main` or `master`
 uses the event's `before` and tested SHA. A NUL-delimited Git diff with rename
 detection disabled includes both names of a renamed file. Missing revisions, Git errors, timeouts,
-oversized output and empty or invalid diffs select the complete PR fallback.
-An unreadable dependency needed to select code contracts or an explicit
-`--full` selects the same coverage, including all four production
-lint shards, `lint-fixtures`, `lint-clippy` and extended analyzer precision.
-With an exact diff, CI, bootstrap and trust inputs can expand trust validation
-while changed production files still receive language and style lint.
-Affected analyzer and lint rules select their blocking fixtures.
+oversized output and empty or invalid diffs select the expanded PR matrix with
+bootstrap and full lint checks. With an exact diff, `lint-changed` checks the
+affected production files; the lint fixture and Clippy phases run for their
+own inputs. Unclassified inputs retain the broad compiler regression set.
+CI policy changes run routing self-tests and native policy checks. They do not
+select Windows, macOS, site or editor validation by themselves. Bootstrap,
+cache and generated compiler inputs select the stage fixpoint, bootstrap evidence
+and full cache parity checks.
+
+Nightly Smith is not part of the automatic PR, merge-group or push plan, even
+if the diff is unavailable. It still runs in scheduled Full and can run in the
+PR workflow with an explicit full dispatch. The explicit `--full` plan also
+selects all four production lint shards. The scheduled Full workflow also builds
+and runs kernel hardening on Apple Silicon and Intel macOS. Those jobs report
+separately from the Linux and Windows release-admission manifest.
+
+Edits to `tools/fmt.ouro`, `tools/fix/main.ouro` or `tools/analyze/main.ouro`
+select the corresponding suite and suites that exercise that entry point. They
+keep changed-source lint, affected compiler fixture shards and the shared Smith
+regression. Shared tool modules retain the broader route. If the diff also
+changes runtime or other platform-sensitive inputs, it still selects their
+platform jobs.
 
 For a shadow comparison, use a checkout at the exact tested commit and the
 same PR base and source head for both plans. These commands produce planning
@@ -687,14 +670,6 @@ For a prepared-tool rollback, set the Actions repository variable
 `OURO_CI_PREPARED_TOOLS` to `disabled` before producing a new plan. The
 planner records this mode and routes the same gates and fixtures to build
 their tools locally.
-
-When a PR plan selects at least two production lint shards and tool sharing
-is enabled, one Linux job prepares `ouro-lint`, its three companions and
-`ouro-pkg`. Each selected shard verifies the archive digest, run, producer
-attempt, tested commit, compiler and native receipts before it accepts the
-tools. Its gate report records the archive digest. Other compiler groups can
-start as soon as their own prerequisites finish. A single selected shard
-prepares its tools in its own job.
 
 The default mode, `with-smith`, shares the surface tools when the hosted
 plan selects both Smith profiles. After the host compiler is ready, two Linux
@@ -735,12 +710,6 @@ Hosted compiler builds select a worker budget before calculating their keys.
 The default `auto` uses the CPU and memory available to the job on Linux,
 macOS and Windows. Full validation and Release toolchain builds use the same
 selection. A parent allocation and the scheduler ceiling still apply.
-On macOS, `vm_stat` reports overlapping sets of reclaimable pages. The
-selector adds the largest count to the number of free pages. Without a parent
-allocation, `auto` takes up to three more samples at one-second intervals if
-the first positive budget limits the usable CPU slots. With a numeric job cap,
-it only retries a positive budget below the 3072 MiB bootstrap minimum. The
-selector reports the samples and uses the latest available measurement.
 The PR workflow also accepts the repository variable `OURO_PR_JOBS` as a
 lower cap. The budget step reports the CPU slots and MiB shared by children.
 
@@ -777,7 +746,7 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 
 | Changed area | Additional checks |
 | --- | --- |
-| Formatter, fixer and analyzer implementations | Formatter, fixer, affected analyzer precision, memory budgets, LSP and integration tests |
+| Formatter, fixer and analyzer implementations | Formatter, fixer, analyzer precision, memory budgets, LSP and integration tests |
 | Package manager | Package suite, user tests, memory budgets and release packaging |
 | LSP implementation | LSP protocol, memory budgets and OuroSmith |
 | Documentation generator | Documentation, memory budgets and OuroSmith. The shared document model also selects LSP. |
@@ -802,11 +771,11 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 Mapped tool implementations run the syntax and strict quality firewalls,
 structural quality and documentation examples. Each implementation also runs
 the integration suites that exercise it. Changed production Ouro sources select
-`lint-changed-fast` on a known diff. A change confined to `.shellcheckrc` selects ShellCheck,
+`lint-changed`. A change confined to `.shellcheckrc` selects ShellCheck,
 and a change confined to `quality/ruff.toml` selects Ruff.
-For unclassified paths in a known diff the planner expands trust and portable
-checks. Shared compiler, runtime and standard-library inputs also select
-kernel-extra.
+For unclassified inputs the planner selects the complete PR inventory and
+portable checks. Shared compiler, runtime and standard-library inputs also
+select kernel-extra.
 
 Edits to `README.md` in `samples/demo`, `samples/examples`, `samples/tutorial`,
 `samples/scientific`, or `samples/bioinformatics` select `docs-examples` and
@@ -839,18 +808,12 @@ with the producer is an error. `Kernel` still requires every selected job to
 succeed; a skipped required job or failed/cancelled matrix cannot satisfy it.
 Do not require individual dynamic matrix names in branch protection.
 
-On a push to `main`, a cancelled Portable job makes `Report Portable
-cancellation` eligible to run. The report marks the cancellation as a failure
-when its runner starts.
-
 The GitHub job summary lists selected groups and gates. Runner availability
 determines start times. Full creates a job for each selected group and OS.
-The hosted `fast-host` group finishes its selected compiler-free checks after a
-failure and records every blocking failure in `ci-summary.json`. Other routed
-PR matrix groups, including `host-cache`, `host-analysis` and `host-smith`, use
-`--fail-fast` and record unexecuted gates as `not_run`. On pull requests these
-groups and `fast-host` emit a GitHub error annotation for each blocking failure
-after writing the summary. Full and ordinary local
+PR matrix jobs continue independently after a sibling failure. Each group
+stops at its first blocking failure and records unexecuted gates as `not_run`.
+On pull requests, routed `--fail-fast` runs emit GitHub error annotations for
+blocking failures after writing `ci-summary.json`. Full and ordinary local
 profiles gather all failures. A new CI run can cancel an obsolete run on the
 same PR or ref. Full uses a separate concurrency group with cancellation disabled.
 The already-compressed PR compiler archive uploads with `compression-level: 0`
@@ -926,44 +889,26 @@ revision and plan.
 ```sh
 python3 scripts/compiler_shards.py --fixture-plan
 python3 scripts/compiler_shards.py --balance-reports "$SHARDS_JSON"
-python3 scripts/compiler_shards.py --compare-shards "$SHARDS_JSON"
 ```
 
-The candidate balances measured preparation and execution time and uses
-per-fixture peak RSS samples when coverage is complete. For equal loads it
-prefers fixtures with shared imports. It retains each shard's capacity and the
-dedicated `source_spans` shard. Review the candidate before updating the native
-inventory. `--compare-shards` uses one cohort for the registered layout and
-balanced layouts of 8, 12 and 16 shards. The p95 and maximum sum fixture work
-within a shard. The two-worker RSS estimate sums its two largest sampled peaks.
-Queue time, runner setup and overlap during prewarming require separate
-measurements.
+The candidate balances measured preparation and execution time. For equal
+loads it prefers fixtures with shared imports. It retains each shard's
+capacity and the dedicated `source_spans` shard. Review the proposed
+assignment before updating the registered inventory. Incomplete timings
+cannot support a new assignment.
 
-Scheduled Full summarizes the current and candidate layouts when all sixteen
-Linux compiler shards provide receipts for the same attempt, revision, plan
-and compiler. A failure in another group still fails Full. Its job summary
-includes the download command for the matching archives. Extract the receipts
-into `RESULTS_DIR` and run the comparison on the tested revision.
+Scheduled Full writes the candidate and the measured Linux fixture profile to
+its job summary when all sixteen compiler shards report the expected results.
+The summary includes the command to download the matching result archives and
+rerun `compiler_shards.py --collect-results` on the tested checkout. It binds
+the reports to the run, attempt, revision, plan and compiler. A failure in
+another group is reported by the Full gate and leaves complete compiler
+measurements available for review.
 
-```sh
-python3 scripts/compiler_shards.py --collect-results "$RESULTS_DIR" --out profile.json
-python3 scripts/compiler_shards.py --compare-shards profile.json
-```
-
-The collected profile preserves each fixture's prewarm, check, build and
-execution times in nanoseconds when the shard provides them. Older shard
-receipts contain only preparation and execution. Check and build intervals end
-at their native log writes. During a shard, the supervisor samples the log
-filesystem clock against the monotonic clock every 30 seconds. Adjacent
-samples must agree within their measurement windows and a 20 ms timestamp
-tick. The supervisor uses those samples to estimate monotonic phase times.
-An invalid clock interval leaves the fixture timings unavailable and the
-report records the reason.
+Each new fixture timing records prewarm, check, build and execution separately
+in nanoseconds. Check and build intervals end at their native log writes.
 The execution interval includes golden comparison when present. Per-fixture
 prewarm work can overlap. Use the shard's `prewarm_s` for elapsed prewarm time.
-When preparation stops early, a passing native run can still report its check,
-build and execution times in `native_fixture_costs`. The full profile collector
-requires complete preparation evidence for each shard.
 
 To measure repeated preprocessing, pass fixture roots and an existing compiler.
 Each root gets a separate checked invocation with its ordered imports. The report
@@ -983,53 +928,23 @@ profile. User-test and stage-loop gates remain separate.
 
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
-shard manifest and shard contents for all six host images. The build uses `O0`
-and has one 900-second deadline and a 3 GiB memory limit. On hosted Windows,
-`--jobs auto` can use up to three allocated CPUs to compile independent C
-objects. Each C worker requires 1 GiB of the build budget. The build and all
-its descendants share a Windows Job Object with the selected CPU affinity and
-commit limit. The source compiler and subsequent native probes each run on one
-CPU. The serial build remains available with `--jobs 1`. The host report records
-each probe listed by `probe_cases()` in `scripts/frontend_host_suite.py`.
+shard manifest and shard contents for all six host images, using one worker,
+`O0`, and a build budget of 3 GiB and 30 minutes. All 60 host probes remain required.
 The host build records start and completion markers for compiler emission,
 helper uniquification, hook installation, and publication, so a timeout can be
 assigned to the last unfinished phase without inferring it from compiler trace.
-During compiler emission, `compiler-compiled-ok` marks source acceptance,
-`compiler-walking-cores` marks the start of the core walk after checked body
-preparation, and `compiler-emit-cores` precedes C output. Each elapsed time
-runs from compiler start until the supervisor observes that diagnostic in
-stderr. Diagnostics observed together can have the same timestamp.
-The focused Windows process API build also records `compiler-after-preprocess`,
-`compiler-after-parse-units`, `compiler-after-resolve-imports` and
-`compiler-after-check-decls` from P2's heap trace. These times locate work
-before source acceptance. The full stderr is available in the build evidence.
-Each C worker writes a complete `CC` line before invoking the compiler.
-Completed builds record per-object results in `build.json`. A bounded Windows
-process reports all 32 bits of the child exit code, including Windows exception codes.
 The diagnostic `n1-host --timings ROOT.ouro OUT.exe UNIT.ouro ...` option records
 monotonic elapsed wall seconds at source-checking, replay, type-normalization,
-lowering, MIR, GC, codegen, and publication boundaries. For the first 24 functions,
-codegen also records the function ID, block and local counts, and elapsed time
-through body encoding and assembly. For managed functions the trace includes
-root collection, liveness rounds 1, 2, 4 and subsequent powers of two, and
-the total round count before the host retains the result. Final markers cover
-the last prepare step, PE fixup planning and patch application, and retention
-of their results. The PE function scan records its first eight calls and later
-powers of two. Each sample marks entry, return and retention. The entry
-includes the function symbol and its encoded size in bytes when both fit a
-host word. The trace also marks the return from checked code generation and
-the final image copy. The bounded-process API build enables these measurements.
-The process API check requires
-ordered prepare start, return and end markers. When the trace includes nested
-events, it checks the environment pair and every symbol lookup pair.
-The host reports unavailable or backward clock samples explicitly. Timed runs
-use the regular acceptance checks and deadlines. A host probe verifies the
-function count for a deeply nested concatenation and the order of the timing records.
+lowering, MIR, GC, codegen, and publication boundaries. The bounded-process API
+build enables it to locate native-compilation timeouts. Unavailable or backward
+clock samples are reported explicitly; timing never changes acceptance or a
+deadline. A required host probe checks timing output. Ordinary host invocations
+retain their existing diagnostic bytes.
 
 On Windows, the required frontend-security host suite also uses its freshly
 built `n1-host` to emit the 53 bounded-process API laws, runtime fixture, and
-denied-commit child as direct PE32+ images. The required host probes cover
-reachability/flow-round fuel, error-payload and nested
+denied-commit child as direct PE32+ images. All 60 host probes
+remain required, including reachability/flow-round fuel, error-payload and nested
 allocation, root clearing, per-declaration source checking, per-contract result
 retention, and PE operation
 lifetime checks, descriptor renumbering, forced codegen fallback, and canonical
@@ -1082,12 +997,15 @@ The runtime IO suite also runs the C writer observer and its protocol tests.
 It compiles the writer harness as separate translation units; only the test
 `ouro_io.c` object receives `ouro_io_write_test.h`. The configured C producer,
 sources, objects and driver are pinned before and after observation. All 12
-write cases and four malformed-driver cases require exact raw status, streams
-and file bytes within a 90-second observer deadline. The existing backend
-enforces the configured 3072 MiB cap for the Windows process tree and each
-Linux process. Darwin inherits the host address-space limit. Windows cases
-hold a readable ordinary file and verify direct-open sharing status 32. POSIX
-cases verify direct no-follow refusal and retain ordinary symlink-target bytes.
+write cases, five backup-copy cases, and four malformed-driver cases require
+exact raw status, streams, and file bytes within a 90-second observer deadline.
+The backup cases check binary and empty copies, refusal to open an existing
+destination, and write and close failures before the original can be updated.
+The existing backend enforces the configured 3072 MiB cap for the Windows
+process tree and each Linux process. Darwin inherits the host address-space
+limit. Windows cases hold a readable ordinary file and verify direct-open
+sharing status 32. POSIX cases verify direct no-follow refusal and retain
+ordinary symlink-target bytes.
 These C controls do not establish native runtime acceptance.
 
 The same fresh host also builds the exclusive-directory API laws and native
@@ -1202,12 +1120,8 @@ different measurement and is not reused as an executable baseline.
 `kernel_profile.py --baseline-out` records an explicitly requested baseline;
 it never updates the blocking budgets.
 
-For ordinary production-source changes, `checker` runs `compiler-depth-contracts`
-with `scripts/kernel_scale.py --profile depth --scope contracts`. One build
-checks all 15 depth operations at depth 2 and rejects a free de Bruijn index
-with failure code 6 and process exit 1. Changes to a probe or its compiler
-or runtime inputs select the corresponding full scale or depth gate. Each
-full command uses its executable for both small and large inputs.
+The required `compiler-scale` and `compiler-depth` gates preserve the former
+large-input and public checked-API contracts through Ouro probes:
 
 ```sh
 python3 scripts/kernel_scale.py --profile scale --out _build/kernel_scale/scale
@@ -1220,8 +1134,8 @@ run, including declaration IDs and dependency-edge coverage. Depth covers all
 rejection must be the exact typed resource outcome; a crash, timeout, or host
 memory termination cannot satisfy it. The host verifies complete ordered
 protocols, current source and producer hashes, executable receipts, and limits.
-The full gates are required in nightly and manual `kernel` groups and the
-standalone `kernel` profile. The standalone profile
+These gates are blocking in the PR `checker` group, the nightly and manual
+`kernel` groups, and the standalone `kernel` profile. The standalone profile
 runs the canonical compiler suites and the generated Core profile.
 
 ### Handwritten C host analysis
@@ -1372,15 +1286,6 @@ compiler keys and archive digests to the planned gates and fixtures. The
 aggregate checks each group report and the Docker source hashes. A successful
 complete run returns `tested_sha`, `manifest_sha256` and `complete=true`.
 
-At 08:17 UTC, the scheduled Release workflow independently checks Full on the
-default branch. `Scheduled Full health` reports the last completed run and
-any newer queued or running attempt. It fails if the last completed run failed
-or was cancelled, if proof for its exact SHA and attempt is missing, or if the
-verified event was scheduled over 48 hours ago. The summary links the run and
-its jobs. It also reports recent CI times on the default branch and compares
-completed push attempts when their job sets and definitions match. Each release
-candidate requires its own Full result.
-
 For diagnostics, select a profile (`nightly`, `manual`, `kernel` or
 `stage-loop`), a named group or lint family, and `linux`, `windows` or
 `both`. For example, `task=validate`, `profile=nightly`, `family=lint`
@@ -1392,30 +1297,10 @@ Each group can reuse the verified compiler from its OS producer.
 `independent_bootstrap=true` builds a separate cold compiler in each group.
 Focused and independent runs produce diagnostic evidence.
 
-Use `task=process-api`, `platform=windows`, `family=all` and
-`independent_bootstrap=false` for the bounded process API diagnostic with the
-verified Windows x64 host compiler. It checks the full import closure of
-`tests/frontend_process_api_codegen.ouro` and builds the production
-`n1-host` from `runtime/n1_host_main.c`. The build report must identify
-that executable and its generated C shards. The host then compiles the
-53-law program from source and runs the resulting PE under the usual limits.
-
-For a cold worker-count comparison, dispatch `task=bootstrap-workers` with
-`family=all` and `platform=linux` or `both`. It requests 2 and 4 workers on
-separate fresh Linux runners at the same commit, with caching disabled. The
-comparison requires both allocations, matching runner and build inputs,
-and matching generated C. It reports
-build wall time, historical and P1/P2 spans, and sampled peak process-tree RSS.
-To inspect a completed pair offline, unpack `bootstrap-workers-<run-id>-<attempt>-2`
-and `bootstrap-workers-<run-id>-<attempt>-4` into `DIR_TWO` and `DIR_FOUR`, then run
-`python3 scripts/ci_bootstrap_workers.py compare "$DIR_TWO" "$DIR_FOUR"`.
-
-Dispatch `task=portable-intel` on the branch under review with `family=all`
-and `platform=both`. One `macos-26-intel` runner builds the dispatch commit
-from cold inputs and runs the same kernel hardening checks as Portable.
-The summary records the commit, architecture, build time and kernel result.
-The `portable-intel-<run-id>-<attempt>` artifact contains the timing and
-validation reports.
+The manual `bootstrap-workers` task compares cold Linux builds with two and
+four workers on the same revision. Select `family=all` and `platform=linux`
+or `both`. The comparison checks the runner image, CPU, build inputs, generated C
+and compiler evidence before reporting elapsed time and peak process-tree memory.
 
 `Editor` validates `editors/vscode/`. Its npm manifest and lockfile also select
 the repository version and release packaging checks. `Site` validates `site/`
@@ -1447,8 +1332,8 @@ The nightly and manual profiles also run `analyze-production`
 (`python3 scripts/analyze_production_suite.py`), which sweeps the production
 scopes with the structured analyzer and fails on any finding from the promoted
 `--enable-strict` family set or on a frontend rejection that
-`quality/analyze_production.json` does not list. Both profiles also run extended
-`analyze-precision`.
+`quality/analyze_production.json` does not list; the PR profile keeps the
+fixture-based `analyze-precision` gate.
 
 Validation jobs have read-only permissions. Release grants `contents: write` to
 its guarded `Publish` job. The guarded `Attest release archives` job receives
@@ -1552,15 +1437,8 @@ previous journal in its output directory.
 ## Caches
 
 Hosted and local caches may accelerate C objects, native tool binaries,
-frontend regeneration, self-hosted modules, and generated-C shards. A pull
-request can read eligible caches from its base branch. CI also reuses compiler
-and native tool artifacts from earlier runs of the same repository's pull
-request. Each run produces fresh results for its selected checks.
-
-Artifact-only jobs disable Actions cache access with `cache-mode: none`.
-Restore-only jobs use `cache-mode: read`. Jobs that populate eligible caches
-keep GitHub's event-specific access and the existing save conditions. Release
-limits its reusable Full validation to reads.
+frontend regeneration, self-hosted modules, and generated-C shards. Pull requests
+restore shared Actions caches. Trusted branch or scheduled workflows can save them.
 
 The host compiler cache key includes the runner OS, architecture and the
 bootstrap driver's full current input identity, including the host C compiler
@@ -1570,39 +1448,24 @@ the input manifest, and the P1/P2 generated C referenced by the receipt. The
 build driver verifies the evidence before reusing the compiler. It builds a
 current compiler when reuse is unavailable. Portable uses the same input
 identity in its macOS cache key.
-On Apple Silicon, Portable links the same object twice in separate directories,
-verifies both signatures with `codesign`, and compares the executable hashes.
 
-Pushes to `main` and `master` may restore or save the branch's compiler cache.
-On a pull request, Linux, macOS and Windows look for an artifact from a
-successful compiler job in a previous attempt or run. The job must belong to
-the same repository and pull request. The workflow, platform, build policy,
-compiler inputs and historical key must match. CI reads
-the artifact by its GitHub ID, verifies the archive and payload digests, and
-checks the compiler receipt and P1/P2 evidence against the current checkout.
-For a rerun of the same PR workflow, CI can use the merge commit retained
-by GitHub for that run. It verifies the local checkout, the producer job and
-the marker upload from the previous attempt.
-Unavailable or rejected evidence triggers a build. The build driver reports verified reuse as
-`BOOTSTRAP: current compiler unchanged; checked successor reused`.
+Linux, Windows and macOS compiler jobs on same-repository pull requests can
+import an archive produced by a successful compiler job in a completed run or
+previous attempt of the same PR. The producer must match the workflow, build
+policy, platform, compiler inputs and historical key. CI verifies the GitHub
+artifact and its member by SHA-256, then checks the installed compiler and P1/P2
+evidence against the current checkout. A missing or rejected archive triggers
+normal bootstrap. Native validation still runs on each selected platform.
 
-An executable-bit change to an offline reporting command such as
-`scripts/ci_timing_report.py` can reuse the same script blob. Changes to its
-contents or file type invalidate the previous producer.
+A mode-only change to a registered offline reporting command such as
+`scripts/ci_timing_report.py` keeps the same script blob eligible. Changes to script
+contents, file types and bootstrap helpers require matching producer policy.
+The build driver's `BOOTSTRAP: current compiler unchanged; checked successor reused`
+records verified reuse. Only protected branch pushes save shared PR suite and
+compiler caches. The Site, Pages and Editor jobs transfer npm's package cache
+under `~/.npm/_cacache`.
 
-The same provenance checks apply to `ouro-test`, `ouro-collect`, `ouro-repo-gate`,
-the analyzer driver and the linter. The receiving job checks the native build
-receipt, source inputs, compiler and host ABI. A change to a Linux runner's
-image build can still use a linked tool for the same OS, architecture and libc.
-The artifact records the image and linker used to build it. Selected consumers
-run their own gates with these tools. CI retains PR build artifacts for 30 days.
-
-Editor and Site save npm package downloads under `~/.npm/_cacache` in the same
-pull request's merge-ref cache. Each job keys downloads by its own lockfile
-and runner OS. The protected-branch caches for Editor, Site and Pages also
-store only `~/.npm/_cacache`. Each run executes `npm ci` and validates the editor or site.
-
-In public repositories, the Linux, Windows and macOS compiler jobs can restore
+In public repositories, all three compiler jobs can restore
 the historical cache into the runner's
 temporary directory after an exact compiler cache miss. It covers C0 and both
 historical bridges in the [bootstrap sequence](build.md#c-bootstrap). The driver
@@ -1616,17 +1479,6 @@ from a successful first CI attempt on a push to `main` or `master` in the same
 repository. An unavailable digest or a mismatch triggers a build from the
 pinned inputs.
 
-To check historical reuse, start with a successful first push attempt that
-saved the cache and published `bootstrap-history-<historical-key>-<packet-sha256>`.
-Open the compiler job for a later pull request on the same platform. It must
-have the same historical key and need a new current compiler. In its report
-artifact, `build-timing.json` must show `historical.cache` as `hit`,
-`historical.source` as `verified_runner_packet`, a positive
-`historical.restored_bytes`, and the packet digest from the push.
-Check the matching bootstrap `report.json` for reused C0 and bridge stages
-and completed P1/P2. Compare the compiler job elapsed time with a cold
-build on the same runner type.
-
 Paths and Full selection each compute one digest from the tracked suite inputs
 of the tested commit. Matrix jobs receive this digest from the selector.
 Suite keys include the runner OS, architecture, group and host compiler input
@@ -1634,18 +1486,15 @@ key. Full also includes its profile. A Full fallback stays in the same group
 and compiler configuration.
 
 The PR `runtime-io` and `frontend-security` groups first request their own
-archives, then try the `tests` prefix for the same compiler. Kernel checks its own prefix first. Docs can read the
+archives, then try the `tests` prefix for the same compiler. Docs can read the
 `checks` archive. Only trusted branch pushes save PR suite caches.
 
-In a cache-enabled complete Full, each platform's host compiler job prepares
-and verifies the five production lint tools once. It may restore its exact
-native tool cache for that platform, compiler and suite input digest. Only
-an eligible default-branch run can save that cache. The producer publishes a
-run artifact bound to its OS, architecture and compiler attempt. Each of the
-four production shards for that platform checks the package before its own
-`--deny` scan. Full checks all eight gate receipts against the two published
-digests. With `disable_cache`, or when independent bootstrap is selected,
-the jobs prepare their tools locally.
+The four production lint shards in a complete Full can share an exact native
+tool cache for their platform, compiler and suite inputs. On a miss, an
+eligible scheduled or manual default-branch run can save the prepared tools
+before it scans production sources. Each shard verifies `ouro-lint`, its
+companions and `ouro-pkg` before its own `--deny` scan. The cache controls
+for cold and independent runs also apply to these tools.
 
 Restored data is followed by the relevant parity, hash, regeneration, or
 compiler-checking validation. Cache state does not establish program acceptance
@@ -1675,42 +1524,28 @@ profiles still prepare every required text and test tool.
 
 Use `scripts/ci_timing_report.py` to read saved evidence. Set `RUN_JSON`
 to a saved GitHub Actions run-attempt response and `JOBS_JSON` to the jobs
-response or an array of all jobs pages from that attempt. For the cold/warm
-PR example, use the matching run and jobs responses and a downloaded group
-`ci-summary.json` from each attempt.
+response or an array of all jobs pages from that attempt. These commands
+read local files and print JSON.
 
 ```sh
-python3 scripts/ci_timing_report.py --run "$RUN_JSON" --jobs "$JOBS_JSON" \
-  --gate-report "$COLD_GATE_REPORT" --change-class compiler --cache-state cold > before.json
-python3 scripts/ci_timing_report.py --run "$WARM_RUN_JSON" --jobs "$WARM_JOBS_JSON" \
-  --gate-report "$WARM_GATE_REPORT" --change-class compiler --cache-state warm > after.json
-python3 scripts/ci_timing_report.py --compare before.json after.json
+python3 scripts/ci_timing_report.py --run "$RUN_JSON" --jobs "$JOBS_JSON"
 python3 scripts/ci_timing_report.py --gate _build/ci/pr/ci-summary.json
 python3 scripts/ci_timing_report.py --bootstrap "$BOOTSTRAP_REPORT"
-python3 scripts/ci_timing_report.py --quality-log _build/ci/pr-lint-contracts/lint-semantic-contracts/gate.log
+python3 scripts/ci_timing_report.py --quality-log _build/ci/pr-lint-clippy/lint-clippy/gate.log
 ```
 
 The Actions report separates wall time, time before job creation, per-job
 wait and total runner minutes. Concurrent jobs contribute separately to
-runner minutes. When GitHub records a cancellation before runner assignment,
-the job contributes its wait through cancellation and zero execution time.
-Add `--needs "$NEEDS_JSON"` to identify the observed critical path. The file
-identifies the same run ID, attempt and head SHA and maps
+runner minutes. Add `--needs "$NEEDS_JSON"` to identify the observed critical
+path. The file identifies the same run ID, attempt and head SHA and maps
 each GitHub job ID to its prerequisite IDs. Missing timestamps, missing jobs
 or an incomplete dependency graph leave the affected measures unavailable.
-Use two completed attempts from the same repository, workflow, event, change
-class and conclusion. Supply each attempt's observed cache state (`warm`,
-`cold` or `mixed`). To compare different cache states, both attempts must
-share the head SHA, job names and outcomes. For a PR, `--gate-report` binds
-each attempt to the tested merge SHA and plan digest, which must also match.
-`after_minus_before` gives the change in admission time, wall time and runner
-minutes. Different timing
-origins on a retry leave admission and wall deltas unavailable.
-`--bootstrap` accepts a bootstrap `report.json` or a compiler `build-timing.json`.
-Its `exclusive_phases_s` partitions elapsed time into observed stage windows,
-verification where measured, and the remaining time. The quality report
-records `raw_rc` as `1` for the expected rejection of the ambiguous declaration.
-The gate also checks its diagnostic.
+For comparisons, label a run with `--change-class` and `--cache-state`
+(`warm`, `cold`, `mixed` or `unknown`). These labels come from the caller.
+Compare equivalent inputs and outcomes. `--bootstrap` accepts a bootstrap
+report or a compiler `build-timing.json`. Phase spans can include concurrent
+commands. The quality report records `raw_rc` as `1` for the expected rejection
+of the ambiguous declaration. The gate also checks its diagnostic.
 
 For a gate summary, `--gate` retains the reported build identity, scheduler
 budget, per-gate CPU slots, memory allocation and sampled peak RSS where

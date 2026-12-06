@@ -32,6 +32,7 @@ MAX_ORACLE_CODE = MALFORMED_ORACLE_CODE + len(FAULTS) - 1
 CORE_INDEX = {name: index for index, (name, _) in enumerate(CORE)}
 NODE_IDENTITIES = ("distinct_nodes", "same_node")
 QUERY_PROFILE_ROW = struct.Struct("4B")
+QUERY_PROFILE_ORACLE_OFFSET = 3
 TIMED_MODES = ("reference", "candidate")
 QUERY_LINE = re.compile(r"Q ([0-9]{1,7}) ([0-9]{1,2}) ([0-3])\n")
 FOOTER = re.compile(r"DONE" + r" ([0-9]{1,7})" * 6 + r"\n")
@@ -142,15 +143,15 @@ def outcome_matrix() -> list[list[int]]:
 
 def outcome_coverage(matrix: list[list[int]]) -> tuple[dict, tuple[int, ...]]:
     oracle = tuple(map(sum, matrix))
-    candidate = tuple(map(sum, zip(*matrix, strict=True)))
+    candidate = tuple(map(sum, zip(*matrix)))
     return {
         "queries": sum(candidate),
-        "oracle": dict(zip(ORACLE_OUTCOMES, oracle, strict=True)),
-        "candidate": dict(zip(CANDIDATE_OUTCOMES, candidate, strict=True)),
+        "oracle": dict(zip(ORACLE_OUTCOMES, oracle)),
+        "candidate": dict(zip(CANDIDATE_OUTCOMES, candidate)),
         "oracle_decisions": oracle[0] + oracle[1],
         "candidate_decisions": candidate[0] + candidate[1],
-        "by_oracle": {outcome: dict(zip(CANDIDATE_OUTCOMES, row, strict=True))
-                      for outcome, row in zip(ORACLE_OUTCOMES, matrix, strict=True)},
+        "by_oracle": {outcome: dict(zip(CANDIDATE_OUTCOMES, row))
+                      for outcome, row in zip(ORACLE_OUTCOMES, matrix)},
     }, candidate
 
 
@@ -160,28 +161,28 @@ def verification(output: str, trace: ReplayInput) -> tuple[dict, tuple[int, ...]
     matrix = outcome_matrix()
     by_identity = [outcome_matrix() for _ in NODE_IDENTITIES]
     by_pair = defaultdict(outcome_matrix)
-    position = 0
+    output_offset = 0
     events = QUERY_PROFILE_ROW.iter_unpack(trace.query_profile)
-    for index, (left, right, same_node, expected) in enumerate(events, 1):
-        row = QUERY_LINE.match(output, position)
+    for ordinal, (left, right, same_node, captured_oracle_code) in enumerate(events, 1):
+        row = QUERY_LINE.match(output, output_offset)
         if row is None:
-            raise ValueError(f"verify replay has no valid row for query {index}")
-        reported, oracle, candidate = map(int, row.groups())
-        if reported != index or oracle > MAX_ORACLE_CODE:
-            raise ValueError(f"verify replay returned invalid values for query {index}")
-        if oracle != expected:
-            raise ValueError(f"verify replay oracle for query {index} is {oracle}, captured {expected}")
-        if candidate < 2 and candidate != oracle:
-            raise ValueError(f"query {index} disagrees (oracle {oracle}, candidate {candidate})")
-        outcome = min(oracle, MALFORMED_ORACLE_CODE)
-        matrix[outcome][candidate] += 1
-        by_identity[same_node][outcome][candidate] += 1
-        by_pair[left, right, same_node][outcome][candidate] += 1
-        position = row.end()
+            raise ValueError(f"verify replay has no valid row for query {ordinal}")
+        reported_ordinal, oracle_code, candidate_code = map(int, row.groups())
+        if reported_ordinal != ordinal or oracle_code > MAX_ORACLE_CODE:
+            raise ValueError(f"verify replay returned invalid values for query {ordinal}")
+        if oracle_code != captured_oracle_code:
+            raise ValueError(f"verify replay oracle for query {ordinal} is {oracle_code}, captured {captured_oracle_code}")
+        if candidate_code < 2 and candidate_code != oracle_code:
+            raise ValueError(f"query {ordinal} disagrees (oracle {oracle_code}, candidate {candidate_code})")
+        oracle_category = min(oracle_code, MALFORMED_ORACLE_CODE)
+        matrix[oracle_category][candidate_code] += 1
+        by_identity[same_node][oracle_category][candidate_code] += 1
+        by_pair[left, right, same_node][oracle_category][candidate_code] += 1
+        output_offset = row.end()
     coverage, counts = outcome_coverage(matrix)
-    check_footer(output, position, "verify", trace, counts)
+    check_footer(output, output_offset, "verify", trace, counts)
     coverage["by_node_identity"] = {
-        name: outcome_coverage(group)[0] for name, group in zip(NODE_IDENTITIES, by_identity, strict=True)
+        name: outcome_coverage(group)[0] for name, group in zip(NODE_IDENTITIES, by_identity)
     }
     coverage["by_constructor_pair"] = [
         {"left": CORE[left][0], "right": CORE[right][0], "same_node": bool(same_node),

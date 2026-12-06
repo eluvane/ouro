@@ -1124,7 +1124,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
             "cflags": ["-O1"], "link_flags": [], "environment": {},
             "sources": {unit: NATIVE.sha256_file(repo / unit)
                         for unit in (*LOCAL_COMPOSED_UNITS, *NATIVE.RUNTIME)}}
-        cfg = SimpleNamespace(get_bool=lambda name: name == "cache_enabled", path=lambda _name: repo / "cache")
+        cfg = SimpleNamespace(get_bool=lambda _name: True, path=lambda _name: repo / "cache")
         directory = repo / "cache/tool"
         directory.mkdir(parents=True, exist_ok=True)
         generated = directory / "tool.gen.c"
@@ -1166,7 +1166,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
             "compiler_id": inputs["cc"], "command": command,
             "command_hash": NATIVE.build.command_hash(command, inputs["cc"]),
             "objects": {NATIVE.build.path_key(obj): NATIVE.sha256_file(obj) for obj in objects},
-            "output_sha256": NATIVE.sha256_file(binary), **NATIVE.build.link_stamp_fields(cfg, binary)})
+            "output_sha256": NATIVE.sha256_file(binary)})
         key = NATIVE.hash_json(inputs)
         record = {"kind": NATIVE.KIND, "key": key, "cache": "hit", "inputs": inputs,
             "binary_sha256": NATIVE.sha256_file(binary), "generated_sha256": NATIVE.sha256_file(generated),
@@ -1385,13 +1385,12 @@ class LookupCtorSourceControls(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.hook_ctor(source, installed=True)
 
-    def test_scoped_ctor_lookup_checks_source_owner(self):
-        original = raw_source().replace('"lookup_ctor"', '"_ouro_m_1_lookup_ctor"')
-        transformed = self.hook_ctor(original)
-        self.assertIn("ouro_c31=ouro_wrap_lower_ctor_lookup(ouro_clos(ouro_f31_,env));", transformed)
-        self.assertEqual(self.hook_ctor(transformed, installed=True), transformed)
+        scoped = original.replace('"lookup_ctor"', '"_ouro_m_1_lookup_ctor"')
+        installed = self.hook_ctor(scoped)
+        self.assertIn("ouro_c31=ouro_wrap_lower_ctor_lookup(ouro_clos(ouro_f31_,env));", installed)
+        self.assertEqual(self.hook_ctor(installed, installed=True), installed)
         with self.assertRaisesRegex(RuntimeError, "wrong owner or ordinal lookup_ctor"):
-            self.hook_ctor(original.replace("_ouro_m_1_lookup_ctor", "_ouro_m_0_lookup_ctor"))
+            self.hook_ctor(scoped.replace("_ouro_m_1_lookup_ctor", "_ouro_m_0_lookup_ctor"))
 
     def setup_repo(self, repo, capable=True):
         for name in ("scripts/frontend_regen.py", "scripts/selfhost_module_cache.py",

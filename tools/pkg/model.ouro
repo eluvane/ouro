@@ -1,5 +1,3 @@
--- Pure package model; the registry layout is one directory per package with one selected version.
-
 import "../../std/json_types.ouro",
   "../quality/json_surface.ouro",
   "../../std/jsonrpc.ouro",
@@ -34,21 +32,10 @@ def pkg_registry (p : Pkg) : String :=
 def pkg_ident_alnum (c : Nat) : Bool := is_alnum c;
 
 def pkg_ident_char (c : Nat) : Bool :=
-    orb (pkg_ident_alnum c)
-      (orb(eq_nat c 45, orb(eq_nat c 46, eq_nat c 95)));
+    seal_package_name_char c;
 
--- One portable path segment.  Requiring alphanumeric edges avoids dot names,
--- trailing-dot aliases on Windows, separators, drive prefixes, and controls.
 def pkg_ident_ok (name : String) : Bool :=
-    let cs : List Nat := str_codes name in
-    match cs with
-    | Nil => False
-    | Cons first rest =>
-        let lastc : Nat := last Nat first rest in
-        andb (leb_nat(str_len name, 128))
-          (andb (pkg_ident_alnum first)
-            (andb(pkg_ident_alnum lastc, all Nat pkg_ident_char cs)))
-    end;
+    seal_package_name_ok name;
 
 def pkg_dep_name_ok (d : Pair String String) : Bool :=
     let (MkPair name _) := d in
@@ -125,9 +112,9 @@ def pkg_version_range_checked (name : String) (range : String) (version : String
     if sv_matches range version then Right PkgVersionError Unit MkUnit
     else Left PkgVersionError Unit (PkgVersionMismatch name range version);
 
--- This ordered rolling digest detects installed-file drift; it is not a
--- signature. Keep 31 * acc within the host Nat range. Build the modulus from
--- small factors rather than a huge unary Nat literal.
+-- Use the legacy digest only to detect changes in installed files.
+-- The modulus keeps 31 * acc within the host Nat range. Small factors
+-- avoid a large unary Nat literal.
 def pkg_byte_span : Nat := 256;
 def digest_mod : Nat := sub(mul(mul pkg_byte_span pkg_byte_span, pkg_byte_span), 3);
 
@@ -144,18 +131,17 @@ inductive Digest : Type :=
 
 def digest_empty : Digest := MkDigest Z Z (S Z);
 
--- One file contributes its path and its bytes, so a rename is a change too.
 def digest_step (d : Digest) (path : String) (body : String) : Digest :=
-    let (MkDigest n b m) := d in
-    MkDigest (S n) (add(b, str_len body))
+    let (MkDigest file_count body_bytes mix) := d in
+    MkDigest (S file_count) (add(body_bytes, str_len body))
       (digest_mix_codes (str_codes body)
-        (digest_mix_codes(str_codes path, m)));
+        (digest_mix_codes(str_codes path, mix)));
 
 def digest_show (d : Digest) : String :=
-    let (MkDigest n b m) := d in
-    str_cat3 (str_concat("files=", prim_string_of_nat n))
-      (str_concat(",bytes=", prim_string_of_nat b))
-      (str_concat(",mix=", prim_string_of_nat m));
+    let (MkDigest file_count body_bytes mix) := d in
+    str_cat3 (str_concat("files=", prim_string_of_nat file_count))
+      (str_concat(",bytes=", prim_string_of_nat body_bytes))
+      (str_concat(",mix=", prim_string_of_nat mix));
 
 inductive Locked : Type :=
   | MkLocked : String -> String -> String -> String -> Locked;
@@ -180,12 +166,12 @@ def pkg_locked_digest_is_sha256 (l : Locked) : Bool :=
     else False;
 
 def locked_to_json (l : Locked) : Json :=
-    let (MkLocked n v s d) := l in
+    let (MkLocked name version source digest) := l in
     let fields : List (Pair String Json) :=
-      [ MkPair String Json "name" (JStr n)
-      , MkPair String Json "version" (JStr v)
-      , MkPair String Json "source" (JStr s)
-      , MkPair String Json "digest" (JStr d) ] in
+      [ MkPair String Json "name" (JStr name)
+      , MkPair String Json "version" (JStr version)
+      , MkPair String Json "source" (JStr source)
+      , MkPair String Json "digest" (JStr digest) ] in
     JObj fields;
 
 private def lock_packages_field (ls : List Locked) : Pair String Json :=
@@ -208,11 +194,11 @@ private def lock_v2_name_ok (name : String) : Bool :=
         | Nothing => name
         | Just index => str_slice name Z index
         end) in
-      let device : Bool := any String (str_eq stem) ["con", "prn", "aux", "nul"] in
-      let numbered : Bool := andb (eq_nat (str_len stem) 4)
+      let fixed_device : Bool := any String (str_eq stem) ["con", "prn", "aux", "nul"] in
+      let numbered_device : Bool := andb (eq_nat (str_len stem) 4)
         (andb (orb (str_starts stem "com") (str_starts stem "lpt"))
           (between 49 57 (prim_string_byte_at stem 3))) in
-      notb (orb device numbered)
+      notb (orb fixed_device numbered_device)
     else False;
 
 def lock_render (ls : List Locked) : String :=
@@ -300,14 +286,14 @@ private def lock_entry_ok (versioned : Bool) (l : Locked) : Bool :=
 def lock_parse_versioned (text : String) : Maybe (Pair Bool (List Locked)) :=
     let? (Nothing, Just) : Maybe (Pair Bool (List Locked)) do
       let parsed : Json := (gate_parse_json text)?;
-      let versioned : Bool := (lock_v2 parsed)?;
+      let is_v2 : Bool := (lock_v2 parsed)?;
       let entries : List Json := (gate_jsonx_get_array parsed "packages")?;
-      (let unique_fields : Bool := if versioned then lock_unique_json (S (str_len text)) parsed else True in
+      (let unique_fields : Bool := if is_v2 then lock_unique_json (S (str_len text)) parsed else True in
        if andb unique_fields (all Json locked_json_fields_ok entries) then
         let locked : List Locked := map Json Locked locked_of_json entries in
-        let unique_names : Bool := if versioned then lock_unique_names locked else True in
-        if andb unique_names (all Locked (lock_entry_ok versioned) locked) then
-          Just (Pair Bool (List Locked)) (MkPair Bool (List Locked) versioned locked)
+        let unique_names : Bool := if is_v2 then lock_unique_names locked else True in
+        if andb unique_names (all Locked (lock_entry_ok is_v2) locked) then
+          Just (Pair Bool (List Locked)) (MkPair Bool (List Locked) is_v2 locked)
         else Nothing (Pair Bool (List Locked))
       else Nothing (Pair Bool (List Locked)))?
     end;

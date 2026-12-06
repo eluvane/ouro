@@ -170,7 +170,7 @@ def memory_profile(stderr: bytes, units: int, code: int) -> tuple[bytes, list[di
         trace.require(match is not None, f"invalid runtime memory marker ({line[:160]!r})")
         label = match[1].decode("ascii")
         trace.require(label != "frontend-after-parse-unit-oom", "runtime reported allocation failure while parsing")
-        fields = {key: checked_uint(int(value)) for key, value in zip(MEMORY_FIELDS, match.groups()[1:], strict=True)}
+        fields = {key: checked_uint(int(value)) for key, value in zip(MEMORY_FIELDS, match.groups()[1:])}
         previous = markers[-1] if markers else None
         delta = fields["total_alloc_bytes"] - previous["total_alloc_bytes"] if previous else None
         trace.require(delta is None or delta >= 0, f"runtime allocation counter moved backwards at {label}")

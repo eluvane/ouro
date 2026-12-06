@@ -2267,29 +2267,13 @@ static int test_file_read_status_mode(const char *text, unsigned long *mode)
 	return 2;
 }
 
-static int test_file_status_failure(const char *phase, ouro_v *result, int lower_error)
-{
-	ouro_v *error;
-	ouro_v *reason;
-	if (result == 0 || result->tag != 0 || result->n != 1)
-		return test_fail(phase);
-	error = OURO_F(result, 0);
-	if (lower_error)
-		error = ouro_ctor(1, 1, &error); /* NativeSourceLowerError */
-	reason = ouro_apply(FIND(lo, "managed_driver_source_error"), error);
-	fprintf(stderr, "FRONTEND_CODEGEN_SELFTEST: FAIL %s: ", phase);
-	ouro_write_codes(ouro_apply(ouro_io_prim_req("prim_string_to_char_codes"), reason), stderr);
-	fputc('\n', stderr);
-	return 1;
-}
-
 static int test_file_read_status_image(unsigned long mode, const char *output)
 {
 	ouro_v *unit = test_nil();
 	ouro_v *loaded = ouro_apply(ouro_apply(FIND(lo, "native_build_load_source"),
 		ouro_str("tests/native_managed/source_file_read_status_fault.ouro")), unit);
-	ouro_v *build_limits = FIND(lo, "native_build_limits");
-	ouro_v *limits;
+	ouro_v *limits = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(8192),
+		ouro_nat(1048576), ouro_nat(4096)});
 	ouro_v *input;
 	ouro_v *root;
 	ouro_v *parts;
@@ -2298,11 +2282,6 @@ static int test_file_read_status_image(unsigned long mode, const char *output)
 	ouro_v *lowered;
 	ouro_v *image;
 	ouro_v *published;
-	if (build_limits == 0 || build_limits->tag != 0 || build_limits->n != 3)
-		return test_fail("native build MIR limits shape");
-	/* The checked file action includes the linked runtime in its node count. */
-	limits = ouro_ctor(0, 3, (ouro_v *[]){OURO_F(build_limits, 0),
-		ouro_nat(1048576), ouro_nat(4096)});
 	if (loaded == 0 || loaded->tag != 1 || loaded->n != 1)
 		return test_fail("could not load checked file status source closure");
 	input = OURO_F(loaded, 0);
@@ -2313,17 +2292,17 @@ static int test_file_read_status_image(unsigned long mode, const char *output)
 	parts = ouro_apply(ouro_apply(ouro_apply(ouro_apply(FIND(lo, "frontend_host_file_status_parts"),
 		ouro_nat(16000)), limits), root), OURO_F(input, 1));
 	if (parts == 0 || parts->tag != 1 || parts->n != 1)
-		return test_file_status_failure("checked file status source lowering", parts, 0);
+		return test_fail("checked file status source lowering");
 	parts = OURO_F(parts, 0);
 	if (parts == 0 || parts->tag != 0 || parts->n != 3)
 		return test_fail("checked file status parts shape");
 	transformed = ouro_apply(ouro_apply(FIND(lo, "native_file_read_status_fixture"), ouro_nat(mode)), parts);
 	if (transformed == 0 || transformed->tag != 1 || transformed->n != 1)
-		return test_file_status_failure("file status fault reconstruction", transformed, 1);
+		return test_fail("file status fault reconstruction");
 	parts = ouro_ctor(0, 3, (ouro_v *[]){OURO_F(parts, 0), OURO_F(parts, 1), OURO_F(transformed, 0)});
 	validated = ouro_apply(ouro_apply(FIND(lo, "managed_validate_parts"), limits), parts);
 	if (validated == 0 || validated->tag != 1 || validated->n != 1)
-		return test_file_status_failure("transformed file status MIR/GC validation", validated, 1);
+		return test_fail("transformed file status MIR/GC validation");
 	lowered = OURO_F(validated, 0);
 	if (lowered == 0 || lowered->tag != 0 || lowered->n != 3)
 		return test_fail("validated file status parts shape");

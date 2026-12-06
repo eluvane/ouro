@@ -1,0 +1,44 @@
+import "../../std/http.ouro", "../../std/jsonx.ouro", "../../std/validation.ouro";
+
+private def validate_http_limits : JsonCodecLimits :=
+    MkJsonCodecLimits 4096 8 64 512 16 16 8192;
+
+private def validate_http_port (input : Json) : Validation String Unit :=
+    match jsonx_get_nat input "port" with
+    | Nothing => invalid String Unit "port must be an integer from 1 to 65535"
+    | Just port => validation_require String "port must be an integer from 1 to 65535"
+        (andb(leb_nat 1 port, leb_nat port 65535))
+    end;
+
+private def validate_http_json_response (status : Nat) (reason : String)
+    (headers : List (Pair String String)) (body : Json) : HttpResp :=
+    MkHttpResp status reason
+      (Cons (Pair String String) (MkPair String String "Content-Type" "application/json") headers)
+      (jsonx_render body);
+
+private def validate_http_field (key : String) (value : Json) : Json :=
+    let fields : List (Pair String Json) := [MkPair String Json key value] in
+    jsonx_object fields;
+
+private def validate_http_error (message : String) : Json :=
+    validate_http_field "error" (jsonx_string message);
+
+def validate_http_handle (request : HttpReq) : HttpResp :=
+    if notb (str_eq (http_target request) "/validate") then
+      validate_http_json_response 404 "Not Found" [] (validate_http_error "route not found")
+    else if notb (str_eq (http_method request) "POST") then
+      let headers : List (Pair String String) := [MkPair String String "Allow" "POST"] in
+      validate_http_json_response 405 "Method Not Allowed" headers (validate_http_error "use POST")
+    else if ltb_nat 4096 (str_len (http_req_body request)) then
+      validate_http_json_response 413 "Content Too Large" []
+        (validate_http_error "request body exceeds 4096 bytes")
+    else match parse_json_checked validate_http_limits (http_req_body request) with
+    | Left _ => validate_http_json_response 400 "Bad Request" []
+        (validate_http_error "invalid JSON or JSON limits exceeded")
+    | Right input => match validate_http_port input with
+      | Left errors => validate_http_json_response 422 "Unprocessable Content" []
+          (validate_http_field "errors" (jsonx_array (map String Json jsonx_string errors)))
+      | Right _ => validate_http_json_response 200 "OK" []
+          (validate_http_field "ok" (jsonx_bool True))
+      end
+    end;

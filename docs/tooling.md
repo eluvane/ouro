@@ -831,6 +831,10 @@ retain their file identity. Malformed JSON-RPC request envelopes receive
 Direct requests to `textDocument/prepareRename` and `textDocument/rename`
 receive `Method not found` (`-32601`).
 
+Hover and definition lookup follow a renamed declaration in a direct
+`exposing` import. If a local binding may shadow the imported name, lookup
+can return `null`.
+
 Completion keeps name-prefix suggestions. In a direct top-level definition
 with a simple explicit result type, such as `def value : Choice := Re`, it also
 suggests matching nullary constructors from a local, non-parameterized
@@ -865,6 +869,10 @@ request. The server uses the open buffer for each document, authorizes import
 paths again, and reads the imported files from disk. The cache retains at most
 64 entries, with a cost limit per entry for text and rows.
 
+For a Windows workspace on a UNC share, the server reads and emits URIs of
+the form `file://server/share/path`. A remote file URI must identify the
+workspace share.
+
 The explicitly configured `OURO_ROOT` remains the authorization boundary
 for file URIs,
 imports, diagnostics, formatting, and symbol indexing. Absolute imports,
@@ -892,6 +900,9 @@ replay commands.
 ## Text-file statistics
 
 `tools/lines.ouro` reports line, byte, empty-line, and non-empty-line counts.
+LF and CRLF both end a line. The byte count includes the full line ending.
+If a directory walk is incomplete, the command prints the reason and path to
+stderr and exits with status 1.
 Build it with `sh scripts/build_tool.sh tools/lines.ouro _build/tools/ouro-lines`.
 The command accepts `--summary`, `--ext EXT`, `--contains TEXT`, and input paths;
 `sh scripts/lines_suite.sh` exercises its maintained behavior.

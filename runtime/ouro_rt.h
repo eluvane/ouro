@@ -114,7 +114,8 @@ ouro_v *ouro_str_literal(const char *s, size_t len);
 /* Adjacent empty literals reject pointer arguments. */
 #define OURO_STR_LITERAL(text) \
 	ouro_str_literal("" text "", sizeof("" text "") - 1U)
-/* Copy and terminate a text prefix of len bytes with no embedded NUL. */
+/* Copy len readable bytes, including embedded NULs, and append a NUL.
+   The byte count must fit in int. */
 ouro_v *ouro_str_copy_prefix(const char *s, unsigned long len);
 
 /* Host-side construction of the standard Nat/List layout (Z=0, S=1, Nil=0,
@@ -134,7 +135,8 @@ ouro_v *ouro_packed(const unsigned char *b, unsigned long len);
 /* Copy both byte ranges. Return NULL for a null input or a sum above INT_MAX. */
 ouro_v *ouro_packed_concat(const char *left, unsigned long left_len,
 			   const char *right, unsigned long right_len);
-/* Borrow a NUL-terminated suffix of packed bytes. Start must be within the buffer or at its end. */
+/* Borrow a NUL-terminated suffix from a packed buffer that outlives it.
+   The byte offset start must be at most the buffer length. */
 ouro_v *ouro_packed_suffix(ouro_v *source, unsigned long start);
 ouro_v *ouro_string_codes(const char *s);
 void ouro_slash_path(char *p);
@@ -150,15 +152,13 @@ unsigned long ouro_host_wide_path(const char *path, wchar_t **output);
 ouro_env *ouro_cons(ouro_v *v, ouro_env *next);
 ouro_v *ouro_get(ouro_env *env, int k);
 
-/* Application for generated code. When f is the newest phase-heap cell it is
-   a single-use temporary (an intermediate partial application or a branch
-   closure) and its bytes are handed back before the body runs. After the
-   body returns, the env spine that produced that closure and a small
-   constructor result may also be compacted onto the caller's bump. Callers
-   must not use f again after ouro_app. */
+/* Application for generated code. The dispatcher may reclaim a single-use
+   closure at the top of the phase heap before its body runs. After the
+   body returns, it may reclaim the environment spine and move a small
+   constructor result. Callers must not use f again after ouro_app. */
 ouro_v *ouro_app(ouro_v *f, ouro_v *a);
-/* Application for handwritten hosts: never reclaims, so a closure held in a
-   C local or a host cache can be applied any number of times. */
+/* Application for handwritten hosts. The dispatcher borrows the closure
+   so the host can reuse it while its heap stays live. */
 ouro_v *ouro_apply(ouro_v *f, ouro_v *a);
 /* Branch dispatch: branches stay curried, the scrutinee's fields are applied
    here, so the emitter needs no name for the match itself. Fresh branch cells
@@ -188,8 +188,6 @@ ouro_v *ouro_fe_checked_dump(ouro_v *fuel);
 ouro_v *ouro_fe_checked_type_globals(ouro_v *fuel);
 ouro_v *ouro_fe_checked_c_shims(void);
 ouro_v *ouro_fe_checked_emission_cores(ouro_v *fuel);
-/* Return the type globals and keep the erasure closure in the current phase. */
-ouro_v *ouro_fe_checked_emission_plan(ouro_v *fuel, ouro_v **prepare_cores);
 /* Explicit C ownership boundary: discards phase storage and replaces both
    permanent banks. The caller must retain unrelated data outside those banks.
    The curried entry instead isolates work storage for ordinary Ouro callers.

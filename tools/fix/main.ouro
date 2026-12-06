@@ -127,11 +127,9 @@ private def fx_checked_outcome_from (a : Args) (path : String) (src : String)
       else fx_changed a path src out edits
     end;
 
--- No class of edits can become a published candidate without a fresh
--- compiler-worker parse/resolve/type check. Verification uses the in-memory
--- snapshot; writes remain atomic and guarded by original-file identity.
--- The first transition starts at the original source.
-private def fx_verify_classes (path : String) (baseline : String) (rounds : FxRoundTransitions)
+-- The first round reuses the syntax-normalized baseline from import discovery.
+-- Later rounds normalize their saved input before the compiler check.
+private def fx_verify_rounds (path : String) (baseline : String) (rounds : FxRoundTransitions)
     : IO (Either FsError Unit) :=
   (fix go (pending : FxRoundTransitions) (first : Maybe String) : IO (Either FsError Unit) :=
     match pending with
@@ -163,7 +161,7 @@ private def fx_loaded_converged (a : Args) (path : String) (src : String)
                do eprintln (str_cat3 review_path ": review-required suggestions (not applied): " (fx_count_text review));
                   eprintln (str_unlines (fx_report review_path review))
            end;
-           match! fx_verify_classes path baseline rounds with
+           match! fx_verify_rounds path baseline rounds with
            | Left error => do eprintln (fs_error_message error); io_pure Bool False
            | Right _ => do let! changed := fx_checked_outcome_from a path src baseline outcome;
                io_pure(Bool, andb(changed, notb (andb(args_flag a "check", notb (nullb FxEdit review)))))

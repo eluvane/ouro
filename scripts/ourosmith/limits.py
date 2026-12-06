@@ -13,20 +13,11 @@ import signal
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping, Optional, Sequence, cast
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-    from typing import BinaryIO
-
-    from ourosmith.windows_job import Job
+from typing import Mapping, Optional, Sequence, cast
 
 ENV_KEYS = frozenset({"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR"})
-LOG_STREAM_LIMIT = 16 * 1024 * 1024
 
 
 def clean_env() -> dict[str, str]:
@@ -85,60 +76,11 @@ def kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def _drain_log(source: BinaryIO, destination: BinaryIO) -> bool:
-    remaining = LOG_STREAM_LIMIT
-    overflow = False
-    with source:
-        while chunk := source.read1(65536):
-            destination.write(chunk[:remaining])
-            overflow |= len(chunk) > remaining
-            remaining = max(0, remaining - len(chunk))
-    return overflow
-
-
-def _capture_windows_logs(proc: subprocess.Popen, job: Job, files: tuple[BinaryIO, BinaryIO],
-                          timeout_s: float) -> tuple[str, float, bytes]:
-    assert proc.stdout is not None and proc.stderr is not None
-    status = "ok"
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        try:
-            try:
-                drains = (pool.submit(_drain_log, proc.stdout, files[0]), pool.submit(_drain_log, proc.stderr, files[1]))
-            except RuntimeError as exc:
-                raise OSError(f"cannot start Windows log readers: {exc}") from exc
-            try:
-                proc.wait(timeout_s)
-            except subprocess.TimeoutExpired:
-                status = "timeout"
-                job.terminate()
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=10)
-            exceeded, peak_mb = job.memory()
-        finally:
-            # A descendant can still hold a pipe after the launcher exits.
-            job.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
-        overflow = [drain.result() for drain in drains]
-    if exceeded:
-        status = "memory"
-    elif status == "ok" and any(overflow):
-        status = "output-limit"
-    files[1].seek(0)
-    diagnostic = files[1].read(LOG_STREAM_LIMIT)
-    return status, peak_mb, diagnostic
-
-
 def _run_limited(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
     stdin_text: Optional[str] = None, stdin_fd: int | None = None,
     raw: bool = False, shared_job: Optional[str] = None,
-    observe_process: Callable[[int], AbstractContextManager] | None = None,
-    windows_cpu_mask: int | None = None, output_files: tuple[BinaryIO, BinaryIO] | None = None,
-    windows_cpu_masks: tuple[int, ...] | None = None,
 ) -> RunResult | RunBytesResult:
     if not argv or not math.isfinite(timeout_s) or timeout_s <= 0 or memory_mb <= 0:
         raise ValueError("command, positive finite timeout, and positive memory limit are required")
@@ -146,11 +88,6 @@ def _run_limited(
         raise ValueError("stdin_text and stdin_fd are mutually exclusive")
     if stdin_fd is not None and stdin_fd < 0:
         raise ValueError("stdin_fd must be a nonnegative file descriptor")
-    job_affinity = windows_cpu_mask is not None or windows_cpu_masks is not None
-    if job_affinity and os.name != "nt":
-        raise ValueError("job CPU affinity requires Windows")
-    if output_files is not None and (os.name != "nt" or stdin_text is not None):
-        raise ValueError("bounded file logs require a Windows job without in-memory stdin")
     started = time.perf_counter()
     argv = list(map(str, argv))
     job = None
@@ -172,14 +109,9 @@ def _run_limited(
         if os.name == "nt":
             from ourosmith.windows_job import Job
 
-            if windows_cpu_masks is None:
-                job = Job(memory_mb, cpu_mask=windows_cpu_mask)
-            else:
-                job = Job(memory_mb, cpu_mask=windows_cpu_mask, cpu_masks=windows_cpu_masks)
+            job = Job(memory_mb)
             limit = job.name
-            options["creationflags"] = subprocess.CREATE_NO_WINDOW
-            if windows_cpu_mask is None:
-                options["creationflags"] |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         else:
             limit = str(memory_mb)
             options["start_new_session"] = True
@@ -188,40 +120,32 @@ def _run_limited(
         # OuroSmith's job owns the command and all of its descendants.
         interpreter = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
         shared_args = ["--shared-job", shared_job] if shared_job is not None else []
-        startup = ["-I", "-B", "-S"] if job_affinity else []
-        launcher = [interpreter, *startup, str(Path(__file__).with_name("exec_child.py")), *shared_args, limit, *command]
+        launcher = [interpreter, str(Path(__file__).with_name("exec_child.py")), *shared_args, limit, *command]
         stdin = stdin_fd
         if stdin is None:
             stdin = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
         proc = subprocess.Popen(launcher, cwd=cwd, env=child_env, stdin=stdin,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
-        with observe_process(proc.pid) if observe_process is not None else nullcontext():
-            if output_files is not None:
-                assert job is not None
-                status, peak_mb, diagnostic = _capture_windows_logs(proc, job, output_files, timeout_s)
-                raw_stdout = raw_stderr = b""
-            else:
-                try:
-                    # Binary pipes preserve LSP Content-Length and CRLF exactly on
-                    # Windows; TextIOWrapper would translate existing CRLF twice.
-                    raw_stdout, raw_stderr = proc.communicate(input=stdin_text.encode("utf-8") if stdin_text is not None else None,
-                                                              timeout=timeout_s)
-                except subprocess.TimeoutExpired:
-                    status = "timeout"
-                    if job:
-                        job.terminate()
-                    kill_tree(proc)
-                    raw_stdout, raw_stderr = proc.communicate(timeout=10)
-                diagnostic = raw_stderr
-        stdout = raw_stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        stderr = raw_stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        if job and output_files is None:
+        try:
+            # Binary pipes preserve LSP Content-Length and CRLF exactly on
+            # Windows; TextIOWrapper would translate existing CRLF twice.
+            stdout, stderr = proc.communicate(input=stdin_text.encode("utf-8") if stdin_text is not None else None, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            status = "timeout"
+            if job:
+                job.terminate()
+            kill_tree(proc)
+            stdout, stderr = proc.communicate(timeout=10)
+        raw_stdout, raw_stderr = stdout, stderr
+        stdout = stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        stderr = stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        if job:
             exceeded, peak_mb = job.memory()
             if exceeded:
                 status = "memory"
-        if proc.returncode != 0 and (b"MemoryError" in diagnostic or b"Cannot allocate memory" in diagnostic):
+        if proc.returncode != 0 and ("MemoryError" in stderr or "Cannot allocate memory" in stderr):
             status = "memory"
-        if diagnostic.startswith(b"OURO_SMITH_LIMIT_SETUP:"):
+        if stderr.startswith("OURO_SMITH_LIMIT_SETUP:"):
             status = "spawn-error"
         return result_type(status, proc.returncode, raw_stdout if raw else stdout,
                            raw_stderr if raw else stderr, time.perf_counter() - started, peak_mb, argv)
@@ -234,10 +158,7 @@ def _run_limited(
         if job:
             job.close()
         if proc:
-            if output_files is None:
-                kill_tree(proc)
-            elif proc.poll() is None:
-                proc.kill()
+            kill_tree(proc)
             proc.wait(timeout=10)
 
 
@@ -245,22 +166,17 @@ def run_limited(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
     stdin_text: Optional[str] = None, stdin_fd: int | None = None, shared_job: Optional[str] = None,
-    windows_cpu_masks: tuple[int, ...] | None = None,
 ) -> RunResult:
     return cast("RunResult", _run_limited(argv, timeout_s=timeout_s, memory_mb=memory_mb,
-                                     cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd,
-                                     shared_job=shared_job, windows_cpu_masks=windows_cpu_masks))
+                                     cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd, shared_job=shared_job))
 
 
 def run_limited_bytes(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
     stdin_text: Optional[str] = None, stdin_fd: int | None = None, shared_job: Optional[str] = None,
-    observe_process: Callable[[int], AbstractContextManager] | None = None,
-    windows_cpu_mask: int | None = None, output_files: tuple[BinaryIO, BinaryIO] | None = None,
 ) -> RunBytesResult:
-    """Capture exact bytes in memory or in separate capped seekable log files."""
+    """Capture a bounded command's output as bytes. The caller owns stdin_fd."""
     return cast("RunBytesResult", _run_limited(argv, timeout_s=timeout_s, memory_mb=memory_mb,
                                           cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd,
-                                          raw=True, shared_job=shared_job, observe_process=observe_process,
-                                          windows_cpu_mask=windows_cpu_mask, output_files=output_files))
+                                          raw=True, shared_job=shared_job))

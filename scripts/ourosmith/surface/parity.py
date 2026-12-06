@@ -90,16 +90,10 @@ def stage(run):
     return path
 
 
-def _eval_environment(run, shell_path, *, jobs=None):
-    # A prepared collector can live outside the configured C build directory.
-    bindings = {key: run.env[key] for key in ("OURO1_COMPILER", "OURO_C_BUILD_DIR") if key in run.env}
-    return {**environment(jobs=jobs, build=True, shell_path=shell_path), **bindings}
-
-
 def eval_pair(run, directory, wrapper, path, first):
     modes = {"print": ("--print", "result"), "expr": ("--eval", first["successor"] + " result")}
     tasks = [Task(name, max_jobs=1, memory_mib=run.memory_mb) for name in modes]
-    env = _eval_environment(run, wrapper[0], jobs=1)
+    env = environment(jobs=1, build=True, shell_path=wrapper[0])
 
     def execute(task, allocation):
         argv = [*(part.as_posix() for part in wrapper), "eval", path.as_posix(), *modes[task.name],
@@ -173,7 +167,7 @@ def run_checks(run, directory, saved=None):
         for mode, expression, value in (("--print", "result", case["expected"]),
                                          ("--eval", case["successor"] + " result", case["expected"] + 1)):
             result = run.command([*wrapper, "eval", path, mode, expression, "--type", case["type_name"], "--fuel", "999999"],
-                                 work, "eval-reference", env=_eval_environment(run, sh), timeout=60)
+                                 work, "eval-reference", env=environment(build=True, shell_path=sh), timeout=60)
             run.require(result.ok and result.stdout == nat_output(value), "eval-reference", nat_output(value), run.output(result))
         run.count("features", "parity:" + case["name"])
     first = next(case for case in cases if "expected" in case)
@@ -186,7 +180,7 @@ def run_checks(run, directory, saved=None):
                 ([path, "--eval", "missing_symbol", "--fuel", "999999"], 1, "CErr code=2")]
     for args, code, diagnostic in failures:
         result = run.command([*wrapper, "eval", *args], directory, "eval-negative",
-                             env=_eval_environment(run, sh), timeout=60)
+                             env=environment(build=True, shell_path=sh), timeout=60)
         run.require(result.returncode == code and diagnostic in result.stderr and not result.stdout,
                     "eval-negative", {"exit_code": code, "diagnostic": diagnostic}, run.output(result))
 

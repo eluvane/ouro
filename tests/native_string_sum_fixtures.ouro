@@ -64,17 +64,17 @@ private def string_sum_fixture_accumulator (locals : List MirLocal) (loaded : Na
 private def string_sum_fixture_body (locals : List MirLocal) (instructions : List MirInstruction) : Bool :=
     match filter MirInstruction string_sum_fixture_indexed instructions with
     | Nil => False
-    | Cons load rest => if let MirLoadAt loaded _ _ := (load : MirInstruction) then
+    | Cons load rest => if let MirLoadAt loaded _ _ := load then
         andb (andb (nullb MirInstruction rest) (string_sum_fixture_word_load locals load))
           (any MirInstruction (string_sum_fixture_accumulator locals loaded) instructions)
       else False end;
 
 private def string_sum_fixture_header (body_id : Nat) (body : List MirInstruction) (header : MirBlock) : Bool :=
     let (MirBlockDef head_id prefix terminator) := header in
-    if let MirBranch condition repeat finish := (terminator : MirTerminator) then
+    if let MirBranch condition repeat finish := terminator then
       match filter MirInstruction string_sum_fixture_compare prefix with
       | Nil => False
-      | Cons comparison rest => if let MirCompare flag _ _ _ := (comparison : MirInstruction) then
+      | Cons comparison rest => if let MirCompare flag _ _ _ := comparison then
           all Bool (fun (valid : Bool) => valid)
             [eq_nat repeat body_id, notb (eq_nat finish body_id), notb (eq_nat finish head_id),
              notb (eq_nat head_id body_id), nullb MirInstruction rest, checked_word_use flag condition,
@@ -97,14 +97,15 @@ private def string_sum_fixture_vector (slots : List CodegenSlot) (blocks : List 
         (andb (nullb PeFixup fixups) (nullb NativeCallSite calls)) end end;
 
 private def string_sum_fixture_loop (function : MirFunction) (body : MirBlock) : Bool :=
-    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let (MirFunctionDef _ _ args locals _ _ blocks) := function in
     let (MirBlockDef body_id instructions terminator) := body in
-    if let MirJump target := (terminator : MirTerminator) then
+    if let MirJump target := terminator then
       match find MirBlock (fun (block : MirBlock) => eq_nat target (mir_block_id block)) blocks with
       | Nothing => False
       | Just header => let (CodegenFrameOf _ slots) := codegen_frame function in
           andb (string_sum_fixture_header body_id instructions header)
-            (string_sum_fixture_vector slots blocks header)
+            (andb (string_sum_fixture_body (append MirLocal args locals) instructions)
+              (string_sum_fixture_vector slots blocks header))
       end
     else False;
 
@@ -113,7 +114,7 @@ private def string_sum_fixture_bodies (function : MirFunction) : List (Pair MirF
     let typed : List MirLocal := append MirLocal args locals in
     map MirBlock (Pair MirFunction MirBlock) (MkPair MirFunction MirBlock function)
       (filter MirBlock (fun (block : MirBlock) => let (MirBlockDef _ instructions _) := block in
-        string_sum_fixture_body typed instructions) blocks);
+        any MirInstruction (string_sum_fixture_word_load typed) instructions) blocks);
 
 private def string_sum_fixture_frame (count : String) : Either String Nat :=
     match native_managed_lower_units 6000 mir_default_limits (prim_string_to_char_codes "main")
@@ -122,7 +123,7 @@ private def string_sum_fixture_frame (count : String) : Either String Nat :=
     | Right lowered => let (NativeLoweredOf _ _ mir) := lowered in
       let (MirProgramDef functions _ _ _) := mir in
       match concat_map MirFunction (Pair MirFunction MirBlock) string_sum_fixture_bodies functions with
-      | Nil => Left String Nat "missing owner-relative U32 sum body"
+      | Nil => Left String Nat "missing owner-relative U32 load"
       | Cons candidate rest => let (MkPair function body) := candidate in
           if andb (nullb (Pair MirFunction MirBlock) rest) (string_sum_fixture_loop function body) then
             let (CodegenFrameOf size _) := codegen_frame function in Right String Nat size

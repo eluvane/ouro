@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Check the partial comparator against the bounded conversion worker."""
 from __future__ import annotations
 

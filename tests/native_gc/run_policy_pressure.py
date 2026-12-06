@@ -94,21 +94,21 @@ def build(
 
 
 def schedule(floor: int) -> tuple[list[int], int, int]:
-    credit = grant = max(floor, LIVE_BYTES + LIVE_OBJECTS * OBJECT_CHARGE)
-    requested = LIVE_BYTES
-    total = 0
-    samples = []
+    credit_bytes = grant_bytes = max(floor, LIVE_BYTES + LIVE_OBJECTS * OBJECT_CHARGE)
+    requested_bytes = LIVE_BYTES
+    total_requested_bytes = 0
+    before_collection_bytes = []
     for index in range(ALLOCATIONS):
-        size = 16384 if index % 64 == 0 else 40
-        charge = size + OBJECT_CHARGE
-        if credit < charge:
-            samples.append(requested)
-            requested = LIVE_BYTES
-            credit = grant
-        credit = max(0, credit - charge)
-        requested += size
-        total += size
-    return samples, requested, total
+        allocation_bytes = 16384 if index % 64 == 0 else 40
+        charge_bytes = allocation_bytes + OBJECT_CHARGE
+        if credit_bytes < charge_bytes:
+            before_collection_bytes.append(requested_bytes)
+            requested_bytes = LIVE_BYTES
+            credit_bytes = grant_bytes
+        credit_bytes = max(0, credit_bytes - charge_bytes)
+        requested_bytes += allocation_bytes
+        total_requested_bytes += allocation_bytes
+    return before_collection_bytes, requested_bytes, total_requested_bytes
 
 
 def run_image(image: Path) -> tuple[int, bytes, bytes, float, int]:
@@ -154,61 +154,61 @@ def run_image(image: Path) -> tuple[int, bytes, bytes, float, int]:
 def run(work: Path, floor: int) -> dict:
     from repo_support import sha256_bytes
 
-    exit_code, data, stderr, wall, peak_working_set = run_image(work / "pressure.exe")
+    exit_code, report, stderr, wall_s, peak_working_set_kib = run_image(work / "pressure.exe")
     if exit_code != 42 or stderr:
         raise ValueError(f"{work.name}: exit {exit_code}, stderr {stderr!r}")
-    if peak_working_set <= 0:
+    if peak_working_set_kib <= 0:
         raise ValueError(f"{work.name}: no native process working-set samples")
-    expected_samples, expected_last, expected_total = schedule(floor)
-    if len(data) != HEADER.size + SAMPLE.size * len(expected_samples):
-        raise ValueError(f"{work.name}: unexpected pressure report length {len(data)}")
-    frequency, elapsed, collections, last, checksum, live, allocations, recovered = (
-        HEADER.unpack_from(data)
-    )
-    expected = (
-        len(expected_samples),
-        expected_last,
+    expected_collection_bytes, expected_final_bytes, total_requested_bytes = schedule(floor)
+    if len(report) != HEADER.size + SAMPLE.size * len(expected_collection_bytes):
+        raise ValueError(f"{work.name}: unexpected pressure report length {len(report)}")
+    (ticks_per_second, elapsed_ticks, collections, final_requested_bytes, graph_checksum,
+     live_bytes, allocations, recovered_bytes) = HEADER.unpack_from(report)
+    expected_header_fields = (
+        len(expected_collection_bytes),
+        expected_final_bytes,
         LIVE_OBJECTS * (LIVE_OBJECTS + 1) // 2,
         LIVE_BYTES,
         ALLOCATIONS,
         0,
     )
     if (
-        (collections, last, checksum, live, allocations, recovered) != expected
-        or not frequency
-        or not elapsed
+        (collections, final_requested_bytes, graph_checksum, live_bytes, allocations, recovered_bytes)
+        != expected_header_fields
+        or not ticks_per_second
+        or not elapsed_ticks
     ):
         raise ValueError(
-            f"{work.name}: unexpected pressure report header {HEADER.unpack_from(data)}"
+            f"{work.name}: unexpected pressure report header {HEADER.unpack_from(report)}"
         )
-    trace = list(SAMPLE.iter_unpack(data[HEADER.size :]))
-    pauses = sorted(ticks for _, ticks in trace)
+    trace = list(SAMPLE.iter_unpack(report[HEADER.size :]))
+    pause_ticks = sorted(ticks for _, ticks in trace)
     if (
-        [requested for requested, _ in trace] != expected_samples
-        or pauses[0] == 0
-        or sum(pauses) > elapsed
+        [requested_bytes for requested_bytes, _ in trace] != expected_collection_bytes
+        or pause_ticks[0] == 0
+        or sum(pause_ticks) > elapsed_ticks
     ):
         raise ValueError(
             f"{work.name}: collection trace differs from the pressure schedule"
         )
     return {
         "exit_code": exit_code,
-        "stdout_sha256": sha256_bytes(data),
-        "wall_s": wall,
-        "pressure_s": elapsed / frequency,
-        "peak_sampled_working_set_kib": peak_working_set,
+        "stdout_sha256": sha256_bytes(report),
+        "wall_s": wall_s,
+        "pressure_s": elapsed_ticks / ticks_per_second,
+        "peak_sampled_working_set_kib": peak_working_set_kib,
         "allocations": allocations,
-        "allocation_requested_bytes": expected_total,
-        "peak_allocated_requested_bytes": max(last, max(expected_samples)),
-        "retained_live_requested_bytes": live,
-        "recovered_requested_bytes": recovered,
-        "graph_checksum": checksum,
+        "allocation_requested_bytes": total_requested_bytes,
+        "peak_allocated_requested_bytes": max(final_requested_bytes, max(expected_collection_bytes)),
+        "retained_live_requested_bytes": live_bytes,
+        "recovered_requested_bytes": recovered_bytes,
+        "graph_checksum": graph_checksum,
         "collections": collections,
-        "counter_frequency": frequency,
+        "counter_frequency": ticks_per_second,
         "trace": trace,
-        "pause_median_ms": 1000 * statistics.median(pauses) / frequency,
-        "pause_p95_ms": 1000 * pauses[(95 * len(pauses) - 1) // 100] / frequency,
-        "pause_max_ms": 1000 * pauses[-1] / frequency,
+        "pause_median_ms": 1000 * statistics.median(pause_ticks) / ticks_per_second,
+        "pause_p95_ms": 1000 * pause_ticks[(95 * len(pause_ticks) - 1) // 100] / ticks_per_second,
+        "pause_max_ms": 1000 * pause_ticks[-1] / ticks_per_second,
     }
 
 

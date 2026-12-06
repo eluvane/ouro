@@ -140,8 +140,7 @@ repository contents.
 The [release workflow](../.github/workflows/ouro-release.yml) runs on release
 tags, a daily schedule, and manual dispatch. Scheduled runs check the date
 at 08:17 UTC and build a snapshot every three days, counting UTC days from
-1970-01-01. The workflow checks [scheduled Full health](ci.md#hosted-workflows)
-every day, including days when it skips snapshot packaging and publication.
+1970-01-01. Other scheduled runs skip validation, packaging, and publication.
 The cadence continues across month and year boundaries. A pushed `v<version>` tag triggers archive builds
 and a draft release with ten archives, the manifest, and checksums. Push an
 annotated tag after the candidate checks and package review. GitHub generates

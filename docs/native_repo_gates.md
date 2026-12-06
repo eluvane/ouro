@@ -119,17 +119,13 @@ rejects duplicate keys, tabs, quoted or complex keys, anchors, aliases,
 merges, tags and flow mappings. Structured checks reject privileged triggers, broad
 write permissions, `continue-on-error`, mutable external action refs, missing
 runner-job timeouts, duplicate display names, unsafe cache save paths, and
-unsupported `scripts/ci_gate.py` invocations. Native asynchronous steps are
-checked in workflow jobs. The local composite actions and publishing jobs
-require synchronous steps. The permitted reusable workflow
+unsupported `scripts/ci_gate.py` invocations. The permitted reusable workflow
 call is the release candidate's exact-SHA call to Full. Assembly depends on
-the candidate, Full and the platform toolchains. The scanner limits
-`contents: write` to `publish`, after assembly and attestation. The `attest`
-job uses `id-token: write` and `attestations: write` under the same publication
-guard. It checks the checksum
+the candidate, Full and the platform toolchains. The scanner permits release
+write access only in `publish`, after assembly. It checks the checksum
 commands, the draft step's tag guard and the snapshot step's guarded
 main-branch schedule or dispatch.
-The `publish-pages` job receives `pages: write` and `id-token: write`,
+`pages` and `id-token` write access is restricted to the `publish-pages` job,
 where the scanner checks the guard for pushes to `main` and the official
 `actions/deploy-pages` action. The workflow also allows publication after a
 manual dispatch on `main`.

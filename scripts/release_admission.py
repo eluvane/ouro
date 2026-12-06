@@ -20,7 +20,7 @@ from pathlib import Path
 import bootstrap_compiler
 import ouro_build
 import release_package as package
-from repo_support import configure_native_stack, hash_json, read_json_object, require, sha256_bytes, sha256_file, write_json_atomic
+from repo_support import configure_native_stack, hash_json, read_json_object, sha256_bytes, sha256_file, write_json_atomic
 
 PLATFORM_REPORT = "platform-admission.json"
 PLATFORM_KIND = "ouro.release-platform.v1"
@@ -32,6 +32,11 @@ class PackageMember:
     sha256: str
     size: int
     mode: int
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
 
 
 def full_evidence(source_sha: str, result: str, tested_sha: str, manifest_sha256: str, complete: str) -> dict:

@@ -48,8 +48,8 @@ function sha256(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function compilerReceiptEvidence(path, bytes, wasm, abi, loader, maxBytes, app = false) {
-  const ownedBytes = maxBytes !== undefined;
+function verifyCompilerReceipt(path, bytes, wasm, abi, loader, maxBufferBytes, { forApp = false } = {}) {
+  const ownedBytes = maxBufferBytes !== undefined;
   return validateInput(path, () => {
     const receipt = parseProbeJson(bytes);
     if (receipt?.kind !== "ouro.browser-library.v1") {
@@ -59,19 +59,19 @@ function compilerReceiptEvidence(path, bytes, wasm, abi, loader, maxBytes, app =
     if (ownedBytes && (profile !== ownedBytesProfile || receipt.target.abi_version !== 1)) {
       throw new Error(`expected the ${ownedBytesProfile} compiler receipt with ABI version 1`);
     }
-    if (ownedBytes && receipt.target.max_buffer_bytes !== maxBytes) {
+    if (ownedBytes && receipt.target.max_buffer_bytes !== maxBufferBytes) {
       throw new Error("owned-bytes limit differs from the compiler receipt");
     }
     if (!ownedBytes && profile === ownedBytesProfile) {
       throw new Error("the owned-bytes compiler receipt requires an owned-bytes ABI");
     }
-    if (app && !ownedBytes && (!scalarProfiles.has(profile) || receipt.target?.abi_version !== 1)) {
+    if (forApp && !ownedBytes && (!scalarProfiles.has(profile) || receipt.target?.abi_version !== 1)) {
       throw new Error("expected a scalar browser compiler receipt with ABI version 1");
     }
-    const recorded = [["module.wasm", wasm], ["abi.json", abi]];
-    if (app || ownedBytes || Object.hasOwn(receipt.artifacts ?? {}, "abi.mjs")) recorded.push(["abi.mjs", loader]);
-    for (const [file, input] of recorded) {
-      if (receipt.artifacts?.[file]?.sha256 !== sha256(input)) {
+    const artifacts = [["module.wasm", wasm], ["abi.json", abi]];
+    if (forApp || ownedBytes || Object.hasOwn(receipt.artifacts ?? {}, "abi.mjs")) artifacts.push(["abi.mjs", loader]);
+    for (const [file, artifactBytes] of artifacts) {
+      if (receipt.artifacts?.[file]?.sha256 !== sha256(artifactBytes)) {
         throw new Error(`${file} hash differs from the compiler receipt`);
       }
     }
@@ -169,7 +169,7 @@ async function packageProbe(args) {
     const file = ownedBytes && name === "abi.mjs" ? "bytes.mjs" : name;
     return [name, await readFile(new URL(file, runtimeSource))];
   })));
-  const receipt = hasReceipt ? compilerReceiptEvidence(receiptPath,
+  const receipt = hasReceipt ? verifyCompilerReceipt(receiptPath,
     await readInput(receiptPath, "compiler receipt", probeFileLimits["manifest.json"]),
     wasm, abi, assets.get("abi.mjs"), schema.maxBytes) : undefined;
   const manifest = makeManifest(profile, "Ouro browser probe", "0.1.0", "webextension/background.mjs",
@@ -210,7 +210,7 @@ async function packageApp(args) {
   const ownedBytes = Object.hasOwn(declared ?? {}, "maxBytes");
   const adapter = ownedBytes ? await import("../runtime/browser/bytes.mjs") : scalarAdapter;
   const schema = await validateLibrary(wasmPath, abiPath, wasm, declared, adapter);
-  const receipt = compilerReceiptEvidence(receiptPath, receiptBytes, wasm, abi, loader, schema.maxBytes, true);
+  const receipt = verifyCompilerReceipt(receiptPath, receiptBytes, wasm, abi, loader, schema.maxBytes, { forApp: true });
   const runtimeFile = (name) => readBoundedInput(fileURLToPath(new URL(name, runtimeSource)),
     name, maxRuntimeScriptBytes, true);
   const expectedLoader = await runtimeFile(ownedBytes ? "bytes.mjs" : "abi.mjs");

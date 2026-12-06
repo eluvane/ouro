@@ -350,61 +350,11 @@ class HarnessTests(unittest.TestCase):
                              ("native-compile", "oracle-unavailable"))
             self.assertEqual(calls, [("check", 900, False)])
 
-    def test_crypto_scopes_follow_combined_checker_acceptance(self):
-        from ourosmith.surface.run import StepFailure, SurfaceRunner
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            crypto = root / "std/crypto.ouro"
-            crypto.parent.mkdir()
-            crypto.write_text("def sha_compress : Nat := 0;\nprivate def sha_compress_words : Nat := 0;\n",
-                              encoding="utf-8")
-            entry = root / "main.ouro"
-            entry.write_text('import "std/crypto.ouro";\n', encoding="utf-8")
-            runner = SurfaceRunner(report(), root, [1], overrides={"ouro1": Path("compiler"), "source-root": root})
-            runner.cc = "cc"
-            accepted = RunResult("ok", 0, "raw C\n", "CHECK_OK\n", 0, 0)
-            rejected = RunResult("ok", 0, accepted.stdout, "", 0, 0)
-            ran = RunResult("ok", 0, "expected\n", "", 0, 0)
-            with patch("ourosmith.surface.run.run_limited", side_effect=[rejected, accepted, ran, ran]) as execute, \
-                 patch("pack_frontend.hook_prelude_arithmetic", return_value="arithmetic C\n") as arithmetic, \
-                 patch("pack_frontend.scoped_host_export_getters", side_effect=[{"sha_compress": "ouro_g1"},
-                                                                                {"sha_compress_words": "ouro_g2"}]) as bindings, \
-                 patch("native_tool_build.hook_named_getter", side_effect=["sha C\n", "scoped C\n"]) as scope:
-                with self.assertRaises(StepFailure) as failure:
-                    runner.native(entry, units=(crypto, entry), io=True, check_source=True)
-                self.assertEqual(failure.exception.prop, "accepts-typed-source")
-                self.assertEqual(execute.call_count, 1)
-                arithmetic.assert_not_called()
-                scope.assert_not_called()
-
-                actual = runner.native(entry, units=(crypto, entry), io=True, check_source=True)
-                self.assertEqual(actual, ran)
-                self.assertEqual(execute.call_count, 4)
-                emit = execute.call_args_list[1]
-                self.assertEqual(emit.args[0][1], "check")
-                self.assertEqual(emit.args[0][-1], "--emit-c")
-                self.assertEqual(emit.kwargs["env"]["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
-                compile_command = execute.call_args_list[2].args[0]
-                self.assertIn("/surface/native_compile.py", " ".join(compile_command))
-                self.assertEqual(compile_command[-2:], ["--opt-level", "O2"])
-                self.assertEqual(execute.call_args_list[3].args[0], [entry.with_suffix(".exe").as_posix()])
-                self.assertEqual(execute.call_args_list[3].kwargs["timeout_s"], 20)
-                labels = ["std/crypto.ouro", "main.ouro"]
-                sources = {label: (root / label).read_text(encoding="utf-8") for label in labels}
-                arithmetic.assert_called_once_with(accepted.stdout, labels, labels, "main.ouro", sources)
-                self.assertEqual([call.args[1] for call in scope.call_args_list], ["sha_compress", "sha_compress_words"])
-                self.assertTrue(bindings.call_args_list[1].kwargs["private_getters"])
-                self.assertEqual(entry.with_suffix(".c").read_text(encoding="utf-8"), "scoped C\n")
-
     def test_analyzer_core_pool_uses_platform_memory_policy(self):
         import analyze_core_checks as checks
 
-        cases = (("nt", 20, "20", 10, 3072), ("nt", 20, "2", 2, 3072),
-                 ("nt", 4, "20", 4, 3072), ("posix", 20, "20", 1, 2944))
-        for platform, slots, budget, jobs, memory in cases:
-            with self.subTest(platform=platform, slots=slots, budget=budget), tempfile.TemporaryDirectory() as directory, \
-                 scheduler_host(slots), patch.dict(os.environ, {JOBS_ENV: budget}), \
+        for platform, jobs, memory in (("nt", 10, 3072), ("posix", 1, 2944)):
+            with tempfile.TemporaryDirectory() as directory, \
                  patch.object(checks, "os", SimpleNamespace(name=platform)), \
                  patch.object(checks, "command_environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
@@ -446,7 +396,6 @@ class HarnessTests(unittest.TestCase):
                 return RunResult("ok", 0, "CHECK_OK\n", "", 1, 2)
 
             with tempfile.TemporaryDirectory() as directory, \
-                 patch.dict(os.environ, {JOBS_ENV: "2"}), \
                  patch.object(checks, "os", SimpleNamespace(name="nt", environ={})), \
                  patch.object(checks, "environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
@@ -497,7 +446,6 @@ class HarnessTests(unittest.TestCase):
                 return RunResult("ok", 0, "CHECK_OK\n", "", 1, 2)
 
             with tempfile.TemporaryDirectory() as directory, \
-                 patch.dict(os.environ, {JOBS_ENV: "2"}), \
                  patch.object(checks, "os", SimpleNamespace(name="nt", environ={})), \
                  patch.object(checks, "environment", return_value={}), \
                  patch.object(checks, "shell", return_value=Path("sh")), \
@@ -1140,15 +1088,11 @@ class HarnessTests(unittest.TestCase):
             with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
                 barrier = Barrier(2) if jobs == 20 else None
-                tools = {"ouro1": work / "compiler", "ouro-collect": work / "prepared" / "ouro-collect"}
-                cold_dir = (work / "cold-tools").as_posix()
 
-                def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work, tools=tools):
+                def execute(argv, *, cwd, env, timeout_s, memory_mb, barrier=barrier, work=work):
                     self.assertEqual(env["OURO_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_JOBS"], "1")
                     self.assertEqual(env["OURO_SCHEDULER_MEMORY_MIB"], "64")
-                    self.assertEqual(env.get("OURO1_COMPILER"), tools["ouro1"].as_posix())
-                    self.assertEqual(env.get("OURO_C_BUILD_DIR"), tools["ouro-collect"].parent.as_posix())
                     self.assertEqual((cwd, timeout_s, memory_mb), (work, 60, 64))
                     if barrier is not None:
                         barrier.wait(timeout=5)
@@ -1157,10 +1101,10 @@ class HarnessTests(unittest.TestCase):
 
                 with patch("ourosmith.surface.run.environment", return_value={}), \
                      patch("ourosmith.surface.run.available_memory_mib", return_value=128), \
-                     patch.object(parity, "environment", return_value={"OURO_C_BUILD_DIR": cold_dir}) as environment, \
+                     patch.object(parity, "environment", return_value={}) as environment, \
                      patch.object(parity, "job_count", return_value=jobs), \
                      patch.object(parity, "run_limited", side_effect=execute) as commands:
-                    runner = SurfaceRunner(report(), work, [1], memory_mb=64, overrides=tools)
+                    runner = SurfaceRunner(report(), work, [1], memory_mb=64, overrides={"ouro1": work / "compiler"})
                     with self.assertRaises(StepFailure) as error:
                         parity.eval_pair(runner, work, [work / "shell", work / "ouro1.sh"], work / "main.ouro", expected)
                 self.assertEqual((error.exception.prop, error.exception.classification), ("eval-parallel", "property-violation"))
@@ -1170,7 +1114,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual((work / "parallel-print.stdout").read_text(encoding="utf-8"), parity.nat_output(2))
                 self.assertEqual((work / "parallel-expr.stdout").read_text(encoding="utf-8"), parity.nat_output(4))
 
-    def test_parity_evals_use_the_selected_shell_and_toolchain(self):
+    def test_parity_evals_use_the_selected_shell(self):
         from ourosmith import host
         from ourosmith.surface import parity
 
@@ -1188,8 +1132,6 @@ class HarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             sh = directory / "wrapper" / "sh"
-            bindings = {"OURO1_COMPILER": (directory / "compiler").as_posix(),
-                        "OURO_C_BUILD_DIR": (directory / "prepared").as_posix()}
             steps = []
 
             def command(argv, _cwd, step, **options):
@@ -1199,11 +1141,10 @@ class HarnessTests(unittest.TestCase):
                 steps.append(step)
                 self.assertEqual(argv[0], sh)
                 self.assertEqual(options["env"]["OURO_POSIX_SH"], sh.as_posix())
-                self.assertEqual({key: options["env"].get(key) for key in bindings}, bindings)
                 self.assertEqual(options["timeout"], 60)
                 return next(eval_results)
 
-            run = SimpleNamespace(overrides={}, env=bindings, input=None, command=command, count=Mock(),
+            run = SimpleNamespace(overrides={}, input=None, command=command, count=Mock(),
                                   accepts=Mock(return_value=core), native=Mock(return_value=RunResult("ok", 0, parity.nat_output(2), "", 0, 0)),
                                   output=lambda result: result.stdout + result.stderr,
                                   require=lambda ok, step, *_details: self.assertTrue(ok, step))
@@ -1560,24 +1501,19 @@ class HarnessTests(unittest.TestCase):
         success = SimpleNamespace(ok=True, returncode=0, stdout="", stderr="", elapsed_s=0,
                                   classify=lambda: "ok")
         with (tempfile.TemporaryDirectory() as directory,
-              scheduler_host(8), patch.dict(os.environ, {"OURO_JOBS": "8"}),
-              patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
-              patch("local_scheduler.available_memory_mb", return_value=7168),
               patch.object(validation, "commands", return_value=[("ci", ["unused-command"])]),
               patch.object(validation, "begin", return_value={"source": source}),
               patch.object(validation, "source_state", return_value=source),
               patch.object(validation, "environment", return_value={}),
+              patch.object(validation, "job_count", return_value=8),
+              patch.object(validation, "available_memory_mib", return_value=6144),
               patch.object(validation, "run_limited", return_value=success) as launch,
               patch("ourosmith.evidence.validation_problems", return_value=[]),
               contextlib.redirect_stdout(io.StringIO())):
-            for parent, jobs, memory in (({}, 8, 6144), ({JOBS_ENV: "2", MEMORY_ENV: "3584"}, 2, 3584)):
-                with self.subTest(parent=parent), patch.dict(os.environ, parent):
-                    launch.reset_mock()
-                    self.assertEqual(validation.run(SimpleNamespace(out=directory)), 0)
-                    launch.assert_called_once()
-                    self.assertEqual(launch.call_args.kwargs["memory_mb"], memory)
-                    self.assertEqual(launch.call_args.kwargs["env"][MEMORY_ENV], str(memory))
-                    self.assertEqual(launch.call_args.kwargs["env"][JOBS_ENV], str(jobs))
+            self.assertEqual(validation.run(SimpleNamespace(out=directory)), 0)
+        self.assertEqual(launch.call_args.kwargs["memory_mb"], 6144)
+        self.assertEqual(launch.call_args.kwargs["env"][MEMORY_ENV], "6144")
+        self.assertEqual(launch.call_args.kwargs["env"][JOBS_ENV], "8")
 
     def test_legacy_consumer_path_boundaries(self):
         from ourosmith.migration import LEGACY_REFERENCE
@@ -1916,14 +1852,6 @@ class HarnessTests(unittest.TestCase):
             for key in ("SMITH_FAKE_SECRET", "PYTHONPATH", "OURO1_COMPILER"):
                 self.assertNotIn(key, env)
 
-    def test_source_date_epoch_is_preserved_for_builds(self):
-        from ourosmith import host
-
-        with (patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "0"}),
-              patch.object(host, "shell", return_value=Path(sys.executable))):
-            self.assertEqual(host.environment(build=True).get("SOURCE_DATE_EPOCH"), "0")
-            self.assertNotIn("SOURCE_DATE_EPOCH", host.environment())
-
     def test_build_environment_preserves_visual_studio_discovery(self):
         from ourosmith import host
 
@@ -2109,34 +2037,6 @@ class LimitTests(unittest.TestCase):
         result = run_limited([str(ROOT / "_build/smith/absent-executable")], timeout_s=1, memory_mb=64)
         self.assertEqual(result.classify(), "spawn-error")
 
-    @unittest.skipUnless(os.name == "nt", "Windows Job exit status")
-    def test_windows_job_preserves_full_exit_status_and_binary_logs(self):
-        from ourosmith.windows_job import Job, cpu_affinity_masks
-
-        python = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S"]
-        mask = cpu_affinity_masks()[0]
-        source = """
-import ctypes
-import sys
-sys.stdout.buffer.write(b"stdout\\x00\\xff\\r\\n")
-sys.stderr.buffer.write(b"stderr\\x00\\xff\\r\\n")
-sys.stdout.flush()
-sys.stderr.flush()
-exit_process = ctypes.WinDLL("kernel32").ExitProcess
-exit_process.argtypes = [ctypes.c_uint32]
-exit_process.restype = None
-exit_process(int(sys.argv[1]))
-"""
-        with contextlib.closing(Job(96, cpu_mask=mask)) as group:
-            for code in (259, 0x7FFF_FFFF, 0x8000_0000, 0xC000_0005, 0xFFFF_FFFF):
-                with self.subTest(code=hex(code)):
-                    stdout, stderr = io.BytesIO(), io.BytesIO()
-                    result = run_limited_bytes([*python, "-c", source, str(code)], timeout_s=4, memory_mb=64,
-                                               shared_job=group.name, windows_cpu_mask=mask, output_files=(stdout, stderr))
-                    self.assertEqual((result.status, result.returncode), ("ok", code), result)
-                    self.assertEqual(stdout.getvalue(), b"stdout\x00\xff\r\n")
-                    self.assertEqual(stderr.getvalue(), b"stderr\x00\xff\r\n")
-
     @unittest.skipUnless(os.name == "nt", "Windows shared job limits")
     def test_shared_job_keeps_command_limit_and_aggregate_limit(self):
         from ourosmith.windows_job import Job
@@ -2154,101 +2054,6 @@ exit_process(int(sys.argv[1]))
                     self.assertEqual(large.classify(), "memory", large)
                 finally:
                     group.close()
-
-    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
-    def test_windows_cpu_subset_bounds_worker_and_nested_emitter(self):
-        from ourosmith.windows_job import cpu_affinity_masks
-
-        available = cpu_affinity_masks()
-        if len(available) < 2:
-            self.skipTest("two permitted CPUs are required")
-        masks = (available[0], available[-1])
-        first = (masks[0],)
-        scripts = ROOT / "scripts"
-        python = [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-S"]
-        read_affinity = (f"import sys; sys.path.insert(0, {str(scripts)!r}); "
-                         "from ourosmith.windows_job import cpu_affinity_masks; print(cpu_affinity_masks(), flush=True)")
-        probe = [*python, "-c", read_affinity]
-        emitter = [*python, "-c", f"import subprocess\n{read_affinity}\nsubprocess.run({probe!r}, check=True, timeout=5)"]
-        launcher = [*python, str(scripts / "ourosmith/exec_child.py")]
-        worker = f"""
-import subprocess
-import sys
-import tempfile
-from contextlib import closing
-sys.path.insert(0, {str(scripts)!r})
-from ourosmith.windows_job import Job, _job_limits, cpu_affinity_masks, single_cpu_phase
-limits = _job_limits(None)
-assert limits.basic.affinity == {sum(masks)} and limits.basic.flags == 0x6610
-assert limits.job_memory == 128 * 1024 * 1024
-assert cpu_affinity_masks() == {masks!r}
-with single_cpu_phase(), closing(Job(64, cpu_mask={masks[0]})) as nested:
-    assert cpu_affinity_masks() == {first!r}
-    with tempfile.TemporaryFile() as output:
-        subprocess.run({launcher!r} + [nested.name] + {emitter!r}, stdout=output, timeout=8, check=True)
-        output.seek(0)
-        assert output.read().splitlines() == [{repr(first).encode()!r}] * 2
-assert cpu_affinity_masks() == {masks!r}
-try:
-    with single_cpu_phase():
-        assert cpu_affinity_masks() == {first!r}
-        raise LookupError("phase failure")
-except LookupError:
-    assert cpu_affinity_masks() == {masks!r}
-subprocess.run({probe!r}, check=True, timeout=5)
-"""
-        result = run_limited([*python, "-c", worker], timeout_s=15, memory_mb=128, windows_cpu_masks=masks)
-        self.assertTrue(result.ok, result)
-        self.assertEqual(result.stdout.strip(), repr(masks))
-        self.assertGreater(result.peak_rss_mb, 0)
-        self.assertLessEqual(result.peak_rss_mb, 128)
-
-    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
-    def test_windows_cpu_subset_rejects_invalid_masks_and_legacy_multi_bit(self):
-        from ourosmith.limits import _run_limited
-        from ourosmith.windows_job import Job, cpu_affinity_masks
-
-        with patch("ourosmith.windows_job._processor_group_count", return_value=2):
-            self.assertEqual(cpu_affinity_masks(single_group_only=True), ())
-            with self.assertRaisesRegex(OSError, "one active processor group"):
-                Job(64, cpu_masks=(1, 2))
-        available = cpu_affinity_masks()
-        first = available[0]
-        outside = 1 << available[-1].bit_length()
-        for masks in ((), [first], (first, first), (0,), (-1,), (3,), (True,), (outside,)):
-            with self.subTest(masks=masks), self.assertRaises(ValueError):
-                run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_masks=masks)
-        with self.assertRaisesRegex(ValueError, "single CPU affinity bit"):
-            Job(64, cpu_mask=3)
-        with self.assertRaisesRegex(ValueError, "single CPU affinity bit"):
-            run_limited_bytes([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=3)
-        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
-            _run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_mask=first, windows_cpu_masks=(first,))
-
-    @unittest.skipUnless(os.name == "nt", "Windows Job CPU affinity")
-    def test_windows_cpu_subset_fails_before_launch_when_job_readback_differs(self):
-        import ctypes
-
-        from ourosmith import windows_job
-
-        set_information = windows_job.set_information
-
-        def apply_smaller_limit(handle, kind, data, size):
-            if kind == windows_job.JOB_EXTENDED_LIMITS:
-                ctypes.cast(data, ctypes.POINTER(windows_job.ExtendedLimits)).contents.job_memory -= windows_job.MIB
-            return set_information(handle, kind, data, size)
-
-        with (patch.object(windows_job, "set_information", side_effect=apply_smaller_limit),
-              patch("ourosmith.limits.subprocess.Popen") as launch):
-            result = run_limited([sys.executable], timeout_s=1, memory_mb=64,
-                                 windows_cpu_masks=windows_job.cpu_affinity_masks()[:1])
-        self.assertEqual(result.status, "spawn-error")
-        self.assertIn("did not apply the requested Job CPU affinity and memory limits", result.stderr)
-        launch.assert_not_called()
-
-    def test_windows_cpu_subset_requires_windows(self):
-        with patch("ourosmith.limits.os.name", "posix"), self.assertRaisesRegex(ValueError, "affinity requires Windows"):
-            run_limited([sys.executable], timeout_s=1, memory_mb=64, windows_cpu_masks=(1,))
 
     @unittest.skipUnless(os.name == "nt", "Windows shared job limits")
     def test_shared_job_bounds_combined_memory_of_peer_commands(self):

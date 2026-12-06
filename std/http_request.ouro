@@ -1,0 +1,135 @@
+import "http.ouro", "char.ouro", "listx.ouro";
+
+inductive HttpRequestError : Type :=
+  | HttpMalformedRequest : HttpRequestError
+  | HttpHeadersTooLarge : HttpRequestError
+  | HttpBodyTooLarge : HttpRequestError
+  | HttpUnsupportedFraming : HttpRequestError;
+
+private def http_request_token (value : String) : Bool :=
+    andb(notb (str_null value), all Nat
+      (fun (c : Nat) => orb(is_alnum c, mem Nat eq_nat c (str_codes "!#$%&'*+-.^_`|~")))
+      (str_codes value));
+
+private def http_request_visible (c : Nat) : Bool :=
+    andb(leb_nat 33 c, leb_nat c 126);
+
+private def http_request_header (line : String) : Maybe (Pair String String) :=
+    match str_split_first line ":" with
+    | Nothing => Nothing (Pair String String)
+    | Just parts =>
+        let (MkPair name value) := parts in
+        if andb(http_request_token name, all Nat
+            (fun (c : Nat) => orb(eq_nat c 9, orb(eq_nat c 32, http_request_visible c)))
+            (str_codes value)) then
+          Just (Pair String String) (MkPair String String (str_map to_lower name) (str_trim value))
+        else Nothing (Pair String String)
+    end;
+
+private def http_request_length (limit : Nat) (text : String) : Either HttpRequestError Nat :=
+    let digits : List Nat := str_codes text in
+    if orb(str_null text, notb (all Nat is_digit digits)) then
+      Left HttpRequestError Nat HttpMalformedRequest
+    else
+      (fix scan (remaining : List Nat) (size : Nat) : Either HttpRequestError Nat :=
+        match remaining with
+        | Nil => Right HttpRequestError Nat size
+        | Cons digit rest =>
+            let next : Nat := add(mul size 10, digit_val digit) in
+            if leb_nat next limit then scan rest next else Left HttpRequestError Nat HttpBodyTooLarge
+        end) digits Z;
+
+private def http_request_headers (method : String) (target : String) (lines : List String)
+    (body_limit : Nat) : Either HttpRequestError (Pair HttpReq Nat) :=
+    (fix scan (remaining : List String) (headers : List (Pair String String))
+        (host : Bool) (size : Maybe Nat) : Either HttpRequestError (Pair HttpReq Nat) :=
+      match remaining with
+      | Nil =>
+          if host then Right HttpRequestError (Pair HttpReq Nat)
+            (MkPair HttpReq Nat (MkHttpReq method target (reverse_lin (Pair String String) headers) "") (size ?? Z))
+          else Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+      | Cons line rest =>
+          match http_request_header line with
+          | Nothing => Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+          | Just header =>
+              let (MkPair name value) := header in
+              let next : List (Pair String String) := Cons (Pair String String) header headers in
+              if str_eq name "transfer-encoding" then Left HttpRequestError (Pair HttpReq Nat) HttpUnsupportedFraming
+              else if str_eq name "content-length" then
+                match size with
+                | Just _ => Left HttpRequestError (Pair HttpReq Nat) HttpUnsupportedFraming
+                | Nothing => match http_request_length body_limit value with
+                  | Left err => Left HttpRequestError (Pair HttpReq Nat) err
+                  | Right count => scan rest next host (Just Nat count)
+                  end
+                end
+              else if str_eq name "host" then
+                if orb(host, str_null value) then Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+                else scan rest next True size
+              else scan rest next host size
+          end
+      end) lines [] False (Nothing Nat);
+
+-- The transport supplies only the head before CRLF CRLF. The returned length
+-- is the exact number of body bytes to read before dispatching the request.
+def http_parse_request_head (head : String) (header_limit : Nat) (body_limit : Nat)
+    : Either HttpRequestError (Pair HttpReq Nat) :=
+    if ltb_nat header_limit (str_len head) then Left HttpRequestError (Pair HttpReq Nat) HttpHeadersTooLarge
+    else match str_split_str head crlf with
+    | Cons start headers =>
+        match str_split_first start " " with
+        | Nothing => Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+        | Just parts =>
+            let (MkPair method remainder) := parts in
+            match str_split_first remainder " " with
+            | Nothing => Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+            | Just suffix =>
+                let (MkPair target version) := suffix in
+                if andb(str_eq version "HTTP/1.1", andb(http_request_token method,
+                    andb(str_starts target "/", all Nat http_request_visible (str_codes target)))) then
+                  http_request_headers method target headers body_limit
+                else Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+            end
+        end
+    | Nil => Left HttpRequestError (Pair HttpReq Nat) HttpMalformedRequest
+    end;
+
+inductive HttpRequestProgress : Type :=
+  | HttpReadHead : String -> HttpRequestProgress
+  | HttpReadBody : HttpReq -> Nat -> String -> HttpRequestProgress
+  | HttpRequestReady : HttpReq -> HttpRequestProgress;
+
+private def http_request_append_body (request : HttpReq) (remaining : Nat) (body : String)
+    (chunk : String) : HttpRequestProgress :=
+    let count : Nat := str_len chunk in
+    if leb_nat remaining count then
+      HttpRequestReady (MkHttpReq (http_method request) (http_target request)
+        (http_req_headers request) (str_concat body (str_take chunk remaining)))
+    else HttpReadBody request (sub remaining count) (str_concat body chunk);
+
+-- Feed a bounded chunk from the transport. After a complete request, close
+-- the connection after writing the reply. Do not dispatch any extra bytes.
+def http_feed_request (header_limit : Nat) (body_limit : Nat) (state : HttpRequestProgress)
+    (chunk : String) : Either HttpRequestError HttpRequestProgress :=
+    match state with
+    | HttpReadHead prefix =>
+        let input : String := str_concat prefix chunk in
+        let marker : String := str_concat crlf crlf in
+        match str_split_first input marker with
+        | Nothing =>
+            if ltb_nat (add header_limit 3) (str_len input) then
+              Left HttpRequestError HttpRequestProgress HttpHeadersTooLarge
+            else Right HttpRequestError HttpRequestProgress (HttpReadHead input)
+        | Just parts =>
+            let (MkPair head body) := parts in
+            match http_parse_request_head head header_limit body_limit with
+            | Left error => Left HttpRequestError HttpRequestProgress error
+            | Right parsed =>
+                let (MkPair request size) := parsed in
+                Right HttpRequestError HttpRequestProgress (http_request_append_body request size "" body)
+            end
+        end
+    | HttpReadBody request remaining body =>
+        Right HttpRequestError HttpRequestProgress (http_request_append_body request remaining body chunk)
+    | HttpRequestReady request => Right HttpRequestError HttpRequestProgress (HttpRequestReady request)
+    end;

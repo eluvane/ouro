@@ -182,10 +182,6 @@ returns `ByteValidationInvalidOctet offset`. A list with 16,384 valid
 octets followed by another element returns `ByteValidationInputLimit 16384`,
 regardless of that next element's value. Offsets start at zero.
 
-`byte_position_of_powers powers start` adds `2^power` to `start` for each
-exponent in `powers`. For example, `byte_position_of_powers [2, 0] 3`
-returns `8`.
-
 `std/byte_view.ouro` provides immutable views over a validated list.
 `byte_view_from_list` checks the input once, up to 16,384 octets, and returns
 a `CheckedByteView`. Given `[10, 20, 30]`, a slice at offset 1 with count 2
@@ -325,11 +321,6 @@ allocations or runtime heap.
 ## Lists and data
 
 Use `std/collections.ouro` when a program needs common list operations that are intentionally outside the small prelude: `nth_maybe`, `filter_map`, `map_indexed`, `indexed`, `find_index`, `split_at`, `chunks_of`, `list_take_last`, `list_drop_last`, `adjacent_pairs`, `dedup_adjacent`, `partition_map`, and `list_collect_results`.
-
-`split_at A n xs` returns the first `n` items and the remaining list. For a
-count beyond the end, the prefix is the whole list and the suffix is empty.
-Its projections reduce to `take A n xs` and `drop A n xs` even when `n` and
-`xs` are variables. This lets proofs use reflexivity for either projection.
 
 `list_windows A width xs` returns overlapping, complete windows. Width zero,
 an empty input, and a width larger than the input return `[]`; for example,
@@ -749,6 +740,31 @@ a scheduler or streaming pipeline.
 `std/http.ouro` provides HTTP message parsing and `http_post url headers body`.
 The [runtime contract](effects_design.md#networking) defines Windows transport,
 response/error fields, and C-host behavior.
+
+On the C path, [validate-http](../samples/examples/validate_http.ouro) serves
+`POST /validate` on `127.0.0.1`. It validates the JSON field `port` as an integer
+from 1 to 65535. Build and run it from the repository root with a current C
+compiler. If the compiler predates the loopback intrinsic, rebuild it first
+with `sh scripts/bootstrap.sh`.
+
+```sh
+sh scripts/build_tool.sh samples/examples/validate_http.ouro _build/validate-http
+_build/validate-http 8080 1
+```
+
+Within five seconds, send a request from another terminal:
+
+```sh
+curl -sS --json '{"port":8080}' http://127.0.0.1:8080/validate
+```
+
+The response is `200` with `{"ok":true}`. Malformed JSON returns `400`, an
+invalid `port` returns `422`, and a body over 4096 bytes returns `413`. The
+service exits after accepting one connection in this example. Pass `0` for
+the port to let the OS choose it; the bound address is printed to stdout.
+See the [loopback contract](effects_design.md#inbound-loopback-service) for
+limits. To run the local network check, use
+`python scripts/http_loopback_suite.py _build/validate-http`.
 
 ## Validation and reports
 

@@ -42,11 +42,12 @@ def stage_result(report: dict, origin: dict) -> tuple[dict, str]:
             or report.get("pass") is not True or report.get("issues") != []):
         raise ValueError("expected a passing stage-loop drift report")
     details = report["details"]
-    stage = details["stage_loop"]
-    result = stage["stage_loop"]
-    number = result["stages"]
-    if (stage["result"] != (STAGE / "result.json").as_posix() or type(stage["command_rc"]) is not int or stage["command_rc"] != 0
-            or type(number) is not int or not 2 <= number <= 32 or result["gate"] != "stage_loop"
+    stage_drift = details["stage_loop"]
+    result = stage_drift["stage_loop"]
+    stage_count = result["stages"]
+    if (stage_drift["result"] != (STAGE / "result.json").as_posix() or type(stage_drift["command_rc"]) is not int
+            or stage_drift["command_rc"] != 0
+            or type(stage_count) is not int or not 2 <= stage_count <= 32 or result["gate"] != "stage_loop"
             or result["fast_path"] is not False or result["input_signature"] != origin["stage_inputs"]
             or any(result[key] is not True for key in ("fixpoint", "pass", "frontend_eq", "backend_eq"))):
         raise ValueError("drift report lacks a fresh fixpoint for the current stage inputs")
@@ -60,7 +61,7 @@ def stage_result(report: dict, origin: dict) -> tuple[dict, str]:
             or frontend["promotion_normalized_sha256"] != frontend["reference_promotion_normalized_sha256"]
             or frontend["reference_sha256"] != reference["sha256"]["driver_u.c"]):
         raise ValueError("frontend regeneration differs from the drift reference")
-    comparisons = stage["reference_artifact_comparisons"]
+    comparisons = stage_drift["reference_artifact_comparisons"]
     fields = {"driver_u.c": "frontend_sha256", "backend_u.c": "backend_sha256"}
     if (not isinstance(comparisons, list) or len(comparisons) != 2
             or {item["artifact"] for item in comparisons} != fields.keys()):
@@ -73,7 +74,7 @@ def stage_result(report: dict, origin: dict) -> tuple[dict, str]:
                 or not SHA256.fullmatch(item["promotion_normalized_sha256"])
                 or item["promotion_normalized_sha256"] != item["reference_promotion_normalized_sha256"]):
             raise ValueError("invalid fixpoint C artifact comparison: " + name)
-    return result, f"ouro1_stage{number}"
+    return result, f"ouro1_stage{stage_count}"
 
 
 def artifact_name(origin: dict, attempt: int) -> str:
@@ -84,7 +85,7 @@ def export_packet(packet: Path, origin: dict, attempt: int) -> str:
     if os.environ.get("GITHUB_JOB") != "stage-fixpoint":
         raise ValueError("only the stage-fixpoint job can publish the fixpoint")
     report = json_object(regular_file(build_path(DRIFT)).read_text(encoding="utf-8"))
-    result, binary = stage_result(report, origin)
+    result, binary_name = stage_result(report, origin)
     proof = regular_file(build_path(STAGE / "result.json"))
     if json_object(proof.read_text(encoding="utf-8")) != result:
         raise ValueError("stage result changed after the drift gate")
@@ -97,7 +98,7 @@ def export_packet(packet: Path, origin: dict, attempt: int) -> str:
             raise ValueError("fixpoint report exceeds the transfer limit")
         with zipfile.ZipFile(staged, "x") as output:
             output.write(manifest, "fixpoint.json")
-            with regular_file(build_path(STAGE / binary)).open("rb") as source, output.open("compiler", "w") as member:
+            with regular_file(build_path(STAGE / binary_name)).open("rb") as source, output.open("compiler", "w") as member:
                 if copy_hash(source, member) != result["artifacts"]["binary_sha256"]:
                     raise ValueError("stage binary changed after the drift gate")
         if staged.stat().st_size > MAX_ARCHIVE_BYTES:
@@ -131,23 +132,23 @@ def install_packet(packet: Path, origin: dict, attempt: int, digest: str, artifa
                         or archive.getinfo("fixpoint.json").file_size > MAX_REPORT_BYTES):
                     raise ValueError("unexpected fixpoint archive contents")
                 manifest = json_object(archive.read("fixpoint.json").decode("utf-8"))
-                producer = manifest.get("attempt")
+                producer_attempt = manifest.get("attempt")
                 if (manifest.get("kind") != KIND or manifest.get("origin") != origin
-                        or type(producer) is not int or not 1 <= producer <= attempt
-                        or artifact != artifact_name(origin, producer)):
+                        or type(producer_attempt) is not int or not 1 <= producer_attempt <= attempt
+                        or artifact != artifact_name(origin, producer_attempt)):
                     raise ValueError("fixpoint origin differs from the selected producer")
-                result, binary = stage_result(manifest["drift"], origin)
-                with archive.open("compiler") as member, (stage / binary).open("xb") as output:
+                result, binary_name = stage_result(manifest["drift"], origin)
+                with archive.open("compiler") as member, (stage / binary_name).open("xb") as output:
                     if copy_hash(member, output) != result["artifacts"]["binary_sha256"]:
                         raise ValueError("fixpoint compiler differs from the drift report")
-        (stage / binary).chmod(0o755)
+        (stage / binary_name).chmod(0o755)
         write_json_atomic(stage / "result.json", result)
         try:
             stage.rename(dest)
         except OSError:
-            # An identical import can be retried. A different installed stage is never overwritten.
-            if (not dest.is_dir() or sha256_file(regular_file(dest / binary)) != result["artifacts"]["binary_sha256"]
-                    or not os.access(dest / binary, os.X_OK)
+            # A retry can reuse the existing stage only when its executable and result match.
+            if (not dest.is_dir() or sha256_file(regular_file(dest / binary_name)) != result["artifacts"]["binary_sha256"]
+                    or not os.access(dest / binary_name, os.X_OK)
                     or regular_file(dest / "result.json").read_bytes() != (stage / "result.json").read_bytes()):
                 raise
 

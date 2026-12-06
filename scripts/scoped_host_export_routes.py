@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 BACKEND_EXPORT_ROUTES = (
     ("extract_term_with", "extract_term_with", ("compiler/extract.ouro",)),
     ("emit_global", "emit_global", ("compiler/print_c.ouro",)),
@@ -144,7 +145,6 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("mir_global_ids", "mir_global_ids", ("compiler/native/mir.ouro",)),
     ("mir_live_facts", "mir_live_facts", ("compiler/native/mir_live.ouro",)),
     ("mir_live_roots", "mir_live_roots", ("compiler/native/mir_live.ouro",)),
-    ("mir_live_sparse_round", "mir_live_sparse_round", ("compiler/native/mir_live.ouro",)),
     ("mir_live_summary_step", "mir_live_summary_step", ("compiler/native/mir_live.ouro",)),
     ("mir_managed_descriptors", "mir_managed_descriptors", ("compiler/native/mir_managed.ouro",)),
     ("mir_predecessor_declared", "mir_predecessor_declared", ("compiler/native/mir_flow.ouro",)),
@@ -168,7 +168,6 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("module_unique_exports", "module_unique_exports", ("compiler/module_registry_base.ouro",)),
     ("name_of_id", "name_of_id", ("compiler/pipeline_support.ouro",)),
     ("native_build_fuel", "native_build_fuel", ("tools/native_build_core.ouro",)),
-    ("native_build_limits", "native_build_limits", ("tools/native_build_core.ouro",)),
     ("native_build_load_source", "native_build_load_source", ("tools/native_build_core.ouro",)),
     ("native_build_normalize", "native_build_normalize", ("tools/native_build_core.ouro",)),
     ("native_build_publish_checked", "native_build_publish_checked", ("tools/native_build_output.ouro",)),
@@ -219,15 +218,6 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("x64_encode", "x64_encode", ("compiler/native/x64.ouro",)),
 )
 
-PACKED_ONLY_FRONTEND_EXPORT_ROUTES = (
-    ("_lo", "env_constIds", "env_constIds", ("compiler/lower_env.ouro",)),
-    ("_lo", "env_indIds", "env_indIds", ("compiler/lower_env.ouro",)),
-    ("_lo", "env_ctors", "env_ctors", ("compiler/lower_env.ouro",)),
-    ("_lo", "env_declTypes", "env_declTypes", ("compiler/lower_env.ouro",)),
-    ("_pl", "checked_program_c_emission_plan_indexed", "checked_program_c_emission_plan_indexed",
-     ("compiler/checked_program_output.ouro",)),
-)
-
 PACKED_FRONTEND_EXPORT_ROUTES = (
     ("_co", "compile_program_item_pure", "compile_program_item_pure", ("compiler/compiler.ouro",)),
     ("_co", "compile_program_with_location", "compile_program_with_location", ("compiler/compiler.ouro",)),
@@ -242,7 +232,6 @@ PACKED_FRONTEND_EXPORT_ROUTES = (
     ("_fc", "file_item_name", "file_item_name", ("compiler/file_elab.ouro",)),
     ("_fc", "whnf_checked_indexed", "whnf_checked_indexed", ("compiler/file_elab_core.ouro",)),
     ("_ir", "resolve_imports_with_sources", "resolve_imports_with_sources", ("compiler/import_resolve.ouro",)),
-    *PACKED_ONLY_FRONTEND_EXPORT_ROUTES,
     ("_lo", "lower_expr_env2_with_cause", "lower_expr_env2_with_cause", ("compiler/lower.ouro",)),
     ("_lr", "rewrite_declarations", "rewrite_declarations", ("compiler/lower_rewrite.ouro",)),
     ("_lx", "empty_intern", "empty_intern", ("compiler/pipeline_abi.ouro",)),

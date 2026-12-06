@@ -12,7 +12,6 @@ from pathlib import Path
 import frontend_regen as frontend
 import native_tool_build as native
 import ouro_build as build
-from pack_frontend import static_symbol_matches
 from repo_support import (
     configure_native_stack, decode_source_text, hash_json, read_json_object, sha256_bytes, sha256_file, write_json_atomic,
 )
@@ -123,7 +122,7 @@ def stock_phase_scopes():
 def verify_phase_arity(text, starts, name, gid, arity):
     for step in range(arity):
         symbol = f"ouro_f{'0_' * step}{gid}_"
-        function = static_symbol_matches(
+        function = native._static_symbol_matches(
             text, rf"static ouro_v \*{symbol}\(ouro_env \*env0,ouro_v \*arg\)\{{", starts, symbol)
         if len(function) != 1:
             raise RuntimeError(f"could not bind {name} curry step {step + 1}")
@@ -151,7 +150,7 @@ def hook_getters(text, getters):
         if GETTER.fullmatch(getter) is None:
             raise RuntimeError(f"invalid {name} getter {getter}")
         gid = getter[len("ouro_g"):]
-        original, _, declaration = native.named_getter_parts(getter, wrapper)
+        original, _, declaration = native._named_getter_parts(getter, wrapper)
         closure = f"ouro_clos(ouro_f{gid}_,env)"
         value = closure.replace("ouro_clos", "ouro_fix") if name in FIX_GETTERS else closure
         if name in PHASE_HOOKS_V2:
@@ -164,7 +163,7 @@ def hook_getters(text, getters):
                 value = f"{scope_wrapper}({value}{tail})"
         raw = original.replace(closure, value, 1)
         wrapped = original.replace(closure, f"{wrapper}({value})", 1)
-        matches = static_symbol_matches(text, re.escape(raw), starts, getter)
+        matches = native._static_symbol_matches(text, re.escape(raw), starts, getter)
         if len(matches) != 1:
             raise RuntimeError(f"could not hook {name} getter {getter}")
         edits.append((matches[0].start(), matches[0].end(), wrapped))
@@ -172,7 +171,8 @@ def hook_getters(text, getters):
         expected.append((name, getter, wrapped, declaration))
     edits.append((include_end, include_end, "".join(declarations)))
     result = native.packer.replace_spans(text, edits)
-    view = native.installed_hook_view(result)
+    view = {"static_index": native.packer.StaticSymbolIndex(result),
+            "preamble_end": native._host_preamble_end(result)}
     for name, getter, wrapped, declaration in expected:
         native.verify_installed_getter(result, name, getter, wrapped, declaration, _view=view, scoped=True)
     return result

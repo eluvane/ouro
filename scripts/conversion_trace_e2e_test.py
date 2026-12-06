@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 
 from contextlib import ExitStack
 from dataclasses import replace
@@ -150,13 +151,13 @@ class E2eTests(unittest.TestCase):
         self.assertEqual(report["coverage"], {
             "queries": 9, "candidate": {"equal": 4, "unequal": 2, "unsupported": 2, "exhausted": 1},
             "candidate_decisions_verified": 6, "hybrid_fallbacks": 3, "hybrid_fallback_rate": 1 / 3,
-            "outcomes": dict(zip(e2e.OUTCOMES, statistics("verify")["outcomes"], strict=True)),
+            "outcomes": dict(zip(e2e.OUTCOMES, statistics("verify")["outcomes"])),
             "outcome_digest": "0011223344556677",
         })
 
     def test_compiler_refusal_keeps_full_diagnostics(self):
         self.verdict = (1, b"", (f"lib/types.ouro: type mismatch\nconversion trace: {self.root}: "
-                                 "compiler rejected code=41 detail=15\n").encode())
+                                 "compiler rejected code=41 detail=15\n").encode("utf-8"))
         report = self.measure(samples=1)
         self.assertEqual(report["checker_exit"], 1)
         self.assertEqual((self.output / "baseline.stderr").read_bytes(), self.verdict[2])
@@ -164,7 +165,7 @@ class E2eTests(unittest.TestCase):
 
     def test_guarded_output_must_match_exactly(self):
         self.verdict = (1, b"", (f"file: an error\nconversion trace: {self.root}: "
-                                 "compiler rejected code=41 detail=15\n").encode())
+                                 "compiler rejected code=41 detail=15\n").encode("utf-8"))
 
         def rewrite(result, _cwd, _path):
             if len(self.calls) == 2:
@@ -178,7 +179,7 @@ class E2eTests(unittest.TestCase):
         self.assertEqual(self.report()["error"]["phase"], "snapshot")
 
     def test_exit_one_from_collection_is_not_a_compiler_refusal(self):
-        self.verdict = (1, b"", f"conversion trace: {self.root}: could not read input\n".encode())
+        self.verdict = (1, b"", f"conversion trace: {self.root}: could not read input\n".encode("utf-8"))
         with self.assertRaisesRegex(ValueError, "failed outside a compiler refusal"):
             self.measure()
         self.assertEqual(self.report()["status"], "failed")
@@ -195,7 +196,7 @@ class E2eTests(unittest.TestCase):
         for index, (changes, reason) in enumerate(cases):
             with self.subTest(reason=reason):
                 self.output = original_output.with_name(f"out-{index}")
-                self.rewrite = lambda result, *_, changes=changes: replace(result, **changes)
+                self.rewrite = lambda result, *_: replace(result, **changes)
                 with self.assertRaisesRegex(ValueError, reason):
                     self.measure()
                 report = self.report()

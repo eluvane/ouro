@@ -72,10 +72,22 @@ def sibling_test_limits (limits : ProcessCaptureLimits) (expected : Nat) : Bool 
 
 def sibling_test_uri (path : String) (expected : String) : Bool :=
     andb (str_eq(path_to_uri path, expected))
-      (match uri_file_path expected with
+      (match uri_file_path "" expected with
       | Nothing => False
       | Just decoded => str_eq decoded (path_normalize path)
       end);
+
+private def sibling_test_uri_path (root : String) (uri : String) (expected : String) : Bool :=
+    match uri_file_path root uri with
+    | Nothing => False
+    | Just decoded => str_eq decoded expected
+    end;
+
+private def sibling_test_uri_rejected (root : String) (uri : String) : Bool :=
+    match uri_file_path root uri with
+    | Nothing => True
+    | Just _ => False
+    end;
 
 def sibling_test_symbol_uri_runs : Bool :=
     let symbol : String -> String -> Nat -> Sym :=
@@ -328,6 +340,23 @@ def native_sibling_process_laws : List (Pair String Bool) :=
         (sibling_test_uri "C:\\work\\%41 #?.ouro" "file:///C:/work/%2541%20%23%3F.ouro")
     , MkPair String Bool "lsp/uri-posix-reserved-path-bytes"
         (sibling_test_uri "/work/%41#?.ouro" "file:///work/%2541%23%3F.ouro")
+    , MkPair String Bool "lsp/uri-encoded-drive-colon"
+        (sibling_test_uri_path "C:/work" "file:///C%3A/work/main.ouro" "C:/work/main.ouro")
+    , MkPair String Bool "lsp/uri-unc-authority-and-spaces"
+        (let uri : String := "file://server/shared%20space/work/file%20name.ouro" in
+         andb (str_eq (path_to_uri "\\\\server\\shared space\\work\\file name.ouro") uri)
+           (sibling_test_uri_path "//server/shared space/work" uri
+             "//server/shared space/work/file name.ouro"))
+    , MkPair String Bool "lsp/uri-unc-path-spelling-retains-share"
+        (sibling_test_uri_path "//Server/Share" "file:////server/share/folder/../main.ouro"
+          "//Server/Share/main.ouro")
+    , MkPair String Bool "lsp/uri-unc-other-share-rejected"
+        (sibling_test_uri_rejected "//server/share" "file://server/share-other/main.ouro")
+    , MkPair String Bool "lsp/uri-posix-remote-authority-rejected"
+        (sibling_test_uri_rejected "/work" "file://server/share/main.ouro")
+    , MkPair String Bool "lsp/import-unc-relative-retains-share"
+        (str_eq (lsp_resolve_import_path "//server/share/src/main.ouro" "../lib.ouro")
+          "//server/share/lib.ouro")
     , MkPair String Bool "lsp/symbol-uri-path-runs" sibling_test_symbol_uri_runs
     , MkPair String Bool "lsp/utf16-default-capability"
         (str_eq(json_field_str lsp_capabilities "positionEncoding" "", "utf-16"))

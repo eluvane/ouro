@@ -11,7 +11,8 @@ import "../std/json_types.ouro",
 inductive AppSurfaceError : Type :=
   | AppJsonInvalid : AppSurfaceError
   | AppCsvMissingColumn : String -> AppSurfaceError
-  | AppCsvProjectionInvalid : List String -> AppSurfaceError;
+  | AppCsvProjectionInvalid : List String -> AppSurfaceError
+  | AppTsvUnrepresentableRow : Nat -> AppSurfaceError;
 
 def app_surface_error_message (e : AppSurfaceError) : String :=
     match e with
@@ -19,6 +20,8 @@ def app_surface_error_message (e : AppSurfaceError) : String :=
     | AppCsvMissingColumn name => str_concat "missing column: " name
     | AppCsvProjectionInvalid errors =>
         validation_render_errors String (fun (message : String) => message) errors
+    | AppTsvUnrepresentableRow row =>
+        str_cat3 "TSV row " (str_of_nat row) " contains a tab or line break"
     end;
 
 def app_json_pair_string (key : String) (value : String) : Pair String Json :=
@@ -71,12 +74,19 @@ def app_csv_select_column (rows : List (List String)) (name : String)
     | Just _ => Right AppSurfaceError String (str_unlines (table_col_named rows name))
     end;
 
+private def app_tsv_field_has_separator (field : String) : Bool :=
+    orb(str_contains field "\t", orb(str_contains field "\n", str_contains field "\r"));
+
 def app_tsv_from_csv_columns (rows : List (List String)) (names : List String)
     : Either AppSurfaceError String :=
     match tablex_project_required rows names with
     | Left errors =>
         Left AppSurfaceError String (AppCsvProjectionInvalid errors)
-    | Right projected => Right AppSurfaceError String (tsv_print projected)
+    | Right projected =>
+        match find_index (List String) (any String app_tsv_field_has_separator) projected with
+        | Just index => Left AppSurfaceError String (AppTsvUnrepresentableRow (S index))
+        | Nothing => Right AppSurfaceError String (tsv_print projected)
+        end
     end;
 
 def app_config_report_json (cfg : Config) : Json :=

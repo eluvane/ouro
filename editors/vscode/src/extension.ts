@@ -1,5 +1,3 @@
-// VS Code only starts ouro-lsp over stdio; diagnostics, hover, completion, and formatting are decided by Ouro code.
-
 import { type ExtensionContext, type LogOutputChannel, commands, window, workspace } from "vscode";
 import {
 	LanguageClient,
@@ -10,13 +8,15 @@ import { type TrustedLaunch, trustedLaunch } from "./launch_policy";
 
 let client: LanguageClient | undefined;
 let channel: LogOutputChannel | undefined;
+let serverOperation = Promise.resolve();
+let deactivating = false;
 
 // The server uses this checkout as its working directory and workspace root.
 // Relative imports resolve from the owning document.
 function ouroRoot(): string | undefined {
-	const configured = workspace.getConfiguration("ouro").get<string>("root");
-	if (configured && configured.length > 0) {
-		return configured;
+	const configuredRoot = workspace.getConfiguration("ouro").get<string>("root");
+	if (configuredRoot && configuredRoot.length > 0) {
+		return configuredRoot;
 	}
 	const folders = workspace.workspaceFolders;
 	if (folders === undefined || folders.length === 0) {
@@ -68,7 +68,10 @@ function clientOptions(root: string): LanguageClientOptions {
 	};
 }
 
-async function start(): Promise<void> {
+async function startLanguageServer(): Promise<void> {
+	if (deactivating) {
+		return;
+	}
 	if (!workspace.isTrusted) {
 		window.showWarningMessage(
 			"Ouro: the language server is disabled until this workspace is trusted.",
@@ -96,26 +99,38 @@ async function start(): Promise<void> {
 	}
 }
 
-async function stop(): Promise<void> {
-	const running = client;
-	client = undefined;
-	if (running !== undefined) {
-		await running.stop();
+async function stopLanguageServer(): Promise<void> {
+	if (client !== undefined) {
+		await client.stop();
+		client = undefined;
 	}
 }
 
+function queueServerOperation(operation: () => Promise<void>): Promise<void> {
+	// A failed operation can still leave a client for the next operation to stop.
+	serverOperation = serverOperation.then(operation, operation);
+	return serverOperation;
+}
+
 export async function activate(context: ExtensionContext): Promise<void> {
+	deactivating = false;
 	channel = window.createOutputChannel("Ouro", { log: true });
 	context.subscriptions.push(channel);
 	context.subscriptions.push(
-		commands.registerCommand("ouro.restartServer", async () => {
-			await stop();
-			await start();
-		}),
+		commands.registerCommand("ouro.restartServer", () =>
+			queueServerOperation(async () => {
+				if (deactivating) {
+					return;
+				}
+				await stopLanguageServer();
+				await startLanguageServer();
+			}),
+		),
 	);
-	await start();
+	await queueServerOperation(startLanguageServer);
 }
 
 export async function deactivate(): Promise<void> {
-	await stop();
+	deactivating = true;
+	await queueServerOperation(stopLanguageServer);
 }

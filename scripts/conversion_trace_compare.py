@@ -17,8 +17,8 @@ import conversion_trace as trace
 from conversion_trace import integer, require
 from conversion_trace_corpus import CASES, MAX_WINDOWS, POPULATION_FIELDS
 from conversion_trace_replay import (
-    CANDIDATE_OUTCOMES, MALFORMED_ORACLE_CODE, NODE_IDENTITIES, ORACLE_OUTCOMES, QUERY_PROFILE_ROW,
-    encode_trace, outcome_coverage, outcome_matrix,
+    CANDIDATE_OUTCOMES, MALFORMED_ORACLE_CODE, NODE_IDENTITIES, ORACLE_OUTCOMES, QUERY_PROFILE_ORACLE_OFFSET,
+    QUERY_PROFILE_ROW, encode_trace, outcome_coverage, outcome_matrix,
 )
 from repo_support import hash_json, sha256_bytes
 
@@ -92,13 +92,13 @@ def checked_closure(root: str, closure: dict) -> list[dict]:
 
 
 def stream_identity(stream, limit: int, name: str) -> tuple[int, str]:
-    total = 0
+    total_bytes = 0
     digest = sha256()
-    while data := stream.read(min(1024 * 1024, limit - total + 1)):
-        total += len(data)
-        require(total <= limit, f"artifact exceeds byte limit ({name})")
+    while data := stream.read(min(1024 * 1024, limit - total_bytes + 1)):
+        total_bytes += len(data)
+        require(total_bytes <= limit, f"artifact exceeds byte limit ({name})")
         digest.update(data)
-    return total, digest.hexdigest()
+    return total_bytes, digest.hexdigest()
 
 
 def verify_archive(path: Path, record: dict, sources: dict[str, dict]) -> None:
@@ -186,7 +186,7 @@ def verify_part(directory: Path, case, build: dict, selection: tuple[int, int, i
     limits = report["limits"]
     require(limits["require_queries"] is True, f"capture did not require queries ({directory})")
     if not legacy:
-        match(limits, dict(zip(("query_start", "query_stride", "query_limit"), selection, strict=True)),
+        match(limits, dict(zip(("query_start", "query_stride", "query_limit"), selection)),
               f"capture limits differ from the part selection ({directory})")
     closure = report["source_closure"]
     checked_closure(case.root, closure)
@@ -236,7 +236,7 @@ def verify_root(directory: Path, row: dict, build: dict, strategy: dict, legacy:
             f"invalid corpus part count ({case.root})")
     parts = []
     population = reference = None
-    quantities: Counter[int] = Counter()
+    outcome_counts: Counter[int] = Counter()
     oracle: Counter[str] = Counter()
     candidate: Counter[str] = Counter()
     profile_hash = sha256()
@@ -245,7 +245,7 @@ def verify_root(directory: Path, row: dict, build: dict, strategy: dict, legacy:
     for index, plan in enumerate(plans):
         selection = (index * window + 1, 1, window) if window else (1, stride, 0)
         location = f"window-{index + 1:03d}" if window else "."
-        selection_record = {"directory": location, **dict(zip(SELECTION_FIELDS, selection, strict=True))}
+        selection_record = {"directory": location, **dict(zip(SELECTION_FIELDS, selection))}
         if not legacy:
             match(plan, selection_record, f"invalid part position or selection ({case.root}, {location})")
         part_dir = local_path(root_dir, location) if window else root_dir
@@ -265,8 +265,8 @@ def verify_root(directory: Path, row: dict, build: dict, strategy: dict, legacy:
         byte_count += part["trace_bytes"]
         profile = part["profile"]
         profile_hash.update(profile)
-        for code in profile[3::QUERY_PROFILE_ROW.size]:
-            quantities[code] += 1
+        for code in profile[QUERY_PROFILE_ORACLE_OFFSET::QUERY_PROFILE_ROW.size]:
+            outcome_counts[code] += 1
             digest = ((digest ^ code) * trace.FNV_PRIME) & trace.MAX_ORDINAL
         coverage = part["coverage"]
         oracle.update(coverage["oracle"])
@@ -274,8 +274,8 @@ def verify_root(directory: Path, row: dict, build: dict, strategy: dict, legacy:
         parts.append({**selection_record, **identity, "queries": coverage["queries"]})
 
     closure, _, _ = reference
-    queries = sum(quantities.values())
-    joined = {"queries": queries, "outcomes": [quantities[code] for code in range(len(trace.ORACLE_OUTCOMES))],
+    queries = sum(outcome_counts.values())
+    joined = {"queries": queries, "outcomes": [outcome_counts[code] for code in range(len(trace.ORACLE_OUTCOMES))],
               "digest": f"{digest:016x}"}
     if population is not None and stride == 1:
         match(population, joined, f"joined trace differs from the population ({case.root})")

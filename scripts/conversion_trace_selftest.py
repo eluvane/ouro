@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Offline trace and replay tests using a synthetic corpus."""
 from __future__ import annotations
 

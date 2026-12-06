@@ -44,32 +44,13 @@ class KernelScaleTest(unittest.TestCase):
         factor, offset = scale.WORK[profile][name]
         required = factor * depth + offset
         prefix = 'KERNEL_' + profile.upper()
-        code = {'success': 0, 'resource': 4, 'failure': 6}[outcome]
         stdout = (f'{prefix}_START operation={name} depth={depth}\n'
                   f'{prefix}_INPUT limit={scale.WORK_LIMIT} visited={min(scale.WORK_LIMIT, required)} '
                   f'exhausted={str(required > scale.WORK_LIMIT).lower()}\n'
-                  f'{prefix}_RESULT operation={name} outcome={outcome} code={code}\n')
-        return {**self.process(command, stdout, scale.RUN_TIMEOUT[profile]), 'returncode': int(outcome == 'failure')}
+                  f'{prefix}_RESULT operation={name} outcome={outcome} code={4 if outcome == "resource" else 0}\n')
+        return self.process(command, stdout, scale.RUN_TIMEOUT[profile])
 
-    def probe_group(self, profile, scope, executable):
-        group = {'rows': [], 'constant_inventory': None}
-        for name, depth in scale.expected_cases(profile, scope):
-            command = [str(executable), '--operation', name, '--depth', str(depth)]
-            outcome = {0: 'failure', 1_000_000: 'resource'}.get(depth, 'success')
-            group['rows'].append({'operation': name, 'depth': depth, 'process': self.operation(profile, name, depth, command, outcome),
-                                  'inputs_unchanged': True, 'receipt_valid': True})
-        if profile == 'scale':
-            count = 2 if scope == 'contracts' else 20_000
-            lines = [f'KERNEL_SCALE_INVENTORY_START count={count}']
-            lines += [f'KERNEL_SCALE_ITEM name={name} predecessor={"zero" if name == 100 else name - 1}'
-                      for name in range(100, 100 + count)]
-            lines += ['KERNEL_SCALE_INVENTORY_COMPLETE']
-            group['constant_inventory'] = self.process(
-                [str(executable), '--operation', 'inventory', '--depth', str(count)],
-                '\n'.join(lines) + '\n', scale.INVENTORY_TIMEOUT)
-        return group
-
-    def fixture(self, profile, scope='full'):
+    def fixture(self, profile):
         entry = scale.ENTRIES[profile]
         directory = self.root / '_build' / ('proof-' + profile)
         directory.mkdir(exist_ok=True)
@@ -87,20 +68,31 @@ class KernelScaleTest(unittest.TestCase):
         receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
         command = [str(self.compiler), 'check', entry, '999999', '--unit', entry]
         build_command = scale.build_command(self.compiler, entry, executable, directory)
-        report = {'kind': scale.CONTRACT_KIND if scope == 'contracts' else scale.REPORT_KIND,
-                  'scope': scope, 'profile': profile, 'timing_domain': scale.TIMING_DOMAIN,
+        report = {'kind': scale.REPORT_KIND, 'profile': profile, 'timing_domain': scale.TIMING_DOMAIN,
                   'entry': entry, 'compiler': scale.relative(self.compiler), 'run_directory': scale.relative(directory),
                   'workers': 1, 'memory_limit_mib': scale.MEMORY_MIB, 'work_limit': scale.WORK_LIMIT,
-                  'scale_budget_s': scale.SCALE_BUDGET if scope == 'full' else None, 'cpu_affinity': [0],
+                  'scale_budget_s': scale.SCALE_BUDGET, 'cpu_affinity': [0],
                   'producer_sha256': scale.sha256_path(self.compiler), 'sources': sources,
                   'inputs_before': state.files, 'inputs_after': state.files, 'inputs_unchanged': True,
                   'check': self.process(command, 'CHECK_OK\n', scale.CHECK_TIMEOUT),
                   'build': {'executable': scale.relative(executable), 'receipt': receipt,
                             'receipt_sha256': scale.sha256_path(receipt_path),
                             'process': self.process(build_command, 'BUILD_TOOL: OK fixture\n', scale.BUILD_TIMEOUT)},
-                  'pass': True, **self.probe_group(profile, scope, executable)}
-        if scope == 'full':
-            report['contracts'] = self.probe_group(profile, 'contracts', executable)
+                  'rows': [], 'constant_inventory': None, 'pass': True}
+        for name, depth in scale.expected_cases(profile):
+            command = [str(executable), '--operation', name, '--depth', str(depth)]
+            report['rows'].append({'operation': name, 'depth': depth,
+                                  'process': self.operation(profile, name, depth, command,
+                                      'resource' if depth == 1_000_000 else 'success'),
+                                  'inputs_unchanged': True, 'receipt_valid': True})
+        if profile == 'scale':
+            lines = ['KERNEL_SCALE_INVENTORY_START count=20000']
+            lines += [f'KERNEL_SCALE_ITEM name={name} predecessor={"zero" if name == 100 else name - 1}'
+                      for name in range(100, 20_100)]
+            lines += ['KERNEL_SCALE_INVENTORY_COMPLETE']
+            report['constant_inventory'] = self.process(
+                [str(executable), '--operation', 'inventory', '--depth', '20000'],
+                '\n'.join(lines) + '\n', scale.INVENTORY_TIMEOUT)
         return report
 
     def evidence(self, report, profile):
@@ -139,91 +131,6 @@ class KernelScaleTest(unittest.TestCase):
                 evidence = self.evidence(report, profile)
                 self.assertTrue(evidence['pass'], evidence)
                 self.assertEqual(len(evidence['credits']), count)
-
-    def test_contract_reports_have_exact_cases_and_never_earn_full_credits(self):
-        for profile, operations, negative in (('scale', scale.SCALE, 'lam-chain'), ('depth', scale.DEPTH, 'check-lam')):
-            reference = self.fixture(profile, 'contracts')
-            self.assertEqual([(r['operation'], r['depth']) for r in reference['rows']],
-                             [*((name, 2) for name in operations), (negative, 0)])
-            result = scale.evaluate(reference, profile, 'contracts')
-            self.assertTrue(result['pass'], result)
-            for kind, scope in ((scale.CONTRACT_KIND, 'contracts'), (scale.REPORT_KIND, 'full')):
-                with self.subTest(profile=profile, kind=kind):
-                    self.assertEqual(self.evidence({**reference, 'kind': kind, 'scope': scope}, profile)['credits'], [])
-            for field in ('scale_budget_s', 'constant_inventory'):
-                with self.subTest(profile=profile, missing=field):
-                    partial = reference.copy()
-                    del partial[field]
-                    self.assertFalse(scale.evaluate(partial, profile, 'contracts')['pass'])
-            build = {**reference['build'], 'receipt_sha256': '0' * 64}
-            for forged in ({**reference, 'check': []}, {**reference, 'build': build}):
-                self.assertFalse(scale.evaluate(forged, profile, 'contracts')['pass'])
-            for name in ('returncode', 'stdout', 'stderr', 'argv', 'depth', 'missing', 'receipt'):
-                forged = copy.deepcopy(reference)
-                row = forged['rows'][-1]
-                process = row['process']
-                if name == 'missing':
-                    forged['rows'].pop()
-                elif name == 'depth':
-                    row['depth'] = False
-                elif name == 'receipt':
-                    row['receipt_valid'] = False
-                else:
-                    process[name] = {'returncode': 0, 'stdout': process['stdout'].replace('failure code=6', 'resource code=4'),
-                                     'stderr': 'error', 'argv': ['other']}[name]
-                with self.subTest(profile=profile, name=name):
-                    self.assertFalse(scale.evaluate(forged, profile, 'contracts')['pass'])
-
-    def test_full_depth_requires_the_same_unbound_variable_rejection(self):
-        report = self.fixture('depth')
-        last = report['contracts']['rows'][-1]['process']
-        last['stdout'] = last['stdout'].replace('failure code=6', 'failure code=7')
-        self.assertEqual(self.evidence(report, 'depth')['credits'], [])
-
-    def test_depth_executes_each_selected_case_once_after_one_build(self):
-        reference = self.fixture('depth', 'contracts')
-        state = scale.input_state(scale.ENTRIES['depth'], self.compiler)
-        calls = []
-
-        def execute(command, _directory, label, _env, timeout):
-            calls.append(label)
-            if label == 'check':
-                return self.process(command, 'CHECK_OK\n', timeout)
-            if label == 'build':
-                Path(command[3]).write_bytes(b'physical probe fixture')
-                Path(command[3] + '.build.json').write_text(json.dumps(reference['build']['receipt']), encoding='utf-8')
-                return self.process(command, 'BUILD_TOOL: OK fixture\n', timeout)
-            operation = command[2]
-            depth = int(command[-1])
-            return self.operation('depth', operation, depth, command, {0: 'failure', 1_000_000: 'resource'}.get(depth, 'success'))
-
-        for scope in ('contracts', 'full'):
-            calls.clear()
-            with self.subTest(scope=scope), patch.object(scale, 'execute', side_effect=execute), \
-                    patch.object(scale, 'input_state', return_value=state), patch.object(scale, 'pin_one_cpu', return_value=[0]), \
-                    patch.object(scale, 'environment', return_value={}):
-                result = scale.run('depth', self.compiler, self.root / '_build' / scope, scope)
-                self.assertTrue(result['pass'], result['evaluation'])
-                expected = [('check-lam', 0), *((name, 2) for name in scale.DEPTH)]
-                if scope == 'full':
-                    expected.extend((name, depth) for depth in (10_000, 1_000_000) for name in scale.DEPTH)
-                self.assertEqual(calls[:2], ['check', 'build'])
-                self.assertCountEqual(calls[2:], [f'{name}-{depth}' for name, depth in expected])
-
-    def test_contract_constant_inventory_checks_the_genesis_and_its_successor(self):
-        report = self.fixture('scale', 'contracts')
-        inventory = report['constant_inventory']
-        self.assertEqual(inventory['command'][-2:], ['--depth', '2'])
-        for valid, invalid in (('name=100 predecessor=zero', 'name=100 predecessor=99'),
-                               ('name=101 predecessor=100', 'name=102 predecessor=100')):
-            with self.subTest(invalid=invalid):
-                wrong = {**inventory, 'stdout': inventory['stdout'].replace(valid, invalid)}
-                self.assertFalse(scale.evaluate({**report, 'constant_inventory': wrong}, 'scale', 'contracts')['pass'])
-        timed = report['rows'][0]['process']
-        timed['elapsed_s'] = 11
-        self.assertTrue(scale.evaluate(report, 'scale', 'contracts')['pass'])
-        timed['elapsed_s'] = scale.RUN_TIMEOUT['scale'] + 1
-        self.assertFalse(scale.evaluate(report, 'scale', 'contracts')['pass'])
 
     def test_every_missing_operation_withholds_all_credits(self):
         for profile in scale.ENTRIES:
@@ -376,12 +283,11 @@ class KernelScaleTest(unittest.TestCase):
                     patch.dict(os.environ, {'OURO_C_BUILD_DIR': str(directory) if origin == 'environment' else ''}), \
                     patch.object(scale, 'run', return_value={'pass': True}) as run, patch('builtins.print'):
                 self.assertEqual(scale.main(['--profile', 'scale', '--out', str(output)]), 0)
-                run.assert_called_once_with('scale', compiler, output, 'full')
+                run.assert_called_once_with('scale', compiler, output)
         with patch.object(scale.ouro_build, 'load_config', side_effect=AssertionError('explicit compiler must win')), \
                 patch.object(scale, 'run', return_value={'pass': True}) as run, patch('builtins.print'):
-            self.assertEqual(scale.main(['--profile', 'depth', '--out', str(output), '--compiler', str(self.compiler),
-                                        '--scope', 'contracts']), 0)
-            run.assert_called_once_with('depth', self.compiler, output, 'contracts')
+            self.assertEqual(scale.main(['--profile', 'depth', '--out', str(output), '--compiler', str(self.compiler)]), 0)
+            run.assert_called_once_with('depth', self.compiler, output)
 
     def test_dirty_source_after_check_stops_before_build(self):
         calls = []

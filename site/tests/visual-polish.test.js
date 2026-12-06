@@ -160,7 +160,7 @@ test('desktop/mobile crossings never leave hidden focused links or inert desktop
   f.navigation.stop();
 });
 
-test('route teardown releases all state and removes keyboard and media listeners', () => {
+test('route teardown releases inertness and scroll lock and removes drawer listeners', () => {
   const f = fixture();
   f.navigation.toggle();
   f.navigation.stop();
@@ -201,7 +201,7 @@ test('body, muted text, selected links and search highlights retain readable con
   assert.ok(contrast('accent-text', 'accent-wash') >= 4.5);
 });
 
-test('motion and overflow fixes stay in the owning styles rather than clipping the page', () => {
+test('styles preserve viewport sizing, reduced motion and focus rules', () => {
   const styles = source('styles.css');
   assert.match(styles, /--viewport-height: 100vh;/);
   assert.match(styles, /@supports \(height: 100svh\) \{\s+:root \{\s+--viewport-height: 100svh;/);

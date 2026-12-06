@@ -133,7 +133,7 @@ else
 fi
 
 "$PKG" add greet --range '^0.1.0' >"$OUT/add.log" 2>&1
-"$PKG" add greet --range '>=0.1.0' >>"$OUT/add.log" 2>&1
+"$PKG" add greet --range='>=0.1.0' >>"$OUT/add.log" 2>&1
 if [ "$(grep -c 'greet' Ouro.seal)" = 1 ] &&
 	grep -q '">=0.1.0"' Ouro.seal &&
 	grep -q 'updated greet >=0.1.0' "$OUT/add.log"; then
@@ -171,6 +171,39 @@ else
 		cat Ouro.seal >&2
 	fi
 fi
+
+ADD_OPTIONS="$OUT/add-options"
+mkdir -p "$ADD_OPTIONS"
+cd "$ADD_OPTIONS"
+
+reject_add_option() {
+	add_case=$1
+	add_error=$2
+	shift 2
+	cp "$PROJ/Ouro.seal" Ouro.seal
+	if status "$PKG" add hello "$@"; then
+		bad "$add_case" "expected nonzero"
+	elif cmp -s "$PROJ/Ouro.seal" Ouro.seal &&
+		grep -Fxq "$add_error" "$OUT/last.err" &&
+		[ ! -s "$OUT/last.out" ]; then
+		ok "$add_case"
+	else
+		bad "$add_case" "manifest changed or unexpected output"
+		cat "$OUT/last.err" >&2
+	fi
+}
+
+reject_add_option add-unknown-option 'add: unknown option: --rang' --rang '^0.1.0'
+reject_add_option add-unsupported-flag 'add: unsupported flag: r' -r '^0.1.0'
+
+cp "$PROJ/Ouro.seal" Ouro.seal
+if status "$PKG" add -- hello && grep -Fq 'hello = "*"' Ouro.seal; then
+	ok add-default-range
+else
+	bad add-default-range "expected wildcard range"
+	cat "$OUT/last.err" >&2
+fi
+cd "$PROJ"
 
 # install vendors greet plus its transitive dependency hello, and locks both.
 "$PKG" install >"$OUT/install.log" 2>&1
@@ -312,12 +345,8 @@ cp "$SHA_REG/asset/Ouro.seal" _ouro_pkgs/asset/Ouro.seal
 printf '{"packages":[{"name":"asset","version":"0.1.0","source":"../sha-registry/asset","digest":"files=1,bytes=67,mix=3746045"}]}\n' \
 	>"$OUT/rolling.lock"
 cp "$OUT/rolling.lock" Ouro.lock
-lock_check_status=0
-{
-	status "$PKG" verify && cmp -s Ouro.lock "$OUT/rolling.lock" &&
-		status "$PKG" list && cmp -s Ouro.lock "$OUT/rolling.lock"
-} || lock_check_status=$?
-if [ "$lock_check_status" -eq 0 ]; then
+if status "$PKG" verify && cmp -s Ouro.lock "$OUT/rolling.lock" &&
+	status "$PKG" list && cmp -s Ouro.lock "$OUT/rolling.lock"; then
 	ok legacy-lock-read
 else
 	bad legacy-lock-read "legacy read failed or changed lock"
@@ -334,13 +363,9 @@ else
 fi
 
 "$PKG" lock --sha256 >>"$OUT/sha-tree.log" 2>&1
-lock_check_status=0
-{
-	v2_lock_count 1 &&
-		grep -Fq '"digest":"sha256:3ebfeb080939d3bc21318859823acab5398ecf55d115d00fcae317fb3bd1b2d1"' Ouro.lock &&
-		status "$PKG" verify --sha256
-} || lock_check_status=$?
-if [ "$lock_check_status" -eq 0 ]; then
+if v2_lock_count 1 &&
+	grep -Fq '"digest":"sha256:3ebfeb080939d3bc21318859823acab5398ecf55d115d00fcae317fb3bd1b2d1"' Ouro.lock &&
+	status "$PKG" verify --sha256; then
 	ok legacy-lock-migrated
 else
 	bad legacy-lock-migrated "expected v2 digest and successful verify"

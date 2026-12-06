@@ -322,27 +322,11 @@ def pe_plan_fixups (sections : List PePlacedSection) (symbols : List PeSymbol)
     (imports : List (Pair Nat Nat)) (fixups : List PeFixup) : Either PeError (List PePatch) :=
     pe_plan_fixups_with pe_run_fixup_step sections symbols imports fixups;
 
-private def pe_split_patch_prefix : Nat -> List Nat -> Pair (List Nat) (List Nat) :=
-    fix split (count : Nat) (bytes : List Nat) : Pair (List Nat) (List Nat) :=
-      match count with
-      | Z => MkPair(List Nat, List Nat, Nil Nat, bytes)
-      | S next => match bytes with
-        | Nil => MkPair(List Nat, List Nat, Nil Nat, bytes)
-        | Cons byte rest =>
-          let tail_split : Pair (List Nat) (List Nat) := split next rest in
-          -- The prefix head reduces even when the tail is unknown.
-          MkPair(List Nat, List Nat, Cons Nat byte (fst (List Nat) (List Nat) tail_split),
-            snd (List Nat) (List Nat) tail_split)
-        end
-      end;
-
 -- Keep each traversal's temporary stream cells separate from its retained
 -- prefix and immutable suffix. A staging host may scope this pure step.
 def pe_patch_prefix_step (bytes : List Nat) : Pair (List Nat) (List Nat) :=
-    let prefix_split : Pair (List Nat) (List Nat) := pe_split_patch_prefix (mul 4 native_byte_base) bytes in
-    -- Expose the pair constructor even when the input is unknown.
     MkPair (List Nat) (List Nat)
-      (fst (List Nat) (List Nat) prefix_split) (snd (List Nat) (List Nat) prefix_split);
+      (take Nat (mul 4 native_byte_base) bytes) (drop Nat (mul 4 native_byte_base) bytes);
 
 -- The structural guard starts at count and always bounds remaining.
 def pe_patch_prefix (count : Nat) : List Nat -> Pair (List Nat) (List Nat) :=
@@ -354,7 +338,7 @@ def pe_patch_prefix (count : Nat) : List Nat -> Pair (List Nat) (List Nat) :=
         | S _ => match bytes with
         | Nil => MkPair (List Nat) (List Nat) ([] : List Nat) bytes
         | Cons _ _ => match leb_nat remaining (mul 4 native_byte_base) with
-          | True => pe_split_patch_prefix remaining bytes
+          | True => MkPair (List Nat) (List Nat) (take Nat remaining bytes) (drop Nat remaining bytes)
           | False => match pe_patch_prefix_step bytes with | MkPair prefix suffix =>
             match go next (sub remaining (mul 4 native_byte_base)) suffix with | MkPair more following =>
               MkPair (List Nat) (List Nat) (append Nat prefix more) following

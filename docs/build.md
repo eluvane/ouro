@@ -44,16 +44,9 @@ path inputs also reject embedded NUL bytes. The compatibility wrapper forwards
 each collected path as one literal argument, preserving spaces and wildcard
 characters. POSIX retains byte paths and argv.
 
-Reproducible Windows C-host builds use a zero PE link timestamp by default.
-An explicit `SOURCE_DATE_EPOCH` supplies the timestamp to MinGW. The link
-receipt records that setting so changing or removing it triggers a relink.
-
-macOS host executables reserve a 256 MiB main-thread stack at link time through
+macOS host executables reserve a 128 MiB main-thread stack at link time through
 Mach-O's `-stack_size`, including historical bootstrap producers. This reserve
 does not depend on changing the stack of the host Python interpreter.
-Reproducible Darwin builds link in a private directory using the final
-executable basename. The macOS linker includes that name in its ad hoc signature.
-The link receipt records the basename before the driver installs the executable.
 The C IO host enables Darwin's extended declarations so no-follow file writes
 retain `O_NOFOLLOW` under the POSIX feature flags. Clang allows bracket nesting
 up to 1024 for generated constructor expressions. The selected flag is part
@@ -348,8 +341,9 @@ See [Packages](pkg.md) for the seal syntax. Configuration precedence is:
 command line > environment > project configuration > built-in defaults
 ```
 
-The parser accepts `project`, `build`, `cache`, `deps`, `registry`, and `trust`
-blocks and rejects unknown blocks or keys. Remove the retired `build.dune`
+The build driver's seal parser accepts `project`, `build`, `cache`, `deps`,
+`registry`, `trust`, and `programs` blocks. It rejects unknown blocks and
+unrecognized keys in blocks with fixed fields. Remove the retired `build.dune`
 and `cache.dune` keys from older projects. Trust-key migration and the meaning
 of declared trust are covered by [TCB](tcb.md).
 
@@ -361,8 +355,11 @@ The repository and build-driver default is `auto`. Override it with
 `--jobs` or `OURO_JOBS`. Hosted compiler builds resolve the available CPU
 and memory budget before computing bootstrap keys.
 
-Compiler and native tool builds can use the same cache concurrently. LRU
-cleanup runs when that cache has no active build. If permissions prevent
+Compiler and native tool builds can use the same cache concurrently. For the
+Ouro build cache, `cache.size` sets the LRU limit in MiB. Use an integer or a
+nonnegative integer with the `mb` suffix. The seal value `"2048mb"` gives a
+limit of 2 GiB. A zero or negative limit disables automatic LRU cleanup.
+Cleanup runs when that cache has no active build. If permissions prevent
 eviction of an entry, automatic cleanup reports it and tries other entries.
 `cache clean` waits for active builds to finish before removing the cache.
 

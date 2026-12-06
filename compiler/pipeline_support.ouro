@@ -1,5 +1,5 @@
--- Packed frontend stitcher: shortcuts here remain untrusted until compile_program/kernel checking succeeds.
--- Import-alias and record expanders run before lexing so C seams never rescan source.
+-- Build the ordered declaration plan from parsed declarations and emitted
+-- Core bodies. The declaration checker owns acceptance.
 
 -- @entry compile_from_decls
 -- @export collect_lower_env_from; @doc docs/tcb.md
@@ -836,6 +836,14 @@ private def rewrite_lowered_surface (lowered : LoweredSurface) : LoweredSurface 
     LoweredSurfaceOf (rewrite_dummy_anns surface) cause
   end;
 
+def rewrite_lowered_decls (decls : List LoweredDecl) : List LoweredDecl :=
+  map LoweredDecl LoweredDecl (fun (decl : LoweredDecl) =>
+    match decl with | LoweredDeclOf name payload => match payload with
+      | MkPair unit lowered =>
+          LoweredDeclOf name (MkPair (Maybe Nat) LoweredSurface unit
+            (rewrite_lowered_surface lowered))
+      end end) decls;
+
 def lower_decls_env
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (env : LowerEnv) (decls : List Decl) : List (Pair Nat Surface) :=
@@ -1091,47 +1099,22 @@ def surface_has_hole : Surface -> Bool :=
     | SStr _ _ => False
     end;
 
-private def first_surface_hole (surfaces : List (Pair Nat Surface)) : Maybe CompileProgramLocation :=
-  (fix go (xs : List (Pair Nat Surface)) (ordinal : Nat) : Maybe CompileProgramLocation :=
+def surfaces_have_hole : List (Pair Nat Surface) -> Bool :=
+  fix go (xs : List (Pair Nat Surface)) : Bool :=
     match xs with
-    | Nil => Nothing CompileProgramLocation
-    | Cons row rest => match row with | MkPair name surface =>
-        match surface_has_hole surface with
-        | True => Just CompileProgramLocation
-            (CompileProgramLocationOf (MkPair Nat CompileProgramPhase name CompileSurfacePhase) ordinal)
-        | False => go rest (S ordinal)
-        end
-      end
-    end) surfaces Z;
-
--- A deep, hole-free preflight failure can hide a later lowering error.
-private def surface_failure_location (surfaces : List (Pair Nat Surface))
-    (original : Maybe CompileProgramLocation) (hole : CompileProgramLocation)
-    : Maybe CompileProgramLocation :=
-  match original with
-  | Nothing => original
-  | Just location => match location with | CompileProgramLocationOf owner ordinal =>
-      match owner with | MkPair name phase =>
-        match phase with
-        | CompileSurfacePhase =>
-            let row : Pair Nat Surface :=
-              nth (Pair Nat Surface) (MkPair Nat Surface Z (SSort Z)) ordinal surfaces in
-            match row with | MkPair actual surface =>
-              if andb (eqNat name actual)
-                  (andb (surface_depth_at_least depth_gate surface) (notb (surface_has_hole surface)))
-              then Just CompileProgramLocation hole else original
+    | Nil => False
+    | Cons p xs' =>
+        match p with
+        | MkPair _ s =>
+            match surface_has_hole s with
+            | True => True
+            | False => go xs'
             end
-        | CompileFutureSlotPhase => original
-        | CompileDuplicatePhase => original
-        | CompileFutureGlobalPhase => original
-        | CompileCorePhase => original
         end
-      end
-    end
-  end;
+    end;
 
--- Declaration checker plan. These helpers preserve declared types, axioms,
--- inductives, and effects while pairing each DDef with the exact emitted body.
+-- Retry generic preflight failures only for deep inputs without holes. The
+-- fallback emits bodies whose acceptance still requires declaration checking.
 def compile_surfaces_with_location
   (compile_program : List (Pair Nat Surface) ->
     Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
@@ -1142,21 +1125,17 @@ def compile_surfaces_with_location
   | MkPair result owner => match result with
     | COk cores => MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
         (COk (List (Pair Nat CoreTerm)) cores) (Nothing CompileProgramLocation)
-    | CErr error => match error with | ErrCode code detail =>
+    | CErr error => match error with | ErrCode code _ =>
         match eqNat code 2 with
         | False => MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
             (CErr (List (Pair Nat CoreTerm)) error) owner
-        | True => match surfaces_depth_at_least depth_gate surfaces with
+        | True => match andb (surfaces_depth_at_least depth_gate surfaces)
+            (notb (surfaces_have_hole surfaces)) with
             | False => MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
                 (CErr (List (Pair Nat CoreTerm)) error) owner
-            | True => match first_surface_hole surfaces with
-                | Nothing => MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
-                    (COk (List (Pair Nat CoreTerm)) (elaborate_surfaces fuel surfaces))
-                    (Nothing CompileProgramLocation)
-                | Just hole => MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
-                    (CErr (List (Pair Nat CoreTerm)) error)
-                    (if eqNat detail Z then surface_failure_location surfaces owner hole else owner)
-                end
+            | True => MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
+                (COk (List (Pair Nat CoreTerm)) (elaborate_surfaces fuel surfaces))
+                (Nothing CompileProgramLocation)
             end
         end end
     end
@@ -1604,9 +1583,7 @@ def first_residual_open_decls : List Decl -> Maybe Nat :=
         first_residual_open here (scan rest)
     end;
 
--- Canonical stitch: desugar matches, collect env, lower, rewrite dummy
--- anns, compile_program, fuel32 fallback to elaborate_surfaces, then check the
--- ordered declaration plan against the exact emitted bodies.
+-- A lowering cause applies only while the matching hole is the root surface.
 def lowered_root_cause (lowered : LoweredSurface) : Maybe LowerRootCause :=
   match lowered with | LoweredSurfaceOf surface cause => match surface with
     | SHole name => match cause with
@@ -1677,6 +1654,10 @@ private def source_program_failure_from
             (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) unit (Nothing (Pair Nat Nat))))) cause)
     end
   end;
+
+def source_program_failure (decls : List LoweredDecl)
+    (location : CompileProgramLocation) (error : CompError) : SourceFailure :=
+  source_program_failure_from LoweredDecl (fun (decl : LoweredDecl) => decl) decls location error;
 
 def program_result_with_location (result : CompileProgramLocatedResult)
     : Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation) :=

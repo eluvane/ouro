@@ -1,0 +1,73 @@
+import "../std/http_request.ouro", "../samples/examples/validate_http_handler.ouro";
+
+private def http_request_accepts_body_limit : Bool :=
+    match http_parse_request_head "POST /validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4" 128 4 with
+    | Left _ => False
+    | Right parsed =>
+        let (MkPair request size) := parsed in
+        andb(eq_nat size 4, andb(str_eq (http_method request) "POST", str_eq (http_target request) "/validate"))
+    end;
+
+private def http_request_result_code (head : String) (header_limit : Nat) (body_limit : Nat) : Nat :=
+    match http_parse_request_head head header_limit body_limit with
+    | Right _ => 0
+    | Left err => match err with
+      | HttpMalformedRequest => 1
+      | HttpHeadersTooLarge => 2
+      | HttpBodyTooLarge => 3
+      | HttpUnsupportedFraming => 4
+      end
+    end;
+
+private def http_request_reads_fragmented : Bool :=
+    let first : String := "POST /validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r" in
+    match http_feed_request 128 4 (HttpReadHead "") first with
+    | Left _ => False
+    | Right head => match head with
+      | HttpReadHead _ => match http_feed_request 128 4 head "\nab" with
+        | Left _ => False
+        | Right body => match body with
+          | HttpReadBody _ remaining _ =>
+              match http_feed_request 128 4 body "cdGET / HTTP/1.1" with
+              | Left _ => False
+              | Right complete => match complete with
+                | HttpRequestReady request => andb(eq_nat remaining 2, str_eq (http_req_body request) "abcd")
+                | HttpReadHead _ => False
+                | HttpReadBody _ _ _ => False
+                end
+              end
+          | HttpReadHead _ => False
+          | HttpRequestReady _ => False
+          end
+        end
+      | HttpReadBody _ _ _ => False
+      | HttpRequestReady _ => False
+      end
+    end;
+
+private def http_validate_response (body : String) (status : Nat) (expected : String) : Bool :=
+    let response : HttpResp := validate_http_handle (MkHttpReq "POST" "/validate" [] body) in
+    andb(eq_nat (http_status response) status, str_eq (http_body response) expected);
+
+def http_request_tests_pass : Bool :=
+    all Bool (fun (ok : Bool) => ok)
+      [http_request_accepts_body_limit,
+       http_request_reads_fragmented,
+       eq_nat (http_request_result_code "GET / HTTP/1.1\r\nHost: localhost" 8 4) 2,
+       eq_nat (http_request_result_code "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5" 128 4) 3,
+       eq_nat (http_request_result_code "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\ncontent-length: 1" 128 4) 4,
+       eq_nat (http_request_result_code "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked" 128 4) 4,
+       eq_nat (http_request_result_code "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length : 1" 128 4) 1,
+       eq_nat (http_request_result_code "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1, 1" 128 4) 1,
+       eq_nat (http_request_result_code "GET / HTTP/1.1" 128 4) 1,
+       http_validate_response "{\"port\":8080}" 200 "{\"ok\":true}",
+       http_validate_response "{" 400 "{\"error\":\"invalid JSON or JSON limits exceeded\"}",
+       http_validate_response "{\"port\":65536}" 422 "{\"errors\":[\"port must be an integer from 1 to 65535\"]}"];
+
+-- @entry main
+def main : IO Unit :=
+    if http_request_tests_pass then
+      prim_stdout_write "HTTP request parser: OK\n"
+    else
+      do prim_stderr_write "HTTP request parser: unexpected result\n";
+         prim_exit 1;

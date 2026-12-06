@@ -56,10 +56,14 @@ def _die(path: Path, lineno: int, msg: str) -> None:
     raise SystemExit(f"CONFIG: {path}:{lineno}: {msg}")
 
 
-def strip_comment(line: str) -> str:
-    """Cut `#` or `--` comments that are outside quoted strings. No escapes."""
+def strip_comment(line: str, *, dependency_binding: bool = False) -> str:
+    """Cut `#` or `--` comments outside quoted strings and dependency keys."""
     in_quote = ""
     i = 0
+    if dependency_binding:
+        key, separator, _ = line.partition("=")
+        if separator and PKG_IDENT_RE.fullmatch(key.strip()):
+            i = len(key) + 1
     n = len(line)
     while i < n:
         ch = line[i]
@@ -104,7 +108,7 @@ def parse_seal_text(text: str, path: Path) -> Tuple[int, Dict[str, Dict[str, obj
     version: Optional[int] = None
     current = ""
     for lineno, raw_line in enumerate(text.splitlines(), 1):
-        s = strip_comment(raw_line).strip()
+        s = strip_comment(raw_line, dependency_binding=current == "deps").strip()
         if not s:
             continue
         if version is None:

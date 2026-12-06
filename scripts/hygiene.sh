@@ -94,10 +94,9 @@ fi
 if grep -q '("pl", "_pl", "compiler/pipeline.ouro", "pl.c")' scripts/frontend_regen.py \
 	&& grep -q 'scripts/frontend_regen.py' scripts/emit_frontend.sh \
 	&& grep -q 'emit_frontend(prev' scripts/stage_loop.py \
-	&& grep -Fq 'FIND_OPTIONAL(pl, "compile_checked_from_decls_with_origin_using_decl_types")' runtime/frontend_link.c \
-	&& grep -Fq 'FIND(pl, "compile_checked_from_decls_with_origin")' runtime/frontend_link.c \
-	&& grep -Fq 'FIND_OPTIONAL(pl, "compile_checked_from_decls_with_source_packet_using_decl_types")' runtime/frontend_link.c \
-	&& grep -Fq 'FIND(pl, "compile_checked_from_decls_with_source_packet")' runtime/frontend_link.c \
+	&& grep -Fq 'fn = FIND(pl, name);' runtime/frontend_link.c \
+	&& grep -Fq 'closed_compile_decls_entry("compile_checked_from_decls_with_origin",' runtime/frontend_link.c \
+	&& grep -Fq 'closed_compile_decls_entry("compile_checked_from_decls_with_source_packet",' runtime/frontend_link.c \
 	&& grep -q 'parse_units_incremental(fuel' runtime/frontend_link.c \
 	&& ! grep -q 'compile_units_legacy_impl' runtime/frontend_link.c \
 	&& grep -Fq 'FIND(pl, "stitch_checked_source_with_origin")' runtime/frontend_link.c \

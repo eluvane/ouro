@@ -98,15 +98,15 @@ def sample_routes(paths: Sequence[str], root: Path) -> dict[str, set[str]]:
         if not changed_sources and not routes:
             return {}
         # A reader can construct a sidecar path from its directory and basename.
-        data_names: dict[str, set[str]] = {}
+        sidecars_by_basename: dict[str, set[str]] = {}
         for path in routes:
-            data_names.setdefault(Path(path).name, set()).add(path)
-        workflow_golden = WORKFLOW_STDLIB_GOLDEN in routes
+            sidecars_by_basename.setdefault(Path(path).name, set()).add(path)
+        workflow_golden_changed = WORKFLOW_STDLIB_GOLDEN in routes
         workflow_source_name = Path(WORKFLOW_STDLIB_SOURCE).name
 
         source_gates: dict[str, set[str]] = {}
-        outside: set[str] = set()
-        unsafe: set[str] = set()
+        sources_with_unmapped_consumers: set[str] = set()
+        full_profile_inputs: set[str] = set()
         data_readers: dict[str, set[str]] = {}
         areas = {area: {".ouro"} for area in ("samples", "std", "tests", "tools", "compiler", "quality", "runtime")}
         areas["scripts"] = {".py", ".sh"}
@@ -114,14 +114,14 @@ def sample_routes(paths: Sequence[str], root: Path) -> dict[str, set[str]]:
 
         def scan_references(path: str, source: str, area: str) -> list[str] | None:
             # Another runner can derive the golden path from the fixture source.
-            if workflow_golden and workflow_source_name in source:
-                unsafe.add(WORKFLOW_STDLIB_GOLDEN)
+            if workflow_golden_changed and workflow_source_name in source:
+                full_profile_inputs.add(WORKFLOW_STDLIB_GOLDEN)
             if "samples/" in source:
                 names = sources.keys() & SAMPLE_SOURCE.findall(source)
                 if path in SOURCE_READERS:
                     gate = SOURCE_READERS[path]
                     if gate is None:
-                        outside.update(names)
+                        sources_with_unmapped_consumers.update(names)
                     else:
                         for name in names:
                             source_gates.setdefault(name, set()).add(gate)
@@ -129,20 +129,20 @@ def sample_routes(paths: Sequence[str], root: Path) -> dict[str, set[str]]:
                     if data_inputs := changed_sources.intersection(names):
                         data_readers.setdefault(path, set()).update(data_inputs)
                 else:
-                    outside.update(names)
-            if data_names and (".stdin" in source or ".golden" in source):
-                for name in data_names.keys() & SIDECAR_NAME.findall(source):
-                    for sidecar in data_names[name]:
+                    sources_with_unmapped_consumers.update(names)
+            if sidecars_by_basename and (".stdin" in source or ".golden" in source):
+                for name in sidecars_by_basename.keys() & SIDECAR_NAME.findall(source):
+                    for sidecar in sidecars_by_basename[name]:
                         if area == "samples" and path in sources and sidecar != WORKFLOW_STDLIB_GOLDEN:
                             data_readers.setdefault(path, set()).add(sidecar)
                         else:
-                            unsafe.add(sidecar)
+                            full_profile_inputs.add(sidecar)
             if area == "scripts" or (area == "samples" and path in sources):
                 return None
             if area != "samples" and "samples" not in source.casefold() and "\\u{" not in source:
                 return None
             dependencies = quoted_import_targets(source, path)
-            outside.update(sources.keys() & dependencies)
+            sources_with_unmapped_consumers.update(sources.keys() & dependencies)
             return dependencies
 
         affected_inputs: dict[str, set[str]] = {}
@@ -190,12 +190,12 @@ def sample_routes(paths: Sequence[str], root: Path) -> dict[str, set[str]]:
             routes.update({path: {"fmt"} for path in changed_sources})
             for path, shard in sources.items():
                 hits = collect_affected(path)
-                if path in outside:
-                    unsafe.update(hits)
+                if path in sources_with_unmapped_consumers:
+                    full_profile_inputs.update(hits)
                 for entry in hits:
                     routes[entry].add(shard)
                     routes[entry].update(source_gates.get(path, ()))
-        return {path: gates for path, gates in routes.items() if path not in unsafe}
+        return {path: gates for path, gates in routes.items() if path not in full_profile_inputs}
     except (OSError, ValueError, SystemExit, RecursionError):
         return {}
 

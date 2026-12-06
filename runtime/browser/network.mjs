@@ -83,7 +83,7 @@ async function readText(body, limit, signal) {
       const { value, done } = await reader.read();
       requireNetwork(!signal.aborted, 'cancelled');
       if (done) break;
-      requireNetwork(value instanceof Uint8Array && value.byteLength > 0, 'transport-error');
+      requireNetwork(value instanceof Uint8Array, 'transport-error');
       requireNetwork(value.byteLength <= limit - bytes, 'resource-limit');
       bytes += value.byteLength;
       try {

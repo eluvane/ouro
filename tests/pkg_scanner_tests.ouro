@@ -11,6 +11,42 @@ def pkg_scanner_name (text : String) : String :=
     | Just doc => seal_field_text (seal_block_named doc "project") "name" "missing name"
     end;
 
+private def pkg_scanner_dep_roundtrip : Bool :=
+    let deps : List (Pair String String) :=
+      [ MkPair String String "my.lib" "^1.0.0"
+      , MkPair String String "3d" "*"
+      , MkPair String String "my--lib" "~2.0.0" ] in
+    let text : String := pkg_render (MkPkg "app" "0.1.0" deps "registry") in
+    match pkg_parse text with
+    | Nothing => False
+    | Just parsed => andb (pkg_manifest_ok parsed) (str_eq (pkg_render parsed) text)
+    end;
+
+private def pkg_scanner_dep_comments : Bool :=
+    match seal_parse "seal 1\ndeps {\n-- ignored = \"*\"\nmy--lib = \"*\" -- trailing = comment\n}\n" with
+    | Nothing => False
+    | Just doc =>
+        match seal_block_named doc "deps" with
+        | Cons field rest =>
+            let (MkPair key value) := field in
+            andb (nullb (Pair String SealVal) rest)
+              (andb (str_eq key "my--lib") (str_eq (seal_val_text value) "*"))
+        | Nil => False
+        end
+    end;
+
+private def pkg_scanner_dep_limit : Bool :=
+    let maximum : String := str_concat "a." (str_repeat "x" 126) in
+    let too_long : String := str_concat maximum "x" in
+    let source (name : String) : String := str_cat3 "seal 1\ndeps {\n" name " = \"*\"\n}\n" in
+    andb (notb (pkg_scanner_rejects (source maximum))) (pkg_scanner_rejects (source too_long));
+
+private def pkg_scanner_other_block_key : Bool :=
+    match seal_parse "seal 1\nbuild {\n_cache-mode- = \"warm\"\n}\n" with
+    | Nothing => False
+    | Just doc => str_eq (seal_field_text (seal_block_named doc "build") "_cache-mode-" "") "warm"
+    end;
+
 def pkg_scanner_selected_request (locked : List Locked) (name : String) (range : String)
     : String :=
     match lock_request_checked locked name range with
@@ -37,6 +73,14 @@ def main : IO Unit := test_run
     , assert_eq "seal lone final dash is not a comment" (seal_cut_line "name = alpha-") "name = alpha-"
     , assert_eq "seal parser retains quoted markers across comments"
         (pkg_scanner_name "seal 1 # header\nproject { -- block\nname = \"a#b--c\" # value\n}\n") "a#b--c"
+    , assert_true "seal round trip preserves dependency names" pkg_scanner_dep_roundtrip
+    , assert_true "seal distinguishes dependency names from comments" pkg_scanner_dep_comments
+    , assert_true "seal checks the dependency name byte limit" pkg_scanner_dep_limit
+    , assert_true "seal keeps existing keys in other blocks" pkg_scanner_other_block_key
+    , assert_true "seal preserves the project key grammar"
+        (all String (fun (key : String) =>
+          pkg_scanner_rejects (str_cat3 "seal 1\nproject {\n" key " = \"*\"\n}\n"))
+          ["my.lib", "3d", "my--lib"])
     , assert_true "seal unterminated quote remains invalid"
         (pkg_scanner_rejects "seal 1\nproject {\nname = \"a#b\n}\n")
     , assert_true "seal single quoted values remain invalid"

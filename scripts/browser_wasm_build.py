@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
@@ -25,7 +25,7 @@ from browser_wasm_bindings import (
 from browser_wasm_target import (
     BROWSER_WASM_BYTES_TARGET, BROWSER_WASM_SCALAR_TARGET, BROWSER_WASM_TARGET, BROWSER_WASM_U64_TARGET, BrowserWasmTarget,
 )
-from repo_support import decode_source_text, sha256_bytes, windows_reserved_name
+from repo_support import decode_source_text, sha256_bytes
 from repo_support import sha256_file as digest
 from selfhost_module_cache import collect_units, quoted_import_targets
 from ourosmith.limits import clean_env
@@ -68,6 +68,10 @@ class BrowserBuildError(Exception):
 
 
 def run_phase(phase: str, argv: list, cwd: Path, env: dict, output: Path | None = None) -> bytes:
+    """Return stdout on success, or stderr when stdout is written to output.
+
+    Raise BrowserBuildError if the process cannot start, times out or exits unsuccessfully.
+    """
     try:
         if output is None:
             result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=30)
@@ -108,31 +112,31 @@ def write_u32(value: int) -> bytes:
 
 def strip_linker_memory_export(payload: bytes, export_names: tuple[str, ...]) -> tuple[bytes, dict[str, int]]:
     remaining = {name.encode("ascii") for name in export_names}
-    functions = bytearray()
-    indices = {}
+    function_entries = bytearray()
+    function_indices = {}
     memory_seen = False
     count, offset = read_u32(payload, 0)
     if count != len(export_names) + 1:
         raise BrowserBuildError("Wasm validation: expected declared functions and linker memory export")
     for _ in range(count):
-        start = offset
-        size, offset = read_u32(payload, offset)
-        end = offset + size
-        if end >= len(payload):
+        entry_start = offset
+        name_byte_count, offset = read_u32(payload, offset)
+        name_end = offset + name_byte_count
+        if name_end >= len(payload):
             raise BrowserBuildError("Wasm validation: truncated export")
-        name, kind = payload[offset:end], payload[end]
-        index, offset = read_u32(payload, end + 1)
+        name, kind = payload[offset:name_end], payload[name_end]
+        index, offset = read_u32(payload, name_end + 1)
         if kind == 0 and name in remaining:
             remaining.remove(name)
-            functions.extend(payload[start:offset])
-            indices[name.decode("ascii")] = index
+            function_entries.extend(payload[entry_start:offset])
+            function_indices[name.decode("ascii")] = index
         elif kind == 2 and name == LINKER_MEMORY_EXPORT.encode("ascii") and index == 0 and not memory_seen:
             memory_seen = True
         else:
             raise BrowserBuildError("Wasm validation: unexpected linker export")
     if offset != len(payload) or remaining or not memory_seen:
         raise BrowserBuildError("Wasm validation: invalid linker export section")
-    return write_u32(len(export_names)) + functions, indices
+    return write_u32(len(export_names)) + function_entries, function_indices
 
 
 def private_module(data: bytes, export_names: tuple[str, ...],
@@ -148,8 +152,8 @@ def private_module(data: bytes, export_names: tuple[str, ...],
     expected_memory = b"\x01\x01" + write_u32(initial_pages) + write_u32(maximum_pages)
     while offset < len(data):
         section_id = data[offset]
-        size, start = read_u32(data, offset + 1)
-        end = start + size
+        section_byte_count, start = read_u32(data, offset + 1)
+        end = start + section_byte_count
         if end > len(data) or section_id in (2, 8) or section_id in seen:
             raise BrowserBuildError("Wasm validation: truncated, duplicate, import or start section")
         if section_id:
@@ -158,9 +162,9 @@ def private_module(data: bytes, export_names: tuple[str, ...],
         if section_id == 5 and payload != expected_memory:
             raise BrowserBuildError("Wasm validation: linear memory must have the profile limits")
         if section_id == 7:
-            functions, function_indices = strip_linker_memory_export(payload, export_names)
+            function_exports, function_indices = strip_linker_memory_export(payload, export_names)
             if not target.max_buffer_bytes:
-                payload = functions
+                payload = function_exports
         output.append(section_id)
         output.extend(write_u32(len(payload)))
         output.extend(payload)
@@ -236,7 +240,7 @@ def browser_import_target(importer: str, spelling: str, *, root_name: str = "rep
             if not parts:
                 raise BrowserBuildError(f"{label}: path crosses the {root_name} root")
             parts.pop()
-        elif part.endswith((".", " ")) or windows_reserved_name(part):
+        elif part.endswith((".", " ")) or PureWindowsPath(part).is_reserved():
             raise BrowserBuildError(f"{label}: invalid path component {part!r}")
         else:
             parts.append(part)
@@ -305,7 +309,7 @@ def capture_browser_sources(root: Path, *entries: str, mount_toolchain: bool = F
     if mount_toolchain:
         _check_project_root(root)
     captured: dict[str, bytes] = {}
-    parsed: dict[str, list[str]] = {}
+    imports_by_source: dict[str, list[str]] = {}
     total_bytes = 0
 
     def resolve_target(importer: str, spelling: str) -> str:
@@ -329,11 +333,11 @@ def capture_browser_sources(root: Path, *entries: str, mount_toolchain: bool = F
             if total_bytes > MAX_SOURCE_TOTAL_BYTES:
                 raise BrowserBuildError(f"source {name}: import closure exceeds {MAX_SOURCE_TOTAL_BYTES} bytes")
             try:
-                parsed[name] = quoted_import_targets(decode_source_text(data), name, resolve=resolve_target)
+                imports_by_source[name] = quoted_import_targets(decode_source_text(data), name, resolve=resolve_target)
             except ValueError as error:
                 raise BrowserBuildError(f"source {name}: {error}") from error
             captured[name] = data
-        return parsed[name]
+        return imports_by_source[name]
 
     chain: list[str] = []
 
@@ -571,18 +575,18 @@ def read_clang_depfile(path: Path) -> list[Path]:
         return "\\" * (len(slashes) // 2) + special
 
     dependencies = rule[1]
-    prereqs = []
-    end = 0
+    dependency_paths = []
+    previous_word_end = 0
     for token in DEPFILE_WORD.finditer(dependencies):
-        if dependencies[end:token.start()].strip(" \t"):
+        if dependencies[previous_word_end:token.start()].strip(" \t"):
             raise BrowserBuildError(f"Clang depfile {path.name}: unsupported Make escape")
-        if len(prereqs) == MAX_C_INPUT_FILES:
+        if len(dependency_paths) == MAX_C_INPUT_FILES:
             raise BrowserBuildError(f"Clang depfile {path.name}: dependency count limit exceeded")
-        prereqs.append(Path(DEPFILE_ESCAPE.sub(unescape, token[0])))
-        end = token.end()
-    if not prereqs or dependencies[end:].strip(" \t"):
+        dependency_paths.append(Path(DEPFILE_ESCAPE.sub(unescape, token[0])))
+        previous_word_end = token.end()
+    if not dependency_paths or dependencies[previous_word_end:].strip(" \t"):
         raise BrowserBuildError(f"Clang depfile {path.name}: invalid dependency list")
-    return prereqs
+    return dependency_paths
 
 
 class BrowserCInputs:
@@ -596,7 +600,7 @@ class BrowserCInputs:
         self.units: dict[str, list[str]] = {}
         self.compile_args: dict[str, list[str]] = {}
         self.link_args: list[str] = []
-        self.remaining = MAX_C_INPUT_TOTAL_BYTES
+        self.remaining_bytes = MAX_C_INPUT_TOTAL_BYTES
 
     def logical_path(self, path: Path) -> str:
         path = path.resolve()
@@ -622,9 +626,9 @@ class BrowserCInputs:
             raise BrowserBuildError(f"Clang dependency has an unsupported logical path: {name!r}")
         if len(self.files) == MAX_C_INPUT_FILES:
             raise BrowserBuildError("Clang dependencies: file count limit exceeded")
-        sha256, identity, size = self._read_input(path, name, min(MAX_C_INPUT_BYTES, self.remaining))
+        sha256, identity, byte_count = self._read_input(path, name, min(MAX_C_INPUT_BYTES, self.remaining_bytes))
         self.files[path] = (name, sha256, identity)
-        self.remaining -= size
+        self.remaining_bytes -= byte_count
         return name
 
     @staticmethod

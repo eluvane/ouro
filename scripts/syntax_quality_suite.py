@@ -521,15 +521,24 @@ def check_literal_composition() -> list[Check]:
          ["Cons Nat (let x := Nil Nat\n in 1) (Nil Nat)"], set()),
         ('def text := r#"\nCons Nat 1 (Nil Nat)\n"#;\ndef items := Nil Nat;\n',
          [":= Nil Nat;"], {2}),
+        ("def items :=\n  -- 🙂\n  Cons Nat 1 (Nil Nat);\n",
+         ["Cons Nat 1 (Nil Nat)"], {3}),
+        ('def items := let label := "é🙂" in Cons Nat 1 (Nil Nat);\n',
+         ["Cons Nat 1 (Nil Nat)"], {1}),
     )
     registry = strict_quality.load_registry()[1]
     for source, expressions, closed_lines in cases:
         spans = []
+        locations = []
         position = 0
         for expression in expressions:
             start = source.index(expression, position)
             position = start + len(expression)
             spans.append((start, position))
+            prefix = source[:start]
+            line = prefix.count("\n") + 1
+            byte_column = len(prefix.rsplit("\n", 1)[-1].encode("utf-8")) + 1
+            locations.append((line, byte_column))
         facts = syntax_native.native_literal_facts(source, native)
         if facts.spans != spans or facts.closed_lines != closed_lines:
             raise AssertionError(f"native literal composition differs: {facts}, expected {spans}")
@@ -541,8 +550,11 @@ def check_literal_composition() -> list[Check]:
                             for finding in findings if finding.code == "OURO-LINT029"])
         if reports[0] != reports[1] or len(reports[0]) != len(spans):
             raise AssertionError("LINT029 depends on source name or duplicates a nested literal")
+        actual_locations = [(finding["line"], finding["column"]) for finding in reports[0]]
+        if actual_locations != locations:
+            raise AssertionError(f"LINT029 byte positions differ: {actual_locations}, expected {locations}")
     return [Check("native-literal-composition", "pass",
-                  f"{len(cases)} ordered/disjoint combinations and source rename parity")]
+                  f"{len(cases)} ordered/disjoint combinations with byte positions and source rename parity")]
 
 
 def check_literal_report_failures() -> list[Check]:

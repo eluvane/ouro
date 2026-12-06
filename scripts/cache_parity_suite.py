@@ -39,30 +39,30 @@ def ensure_seed(env: dict[str, str], work: Path) -> list[dict[str, Any]]:
 
 
 def comparable_module_report(report_path: Path) -> list[dict[str, Any]]:
-    data, error = read_json_value(report_path)
+    report, error = read_json_value(report_path)
     if error is not None:
         raise ValueError(f"unreadable module-cache report {report_path}: {error}")
-    if not isinstance(data, dict):
+    if not isinstance(report, dict):
         raise ValueError(f"module-cache report {report_path} is not a JSON object")
-    modules = data.get("modules", [])
+    modules = report.get("modules", [])
     if not isinstance(modules, list):
         raise ValueError(f"module-cache report {report_path} modules is not an array")
     rows = []
-    for m in modules:
-        if not isinstance(m, dict):
+    for module in modules:
+        if not isinstance(module, dict):
             raise ValueError(f"module-cache report {report_path} has a non-object module row")
-        source = m.get("source")
+        source = module.get("source")
         rows.append(
             {
-                "path": m.get("path"),
+                "path": module.get("path"),
                 "source_sha256": source.get("sha256") if isinstance(source, dict) else None,
-                "imports": m.get("imports", []),
-                "decls": m.get("decls", []),
-                "direct_key": m.get("direct_key"),
-                "closure_key": m.get("closure_key"),
+                "imports": module.get("imports", []),
+                "decls": module.get("decls", []),
+                "direct_key": module.get("direct_key"),
+                "closure_key": module.get("closure_key"),
             }
         )
-    return sorted(rows, key=lambda x: str(x.get("path")))
+    return sorted(rows, key=lambda row: str(row.get("path")))
 
 
 def frontend_parity(env: dict[str, str], work: Path, jobs: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -86,11 +86,13 @@ def frontend_parity(env: dict[str, str], work: Path, jobs: int) -> tuple[list[di
     if not issues and missing:
         issues.append({"reason": "frontend cache parity artifact missing", "paths": missing})
     if not issues:
-        ch = sha256_file(out_cache)
-        nh = sha256_file(out_nocache)
-        details.update({"cache_sha256": ch, "no_cache_sha256": nh, "bytes": out_cache.stat().st_size})
-        if ch != nh or out_cache.read_bytes() != out_nocache.read_bytes():
-            issues.append({"reason": "frontend cache-on/cache-off output mismatch", "cache_sha256": ch, "no_cache_sha256": nh})
+        cache_sha256 = sha256_file(out_cache)
+        no_cache_sha256 = sha256_file(out_nocache)
+        details.update({"cache_sha256": cache_sha256, "no_cache_sha256": no_cache_sha256,
+                        "bytes": out_cache.stat().st_size})
+        if cache_sha256 != no_cache_sha256 or out_cache.read_bytes() != out_nocache.read_bytes():
+            issues.append({"reason": "frontend cache-on/cache-off output mismatch",
+                           "cache_sha256": cache_sha256, "no_cache_sha256": no_cache_sha256})
     return issues, details
 
 

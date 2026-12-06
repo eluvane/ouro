@@ -20,8 +20,8 @@ PLATFORMS = {"linux": "ubuntu-latest", "windows": "windows-latest"}
 FULL_JOBS = ("groups", "host-compiler", "manifest", "validation", "docker-site-editor")
 POLICY_FILES = (
     ".github/workflows/ouro-nightly-full.yml", "scripts/ci_full.py", "scripts/ci_gate.py",
-    "scripts/ci_plan.py", "scripts/ci_policy_receipt.py", "scripts/ci_prepared_tools.py", "scripts/ci_results.py", "scripts/ci_windows_gcc.sh",
-    "scripts/compiler_shards.py", "scripts/kernel_scale.py", "scripts/test_suite.sh",
+    "scripts/ci_plan.py", "scripts/ci_policy_receipt.py", "scripts/ci_results.py", "scripts/ci_windows_gcc.sh",
+    "scripts/compiler_shards.py", "scripts/test_suite.sh",
 )
 
 
@@ -29,9 +29,8 @@ def event_inputs(raw: str, event: str) -> dict:
     if event == "schedule" and raw.strip() in {"", "null"}:
         return {}
     inputs = json_object(raw)
-    task = inputs.get("task")
-    if task in ("bootstrap-workers", "portable-intel", "process-api") and event != "workflow_dispatch":
-        raise ValueError(f"{task} requires a manual dispatch")
+    if inputs.get("task") == "bootstrap-workers" and event != "workflow_dispatch":
+        raise ValueError("bootstrap-workers requires a manual dispatch")
     if event not in {"schedule", "workflow_dispatch"} and "source_sha" not in inputs:
         raise ValueError("the calling workflow must supply its source commit")
     return inputs
@@ -47,15 +46,8 @@ def selection(inputs: dict, tested_sha: str) -> dict:
     profile = inputs.get("profile", "nightly")
     family = inputs.get("family", "all")
     platform = inputs.get("platform", "both")
-    independent = inputs.get("independent_bootstrap", False)
-    disable_cache = inputs.get("disable_cache", False)
-    if type(independent) is not bool:
-        raise ValueError("independent_bootstrap must be a boolean")
-    if type(disable_cache) is not bool:
-        raise ValueError("disable_cache must be a boolean")
     if profile not in {"nightly", "manual", "kernel", "stage-loop"} or platform not in {"both", *PLATFORMS}:
         raise ValueError("unknown Full profile or platform")
-    platforms = list(PLATFORMS.values()) if platform == "both" else [PLATFORMS[platform]]
     inventory = ci_gate.PROFILE_GROUPS[profile]
     if task == "validate":
         if family == "all":
@@ -69,31 +61,25 @@ def selection(inputs: dict, tested_sha: str) -> dict:
         if not groups:
             raise ValueError(f"{profile}: family {family!r} selected no validation groups")
     elif task == "bootstrap-workers" and family == "all" and platform != "windows":
-        groups, platforms = [], [PLATFORMS["linux"]]
-    elif task == "portable-intel" and family == "all" and platform == "both":
-        groups, platforms = [], ["macos-26-intel"]
-    elif task == "process-api":
-        if family != "all" or platform != "windows" or independent:
-            raise ValueError("process-api requires family=all, platform=windows and independent_bootstrap=false")
-        groups = [task]
+        groups, platform = [], "linux"
     elif task in {"frontend-security", "clippy-laws", "clippy-precision", "smith-kernel", "api"} and family == "all":
         groups = [] if task == "api" else [task]
     else:
         raise ValueError(f"unknown task or inapplicable validation family: {task!r}, {family!r}")
     whole_profile = task == "validate" and family == "all"
-    full = whole_profile and profile == "nightly" and platform == "both" and not independent
+    independent = inputs.get("independent_bootstrap", False)
+    if type(independent) is not bool:
+        raise ValueError("independent_bootstrap must be a boolean")
     return {
         "task": task, "profile": profile, "groups": groups,
-        "platforms": platforms,
+        "platforms": list(PLATFORMS.values()) if platform == "both" else [PLATFORMS[platform]],
         "tested_sha": tested_sha,
-        "full": full, "prepared_production_lint": full and not disable_cache,
+        "full": whole_profile and profile == "nightly" and platform == "both" and not independent,
         "docker": whole_profile and profile in {"manual", "nightly"} and platform != "windows",
     }
 
 
-def full_manifest(tested_sha: str, producer: dict, *, prepared_production_lint: str) -> dict:
-    if prepared_production_lint not in ("true", "false"):
-        raise ValueError("Full requires a production lint preparation selection")
+def full_manifest(tested_sha: str, producer: dict) -> dict:
     groups = ci_gate.PROFILE_GROUPS["nightly"]
     ci_gate.validate_groups(ci_gate.gates(), "nightly", groups)
     trust_errors = ci_gate.nightly_trust_contract_failures(groups)
@@ -107,7 +93,7 @@ def full_manifest(tested_sha: str, producer: dict, *, prepared_production_lint: 
         raise ValueError("Full compiler shards must partition the fixture inventory exactly once per OS")
     jobs = coverage_jobs({f"{os_name}-{group}": names for os_name in PLATFORMS
                           for group, names in groups.items()}, fixtures)
-    compiler_keys, archives, lint_archives = {}, {}, {}
+    compiler_keys, archives = {}, {}
     services = {name: name for name in ("groups", "manifest", "docker-site-editor")}
     for os_name in PLATFORMS:
         runner_os = os_name.capitalize()
@@ -115,13 +101,6 @@ def full_manifest(tested_sha: str, producer: dict, *, prepared_production_lint: 
         if not all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in (key, archive)):
             raise ValueError(f"{runner_os}: incomplete host compiler input key or archive identity")
         compiler_keys[os_name], archives[os_name] = key, archive
-        lint_archive = producer.get("production_lint_sha256_" + runner_os, "")
-        if prepared_production_lint == "true":
-            if not isinstance(lint_archive, str) or not re.fullmatch(r"[a-f0-9]{64}", lint_archive):
-                raise ValueError(f"{runner_os}: missing or invalid prepared production lint archive digest")
-            lint_archives[os_name] = lint_archive
-        elif lint_archive != "":
-            raise ValueError(f"{runner_os}: unexpected prepared production lint archive digest")
         services[f"{os_name}-host-compiler"] = "host-compiler"
         for group in groups:
             jobs[f"{os_name}-{group}"].update(workflow_job="validation", compiler_required=True)
@@ -134,7 +113,7 @@ def full_manifest(tested_sha: str, producer: dict, *, prepared_production_lint: 
         "selection_reason": "Complete nightly registry on Linux and Windows",
         "selection_key": hash_json(jobs), "workflow_jobs": list(FULL_JOBS), "required_jobs": sorted(jobs),
         "jobs": jobs, "selected_gate_ids": gate_ids, "selected_fixture_ids": fixture_ids,
-        "compiler_input_key": compiler_keys, "compiler_sha256": archives, "production_lint_sha256": lint_archives,
+        "compiler_input_key": compiler_keys, "compiler_sha256": archives,
     }
 
 
@@ -146,8 +125,7 @@ def verify_full(plan: dict, needs: dict, reports: Path, docker: Path, *, tested_
     selected = needs["groups"]["outputs"]
     if selected.get("full") != "true" or selected.get("tested_sha") != tested_sha:
         raise ValueError("the selected task is not Full for the caller's commit")
-    expected = full_manifest(tested_sha, needs["host-compiler"]["outputs"],
-                             prepared_production_lint=selected.get("prepared_production_lint", ""))
+    expected = full_manifest(tested_sha, needs["host-compiler"]["outputs"])
     digest = hash_json(expected)
     if hash_json(plan) != digest or needs["manifest"]["outputs"].get("digest") != digest:
         raise ValueError("the Full manifest differs from the current policy, coverage, compiler inputs or commit")
@@ -158,11 +136,8 @@ def verify_full(plan: dict, needs: dict, reports: Path, docker: Path, *, tested_
         platform, group = job.split("-", 1)
         if report.get("profile") != "nightly" or report.get("group") != group:
             raise ValueError(f"{job}: wrong profile or group")
-        lint_archive = expected["production_lint_sha256"].get(platform)
-        prepared = {"production-lint": lint_archive} if lint_archive and group.startswith("lint-production-") else None
         check_report(report, job, expected["jobs"][job], tested_sha=tested_sha, plan_digest=digest,
-                     run_id=run_id, run_attempt=attempt, compiler_sha256=expected["compiler_sha256"][platform],
-                     prepared_tools=prepared)
+                     run_id=run_id, run_attempt=attempt, compiler_sha256=expected["compiler_sha256"][platform])
     artifact = needs["docker-site-editor"]["outputs"].get("artifact", "")
     produced = re.fullmatch(rf"full-docker-site-editor-{positive_id(run_id)}-([1-9][0-9]*)", artifact)
     if not produced or int(produced[1]) > int(positive_id(run_attempt)):
@@ -231,8 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                 inputs = event_inputs(os.environ.get("FULL_INPUTS", ""), os.environ["GITHUB_EVENT_NAME"])
                 github_outputs(selection(inputs, sha))
             elif args.action == "manifest":
-                plan = full_manifest(sha, json_object(os.environ["FULL_PRODUCER"]),
-                                     prepared_production_lint=os.environ["FULL_PREPARED_PRODUCTION_LINT"])
+                plan = full_manifest(sha, json_object(os.environ["FULL_PRODUCER"]))
                 args.plan.parent.mkdir(parents=True, exist_ok=True)
                 args.plan.write_bytes(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("ascii"))
                 github_outputs({"digest": hash_json(plan)})

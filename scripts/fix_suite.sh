@@ -372,23 +372,10 @@ test "$quality_before_status" -eq 1
 grep -F 'OURO-LINT042' "$OUT/quality-before.out" >/dev/null
 "$FIX" --write "$quality_source" >"$OUT/quality-fix.out" 2>"$OUT/quality-fix.err"
 sh scripts/ouro1.sh fmt --check "$quality_source" >"$OUT/quality-fmt.out" 2>"$OUT/quality-fmt.err"
-quality_tool_dir=
-if [ -n "${OURO_PR_ANALYZER_DRIVE:-}${OURO_PR_LINT_TOOLS:-}" ] && [ -z "${OURO1_COMPILER:-}" ] && [ "${OURO_CACHE:-}" != 0 ]; then
-	quality_tool_dir=$(CDPATH='' cd "${OURO_C_BUILD_DIR:-_build/c}" && pwd -P)
-fi
-prepared_lint=${OURO_CI_PREPARED_LINT:-0}
-if [ -n "$quality_tool_dir" ] && [ "${OURO_PR_LINT_TOOLS:-}" = "$quality_tool_dir" ]; then
-	prepared_lint=1
-fi
-OURO_CI_PREPARED_LINT="$prepared_lint" sh scripts/ouro1.sh lint --deny "$quality_source" \
-	>"$OUT/quality-lint.out" 2>"$OUT/quality-lint.err"
+sh scripts/ouro1.sh lint --deny "$quality_source" >"$OUT/quality-lint.out" 2>"$OUT/quality-lint.err"
 "$PYTHON" scripts/clippy_grade_firewall.py --profile strict --include-fixtures \
 	--scope "$quality_source" --report "$OUT/quality-after.json" --sarif "$OUT/quality-after.sarif" \
 	>"$OUT/quality-clippy.out" 2>"$OUT/quality-clippy.err"
-if [ -n "$quality_tool_dir" ] && [ "${OURO_PR_ANALYZER_DRIVE:-}" = "$quality_tool_dir" ]; then
-	"$PYTHON" scripts/native_tool_build.py tools/analyze/drive_main.ouro "$quality_tool_dir/ouro-analyze-drive" \
-		--compiler "$quality_tool_dir/ouro1" --verify-published
-fi
 sh scripts/ouro1.sh analyze --strict --include-fixtures --enable-simplify --enable-dataflow \
 	--scope "$quality_source" >"$OUT/quality-analyze.out" 2>"$OUT/quality-analyze.err"
 cp "$quality_source" "$OUT/quality-fixed.original"

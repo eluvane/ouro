@@ -1,5 +1,5 @@
--- Successor and predecessor operate on every limb. They never cap a Nat at a
--- machine width, and allocate a fresh canonical object before copying payload.
+-- Carry and borrow can propagate across the whole Nat. Allocate a fresh
+-- canonical object before filling its limbs. The predecessor rejects zero.
 import "managed_nat.ouro",
   "mir_model.ouro",
   "managed_model.ouro",
@@ -52,7 +52,7 @@ def managed_nat_changed_limb (successor : Bool) (value : MirValue) (count : MirV
 
 def managed_nat_result_count (successor : Bool) (count : MirValue) (index : MirValue)
     (changed : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    let resize (current : ManagedState) : Either NativeLowerError ManagedResult :=
+    let limb_count_changes (current : ManagedState) : Either NativeLowerError ManagedResult :=
       match successor with
       | True => managed_compare MirEqual index count current
       | False => lower_bind ManagedResult ManagedResult
@@ -63,7 +63,7 @@ def managed_nat_result_count (successor : Bool) (count : MirValue) (index : MirV
                 lower_bind ManagedResult ManagedResult (managed_compare MirEqual changed (managed_bits MirU32 0) after)
                   (fun (zero : ManagedResult) => match zero with | ManagedResultOf vanished ready =>
                     managed_binary MirU8 MirAnd last vanished ready end) end) end) end in
-    lower_bind ManagedResult ManagedResult (resize state)
+    lower_bind ManagedResult ManagedResult (limb_count_changes state)
       (fun (tested : ManagedResult) => match tested with | ManagedResultOf flag next =>
         lower_bind ManagedResult ManagedResult (managed_convert MirUSize MirZeroExtend flag next)
           (fun (extended : ManagedResult) => match extended with | ManagedResultOf delta after =>
@@ -111,11 +111,11 @@ def managed_nat_adjust (compiler : ManagedCompiler) (successor : Bool) (value : 
         lower_bind ManagedResult ManagedResult (managed_nat_changed_limb successor value count index next)
           (fun (updated : ManagedResult) => match updated with | ManagedResultOf changed after =>
             lower_bind ManagedResult ManagedResult (managed_nat_result_count successor count index changed after)
-              (fun (resized : ManagedResult) => match resized with | ManagedResultOf size ready =>
-                lower_bind ManagedResult ManagedResult (managed_nat_allocate compiler size ready)
+              (fun (resized : ManagedResult) => match resized with | ManagedResultOf result_count ready =>
+                lower_bind ManagedResult ManagedResult (managed_nat_allocate compiler result_count ready)
                   (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf target after_alloc =>
                     lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf target finish)
-                      (managed_nat_copy value target size index changed
+                      (managed_nat_copy value target result_count index changed
                         (match successor with | True => managed_bits MirU32 0 | False => managed_nat_max_limb end) after_alloc) end) end) end) end);
 
 def managed_nat_successor_body (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)

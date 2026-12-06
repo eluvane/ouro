@@ -7,6 +7,7 @@
 #include <string.h>
 
 static const char *write_mode;
+static const char *refused_copy_target;
 static FILE *write_stream;
 static unsigned long write_calls;
 static unsigned long close_calls;
@@ -20,6 +21,16 @@ static int mode_is(const char *name)
 static void report_counts(void)
 {
 	fprintf(stderr, "WRITE_FAULT_COUNTS writes=%lu ferrors=%lu closes=%lu\n", write_calls, ferror_calls, close_calls);
+}
+
+FILE *ouro_write_test_fopen(const char *path, const char *mode)
+{
+	if (refused_copy_target != 0 && strcmp(path, refused_copy_target) == 0 &&
+	    strcmp(mode, "wb") == 0) {
+		errno = EACCES;
+		return 0;
+	}
+	return fopen(path, mode);
 }
 
 size_t ouro_write_test_fwrite(const void *data, size_t size, size_t count, FILE *stream)
@@ -52,6 +63,7 @@ int ouro_write_test_fclose(FILE *stream)
 	if (stream != write_stream)
 		return fclose(stream);
 	close_calls++;
+	write_stream = 0;
 	status = fclose(stream);
 	if (mode_is("close-error") || mode_is("empty-close-error") || mode_is("write-close-error")) {
 		errno = EIO;
@@ -70,6 +82,23 @@ int ouro_write_test_ferror(FILE *stream)
 	return ferror(stream);
 }
 
+static int copy_before_write(const char *source, const char *backup)
+{
+	ouro_v *action;
+	ouro_v *unit;
+
+	ouro_rt_warmup();
+	action = ouro_apply(ouro_io_prim_req("prim_fs_copy_file"), ouro_str(source));
+	action = ouro_apply(action, ouro_str(backup));
+	unit = ouro_apply(action, ouro_ctor(0, 0, 0));
+	if (unit == 0 || unit->tag != 0 || unit->n != 0)
+		return 91;
+	action = ouro_apply(ouro_io_prim_req("prim_fs_write_file"), ouro_str(source));
+	action = ouro_apply(action, ouro_str("updated"));
+	unit = ouro_apply(action, ouro_ctor(0, 0, 0));
+	return unit == 0 || unit->tag != 0 || unit->n != 0 ? 91 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	static const unsigned char payload[] = {65, 0, 255, 128, 13, 10, 90};
@@ -77,6 +106,18 @@ int main(int argc, char **argv)
 	ouro_v *action;
 	ouro_v *unit;
 
+	if (argc == 4) {
+		write_mode = "valid";
+		if (strcmp(argv[1], "backup-open-error") == 0)
+			refused_copy_target = argv[3];
+		else if (strcmp(argv[1], "backup-close-error") == 0)
+			write_mode = "close-error";
+		else if (strcmp(argv[1], "backup-write-close-error") == 0)
+			write_mode = "write-close-error";
+		else if (strcmp(argv[1], "backup") != 0)
+			return 2;
+		return copy_before_write(argv[2], argv[3]);
+	}
 	if (argc != 3)
 		return 2;
 	write_mode = argv[1];

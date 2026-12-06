@@ -2,10 +2,10 @@ name: Run compiler validation
 description: Verify the selected build inputs and run one planned Linux compiler group.
 inputs:
   row:
-    description: Matrix row with the group, gates and selected tool families
+    description: JSON matrix row with the group, gates and selected tool families
     required: true
   worker-budget:
-    description: Requested worker count or automatic selection
+    description: CPU slot limit as a positive integer or auto
     required: true
   suite-cache-digest:
     description: Digest of tracked suite inputs from the Paths job
@@ -26,16 +26,13 @@ inputs:
     description: Digest of the validation plan
     required: true
   compiler-artifact:
-    description: Host compiler artifact from this run
+    description: Name of the host compiler archive artifact from this run
     required: true
   compiler-sha256:
-    description: Host compiler SHA-256 from the producer
+    description: SHA-256 of the host compiler archive from the producer
     required: true
   compiler-key:
     description: Compiler input key from the producer
-    required: true
-  prepared-tools-mode:
-    description: Whether the workflow enables prepared tools
     required: true
   prepared-test:
     description: Test producer artifact name and SHA-256 as JSON
@@ -49,25 +46,9 @@ inputs:
   prepared-smith:
     description: Smith tool producer artifact name and SHA-256 as JSON
     default: '{}'
-  prepared-production-lint:
-    description: Production lint tool producer artifact name and SHA-256 as JSON
-    default: '{}'
   stage-evidence:
-    description: Fixpoint producer artifact name and SHA-256 as JSON
+    description: Fixpoint evidence artifact name and archive SHA-256 as JSON. Used by smith-nightly.
     default: '{}'
-outputs:
-  analyzer-key:
-    description: Current input key of the published analyzer-drive packet
-    value: ${{ steps.analyzer-cache.outputs.cache-published == 'true' && steps.analyzer-cache.outputs.input-key || '' }}
-  analyzer-sha256:
-    description: Verified SHA-256 of the analyzer-drive packet
-    value: ${{ steps.analyzer-cache.outputs.sha256 }}
-  lint-key:
-    description: Current input key of the published lint packet
-    value: ${{ steps.lint-cache.outputs.cache-published == 'true' && steps.lint-cache.outputs.input-key || '' }}
-  lint-sha256:
-    description: Verified SHA-256 of the lint packet
-    value: ${{ steps.lint-cache.outputs.sha256 }}
 runs:
   using: composite
   steps:
@@ -76,6 +57,19 @@ runs:
       env:
         OURO_JOBS: ${{ inputs.worker-budget }}
       run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
+    - name: Restore cache
+      id: ouro-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      env:
+        SUITE_CACHE_PREFIX: ouro-pr-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(inputs.row).group }}.${{ inputs.compiler-key }}.
+        TESTS_CACHE_PREFIX: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && format('ouro-pr-suite-v3-{0}-{1}-tests.{2}.', runner.os, runner.arch, inputs.compiler-key) || '' }}
+      with:
+        path: _cache/ouro
+        key: ${{ env.SUITE_CACHE_PREFIX }}${{ inputs.suite-cache-digest }}
+        restore-keys: |
+          ${{ env.SUITE_CACHE_PREFIX }}
+          ${{ env.TESTS_CACHE_PREFIX }}
 
     - name: Show host toolchain
       shell: bash
@@ -164,97 +158,12 @@ runs:
       shell: bash
       run: python3 scripts/ci_prepared_tools.py import --family repo-gate --archive _build/ci/prepared/repo-gate.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
 
-    - name: Require prepared production-lint evidence
-      if: ${{ fromJSON(inputs.row).production_lint }}
-      env:
-        TOOL_ARTIFACT: ${{ fromJSON(inputs.prepared-production-lint).artifact }}
-        TOOL_SHA256: ${{ fromJSON(inputs.prepared-production-lint).sha256 }}
-      shell: bash
-      run: |
-        [[ "$TOOL_ARTIFACT" =~ ^prepared-production-lint-"$GITHUB_RUN_ID"-[1-9][0-9]*$ && "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ ]]
-
-    - name: Download prepared production-lint
-      if: ${{ fromJSON(inputs.row).production_lint }}
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-      with:
-        name: ${{ fromJSON(inputs.prepared-production-lint).artifact }}
-        path: _build/ci/prepared
-
-    - name: Verify and install prepared production-lint
-      if: ${{ fromJSON(inputs.row).production_lint }}
-      env:
-        TOOL_SHA256: ${{ fromJSON(inputs.prepared-production-lint).sha256 }}
-        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
-      shell: bash
-      run: python3 scripts/ci_prepared_tools.py import --family production-lint --archive _build/ci/prepared/production-lint.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
-
-    - name: Prepare or restore analyzer-drive
-      id: analyzer-cache
-      if: >-
-        ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-           (inputs.prepared-tools-mode == 'enabled' || inputs.prepared-tools-mode == 'with-smith') &&
-           (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
-            contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
-            contains(fromJSON(inputs.row).gates, 'fix')) }}
-      uses: ./.github/actions/prepare-tools
-      with:
-        family: analyzer-drive
-        compiler-sha256: ${{ inputs.compiler-sha256 }}
-        mode: ${{ fromJSON(inputs.row).group == 'analyzer' && 'suite-producer' || 'suite-consumer' }}
-
-    - name: Install verified analyzer-drive
-      if: ${{ steps.analyzer-cache.outputs.sha256 != '' }}
-      shell: bash
-      env:
-        TOOL_SHA256: ${{ steps.analyzer-cache.outputs.sha256 }}
-        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
-      run: python3 scripts/ci_prepared_tools.py import --family analyzer-drive --archive _build/ci/prepared/analyzer-drive.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
-
-    - name: Prepare or restore lint
-      id: lint-cache
-      if: >-
-        ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-           !fromJSON(inputs.row).production_lint &&
-           (inputs.prepared-tools-mode == 'enabled' || inputs.prepared-tools-mode == 'with-smith') &&
-           (contains(fromJSON(inputs.row).gates, 'lint-fixtures') ||
-            contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
-            contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts') ||
-            contains(fromJSON(inputs.row).gates, 'fix') ||
-            startsWith(fromJSON(inputs.row).group, 'lint-production-')) }}
-      uses: ./.github/actions/prepare-tools
-      with:
-        family: lint
-        compiler-sha256: ${{ inputs.compiler-sha256 }}
-        mode: ${{ fromJSON(inputs.row).group == 'lint-fixtures' && 'suite-producer' || 'suite-consumer' }}
-
-    - name: Install verified lint
-      if: ${{ steps.lint-cache.outputs.sha256 != '' }}
-      shell: bash
-      env:
-        TOOL_SHA256: ${{ steps.lint-cache.outputs.sha256 }}
-        GATES: ${{ toJSON(fromJSON(inputs.row).gates) }}
-      run: python3 scripts/ci_prepared_tools.py import --family lint --archive _build/ci/prepared/lint.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"
-
-    - name: Restore cache
-      id: ouro-cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      env:
-        SUITE_CACHE_PREFIX: ouro-pr-suite-v3-${{ runner.os }}-${{ runner.arch }}-${{ fromJSON(inputs.row).group }}.${{ inputs.compiler-key }}.
-        TESTS_CACHE_PREFIX: ${{ (fromJSON(inputs.row).group == 'runtime-io' || fromJSON(inputs.row).group == 'frontend-security') && format('ouro-pr-suite-v3-{0}-{1}-tests.{2}.', runner.os, runner.arch, inputs.compiler-key) || '' }}
-      with:
-        path: _cache/ouro
-        key: ${{ env.SUITE_CACHE_PREFIX }}${{ inputs.suite-cache-digest }}
-        restore-keys: |
-          ${{ env.SUITE_CACHE_PREFIX }}
-          ${{ env.TESTS_CACHE_PREFIX }}
-
     - name: Verify Linux portable build
       if: ${{ fromJSON(inputs.row).group == 'checker' && inputs.portable == 'true' }}
       shell: bash
       run: python3 scripts/ouro_build.py build --verbosity quiet
 
     - name: Run checks
-      id: checks
       env:
         CHANGED_PATHS: ${{ inputs.changed-paths }}
         SELECTION_KEY: ${{ inputs.selection-key }}
@@ -267,12 +176,7 @@ runs:
         OURO_CI_PREPARED_TOOLS: ${{ fromJSON(inputs.row).prepared_tools_mode }}
         OURO_CI_PREPARED_SMITH_SHA256: ${{ fromJSON(inputs.prepared-smith).sha256 }}
         OURO_CI_STAGE_SHA256: ${{ fromJSON(inputs.stage-evidence).sha256 }}
-        OURO_CI_SHADOW_REPORT: >-
-          ${{ (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
-               contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
-               contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
-               contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts')) &&
-              format('{0}/_build/ci/shadow-{1}/contracts-shadow.json', github.workspace, fromJSON(inputs.row).group) || '' }}
+        OURO_CI_SHADOW_REPORT: ${{ (contains(fromJSON(inputs.row).gates, 'analyze-precision') || contains(fromJSON(inputs.row).gates, 'lint-clippy')) && format('{0}/_build/ci/shadow-{1}/contracts-shadow.json', github.workspace, fromJSON(inputs.row).group) || '' }}
       shell: bash
       run: |
         selection_options=()
@@ -291,16 +195,12 @@ runs:
         retention-days: 30
 
     - name: Upload observed quality contracts
-      if: >-
-        ${{ always() && (contains(fromJSON(inputs.row).gates, 'analyze-precision') ||
-                        contains(fromJSON(inputs.row).gates, 'analyze-precision-affected') ||
-                        contains(fromJSON(inputs.row).gates, 'lint-clippy') ||
-                        contains(fromJSON(inputs.row).gates, 'lint-semantic-contracts')) }}
+      if: ${{ always() && (contains(fromJSON(inputs.row).gates, 'analyze-precision') || contains(fromJSON(inputs.row).gates, 'lint-clippy')) }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: ci-shadow-${{ github.run_attempt }}-${{ fromJSON(inputs.row).group }}
         path: _build/ci/shadow-${{ fromJSON(inputs.row).group }}/contracts-shadow.json
-        if-no-files-found: ${{ steps.checks.outcome == 'success' && 'error' || 'warn' }}
+        if-no-files-found: warn
         retention-days: 30
 
     - name: Check suite cache files
@@ -333,4 +233,3 @@ runs:
           _build/**/*.sarif
           _build/**/*.md
           _build/**/gate.log
-          !_build/ci/shadow-*/contracts-shadow.json

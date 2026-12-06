@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Check conversion boundaries with the built replay host."""
 from __future__ import annotations
 

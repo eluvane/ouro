@@ -87,11 +87,10 @@ def _names(node):
 
 
 def _bound_names(node):
-    result = set()
+    result = {part.id for part in ast.walk(node) if isinstance(part, ast.Name)
+              and isinstance(part.ctx, (ast.Store, ast.Del))}
     for part in ast.walk(node):
-        if isinstance(part, ast.Name) and isinstance(part.ctx, (ast.Store, ast.Del)):
-            result.add(part.id)
-        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             result.add(part.name)
         elif isinstance(part, ast.arg):
             result.add(part.arg)

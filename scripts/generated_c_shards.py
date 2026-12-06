@@ -56,34 +56,34 @@ def _read_normalized_source(path: Path, chunk_bytes: int, *, retain_text: bool,
                             expected_raw_sha256: str | None = None) -> Tuple[str, dict]:
     if chunk_bytes <= 0:
         raise ValueError("generated C read size must be positive")
-    digest = hashlib.sha256()
+    normalized_digest = hashlib.sha256()
     raw_digest = hashlib.sha256() if expected_raw_sha256 is not None else None
-    byte_count = 0
+    normalized_byte_count = 0
     decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape") if retain_text else None
     parts: list[str] = []
     previous_cr = False
     with path.open("rb") as source:
-        while data := source.read(chunk_bytes):
+        while chunk := source.read(chunk_bytes):
             if raw_digest is not None:
-                raw_digest.update(data)
+                raw_digest.update(chunk)
             # The prior chunk already emitted LF for a trailing CR.
-            if previous_cr and data.startswith(b"\n"):
-                data = data[1:]
-            previous_cr = data.endswith(b"\r")
-            if b"\r" in data:
-                data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-            digest.update(data)
-            byte_count += len(data)
+            if previous_cr and chunk.startswith(b"\n"):
+                chunk = chunk[1:]
+            previous_cr = chunk.endswith(b"\r")
+            if b"\r" in chunk:
+                chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            normalized_digest.update(chunk)
+            normalized_byte_count += len(chunk)
             if decoder is not None:
-                parts.append(decoder.decode(data))
+                parts.append(decoder.decode(chunk))
     if raw_digest is not None and raw_digest.hexdigest() != expected_raw_sha256:
         raise ValueError(f"{path}: generated C raw digest changed")
     if decoder is not None:
         parts.append(decoder.decode(b"", final=True))
     return "".join(parts), {
         "path": rel(path),
-        "sha256": digest.hexdigest(),
-        "bytes": byte_count,
+        "sha256": normalized_digest.hexdigest(),
+        "bytes": normalized_byte_count,
     }
 
 
@@ -282,22 +282,16 @@ def split_frontend_module(
     helper_def = re.compile(rf"static ouro_v \*(ouro_{escaped}_[ft][0-9][A-Za-z0-9_]*)\(([^;{{}}()]*)\)\{{")
     # Matching inside a longer identifier or a literal can only add a promotion or force the fallback.
     symbol = re.compile(rf"ouro_{escaped}_[gftc][0-9][A-Za-z0-9_]*")
-    case = r"case [0-9]+:"
-    name_return = r'return "(?:[^"\\]|\\.)*";'
-    value_return = rf"return {getter}\(\);"
-    name_aliases = rf"(?:{case}{name_return})*"
-    value_aliases = rf"(?:{case}{value_return})*"
-    name_case = rf"{case} {name_return}{name_aliases}"
-    value_case = rf"{case} {value_return}{value_aliases}"
-    # Scoped aliases can follow the last case or share the closing line.
+    name_case = r'case [0-9]+: return "(?:[^"\\]|\\.)*";'
+    value_case = rf"case [0-9]+: return {getter}\(\);"
     export_forms = (
         ("C", re.compile(rf"int ouro_export_count_{escaped}\(void\)\{{return [0-9]+;\}}")),
         ("N", re.compile(rf"const char \*ouro_export_name_{escaped}\(int i\)\{{switch\(i\)\{{(?:{name_case})?")),
         ("n", re.compile(name_case)),
-        ("E", re.compile(rf"{name_aliases}\}}{name_return}\}}")),
+        ("E", re.compile(r'\}return "(?:[^"\\]|\\.)*";\}')),
         ("V", re.compile(rf"ouro_v \*ouro_export_value_{escaped}\(int i\)\{{switch\(i\)\{{(?:{value_case})?")),
         ("v", re.compile(value_case)),
-        ("F", re.compile(rf"{value_aliases}\}}return 0;\}}")),
+        ("F", re.compile(r"\}return 0;\}")),
         ("b", re.compile("")),
     )
     lines = frontend_lines(src, *span)
@@ -627,10 +621,10 @@ def backend_header(g_names: Sequence[str], duplicate_caches: Sequence[str], gene
         "#include \"ouro_rt.h\"\n",
         declarations,
     ]
-    for c in duplicate_caches:
-        lines.append(f"extern ouro_v *{c};\n")
-    for g in g_names:
-        lines.append(f"ouro_v *{g}(void);\n")
+    for cache_name in duplicate_caches:
+        lines.append(f"extern ouro_v *{cache_name};\n")
+    for getter_name in g_names:
+        lines.append(f"ouro_v *{getter_name}(void);\n")
     lines.extend(
         [
             f"int ouro_export_count{export_suffix}(void);\n",
@@ -751,8 +745,8 @@ def backend_shards(
     ]
     if dup_sorted:
         state_lines = [f'#include "{header_name}"\n']
-        for c in dup_sorted:
-            state_lines.append(f"ouro_v *{c};\n")
+        for cache_name in dup_sorted:
+            state_lines.append(f"ouro_v *{cache_name};\n")
         content = bannered_bytes(
             "".join(state_lines),
             role="backend",

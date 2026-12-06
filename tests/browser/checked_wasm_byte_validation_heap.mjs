@@ -14,57 +14,58 @@ assert.deepEqual(WebAssembly.Module.exports(module).map(({ name }) => name).sort
   "ouro_browser_internal_memory", "output_offset",
 ]);
 
-const maximum = 16 * 1024;
+const maximumInputBytes = 16 * 1024;
 const samplesPerWorkload = 4;
-function mixed(length) {
+function mixedOctets(length) {
   const input = Uint8Array.from({ length }, (_, index) => (index * 137 + (index >>> 8)) & 255);
   input[0] = 173;
   return input;
 }
 
-function expectedCount(count) {
+function expectedValidationReply(inputBytes) {
+  // The success tag is followed by the set-bit positions in descending order.
   const bytes = [0];
   for (let power = 14; power >= 0; --power) {
-    if ((count & (1 << power)) !== 0) bytes.push(power);
+    if ((inputBytes & (1 << power)) !== 0) bytes.push(power);
   }
   return Uint8Array.from(bytes);
 }
 
 function counterBytes(counter) {
   assert.equal(typeof counter, "bigint", "expected a Wasm i64 byte counter");
-  const result = Number(counter);
-  assert(Number.isSafeInteger(result) && result >= 0, "expected an exact byte counter");
-  return result;
+  const bytes = Number(counter);
+  assert(Number.isSafeInteger(bytes) && bytes >= 0, "expected an exact byte counter");
+  return bytes;
 }
 
-const fullMixed = mixed(maximum);
+const fullMixed = mixedOctets(maximumInputBytes);
 assert.equal(new Set(fullMixed).size, 256);
 const workloads = [
-  ["mixed 3 bytes", mixed(3)],
+  ["mixed 3 bytes", mixedOctets(3)],
   ["all 255 3 bytes", new Uint8Array(3).fill(255)],
   ["mixed 16 KiB", fullMixed],
-  ["all 255 16 KiB", new Uint8Array(maximum).fill(255)],
+  ["all 255 16 KiB", new Uint8Array(maximumInputBytes).fill(255)],
 ];
 const results = [];
 for (const [name, input] of workloads) {
   const { exports } = new WebAssembly.Instance(module);
   const memory = exports.ouro_browser_internal_memory;
-  assert.equal(exports.buffer_limit(), maximum);
+  assert.equal(exports.buffer_limit(), maximumInputBytes);
   const inputOffset = exports.input_offset();
   const outputOffset = exports.output_offset();
-  const expected = expectedCount(input.length);
+  const expected = expectedValidationReply(input.length);
   const samples = [];
   for (let index = 0; index < samplesPerWorkload; ++index) {
     new Uint8Array(memory.buffer, inputOffset, input.length).set(input);
     const linearMemoryBeforeBytes = memory.buffer.byteLength;
     const allocatedBeforeBytes = counterBytes(exports.diagnostic_alloc_bytes());
     const liveBeforeBytes = counterBytes(exports.diagnostic_live_bytes());
-    const outputLength = exports.invoke_bytes(input.length);
+    const outputBytes = exports.invoke_bytes(input.length);
     const allocatedAfterBytes = counterBytes(exports.diagnostic_alloc_bytes());
     const liveAfterBytes = counterBytes(exports.diagnostic_live_bytes());
-    assert.equal(outputLength, expected.length, name);
-    // An invocation can grow memory and detach the input view.
-    assert.deepEqual(new Uint8Array(memory.buffer, outputOffset, outputLength), expected, name);
+    assert.equal(outputBytes, expected.length, name);
+    // Read the current buffer because the call can grow linear memory.
+    assert.deepEqual(new Uint8Array(memory.buffer, outputOffset, outputBytes), expected, name);
     const grossAllocatedBytes = allocatedAfterBytes - allocatedBeforeBytes;
     const liveDeltaBytes = liveAfterBytes - liveBeforeBytes;
     assert(grossAllocatedBytes > 0, `${name}: allocation counter did not increase`);

@@ -624,24 +624,26 @@ private def cm_build_api_tree_with_indexes (unit : ClippySemanticUnit) (names : 
       end
     end;
 
-private def cm_build_apis_with_indexes (unit : ClippySemanticUnit) (names : SourceNameIndex)
-    (values : SourceNameIndex) (index : ScIndex) : Either QualityInputError CmApiIndex :=
-    let? (Left, Right) : Either QualityInputError CmApiIndex do
-      let apis : CmApiIndex := (cm_build_api_tree_with_indexes unit names values index)?;
+def cm_build_api_tree (unit : ClippySemanticUnit) : ScIndex -> Either QualityInputError CmApiIndex :=
+    cm_build_api_tree_with_indexes unit (cm_contract_names unit) (cm_contract_strings unit);
+
+private def cm_seed_api_origins (unit : ClippySemanticUnit) (built : Either QualityInputError CmApiIndex)
+    : Either QualityInputError CmApiIndex :=
+    mapRight QualityInputError CmApiIndex CmApiIndex (fun (apis : CmApiIndex) =>
       foldl CsOriginFact CmApiIndex
         (fun (table : CmApiIndex) (fact : CsOriginFact) => cm_seed_origin fact table)
-        apis (cm_origins unit)
-    end;
+        apis (cm_origins unit)) built;
 
 def cm_build_apis (unit : ClippySemanticUnit) (index : ScIndex)
     : Either QualityInputError CmApiIndex :=
-    cm_build_apis_with_indexes unit (cm_contract_names unit) (cm_contract_strings unit) index;
+    cm_seed_api_origins unit (cm_build_api_tree unit index);
 
 private def cm_checked_apis_with_names (unit : ClippySemanticUnit) (names : SourceNameIndex)
     (strings : Unit -> SourceNameIndex) : Either QualityInputError CmApiIndex :=
     match cm_validate_contract_bindings_with_names unit names cm_contracts with
     | Left error => Left QualityInputError CmApiIndex error
-    | Right _ => cm_build_apis_with_indexes unit names (strings MkUnit) (cm_index unit)
+    | Right _ => cm_seed_api_origins unit
+        (cm_build_api_tree_with_indexes unit names (strings MkUnit) (cm_index unit))
     end;
 
 def cm_build_checked_apis (unit : ClippySemanticUnit) : Either QualityInputError CmApiIndex :=

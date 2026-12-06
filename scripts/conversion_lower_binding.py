@@ -1,10 +1,11 @@
+#!/usr/bin/env python3
 """Bind the constructor lookup experiment to a flat frontend emission."""
 
 from dataclasses import asdict
 
 import frontend_regen as frontend
 import pack_frontend as packer
-from native_tool_build import named_getter_parts, hook_named_getter
+from native_tool_build import _named_getter_parts, hook_named_getter
 from repo_support import decode_source_text, sha256_bytes
 from scoped_host_export_consumers import current_native_scoped_original
 from scoped_host_exports import ScopedExportIndex, scoped_host_export_getters
@@ -94,7 +95,7 @@ def lower_ctor_treatment(text, units, entry, sources):
     label = qualified if qualified in labels else NAME
     _check_curry(text, getters)
 
-    raw, wrapped, declaration = named_getter_parts(getter, WRAPPER)
+    raw, wrapped, declaration = _named_getter_parts(getter, WRAPPER)
     if text.count(raw) != 1:
         raise RuntimeError(f"invalid raw flat {NAME} getter {getter}")
     output = hook_named_getter(text, NAME, WRAPPER, scoped_getter=getter)
