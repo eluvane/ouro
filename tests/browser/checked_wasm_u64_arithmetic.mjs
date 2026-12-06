@@ -8,7 +8,7 @@ if (!directory || extra.length) {
   throw new Error("usage: node tests/browser/checked_wasm_u64_arithmetic.mjs <artifact-dir>");
 }
 
-const max = (1n << 64n) - 1n;
+const maxU64 = (1n << 64n) - 1n;
 const power32 = 1n << 32n;
 const power53 = 1n << 53n;
 const power63 = 1n << 63n;
@@ -19,7 +19,7 @@ const operands = [
   power32 - 1n, power32, power32 + 1n,
   power53 - 1n, power53, power53 + 1n,
   power63 - 1n, power63, power63 + 1n,
-  max - 1n, max, alternating, complement,
+  maxU64 - 1n, maxU64, alternating, complement,
 ];
 
 const schema = JSON.parse(readFileSync(join(directory, "abi.json"), "utf8"));
@@ -31,15 +31,15 @@ const { compileBrowserModule, instantiateBrowserExports } = await import(
 const module = await compileBrowserModule(readFileSync(join(directory, "module.wasm")));
 const library = instantiateBrowserExports(schema, module);
 
-function exact(value) {
-  return value >= 0n && value <= max ? value : null;
+function u64OrNull(value) {
+  return value >= 0n && value <= maxU64 ? value : null;
 }
 
-function compare(left, right) {
+function checkOperandPair(left, right) {
   const sum = left + right;
   const difference = left - right;
   const product = left * right;
-  const ordinary = {
+  const totalOperations = {
     wrap_add: BigInt.asUintN(64, sum),
     wrap_sub: BigInt.asUintN(64, difference),
     wrap_mul: BigInt.asUintN(64, product),
@@ -50,28 +50,28 @@ function compare(left, right) {
     word_less: left < right,
   };
   const checked = {
-    add: exact(sum),
-    sub: exact(difference),
-    mul: exact(product),
+    add: u64OrNull(sum),
+    sub: u64OrNull(difference),
+    mul: u64OrNull(product),
     div: right === 0n ? null : left / right,
     rem: right === 0n ? null : left % right,
   };
-  for (const [name, expected] of Object.entries(ordinary)) {
+  for (const [name, expected] of Object.entries(totalOperations)) {
     assert.equal(library.exports[name](left, right), expected, `${name}(${left}, ${right})`);
   }
   const fallback = left === 0n ? alternating : complement;
   for (const [operation, expected] of Object.entries(checked)) {
-    const present = `${operation}_present`;
-    const value = `${operation}_value`;
-    assert.equal(library.exports[present](left, right), expected !== null, `${present}(${left}, ${right})`);
-    assert.equal(library.exports[value](left, right, fallback), expected ?? fallback,
-      `${value}(${left}, ${right}, ${fallback})`);
+    const presentExport = `${operation}_present`;
+    const valueExport = `${operation}_value`;
+    assert.equal(library.exports[presentExport](left, right), expected !== null, `${presentExport}(${left}, ${right})`);
+    assert.equal(library.exports[valueExport](left, right, fallback), expected ?? fallback,
+      `${valueExport}(${left}, ${right}, ${fallback})`);
   }
 }
 
 try {
   for (const left of operands) {
-    for (const right of operands) compare(left, right);
+    for (const right of operands) checkOperandPair(left, right);
   }
 } finally {
   library.close();

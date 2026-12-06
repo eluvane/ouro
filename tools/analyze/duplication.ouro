@@ -139,12 +139,12 @@ def dup_same_length_nat : List Nat -> List Nat -> Bool :=
         match ys with | Nil => False | Cons _ yr => dup_same_length_nat xr yr end
     end;
 
--- Pattern binder lists of branches and clauses; Nil elsewhere.
 private def dup_other_pattern_ids (a : Ast) : List Nat :=
     if let AClause _ ids _ _ := a then ids
     else if let AIfLet _ names _ _ _ := a then names
     else Nil Nat;
 
+-- Branch, clause, and if-let patterns bind names. Other nodes return Nil.
 def dup_pattern_ids (a : Ast) : List Nat :=
     if let ABranch _ ids _ _ := a then ids
     else dup_other_pattern_ids a;
@@ -232,7 +232,7 @@ private def dup_pair_issue_with_size (size : Nat) (left : DefAst) (right : DefAs
       dup_icons(ICloneExact(def_ast_line right, def_ast_id left, def_ast_id right), dup_inil)
     else
       if dup_eq_with_fuel True size left_body right_body [] [] then
-        -- Near matches have the same node tags along every path.
+        -- Near clones require a fix node. Matching tags make checking the left body sufficient.
         if ast_exists_with_fuel (ast_is tag_fix) size left_body then
           dup_icons (ICloneNear (def_ast_line right) (def_ast_id left)
             (def_ast_id right)) dup_inil
@@ -275,7 +275,8 @@ private def dup_index_sizes : List (Pair Nat DefAst) -> Nat -> List DupSizedRow 
         Cons DupSizedRow (DupSizedRowOf position size definition) (index_rows rest (add position 1))
     end;
 
--- Walking the stable size order backward shares each suffix of later peers.
+-- Equal sizes keep their input order. Walking backward lets each definition
+-- share the list of later definitions of the same size.
 private def dup_pair_work : List DupSizedRow -> Nat -> List DefAst -> List DupPairWork -> List DupPairWork :=
   fix collect (rows : List DupSizedRow) (previous_size : Nat) (peers : List DefAst)
       (work : List DupPairWork) : List DupPairWork :=
@@ -291,7 +292,7 @@ private def dup_pair_work : List DupSizedRow -> Nat -> List DefAst -> List DupPa
         collect rest size (Cons DefAst definition same_size) next_work
     end;
 
-private def dup_work_in_source_order (sized : List (Pair Nat DefAst)) : List DupPairWork :=
+private def dup_work_in_input_order (sized : List (Pair Nat DefAst)) : List DupPairWork :=
     let by_size : List DupSizedRow := quality_sort DupSizedRow
       (fun (left : DupSizedRow) (right : DupSizedRow) =>
         let (DupSizedRowOf _ left_size _) := left in
@@ -304,8 +305,8 @@ private def dup_work_in_source_order (sized : List (Pair Nat DefAst)) : List Dup
         let (DupPairWorkOf right_position _ _ _) := right in
         leb_nat left_position right_position) work;
 
--- Every unordered pair of definitions with at least `min_nodes` nodes each;
--- the finding is anchored at the later definition.
+-- Report each matching pair in input order, using the second definition's line.
+-- Both bodies must have at least `min_nodes` AST nodes.
 def analyze_duplication (min_nodes : Nat) (defs : List DefAst) : List DupIssue :=
     let sized : List (Pair Nat DefAst) := dup_sized min_nodes defs in
     match drop (Pair Nat DefAst) 8 sized with
@@ -315,5 +316,5 @@ def analyze_duplication (min_nodes : Nat) (defs : List DefAst) : List DupIssue :
           (fun (work : DupPairWork) =>
             let (DupPairWorkOf _ size earlier peers) := work in
             concat_map DefAst DupIssue (dup_pair_issue_with_size size earlier) peers)
-          (dup_work_in_source_order sized)
+          (dup_work_in_input_order sized)
     end;

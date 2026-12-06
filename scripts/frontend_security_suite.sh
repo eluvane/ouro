@@ -230,6 +230,6 @@ if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_OS:-}/${RUNNER_ARCH:-}" = Win
 	host_jobs=auto
 fi
 "$PYTHON" "$ROOT/scripts/frontend_host_suite.py" --compiler "$COMPILER" \
-	--out "$OUT/host" --jobs "$host_jobs"
+	--out "$OUT/host" --jobs "$host_jobs" --build-timeout 1800
 
 echo "FRONTEND_SECURITY_SUITE: PASS rows=$rows out=$OUT"

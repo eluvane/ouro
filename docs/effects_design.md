@@ -248,9 +248,14 @@ Captured paths and results remain roots across raw calls. Cleanup attempts
 every owned raw release in reverse order, including after an error. Windows
 owns handles used internally by `CopyFileW`. Shared managed-heap exhaustion
 is process-terminal and remains outside these local cleanup scopes. The
-transitional C mutation/copy host retains its silent failures, narrow paths
-and ignored close status; its copy implementation does not provide the
-native failure contract.
+transitional C directory mutation host retains its silent failures and
+narrow paths.
+
+C copy streams binary data through a fixed buffer. It uses narrow paths
+and rejects empty paths and embedded NUL. Path, open, transfer, and close
+failures terminate with status 73. The adapter attempts to close both opened
+streams and reports the first failure. A failed transfer can leave a partial
+destination.
 
 `prim_fs_rename source target` is a deferred same-volume replacement action
 returning an OS status as `Nat`: zero is success. The Windows implementation
@@ -382,11 +387,33 @@ The intrinsic returns the HTTP status, exact response bytes, and a transport
 failure reason. Transport failures use status `0`; HTTP errors retain their
 server status and body. `http_post` preserves these fields in `HttpResp` but
 currently returns an empty response-header list. The transitional C host has
-no HTTP transport: executing its deferred action returns status `0`, an empty
+no outbound HTTP transport: executing its deferred action returns status `0`, an empty
 body, and `HTTP transport unavailable in C host` as the reason.
 
 This remains an experimental Windows runtime surface. Source wiring alone
 does not establish native execution, portability, or isolated-host bootstrap.
+
+### Inbound loopback service
+
+`std/http_server.ouro` exposes `http_serve_loopback` for executables built by
+`scripts/build_tool.sh` on the C path. The checked host action can bind only
+IPv4 `127.0.0.1`. The program chooses a port (`0` asks the OS for one) and a
+budget of 1–1024 accepted connections. The bound-port callback runs before
+the first accept. The host owns all sockets; it closes each connection before
+accepting the next and closes the listener on return. A read action is usable
+only during its connection callback and no socket value is exposed to Ouro.
+
+The listener waits up to five seconds for each accept. Reads and writes share
+a two-second deadline measured from acceptance. Each connection carries one
+HTTP/1.1 request and at most one response. The request head is limited to
+8192 bytes and the body to 4096 bytes; the rendered response is limited to
+16384 bytes. The parser rejects `Transfer-Encoding` and duplicate
+`Content-Length`. It closes incomplete connections without a response.
+There is no TLS, keep-alive, chunked framing, or concurrent request handling.
+
+Loopback limits reachability, not identity. Do not use this example to expose
+secrets or privileged operations. The [validate-http example](practical_stdlib.md#http-messages-and-requests)
+shows how to run and test the service.
 
 ## Trust boundary
 

@@ -1161,7 +1161,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
         binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         link_stamp = Path(str(binary) + ".cmdhash")
         command = [cc, *inputs["cflags"], *inputs["link_flags"], "-o", str(binary),
-                   *(str(obj) for obj in objects)]
+                   *(str(obj) for obj in objects), *NATIVE.LOOPBACK_LIBRARIES]
         NATIVE.write_json_atomic(link_stamp, {"kind": "ouro.c-link.v2", "target": "native-tool",
             "compiler_id": inputs["cc"], "command": command,
             "command_hash": NATIVE.build.command_hash(command, inputs["cc"]),

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import io
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +51,53 @@ class ArchiveMemberTests(unittest.TestCase):
         ):
             with self.subTest(entries=entries), self.assertRaises(ValueError):
                 admission.verify_members("archive", entries, "toolchain", expected, None)
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
+class WindowsWrapperTests(unittest.TestCase):
+    child_script = "import sys\nprint(sys.argv[2])\nraise SystemExit(int(sys.argv[1]))\n"
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="ouro wrapper ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        (self.bin_dir / "ouro.cmd").write_bytes(package.windows_wrapper_text().encode("ascii"))
+        python_exe = Path(sys.base_exec_prefix) / Path(sys.executable).name
+        shutil.copyfile(python_exe, self.bin_dir / "bash.exe")
+        system_dir = Path(os.environ["SystemRoot"]) / "System32"
+        self.cmd = system_dir / "cmd.exe"
+        self.env = os.environ | {
+            "PATH": os.pathsep.join((str(self.bin_dir), sys.base_prefix, str(system_dir))),
+            "PYTHONHOME": sys.base_prefix,
+        }
+        self.env.pop("ERRORLEVEL", None)
+
+    def assert_wrapper_result(self, arguments, code):
+        result = subprocess.run(
+            rf'cmd.exe /d /s /v:off /c ""bin\ouro.cmd" {arguments} "argument with ! and spaces""',
+            executable=self.cmd, cwd=self.root, env=self.env,
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout, "argument with ! and spaces\n")
+        self.assertEqual(result.returncode, code)
+
+    def test_bash_exit_status_and_quoted_argument(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "ouro1.sh").write_text(self.child_script, encoding="ascii")
+        for code in (0, 7):
+            with self.subTest(code=code):
+                self.assert_wrapper_result(str(code), code)
+        self.env["ERRORLEVEL"] = "42"
+        self.assert_wrapper_result("7", 7)
+
+    def test_compiler_exit_status_when_bash_script_is_missing(self):
+        shutil.copyfile(self.bin_dir / "bash.exe", self.bin_dir / "ouro1.exe")
+        (self.root / "compiler fixture.py").write_text(self.child_script, encoding="ascii")
+        self.assert_wrapper_result('"compiler fixture.py" 7', 7)
 
 
 class AssemblyTests(unittest.TestCase):

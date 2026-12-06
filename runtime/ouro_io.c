@@ -8,6 +8,9 @@
 #endif
 #include "ouro_rt.h"
 #include "ouro_io.h"
+#ifdef OURO_ENABLE_LOOPBACK
+#include "ouro_loopback.h"
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -1990,31 +1993,53 @@ static ouro_v *f_fs_temp_file_in(ouro_env *env, ouro_v *dir)
 	return thunk(fs_temp_file_in_run, ouro_cons(dir, 0));
 }
 
+static const char *fs_copy_bytes(FILE *in, FILE *out)
+{
+	char buffer[8192];
+	size_t count;
+	while ((count = fread(buffer, 1, sizeof buffer, in)) > 0) {
+		if (ferror(in))
+			return "read";
+		if (fwrite(buffer, 1, count, out) != count || ferror(out))
+			return "write";
+	}
+	return ferror(in) ? "read" : 0;
+}
+
 static ouro_v *fs_copy_run(ouro_env *env, ouro_v *u)
 {
-	/* env = [dst, src] */
-	char *dst = cstr_of(env->v);
-	char *src = cstr_of(env->next->v);
-	FILE *in;
-	FILE *out;
+	char *owned_src = 0;
+	char *owned_dst = 0;
+	const char *src;
+	const char *dst;
+	const char *phase = "path";
+	FILE *in = 0;
+	FILE *out = 0;
 	(void)u;
 	sandbox_die("fs_copy_file");
+	src = checked_path_text(env->next->v, &owned_src);
+	dst = checked_path_text(env->v, &owned_dst);
 	if (src != 0 && dst != 0) {
+		phase = "open source";
 		in = fopen(src, "rb");
 		if (in != 0) {
+			phase = "open destination";
 			out = fopen(dst, "wb");
-			if (out != 0) {
-				char buf[8192];
-				size_t n;
-				while ((n = fread(buf, 1, sizeof buf, in)) > 0)
-					fwrite(buf, 1, n, out);
-				fclose(out);
-			}
-			fclose(in);
+			if (out != 0)
+				phase = fs_copy_bytes(in, out);
 		}
 	}
-	free(src);
-	free(dst);
+	if (out != 0 && fclose(out) != 0 && phase == 0)
+		phase = "close destination";
+	if (in != 0 && fclose(in) != 0 && phase == 0)
+		phase = "close source";
+	if (phase != 0)
+		fprintf(stderr, "ouro run: fs_copy_file: %s failed: %s -> %s\n", phase,
+		    src != 0 ? src : "<invalid source>", dst != 0 ? dst : "<invalid destination>");
+	free(owned_src);
+	free(owned_dst);
+	if (phase != 0)
+		exit(73);
 	return v_unit();
 }
 
@@ -2643,8 +2668,6 @@ static ouro_v *f_proc_inherit(ouro_env *env, ouro_v *command)
 	return ouro_clos(f_proc_inherit_args, 0);
 }
 
-/* The transitional C host has no HTTP transport. Preserve the checked
-   three-argument interface and report unavailability only when IO runs. */
 /* Narrow Windows adapter for ouro.process.capture_bounded (transitional C
    host only). The Direct-PE Ouro owner under runtime/platform/ remains the
    reference; this adapter mirrors its reply contract from std/process.ouro:
@@ -3444,6 +3467,8 @@ static ouro_v *f_proc_bounded(ouro_env *env, ouro_v *command)
 	return ouro_clos(f_proc_bounded_args, ouro_cons(command, 0));
 }
 
+/* The C host preserves the checked HTTP signature. Only running the action
+   reports that transport is unavailable. */
 static ouro_v *http_unavailable_run(ouro_env *env, ouro_v *unit)
 {
 	ouro_v *fields[2];
@@ -3478,6 +3503,95 @@ static ouro_v *f_http_post(ouro_env *env, ouro_v *url)
 	(void)url;
 	return ouro_clos(f_http_headers, 0);
 }
+
+#ifdef OURO_ENABLE_LOOPBACK
+static ouro_v *loopback_read_run(ouro_env *env, ouro_v *unit)
+{
+	ouro_loopback_connection *connection;
+	char buffer[1024];
+	size_t count = 0;
+	ouro_v *fields[2];
+	(void)unit;
+	memcpy(&connection, env->v->u.s, sizeof(connection));
+	fields[0] = ouro_nat(ouro_loopback_read(connection, buffer, sizeof(buffer), &count));
+	fields[1] = ouro_str_copy_prefix(buffer, (unsigned long)count);
+	return ouro_ctor(0, 2, fields);
+}
+
+static ouro_loopback_status loopback_exchange(ouro_loopback_connection *connection, ouro_v *handler)
+{
+	ouro_heap_context *heap = ouro_heap_context_enter();
+	/* The callback returns only a String. The read action and its private
+	   handle cannot survive the exchange. */
+	ouro_v *handle = ouro_str_copy_prefix((const char *)&connection, sizeof(connection));
+	ouro_v *read = thunk(loopback_read_run, ouro_cons(handle, 0));
+	ouro_v *response = ouro_apply(ouro_apply(handler, read), ouro_ctor(0, 0, 0));
+	unsigned long len = 0;
+	char *bytes = 0;
+	ouro_loopback_status status = OURO_LOOPBACK_INVALID;
+	if (ouro_nat_to_ulong(f_str_length(0, response), &len) && len <= OURO_LOOPBACK_MAX_IO) {
+		bytes = flatten_codes(response, &len, 1);
+		if (bytes != 0)
+			status = len == 0 ? OURO_LOOPBACK_OK : ouro_loopback_write(connection, bytes, len);
+		else
+			status = OURO_LOOPBACK_IO;
+	}
+	free(bytes);
+	ouro_heap_context_leave(heap, 0);
+	return status;
+}
+
+static ouro_v *loopback_serve_run(ouro_env *env, ouro_v *unit)
+{
+	ouro_loopback_listener *listener;
+	ouro_loopback_status status, result = OURO_LOOPBACK_OK;
+	unsigned long port, remaining;
+	unsigned bound_port;
+	sandbox_die("loopback.serve");
+	if (!ouro_nat_to_ulong(env->next->next->next->v, &port) || port > 65535UL ||
+	    !ouro_nat_to_ulong(env->next->next->v, &remaining) || remaining == 0 || remaining > 1024UL)
+		return ouro_nat(OURO_LOOPBACK_INVALID);
+	status = ouro_loopback_open((unsigned)port, &listener, &bound_port);
+	if (status != OURO_LOOPBACK_OK)
+		return ouro_nat(status);
+	ouro_apply(ouro_apply(env->next->v, ouro_nat(bound_port)), unit);
+	while (remaining-- != 0) {
+		ouro_loopback_connection *connection;
+		status = ouro_loopback_accept(listener, 5000, 2000, &connection);
+		if (status != OURO_LOOPBACK_OK) {
+			result = status;
+			break;
+		}
+		status = loopback_exchange(connection, env->v);
+		ouro_loopback_close_connection(connection);
+		if (status != OURO_LOOPBACK_OK)
+			result = OURO_LOOPBACK_IO;
+	}
+	ouro_loopback_close_listener(listener);
+	return ouro_nat(result);
+}
+
+static ouro_v *f_loopback_handler(ouro_env *env, ouro_v *handler)
+{
+	return thunk(loopback_serve_run, ouro_cons(handler, env));
+}
+
+static ouro_v *f_loopback_bound(ouro_env *env, ouro_v *bound)
+{
+	return ouro_clos(f_loopback_handler, ouro_cons(bound, env));
+}
+
+static ouro_v *f_loopback_count(ouro_env *env, ouro_v *count)
+{
+	return ouro_clos(f_loopback_bound, ouro_cons(count, env));
+}
+
+static ouro_v *f_loopback_serve(ouro_env *env, ouro_v *port)
+{
+	(void)env;
+	return ouro_clos(f_loopback_count, ouro_cons(port, 0));
+}
+#endif
 
 static ouro_v *type_stub_apply(ouro_env *env, ouro_v *a)
 {
@@ -3657,6 +3771,10 @@ static ouro_v *io_prim_new(const char *name)
 		return ouro_clos(f_proc_inherit, 0);
 	if (strcmp(name, "ouro.process.capture") == 0)
 		return ouro_clos(f_proc_capture, 0);
+#ifdef OURO_ENABLE_LOOPBACK
+	if (strcmp(name, "ouro.loopback.serve") == 0)
+		return ouro_clos(f_loopback_serve, 0);
+#endif
 	if (strcmp(name, "ouro.http.post") == 0)
 		return ouro_clos(f_http_post, 0);
 	return 0;

@@ -669,8 +669,57 @@ source = 'import "dep.ouro";\ndef nav_use : LspNavNat := nav_target;\n'
 document.write_bytes(source.encode())
 second_source = source.replace("nav_use", "nav_other")
 second_document.write_bytes(second_source.encode())
+alias_target = directory / "alias-target.ouro"
+alias_target.write_bytes(
+    b'import "base.ouro";\n-- Direct alias target.\n'
+    b'def nav_original : LspNavNat := LspNavZero;\n'
+    b'def nav_shadowed : LspNavNat := LspNavZero;\n'
+    b'def nav_private_target : LspNavNat := LspNavZero;\n')
+other_target = directory / "other-target.ouro"
+other_target.write_bytes(
+    b'import "base.ouro";\n-- Other alias target.\n'
+    b'def nav_original : LspNavNat := LspNavZero;\n')
+io_fixture = directory / "navigation-io.ouro"
+io_fixture.write_bytes(
+    b'inductive Unit : Type := | MkUnit : Unit;\n'
+    b'representation Unit := "ouro.unit";\n'
+    b'intrinsic Runtime : Type -> Type := "ouro.runtime";\n'
+    b'intrinsic runtime_pure : (A : Type) -> A -> Runtime A := "ouro.runtime.pure";\n'
+    b'intrinsic runtime_bind : (A : Type) -> (B : Type) -> Runtime A -> (A -> Runtime B) -> Runtime B '
+    b':= "ouro.runtime.bind";\n'
+    b'def IO (A : Type) : Type := Runtime A;\n'
+    b'def io_pure (A : Type) (value : A) : IO A := runtime_pure A value;\n'
+    b'def io_bind (A : Type) (B : Type) (action : IO A) (next : A -> IO B) : IO B := '
+    b'runtime_bind A B action next;\n'
+    b'def io_unit : IO Unit := io_pure Unit MkUnit;\n')
+alias_document = directory / "aliases.ouro"
+alias_source = (
+    'import "base.ouro";\n'
+    'import "other-target.ouro" as Other exposing (nav_original as nav_other_visible);\n'
+    'import "alias-target.ouro" as Direct exposing (\n'
+    '  nav_original as nav_visible,\n'
+    '  nav_shadowed as nav_local,\n'
+    '  nav_private_target as nav_private,\n'
+    ');\n'
+    'def nav_local : LspNavNat := LspNavZero;\n'
+    'private def nav_private : LspNavNat := LspNavZero;\n'
+    'def nav_use_visible : LspNavNat := nav_visible;\n'
+    'def nav_use_other : LspNavNat := nav_other_visible;\n'
+    'def nav_use_local : LspNavNat := nav_local;\n'
+    'def nav_use_private : LspNavNat := nav_private;\n'
+    'def nav_use_parameter (nav_visible : LspNavNat) : LspNavNat := nav_visible;\n'
+    'def nav_use_first_parameter (nav_visible other : LspNavNat) : LspNavNat := nav_visible;\n'
+    'def nav_use_last_parameter (other nav_visible : LspNavNat) : LspNavNat := nav_visible;\n'
+    'import "navigation-io.ouro";\n'
+    'def nav_use_do : IO LspNavNat :=\n'
+    '  do let! nav_visible := io_pure LspNavNat LspNavZero;\n'
+    '     io_unit;\n'
+    '     io_pure LspNavNat nav_visible;\n'
+    'def nav_after_do : LspNavNat := nav_visible;\n')
+alias_document.write_bytes(alias_source.encode())
 uri = document.as_uri()
 second_uri = second_document.as_uri()
+alias_uri = alias_document.as_uri()
 params = {"textDocument": {"uri": uri}}
 position = {**params, "position": {"line": 1, "character": source.splitlines()[1].index("nav_target") + 1}}
 prefix = {**params, "position": {"line": 1, "character": source.splitlines()[1].index("nav_target") + len("nav_")}}
@@ -824,6 +873,40 @@ with log.open("wb") as stderr, subprocess.Popen(
         clean_diagnostics(second_uri)
         send("textDocument/didClose", {"textDocument": {"uri": second_uri}})
         clean_diagnostics(second_uri, version=None)
+        send("textDocument/didOpen", {
+            "textDocument": {"uri": alias_uri, "languageId": "ouro", "version": 1, "text": alias_source}})
+        clean_diagnostics(alias_uri)
+        def alias_position(prefix, name):
+            line, row = next((line, row) for line, row in enumerate(alias_source.splitlines())
+                             if row.startswith(prefix))
+            return {"textDocument": {"uri": alias_uri}, "position": {
+                "line": line, "character": row.rindex(name) + 1}}
+
+        for request_id, (declaration, name, path, declaration_line, hover_text) in enumerate([
+            ("nav_use_visible", "nav_visible", alias_target, 2, "Direct alias target."),
+            ("nav_use_other", "nav_other_visible", other_target, 2, "Other alias target."),
+            ("nav_use_local", "nav_local", alias_document, 7, "def nav_local"),
+            ("nav_after_do", "nav_visible", alias_target, 2, "Direct alias target."),
+        ], start=840):
+            params_at_alias = alias_position(f"def {declaration} ", name)
+            location = request(request_id, "textDocument/definition", params_at_alias)
+            assert location == {"uri": path.as_uri(), "range": {
+                "start": {"line": declaration_line, "character": 0},
+                "end": {"line": declaration_line, "character": 0}}}, location
+            hover = request(request_id + 4, "textDocument/hover", params_at_alias)
+            assert hover_text in hover["contents"]["value"], hover
+        for request_id, (prefix, name) in enumerate([
+            ("def nav_use_private ", "nav_private"),
+            ("def nav_use_parameter ", "nav_visible"),
+            ("def nav_use_first_parameter ", "nav_visible"),
+            ("def nav_use_last_parameter ", "nav_visible"),
+            ("     io_pure LspNavNat nav_visible;", "nav_visible"),
+        ], start=850):
+            params_at_alias = alias_position(prefix, name)
+            assert request(request_id, "textDocument/definition", params_at_alias) is None
+            assert request(request_id + 5, "textDocument/hover", params_at_alias) is None
+        send("textDocument/didClose", {"textDocument": {"uri": alias_uri}})
+        clean_diagnostics(alias_uri, version=None)
         assert request(809, "shutdown", {}) is None
         send("exit", {})
         assert server.wait(timeout=5) == 0
@@ -1175,6 +1258,47 @@ if [ "$big_status" -eq 0 ] && grep -q '"id":107,"result":\[\]' "$OUT/big.out"; t
 	ok "over-limit document rejected after bounded linear JSON parse"
 else
 	bad document-limit "status=$big_status"
+fi
+
+if "$PYTHON" - "$LSP" "$ROOT" <<'PY'
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+from ourosmith.surface.tools import frame, responses
+
+
+def packet(method, request_id=None, params=None):
+    message = {"jsonrpc": "2.0", "method": method}
+    if request_id is not None:
+        message["id"] = request_id
+    if params is not None:
+        message["params"] = params
+    return frame(message).encode()
+
+
+def run(data, status):
+    session = subprocess.run([sys.argv[1]], input=data, capture_output=True,
+                             env={**os.environ, "OURO_ROOT": sys.argv[2]}, timeout=10)
+    assert session.returncode == status and not session.stderr, (session.returncode, session.stderr)
+    return responses(session.stdout.decode())
+
+
+startup = packet("initialize", 1, {"processId": None, "rootUri": None, "capabilities": {}})
+requests = startup + packet("initialized", params={}) + packet("workspace/symbol", 2, {"query": ""})
+shutdown = packet("shutdown", 3)
+replies = run(requests + shutdown + packet("exit"), 0)
+assert [reply["id"] for reply in replies] == [1, 2, 3], replies
+assert replies[1]["result"] == [] and replies[2]["result"] is None, replies
+assert run(requests, 1) == replies[:2]
+assert run(requests + shutdown, 0) == replies
+PY
+then
+	ok "session handles exit and EOF according to shutdown state"
+else
+	bad session-lifecycle "unexpected reply or exit status after exit or EOF"
 fi
 
 if find "$ROOT/_build" "$ATTACK_BUILD" -maxdepth 1 -type f -name 'ouro_tmp_*' -print -quit | grep -q .; then

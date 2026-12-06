@@ -101,11 +101,12 @@ def _preprocess_allocations(entry: str, unit_count: int, trace: bytes) -> list[i
             raise ValueError(f"{entry}: unexpected phase during preprocessing: {match[1]!r}")
     if [label for label, _ in markers] != [before, *([unit] * unit_count), after]:
         raise ValueError(f"{entry}: incomplete or out-of-order preprocessing trace for {unit_count} units")
-    totals = [total for _, total in markers]
-    deltas = [end - start for start, end in pairwise(totals)]
-    if any(delta < 0 for delta in deltas):
+    cumulative_bytes = [total for _, total in markers]
+    allocated_bytes = [end - start for start, end in pairwise(cumulative_bytes)]
+    if any(delta < 0 for delta in allocated_bytes):
         raise ValueError(f"{entry}: decreasing compiler allocation counter")
-    return deltas[:-1]
+    # The final marker closes the trace after the last unit. Its delta has no unit.
+    return allocated_bytes[:-1]
 
 
 def profile_preprocessing(root: Path, compiler: Path, entries: Sequence[str]) -> dict:
@@ -150,14 +151,14 @@ def profile_preprocessing(root: Path, compiler: Path, entries: Sequence[str]) ->
             if result.status != "ok" or result.returncode != 0 or result.stdout != b"CHECK_OK\n":
                 raise ValueError(f"{entry}: compiler check {result.status}, exit {result.returncode}: "
                                  f"{result.stdout[-160:]!r} {result.stderr[-320:]!r}")
-            allocations = _preprocess_allocations(entry, len(units), result.stderr)
+            unit_allocated_bytes = _preprocess_allocations(entry, len(units), result.stderr)
             # The host preprocesses the last --unit first. That delta includes input-list construction and heap setup.
-            for path, allocated in zip(reversed(units), [None, *allocations[1:]], strict=True):
-                visits.setdefault(path, []).append(allocated)
+            for path, allocated_bytes in zip(reversed(units), [None, *unit_allocated_bytes[1:]], strict=True):
+                visits.setdefault(path, []).append(allocated_bytes)
             fixtures.append({"fixture": entry, "unit_visits": len(units), "check_elapsed_s": result.elapsed_s,
                              "ordered_inputs_sha256": hash_json([(path, sources[path].sha256) for path in units]),
-                             "setup_and_root_allocated_bytes": allocations[0],
-                             "imports_allocated_bytes": sum(allocations[1:])})
+                             "setup_and_root_allocated_bytes": unit_allocated_bytes[0],
+                             "imports_allocated_bytes": sum(unit_allocated_bytes[1:])})
         for path, digest in sources.items():
             if sha256_file(snapshot / path) != digest.sha256:
                 raise ValueError(f"{path}: frozen preprocessing source changed during profiling")
@@ -274,19 +275,19 @@ def _fixture_costs(shard: dict, expected: list[str], path: Path, rss: dict[str, 
     for entry, sample in zip(expected, samples, strict=True):
         if not isinstance(sample, dict) or sample.get("fixture") != entry:
             raise ValueError(f"{path}: invalid cost for {entry}")
-        prepare, run = sample.get("prepare_ns"), sample.get("run_ns")
-        if type(prepare) is not int or type(run) is not int or min(prepare, run) < 0 or prepare + run == 0:
+        prepare_ns, run_ns = sample.get("prepare_ns"), sample.get("run_ns")
+        if type(prepare_ns) is not int or type(run_ns) is not int or min(prepare_ns, run_ns) < 0 or prepare_ns + run_ns == 0:
             raise ValueError(f"{path}: invalid phase timing for {entry}")
         if any(field in sample for field in PREPARATION_PHASE_FIELDS):
-            phases = [sample.get(field) for field in PREPARATION_PHASE_FIELDS]
-            if any(type(value) is not int or value < 0 for value in phases) or sum(phases) != prepare:
+            phase_durations_ns = [sample.get(field) for field in PREPARATION_PHASE_FIELDS]
+            if any(type(value) is not int or value < 0 for value in phase_durations_ns) or sum(phase_durations_ns) != prepare_ns:
                 raise ValueError(f"{path}: preparation phases differ from total for {entry}")
-        costs[entry] = prepare + run
-        peak = sample.get("sampled_peak_rss_kib")
-        if peak is not None:
-            if type(peak) is not int or peak <= 0:
+        costs[entry] = prepare_ns + run_ns
+        peak_rss_kib = sample.get("sampled_peak_rss_kib")
+        if peak_rss_kib is not None:
+            if type(peak_rss_kib) is not int or peak_rss_kib <= 0:
                 raise ValueError(f"{path}: invalid sampled peak RSS for {entry}")
-            rss[entry] = peak
+            rss[entry] = peak_rss_kib
     return costs
 
 

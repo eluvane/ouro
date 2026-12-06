@@ -95,6 +95,47 @@ class PullRequestCompilerCacheTests(unittest.TestCase):
             status = cache.main([action])
         return status, output.getvalue()
 
+    def test_documentation_reuses_only_a_sealed_default_branch_push(self):
+        self.run.update(event="push", conclusion="success", head_branch="main")
+        self.stamp["name"] = self.stamp["name"].replace("Seal PR compiler", "Seal main compiler")
+        self.artifact["name"] = "host-compiler-40-1"
+        self.artifact["workflow_run"].update(head_sha=self.head, head_branch="main")
+        workflow = {"type": "file", "sha": "e" * 40}
+        repo = {"default_branch": "main"}
+
+        def read(path):
+            if path.endswith("/owner/repo"):
+                return repo
+            if "/contents/" in path:
+                return workflow
+            if "/actions/workflows/" in path:
+                return {"workflow_runs": [self.run]}
+            if "/actions/runs/40/artifacts?" in path:
+                return {"artifacts": [self.artifact]}
+            return self.read(path)
+
+        with (patch.object(cache, "_read", side_effect=read),
+              patch.object(cache.subprocess, "check_output", return_value=workflow["sha"] + "\n"),
+              patch.object(cache, "download_member") as download,
+              patch.object(cache, "import_packet") as install):
+            self.assertEqual(self.invoke("restore-main"), (0, "verified=true\n"))
+            download.assert_called_once_with("owner/repo", self.artifact, "host-compiler.tar.gz", cache.packet(), self.digest)
+            install.assert_called_once_with(cache.packet(), self.digest)
+            install.side_effect = ValueError("invalid bootstrap evidence")
+            self.assertEqual(self.invoke("restore-main"), (0, ""))
+            install.reset_mock()
+            for target, field, bad in (
+                (repo, "default_branch", "other"), (self.run, "event", "pull_request"),
+                (self.run, "head_branch", "feature"), (self.run, "run_attempt", 2),
+                (self.run, "conclusion", "failure"), (self.run, "head_repository", {"id": 3}),
+                (workflow, "sha", "f" * 40), (self.stamp, "name", self.prefix + self.digest),
+                (self.job, "conclusion", "failure"), (self.artifact, "expired", True),
+                (self.artifact["workflow_run"], "head_sha", self.base),
+            ):
+                with self.subTest(field=field, bad=bad), patch.dict(target, {field: bad}):
+                    self.assertEqual(self.invoke("restore-main"), (0, ""))
+            install.assert_not_called()
+
     def test_exact_producer_can_survive_an_unrelated_job_failure_and_doc_edit(self):
         self.old["docs"] = ("040000", "tree", "7" * 40)
         self.assertEqual(self.lookup(), ("40-1", self.digest))

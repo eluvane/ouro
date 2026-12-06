@@ -1,7 +1,4 @@
 #!/bin/sh
-# Native lint fixtures live in tools/lint. Clippy is compiler-checked in
-# split modules so one unit never imports both std/json and the compiler
-# frontend. Content-addressed harvest reuse lives in the lint/clippy workers.
 set -eu
 phase=all
 shard=

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 SCOPED_PR_GATES = frozenset({
     "lint-changed-fast", "lint-semantic-contracts", "analyze-precision-affected",
-    "compiler-depth-contracts",
+    "compiler-depth-contracts", "docs-text", "parity-smoke",
 })
 
 # Every group that consumes the test runner also consumes its collector.
@@ -68,6 +68,8 @@ def planned_command(command: Sequence[str]) -> list[str]:
 def scoped_commands(gate_ids: Iterable[str], lint_sources: Sequence[str], analyzer_families: Sequence[str],
                     analyzer_cores: Sequence[str] = ()) -> dict[str, list[str]]:
     commands = {
+        "docs-text": ["python", "-B", "scripts/docs_text_gate.py"],
+        "parity-smoke": ["sh", "scripts/parity_suite.sh", "--smoke"],
         "lint-changed-fast": ["sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--family", "style", "--", *lint_sources],
         "lint-semantic-contracts": ["sh", "scripts/lint_suite.sh", "--phase=contracts"],
         "analyze-precision-affected": ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts",

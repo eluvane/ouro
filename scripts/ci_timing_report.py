@@ -844,6 +844,19 @@ def comparison_metrics(report, notes):
     return measures, gate_owners
 
 
+def gate_runner(sample, owner):
+    # Gate receipts use logical job IDs. The Actions jobs response supplies display names.
+    fixed_names = {"kernel-validation": "Compiler kernel", "smith-nightly": "Nightly Smith",
+                   "stage-fixpoint": "Stage fixpoint and generated drift"}
+    matches = [name for name in sample["runner_classes"]
+               if name == fixed_names.get(owner) or name.casefold().replace(" ", "-") == owner
+               or name.endswith(f" ({owner})")]
+    if len(matches) != 1:
+        return None
+    name = matches[0]
+    return sample["runner_classes"][name], sample["runner_group_ids"].get(name)
+
+
 def compare_timing(baseline, candidate, commit=None):
     baseline, candidate = saved_attempt(baseline), saved_attempt(candidate)
     before, after = parent_comparison_sample(baseline), parent_comparison_sample(candidate)
@@ -878,19 +891,28 @@ def compare_timing(baseline, candidate, commit=None):
                 notes.append(f"The runner group differs or is unavailable for {job!r}.")
         for job in sorted(baseline_classes.keys() ^ candidate_classes.keys()):
             detail_notes.append(f"{job!r} ran in only one attempt.")
-    left, baseline_owners = comparison_metrics(baseline, detail_notes)
-    right, candidate_owners = comparison_metrics(candidate, detail_notes)
+    baseline_metrics, baseline_owners = comparison_metrics(baseline, detail_notes)
+    candidate_metrics, candidate_owners = comparison_metrics(candidate, detail_notes)
     metrics = []
-    for key in dict.fromkeys([*left, *right]):
+    for key in dict.fromkeys([*baseline_metrics, *candidate_metrics]):
         section, job, measure, unit = key
-        baseline_value, candidate_value = left.get(key), right.get(key)
-        delta = None
-        if not notes and baseline_value is not None and candidate_value is not None:
-            delta = round(candidate_value - baseline_value, 6)
+        baseline_value, candidate_value = baseline_metrics.get(key), candidate_metrics.get(key)
+        compatible = not notes and baseline_value is not None and candidate_value is not None
         row = {"section": section, "job": job, "measure": measure, "unit": unit, "baseline": baseline_value,
-               "candidate": candidate_value, "delta": delta}
+               "candidate": candidate_value, "delta": None}
         if section == "gates":
-            row.update(baseline_job=baseline_owners.get(measure), candidate_job=candidate_owners.get(measure))
+            baseline_owner, candidate_owner = baseline_owners.get(measure), candidate_owners.get(measure)
+            row.update(baseline_job=baseline_owner, candidate_job=candidate_owner)
+            if compatible:
+                previous_runner = gate_runner(before, baseline_owner)
+                current_runner = gate_runner(after, candidate_owner)
+                if previous_runner is None or current_runner is None:
+                    detail_notes.append(f"Gate {measure!r}: could not identify both runners from the saved jobs.")
+                elif previous_runner != current_runner:
+                    detail_notes.append(f"Gate {measure!r}: runner labels or groups differ.")
+                compatible = previous_runner is not None and previous_runner == current_runner
+        if compatible:
+            row["delta"] = round(candidate_value - baseline_value, 6)
         metrics.append(row)
     return {"kind": "ouro.ci-parent-timing.v1", "baseline": before, "candidate": after, "parent_index": parent,
             "comparable": not notes, "diagnostics": notes, "detail_diagnostics": sorted(set(detail_notes)), "metrics": metrics}

@@ -485,6 +485,21 @@ class ParentComparisonTest(unittest.TestCase):
         result["supplied_labels"] = {"cache_state": "warm"}
         return result
 
+    def split_sample(self, **job_fields):
+        run, page, plan, receipt = self.inputs()
+        plan["jobs"]["checks"] = {"gate_ids": ["scan"]}
+        plan["jobs"]["second-checks"] = {"gate_ids": ["check"]}
+        plan["jobs"]["prepare-smith"] = {"gate_ids": []}
+        receipt["gates"].pop()
+        receipt["plan_digest"] = timing.hash_json(plan)
+        moved = {**receipt, "job_id": "second-checks",
+                 "gates": [{"name": "check", "status": "pass", "elapsed_s": 12}]}
+        page["jobs"].append({**page["jobs"][0], "id": 100, "name": "PR (second-checks)", **job_fields})
+        page["total_count"] += 1
+        result = timing.github_timing(run, page, ci_plan=plan, gate_reports=[receipt, moved])
+        result["supplied_labels"] = {"cache_state": "warm"}
+        return result
+
     def test_comparison_keeps_kernel_latency_runner_usage_and_work_on_separate_clocks(self):
         result = timing.compare_timing(self.sample(baseline=True), self.sample(), self.commit)
         self.assertEqual((result["comparable"], result["parent_index"], result["diagnostics"]), (True, 2, []))
@@ -563,26 +578,37 @@ class ParentComparisonTest(unittest.TestCase):
         def special(_run, _jobs, plan, _receipt):
             plan["jobs"]["editor"] = {"gate_ids": []}
 
-        def split(_run, page, plan, receipt):
-            plan["jobs"]["checks"] = {"gate_ids": ["scan"]}
-            plan["jobs"]["second-checks"] = {"gate_ids": ["check"]}
-            plan["jobs"]["prepare-smith"] = {"gate_ids": []}
-            receipt["gates"].pop()
-            page["jobs"].append({**page["jobs"][0], "id": 100, "name": "Second checks"})
-            page["total_count"] += 1
-
         baseline = self.sample(baseline=True)
         result = timing.compare_timing(baseline, self.sample(edit=special), self.commit)
         self.assertFalse(result["comparable"])
         self.assertIn("The attempts have different workload_sha256.", result["diagnostics"])
-        candidate = self.sample(edit=split)
-        candidate["gate_reports"]["second-checks"] = {**candidate["gate_reports"]["checks"],
-                                                      "gates": [{"name": "check", "status": "pass", "elapsed_s": 12}]}
-        split_result = timing.compare_timing(baseline, candidate, self.commit)
+        split_result = timing.compare_timing(baseline, self.split_sample(), self.commit)
         self.assertTrue(split_result["comparable"])
-        self.assertIn("'Second checks' ran in only one attempt.", split_result["detail_diagnostics"])
+        self.assertIn("'PR (second-checks)' ran in only one attempt.", split_result["detail_diagnostics"])
         moved = next(row for row in split_result["metrics"] if row["section"] == "gates" and row["measure"] == "check")
         self.assertEqual((moved["baseline_job"], moved["candidate_job"], moved["delta"]), ("checks", "second-checks", -7))
+
+    def test_gate_move_requires_equivalent_runner_evidence(self):
+        for fields, expected_delta in (
+            ({"runner_group_id": 4}, -7),
+            ({"runner_group_id": 4, "labels": ["windows-latest"]}, None),
+            ({"runner_group_id": 5}, None),
+            ({}, None),
+            ({"runner_group_id": 4, "name": "Unidentified job"}, None),
+        ):
+            with self.subTest(fields=fields):
+                baseline = self.sample(baseline=True)
+                candidate = self.split_sample(**fields)
+                baseline["jobs"][0]["runner_group_id"] = candidate["jobs"][0]["runner_group_id"] = 4
+                result = timing.compare_timing(baseline, candidate, self.commit)
+                self.assertTrue(result["comparable"])
+                metrics = {(row["section"], row["measure"]): row for row in result["metrics"]}
+                moved = metrics["gates", "check"]
+                self.assertEqual((moved["baseline"], moved["candidate"], moved["delta"]), (19, 12, expected_delta))
+                self.assertEqual(metrics["gates", "scan"]["delta"], -3)
+                self.assertEqual(metrics["workflow", "Time to Kernel completion"]["delta"], -5)
+                if expected_delta is None:
+                    self.assertTrue(any("Gate 'check'" in note for note in result["detail_diagnostics"]))
 
     def test_plan_and_gate_identity_cannot_cross_attempts_or_substitute_the_pr_head(self):
         run, jobs, plan, receipt = self.inputs()

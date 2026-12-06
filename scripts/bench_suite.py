@@ -270,19 +270,19 @@ SUM_U32_CASES = (
 def sum_u32_cases(seed):
     word = struct.Struct("<I")
     for count, values in SUM_U32_CASES:
-        data = bytearray(word.size * count)
+        input_bytes = bytearray(word.size * count)
         if values is None:
             value = seed
             for index in range(count):
                 value = (1664525 * value + 1013904223) % U32_MODULUS
-                word.pack_into(data, index * word.size, value)
+                word.pack_into(input_bytes, index * word.size, value)
         else:
             for index, value in enumerate(values):
-                word.pack_into(data, index * word.size, value)
-        checksum = sum(value for (value,) in word.iter_unpack(data)) % U32_MODULUS
-        yield {"name": f"n{count}", "elements": count, "input_bytes": len(data),
-               "input_sha256": sha256_bytes(data), "checksum": checksum,
-               "stdout_sha256": sha256_bytes(f"{checksum}\n".encode("ascii"))}, data
+                word.pack_into(input_bytes, index * word.size, value)
+        checksum = sum(value for (value,) in word.iter_unpack(input_bytes)) % U32_MODULUS
+        yield {"name": f"n{count}", "elements": count, "input_bytes": len(input_bytes),
+               "input_sha256": sha256_bytes(input_bytes), "checksum": checksum,
+               "stdout_sha256": sha256_bytes(f"{checksum}\n".encode("ascii"))}, input_bytes
 
 
 def sum_u32_corpus_main(argv):
@@ -295,8 +295,8 @@ def sum_u32_corpus_main(argv):
         args.out.mkdir(parents=True, exist_ok=False)
         seed = args.seed % U32_MODULUS
         cases = []
-        for case, data in sum_u32_cases(seed):
-            (args.out / f"{case['name']}.u32").write_bytes(data)
+        for case, input_bytes in sum_u32_cases(seed):
+            (args.out / f"{case['name']}.u32").write_bytes(input_bytes)
             cases.append(case)
         manifest = args.out / "manifest.json"
         write_json_atomic(manifest, {"kind": SUM_U32_KIND, "seed": seed, "cases": cases})
@@ -440,8 +440,8 @@ def sum_u32_artifact(folder):
     stderr = folder / "build.stderr"
     if any(path.is_symlink() or not path.is_file() for path in (image, receipt, stdout, stderr)):
         raise ValueError(f"{folder}: missing U32 sum executable or build evidence")
-    data = receipt.read_bytes()
-    build = json.loads(data)
+    receipt_bytes = receipt.read_bytes()
+    build = json.loads(receipt_bytes)
     if not isinstance(build, dict) or build.get("kind") != SUM_U32_BUILD_KIND or build.get("target") != SUM_U32_TARGET:
         raise ValueError(f"{receipt}: wrong U32 sum build receipt kind or target")
     command, sources = build.get("argv"), build.get("sources")
@@ -457,7 +457,7 @@ def sum_u32_artifact(folder):
             or build.get("stdout_sha256") != sha256_file(stdout)
             or build.get("stderr_sha256") != sha256_file(stderr) or stderr.stat().st_size):
         raise ValueError(f"{folder}: executable or build logs differ from the U32 sum build receipt")
-    return {"image": str(image), "receipt_sha256": sha256_bytes(data), "build": build}
+    return {"image": str(image), "receipt_sha256": sha256_bytes(receipt_bytes), "build": build}
 
 
 def quality_manifest(data: Any) -> dict[str, Any]:
@@ -536,11 +536,11 @@ def quality_sample(request: dict[str, Any], out: Path) -> None:
         stream_path = out.with_suffix(f".{stream}")
         if isinstance(captured, bytes):
             stream_path.write_bytes(captured)
-            data = captured
+            stream_bytes = captured
         else:
             stream_path.write_text(captured, encoding="utf-8")
-            data = captured.encode("utf-8")
-        row[f"{stream}_sha256"] = sha256_bytes(data)
+            stream_bytes = captured.encode("utf-8")
+        row[f"{stream}_sha256"] = sha256_bytes(stream_bytes)
     if request.get("kind") != SUM_U32_KIND:
         row["counters"] = dict.fromkeys(("diagnostics", "parsed_files", "semantic_units",
             "duplicate_traversals", "cache_hits", "cache_misses", "definitions", "calls", "binders"))
@@ -591,11 +591,13 @@ def quality_compare(before: dict[str, Any], after: dict[str, Any]) -> list[dict[
         if after["kind"] == QUALITY_KIND:
             row.update(diagnostics_before=None, diagnostics_after=None)
         for key in ("elapsed_s", "peak_rss_mib", "peak_commit_mib"):
-            a, b = old[key], new[key]
-            for value in (a, b):
+            before_value, after_value = old[key], new[key]
+            for value in (before_value, after_value):
                 if value is not None and (type(value) not in {int, float} or not math.isfinite(value) or value < 0):
                     raise ValueError("invalid measurement")
-            row[key] = {"before": a, "after": b, "delta_percent": (b / a - 1) * 100 if a and b is not None else None}
+            delta_percent = ((after_value / before_value - 1) * 100
+                             if before_value and after_value is not None else None)
+            row[key] = {"before": before_value, "after": after_value, "delta_percent": delta_percent}
         changes.append(row)
     return changes
 

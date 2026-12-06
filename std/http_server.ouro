@@ -1,0 +1,86 @@
+import "http_request.ouro", "runtime.ouro";
+
+private intrinsic prim_loopback_serve : Nat -> Nat -> (Nat -> IO Unit) ->
+    (IO (Pair Nat String) -> IO String) -> IO Nat := "ouro.loopback.serve";
+
+inductive HttpServeError : Type :=
+  | HttpInvalidConfig : HttpServeError
+  | HttpTransportError : HttpServeError
+  | HttpAcceptTimeout : HttpServeError;
+
+private def http_server_header (field : Pair String String) : String :=
+    let (MkPair name value) := field in
+    let key : String := str_map to_lower (str_trim name) in
+    if orb(str_eq key "content-length", orb(str_eq key "transfer-encoding", str_eq key "connection"))
+      then ""
+      else header_line (MkPair String String key value);
+
+private def http_server_render (response : HttpResp) : String :=
+    let body : String := http_body response in
+    let reason : String := http_reason response in
+    str_concat (str_cat4 "HTTP/1.1 " (str_of_nat (http_status response)) " "
+        (if header_ok reason then reason else ""))
+      (str_concat crlf
+        (str_concat (str_join "" (map (Pair String String) String http_server_header (http_resp_headers response)))
+          (str_concat (str_cat3 "Content-Length: " (str_of_nat (str_len body)) crlf)
+            (str_cat4 "Connection: close" crlf crlf body))));
+
+private def http_server_bad_request (error : HttpRequestError) : HttpResp :=
+    match error with
+    | HttpHeadersTooLarge => MkHttpResp 431 "Request Header Fields Too Large" [] ""
+    | HttpBodyTooLarge => MkHttpResp 413 "Content Too Large" [] ""
+    | HttpMalformedRequest => MkHttpResp 400 "Bad Request" [] ""
+    | HttpUnsupportedFraming => MkHttpResp 400 "Bad Request" [] ""
+    end;
+
+private inductive HttpExchange : Type :=
+  | HttpReceiving : HttpRequestProgress -> HttpExchange
+  | HttpSending : String -> HttpExchange;
+
+private def http_server_continue (one : U8) (exchange : HttpExchange) : IO U8 :=
+    io_pure U8 (match exchange with
+      | HttpReceiving _ => one
+      | HttpSending _ => u8_sub one one
+      end);
+
+private def http_server_step (handler : HttpReq -> HttpResp) (read : IO (Pair Nat String))
+    (exchange : HttpExchange) : IO HttpExchange :=
+    match exchange with
+    | HttpSending _ => io_pure HttpExchange exchange
+    | HttpReceiving state =>
+        io_bind (Pair Nat String) HttpExchange read (fun (event : Pair Nat String) =>
+          let (MkPair status chunk) := event in
+          io_pure HttpExchange (if eq_nat status 0 then
+            match http_feed_request 8192 4096 state chunk with
+            | Left error => HttpSending (http_server_render (http_server_bad_request error))
+            | Right next =>
+                match next with
+                | HttpRequestReady request => HttpSending (http_server_render (handler request))
+                | HttpReadHead _ => HttpReceiving next
+                | HttpReadBody _ _ _ => HttpReceiving next
+                end
+            end
+          else HttpSending ""))
+    end;
+
+private def http_server_exchange (handler : HttpReq -> HttpResp) (read : IO (Pair Nat String)) : IO String :=
+    match u8_from_nat 1 with
+    | Nothing => io_pure String ""
+    | Just one => io_bind HttpExchange String
+        (runtime_loop HttpExchange (HttpReceiving (HttpReadHead "")) (http_server_continue one)
+          (http_server_step handler read))
+        (fun (exchange : HttpExchange) => io_pure String (match exchange with
+          | HttpReceiving _ => ""
+          | HttpSending response => response
+          end))
+    end;
+
+def http_serve_loopback (port : Nat) (connections : Nat) (bound : Nat -> IO Unit)
+    (handler : HttpReq -> HttpResp) : IO (Either HttpServeError Unit) :=
+    io_bind Nat (Either HttpServeError Unit)
+      (prim_loopback_serve port connections bound (http_server_exchange handler))
+      (fun (status : Nat) => io_pure (Either HttpServeError Unit)
+        (if eq_nat status 0 then Right HttpServeError Unit MkUnit
+         else if eq_nat status 1 then Left HttpServeError Unit HttpInvalidConfig
+         else if eq_nat status 3 then Left HttpServeError Unit HttpAcceptTimeout
+         else Left HttpServeError Unit HttpTransportError));

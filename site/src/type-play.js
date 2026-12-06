@@ -74,10 +74,10 @@ class TypePlay {
     }
   }
 
-  place(element, x, y) {
-    this.positions.set(element, { x, y });
-    element.style.setProperty('--drag-x', `${x}px`);
-    element.style.setProperty('--drag-y', `${y}px`);
+  place(element, offset_x, offset_y) {
+    this.positions.set(element, { x: offset_x, y: offset_y });
+    element.style.setProperty('--drag-x', `${offset_x}px`);
+    element.style.setProperty('--drag-y', `${offset_y}px`);
   }
 
   select_target(element) {

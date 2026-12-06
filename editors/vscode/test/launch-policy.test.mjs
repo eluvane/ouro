@@ -4,28 +4,28 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { trustedLaunch } from "../out/launch_policy.js";
 
-test("an untrusted workspace must never produce a process launch", () => {
+test("an untrusted workspace receives no launch options", () => {
 	assert.equal(
 		trustedLaunch({ trusted: false, root: "/workspace", command: "/opt/ouro-lsp", args: [] }),
 		undefined,
 	);
 });
 
-test("workspace scripts are not an implicit executable fallback", () => {
+test("an empty command receives no launch options", () => {
 	assert.equal(
 		trustedLaunch({ trusted: true, root: "/workspace", command: "", args: [] }),
 		undefined,
 	);
 });
 
-test("launch needs an explicit or open workspace root", () => {
+test("a missing workspace root prevents launch", () => {
 	assert.equal(
 		trustedLaunch({ trusted: true, root: undefined, command: "/opt/ouro-lsp", args: [] }),
 		undefined,
 	);
 });
 
-test("an explicit trusted command preserves its root and arguments", () => {
+test("launch options trim the command and preserve the root and arguments", () => {
 	assert.deepEqual(
 		trustedLaunch({ trusted: true, root: "/workspace", command: " /opt/ouro-lsp ", args: ["--stdio"] }),
 		{ root: "/workspace", command: "/opt/ouro-lsp", args: ["--stdio"] },

@@ -118,11 +118,11 @@ function assetPaths(list) {
     for (const [index, part] of parts.entries()) {
       prefix = prefix ? `${prefix}/${part}` : part;
       const key = prefix.toLowerCase();
-      const directory = index < parts.length - 1;
-      if (seen.has(key) && (!directory || seen.get(key) !== prefix)) {
+      const isDirectory = index < parts.length - 1;
+      if (seen.has(key) && (!isDirectory || seen.get(key) !== prefix)) {
         throw new Error(`conflicting asset path: ${path}`);
       }
-      seen.set(key, directory ? prefix : null);
+      seen.set(key, isDirectory ? prefix : null);
     }
   }
   return list;
@@ -178,11 +178,11 @@ export async function readAppFiles(root) {
   } catch (error) {
     throw new Error(`${configPath}: ${error.message}`, { cause: error });
   }
-  let remaining = maxAppBytes;
+  let remainingBytes = maxAppBytes;
   const files = [];
   for (const name of [...entryNames, ...config.assets]) {
-    const bytes = await readBoundedInput(join(root, name), name, Math.min(maxAssetBytes, remaining), true);
-    remaining -= bytes.length;
+    const bytes = await readBoundedInput(join(root, name), name, Math.min(maxAssetBytes, remainingBytes), true);
+    remainingBytes -= bytes.length;
     files.push([name, bytes]);
   }
   return { name: config.name, version: config.version, adapters: config.adapters, files };

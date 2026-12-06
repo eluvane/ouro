@@ -1,5 +1,5 @@
-// biome-ignore lint/nursery/noRestrictedDependencies: JQHTML boots through jQuery
-// biome-ignore lint/style/useNamingConvention: $ is the jQuery binding JQHTML init expects
+// biome-ignore lint/nursery/noRestrictedDependencies: the component uses jQuery alongside JQHTML for DOM events
+// biome-ignore lint/style/useNamingConvention: $ is the conventional jQuery binding
 import $ from 'jquery/dist/jquery.slim.js';
 import { Jqhtml_Component } from '@jqhtml/core';
 
@@ -18,8 +18,6 @@ import ProjectIntroductionTemplate from './project_introduction.jqhtml';
 import QuickStartGuideTemplate from './quick_start_guide.jqhtml';
 
 const SCROLL_BOTTOM_THRESHOLD_PX = 60;
-const EMPTY_QUERY_LENGTH = 0;
-const SINGLE_SECTION_COUNT = 1;
 const OBSERVER_THRESHOLD = 0;
 
 class DocumentationApp extends Jqhtml_Component {
@@ -74,15 +72,15 @@ class DocumentationApp extends Jqhtml_Component {
       }
     });
 
-    const visible_set = new Set();
+    const intersecting_section_ids = new Set();
 
     const handle_intersect = (entries) => {
       for (const entry of entries) {
         const { id } = entry.target;
         if (entry.isIntersecting) {
-          visible_set.add(id);
+          intersecting_section_ids.add(id);
         } else {
-          visible_set.delete(id);
+          intersecting_section_ids.delete(id);
         }
       }
 
@@ -95,7 +93,7 @@ class DocumentationApp extends Jqhtml_Component {
         scroll_height - scroll_top - client_height <=
         SCROLL_BOTTOM_THRESHOLD_PX
       ) {
-        const last_id = section_order.at(-SINGLE_SECTION_COUNT);
+        const last_id = section_order.at(-1);
         if (last_id) {
           this.set_active_link(`#${last_id}`);
           return;
@@ -103,7 +101,7 @@ class DocumentationApp extends Jqhtml_Component {
       }
 
       for (const id of section_order) {
-        if (visible_set.has(id)) {
+        if (intersecting_section_ids.has(id)) {
           this.set_active_link(`#${id}`);
           return;
         }
@@ -175,24 +173,25 @@ class DocumentationApp extends Jqhtml_Component {
   }
 
   apply_search(raw_query) {
-    const query = raw_query.trim().toLowerCase();
-    this.$.toggleClass('is-searching', query.length > EMPTY_QUERY_LENGTH);
+    const trimmed_query = raw_query.trim();
+    const query = trimmed_query.toLowerCase();
+    const has_query = query.length > 0;
+    this.$.toggleClass('is-searching', has_query);
     let visible_count = 0;
 
     for (const { element, text } of this.search_sections) {
-      const is_visible =
-        query.length === EMPTY_QUERY_LENGTH || text.includes(query);
+      const is_visible = !has_query || text.includes(query);
       element.hidden = !is_visible;
       element.classList.toggle(
         'is-first-search-result',
-        is_visible && visible_count === 0 && query.length > EMPTY_QUERY_LENGTH,
+        is_visible && visible_count === 0 && has_query,
       );
       let highlight_query = '';
       if (is_visible) {
-        highlight_query = raw_query.trim();
+        highlight_query = trimmed_query;
+        visible_count += 1;
       }
       highlight_search(element, highlight_query);
-      visible_count += is_visible;
     }
 
     this.$.find('[data-search-link]').each((_, link) => {
@@ -201,9 +200,9 @@ class DocumentationApp extends Jqhtml_Component {
     });
 
     let status = '';
-    if (query.length > EMPTY_QUERY_LENGTH) {
+    if (has_query) {
       let noun = 'sections';
-      if (visible_count === SINGLE_SECTION_COUNT) {
+      if (visible_count === 1) {
         noun = 'section';
       }
       status = `${visible_count} ${noun}`;
@@ -211,10 +210,10 @@ class DocumentationApp extends Jqhtml_Component {
 
     this.$sid('empty_state').prop(
       'hidden',
-      query.length === EMPTY_QUERY_LENGTH || visible_count > 0,
+      !has_query || visible_count > 0,
     );
     this.$sid('search_status').text(status);
-    if (query.length > EMPTY_QUERY_LENGTH) {
+    if (has_query) {
       globalThis.scrollTo({ top: 0, behavior: 'instant' });
     }
   }
@@ -244,7 +243,7 @@ class DocumentationApp extends Jqhtml_Component {
 
   sync_active_link() {
     let current_hash = globalThis.location.hash;
-    if (current_hash.length === EMPTY_QUERY_LENGTH) {
+    if (current_hash.length === 0) {
       current_hash = '#introduction';
     }
     this.set_active_link(current_hash);

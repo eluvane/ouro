@@ -86,16 +86,16 @@ def measurement(directory: Path, workers: int, *, sample: dict | None = None) ->
     counts = [sample.get("workers"), sample.get("available_workers"), *(chain.get(key) for key in ("requested_workers", "workers", "peak_allocated_workers"))]
     if any(type(count) is not int or count != workers for count in counts):
         raise ValueError(f"{directory}: bootstrap did not allocate the requested {workers} workers")
-    current = document(invocation.get("current"), "current compiler timing")
-    historical = document(invocation.get("historical"), "historical compiler timing")
+    current_timing = document(invocation.get("current"), "current compiler timing")
+    historical_timing = document(invocation.get("historical"), "historical compiler timing")
     if (chain.get("kind") != bootstrap.KIND or chain.get("pass") is not True or chain.get("changed_inputs") != []
             or chain.get("key") != sample["input_key"] or not SHA256.fullmatch(sample["input_key"])
             or not SHA256.fullmatch(sample["historical_key"]) or invocation.get("kind") != "ouro.compiler-build-timing.v1"
             or invocation.get("status") != "ok" or invocation.get("outer_cache_hit") is not False
-            or current.get("input_key") != chain["key"] or current.get("binary_sha256") != chain["binary_sha256"]
+            or current_timing.get("input_key") != chain["key"] or current_timing.get("binary_sha256") != chain["binary_sha256"]
             or not SHA256.fullmatch(chain["binary_sha256"]) or any(
                 (part.get("cache"), part.get("reason"), part.get("source"))
-                != ("miss", "cache_disabled", "bootstrap") for part in (current, historical))):
+                != ("miss", "cache_disabled", "bootstrap") for part in (current_timing, historical_timing))):
         raise ValueError(f"{directory}: expected a passing cold bootstrap with the recorded compiler inputs")
     phases = records(chain["phases"], "bootstrap phases")
     if ([stage["phase"] for stage in phases] != sample["phases"] or sample["phases"][-2:] != ["p1", "p2"]
@@ -111,15 +111,15 @@ def measurement(directory: Path, workers: int, *, sample: dict | None = None) ->
             or row["p1_sha256"] != row["p2_sha256"] for row in generated.values())):
         raise ValueError(f"{directory}: generated C differs between bootstrap stages")
     measured = bootstrap_timing(chain)
-    elapsed = bootstrap_timing(invocation)["elapsed_s"]
-    prefix, current = measured["observed_prefix_span_s"], measured["observed_current_span_s"]
+    elapsed_s = bootstrap_timing(invocation)["elapsed_s"]
+    historical_span_s, current_span_s = measured["observed_prefix_span_s"], measured["observed_current_span_s"]
     usage = sample["resources"]
-    peak = usage["measurement"]["proc_tree_peak_kb"]
-    if (any(not finite_number(value) or value <= 0 for value in (elapsed, prefix, current, peak))
+    peak_rss_kib = usage["measurement"]["proc_tree_peak_kb"]
+    if (any(not finite_number(value) or value <= 0 for value in (elapsed_s, historical_span_s, current_span_s, peak_rss_kib))
             or usage["returncode"] != 0 or usage["measurement"]["terminated_for_budget"] is not False):
         raise ValueError(f"{directory}: incomplete timing or Linux process-tree memory evidence")
-    return {"sample": sample, "generated": generated, "elapsed_s": elapsed, "prefix_s": prefix, "current_s": current,
-            "sampled_peak_tree_rss_mib": peak / 1024}
+    return {"sample": sample, "generated": generated, "elapsed_s": elapsed_s, "prefix_s": historical_span_s,
+            "current_s": current_span_s, "sampled_peak_tree_rss_mib": peak_rss_kib / 1024}
 
 
 def compare(two: Path, four: Path) -> str:

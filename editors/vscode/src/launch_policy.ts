@@ -11,9 +11,10 @@ export interface TrustedLaunch {
 	args: string[];
 }
 
-// A workspace may choose source and imports, but it may not choose the program
-// the editor executes. The command is a machine-scoped setting and an empty
-// value deliberately means "do not launch".
+/**
+ * The caller supplies command and args from machine-scoped settings.
+ * Return launch options only for a trusted workspace with a root and a nonblank command.
+ */
 export function trustedLaunch(input: LaunchInput): TrustedLaunch | undefined {
 	const command = input.command.trim();
 	if (!input.trusted || input.root === undefined || command.length === 0) {

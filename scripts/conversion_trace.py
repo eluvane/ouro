@@ -56,6 +56,8 @@ MAX_ORDINAL = 2**64 - 1
 FNV_OFFSET = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
 STR, NAT, BYTES, CAT, BIG_NAT = -2, -4, -5, -6, -7
+_NOT_NAT = -1
+_OMITTED_NAT_VALUE = -2
 HEX = re.compile(r"[0-9a-f]*")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 FNV_HEX = re.compile(r"[0-9a-f]{16}")
@@ -116,10 +118,11 @@ class TraceQuery:
 
 class NodeIndex:
     def __init__(self) -> None:
+        # Node IDs start at 1. Slot 0 is reserved and never needs a reference.
         self.tags = array("i", [0])
-        self.arities = array("i", [0])
-        self.first = array("I", [0])
-        self.naturals = array("q", [-1])
+        self.wire_sizes = array("i", [0])
+        self.first_child_ids = array("I", [0])
+        self.nat_values = array("q", [_NOT_NAT])
         self.depths = array("H", [0])
         self.referenced = bytearray([1])
         self.owner_refs: dict[int, tuple[int, int]] = {}
@@ -134,46 +137,47 @@ class NodeIndex:
         require(integer(node_id, self.count + 1, MAX_NODES) and node_id == self.count + 1,
                 "nonsequential node ID or node budget exceeded")
         require(integer(tag, BIG_NAT, MAX_INT) and integer(size, 0, MAX_INT), "invalid node tag or size")
-        first = 0
-        natural = -1
+        first_child_id = 0
+        nat_value = _NOT_NAT
         depth = 1
         if tag >= 0 or tag == CAT:
             require((size == 2 if tag == CAT else size <= 64)
                     and isinstance(payload, list) and len(payload) == size
                     and all(integer(child, 1, self.count) for child in payload), "invalid node fields")
-            first = payload[0] if size else 0
+            first_child_id = payload[0] if size else 0
             for child in payload:
                 depth = max(depth, self.depths[child] + 1)
                 self.referenced[child] = 1
             require(depth <= MAX_NODE_DEPTH, "trace node depth budget exceeded")
             if tag == 0 and size == 0:
-                natural = 0
+                nat_value = 0
             elif tag == 1 and size == 1:
-                previous = self.naturals[first]
-                natural = previous + 1 if previous >= 0 else previous
+                predecessor = self.nat_values[first_child_id]
+                nat_value = predecessor + 1 if predecessor >= 0 else predecessor
         elif tag == NAT:
             require(payload is None, "invalid packed Nat payload")
-            natural = size
+            nat_value = size
         elif tag == BIG_NAT:
             require(1 <= size <= MAX_NODE_BYTES // 4 and isinstance(payload, list) and len(payload) == size
                     and all(integer(word, 0, MAX_LIMB) for word in payload)
                     and payload[-1] > 0 and (size > 1 or payload[0] > MAX_INT), "invalid BigNat limbs")
-            natural = payload[0] if size == 1 else -2
+            # A multi-limb value can exceed the signed 64-bit index slot.
+            nat_value = payload[0] if size == 1 else _OMITTED_NAT_VALUE
         elif tag in (BYTES, STR):
             require((tag == STR and size == 0 and payload is None)
                     or (hex_bytes(payload, MAX_NODE_BYTES) and len(payload) == 2 * size), "invalid byte payload")
         else:
             raise ValueError("unrecognized raw node tag")
         self.tags.append(tag)
-        self.arities.append(size)
-        self.first.append(first)
-        self.naturals.append(natural)
+        self.wire_sizes.append(size)
+        self.first_child_ids.append(first_child_id)
+        self.nat_values.append(nat_value)
         self.depths.append(depth)
         self.referenced.append(0)
 
     def constructor(self, ref: int, variants: tuple[tuple[str, int], ...], label: str) -> str:
         tag = self.tags[ref]
-        require(0 <= tag < len(variants) and self.arities[ref] == variants[tag][1], f"invalid {label} constructor")
+        require(0 <= tag < len(variants) and self.wire_sizes[ref] == variants[tag][1], f"invalid {label} constructor")
         return variants[tag][0]
 
     def owner(self, raw: object) -> Owner | None:
@@ -184,14 +188,14 @@ class NodeIndex:
         require(integer(ordinal, 1, MAX_ORDINAL) and integer(mode, 1, self.count) and integer(item, 1, self.count),
                 "invalid owner ordinal or reference")
         tag = self.tags[mode]
-        require(0 <= tag < len(MODES) and self.arities[mode] == 0, "invalid CheckMode constructor")
+        require(0 <= tag < len(MODES) and self.wire_sizes[mode] == 0, "invalid CheckMode constructor")
         kind = self.constructor(item, ITEMS, "FileItem")
-        name_node = self.first[item]
+        name_node = self.first_child_ids[item]
         if kind == "FInd":
-            require(self.tags[name_node] == 0 and self.arities[name_node] == 5, "invalid IndDecl constructor")
-            name_node = self.first[name_node]
-        name = self.naturals[name_node]
-        require(name != -1, "declaration name is not a Nat")
+            require(self.tags[name_node] == 0 and self.wire_sizes[name_node] == 5, "invalid IndDecl constructor")
+            name_node = self.first_child_ids[name_node]
+        name_id = self.nat_values[name_node]
+        require(name_id != _NOT_NAT, "declaration name is not a Nat")
         refs = (mode, item)
         previous = self.owner_refs.get(ordinal)
         if previous is None:
@@ -200,19 +204,19 @@ class NodeIndex:
         else:
             require(previous == refs, f"conflicting declaration owner for ordinal {ordinal}")
         self.referenced[mode] = self.referenced[item] = 1
-        return Owner(ordinal, MODES[tag], kind, name if name >= 0 else None, name_node)
+        return Owner(ordinal, MODES[tag], kind, name_id if name_id >= 0 else None, name_node)
 
     def outcome(self, ref: int) -> tuple[str, str | None]:
-        tag, size, child = self.tags[ref], self.arities[ref], self.first[ref]
-        if tag == 0 and size == 1:
-            boolean = self.tags[child]
-            require(boolean in (0, 1) and self.arities[child] == 0, "invalid Normalized Bool payload")
-            return ("equal" if boolean == 0 else "unequal"), None
-        if tag == 1 and size == 0:
+        tag, arity, child = self.tags[ref], self.wire_sizes[ref], self.first_child_ids[ref]
+        if tag == 0 and arity == 1:
+            bool_tag = self.tags[child]
+            require(bool_tag in (0, 1) and self.wire_sizes[child] == 0, "invalid Normalized Bool payload")
+            return ("equal" if bool_tag == 0 else "unequal"), None
+        if tag == 1 and arity == 0:
             return "exhausted", None
-        if tag == 2 and size == 1:
+        if tag == 2 and arity == 1:
             fault = self.tags[child]
-            require(0 <= fault < len(FAULTS) and self.arities[child] == 0, "invalid NormalizeFault payload")
+            require(0 <= fault < len(FAULTS) and self.wire_sizes[child] == 0, "invalid NormalizeFault payload")
             return "malformed", FAULTS[fault]
         raise ValueError("invalid NormalizeResult constructor")
 
@@ -221,8 +225,8 @@ class NodeIndex:
                 "invalid query record, index or query budget")
         owner, fuel, env, left, right, result = row[2:]
         require(all(integer(ref, 1, self.count) for ref in (fuel, env, left, right, result)), "invalid query reference")
-        require(self.naturals[fuel] != -1, "query fuel is not a Nat")
-        require(self.tags[env] == 0 and self.arities[env] == 2, "invalid CheckEnvironment constructor")
+        require(self.nat_values[fuel] != _NOT_NAT, "query fuel is not a Nat")
+        require(self.tags[env] == 0 and self.wire_sizes[env] == 2, "invalid CheckEnvironment constructor")
         left_kind = self.constructor(left, CORE, "left CoreTerm")
         right_kind = self.constructor(right, CORE, "right CoreTerm")
         outcome, fault = self.outcome(result)
@@ -239,7 +243,11 @@ def stat_identity(value: os.stat_result, *, include_ctime: bool = True) -> tuple
 def iter_trace(path: Path, *, expected_root: str | None = None,
                on_bytes: Callable[[bytes], None] | None = None,
                on_query: Callable[[TraceQuery], None] | None = None) -> Iterator[list]:
-    """Yield validated raw records, with the trailer available only after EOF checks."""
+    """Yield checked trace records in file order.
+
+    Call on_query with the decoded query and on_bytes with the raw line before
+    yielding the record. Check EOF and file identity before yielding completion.
+    """
     nodes = NodeIndex()
     queries = byte_count = line_number = 0
     initial = path.stat()
@@ -313,17 +321,17 @@ def analyze_trace(path: Path, *, expected_root: str | None = None) -> dict:
     faults: Counter[str] = Counter()
     left_heads: Counter[str] = Counter()
     right_heads: Counter[str] = Counter()
-    same_node = 0
+    same_node_queries = 0
     outcome_digest = FNV_OFFSET
 
     def observe(query: TraceQuery) -> None:
-        nonlocal outcome_digest, same_node
+        nonlocal outcome_digest, same_node_queries
         code = ORACLE_CODES[query.fault or query.outcome]
         outcome_digest = ((outcome_digest ^ code) * FNV_PRIME) & MAX_ORDINAL
         outcomes[query.outcome] += 1
         left_heads[query.left] += 1
         right_heads[query.right] += 1
-        same_node += query.same_node
+        same_node_queries += query.same_node
         if query.fault is not None:
             faults[query.fault] += 1
         if query.owner is None:
@@ -345,7 +353,7 @@ def analyze_trace(path: Path, *, expected_root: str | None = None) -> dict:
         "root": readable_root(header[2]), "root_hex": header[2], "trace_sha256": digest.hexdigest(),
         "outcome_digest": f"{outcome_digest:016x}",
         "node_count": node_count, "query_count": query_count, "outcomes": counts(outcomes, OUTCOMES),
-        "malformed_faults": counts(faults, FAULTS), "same_term_node": same_node,
+        "malformed_faults": counts(faults, FAULTS), "same_term_node": same_node_queries,
         "head_counts": {"left": counts(left_heads, heads), "right": counts(right_heads, heads)},
         "unowned": {"query_count": sum(unowned.values()), "outcomes": counts(unowned, OUTCOMES)},
         "declaration_coverage": {

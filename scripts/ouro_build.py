@@ -598,12 +598,14 @@ def link_c_objects(
     objects: Sequence[Path],
     output: Path,
     link_flags: Sequence[str],
+    link_libraries: Sequence[str] = (),
 ) -> dict:
     t0 = time.perf_counter()
     exe = output if output.is_absolute() else ROOT / output
     exe.parent.mkdir(parents=True, exist_ok=True)
     flags = profile_cflags(cfg) + host_link_flags(cfg, link_flags)
-    desired_cmd = [cc] + flags + ["-o", str(exe)] + [str(o) for o in objects]
+    link_inputs = [str(object_path) for object_path in objects] + list(link_libraries)
+    desired_cmd = [cc, *flags, "-o", str(exe), *link_inputs]
     expected = command_hash(desired_cmd, cc_id)
     stamp = Path(str(exe) + ".cmdhash")
     stamp_fields = link_stamp_fields(cfg, exe)
@@ -629,7 +631,7 @@ def link_c_objects(
             token = f"{os.getpid()}.{time.time_ns()}"
             tmp_exe = exe.with_name(exe.name + f".tmp.{token}" + (".exe" if os.name == "nt" else ""))
             tmp_exe.unlink(missing_ok=True)
-        cmd = cc_invocation(cc) + flags + ["-o", str(tmp_exe)] + [str(o) for o in objects]
+        cmd = [*cc_invocation(cc), *flags, "-o", str(tmp_exe), *link_inputs]
         log(cfg, f"LINK {rel(exe)}")
         p = subprocess.run(cmd, cwd=str(ROOT))
         if p.returncode != 0:
@@ -680,6 +682,7 @@ def build_c_executable(
     source_cflags: Optional[Mapping[str, Sequence[str]]] = None,
     object_reuse: Mapping[str, tuple[str, str]] | None = None,
     link_flags: Sequence[str] = (),
+    link_libraries: Sequence[str] = (),
     jobs: Optional[int] = None,
     report_path: Optional[Path] = None,
     generated_c_shards: Optional[dict] = None,
@@ -745,7 +748,7 @@ def build_c_executable(
             source_reports[idx] = report
     ordered_objects = [objects[i] for i, _ in indexed]
     ordered_reports = [source_reports[i] for i, _ in indexed]
-    link_report = link_c_objects(cfg, cc, cc_id, name, ordered_objects, output, link_flags)
+    link_report = link_c_objects(cfg, cc, cc_id, name, ordered_objects, output, link_flags, link_libraries)
     compile_hits = sum(1 for r in ordered_reports if r.get("cache") == "hit")
     compile_misses = sum(1 for r in ordered_reports if r.get("cache") == "miss")
     slowest = sorted(

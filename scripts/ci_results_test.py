@@ -148,6 +148,14 @@ class HostedResultTests(unittest.TestCase):
             self.verify(plan=candidate, needs=needs, digest=digest)
 
         verify(plan, row)
+        core_plan = deepcopy(plan)
+        core_plan["analyzer_families"] = []
+        core_command = [arg for arg in command if not arg.startswith("--family=")]
+        core_plan["jobs"][group]["planned_commands"][gate] = core_command
+        core_row = dict(row, command=core_command, quality_cases=self.quality_report(gate, core_command))
+        verify(core_plan, core_row)
+        with self.assertRaisesRegex(ValueError, "affected families or core fixtures"):
+            verify({**core_plan, "analyzer_cores": []}, core_row)
         for key, values in (("analyzer_families", ["trust"]), ("analyzer_families", ["trust", "trust"]),
                             ("analyzer_cores", [])):
             with self.subTest(field=key, values=values), self.assertRaises(ValueError):
@@ -298,6 +306,21 @@ class HostedResultTests(unittest.TestCase):
                 needs["paths"]["outputs"]["site"] = value
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "site"):
                 self.verify(needs=needs)
+
+    def test_docs_text_requires_matching_paths_evidence_and_a_compiler_free_plan(self):
+        needs = deepcopy(self.needs)
+        needs["paths"]["outputs"]["docs_text"] = "true"
+        with self.assertRaisesRegex(ValueError, "docs_text"):
+            self.verify(needs=needs)
+        plan = deepcopy(self.plan)
+        plan["selection_flags"]["docs_text"] = True
+        with self.assertRaisesRegex(ValueError, "text-only"):
+            self.verify(plan=plan, digest=hash_json(plan))
+        selection = ci_gate.hosted_pr_selection(["AGENTS.md"], docs_text=True)
+        plan, _ = ci_gate.hosted_plan(selection, "d" * 40, self.sha, pr_head=None, dependency_review=False)
+        plan["selection_flags"]["docs_text"] = False
+        with self.assertRaisesRegex(ValueError, "text-only"):
+            self.verify(plan=plan, digest=hash_json(plan))
 
     def test_paths_matrices_require_exact_groups_gates_and_tool_flags(self):
         self.record(self.report)
@@ -540,10 +563,14 @@ class HostedResultTests(unittest.TestCase):
 
     def test_only_nightly_consumes_the_reported_fixpoint_on_a_partial_rerun(self):
         gates = ("ouro-smith", "stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly")
-        selection = ci_gate.PathSelection("pr", True, False, False, False, (), gates=gates, reason="shared Smith profiles")
+        selection = ci_gate.PathSelection("pr", True, False, False, False, (), gates=gates,
+                                          complete=True, reason="explicit full plan")
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "with-smith"}), patch.object(ci_gate, "compiler_input_key", return_value=self.key):
             plan, published = ci_gate.hosted_plan(selection, "d" * 40, self.sha, pr_head=None, dependency_review=False)
         needs = {job: {"result": "skipped"} for job in PR_WORKFLOW_JOBS}
+        automatic = {**plan, "selection_flags": {**plan["selection_flags"], "full": False}}
+        with self.assertRaisesRegex(ValueError, "Nightly Smith requires an explicit full plan"):
+            self.verify(plan=automatic, needs=needs, digest=hash_json(automatic))
         needs.update({job["workflow_job"]: {"result": "success"} for job in plan["jobs"].values()})
         needs["paths"]["outputs"] = {k: v if isinstance(v, str) else json.dumps(v) for k, v in published.items()}
         needs["host-compiler"]["outputs"] = {"key": self.key, "sha256": self.archive}

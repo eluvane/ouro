@@ -27,8 +27,8 @@ def build_native(args: argparse.Namespace, *, opt_level: str = "O1") -> dict:
     identity["executable_sha256"] = sha256_file(compiler_path)
     sources = [ROOT / "runtime/ouro_rt.c", ROOT / "runtime/ouro_io.c", args.main.resolve()]
     tracked = {*sources, compiler_path, args.generated.resolve(), *(ROOT / "runtime").glob("*.h")}
-    before = {str(path): sha256_file(path) for path in sorted(tracked)}
-    if before[str(compiler_path)] != identity["executable_sha256"]:
+    input_digests = {str(path): sha256_file(path) for path in sorted(tracked)}
+    if input_digests[str(compiler_path)] != identity["executable_sha256"]:
         raise ValueError("surface C compiler changed during preparation")
     cc_id = json.dumps(identity, sort_keys=True)
     object_dir = args.object_dir if args.cache else args.object_dir / uuid.uuid4().hex
@@ -45,22 +45,23 @@ def build_native(args: argparse.Namespace, *, opt_level: str = "O1") -> dict:
             objects.append(obj)
             reports.append(report)
     stack = ["-Wl,--stack,134217728"] if os.name == "nt" else []
+    generated_flags = profile_flags
     if getattr(args, "no_optimize_generated", False):
-        profile_flags = build.profile_cflags(replace(cfg, values={**cfg.values, "opt_level": "O0"}))
-    command = [*build.cc_invocation(cc), *profile_flags,
+        generated_flags = build.profile_cflags(replace(cfg, values={**cfg.values, "opt_level": "O0"}))
+    command = [*build.cc_invocation(cc), *generated_flags,
                "-Werror=implicit-function-declaration", *stack,
                "-I", str(ROOT / "runtime"), "-o", str(args.output),
                str(args.generated), *map(str, objects)]
-    compiled = subprocess.run(command, check=False)
-    if compiled.returncode != 0:
-        raise SystemExit(compiled.returncode)
-    after = {str(path): sha256_file(path) for path in sorted(tracked)}
-    if before != after:
+    compile_result = subprocess.run(command, check=False)
+    if compile_result.returncode != 0:
+        raise SystemExit(compile_result.returncode)
+    current_digests = {str(path): sha256_file(path) for path in sorted(tracked)}
+    if input_digests != current_digests:
         raise ValueError("surface native input changed during compilation")
     if any(sha256_file(obj) != report["object_sha256"] for obj, report in zip(objects, reports, strict=True)):
         raise ValueError("surface runtime object changed during linking")
     result = {"kind": "ouro.smith-native-build.v1", "compiler_id": identity,
-              "command": command, "inputs": before, "runtime": reports,
+              "command": command, "inputs": input_digests, "runtime": reports,
               "output_sha256": sha256_file(args.output)}
     write_json_atomic(args.report, result)
     return result

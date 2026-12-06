@@ -1,12 +1,11 @@
--- The lexer drops comments, so docs are scanned from source text before parsing.
--- Only a contiguous comment run above a top-level declaration becomes public API docs.
+-- Scan source text before the lexer discards comments. Column-zero comment
+-- runs can supply the module header or attach to a top-level declaration.
 
 import "../../std/stringx.ouro",
   "../../std/pathx.ouro",
   "../../std/map.ouro";
 
--- kind ("def"), name, signature up to `:=`, doc lines, 1-based source line.
--- The line is what the editor integration jumps to; rendering ignores it.
+-- Kind, name, signature, doc lines, and 1-based declaration line for LSP jumps.
 inductive DocDecl : Type :=
   | MkDecl : String -> String -> String -> List String -> Nat -> DocDecl;
 
@@ -105,8 +104,7 @@ private def doc_signature_head (line : String) (assignment : Maybe Nat) : String
     let sig : String := doc_signature_prefix line assignment in
     if str_ends sig ";" then str_rtrim (str_take(sig, sub(str_len sig, S Z))) else sig;
 
--- The signature is the declaration up to `:=`, with the trailing `;` of a
--- one-line body dropped.
+-- The first literal `:=` ends the signature. A trailing semicolon is omitted.
 def doc_sig_of (line : String) : String :=
     doc_signature_head line (str_index line ":=");
 
@@ -257,8 +255,8 @@ def doc_render (m : ModDoc) : String :=
       (str_cat3 "\n\n"
         (str_join("\n\n", map DocDecl String doc_section (mod_decls m))) "\n");
 
--- Output paths: the module path with separators folded into underscores, so
--- std/gate/share.ouro and std/share.ouro cannot collide.
+-- Fold directory separators into the page name. Distinct paths such as
+-- `a/b.ouro` and `a_b.ouro` can share a page name.
 def doc_out_name (path : String) : String :=
     -- A drive colon must not become an NTFS alternate-stream separator.
     let portable : String := str_replace (path_from_host path) ":" "_" in

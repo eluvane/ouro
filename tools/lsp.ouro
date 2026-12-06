@@ -12,6 +12,8 @@ import "lsp_process_model.ouro",
   "../std/fs.ouro",
   "../std/pathx.ouro";
 import "collect_core.ouro" as LspCollect;
+import "../compiler/preprocess_import.ouro" as LspImportSyntax;
+import "../compiler/pipeline_abi.ouro" as LspImportAbi;
 
 -- Read headers one byte at a time. A larger read can block past the
 -- header terminator while it waits for body bytes.
@@ -119,7 +121,7 @@ def lsp_existing_file (root : String) (path : String) : IO (Maybe String) :=
 -- canonicalized, while existing files also reject final-component links and
 -- reparse points through prim_fs_kind.
 def lsp_document_path (root : String) (uri : String) : IO (Maybe String) :=
-    match uri_file_path uri with
+    match uri_file_path root uri with
     | Nothing => io_pure(Maybe String, Nothing String)
     | Just path =>
         do let! kind := prim_fs_kind path;
@@ -140,7 +142,7 @@ def lsp_document_path (root : String) (uri : String) : IO (Maybe String) :=
 def lsp_import_path (root : String) (origin : String) (spelling : String)
     : IO (Maybe String) :=
     if orb(str_null spelling, path_is_abs spelling) then io_pure(Maybe String, Nothing String)
-    else lsp_existing_file(root, path_resolve_from_file origin spelling);
+    else lsp_existing_file(root, lsp_resolve_import_path origin spelling);
 
 def lsp_scratch (root : String) : IO String :=
     let requested : String := fs_child root "_build" in
@@ -567,11 +569,6 @@ def lsp_index (st : Lsp) (uri : String) : IO (List Sym) :=
        let (MkPair symbols _) := result in
        io_pure (List Sym) symbols
 
-def lsp_word_of (st : Lsp) (msg : Json) : String :=
-    let params : Json := rpc_params msg in
-    word_at (lsp_text(st, lsp_doc_uri params)) (lsp_pos_line params)
-      (lsp_pos_char params);
-
 def lsp_store_document (st : Lsp) (uri : String) (text : String) (version : Maybe LspVersion)
     : IO (Pair Lsp Bool) :=
     match! lsp_document_path(lsp_root st, uri) with
@@ -642,12 +639,107 @@ def on_did_close (st : Lsp) (msg : Json) : IO (Pair Lsp Bool) :=
        (if map_has (Maybe String) uri (lsp_docs st) then lsp_invalidate_closed_import closed uri else io_unit);
        lsp_keep closed
 
+private def lsp_import_selections (text : String) (name : String) : List (Pair String String) :=
+    if str_null name then []
+    else
+      let (MkPair registry result) := LspImportSyntax.preprocess_imports_reg
+        LspImportSyntax.empty_imp_reg (str_codes text) in
+      match result with
+      | LspImportAbi.ImpErr _ _ => []
+      | LspImportAbi.ImpOk _ => match registry with
+          | LspImportAbi.MkImpReg _ rules =>
+              concat_map LspImportAbi.ImpRule (Pair String String)
+                (fun (rule : LspImportAbi.ImpRule) =>
+                  match rule with
+                  | LspImportAbi.ImpSelected path selectors =>
+                      filter_map LspImportAbi.ImportSelector (Pair String String)
+                        (fun (selector : LspImportAbi.ImportSelector) =>
+                          match selector with
+                          | LspImportAbi.MkImportSelector original local =>
+                              if str_eq (str_of_codes local) name then
+                                Just (Pair String String)
+                                  (MkPair String String (str_of_codes path) (str_of_codes original))
+                              else Nothing (Pair String String)
+                          end) selectors
+                  | LspImportAbi.ImpPlain _ => []
+                  | LspImportAbi.ImpRecordGrant _ _ _ => []
+                  | LspImportAbi.ImpFieldTypeGrant _ _ _ => []
+                  end) rules
+          end
+      end;
+
+private def lsp_selected_target (root : String) (origin : String)
+    (selections : List (Pair String String)) : IO (Maybe (Pair String String)) :=
+    (fix resolve (pending : List (Pair String String)) (target : Maybe (Pair String String))
+        : IO (Maybe (Pair String String)) :=
+      match pending with
+      | Nil => io_pure (Maybe (Pair String String)) target
+      | Cons selection rest =>
+          let (MkPair spelling original) := selection in
+          match! lsp_import_path root origin spelling with
+          | Nothing => io_pure (Maybe (Pair String String)) (Nothing (Pair String String))
+          | Just path => match target with
+              | Nothing => resolve rest (Just (Pair String String) (MkPair String String path original))
+              | Just previous =>
+                  let (MkPair previous_path previous_name) := previous in
+                  if andb (str_eq path previous_path) (str_eq original previous_name) then resolve rest target
+                  else io_pure (Maybe (Pair String String)) (Nothing (Pair String String))
+              end
+          end
+      end) selections (Nothing (Pair String String));
+
+private def lsp_lookup_selection (st : Lsp) (uri : String) (text : String) (name : String)
+    (selections : List (Pair String String)) : IO (Pair (Maybe Sym) (List LspModuleIndex)) :=
+    let cache : List LspModuleIndex := lsp_navigation_cache st in
+    let keep (symbol : Maybe Sym) : IO (Pair (Maybe Sym) (List LspModuleIndex)) :=
+      io_pure (Pair (Maybe Sym) (List LspModuleIndex)) (MkPair (Maybe Sym) (List LspModuleIndex) symbol cache) in
+    let root : String := lsp_root st in
+    match! lsp_document_path root uri with
+    | Nothing => keep (Nothing Sym)
+    | Just origin => match sym_find name (syms_of_module origin text) with
+        | Just local => keep (Just Sym local)
+        | Nothing => match! lsp_selected_target root origin selections with
+            | Nothing => keep (Nothing Sym)
+            | Just target =>
+                let (MkPair path original) := target in
+                match! lsp_read_text path with
+                | Nothing => keep (Nothing Sym)
+                | Just source =>
+                    let (MkPair entry next) := lsp_module_index_for LspIndexRemember path source cache in
+                    io_pure (Pair (Maybe Sym) (List LspModuleIndex))
+                      (MkPair (Maybe Sym) (List LspModuleIndex) (sym_find original (lsp_module_symbols entry)) next)
+                end
+            end
+        end
+    end;
+
+private def lsp_lookup_symbol (st : Lsp) (params : Json)
+    : IO (Pair (Maybe Sym) (List LspModuleIndex)) :=
+    let uri : String := lsp_doc_uri params in
+    let text : String := lsp_text st uri in
+    let line : Nat := lsp_pos_line params in
+    let col : Nat := lsp_pos_char params in
+    let name : String := word_at text line col in
+    let selections : List (Pair String String) := if str_contains text "exposing" then
+        lsp_import_selections text (lsp_bare_word_at text line col)
+      else [] in
+    if any (Pair String String) (fun (item : Pair String String) =>
+      let (MkPair _ original) := item in notb (str_eq name original)) selections then
+      if lsp_selection_reference text line col name then lsp_lookup_selection st uri text name selections
+      else io_pure (Pair (Maybe Sym) (List LspModuleIndex))
+        (MkPair (Maybe Sym) (List LspModuleIndex) (Nothing Sym) (lsp_navigation_cache st))
+    else
+      do let! index := lsp_index_with LspIndexRemember st uri;
+         let (MkPair symbols cache) := index in
+         io_pure (Pair (Maybe Sym) (List LspModuleIndex))
+           (MkPair (Maybe Sym) (List LspModuleIndex) (sym_find name symbols) cache);
+
 def on_sym (st : Lsp) (msg : Json) (ok : Sym -> Json) : IO (Pair Lsp Bool) :=
-    do let! index := lsp_index_with LspIndexRemember st (lsp_doc_uri (rpc_params msg));
-       let (MkPair syms cache) := index in
-       let result : Json := match sym_find(lsp_word_of st msg, syms) with
+    do let! lookup := lsp_lookup_symbol st (rpc_params msg);
+       let (MkPair symbol cache) := lookup in
+       let result : Json := match symbol with
          | Nothing => JNull
-         | Just s => ok s
+         | Just found => ok found
          end in
        lsp_reply_keep (lsp_with_navigation_cache st cache) msg result
 
@@ -798,27 +890,30 @@ def lsp_handle_body (st : Lsp) (body : String) : IO (Pair Lsp Bool) :=
            lsp_keep st
     end;
 
-def lsp_byte_span : Nat := 256;
-def lsp_loop_fuel : Nat := mul lsp_byte_span lsp_byte_span;
+private def lsp_session_continue (one : U8) (state : Pair Lsp Bool) : IO U8 :=
+    let (MkPair _ running) := state in
+    io_pure U8 (if running then one else u8_sub one one);
 
-def lsp_loop : Nat -> Lsp -> IO Lsp :=
-  fix lsp_loop (fuel : Nat) (st : Lsp) : IO Lsp :=
-    match fuel with
-    | Z => io_pure Lsp st
-    | S fuel2 =>
-        do let! msg := lsp_read_message;
-           let! next :=
-             match msg with
-             | Nothing => lsp_stop st
-             | Just body => lsp_handle_body st body
-             end;
-           let (MkPair st2 go) := next in
-           if go then lsp_loop fuel2 st2 else io_pure Lsp st2
+private def lsp_session_step (state : Pair Lsp Bool) : IO (Pair Lsp Bool) :=
+    let (MkPair st _) := state in
+    match! lsp_read_message with
+    | Nothing => lsp_stop st
+    | Just body => lsp_handle_body st body
     end;
 
 -- Exit with status 0 after shutdown and 1 otherwise.
 -- The same rule applies when the client closes the pipe.
 def main : IO Unit :=
     do let! root := lsp_workspace_root;
-       let! st := lsp_loop(lsp_loop_fuel, lsp_with_root lsp_empty root);
-       exit (match lsp_down st with | True => Z | False => S Z end)
+       match u8_from_nat 1 with
+       | Nothing =>
+           do eprintln "ouro-lsp: could not initialize session loop";
+              exit (S Z)
+       | Just one =>
+           do let! final := runtime_loop (Pair Lsp Bool)
+                (MkPair Lsp Bool (lsp_with_root lsp_empty root) True)
+                (lsp_session_continue one) lsp_session_step;
+              match final with
+              | MkPair st _ => exit (if lsp_down st then Z else S Z)
+              end
+       end

@@ -241,14 +241,14 @@ def analyze_inventory(items: list[dict], root: Path, tools: dict, options: argpa
             break
         path = root / item["file"]
         try:
-            source_bytes, before = read_source(path, options.max_source_bytes)
-            item["sha256"] = before
-            remaining = deadline - time.monotonic()
+            source_bytes, source_sha256 = read_source(path, options.max_source_bytes)
+            item["sha256"] = source_sha256
+            remaining_seconds = deadline - time.monotonic()
             bounded_options = argparse.Namespace(**vars(options))
-            bounded_options.timeout_seconds = min(options.timeout_seconds, max(0.01, remaining))
+            bounded_options.timeout_seconds = min(options.timeout_seconds, max(0.01, remaining_seconds))
             result = analyze_one(item, root, tools, bounded_options)
-            _, after = read_source(path, options.max_source_bytes)
-            if after != before or result.get("source_sha256", before) != before:
+            _, rechecked_sha256 = read_source(path, options.max_source_bytes)
+            if rechecked_sha256 != source_sha256 or result.get("source_sha256", source_sha256) != source_sha256:
                 raise ValueError("source changed during analysis; findings discarded")
             candidates = normalize_findings(result["findings"])
             for finding in candidates:
@@ -256,7 +256,7 @@ def analyze_inventory(items: list[dict], root: Path, tools: dict, options: argpa
                     raise ValueError("analyzer attributed a finding to another source")
                 if finding["end_line"] > max(1, len(source_bytes.splitlines())):
                     raise ValueError("analyzer location is beyond the current source")
-                finding.update(role=item["role"], source_sha256=before)
+                finding.update(role=item["role"], source_sha256=source_sha256)
             if len(findings) + len(candidates) > options.max_findings:
                 raise ValueError("finding limit exceeded; this file's results were not retained")
             batch_bytes = len(json.dumps([candidates, result.get("issues", [])], ensure_ascii=True).encode())
@@ -276,7 +276,7 @@ def analyze_inventory(items: list[dict], root: Path, tools: dict, options: argpa
 
 
 def compact_issues(issues: list[dict]) -> list[dict]:
-    """Combine repeated unavailable-tool messages without dropping locations."""
+    """Group issues by phase and message, retaining each distinct location."""
     groups = {}
     for item in issues:
         record = item if isinstance(item, dict) else issue("repository", "adapter", str(item))

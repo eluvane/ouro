@@ -133,7 +133,7 @@ else
 fi
 
 "$PKG" add greet --range '^0.1.0' >"$OUT/add.log" 2>&1
-"$PKG" add greet --range '>=0.1.0' >>"$OUT/add.log" 2>&1
+"$PKG" add greet --range='>=0.1.0' >>"$OUT/add.log" 2>&1
 if [ "$(grep -c 'greet' Ouro.seal)" = 1 ] &&
 	grep -q '">=0.1.0"' Ouro.seal &&
 	grep -q 'updated greet >=0.1.0' "$OUT/add.log"; then
@@ -171,6 +171,39 @@ else
 		cat Ouro.seal >&2
 	fi
 fi
+
+ADD_OPTIONS="$OUT/add-options"
+mkdir -p "$ADD_OPTIONS"
+cd "$ADD_OPTIONS"
+
+reject_add_option() {
+	add_case=$1
+	add_error=$2
+	shift 2
+	cp "$PROJ/Ouro.seal" Ouro.seal
+	if status "$PKG" add hello "$@"; then
+		bad "$add_case" "expected nonzero"
+	elif cmp -s "$PROJ/Ouro.seal" Ouro.seal &&
+		grep -Fxq "$add_error" "$OUT/last.err" &&
+		[ ! -s "$OUT/last.out" ]; then
+		ok "$add_case"
+	else
+		bad "$add_case" "manifest changed or unexpected output"
+		cat "$OUT/last.err" >&2
+	fi
+}
+
+reject_add_option add-unknown-option 'add: unknown option: --rang' --rang '^0.1.0'
+reject_add_option add-unsupported-flag 'add: unsupported flag: r' -r '^0.1.0'
+
+cp "$PROJ/Ouro.seal" Ouro.seal
+if status "$PKG" add -- hello && grep -Fq 'hello = "*"' Ouro.seal; then
+	ok add-default-range
+else
+	bad add-default-range "expected wildcard range"
+	cat "$OUT/last.err" >&2
+fi
+cd "$PROJ"
 
 # install vendors greet plus its transitive dependency hello, and locks both.
 "$PKG" install >"$OUT/install.log" 2>&1

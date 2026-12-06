@@ -19,7 +19,8 @@ reports as incomplete validation.
 
 | Change | Focused command |
 | --- | --- |
-| Documentation and examples | `python3 scripts/docs_examples_gate.py` |
+| Markdown prose | `python3 -B scripts/docs_text_gate.py` |
+| Documentation examples | `python3 scripts/docs_examples_gate.py` |
 | Public repository metadata | `python3 scripts/github_project_gate.py` |
 | Workflow policy | `python3 scripts/github_workflow_gate.py` |
 | Formatter / fixer | `sh scripts/fmt_suite.sh` / `sh scripts/fix_suite.sh` |
@@ -287,10 +288,8 @@ List the gates in a profile without running them:
 python3 scripts/ci_gate.py --profile pr --list
 ```
 
-GitHub selects affected checks for pull requests, merge groups and pushes to
-`main` or `master`. A manual CI run requests broad coverage. Scheduled Full
-includes the complete lint suite. To run just the local `checks` group, use
-the PR profile with `--group`.
+See [affected PR checks](#affected-pr-checks) for GitHub's path-based selection.
+To run just the local `checks` group, use the PR profile with `--group`.
 
 ```sh
 python3 scripts/ci_gate.py --profile pr --group checks
@@ -387,7 +386,7 @@ diagnostic. Changes to a lint rule or fixture also select its owning
 `lint-fixtures` or `lint-clippy` phase. `lint-clippy` covers the declaration
 pair when selected.
 
-The complete Full profile schedules `lint-fixtures`, `lint-production-1`
+The nightly and manual profiles schedule `lint-fixtures`, `lint-production-1`
 through `lint-production-4`, and
 `lint-clippy` as required groups. Each runs `lint_suite.sh --phase=...` with
 the existing 120-minute job limit and checks the complete native tool receipts.
@@ -439,7 +438,7 @@ changing the CI assignment.
 `lint_suite.sh` without arguments or with `--phase=production` retains the
 complete unsharded production sweep.
 The local PR `lint` group and `sh scripts/lint_suite.sh` without arguments run
-the complete suite.
+the complete suite. Hosted CI selects lint through its path plan.
 
 Affected precision always checks positive and negative contracts and trust
 cases, a fact dump and rejection of an incomplete native unit alongside the
@@ -569,6 +568,9 @@ checks groups, with the existing gate commands and per-program limits.
 In Full, the `trust` job runs stage-loop fixpoint/drift and then the nightly OuroSmith
 corpus in the same checkout. Full also runs the PR corpus (seeds 1–40) in
 `smith-pr` on both hosts and runs the harness self-tests in `smith-selftest`.
+Scheduled Full also runs kernel hardening on Apple Silicon and Intel macOS.
+These jobs report separately from the Linux and Windows release-admission
+manifest.
 The local PR `smith` group runs the same blocking self-tests before its generated
 profile. Hosted CI runs the self-tests in `host-smith`. In the hosted
 `PR (smith)` job for a pull request with exactly two
@@ -616,12 +618,10 @@ macOS keeps the inherited Python stack when the host CPython build rejects
 `setrlimit(RLIMIT_STACK)`. Darwin also rejects finite `RLIMIT_AS` (EINVAL);
 POSIX children on Linux still apply a sticky AS cap when the host allows it,
 and fall back to a soft-only cap when a lowered hard value is rejected.
-The hosted `Compiler kernel` job runs `--profile kernel-extra`: only the
-kernel OuroSmith gate, which is absent from PR. The complete standalone
-`--profile kernel` remains unchanged. A runner self-test requires the union
-of PR and kernel-extra to cover every kernel gate, with no duplicated gates
-in kernel-extra. Shared compiler, runtime, standard library and bootstrap
-inputs select all sixteen compiler shards, as do unclassified changes.
+The hosted `Compiler kernel` job runs `--profile kernel-extra`, which owns
+the `ouro-smith-kernel` gate. A runner self-test checks that PR and kernel-extra
+together cover every gate in the standalone kernel profile without duplicating
+kernel-extra gates.
 
 The `Kernel` check runs after all CI branches, including failed ones. It
 matches the plan digest and tested SHA, the expected GitHub job results,
@@ -638,15 +638,8 @@ The `main protection` ruleset (ID `22976202`) requires `Kernel` from GitHub
 Actions (app ID `15368`). Branches must be up to date before merging. The
 merge queue is disabled. CI also accepts `merge_group` events.
 
-Changes confined to root Markdown or ordinary Markdown under `docs/` use the
-`docs` profile. This runs workflow and project policy, API baseline drift,
-documentation generation checks and documentation examples. In hosted CI the
-Fast group checks the API baseline and the Docs job runs the other gates.
-The same profile covers the generated API index and pages matching a current standard-library
-module. The documentation suite compares their contents with the generator's
-output. Unknown API pages, the stage0 hash manifest and trust or build design
-documents expand PR validation. CI and release documents have the additional
-checks below. Mixed changes combine the selected checks.
+Run the local `docs` profile for workflow and project policy, API baseline
+drift, documentation generation and example checks.
 
 ```sh
 python3 scripts/ci_gate.py --profile docs --out _build/ci/docs
@@ -657,18 +650,45 @@ python3 scripts/ci_gate.py --profile docs --out _build/ci/docs
 `Paths` compares the PR base with GitHub's tested merge commit. For a merge
 group, it uses the group's base and tested SHA. A push to `main` or `master`
 uses the event's `before` and tested SHA. A NUL-delimited Git diff with rename
-detection disabled includes both names of a renamed file. Missing revisions, Git errors, timeouts,
-oversized output and empty or invalid diffs select the complete PR fallback.
-An unreadable dependency needed to select code contracts or an explicit
-`--full` selects the same coverage, including all four production
-lint shards, `lint-fixtures`, `lint-clippy` and extended analyzer precision.
-With an exact diff, CI, bootstrap and trust inputs can expand trust validation
-while changed production files still receive language and style lint.
-Affected analyzer and lint rules select their blocking fixtures.
+detection disabled includes both names of a renamed file.
 
-For a shadow comparison, use a checkout at the exact tested commit and the
-same PR base and source head for both plans. These commands produce planning
-artifacts without running validation.
+With a known diff, ordinary PRs select affected suites and fixtures. Changed
+production files receive language and style lint. Affected analyzer and lint
+rules select their blocking fixtures. Shared compiler, runtime, ABI and
+bootstrap changes select broader compiler and trust checks according to their
+scope. Changes to stage inputs can select the stage-loop fixpoint and generated
+drift gate directly. Platform checks follow their own input routes.
+
+An unclassified path or unreadable compiler fixture dependency inventory
+widens automatic validation to all sixteen compiler shards, hardening,
+bounded compiler depth and semantic lint contracts.
+When missing revisions, Git errors, timeouts, oversized output or empty or
+invalid diffs prevent the planner from verifying the changes, it also selects
+Windows and portable hardening. Manual CI dispatch (`--full`) and scheduled
+Full run Nightly Smith, all production lint shards, both lint fixture phases
+and extended analyzer precision. Release admission requires a complete Full
+result at the candidate commit.
+
+The compiler-free `docs-text` gate and CI runner self-test run in `fast-host`
+when Git can verify a diff confined to prose edits in existing Markdown. The
+planner compares the base and tested commit blobs and checks that code blocks,
+embedded HTML and example markers are unchanged. Added, deleted or renamed
+files, unsupported Markdown, generated API pages, and CI or release docs
+use the applicable repository and documentation suites. Mixed changes combine
+the checks for their affected paths. The plan records the compiler-free
+decision under `selection_flags.docs_text`.
+
+Edits to `tools/fmt.ouro`, `tools/fix/main.ouro` or `tools/analyze/main.ouro`
+select the corresponding suite and suites that exercise that entry point. They
+keep scoped lint, affected compiler fixture shards and the shared Smith
+regression. Shared tool modules retain the broader route. If the diff also
+changes runtime or other platform-sensitive inputs, it still selects their
+platform jobs.
+
+For a shadow comparison, use a checkout at the exact tested commit with its
+Git history. Use the same PR base and source head for both plans. The first
+command applies automatic routing and the second applies the manual CI
+selection. Both commands write planning artifacts without running validation.
 
 ```sh
 python3 scripts/ci_gate.py --select-paths --base "$BASE_SHA" --head "$TESTED_SHA" \
@@ -677,12 +697,14 @@ python3 scripts/ci_gate.py --select-paths --base "$BASE_SHA" --head "$TESTED_SHA
   --pr-head "$PR_HEAD_SHA" --full --plan-out _build/ci/broad-plan.json
 ```
 
-Compare `selected_gate_ids`, `selected_fixture_ids` and the reasons in
-`not_applicable_gates`. Check the expected group for a known regression and
-its observed result before narrowing coverage. Shadow plans describe selection.
-Only the verified GitHub results can satisfy `Kernel`. If routing omits a
-required gate, restore the broader route and run CI for the affected SHA.
-Keep release publication gated on a complete Full result during rollback.
+Compare `required_jobs`, `selected_gate_ids` and `selected_fixture_ids`. Use
+`selection_flags` and `not_applicable_gates` to explain omissions, and verify
+the selected group and result for each regression the change must catch.
+The plan labels a compiler-free route `fast`, a scoped compiler route
+`targeted`, and an automatic fallback `expanded-pr`. An explicit `--full`
+request sets `selection_flags.full` and uses `complete-critical`.
+`Kernel` requires verified GitHub results. If routing omits a required gate,
+restore the broader route and run CI for the affected SHA.
 For a prepared-tool rollback, set the Actions repository variable
 `OURO_CI_PREPARED_TOOLS` to `disabled` before producing a new plan. The
 planner records this mode and routes the same gates and fixtures to build
@@ -696,10 +718,10 @@ tools. Its gate report records the archive digest. Other compiler groups can
 start as soon as their own prerequisites finish. A single selected shard
 prepares its tools in its own job.
 
-The default mode, `with-smith`, shares the surface tools when the hosted
-plan selects both Smith profiles. After the host compiler is ready, two Linux
-jobs can start. One builds the seven tools and their companions. The other
-runs the stage-loop fixpoint and generated drift checks. Each profile checks
+The default mode, `with-smith`, shares the surface tools when manual CI selects
+both Smith profiles. After the host compiler is ready, two Linux jobs can
+start. One builds the seven tools and their companions. The other runs the
+stage-loop fixpoint and generated drift checks. Each profile checks
 the archive digest, workflow origin, host compiler, source manifests and native
 build receipts before running the tools. Nightly Smith also requires the fresh
 stage-loop binary to match its tool producer. The gate report records the
@@ -719,12 +741,12 @@ The report distinguishes build keys, binary hashes and missing evidence.
 python3 scripts/ci_prepared_tools.py compare-smith "$BASELINE_FINGERPRINTS" "$CURRENT_FINGERPRINTS"
 ```
 
-Set `OURO_CI_PREPARED_TOOLS=enabled` to build Smith tools in each profile. Compare it
-with `with-smith` on the same candidate and cache state. Both modes run the
-PR and nightly seed ranges selected by the plan. With local tool preparation,
-the `trust` job runs the fresh fixpoint and nightly Smith in the same checkout.
-For shared tools, measure elapsed time from host compiler completion until
-nightly Smith finishes, including queue time and both artifact transfers.
+Set `OURO_CI_PREPARED_TOOLS=enabled` to build Smith tools in each profile. With
+local tool preparation, the manual `trust` job runs the fresh fixpoint and
+Nightly Smith in the same checkout. For a comparison with `with-smith`, use
+the same tested commit and cache state. Measure elapsed time from host compiler
+completion until Nightly Smith finishes, including queue time and artifact
+transfers.
 
 For each selected surface profile, the PR plan lists generated seed and
 mutation IDs under `smith_surface_seed_cases`. In the Smith report the
@@ -751,14 +773,14 @@ run in a separate job. If the selection calls for `strict-quality-firewall`
 and `syntax-quality-firewall`, the required `checks-quality` job runs the full
 release scan once as part of `syntax-quality-firewall`. A strict-only
 selection runs `strict-quality-firewall` in `checks`. Local runs without path
-routing, explicit `--full` runs, and other profiles use their registered
-groups and run separate release scans when both quality gates are selected.
+routing use their registered groups and run separate release scans when both
+quality gates are selected.
 
 The pull request matrix runs `runtime-io` and `frontend-security` in separate
-jobs when selected, including when the diff requires the complete matrix.
+jobs when selected, including in the broad automatic fallback.
 The `tests` job runs the affected gates among `ergonomics`, `imports`, `test`,
-and `compiler-boundary`. The six gates share `tests` in local
-`--profile pr --group tests`. Use manual CI for broad premerge coverage.
+and `compiler-boundary`. All six gates share `tests` in local
+`--profile pr --group tests`.
 
 Before a selected host compiler build, `Paths` runs
 `python3 scripts/pack_frontend.py --selftest`. A core plan that needs the
@@ -777,11 +799,14 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 
 | Changed area | Additional checks |
 | --- | --- |
+| Diff confined to supported Markdown prose | Compiler-free `docs-text` in `fast-host` |
+| Embedded examples and generated API reference | Documentation generation and native repository checks for the affected docs |
+| Site and editor | The affected build, checks and tests. Shared Biome configuration selects both jobs |
 | Formatter, fixer and analyzer implementations | Formatter, fixer, affected analyzer precision, memory budgets, LSP and integration tests |
 | Package manager | Package suite, user tests, memory budgets and release packaging |
 | LSP implementation | LSP protocol, memory budgets and OuroSmith |
 | Documentation generator | Documentation, memory budgets and OuroSmith. The shared document model also selects LSP. |
-| Browser extension packager, measurement tool and browser JS test files | Browser JavaScript tests in `fast-host` |
+| Browser JavaScript and HTML, extension packager and measurement tool | Browser JavaScript tests in `fast-host` |
 | Browser Wasm builder, package lock reader, extension artifact verification and measurement, Chromium and Firefox runners and their tests | Browser build unit tests in `fast-host`, Python syntax and lint, host-bound inventory and structural quality |
 | Loopback smoke runner | Python syntax and lint, host-bound inventory and structural quality |
 | Registered suite fixtures and launchers | Their consuming suites, including analyzer precision, C static analysis, memory budgets or structural quality as applicable |
@@ -789,7 +814,7 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 | License | Project policy, documentation and release packaging |
 | Full and Pages workflows | CI runner self-tests, workflow policy and documentation checks |
 | Release workflow, release categories, packaging script and release documentation | Release packaging self-tests and metadata validation |
-| PR workflow, CI runner and CI documentation | Routing/consumer self-tests, compiler configuration and build-cache configuration |
+| PR workflow, CI runner and CI documentation | Routing and consumer self-tests, repository policy and compiler configuration |
 | OuroSmith provenance collector | Source, binary and stage-receipt regression tests in the CI runner self-test |
 | OuroSmith surface regression records | Replay through the PR OuroSmith profile |
 | Kernel hardening budgets and baseline | Kernel hardening on Linux and macOS. The budgets also select kernel-extra and the host-bound inventory. |
@@ -798,15 +823,16 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 | Native host inventories | Host-bound inventory and delegated native repository policy checks |
 | Native repository checks and policy | Host-bound inventory, native policy checks, user tests and compiler-boundary checks |
 | Strict debt manifest | Strict firewall and structural quality checks |
+| Compiler, native runtime and system standard library | Compiler fixtures, checker hardening, frontend security, runtime IO and `parity-smoke`. Platform jobs follow the affected inputs |
+| Bootstrap, stage0 and generated artifact inputs | Stage-loop fixpoint, generated drift, and the full parity and cache parity suites |
 
 Mapped tool implementations run the syntax and strict quality firewalls,
 structural quality and documentation examples. Each implementation also runs
 the integration suites that exercise it. Changed production Ouro sources select
 `lint-changed-fast` on a known diff. A change confined to `.shellcheckrc` selects ShellCheck,
 and a change confined to `quality/ruff.toml` selects Ruff.
-For unclassified paths in a known diff the planner expands trust and portable
-checks. Shared compiler, runtime and standard-library inputs also select
-kernel-extra.
+Unclassified inputs widen the route. Changes to shared compiler, runtime and
+standard-library inputs can select kernel-extra.
 
 Edits to `README.md` in `samples/demo`, `samples/examples`, `samples/tutorial`,
 `samples/scientific`, or `samples/bioinformatics` select `docs-examples` and
@@ -818,19 +844,19 @@ selects every shard that consumes it. For a registered sample source the
 planner follows transitive imports and includes other known suite consumers.
 The sample launcher compares the router's expected cases and execution modes
 with the native test runner's listing for each shard. A mismatch fails the suite.
-Missing files, unsupported inventory entries or an unmapped consumer require
-full validation.
+Missing files, unsupported inventory entries or an unmapped consumer widen
+the automatic route.
 `tests/workflow_stdlib_tests.golden` selects its assigned sample shard when
 the registered workflow fixture is its sole owner. Ambiguous ownership or
-another consumer requires full validation.
+another consumer widens the route.
 
 An explicitly mapped compiler fixture or support file selects its owning shard
 and any additional consumers. For narrowed routes, the planner follows
 transitive imports from the canonical compiler fixture inventory. It checks the
 build system's import count against the existing source tokenizer and accounts
 for sibling golden files and sources read as fixture data. An unreadable
-dependency, unsupported import layout or inventory shape selects full validation.
-New tool families remain full-validation inputs until their consumers are mapped.
+dependency, unsupported import layout or inventory shape selects the broader
+compiler route. New tool families use this route until their consumers are mapped.
 
 The job outputs contain the changed paths, a dynamic matrix and a digest of the
 complete selection. Each consumer recomputes the decision from its checkout and
@@ -867,13 +893,19 @@ workflow policy rows now invoke `sh scripts/ouro_repo_gate.sh --profile
 docs-native`, `project-native`, and `workflow-native` directly instead of the
 legacy Python compatibility wrappers.
 
-The parity suite requires acceptance on both host and direct paths for its
-positive programs, including `compiler/extract.ouro`. Equal rejection statuses
-fail the suite. Generated negative compiler cases keep their separate exact
+`parity-smoke` runs `sh scripts/parity_suite.sh --smoke` for ordinary compiler
+routes. It compares the host wrapper and direct compiler on two import
+fixtures. Both paths must accept the fixture with spaces in its path and reject
+the bad import with the expected diagnostic. Changes to the host dispatcher,
+compiler backend or bootstrap, an unavailable diff, manual CI and Full
+select the complete parity suite. It
+requires acceptance on both paths for its positive programs, including
+`compiler/extract.ouro`. Generated negative compiler cases retain their exact
 diagnostic contracts in OuroSmith.
 
-The sixteen `compiler-checking-1` through `compiler-checking-16` gates are required
-in PR, nightly, manual, and `kernel` profiles. Their Ouro-owned fixture inventory is in
+Changes to the compiler implementation select all sixteen `compiler-checking-1`
+through `compiler-checking-16` gates. A fixture-only PR can select its owning
+shard. Nightly, manual and `kernel` profiles run every shard. The fixture inventory is in
 `tools/test/suites.ouro`; it checks, builds, and executes the compiler laws,
 constructor-closure laws, native x86-64 encoding, MIR, PE, lowering, GC metadata,
 liveness assertions, and related runner regressions. Support-only fixture
@@ -984,7 +1016,7 @@ profile. User-test and stage-loop gates remain separate.
 The frontend-security host suite builds the fresh generated backend in shards
 grouped by 256 generated getter clusters. It checks the original generated C,
 shard manifest and shard contents for all six host images. The build uses `O0`
-and has one 900-second deadline and a 3 GiB memory limit. On hosted Windows,
+and has one 1800-second deadline and a 3 GiB memory limit. On hosted Windows,
 `--jobs auto` can use up to three allocated CPUs to compile independent C
 objects. Each C worker requires 1 GiB of the build budget. The build and all
 its descendants share a Windows Job Object with the selected CPU affinity and
@@ -1082,12 +1114,15 @@ The runtime IO suite also runs the C writer observer and its protocol tests.
 It compiles the writer harness as separate translation units; only the test
 `ouro_io.c` object receives `ouro_io_write_test.h`. The configured C producer,
 sources, objects and driver are pinned before and after observation. All 12
-write cases and four malformed-driver cases require exact raw status, streams
-and file bytes within a 90-second observer deadline. The existing backend
-enforces the configured 3072 MiB cap for the Windows process tree and each
-Linux process. Darwin inherits the host address-space limit. Windows cases
-hold a readable ordinary file and verify direct-open sharing status 32. POSIX
-cases verify direct no-follow refusal and retain ordinary symlink-target bytes.
+write cases, five backup-copy cases, and four malformed-driver cases require
+exact raw status, streams, and file bytes within a 90-second observer deadline.
+The backup cases check binary and empty copies, refusal to open an existing
+destination, and write and close failures before the original can be updated.
+The existing backend enforces the configured 3072 MiB cap for the Windows
+process tree and each Linux process. Darwin inherits the host address-space
+limit. Windows cases hold a readable ordinary file and verify direct-open
+sharing status 32. POSIX cases verify direct no-follow refusal and retain
+ordinary symlink-target bytes.
 These C controls do not establish native runtime acceptance.
 
 The same fresh host also builds the exclusive-directory API laws and native
@@ -1419,8 +1454,8 @@ validation reports.
 
 `Editor` validates `editors/vscode/`. Its npm manifest and lockfile also select
 the repository version and release packaging checks. `Site` validates `site/`
-and uploads the Pages preview artifact. The shared `quality/biome.json` and
-the PR workflow select both jobs. A change to the Pages workflow also selects
+and uploads the Pages preview artifact. The shared `quality/biome.json`
+selects both jobs. A change to the Pages workflow also selects
 `Site`. Markdown in either tree selects `docs-examples`. Removing or renaming
 the editor package manifest or the site's Phosphor license also runs this gate
 to check references to the old path.
@@ -1585,6 +1620,10 @@ by GitHub for that run. It verifies the local checkout, the producer job and
 the marker upload from the previous attempt.
 Unavailable or rejected evidence triggers a build. The build driver reports verified reuse as
 `BOOTSTRAP: current compiler unchanged; checked successor reused`.
+
+The native Docs job for a same-repository documentation-only PR can use a host
+compiler archive from a successful default-branch CI push. The archive must
+match the workflow and compiler input keys and pass bootstrap verification.
 
 An executable-bit change to an offline reporting command such as
 `scripts/ci_timing_report.py` can reuse the same script blob. Changes to its
@@ -1757,9 +1796,14 @@ they are very conservative.
 
 ## Documentation and repository checks
 
+`docs-text` uses Git and Python to check maintained Markdown, including
+relative links, referenced repository paths, required pages and index links,
+public wording, active syntax and the synchronized README example. See
+[affected PR checks](#affected-pr-checks) for the path selection contract.
+
 The [validation matrix](#validation-matrix) lists the documentation, project,
-and workflow compatibility entry points. Their wrappers delegate to native
-profiles and require a fresh, passing native report.
+and workflow compatibility wrappers. They delegate to native profiles and
+require a fresh, passing native report.
 The [wrapper report contract](native_repo_gates.md#compatibility-wrapper-reports)
 defines the evidence each wrapper requires.
 

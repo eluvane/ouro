@@ -117,7 +117,7 @@ def protocol_steps(seed, depth, maximum, count):
 
 
 def inspect_result(result, seed, config):
-    """Reject incomplete, duplicated, reordered or mismatched host output."""
+    """Require a complete success transcript or an exact prefix ending in a failure."""
     if result.status != "ok" or result.returncode not in (0, 1):
         category = result.classify()
         return {}, Failure("native-process", category if category in {"crash", "timeout", "memory"} else "oracle-unavailable",

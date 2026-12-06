@@ -148,19 +148,44 @@ def seal_parse_value (raw : String) : Maybe SealVal :=
               end
       end;
 
+private def seal_bound_value (key : String) (raw : String) : Maybe (Pair String SealVal) :=
+    match seal_parse_value raw with
+    | Nothing => Nothing (Pair String SealVal)
+    | Just value => Just (Pair String SealVal) (MkPair String SealVal key value)
+    end;
+
 def seal_parse_binding (s : String) : Maybe (Pair String SealVal) :=
     match str_split_first s "=" with
     | Nothing => Nothing (Pair String SealVal)
     | Just parts =>
         let (MkPair key raw) := parts in
         let k : String := str_trim key in
-        if seal_ident_ok k then
-          match seal_parse_value raw with
-          | Nothing => Nothing (Pair String SealVal)
-          | Just v => Just (Pair String SealVal)
-              (MkPair String SealVal k v)
-          end
+        if seal_ident_ok k then seal_bound_value k raw
         else Nothing (Pair String SealVal)
+    end;
+
+def seal_package_name_char (byte : Nat) : Bool :=
+    orb (is_alnum byte) (orb (eq_nat byte 45) (orb (eq_nat byte 46) (eq_nat byte 95)));
+
+-- Alphanumeric ends exclude dot segments and Windows trailing-dot aliases.
+def seal_package_name_ok (name : String) : Bool :=
+    match str_codes name with
+    | Nil => False
+    | Cons first rest =>
+        andb (leb_nat (str_len name) 128)
+          (andb (is_alnum first) (andb (is_alnum (last Nat first rest))
+            (all Nat seal_package_name_char rest)))
+    end;
+
+private def seal_parse_dep_binding (line : String) (clean : String) : Maybe (Pair String SealVal) :=
+    -- A dependency key can contain `--`. Cut comments after the key is known.
+    match str_split_first line "=" with
+    | Nothing => seal_parse_binding clean
+    | Just parts =>
+        let (MkPair raw_key raw_value) := parts in
+        let key : String := str_trim raw_key in
+        if seal_package_name_ok key then seal_bound_value key (seal_cut_line raw_value)
+        else seal_parse_binding clean
     end;
 
 def seal_open_block (s : String) : Maybe String :=
@@ -232,7 +257,10 @@ def seal_step (st : SealParse) (line : String) : SealParse :=
                 (MkSealBlock(name, seal_rev(Pair String SealVal, fields)))
                 blocks)
           else
-            match seal_parse_binding s with
+            let binding : Maybe (Pair String SealVal) :=
+              if str_eq name "deps" then seal_parse_dep_binding line s
+              else seal_parse_binding s in
+            match binding with
             | Nothing => SPFail
             | Just bind =>
                 let (MkPair k _) := bind in

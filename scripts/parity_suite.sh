@@ -4,21 +4,42 @@
 # Direct: _build/c/ouro1 check FILE --unit …
 # After a stage loop, also compare stage0 vs last stage on the same files.
 set -eu
+usage() {
+	printf '%s\n' "usage: sh scripts/parity_suite.sh [--smoke]"
+}
+
+case "$#:${1:-}" in
+	0:) mode=full ;;
+	1:--smoke) mode=smoke ;;
+	1:--help|1:-h) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+esac
+
 ulimit -s unlimited 2>/dev/null || true
 ROOT=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-# shellcheck source=scripts/python.sh
-. "$ROOT/scripts/python.sh"
-export OURO_ROOT="$ROOT"
-
-if [ ! -x "$ROOT/_build/c/ouro1" ]; then
-	sh "$ROOT/scripts/bootstrap.sh"
-fi
 
 DIRECT="$ROOT/_build/c/ouro1"
-OUT="${PARITY_OUT:-$ROOT/_build/parity}"
+if [ "$mode" = smoke ]; then
+	DIRECT="${OURO1_COMPILER:-$DIRECT}"
+	OUT="${PARITY_OUT:-$ROOT/_build/parity-smoke}"
+	FUEL="${OURO1_CHECK_FUEL:-16000}"
+else
+	# shellcheck source=scripts/python.sh
+	. "$ROOT/scripts/python.sh"
+	OUT="${PARITY_OUT:-$ROOT/_build/parity}"
+	FUEL="${OURO1_CHECK_FUEL:-999999}"
+fi
+export OURO_ROOT="$ROOT"
+
+if [ ! -x "$DIRECT" ]; then
+	if [ "$mode" = smoke ] && [ -n "${OURO1_COMPILER:-}" ]; then
+		printf 'PARITY_FAIL compiler unavailable: %s\n' "$DIRECT" >&2
+		exit 1
+	fi
+	sh "$ROOT/scripts/bootstrap.sh"
+fi
 mkdir -p "$OUT"
-FUEL="${OURO1_CHECK_FUEL:-999999}"
 
 collect() {
 	sh "$ROOT/scripts/ouro1.sh" collect "$1"
@@ -68,6 +89,88 @@ run_host() {
 	set -e
 }
 
+finish_suite() {
+	if [ "$fail" -ne 0 ]; then
+		echo "PARITY_SUITE: FAIL rows=$rows failures=$fail" >&2
+		printf '{"pass":false,"rows":%s,"fail":%s}\n' "$rows" "$fail" >"$OUT/result.json"
+		exit 1
+	fi
+	echo "PARITY_SUITE: PASS rows=$rows out=$OUT"
+	printf '{"pass":true,"rows":%s,"fail":0}\n' "$rows" >"$OUT/result.json"
+	exit 0
+}
+
+rows=0
+fail=0
+
+run_smoke_direct() {
+	input=$1
+	log=$2
+	shift 2
+	if [ "${OURO_PREPARED_COLLECTOR+x}" = x ]; then
+		closure=$("$OURO_PREPARED_COLLECTOR" "$input") || return 1
+	else
+		closure=$(collect "$input") || return 1
+	fi
+	unit_count=0
+	last_unit=""
+	carriage_return=$(printf '\r')
+	while IFS= read -r unit; do
+		unit=${unit%"$carriage_return"}
+		[ -n "$unit" ] || continue
+		set -- "$@" --unit "$unit"
+		unit_count=$((unit_count + 1))
+		last_unit=$unit
+	done <<EOF
+$closure
+EOF
+	if [ "$unit_count" -lt 2 ] || [ "$last_unit" != "$input" ]; then
+		printf 'PARITY_FAIL %s invalid import closure\n' "$input" >&2
+		return 1
+	fi
+	status=0
+	"$DIRECT" check "$input" "$FUEL" "$@" >"$log" 2>&1 || status=$?
+	printf '%s\n' "$status" >"$log.st"
+}
+
+smoke_case() {
+	fixture=$1
+	expected_status=$2
+	verdict_pattern=$3
+	rows=$((rows + 1))
+	host_log="$OUT/host_$expected_status.txt"
+	direct_log="$OUT/direct_$expected_status.txt"
+	if ! run_smoke_direct "$fixture" "$direct_log"; then
+		printf 'PARITY_FAIL %s direct check setup failed\n' "$fixture" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	run_host "$fixture" "$host_log"
+	host_status=$(cat "$host_log.st")
+	direct_status=$(cat "$direct_log.st")
+	if [ "$host_status" != "$expected_status" ] || [ "$direct_status" != "$expected_status" ]; then
+		printf 'PARITY_FAIL %s expected status=%s host=%s direct=%s\n' \
+			"$fixture" "$expected_status" "$host_status" "$direct_status" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	if ! host_verdict=$(grep -E "$verdict_pattern" "$host_log") ||
+	   ! direct_verdict=$(grep -E "$verdict_pattern" "$direct_log") ||
+	   [ "$host_verdict" != "$direct_verdict" ]; then
+		printf 'PARITY_FAIL %s expected matching verdict %s in %s and %s\n' \
+			"$fixture" "$verdict_pattern" "$host_log" "$direct_log" >&2
+		fail=$((fail + 1))
+		return
+	fi
+	printf 'PARITY_OK %s status=%s\n' "$fixture" "$host_status"
+}
+
+if [ "$mode" = smoke ]; then
+	smoke_case "tests/native_build_collection/positive path/main.ouro" 0 '^CHECK_OK[[:space:]]*$'
+	smoke_case "tests/native_build_collection/bad_import/main.ouro" 1 '^ouro1: CErr code=41 det=[0-9]+[[:space:]]*$'
+	finish_suite
+fi
+
 FILES="
 std/io.ouro
 samples/examples/nat.ouro
@@ -76,9 +179,6 @@ std/import_alias_demo.ouro
 compiler/extract.ouro
 compiler/desugar_record.ouro
 "
-
-rows=0
-fail=0
 
 cmp_pair() {
 	id=$1
@@ -155,11 +255,4 @@ if [ -n "$STAGE_BIN" ]; then
 	cmp_pair "stage-vs-seed:$f" "$OUT/seed_$id.txt" "$OUT/stage_$id.txt"
 fi
 
-if [ "$fail" -ne 0 ]; then
-	echo "PARITY_SUITE: FAIL rows=$rows failures=$fail" >&2
-	printf '{"pass":false,"rows":%s,"fail":%s}\n' "$rows" "$fail" >"$OUT/result.json"
-	exit 1
-fi
-echo "PARITY_SUITE: PASS rows=$rows out=$OUT"
-printf '{"pass":true,"rows":%s,"fail":0}\n' "$rows" >"$OUT/result.json"
-exit 0
+finish_suite

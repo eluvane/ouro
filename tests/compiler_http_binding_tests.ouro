@@ -18,6 +18,10 @@ def http_binding_selected (source : String) : Bool :=
 def http_binding_rejected (source : String) : Bool :=
     binding_test_rejection (http_binding_compile source);
 
+private def loopback_binding_compile (source : String) : CompResult CheckedProgram :=
+    http_binding_compile (prim_string_concat
+      "inductive Item : Type := | Single : Item; representation Item := \"ouro.unit\"; " source);
+
 def main : IO Unit :=
     startup_test_run
       [startup_test_assert "HTTP status/body/error binding is an allocating action"
@@ -31,4 +35,10 @@ def main : IO Unit :=
        startup_test_assert "HTTP rejects a pure transport result"
          (http_binding_rejected "intrinsic send : Text -> Chain (Couple Text Text) -> Text -> Reply := \"ouro.http.post\";"),
        startup_test_assert "HTTP rejects a response without the failure reason"
-         (http_binding_rejected "intrinsic send : Text -> Chain (Couple Text Text) -> Text -> Action (Couple Count Text) := \"ouro.http.post\";")];
+         (http_binding_rejected "intrinsic send : Text -> Chain (Couple Text Text) -> Text -> Action (Couple Count Text) := \"ouro.http.post\";"),
+       startup_test_assert "loopback binding accepts the scoped read action"
+         (binding_test_selected PrimitiveLoopbackServe (loopback_binding_compile
+            "intrinsic listen : Count -> Count -> (Count -> Action Item) -> (Action (Couple Count Text) -> Action Text) -> Action Count := \"ouro.loopback.serve\";")),
+       startup_test_assert "loopback binding rejects a caller-supplied address"
+         (binding_test_rejection (loopback_binding_compile
+            "intrinsic listen : Text -> Count -> Count -> (Count -> Action Item) -> (Action (Couple Count Text) -> Action Text) -> Action Count := \"ouro.loopback.serve\";"))];

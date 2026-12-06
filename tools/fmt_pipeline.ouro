@@ -4,10 +4,8 @@ import "../std/string.ouro",
   "analyze/format.ouro",
   "fix/lex.ouro";
 
--- Same rules as tools/analyze/format.ouro's `format`, minus its even-indent
--- fix: rounding a leading indent up to a multiple of two breaks continuation
--- lines aligned under an opening token, and the native analyzer does not
--- report those either (`analyze --enable-format` is clean on std/).
+-- Rounding leading indentation would shift continuation lines aligned with
+-- their opening token.
 def fmt_line (line : List Nat) : List Nat :=
     let expanded : List Nat := match containsChar chTab line with
       | True => expandTabs line | False => line end in
@@ -306,10 +304,8 @@ def fmt_error_message (e : FmtError) : String :=
     | FmtUnstable => "formatting refused: normalization is not idempotent"
     end;
 
--- Share the positional lexer with the fixer instead of inventing another
--- string/comment scanner. Literal text includes its quotes and escapes;
--- token equality therefore rejects changes to embedded tabs/CR/newlines as
--- well as splitting operators. Comments and layout are not language tokens.
+-- The positional lexer retains quotes, escapes and whitespace inside
+-- literals. Comparing token kinds and text also catches split operators.
 def fmt_same_tokens : List FxTok -> List FxTok -> Bool :=
   fix fmt_same_tokens (left : List FxTok) (right : List FxTok) : Bool :=
     match left with
@@ -331,20 +327,20 @@ inductive FmtCheckedChange : Type :=
   | FmtChanged : FxLexedSource -> FmtCheckedChange;
 
 private def fmt_checked_using (src : String) (input : Maybe FxLexedSource) : Either FmtError FmtCheckedChange :=
-    let (MkPair out scanned) := fmt_candidate_with_snapshot src input in
-    if str_eq src out then Right FmtError FmtCheckedChange FmtUnchanged
+    let (MkPair candidate base_snapshot) := fmt_candidate_with_snapshot src input in
+    if str_eq src candidate then Right FmtError FmtCheckedChange FmtUnchanged
     else
-      let snapshot : FxLexedSource := fmt_lex_for out scanned in
+      let candidate_snapshot : FxLexedSource := fmt_lex_for candidate base_snapshot in
       let input_tokens : List FxTok := match input with
         | Just source => fx_lexed_tokens source
-        | Nothing => match scanned with
+        | Nothing => match base_snapshot with
           | Nothing => fx_lex src
           | Just base => if str_eq (fx_lexed_text base) src then fx_lexed_tokens base else fx_lex src
           end
         end in
-      if fmt_same_tokens(input_tokens, fx_lexed_tokens snapshot) then
-        if str_eq(out, fmt_string_with_snapshot out (Just FxLexedSource snapshot)) then
-          Right FmtError FmtCheckedChange (FmtChanged snapshot)
+      if fmt_same_tokens(input_tokens, fx_lexed_tokens candidate_snapshot) then
+        if str_eq(candidate, fmt_string_with_snapshot candidate (Just FxLexedSource candidate_snapshot)) then
+          Right FmtError FmtCheckedChange (FmtChanged candidate_snapshot)
         else Left FmtError FmtCheckedChange FmtUnstable
       else Left FmtError FmtCheckedChange FmtTokenChange;
 

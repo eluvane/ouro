@@ -98,10 +98,10 @@ def read_bundle(root: Path = ROOT, *, bridge2: bool = False) -> tuple[dict, dict
             stream = package.extractfile(entry)
             if stream is None:
                 raise ValueError(f"BOOTSTRAP_INPUTS: unreadable archive member {name}")
-            data = stream.read(row["bytes"] + 1)
-            if len(data) != row["bytes"] or sha256_bytes(data) != row["sha256"]:
+            member_bytes = stream.read(row["bytes"] + 1)
+            if len(member_bytes) != row["bytes"] or sha256_bytes(member_bytes) != row["sha256"]:
                 raise ValueError(f"BOOTSTRAP_INPUTS: member hash or size mismatch {name}")
-            contents[name] = data
+            contents[name] = member_bytes
     if set(contents) != set(expected):
         missing = sorted(set(expected) - set(contents))
         raise ValueError(f"BOOTSTRAP_INPUTS: missing archive members {missing}")
@@ -132,16 +132,16 @@ def unpack(destination: Path, root: Path = ROOT, *, bridge2: bool = False) -> di
 
 
 def archive_bytes(contents: dict[str, bytes]) -> bytes:
-    result = io.BytesIO()
-    with gzip.GzipFile(filename="", fileobj=result, mode="wb", compresslevel=9, mtime=0) as compressed:
+    archive = io.BytesIO()
+    with gzip.GzipFile(filename="", fileobj=archive, mode="wb", compresslevel=9, mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as package:
-            for name, data in sorted(contents.items()):
+            for name, member_bytes in sorted(contents.items()):
                 member_name(name)
                 entry = tarfile.TarInfo(name)
-                entry.size, entry.mode, entry.mtime = len(data), 0o644, 0
+                entry.size, entry.mode, entry.mtime = len(member_bytes), 0o644, 0
                 entry.uid, entry.gid, entry.uname, entry.gname = 0, 0, "", ""
-                package.addfile(entry, io.BytesIO(data))
-    return result.getvalue()
+                package.addfile(entry, io.BytesIO(member_bytes))
+    return archive.getvalue()
 
 
 def repack(source: Path, output: Path, root: Path = ROOT, *, bridge2: bool = False) -> None:
@@ -151,13 +151,15 @@ def repack(source: Path, output: Path, root: Path = ROOT, *, bridge2: bool = Fal
     if any(path.is_symlink() for path in paths) or {path.relative_to(source).as_posix() for path in paths} != set(expected):
         raise ValueError("BOOTSTRAP_INPUTS: reproduction source inventory mismatch")
     contents = {name: (source / name).read_bytes() for name in expected}
-    if any(len(data) != expected[name]["bytes"] or sha256_bytes(data) != expected[name]["sha256"] for name, data in contents.items()):
+    if any(len(member_bytes) != expected[name]["bytes"] or sha256_bytes(member_bytes) != expected[name]["sha256"]
+           for name, member_bytes in contents.items()):
         raise ValueError("BOOTSTRAP_INPUTS: reproduction source hash or size mismatch")
-    data = archive_bytes(contents)
-    if len(data) != manifest["archive_bytes"] or sha256_bytes(data) != manifest["archive_sha256"]:
+    reproduced_archive = archive_bytes(contents)
+    if (len(reproduced_archive) != manifest["archive_bytes"]
+            or sha256_bytes(reproduced_archive) != manifest["archive_sha256"]):
         raise ValueError("BOOTSTRAP_INPUTS: reproduced archive differs from the pinned artifact")
     with output.open("xb") as stream:
-        stream.write(data)
+        stream.write(reproduced_archive)
 
 
 def main() -> int:

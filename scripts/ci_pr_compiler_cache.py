@@ -205,7 +205,7 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
     if not listing.get("artifacts"):
         print(f"PR_CACHE: no retained artifact returned for {marker}", file=sys.stderr)
         return None
-    local = None
+    local_policy = None
     seen = set()
     for artifact in listing.get("artifacts", [])[:MAX_RUN_LOOKUPS]:
         try:
@@ -236,17 +236,17 @@ def _find_producer(marker: str, job_name: str | tuple[str, ...], step_prefix: st
             rerun = bool(compiler) and run_id == ctx.run_id
             if rerun and origin.get("head_sha") != run["head_sha"]:
                 continue
-            digest = _seal(base, run_id, attempt, job_names, step_prefix, rerun_marker=artifact if rerun else None)
-            if not digest:
+            producer_digest = _seal(base, run_id, attempt, job_names, step_prefix, rerun_marker=artifact if rerun else None)
+            if not producer_digest:
                 continue
             if rerun:
                 matches = _rerun_policy_matches(run["head_sha"])
             else:
-                if local is None:
-                    local = _local_tree(ignored)
-                matches = _policy_matches(base, run["head_sha"], pulls[0], local, ignored)
+                if local_policy is None:
+                    local_policy = _local_tree(ignored)
+                matches = _policy_matches(base, run["head_sha"], pulls[0], local_policy, ignored)
             if matches:
-                return ctx, run_id, attempt, digest, artifact
+                return ctx, run_id, attempt, producer_digest, artifact
             print(f"PR_CACHE: run {run_id}, attempt {attempt}: producer revision or build policy differs", file=sys.stderr)
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
             continue
@@ -277,16 +277,16 @@ def _download(repository, artifact_id, size, destination):
         response = blob.getresponse()
         if response.status != 200:
             raise ValueError(f"artifact storage returned HTTP {response.status}")
-        digest, copied, deadline = hashlib.sha256(), 0, time.monotonic() + 180
-        while copied <= size and time.monotonic() < deadline:
-            chunk = response.read(min(1024 * 1024, size - copied + 1))
+        digest, received_bytes, deadline = hashlib.sha256(), 0, time.monotonic() + 180
+        while received_bytes <= size and time.monotonic() < deadline:
+            chunk = response.read(min(1024 * 1024, size - received_bytes + 1))
             if not chunk:
                 break
-            copied += len(chunk)
-            if copied <= size:
+            received_bytes += len(chunk)
+            if received_bytes <= size:
                 destination.write(chunk)
                 digest.update(chunk)
-        if copied != size or time.monotonic() >= deadline:
+        if received_bytes != size or time.monotonic() >= deadline:
             raise ValueError("artifact download exceeded its declared size or time limit")
         return digest.hexdigest()
     finally:
@@ -361,9 +361,60 @@ def packet() -> Path:
     return archive
 
 
+def main_compiler_producer(ctx: Context, key: str, history: str) -> tuple[dict, str] | None:
+    base = f"/repos/{ctx.repository}"
+    branch = _read(base).get("default_branch")
+    if branch not in ("main", "master"):
+        return None
+    local_workflow = subprocess.check_output(["git", "rev-parse", f"HEAD:{WORKFLOW}"], text=True).strip()
+    if not COMMIT.fullmatch(local_workflow):
+        return None
+    path = f"{base}/actions/workflows/ouro-pr.yml/runs?branch={branch}&event=push&status=success&per_page={MAX_RUN_LOOKUPS}"
+    for run in _read(path).get("workflow_runs", [])[:MAX_RUN_LOOKUPS]:
+        run_id = run.get("id")
+        commit = run.get("head_sha")
+        if (type(run_id) is not int or run_id < 1 or run_id == ctx.run_id
+                or not isinstance(commit, str) or not COMMIT.fullmatch(commit)
+                or any(run.get(field) != expected for field, expected in (
+                    ("event", "push"), ("status", "completed"), ("conclusion", "success"),
+                    ("head_branch", branch), ("run_attempt", 1)))
+                or run.get("path") not in (WORKFLOW, f"{WORKFLOW}@refs/heads/{branch}")
+                or not all(isinstance(repo, dict) and repo.get("id") == ctx.repository_id
+                           and repo.get("full_name") == ctx.repository
+                           for repo in (run.get("repository"), run.get("head_repository")))):
+            continue
+        workflow = _read(f"{base}/contents/{WORKFLOW}?ref={commit}")
+        if workflow.get("type") != "file" or workflow.get("sha") != local_workflow:
+            continue
+        digest = _seal(base, run_id, 1, (JOBS["Linux"],), f"Seal main compiler {key} {history} ")
+        if not digest:
+            continue
+        name = f"host-compiler-{run_id}-1"
+        artifacts = _read(f"{base}/actions/runs/{run_id}/artifacts?name={name}&per_page=10").get("artifacts", [])
+        matches = [row for row in artifacts if row.get("name") == name and row.get("expired") is False
+                   and all(row.get("workflow_run", {}).get(field) == expected for field, expected in (
+                       ("id", run_id), ("repository_id", ctx.repository_id), ("head_repository_id", ctx.repository_id),
+                       ("head_branch", branch), ("head_sha", commit)))]
+        if len(matches) == 1:
+            return matches[0], digest
+    return None
+
+
+def import_packet(archive: Path, digest: str) -> None:
+    env = os.environ.copy()
+    env.pop("GITHUB_ENV", None)
+    result = subprocess.run([sys.executable, "scripts/ci_gate.py", "--compiler-artifact", "import",
+                             "--artifact", str(archive), "--compiler-sha256", digest],
+                            env=env, stdout=sys.stderr, check=False)
+    if result.returncode:
+        receipt = Path(os.environ["GITHUB_WORKSPACE"]) / "_build/c/ouro1.bootstrap.json"
+        receipt.unlink(missing_ok=True)
+        raise ValueError("archive failed installed-compiler verification")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("lookup", "stage", "import"))
+    parser.add_argument("action", choices=("lookup", "stage", "import", "restore-main"))
     action = parser.parse_args(argv).action
     try:
         ctx = context()
@@ -381,6 +432,14 @@ def main(argv: list[str] | None = None) -> int:
                 generation, digest = producer
                 print(f"PR_CACHE: downloaded a verified archive from {generation}", file=sys.stderr)
                 print(f"generation={generation}\nsha256={digest}")
+            return 0
+        if action == "restore-main":
+            if platform == "Linux" and (producer := main_compiler_producer(ctx, key, history)):
+                artifact, digest = producer
+                archive = packet()
+                download_member(ctx.repository, artifact, "host-compiler.tar.gz", archive, digest)
+                import_packet(archive, digest)
+                print("verified=true")
             return 0
         digest = os.environ["PR_COMPILER_SHA256"]
         if not DIGEST.fullmatch(digest):
@@ -403,17 +462,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not archive.is_file():
             raise ValueError("compiler cache packet is missing")
-        env = os.environ.copy()
-        env.pop("GITHUB_ENV", None)
-        result = subprocess.run([sys.executable, "scripts/ci_gate.py", "--compiler-artifact", "import",
-                                 "--artifact", str(archive), "--compiler-sha256", digest],
-                                env=env, stdout=sys.stderr, check=False)
-        if result.returncode:
-            receipt = Path(os.environ["GITHUB_WORKSPACE"]) / "_build/c/ouro1.bootstrap.json"
-            receipt.unlink(missing_ok=True)
-            raise ValueError("archive failed installed-compiler verification")
+        import_packet(archive, digest)
         print("verified=true")
-    except (KeyError, ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, EOFError, RuntimeError, http.client.HTTPException,
+            subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"PR_COMPILER_CACHE: {error}", file=sys.stderr)
         if action == "stage":
             return 1

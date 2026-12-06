@@ -244,12 +244,12 @@ def install_step (stage : String) (use_sha : Bool) (registry : String) (acc : In
     | Nothing =>
         match! pkg_stage_dependency stage use_sha registry name range with
         | Left msg => failed msg
-        | Right found =>
-            let (MkPair p l) := found in
+        | Right dependency =>
+            let (MkPair manifest entry) := dependency in
             io_pure (Pair(Install, List (Pair String String)))
               (MkPair Install (List (Pair String String))
-                (install_add_locked acc l)
-                (append(Pair String String, rest, pkg_deps p)))
+                (install_add_locked acc entry)
+                (append(Pair String String, rest, pkg_deps manifest)))
         end
     end
     end;
@@ -262,13 +262,13 @@ def install_go : Nat -> String -> Bool -> String -> Install -> List (Pair String
     | Z =>
         io_pure Install
           (install_add_error acc "install: dependency fuel exhausted")
-    | S fuel2 =>
+    | S remaining_fuel =>
         match pending with
         | Nil => io_pure Install acc
         | Cons dep rest =>
-            do let! st := install_step stage use_sha registry acc dep rest;
-               let (MkPair acc2 pending2) := st in
-               install_go fuel2 stage use_sha registry acc2 pending2
+            do let! step := install_step stage use_sha registry acc dep rest;
+               let (MkPair next_install next_pending) := step in
+               install_go remaining_fuel stage use_sha registry next_install next_pending
         end
     end;
 
@@ -352,18 +352,18 @@ def install_with_format (use_sha : Bool) (p : Pkg) (expected : Maybe String) : I
     end;
 
 def install_run (a : Args) (p : Pkg) : IO Unit :=
-    let requested : Bool := args_flag a "sha256" in
+    let sha_requested : Bool := args_flag a "sha256" in
     match! read_opt pkg_lock_name with
     | Left error => pkg_fail error
     | Right found =>
         match found with
-        | Nothing => install_with_format requested p found
+        | Nothing => install_with_format sha_requested p found
         | Just text =>
             match lock_parse_versioned text with
             | Nothing => do eprintln (str_concat "install: invalid " pkg_lock_name); exit 1
-            | Just info =>
-                let (MkPair modern _) := info in
-                install_with_format (orb requested modern) p found
+            | Just lock =>
+                let (MkPair is_v2 _) := lock in
+                install_with_format (orb sha_requested is_v2) p found
             end
         end
     end;
@@ -494,12 +494,12 @@ def verify_run (require_sha : Bool) : IO Unit :=
             | Nothing =>
                 do eprintln (str_concat "verify: invalid " pkg_lock_name);
                    exit 1
-            | Just info =>
-                let (MkPair modern ls) := info in
-                if andb require_sha (notb modern) then
+            | Just lock =>
+                let (MkPair is_v2 entries) := lock in
+                if andb require_sha (notb is_v2) then
                   do eprintln "verify: expected Ouro.lock version 2"; exit 1
                 else
-                  do let! ok := io_fold Locked Bool verify_and_lock True ls;
+                  do let! ok := io_fold Locked Bool verify_and_lock True entries;
                      if ok then pkg_verify_finish text
                      else do eprintln "verify: failed"; exit 1
             end
@@ -553,11 +553,32 @@ def with_seal (run : SealDoc -> Pkg -> IO Unit) : IO Unit :=
         end
     end
 
+private def pkg_add_argument_error (a : Args) : Maybe String :=
+    match find String (fun (option : String) => notb (str_eq option "range"))
+        (map_keys String (args_opts a)) with
+    | Just option => Just String (str_concat "unknown option: --" option)
+    | Nothing =>
+        match args_flags a with
+        | Cons flag _ => Just String (str_concat "unsupported flag: " flag)
+        | Nil =>
+            match drop String 2 (args_positional a) with
+            | Cons argument _ => Just String (str_concat "unexpected argument: " argument)
+            | Nil => Nothing String
+            end
+        end
+    end;
+
 def dispatch (a : Args) : IO Unit :=
     match pkg_cmd_of (args_cmd a) with
     | PkgInit => init_run a
     | PkgVerify => pkg_readable (verify_run (args_flag a "sha256"))
-    | PkgAdd => with_seal (add_run a)
+    | PkgAdd =>
+        match pkg_add_argument_error a with
+        | Nothing => with_seal (add_run a)
+        | Just error =>
+            do eprintln (str_concat "add: " error);
+               exit 2
+        end
     | PkgRemove => with_seal (remove_run a)
     | PkgInstall => pkg_readable (with_manifest (install_run a))
     | PkgLock => pkg_readable (with_manifest (install_run a))
