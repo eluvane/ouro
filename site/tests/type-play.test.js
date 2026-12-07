@@ -250,6 +250,18 @@ test('a drop beside the tail still joins the tail', () => {
   drag(stolen.element, tail.x - r.x - 8, tail.y + 64 - r.y - 16);
   assert.equal(snake.detached.has(stolen), false);
   assert.equal(snake.chain.at(-1), stolen);
+  assert.equal(stolen.distance - tail.distance, (tail.width + stolen.width) / 2 + 8);
+});
+
+test('the chain leaves an eight-pixel gap between full-size letters along the path', () => {
+  start_snake();
+  const { chain } = play.snake;
+  for (let i = 1; i < chain.length; i++) {
+    const before = chain[i - 1], after = chain[i];
+    const rightEdge = before.distance + before.element.getBoundingClientRect().width / 2;
+    const leftEdge = after.distance - after.element.getBoundingClientRect().width / 2;
+    assert.equal(leftEdge - rightEdge, 8);
+  }
 });
 
 test('hidden documents pause motion, and component disposal cancels frames and input listeners', () => {

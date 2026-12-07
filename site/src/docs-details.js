@@ -26,7 +26,7 @@ class DocumentationDetails {
   setup_code_copy() {
     this.$.find('.docs-code').each((_, pre_element) => {
       const pre = $(pre_element);
-      if (pre.parent().hasClass('docs-example')) {
+      if (pre.parent().hasClass('docs-code__panel')) {
         return;
       }
       const code = pre_element.querySelector('code');
@@ -35,19 +35,18 @@ class DocumentationDetails {
       }
       const language = pre_element.dataset.language || 'ouro';
       highlight_code(code, language);
-      pre.wrap('<div class="docs-example"></div>');
-      const toolbar = $('<div class="docs-code__toolbar" data-search-ignore></div>');
+      pre.wrap('<figure class="docs-example"><div class="docs-code__panel"></div></figure>');
       let label = 'example.ouro';
       if (language === 'terminal') {
         label = 'terminal';
       }
-      $('<span class="docs-code__label"></span>').text(label).appendTo(toolbar);
+      const caption = $('<figcaption class="docs-code__label" data-search-ignore></figcaption>').text(label);
+      pre.parent().after(caption);
       const copy_btn = $(
         '<button type="button" class="docs-code__copy" aria-label="Copy code" title="Copy code">' +
         '<span class="site-icon site-icon--copy" aria-hidden="true"></span></button>',
       );
-      toolbar.append(copy_btn);
-      pre.before(toolbar);
+      pre.after(copy_btn);
     });
 
     this.$.on('click.code_copy', '.docs-code__copy', async (event) => {
@@ -64,13 +63,14 @@ class DocumentationDetails {
         if (this.is_stopped) {
           return;
         }
-        clicked_btn.addClass('is-copied').attr('aria-label', 'Code copied');
+        clicked_btn.attr({ 'aria-label': 'Code copied', title: 'Code copied' });
         this.copy_timers.set(event.currentTarget, globalThis.setTimeout(
           () => this.reset_copy_button(clicked_btn), COPY_RESET_DELAY_MS,
         ));
       } catch {
         if (!this.is_stopped) {
-          clicked_btn.addClass('is-error').attr('aria-label', 'Copy failed. Retry copying code');
+          const message = 'Copy failed. Retry copying code';
+          clicked_btn.attr({ 'aria-label': message, title: message });
         }
       } finally {
         clicked_btn.removeAttr('aria-busy');
@@ -81,7 +81,7 @@ class DocumentationDetails {
   reset_copy_button(button) {
     globalThis.clearTimeout(this.copy_timers.get(button[0]));
     this.copy_timers.delete(button[0]);
-    button.removeClass('is-copied is-error').attr('aria-label', 'Copy code');
+    button.attr({ 'aria-label': 'Copy code', title: 'Copy code' });
   }
 
   setup_heading_links() {
@@ -111,11 +111,11 @@ class DocumentationDetails {
       try {
         await copy_text(event.currentTarget.href);
         if (!this.is_stopped) {
-          link.removeClass('is-error').attr('title', 'Copy section link');
+          link.attr('title', 'Copy section link');
         }
       } catch {
         if (!this.is_stopped) {
-          link.addClass('is-error').attr('title', 'Copy failed. Copy the URL from your address bar.');
+          link.attr('title', 'Copy failed. Copy the URL from your address bar.');
         }
       }
     });
