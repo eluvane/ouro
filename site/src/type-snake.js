@@ -6,7 +6,6 @@ const GATHER_SECONDS = 0.9;
 const MAX_FRAME_SECONDS = 0.05;
 const MILLISECONDS_PER_SECOND = 1000;
 const HALF = 0.5;
-const GLYPH_SCALE = 0.75;
 const LETTER_GAP = 8;
 const EDGE_GAP = 24;
 const EASE_POWER = 3;
@@ -70,7 +69,7 @@ class TypeSnake {
       const x = rect.left + rect.width * HALF - area.left;
       const y = rect.top + rect.height * HALF - area.top;
       if (index > 0) {
-        distance += (previous_width + rect.width) * HALF * GLYPH_SCALE + LETTER_GAP;
+        distance += (previous_width + rect.width) * HALF + LETTER_GAP;
       }
       previous_width = rect.width;
       element.style.setProperty('--snake-index', String(index));
@@ -154,7 +153,7 @@ class TypeSnake {
     }
     let nearest = {
       index: this.chain.length,
-      distance: tail.distance + (tail.width + item.width) * HALF * GLYPH_SCALE + LETTER_GAP,
+      distance: tail.distance + (tail.width + item.width) * HALF + LETTER_GAP,
       separation: Math.hypot(item.x - tail.x, item.y - tail.y),
     };
     for (let index = 1; index < this.chain.length; index += 1) {
@@ -193,7 +192,7 @@ class TypeSnake {
       let previous = null;
       for (const item of this.chain) {
         if (previous) {
-          target_distance += (previous.width + item.width) * HALF * GLYPH_SCALE + LETTER_GAP;
+          target_distance += (previous.width + item.width) * HALF + LETTER_GAP;
         }
         const adjustment = (target_distance - item.distance) * (1 - Math.exp(-SPACING_RATE * delta_seconds));
         // Use at most half the head's travel budget to open a gap.

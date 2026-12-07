@@ -584,6 +584,9 @@ minimum is 3072 MiB. Child processes keep their existing limits.
 `Paths` writes `_build/ci/plan.json` and uploads it as
 `ci-plan-<run-id>-<attempt>`. The plan identifies the tested commit, selected
 jobs, gates and compiler fixtures, and records the reasons for omitted work.
+When the wildcard download returns a single loose `ci-summary.json`, Kernel
+uses its job and attempt to request the artifact by name from the same run.
+Only the named download enters report verification. A missing artifact fails the job.
 For each scoped check, its job's `planned_commands` entry contains the exact
 argument list. For `lint-changed-fast` this includes every selected production file.
 Fast groups run the CI routing self-test and selected host checks independently

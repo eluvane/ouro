@@ -201,6 +201,42 @@ test('body, muted text, selected links and search highlights retain readable con
   assert.ok(contrast('accent-text', 'accent-wash') >= 4.5);
 });
 
+test('sections, navigation and code panels use spacing and surfaces for separation', () => {
+  const surfaces = new Set([
+    '.site-header', '.docs-header', '.docs-sidebar', '.docs-sidebar__header',
+    '.docs-section', '.docs-code__panel',
+  ]);
+  for (const file of ['styles.css', 'docs-layout.css', 'docs-content.css', 'docs-code.css']) {
+    for (const [, selectors, body] of source(file).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (selectors.split(',').some(selector => surfaces.has(selector.trim()))) {
+        assert.doesNotMatch(body, /\bborder(?:-top|-bottom|-left|-right)?:/, selectors.trim());
+      }
+    }
+  }
+  assert.ok(luminance(colors.field) > luminance(colors.bg));
+});
+
+test('icon controls change color on press without motion', () => {
+  for (const [file, selector] of [
+    ['styles.css', '.github-link'],
+    ['docs-content.css', '.heading-anchor'],
+    ['docs-code.css', '.docs-code__copy'],
+    ['docs-layout.css', '.navigation-toggle'],
+    ['docs-layout.css', '.search-toggle'],
+  ]) {
+    const rules = [...source(file).matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, selectors]) => selectors.includes(selector));
+    assert.ok(rules.some(([, selectors, body]) =>
+      selectors.includes(`${selector}:active`) && body.includes('color: var(--accent-wash)')));
+    for (const [, selectors, body] of rules) {
+      assert.doesNotMatch(body, /\b(?:transition|animation|transform)\s*:/, selectors.trim());
+      if (/:hover|:focus|\.is-copied|\.is-error/.test(selectors)) {
+        assert.doesNotMatch(body, /\b(?:color|background)\s*:/, selectors.trim());
+      }
+    }
+  }
+});
+
 test('styles preserve viewport sizing, reduced motion and focus rules', () => {
   const styles = source('styles.css');
   assert.match(styles, /--viewport-height: 100vh;/);
@@ -208,11 +244,14 @@ test('styles preserve viewport sizing, reduced motion and focus rules', () => {
   assert.equal((styles.match(/min-height: var\(--viewport-height\);/g) || []).length, 2);
   assert.match(styles, /min-height: calc\(var\(--viewport-height\) - var\(--chrome-height\)\);/);
   assert.doesNotMatch(styles, /overflow-x: hidden/);
-  assert.match(styles, /scrollbar-gutter: stable/);
+  assert.match(styles, /\* \{\s+scrollbar-width: none;/);
+  assert.match(styles, /::-webkit-scrollbar \{\s+display: none;/);
+  assert.doesNotMatch(source('docs-layout.css'), /scrollbar-width: thin/);
   assert.match(styles, /animation: none !important/);
   assert.doesNotMatch(source('docs-layout.css'), /width: 300%|--focus-x|--duration-wave/);
   assert.match(source('docs-layout.css'), /\.docs-header__search:focus-within::before \{\s+opacity: 1;/);
   assert.match(source('docs-layout.css'), /\.docs-header__search input:focus-visible \{\s+outline: none;/);
   assert.match(source('type-play.css'), /\.type-letter:focus:not\(:focus-visible\)/);
   assert.match(source('docs-mobile.css'), /--hash-size: 44px/);
+  assert.match(source('docs-mobile.css'), /@media \(max-width: 768px\), \(pointer: coarse\) \{\s+\.heading-anchor \{\s+font: inherit;\s+grid-template-rows: 1lh;/);
 });

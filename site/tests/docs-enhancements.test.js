@@ -51,6 +51,27 @@ test('terminal flags are highlighted as options rather than Ouro comments', () =
   assert.equal(code.querySelector('.syntax-string').textContent, "'add four two'");
 });
 
+test('filename and terminal captions follow their own code panels', async () => {
+  globalThis.window = dom.window;
+  try {
+    const { default: $ } = await import('jquery/dist/jquery.slim.js');
+    const { DocumentationDetails } = await import('../src/docs-details.js');
+    document.body.innerHTML = '<pre class="docs-code"><code>def id</code></pre>' +
+      '<pre class="docs-code" data-language="terminal"><code>sh scripts/ouro1.sh</code></pre>';
+    const details = new DocumentationDetails($(document.body));
+    const captions = [...document.querySelectorAll('figure > figcaption:last-child')];
+    assert.deepEqual(captions.map(caption => caption.textContent), ['example.ouro', 'terminal']);
+    for (const caption of captions) {
+      const panel = caption.previousElementSibling;
+      assert.ok(panel.querySelector('pre > code'));
+      assert.ok(panel.querySelector('button[aria-label="Copy code"]'));
+    }
+    details.stop();
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test('search spans syntax tokens and inline markup, then restores the original source', () => {
   const section = document.createElement('section');
   section.innerHTML = '<h2>Example<a data-search-ignore>#</a></h2><p>A <code>Nat</code> value.</p><pre><code>def n : Nat := 2;</code></pre>';

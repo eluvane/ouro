@@ -78,6 +78,53 @@ class HostedResultTests(unittest.TestCase):
         directory.mkdir(exist_ok=True)
         (directory / "ci-summary.json").write_text(json.dumps(report), encoding="utf-8")
 
+    def test_single_download_only_supplies_a_name_for_a_second_download(self):
+        loose = self.directory / "ci-summary.json"
+        loose.write_text(json.dumps(self.report), encoding="utf-8")
+        artifact = f"ci-result-1-{self.group}"
+        self.assertEqual(ci_results.single_download_name(self.directory), artifact)
+        with self.assertRaisesRegex(ValueError, "invalid result artifact directory"):
+            self.verify()
+        loose.unlink()
+        with self.assertRaisesRegex(ValueError, "gate report artifacts: missing"):
+            self.verify()
+        self.record(self.report)
+        self.assertEqual(ci_results.single_download_name(self.directory), "")
+        self.verify(attempt=2)
+        self.record(dict(self.report, job_id="other"))
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_single_download_rejects_mixed_layouts_and_invalid_names(self):
+        loose = self.directory / "ci-summary.json"
+        for report in (dict(self.report, job_id="../other"), dict(self.report, job_id="bad\nname"),
+                       dict(self.report, build_identity={"run_attempt": "1/2"})):
+            loose.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ci_results.single_download_name(self.directory)
+        loose.write_text(json.dumps(self.report), encoding="utf-8")
+        self.record(self.report)
+        with self.assertRaisesRegex(ValueError, "single loose"):
+            ci_results.single_download_name(self.directory)
+
+    def test_kernel_downloads_single_report_by_name_from_its_own_run(self):
+        job = ci_gate.workflow_job((ci_gate.ROOT / ".github/workflows/ouro-pr.yml").read_text(encoding="utf-8"),
+                                   "native-kernel-regressions")
+        identify = ci_gate.workflow_step(job, "Identify a single downloaded gate result")
+        download = ci_gate.workflow_step(job, "Download single gate result by artifact name")
+        wildcard = ci_gate.workflow_step(job, "Download gate results")
+        self.assertEqual(ci_gate.workflow_field(identify, "id", 8), "single-result")
+        self.assertIn("single-download-name --reports _build/ci/results", ci_gate.workflow_field(identify, "run", 8))
+        name = "${{ steps.single-result.outputs.artifact }}"
+        self.assertEqual(ci_gate.workflow_field(download, "uses", 8), ci_gate.workflow_field(wildcard, "uses", 8))
+        self.assertEqual(ci_gate.workflow_field(download, "name", 10), name)
+        self.assertEqual(ci_gate.workflow_field(download, "path", 10), "_build/ci/results/" + name)
+        for key in ("run-id", "repository", "github-token"):
+            self.assertFalse(ci_gate.workflow_field(download, key, 10))
+        self.assertLess(job.index(wildcard), job.index(identify))
+        self.assertLess(job.index(identify), job.index(download))
+        self.assertLess(job.index(download), job.index(ci_gate.workflow_step(job, "Require every selected validation job")))
+
     def verify(self, *, plan=None, needs=None, attempt=1, digest=None):
         ci_results.verify_plan(self.plan if plan is None else plan, self.needs if needs is None else needs,
                                self.directory, tested_sha=self.sha, digest=self.digest if digest is None else digest,
