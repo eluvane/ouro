@@ -349,6 +349,22 @@ def check_report(report: dict, job_id: str, selected: dict, *, tested_sha: str, 
         raise ValueError(f"{job_id}: compiler fixture order differs from the plan")
 
 
+def single_download_name(directory: Path) -> str:
+    report = directory / "ci-summary.json"
+    if directory.is_symlink() or report.is_symlink():
+        raise ValueError(f"{directory}: unexpected result symlink")
+    if not report.exists():
+        return ""
+    if not report.is_file() or list(directory.iterdir()) != [report]:
+        raise ValueError(f"{directory}: expected a single loose ci-summary.json")
+    data = read_result(report)
+    job = data["job_id"]
+    if not isinstance(job, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", job):
+        raise ValueError(f"{report}: invalid artifact job ID")
+    attempt = positive_id(data["build_identity"]["run_attempt"])
+    return f"ci-result-{attempt}-{job}"
+
+
 def result_files(directory: Path, expected: set[str], run_attempt: str | int, *,
                  prefix: str = "ci-result") -> dict[str, tuple[int, Path]]:
     latest = {}
@@ -581,14 +597,20 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("verify",))
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--reports", type=Path, required=True)
-    parser.add_argument("--digest", required=True)
-    parser.add_argument("--tested-sha", required=True)
-    parser.add_argument("--needs-env", required=True)
+    actions = parser.add_subparsers(dest="action", required=True)
+    single = actions.add_parser("single-download-name")
+    single.add_argument("--reports", type=Path, required=True)
+    verify = actions.add_parser("verify")
+    verify.add_argument("--plan", type=Path, required=True)
+    verify.add_argument("--reports", type=Path, required=True)
+    verify.add_argument("--digest", required=True)
+    verify.add_argument("--tested-sha", required=True)
+    verify.add_argument("--needs-env", required=True)
     args = parser.parse_args(argv)
     try:
+        if args.action == "single-download-name":
+            print(single_download_name(args.reports))
+            return 0
         needs = json_object(os.environ[args.needs_env])
         paths = needs.get("paths")
         paths_result = paths.get("result") if isinstance(paths, dict) else None
