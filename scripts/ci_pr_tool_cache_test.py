@@ -131,7 +131,7 @@ class PullRequestToolCacheTests(unittest.TestCase):
                     self.assertEqual(cache.restore(family, self.key), ("10-1", "8" * 64))
                     if family in suites:
                         group, lanes = suites[family]
-                        job = tuple(workflow_field(workflow_job(workflow, lane), "name", 4).replace("${{ matrix.group }}", group)
+                        job = tuple(f"{workflow_field(workflow_job(workflow, lane), 'name', 4)} ({group})"
                                     for lane in lanes)
                         artifact = ""
                     else:
