@@ -65,7 +65,7 @@ The sample suite compares registered examples with their committed
 `.golden` output where present. Find the command in the
 [CI validation matrix](ci.md#validation-matrix).
 
-See [OuroSmith](ouro_smith.md) for generated properties and
+See [Anvil](ouro_smith.md) for generated properties and
 [documentation and repository checks](ci.md#documentation-and-repository-checks)
 for API documentation validation.
 

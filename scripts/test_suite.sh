@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Compatibility launcher; ouro-test owns user and compiler suite assertions.
 set -eu
-# Hosted law drivers need the same stack reserve as OuroSmith. The build
+# Hosted law drivers need the same stack reserve as Anvil. The build
 # subprocess's stack setting does not propagate back to this suite runner.
 if ! ulimit -s 131072 2>/dev/null; then
 	echo "TEST_SUITE: stack limit unchanged" >&2
@@ -252,5 +252,5 @@ if [ "$SUITE_MODE" = compiler-checking ]; then
 	fi
 	run_suite "$SUITE" --native-suite=compiler-checking "--out=$OUT" "$@"
 fi
-FIXTURES=$("$PYTHON" scripts/ouro_smith.py prepare --group test --out "$OUT/inputs" --stable)
+FIXTURES=$("$PYTHON" scripts/anvil.py prepare --group test --out "$OUT/inputs" --stable)
 run_suite "$SUITE" --native-suite=test "--out=$OUT" "--fixtures=$FIXTURES" "$@"

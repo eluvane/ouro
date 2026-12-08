@@ -124,7 +124,7 @@ def smith_surface_cases(gates: Iterable[str]) -> dict[str, list[str]]:
     selected = set(gates).intersection(("ouro-smith", "ouro-smith-nightly"))
     if not selected:
         return {}
-    from ouro_smith import PROFILES
+    from anvil import PROFILES
     from ourosmith.surface.inventory import seed_case_ids
 
     cases = {}

@@ -39,10 +39,10 @@ The semantic contracts now execute as typed Ouro fixtures: scope and reference
 errors, declaration ordering and duplicates, explicit assumptions, universes,
 inductives and positivity, case metadata and motives, structural recursion,
 substitution, conversion, string normalization, and resource outcomes.
-The retained laws, compiler property suites, and OuroSmith Core laws cover
+The retained laws, compiler property suites, and Anvil Core laws cover
 these cases.
 [Retained laws](../tests/compiler_retained_tests.ouro) ·
-[OuroSmith](ouro_smith.md)
+[Anvil](ouro_smith.md)
 
 The historical JSON decoder and private OCaml facade, memo, and replay APIs
 are retired. Compiler inputs have their own shape, type, and failure checks.

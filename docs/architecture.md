@@ -590,7 +590,7 @@ control plane covers their required contracts.
 
 Handwritten behavioral fixtures live in `tests/`. Analyzer and manifest fixture
 directories retain their input boundaries. `quality/` owns rule registries,
-baselines, and generated-test contracts. OuroSmith's Core generators and laws
+baselines, and generated-test contracts. Anvil's Core generators and laws
 are Ouro programs; its Python harness supplies process supervision,
 source-bound receipts, and independent surface/runtime expectations. C runtime
 selftests remain beside the runtime they exercise.

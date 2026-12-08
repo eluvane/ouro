@@ -185,7 +185,7 @@ def _run_limited(
             options["start_new_session"] = True
         # Windows venv redirectors own a kill-on-close job themselves. The
         # trusted stdlib-only launcher must not acquire that extra lifetime;
-        # OuroSmith's job owns the command and all of its descendants.
+        # Anvil's job owns the command and all of its descendants.
         interpreter = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
         shared_args = ["--shared-job", shared_job] if shared_job is not None else []
         startup = ["-I", "-B", "-S"] if job_affinity else []

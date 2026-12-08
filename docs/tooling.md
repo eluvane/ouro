@@ -648,7 +648,7 @@ staging, replacement, recovery, and refusal conditions.
 
 Review proposals remain visible without changing source. Unknown rules,
 conflicting edits, cycles, and reopened formatting fail. The
-[Clippy boundary](clippy_grade_firewall.md#fix-publication-and-convergence)
+[Shed boundary](clippy_grade_firewall.md#fix-publication-and-convergence)
 records remaining convergence limits.
 
 ## Analyzer and linter
@@ -674,7 +674,7 @@ scope limits.
 and style checks use per-file processes. The semantic worker handles batches
 in bounded sessions. Directory discovery has no file-size cutoff, and a
 failed child process or memory exhaustion fails the command.
-[Semantic session lifetime](clippy_grade_firewall.md#session-lifetime-boundary)
+[Shed session lifetime](clippy_grade_firewall.md#session-lifetime-boundary)
 
 An explicit `--family` selection in the hosted launcher prepares only the
 workers that the selected families need. Semantic lint also prepares its
@@ -748,7 +748,7 @@ Repository-owned check batches use the same native tool in strict manifest
 mode, for example:
 
 ```sh
-python3 scripts/ouro_smith.py manifest --prefix=IMP.,ERGO.,REC. \
+python3 scripts/anvil.py manifest --prefix=IMP.,ERGO.,REC. \
   --out=_build/surface_suite --label=SURFACE_SUITE
 ```
 
@@ -760,7 +760,7 @@ hosted-override refusal and full runner execution probes; that standalone row
 does not establish them.
 For an explicit manifest, `--root` defaults to its containing directory.
 The native formatter, fixer, documentation, lint, and test selftests receive
-generated inputs from [OuroSmith](ouro_smith.md); the suite wrappers prepare
+generated inputs from [Anvil](ouro_smith.md); the suite wrappers prepare
 those inputs before invoking the native assertions.
 
 ## Documentation generator
@@ -894,7 +894,7 @@ capabilities are described [above](#language-server).
 ## Building standalone tools
 
 [Build and bootstrap](build.md#entry-points) owns tool emission and host
-requirements. [OuroSmith](ouro_smith.md) owns generated tool properties and
+requirements. [Anvil](ouro_smith.md) owns generated tool properties and
 replay commands.
 
 ## Text-file statistics

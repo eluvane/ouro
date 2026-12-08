@@ -56,7 +56,7 @@ ordinary tree.
 `compile_checked_units_with_source_origins` also records token boundaries.
 Its occurrence capture uses a checked map to project ranges onto the original
 source when an original envelope is available. A consumer with offsets into
-preprocessed text alone must use that text. Clippy reports a proof range
+preprocessed text alone must use that text. Shed reports a proof range
 only when its lexed text matches the original.
 Alias qualification keeps the same source byte length when replacing `.` with
 the internal marker, and masked `as` / `open` syntax keeps line endings. This

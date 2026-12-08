@@ -219,10 +219,10 @@ rules do not infer a declaration-order mapping for named calls. This `io_bind`
 case is an analyzer AST boundary: the current compiler rejects named calls to
 its dependent parameter domains, so it is not an accepted source example.
 
-## Themes shared with Clippy
+## Themes shared with Shed
 
 `OURO-SIMP003`, `OURO-PERF004`, `OURO-ERR002`, `OURO-ERR003`, `OURO-DUP001`,
-and `OURO-DUP002` stay in this analyzer. The matching Clippy proofs
+and `OURO-DUP002` stay in this analyzer. The matching Shed proofs
 (`OURO-CLIPPY-REDUNDANT-004`, `OURO-CLIPPY-PERF-001`, `OURO-CLIPPY-ERROR-003`,
 `OURO-CLIPPY-CHECKED-006`, `OURO-CLIPPY-MAINT-007`) require registered
 contracts, closed enums, or token identity, and they leave the syntactic
@@ -233,7 +233,7 @@ See [Quality](../../docs/quality.md).
 
 `scripts/redundant_work_audit.py` inventories source and coordinates existing
 analyzer owners: the Python structural pass, GCC frontend diagnostics from the
-C suite, and current prebuilt Ouro drive/Clippy binaries. It does not build
+C suite, and current prebuilt Ouro drive and Shed binaries. It does not build
 tools, install dependencies, contact the network, or replace compiler acceptance
 and strict quality gates. Run from the repository root with Python 3.10 or newer:
 
@@ -255,7 +255,7 @@ imported callee, the rule requires a use of the same call as a `match` subject o
 condition in the definition. The rule skips explicitly ascribed calls,
 `if let` arms, and `??` fallbacks. Deferred bodies have separate evaluation paths. Local
 opens, `?` tokens, and explicit effects limit coverage. Verify inferred
-arguments, purity and cost before reusing the result. Clippy also reports matching `take`
+arguments, purity and cost before reusing the result. Shed also reports matching `take`
 and `drop` prefixes as `OURO-CLIPPY-PERF-024`.
 The default is `--report-only`, which leaves source unchanged. `--fix-safe`
 requires Linux ownership/xattr/ACL support and applies only the literal-list
@@ -275,14 +275,14 @@ python3 scripts/redundant_work_audit.py --report-only --scope scripts --scope ru
 
 | Source | Existing owner | Limits |
 | --- | --- | --- |
-| Ouro | `OURO-PERF001`–`007` and Clippy `PERF`/`REDUNDANT` diagnostics. | Requires current native receipts. Drive retains its 40960-byte input bound. Imported witnesses support manual review. |
+| Ouro | `OURO-PERF001`–`007` and Shed `PERF`/`REDUNDANT` diagnostics. | Requires current native receipts. Drive retains its 40960-byte input bound. Imported witnesses support manual review. |
 | Python | `structural_quality_python_work.py`, exported through `structural_quality.py` and reused in the existing structural pass. | Intraprocedural AST evidence. Annotations and stable-looking names do not prove exact types, purity, or alias safety. |
 | C and headers | `c_static_analysis_suite.analyze_redundant_work`, using GCC JSON and existing per-source flags. | Host configuration only; no Clang AST or general alias/allocation analysis. Implementation headers can require an including translation unit. |
 | Shell, JavaScript, TypeScript, OCaml | Available local shell, Node, TypeScript, or OCaml parser. | Syntax coverage only, without redundant-work detection. JavaScript uses `node --jitless --check` without executing source. Missing parsers are recorded. |
 
 The Ouro adapter verifies the build owner's complete current source closure,
 ordered `.sources`, source/binary hashes, build key, platform and environment.
-Clippy also requires its structural companion. This binds findings to an
+Shed also requires its structural companion. This binds findings to an
 artifact; it does not rerun compiler acceptance or attest the producer executable.
 Missing, stale or changed receipts make coverage incomplete. Default tool
 locations follow `OURO_C_BUILD_DIR`, `_build/c`, `_build/native` and
@@ -341,7 +341,7 @@ options are `--timeout-seconds`, `--budget-seconds`, `--memory-mib`,
 `--max-evidence-bytes`. Larger native workloads can require an explicit higher
 memory cap. Receipt verification has separate bounded input/time limits.
 POSIX uses address-space/CPU/file-size limits and process-group cleanup;
-Windows reuses the existing OuroSmith Job Object for memory and descendant
+Windows reuses the existing Anvil Job Object for memory and descendant
 lifetime. Captured output is bounded on both platforms. Linux tests do not
 establish native Windows execution.
 

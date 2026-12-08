@@ -33,7 +33,7 @@ def windows_reserved_name(name: str) -> bool:
 
 
 def configure_native_stack() -> None:
-    """Match OuroSmith's native stack reserve without raising the hard cap.
+    """Match Anvil's native stack reserve without raising the hard cap.
 
     Homebrew and framework CPython on macOS pin the main-thread stack, so
     ``setrlimit(RLIMIT_STACK)`` raises even for the current values. Keep the

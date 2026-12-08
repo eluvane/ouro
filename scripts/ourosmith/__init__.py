@@ -1,6 +1,6 @@
-"""OuroSmith: generative, oracle-checked testing for the Ouro toolchain.
+"""Anvil: generative, oracle-checked testing for the Ouro toolchain.
 
-The package is driven by ``scripts/ouro_smith.py``.  Every module is
+The package is driven by ``scripts/anvil.py``.  Every module is
 deterministic given a seed; bulk output goes under ``_build/smith`` and the
 compact persistent corpus lives under ``quality/smith/``.
 """
@@ -37,11 +37,11 @@ def generator_hash() -> str:
     from frontend_regen import iter_unit_closures
 
     digest = hashlib.sha256()
-    sources = [*PACKAGE_DIR.rglob("*.py"), ROOT / "scripts/ouro_smith.py", ROOT / "quality/smith/seeds.json"]
+    sources = [*PACKAGE_DIR.rglob("*.py"), ROOT / "scripts/anvil.py", ROOT / "quality/smith/seeds.json"]
     entries = "tests/compiler_smith_runner.ouro", "tests/compiler_retained_tests.ouro"
     for entry, units in iter_unit_closures(entries):
         if not units or units[-1] != entry:
-            raise ValueError("native Smith generator source collection is incomplete")
+            raise ValueError("native Anvil generator source collection is incomplete")
         sources.extend(ROOT / name for name in units)
     for path in sorted(set(sources)):
         digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))

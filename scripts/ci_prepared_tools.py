@@ -135,7 +135,7 @@ def smith_fingerprints(verified: Path, origin: dict, attempt: int, evidence: dic
         members[name] = {"build_key": receipt["key"], "binary_sha256": receipt["binary_sha256"]}
     for tool, row in evidence["tools"].items():
         if members["ouro-" + tool] != {"build_key": row["build_key"], "binary_sha256": row["sha256"]}:
-            raise ValueError("published Smith tool changed after the native build: " + tool)
+            raise ValueError("published Anvil tool changed after the native build: " + tool)
     workflow, compiler = origin["workflow"], origin["compiler"]
     pull = re.fullmatch(r"refs/pull/([1-9][0-9]*)/(?:head|merge)", os.environ.get("GITHUB_REF", ""))
     return {"kind": SMITH_FINGERPRINTS, "repository_id": workflow["GITHUB_REPOSITORY_ID"],
@@ -149,23 +149,23 @@ def read_smith_fingerprints(path: Path, members: set[str]) -> dict:
     try:
         record = json_object(path.read_text(encoding="utf-8"))
         if record.get("kind") != SMITH_FINGERPRINTS or not re.fullmatch("[0-9a-f]{40}", record["tested_sha"]):
-            raise ValueError("invalid Smith fingerprint kind or tested SHA")
+            raise ValueError("invalid Anvil fingerprint kind or tested SHA")
         for key in ("repository_id", "run_id", "attempt"):
             positive_id(record[key])
         if record.get("pull_request") is not None:
             positive_id(record["pull_request"])
         rows = record["members"]
         if not isinstance(rows, dict) or rows.keys() - members:
-            raise ValueError("unknown Smith fingerprint members")
+            raise ValueError("unknown Anvil fingerprint members")
         for name, row in rows.items():
             if not isinstance(row, dict) or row.keys() - {"build_key", "binary_sha256"}:
-                raise ValueError("invalid Smith fingerprint member: " + name)
+                raise ValueError("invalid Anvil fingerprint member: " + name)
             for value in row.values():
                 if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
-                    raise ValueError("invalid Smith fingerprint digest: " + name)
+                    raise ValueError("invalid Anvil fingerprint digest: " + name)
         for key in SMITH_PRODUCER_HASHES:
             if key in record and not re.fullmatch("[0-9a-f]{64}", record[key]):
-                raise ValueError("invalid Smith producer fingerprint: " + key)
+                raise ValueError("invalid Anvil producer fingerprint: " + key)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
     return record
@@ -176,9 +176,9 @@ def compare_smith_fingerprints(baseline: Path, current: Path) -> dict:
     members = {member for names in groups.values() for member in names}
     left, right = (read_smith_fingerprints(path, members) for path in (baseline, current))
     if positive_id(left["repository_id"]) != positive_id(right["repository_id"]):
-        raise ValueError("Smith fingerprints must come from the same repository")
+        raise ValueError("Anvil fingerprints must come from the same repository")
     if positive_id(left["run_id"]) == positive_id(right["run_id"]):
-        raise ValueError("Smith fingerprints must come from distinct runs (attempts share a run ID)")
+        raise ValueError("Anvil fingerprints must come from distinct runs (attempts share a run ID)")
 
     def relation(first, second) -> str:
         if first is None or second is None:
@@ -414,7 +414,7 @@ def consume_smith(compiler: Path, digest: str) -> tuple[dict[str, Path], dict]:
     workflow, attempt = workflow_origin()
     installed, identity = compiler_origin()
     if sha256_file(compiler) != identity["binary_sha256"]:
-        raise ValueError("Smith compiler differs from the prepared tool producer")
+        raise ValueError("Anvil compiler differs from the prepared tool producer")
     packet = build_path(Path("_build/ci/prepared/smith.zip"))
     origin = {"workflow": workflow, "compiler": identity, "family": "smith"}
     with tempfile.TemporaryDirectory(dir=packet.parent) as temporary:
@@ -423,7 +423,7 @@ def consume_smith(compiler: Path, digest: str) -> tuple[dict[str, Path], dict]:
         try:
             files, _ = read_packet(packet, digest, stage, origin, attempt, installed, parse_bytes=cached_import_parser())
         except (zipfile.BadZipFile, EOFError) as exc:
-            raise ValueError(f"{packet}: invalid prepared Smith archive") from exc
+            raise ValueError(f"{packet}: invalid prepared Anvil archive") from exc
         for name, executable in files.items():
             (stage / name).chmod(0o555 if executable else 0o444)
         directory = build_path(packet.parent / digest)
@@ -434,7 +434,7 @@ def consume_smith(compiler: Path, digest: str) -> tuple[dict[str, Path], dict]:
                 raise
             if ({member.name for member in directory.iterdir()} != files.keys()
                     or any(sha256_file(build_path(directory / name)) != sha256_file(stage / name) for name in files)):
-                raise ValueError("installed Smith tools differ from the verified archive") from None
+                raise ValueError("installed Anvil tools differ from the verified archive") from None
     tools = {"ouro1": compiler, **{"ouro-" + tool: binary("ouro-" + tool, directory=directory) for tool in TOOLS}}
     return tools, toolchain_evidence(compiler, tools)
 
@@ -529,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     export = commands.add_parser("export")
     consume = commands.add_parser("import")
-    compare = commands.add_parser("compare-smith", help="compare Smith tool fingerprints from two CI runs")
+    compare = commands.add_parser("compare-smith", help="compare Anvil tool fingerprints from two CI runs")
     compare.add_argument("baseline", type=Path)
     compare.add_argument("current", type=Path)
     for sub in (export, consume):

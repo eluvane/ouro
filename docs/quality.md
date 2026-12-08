@@ -16,7 +16,7 @@ python3 scripts/strict_quality_firewall.py --profile release
 
 See the [analyzer and lint command reference](tooling.md#analyzer-and-linter),
 [analyzer family inventory](../tools/analyze/README.md), and
-[semantic rule evidence](clippy_grade_firewall.md). Use the
+[Shed semantic rule evidence](clippy_grade_firewall.md). Use the
 [CI validation matrix](ci.md#validation-matrix) to select a focused suite.
 Use the [formatter](tooling.md#formatter) for layout and the
 [autofixer](tooling.md#autofixer) for supported source rewrites.
@@ -42,7 +42,7 @@ hint, and edit applicability; text compatibility remains stable while Python
 still owns parts of profile selection and JSON/SARIF reporting. The host
 adapter retains bootstrap and reporting responsibilities until parity evidence
 supports retirement. See [Analyzer internals](../tools/analyze/README.md#bounded-execution)
-and [Clippy semantic boundary](clippy_grade_firewall.md#semantic-boundary)
+and [Shed semantic boundary](clippy_grade_firewall.md#semantic-boundary)
 for their distinct workers and resource limits.
 
 ## Precision and safe rewrites
@@ -175,7 +175,7 @@ inputs, extraction errors, malformed classifications, and inconsistent reports
 fail the gate. Hash-verified generated artifacts and manifest-owned fixture inputs
 have explicit boundary records. Fixture scopes cannot escape their harnesses.
 Generated hashes do not replace the regeneration/stage-loop drift gate.
-Clippy precision inputs come from `tests/clippy_semantic/cases.json`; only its
+Shed precision inputs come from `tests/clippy_semantic/cases.json`; only its
 listed files receive fixture boundaries. Unlisted sources and law harnesses
 remain in the ownership graph. Missing or escaping fixture paths fail the gate.
 
@@ -331,11 +331,10 @@ replacement guidance, fixture coverage, and level by profile. A `status` of
 `retired` means the rule is not active: the emitter is gone. Retirement is
 not an allow/warn hide and is recorded in `quality/lint_rule_audit.json`.
 
-The Clippy-grade firewall keeps its rule inventory in
-`quality/clippy_grade_rules.json` because it uses family-scoped rule ids such as
-`OURO-CLIPPY-CHECKED-001`. Those ids are stable, documented, validated by
-`scripts/clippy_grade_firewall.py --validate-rules`, and exercised by
-`quality/fixtures/clippy_grade/manifest.json`.
+Shed uses stable rule IDs such as `OURO-CLIPPY-CHECKED-001` from
+`quality/clippy_grade_rules.json`. Run `python3 scripts/shed.py --validate-rules`
+to check the inventory. The fixtures in `quality/fixtures/clippy_grade/manifest.json`
+exercise those rules.
 
 Diagnostics should be:
 
@@ -358,7 +357,7 @@ Levels are:
 | `deny` | Blocks unless covered by explicit migration debt |
 | `forbid` | Blocks and cannot be weakened by a source suppression |
 
-The Clippy-grade firewall retains `allow`, `info`, `warn`, `deny`, and `fatal`.
+Shed retains `allow`, `info`, `warn`, `deny`, and `fatal`.
 `info` is nonblocking. In strict and release profiles, a narrow rule-id
 suppression may cover `deny`; `fatal` cannot be locally suppressed and retains
 the non-weakenable policy of `forbid`.
@@ -394,7 +393,7 @@ narrowly scoped. Unknown, blanket, stale, file-wide, or reasonless suppressions
 are errors in strict profiles. Trust-boundary diagnostics cannot be locally
 disabled.
 
-Clippy-grade suppressions use this form and apply only to the comment line and
+Shed suppressions use this form and apply only to the comment line and
 the following line:
 
 ```ouro
@@ -433,12 +432,12 @@ compatibility form merely because older source once used it.
 
 The generated migration report is written under `_build/quality/`.
 
-The Clippy-grade rules currently use project `warn` levels and strict/release
+Shed rules currently use project `warn` levels and strict/release
 `deny` levels for most remaining semantic proofs. `ouro1 lint --deny` still
 blocks every emitted finding, including project-warn rows. `tools/lint.ouro
 --selftest` owns deterministic native lint fixture discovery, verdicts, and
-artifacts. The compatibility lint suite compiler-checks the split Clippy
-modules, then runs the Clippy fixture suite. Production discovery is
+artifacts. The compatibility lint suite compiler-checks the split Shed
+modules, then runs the Shed fixture suite. Production discovery is
 `ouro1 lint --deny` on the live trees; `--warn-only` is not the green path.
 The split modules, `structural_main.ouro`, and `main.ouro` are required
 `CHECK_OK` gates.
@@ -449,10 +448,10 @@ The split modules, `structural_main.ouro`, and `main.ouro` are required
 fixtures. Good fixtures must remain clean; bad fixtures must produce the
 expected stable code.
 
-`quality/fixtures/clippy_grade/manifest.json` embeds the Clippy-grade
-firewall fixtures. The suite materializes them under `_build` and covers bad and
-good examples for redundant code, logic, checked APIs, imports, naming, error
-handling, CLI workflows, and maintainability.
+`quality/fixtures/clippy_grade/manifest.json` embeds the Shed fixtures. The
+suite materializes them under `_build` and covers bad and good examples for
+redundant code, logic, checked APIs, imports, naming, error handling, CLI
+workflows, and maintainability.
 
 The strict firewall can write:
 
@@ -460,9 +459,8 @@ The strict firewall can write:
 - SARIF for CI consumers;
 - a Markdown migration report.
 
-The Clippy-grade firewall writes JSON and SARIF. These artifacts explain a gate
-result. They do not prove language soundness or replace compiler and kernel
-tests.
+Shed writes JSON and SARIF to explain its gate result. Compiler and kernel
+tests remain required for their separate acceptance contracts.
 
 Ouro-native repository reports keep a stable `repo-gate.json` shape. The
 Ouro-native CI runner writes `ci-summary.json`, per-gate JSON files, and
@@ -507,15 +505,14 @@ identity and validity.
 
 The [syntax reference](syntax.md) is the source of truth for accepted language
 forms. Quality policy may restrict project-owned style without claiming that
-every restricted form is absent from the parser. See
-[Clippy-grade firewall](clippy_grade_firewall.md) for the current high-signal
-rule guide.
+every restricted form is absent from the parser. See the
+[Shed rule guide](clippy_grade_firewall.md).
 
 ### Semantic proof and contract boundary
 
 Semantic lint publishes a finding only with the required typed proof evidence.
 Unknown, false, missing, duplicate, or contradictory evidence blocks
-publication. [Clippy-grade rules](clippy_grade_firewall.md#semantic-boundary)
-own contract inference, proof frames, scope, and resource limits;
+publication. The [Shed semantic boundary](clippy_grade_firewall.md#semantic-boundary)
+defines contract inference, proof frames, scope, and resource limits.
 [Tooling](tooling.md#autofixer) and [safe rewrites](#precision-and-safe-rewrites)
 own edit applicability and source publication.

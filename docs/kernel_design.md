@@ -152,10 +152,10 @@ Use the checker commands in the validation matrix.
 
 The retained laws cover semantic contracts from the archived kernel corpus.
 Generated properties exercise substitution, scope, reduction, type checking,
-and rejection classes. For checker fault injection, OuroSmith first runs the
+and rejection classes. For checker fault injection, Anvil first runs the
 designated law on the unmodified checker, then requires the same law to
 detect its assigned source mutation.
-[OuroSmith fault injection](ouro_smith.md#process-limits-and-fault-injection)
+[Anvil fault injection](ouro_smith.md#process-limits-and-fault-injection)
 
 The hardening suite executes retained laws in three cache modes. Scale and
 checked-API depth probes enforce their own complete input and resource

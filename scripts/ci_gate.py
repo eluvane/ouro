@@ -156,7 +156,7 @@ MANUAL_GROUPS: dict[str, tuple[str, ...]] = {
     "smith-selftest": ("smith-selftest",),
     "smith-pr": ("ouro-smith",),
     "bootstrap-evidence": ("selfhost-bootstrap-evidence",),
-    # Keep these in one checkout and preserve registry order. Smith must bind
+    # Keep these in one checkout and preserve registry order. Anvil must bind
     # its provenance to the tool binaries installed by the stage loop.
     "trust": ("stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"),
     **{name: gates for name, gates in PR_GROUPS.items() if name.startswith("compiler-")},
@@ -264,6 +264,7 @@ KERNEL_PATHS = {
     "docs/tcb.md",
     "docs/kernel_design.md",
     "quality/kernel_budgets.json",
+    "scripts/anvil.py",
     "scripts/kernel_hardening_suite.py",
     "scripts/kernel_profile.py",
     "scripts/kernel_profile_test.py",
@@ -1037,7 +1038,7 @@ def clippy_fixture_gates(path: str, *, parse_imports: ImportBytesParser | None =
     def local_imports(unit: str) -> list[str]:
         source = ROOT / unit
         if not valid_changed_path(unit) or source.resolve() != source:
-            raise ValueError(f"unsafe Clippy fixture: {unit}")
+            raise ValueError(f"unsafe Shed fixture: {unit}")
         if not source.is_file():
             # A runtime fixture checks an absent transitive import.
             return []
@@ -1568,7 +1569,7 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
     gate_inventory = {**HOSTED_PR_GROUPS, **SHARED_TRUST_GROUPS, "docs": DOCS_GROUPS["docs"], "kernel-validation": KERNEL_EXTRA_GROUPS["checks"]}
     omitted_jobs = {
         **dict.fromkeys(gate_inventory, "no gate in this group was selected by the changed paths and dependency closure"),
-        **dict.fromkeys(SHARED_TRUST_GROUPS, "separate stage preparation requires both shared Smith profiles and the fixpoint gate"),
+        **dict.fromkeys(SHARED_TRUST_GROUPS, "separate stage preparation requires both shared Anvil profiles and the fixpoint gate"),
         "host-compiler": "all selected Linux gates run independently of the shared host compiler",
         "dependency-review": ("neither revision changes a dependency manifest" if pr_head is not None
                               else "dependency review runs on pull requests and merge groups"),
@@ -1584,7 +1585,7 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
             if assigned.intersection(HOSTED_PR_GROUPS[companion]):
                 omitted_jobs[companion] = f"selected gates run in {group}"
     if "stage-fixpoint" in owners:
-        omitted_jobs["trust"] = "the fixpoint and nightly Smith run in separate jobs"
+        omitted_jobs["trust"] = "the fixpoint and nightly Anvil run in separate jobs"
     omitted_gates = {gate: "outside the selected path and dependency scope" for gates in gate_inventory.values()
                      for gate in gates if gate not in selected_gates}
     if "syntax-quality-firewall" in selected_gates:
@@ -1628,7 +1629,7 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
             "scripts/ci_plan.py", "scripts/ci_results.py", "scripts/ci_sample_paths.py", "scripts/ci_prepared_tools.py",
             "scripts/docs_text_gate.py", "tools/repo_gate/policy.ouro", "scripts/parity_suite.sh",
             "scripts/ci_policy_receipt.py", "scripts/quality_shadow.py", "scripts/kernel_scale.py", *HOST_INVENTORIES,
-            "scripts/ci_stage_evidence.py", "scripts/ourosmith/host.py", "scripts/ouro_smith.py",
+            "scripts/ci_stage_evidence.py", "scripts/ourosmith/host.py", "scripts/anvil.py", "scripts/ouro_smith.py",
             "scripts/ourosmith/surface/parity.py",
             "scripts/compiler_shards.py", "scripts/repo_support.py", "scripts/selfhost_module_cache.py",
             "scripts/structural_quality_legacy.py", "tools/lint_worker.ouro", "tools/quality/source.ouro",
@@ -2003,6 +2004,7 @@ HOST_SUITE_GATES = {
     "scripts/ci_suite_cache_test.py": ("ci-runner-selftest",),
     "scripts/clippy_grade_firewall.py": ("lint-clippy", "fix"),
     "scripts/clippy_grade_suite.py": ("lint-clippy",),
+    "scripts/shed.py": ("lint-clippy", "fix"),
     "scripts/compiler_shards_test.py": ("ci-runner-selftest",),
     "scripts/doc_suite.sh": ("doc",),
     "scripts/fix_check_suite.py": ("fix",),
@@ -2129,8 +2131,8 @@ def gates() -> list[Gate]:
         Gate("stage-loop-c-object-cache", [sys.executable, "scripts/stage_loop_generated_c_object_cache_suite.py"], ("pr", "nightly", "manual")),
         Gate("stage-loop-frontend-regeneration", [sys.executable, "scripts/stage_loop_frontend_regen_suite.py"], ("pr", "nightly", "manual")),
         Gate("language-speed-simplicity", [sys.executable, "scripts/language_speed_simplicity_suite.py"], ("pr", "nightly", "manual")),
-        Gate("ergonomics", [sys.executable, "scripts/ouro_smith.py", "manifest", "--prefix=ERGO.,REC.", "--out=_build/ergonomics_suite", "--label=ERGONOMICS_SUITE"], ("pr", "nightly", "manual")),
-        Gate("imports", [sys.executable, "scripts/ouro_smith.py", "manifest", "--prefix=IMP.", "--out=_build/imports_suite", "--label=IMPORTS_SUITE"], ("pr", "nightly", "manual")),
+        Gate("ergonomics", [sys.executable, "scripts/anvil.py", "manifest", "--prefix=ERGO.,REC.", "--out=_build/ergonomics_suite", "--label=ERGONOMICS_SUITE"], ("pr", "nightly", "manual")),
+        Gate("imports", [sys.executable, "scripts/anvil.py", "manifest", "--prefix=IMP.", "--out=_build/imports_suite", "--label=IMPORTS_SUITE"], ("pr", "nightly", "manual")),
         Gate("frontend-security", ["sh", "scripts/frontend_security_suite.sh"], ("pr", "nightly", "manual"), env=(("FRONTEND_SECURITY_OUT", "_build/frontend_security"),)),
         Gate("analyze-precision", ["sh", "scripts/analyze_precision_suite.sh"], ("pr", "nightly", "manual"), env=(("OUT_DIR", "_build/analyze_precision"),)),
         Gate("analyze-production", [sys.executable, "scripts/analyze_production_suite.py", "--out", "_build/analyze_production"], ("nightly", "manual")),
@@ -2150,7 +2152,7 @@ def gates() -> list[Gate]:
                ("nightly", "manual"),
                env=(("LINT_SUITE_OUT", f"_build/lint_suite-production-{index}"),))
           for index in range(1, LINT_PRODUCTION_SHARDS + 1)),
-        Gate("lint-clippy", ["sh", "scripts/lint_suite.sh", "--phase=clippy"],
+        Gate("lint-clippy", ["sh", "scripts/lint_suite.sh", "--phase=shed"],
              ("nightly", "manual"), env=(("LINT_SUITE_OUT", "_build/lint_suite-clippy"),)),
         # main() appends the changed production sources from the routing plan.
         Gate("lint-changed", ["sh", "scripts/ouro1.sh", "lint", "--deny", "--"], ("pr",)),
@@ -2167,13 +2169,13 @@ def gates() -> list[Gate]:
         Gate("structural-quality", [sys.executable, "scripts/strict_quality_firewall.py", "--structural"], ("pr", "nightly", "manual", "stage-loop")),
         Gate("hygiene", ["sh", "scripts/hygiene.sh"], ("pr", "nightly", "manual", "kernel")),
         Gate("quickstart-smoke", ["sh", "scripts/quickstart_smoke.sh"], ("nightly", "manual")),
-        Gate("ouro-smith-kernel", [sys.executable, "scripts/ouro_smith.py", "--profile", "kernel", "--out", "_build/ci/smith-kernel"], ("nightly", "manual", "kernel", "kernel-extra")),
+        Gate("ouro-smith-kernel", [sys.executable, "scripts/anvil.py", "--profile", "kernel", "--out", "_build/ci/smith-kernel"], ("nightly", "manual", "kernel", "kernel-extra")),
         Gate("stage-loop-fixpoint-and-generated-drift", [sys.executable, "scripts/generated_artifact_drift_check.py", "--mode", "stage-loop", "--work", "_build/generated_artifact_drift_stage_loop"], ("nightly", "manual", "stage-loop")),
-        Gate("smith-selftest", [sys.executable, "scripts/ouro_smith.py", "--self-test"], ("pr", "nightly", "manual")),
-        # Native suites above may rebuild tools. Bind Smith's report to the
+        Gate("smith-selftest", [sys.executable, "scripts/anvil.py", "--self-test"], ("pr", "nightly", "manual")),
+        # Native suites above may rebuild tools. Bind Anvil's report to the
         # final installed binaries so validation can reuse this complete run.
-        Gate("ouro-smith", [sys.executable, "scripts/ouro_smith.py", "--profile", "pr", "--out", "_build/ci/smith-pr"], ("pr", "nightly", "manual")),
-        Gate("ouro-smith-nightly", [sys.executable, "scripts/ouro_smith.py", "--profile", "nightly", "--out", "_build/ci/smith-nightly"], ("nightly", "manual")),
+        Gate("ouro-smith", [sys.executable, "scripts/anvil.py", "--profile", "pr", "--out", "_build/ci/smith-pr"], ("pr", "nightly", "manual")),
+        Gate("ouro-smith-nightly", [sys.executable, "scripts/anvil.py", "--profile", "nightly", "--out", "_build/ci/smith-nightly"], ("nightly", "manual")),
         Gate("selfhost-bootstrap-evidence", [sys.executable, "scripts/selfhost_bootstrap_evidence.py", "--out", "_build/bootstrap/evidence.json"], ("bootstrap", "manual", "nightly")),
     ]
 
@@ -2256,11 +2258,11 @@ def windows_gcc_helper_contract_failures(content: str) -> list[str]:
 def nightly_trust_contract_failures(groups: dict[str, tuple[str, ...]]) -> list[str]:
     failures: list[str] = []
     if groups.get("trust") != ("stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"):
-        failures.append("stage-loop and nightly Smith must remain ordered in one trust group")
+        failures.append("stage-loop and nightly Anvil must remain ordered in one trust group")
     if groups.get("smith-selftest") != ("smith-selftest",):
-        failures.append("Smith harness self-tests must have their own required group")
+        failures.append("Anvil harness self-tests must have their own required group")
     if groups.get("smith-pr") != ("ouro-smith",):
-        failures.append("Full profiles must retain the PR Smith corpus in its own required group")
+        failures.append("Full profiles must retain the PR Anvil corpus in its own required group")
     return failures
 
 
@@ -2270,14 +2272,15 @@ def lint_phase_contract_failures(all_gates: Sequence[Gate], groups: dict[str, tu
     if LINT_PRODUCTION_SHARDS != 4:
         failures.append("production lint must retain four exhaustive shards")
     if [name for name in groups if name.startswith("lint")] != names:
-        failures.append("lint phases must retain fixtures, four production shards and Clippy as ordered required groups")
+        failures.append("lint phases must retain fixtures, four production shards and Shed as ordered required groups")
     if [gate.name for gate in all_gates if gate.name in names] != names:
-        failures.append("lint gates must retain fixture, production and Clippy order")
+        failures.append("lint gates must retain fixture, production and Shed order")
     for name in names:
         if name.startswith("lint-production-"):
             command = ["sh", "scripts/lint_suite.sh", "--phase=production", f"--shard={name.rsplit('-', 1)[1]}/4"]
         else:
-            command = ["sh", "scripts/lint_suite.sh", f"--phase={name.removeprefix('lint-')}"]
+            phase = "shed" if name == "lint-clippy" else "fixtures"
+            command = ["sh", "scripts/lint_suite.sh", f"--phase={phase}"]
         gate = next((gate for gate in all_gates if gate.name == name), None)
         if groups.get(name) != (name,) or gate is None or not gate.blocking \
                 or gate.cmd != command \
@@ -2652,7 +2655,7 @@ def pr_compiler_action_contract_failures(content: str) -> list[str]:
             or any(workflow_field(step, "continue-on-error", 8) for step in (production_evidence, production_fetch, production_import))
             or "!fromJSON(inputs.row).production_lint &&" not in workflow_field(legacy_lint, "if", 8)):
         failures.append("production lint must verify its current run archive before using prepared tools")
-    smith = workflow_step(steps, "Download prepared smith")
+    smith = workflow_step(steps, "Download prepared Anvil")
     checks = workflow_step(steps, "Run checks")
     stage = workflow_step(steps, "Download fixpoint evidence")
     verify_stage = workflow_step(steps, "Verify and install fixpoint evidence")
@@ -2667,14 +2670,14 @@ def pr_compiler_action_contract_failures(content: str) -> list[str]:
             ' --sha256 "$STAGE_SHA256" --artifact "$STAGE_ARTIFACT"'
             or workflow_field(checks, "OURO_CI_STAGE_SHA256", 10) != "${{ fromJSON(inputs.stage-evidence).sha256 }}"
             or not steps.find(install) < steps.find(stage) < steps.find(verify_stage) < steps.find(checks)):
-        failures.append("nightly Smith must verify the current fixpoint producer before checking its gates")
+        failures.append("nightly Anvil must verify the current fixpoint producer before checking its gates")
     if (workflow_field(smith, "if", 8) != "${{ fromJSON(inputs.row).smith }}"
             or workflow_field(smith, "name", 10) != "${{ fromJSON(inputs.prepared-smith).artifact }}"
             or workflow_field(smith, "path", 10) != "_build/ci/prepared"
             or any(workflow_field(smith, key, 10) for key in ("run-id", "repository", "github-token"))
             or workflow_field(checks, "OURO_CI_PREPARED_SMITH_SHA256", 10) != "${{ fromJSON(inputs.prepared-smith).sha256 }}"
             or not steps.find(install) < steps.find(smith) < steps.find(checks)):
-        failures.append("Smith must consume the planned producer archive and digest")
+        failures.append("Anvil must consume the planned producer archive and digest")
     cache_files = workflow_step(steps, "Check suite cache files")
     save = workflow_step(steps, "Save cache")
     trusted = ("${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')"
@@ -2875,10 +2878,10 @@ def full_workflow_contract_failures(content: str) -> list[str]:
         failures.append("Full workers must run every selected group on each selected OS with verified compilers and isolated results")
     for label, task, command in (
         ("Run frontend-security diagnostics", "frontend-security", "sh scripts/frontend_security_suite.sh"),
-        ("Run Clippy semantic laws", "clippy-laws", "python scripts/clippy_grade_suite.py --laws-only --out _build/quality/clippy-laws"),
-        ("Run Clippy semantic identity fixtures", "clippy-precision",
+        ("Run Shed semantic laws", "clippy-laws", "python scripts/clippy_grade_suite.py --laws-only --out _build/quality/clippy-laws"),
+        ("Run Shed semantic identity fixtures", "clippy-precision",
          "python scripts/clippy_grade_suite.py --precision-only --out _build/quality/clippy-precision"),
-        ("Run kernel Smith corpus", "smith-kernel", "python scripts/ouro_smith.py --profile kernel --out _build/ci/smith-kernel"),
+        ("Run kernel Anvil corpus", "smith-kernel", "python scripts/anvil.py --profile kernel --out _build/ci/smith-kernel"),
     ):
         step = workflow_step(validation, label)
         if (workflow_field(step, "if", 8) != "${{ needs.groups.outputs.task == '" + task + "' }}"
@@ -3020,7 +3023,7 @@ def lint_phase_selftest_failures(all_gates: Sequence[Gate]) -> list[str]:
             for index in range(1, 5))
         expected = ("BLOCKING lint sh scripts/lint_suite.sh\n" if profile == "pr" else
                     "BLOCKING lint-fixtures sh scripts/lint_suite.sh --phase=fixtures\n" +
-                    expected_production + "BLOCKING lint-clippy sh scripts/lint_suite.sh --phase=clippy\n")
+                    expected_production + "BLOCKING lint-clippy sh scripts/lint_suite.sh --phase=shed\n")
         if status != 0 or printed.getvalue() != expected:
             failures.append(profile + " lint alias lost complete ordered coverage")
         if profile != "pr":
@@ -3054,7 +3057,8 @@ def lint_phase_selftest_failures(all_gates: Sequence[Gate]) -> list[str]:
         failures.append("reordered lint gates were accepted")
     for arguments in (("--phase=unknown",), ("--phase=fixtures", "extra"), ("--phase=",),
                       ("--phase=production", "--shard=0/4"), ("--phase=production", "--shard=5/4"),
-                      ("--phase=production", "--shard=1/3"), ("--phase=clippy", "--shard=1/4")):
+                      ("--phase=production", "--shard=1/3"), ("--phase=shed", "--shard=1/4"),
+                      ("--phase=clippy", "--shard=1/4")):
         try:
             result = subprocess.run(["sh", str(ROOT / "scripts/lint_suite.sh"), *arguments], cwd=ROOT,
                                     capture_output=True, text=True, timeout=5, check=False)
@@ -3062,7 +3066,7 @@ def lint_phase_selftest_failures(all_gates: Sequence[Gate]) -> list[str]:
             failures.append("cannot verify invalid lint phase: " + str(exc))
             continue
         if result.returncode != 2 or result.stdout or result.stderr.strip() != \
-                "usage: lint_suite.sh [--phase=all|fixtures|production|clippy|contracts] [--shard=1/4|2/4|3/4|4/4]":
+                "usage: lint_suite.sh [--phase=all|fixtures|production|shed|contracts] [--shard=1/4|2/4|3/4|4/4]":
             failures.append("invalid lint phase did not fail before tool preparation")
     return failures
 
@@ -3331,24 +3335,24 @@ def run_self_tests(all_gates: Sequence[Gate]) -> int:
             failures.append("Nightly must isolate " + name + " without changing the Manual checks group")
     smith_selftest = next((gate for gate in all_gates if gate.name == "smith-selftest"), None)
     if smith_selftest is None or not smith_selftest.blocking \
-            or smith_selftest.cmd != [sys.executable, "scripts/ouro_smith.py", "--self-test"] \
+            or smith_selftest.cmd != [sys.executable, "scripts/anvil.py", "--self-test"] \
             or smith_selftest.profiles != ("pr", "nightly", "manual"):
-        failures.append("Smith harness self-tests must remain a blocking profile gate")
+        failures.append("Anvil harness self-tests must remain a blocking profile gate")
     if [gate.name for gate in select_group(all_gates, "pr", "smith")] != ["smith-selftest", "ouro-smith"]:
-        failures.append("PR Smith must run harness self-tests before the generated profile")
+        failures.append("PR Anvil must run harness self-tests before the generated profile")
     smith_pr = next((gate for gate in all_gates if gate.name == "ouro-smith"), None)
     if (smith_pr is None or not smith_pr.blocking or smith_pr.profiles != ("pr", "nightly", "manual")
-            or smith_pr.cmd != [sys.executable, "scripts/ouro_smith.py", "--profile", "pr", "--out", "_build/ci/smith-pr"]):
-        failures.append("PR and Full must run the complete PR Smith corpus with its configured seed range")
+            or smith_pr.cmd != [sys.executable, "scripts/anvil.py", "--profile", "pr", "--out", "_build/ci/smith-pr"]):
+        failures.append("PR and Full must run the complete PR Anvil corpus with its configured seed range")
     else:
         from unittest.mock import patch
 
-        import ouro_smith
+        import anvil
 
-        with patch.object(ouro_smith, "cmd_run", return_value=0) as run:
-            status = ouro_smith.main(smith_pr.cmd[2:])
-        if status != 0 or run.call_count != 1 or ouro_smith.seeds_for(run.call_args.args[0]) != list(range(1, 41)):
-            failures.append("the PR Smith gate must select seeds 1 through 40 in order")
+        with patch.object(anvil, "cmd_run", return_value=0) as run:
+            status = anvil.main(smith_pr.cmd[2:])
+        if status != 0 or run.call_count != 1 or anvil.seeds_for(run.call_args.args[0]) != list(range(1, 41)):
+            failures.append("the PR Anvil gate must select seeds 1 through 40 in order")
     for profile in ("nightly", "manual"):
         failures.extend(profile + ": " + failure
                         for failure in nightly_trust_contract_failures(PROFILE_GROUPS[profile]))
@@ -3598,7 +3602,7 @@ def routing_contract_failures() -> list[str]:
         failures.append("Manual and Release changes must run their complete control-plane checks")
     for path in ("scripts/ourosmith/producer_selftest.py", "scripts/ourosmith/surface/run.py", "tools/lsp.ouro"):
         if not {"smith-selftest", "ouro-smith"} <= set(classify_paths([path]).gates):
-            failures.append("Smith route omitted harness regression coverage: " + path)
+            failures.append("Anvil route omitted harness regression coverage: " + path)
     for path, expected in CONTROL_PATH_GATES.items():
         selected = classify_paths([path])
         required = set(CONTROL_BASE_GATES) | set(expected)
@@ -4055,18 +4059,20 @@ def area_selection_contract_failures() -> list[str]:
             (["scripts/lint_suite.sh"], set(PR_LINT_PHASES)),
             (["scripts/ouro1.sh"], {"lint-fixtures"}),
             (["scripts/clippy_grade_firewall.py"], {"lint-clippy"}),
+            (["scripts/shed.py"], {"lint-clippy"}),
         )
         for files, phases in clippy_cases:
             plan = plan_pull_request(files)
             if phases != set(plan.gates).intersection(PR_LINT_PHASES):
-                failures.append(f"Clippy fixtures lost canonical lint phase ownership: {files}")
+                failures.append(f"Shed fixtures lost canonical lint phase ownership: {files}")
             for phase in phases:
+                argument = "--phase=shed" if phase == "lint-clippy" else "--phase=fixtures"
                 printed = io.StringIO()
                 with contextlib.redirect_stdout(printed):
                     status = main(["--profile", "pr", "--group", phase, "--changed-paths-json", json.dumps(files),
                                    "--selection-key", selection_key(plan), "--list"])
-                if status or printed.getvalue().strip() != f"BLOCKING {phase} sh scripts/lint_suite.sh --phase={phase[5:]}":
-                    failures.append(f"Clippy path plan did not dispatch its canonical command: {phase}")
+                if status or printed.getvalue().strip() != f"BLOCKING {phase} sh scripts/lint_suite.sh {argument}":
+                    failures.append(f"Shed path plan did not dispatch its canonical command: {phase}")
     fs_gates = {"fmt", "fix", "runtime-io", "analyze-precision", "frontend-security", "build-cache-config"}
     fs = classify_paths(["scripts/fs_replace_suite.py"])
     if not fs_gates <= set(fs.gates) or fs.portable or {"samples-1", "samples-2"} & set(fs.gates):
@@ -4137,10 +4143,11 @@ def area_selection_contract_failures() -> list[str]:
     if regressions:
         smith = classify_paths([rel(regressions[0])])
         if set(smith.gates) != {"ouro-smith"} or smith.portable or smith.kernel:
-            failures.append("saved surface regression must select the PR OuroSmith replay")
-    smith_launcher = plan_paths(["scripts/ouro_smith.py"])
-    if not smith_launcher.kernel or "ouro-smith" not in smith_launcher.gates:
-        failures.append("OuroSmith launcher lost its PR and kernel-extra consumers")
+            failures.append("saved surface regression must select the PR Anvil replay")
+    for path in ("scripts/anvil.py", "scripts/ouro_smith.py"):
+        launcher = plan_paths([path])
+        if not launcher.kernel or "ouro-smith" not in launcher.gates:
+            failures.append(f"Anvil launcher lost its PR and kernel-extra consumers: {path}")
 
     mixed = classify_paths(["quality/ruff.toml", "quality/biome.json", "scripts/fs_replace_suite.py", "README.md"])
     required = set(ruff.gates) | set(fs.gates) | set(DOCS_GROUPS["docs"])
@@ -4190,7 +4197,7 @@ def area_selection_contract_failures() -> list[str]:
               patch(__name__ + "._clippy_case_paths", wraps=_clippy_case_paths) as parse):
             selection = classify_paths(paths)
         if parse.call_count != 1 or set(selection.gates) != {"lint-clippy", "structural-quality"}:
-            failures.append("current Clippy manifest reads must share one parse")
+            failures.append("current Shed manifest reads must share one parse")
 
         read_text = Path.read_text
         versions = iter((valid_manifest, '{"cases":[]}'))
@@ -4201,7 +4208,7 @@ def area_selection_contract_failures() -> list[str]:
         with (patch(__name__ + ".ROOT", root),
               patch.object(Path, "read_text", autospec=True, side_effect=read_manifest)):
             if not classify_paths(paths).portable:
-                failures.append("changed Clippy manifest must disable narrowed fixture routing")
+                failures.append("changed Shed manifest must disable narrowed fixture routing")
 
         aliases = corpus / "alias_scope"
         aliases.mkdir()
@@ -4219,14 +4226,14 @@ def area_selection_contract_failures() -> list[str]:
         with (patch(__name__ + ".ROOT", root),
               patch.object(Path, "read_bytes", autospec=True, side_effect=read_alias)):
             if set(classify_paths(alias_paths).gates) != {"lint-clippy", "structural-quality"}:
-                failures.append("renewed Clippy import bytes must update fixture routing")
+                failures.append("renewed Shed import bytes must update fixture routing")
 
         (aliases / "selected.ouro").write_bytes(b'import "left.ouro", "next.ouro";\r\n')
         with (patch(__name__ + ".ROOT", root),
               patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes) as reads):
             gated = clippy_fixture_gates(alias_paths[1])
         if gated != {"lint-clippy"} or [call.args[0] for call in reads.call_args_list].count(aliases / "left.ouro") != 1:
-            failures.append("Clippy suite roots must share import reads for one changed fixture")
+            failures.append("Shed suite roots must share import reads for one changed fixture")
 
         analyzer = root / "tests/analyze"
         scope = analyzer / "format_bad"
@@ -4754,7 +4761,7 @@ def smith_allocation_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                 with patch.dict(os.environ, {"GITHUB_ACTIONS": hosted, "GITHUB_EVENT_NAME": event}):
                     schedule_gates([by_name[name]], out=ROOT, profile=profile, group=group, jobs=jobs, fail_fast=False)
                 if run_smith.call_count != 1 or run_smith.call_args.kwargs["allocation"] != expected:
-                    failures.append(f"incorrect Smith allocation on {profile=}, {hosted=}, {event=}, {jobs=}, {memory=}")
+                    failures.append(f"incorrect Anvil allocation on {profile=}, {hosted=}, {event=}, {jobs=}, {memory=}")
     return failures
 
 
@@ -5257,7 +5264,7 @@ def lint_execution_contract_failures(all_gates: Sequence[Gate]) -> list[str]:
                 with patch.dict(os.environ, {"GITHUB_ACTIONS": hosted}):
                     schedule_gates(manifest_gates, out=root, profile="manual", group="tests", jobs=20, fail_fast=False)
                     if any(task.memory_for(2) != expected for task in run.call_args.args[0]):
-                        failures.append(f"Smith manifest gates reserved incorrect two-worker memory on hosted={hosted}")
+                        failures.append(f"Anvil manifest gates reserved incorrect two-worker memory on hosted={hosted}")
     return failures
 
 
@@ -5994,7 +6001,7 @@ def schedule_gates(selected: Sequence[Gate], *, out: Path, profile: str, group: 
                        and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"))):
             from ourosmith.host import BUILD_MEMORY_MB
 
-            # Each Smith worker reserves 2048 MiB. One slot must still fit 3072 MiB preparation.
+            # Each Anvil worker reserves 2048 MiB. One slot must still fit 3072 MiB preparation.
             task = Task(gate.name, dependencies, base_memory_mib=2048, memory_mib=1024,
                         preferred_parallel_memory_mib=2 * BUILD_MEMORY_MB if gate.name == "ouro-smith" else 0)
         else:

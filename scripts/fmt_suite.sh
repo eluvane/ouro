@@ -9,7 +9,7 @@ OUT="${FMT_SUITE_OUT:-$ROOT/_build/fmt_suite}"
 mkdir -p "$OUT"
 # shellcheck source=scripts/python.sh
 . "$ROOT/scripts/python.sh"
-FIXTURES=$("$PYTHON" "$ROOT/scripts/ouro_smith.py" prepare --group fmt)
+FIXTURES=$("$PYTHON" "$ROOT/scripts/anvil.py" prepare --group fmt)
 
 CC_BIN="${CC:-cc}"
 command -v "$CC_BIN" >/dev/null 2>&1 || CC_BIN=gcc

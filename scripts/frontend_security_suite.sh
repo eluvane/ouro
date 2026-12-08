@@ -9,7 +9,7 @@ cd "$ROOT"
 
 OUT="${FRONTEND_SECURITY_OUT:-$ROOT/_build/frontend_security}"
 mkdir -p "$OUT"
-FIXTURES=$("$PYTHON" scripts/ouro_smith.py prepare --group security --out "$OUT/inputs")
+FIXTURES=$("$PYTHON" scripts/anvil.py prepare --group security --out "$OUT/inputs")
 
 if ! sh "$ROOT/scripts/bootstrap.sh" >"$OUT/bootstrap.out" 2>"$OUT/bootstrap.err"; then
 	cat "$OUT/bootstrap.out" >&2

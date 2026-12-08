@@ -8,7 +8,7 @@ OUT="${DOC_SUITE_OUT:-$ROOT/_build/doc_suite}"
 mkdir -p "$OUT"
 # shellcheck source=scripts/python.sh
 . "$ROOT/scripts/python.sh"
-FIXTURES=$("$PYTHON" "$ROOT/scripts/ouro_smith.py" prepare --group doc)
+FIXTURES=$("$PYTHON" "$ROOT/scripts/anvil.py" prepare --group doc)
 
 CC_BIN="${CC:-cc}"
 command -v "$CC_BIN" >/dev/null 2>&1 || CC_BIN=gcc

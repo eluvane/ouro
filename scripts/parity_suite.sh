@@ -217,7 +217,7 @@ for f in $FILES; do
 	cmp_pair "$f" "$OUT/host_$id.txt" "$OUT/direct_$id.txt"
 done
 
-"$PYTHON" scripts/ouro_smith.py replay --layer surface --seed 1 \
+"$PYTHON" scripts/anvil.py replay --layer surface --seed 1 \
 	--case surface-1-compiler_parity --out "$OUT/smith"
 
 STAGE_BIN=""

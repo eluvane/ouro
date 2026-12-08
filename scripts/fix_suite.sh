@@ -8,7 +8,7 @@ OUT="${FIX_SUITE_OUT:-$ROOT/_build/fix_suite}"
 mkdir -p "$OUT"
 # shellcheck source=scripts/python.sh
 . "$ROOT/scripts/python.sh"
-FIXTURES=$("$PYTHON" "$ROOT/scripts/ouro_smith.py" prepare --group fix)
+FIXTURES=$("$PYTHON" "$ROOT/scripts/anvil.py" prepare --group fix)
 
 CC_BIN="${CC:-cc}"
 command -v "$CC_BIN" >/dev/null 2>&1 || CC_BIN=gcc
@@ -350,7 +350,7 @@ grep -F 'review-required suggestions (not applied)' "$OUT/let-comment.repeat.err
 
 # A review-only semantic finding must remain visible after an unchanged write.
 set +e
-"$PYTHON" scripts/clippy_grade_firewall.py --profile strict --include-fixtures \
+"$PYTHON" scripts/shed.py --profile strict --include-fixtures \
 	--scope "$OUT/let-identity.ouro" --report "$OUT/quality-review.json" --sarif "$OUT/quality-review.sarif" \
 	>"$OUT/quality-review.out" 2>"$OUT/quality-review.err"
 quality_review_status=$?
@@ -382,7 +382,7 @@ if [ -n "$quality_tool_dir" ] && [ "${OURO_PR_LINT_TOOLS:-}" = "$quality_tool_di
 fi
 OURO_CI_PREPARED_LINT="$prepared_lint" sh scripts/ouro1.sh lint --deny "$quality_source" \
 	>"$OUT/quality-lint.out" 2>"$OUT/quality-lint.err"
-"$PYTHON" scripts/clippy_grade_firewall.py --profile strict --include-fixtures \
+"$PYTHON" scripts/shed.py --profile strict --include-fixtures \
 	--scope "$quality_source" --report "$OUT/quality-after.json" --sarif "$OUT/quality-after.sarif" \
 	>"$OUT/quality-clippy.out" 2>"$OUT/quality-clippy.err"
 if [ -n "$quality_tool_dir" ] && [ "${OURO_PR_ANALYZER_DRIVE:-}" = "$quality_tool_dir" ]; then

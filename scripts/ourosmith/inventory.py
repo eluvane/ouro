@@ -1,7 +1,7 @@
-"""Canonical source inventory and exercised native Smith strategy accounting.
+"""Canonical source inventory and exercised native Anvil strategy accounting.
 
 Separate compiler suites own new primitive and malformed/resource domains.
-Their explicit owner mappings are not generated Smith coverage; retirement
+Their explicit owner mappings are not generated Anvil coverage; retirement
 must also carry the corresponding executed compiler-suite evidence.
 """
 from __future__ import annotations

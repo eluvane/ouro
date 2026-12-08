@@ -1,6 +1,8 @@
-# OuroSmith
+# Anvil
 
-OuroSmith generates test programs and typed Core from seeds. It checks
+<a name="ourosmith"></a>
+
+Anvil generates test programs and typed Core from seeds. It checks
 construction laws and independent surface and runtime expectations, then
 saves minimized failures for replay. Ouro programs generate and check Core.
 Python supervises processes and validates reports.
@@ -16,13 +18,16 @@ A profile run removes its old `report.json` before starting. When it writes
 a new report, it replaces the entire `findings/` directory for that run.
 
 ```sh
-python3 scripts/ouro_smith.py --self-test
-python3 scripts/ouro_smith.py --profile pr --out _build/smith/pr
-python3 scripts/ouro_smith.py --profile kernel --out _build/smith/kernel
-python3 scripts/ouro_smith.py --profile nightly --out _build/smith/nightly
-python3 scripts/ouro_smith.py --faults --profile pr --out _build/smith/faults
-python3 scripts/ouro_smith.py --list
+python3 scripts/anvil.py --self-test
+python3 scripts/anvil.py --profile pr --out _build/smith/pr
+python3 scripts/anvil.py --profile kernel --out _build/smith/kernel
+python3 scripts/anvil.py --profile nightly --out _build/smith/nightly
+python3 scripts/anvil.py --faults --profile pr --out _build/smith/faults
+python3 scripts/anvil.py --list
 ```
+
+The original OuroSmith command, `python3 scripts/ouro_smith.py`, remains
+available for existing scripts.
 
 Profiles use the Ouro checker. Missing tools, exhausted resources, incomplete
 protocols, and stale build receipts prevent a passing report.
@@ -76,7 +81,7 @@ run checks both the registry and executed coverage. Regenerate the registry
 after implementing a strategy:
 
 ```sh
-python3 scripts/ouro_smith.py inventory --write
+python3 scripts/anvil.py inventory --write
 ```
 
 `quality/smith/diagnostic_contract.json` records the exact accepted diagnostic
@@ -117,9 +122,9 @@ crash, timeout, memory exhaustion, and unavailable oracles.
 Replay the saved input directly, including a minimized input:
 
 ```sh
-python3 scripts/ouro_smith.py --replay --finding _build/smith/pr/findings/ID.json
-python3 scripts/ouro_smith.py replay --layer surface --seed 17 --case surface-17
-python3 scripts/ouro_smith.py replay --layer kernel --seed 17 --case core-17
+python3 scripts/anvil.py --replay --finding _build/smith/pr/findings/ID.json
+python3 scripts/anvil.py replay --layer surface --seed 17 --case surface-17
+python3 scripts/anvil.py replay --layer kernel --seed 17 --case core-17
 ```
 
 Replaying a generated `surface-<seed>-runtime_io` case uses the selected Ouro
@@ -134,9 +139,9 @@ an explicit typed Ouro regression. Shrinking must retain the exact failed law
 and diagnostic class. Promote a reviewed finding with a unique descriptive name:
 
 ```sh
-python3 scripts/ouro_smith.py --update-corpus _build/smith/pr/findings/ID.json --name regression_name
-python3 scripts/ouro_smith.py corpus --check
-python3 scripts/ouro_smith.py corpus --only regression_name
+python3 scripts/anvil.py --update-corpus _build/smith/pr/findings/ID.json --name regression_name
+python3 scripts/anvil.py corpus --check
+python3 scripts/anvil.py corpus --only regression_name
 ```
 
 Typed retained Core laws live in `tests/compiler_retained_tests.ouro`; saved
@@ -153,7 +158,7 @@ empty runs, abstentions, and blocking completeness gaps cannot produce PASS.
 
 ## Process limits and fault injection
 
-OuroSmith runs native checks with a timeout and a scrubbed environment.
+Anvil runs native checks with a timeout and a scrubbed environment.
 Surface probes use their case directories. Core law drivers run from the
 repository root, including their strict checks and builds. The runner
 stores their evidence in the selected output directory.
@@ -211,13 +216,13 @@ recipes take turns. The default is `0`.
 
 ```sh
 OURO_SCHEDULER_JOBS=2 OURO_SCHEDULER_MEMORY_MIB=6144 OURO_SMITH_RECIPE_OVERLAP=1 \
-  python3 scripts/ouro_smith.py --profile pr --out _build/smith/pr-overlap
+  python3 scripts/anvil.py --profile pr --out _build/smith/pr-overlap
 ```
 
 Compare runs of the same profile, compiler and seed range in separate output
 directories. Under `timing_s`, check `surface.recipes.scheduler.overlap_enabled`
 and each large recipe's `overlapping_recipes`, `paired_rss_samples` and
-`paired_peak_tree_rss_mib`. The peak covers the Smith process tree during
+`paired_peak_tree_rss_mib`. The peak covers the Anvil process tree during
 sampled overlap. It is absent when no valid sample was collected.
 
 The harness self-test exercises actual memory exhaustion and descendant
@@ -249,8 +254,8 @@ results, process helper, arguments, environment value, and stdin as applicable.
 By default, `prepare` writes specifications into a fresh directory on each call.
 
 ```sh
-python3 scripts/ouro_smith.py prepare --group fmt --out _build/smith/inputs
-python3 scripts/ouro_smith.py manifest --prefix=ERGO.,REC.,IMP.
+python3 scripts/anvil.py prepare --group fmt --out _build/smith/inputs
+python3 scripts/anvil.py manifest --prefix=ERGO.,REC.,IMP.
 ```
 
 `prepare` supports formatter, fixer, documentation, lint, manifest, runtime,
@@ -272,8 +277,8 @@ Git revision and file hashes. Run a fresh audit when generators, strategies,
 or consumers change:
 
 ```sh
-python3 scripts/ouro_smith.py validate --out _build/smith/validation
-python3 scripts/ouro_smith.py migration --report _build/smith/validation/pr/report.json --validation _build/smith/validation --write
+python3 scripts/anvil.py validate --out _build/smith/validation
+python3 scripts/anvil.py migration --report _build/smith/validation/pr/report.json --validation _build/smith/validation --write
 ```
 
 `quality/smith/migration_matrix.json` records covered categories and gaps.

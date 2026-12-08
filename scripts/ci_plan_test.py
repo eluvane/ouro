@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -273,7 +274,7 @@ def prepared_group_contract_failures(ci) -> list[str]:
                 del routed["trust"]
                 routed.update({"smith": "prepared-smith", "stage-fixpoint": "stage-fixpoint", "smith-nightly": "prepared-nightly"})
             elif "trust" in expected and plan["jobs"]["trust"]["gate_ids"] != sorted(ci.NIGHTLY_GROUPS["trust"]):
-                failures.append("a plan without a shared Smith producer split the local stage and nightly checks")
+                failures.append("a plan without a shared Anvil producer split the local stage and nightly checks")
             if assigned != {**routed, "fast-host": "fast-host"}:
                 failures.append(f"wrong prepared-tool route for {gates} with sharing {mode}: {assigned}")
             lint = sorted(group for group, owner in routed.items() if owner == "prepared-production-lint")
@@ -581,6 +582,12 @@ def hosted_plan_contract_failures(ci) -> list[str]:
             if selection.expanded or set(selection.gates) != {
                     "ci-runner-selftest", "host-bound-inventory", "structural-quality", "python-syntax", "python-lint"}:
                 failures.append(f"lint timing changes must select their host inventory and self-test: {path}")
+        for launcher, wrapper in (("scripts/shed.py", "scripts/clippy_grade_firewall.py"),
+                                  ("scripts/anvil.py", "scripts/ouro_smith.py")):
+            current = ci.hosted_pr_selection([launcher])
+            previous = ci.hosted_pr_selection([wrapper])
+            if current != replace(previous, paths=(launcher,)):
+                failures.append(f"canonical and compatibility launcher routing differs: {launcher}, {wrapper}")
         production_gates = {gate for gate in ci.PR_FALLBACK_LINT_GROUPS if gate.startswith("lint-production-")}
         required_platforms = {"portable-kernel-smoke", "windows-validation"}
         guard = {"syntax-quality-firewall", "lint-semantic-contracts", "compiler-depth-contracts"}
@@ -632,7 +639,7 @@ def hosted_plan_contract_failures(ci) -> list[str]:
                         or not outputs["prepared_nightly_required"] or not outputs["prepared_nightly_matrix"]["include"]
                         or any(not family for family in consumers.values())
                         or consumers["production-lint"] != sorted(production_gates)):
-                    failures.append("explicit Full must retain the full gate inventory and its verified Smith evidence")
+                    failures.append("explicit Full must retain the full gate inventory and its verified Anvil evidence")
             elif (gates.intersection({"ouro-smith-nightly", *production_gates})
                   or {"stage-fixpoint", "smith-nightly", "prepare-production-lint"}.intersection(jobs)
                   or outputs["prepared_nightly_required"] or outputs["prepared_nightly_matrix"]["include"]):

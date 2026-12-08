@@ -31,7 +31,7 @@ for a specific task.
 
 - [Quality tools and policy](quality.md)
 - [Code optimization and efficiency standard](code_optimization.md)
-- [Clippy-grade firewall](clippy_grade_firewall.md)
+- [Shed semantic lint](clippy_grade_firewall.md)
 - [Collection and string composition diagnostics](clippy_collections_performance.md)
 - [Analyzer implementation](../tools/analyze/README.md)
 
@@ -54,7 +54,7 @@ for a specific task.
   requires it for automated work
 - [Parallel agent lanes](agent_parallel.md)
 - [Continuous integration](ci.md) and [native repository gates](native_repo_gates.md)
-- [OuroSmith](ouro_smith.md)
+- [Anvil generated tests](ouro_smith.md)
 - [Releasing](releasing.md)
 - [RFCs](rfc/README.md)
 - [Roadmap](roadmap.md)

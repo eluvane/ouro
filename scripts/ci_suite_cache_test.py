@@ -134,11 +134,12 @@ class SuiteCacheTests(unittest.TestCase):
                 "from pathlib import Path\nimport sys\nwith Path('trace').open('a') as log:\n"
                 "    print('verify', sys.argv[1], sys.argv[-1], file=log)\nraise SystemExit(43)\n", encoding="utf-8")
             for program, flag, entry, phase in (
+                ("lint_suite.sh", "OURO_PR_LINT_TOOLS", "tools/clippy/main.ouro", "--phase=shed"),
                 ("lint_suite.sh", "OURO_PR_LINT_TOOLS", "tools/clippy/main.ouro", "--phase=clippy"),
                 ("analyze_precision_suite.sh", "OURO_PR_ANALYZER_DRIVE", "tools/analyze/drive_main.ouro", "--profile=contracts"),
             ):
                 for path, expected in (("", "build"), ("/other/checkout", "build"), ("current", "verify")):
-                    with self.subTest(entry=entry, path=path):
+                    with self.subTest(entry=entry, path=path, phase=phase):
                         trace = root / "trace"
                         trace.unlink(missing_ok=True)
                         env = clean_env()

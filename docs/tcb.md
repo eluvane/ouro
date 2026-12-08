@@ -795,7 +795,7 @@ runtime, code generator, C compiler, and bootstrap seed remain part of the
 current execution and compilation assumptions. A correct declaration judgment
 alone cannot prove their implementation correct.
 
-OuroSmith generates typed Core and exercises the canonical checker. Its
+Anvil generates typed Core and exercises the canonical checker. Its
 construction laws, known rejections, source mutants, and independent
 surface/runtime expectations are regression evidence. It contains no required
 second Core interpreter. Surface runtime object reuse goes through the existing

@@ -829,7 +829,7 @@ small executable tools.
 ## Running checks
 
 Find focused standard-library and sample checks in the
-[CI validation matrix](ci.md#validation-matrix). [OuroSmith](ouro_smith.md)
+[CI validation matrix](ci.md#validation-matrix). [Anvil](ouro_smith.md)
 covers generated workflow and runtime compositions.
 
 ## Current limits

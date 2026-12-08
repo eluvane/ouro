@@ -246,8 +246,10 @@ class NativeHarnessTests(unittest.TestCase):
                     seed_work = work / "seeds" / f"{ordinal}-{seed}"
                     expected_names = ["attempt-1.json"] if seed == 33 else ["attempt-1.json", "attempt-2.json"]
                     self.assertEqual(sorted(path.name for path in seed_work.glob("attempt-*.json")), expected_names)
+                command = "python scripts/anvil.py replay --finding "
                 for finding in report.findings:
-                    finding_path = work / finding.replay.split("--finding ", 1)[1]
+                    self.assertTrue(finding.replay.startswith(command))
+                    finding_path = work / finding.replay.removeprefix(command)
                     self.assertEqual(json.loads(finding_path.read_text(encoding="utf-8")), finding.to_json())
 
                 self.assertEqual(report.timing["kernel.process_s"], 7)
@@ -565,7 +567,7 @@ Other.smith_negative_body "qualified" typ body fault
                     prepare(fixture.entry, fixture.directory / "run", fixture.compiler, memory_mb=100, executable=fixture.executable, log=lambda _line: None)
 
     def test_kernel_finding_cli_uses_exact_saved_bounds_and_refuses_a_stale_hash(self):
-        import ouro_smith
+        import anvil
 
         finding = {"layer": "kernel", "seed": 17, "generator_hash": "frozen", "profile": "kernel", "prop": "law",
                    "minimal_input": recipe(CoreConfig([17], "kernel", 2, 1), 17, "frozen")}
@@ -576,17 +578,17 @@ Other.smith_negative_body "qualified" typ body fault
             path = root / "finding.json"
             path.write_text(json.dumps(finding), encoding="utf-8")
             with patch("ourosmith.core.run.generator_hash", return_value="frozen"), \
-                 patch.object(ouro_smith, "compiler_for", return_value=root / "fixture-producer"), \
-                 patch.object(ouro_smith, "native_program", return_value=object()) as program, \
-                 patch.object(ouro_smith, "bind"), patch.object(ouro_smith, "CoreRunner") as runner, \
-                 patch.object(ouro_smith, "finish_report", return_value=0), contextlib.redirect_stdout(io.StringIO()):
-                result = ouro_smith.main(["replay", "--finding", str(path), "--seed", "999", "--depth", "8", "--out", str(root / "replay")])
+                 patch.object(anvil, "compiler_for", return_value=root / "fixture-producer"), \
+                 patch.object(anvil, "native_program", return_value=object()) as program, \
+                 patch.object(anvil, "bind"), patch.object(anvil, "CoreRunner") as runner, \
+                 patch.object(anvil, "finish_report", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+                result = anvil.main(["replay", "--finding", str(path), "--seed", "999", "--depth", "8", "--out", str(root / "replay")])
                 self.assertEqual(result, 0)
                 self.assertEqual(runner.call_args.args[0], CoreConfig([17], "kernel", 2, 1, 0))
                 program.assert_called_once()
             with patch("ourosmith.core.run.generator_hash", return_value="different"), \
-                 patch.object(ouro_smith, "native_program") as program, contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(ouro_smith.main(["replay", "--finding", str(path), "--out", str(root / "stale")]), 1)
+                 patch.object(anvil, "native_program") as program, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(anvil.main(["replay", "--finding", str(path), "--out", str(root / "stale")]), 1)
                 program.assert_not_called()
 
     def test_malformed_checker_campaign_never_authorizes_retirement(self):

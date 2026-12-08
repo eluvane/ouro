@@ -846,10 +846,14 @@ def comparison_metrics(report, notes):
 
 def gate_runner(sample, owner):
     # Gate receipts use logical job IDs. The Actions jobs response supplies display names.
-    fixed_names = {"kernel-validation": "Compiler kernel", "smith-nightly": "Nightly Smith",
-                   "stage-fixpoint": "Stage fixpoint and generated drift"}
+    fixed_names = {
+        "kernel-validation": ("Compiler kernel",),
+        "smith": ("Prepared Anvil", "Prepared Smith"),
+        "smith-nightly": ("Nightly Anvil", "Nightly Smith"),
+        "stage-fixpoint": ("Stage fixpoint and generated drift",),
+    }
     matches = [name for name in sample["runner_classes"]
-               if name == fixed_names.get(owner) or name.casefold().replace(" ", "-") == owner
+               if name in fixed_names.get(owner, ()) or name.casefold().replace(" ", "-") == owner
                or name.endswith(f" ({owner})")]
     if len(matches) != 1:
         return None

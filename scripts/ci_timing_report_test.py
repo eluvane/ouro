@@ -610,6 +610,15 @@ class ParentComparisonTest(unittest.TestCase):
                 if expected_delta is None:
                     self.assertTrue(any("Gate 'check'" in note for note in result["detail_diagnostics"]))
 
+    def test_anvil_gate_runner_accepts_current_and_historical_job_names(self):
+        for owner, names in (("smith", ("Prepared Anvil", "Prepared Smith")),
+                             ("smith-nightly", ("Nightly Anvil", "Nightly Smith"))):
+            for name in names:
+                for label in (name, f"{name} ({owner})"):
+                    with self.subTest(label=label):
+                        sample = {"runner_classes": {label: ("ubuntu-latest",)}, "runner_group_ids": {label: 4}}
+                        self.assertEqual(timing.gate_runner(sample, owner), (("ubuntu-latest",), 4))
+
     def test_plan_and_gate_identity_cannot_cross_attempts_or_substitute_the_pr_head(self):
         run, jobs, plan, receipt = self.inputs()
         unbound = timing.github_timing(run, jobs, ci_plan=plan)
