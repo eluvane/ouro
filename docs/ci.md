@@ -878,8 +878,10 @@ On a push to `main`, a cancelled Portable job makes `Report Portable
 cancellation` eligible to run. The report marks the cancellation as a failure
 when its runner starts.
 
-The GitHub job summary lists selected groups and gates. Runner availability
-determines start times. Full creates a job for each selected group and OS.
+The GitHub job summary lists selected groups and gates. Skipped CI jobs show
+their base names. GitHub appends the matrix group or Portable runner to the
+names of jobs that run. Runner availability determines start times. Full
+creates a job for each selected group and OS.
 The hosted `fast-host` group and combined PR groups finish their selected
 checks after a failure and record every blocking failure in `ci-summary.json`.
 Other routed PR matrix groups use `--fail-fast` and record unexecuted gates

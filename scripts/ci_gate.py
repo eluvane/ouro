@@ -2478,9 +2478,17 @@ def pr_matrix_contract_failures(content: str) -> list[str]:
         for key in (matrix, flag):
             if workflow_field(paths, key, 6) != "${{ steps.changes.outputs." + key + " }}":
                 failures.append("Paths failed to export " + key)
+        matrix_source = f"fromJSON(needs.paths.outputs.{matrix})"
+        expected_matrix = "${{ " + matrix_source + " }}"
+        if job_id not in {"stage-fixpoint", "prepared-nightly"}:
+            expected_matrix = ("group: ${{ " + matrix_source + ".include.*.group }}\n"
+                               "include: ${{ " + matrix_source + ".include }}")
+        name = workflow_field(job, "name", 4)
+        if not name or "${{" in name:
+            failures.append(f"{job_id} must have a literal display name when skipped")
         condition = workflow_field(job, "if", 4)
         if (workflow_needs(job) != needs or workflow_field(job, "runs-on", 4) != "ubuntu-latest"
-                or workflow_field(job, "matrix", 6) != "${{ fromJSON(needs.paths.outputs." + matrix + ") }}"
+                or workflow_field(job, "matrix", 6) != expected_matrix
                 or workflow_field(job, "fail-fast", 6) != "false"
                 or condition != "${{ " + event_filter + "needs.paths.outputs." + flag + " == 'true' }}"):
             failures.append(f"{job_id} must run its entire routed matrix with only its required producers")
@@ -2728,7 +2736,9 @@ def pr_kernel_result_failures(content: str) -> list[str]:
     hardening = workflow_step(portable, "Run portable kernel hardening")
     if (workflow_field(workflow_job(content, "paths"), "portable_runner", 6) != "${{ github.event_name == 'push' && 'macos-26-intel' || 'macos-latest' }}"
             or workflow_needs(portable) != {"paths"} or workflow_field(portable, "if", 4) != "${{ needs.paths.outputs.portable == 'true' }}"
-            or workflow_field(portable, "runs-on", 4) != platform or workflow_field(portable, "name", 4) != f"Portable ({platform})"
+            or workflow_field(portable, "name", 4) != "Portable"
+            or workflow_field(portable, "runs-on", 4) != "${{ matrix.runner }}"
+            or workflow_field(portable, "matrix", 6) != f"runner:\n  - {platform}"
             or workflow_field(workflow_step(portable, "Upload reports"), "name", 10) != "portable-" + platform
             or workflow_field(hardening, "if", 8) or workflow_field(hardening, "run", 8) != "python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler"):
         failures.append("Portable must run kernel hardening on Intel macOS for pushes and Apple Silicon for other events")
@@ -3076,9 +3086,12 @@ def hosted_workflow_selftest_failures() -> list[str]:
     failures.extend(workflow_regression_failures(pr_matrix_contract_failures, ci, (
         ("paths", "      docs_text: ${{ steps.changes.outputs.docs_text }}\n", ""),
         ("fast-host", "    needs: paths", "    needs: [paths, host-compiler]"),
+        ("fast-host", "    name: Fast\n", "    name: Fast (${{ matrix.group }})\n"),
         ("fast-host", "fromJSON(needs.paths.outputs.fast_matrix)", "fromJSON(needs.paths.outputs.direct_matrix)"),
         ("fast-host", 'if [ "$CI_GROUP" != fast-host ]; then', 'if [ "$CI_GROUP" = fast-host ]; then'),
         ("quick-firewall", "fromJSON(needs.paths.outputs.direct_matrix)", "fromJSON(needs.paths.outputs.prepared_matrix)"),
+        ("quick-firewall", "include: ${{ fromJSON(needs.paths.outputs.direct_matrix).include }}",
+         "include: ${{ fromJSON(needs.paths.outputs.fast_matrix).include }}"),
         ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-test ]"),
         ("quick-firewall", "needs: [ paths, host-compiler ]", "needs: [ paths, host-compiler, prepare-production-lint ]"),
         ("quick-firewall", "vars.OURO_CI_PREPARED_TOOLS || 'enabled'", "'enabled'"),
@@ -3143,7 +3156,9 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("native-kernel-regressions", "windows-validation, ", ""),
         ("native-kernel-regressions", "portable-kernel-smoke, ", ""),
         ("paths", "github.event_name == 'push' && 'macos-26-intel'", "github.event_name == 'pull_request' && 'macos-26-intel'"),
-        ("portable-kernel-smoke", "runs-on: ${{ needs.paths.outputs.portable_runner }}", "runs-on: ubuntu-latest"),
+        ("portable-kernel-smoke", "    name: Portable\n", "    name: Portable (${{ matrix.runner }})\n"),
+        ("portable-kernel-smoke", "runs-on: ${{ matrix.runner }}", "runs-on: ubuntu-latest"),
+        ("portable-kernel-smoke", "- ${{ needs.paths.outputs.portable_runner }}", "- macos-latest"),
         ("portable-kernel-smoke", "      - name: Run portable kernel hardening\n", "      - name: Run portable kernel hardening\n        if: false\n"),
         ("report-portable-cancellation", "needs: portable-kernel-smoke",
          "needs: [ portable-kernel-smoke, native-kernel-regressions ]"),
