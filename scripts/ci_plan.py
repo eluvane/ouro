@@ -66,11 +66,14 @@ def planned_command(command: Sequence[str]) -> list[str]:
 
 
 def scoped_commands(gate_ids: Iterable[str], lint_sources: Sequence[str], analyzer_families: Sequence[str],
-                    analyzer_cores: Sequence[str] = ()) -> dict[str, list[str]]:
+                    analyzer_cores: Sequence[str] = (), *, pull_request: bool = False) -> dict[str, list[str]]:
+    lint_families = ["--family", "language"]
+    if not pull_request:
+        lint_families.extend(("--family", "style"))
     commands = {
         "docs-text": ["python", "-B", "scripts/docs_text_gate.py"],
         "parity-smoke": ["sh", "scripts/parity_suite.sh", "--smoke"],
-        "lint-changed-fast": ["sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--family", "style", "--", *lint_sources],
+        "lint-changed-fast": ["sh", "scripts/ouro1.sh", "lint", "--deny", *lint_families, "--", *lint_sources],
         "lint-semantic-contracts": ["sh", "scripts/lint_suite.sh", "--phase=contracts"],
         "analyze-precision-affected": ["sh", "scripts/analyze_precision_suite.sh", "--profile=contracts",
                                        *(f"--family={family}" for family in analyzer_families), *(f"--core={core}" for core in analyzer_cores)],

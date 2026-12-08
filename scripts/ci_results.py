@@ -388,7 +388,7 @@ def result_files(directory: Path, expected: set[str], run_attempt: str | int, *,
     return latest
 
 
-def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]]) -> None:
+def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]], *, pull_request: bool) -> None:
     from ci_gate import FAST_HOST_GROUPS, HOSTED_PR_GROUPS, KERNEL_EXTRA_GROUPS, SHARED_TRUST_GROUPS, PathSelection, hosted_gate_owners
     from compiler_shards import fixture_plan
 
@@ -397,10 +397,10 @@ def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]]) -
     if flags["kernel"]:
         gates.difference_update(KERNEL_EXTRA_GROUPS["checks"])
     selection = PathSelection("pr", flags["core"], flags["docs"], flags["kernel"], flags["editor"], (),
-                              gates=tuple(sorted(gates)), portable=flags["portable"])
+                              gates=tuple(sorted(gates)), portable=flags["portable"], complete=flags["full"])
     if selection.host_compiler is not flags["host_compiler"]:
         raise ValueError("Host compiler selection differs from the planned gates")
-    owners = hosted_gate_owners(selection, mode=plan["prepared_tools_mode"])
+    owners = hosted_gate_owners(selection, mode=plan["prepared_tools_mode"], pull_request=pull_request)
     services = {"paths": True, "host-compiler": selection.host_compiler, "dependency-review": flags["dependency_manifests"],
                 "site": flags["site"], "editor": flags["editor"], "portable-kernel-smoke": flags["portable"],
                 "windows-validation": flags["windows"], **{f"prepare-{family}": bool(groups) for family, groups in demand.items()}}
@@ -445,7 +445,7 @@ def check_pr_matrices(plan: dict, outputs: dict, demand: dict[str, list[str]]) -
 
 
 def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_sha: str,
-                run_id: str | int, run_attempt: str | int) -> None:
+                run_id: str | int, run_attempt: str | int, pull_request: bool = False) -> None:
     if (type(plan.get("schema_version")) is not int or plan["schema_version"] != 1
             or plan.get("tested_sha") != tested_sha or hash_json(plan) != digest):
         raise ValueError("plan version, digest or tested commit differs")
@@ -507,7 +507,7 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
         planned_cores = ids(cores, "affected analyzer core fixtures")
         if "analyze-precision-affected" in scoped and not (planned_families or planned_cores):
             raise ValueError("the scoped analyzer command requires affected families or core fixtures")
-        commands = scoped_commands(scoped, sources, families, cores)
+        commands = scoped_commands(scoped, sources, families, cores, pull_request=pull_request)
     else:
         commands = {}
     for name, job in jobs.items():
@@ -552,7 +552,7 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
     demand = prepared_families({name: job["gate_ids"] for name, job in jobs.items()}, mode=plan["prepared_tools_mode"])
     if plan["prepared_consumers"] != demand:
         raise ValueError("planned tool consumers differ from the selected gates")
-    check_pr_matrices(plan, plan_outputs, demand)
+    check_pr_matrices(plan, plan_outputs, demand, pull_request=pull_request)
     tools = {name: {} for name in report_jobs}
     for family, consumers in demand.items():
         producer = f"prepare-{family}"
@@ -618,7 +618,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Paths did not succeed (result {paths_result!r})")
         plan = read_result(args.plan)
         verify_plan(plan, needs, args.reports, digest=args.digest, tested_sha=checked_commit(ROOT, args.tested_sha),
-                    run_id=os.environ["GITHUB_RUN_ID"], run_attempt=os.environ["GITHUB_RUN_ATTEMPT"])
+                    run_id=os.environ["GITHUB_RUN_ID"], run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
+                    pull_request=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"CI_RESULTS: FAIL {exc}", file=sys.stderr)
         return 1

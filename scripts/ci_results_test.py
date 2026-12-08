@@ -125,10 +125,10 @@ class HostedResultTests(unittest.TestCase):
         self.assertLess(job.index(identify), job.index(download))
         self.assertLess(job.index(download), job.index(ci_gate.workflow_step(job, "Require every selected validation job")))
 
-    def verify(self, *, plan=None, needs=None, attempt=1, digest=None):
+    def verify(self, *, plan=None, needs=None, attempt=1, digest=None, pull_request=False):
         ci_results.verify_plan(self.plan if plan is None else plan, self.needs if needs is None else needs,
                                self.directory, tested_sha=self.sha, digest=self.digest if digest is None else digest,
-                               run_id="234", run_attempt=attempt)
+                               run_id="234", run_attempt=attempt, pull_request=pull_request)
 
     def admit(self, row, planned=None, runner_python=None):
         ci_results.check_report(dict(self.report, gates=[row], runner_python=runner_python), self.group,
@@ -395,6 +395,77 @@ class HostedResultTests(unittest.TestCase):
         needs["paths"]["outputs"]["plan_digest"] = digest
         with self.assertRaisesRegex(ValueError, "registered PR workflow jobs"):
             self.verify(plan=plan, needs=needs, digest=digest)
+
+    def test_pull_request_groups_keep_exact_gate_and_fixture_results(self):
+        groups = {
+            "fast-host": ["ci-runner-selftest", "smith-selftest"],
+            "checks": ["structural-quality-suite", "syntax-quality-firewall"],
+            "tests": ["frontend-security", "runtime-io", "test"],
+            "checks-parity": ["parity"],
+            "analyzer-lint": ["lint-changed-fast"],
+            self.group: [self.gate],
+        }
+        source = "compiler/a b.ouro"
+        lint = ["sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language"]
+        selected = ci_gate.PathSelection("changed", True, False, False, False, (), reason="compiler change",
+                                         gates=tuple(gate for group in groups.values() for gate in group),
+                                         lint_sources=(source,))
+        with (patch.object(ci_gate, "compiler_input_key", return_value=self.key),
+              patch("ci_prepared_tools.prepared_tools_mode", return_value="with-smith")):
+            original, _ = ci_gate.hosted_plan(selected, "d" * 40, self.sha, pr_head="e" * 40, dependency_review=False)
+            plan, outputs = ci_gate.hosted_plan(selected, "d" * 40, self.sha, pr_head="e" * 40,
+                                               dependency_review=False, pull_request=True)
+        self.assertEqual(groups, {name: job["gate_ids"] for name, job in plan["jobs"].items() if job["gate_ids"]})
+        self.assertEqual(plan["selected_gate_ids"], original["selected_gate_ids"])
+        self.assertEqual(plan["selected_fixture_ids"], original["selected_fixture_ids"])
+        self.assertEqual(len(plan["jobs"]), len(original["jobs"]) - 4)
+        self.assertNotEqual(plan["selection_key"], original["selection_key"])
+        self.assertEqual(plan["not_applicable_jobs"]["runtime-io"], "selected gates run in tests")
+        self.assertEqual(plan["jobs"]["analyzer-lint"]["planned_commands"]["lint-changed-fast"],
+                         [*lint, "--", source])
+        self.assertEqual(original["jobs"]["analyzer-lint"]["planned_commands"]["lint-changed-fast"],
+                         [*lint, "--family", "style", "--", source])
+
+        needs = {name: {"result": "skipped"} for name in PR_WORKFLOW_JOBS}
+        for job in plan["jobs"].values():
+            needs[job["workflow_job"]] = {"result": "success"}
+        needs["paths"]["outputs"] = {key: value if isinstance(value, str) else json.dumps(value)
+                                     for key, value in outputs.items()}
+        needs["host-compiler"]["outputs"] = {"key": self.key, "sha256": self.archive}
+        for family, consumers in plan["prepared_consumers"].items():
+            if consumers:
+                needs[f"prepare-{family}"]["outputs"] = {"sha256": self.archive}
+        reports = {}
+        for name, gates in groups.items():
+            job = plan["jobs"][name]
+            identity = dict(self.report["build_identity"], compiler_sha256=self.archive if job["compiler_required"] else None)
+            tools = {family: self.archive for family, consumers in plan["prepared_consumers"].items() if name in consumers}
+            if tools:
+                identity["prepared_tools"] = tools
+            rows = [
+                self.row if gate == self.gate else {"name": gate, "blocking": True, "returncode": 0, "status": "pass"}
+                for gate in ci_results.registered_commands() if gate in gates
+            ]
+            rows.extend({"name": gate, "blocking": True, "returncode": 0, "status": "pass", "command": command}
+                        for gate, command in job.get("planned_commands", {}).items())
+            reports[name] = dict(self.report, job_id=name, workflow_job=job["workflow_job"], group=name,
+                                 gates=rows, build_identity=identity, plan_digest=outputs["plan_digest"])
+            self.record(reports[name], group=name)
+
+        self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"], pull_request=True)
+        with self.assertRaisesRegex(ValueError, "planned commands differ"):
+            self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"])
+        lint_report = reports["analyzer-lint"]
+        row = dict(lint_report["gates"][0], command=[*lint, "--family", "style", "--", source])
+        self.record(dict(lint_report, gates=[row]), group="analyzer-lint")
+        with self.assertRaisesRegex(ValueError, "executed command"):
+            self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"], pull_request=True)
+        self.record(lint_report, group="analyzer-lint")
+        report = reports["tests"]
+        rows = [row for row in report["gates"] if row["name"] != "runtime-io"]
+        self.record(dict(report, gates=rows), group="tests")
+        with self.assertRaisesRegex(ValueError, "tests gates: missing.*runtime-io"):
+            self.verify(plan=plan, needs=needs, digest=outputs["plan_digest"], pull_request=True)
 
     def test_portable_plan_requires_a_successful_macos_job(self):
         selection = ci_gate.PathSelection("pr", True, False, False, False, (), portable=True,

@@ -359,12 +359,13 @@ The runner rejects a group
 inventory that omits, duplicates, or invents a gate; its self-test also checks
 complete matrix coverage and the affected-path routing contracts. `analysis`
 owns memory budgets, C analysis and LSP. `checker` owns hardening, scale and
-depth. With a known PR diff, `analyzer-lint` runs `lint-changed-fast` on
-changed `.ouro` files from the production inventory. For a change confined to
+depth. With a known PR diff, `analyzer-lint` runs blocking language lint on
+changed `.ouro` files from the production inventory. Full covers the style
+family in its blocking production lint. For a PR confined to
 `tools/analyze/errors.ouro`, CI runs these lint and precision commands.
 
 ```sh
-sh scripts/ouro1.sh lint --deny --family language --family style -- tools/analyze/errors.ouro
+sh scripts/ouro1.sh lint --deny --family language -- tools/analyze/errors.ouro
 sh scripts/lint_suite.sh --phase=contracts
 sh scripts/analyze_precision_suite.sh --profile=contracts --family=errors
 ```
@@ -572,7 +573,8 @@ Scheduled Full also runs kernel hardening on Apple Silicon and Intel macOS.
 These jobs report separately from the Linux and Windows release-admission
 manifest.
 The local PR `smith` group runs the same blocking self-tests before its generated
-profile. Hosted CI runs the self-tests in `host-smith`. In the hosted
+profile. Hosted PRs run the self-tests in `fast-host` when that group is
+selected. Other CI events run them in `host-smith`. In the hosted
 `PR (smith)` job for a pull request with exactly two
 CPU slots, `ouro-smith` reserves 6144 MiB when that much memory is available
 after headroom. This allows two native tool builds at 3072 MiB each. With
@@ -656,8 +658,9 @@ uses the event's `before` and tested SHA. A NUL-delimited Git diff with rename
 detection disabled includes both names of a renamed file.
 
 With a known diff, ordinary PRs select affected suites and fixtures. Changed
-production files receive language and style lint. Affected analyzer and lint
-rules select their blocking fixtures. Shared compiler, runtime, ABI and
+production files receive language lint. Push and merge-group CI also check
+the style family on those files. Affected analyzer and lint rules select
+their blocking fixtures. Shared compiler, runtime, ABI and
 bootstrap changes select broader compiler and trust checks according to their
 scope. Changes to stage inputs can select the stage-loop fixpoint and generated
 drift gate directly. Platform checks follow their own input routes.
@@ -773,17 +776,20 @@ For `pull_request` runs, `checks-language-tools` runs the selected
 `language-speed-simplicity`, `fmt`, and `fix` gates in registry order in one
 checkout so they can reuse prepared tools. The other selected `checks` gates
 run in a separate job. If the selection calls for `strict-quality-firewall`
-and `syntax-quality-firewall`, the required `checks-quality` job runs the full
-release scan once as part of `syntax-quality-firewall`. A strict-only
-selection runs `strict-quality-firewall` in `checks`. Local runs without path
-routing use their registered groups and run separate release scans when both
+and `syntax-quality-firewall`, the selected `syntax-quality-firewall` gate runs
+the full release scan once. In hosted PRs, `checks-quality` joins `checks` when
+both are selected. A strict-only selection runs `strict-quality-firewall` in
+`checks`. Local runs without path routing use their registered groups and run
+separate release scans when both
 quality gates are selected.
 
-The pull request matrix runs `runtime-io` and `frontend-security` in separate
-jobs when selected, including in the broad automatic fallback.
-The `tests` job runs the affected gates among `ergonomics`, `imports`, `test`,
-and `compiler-boundary`. All six gates share `tests` in local
-`--profile pr --group tests`.
+The pull request matrix joins selected `runtime-io` and `frontend-security`
+groups to `tests` when `tests` is selected, including in the broad automatic
+fallback. The combined job runs each selected gate on the verified host
+compiler and reports each result separately. Parity and compiler shards keep
+their own jobs. The local `--profile pr --group tests` runs `ergonomics`,
+`imports`, `test`, `compiler-boundary`, `runtime-io`, and `frontend-security`
+together.
 
 Before a selected host compiler build, `Paths` runs
 `python3 scripts/pack_frontend.py --selftest`. A core plan that needs the
@@ -874,13 +880,12 @@ when its runner starts.
 
 The GitHub job summary lists selected groups and gates. Runner availability
 determines start times. Full creates a job for each selected group and OS.
-The hosted `fast-host` group finishes its selected compiler-free checks after a
-failure and records every blocking failure in `ci-summary.json`. Other routed
-PR matrix groups, including `host-cache`, `host-analysis` and `host-smith`, use
-`--fail-fast` and record unexecuted gates as `not_run`. On pull requests these
-groups and `fast-host` emit a GitHub error annotation for each blocking failure
-after writing the summary. Full and ordinary local
-profiles gather all failures. A new CI run can cancel an obsolete run on the
+The hosted `fast-host` group and combined PR groups finish their selected
+checks after a failure and record every blocking failure in `ci-summary.json`.
+Other routed PR matrix groups use `--fail-fast` and record unexecuted gates
+as `not_run`. On pull requests the runner emits an error annotation after the
+summary for each blocking failure. Full and ordinary local profiles gather all
+failures. A new CI run can cancel an obsolete run on the
 same PR or ref. Full uses a separate concurrency group with cancellation disabled.
 The already-compressed PR compiler archive uploads with `compression-level: 0`
 and requests 30 days of retention, subject to repository policy.
@@ -1675,9 +1680,10 @@ Suite keys include the runner OS, architecture, group and host compiler input
 key. Full also includes its profile. A Full fallback stays in the same group
 and compiler configuration.
 
-The PR `runtime-io` and `frontend-security` groups first request their own
-archives, then try the `tests` prefix for the same compiler. Kernel checks its own prefix first. Docs can read the
-`checks` archive. Only trusted branch pushes save PR suite caches.
+Combined PR tests use the `tests` cache prefix. Separate `runtime-io` and
+`frontend-security` groups first request their own archives, then try the
+`tests` prefix for the same compiler. Kernel checks its own prefix first.
+Docs can read the `checks` archive. Only trusted branch pushes save PR suite caches.
 
 In a cache-enabled complete Full, each platform's host compiler job prepares
 and verifies the five production lint tools once. It may restore its exact
