@@ -413,6 +413,11 @@ HOSTED_PR_GROUPS = {
     "checks-parity": (*PR_GROUPS["checks-parity"], "parity-smoke"),
     **PR_TRUST_GROUPS,
 }
+PR_GROUPS_TO_COMBINE = {
+    "fast-host": ("host-smith",),
+    "checks": ("checks-quality",),
+    "tests": PR_ISOLATED_TEST_GATES,
+}
 LOCAL_CHECK_LANES = {
     **{name: name for name in LOCAL_LIGHTWEIGHT_GATES | LOCAL_PRIVATE_BUILDS | {"pkg", "doc", "language-speed-simplicity"}},
     **dict.fromkeys(("github-workflow-gate", "github-project-gate", "host-bound-inventory", "docs-examples"), "repo-policy"),
@@ -1220,10 +1225,11 @@ def hosted_code_checks(paths: Sequence[str]) -> tuple[set[str], tuple[str, ...],
     return names, families, analyzer_cores
 
 
-def hosted_contract_gates(selection: PathSelection) -> list[Gate]:
+def hosted_contract_gates(selection: PathSelection, *, pull_request: bool = False) -> list[Gate]:
     from ci_plan import scoped_commands
 
-    commands = scoped_commands(selection.gates, selection.lint_sources, selection.analyzer_families, selection.analyzer_cores)
+    commands = scoped_commands(selection.gates, selection.lint_sources, selection.analyzer_families, selection.analyzer_cores,
+                               pull_request=pull_request)
     return [Gate(name, [sys.executable if command[0] == "python" else command[0], *command[1:]], ("hosted-pr",))
             for name, command in commands.items()]
 
@@ -1374,7 +1380,8 @@ def hosted_pr_selection(paths: Sequence[str], *, full: bool = False, docs_text: 
                    analyzer_families=families, analyzer_cores=cores)
 
 
-def hosted_gate_owners(selection: PathSelection, *, mode: str | None = None) -> dict[str, tuple[str, ...]]:
+def hosted_gate_owners(selection: PathSelection, *, mode: str | None = None,
+                       pull_request: bool = False) -> dict[str, tuple[str, ...]]:
     from ci_prepared_tools import prepared_tools_mode
 
     selected = set(selection.gates)
@@ -1399,6 +1406,10 @@ def hosted_gate_owners(selection: PathSelection, *, mode: str | None = None) -> 
         raise ValueError("hosted CI partition omits or duplicates a selected gate")
     if selection.kernel:
         owners["kernel-validation"] = KERNEL_EXTRA_GROUPS["checks"]
+    if pull_request and not selection.complete:
+        for group, companions in PR_GROUPS_TO_COMBINE.items():
+            if group in owners:
+                owners[group] += tuple(gate for companion in companions for gate in owners.pop(companion, ()))
     return owners
 
 
@@ -1439,10 +1450,11 @@ def selection_key(selection: PathSelection) -> str:
     )})
 
 
-def hosted_selection_key(selection: PathSelection, *, mode: str | None = None) -> str:
+def hosted_selection_key(selection: PathSelection, *, mode: str | None = None, pull_request: bool = False) -> str:
     return hash_json({"selection": selection_key(selection), "windows": selection.windows,
                       "expanded": selection.expanded, "complete": selection.complete, "docs_text": selection.docs_text,
-                      "groups": hosted_gate_owners(selection, mode=mode),
+                      "groups": hosted_gate_owners(selection, mode=mode, pull_request=pull_request),
+                      **({"pull_request": True} if pull_request and "lint-changed-fast" in selection.gates else {}),
                       "analyzer_families": selection.analyzer_families, "analyzer_cores": selection.analyzer_cores})
 
 
@@ -1509,13 +1521,13 @@ def contains_integration_base(base: str, tested: str) -> bool:
 
 
 def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str | None,
-                dependency_review: bool) -> tuple[dict, dict]:
+                dependency_review: bool, pull_request: bool = False) -> tuple[dict, dict]:
     from ci_plan import coverage_jobs, planned_command, policy_digest, smith_surface_cases
     from ci_prepared_tools import FAMILIES, prepared_families, prepared_tools_mode
     from compiler_shards import fixture_plan
 
     mode = prepared_tools_mode()
-    owners = hosted_gate_owners(selection, mode=mode)
+    owners = hosted_gate_owners(selection, mode=mode, pull_request=pull_request)
     fixtures = fixture_plan(ROOT) if any(name.startswith("compiler-checking-") for name in selection.gates) else {}
     demand = prepared_families(owners, mode=mode)
     special = {
@@ -1525,7 +1537,8 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         **{f"prepare-{family}": bool(demand[family]) for family in FAMILIES},
     }
     jobs = coverage_jobs({**owners, **{job: () for job, required in special.items() if required}}, fixtures)
-    scoped_commands = {gate.name: planned_command(gate.cmd) for gate in hosted_contract_gates(selection)}
+    scoped_commands = {gate.name: planned_command(gate.cmd)
+                       for gate in hosted_contract_gates(selection, pull_request=pull_request)}
     if set(scoped_commands) != SCOPED_PR_GATES.intersection(selection.gates):
         raise ValueError("the scoped PR gate registry differs from its command inventory")
     matrices = {workflow: [] for workflow in PR_MATRIX_OUTPUTS}
@@ -1565,6 +1578,11 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         **{f"prepare-{family}": ("shared tool transfer is disabled" if mode == "disabled" or (family == "smith" and mode != "with-smith")
                                  else "fewer than two selected jobs use this tool") for family in FAMILIES},
     }
+    for group, companions in PR_GROUPS_TO_COMBINE.items():
+        assigned = set(owners.get(group, ()))
+        for companion in companions:
+            if assigned.intersection(HOSTED_PR_GROUPS[companion]):
+                omitted_jobs[companion] = f"selected gates run in {group}"
     if "stage-fixpoint" in owners:
         omitted_jobs["trust"] = "the fixpoint and nightly Smith run in separate jobs"
     omitted_gates = {gate: "outside the selected path and dependency scope" for gates in gate_inventory.values()
@@ -1598,7 +1616,8 @@ def hosted_plan(selection: PathSelection, base: str, head: str, *, pr_head: str 
         "pr_head_sha": pr_head if pr_head and SHA40.fullmatch(pr_head) else None,
         "profile": ("complete-critical" if selection.complete else "expanded-pr" if selection.expanded
                     else "targeted" if selection.host_compiler else "fast"),
-        "selection_reason": selection.reason, "selection_key": hosted_selection_key(selection, mode=mode), "selection_flags": flags,
+        "selection_reason": selection.reason,
+        "selection_key": hosted_selection_key(selection, mode=mode, pull_request=pull_request), "selection_flags": flags,
         "changed_paths": list(selection.paths), "lint_sources": list(selection.lint_sources),
         "analyzer_families": list(selection.analyzer_families), "analyzer_cores": list(selection.analyzer_cores),
         "policy_digest": policy_digest(ROOT, (
@@ -1652,7 +1671,8 @@ def run_hosted_plan(base: str, head: str, github_output: str, plan_out: Path, *,
         selection = hosted_pr_selection(paths, full=full, docs_text=docs_text)
         if reason and not full:
             selection = replace(selection, reason=reason)
-        plan, outputs = hosted_plan(selection, base, tested, pr_head=pr_head, dependency_review=manifests)
+        plan, outputs = hosted_plan(selection, base, tested, pr_head=pr_head, dependency_review=manifests,
+                                    pull_request=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
         write_json_atomic(plan_out, plan)
         if github_output:
             with Path(github_output).open("a", encoding="utf-8") as output:
@@ -4553,6 +4573,20 @@ def summary_contract_failures() -> list[str]:
                     or report.get("blocking_failures") != fast_rows[:2]
                     or annotations != [f"::error title=Blocking PR gate::{result['name']}" for result in fast_rows[:2]]):
                 failures.append("fast-host must run every selected gate and report each blocking failure")
+
+            test_rows = [dict(failed_row, name="test"), dict(row, name="runtime-io"), dict(row, name="frontend-security")]
+            names = tuple(result["name"] for result in test_rows)
+            test_plan = replace(fast_plan, core=True, gates=names)
+            with (patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request"}),
+                  patch(__name__ + ".hosted_pr_selection", return_value=test_plan),
+                  patch(__name__ + ".gates", return_value=[replace(gate, name=name) for name in names]),
+                  patch(__name__ + ".run_gate", side_effect=test_rows)):
+                status = main([*args, "--group", "tests", "--hosted-plan", "--fail-fast", "--changed-paths-json",
+                               json.dumps(changes), "--selection-key", hosted_selection_key(test_plan, pull_request=True)])
+            report = json.loads(summary.read_text(encoding="utf-8"))
+            if status != 1 or report.get("gates") != test_rows or report.get("not_run") != []:
+                failures.append("combined PR tests must collect every gate result and fail on a blocking result")
+
             previous = summary.read_bytes()
             previous_setup = b'{"phases":[]}\n'
             setup.write_bytes(previous_setup)
@@ -4820,7 +4854,7 @@ def compiler_shard_allocation_contract_failures(all_gates: Sequence[Gate]) -> li
                 with patch.dict(os.environ, {**matrix_env, "GITHUB_EVENT_NAME": event}):
                     for planned in (False, True):
                         if planned:
-                            key = hosted_selection_key(hosted_pr_selection([], full=full))
+                            key = hosted_selection_key(hosted_pr_selection([], full=full), pull_request=event == "pull_request")
                         else:
                             key = selection_key(selection_from_json("[]", full=full))
                         schedule.reset_mock()
@@ -6167,13 +6201,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     if args.group and args.with_bootstrap_evidence:
         ap.error("--group cannot be combined with --with-bootstrap-evidence")
+    fail_fast = args.fail_fast
     if args.changed_paths_json is not None:
+        pull_request = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
         try:
             if args.hosted_plan:
                 selection = hosted_pr_selection(changed_paths_json(args.changed_paths_json), full=args.full,
                                                 docs_text=args.docs_text)
-                groups = hosted_gate_owners(selection)
-                digest = hosted_selection_key(selection)
+                groups = hosted_gate_owners(selection, pull_request=pull_request)
+                digest = hosted_selection_key(selection, pull_request=pull_request)
             else:
                 selection = selection_from_json(args.changed_paths_json, full=args.full)
                 groups = ROUTED_PR_GROUPS if args.full else PULL_REQUEST_GROUPS
@@ -6185,11 +6221,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.group not in groups:
             ap.error(f"unknown or unselected group {args.group!r} for profile {args.profile}")
         names = set(groups[args.group]).intersection(selection.gates)
+        if (args.hosted_plan and pull_request and args.group in PR_GROUPS_TO_COMBINE
+                and not names.issubset(HOSTED_PR_GROUPS[args.group])):
+            # Preserve independent results when groups share a runner.
+            fail_fast = False
         profile = "nightly" if args.group in PR_FALLBACK_LINT_GROUPS or (
             args.hosted_plan and (args.group in PR_TRUST_GROUPS or args.group in SHARED_TRUST_GROUPS)) else args.profile
         selected = [gate for gate in all_gates if profile in gate.profiles and gate.name in names]
         if args.hosted_plan:
-            selected.extend(gate for gate in hosted_contract_gates(selection) if gate.name in names)
+            selected.extend(gate for gate in hosted_contract_gates(selection, pull_request=pull_request)
+                            if gate.name in names)
         if not names or sorted(gate.name for gate in selected) != sorted(names):
             ap.error("selected PR group is empty or differs from the gate registry")
         if "lint-changed-fast" in names and not selection.lint_sources:
@@ -6252,7 +6293,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         routed_pr = ((args.hosted_plan and event in {"pull_request", "push", "merge_group", "workflow_dispatch"})
                      or (args.changed_paths_json is not None and not args.full and event in {"pull_request", "push"}))
         completed, scheduler = schedule_gates(selected, out=out, profile=args.profile, group=args.group,
-                                              jobs=jobs, fail_fast=args.fail_fast, routed_pr=routed_pr)
+                                              jobs=jobs, fail_fast=fail_fast, routed_pr=routed_pr)
     except (OSError, ValueError) as exc:
         print(f"CI_GATE: FAIL scheduling {args.profile}/{args.group or 'all'}: {exc}", file=sys.stderr)
         return 1

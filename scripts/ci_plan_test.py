@@ -902,7 +902,8 @@ def hosted_quality_contract_failures(ci) -> list[str]:
     ):
         selected = ci.hosted_pr_selection(paths)
         with patch.object(ci, "compiler_input_key", return_value="a" * 64):
-            plan, outputs = ci.hosted_plan(selected, "1" * 40, "2" * 40, pr_head="3" * 40, dependency_review=False)
+            plan, outputs = ci.hosted_plan(selected, "1" * 40, "2" * 40, pr_head="3" * 40,
+                                           dependency_review=False, pull_request=True)
         if (set(selected.gates).intersection(SCOPED_PR_GATES | extended) != expected or selected.analyzer_families != families
                 or selected.analyzer_cores != cores or plan["analyzer_families"] != list(families) or plan["analyzer_cores"] != list(cores)):
             failures.append(f"incorrect production lint, analyzer or compiler scope for {paths}")
@@ -910,7 +911,7 @@ def hosted_quality_contract_failures(ci) -> list[str]:
         if planned.keys() != expected.intersection(SCOPED_PR_GATES):
             failures.append(f"missing active PR commands for {paths}")
         if "lint-changed-fast" in expected and planned.get("lint-changed-fast") != [
-            "sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--family", "style", "--", *paths,
+            "sh", "scripts/ouro1.sh", "lint", "--deny", "--family", "language", "--", *paths,
         ]:
             failures.append(f"fast production lint changed its families or sources for {paths}")
         if "analyze-precision-affected" in expected:
@@ -918,7 +919,7 @@ def hosted_quality_contract_failures(ci) -> list[str]:
                                                             *(f"--family={family}" for family in families), *(f"--core={core}" for core in cores)]:
                 failures.append(f"affected precision changed its CLI for {paths}")
             printed = StringIO()
-            with redirect_stdout(printed):
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request"}), redirect_stdout(printed):
                 status = ci.main(["--profile", "pr", "--group", "analyzer", "--hosted-plan", "--changed-paths-json",
                                   json.dumps(paths), "--selection-key", outputs["selection_key"], "--list"])
             if status or printed.getvalue().split()[2:] != planned["analyze-precision-affected"]:
