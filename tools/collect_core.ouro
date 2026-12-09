@@ -116,9 +116,7 @@ def collect_imports_scan (string_fuel : Nat)
           | False => match source_is_ident_start c with
             | False => match eqNat c ch_dot_i with
               | False => scan remaining rest paths
-              | True => match source_take_ident rest with
-                | MkPair _ tail => scan remaining tail paths
-                end
+              | True => scan remaining (source_skip_ident rest) paths
               end
             | True => match source_take_ident source with
               | MkPair name after => match source_bytes_equal name w_import with
@@ -175,20 +173,29 @@ def collect_next_index (src : String) (word : String) (best : Nat) : Nat :=
     end;
 
 def collect_next_candidate (src : String) : Nat :=
+    -- An earlier raw opener would contain an earlier double quote.
+    let quote_start : Nat := match str_index src "\"" with
+      | Nothing => str_len src
+      | Just quote =>
+          if leb_nat 2 quote then
+            let start : Nat := sub quote 2 in
+            if eqNat (prim_string_byte_at src start) source_ch_raw_r then
+              if eqNat (prim_string_byte_at src (S start)) source_ch_hash then start
+              else quote
+            else quote
+          else quote
+      end in
     collect_next_index src "import"
       (collect_next_index src "open"
         (collect_next_index src "as"
-          (collect_next_index src "--"
-            (collect_next_index src "r#\""
-              (collect_next_index src "'"
-                (collect_next_index src "\"" (str_len src)))))));
+          (collect_next_index src "--" (collect_next_index src "'" quote_start))));
 
 def collect_before (stop : Nat -> Bool) (src : String) : Nat -> Bool :=
     fix before (position : Nat) : Bool :=
       match position with
       | Z => False
       | S previous =>
-          let byte : Nat := str_head (str_slice src previous 1) in
+          let byte : Nat := prim_string_byte_at src previous in
           match stop byte with
           | True => True
           | False => match source_is_ident_char byte with
@@ -206,7 +213,8 @@ def collect_word_candidate (src : String) (position : Nat) (word : String) : Boo
     | True => False
     | False =>
         let after : Nat := add(position, str_len word) in
-        source_word_end (str_codes (str_slice src after 1))
+        -- The out-of-range byte is zero, which ends a word.
+        notb (source_is_ident_char (prim_string_byte_at src after))
     end;
 
 def collect_projection_before (src : String) : Nat -> Bool :=
@@ -235,9 +243,7 @@ def import_paths (original : String) : Col :=
                     match source_char_boundary previous_ident candidate_bytes with
                     | True => scan remaining
                         (str_of_codes (source_skip_literal candidate_bytes)) paths
-                    | False => match source_take_ident candidate_bytes with
-                      | MkPair _ tail => scan remaining (str_of_codes tail) paths
-                      end
+                    | False => scan remaining (str_of_codes (source_skip_ident candidate_bytes)) paths
                     end
                 | False => match orb(str_starts candidate "\"",
                     str_starts candidate "r#\"") with
@@ -262,9 +268,7 @@ def import_paths (original : String) : Col :=
                           | True => "open" | False => "as" end
                         end in
                       match collect_word_candidate src index word with
-                      | False => match source_take_ident (str_codes candidate) with
-                        | MkPair _ tail => scan remaining (str_of_codes tail) paths
-                        end
+                      | False => scan remaining (str_of_codes (source_skip_ident (str_codes candidate))) paths
                       | True => match str_eq word "import" with
                         | False => collect_preprocessed_paths original
                         | True => match collect_projection_before src index with
@@ -301,12 +305,19 @@ def import_paths (original : String) : Col :=
           end
       end) (add(str_len original, 1)) original (Nil String);
 
+private def collect_path_separator (byte : Nat) : Bool :=
+    orb (eq_nat byte path_sep) (eq_nat byte ch_bslash);
+
+private def collect_unc_prefix (path : String) : Bool :=
+    if collect_path_separator (prim_string_byte_at path Z) then
+      collect_path_separator (prim_string_byte_at path 1)
+    else False;
+
 -- Preserve the UNC prefix in compiler input paths. The shared path helpers
 -- still own separator and dot-segment normalization; package paths are unchanged.
 def collect_path_normalize (path : String) : String :=
-    let host : String := path_from_host path in
-    let normalized : String := path_normalize host in
-    match str_starts host "//" with
+    let normalized : String := path_normalize path in
+    match collect_unc_prefix path with
     | True => str_concat "/" normalized
     | False => normalized
     end;
@@ -316,7 +327,7 @@ def collect_path_resolve (base : String) (spelling : String) : String :=
     | True => collect_path_normalize spelling
     | False =>
         let directory : String := path_dirname base in
-        let preserved : String := match andb (str_starts(path_from_host base, "//"))
+        let preserved : String := match andb (collect_unc_prefix base)
           (notb (str_starts directory "//")) with
           | True => str_concat "/" directory
           | False => directory end in
@@ -335,13 +346,16 @@ private def collect_dependencies (State : Type)
   match import_paths source with
   | ColErr error => io_pure (Either String State) (Left String State (str_cat3 error " in " path))
   | ColOk imports =>
-      io_fold String (Either String State)
-        (fun (result : Either String State) (dependency : String) =>
-          match result with
-          | Left _ => io_pure (Either String State) result
-          | Right current => walk current (collect_path_resolve path dependency)
-          end)
-        (Right String State state) imports
+      (fix follow (remaining : List String) (current : State) : IO (Either String State) :=
+        match remaining with
+        | Nil => io_pure (Either String State) (Right String State current)
+        | Cons dependency rest =>
+            do let! result := walk current (collect_path_resolve path dependency);
+               match result with
+               | Left _ => io_pure (Either String State) result
+               | Right next => follow rest next
+               end
+        end) imports state
   end;
 
 def collect_after
@@ -399,19 +413,21 @@ private def collect_visit (State : Type)
         match contains state path with
         | True => io_pure (Either String State) (Right String State state)
         | False =>
-            match elem String str_eq path visiting with
+            match any String (prim_string_eq path) visiting with
             | True => io_pure (Either String State)
                 (Left String State (str_concat "collect_units: import cycle at " path))
             | False => match! collect_read_source reader path with
               | Left error => io_pure (Either String State) (Left String State error)
-              | Right source => match! collect_dependencies State
-                  (fun (current : State) (dependency : String) =>
-                    visit remaining current (Cons String path visiting) dependency)
-                  state path source with
-                | Left error => io_pure (Either String State) (Left String State error)
-                | Right completed => io_pure (Either String State)
-                    (Right String State (record_unit completed path source))
-                end
+              | Right source =>
+                  let active : List String := Cons String path visiting in
+                  match! collect_dependencies State
+                    (fun (current : State) (dependency : String) =>
+                      visit remaining current active dependency)
+                    state path source with
+                  | Left error => io_pure (Either String State) (Left String State error)
+                  | Right completed => io_pure (Either String State)
+                      (Right String State (record_unit completed path source))
+                  end
               end
             end
         end
@@ -420,11 +436,11 @@ private def collect_visit (State : Type)
 def collect_walk_with_reader (reader : String -> IO (Either CollectReadError String))
   (fuel : Nat) (seen : List String) (visiting : List String) (path : String) : IO Col :=
   match! collect_visit (List String) reader
-    (fun (paths : List String) (name : String) => elem String str_eq name paths)
-    (fun (paths : List String) (name : String) (_source : String) => add_unit name paths)
-    fuel seen visiting path with
+    (fun (paths : List String) (name : String) => any String (prim_string_eq name) paths)
+    (fun (paths : List String) (name : String) (_source : String) => Cons String name paths)
+    fuel (reverse_lin String seen) visiting path with
   | Left error => io_pure (Col, ColErr error)
-  | Right paths => io_pure (Col, ColOk paths)
+  | Right paths => io_pure (Col, ColOk (reverse_lin String paths))
   end;
 
 private inductive CollectSnapshotData : Type :=
@@ -442,8 +458,9 @@ def collect_snapshot_with_reader (reader : String -> IO (Either CollectReadError
   (fuel : Nat) (input : String) : IO (Either String CollectSnapshot) :=
   match! collect_visit (List (Pair String String)) reader
     (fun (files : List (Pair String String)) (path : String) =>
+      let same_path : String -> Bool := prim_string_eq path in
       any (Pair String String) (fun (file : Pair String String) =>
-        let (MkPair name _) := file in str_eq path name) files)
+        let (MkPair name _) := file in same_path name) files)
     (fun (files : List (Pair String String)) (path : String) (source : String) =>
       Cons (Pair String String) (MkPair String String path source) files)
     fuel [] [] input with

@@ -42,32 +42,31 @@ def compiler_suite_shard_go (wanted : Nat) : List SuiteFixture -> Nat -> List Su
 
 def compiler_suite_shards (fixtures : List SuiteFixture) : List (List SuiteFixture) :=
     let empty_shards : List (List SuiteFixture) := replicate (List SuiteFixture) (Nil SuiteFixture) 15 in
-    let regular : List (List SuiteFixture) :=
-      (fix distribute (remaining : List SuiteFixture) (visited : List (List SuiteFixture))
-        (pending : List (List SuiteFixture)) : List (List SuiteFixture) :=
-        match remaining with
-        | Nil => append (List SuiteFixture) (reverse_lin (List SuiteFixture) visited) pending
-        | Cons fixture rest => match pending with
-          | Nil => reverse_lin (List SuiteFixture) visited
+    let finish (visited : List (List SuiteFixture)) (pending : List (List SuiteFixture))
+        (isolated : List SuiteFixture) : List (List SuiteFixture) :=
+      foldr (List SuiteFixture) (List (List SuiteFixture))
+        (fun (shard : List SuiteFixture) (tail : List (List SuiteFixture)) =>
+          Cons (List SuiteFixture) (reverse_lin SuiteFixture shard) tail)
+        [isolated] (rev_append (List SuiteFixture) visited pending) in
+    -- Pending starts at the next shard. Visited holds the updated shards in reverse order.
+    (fix distribute (remaining : List SuiteFixture) (visited : List (List SuiteFixture))
+      (pending : List (List SuiteFixture)) : List (List SuiteFixture) :=
+      match remaining with
+      | Nil => finish visited pending remaining
+      | Cons fixture rest => match rest with
+        | Nil => finish visited pending remaining
+        | Cons _ _ => match pending with
+          | Nil => finish visited pending (compiler_suite_isolated remaining)
           | Cons shard more =>
-              let updated : List (List SuiteFixture) :=
-                Cons (List SuiteFixture) (Cons SuiteFixture fixture shard) visited in
+              let updated : List SuiteFixture := Cons SuiteFixture fixture shard in
               match more with
-              | Nil => distribute rest (Nil (List SuiteFixture)) (reverse_lin (List SuiteFixture) updated)
-              | Cons _ _ => distribute rest updated more
+              | Nil => distribute rest (Nil (List SuiteFixture))
+                  (rev_append (List SuiteFixture) visited [updated])
+              | Cons _ _ => distribute rest (Cons (List SuiteFixture) updated visited) more
               end
           end
-        end) (compiler_suite_regular fixtures) (Nil (List SuiteFixture)) empty_shards in
-    append (List SuiteFixture) (map (List SuiteFixture) (List SuiteFixture) (reverse_lin SuiteFixture) regular)
-      [compiler_suite_isolated fixtures];
-
--- The C host's string order stops at NUL. Break ties using the full bytes.
-private def compiler_suite_key_le (left : String) (right : String) : Bool :=
-    if str_le left right then
-      if str_le right left then
-        if str_eq left right then True else codes_le (str_codes left) (str_codes right)
-      else True
-    else False;
+        end
+      end) fixtures (Nil (List SuiteFixture)) empty_shards;
 
 private def compiler_suite_sorted_keys_unique : List String -> Bool :=
     fix unique (keys : List String) : Bool :=
@@ -89,11 +88,11 @@ private def compiler_suite_regular_balanced (lengths : List Nat) : Bool :=
 
 def compiler_suite_partition_valid (fixtures : List SuiteFixture)
     (shards : List (List SuiteFixture)) : Bool :=
-    let paths : List String := quality_sort String compiler_suite_key_le
+    let paths : List String := quality_sort String str_le
       (map SuiteFixture String suite_fixture_path fixtures) in
-    let names : List String := quality_sort String compiler_suite_key_le
+    let names : List String := quality_sort String str_le
       (map SuiteFixture String suite_fixture_name fixtures) in
-    let selected : List String := quality_sort String compiler_suite_key_le
+    let selected : List String := quality_sort String str_le
       (concat_map (List SuiteFixture) String
         (fun (items : List SuiteFixture) => map SuiteFixture String suite_fixture_path items) shards) in
     let shard_lengths : List Nat := map (List SuiteFixture) Nat
