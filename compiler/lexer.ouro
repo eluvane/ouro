@@ -91,6 +91,42 @@ def kw_chars_uscore : List Nat := n1 95;
 def kw_table : List (Pair (List Nat) Nat) :=
   token_keyword_table;
 
+private def LexerKeywordBucket : Type := List (Pair (List Nat) Nat);
+
+private def lexer_keyword_buckets : Nat -> Nat -> List LexerKeywordBucket :=
+  fix build (count : Nat) (first : Nat) : List LexerKeywordBucket :=
+    match count with
+    | Z => Nil LexerKeywordBucket
+    | S remaining =>
+        let rows : LexerKeywordBucket := filter (Pair (List Nat) Nat)
+          (fun (row : Pair (List Nat) Nat) =>
+            match row with
+            | MkPair name _ => match name with
+              | Nil => False
+              | Cons initial _ => eq_nat initial first
+              end
+            end) kw_table in
+        Cons LexerKeywordBucket rows (build remaining (add first 1))
+    end;
+
+private def lexer_keyword_split : Nat := 110;
+
+private def lexer_keyword_buckets_a_to_m : List LexerKeywordBucket :=
+  lexer_keyword_buckets 13 source_ch_lower_a;
+
+private def lexer_keyword_buckets_n_to_z : List LexerKeywordBucket :=
+  lexer_keyword_buckets 13 lexer_keyword_split;
+
+private def lexer_keyword_lookup (first : Nat) (name : List Nat) : Maybe Nat :=
+  let rows : LexerKeywordBucket :=
+    if ltb_nat first lexer_keyword_split then
+      nth LexerKeywordBucket (Nil (Pair (List Nat) Nat))
+        (sub first source_ch_lower_a) lexer_keyword_buckets_a_to_m
+    else
+      nth LexerKeywordBucket (Nil (Pair (List Nat) Nat))
+        (sub first lexer_keyword_split) lexer_keyword_buckets_n_to_z in
+  source_lookup_id rows name;
+
 -- Every spelling in kw_table starts with a lowercase ASCII letter.
 def classify_ident (name : List Nat) : Maybe Token :=
   match name with
@@ -100,7 +136,7 @@ def classify_ident (name : List Nat) : Maybe Token :=
         if source_bytes_equal name kw_chars_uscore then Just(Token, THole (Nothing Nat))
         else Nothing Token
       else
-        match source_lookup_id kw_table name with
+        match lexer_keyword_lookup first name with
         | Just kid => Just(Token, TKeyword kid)
         | Nothing => Nothing Token
         end

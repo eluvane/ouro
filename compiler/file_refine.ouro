@@ -8,6 +8,7 @@ import "file_refine_case.ouro",
   "file_check_model.ouro",
   "file_check_result.ouro",
   "file_check_environment.ouro",
+  "file_elab_infer.ouro",
   "file_elab_term.ouro",
   "file_check_work.ouro";
 
@@ -124,12 +125,12 @@ def refine_application
     | CFix _ _ _ _ _ => refine_apply refine fuel sig ctx function argument
     end;
 
-def refine_let_body
+private def refine_let_body
     (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
-    (ctx : RefineScope) (expected : Maybe CoreTerm) (value : CoreTerm)
+    (scope : RefineScope) (expected : Maybe CoreTerm) (value : CoreTerm)
     (annotation : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm :=
     check_map CoreTerm CoreTerm (fun (rest : CoreTerm) => CLetIn value annotation rest)
-      (refine(refine_scope_define ctx annotation value, refine_expected_lift expected, body));
+      (refine scope (refine_expected_lift expected) body);
 
 def refine_let
     (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
@@ -139,13 +140,18 @@ def refine_let
     | True =>
         check_bind CoreTerm CoreTerm (refine ctx (Nothing CoreTerm) value)
           (fun (val : CoreTerm) =>
-            check_bind CoreTerm CoreTerm (refine_scope_infer_indexed fuel sig ctx val)
-              (fun (ann : CoreTerm) => refine_let_body refine ctx expected val ann body))
+            let expanded_value : CoreTerm := refine_scope_expand ctx val in
+            check_bind CoreTerm CoreTerm
+              (infer_checked_worker fuel sig (refine_scope_context ctx) (IGTerm expanded_value))
+              (fun (ann : CoreTerm) =>
+                refine_let_body refine (refine_scope_define_expanded ctx ann expanded_value)
+                  expected val ann body))
     | False =>
         check_bind CoreTerm CoreTerm (refine ctx (Nothing CoreTerm) annotation)
           (fun (ann : CoreTerm) =>
             check_bind CoreTerm CoreTerm (refine ctx (Just CoreTerm ann) value)
-              (fun (val : CoreTerm) => refine_let_body refine ctx expected val ann body))
+              (fun (val : CoreTerm) =>
+                refine_let_body refine (refine_scope_define ctx ann val) expected val ann body))
     end;
 
 def refine_fix

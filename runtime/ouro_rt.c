@@ -871,14 +871,14 @@ static clone_chunk *clone_tab_next(clone_tab *t)
 	return t->chunks[chunk];
 }
 
-static void *clone_tab_get(clone_tab *t, const void *key)
+static void *clone_tab_get(clone_tab *t, const void *key, unsigned long hash)
 {
 	uint32_t index;
 	if (t->cap == 0 || key == 0)
 		return 0;
 	if (t->heads == 0)
 		ouro_oom("clone-tab-index", 0);
-	index = t->heads[clone_hash(key) & (t->cap - 1UL)];
+	index = t->heads[hash & (t->cap - 1UL)];
 	while (index != 0) {
 		clone_chunk *entries = clone_tab_chunk(t, index);
 		unsigned long offset = (index - 1U) & (CLONE_CHUNK_SIZE - 1UL);
@@ -919,11 +919,11 @@ static int clone_tab_grow(clone_tab *t)
 	return 1;
 }
 
-static int clone_tab_put(clone_tab *t, const void *key, void *value)
+/* Insert only after a lookup miss for this key. */
+static int clone_tab_insert(clone_tab *t, const void *key, void *value, unsigned long hash)
 {
 	unsigned long bucket;
 	unsigned long offset;
-	uint32_t index;
 	clone_chunk *entries;
 	if (key == 0)
 		return 1;
@@ -931,17 +931,7 @@ static int clone_tab_put(clone_tab *t, const void *key, void *value)
 		return 0;
 	if (t->used >= t->cap && !clone_tab_grow(t))
 		return 0;
-	bucket = clone_hash(key) & (t->cap - 1UL);
-	index = t->heads[bucket];
-	while (index != 0) {
-		entries = clone_tab_chunk(t, index);
-		offset = (index - 1U) & (CLONE_CHUNK_SIZE - 1UL);
-		if (entries->keys[offset] == key) {
-			entries->values[offset] = value;
-			return 1;
-		}
-		index = entries->next[offset];
-	}
+	bucket = hash & (t->cap - 1UL);
 	entries = clone_tab_next(t);
 	if (entries == 0)
 		return 0;
@@ -983,15 +973,17 @@ static ouro_env *clone_env_rec(ouro_env *e, clone_tab *tab, int skip_cur_perm)
 {
 	ouro_env *out;
 	void *seen;
+	unsigned long hash;
 	if (e == 0)
 		return 0;
 	if (clone_share_env(e, skip_cur_perm))
 		return e;
-	seen = clone_tab_get(tab, e);
+	hash = clone_hash(e);
+	seen = clone_tab_get(tab, e, hash);
 	if (seen != 0)
 		return (ouro_env *)seen;
 	out = (ouro_env *)tab->allocate(sizeof(ouro_env));
-	if (!clone_tab_put(tab, e, out))
+	if (!clone_tab_insert(tab, e, out, hash))
 		ouro_oom("clone-tab-growth", clone_tab_want(tab));
 	out->v = 0;
 	out->next = 0;
@@ -1023,12 +1015,13 @@ static ouro_v *clone_copy_value(ouro_v *v, clone_tab *tab, int skip_cur_perm)
 {
 	ouro_v *out;
 	void *seen;
+	unsigned long hash = clone_hash(v);
 	int i;
-	seen = clone_tab_get(tab, v);
+	seen = clone_tab_get(tab, v, hash);
 	if (seen != 0)
 		return (ouro_v *)seen;
 	out = (ouro_v *)tab->allocate(cell_size(v));
-	if (!clone_tab_put(tab, v, out))
+	if (!clone_tab_insert(tab, v, out, hash))
 		ouro_oom("clone-tab-growth", clone_tab_want(tab));
 	out->tag = v->tag;
 	out->n = v->n;

@@ -774,6 +774,21 @@ def module_bare_ctors (units : List SrcUnit)
     (errors : List (Pair Nat Nat)) (names : List Nat) : List Nat :=
   module_bare_ctors_using (Nothing SourceNameIndex) units members refs errors names;
 
+-- Isolated scope maps prepend resolved names. Prepending constructor names
+-- while reading those refs restores candidate order.
+private def module_bare_ctors_from_refs (index : SourceNameIndex)
+    (refs : List (Pair Nat Nat)) : List Nat :=
+  (fix collect (rows : List (Pair Nat Nat)) (found : List Nat) : List Nat :=
+    match rows with
+    | Nil => found
+    | Cons row rest => match row with
+      | MkPair name symbol => match source_name_index_lookup [add symbol Z] index with
+        | Nothing => collect rest found
+        | Just _ => collect rest (Cons Nat name found)
+        end
+      end
+    end) refs (Nil Nat);
+
 private def module_constructor_index (units : List SrcUnit) (members : List ModuleMember)
     : SourceNameIndex :=
   let symbols : List Nat := map ModuleMember Nat
@@ -843,9 +858,22 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
                 | False => module_unqualified_maps owner visible
                     conflicts members
                 end in
-              let mapped : ModuleMaps := module_marker_maps units scope_cache
-                aliases st owner visible
-                local_aliases rules members exports isolate markers base_maps in
+              -- Without an alias, only grants can add a marker binding.
+              let marker_maps_unchanged : Bool := match isolate with
+                | False => False
+                | True => match markers with
+                  | Nil => True
+                  | Cons _ _ => match local_aliases with
+                    | Nil => notb (module_has_rules rules)
+                    | Cons _ _ => False
+                    end
+                  end
+                end in
+              let mapped : ModuleMaps := match marker_maps_unchanged with
+                | True => base_maps
+                | False => module_marker_maps units scope_cache aliases st owner visible
+                    local_aliases rules members exports isolate markers base_maps
+                end in
               match mapped with
               | MkModuleMaps _ refs errors =>
                   let candidates : List Nat := match isolate with
@@ -862,8 +890,11 @@ def module_maps_for_cached_pure (units : List SrcUnit) (aliases : List ModuleAli
                     end in
                   let bare : List Nat := match next_index with
                     | ModuleCtorIndexOnDemand => module_bare_ctors units members refs errors candidates
-                    | ModuleCtorIndexReady index => module_bare_ctors_using
-                        (Just SourceNameIndex index) units members refs errors candidates
+                    | ModuleCtorIndexReady index => match marker_maps_unchanged with
+                      | True => module_bare_ctors_from_refs index refs
+                      | False => module_bare_ctors_using
+                          (Just SourceNameIndex index) units members refs errors candidates
+                      end
                     | ModuleCtorIndexPending => Nil Nat
                     end in
                   let qualified : List Nat :=

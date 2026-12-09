@@ -304,11 +304,11 @@ def check_expansion_children (work : CheckExpansionWork)
         end
     end;
 
-def check_expansion_cost (work : CheckExpansionWork) : Nat :=
+private def check_expansion_extra_cost (work : CheckExpansionWork) : Nat :=
     match work with
-    | CheckExpansionTerm _ _ copies _ => S copies
-    | CheckExpansionTerms _ _ copies _ => S copies
-    | CheckExpansionLookup _ _ _ => 1
+    | CheckExpansionTerm _ _ copies _ => copies
+    | CheckExpansionTerms _ _ copies _ => copies
+    | CheckExpansionLookup _ _ _ => Z
     end;
 
 def check_expansion_batch : Nat -> Nat -> List CheckExpansionWork
@@ -319,10 +319,17 @@ def check_expansion_batch : Nat -> Nat -> List CheckExpansionWork
     | Nil => Just (Pair Nat (List CheckExpansionWork)) (MkPair Nat (List CheckExpansionWork) fuel pending)
     | Cons work rest => match batch with
         | Z => Just (Pair Nat (List CheckExpansionWork)) (MkPair Nat (List CheckExpansionWork) fuel pending)
-        | S next => let cost : Nat := check_expansion_cost work in
-            match compiler_le_nat cost fuel with
-            | False => Nothing (Pair Nat (List CheckExpansionWork))
-            | True => visit next (sub fuel cost) (check_expansion_children work rest)
+        | S next => let extra : Nat := check_expansion_extra_cost work in
+            match extra with
+            | Z => match fuel with
+                | Z => Nothing (Pair Nat (List CheckExpansionWork))
+                | S remaining => visit next remaining (check_expansion_children work rest)
+                end
+            | S _ => let cost : Nat := S extra in
+                match compiler_le_nat cost fuel with
+                | False => Nothing (Pair Nat (List CheckExpansionWork))
+                | True => visit next (sub fuel cost) (check_expansion_children work rest)
+                end
             end
         end
     end;
