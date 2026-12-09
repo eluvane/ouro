@@ -660,7 +660,7 @@ class HostedResultTests(unittest.TestCase):
                               compiler_sha256=self.archive, prepared_tools={"smith": archive},
                               surface_cases=ci_results.smith_surface_cases([gate]))
                 for fields in ({}, {"prepared_tool_archive_sha256": "e" * 64}):
-                    with self.assertRaisesRegex(ValueError, "Smith archive"):
+                    with self.assertRaisesRegex(ValueError, "Anvil archive"):
                         ci_results.check_report(dict(report, gates=[{**row, **fields}]), self.group, job, **kwargs)
                 row["prepared_tool_archive_sha256"] = archive
                 with self.assertRaisesRegex(ValueError, "surface seed cases differ"):
@@ -687,7 +687,7 @@ class HostedResultTests(unittest.TestCase):
             plan, published = ci_gate.hosted_plan(selection, "d" * 40, self.sha, pr_head=None, dependency_review=False)
         needs = {job: {"result": "skipped"} for job in PR_WORKFLOW_JOBS}
         automatic = {**plan, "selection_flags": {**plan["selection_flags"], "full": False}}
-        with self.assertRaisesRegex(ValueError, "Nightly Smith requires an explicit full plan"):
+        with self.assertRaisesRegex(ValueError, "Nightly Anvil requires an explicit full plan"):
             self.verify(plan=automatic, needs=needs, digest=hash_json(automatic))
         needs.update({job["workflow_job"]: {"result": "success"} for job in plan["jobs"].values()})
         needs["paths"]["outputs"] = {k: v if isinstance(v, str) else json.dumps(v) for k, v in published.items()}

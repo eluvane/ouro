@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manifest-driven fixture and exit-status suite for the Clippy-grade firewall."""
+"""Manifest-driven fixture and exit-status suite for Shed."""
 from __future__ import annotations
 
 import argparse
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=True)
 MANIFEST = ROOT / "quality" / "fixtures" / "clippy_grade" / "manifest.json"
-FIREWALL = ROOT / "scripts" / "clippy_grade_firewall.py"
+FIREWALL = ROOT / "scripts" / "shed.py"
 FIREWALL_ENTRY = "tools/clippy/main.ouro"
 FIREWALL_NAME = "ouro-clippy-grade-firewall"
 
@@ -115,18 +115,18 @@ def run_firewall(scope: Path, report: Path, *, profile: str = "strict", warn_onl
 def load_report(report: Path) -> dict[str, Any]:
     data, error = read_json_value(report)
     if error is not None:
-        raise ValueError(f"unreadable clippy-grade report {rel(report)}: {error}")
+        raise ValueError(f"unreadable Shed report {rel(report)}: {error}")
     if not isinstance(data, dict):
-        raise ValueError(f"clippy-grade report {rel(report)} is not a JSON object")
+        raise ValueError(f"Shed report {rel(report)} is not a JSON object")
     return data
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
     data, error = read_json_value(path)
     if error is not None:
-        raise ValueError(f"unreadable clippy-grade manifest {rel(path)}: {error}")
+        raise ValueError(f"unreadable Shed manifest {rel(path)}: {error}")
     if not isinstance(data, dict):
-        raise ValueError(f"clippy-grade manifest {rel(path)} is not a JSON object")
+        raise ValueError(f"Shed manifest {rel(path)} is not a JSON object")
     return data
 
 
@@ -134,11 +134,11 @@ def codes_by_path(report: Path) -> dict[str, set[str]]:
     data = load_report(report)
     findings = data.get("findings", [])
     if not isinstance(findings, list):
-        raise ValueError(f"clippy-grade report {rel(report)} findings is not an array")
+        raise ValueError(f"Shed report {rel(report)} findings is not an array")
     out: dict[str, set[str]] = defaultdict(set)
     for finding in findings:
         if not isinstance(finding, dict):
-            raise ValueError(f"clippy-grade report {rel(report)} has a non-object finding")
+            raise ValueError(f"Shed report {rel(report)} has a non-object finding")
         if finding.get("suppressed_by"):
             continue
         out[str(finding.get("path", ""))].add(str(finding.get("rule_id", "")))
@@ -295,7 +295,7 @@ def source_policy_cases(out: Path) -> list[str]:
 
 def structural_fact_cases(out: Path, timings: PhaseTimings) -> tuple[list[str], Path]:
     """Launch the native fixture oracle; Python does not build semantic facts."""
-    from clippy_grade_firewall import _native_env
+    from shed import _native_env
     from ourosmith.host import prepare_entry
     from ourosmith.limits import run_limited
 
@@ -325,7 +325,7 @@ def structural_fact_cases(out: Path, timings: PhaseTimings) -> tuple[list[str], 
     (out / "grade-invariants.stdout").write_text(grade_result.stdout, encoding="utf-8")
     (out / "grade-invariants.stderr").write_text(grade_result.stderr, encoding="utf-8")
     if grade_result.returncode != 0 or grade_result.stderr or "CLIPPY_GRADE_INVARIANTS: OK" not in grade_result.stdout:
-        failures.append("native clippy grade-cone invariants did not pass")
+        failures.append("native Shed grade-cone invariants did not pass")
     return failures, laws
 
 
@@ -375,7 +375,7 @@ def prepare_firewall(prepared_dir: Path | None) -> Path:
                 cwd=ROOT, env=dict(os.environ), timeout_s=BUILD_TIMEOUT_S, memory_mb=build_memory_mib(),
             )
             if not result.ok:
-                raise ValueError(f"published Clippy firewall verification failed status={result.status} "
+                raise ValueError(f"published Shed verification failed status={result.status} "
                                  f"exit={result.returncode}\n{result.stdout}{result.stderr}")
             return binary(FIREWALL_NAME, directory=directory)
     return prepare_entry(FIREWALL_ENTRY, FIREWALL_NAME)
@@ -383,7 +383,7 @@ def prepare_firewall(prepared_dir: Path | None) -> Path:
 
 def fail_closed_cases(out: Path, executable: Optional[Path] = None) -> list[str]:
     """Black-box native boundary tests; Python does not decide source semantics."""
-    from clippy_grade_firewall import _native_env
+    from shed import _native_env
     from ourosmith.limits import run_limited
 
     if executable is None:
@@ -616,7 +616,7 @@ def prepare_semantic_laws(timings: PhaseTimings) -> Path:
 
 def semantic_law_cases(out: Path, timings: PhaseTimings, laws: Optional[Path] = None) -> list[str]:
     """Native proof/contract/resource laws; host code only launches and reports."""
-    from clippy_grade_firewall import _native_env
+    from shed import _native_env
     from ourosmith.host import prepare_entry
     from ourosmith.limits import RunResult, run_limited
 

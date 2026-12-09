@@ -88,7 +88,7 @@ From the repository root, run the generated standard-library application
 case and the application helper tests with the bootstrap toolchain.
 
 ```sh
-python3 scripts/ouro_smith.py replay --layer surface --seed 1 --case stdlib_application
+python3 scripts/anvil.py replay --layer surface --seed 1 --case stdlib_application
 sh scripts/ouro1.sh test tests/practical_application_surface_tests.ouro
 ```
 

@@ -372,7 +372,7 @@ def refresh(matrix, report, validation):
 def run(args):
     report = load_report(Path(args.report)) if args.report else None
     if report is None:
-        raise ValueError("migration requires an executed OuroSmith --report")
+        raise ValueError("migration requires an executed Anvil --report")
     matrix = build_matrix(report, args.validation)
     from ourosmith.evidence import profile_problems, validation_problems
     from ourosmith.provenance import source_state

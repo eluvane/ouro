@@ -665,7 +665,7 @@ unfinished build. The build report records this decision as `emission_cache`.
 The lint suite always invokes this receipt check before running its binary,
 including when only a build helper or a transitive import has changed.
 The builder also prepares every required companion beside the parent tool.
-Lint requires the style and Clippy workers, including Clippy's structural worker;
+Lint requires the style and Shed workers, including Shed's structural worker;
 their transitive sources and individual binary receipts must all remain current.
 The lint launcher keeps successful preparation output in its build log, preserving
 the empty stdout/stderr contract for a clean invocation; build failures print that log.
@@ -682,7 +682,7 @@ the build driver and 512 MiB per worker. When available memory is unknown, it
 uses at most two workers. An explicit standalone `--jobs` sets the worker
 count. External memory and timeout limits still apply.
 
-On Windows, C-host builds of lint, both analyzers, fmt, fix, Clippy and the quality
+On Windows, C-host builds of lint, both analyzers, fmt, fix, Shed and the quality
 inventory worker embed a process-local UTF-8 application manifest. They require Windows 10 version 1903
 or later, so command-line paths and filesystem calls use the same UTF-8 bytes
 as Ouro strings. The build driver uses Windows resource APIs; no SDK tool or

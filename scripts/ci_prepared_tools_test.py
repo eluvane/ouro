@@ -189,7 +189,7 @@ class PreparedToolTests(unittest.TestCase):
                          "compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}")
         self.assertEqual(field(producer, "outputs", 4), "artifact: ${{ steps.tools.outputs.artifact }}\n"
                          "sha256: ${{ steps.tools.outputs.sha256 }}")
-        diagnostics = ci_gate.workflow_step(producer, "Upload Smith build timings")
+        diagnostics = ci_gate.workflow_step(producer, "Upload Anvil build timings")
         self.assertLess(producer.index(prepare), producer.index(diagnostics))
         self.assertEqual(field(diagnostics, "if-no-files-found", 10), "error")
         self.assertEqual(field(diagnostics, "path", 10).splitlines(), ["_build/ci/prepared/smith-build/tool-schedule.json",
@@ -234,7 +234,7 @@ class PreparedToolTests(unittest.TestCase):
         self.builder.assert_called_once()
 
     def test_smith_profiles_consume_one_source_bound_bundle_after_stage_admission(self):
-        import ouro_smith
+        import anvil
         from ourosmith import host, provenance
         from ourosmith.report import Report
         from ourosmith.surface import parity
@@ -242,7 +242,7 @@ class PreparedToolTests(unittest.TestCase):
         self.compiler.write_bytes(b"compiler fixture" * 400)
         self.identity["binary_sha256"] = sha256_file(self.compiler)
         self.packet = self.packet.with_name("smith.zip")
-        for module in (host, provenance, parity, ouro_smith):
+        for module in (host, provenance, parity, anvil):
             self.enterContext(patch.object(module, "ROOT", self.root))
 
         def produce(_out, compiler):
@@ -275,7 +275,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(sha256_file(self.packet), digest)
         self.assertEqual(self.output.read_bytes(), original_outputs)
         self.enterContext(patch.dict(os.environ, {"OURO_SMITH_TOOL_ARCHIVE_SHA256": digest}))
-        rebuild = self.enterContext(patch.object(ouro_smith, "prepare_tools", side_effect=AssertionError("unexpected rebuild")))
+        rebuild = self.enterContext(patch.object(anvil, "prepare_tools", side_effect=AssertionError("unexpected rebuild")))
         stage = self.root / "_build/stage_loop"
         stage.mkdir()
         record = {"stages": 2, "pass": True, "frontend_eq": True, "backend_eq": True,
@@ -288,7 +288,7 @@ class PreparedToolTests(unittest.TestCase):
             report = Report(profile=profile, generator_hash="test", seeds=[1], command="test")
             report.sections["provenance"] = {"binaries": {}}
             args = Namespace(profile=profile, compiler=self.compiler)
-            return ouro_smith.surface_tools(args, self.root / profile, report), report
+            return anvil.surface_tools(args, self.root / profile, report), report
 
         ordinary, pr = consume("pr")
         nightly, extended = consume("nightly")
@@ -302,7 +302,7 @@ class PreparedToolTests(unittest.TestCase):
         different = b"different valid stage"
         (stage / "ouro1_stage2").write_bytes(different)
         proof.write_text(json.dumps({**record, "artifacts": {"binary_sha256": sha256_bytes(different)}}))
-        self.assertIn("differs from the Smith tool producer", consume("nightly")[1].skips[0]["why"])
+        self.assertIn("differs from the Anvil tool producer", consume("nightly")[1].skips[0]["why"])
         filename = "ouro-fix-check" + (".exe" if os.name == "nt" else "")
         companion = ordinary["ouro-fix"].parent / filename
         companion.chmod(0o755)
@@ -364,7 +364,7 @@ class PreparedToolTests(unittest.TestCase):
         compare({**candidate, "run_id": 21, "attempt": 2}, error="distinct runs")
         compare({**candidate, "repository_id": "31"}, error="same repository")
         members["ouro-test"]["build_key"] = "bad"
-        compare(candidate, error="invalid Smith fingerprint digest: ouro-test")
+        compare(candidate, error="invalid Anvil fingerprint digest: ouro-test")
         self.builder.assert_not_called()
 
     def test_failed_smith_export_removes_old_fingerprints(self):

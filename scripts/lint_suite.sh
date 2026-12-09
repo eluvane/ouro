@@ -2,12 +2,13 @@
 set -eu
 phase=all
 shard=
-usage='usage: lint_suite.sh [--phase=all|fixtures|production|clippy|contracts] [--shard=1/4|2/4|3/4|4/4]'
+usage='usage: lint_suite.sh [--phase=all|fixtures|production|shed|contracts] [--shard=1/4|2/4|3/4|4/4]'
 case "$#" in
 0) ;;
 1)
 	case "$1" in
-	--phase=all|--phase=fixtures|--phase=production|--phase=clippy|--phase=contracts) phase=${1#--phase=} ;;
+	--phase=shed|--phase=clippy) phase=clippy ;;
+	--phase=all|--phase=fixtures|--phase=production|--phase=contracts) phase=${1#--phase=} ;;
 	*)
 		printf '%s\n' "$usage" >&2
 		exit 2
@@ -210,7 +211,7 @@ tr -d '\r' <"$out/quality-input-tests.out" | grep -Fx 'QUALITY_INPUT_TESTS rows=
 test ! -s "$out/quality-diagnostic-tests.err"
 test "$(grep -c '^ok ' "$out/quality-diagnostic-tests.out")" -eq 29
 
-fixtures=$("$PYTHON" "$ROOT/scripts/ouro_smith.py" prepare --group lint)
+fixtures=$("$PYTHON" "$ROOT/scripts/anvil.py" prepare --group lint)
 "$BIN" --selftest "--out=$out" "--bad-root=$fixtures/bad" "--good-root=$fixtures/good" \
 	>"$out/selftest.out" 2>"$out/selftest.err"
 cat "$out/selftest.out"
@@ -364,14 +365,14 @@ if grep -q '^FAIL ' "$out/semantic-performance.out"; then
 	exit 1
 fi
 
-echo "=== bounded Clippy session transport and scheduling ==="
+echo "=== bounded Shed session transport and scheduling ==="
 if [ -x "${semantic_session}.exe" ]; then
 	semantic_session="${semantic_session}.exe"
 fi
 session_suffix=$("$PYTHON" -c 'import os, sys; sys.stdout.write(".exe" if os.name == "nt" else "")')
 session_worker="$session_worker$session_suffix"
 if [ ! -x "$session_worker" ]; then
-	printf 'LINT_SUITE: FAIL prepared Clippy worker unavailable: %s\n' "$session_worker" >&2
+	printf 'LINT_SUITE: FAIL prepared Shed worker unavailable: %s\n' "$session_worker" >&2
 	exit 1
 fi
 session_lifetime=$(mktemp -d "$out/session-lifetime.XXXXXX")
@@ -521,9 +522,9 @@ for entry in samples/*; do
 		set -- "$@" "$entry"
 	fi
 done
-# One driver: language, proven style, and semantic Clippy. Sequential
+# One driver: language, proven style, and Shed. Sequential
 # family dispatch keeps json and the compiler frontend in separate
-# processes. Do not raise the 8 GiB parent / 3072 MiB Clippy caps.
+# processes. Do not raise the 8 GiB parent / 3072 MiB Shed caps.
 if [ -n "$shard" ]; then
 	set -- --shard "$shard" std compiler tools "$@" \
 		"$production/samples/pkg" samples/bench/core_suite.ouro
@@ -551,7 +552,7 @@ if [ "$phase" = all ] || [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 		result="$out/$fixture"
 		started=$(quality_clock_ms)
 		status=0
-		"$PYTHON" "$ROOT/scripts/clippy_grade_firewall.py" --profile strict --lint-companion \
+		"$PYTHON" "$ROOT/scripts/shed.py" --profile strict --lint-companion \
 			--scope "$source_path" >"$result.out" 2>"$result.err" || status=$?
 		quality_timing_finish lint run "$fixture" "$status" "$started"
 		if [ -z "$diagnostic" ]; then
@@ -580,8 +581,8 @@ if [ "$phase" = all ] || [ "$phase" = clippy ] || [ "$phase" = contracts ]; then
 fi
 
 if [ "$phase" = all ] || [ "$phase" = clippy ]; then
-echo "=== clippy-grade native compiler check ==="
-# Check the split Clippy units. Grade and structural cones stay separate so
+echo "=== Shed native compiler check ==="
+# Check the split Shed units. Grade and structural cones stay separate so
 # one unit never imports both std/json and the compiler frontend. Do not
 # treat an OOM as acceptance.
 for clippy_unit in \
@@ -600,14 +601,14 @@ for clippy_unit in \
 	if [ "$clippy_check_status" -ne 0 ] ||
 		! grep -Fx CHECK_OK "$out/clippy-check-$clippy_stem.out" >/dev/null ||
 		grep -q CHECK_FAIL "$out/clippy-check-$clippy_stem.out"; then
-		echo "LINT_SUITE: FAIL clippy native check $clippy_unit" >&2
+		echo "LINT_SUITE: FAIL Shed native check $clippy_unit" >&2
 		cat "$out/clippy-check-$clippy_stem.out" >&2
 		cat "$out/clippy-check-$clippy_stem.err" >&2
 		exit 1
 	fi
 done
 
-echo "=== clippy-grade deny firewall fixtures ==="
+echo "=== Shed deny firewall fixtures ==="
 clippy_timing_start
 clippy_grade_status=0
 "$PYTHON" "$ROOT/scripts/clippy_grade_suite.py" --out "$out/clippy_grade" \

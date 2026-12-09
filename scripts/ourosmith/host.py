@@ -203,7 +203,7 @@ def prepare_tools(out: Path, compiler: Path) -> tuple[dict[str, Path], dict]:
     # Complete digests remain in receipts; short paths fit native Windows builds.
     directory = (cfg.path("build_dir") / "smith-tools" / producer_hash[:16]).resolve()
     if not directory.is_relative_to(ROOT):
-        raise ValueError("Smith native tool outputs must stay inside the repository")
+        raise ValueError("Anvil native tool outputs must stay inside the repository")
     out = Path(out)
     schedule_path = out / "tool-schedule.json"
     jobs = job_count()

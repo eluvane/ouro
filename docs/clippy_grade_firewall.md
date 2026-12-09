@@ -1,8 +1,10 @@
-# Clippy-grade deny firewall
+# Shed semantic lint
 
-The `semantic` family of `ouro1 lint` uses the compiler lexer and parser,
-import resolver, and a read-only declaration index. It includes clone
-analysis. The other lint families cover language and proven style rules.
+<a name="clippy-grade-deny-firewall"></a>
+
+Shed provides the `semantic` family of `ouro1 lint`. It uses the compiler
+lexer, parser, import resolver, and a read-only declaration index. It includes
+clone analysis. The other lint families cover language and proven style rules.
 `analyze` also provides repository graph and structured analysis.
 
 ## Run it
@@ -14,10 +16,14 @@ reports. [Build the bootstrap toolchain](getting_started.md#build-the-bootstrap-
 
 ```sh
 sh scripts/ouro1.sh lint --deny --family semantic --profile project std
-python3 scripts/clippy_grade_firewall.py --profile strict --scope std
-python3 scripts/clippy_grade_firewall.py --list-rules
+python3 scripts/shed.py --profile strict --scope std
+python3 scripts/shed.py --list-rules
 python3 scripts/clippy_import_gap.py
 ```
+
+The original Clippy command, `python3 scripts/clippy_grade_firewall.py`,
+remains available for existing scripts. Run the focused fixture suite with
+`sh scripts/lint_suite.sh --phase=shed`. The suite also accepts `--phase=clippy`.
 
 `clippy_import_gap.py` reads the stub inventories, import graph, and match arms.
 It reports a harvested use of a declaration that the walker would not load, a
@@ -70,7 +76,7 @@ file, because those token indexes no longer address the snapshot. When present,
 the reported line and column are the expression's first byte, so a suppression
 on the previous line applies to that expression. The reporting cone rejects
 incomplete, noncanonical, or out-of-range frames and unknown emitted IDs. A
-range is a position, not an automatic edit. Semantic Clippy findings remain
+range is a position, not an automatic edit. Shed findings remain
 manual suggestions.
 
 Each definition is traversed once into shared call/value/binder/flow facts.
@@ -126,14 +132,14 @@ general near-clone or wrapper-removal proof, and no automatic public API deletio
 are recorded in `quality/clippy_rule_audit.json`; retirement is not a severity
 downgrade. Name length, `_checked` spelling, function size, parameter counts,
 stdout text, basename/layer guesses and apparent overwrite intent no longer
-produce Clippy diagnostics. Existing lint duplicate-import checks remain.
+produce Shed diagnostics. Existing lint duplicate-import checks remain.
 
 | Rule | Strict | Evidence |
 | --- | --- | --- |
-| `OURO-CLIPPY-FRONTEND-001` | `fatal` | The compiler frontend or structural fact build did not complete; Clippy cannot publish a successful analysis. |
-| `OURO-CLIPPY-SUPPRESS-001` | `fatal` | Blanket clippy-grade suppressions hide quality debt across unrelated findings. |
-| `OURO-CLIPPY-SUPPRESS-002` | `fatal` | A clippy-grade suppression without a reason is not reviewable. |
-| `OURO-CLIPPY-SUPPRESS-003` | `fatal` | A suppression references a rule id that is not in the clippy-grade inventory. |
+| `OURO-CLIPPY-FRONTEND-001` | `fatal` | The compiler frontend or structural fact build did not complete, so Shed cannot publish a successful analysis. |
+| `OURO-CLIPPY-SUPPRESS-001` | `fatal` | Blanket Shed suppressions hide quality debt across unrelated findings. |
+| `OURO-CLIPPY-SUPPRESS-002` | `fatal` | A Shed suppression without a reason is not reviewable. |
+| `OURO-CLIPPY-SUPPRESS-003` | `fatal` | A suppression references a rule id that is not in the Shed inventory. |
 | `OURO-CLIPPY-REDUNDANT-001` | `deny` | An unannotated local is immediately returned through the same lexical binder, with no intervening expression. |
 | `OURO-CLIPPY-REDUNDANT-004` | `deny` | Every distinct arm of a complete closed local enum match returns the same proven value; the scrutinee is a value and the arms contain no calls. |
 | `OURO-CLIPPY-CHECKED-001` | `deny` | User-facing code bypasses checked filesystem reading. |
@@ -221,7 +227,7 @@ intersections with out-of-bounds slicing and reflexive search.
 
 The [autofixer](tooling.md#autofixer) owns CLI modes and rule applicability;
 [safe rewrites](quality.md#precision-and-safe-rewrites) own compiler checking,
-source staging, and recovery. Semantic Clippy findings are review suggestions:
+source staging, and recovery. Shed findings are review suggestions:
 a proof of a finding is not an edit certificate. `fix --check` remains nonzero
 while review-required proposals remain. Whole-production fix/format convergence
 and post-fix cross-tool severity checks are not established.
@@ -249,7 +255,7 @@ companion is never used after a failed freshness check.
 ## Session lifetime boundary
 
 The structural worker accepts `--session SOURCE_ROOT PATH...`; the production
-lint and Clippy-grade reporter supervise these sessions. Build a C-host worker
+lint and the Shed reporter supervise these sessions. Build a C-host worker
 through `native_tool_build.py`: plain C emission without its required
 lifetime hooks is not a session-enabled tool build. The legacy single-root
 and at-most-two-root batch paths keep their existing dispatch and errors.
@@ -368,7 +374,7 @@ not complete reporter fields, fix applicability or analyzer-report parity.
 `tests/clippy_semantic/session_scope.c` is a standalone real-runtime fixture
 for deferred IO, surviving closures/errors, ancestor identity sharing and
 100 nested epoch resets. Its allocation workload is synthetic, not a native
-Clippy RSS or throughput benchmark. Native compilation and execution are
+Shed RSS or throughput benchmark. Native compilation and execution are
 required before any memory-bound claim. Source/protocol tests alone do not
 establish native memory usage, throughput, or full diagnostic/analyzer/fix parity.
 
@@ -446,5 +452,5 @@ longer lists.
 `proofs.ouro` checks missing, unknown, false, and duplicate evidence for all
 twenty proof kinds. These laws support review suggestions.
 
-[CI](ci.md#local-profiles) owns the required Clippy suite. Authored fixtures
+[CI](ci.md#local-profiles) owns the required Shed suite. Authored fixtures
 and laws do not imply a completed production run.

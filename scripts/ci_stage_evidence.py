@@ -1,4 +1,4 @@
-"""Publish and verify the fresh fixpoint used by hosted nightly Smith."""
+"""Publish and verify the fresh fixpoint used by hosted nightly Anvil."""
 from __future__ import annotations
 
 import argparse

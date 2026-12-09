@@ -166,7 +166,7 @@ expression, and a local value shadowing the definition does not inherit its
 labels. Unqualified label spelling remains stable when the definition is
 referred to through a module alias.
 
-Quality analysis reads only argument values as expressions. Clippy retains
+Quality analysis reads only argument values as expressions. Shed retains
 known-callee effect and checked-result obligations for named calls while
 using unknown positional facts for argument-specific proofs; exact
 argument-position precision requires declaration metadata in that analyzer.
@@ -605,6 +605,6 @@ bootstrap inputs do not use list trailing commas or spreads; the new parser
 accepts them after bootstrapping.
 
 Verify live LSP ranges and navigation separately from parser behavior. The
-dedicated parser, formatter, frontend/security, Clippy, bootstrap, and PR gates
+dedicated parser, formatter, frontend/security, Shed, bootstrap, and PR gates
 remain required for toolchain acceptance. See the maintained commands in
 [CI](../ci.md#local-profiles).

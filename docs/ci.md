@@ -262,7 +262,7 @@ samples and allocations during browser startup are outside this measurement.
 
 ## Local profiles
 
-[OuroSmith](ouro_smith.md) runs canonical Ouro Core laws and generated surface
+[Anvil](ouro_smith.md) runs canonical Ouro Core laws and generated surface
 checks in the aggregate's `smith` group. OCaml, opam, Dune, and independent
 Python Core replay are retired from the required profiles. Full runs the
 deeper generated profile after the stage-loop fixpoint gate; missing required
@@ -353,8 +353,8 @@ The verified default build in `_build/c` can seed this locked cache. Reuse
 requires the full bootstrap key, including matching reproducibility flags, and
 verification of the binary and its complete bootstrap evidence. `OURO_CACHE=0`
 selects fresh preparation. Independent checks in the `checks` group can use
-separate local checkouts. The hosted group inventory and nightly stage-to-Smith
-dependency retain their existing order.
+separate local checkouts. The nightly Anvil profile follows the stage-loop
+fixpoint in the hosted group order.
 The runner rejects a group
 inventory that omits, duplicates, or invents a gate; its self-test also checks
 complete matrix coverage and the affected-path routing contracts. `analysis`
@@ -384,8 +384,8 @@ sh scripts/analyze_precision_suite.sh --profile=contracts --family=all \
 The `lint-semantic-contracts` gate in `lint-contracts` accepts distinct
 declaration types and rejects the ambiguous declaration with its required
 diagnostic. Changes to a lint rule or fixture also select its owning
-`lint-fixtures` or `lint-clippy` phase. `lint-clippy` covers the declaration
-pair when selected.
+`lint-fixtures` or `lint-clippy` gate. The `lint-clippy` gate runs the Shed
+phase (`--phase=shed`) and covers the declaration pair.
 
 The nightly and manual profiles schedule `lint-fixtures`, `lint-production-1`
 through `lint-production-4`, and
@@ -396,14 +396,14 @@ production shards retain the complete source inventory and deny verdicts. Each
 uses `--phase=production --shard=N/4`; the native lint owner completes and
 deduplicates the inventory before selecting every fourth file in its stable
 order. All families run for each selected file, including the prepared package
-snapshot and explicit bench source. Clippy requires all four compiler checks
+snapshot and explicit bench source. Shed requires all four compiler checks
 and the expected grade fixture verdicts. The grade suite can reuse the
 firewall and structural worker built in the same tool directory after it
 verifies both receipts against the selected compiler and inputs. The `proofs`,
 `contracts`, `resources`, `lifetime`, and `precision` laws share one executable. The
 `process_status` laws use a separate executable. Each law group runs in its
 own process. `LINT_SUITE_TIMING` rows in `gate.log` record each compiler check
-and the grade suite, plus tool preparation in `--phase=clippy`. Detailed grade
+and the grade suite, plus tool preparation in `--phase=shed`. Detailed grade
 suite times are in `clippy_grade/timings.json` under the lint suite output
 directory.
 The registry rejects missing, duplicated, reordered or recombined phases and
@@ -486,7 +486,7 @@ The native runner checks, builds and runs every fixture in order, including
 after a preparation failure. An exact or fallback suite-cache hit skips
 preparation. The dedicated `source_spans` shard uses one slot.
 
-OuroSmith compiler evidence requires all sixteen compiler gate commands and their
+Anvil compiler evidence requires all sixteen compiler gate commands and their
 source-bound receipts. The shard runners must agree on the full inventory and
 binary identity; their combined artifacts must cover every fixture exactly once.
 The standalone `sh scripts/test_suite.sh --compiler-checking` schedules all
@@ -540,7 +540,7 @@ The default C build selection remains available separately, and its results
 must identify that backend. A generated-C candidate cannot exercise bounded
 native capture. Hosted C-host suites set `OURO_TEST_CHECK` /
 `OURO_HOSTED_COMPILER_WRAPPER` to `scripts/ouro1.sh` (and `OURO_TEST_BUILD` to
-`scripts/build_tool.sh`) so test, LSP, package, sample, and Smith tool
+`scripts/build_tool.sh`) so test, LSP, package, sample, and Anvil tool
 processes invoke the current compiler without a Windows `coil.exe` sibling.
 These invocations supply evidence for the retained suites. Native bootstrap and
 full PR validation have separate requirements.
@@ -566,7 +566,7 @@ profile runs `language-speed-simplicity` and `fix` in separate jobs. The manual
 profile runs both in `checks`.
 The PR, nightly and manual profiles isolate parity and syntax quality in their respective
 checks groups, with the existing gate commands and per-program limits.
-In Full, the `trust` job runs stage-loop fixpoint/drift and then the nightly OuroSmith
+In Full, the `trust` job runs stage-loop fixpoint/drift and then the nightly Anvil
 corpus in the same checkout. Full also runs the PR corpus (seeds 1–40) in
 `smith-pr` on both hosts and runs the harness self-tests in `smith-selftest`.
 Scheduled Full also runs kernel hardening on Apple Silicon and Intel macOS.
@@ -579,7 +579,7 @@ selected. Other CI events run them in `host-smith`. In the hosted
 CPU slots, `ouro-smith` reserves 6144 MiB when that much memory is available
 after headroom. This allows two native tool builds at 3072 MiB each. With
 4096 to 6143 MiB available it reserves 4096 MiB. The hosted `kernel-extra`
-OuroSmith gate reserves 4096 MiB with two slots and at least that much memory.
+Anvil gate reserves 4096 MiB with two slots and at least that much memory.
 A smaller or unknown budget uses the ordinary scheduling policy. The one-slot
 minimum is 3072 MiB. Child processes keep their existing limits.
 
@@ -671,9 +671,9 @@ bounded compiler depth and semantic lint contracts.
 When missing revisions, Git errors, timeouts, oversized output or empty or
 invalid diffs prevent the planner from verifying the changes, it also selects
 Windows and portable hardening. Manual CI dispatch (`--full`) and scheduled
-Full run Nightly Smith, all production lint shards, both lint fixture phases
-and extended analyzer precision. Release admission requires a complete Full
-result at the candidate commit.
+Full run the Anvil nightly profile, all production lint shards, both lint
+fixture phases and extended analyzer precision. Release admission requires
+a complete Full result at the candidate commit.
 
 The compiler-free `docs-text` gate and CI runner self-test run in `fast-host`
 when Git can verify a diff confined to prose edits in existing Markdown. The
@@ -686,7 +686,7 @@ decision under `selection_flags.docs_text`.
 
 Edits to `tools/fmt.ouro`, `tools/fix/main.ouro` or `tools/analyze/main.ouro`
 select the corresponding suite and suites that exercise that entry point. They
-keep scoped lint, affected compiler fixture shards and the shared Smith
+keep scoped lint, affected compiler fixture shards and the shared Anvil
 regression. Shared tool modules retain the broader route. If the diff also
 changes runtime or other platform-sensitive inputs, it still selects their
 platform jobs.
@@ -725,19 +725,20 @@ start as soon as their own prerequisites finish. A single selected shard
 prepares its tools in its own job.
 
 The default mode, `with-smith`, shares the surface tools when manual CI selects
-both Smith profiles. After the host compiler is ready, two Linux jobs can
-start. One builds the seven tools and their companions. The other runs the
-stage-loop fixpoint and generated drift checks. Each profile checks
-the archive digest, workflow origin, host compiler, source manifests and native
-build receipts before running the tools. Nightly Smith also requires the fresh
+both Anvil profiles. After the host compiler is ready, Prepare Anvil tools
+builds the seven tools and their companions while a separate Linux job runs
+the stage-loop fixpoint and generated drift checks. Each profile checks the
+archive digest, workflow origin, host compiler, source manifests and native
+build receipts before running the tools. Nightly Anvil also requires the fresh
 stage-loop binary to match its tool producer. The gate report records the
 consumed archive digest. A failed verification fails the gate.
-PR Smith can start as soon as the tools are ready. Nightly Smith also waits for
-the fixpoint producer. Its handoff contains the final executable and the passing
-drift report with the stage result. The consumer checks the producer digest,
-workflow, attempt, tested commit, plan, stage input signature and verified host
-compiler before installing the stage for parity checks. A partial rerun can
-use the successful producer from an earlier attempt of the same run.
+Prepared Anvil can start the PR profile as soon as the tools are ready.
+Nightly Anvil also waits for the fixpoint producer. The producer hands off
+the final executable and the passing drift report with the stage result.
+Nightly Anvil checks the producer digest, workflow, attempt, tested commit,
+plan, stage input signature and verified host compiler before installing the
+stage for parity checks. A partial rerun can use the successful producer
+from an earlier attempt of the same run.
 The `smith-tool-build-<run-id>-<attempt>` artifact contains the schedule and
 `tool-fingerprints.json`. To check whether any of the seven tools and its
 companions had identical build inputs across two runs, compare their saved files.
@@ -747,15 +748,15 @@ The report distinguishes build keys, binary hashes and missing evidence.
 python3 scripts/ci_prepared_tools.py compare-smith "$BASELINE_FINGERPRINTS" "$CURRENT_FINGERPRINTS"
 ```
 
-Set `OURO_CI_PREPARED_TOOLS=enabled` to build Smith tools in each profile. With
+Set `OURO_CI_PREPARED_TOOLS=enabled` to build Anvil tools in each profile. With
 local tool preparation, the manual `trust` job runs the fresh fixpoint and
-Nightly Smith in the same checkout. For a comparison with `with-smith`, use
-the same tested commit and cache state. Measure elapsed time from host compiler
-completion until Nightly Smith finishes, including queue time and artifact
-transfers.
+the Anvil nightly profile in the same checkout. For a comparison with
+`with-smith`, use the same tested commit and cache state. Measure elapsed time
+from host compiler completion to the end of the nightly profile, including
+queue time and artifact transfers.
 
 For each selected surface profile, the PR plan lists generated seed and
-mutation IDs under `smith_surface_seed_cases`. In the Smith report the
+mutation IDs under `smith_surface_seed_cases`. In the Anvil report the
 matching counts are under `summary.layers.surface.coverage.seed_cases`.
 Recipes, forms and retained corpus have their own coverage checks.
 
@@ -813,8 +814,8 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 | Site and editor | The affected build, checks and tests. Shared Biome configuration selects both jobs |
 | Formatter, fixer and analyzer implementations | Formatter, fixer, affected analyzer precision, memory budgets, LSP and integration tests |
 | Package manager | Package suite, user tests, memory budgets and release packaging |
-| LSP implementation | LSP protocol, memory budgets and OuroSmith |
-| Documentation generator | Documentation, memory budgets and OuroSmith. The shared document model also selects LSP. |
+| LSP implementation | LSP protocol, memory budgets and Anvil |
+| Documentation generator | Documentation, memory budgets and Anvil. The shared document model also selects LSP. |
 | Browser JavaScript and HTML, extension packager and measurement tool | Browser JavaScript tests in `fast-host` |
 | Browser Wasm builder, package lock reader, extension artifact verification and measurement, Chromium and Firefox runners and their tests | Browser build unit tests in `fast-host`, Python syntax and lint, host-bound inventory and structural quality |
 | Loopback smoke runner | Python syntax and lint, host-bound inventory and structural quality |
@@ -824,8 +825,8 @@ The following inputs have mapped consumers in `scripts/ci_gate.py`.
 | Full and Pages workflows | CI runner self-tests, workflow policy and documentation checks |
 | Release workflow, release categories, packaging script and release documentation | Release packaging self-tests and metadata validation |
 | PR workflow, CI runner and CI documentation | Routing and consumer self-tests, repository policy and compiler configuration |
-| OuroSmith provenance collector | Source, binary and stage-receipt regression tests in the CI runner self-test |
-| OuroSmith surface regression records | Replay through the PR OuroSmith profile |
+| Anvil provenance collector | Source, binary and stage-receipt regression tests in the CI runner self-test |
+| Anvil surface regression records | Replay through the PR Anvil profile |
 | Kernel hardening budgets and baseline | Kernel hardening on Linux and macOS. The budgets also select kernel-extra and the host-bound inventory. |
 | Memory budgets and baseline | Memory budget suite. The baseline also selects the host-bound inventory. |
 | API fingerprint fragments under `quality/api_surface/` | Regenerate and compare the public API baseline |
@@ -911,7 +912,7 @@ compiler backend or bootstrap, an unavailable diff, manual CI and Full
 select the complete parity suite. It
 requires acceptance on both paths for its positive programs, including
 `compiler/extract.ouro`. Generated negative compiler cases retain their exact
-diagnostic contracts in OuroSmith.
+diagnostic contracts in Anvil.
 
 Changes to the compiler implementation select all sixteen `compiler-checking-1`
 through `compiler-checking-16` gates. A fixture-only PR can select its owning
@@ -1393,7 +1394,7 @@ and assertions in Ouro. Their documented shell commands are compiler/bootstrap
 compatibility launchers; `lint_suite.sh` compiler-checks
 `tools/clippy/core.ouro`, `tools/clippy/scan.ouro`,
 `tools/clippy/structural_main.ouro`, and `tools/clippy/main.ouro`, then runs the
-host-bound Python Clippy-grade fixture suite. `scripts/process_stdin.sh` is the
+host-bound Python Shed fixture suite. `scripts/process_stdin.sh` is the
 minimal
 stdin adapter until `proc_exec` grows a typed stdin argument.
 
@@ -1718,7 +1719,7 @@ adapter requires an explicit `OURO_BUILD_TOOL_MODE=host-wrapper`; unsupported
 entries fail instead of switching to native. `OURO_BUILD_TOOL_MODE=auto` remains
 only as a named compatibility mode and reports the selected backend and reason.
 
-Manifest-only OuroSmith checks prepare `collect` and `test`; the full generated
+Manifest-only Anvil checks prepare `collect` and `test`; the full generated
 profiles still prepare every required text and test tool.
 
 ## Performance evidence

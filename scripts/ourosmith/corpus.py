@@ -184,7 +184,7 @@ def run_corpus(report, program, *, timeout_s=20, directory=CORPUS_DIR, only=None
                 kind = "oracle-unavailable"
             report.add(Finding(LAYER, name, kind, 0, report.profile, report.generator_hash, name,
                                "native-retained", "typed retained law holds", detail,
-                               {"entry": program.entry, "law": name}, "python scripts/ouro_smith.py corpus"))
+                               {"entry": program.entry, "law": name}, "python scripts/anvil.py corpus"))
     else:
         summary.property_checks += len(RETAINED_LAWS)
         summary.positive_checks += len(RETAINED_LAWS) - len(RETAINED_REJECTIONS)
@@ -196,7 +196,7 @@ def run_corpus(report, program, *, timeout_s=20, directory=CORPUS_DIR, only=None
         summary.notes.append("Requested " + only + "; native driver executed every retained law")
     selected = [case for case in cases if only is None or case.name == only]
     if selected and smith_program is None:
-        report.skip("kernel-corpus:recipes", "native Smith driver unavailable for saved recipes")
+        report.skip("kernel-corpus:recipes", "native Anvil driver unavailable for saved recipes")
         return
     for case in selected:
         config = read_recipe(case.data["recipe"])
@@ -206,7 +206,7 @@ def run_corpus(report, program, *, timeout_s=20, directory=CORPUS_DIR, only=None
         if failure is not None:
             report.add(Finding(LAYER, failure.prop, failure.classification, config.seeds[0], report.profile,
                                report.generator_hash, case.name, "native-recipe", failure.expected, failure.detail,
-                               case.data["recipe"], f"python scripts/ouro_smith.py corpus --only {case.name}"))
+                               case.data["recipe"], f"python scripts/anvil.py corpus --only {case.name}"))
         else:
             summary.property_checks += 92 + 3 * laws["definitions"]
             summary.coverage.setdefault("recipes", {})[case.name] = 1

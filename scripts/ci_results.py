@@ -262,14 +262,14 @@ def smith_bundle_result(path: Path, gate: str, digest: str) -> dict:
     sections = report.get("sections")
     if (report.get("kind") != SMITH_REPORT_KIND or report.get("profile") != profile or report.get("pass") is not True
             or not isinstance(sections, dict) or sections.get("prepared_tool_archive_sha256") != digest):
-        raise ValueError(f"{path}: Smith report differs from the selected profile or tool archive")
+        raise ValueError(f"{path}: Anvil report differs from the selected profile or tool archive")
     observed = report
     for field in ("summary", "layers", "surface", "coverage", "seed_cases"):
         observed = observed.get(field) if isinstance(observed, dict) else None
     expected = smith_surface_cases([gate])[gate]
     if (not isinstance(observed, dict) or set(observed) != set(expected)
             or any(type(count) is not int or count != 1 for count in observed.values())):
-        raise ValueError(f"{path}: Smith report has missing, repeated or unexpected surface seed cases")
+        raise ValueError(f"{path}: Anvil report has missing, repeated or unexpected surface seed cases")
     return {"prepared_tool_archive_sha256": digest, "surface_seed_cases_sha256": hash_json(sorted(observed))}
 
 
@@ -333,11 +333,11 @@ def check_report(report: dict, job_id: str, selected: dict, *, tested_sha: str, 
     for row in gates:
         smith_archive = (prepared_tools or {}).get("smith") if row["name"] in {"ouro-smith", "ouro-smith-nightly"} else None
         if row.get("prepared_tool_archive_sha256") != smith_archive:
-            raise ValueError(f"{job_id}/{row['name']}: Smith archive differs from the planned producer")
+            raise ValueError(f"{job_id}/{row['name']}: Anvil archive differs from the planned producer")
         if smith_archive:
             expected_cases = (surface_cases or {}).get(row["name"])
             if not expected_cases or row.get("surface_seed_cases_sha256") != hash_json(sorted(expected_cases)):
-                raise ValueError(f"{job_id}/{row['name']}: Smith surface seed cases differ from the plan")
+                raise ValueError(f"{job_id}/{row['name']}: Anvil surface seed cases differ from the plan")
         observed = row.get("fixture_ids", [])
         observed_ids = ids(observed, f"{job_id}/{row['name']} fixtures")
         if row["name"].startswith("compiler-checking-") != bool(observed_ids):
@@ -489,7 +489,7 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
     if not isinstance(flags, dict):
         raise ValueError("plan has no selection flags")
     if "ouro-smith-nightly" in gates and flags.get("full") is not True:
-        raise ValueError("Nightly Smith requires an explicit full plan")
+        raise ValueError("Nightly Anvil requires an explicit full plan")
     if ("docs-text" in gates) != bool(flags.get("docs_text")) or (
         flags.get("docs_text") and (flags.get("full") or flags.get("host_compiler"))
     ):
@@ -514,7 +514,7 @@ def verify_plan(plan: dict, needs: dict, reports: Path, *, digest: str, tested_s
         if job.get("planned_commands", {}) != {gate: commands[gate] for gate in job["gate_ids"] if gate in commands}:
             raise ValueError(f"{name}: planned commands differ from the selected quality scope")
     if plan.get("smith_surface_seed_cases", {}) != smith_surface_cases(gates):
-        raise ValueError("planned Smith surface seed cases differ from the selected profiles")
+        raise ValueError("planned Anvil surface seed cases differ from the selected profiles")
     for label, selected_ids in (("jobs", set(jobs)), ("gates", set(gates))):
         omitted = plan[f"not_applicable_{label}"]
         if (not isinstance(omitted, dict) or selected_ids.intersection(omitted)

@@ -1,4 +1,4 @@
-"""Materialize native selftest inputs from the independent Smith specifications."""
+"""Materialize native selftest inputs from the independent Anvil specifications."""
 from __future__ import annotations
 
 import json

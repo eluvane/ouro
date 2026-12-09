@@ -1,7 +1,7 @@
 # Collection and string composition diagnostics
 
-These rules detect redundant collection and string traversals when the
-analyzer can prove the relevant equivalence. The registry IDs are
+[Shed](clippy_grade_firewall.md) reports redundant collection and string
+traversals when it can prove the relevant equivalence. The registry IDs are
 `OURO-CLIPPY-PERF-008` through `OURO-CLIPPY-PERF-023` and
 `OURO-CLIPPY-REDUNDANT-022` through `OURO-CLIPPY-REDUNDANT-025`.
 
@@ -104,7 +104,7 @@ out of scope until their domain, evaluation and totality obligations are known.
 
 ## Fixtures and native tests
 
-The [Clippy precision inventory](../tests/clippy_semantic/cases.json) lists
+The [Shed precision inventory](../tests/clippy_semantic/cases.json) lists
 `collections-{perf,redundant}-NNN-{bad,good}.ouro` fixtures and cases for callback
 identity and ownership. Each bad file expects the exact rule ID, and each good
 file expects no diagnostics. Positive cases cover callback alias preservation
@@ -140,5 +140,5 @@ check missing, false, unknown, and duplicate evidence for every required premise
 ## Validation commands
 
 Use the [CI validation matrix](ci.md#validation-matrix) to select focused checks.
-See the [local profiles](ci.md#local-profiles) for Clippy suite phases and fixture
+See the [local profiles](ci.md#local-profiles) for Shed suite phases and fixture
 routing. Require results from the executed suite before reporting a pass.

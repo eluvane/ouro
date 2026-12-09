@@ -97,7 +97,7 @@ text = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8")
 sys.stdout.write(json.dumps(text, ensure_ascii=False)[1:-1])' "$1"
 }
 
-FIXTURES=$("$PYTHON" scripts/ouro_smith.py prepare --group lsp --out "$OUT/inputs")
+FIXTURES=$("$PYTHON" scripts/anvil.py prepare --group lsp --out "$OUT/inputs")
 SAMPLE="$FIXTURES/sample.ouro"
 MESSY="$FIXTURES/messy.ouro"
 BROKEN="$OUT/broken.ouro"

@@ -6118,7 +6118,7 @@ def test_tool_suite_keeps_installed_images_for_native_verification(tmp: Path, to
     scripts.mkdir(parents=True)
     for name in (launcher, "python.sh"):
         shutil.copyfile(ROOT / "scripts" / name, scripts / name)
-    (scripts / "ouro_smith.py").write_text("print('.')\n", encoding="utf-8")
+    (scripts / "anvil.py").write_text("print('.')\n", encoding="utf-8")
     (scripts / "build_tool.sh").write_text(
         '#!/bin/sh\nset -eu\n'
         'test "$OURO_BUILD_TOOL_MODE" = native\n'
@@ -6206,7 +6206,7 @@ def test_runtime_io_host_selection(tmp: Path) -> None:
         'import json, os, sys\nfrom pathlib import Path\n'
         'Path(os.environ["VERIFY_LOG"]).write_text(json.dumps(sys.argv[1:]))\n'
         'raise SystemExit(int(os.environ["VERIFY_STATUS"]))\n', encoding="utf-8")
-    (scripts / "ouro_smith.py").write_text('print("mock-fixtures")\n', encoding="utf-8")
+    (scripts / "anvil.py").write_text('print("mock-fixtures")\n', encoding="utf-8")
     (scripts / "execute_suite.py").write_text(
         'import json, os, sys\nfrom pathlib import Path\n'
         'Path(os.environ["EXECUTE_LOG"]).write_text(json.dumps(sys.argv[1:]))\n'
@@ -6352,7 +6352,7 @@ def test_uncached_lint_reuses_suite_preparation(tmp: Path) -> None:
             assert "tools/pkg/main.ouro" not in checks[0], checks
 
 
-def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
+def test_shed_reuses_suite_preparation(tmp: Path) -> None:
     import clippy_grade_suite as grade
     from ourosmith import host, limits
 
@@ -6364,7 +6364,7 @@ def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
     (scripts / "clippy_grade_suite.py").write_text(
         'import json, sys\nfrom pathlib import Path\n'
         'Path("grade-args.json").write_text(json.dumps(sys.argv[1:]))\n', encoding="utf-8")
-    (scripts / "clippy_grade_firewall.py").write_text(
+    (scripts / "shed.py").write_text(
         'import sys\n'
         'if len(sys.argv) != 6 or sys.argv[1:5] != ["--profile", "strict", "--lint-companion", "--scope"]:\n'
         '    raise SystemExit(2)\n'
@@ -6386,24 +6386,27 @@ def test_clippy_reuses_suite_preparation(tmp: Path) -> None:
     env.update(PYTHON=sys.executable, OURO_CACHE="0", OURO_C_BUILD_DIR=directory.as_posix(),
                OURO_CI_LINT_STAGE="", LINT_SUITE_OUT="out",
                OURO_CI_GATE_NAME="lint-clippy", OURO_CI_SHADOW_REPORT="out/contracts-shadow.json")
-    result = subprocess.run(["sh", "scripts/lint_suite.sh", "--phase=clippy"], cwd=repo, env=env,
-                            text=True, capture_output=True, timeout=15, check=False)
-    assert result.returncode == 0, result
-    observation = json.loads((repo / "out/contracts-shadow.json").read_text(encoding="utf-8"))
-    assert observation["status"] == "passed", observation
-    assert {case: row["actual_exit_code"] for case, row in observation["cases"].items()} == {
-        "lsp-declarations-distinct": 0, "lsp-declarations-ambiguous": 1,
-        "pure-parse-match": 0, "pure-parse-nat-discard": 1, "unresolved-callee": 1,
-    }, observation
-    assert (repo / "builds.log").read_text(encoding="utf-8").splitlines() == [
-        "tools/clippy/main.ouro", (directory / "ouro-clippy-grade-firewall").as_posix(),
-    ]
-    assert (repo / "checks.log").read_text(encoding="utf-8").splitlines() == [
-        f"check tools/clippy/{name}.ouro 60000" for name in ("core", "scan", "structural_main", "main")
-    ]
-    args = json.loads((repo / "grade-args.json").read_text(encoding="utf-8"))
-    assert args[:1] == ["--out"] and Path(args[1]).resolve() == repo / "out/clippy_grade", args
-    assert args[2:] == ["--prepared-firewall-dir", directory.as_posix()], args
+    for phase in ("shed", "clippy"):
+        for name in ("builds.log", "checks.log", "grade-args.json", "out/contracts-shadow.json"):
+            (repo / name).unlink(missing_ok=True)
+        result = subprocess.run(["sh", "scripts/lint_suite.sh", f"--phase={phase}"], cwd=repo, env=env,
+                                text=True, capture_output=True, timeout=15, check=False)
+        assert result.returncode == 0, result
+        observation = json.loads((repo / "out/contracts-shadow.json").read_text(encoding="utf-8"))
+        assert observation["status"] == "passed" and observation["profile"] == "clippy", observation
+        assert {case: row["actual_exit_code"] for case, row in observation["cases"].items()} == {
+            "lsp-declarations-distinct": 0, "lsp-declarations-ambiguous": 1,
+            "pure-parse-match": 0, "pure-parse-nat-discard": 1, "unresolved-callee": 1,
+        }, observation
+        assert (repo / "builds.log").read_text(encoding="utf-8").splitlines() == [
+            "tools/clippy/main.ouro", (directory / "ouro-clippy-grade-firewall").as_posix(),
+        ]
+        assert (repo / "checks.log").read_text(encoding="utf-8").splitlines() == [
+            f"check tools/clippy/{name}.ouro 60000" for name in ("core", "scan", "structural_main", "main")
+        ]
+        args = json.loads((repo / "grade-args.json").read_text(encoding="utf-8"))
+        assert args[:1] == ["--out"] and Path(args[1]).resolve() == repo / "out/clippy_grade", args
+        assert args[2:] == ["--prepared-firewall-dir", directory.as_posix()], args
 
     config = build_driver.ResolvedConfig({**build_driver.DEFAULTS, "c_build_dir": str(repo / directory)}, {})
     executable = repo / directory / "ouro-clippy-grade-firewall"
@@ -6865,7 +6868,7 @@ def main() -> int:
         test_runtime_io_host_selection(tmp)
         test_prepared_lint_host_selection(tmp)
         test_uncached_lint_reuses_suite_preparation(tmp)
-        test_clippy_reuses_suite_preparation(tmp)
+        test_shed_reuses_suite_preparation(tmp)
         test_source_replace_report_protocol(tmp)
         test_frontend_native_async_protocol(tmp)
         test_retired_toolchain_contract(tmp)

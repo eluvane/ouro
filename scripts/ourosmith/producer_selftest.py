@@ -73,7 +73,7 @@ class ProducerTests(unittest.TestCase):
                      "tests/compiler_retained_tests.ouro": b'import "shared.ouro";\n',
                      "tests/shared.ouro": b"-- original\r\n",
                      "scripts/ourosmith/fixture.py": b"# generator\n",
-                     "scripts/ouro_smith.py": b"# launcher\n",
+                     "scripts/anvil.py": b"# launcher\n",
                      "quality/smith/seeds.json": b"{}\r\n"}
             for name, data in files.items():
                 path = root / name
@@ -102,6 +102,13 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(second, expected())
                 self.assertNotEqual(first, second)
                 self.assertEqual([call.args[0] for call in reads.call_args_list].count("tests/shared.ouro"), 1)
+
+                launcher = "scripts/anvil.py"
+                files[launcher] = b"# modified launcher\n"
+                (root / launcher).write_bytes(files[launcher])
+                third = ourosmith.generator_hash()
+                self.assertEqual(third, expected())
+                self.assertNotEqual(second, third)
 
     def test_import_parser_returns_the_compared_version_when_another_thread_updates_it(self):
         from native_tool_build import cached_import_parser
@@ -614,21 +621,21 @@ class ProducerTests(unittest.TestCase):
             yield SimpleNamespace(directory=directory, compiler=compiler, tools=tools, installed=installed)
 
     def test_configured_default_is_selected_once_and_producer_drift_rejects(self):
-        import ouro_smith
+        import anvil
 
         with self.fixture() as fixture:
             config = SimpleNamespace(path=lambda _key: fixture.directory)
             args = argparse.Namespace(compiler=None)
             with patch.object(host, "build_config", return_value=config), \
                  patch.object(host, "ensure_compiler", side_effect=AssertionError("fixture must not bootstrap a compiler")):
-                self.assertEqual(ouro_smith.compiler_for(args), fixture.compiler)
+                self.assertEqual(anvil.compiler_for(args), fixture.compiler)
                 config.path = lambda _key: fixture.directory / "changed-default"
-                self.assertEqual(ouro_smith.compiler_for(args), fixture.compiler)
+                self.assertEqual(anvil.compiler_for(args), fixture.compiler)
                 explicit = argparse.Namespace(compiler=str(fixture.compiler))
-                self.assertEqual(ouro_smith.compiler_for(explicit), fixture.compiler)
+                self.assertEqual(anvil.compiler_for(explicit), fixture.compiler)
                 fixture.compiler.write_bytes(b"changed producer\n" * 400)
                 with self.assertRaisesRegex(ValueError, "changed"):
-                    ouro_smith.compiler_for(args)
+                    anvil.compiler_for(args)
 
     def test_complete_receipts_reject_foreign_incomplete_or_rehashed_toolchains(self):
         with self.fixture() as fixture:
@@ -740,12 +747,12 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(set(report["not_run"]), blocked)
 
     def test_invalid_explicit_producer_precedes_any_execution_or_tool_build(self):
-        import ouro_smith
+        import anvil
 
-        with self.fixture() as fixture, patch.object(ouro_smith, "prepare") as native, \
-             patch.object(ouro_smith, "prepare_tools") as surface, \
-             patch.object(ouro_smith, "run_faults") as faults, \
-             patch.object(ouro_smith, "load_cases", return_value=[]), \
+        with self.fixture() as fixture, patch.object(anvil, "prepare") as native, \
+             patch.object(anvil, "prepare_tools") as surface, \
+             patch.object(anvil, "run_faults") as faults, \
+             patch.object(anvil, "load_cases", return_value=[]), \
              contextlib.redirect_stderr(io.StringIO()):
             out = fixture.directory / "run"
             out.mkdir()
@@ -757,7 +764,7 @@ class ProducerTests(unittest.TestCase):
                             ["replay", "--layer", "kernel", "--seed", "1"], ["corpus"], ["faults"]):
                 with self.subTest(command=command):
                     report.write_text(previous, encoding="utf-8")
-                    self.assertEqual(ouro_smith.main([*command, "--compiler", str(fixture.directory / "missing"),
+                    self.assertEqual(anvil.main([*command, "--compiler", str(fixture.directory / "missing"),
                                                       "--out", str(out)]), 1)
                     if command[0] == "run":
                         self.assertFalse(report.exists())
@@ -850,23 +857,23 @@ class ProducerTests(unittest.TestCase):
                     host.toolchain_paths(evidence, compiler=fixture.compiler)
 
     def test_cli_uses_one_producer_for_core_retained_surface_replay_and_faults(self):
-        import ouro_smith
+        import anvil
 
         with self.fixture() as fixture:
             campaign = {"pass": True, "catalogue_problems": [], "baseline": {"clean": True}, "timing_s": {"total": 0},
                         "summary": dict(faults=0, killed=0, survived=0, stale=0, unbuildable=0)}
-            with patch.object(ouro_smith, "prepare", return_value=object()) as native, \
-                 patch.object(ouro_smith, "bind"), patch.object(ouro_smith, "CoreRunner"), \
-                 patch.object(ouro_smith, "run_corpus"), patch.object(ouro_smith, "load_cases", return_value=[]), \
-                 patch.object(ouro_smith, "finish_report", return_value=0), \
-                 patch.object(ouro_smith, "prepare_tools", return_value=(fixture.tools, {"fixture": True})) as tools, \
-                 patch.object(ouro_smith, "run_faults", return_value=campaign) as faults, \
+            with patch.object(anvil, "prepare", return_value=object()) as native, \
+                 patch.object(anvil, "bind"), patch.object(anvil, "CoreRunner"), \
+                 patch.object(anvil, "run_corpus"), patch.object(anvil, "load_cases", return_value=[]), \
+                 patch.object(anvil, "finish_report", return_value=0), \
+                 patch.object(anvil, "prepare_tools", return_value=(fixture.tools, {"fixture": True})) as tools, \
+                 patch.object(anvil, "run_faults", return_value=campaign) as faults, \
                  patch("ourosmith.surface.run.SurfaceRunner") as surface, \
                  patch("ourosmith.provenance.begin", side_effect=lambda: {"source": {}, "binaries": {}}), \
                  contextlib.redirect_stdout(io.StringIO()):
                 for index, command in enumerate((["run", "--seeds", "1", "--no-inventory"],
                         ["replay", "--layer", "surface", "--seed", "1"], ["replay", "--layer", "kernel", "--seed", "1"], ["corpus"], ["faults"])):
-                    self.assertEqual(ouro_smith.main([*command, "--compiler", str(fixture.compiler),
+                    self.assertEqual(anvil.main([*command, "--compiler", str(fixture.compiler),
                                                      "--out", str(fixture.directory / str(index))]), 0)
                 self.assertEqual(native.call_count, 4)
                 self.assertTrue(all(call.args[2] == fixture.compiler for call in native.call_args_list))
@@ -876,7 +883,7 @@ class ProducerTests(unittest.TestCase):
                 self.assertEqual(faults.call_args.kwargs["compiler"], fixture.compiler)
 
     def test_runtime_io_seed_replay_uses_only_the_selected_producer(self):
-        import ouro_smith
+        import anvil
         from ourosmith.evidence import profile_problems
         from ourosmith.surface import io as runtime_io
         from ourosmith.surface.run import StepFailure
@@ -892,9 +899,9 @@ class ProducerTests(unittest.TestCase):
                     "--compiler", str(compiler), "--out", str(directory)]
             with patch("ourosmith.provenance.source_state", return_value={}), \
                  patch("ourosmith.surface.run.environment", return_value={}), \
-                 patch.object(ouro_smith, "prepare_tools") as prepare, \
+                 patch.object(anvil, "prepare_tools") as prepare, \
                  patch.object(runtime_io, "run_checks") as execute, contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(ouro_smith.main(argv), 0)
+                self.assertEqual(anvil.main(argv), 0)
                 execute.assert_called_once()
                 runner, case_dir = execute.call_args.args
                 self.assertEqual((runner.seed, runner.case_id, case_dir.name), (17, case, case))
@@ -909,7 +916,7 @@ class ProducerTests(unittest.TestCase):
                 self.assertIn("required tested binary set is incomplete or unavailable", profile_problems(report, "pr", {}))
 
                 execute.side_effect = lambda *_args: compiler.write_bytes(b"changed producer\n" * 400)
-                self.assertEqual(ouro_smith.main(argv), 1)
+                self.assertEqual(anvil.main(argv), 1)
                 report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
                 self.assertEqual([item["what"] for item in report["skips"]], ["provenance:binaries"])
                 prepare.assert_not_called()
@@ -918,7 +925,7 @@ class ProducerTests(unittest.TestCase):
                 saved.write_text(json.dumps({"layer": "surface", "case_id": case, "seed": 17,
                                              "minimal_input": {"recipe": "runtime_io"}}), encoding="utf-8")
                 prepare.side_effect = ValueError("full toolchain fixture")
-                self.assertEqual(ouro_smith.main([*argv, "--finding", str(saved)]), 1)
+                self.assertEqual(anvil.main([*argv, "--finding", str(saved)]), 1)
                 prepare.assert_called_once_with(directory / "build", compiler)
 
     def test_runtime_io_seed_replay_requires_check_ok_before_emission(self):

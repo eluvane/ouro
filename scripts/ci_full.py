@@ -209,7 +209,7 @@ def self_test() -> None:
     if event_inputs("null", "schedule") or event_inputs("", "schedule") or event_inputs("{}", "workflow_dispatch"):
         raise ValueError("scheduled and default manual dispatch must select the complete profile")
     if selection({"family": "smith-pr"}, sha)["groups"] != ["smith-pr"]:
-        raise ValueError("Full must retain the release candidate's PR Smith corpus")
+        raise ValueError("Full must retain the release candidate's PR Anvil corpus")
     evidence_tests()
 
 

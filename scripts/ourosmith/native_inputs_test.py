@@ -266,7 +266,7 @@ class ManifestBatchesTests(unittest.TestCase):
                     self.assertEqual(options["env"]["OURO1_COMPILER"], Path(argv[0]).with_name("ouro1").as_posix())
 
     def test_unavailable_toolchain_replaces_previous_success_without_dispatch(self):
-        from ouro_smith import main
+        from anvil import main
         from ourosmith import host, limits, native
 
         missing_binary = FileNotFoundError("native binary unavailable: ouro-test")
@@ -302,7 +302,7 @@ class ManifestBatchesTests(unittest.TestCase):
 
     def test_insufficient_manifest_budget_replaces_previous_success_without_dispatch(self):
         import local_scheduler
-        from ouro_smith import main
+        from anvil import main
         from ourosmith import host, limits, native
 
         with tempfile.TemporaryDirectory() as temporary:

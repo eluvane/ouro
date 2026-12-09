@@ -1,4 +1,4 @@
-"""Native Smith orchestration; semantic checking and expected terms live in Ouro."""
+"""Native Anvil orchestration; semantic checking and expected terms live in Ouro."""
 from __future__ import annotations
 
 import json
@@ -44,7 +44,7 @@ class CoreConfig:
     depth: int = 4
     max_defs: int = 4
     shrink_budget: int = 60
-    replay_prefix: str = "python scripts/ouro_smith.py"
+    replay_prefix: str = "python scripts/anvil.py"
 
 
 @dataclass

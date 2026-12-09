@@ -151,7 +151,7 @@ class SurfaceRunner:
         self.report.add(Finding("surface", failure.prop, failure.classification, self.seed,
                                 self.report.profile, self.report.generator_hash, self.case_id,
                                 failure.prop, failure.expected, failure.actual, self.input,
-                                f"python scripts/ouro_smith.py replay --layer surface --seed {self.seed} --profile {self.report.profile} --depth {self.depth}",
+                                f"python scripts/anvil.py replay --layer surface --seed {self.seed} --profile {self.report.profile} --depth {self.depth}",
                                 original_size=original_size, shrunk_size=finding_size(self.input),
                                 notes=[f"shrink attempts={attempts}"] if expr is not None else []))
 

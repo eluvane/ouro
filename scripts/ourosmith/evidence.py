@@ -70,17 +70,17 @@ def profile_problems(report, profile, current, *, root=None):
     root = ROOT if root is None else root
     problems = []
     if not isinstance(report, dict) or report.get("kind") != REPORT_KIND or report.get("pass") is not True:
-        return ["successful Smith report is missing"]
+        return ["successful Anvil report is missing"]
     sections = report.get("sections", {})
     summary = report.get("summary", {})
     if not isinstance(sections, dict) or not isinstance(summary, dict):
-        return ["Smith report sections or summary are malformed"]
+        return ["Anvil report sections or summary are malformed"]
     layers = summary.get("layers", {})
     if (not isinstance(layers, dict) or any(not isinstance(layer, dict) or not isinstance(layer.get("coverage", {}), dict)
                                           for layer in layers.values())
             or any(not isinstance(sections.get(name, {}), dict) for name in
                    ("native_drivers", "provenance", "surface_toolchain", "stage_parity", "completeness", "configuration"))):
-        return ["Smith report layer or source evidence is malformed"]
+        return ["Anvil report layer or source evidence is malformed"]
     body = {key: value for key, value in report.items() if key not in {"fingerprint", "timing_s"}}
     fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if fingerprint != report.get("fingerprint"):
@@ -294,32 +294,32 @@ def ci_pr_receipt(out, current):
         return None, ["CI gates are malformed"]
     matches = [row for row in entries if isinstance(row, dict) and row.get("name") == expected.name]
     if len(matches) != 1:
-        return None, ["CI Smith gate is missing or duplicated"]
+        return None, ["CI gate ouro-smith is missing or duplicated"]
     gate = matches[0]
     if (gate.get("status") != "pass" or type(gate.get("returncode")) is not int
             or gate["returncode"] != 0 or gate.get("command") != expected.cmd):
-        return None, ["CI Smith gate did not execute the required command successfully"]
+        return None, ["CI gate ouro-smith did not execute the required command successfully"]
     log = out / "ci" / expected.name / "gate.log"
     try:
         if (ROOT / gate.get("log", "")).resolve() != log:
-            return None, ["CI Smith gate log path differs"]
+            return None, ["CI gate ouro-smith log path differs"]
         workspace = ROOT
         allocation = {}
         if gate.get("workspace", ".") != ".":
             workspace = ROOT / gate["workspace"]
             if (workspace.resolve() != workspace or not workspace.is_dir() or workspace.name != "smith"
                     or workspace.parent.parent != ROOT / "_build" or not workspace.parent.name.startswith("ci-")):
-                return None, ["CI Smith workspace differs from its isolated group"]
+                return None, ["CI workspace for ouro-smith differs from its isolated group"]
             allocation = {key: gate.get(key) for key in ("jobs", "memory_mib")}
             if any(type(value) is not int or value <= 0 for value in allocation.values()):
-                return None, ["CI Smith resource allocation is malformed"]
+                return None, ["CI resource allocation for ouro-smith is malformed"]
         report_path = (workspace / expected.cmd[expected.cmd.index("--out") + 1] / "report.json").resolve()
         if workspace != ROOT and not report_path.is_relative_to(workspace / "_build"):
-            return None, ["CI Smith report escapes its isolated build directory"]
+            return None, ["CI Anvil report escapes its isolated build directory"]
         report_bytes = report_path.read_bytes()
         report = json.loads(report_bytes)
         if not isinstance(report, dict):
-            return None, ["CI Smith report is malformed"]
+            return None, ["CI Anvil report is malformed"]
         problems = profile_problems(report, "pr", current, **({"root": workspace} if allocation else {}))
         if problems:
             return None, problems
@@ -332,7 +332,7 @@ def ci_pr_receipt(out, current):
         if allocation:
             receipt.update(workspace=workspace.relative_to(ROOT).as_posix(), **allocation)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        return None, [f"CI Smith evidence is unavailable or malformed: {exc}"]
+        return None, [f"CI evidence for ouro-smith is unavailable or malformed: {exc}"]
     return receipt, []
 
 
@@ -404,7 +404,7 @@ def validation_problems(out):
     problems.extend("faults: " + problem for problem in fault_provenance_problems(faults, current))
     if faults.get("kind") != FAULTS_KIND or faults.get("pass") is not True or faults.get("generator_hash") != generator_hash():
         problems.append("fault injection is missing, failed, or stale")
-    from ouro_smith import FAULT_SEEDS, PROFILES
+    from anvil import FAULT_SEEDS, PROFILES
 
     first_seed = PROFILES["pr"]["seed_base"]
     if faults.get("profile") != "pr" or faults.get("seeds") != list(range(first_seed, first_seed + FAULT_SEEDS["pr"])):

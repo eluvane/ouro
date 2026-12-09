@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report Clippy omissions that a long compiler or lint job would find later.
+"""Report Shed omissions that a long compiler or lint job would find later.
 
 The walker in tools/clippy/semantic_unit.ouro drops selected import cones so
 one lint process stays inside its address-space cap. This command reads those
@@ -76,7 +76,7 @@ def string_list(source: str, name: str) -> tuple[str, ...]:
 
 def load_rules(source: str) -> dict[str, tuple[str, ...]]:
     if f'prim_string_starts path "{PLATFORM_PREFIX}"' not in source:
-        raise GapError("runtime platform prefix is not the Clippy stub rule")
+        raise GapError("runtime platform prefix differs from the Shed stub rule")
     return {
         "keep": string_list(source, "cm_keep_import_paths"),
         "exact": string_list(source, "cm_skip_exact_paths"),

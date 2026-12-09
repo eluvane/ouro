@@ -32,7 +32,7 @@ OURO_NATIVE_REPO_CI_DISPLAY_OUT="$OUT"
 MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}OURO_NATIVE_REPO_CI_DISPLAY_OUT"
 export PYTHON OURO_NATIVE_REPO_CI_DISPLAY_OUT MSYS2_ENV_CONV_EXCL
 
-FIXTURES=$("$PYTHON" scripts/ouro_smith.py prepare --group manifest --out "$OUT/inputs")
+FIXTURES=$("$PYTHON" scripts/anvil.py prepare --group manifest --out "$OUT/inputs")
 # Each process releases its arena before the next required section starts.
 for section in fixtures docs project ci wrappers policy manifest; do
 	"$BIN" "--root=$ROOT" "--out=$NATIVE_OUT" "--fixtures=$FIXTURES" "$@" "--section=$section"

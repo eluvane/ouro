@@ -19,8 +19,8 @@ KIND = "ouro.smith-validation.v1"
 
 def commands(out):
     python, sh = sys.executable, str(shell())
-    smith = [python, "scripts/ouro_smith.py"]
-    # The aggregate may rebuild installed tools. Record Smith's binary hashes
+    anvil = [python, "scripts/anvil.py"]
+    # The aggregate may rebuild installed tools. Record Anvil's binary hashes
     # afterwards, so every profile refers to those final installed binaries.
     return [
         ("ci", [python, "scripts/ci_gate.py", "--profile", "pr", "--out", str(out / "ci")]),
@@ -28,10 +28,10 @@ def commands(out):
         ("hardening", [python, "scripts/kernel_hardening_suite.py"]),
         ("scale", [python, "scripts/kernel_scale.py", "--profile", "scale", "--out", str(out / "scale")]),
         ("depth", [python, "scripts/kernel_scale.py", "--profile", "depth", "--out", str(out / "depth")]),
-        ("selftest", [*smith, "--self-test"]),
-        *[(name, [*smith, "--profile", profile, "--out", str(out / name)])
+        ("selftest", [*anvil, "--self-test"]),
+        *[(name, [*anvil, "--profile", profile, "--out", str(out / name)])
           for name, profile in (("pr", "pr"), ("pr2", "pr"), ("kernel", "kernel"), ("nightly", "nightly"))],
-        ("faults", [*smith, "--faults", "--profile", "pr", "--out", str(out / "faults")]),
+        ("faults", [*anvil, "--faults", "--profile", "pr", "--out", str(out / "faults")]),
         ("diff", ["git", "diff", "--check"]),
     ]
 

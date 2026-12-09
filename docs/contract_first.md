@@ -305,7 +305,7 @@ owns the command selection for that boundary.
   [Module laws](../tests/compiler_module_tests.ouro) ·
   [Module name laws](../tests/compiler_module_names_tests.ouro) ·
   [Reduction laws](../tests/compiler_reduce_tests.ouro) ·
-  [OuroSmith](ouro_smith.md)
+  [Anvil](ouro_smith.md)
 
 ### Native execution, effects, and the standard library
 
@@ -509,7 +509,7 @@ checking, including bodies the entry point never references.
   the specification and fixture before editing.
   [Module laws](../tests/compiler_module_tests.ouro) ·
   [Compiler suite inventory](../tools/test/suites.ouro) ·
-  [OuroSmith](ouro_smith.md)
+  [Anvil](ouro_smith.md)
 
 Run the selected cases on the baseline. If the declaration law already
 passes, find the failing boundary or revise the hypothesis. Once a case

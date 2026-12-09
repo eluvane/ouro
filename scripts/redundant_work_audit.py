@@ -342,7 +342,7 @@ def run(options: argparse.Namespace) -> tuple[dict, int]:
     issues = compact_issues(issues)
     limitations = list(LIMITATIONS)
     if os.name == "nt":
-        limitations.append("Windows uses the existing OuroSmith Job Object for memory and descendant lifetime; POSIX CPU/file-size limits are unavailable. Native Windows execution is not established by Linux tests.")
+        limitations.append("Windows uses Anvil's Job Object for memory and descendant lifetime. POSIX CPU and file-size limits are unavailable. Native Windows execution remains unverified by Linux tests.")
     elif os.name != "posix":
         limitations.append("This host lacks the supported POSIX or Windows resource enforcement backend.")
     public_tools = {}

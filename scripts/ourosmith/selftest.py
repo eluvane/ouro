@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -217,7 +218,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(inventory.constructors("ast.ouro", "Expr"), ["EUse", "ESpan"])
 
     def test_inventory_check_generates_strategy_contract_once(self):
-        import ouro_smith as smith
+        import anvil
         from ourosmith import inventory
 
         contracts = inventory.code_strategies()
@@ -227,11 +228,11 @@ class HarnessTests(unittest.TestCase):
             ):
                 args = SimpleNamespace(out=directory, write=write, report=None, verbose=False)
                 with (self.subTest(write=write, registered=registered is not None),
-                      patch.object(smith, "load_strategies", return_value=registered),
-                      patch.object(smith, "write_strategies") as publish,
-                      patch.object(smith, "code_strategies", return_value=contracts) as fallback,
+                      patch.object(anvil, "load_strategies", return_value=registered),
+                      patch.object(anvil, "write_strategies") as publish,
+                      patch.object(anvil, "code_strategies", return_value=contracts) as fallback,
                       patch.object(inventory, "code_strategies", return_value=contracts) as checked):
-                    self.assertEqual(smith.cmd_inventory(args), exit_code)
+                    self.assertEqual(anvil.cmd_inventory(args), exit_code)
                     self.assertEqual((fallback.call_count, checked.call_count), generations)
                     if write:
                         publish.assert_called_once_with(contracts)
@@ -1254,6 +1255,7 @@ class HarnessTests(unittest.TestCase):
                 runner.replay_input(value)
         self.assertEqual(observed, ["frozen source\n"])
         self.assertEqual(runner.report.findings[0].minimal_input, value)
+        self.assertTrue(runner.report.findings[0].replay.startswith("python scripts/anvil.py replay --layer surface "))
 
     def test_parity_reads_each_checked_snapshot_once(self):
         from ourosmith.surface import parity
@@ -1478,7 +1480,7 @@ class HarnessTests(unittest.TestCase):
             gate_log.parent.mkdir(parents=True)
             gate_log.write_text("executed\n", encoding="utf-8")
             expected = SimpleNamespace(name="ouro-smith", profiles=("pr",), cmd=[
-                sys.executable, "scripts/ouro_smith.py", "--profile", "pr", "--out", str(produced.parent)])
+                sys.executable, "scripts/anvil.py", "--profile", "pr", "--out", str(produced.parent)])
             gate = {"name": expected.name, "status": "pass", "returncode": 0,
                     "command": expected.cmd, "log": str(gate_log)}
             summary = {"kind": CI_KIND, "profile": "pr", "group": "all", "gates": [gate]}
@@ -1896,18 +1898,30 @@ class HarnessTests(unittest.TestCase):
         b.timing["total"] = 90
         self.assertEqual(a.fingerprint(), b.fingerprint())
 
+    def test_anvil_help_works_from_both_launchers(self):
+        outputs = []
+        for launcher in (("scripts/anvil.py",), ("scripts/ouro_smith.py",), ("-m", "scripts.ouro_smith")):
+            with self.subTest(launcher=launcher):
+                result = subprocess.run([sys.executable, "-B", *launcher, "--help"], cwd=ROOT, timeout=10,
+                                        capture_output=True, text=True, check=False)
+                outputs.append(result.stdout)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                self.assertTrue(result.stdout.startswith("usage: anvil.py run "))
+        self.assertEqual(outputs, [outputs[0]] * len(outputs))
+
     def test_invalid_cli_fails_before_running(self):
-        import ouro_smith
+        import anvil
 
         cases = (["run", "--layer", "nonexistent"], ["run", "--layer", ""], ["run", "--seeds", "0"],
                  ["run", "--layer", "kernel,kernel"], ["run", "--seed-list", ""],
                  ["run", "--seed-list", "1,1"], ["run", "--timeout", "nan"],
                  ["run", "--memory-mb", "0"], ["run", "--depth", "-1"])
-        with patch.object(ouro_smith, "native_program", side_effect=AssertionError("must not execute")):
+        with patch.object(anvil, "native_program", side_effect=AssertionError("must not execute")):
             for argv in cases:
                 with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as failure:
-                        ouro_smith.main(argv)
+                        anvil.main(argv)
                     self.assertEqual(failure.exception.code, 2)
 
     def test_environment_is_scrubbed(self):
@@ -2048,7 +2062,7 @@ class HarnessTests(unittest.TestCase):
 
 
     def test_surface_promotion_and_cli_alias_preserve_input(self):
-        import ouro_smith
+        import anvil
         from ourosmith.surface.corpus import validate_input
         from ourosmith.surface.mutate import mutations
 
@@ -2064,7 +2078,7 @@ class HarnessTests(unittest.TestCase):
             path.write_text(json.dumps(finding), encoding="utf-8")
             output = Path(scratch) / "corpus"
             with contextlib.redirect_stdout(io.StringIO()):
-                result = ouro_smith.main(["--profile", "pr", "--update-corpus", str(path), "--name", "saved", "--dir", str(output)])
+                result = anvil.main(["--profile", "pr", "--update-corpus", str(path), "--name", "saved", "--dir", str(output)])
             self.assertEqual(result, 0)
             self.assertEqual(json.loads((output / "saved.json").read_text())["input"]["source"], mutation.source)
         for invalid in ({**source, "diagnostics": []}, {**source, "tool": "shell"},
@@ -2420,7 +2434,7 @@ subprocess.run({probe!r}, check=True, timeout=5)
             # as well as direct Python binaries; implicit inheritance differs.
             parent = f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{child!r}], stdout=sys.stdout, stderr=sys.stderr)"
             # The tested parent must outlive no implicit venv redirector job.
-            # Exercise OuroSmith's own ownership using the base interpreter.
+            # Exercise Anvil's own ownership using the base interpreter.
             result = run_limited([getattr(sys, "_base_executable", sys.executable), "-c", parent], timeout_s=1, memory_mb=256)
             self.assertEqual(result.classify(), "timeout", result)
             self.assertTrue(pidfile.is_file())

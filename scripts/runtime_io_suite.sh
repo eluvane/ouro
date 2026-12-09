@@ -94,9 +94,9 @@ fi
 OURO_TEST_SUITE_DISPLAY_OUT="$OUT"
 MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}OURO_TEST_SUITE_DISPLAY_OUT"
 export OURO_TEST_SUITE_DISPLAY_OUT MSYS2_ENV_CONV_EXCL
-FIXTURES=$("$PYTHON" scripts/ouro_smith.py prepare --group runtime --out "$OUT/inputs" --stable)
+FIXTURES=$("$PYTHON" scripts/anvil.py prepare --group runtime --out "$OUT/inputs" --stable)
 "$SUITE" --native-suite=runtime-io "--out=$OUT" "--fixtures=$FIXTURES" "$@" || exit $?
-"$PYTHON" scripts/ouro_smith.py replay --layer surface --seed 1 \
+"$PYTHON" scripts/anvil.py replay --layer surface --seed 1 \
 	--case surface-1-runtime_io --out "$OUT/smith-io"
 
 # A PE process starts Git's usr/bin/sh.exe without the launcher path setup.
