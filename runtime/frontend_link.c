@@ -67,41 +67,70 @@ enum {
 	LOWER_INDEX_LOOKUPS = 8
 };
 
+struct lower_list_cursor {
+	ouro_v *next;
+	ouro_v *pending[128];
+	unsigned int depth;
+};
+
 struct lower_name_index {
 	ouro_v *source;
-	ouro_v *cursor;
-	ouro_v *pending[128];
+	struct lower_list_cursor rows;
 	ouro_v ***pages;
-	unsigned int depth;
 	unsigned int lookups;
 	int unavailable;
 };
 
 static struct lower_name_index *lower_name_indexes;
 
-static int lower_index_next(struct lower_name_index *index, ouro_v **row)
+static int lower_list_next(struct lower_list_cursor *cursor, ouro_v **row)
 {
 	for (;;) {
-		ouro_v *node = index->cursor;
+		ouro_v *node = cursor->next;
 		if (node == 0)
 			return -1;
-		if (node->tag == 0 && node->n == 0) {
-			if (index->depth == 0)
-				return 0;
-			index->cursor = index->pending[--index->depth];
-		} else if (node->tag == OURO_TAG_CAT && node->n == 2) {
-			if (index->depth == sizeof(index->pending) / sizeof(index->pending[0]))
-				return -1;
-			index->pending[index->depth++] = OURO_F(node, 1);
-			index->cursor = OURO_F(node, 0);
-		} else if (node->tag == 1 && node->n == 2) {
+		if (node->tag == 1 && node->n == 2) {
 			*row = OURO_F(node, 0);
-			index->cursor = OURO_F(node, 1);
+			cursor->next = OURO_F(node, 1);
 			return 1;
+		} else if (node->tag == 0 && node->n == 0) {
+			if (cursor->depth == 0)
+				return 0;
+			cursor->next = cursor->pending[--cursor->depth];
+		} else if (node->tag == OURO_TAG_CAT && node->n == 2) {
+			if (cursor->depth == sizeof(cursor->pending) / sizeof(cursor->pending[0]))
+				return -1;
+			cursor->pending[cursor->depth++] = OURO_F(node, 1);
+			cursor->next = OURO_F(node, 0);
 		} else {
 			return -1;
 		}
 	}
+}
+
+static int lower_list_lookup(ouro_v *source, ouro_v *name, int fields, ouro_v **found)
+{
+	struct lower_list_cursor cursor;
+	ouro_v *row;
+	unsigned long wanted, current;
+	int step;
+	if (!lower_ctor_lookup_packed_name(name, &wanted))
+		return 0;
+	cursor.next = source;
+	cursor.depth = 0;
+	while ((step = lower_list_next(&cursor, &row)) > 0) {
+		if (row == 0 || row->tag != 0 || row->n != fields ||
+		    !lower_ctor_lookup_packed_name(OURO_F(row, 0), &current))
+			return 0;
+		if (current == wanted) {
+			*found = row;
+			return 1;
+		}
+	}
+	if (step < 0)
+		return 0;
+	*found = 0;
+	return 1;
 }
 
 static ouro_v **lower_index_slot(struct lower_name_index *index, unsigned long key, int create)
@@ -145,7 +174,7 @@ static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **f
 	for (;;) {
 		ouro_v *row;
 		unsigned long key;
-		int step = lower_index_next(index, &row);
+		int step = lower_list_next(&index->rows, &row);
 		if (step == 0) {
 			*found = 0;
 			return 1;
@@ -175,28 +204,10 @@ static ouro_v *lower_ctor_lookup_list(ouro_env *env, ouro_v *original)
 {
 	ouro_v *raw = ouro_get(env, 1);
 	ouro_v *name = ouro_get(env, 0);
-	ouro_v *cursor = original;
-	unsigned long wanted, current;
-	ouro_v *indexed;
-	if (lower_index_lookup(LOWER_CTOR_NAMES, original, name, &indexed))
-		return indexed != 0 ? ouro_ctor(1, 1, &indexed) : ouro_ctor(0, 0, 0);
-	if (!lower_ctor_lookup_packed_name(name, &wanted))
-		return ouro_apply(ouro_apply(raw, name), original);
-	while (cursor != 0) {
-		ouro_v *info;
-		if (cursor->tag == 0 && cursor->n == 0)
-			return ouro_ctor(0, 0, 0);
-		if (cursor->tag != 1 || cursor->n != 2)
-			break;
-		info = OURO_F(cursor, 0);
-		if (info == 0 || info->tag != 0 || info->n != 6 ||
-		    !lower_ctor_lookup_packed_name(OURO_F(info, 0), &current))
-			break;
-		/* Preserve the first hit without reading the other fields or tail. */
-		if (current == wanted)
-			return ouro_ctor(1, 1, &info);
-		cursor = OURO_F(cursor, 1);
-	}
+	ouro_v *info;
+	if (lower_index_lookup(LOWER_CTOR_NAMES, original, name, &info) ||
+	    lower_list_lookup(original, name, 6, &info))
+		return info != 0 ? ouro_ctor(1, 1, &info) : ouro_ctor(0, 0, 0);
 	/* Retry from the original head with the captured canonical function. */
 	return ouro_apply(ouro_apply(raw, name), original);
 }
@@ -215,35 +226,14 @@ static ouro_v *module_lookup_list(ouro_env *env, ouro_v *original)
 {
 	ouro_v *raw = ouro_get(env, 1);
 	ouro_v *name = ouro_get(env, 0);
-	ouro_v *cursor = original;
-	unsigned long wanted, current;
-	ouro_v *indexed;
-	if (lower_index_lookup(LOWER_DECL_TYPES, original, name, &indexed)) {
-		if (indexed == 0)
+	ouro_v *row;
+	if (lower_index_lookup(LOWER_DECL_TYPES, original, name, &row) ||
+	    lower_list_lookup(original, name, 2, &row)) {
+		if (row == 0)
 			return ouro_ctor(0, 0, 0);
-		ouro_v *payload = OURO_F(indexed, 1);
+		ouro_v *payload = OURO_F(row, 1);
 		return ouro_ctor(1, 1, &payload);
 	}
-	if (!lower_ctor_lookup_packed_name(name, &wanted))
-		return ouro_apply(ouro_apply(raw, name), original);
-	while (cursor != 0) {
-		ouro_v *row;
-		if (cursor->tag == 0 && cursor->n == 0)
-			return ouro_ctor(0, 0, 0);
-		if (cursor->tag != 1 || cursor->n != 2)
-			break;
-		row = OURO_F(cursor, 0);
-		if (row == 0 || row->tag != 0 || row->n != 2 ||
-		    !lower_ctor_lookup_packed_name(OURO_F(row, 0), &current))
-			break;
-		if (current == wanted) {
-			/* The payload and the unvisited tail remain opaque to raw lookup. */
-			ouro_v *payload = OURO_F(row, 1);
-			return ouro_ctor(1, 1, &payload);
-		}
-		cursor = OURO_F(cursor, 1);
-	}
-	/* Preserve the scanned prefix when an unsupported shape requires raw lookup. */
 	return ouro_apply(ouro_apply(raw, name), original);
 }
 
@@ -1412,7 +1402,7 @@ static ouro_v *indexed_lower_expr(ouro_env *env, ouro_v *expr)
 	for (i = 0; i < LOWER_INDEX_COUNT; i++) {
 		ouro_v *projection = FIND_OPTIONAL(lo, projections[i]);
 		if (projection != 0)
-			indexes[i].cursor = indexes[i].source = ouro_apply(projection, environment);
+			indexes[i].rows.next = indexes[i].source = ouro_apply(projection, environment);
 	}
 	lower_name_indexes = indexes;
 	previous_probe = ouro_set_mem_nat_probe(lower_mem_nat);

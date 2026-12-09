@@ -152,6 +152,20 @@ unsigned long ouro_host_wide_path(const char *path, wchar_t **output);
 ouro_env *ouro_cons(ouro_v *v, ouro_env *next);
 ouro_v *ouro_get(ouro_env *env, int k);
 
+#if defined(__OPTIMIZE__) && !defined(OURO_RT_DEFINE_GET)
+static inline ouro_v *ouro_get_inline(ouro_env *env, int k)
+{
+	if (env != 0 && k <= 1) {
+		ouro_env *slot = k == 1 ? env->next : env;
+		if (slot != 0)
+			return slot->v;
+	}
+	return ouro_get(env, k);
+}
+
+#define ouro_get(env, k) ouro_get_inline((env), (k))
+#endif
+
 /* Application for generated code. The dispatcher may reclaim a single-use
    closure at the top of the phase heap before its body runs. After the
    body returns, it may reclaim the environment spine and move a small

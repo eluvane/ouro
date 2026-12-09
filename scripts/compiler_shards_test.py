@@ -1179,13 +1179,16 @@ class CompilerShardTests(unittest.TestCase):
         names = ["native_source_debug", "native_codegen_phase", "compiler_module_names", "compiler_abi",
                  "compiler_primitive_registry", "source_origin", "quality_jsonrpc"]
         native_order = names.copy()
-        self.assertEqual(compiler_shards.prewarm_fixture_order(names), [
+        preparation_order = [
             "native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin",
-            "compiler_module_names", "compiler_primitive_registry", "quality_jsonrpc"])
+            "compiler_module_names", "compiler_primitive_registry", "quality_jsonrpc"]
+        self.assertEqual(compiler_shards.prewarm_fixture_order(names), preparation_order)
         self.assertEqual(names, native_order)
-        for absent in ("native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"):
-            partial = [name for name in native_order if name != absent]
-            self.assertEqual(compiler_shards.prewarm_fixture_order(partial), partial)
+        for long_build in preparation_order[:4]:
+            with self.subTest(long_build=long_build):
+                partial = ["compiler_module_names", "compiler_primitive_registry", long_build, "quality_jsonrpc"]
+                self.assertEqual(compiler_shards.prewarm_fixture_order(partial),
+                                 [long_build, "compiler_module_names", "compiler_primitive_registry", "quality_jsonrpc"])
 
     def test_prewarm_cli_rejects_modes_that_own_the_runner_or_verdict(self):
         for extra in (["--verify-with", "ouro1"], ["--native"], ["--suite-probe-failure"], ["--jobs=2"]):

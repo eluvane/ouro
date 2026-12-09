@@ -1239,7 +1239,8 @@ python3 scripts/kernel_hardening_suite.py
 This command uses the configured compiler in `OURO_C_BUILD_DIR`. `--compiler`
 selects an explicit compiler, and `--repo-gate` can supply an existing boundary
 executable with a current build receipt. Otherwise the suite prepares the
-boundary executable through the configured native-tool cache. The builder checks
+dedicated `compiler_boundary_main.ouro` entry through the configured native-tool
+cache. It runs the same three checks as the repository gate. The builder checks
 the complete matching cache entry before installing a copy for the run.
 `OURO_CACHE=0` forces a cold boundary build. The retained-law modes use their
 own per-run cache. Reports and fresh per-run logs are written under

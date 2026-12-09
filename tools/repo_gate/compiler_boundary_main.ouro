@@ -1,0 +1,54 @@
+-- @entry main
+
+import "compiler_boundary.ouro",
+  "paths.ouro",
+  "report.ouro",
+  "../../std/args.ouro",
+  "../../std/fs.ouro",
+  "../../std/io.ouro";
+
+private def boundary_profile_name : String := "compiler-boundary";
+
+private def boundary_usage : String :=
+    "usage: ouro-repo-gate --profile compiler-boundary [--root DIR] [--out DIR]";
+
+private def boundary_option_known (option : Pair String String) : Bool :=
+    match option with
+    | MkPair name _ => elem String str_eq name ["profile", "root", "out"]
+    end;
+
+private def boundary_args_valid (raw : List String) (options : Args) : Bool :=
+    andb (args_argv_options_complete (Nil String) raw)
+      (andb (nullb(String, args_positional options))
+        (andb (nullb(String, args_flags options))
+          (andb (all (Pair String String) boundary_option_known (map_pairs(String, args_opts options)))
+            (str_eq (args_opt_or options "profile" "") boundary_profile_name))));
+
+private def run_boundary (options : Args) : IO Unit :=
+    let root : String := args_opt_or options "root" "." in
+    let out : String := args_opt_or options "out" "_build/ouro_repo_gate/compiler-boundary" in
+    do repo_require_root_directory "repository root is not a directory: " root;
+       repo_mkdir out;
+       let! checks := run_compiler_boundary_profile root;
+       match nullb GateCheck checks with
+       | True => do eprintln (str_concat "no repository gates selected: " boundary_profile_name);
+                    eprintln boundary_usage;
+                    exit 2
+       | False =>
+           let report_path : String := fs_child out "repo-gate.json" in
+           do repo_write(report_path, gate_report_string boundary_profile_name checks);
+              println (gate_summary_text boundary_profile_name checks report_path);
+              match checks_pass checks with
+              | True => exit 0
+              | False => exit 1
+              end
+       end;
+
+def main : IO Unit :=
+    do let! raw := argv;
+       let options : Args := args_of_argv raw in
+       match boundary_args_valid raw options with
+       | True => run_boundary options
+       | False => do eprintln boundary_usage;
+                     exit 2
+       end;
