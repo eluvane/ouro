@@ -54,6 +54,22 @@ def native_collect_imports_rejected (source : String) : Bool :=
     | ColOk _ => False
     end;
 
+private def native_collect_candidate_suffixes : Bool :=
+    let comments : String := str_repeat "-- as open ' \" import fake\r\n" 64 in
+    let source : String := str_cat4 comments
+      "def name' : String := r#\"import \"fake.ouro\";\"#; import \"first.ouro\",\r\n"
+      "-- hidden import \"ghost.ouro\"\r\nr#\"second.ouro\"#,; "
+      "import \"first.ouro\";" in
+    andb (native_collect_imports_match source ["first.ouro", "second.ouro", "first.ouro"])
+      (native_collect_error_match (import_paths (str_concat source " import \"broken.ouro\", never;"))
+        "collect_units: expected import path after comma or ';' after trailing comma");
+
+private def native_collect_nul_suffixes : Bool :=
+    let prefix : String := str_cat3 "def value : String := \"before" (str_of_codes [0]) "after\"; " in
+    andb (native_collect_imports_match (str_concat prefix "import \"real.ouro\";") ["real.ouro"])
+      (native_collect_error_match (import_paths (str_concat prefix "import \"broken.ouro\", never;"))
+        "collect_units: expected import path after comma or ';' after trailing comma");
+
 def native_collect_source_laws : List (Pair String Bool) :=
     [ MkPair String Bool "import-multiline-operand"
         (native_collect_imports_match "import\n  \"one.ouro\";" ["one.ouro"])
@@ -80,9 +96,12 @@ def native_collect_source_laws : List (Pair String Bool) :=
           "import r#\"dir\\leaf.ouro\"#, r#\"café.ouro\"#;"
           ["dir\\leaf.ouro", "café.ouro"])
     , MkPair String Bool "raw-multiline-does-not-add-import"
-        (native_collect_imports_match
+        (andb (native_collect_imports_match
           "def text : String := r#\"first\nimport \"fake.ouro\"; -- @export\nlast\"#; import r#\"real.ouro\"#;"
           ["real.ouro"])
+          (native_collect_imports_match
+            "def regular : String := \"text\"; def raw : String := r#\"first\nimport \"fake.ouro\";\"#; import \"real.ouro\";"
+            ["real.ouro"]))
     , MkPair String Bool "dedented-multiline-does-not-add-import"
         (native_collect_imports_match
           "def text : String := \"\"\"\n  import \"fake.ouro\"; -- @export\n  \"\"\"; import \"real.ouro\";"
@@ -126,8 +145,9 @@ def native_collect_source_laws : List (Pair String Bool) :=
         (native_collect_imports_match
           "x123import \"fake.ouro\"; x'as \"fake.ouro\"; import \"real.ouro\";" ["real.ouro"])
     , MkPair String Bool "comments-and-escaped-strings-preserve-next-import"
-        (native_collect_imports_match
+        (andb (native_collect_imports_match
           "\"escaped \\\" -- import fake\" -- open Missing;\nimport \"real.ouro\";" ["real.ouro"])
+          (andb native_collect_candidate_suffixes native_collect_nul_suffixes))
     , MkPair String Bool "plain-source-scan-reaches-trailing-import"
         (native_collect_imports_match
           (str_concat (str_repeat "def plain_value : Nat := 0;\n" 1024)
@@ -157,13 +177,23 @@ def native_collect_source_laws : List (Pair String Bool) :=
         (native_collect_imports_match
           "import \"one.ouro\" as A; def x : Nat := open A in x; import \"two.ouro\";" ["one.ouro", "two.ouro"])
     , MkPair String Bool "UNC-root-retains-two-slashes"
-        (str_eq(collect_path_normalize "//server/share/folder/../main.ouro", "//server/share/main.ouro"))
+        (precision_strings
+          [collect_path_normalize "//server/share/folder/../main.ouro",
+           collect_path_normalize "///server/share/main.ouro",
+           collect_path_normalize "//?/C:/main.ouro"]
+          ["//server/share/main.ouro", "//server/share/main.ouro", "//?/C:/main.ouro"])
     , MkPair String Bool "UNC-backslash-root-retains-network-prefix"
-        (str_eq(collect_path_normalize "\\\\server\\share\\folder\\..\\main.ouro", "//server/share/main.ouro"))
+        (precision_strings
+          [collect_path_normalize "\\\\server\\share\\folder\\..\\main.ouro",
+           collect_path_normalize "\\/server\\share/./main.ouro"]
+          ["//server/share/main.ouro", "//server/share/main.ouro"])
     , MkPair String Bool "UNC-relative-import-retains-network-prefix"
         (str_eq(collect_path_resolve "//server/share/dir/main.ouro" "../lib.ouro", "//server/share/lib.ouro"))
     , MkPair String Bool "UNC-backslash-import-retains-network-prefix"
-        (str_eq(collect_path_resolve "\\\\server\\share\\dir\\main.ouro" "..\\lib.ouro", "//server/share/lib.ouro"))
+        (precision_strings
+          [collect_path_resolve "\\\\server\\share\\dir\\main.ouro" "..\\lib.ouro",
+           collect_path_resolve "/\\server/share/dir\\main.ouro" "..\\lib.ouro"]
+          ["//server/share/lib.ouro", "//server/share/lib.ouro"])
     , MkPair String Bool "drive-root-normalization-preserved"
         (precision_strings
           [collect_path_normalize "I:\\src\\.\\main.ouro", path_normalize "I:\\..",
@@ -303,23 +333,64 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
                end)
          ];
 
+private def native_collect_read_kinds : IO Bool :=
+    let directory : String := "tests/native_build_collection" in
+    do let! empty := collect_read_checked "";
+       let! wrong_kind := collect_read_checked directory;
+       io_pure Bool
+         (match empty with
+          | Right _ => False
+          | Left missing => if let CollectMissing := (missing : CollectReadError) then
+              match wrong_kind with
+              | Right _ => False
+              | Left failure => if let CollectReadFailure cause := (failure : CollectReadError) then
+                  if let FsExpectedFile path := (cause : FsError) then str_eq path directory else False
+                else False
+              end
+            else False
+          end)
+
+private def native_collect_mixed_paths : IO Bool :=
+    let root : String := "//server/share/main.ouro" in
+    let read (path : String) : IO (Either CollectReadError String) :=
+      io_pure (Either CollectReadError String) (Right CollectReadError String
+        (if str_eq path root then
+          "import \"C:/first.ouro\", \"peer.ouro\", \"/second.ouro\", \"nested/../peer.ouro\", \"last.ouro\";"
+        else "")) in
+    match! collect_walk_with_reader read collect_fuel [] [] root with
+    | ColErr _ => io_pure Bool False
+    | ColOk units => io_pure Bool (precision_strings units
+        ["C:/first.ouro", "//server/share/peer.ouro", "/second.ouro", "//server/share/last.ouro", root])
+    end;
+
 def native_collect_laws : IO (List (Pair String Bool)) :=
+    let library : String := "tests/native_build_import_lib.ouro" in
+    let seed : List String := [library, "seen.ouro", library] in
     do let! ordered := collect_walk collect_fuel [] [] native_collect_root;
+       let! seeded := collect_walk collect_fuel seed [] native_collect_root;
        let! normalized := collect_walk collect_fuel [] []
          "./tests/native_build_collection/positive path/./main.ouro";
        let! backslashes := collect_walk collect_fuel [] []
          (str_replace native_collect_root "/" "\\");
        let! missing := collect_walk collect_fuel [] [] native_collect_missing;
+       let! read_kinds := native_collect_read_kinds;
        let! cycle := collect_walk collect_fuel [] [] native_collect_cycle;
        let! exhausted := collect_walk Z [] [] native_collect_root;
        let! captured := native_collect_capture_once;
+       let! mixed := native_collect_mixed_paths;
        let! workspace := native_collect_workspace_laws;
        io_pure (List (Pair String Bool))
          (append (Pair String Bool) (append (Pair String Bool) native_collect_source_laws workspace)
-         [ MkPair String Bool "dependency-order-spaces-and-dedup" (native_collect_units_match ordered)
+         [ MkPair String Bool "dependency-order-spaces-and-dedup"
+             (andb (andb (native_collect_units_match ordered) mixed)
+               (match seeded with
+                | ColErr _ => False
+                | ColOk units => precision_strings units (append String seed (drop String 1 native_collect_expected))
+                end))
          , MkPair String Bool "collector-normalized-root" (native_collect_units_match normalized)
          , MkPair String Bool "collector-backslash-root" (native_collect_units_match backslashes)
-         , MkPair String Bool "missing-import-ColErr" (native_collect_error_match missing native_collect_missing_error)
+         , MkPair String Bool "missing-import-ColErr"
+             (andb (native_collect_error_match missing native_collect_missing_error) read_kinds)
          , MkPair String Bool "cycle-ColErr" (native_collect_error_match cycle native_collect_cycle_error)
          , MkPair String Bool "fuel-ColErr" (native_collect_error_match exhausted "collect_units: too many units")
          , MkPair String Bool "snapshot-reads-each-unit-once" captured

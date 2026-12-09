@@ -255,6 +255,13 @@ def closure_test_decimal_boundaries : Bool :=
        , MkPair Nat String 65536 "65536"
        ] : List (Pair Nat String));
 
+private def closure_test_decimal_fuel : Bool :=
+    let tail : List Nat := [95] in
+    let check (fuel : Nat) (number : Nat) (expected : String) : Bool :=
+      prim_string_eq (prim_string_of_char_codes (showNat_go fuel number tail)) expected in
+    andb (check 0 100 "_")
+      (andb (check 1 0 "0_") (andb (check 2 100 "00_") (check 3 100 "100_")));
+
 def closure_test_decimal_invariant (number : Nat) : Bool :=
     match divmod10 number with
     | MkPair quotient remainder =>
@@ -295,8 +302,9 @@ private def closure_test_function_path (path : List Nat) (suffix : String) : Boo
 
 private def closure_test_function_path_laws : Bool :=
     andb (closure_test_function_path [0] "0_")
-      (andb (closure_test_function_path [0, 100, 2] "0_100_2_")
-        (closure_test_function_path [100, 2, 0] "100_2_0_"));
+      (andb (closure_test_function_path [1, 0] "1_0_")
+        (andb (closure_test_function_path [0, 100, 2] "0_100_2_")
+          (closure_test_function_path [100, 2, 0] "100_2_0_")));
 
 private def closure_test_application_c_bytes : Bool :=
     let ctor : JsIR := JApp (JCtor 0 2 (Nil JsIR)) (JGlob 8) in
@@ -306,6 +314,14 @@ private def closure_test_application_c_bytes : Bool :=
     let body : String := "static ouro_v *ouro_c42;\nstatic ouro_v *ouro_g42(void){ouro_env *env=0;(void)env;if(ouro_c42==0){ouro_static_begin();ouro_c42=ouro_app(ouro_app(ouro_app(ouro_g7(),ouro_clos(ouro_f1_0_0_42_,env)),ouro_ctor(2,1,(ouro_v *[]){ouro_g8()})),ouro_clos(ouro_f1_42_,env));ouro_static_end();}return ouro_c42;}\n" in
     prim_string_eq (prim_string_of_char_codes (emit_global 42 term))
       (prim_string_concat inner (prim_string_concat outer body));
+
+private def closure_test_switch_c_bytes : Bool :=
+    let term : JsIR := JSwitch (JGlob 7) [0, 1] [JGlob 8, JLam 10 (JVar 10)] in
+    let thunk : String := "static ouro_v *ouro_t1_42_(ouro_env *env,ouro_v *arg){(void)arg;(void)env;return ouro_g8();}\n" in
+    let lambda : String := "static ouro_v *ouro_f2_42_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_get(env,0);}\n" in
+    let body : String := "static ouro_v *ouro_c42;\nstatic ouro_v *ouro_g42(void){ouro_env *env=0;(void)env;if(ouro_c42==0){ouro_static_begin();ouro_c42=ouro_case(ouro_g7(),2,(ouro_v *[]){ouro_thunk(ouro_t1_42_,env),ouro_clos(ouro_f2_42_,env)});ouro_static_end();}return ouro_c42;}\n" in
+    prim_string_eq (prim_string_of_char_codes (emit_global 42 term))
+      (prim_string_concat thunk (prim_string_concat lambda body));
 
 private def closure_test_application_fuel (fuel : Nat) (term : JsIR) (expression : String) (definitions : String) : Bool :=
     andb (prim_string_eq (prim_string_of_char_codes (emit_work fuel (EIr (Nil Nat) (Nil Nat) term))) expression)
@@ -318,6 +334,19 @@ private def closure_test_application_fuel_laws : Bool :=
       (andb (closure_test_application_fuel 1 ctor "/*fuel*/undefined" "/*fuel*/undefined")
         (closure_test_application_fuel 2 call "ouro_app(ouro_app(/*fuel*/undefined,/*fuel*/undefined),ouro_g9())"
           "/*fuel*/undefined/*fuel*/undefined"));
+
+private def closure_test_unary_constructor_fuel : Bool :=
+    let ctor : JsIR := JCtor 0 1 [JGlob 8] in
+    andb (closure_test_application_fuel 1 ctor "ouro_ctor(1,1,(ouro_v *[]){/*fuel*/undefined})" "/*fuel*/undefined")
+      (andb (closure_test_application_fuel 2 ctor "ouro_ctor(1,1,(ouro_v *[]){/*fuel*/undefined})"
+        "/*fuel*/undefined/*fuel*/undefined")
+        (closure_test_application_fuel 3 ctor "ouro_ctor(1,1,(ouro_v *[]){ouro_g8()})" ""));
+
+private def closure_test_unary_constructor_path : Bool :=
+    let ctor : JsIR := JCtor 0 1 [JCtor 0 1 [JLam 10 (JVar 10)]] in
+    closure_test_application_fuel 6 ctor
+      "ouro_ctor(1,1,(ouro_v *[]){ouro_ctor(1,1,(ouro_v *[]){ouro_clos(ouro_f0_0_,env)})})"
+      "static ouro_v *ouro_f0_0_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(arg,env0);(void)env;return ouro_get(env,0);}\n";
 
 private def closure_test_literal_c_bytes (bytes : List Nat) (expected : String) : Bool :=
     let codes : List Nat := emit_work 1 (EIr (Nil Nat) (Nil Nat) (JStrBytes bytes)) in
@@ -356,11 +385,15 @@ def closure_test_laws : List ClosureLaw :=
     , ClosureLawResult "decimal division matches subtracting reference for 0 through 255"
         (closure_test_decimal_reference (mul 16 16) 0)
     , ClosureLawResult "decimal text preserves digit boundaries" closure_test_decimal_boundaries
+    , ClosureLawResult "decimal text preserves its suffix and fuel boundaries" closure_test_decimal_fuel
     , ClosureLawResult "decimal division preserves full-width and wider Nat values" closure_test_decimal_wide
     , ClosureLawResult "global C bytes preserve zero ordinary and high IDs" closure_test_global_byte_laws
     , ClosureLawResult "function C bytes preserve path order and separators" closure_test_function_path_laws
     , ClosureLawResult "application C bytes preserve lambda paths and constructor arguments" closure_test_application_c_bytes
+    , ClosureLawResult "switch C bytes preserve thunk and lambda paths" closure_test_switch_c_bytes
     , ClosureLawResult "application C walks preserve fuel boundaries" closure_test_application_fuel_laws
+    , ClosureLawResult "unary constructor C bytes preserve fuel boundaries" closure_test_unary_constructor_fuel
+    , ClosureLawResult "nested unary constructors preserve closure paths" closure_test_unary_constructor_path
     , ClosureLawResult "C byte literals preserve octal digits and embedded NUL" closure_test_literal_c_laws
     , ClosureLawResult "export C rows preserve order and the first matching name" closure_test_export_name_laws
     , closure_test_shape "bare constructor becomes typed lambda" (CConstruct 40 0 0)

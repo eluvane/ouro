@@ -34,23 +34,28 @@ def pe_section_characteristics (kind : PeSection) : List Nat :=
     | PeFunctionMap => ([64, 0, 0, 64] : List Nat)
     end;
 
-def pe_section_header (section : PePlacedSection) : List Nat :=
-    match section with
-    | PeSectionAt kind rva raw raw_size bytes =>
-      pe_join ([pe_section_name kind, pe_le32 (maxNat(1, length Nat bytes)), pe_le32 rva,
-        pe_le32 raw_size, pe_le32 raw, pe_zeros 12, pe_section_characteristics kind] : List (List Nat))
+private def pe_measured_section_header (measured : Pair PePlacedSection Nat) : List Nat :=
+    match measured with | MkPair section size =>
+      match section with
+      | PeSectionAt kind rva raw raw_size _ =>
+        pe_join ([pe_section_name kind, pe_le32 (maxNat(1, size)), pe_le32 rva,
+          pe_le32 raw_size, pe_le32 raw, pe_zeros 12, pe_section_characteristics kind] : List (List Nat))
+      end
     end;
 
 def pe_directory (rva : Nat) (size : Nat) : List Nat :=
     match size with | Z => pe_zeros 8 | S _ => append(Nat, pe_le32 rva, pe_le32 size) end;
 
-def pe_section_directory (kind : PeSection) (sections : List PePlacedSection) : List Nat :=
-    match pe_find_section kind sections with
+private def pe_measured_section_directory (extent : Maybe (Pair PePlacedSection Nat)) : List Nat :=
+    match extent with
     | Nothing => pe_zeros 8
-    | Just section => match section with | PeSectionAt _ rva _ _ bytes => pe_directory(rva, length Nat bytes) end
+    | Just measured => match measured with | MkPair section size =>
+        match section with | PeSectionAt _ rva _ _ _ => pe_directory rva size end
+      end
     end;
 
-def pe_directories (sections : List PePlacedSection) (imports : PeImportTable) : List Nat :=
+private def pe_directories_with (sections : List PePlacedSection) (section_directory : PeSection -> List Nat)
+    (imports : PeImportTable) : List Nat :=
     match imports with
     | PeImportTableData _ _ iat_rva iat_size descriptor_size =>
       let import_directory : List Nat :=
@@ -58,8 +63,8 @@ def pe_directories (sections : List PePlacedSection) (imports : PeImportTable) :
         | Nothing => pe_zeros 8
         | Just section => match section with | PeSectionAt _ rva _ _ _ => pe_directory rva descriptor_size end
         end in
-      pe_join ([pe_zeros 8, import_directory, pe_zeros 8, pe_section_directory PeExceptions sections,
-        pe_zeros 8, pe_section_directory PeRelocations sections, pe_zeros 48,
+      pe_join ([pe_zeros 8, import_directory, pe_zeros 8, section_directory PeExceptions,
+        pe_zeros 8, section_directory PeRelocations, pe_zeros 48,
         pe_directory iat_rva iat_size, pe_zeros 24] : List (List Nat))
     end;
 
@@ -71,8 +76,8 @@ def pe_initialized_size (sections : List PePlacedSection) : Nat :=
           match pe_section_equal kind PeText with | True => size | False => add raw_size size end
         end) 0 sections;
 
-def pe_optional_header (layout : PeLayout) (entry : Nat) (text_rva : Nat)
-    (text_size : Nat) (imports : PeImportTable) : List Nat :=
+private def pe_optional_header_with_directories (layout : PeLayout) (entry : Nat) (text_rva : Nat)
+    (text_size : Nat) (directories : List Nat) : List Nat :=
     pe_join
       ([ ([11, 2, 0, 0] : List Nat)
        , pe_le32 text_size, pe_le32 (pe_initialized_size (pe_layout_sections layout)), pe_zeros 4
@@ -84,7 +89,7 @@ def pe_optional_header (layout : PeLayout) (entry : Nat) (text_rva : Nat)
        , ([3, 0, 96, 129] : List Nat)
        , pe_le64_rva pe_stack_reserve, pe_le64_rva pe_section_alignment
        , ([0, 0, 16, 0, 0, 0, 0, 0] : List Nat), pe_le64_rva pe_section_alignment
-       , pe_zeros 4, pe_le32 16, pe_directories(pe_layout_sections layout, imports)
+       , pe_zeros 4, pe_le32 16, directories
        ] : List (List Nat));
 
 -- 64-byte MZ header and a DOS stub that returns error status 1 (INT 21h/4Ch).
@@ -100,9 +105,12 @@ def pe_file_header : List Nat :=
     pe_join ([([80, 69, 0, 0, 100, 134, 8, 0] : List Nat), pe_zeros 12,
       ([240, 0, 34, 0] : List Nat)] : List (List Nat));
 
-def pe_section_payload (section : PePlacedSection) : List Nat :=
-    match section with
-    | PeSectionAt _ _ _ raw_size bytes => append Nat bytes (pe_zeros (sub(raw_size, length Nat bytes)))
+private def pe_prepend_section_payload (measured : Pair PePlacedSection Nat) (tail : List Nat) : List Nat :=
+    match measured with | MkPair section size =>
+      match section with
+      | PeSectionAt _ _ _ raw_size bytes =>
+        append Nat bytes (append Nat (pe_zeros (sub raw_size size)) tail)
+      end
     end;
 
 def pe_serialize_image_with
@@ -113,16 +121,27 @@ def pe_serialize_image_with
     match pe_find_section PeText sections with
     | Nothing => Left PeError PeImage PeEmptyText
     | Just text =>
-      match text with
-      | PeSectionAt _ text_rva _ text_size _ =>
-        let headers : List Nat := pe_pad pe_file_alignment
-          (pe_join ([pe_dos_header, pe_file_header, pe_optional_header layout entry text_rva text_size imports,
-            pe_join (map PePlacedSection (List Nat) pe_section_header sections)] : List (List Nat))) in
-        match andb(eq_nat(length PePlacedSection sections, 8), eq_nat(length Nat headers, pe_header_size)) with
-        | False => Left PeError PeImage PeImageTooLarge
-        | True => mapRight PeError (List Nat) PeImage
-            (fun (bytes : List Nat) => PeImageFile bytes addresses)
-            (pe_check_bytes_with(run_check, append Nat headers (pe_join (map PePlacedSection (List Nat) pe_section_payload sections))))
+      match eq_nat (length PePlacedSection sections) 8 with
+      | False => Left PeError PeImage PeImageTooLarge
+      | True => match text with
+        | PeSectionAt _ text_rva _ text_size _ =>
+          let measured : List (Pair PePlacedSection Nat) :=
+            map PePlacedSection (Pair PePlacedSection Nat) pe_section_measure sections in
+          let directories : List Nat := pe_directories_with sections
+            (fun (kind : PeSection) => pe_measured_section_directory (pe_cached_section_lookup measured kind)) imports in
+          let optional : List Nat := pe_optional_header_with_directories layout entry text_rva text_size directories in
+          let headers : List Nat := pe_pad pe_file_alignment
+            (pe_join ([pe_dos_header, pe_file_header, optional,
+              pe_join (map (Pair PePlacedSection Nat) (List Nat) pe_measured_section_header measured)] : List (List Nat))) in
+          match eq_nat (length Nat headers) pe_header_size with
+          | False => Left PeError PeImage PeImageTooLarge
+          | True =>
+            let payload : List Nat := foldr (Pair PePlacedSection Nat) (List Nat) pe_prepend_section_payload
+              ([] : List Nat) measured in
+            mapRight PeError (List Nat) PeImage
+              (fun (bytes : List Nat) => PeImageFile bytes addresses)
+              (pe_check_bytes_with(run_check, append Nat headers payload))
+          end
         end
       end
     end;

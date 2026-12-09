@@ -146,7 +146,11 @@ def quoted_import_targets(source_text: str, source_path: str, *,
     previous_dot = False
     index = 0
     source_length = len(source_text)
+    # Ordinary strings can still report a bad Unicode escape after the last import.
+    last_candidate = max(source_text.rfind("import"), source_text.rfind(r"\u{"))
     while index < source_length:
+        if state == "scan" and index > last_candidate:
+            break
         char = source_text[index]
         if char.isspace():
             index += 1

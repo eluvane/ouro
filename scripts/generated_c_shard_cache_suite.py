@@ -669,6 +669,23 @@ def test_frontend_module_split(tmp: Path) -> None:
         assert whole["split/frontend/sp"].read_bytes() == expected, reason
 
 
+def test_frontend_module_markers_require_lf_boundary() -> None:
+    import generated_c_shards as gcs
+
+    first = "/* ---- frontend TU module=first ---- */\n"
+    body = (
+        'const char *marker = "/* ---- frontend TU module=inline ---- */";\n'
+        "\t/* ---- frontend TU module=indented ---- */\n"
+        "/* comment */\u2028/* ---- frontend TU module=unicode ---- */\n"
+    )
+    last = "/* ---- frontend TU module=last ---- */"
+    plans = gcs.frontend_shards(ROOT / "driver_u.c", first + body + last, ROOT / "shards", "fixture", "generator")
+
+    assert [plan.path.name for plan in plans] == ["frontend__000_first.c", "frontend__001_last.c"]
+    assert plans[0].content.endswith((first + body).encode("utf-8"))
+    assert plans[1].content.endswith((last + "\n").encode("utf-8"))
+
+
 def test_frontend_compact_export_aliases() -> None:
     import generated_c_shards as gcs
 
@@ -918,6 +935,7 @@ def main() -> int:
         test_generated_c_failed_write(Path(d))
         test_generated_c_reports_cleanup_failure(Path(d))
         test_shard_plan_reuses_payload_bytes(Path(d))
+    test_frontend_module_markers_require_lf_boundary()
     test_frontend_compact_export_aliases()
     test_backend_cluster_memory_shape()
     test_generated_c_source_snapshot()

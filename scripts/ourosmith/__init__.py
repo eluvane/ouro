@@ -39,14 +39,25 @@ def generator_hash() -> str:
     digest = hashlib.sha256()
     sources = [*PACKAGE_DIR.rglob("*.py"), ROOT / "scripts/anvil.py", ROOT / "quality/smith/seeds.json"]
     entries = "tests/compiler_smith_runner.ouro", "tests/compiler_retained_tests.ouro"
-    for entry, units in iter_unit_closures(entries):
+    unit_bytes: dict[Path, bytes] = {}
+
+    def capture_source(path: Path) -> bytes:
+        data = path.read_bytes()
+        unit_bytes[path] = data
+        return data
+
+    for entry, units in iter_unit_closures(entries, read_source=capture_source):
         if not units or units[-1] != entry:
             raise ValueError("native Anvil generator source collection is incomplete")
         sources.extend(ROOT / name for name in units)
     for path in sorted(set(sources)):
         digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
         digest.update(b"\0")
-        for chunk in normalized_source_chunks(path):
-            digest.update(chunk)
+        source = unit_bytes.pop(path, None)
+        if source is None:
+            for chunk in normalized_source_chunks(path):
+                digest.update(chunk)
+        else:
+            digest.update(source.replace(b"\r\n", b"\n"))
         digest.update(b"\0")
     return digest.hexdigest()[:16]

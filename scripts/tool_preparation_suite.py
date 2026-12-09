@@ -506,10 +506,12 @@ class SourceContracts(unittest.TestCase):
                 frontend.SMC.quoted_import_targets(source, "root.ouro")
 
     def test_import_scan_preserves_lexical_error_priority(self):
-        for tail in ('";', ""):
-            with self.subTest(tail=tail), self.assertRaisesRegex(ValueError, "^malformed Unicode escape in root.ouro$"):
-                frontend.SMC.quoted_import_targets(
-                    'import malformed;\ndef unrelated := "plain text \\u{D800}' + tail, "root.ouro")
+        for prefix in ('import malformed;', 'import "valid.ouro";', ''):
+            for tail in ('";', ''):
+                with self.subTest(prefix=prefix, tail=tail), self.assertRaisesRegex(
+                        ValueError, "^malformed Unicode escape in root.ouro$"):
+                    frontend.SMC.quoted_import_targets(
+                        prefix + '\ndef unrelated := "plain text \\u{D800}' + tail, "root.ouro")
 
     def test_import_scan_resumes_after_trailing_comma_and_semicolon(self):
         source = ('import "first.ouro", -- keep reading the group\n'

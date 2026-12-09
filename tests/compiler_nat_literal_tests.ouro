@@ -144,6 +144,20 @@ def nat_literal_full_fuel_rejects : Bool :=
 def nat_literal_source_family : String :=
     "inductive Count : Type := | Zero : Count | Next : Count -> Count; ";
 
+private def nat_literal_normalize_constructor_spine : Bool :=
+    let constructor : JsIR := JCtor 10 1 ([] : List JsIR) in
+    let term : JsIR := JApp (JApp constructor (JErr 3)) (JGlob 42) in
+    if let JCtor ind tag args := (normalize_ir 1 term : JsIR) then
+      if let Cons argument rest := (args : List JsIR) then
+        if let JGlob name := (argument : JsIR) then
+          match rest with
+          | Nil => andb (eqNat ind 10) (andb (eqNat tag 1) (eqNat name 42))
+          | Cons _ _ => False
+          end
+        else False
+      else False
+    else False;
+
 -- @entry main
 def main : IO Unit := test_run
     [ assert_true "Nat literals 0 through 255 preserve exact old Core"
@@ -185,6 +199,8 @@ def main : IO Unit := test_run
         nat_literal_full_fuel_rejects
     , assert_true "normalization exhaustion remains a typed failure"
         nat_literal_reduction_exhausts
+    , assert_true "JsIR constructor normalization drops its type prefix at one step of fuel"
+        nat_literal_normalize_constructor_spine
     , assert_true "a compact literal cannot inhabit a different family"
         (notb (nat_literal_check (nat_literal_core (S 255)) checker_test_bool))
     , assert_true "forged arity hints cannot bypass declaration checking"

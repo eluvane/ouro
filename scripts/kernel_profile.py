@@ -24,7 +24,8 @@ BUDGET_KIND = 'ouro.kernel-budgets.v2'
 TIMING_DOMAIN = 'canonical-retained-executable-process-wall.v1'
 RETAINED_OPT_LEVEL = 'O1'
 LAW_ENTRY = 'tests/compiler_retained_tests.ouro'
-BOUNDARY_ENTRY = 'tools/repo_gate/main.ouro'
+BOUNDARY_ENTRY = 'tools/repo_gate/compiler_boundary_main.ouro'
+REPO_GATE_ENTRY = 'tools/repo_gate/main.ouro'
 BOUNDARY_CHECKS = ('compiler-checker-dependencies', 'compiler-checked-value-owners', 'compiler-boundary-documentation')
 LAW_NAMES = (
     'nat_id', 'bool_case', 'case_branch_lambda_lift_under_binder',
@@ -126,13 +127,17 @@ def receipt_valid(receipt: dict, executable: Path, expected_sources: dict, produ
         return False
 
 
-def expected_sources(entry: str) -> dict:
+def _expected_source_names(entry: str) -> dict[str, None]:
     names = dict.fromkeys([*frontend_regen.collect_units(entry), *native_tool_build.BUILD_INPUTS,
                           *native_tool_build.RUNTIME,
                           *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / 'runtime').glob('*.h')))])
     if entry not in names:
         raise ValueError('missing law or boundary source entry')
-    return {name: sha256_path(ROOT / name) for name in names}
+    return names
+
+
+def expected_sources(entry: str) -> dict:
+    return {name: sha256_path(ROOT / name) for name in _expected_source_names(entry)}
 
 
 def boundary_receipt_path(executable: Path) -> Path:
@@ -144,10 +149,20 @@ def boundary_receipt_path(executable: Path) -> Path:
     return receipt
 
 
+def boundary_receipt_entry(receipt: dict) -> str:
+    inputs = receipt.get('inputs')
+    entry = inputs.get('entry') if isinstance(inputs, dict) else None
+    if entry not in (BOUNDARY_ENTRY, REPO_GATE_ENTRY):
+        raise ValueError(f'unsupported compiler boundary receipt entry: {entry!r}')
+    return entry
+
+
 def input_state(compiler: Path, boundary: Path, budget_path: Path) -> dict:
+    # Pin both supported build closures before using the entry named in the receipt.
     paths = {compiler, boundary, boundary_receipt_path(boundary), budget_path,
              ROOT / 'docs/tcb.md', ROOT / 'Ouro.seal', Path(__file__),
-             *(ROOT / name for entry in (LAW_ENTRY, BOUNDARY_ENTRY) for name in expected_sources(entry)),
+             *(ROOT / name for entry in (LAW_ENTRY, BOUNDARY_ENTRY, REPO_GATE_ENTRY)
+               for name in _expected_source_names(entry)),
              *(ROOT / 'scripts/ourosmith' / name for name in ('host.py', 'limits.py', 'windows_job.py', 'exec_child.py', '__init__.py'))}
     # Match the boundary's full source inventory, so additions cannot escape the hash guard.
     for directory in ('compiler', 'std'):
@@ -216,13 +231,13 @@ def run_profile(*, compiler: Path, boundary: Path, out: Path, budget_path: Path,
     before = input_state(compiler, boundary, budget_path)
     producer_sha = sha256_path(compiler)
     sources = expected_sources(LAW_ENTRY)
-    boundary_sources = expected_sources(BOUNDARY_ENTRY)
     units = frontend_regen.collect_units(LAW_ENTRY)
     env = environment(jobs=1, build=True)
     env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8', OURO_CCACHE='disabled')
     boundary_receipt = read_json_object(boundary_receipt_path(boundary))
-    boundary_valid = receipt_valid(boundary_receipt, boundary, boundary_sources, producer_sha,
-                                   BOUNDARY_ENTRY, {'miss', 'hit', 'installed-hit'})
+    boundary_entry = boundary_receipt_entry(boundary_receipt)
+    boundary_valid = receipt_valid(boundary_receipt, boundary, expected_sources(boundary_entry), producer_sha,
+                                   boundary_entry, {'miss', 'hit', 'installed-hit'})
     gate_out = work / 'boundary'
     gate_out.mkdir()
     gate_path = (gate_out / 'repo-gate.json').as_posix()

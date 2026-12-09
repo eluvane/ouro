@@ -5,6 +5,7 @@
 import "pe_model.ouro",
   "image_types.ouro",
   "x64.ouro";
+import "pe_fixups.ouro" as Fixup exposing (PeSymbolIndex, pe_symbol_index_from_symbols, pe_symbol_index_lookup);
 
 inductive PePushInfo : Type :=
   | PePushInfoData : List Nat -> List Nat -> Nat -> PePushInfo;
@@ -194,14 +195,35 @@ def pe_function_info (sections : List PePlacedSection) (symbols : List PeSymbol)
       (fun (scanned : PeFunctionScan) => match scanned with | PeFunctionScanAt info _ => info end)
       (pe_function_scan sections symbols function (Nothing (Pair(Nat, List Nat))));
 
+private def pe_function_symbol (symbols : List PeSymbol) (index : Maybe PeSymbolIndex)
+    (function : PeFunction) : List PeSymbol :=
+    match function with | PeCodeFunction name _ _ _ =>
+      let found : Maybe PeSymbol := match index with
+        | Nothing => pe_find_symbol name symbols
+        | Just indexed => pe_symbol_index_lookup name indexed
+        end in
+      match found with
+      | Nothing => ([] : List PeSymbol)
+      | Just symbol => ([symbol] : List PeSymbol)
+      end
+    end;
+
 def pe_collect_functions (sections : List PePlacedSection) (symbols : List PeSymbol)
     (functions : List PeFunction) : Either PeError (List PeFunctionInfo) :=
+    let index : Maybe PeSymbolIndex := match functions with
+      | Nil => Nothing PeSymbolIndex
+      | Cons _ tail => match tail with
+        | Nil => Nothing PeSymbolIndex
+        | Cons _ _ => Just PeSymbolIndex (pe_symbol_index_from_symbols symbols)
+        end
+      end in
     (fix go (rest : List PeFunction) (previous_end : Nat)
         (cursor : Maybe (Pair Nat (List Nat))) : Either PeError (List PeFunctionInfo) :=
       match rest with
       | Nil => Right(PeError, List PeFunctionInfo, [] : List PeFunctionInfo)
       | Cons function tail =>
-        match pe_function_scan sections symbols function cursor with
+        -- Keep the scan's lifetime boundary after selecting the original symbol.
+        match pe_function_scan sections (pe_function_symbol symbols index function) function cursor with
         | Left err => Left PeError (List PeFunctionInfo) err
         | Right scanned => match scanned with | PeFunctionScanAt info source =>
           match info with

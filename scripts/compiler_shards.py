@@ -735,10 +735,7 @@ def verify_prepared_runner(logical: Path, runner: Path, compiler: Path) -> None:
 
 def prewarm_fixture_order(names: list[str]) -> list[str]:
     long_builds = {"native_source_debug", "native_codegen_phase", "compiler_abi", "source_origin"}
-    # Prioritize these cold builds while they share a shard.
-    if long_builds.issubset(names):
-        return sorted(names, key=lambda name: name not in long_builds)
-    return names
+    return sorted(names, key=lambda name: name not in long_builds)
 
 
 @contextmanager

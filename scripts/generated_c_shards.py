@@ -26,7 +26,7 @@ from repo_support import bind_relative_path, sha256_file
 ROOT = Path(__file__).resolve().parents[1]
 rel = bind_relative_path(ROOT, resolve=False)
 
-FRONTEND_MARK = re.compile(r"(?m)^/\* ---- frontend TU module=([A-Za-z0-9_]+) ---- \*/\n?")
+FRONTEND_MARK = re.compile(r"/\* ---- frontend TU module=([A-Za-z0-9_]+) ---- \*/\n?")
 BACKEND_PROTO = re.compile(r"^static ouro_v \*(ouro_g[0-9]+(?:_d[0-9]+)?)\(void\);\s*$")
 BACKEND_G_DEF = re.compile(r"^static ouro_v \*(ouro_g[0-9]+(?:_d[0-9]+)?)\(void\)\{")
 BACKEND_CACHE = re.compile(r"^static ouro_v \*(ouro_c[0-9]+);\s*$")
@@ -507,7 +507,9 @@ def frontend_shards(
     piece_bytes: int = FRONTEND_PIECE_BYTES,
     fallbacks: Optional[List[dict]] = None,
 ) -> List[ShardPlan]:
-    matches = list(FRONTEND_MARK.finditer(src))
+    # Keep the line-start check separate so the regex can search for the literal prefix.
+    matches = [match for match in FRONTEND_MARK.finditer(src)
+               if match.start() == 0 or src[match.start() - 1] == "\n"]
     plans: List[ShardPlan] = []
     if not matches:
         label = f"{label_prefix}/frontend"

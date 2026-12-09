@@ -291,18 +291,13 @@ def tokenIsKeyword (t : Token) : Maybe Nat :=
     end;
 
 def tokenIsBinderName (t : Token) : Maybe Nat :=
-    match tokenIsIdent t with
-    | Just n => Just Nat n
-    | Nothing =>
-        match tokenIsHole t with
-        | Nothing => Nothing Nat
-        | Just m =>
-            match m with
-            | Nothing => Just Nat Z
-            | Just _ => Nothing Nat
-            end
+    if let TIdent n := (t : Token) then Just Nat n
+    else if let THole name := (t : Token) then
+        match name with
+        | Nothing => Just Nat Z
+        | Just _ => Nothing Nat
         end
-    end;
+    else Nothing Nat;
 
 def is_keyword_atom_index (k : Nat) : Bool :=
     orb (eqNat k kwIf)
@@ -343,11 +338,13 @@ def is_atom_start (t : Token) : Bool :=
     end;
 
 def is_comma_list_start (t : Token) : Bool :=
-    orb (is_atom_start t)
-      (match tokenIsKeyword t with
-      | Nothing => False
-      | Just k => orb(eqNat k kwPerform, orb(eqNat k kwDo, eqNat k kwHandle))
-      end);
+    match is_atom_start t with
+    | True => True
+    | False =>
+        if let TKeyword k := (t : Token) then
+          orb(eqNat k kwPerform, orb(eqNat k kwDo, eqNat k kwHandle))
+        else False
+    end;
 
 def is_binder_name (t : Token) : Bool :=
     match tokenIsBinderName t with
@@ -425,14 +422,12 @@ def expect_keyword (kw : Nat) (toks : List Token) (pos : Nat) : ParseResult Unit
     match toks with
     | Nil => PErr Unit pos
     | Cons t rest =>
-        match tokenIsKeyword t with
-        | Nothing => PErr Unit pos
-        | Just k =>
+        if let TKeyword k := (t : Token) then
             match eqNat k kw with
             | True => POk Unit MkUnit rest (S pos)
             | False => PErr Unit pos
             end
-        end
+        else PErr Unit pos
     end;
 
 def expect_string (toks : List Token) (pos : Nat) : ParseResult Nat :=
@@ -461,18 +456,17 @@ def parse_binder_names : Nat -> List Token -> Nat -> ParseResult (List Nat) :=
     match fuel with
     | Z => PErr(List Nat, pos)
     | S fuel' =>
-        match is_binder_name (peek toks) with
-        | False => PErr(List Nat, pos)
-        | True =>
-            bindParseResult Nat (List Nat) (expect_binder_name toks pos)
-              (fun (n : Nat) (toks2 : List Token) (pos2 : Nat) =>
-                match is_colon (peek toks2) with
-                | True => POk(List Nat, list1_nat n, toks2, pos2)
-                | False =>
-                    bindParseResult (List Nat) (List Nat) (parse_binder_names fuel' toks2 pos2)
-                      (fun (ns : List Nat) (toks3 : List Token) (pos3 : Nat) =>
-                        POk(List Nat, Cons Nat n ns, toks3, pos3))
-                end)
+        match expect_binder_name toks pos with
+        | PErr position => PErr (List Nat) position
+        | POk name rest position =>
+            match is_colon (peek rest) with
+            | True => POk (List Nat) (list1_nat name) rest position
+            | False =>
+                match parse_binder_names fuel' rest position with
+                | PErr failure => PErr (List Nat) failure
+                | POk names tail past => POk (List Nat) (Cons Nat name names) tail past
+                end
+            end
         end
     end;
 

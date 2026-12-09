@@ -1324,7 +1324,10 @@ static void check_unary_chain_cache(void)
 	ouro_v *one = ouro_ctor(1, 1, &zero);
 	ouro_v *marker = ouro_nat(17);
 	ouro_v *payload = ouro_case(one, 2, (ouro_v *[]){0, ouro_clos(nat_predecessor, 0)});
-	ouro_v *limit, *beyond;
+	ouro_v *limit, *beyond, *cell;
+	ouro_v copied;
+	unsigned long depth, number;
+	uint64_t wide;
 	unsigned long long before;
 	/* A one-constructor payload still matches a single arm inside this wrapper. */
 	if (payload != zero || ouro_case(payload, 1, &marker) != marker ||
@@ -1343,6 +1346,33 @@ static void check_unary_chain_cache(void)
 	if (beyond == ouro_ctor(1, 1, &limit) || OURO_F(beyond, 0) != limit ||
 	    nat_depth(beyond) != 256) {
 		fputs("rt_selftest: unary chain cache exceeded its limit\n", stderr);
+		exit(1);
+	}
+	before = ouro_heap_total_alloc_bytes();
+	if (ouro_nat_low32(limit) != 255 ||
+	    ouro_heap_total_alloc_bytes() - before != sizeof(*limit) ||
+	    ouro_nat_low32(limit) != 255 ||
+	    ouro_heap_total_alloc_bytes() - before != sizeof(*limit)) {
+		fputs("rt_selftest: cached unary Nat packing\n", stderr);
+		exit(1);
+	}
+	cell = limit;
+	for (depth = 255; depth > 0; depth--) {
+		if (!ouro_nat_to_ulong(cell, &number) || number != depth ||
+		    !ouro_nat_to_u64(cell, &wide) || wide != depth) {
+			fputs("rt_selftest: cached unary Nat host conversion\n", stderr);
+			exit(1);
+		}
+		cell = OURO_F(cell, 0);
+	}
+	copied = *limit;
+	copied.u.inl[0] = marker;
+	wide = UINT64_MAX;
+	if (ouro_nat_low32(beyond) != 256 || ouro_nat_low32(&copied) != 18 ||
+	    !ouro_nat_to_ulong(beyond, &number) || number != 256 ||
+	    !ouro_nat_to_ulong(&copied, &number) || number != 18 ||
+	    ouro_nat_to_u64(null_field, &wide) || wide != UINT64_MAX) {
+		fputs("rt_selftest: uncached unary Nat host conversion\n", stderr);
 		exit(1);
 	}
 	ouro_heap_discard_phase();

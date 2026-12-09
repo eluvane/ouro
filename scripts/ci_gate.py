@@ -211,6 +211,7 @@ PROFILE_GROUPS = {
 }
 
 SHA40 = re.compile(r"[0-9a-fA-F]{40}\Z")
+KERNEL_BOUNDARY_ENTRY = "tools/repo_gate/compiler_boundary_main.ouro"
 SAMPLE_README_PATHS = (
     "samples/bioinformatics/README.md",
     "samples/demo/README.md",
@@ -224,6 +225,7 @@ REPOSITORY_PATH_GATES = {
     "quality/ruff.toml": ("python-lint",),
     "quality/kernel_budgets.json": ("kernel-hardening", "python-syntax", "host-bound-inventory"),
     "quality/kernel_baseline.json": ("kernel-hardening", "python-syntax"),
+    KERNEL_BOUNDARY_ENTRY: ("kernel-hardening",),
     "quality/memory_budgets.json": ("memory-budget",),
     "quality/memory_baseline.json": ("memory-budget", "host-bound-inventory"),
     "quality/rejected_syntax.json": ("syntax-quality-firewall",),
@@ -274,6 +276,7 @@ KERNEL_PATHS = {
     "scripts/test_suite.sh",
     "tools/test/suites.ouro",
     "tools/repo_gate/compiler_boundary.ouro",
+    KERNEL_BOUNDARY_ENTRY,
 }
 DEPENDENCY_PATHS = {
     "Ouro.seal",
@@ -551,7 +554,8 @@ def hosted_portable_input(path: str) -> bool:
     if path.startswith(("compiler/", "runtime/")):
         return not path.startswith("runtime/browser/") and Path(path).suffix in {".ouro", ".c", ".h"}
     return path in {*HOSTED_SYSTEM_STDLIB, "quality/kernel_budgets.json", "quality/kernel_baseline.json",
-                    "scripts/kernel_hardening_suite.py", "scripts/kernel_profile.py", "Ouro.seal"}
+                    "scripts/kernel_hardening_suite.py", "scripts/kernel_profile.py", "Ouro.seal",
+                    KERNEL_BOUNDARY_ENTRY}
 
 
 def hosted_windows_input(path: str) -> bool:
@@ -4135,6 +4139,9 @@ def area_selection_contract_failures() -> list[str]:
     if (not budgets.portable or not budgets.kernel or set(budgets.gates) != {
             "kernel-hardening", "python-syntax", "host-bound-inventory"}):
         failures.append("kernel budgets must retain Linux and macOS hardening")
+    boundary_entry = hosted_pr_selection([KERNEL_BOUNDARY_ENTRY])
+    if not boundary_entry.portable or not boundary_entry.kernel or "kernel-hardening" not in boundary_entry.gates:
+        failures.append("compiler boundary entry must retain Linux and macOS hardening")
     with patch(__name__ + ".affected_compiler_gates", return_value={"compiler-checking-3"}):
         shared = plan_paths(["quality/kernel_budgets.json", "tools/lsp.ouro"])
         if "compiler-checking-3" not in shared.gates or not shared.portable:

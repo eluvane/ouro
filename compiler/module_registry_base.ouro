@@ -1215,27 +1215,30 @@ def module_import_exports (st : InternState)
   fix go (decls : List Decl) : ResolveResult (List (Pair Nat Nat)) :=
     match decls with
     | Nil => ROk (List (Pair Nat Nat)) (Nil (Pair Nat Nat))
-    | Cons decl rest => match go rest with
-      | RErr code detail => RErr (List (Pair Nat Nat)) code detail
-      | ROk tail => match decl with
-        | DImport target => match module_selected_for target rules with
-          | Just selectors => ROk (List (Pair Nat Nat))
-              (append (Pair Nat Nat)
-                (module_selected_exports st target selectors members) tail)
-          | Nothing => match module_exports_for target cache with
-            | Nothing => RErr (List (Pair Nat Nat)) 2 target
-            | Just inherited => ROk (List (Pair Nat Nat))
-                (append (Pair Nat Nat) inherited tail)
+    | Cons decl rest => match decl with
+      | DImport target =>
+          -- The rightmost missing import determines the error.
+          let exports : ResolveResult (List (Pair Nat Nat)) := go rest in
+          match exports with
+          | RErr _ _ => exports
+          | ROk tail => match module_selected_for target rules with
+            | Just selectors => ROk (List (Pair Nat Nat))
+                (append (Pair Nat Nat)
+                  (module_selected_exports st target selectors members) tail)
+            | Nothing => match module_exports_for target cache with
+              | Nothing => RErr (List (Pair Nat Nat)) 2 target
+              | Just inherited => ROk (List (Pair Nat Nat))
+                  (append (Pair Nat Nat) inherited tail)
+              end
             end
           end
-        | DDef _ _ _ _ _ => ROk (List (Pair Nat Nat)) tail
-        | DAxiom _ _ => ROk (List (Pair Nat Nat)) tail
-        | DInductive _ _ _ _ _ => ROk (List (Pair Nat Nat)) tail
-        | DEffect _ _ _ => ROk (List (Pair Nat Nat)) tail
-        | DIntrinsic _ _ _ _ => ROk (List (Pair Nat Nat)) tail
-        | DExtern _ _ _ => ROk (List (Pair Nat Nat)) tail
-        | DRepresentation _ _ => ROk (List (Pair Nat Nat)) tail
-        end
+      | DDef _ _ _ _ _ => go rest
+      | DAxiom _ _ => go rest
+      | DInductive _ _ _ _ _ => go rest
+      | DEffect _ _ _ => go rest
+      | DIntrinsic _ _ _ _ => go rest
+      | DExtern _ _ _ => go rest
+      | DRepresentation _ _ => go rest
       end
     end;
 

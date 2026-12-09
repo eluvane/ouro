@@ -220,6 +220,49 @@ class KernelProfileTests(unittest.TestCase):
             gate['run'].update(change)
             self.assertFalse(self.evaluate(gate=gate)['pass'])
 
+    def test_profile_checks_the_closure_of_each_boundary_entry(self):
+        budget_path = profile.ROOT / 'quality/kernel_budgets.json'
+        sources = {
+            profile.LAW_ENTRY: {profile.LAW_ENTRY: 'retained-sha',
+                                'tests/compiler_retained_fixtures.ouro': 'retained-fixture-sha'},
+            profile.BOUNDARY_ENTRY: {profile.BOUNDARY_ENTRY: 'boundary-sha'},
+            profile.REPO_GATE_ENTRY: {profile.REPO_GATE_ENTRY: 'repo-gate-sha'},
+        }
+        with TemporaryDirectory(prefix='ouro-boundary-receipt-') as temporary:
+            root = Path(temporary).resolve()
+            compiler = root / 'compiler'
+            executable = root / 'boundary'
+            compiler.write_bytes(b'compiler')
+            executable.write_bytes(b'boundary executable')
+            producer_sha = profile.sha(compiler)
+            receipt_path = profile.boundary_receipt_path(executable)
+            for entry in (profile.BOUNDARY_ENTRY, profile.REPO_GATE_ENTRY, 'unknown.ouro'):
+                for source_entry in (profile.BOUNDARY_ENTRY, profile.REPO_GATE_ENTRY):
+                    with self.subTest(entry=entry, source_entry=source_entry):
+                        inputs = {'kind': profile.native_tool_build.KIND, 'entry': entry,
+                                  'sources': sources[source_entry], 'compiler_sha256': producer_sha}
+                        receipt = {'kind': profile.native_tool_build.KIND, 'cache': 'miss',
+                                   'inputs': inputs, 'key': hash_json(inputs),
+                                   'binary_sha256': profile.sha(executable)}
+                        receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
+                        options = {'compiler': compiler, 'boundary': executable, 'out': root / 'out',
+                                   'budget_path': budget_path, 'baseline': None}
+                        with (patch.object(profile, 'input_state', return_value={}),
+                              patch.object(profile, 'expected_sources', side_effect=sources.__getitem__),
+                              patch.object(profile.frontend_regen, 'collect_units', return_value=[profile.LAW_ENTRY]),
+                              patch.object(profile, 'environment', return_value={}),
+                              patch.object(profile, 'execute', return_value=process()) as execute,
+                              patch('builtins.print')):
+                            if entry == 'unknown.ouro':
+                                with self.assertRaisesRegex(ValueError, 'unsupported compiler boundary receipt entry'):
+                                    profile.run_profile(**options)
+                                execute.assert_not_called()
+                            else:
+                                report = profile.run_profile(**options)
+                                self.assertIs(report['compiler_boundary']['receipt_valid'], entry == source_entry)
+                                self.assertEqual([call.args[2] for call in execute.call_args_list],
+                                                 ['boundary', 'strict-check'])
+
     def test_receipt_validates_exact_sources_entry_cache_key_producer_and_binary(self):
         parent = profile.ROOT / '_build/profile-selftest'
         parent.mkdir(parents=True, exist_ok=True)

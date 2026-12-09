@@ -7,6 +7,12 @@
 #include "ouro_host_selftest.h"
 #include "ouro_io.h"
 
+static int test_fail(const char *message)
+{
+	fprintf(stderr, "FRONTEND_CODEGEN_SELFTEST: FAIL %s\n", message);
+	return 1;
+}
+
 static ouro_v *test_nil(void)
 {
 	return ouro_ctor(0, 0, 0);
@@ -15,6 +21,58 @@ static ouro_v *test_nil(void)
 static ouro_v *test_cons(ouro_v *head, ouro_v *tail)
 {
 	return ouro_ctor(1, 2, (ouro_v *[]){head, tail});
+}
+
+static ouro_v *test_lookup_fallback_list(ouro_env *env, ouro_v *rows)
+{
+	return ouro_ctor(2, 2, (ouro_v *[]){ouro_get(env, 0), rows});
+}
+
+static ouro_v *test_lookup_fallback_name(ouro_env *env, ouro_v *name)
+{
+	return ouro_clos(test_lookup_fallback_list, ouro_cons(name, env));
+}
+
+static int test_lower_lookup_concat(ouro_v *(*wrap)(ouro_v *), int fields)
+{
+	ouro_v *lookup = wrap(ouro_clos(test_lookup_fallback_name, 0));
+	ouro_v *first = ouro_nat(7), *last = ouro_nat(8), *missing = ouro_nat(9);
+	ouro_v *nil = test_nil(), *bad = ouro_ctor(5, 0, 0);
+	ouro_v *first_row = ouro_ctor(0, fields, (ouro_v *[]){first, first, nil, nil, nil, nil});
+	ouro_v *duplicate = ouro_ctor(0, fields, (ouro_v *[]){first, last, nil, nil, nil, nil});
+	ouro_v *last_row = ouro_ctor(0, fields, (ouro_v *[]){last, last, nil, nil, nil, nil});
+	ouro_v *left = test_cons(first_row, nil);
+	ouro_v *right = test_cons(duplicate, test_cons(last_row, nil));
+	ouro_v *prefix = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){nil, left});
+	ouro_v *rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){prefix, right});
+	ouro_v *result = ouro_apply(ouro_apply(lookup, first), rows);
+	unsigned int depth;
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? first_row : first))
+		return test_fail("lower lookup first match in concatenation");
+	result = ouro_apply(ouro_apply(lookup, last), rows);
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? last_row : last))
+		return test_fail("lower lookup right match in concatenation");
+	result = ouro_apply(ouro_apply(lookup, missing), rows);
+	if (result->tag != 0 || result->n != 0)
+		return test_fail("lower lookup miss in concatenation");
+	rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){prefix, bad});
+	result = ouro_apply(ouro_apply(lookup, first), rows);
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? first_row : first))
+		return test_fail("lower lookup read past first match");
+	result = ouro_apply(ouro_apply(lookup, missing), rows);
+	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != missing || OURO_F(result, 1) != rows)
+		return test_fail("lower lookup lost original input on unsupported tail");
+	rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){test_cons(bad, nil), right});
+	result = ouro_apply(ouro_apply(lookup, first), rows);
+	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != first || OURO_F(result, 1) != rows)
+		return test_fail("lower lookup skipped unsupported row before match");
+	rows = left;
+	for (depth = 0; depth <= 128; depth++)
+		rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){rows, nil});
+	result = ouro_apply(ouro_apply(lookup, first), rows);
+	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != first || OURO_F(result, 1) != rows)
+		return test_fail("lower lookup lost original input on deep concatenation");
+	return 0;
 }
 
 static ouro_v *test_use(unsigned long id)
@@ -37,12 +95,6 @@ static ouro_v *test_call(int may_gc, ouro_v *dest, ouro_v *args)
 {
 	return ouro_ctor(10, 4, (ouro_v *[]){ouro_ctor(may_gc, 0, 0), dest,
 		ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(7)}), args});
-}
-
-static int test_fail(const char *message)
-{
-	fprintf(stderr, "FRONTEND_CODEGEN_SELFTEST: FAIL %s\n", message);
-	return 1;
 }
 
 static ouro_v *test_apply6(ouro_v *callback, ouro_v **args)
@@ -733,6 +785,56 @@ static int test_check_case(ouro_v *raw, ouro_v *wrapped, ouro_v **args, ouro_v *
 static ouro_v *test_check_error(ouro_v *name, int phase, ouro_v *failure)
 {
 	return ouro_ctor(1, 3, (ouro_v *[]){name, ouro_ctor(phase, 0, 0), failure});
+}
+
+static int test_parse_sources;
+static int test_parse_sources_shared;
+
+static ouro_v *test_parse_source_bank(ouro_env *env, ouro_v *arg)
+{
+	int left = ouro_get(env, 0)->n;
+	ouro_v *parse = ouro_get(env, 1);
+	if (left > 1)
+		return ouro_clos(test_parse_source_bank,
+			ouro_cons(ouro_nat((unsigned long)(left - 1)), ouro_cons(ouro_apply(parse, arg), 0)));
+	test_parse_sources++;
+	if (ouro_clone_perm(arg) == arg)
+		test_parse_sources_shared++;
+	return ouro_apply(parse, arg);
+}
+
+static int test_frontend_source_bank(void)
+{
+	ouro_v *parse = closed_parse_unit();
+	ouro_v *saved_intern = g_last_intern, *saved_checked = g_last_checked_program;
+	ouro_v *root = ouro_string_codes("bank-root.ouro");
+	ouro_v *root_pair = ouro_ctor(0, 2, (ouro_v *[]){root,
+		ouro_string_codes("import \"bank-dep.ouro\"; def root : Item := value;")});
+	ouro_v *dep_pair = ouro_ctor(0, 2, (ouro_v *[]){ouro_string_codes("bank-dep.ouro"),
+		ouro_string_codes("axiom Item : Type; axiom value : Item;")});
+	ouro_v *files = test_cons(dep_pair, test_cons(root_pair, test_nil()));
+	ouro_v *probe = ouro_clos(test_parse_source_bank,
+		ouro_cons(ouro_nat(4), ouro_cons(parse, 0)));
+	enum fe_units_result modes[] = {FE_UNITS_RAW, FE_UNITS_LEGACY};
+	size_t i;
+	for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+		ouro_heap_context *context = ouro_heap_context_enter();
+		ouro_v *result;
+		int accepted;
+		g_closed_parse_unit = probe;
+		test_parse_sources = 0;
+		test_parse_sources_shared = 0;
+		result = compile_units_source_impl(ouro_nat(5000), root, files, modes[i]);
+		accepted = result != 0 && result->tag == 1 && result->n == 1;
+		g_closed_parse_unit = parse;
+		g_last_intern = saved_intern;
+		g_last_checked_program = saved_checked;
+		(void)ouro_heap_context_leave(context, 0);
+		if (!accepted || test_parse_sources != 2 ||
+		    test_parse_sources_shared != (modes[i] == FE_UNITS_RAW ? 2 : 0))
+			return test_fail("frontend retained source bank");
+	}
+	return 0;
 }
 
 static int test_check_module_context(void)
@@ -2705,7 +2807,13 @@ int main(int argc, char **argv)
 	else if (strcmp(argv[1], "lower-contract-context") == 0)
 		result = test_lower_contract_context();
 	else if (strcmp(argv[1], "check-module-context") == 0) {
-		result = test_preflight_context();
+		result = test_lower_lookup_concat(ouro_wrap_lower_ctor_lookup, 6);
+		if (result == 0)
+			result = test_lower_lookup_concat(ouro_wrap_module_lookup, 2);
+		if (result == 0)
+			result = test_frontend_source_bank();
+		if (result == 0)
+			result = test_preflight_context();
 		if (result == 0)
 			result = test_check_module_context();
 		if (result == 0)

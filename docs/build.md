@@ -388,11 +388,16 @@ throttling. `--jobs 1` retains serial execution.
 Independent source checks run in parallel, with one CPU slot per check. P2
 combines compiler and acceptance source checks in one group. The coordinator
 writes results in source order and waits for the checks before starting emission.
-For `tests/compiler_abi_tests.ouro`, P1 keeps the checked program in memory.
-After its own `CHECK_OK`, `--emit-c-after-checks` waits for the coordinator
-to send ASCII `1` on stdin. The coordinator releases it only after the other
-source checks pass. The ABI builder verifies the resulting C digest, producer,
-fuel and ordered source hashes before compiling that C.
+P1 keeps the checked program for `tests/compiler_abi_tests.ouro` in memory.
+With at least two source-check slots, it also retains the checked
+`compiler/pipeline.ouro` program for the `_pl` frontend unit. After each
+`CHECK_OK`, `--emit-c-after-checks` waits for ASCII `1` on stdin. The
+coordinator sends permission after every root is accepted. With two slots,
+ordinary checks share the second slot before the pipeline check starts.
+With one slot, `_pl` uses the ordinary translation-unit emission path.
+The ABI builder and frontend generator verify the C digest, producer, fuel,
+and ordered source hashes before using either result. The frontend generator
+applies the usual export checks and packs every unit for the P1/P2 comparison.
 The native ABI build and successor generation can run concurrently when the
 shared CPU and memory budget can fit both. ABI laws run after the checks
 and the ABI build. If the frontend allocation has 1 GiB for another worker,

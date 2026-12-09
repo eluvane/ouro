@@ -199,6 +199,11 @@ def pe_test_function_cursor_checks : List Test :=
        (collect ([first, PeCodeFunction 99 0 ([256] : List Nat) frame40] : List PeFunction)),
      pe_test_error (List PeFunctionInfo) "PE cursor wrong section precedes bounds and label" (PeInvalidFunction 5)
        (collect ([first, PeCodeFunction 5 0 ([256] : List Nat) frame40] : List PeFunction)),
+     pe_test_function_records "PE cursor retains the first valid duplicate symbol"
+       (pe_collect_functions sections (append PeSymbol symbols [PeNamedSymbol 2 PeReadOnly 0]) [first, second])
+       (take PeFunctionInfo 2 expected),
+     pe_test_error (List PeFunctionInfo) "PE cursor rejects the first invalid duplicate symbol" (PeInvalidFunction 2)
+       (pe_collect_functions sections (Cons PeSymbol (PeNamedSymbol 2 PeReadOnly 0) symbols) [first, second]),
      pe_test_error (List PeFunctionInfo) "PE cursor absent text retains function diagnostic" (PeInvalidFunction 1)
        (pe_collect_functions([] : List PePlacedSection, symbols, [first] : List PeFunction)),
      pe_test_error (List PeFunctionInfo) "PE cursor rejects zero size before label and frame" (PeInvalidFunction 2)
@@ -551,6 +556,47 @@ def pe_test_input_phase_checks : List Test :=
         (pe_validate_input(append Nat (pe_zeros (mul 4 256)) [256,257], [] : List Nat, [] : List Nat))
     ];
 
+def pe_test_serialization_checks : List Test :=
+    let text : PePlacedSection := PeSectionAt PeText pe_section_alignment pe_header_size 2
+      ([195,41,42,43] : List Nat) in
+    let sections : List PePlacedSection :=
+      [text, PeSectionAt PeReadOnly (mul 2 pe_section_alignment) 0 2 ([] : List Nat),
+       PeSectionAt PeWritable (mul 3 pe_section_alignment) 0 2 ([22] : List Nat),
+       PeSectionAt PeImports (mul 4 pe_section_alignment) 0 1 ([23] : List Nat),
+       PeSectionAt PeExceptions (mul 5 pe_section_alignment) 0 3 ([24] : List Nat),
+       PeSectionAt PeExceptions (mul 6 pe_section_alignment) 0 3 ([25,26] : List Nat),
+       PeSectionAt PeFunctionMap (mul 7 pe_section_alignment) 0 1 ([27] : List Nat),
+       PeSectionAt PeRelocations (mul 8 pe_section_alignment) 0 4 ([28,29] : List Nat)] in
+    let imports : PeImportTable := PeImportTableData ([] : List Nat) ([] : List (Pair Nat Nat)) 0 0 0 in
+    let layout (placed : List PePlacedSection) : PeLayout := PeLayoutAt (mul 9 pe_section_alignment) 0 placed in
+    let images : List Test := match pe_serialize_image_with pe_run_byte_check (layout sections)
+        pe_section_alignment imports ([] : List PeFunctionAddress) with
+      | Left error => [test_fail("PE section serialization", pe_test_error_text error)]
+      | Right image => match image with | PeImageFile bytes _ =>
+        [pe_test_slice "PE header uses the actual text size and declared raw size"
+           bytes 400 ([4,0,0,0,0,16,0,0,2,0,0,0] : List Nat),
+         pe_test_slice "PE exception directory uses the actual size of the first matching section"
+           bytes (add 256 32) ([0,80,0,0,1,0,0,0] : List Nat),
+         pe_test_slice "PE relocation directory excludes padding"
+           bytes (add 256 48) ([0,128,0,0,2,0,0,0] : List Nat),
+         pe_test_bytes "PE payloads retain bytes, padding and section order" (drop Nat pe_header_size bytes)
+           ([195,41,42,43,0,0,22,0,23,24,0,0,25,26,0,27,28,29,0,0] : List Nat)]
+        end
+      end in
+    append Test images
+      [pe_test_error PeImage "PE missing text precedes invalid section count" PeEmptyText
+         (pe_serialize_image_with pe_test_reject_byte_work (layout ([] : List PePlacedSection))
+           0 imports ([] : List PeFunctionAddress)),
+       pe_test_error PeImage "PE section count is checked before invoking byte validation" PeImageTooLarge
+         (pe_serialize_image_with pe_test_reject_byte_work (layout [text])
+           0 imports ([] : List PeFunctionAddress)),
+       pe_test_error PeImage "PE serialization keeps the first invalid payload byte" (PeInvalidByte 256)
+         (pe_serialize_image_with pe_run_byte_check
+           (layout (append PePlacedSection
+             [PeSectionAt PeText pe_section_alignment pe_header_size 1 ([256] : List Nat),
+              PeSectionAt PeReadOnly (mul 2 pe_section_alignment) 0 1 ([257] : List Nat)]
+             (drop PePlacedSection 2 sections))) 0 imports ([] : List PeFunctionAddress))];
+
 -- The raw planner accepts explicit section lists. Cache lookup must retain
 -- the first duplicate and measure actual bytes, including empty sections.
 def pe_test_size_patch_text (patch : PePatch) : String :=
@@ -651,6 +697,9 @@ def pe_test_size_cache_checks : List Test :=
         [PePatchAt PeText 0 (pe_le32 (mul 2 pe_section_alignment)) False]
     , pe_test_error Nat "PE symbol lookup still excludes padded bytes" (PeInvalidSymbol 3)
         (pe_symbol_rva sections symbols 3)
+    , pe_test_error Unit "PE symbol validation reuses the first actual section size" (PeInvalidSymbol 3)
+        (pe_validate_symbols [short, read, text]
+          [PeNamedSymbol 1 PeText 0, PeNamedSymbol 2 PeReadOnly 0, PeNamedSymbol 3 PeText 3])
     , assert_true "PE raw bounds retain zero width at actual section end"
         (match pe_patch_bounds sections PeText 8 0 with | Left _ => False | Right section => pe_test_placed_equal section text end)
     , assert_true "PE raw bounds retain zero width in an empty section"
@@ -749,6 +798,17 @@ def pe_test_symbol_index_checks : List Test :=
           imports [known]) [PePatchAt PeText 0 (pe_le32 (add(mul 2 pe_section_alignment, 7))) False]
     , pe_test_error Unit "whole symbol validation still rejects duplicates"
         (PeDuplicateSymbol 30) (pe_validate_symbols sections valid_first)
+    , assert_true "whole symbol validation accepts distinct IDs in mixed order"
+        (match pe_validate_symbols sections symbols with | Left _ => False | Right _ => True end)
+    , pe_test_error Unit "PE duplicate symbol error selects the earliest original row"
+        (PeDuplicateSymbol 30) (pe_validate_symbols sections
+          [PeNamedSymbol 30 PeText 0, PeNamedSymbol 70 PeReadOnly 0,
+           PeNamedSymbol 70 PeWritable 0, PeNamedSymbol 30 PeImports 0])
+    , pe_test_error Unit "PE duplicate symbol error precedes invalid location for the same symbol"
+        (PeDuplicateSymbol 30) (pe_validate_symbols sections invalid_first)
+    , pe_test_error Unit "PE invalid symbol error precedes a later duplicate"
+        (PeInvalidSymbol 99) (pe_validate_symbols sections
+          (Cons PeSymbol (PeNamedSymbol 99 PeImports 0) valid_first))
     , pe_test_error Unit "whole symbol validation still rejects unused malformed symbols"
         (PeInvalidSymbol 99) (pe_validate_symbols sections
           (Cons PeSymbol (PeNamedSymbol 99 PeImports 0) symbols))
@@ -829,7 +889,7 @@ def pe_test_run : IO Unit :=
       | Left err => test_run ([test_fail("reference image creation", pe_test_error_text err)] : List Test)
       | Right image =>
         let (PeImageFile bytes addresses) := image in
-        test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks pe_test_input_phase_checks), pe_test_header_checks bytes))
+        test_run (append Test (append(Test, append(Test, append Test (append Test pe_test_recovery_checks (append Test pe_test_byte_step_checks pe_test_fixup_step_checks)) pe_test_symbol_index_checks, append Test pe_test_size_cache_checks (append Test pe_test_input_phase_checks pe_test_serialization_checks)), pe_test_header_checks bytes))
           (append Test (append Test pe_test_prefix_checks pe_test_cursor_checks)
             (append Test (append Test pe_test_function_cursor_checks pe_test_long_function_cursor_checks)
               (Cons Test pe_test_function_cursor_scale (append Test pe_test_table_checks (append Test pe_test_import_checks

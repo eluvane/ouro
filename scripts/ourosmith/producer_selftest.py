@@ -71,7 +71,7 @@ class ProducerTests(unittest.TestCase):
             root = Path(temporary)
             files = {"tests/compiler_smith_runner.ouro": b'import "shared.ouro";\r\n',
                      "tests/compiler_retained_tests.ouro": b'import "shared.ouro";\n',
-                     "tests/shared.ouro": b"-- original\r\n",
+                     "tests/shared.ouro": b"-- original\r\n-- trailing\r",
                      "scripts/ourosmith/fixture.py": b"# generator\n",
                      "scripts/anvil.py": b"# launcher\n",
                      "quality/smith/seeds.json": b"{}\r\n"}
@@ -85,23 +85,31 @@ class ProducerTests(unittest.TestCase):
                                 for name in sorted(files))
                 return hashlib.sha256(data).hexdigest()[:16]
 
+            reads = []
+            open_path = Path.open
+
+            def record_open(path, mode="r", *args, **kwargs):
+                if mode in {"r", "rb"}:
+                    reads.append(path.relative_to(root).as_posix())
+                return open_path(path, mode, *args, **kwargs)
+
             with (patch.object(ourosmith, "ROOT", root),
                   patch.object(ourosmith, "PACKAGE_DIR", root / "scripts/ourosmith"),
                   patch.object(frontend_regen, "ROOT", root),
-                  patch.object(frontend_regen, "import_targets", wraps=frontend_regen.import_targets) as reads):
+                  patch.object(Path, "open", record_open)):
                 first = ourosmith.generator_hash()
                 self.assertEqual(first, expected())
-                self.assertEqual([call.args[0] for call in reads.call_args_list].count("tests/shared.ouro"), 1)
-                reads.reset_mock()
+                self.assertCountEqual(reads, files)
+                reads.clear()
                 shared = root / "tests/shared.ouro"
                 metadata = shared.stat()
-                files["tests/shared.ouro"] = b"-- modified\r\n"
+                files["tests/shared.ouro"] = b"-- modified\r\n-- trailing\r"
                 shared.write_bytes(files["tests/shared.ouro"])
                 os.utime(shared, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
                 second = ourosmith.generator_hash()
                 self.assertEqual(second, expected())
                 self.assertNotEqual(first, second)
-                self.assertEqual([call.args[0] for call in reads.call_args_list].count("tests/shared.ouro"), 1)
+                self.assertCountEqual(reads, files)
 
                 launcher = "scripts/anvil.py"
                 files[launcher] = b"# modified launcher\n"
@@ -109,6 +117,10 @@ class ProducerTests(unittest.TestCase):
                 third = ourosmith.generator_hash()
                 self.assertEqual(third, expected())
                 self.assertNotEqual(second, third)
+
+                shared.unlink()
+                with self.assertRaisesRegex(SystemExit, "FRONTEND_REGEN: FAIL missing tests/shared.ouro"):
+                    ourosmith.generator_hash()
 
     def test_import_parser_returns_the_compared_version_when_another_thread_updates_it(self):
         from native_tool_build import cached_import_parser

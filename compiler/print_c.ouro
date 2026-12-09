@@ -52,12 +52,11 @@ def showNat_go : Nat -> Nat -> List Nat -> List Nat :=
     match fuel with
     | Z => acc
     | S fuel' =>
-        match divmod10 n with
-        | MkPair q r =>
-            let acc2 : List Nat := Cons Nat (add r 48) acc in
-            match q with
-            | Z => acc2
-            | S _ => showNat_go fuel' q acc2
+        match compiler_lt_nat n ten with
+        | True => Cons Nat (add n 48) acc
+        | False =>
+            match divmod10 n with
+            | MkPair q r => showNat_go fuel' q (Cons Nat (add r 48) acc)
             end
         end
     end;
@@ -150,6 +149,9 @@ def c_ctor : List Nat :=
 
 def c_arr : List Nat :=
   (append(Nat, s5 40 111 117 114 111, append(Nat, s5 95 118 32 42 91, s3 93 41 123)));
+
+def c_unary_ctor_one_prefix : List Nat :=
+    append Nat c_ctor (append Nat (s4 49 44 49 44) c_arr);
 
 def c_arr_end : List Nat :=
   (s2 125 41);
@@ -273,7 +275,11 @@ def prepend_c_path (index : Nat) (parent : List Nat) : List Nat :=
     let tail : List Nat := Cons Nat 95 parent in
     match index with
     | Z => Cons Nat 48 tail
-    | S _ => showNat_go index index tail
+    | S previous =>
+        match previous with
+        | Z => Cons Nat 49 tail
+        | S _ => showNat_go index index tail
+        end
     end;
 
 def emit_fn (path : List Nat) (body : List Nat) : List Nat :=
@@ -379,15 +385,29 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                 | Nil =>
                     append Nat c_ctor (append Nat (showNat tag) c_zero_args)
                 | Cons a0 as0 =>
-                    append Nat c_ctor
-                      (append Nat (showNat tag)
-                        (append Nat c_comma
-                          (append Nat (showNat (length(JsIR, Cons JsIR a0 as0)))
-                            (append Nat c_comma
-                              (append Nat c_arr
-                                (append Nat
-                                  (emit fuel' (EArgs stack path Z (Cons JsIR a0 as0)) False)
-                                  c_arr_end))))))
+                    let unary_tag_one : Bool :=
+                      match as0 with
+                      | Nil => eqNat tag 1
+                      | Cons _ _ => False
+                      end in
+                    if unary_tag_one then
+                      let argument : List Nat :=
+                        match fuel' with
+                        | Z => c_fuel
+                        | S remaining => emit remaining (EIr stack (prepend_c_path Z path) a0) False
+                        end in
+                      append Nat c_unary_ctor_one_prefix
+                        (append Nat argument c_arr_end)
+                    else
+                      append Nat c_ctor
+                        (append Nat (showNat tag)
+                          (append Nat c_comma
+                            (append Nat (showNat (length(JsIR, Cons JsIR a0 as0)))
+                              (append Nat c_comma
+                                (append Nat c_arr
+                                  (append Nat
+                                    (emit fuel' (EArgs stack path Z (Cons JsIR a0 as0)) False)
+                                    c_arr_end))))))
                 end
             | JApp f a =>
                 -- Callee prefixes share the outer head. Arguments start a new spine.
@@ -520,7 +540,23 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                       (emit fuel' (DIr stack (prepend_c_path (S Z) path) a) False)
                 end
             | JCtor _ind _tag args =>
-                emit fuel' (DList stack path Z args) False
+                match fuel' with
+                | Z => c_fuel
+                | S remaining =>
+                    match args with
+                    | Nil => Nil Nat
+                    | Cons first rest =>
+                        match rest with
+                        | Nil =>
+                            match remaining with
+                            -- Both the child and the empty tail exhaust their fuel.
+                            | Z => append Nat c_fuel c_fuel
+                            | S _ => emit remaining (DIr stack (prepend_c_path Z path) first) False
+                            end
+                        | Cons _ _ => emit fuel' (DList stack path Z args) False
+                        end
+                    end
+                end
             | JSwitch scrut _ars bs =>
                 append Nat
                   (emit fuel' (DIr stack (prepend_c_path Z path) scrut) False)
@@ -540,17 +576,18 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
             match xs with
             | Nil => Nil Nat
             | Cons x xs' =>
+                let branch_path : List Nat := prepend_c_path i path in
                 match is_lam x with
                 | True =>
                     append Nat
-                      (emit fuel' (DIr stack (prepend_c_path i path) x) False)
+                      (emit fuel' (DIr stack branch_path x) False)
                       (emit fuel' (DBranches stack path (S i) xs') False)
                 | False =>
                     append Nat
-                      (emit fuel' (DIr stack (prepend_c_path i path) x) False)
+                      (emit fuel' (DIr stack branch_path x) False)
                       (append Nat
-                        (emit_tfn (prepend_c_path i path)
-                          (emit_work(big_fuel, EIr stack (prepend_c_path i path) x)))
+                        (emit_tfn branch_path
+                          (emit_work(big_fuel, EIr stack branch_path x)))
                         (emit fuel' (DBranches stack path (S i) xs') False))
                 end
             end
@@ -572,8 +609,8 @@ def emit_fwds : List (Pair Nat JsIR) -> List Nat :=
 
 -- Root path is the global id, so function names cannot collide across pieces.
 def emit_global (id : Nat) (ir : JsIR) : List Nat :=
-    let root : List Nat := prepend_c_path id (Nil Nat) in
     let shown : List Nat := showNat id in
+    let root : List Nat := append Nat shown (s1 95) in
     append Nat (emit_defs_work(big_fuel, DIr (Nil Nat) root ir))
       (append Nat c_cache
         (append Nat shown

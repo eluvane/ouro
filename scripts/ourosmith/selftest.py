@@ -2328,6 +2328,59 @@ subprocess.run({probe!r}, check=True, timeout=5)
                              timeout_s=5, memory_mb=128, stdin_text=body)
         self.assertEqual(result.stdout.strip(), repr(body.encode()))
 
+    def test_observed_stderr_line_releases_inherited_stdin(self):
+        child = ("import sys; output = sys.stdout.buffer; errors = sys.stderr.buffer; "
+                 "output.write(b'\\xff' * 131072); output.flush(); "
+                 "errors.write(b'CHECK_'); errors.flush(); errors.write(b'OK\\n'); errors.flush(); "
+                 "output.write(sys.stdin.buffer.read(1)); errors.write(b'after\\x00\\xff\\r\\n')")
+        seen = []
+        with contextlib.ExitStack() as stack:
+            shared_job = None
+            if os.name == "nt":
+                from ourosmith.windows_job import Job
+
+                shared_job = stack.enter_context(contextlib.closing(Job(256))).name
+            read_fd, write_fd = os.pipe()
+            reader = stack.enter_context(os.fdopen(read_fd, "rb"))
+            writer = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+
+            def release(line):
+                seen.append(line)
+                if line == b"CHECK_OK\n":
+                    writer.write(b"1")
+
+            result = run_limited_bytes([sys.executable, "-c", child], timeout_s=5, memory_mb=128,
+                                       stdin_fd=reader.fileno(), shared_job=shared_job, on_stderr_line=release)
+        self.assertEqual((result.status, result.returncode), ("ok", 0))
+        self.assertEqual(seen, [b"CHECK_OK\n"])
+        self.assertEqual(result.stdout, b"\xff" * 131072 + b"1")
+        self.assertEqual(result.stderr, b"CHECK_OK\nafter\x00\xff\r\n")
+
+    def test_observed_stderr_prefix_is_bounded_and_capture_is_exact(self):
+        from ourosmith.limits import STDERR_LINE_LIMIT
+
+        child = ("import sys; sys.stderr.buffer.write(b'x' * int(sys.argv[1]) + b'\\r\\nlast'); "
+                 "sys.stdout.buffer.write(sys.stdin.buffer.read())")
+        seen = []
+        result = run_limited_bytes([sys.executable, "-c", child, str(STDERR_LINE_LIMIT + 1)],
+                                   timeout_s=5, memory_mb=128, stdin_text="input\r\n", on_stderr_line=seen.append)
+        self.assertEqual((result.status, result.returncode), ("ok", 0))
+        self.assertEqual(seen, [b"x" * STDERR_LINE_LIMIT])
+        self.assertEqual(result.stderr, b"x" * (STDERR_LINE_LIMIT + 1) + b"\r\nlast")
+        self.assertEqual(result.stdout, b"input\r\n")
+
+    def test_observed_stderr_retains_partial_output_on_timeout(self):
+        descendant = "import sys, time; sys.stderr.buffer.write(b'blocked\\n'); sys.stderr.flush(); time.sleep(60)"
+        parent = (f"import subprocess, sys; "
+                  f"subprocess.Popen([sys.executable, '-c', {descendant!r}], stdout=subprocess.DEVNULL, stderr=sys.stderr)")
+        seen = []
+        python = getattr(sys, "_base_executable", sys.executable)
+        result = run_limited_bytes([python, "-c", parent], timeout_s=2, memory_mb=256, on_stderr_line=seen.append)
+        self.assertEqual(result.status, "timeout", result)
+        self.assertEqual(seen, [b"blocked\n"])
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"blocked\n")
+
     def test_stdin_fd_receives_delayed_bytes_and_eof(self):
         from concurrent.futures import ThreadPoolExecutor
         import time

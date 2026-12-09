@@ -1697,7 +1697,8 @@ static int lower_ctor_lookup_check(void)
 	bad_lists[4] = lower_ctor_control_cons(ouro_ctor(1, 6,
 		(ouro_v *[]){name, 0, 0, 0, 0, 0}), list);
 	bad_lists[5] = lower_ctor_control_cons(0, list);
-	bad_lists[6] = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){list, list});
+	bad_lists[6] = ouro_ctor(OURO_TAG_CAT, 2,
+		(ouro_v *[]){lower_ctor_control_cons(first, empty), bad_lists[1]});
 	bad_lists[7] = lower_ctor_control_cons(first, 0);
 	bad_lists[8] = lower_ctor_control_cons(first, ouro_ctor(23, 0, 0));
 	for (index = 0; index < sizeof bad_lists / sizeof bad_lists[0]; index++)
@@ -1833,7 +1834,8 @@ static int module_lookup_check(void)
 	bad_lists[3] = lower_ctor_control_cons(ouro_ctor(0, 1, (ouro_v *[]){name}), list);
 	bad_lists[4] = lower_ctor_control_cons(ouro_ctor(1, 2, (ouro_v *[]){name, payload}), list);
 	bad_lists[5] = lower_ctor_control_cons(0, list);
-	bad_lists[6] = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){list, list});
+	bad_lists[6] = ouro_ctor(OURO_TAG_CAT, 2,
+		(ouro_v *[]){lower_ctor_control_cons(first, empty), bad_lists[1]});
 	bad_lists[7] = lower_ctor_control_cons(first, 0);
 	bad_lists[8] = lower_ctor_control_cons(first, ouro_ctor(23, 0, 0));
 	for (index = 0; index < sizeof bad_lists / sizeof bad_lists[0]; index++)

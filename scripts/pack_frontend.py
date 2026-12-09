@@ -33,7 +33,8 @@ from structural_quality_legacy import lex, pairs
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-SYM = re.compile(r"\bouro_([gftc]\d\w*)")
+# Keep the literal prefix first so re can skip text before checking the boundary.
+SYM = re.compile(r"ouro_(?<!\wouro_)([gftc]\d\w*)")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 STATIC_DEF = re.compile(
     r"static ouro_v \*([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{]*\)\s*\{"
@@ -1800,7 +1801,8 @@ def _rebuild_ctor(tag: int, fields: list[str]) -> str:
     return f"ouro_ctor({tag},{n},(ouro_v *[]){{{inner}}})"
 
 
-_CTOR_DELIMITER = re.compile(r"[{}(),]")
+# A brace-free parenthesis pair cannot add a direct comma to an enclosing brace.
+_CTOR_DELIMITER = re.compile(r"\([^{}()]*\)|([{}(),])")
 
 
 def _ctor_array_spans(src: str) -> dict[int, tuple[int, list[int]]]:
@@ -1812,7 +1814,10 @@ def _ctor_array_spans(src: str) -> dict[int, tuple[int, list[int]]]:
     stack: list[tuple[str, int, list[int]]] = []
     arrays: dict[int, tuple[int, list[int]]] = {}
     for token in _CTOR_DELIMITER.finditer(src):
-        char, pos = token.group(), token.start()
+        char = token[1]
+        if char is None:
+            continue
+        pos = token.start()
         if char in "({":
             stack.append((char, pos, []))
         elif char == ",":
@@ -2168,6 +2173,15 @@ def _ctor_span_checks() -> list[tuple[str, bool]]:
     ]
     checks = [(name, strip_ctor_type_fields(src, flag) == (expected, count))
               for name, src, flag, expected, count in cases]
+    arrays = "{one(a,b),call(x,{nested,field}),last}"
+    checks.extend((
+        ("only direct commas split brace fields", _ctor_array_spans(arrays) == {
+            0: (len(arrays) - 1, [arrays.index(",call"), arrays.index(",last")]),
+            arrays.index("{nested"): (arrays.index("}),"), [arrays.index(",field")]),
+        }),
+        ("mismatched braces use the fallback",
+         _ctor_array_spans(arrays.replace("field}", "field)")) == {}),
+    ))
     type_app = "ouro_app(ouro_err(5)"
     prefix_source = "x" + type_app + "\udcff" + "tail"
     spaced_prefix_source = "x" + "\u2003".join(type_app) + "\udcff" + "tail"
@@ -2406,6 +2420,10 @@ static ouro_v *use4(void){
     interleaved_out = uniquify(interleaved)
     checks.append(("uniquify interleaved scoped names and mixed nested arms",
                    interleaved_out == interleaved_expected))
+    symbols = "ouro_g1 _ouro_f2 \u00e9ouro_t3 \udcffouro_c\u0664x \u0301ouro_t4 ouro_g\u00b2 ouro_f5_d2 ouro_g6\u00e9"
+    prefixed = ("ouro_lx_g1 _ouro_f2 \u00e9ouro_t3 \udcffouro_lx_c\u0664x \u0301ouro_lx_t4 "
+                "ouro_g\u00b2 ouro_lx_f5_d2 ouro_lx_g6\u00e9")
+    checks.append(("prefix symbols at Unicode word boundaries", prefix_blob(symbols, "lx") == prefixed))
     checks.extend(_app_spine_checks())
     checks.extend(_getter_scan_checks())
     checks.extend(_ctor_span_checks())
