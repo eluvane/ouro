@@ -502,30 +502,48 @@ class CompilerShardTests(unittest.TestCase):
     def test_fixture_clock_retries_delayed_reads(self):
         tick = compiler_shards.PHASE_CLOCK_QUANTUM_NS
         marker = Mock(spec=Path)
-        marker.stat.side_effect = [
-            SimpleNamespace(st_mtime_ns=10, st_dev=1),
-            SimpleNamespace(st_mtime_ns=20, st_dev=1),
-            SimpleNamespace(st_mtime_ns=30, st_dev=1),
-        ]
-        readings = [0, tick + 1, 2 * tick, 3 * tick + 1, 4 * tick, 5 * tick]
-        with patch.object(compiler_shards.time, "perf_counter_ns", side_effect=readings):
+        marker.stat.return_value = SimpleNamespace(st_mtime_ns=40, st_dev=1)
+        readings = [0, tick + 1, 2 * tick, 3 * tick + 1, 4 * tick, 5 * tick + 1, 6 * tick, 7 * tick]
+        with (patch.object(compiler_shards.time, "perf_counter_ns", side_effect=readings),
+              patch.object(compiler_shards.time, "sleep") as pause):
             reading = compiler_shards.read_phase_clock(marker)
-        self.assertEqual(reading, compiler_shards.PhaseClockReading(30, 4 * tick, 5 * tick, 1))
-        self.assertEqual(marker.write_bytes.call_count, 3)
+        self.assertEqual(reading, compiler_shards.PhaseClockReading(40, 6 * tick, 7 * tick, 1))
+        self.assertEqual(marker.write_bytes.call_count, 4)
+        self.assertEqual(pause.call_count, 3)
+        marker.stat.assert_called_once_with()
+
+    def test_fixture_clock_excludes_metadata_read_delay(self):
+        marker = Mock(spec=Path)
+        now = 0
+
+        def delayed_stat():
+            nonlocal now
+            now += compiler_shards.PHASE_CLOCK_QUANTUM_NS + 1
+            return SimpleNamespace(st_mtime_ns=10, st_dev=1)
+
+        marker.stat.side_effect = delayed_stat
+        with patch.object(compiler_shards.time, "perf_counter_ns", side_effect=lambda: now):
+            reading = compiler_shards.read_phase_clock(marker)
+        self.assertEqual(reading, compiler_shards.PhaseClockReading(10, 0, 0, 1))
+        marker.write_bytes.assert_called_once_with(b"phase clock\n")
+        marker.stat.assert_called_once_with()
 
     def test_fixture_clock_rejects_persistent_delay_and_clock_regression(self):
         tick = compiler_shards.PHASE_CLOCK_QUANTUM_NS
-        for readings, attempts in (
-            ([0, tick + 1, 2 * tick, 3 * tick + 1, 4 * tick, 5 * tick + 1], 3),
-            ([1, 0], 1),
+        deadline = tick + 1 + compiler_shards.PHASE_CLOCK_RETRY_WINDOW_NS
+        for readings, attempts, diagnostic in (
+            ([0, tick + 1, 2 * tick, deadline], 2, f"attempts=2, last write {deadline - 2 * tick} ns"),
+            ([0, tick + 1, deadline], 1, f"attempts=1, last write {tick + 1} ns"),
+            ([1, 0], 1, "moved backwards by 1 ns"),
         ):
             with self.subTest(readings=readings):
                 marker = Mock(spec=Path)
-                marker.stat.return_value = SimpleNamespace(st_mtime_ns=10, st_dev=1)
                 with (patch.object(compiler_shards.time, "perf_counter_ns", side_effect=readings),
-                      self.assertRaisesRegex(ValueError, "imprecise monotonic phase clock reading")):
+                      patch.object(compiler_shards.time, "sleep"),
+                      self.assertRaisesRegex(ValueError, diagnostic)):
                     compiler_shards.read_phase_clock(marker)
                 self.assertEqual(marker.write_bytes.call_count, attempts)
+                marker.stat.assert_not_called()
 
     def test_fixture_clock_stops_a_sampler_interrupted_during_start(self):
         stopped = Event()
@@ -727,8 +745,8 @@ class CompilerShardTests(unittest.TestCase):
                 ("valid", 0, 0, None),
                 ("forward", 1_000_000_000, 0, "differs from monotonic interval"),
                 ("backward", -1_000_000_000, 0, "differs from monotonic interval"),
-                ("start-error", 0, 1, "cannot record phase marker"),
-                ("finish-error", 0, 2, "cannot record phase marker"),
+                ("start-error", 0, 1, "fixture timing start: cannot record phase marker"),
+                ("finish-error", 0, 2, "fixture timing finish: cannot record phase marker"),
             ):
                 with self.subTest(case=name):
                     out = root / name
@@ -785,7 +803,7 @@ class CompilerShardTests(unittest.TestCase):
             self.assertEqual(len(timing.checkpoints), 1)
             self.assertFalse(any(out.glob(".phase-clock-*")))
             report = compiler_shards.fixture_metrics(out, out, {}, passed=True, timing=timing, prewarmed={}, prewarm_ns=0)
-            self.assertEqual(report["timing_error"], "phase clock checkpoint unavailable")
+            self.assertEqual(report["timing_error"], "fixture timing checkpoint: phase clock checkpoint unavailable")
             self.assertIsNone(report["fixture_costs"])
             self.assertGreater(report["native_suite_s"], 0)
 

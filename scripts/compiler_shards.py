@@ -51,7 +51,8 @@ TIMING_REPORT_LIMIT = 8
 TIMING_REPORT_MAX_BYTES = 256 * 1024
 # Allow one coarse last-write timestamp tick outside the monotonic sample windows.
 PHASE_CLOCK_QUANTUM_NS = 20_000_000
-PHASE_CLOCK_READ_ATTEMPTS = 3
+PHASE_CLOCK_RETRY_WINDOW_NS = 1_000_000_000
+PHASE_CLOCK_RETRY_DELAY_S = 0.01
 PHASE_CLOCK_SAMPLE_INTERVAL_S = 30
 # Bound the interval in which a filesystem clock adjustment can go unobserved.
 PHASE_CLOCK_MAX_GAP_NS = 2 * PHASE_CLOCK_SAMPLE_INTERVAL_S * 1_000_000_000
@@ -927,17 +928,28 @@ def fixture_log_stamp(path: Path) -> tuple[int, int, int, int, int]:
 
 
 def read_phase_clock(marker: Path) -> PhaseClockReading:
-    for _ in range(PHASE_CLOCK_READ_ATTEMPTS):
-        before = time.perf_counter_ns()
+    before = time.perf_counter_ns()
+    retry_deadline = None
+    attempts = 0
+    while retry_deadline is None or before < retry_deadline:
+        attempts += 1
         marker.write_bytes(b"phase clock\n")
-        info = marker.stat()
         after = time.perf_counter_ns()
         elapsed = after - before
         if elapsed < 0:
-            break
+            raise ValueError(f"monotonic phase clock moved backwards by {-elapsed} ns")
         if elapsed <= PHASE_CLOCK_QUANTUM_NS:
+            # Only the write sets the marker's modification time.
+            info = marker.stat()
             return PhaseClockReading(info.st_mtime_ns, before, after, info.st_dev)
-    raise ValueError("invalid or imprecise monotonic phase clock reading")
+        if retry_deadline is None:
+            retry_deadline = after + PHASE_CLOCK_RETRY_WINDOW_NS
+        if after >= retry_deadline:
+            break
+        time.sleep(PHASE_CLOCK_RETRY_DELAY_S)
+        before = time.perf_counter_ns()
+    raise ValueError(f"imprecise monotonic phase clock reading (attempts={attempts}, "
+                     f"last write {elapsed} ns, limit {PHASE_CLOCK_QUANTUM_NS} ns)")
 
 
 @contextmanager
@@ -963,13 +975,13 @@ def observe_fixture_timing(root: Path, out: Path, fixtures: dict[str, str]) -> I
                     try:
                         timing.checkpoints.append(read_phase_clock(marker))
                     except (OSError, ValueError) as exc:
-                        timing.error = str(exc)
+                        timing.error = f"fixture timing checkpoint: {exc}"
                         return
 
             sampler = Thread(target=sample, daemon=True)
             sampler.start()
         except (OSError, RuntimeError, ValueError) as exc:
-            timing.error = str(exc)
+            timing.error = f"fixture timing start: {exc}"
         started = time.perf_counter_ns()
         yield timing
         timing.native_interval = started, time.perf_counter_ns()
@@ -982,7 +994,7 @@ def observe_fixture_timing(root: Path, out: Path, fixtures: dict[str, str]) -> I
                 try:
                     timing.finish = read_phase_clock(marker)
                 except (OSError, ValueError) as exc:
-                    timing.error = str(exc)
+                    timing.error = f"fixture timing finish: {exc}"
         finally:
             if marker is not None:
                 try:
