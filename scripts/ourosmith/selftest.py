@@ -289,6 +289,36 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 delegate.assert_not_called()
 
+    def test_parser_contract_and_replay_use_the_resolver_without_the_pipeline(self):
+        from ourosmith.surface.parser import rows, run_checks
+        from ourosmith.surface.run import SurfaceRunner
+
+        work = ROOT / "_build/smith/selftest"
+        work.mkdir(parents=True, exist_ok=True)
+        expected = "".join(value + "\n" for _, value in rows(1))
+        with tempfile.TemporaryDirectory(dir=work) as folder:
+            directory = Path(folder)
+            runner = SurfaceRunner(report(), directory, [1], overrides={"ouro1": Path("compiler")})
+            runner.seed = 1
+            with patch.object(runner, "native", return_value=RunResult("ok", 0, expected, "", 1, 0)) as native:
+                run_checks(runner, directory)
+                saved = runner.input.copy()
+                source = (directory / "main.ouro").read_text(encoding="utf-8")
+                run_checks(runner, directory, saved=saved)
+
+            self.assertEqual(len(native.call_args_list), 2)
+            for call in native.call_args_list:
+                units = {Path(unit).name for unit in call.kwargs["units"]}
+                self.assertIn("module_names_base.ouro", units)
+                self.assertIn("parser_parse.ouro", units)
+                self.assertNotIn("pipeline.ouro", units)
+                self.assertTrue(call.kwargs["check_source"])
+            self.assertEqual((directory / "main.ouro").read_text(encoding="utf-8"), source)
+            self.assertEqual(runner.input, saved)
+            self.assertTrue(source.endswith(saved["source"]))
+            self.assertIn("import_err Nat code detail", saved["source"])
+            self.assertEqual(runner.coverage["features"]["module-resolution-fuel"], 2)
+
     def test_large_recipe_keeps_runtime_deadline(self):
         from ourosmith.surface.analyzer_lines import program, run_checks as analyzer_checks
         from ourosmith.surface.library import run_expressions
