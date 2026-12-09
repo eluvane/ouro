@@ -28,6 +28,24 @@ def pr_conversion_tests : List Test :=
 def pr_context (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding) : Either PrimitiveError Unit :=
     primitive_validate_context primitive_default_fuel pr_nf bindings roles;
 
+private def pr_binding_name_tests : List Test :=
+    let binding (name : Nat) : PrimitiveResolved := PrimitiveResolvedAs name PrimitiveFileKind (CSort 0) in
+    let unique : List PrimitiveResolved := [binding 30, binding 10, binding 20, binding 40] in
+    let duplicate : List PrimitiveResolved := append PrimitiveResolved unique [binding (S 9)] in
+    [ pr_ok Unit "distinct binding names fit the exact budget"
+        (primitive_validate_bindings 4 pr_nf unique)
+    , pr_error Unit "binding fuel exhausts before an unreached duplicate" PrimitiveResourceExhausted
+        (primitive_validate_bindings 4 pr_nf duplicate)
+    , pr_error Unit "a reached duplicate keeps its numeric name" (PrimitiveDuplicateName 10)
+        (primitive_validate_bindings 5 pr_nf duplicate)
+    , pr_error Unit "duplicate name takes precedence over duplicate type" (PrimitiveDuplicateName 20)
+        (primitive_validate_bindings 2 pr_nf
+          [PrimitiveResolvedAs 20 PrimitiveU8Type (CSort 0), PrimitiveResolvedAs 20 PrimitiveU8Type (CSort 1)])
+    , pr_error Unit "an earlier normalization failure takes precedence over a later duplicate" PrimitiveResourceExhausted
+        (primitive_validate_bindings 2 pr_nf_error
+          [PrimitiveResolvedAs 20 PrimitiveU8Type (CSort 0), binding 20])
+    ];
+
 def pr_bad_role (role : PrimitiveRole) (params : Nat) (indices : Nat) (family : CoreTerm) (ctors : List CoreTerm) : Test :=
     pr_error Unit (str_concat("invalid role ", str_of_nat (primitive_role_code role))) (PrimitiveInvalidRole role)
       (primitive_validate_role primitive_default_fuel pr_nf pr_roles (PrimitiveRoleOf(role, PrimitiveInductiveOf 50 params indices family ctors)));
@@ -788,7 +806,7 @@ def pr_file_copy_tests : List Test :=
 def main : IO Unit :=
     test_run (foldr (List Test) (List Test) (fun (tests : List Test) (tail : List Test) => append Test tests tail) (Nil Test)
       ([map (Pair PrimitiveId String) Test pr_key_test pr_all_specs, pr_operation_tests, pr_conversion_tests,
-        pr_context_tests, pr_template_tests, pr_abi_tests, pr_extern_tests, pr_binary64_extern_tests, pr_layout_tests, pr_misc_tests, pr_additional_tests, pr_storage_tests, pr_stdio_tests, pr_startup_tests, pr_time_tests, pr_stdin_tests, pr_file_tests, pr_fs_kind_tests, pr_fs_predicate_tests, pr_directory_tests, pr_fs_mutation_tests, pr_file_copy_tests,
+        pr_context_tests, pr_binding_name_tests, pr_template_tests, pr_abi_tests, pr_extern_tests, pr_binary64_extern_tests, pr_layout_tests, pr_misc_tests, pr_additional_tests, pr_storage_tests, pr_stdio_tests, pr_startup_tests, pr_time_tests, pr_stdin_tests, pr_file_tests, pr_fs_kind_tests, pr_fs_predicate_tests, pr_directory_tests, pr_fs_mutation_tests, pr_file_copy_tests,
         map PrimitiveStringOp Test (fun (op : PrimitiveStringOp) => pr_signature "String predicate signature"
           (PrimitiveStringOperation op) (CPi(CConst 18, CPi(CConst 18, CInd 41))))
           ([PrimitiveStringEqual, PrimitiveStringStarts, PrimitiveStringEnds, PrimitiveStringContains, PrimitiveStringLessEqual] : List PrimitiveStringOp),

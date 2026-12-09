@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -299,6 +300,82 @@ def test_frontend_emitter_memory_limits(tmp: Path) -> None:
             assert emit.call_count == 1 and emit.call_args.args[1] == expected, label
 
 
+def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_work: Path,
+                                   expected: bytes, reports: dict[str, frontend_regen.TuReport]) -> None:
+    tag, module, source, filename = frontend_regen.PIPELINE_TU
+    work = tmp / "checked-pipeline-work"
+    output = tmp / "checked-pipeline-driver.c"
+    raw = tmp / "checked-pipeline.stdout"
+    log = tmp / "checked-pipeline-compiler.log"
+    cache = tmp / "checked-pipeline-cache"
+    settings = dict(ouro1=seed, fuel="16000", out_c=output, work=work, cache_root=cache,
+                    cache_enabled=False, report_path=None, jobs=1)
+    emit_one = frontend_regen.emit_one
+
+    def replay(**options):
+        if options["tag"] == tag:
+            return emit_one(**options)
+        assert "_checked_c" not in options
+        name = options["file_name"]
+        shutil.copyfile(baseline_work / name, work / name)
+        return reports[options["tag"]]
+
+    def reject(emission, message, **options):
+        try:
+            frontend_regen.regenerate(checked_pipeline=emission, **{**settings, **options})
+        except RuntimeError as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError(f"checked pipeline should reject {message}")
+
+    with (patch.object(frontend_regen, "ROOT", repo),
+          patch.object(frontend_regen, "rel", frontend_regen.bind_relative_path(repo, resolve=False)),
+          patch.dict(os.environ, {"FAKE_OURO1_LOG": str(log)}),
+          patch.object(frontend_regen, "emit_one", side_effect=replay),
+          redirect_stdout(StringIO())):
+        captured = frontend_regen.all_frontend_inputs(seed, settings["fuel"])
+        graph, digests, _signature = captured
+        units = tuple((path, digests[path].sha256) for path in graph[source])
+        cmd = frontend_regen.ouro1_cmd(seed) + ["--module", module, source, settings["fuel"]]
+        cmd.extend(token for path, _digest in units for token in ("--unit", path))
+        with raw.open("wb") as stream:
+            subprocess.run(cmd, cwd=repo, stdout=stream, check=True, timeout=15)
+        emission = frontend_regen.CheckedPipelineEmission(
+            raw, frontend_regen.sha256_file(raw), digests["seed"].sha256, units, settings["fuel"])
+
+        with patch.object(frontend_regen, "all_frontend_inputs", return_value=captured):
+            identity_error = "checked pipeline C source closure, producer or fuel differs"
+            for invalid in (
+                replace(emission, producer_sha256="0" * 64),
+                replace(emission, units=units[::-1]),
+                replace(emission, units=((units[0][0], "0" * 64), *units[1:])),
+                replace(emission, fuel="16001"),
+            ):
+                reject(invalid, identity_error)
+            reject(replace(emission, sha256="0" * 64), "checked pipeline C changed before use")
+            reject(replace(emission, path=tmp / "absent"), "checked pipeline C is not a regular file")
+            reject(emission, "requires a fresh cache-disabled current frontend", cache_enabled=True)
+            reject(emission, "requires a fresh cache-disabled current frontend", historical_bridge=True)
+            assert not output.exists()
+
+            bad = tmp / "no-pipeline-export.c"
+            bad.write_bytes(b"/* missing export table */\n")
+            reject(replace(emission, path=bad, sha256=frontend_regen.sha256_file(bad)),
+                   f"missing export table {module}")
+            assert not output.exists() and not (work / filename).exists()
+            report = frontend_regen.regenerate(checked_pipeline=emission, **settings)
+            reject(emission, "requires a fresh cache-disabled current frontend")
+
+    assert count_lines(log) == 1, "checked pipeline C invoked the producer again"
+    assert not cache.exists()
+    assert not report["fast_path"] and report["final_cache"] == "disabled"
+    assert report["summary"]["tu_misses"] == EXPECTED_FRONTEND_TUS
+    assert [row["tag"] for row in report["units"]] == list(reports)
+    assert report["units"][-1]["key"] == reports[tag].key
+    assert (work / filename).read_bytes() == (baseline_work / filename).read_bytes()
+    assert output.read_bytes() == expected
+
+
 def test_frontend_final_and_tu_cache(tmp: Path) -> None:
     repo = tmp / "frontend_repo"
     copy_repo(repo)
@@ -339,6 +416,7 @@ def test_frontend_final_and_tu_cache(tmp: Path) -> None:
     parallel_report = json.loads((repo / "_build/test_fe_parallel/frontend-regeneration.json").read_text())
     assert [row["tag"] for row in parallel_report["units"]] == [spec[0] for spec in frontend_regen.FRONTEND_TUS]
     emitted = {row["tag"]: frontend_regen.TuReport(**row) for row in parallel_report["units"]}
+    check_checked_pipeline_emission(tmp, repo, fake, repo / "_build/test_fe_parallel", expected, emitted)
     deferred_work = repo / "_build/test_fe_deferred"
     deferred_out = repo / "_build/test_driver_deferred.c"
 

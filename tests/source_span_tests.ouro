@@ -1368,6 +1368,37 @@ def ss_slice_byte_codes_law : Bool :=
     andb (ss_slice_byte_codes_agree (Nil Nat))
       (ss_slice_byte_codes_agree ([0, 65, 195, 169, 255, 13, 10] : List Nat));
 
+-- Token marks keep source suffixes. A packed suffix stores its byte count.
+private def ss_pack_source (codes : List Nat) : List Nat :=
+    prim_string_to_char_codes (prim_string_of_char_codes codes);
+
+private def ss_packed_source_keeps (text : String) (check : List Nat -> Bool) : Bool :=
+    match ss_expanded text with
+    | Nothing => False
+    | Just codes =>
+        let packed : List Nat := ss_pack_source codes in
+        andb (source_bytes_equal codes packed) (andb (check codes) (check packed))
+    end;
+
+private def ss_packed_source_offsets : Bool :=
+    let codes : List Nat := append Nat (prim_string_to_char_codes "import \"base.ouro\";\r\n-- ")
+      (append Nat [0, 195, 169, 255, 13, 10] (prim_string_to_char_codes "def n : Nat := 42;")) in
+    ss_packed_source_keeps (prim_string_of_char_codes codes) (fun (source : List Nat) =>
+      let (MkPair _ lexed) := ss_lex_spans source in
+      andb (source_bytes_equal source codes)
+        (ss_token_index_bytes_equal (token_span_bytes (lex_spanned_tokens lexed) 8 9)
+          (Just (Pair Nat Nat) (MkPair Nat Nat 45 47))));
+
+private def ss_packed_source_errors : Bool :=
+    andb (ss_packed_source_keeps "import \"base.ouro\";\r\ndef n : Nat := ~;" (fun (codes : List Nat) =>
+      let (MkPair _ lexed) := ss_lex_spans codes in
+      if let LexMalformed _ := lex_spanned_result lexed then True else False))
+      (ss_packed_source_keeps "import \"base.ouro\";\r\ndef n : Nat := ;" (fun (codes : List Nat) =>
+        let (MkPair fuel lexed) := ss_lex_spans codes in
+        if let LexOk tokens _ := lex_spanned_result lexed then
+          if let PErr position := parse_file parse_spanned fuel tokens 0 then eqNat position 8 else False
+        else False));
+
 def ss_laws : List (Pair String Bool) :=
     append (Pair String Bool) ss_laws_first
       (append (Pair String Bool) ss_laws_rest
@@ -1382,6 +1413,8 @@ def ss_laws : List (Pair String Bool) :=
                         (append (Pair String Bool) ss_laws_private
                           (append (Pair String Bool) ss_laws_character
                             [ MkPair String Bool "slices/native-byte-list-equation" ss_slice_byte_codes_law
+                            , MkPair String Bool "slices/packed-source-offsets" ss_packed_source_offsets
+                            , MkPair String Bool "slices/packed-source-errors" ss_packed_source_errors
                             , MkPair String Bool "index/token-suffix-equation"
                                 (all String ss_token_index_tails_agree ss_token_index_examples)
                             , MkPair String Bool "index/byte-range-equation"
@@ -1418,10 +1451,11 @@ def ss_file_rows_part (path : String) (part : Nat) (parts : Nat)
            match ss_expanded text with
            | Nothing => io_pure(List (Pair String Bool), [MkPair String Bool (concat "file/preprocess " path) False])
            | Just codes =>
+               let packed : List Nat := ss_pack_source codes in
                do let! observation := match eqNat part Z with
                     | True => do ss_progress (str_concat "agree " label);
                                  io_pure (Maybe (Pair Nat LexSpanned))
-                                   (Just (Pair Nat LexSpanned) (ss_lex_spans codes))
+                                   (Just (Pair Nat LexSpanned) (ss_lex_spans packed))
                     | False => io_pure (Maybe (Pair Nat LexSpanned)) (Nothing (Pair Nat LexSpanned))
                     end;
                   let! agree_rows := io_pure (List (Pair String Bool))
@@ -1431,7 +1465,9 @@ def ss_file_rows_part (path : String) (part : Nat) (parts : Nat)
                          [MkPair String Bool (concat "file/agree " path) (ss_agrees_lexed codes fuel lexed)]
                      end);
                   ss_progress (str_concat "spans " label);
-                  let! spans := io_pure Bool (ss_well_formed_part codes part parts observation);
+                  let! spans := io_pure Bool
+                    (if source_bytes_equal codes packed then ss_well_formed_part packed part parts observation
+                     else False);
                   ss_progress (str_concat "done " label);
                   io_pure (List (Pair String Bool))
                     (append (Pair String Bool) agree_rows

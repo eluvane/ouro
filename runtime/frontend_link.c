@@ -1906,6 +1906,10 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 	ouro_perm_select(0);
 	fuel = ouro_clone_perm_deep(fuel);
 	root = ouro_clone_perm_deep(root);
+	/* Keep lexer inputs in its bank. Legacy remapping reads the expanded
+	   sources after that bank is released. */
+	if (mode != FE_UNITS_LEGACY)
+		ouro_perm_select(1);
 	files = ouro_clone_perm_deep(files);
 	g_last_intern = FIND(lx, "empty_intern");
 	g_last_checked_program = 0;

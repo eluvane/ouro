@@ -1274,6 +1274,15 @@ static uintptr_t unary_chain_offset(const ouro_v *value)
 	       (uintptr_t)value - (uintptr_t)ouro_unary_chain;
 }
 
+static unsigned long cached_unary_depth(const ouro_v *value)
+{
+	uintptr_t offset = unary_chain_offset(value);
+	if (offset >= OURO_UNARY_CHAIN_LIMIT * sizeof(*value) ||
+	    offset % sizeof(*value) != 0)
+		return 0;
+	return (unsigned long)(offset / sizeof(*value)) + 1UL;
+}
+
 static ouro_v *cached_unary_chain(ouro_v *child)
 {
 	uintptr_t offset;
@@ -2212,10 +2221,16 @@ static unsigned long long ouro_nat_memo_bytes;
 
 static ouro_v *nat_pack(ouro_v *value)
 {
-	unsigned long slot;
+	unsigned long depth, slot;
 	unsigned long long before;
 	ouro_v *packed;
-	if (value == 0 || value->tag != 1 || value->n != 1 || !ptr_is_static(value))
+	if (value == 0 || value->tag != 1 || value->n != 1)
+		return nat_pack_walk(value);
+	depth = cached_unary_depth(value);
+	/* A cold cell still charges its packed allocation to the static memo. */
+	if (depth != 0 && depth < OURO_NAT_CACHE && ouro_small_nat[depth] != 0)
+		return ouro_small_nat[depth];
+	if (!ptr_is_static(value))
 		return nat_pack_walk(value);
 	slot = clone_hash(value) & (OURO_NAT_MEMO - 1UL);
 	if (ouro_nat_memo_key[slot] == value)
@@ -2242,10 +2257,8 @@ static int nat_to_unsigned(ouro_v *value, uint64_t limit, uint64_t *out)
 	uint64_t number = 0;
 	int i;
 	if (value != 0 && value->tag == 1 && value->n == 1) {
-		uintptr_t offset = unary_chain_offset(value);
-		if (offset < OURO_UNARY_CHAIN_LIMIT * sizeof(*value) &&
-		    offset % sizeof(*value) == 0) {
-			number = offset / sizeof(*value) + 1;
+		number = cached_unary_depth(value);
+		if (number != 0) {
 			if (number > limit)
 				return 0;
 			*out = number;

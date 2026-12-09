@@ -199,6 +199,11 @@ def pe_test_function_cursor_checks : List Test :=
        (collect ([first, PeCodeFunction 99 0 ([256] : List Nat) frame40] : List PeFunction)),
      pe_test_error (List PeFunctionInfo) "PE cursor wrong section precedes bounds and label" (PeInvalidFunction 5)
        (collect ([first, PeCodeFunction 5 0 ([256] : List Nat) frame40] : List PeFunction)),
+     pe_test_function_records "PE cursor retains the first valid duplicate symbol"
+       (pe_collect_functions sections (append PeSymbol symbols [PeNamedSymbol 2 PeReadOnly 0]) [first, second])
+       (take PeFunctionInfo 2 expected),
+     pe_test_error (List PeFunctionInfo) "PE cursor rejects the first invalid duplicate symbol" (PeInvalidFunction 2)
+       (pe_collect_functions sections (Cons PeSymbol (PeNamedSymbol 2 PeReadOnly 0) symbols) [first, second]),
      pe_test_error (List PeFunctionInfo) "PE cursor absent text retains function diagnostic" (PeInvalidFunction 1)
        (pe_collect_functions([] : List PePlacedSection, symbols, [first] : List PeFunction)),
      pe_test_error (List PeFunctionInfo) "PE cursor rejects zero size before label and frame" (PeInvalidFunction 2)
@@ -651,6 +656,9 @@ def pe_test_size_cache_checks : List Test :=
         [PePatchAt PeText 0 (pe_le32 (mul 2 pe_section_alignment)) False]
     , pe_test_error Nat "PE symbol lookup still excludes padded bytes" (PeInvalidSymbol 3)
         (pe_symbol_rva sections symbols 3)
+    , pe_test_error Unit "PE symbol validation reuses the first actual section size" (PeInvalidSymbol 3)
+        (pe_validate_symbols [short, read, text]
+          [PeNamedSymbol 1 PeText 0, PeNamedSymbol 2 PeReadOnly 0, PeNamedSymbol 3 PeText 3])
     , assert_true "PE raw bounds retain zero width at actual section end"
         (match pe_patch_bounds sections PeText 8 0 with | Left _ => False | Right section => pe_test_placed_equal section text end)
     , assert_true "PE raw bounds retain zero width in an empty section"
@@ -749,6 +757,11 @@ def pe_test_symbol_index_checks : List Test :=
           imports [known]) [PePatchAt PeText 0 (pe_le32 (add(mul 2 pe_section_alignment, 7))) False]
     , pe_test_error Unit "whole symbol validation still rejects duplicates"
         (PeDuplicateSymbol 30) (pe_validate_symbols sections valid_first)
+    , pe_test_error Unit "PE duplicate symbol error precedes invalid location for the same symbol"
+        (PeDuplicateSymbol 30) (pe_validate_symbols sections invalid_first)
+    , pe_test_error Unit "PE invalid symbol error precedes a later duplicate"
+        (PeInvalidSymbol 99) (pe_validate_symbols sections
+          (Cons PeSymbol (PeNamedSymbol 99 PeImports 0) valid_first))
     , pe_test_error Unit "whole symbol validation still rejects unused malformed symbols"
         (PeInvalidSymbol 99) (pe_validate_symbols sections
           (Cons PeSymbol (PeNamedSymbol 99 PeImports 0) symbols))

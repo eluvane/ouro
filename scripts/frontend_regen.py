@@ -78,6 +78,8 @@ rel = bind_relative_path(ROOT, resolve=False)
 # The host module cache reuses generated work. The compiler owns acceptance.
 import selfhost_module_cache as SMC  # noqa: E402
 
+PIPELINE_TU = ("pl", "_pl", "compiler/pipeline.ouro", "pl.c")
+
 # tag, module suffix, root source, work filename.  Keep tag order identical to
 # the packer call order used by the historical shell script.
 FRONTEND_TUS: Tuple[Tuple[str, str, str, str], ...] = (
@@ -94,7 +96,7 @@ FRONTEND_TUS: Tuple[Tuple[str, str, str, str], ...] = (
     ("fc", "_fc", "compiler/file_elab.ouro", "fc.c"),
     ("pi", "_pi", "compiler/preprocess_import.ouro", "pi.c"),
     ("pr", "_pr", "compiler/preprocess_record.ouro", "pr.c"),
-    ("pl", "_pl", "compiler/pipeline.ouro", "pl.c"),
+    PIPELINE_TU,
 )
 
 
@@ -337,6 +339,15 @@ class FileDigest:
     path: str
     sha256: str
     bytes: int
+
+
+@dataclass(frozen=True)
+class CheckedPipelineEmission:
+    path: Path
+    sha256: str
+    producer_sha256: str
+    units: tuple[tuple[str, str], ...]
+    fuel: str
 
 
 @dataclass
@@ -761,6 +772,20 @@ def _has_export_marker(path: Path, marker: bytes) -> bool:
     return found
 
 
+def _checked_pipeline_bytes(emission: CheckedPipelineEmission, units: Sequence[str],
+                            digests: Mapping[str, FileDigest], fuel: str) -> bytes:
+    expected_units = tuple((unit, digests[unit].sha256) for unit in units)
+    if (emission.producer_sha256 != digests["seed"].sha256
+            or emission.units != expected_units or emission.fuel != fuel):
+        raise RuntimeError(f"checked pipeline C source closure, producer or fuel differs: {emission.path}")
+    if emission.path.is_symlink() or not emission.path.is_file():
+        raise RuntimeError(f"checked pipeline C is not a regular file: {emission.path}")
+    raw = emission.path.read_bytes()
+    if not raw or sha256_bytes(raw) != emission.sha256:
+        raise RuntimeError(f"checked pipeline C changed before use: {emission.path}")
+    return raw
+
+
 def emit_one(
     *,
     ouro1: Path,
@@ -778,6 +803,7 @@ def emit_one(
     close_exports: bool = False,
     parse_bytes: ImportBytesParser | None = None,
     stdin: int | None = None,
+    _checked_c: bytes | None = None,
 ) -> TuReport:
     t = Timer()
     if parse_bytes is None:
@@ -859,25 +885,31 @@ def emit_one(
         err.write_text("", encoding="utf-8")
         return TuReport(tag, mod, root, len(units), key, "hit", len(cached_bytes), t.elapsed())
     del cached_bytes, cached_text
-    cmd = ouro1_cmd(ouro1) + ["--module", mod, root, fuel]
-    for unit in units:
-        cmd.extend(["--unit", unit])
-    env = dict(os.environ)
-    if historical_bridge:
-        env.pop("OURO_EMIT_SCOPED_ARITHMETIC", None)
+    if _checked_c is not None:
+        # The bootstrap coordinator retains the compiler diagnostics.
+        tmp_err.touch()
     else:
-        env["OURO_EMIT_SCOPED_ARITHMETIC"] = "1"
-        env["WSLENV"] = (env.get("WSLENV", "") + ":OURO_EMIT_SCOPED_ARITHMETIC").lstrip(":")
-    with tmp_out.open("wb") as stdout, tmp_err.open("wb") as stderr:
-        emission = subprocess.run(cmd, cwd=str(ROOT), env=env, stdin=stdin, stdout=stdout, stderr=stderr)
-    if emission.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
-        tail = tmp_err.read_bytes()[-1200:].decode("utf-8", errors="replace") if tmp_err.exists() else ""
-        raise RuntimeError(f"emit {root} module={mod} failed status={emission.returncode}\n{tail}")
+        cmd = ouro1_cmd(ouro1) + ["--module", mod, root, fuel]
+        for unit in units:
+            cmd.extend(["--unit", unit])
+        env = dict(os.environ)
+        if historical_bridge:
+            env.pop("OURO_EMIT_SCOPED_ARITHMETIC", None)
+        else:
+            env["OURO_EMIT_SCOPED_ARITHMETIC"] = "1"
+            env["WSLENV"] = (env.get("WSLENV", "") + ":OURO_EMIT_SCOPED_ARITHMETIC").lstrip(":")
+        with tmp_out.open("wb") as stdout, tmp_err.open("wb") as stderr:
+            emission = subprocess.run(cmd, cwd=str(ROOT), env=env, stdin=stdin, stdout=stdout, stderr=stderr)
+        if emission.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            tail = tmp_err.read_bytes()[-1200:].decode("utf-8", errors="replace") if tmp_err.exists() else ""
+            raise RuntimeError(f"emit {root} module={mod} failed status={emission.returncode}\n{tail}")
     pure_scopes = {unit.replace("\\", "/") for unit in units}.intersection(packer.MODULE_PURE_SCOPE_OWNERS)
     rewrite = not historical_bridge or bool(pure_scopes) or any(
         binding["selected"] for binding in (lookup, module_lookup, local_lookup, source_name_compare, elem))
     marker = f"ouro_export_count{mod}".encode()
-    raw_output = tmp_out.read_bytes() if rewrite else None
+    raw_output = _checked_c
+    if raw_output is None and rewrite:
+        raw_output = tmp_out.read_bytes()
     has_export_table = _has_export_marker(tmp_out, marker) if raw_output is None else marker in raw_output
     if not has_export_table:
         raise RuntimeError(f"emit {root} module={mod} missing export table {mod}")
@@ -994,8 +1026,12 @@ def regenerate(
     historical_bridge: bool = False,
     wait_for_abi_slot: Callable[[], bytes] | None = None,
     parse_bytes: ImportBytesParser | None = None,
+    checked_pipeline: CheckedPipelineEmission | None = None,
 ) -> dict:
     total = Timer()
+    manifest = work / "frontend-regeneration.json"
+    if checked_pipeline is not None and (cache_enabled or historical_bridge or manifest.exists() or out_c.exists()):
+        raise RuntimeError("checked pipeline C requires a fresh cache-disabled current frontend")
     work.mkdir(parents=True, exist_ok=True)
     # A parent budget or cgroup limit still applies without host RAM throttling.
     worker_memory_mib = env_int("OURO_FRONTEND_WORKER_MB", 1024)
@@ -1020,6 +1056,9 @@ def regenerate(
         parse_bytes = SMC.cached_import_parser()
     unit_graph, digests, signature = all_frontend_inputs(ouro1, fuel, historical_bridge=historical_bridge,
                                                          parse_bytes=parse_bytes)
+    pipeline_units = unit_graph.get(PIPELINE_TU[2], ())
+    checked_c = (_checked_pipeline_bytes(checked_pipeline, pipeline_units, digests, fuel)
+                 if checked_pipeline is not None else None)
     phases: List[dict] = [
         {"name": "collect_inputs", "elapsed_s": round(total.elapsed(), 6)},
     ]
@@ -1042,7 +1081,6 @@ def regenerate(
         ),
     )
     phases.append({"name": "module_cache", "elapsed_s": round(module_timer.elapsed(), 6)})
-    manifest = work / "frontend-regeneration.json"
     final_cache = cache_root / "gen/frontend-final" / f"driver_{signature}.c"
     final_meta = cache_root / "gen/frontend-final" / f"driver_{signature}.json"
 
@@ -1148,10 +1186,11 @@ def regenerate(
 
     def emit(spec):
         tag, mod, root, file_name = spec
+        checked = {"_checked_c": checked_c} if spec == PIPELINE_TU and checked_c is not None else {}
         return emit_one(ouro1=ouro1, fuel=fuel, work=work, cache_enabled=cache_enabled, tu_cache=tu_cache,
                         tag=tag, mod=mod, root=root, file_name=file_name, units=unit_graph[root],
                         digests=digests, historical_bridge=historical_bridge, close_exports=True,
-                        parse_bytes=parse_bytes, stdin=child_stdin)
+                        parse_bytes=parse_bytes, stdin=child_stdin, **checked)
 
     scheduled = specs
     if jobs > 1:
@@ -1170,7 +1209,6 @@ def regenerate(
         )
 
     pieces = [(tag, work / file_name) for tag, _mod, _root, file_name in specs]
-    pipeline_units = unit_graph.get("compiler/pipeline.ouro", ())
     parser_min_ordinal = (pipeline_units.index(packer.PARSER_UNIT_OWNER)
                           if packer.PARSER_UNIT_OWNER in pipeline_units else None)
     pkey = pack_key(pieces, digests, parser_min_ordinal=parser_min_ordinal)

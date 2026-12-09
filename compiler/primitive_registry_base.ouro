@@ -5,7 +5,8 @@
 -- compiler-owned and operates on checked byte literals. Errors propagate.
 import "primitive_contracts.ouro",
   "../std/types.ouro",
-  "primitive_model.ouro";
+  "primitive_model.ouro",
+  "file_check_environment.ouro";
 
 
 def primitive_fuel (fuel : Nat) : Either PrimitiveError Unit :=
@@ -35,23 +36,23 @@ def primitive_normal_shape (fuel : Nat)
 def primitive_validate_bindings (fuel : Nat)
     (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) : Either PrimitiveError Unit :=
-    (fix go (remaining : Nat) (rest : List PrimitiveResolved) (names : List Nat) (types : List PrimitiveId)
+    (fix go (remaining : Nat) (rest : List PrimitiveResolved) (names : EntryIndex) (types : List PrimitiveId)
         : Either PrimitiveError Unit :=
       match rest with | Nil => Right PrimitiveError Unit MkUnit
       | Cons binding tail => match remaining with | Z => Left PrimitiveError Unit PrimitiveResourceExhausted
         | S next => match binding with | PrimitiveResolvedAs name id signature =>
           primitive_bind Unit Unit
             (primitive_require(compiler_le_nat name primitive_max_offset, PrimitiveInvalidTypeBinding name))
-            (fun (_ : Unit) => match memNat name names with
-              | True => Left PrimitiveError Unit (PrimitiveDuplicateName name)
-              | False => match primitive_type_signature id with
-                | Nothing => go next tail (Cons Nat name names) types
+            (fun (_ : Unit) => match entry_index_try_reserve name names with
+              | Nothing => Left PrimitiveError Unit (PrimitiveDuplicateName name)
+              | Just reserved => match primitive_type_signature id with
+                | Nothing => go next tail reserved types
                 | Just expected => match elem PrimitiveId primitive_id_equal id types with
                   | True => Left PrimitiveError Unit (PrimitiveDuplicateType id)
                   | False => primitive_bind Unit Unit
                       (primitive_normal_shape fuel normalize signature expected (PrimitiveInvalidTypeBinding name))
-                      (fun (_ : Unit) => go(next, tail, Cons Nat name names, Cons PrimitiveId id types)) end end end) end end end)
-      fuel bindings (Nil Nat) (Nil PrimitiveId);
+                      (fun (_ : Unit) => go(next, tail, reserved, Cons PrimitiveId id types)) end end end) end end end)
+      fuel bindings EntryIndexEmpty (Nil PrimitiveId);
 
 def primitive_type_ref (id : PrimitiveId) : List PrimitiveResolved -> Either PrimitiveError CoreTerm :=
   fix primitive_type_ref (bindings : List PrimitiveResolved) : Either PrimitiveError CoreTerm :=

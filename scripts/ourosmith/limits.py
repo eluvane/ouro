@@ -12,8 +12,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 ENV_KEYS = frozenset({"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR"})
 LOG_STREAM_LIMIT = 16 * 1024 * 1024
+STDERR_LINE_LIMIT = 4096
 
 
 def clean_env() -> dict[str, str]:
@@ -131,6 +133,28 @@ def _capture_windows_logs(proc: subprocess.Popen, job: Job, files: tuple[BinaryI
     return status, peak_mb, diagnostic
 
 
+def _observe_stderr_line(source: BinaryIO, notify: Callable[[bytes], None]) -> Future[bytes]:
+    result: Future[bytes] = Future()
+
+    def read():
+        try:
+            with source:
+                first = source.readline(STDERR_LINE_LIMIT)
+                if first:
+                    notify(first)
+                stderr = first + source.read()
+        except BaseException as error:  # noqa: BLE001 - Deliver observer errors to the waiting caller.
+            result.set_exception(error)
+        else:
+            result.set_result(stderr)
+
+    try:
+        threading.Thread(target=read, daemon=True).start()
+    except RuntimeError as error:
+        raise OSError(f"cannot start stderr observer: {error}") from error
+    return result
+
+
 def _run_limited(
     argv: Sequence[str], *, timeout_s: float, memory_mb: int,
     cwd: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
@@ -139,6 +163,7 @@ def _run_limited(
     observe_process: Callable[[int], AbstractContextManager] | None = None,
     windows_cpu_mask: int | None = None, output_files: tuple[BinaryIO, BinaryIO] | None = None,
     windows_cpu_masks: tuple[int, ...] | None = None,
+    on_stderr_line: Callable[[bytes], None] | None = None,
 ) -> RunResult | RunBytesResult:
     if not argv or not math.isfinite(timeout_s) or timeout_s <= 0 or memory_mb <= 0:
         raise ValueError("command, positive finite timeout, and positive memory limit are required")
@@ -151,10 +176,13 @@ def _run_limited(
         raise ValueError("job CPU affinity requires Windows")
     if output_files is not None and (os.name != "nt" or stdin_text is not None):
         raise ValueError("bounded file logs require a Windows job without in-memory stdin")
+    if output_files is not None and on_stderr_line is not None:
+        raise ValueError("stderr observation requires in-memory logs")
     started = time.perf_counter()
     argv = list(map(str, argv))
     job = None
     proc = None
+    stderr_pipe = None
     peak_mb = 0.0
     status = "ok"
     result_type = RunBytesResult if raw else RunResult
@@ -193,25 +221,50 @@ def _run_limited(
         stdin = stdin_fd
         if stdin is None:
             stdin = subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL
-        proc = subprocess.Popen(launcher, cwd=cwd, env=child_env, stdin=stdin,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        stderr_fd = subprocess.PIPE
+        try:
+            if on_stderr_line is not None:
+                read_fd, stderr_fd = os.pipe()
+                try:
+                    stderr_pipe = os.fdopen(read_fd, "rb")
+                except BaseException:
+                    os.close(read_fd)
+                    raise
+            proc = subprocess.Popen(launcher, cwd=cwd, env=child_env, stdin=stdin,
+                                    stdout=subprocess.PIPE, stderr=stderr_fd, **options)
+        finally:
+            if stderr_fd != subprocess.PIPE:
+                os.close(stderr_fd)
         with observe_process(proc.pid) if observe_process is not None else nullcontext():
             if output_files is not None:
                 assert job is not None
                 status, peak_mb, diagnostic = _capture_windows_logs(proc, job, output_files, timeout_s)
                 raw_stdout = raw_stderr = b""
             else:
+                stderr_result = None
+                if on_stderr_line is not None:
+                    assert stderr_pipe is not None
+                    stderr_result = _observe_stderr_line(stderr_pipe, on_stderr_line)
+                    stderr_pipe = None
+                    deadline = time.perf_counter() + timeout_s
                 try:
                     # Binary pipes preserve LSP Content-Length and CRLF exactly on
                     # Windows; TextIOWrapper would translate existing CRLF twice.
                     raw_stdout, raw_stderr = proc.communicate(input=stdin_text.encode("utf-8") if stdin_text is not None else None,
                                                               timeout=timeout_s)
+                    if stderr_result is not None:
+                        # A descendant can hold stderr open after the launcher exits.
+                        if not wait((stderr_result,), timeout=max(0, deadline - time.perf_counter())).done:
+                            raise subprocess.TimeoutExpired(launcher, timeout_s)
+                        raw_stderr = stderr_result.result()
                 except subprocess.TimeoutExpired:
                     status = "timeout"
                     if job:
                         job.terminate()
                     kill_tree(proc)
                     raw_stdout, raw_stderr = proc.communicate(timeout=10)
+                    if stderr_result is not None:
+                        raw_stderr = stderr_result.result(timeout=10)
                 diagnostic = raw_stderr
         stdout = raw_stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
         stderr = raw_stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -231,6 +284,8 @@ def _run_limited(
                            message.encode("utf-8") if raw else message,
                            time.perf_counter() - started, peak_mb, argv)
     finally:
+        if stderr_pipe is not None:
+            stderr_pipe.close()
         if job:
             job.close()
         if proc:
@@ -258,9 +313,16 @@ def run_limited_bytes(
     stdin_text: Optional[str] = None, stdin_fd: int | None = None, shared_job: Optional[str] = None,
     observe_process: Callable[[int], AbstractContextManager] | None = None,
     windows_cpu_mask: int | None = None, output_files: tuple[BinaryIO, BinaryIO] | None = None,
+    on_stderr_line: Callable[[bytes], None] | None = None,
 ) -> RunBytesResult:
-    """Capture exact bytes in memory or in separate capped seekable log files."""
+    """Capture exact bytes in memory or in separate capped seekable log files.
+
+    For in-memory logs, the optional callback receives the first nonempty
+    stderr prefix through LF, EOF, or STDERR_LINE_LIMIT, whichever comes first.
+    It runs on a reader thread and must return promptly.
+    """
     return cast("RunBytesResult", _run_limited(argv, timeout_s=timeout_s, memory_mb=memory_mb,
                                           cwd=cwd, env=env, stdin_text=stdin_text, stdin_fd=stdin_fd,
                                           raw=True, shared_job=shared_job, observe_process=observe_process,
-                                          windows_cpu_mask=windows_cpu_mask, output_files=output_files))
+                                          windows_cpu_mask=windows_cpu_mask, output_files=output_files,
+                                          on_stderr_line=on_stderr_line))

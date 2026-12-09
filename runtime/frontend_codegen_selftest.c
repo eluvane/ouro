@@ -787,6 +787,56 @@ static ouro_v *test_check_error(ouro_v *name, int phase, ouro_v *failure)
 	return ouro_ctor(1, 3, (ouro_v *[]){name, ouro_ctor(phase, 0, 0), failure});
 }
 
+static int test_parse_sources;
+static int test_parse_sources_shared;
+
+static ouro_v *test_parse_source_bank(ouro_env *env, ouro_v *arg)
+{
+	int left = ouro_get(env, 0)->n;
+	ouro_v *parse = ouro_get(env, 1);
+	if (left > 1)
+		return ouro_clos(test_parse_source_bank,
+			ouro_cons(ouro_nat((unsigned long)(left - 1)), ouro_cons(ouro_apply(parse, arg), 0)));
+	test_parse_sources++;
+	if (ouro_clone_perm(arg) == arg)
+		test_parse_sources_shared++;
+	return ouro_apply(parse, arg);
+}
+
+static int test_frontend_source_bank(void)
+{
+	ouro_v *parse = closed_parse_unit();
+	ouro_v *saved_intern = g_last_intern, *saved_checked = g_last_checked_program;
+	ouro_v *root = ouro_string_codes("bank-root.ouro");
+	ouro_v *root_pair = ouro_ctor(0, 2, (ouro_v *[]){root,
+		ouro_string_codes("import \"bank-dep.ouro\"; def root : Item := value;")});
+	ouro_v *dep_pair = ouro_ctor(0, 2, (ouro_v *[]){ouro_string_codes("bank-dep.ouro"),
+		ouro_string_codes("axiom Item : Type; axiom value : Item;")});
+	ouro_v *files = test_cons(dep_pair, test_cons(root_pair, test_nil()));
+	ouro_v *probe = ouro_clos(test_parse_source_bank,
+		ouro_cons(ouro_nat(4), ouro_cons(parse, 0)));
+	enum fe_units_result modes[] = {FE_UNITS_RAW, FE_UNITS_LEGACY};
+	size_t i;
+	for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+		ouro_heap_context *context = ouro_heap_context_enter();
+		ouro_v *result;
+		int accepted;
+		g_closed_parse_unit = probe;
+		test_parse_sources = 0;
+		test_parse_sources_shared = 0;
+		result = compile_units_source_impl(ouro_nat(5000), root, files, modes[i]);
+		accepted = result != 0 && result->tag == 1 && result->n == 1;
+		g_closed_parse_unit = parse;
+		g_last_intern = saved_intern;
+		g_last_checked_program = saved_checked;
+		(void)ouro_heap_context_leave(context, 0);
+		if (!accepted || test_parse_sources != 2 ||
+		    test_parse_sources_shared != (modes[i] == FE_UNITS_RAW ? 2 : 0))
+			return test_fail("frontend retained source bank");
+	}
+	return 0;
+}
+
 static int test_check_module_context(void)
 {
 	static const char source[] =
@@ -2760,6 +2810,8 @@ int main(int argc, char **argv)
 		result = test_lower_lookup_concat(ouro_wrap_lower_ctor_lookup, 6);
 		if (result == 0)
 			result = test_lower_lookup_concat(ouro_wrap_module_lookup, 2);
+		if (result == 0)
+			result = test_frontend_source_bank();
 		if (result == 0)
 			result = test_preflight_context();
 		if (result == 0)

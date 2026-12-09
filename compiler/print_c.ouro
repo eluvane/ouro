@@ -388,10 +388,13 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                       | Cons _ _ => False
                       end in
                     if unary_tag_one then
+                      let argument : List Nat :=
+                        match fuel' with
+                        | Z => c_fuel
+                        | S remaining => emit remaining (EIr stack (prepend_c_path Z path) a0) False
+                        end in
                       append Nat c_unary_ctor_one_prefix
-                        (append Nat
-                          (emit fuel' (EArgs stack path Z args) False)
-                          c_arr_end)
+                        (append Nat argument c_arr_end)
                     else
                       append Nat c_ctor
                         (append Nat (showNat tag)
@@ -534,7 +537,23 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                       (emit fuel' (DIr stack (prepend_c_path (S Z) path) a) False)
                 end
             | JCtor _ind _tag args =>
-                emit fuel' (DList stack path Z args) False
+                match fuel' with
+                | Z => c_fuel
+                | S remaining =>
+                    match args with
+                    | Nil => Nil Nat
+                    | Cons first rest =>
+                        match rest with
+                        | Nil =>
+                            match remaining with
+                            -- Both the child and the empty tail exhaust their fuel.
+                            | Z => append Nat c_fuel c_fuel
+                            | S _ => emit remaining (DIr stack (prepend_c_path Z path) first) False
+                            end
+                        | Cons _ _ => emit fuel' (DList stack path Z args) False
+                        end
+                    end
+                end
             | JSwitch scrut _ars bs =>
                 append Nat
                   (emit fuel' (DIr stack (prepend_c_path Z path) scrut) False)

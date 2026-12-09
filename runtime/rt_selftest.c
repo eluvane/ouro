@@ -1348,6 +1348,14 @@ static void check_unary_chain_cache(void)
 		fputs("rt_selftest: unary chain cache exceeded its limit\n", stderr);
 		exit(1);
 	}
+	before = ouro_heap_total_alloc_bytes();
+	if (ouro_nat_low32(limit) != 255 ||
+	    ouro_heap_total_alloc_bytes() - before != sizeof(*limit) ||
+	    ouro_nat_low32(limit) != 255 ||
+	    ouro_heap_total_alloc_bytes() - before != sizeof(*limit)) {
+		fputs("rt_selftest: cached unary Nat packing\n", stderr);
+		exit(1);
+	}
 	cell = limit;
 	for (depth = 255; depth > 0; depth--) {
 		if (!ouro_nat_to_ulong(cell, &number) || number != depth ||
@@ -1360,7 +1368,8 @@ static void check_unary_chain_cache(void)
 	copied = *limit;
 	copied.u.inl[0] = marker;
 	wide = UINT64_MAX;
-	if (!ouro_nat_to_ulong(beyond, &number) || number != 256 ||
+	if (ouro_nat_low32(beyond) != 256 || ouro_nat_low32(&copied) != 18 ||
+	    !ouro_nat_to_ulong(beyond, &number) || number != 256 ||
 	    !ouro_nat_to_ulong(&copied, &number) || number != 18 ||
 	    ouro_nat_to_u64(null_field, &wide) || wide != UINT64_MAX) {
 		fputs("rt_selftest: uncached unary Nat host conversion\n", stderr);

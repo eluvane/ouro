@@ -57,6 +57,8 @@ class BootstrapCompilerTests(unittest.TestCase):
                            "ouro1: CErr tag=0 n=1\nouro1: CErr code=41 det=82\n")
         self.abi_c = '#include "ouro_rt.h"\r\n/* UTF-8 C: café */\r\n'
         self.abi_c_stderr = "CHECK_OK\nouro1: walking cores\r\n"
+        self.pipeline_c = '#include "ouro_rt.h"\nint ouro_export_count_pl(void){return 0;}\n'
+        self.pipeline_code = 0
         self.scoped_backend = False
         self.bad_returncode = 1
         self.bad_status = "ok"
@@ -76,9 +78,11 @@ class BootstrapCompilerTests(unittest.TestCase):
         for name in (JOBS_ENV, MEMORY_ENV, *bootstrap.C_TOOLCHAIN_ENV_KEYS):
             os.environ.pop(name, None)
 
-    def fixture(self, *, compact_sources=False):
+    def fixture(self, *, compact_sources=False, pipeline=False):
         backend = "compiler/backend.ouro"
         roots = [f"compiler/source-{index}.ouro" for index in range(14)] + [backend]
+        if pipeline:
+            roots[13] = bootstrap.PIPELINE_ROOT
         graph = {name: [name] for name in [*roots, *bootstrap.ACCEPTANCE_ROOTS]}
         backend_sources = bootstrap_backend_sources()
         backend_units = list(backend_sources)
@@ -105,16 +109,24 @@ class BootstrapCompilerTests(unittest.TestCase):
         write_json_atomic(self.work / "inputs.json", snapshot)
         return snapshot
 
-    def fake_run_bytes(self, argv, *, stdin_fd, **options):
-        if os.read(stdin_fd, 1) != b"1":
-            return RunBytesResult("ok", 1, b"", b"CHECK_OK\nABI emission was not permitted\n", 0.01, 1.0, argv)
-        result = bootstrap.run_limited(argv, **options)
+    def fake_run_bytes(self, argv, *, stdin_fd, on_stderr_line=None, **options):
+        if on_stderr_line is not None:
+            result = bootstrap.run_limited(argv, **options)
+            line = result.stderr.splitlines(keepends=True)[0].encode()
+            on_stderr_line(line)
+        else:
+            result = None
+            line = b"CHECK_OK\n"
+        if line == b"CHECK_OK\n" and os.read(stdin_fd, 1) != b"1":
+            return RunBytesResult("ok", 1, b"", b"CHECK_OK\nC emission was not permitted\n", 0.01, 1.0, argv)
+        if result is None:
+            result = bootstrap.run_limited(argv, **options)
         return RunBytesResult(result.status, result.returncode, result.stdout.encode(), result.stderr.encode(),
                               result.elapsed_s, result.peak_rss_mb, result.argv)
 
     def fake_run(self, argv, *, cwd, env, timeout_s, memory_mb, shared_job=None, stdin_fd=None):
         self.assertEqual(stdin_fd is not None, env.get(bootstrap.FRONTEND_ABI_SLOT_ENV) == "1")
-        if "--checked-c-sha256" in argv:
+        if "abi-build" in argv and "--checked-c-sha256" in argv:
             self.assertGreater(timeout_s, 0)
             self.assertLess(timeout_s, bootstrap.TIMEOUT_S)
         else:
@@ -154,7 +166,7 @@ class BootstrapCompilerTests(unittest.TestCase):
                 (out / "driver_u.c").write_text(data)
             elif action == "abi-build":
                 (out / ("abi.exe" if os.name == "nt" else "abi")).write_bytes(b"host law fixture")
-        elif "--module" in argv:
+        elif "--module" in argv and argv[1] != "check":
             scoped = self.scoped_backend and cwd in (self.work / "o", self.work / "compact")
             units = [argv[index + 1] for index, arg in enumerate(argv[:-1]) if arg == "--unit"]
             stdout = bootstrap_backend_fixture(units, scoped=scoped)
@@ -167,12 +179,18 @@ class BootstrapCompilerTests(unittest.TestCase):
                 code, status = self.bad_returncode, self.bad_status
             elif source == self.rejected_root and (self.rejected_source_form is None or cwd.name == self.rejected_source_form):
                 code, stderr = 1, "current root rejected\n"
-            elif argv[-1] == "--emit-c-after-checks":
-                self.assertEqual(source, bootstrap.ABI_ROOT)
-                self.assertEqual({name: env[name] for name in native.EMIT_MODES}, native.EMIT_MODES)
-                if self.scoped_backend:
-                    return self.checked_backend_emission(argv)
-                stdout, stderr = self.abi_c, self.abi_c_stderr
+            elif "--emit-c-after-checks" in argv:
+                if source == bootstrap.PIPELINE_ROOT:
+                    self.assertEqual(argv[-2:], ["--module", bootstrap.PIPELINE_MODULE])
+                    self.assertEqual(env["OURO_EMIT_SCOPED_ARITHMETIC"], "1")
+                    self.assertNotIn("OURO_EMIT_IO_SHIMS", env)
+                    stdout, stderr, code = self.pipeline_c, self.abi_c_stderr, self.pipeline_code
+                else:
+                    self.assertEqual(source, bootstrap.ABI_ROOT)
+                    self.assertEqual({name: env[name] for name in native.EMIT_MODES}, native.EMIT_MODES)
+                    if self.scoped_backend:
+                        return self.checked_backend_emission(argv)
+                    stdout, stderr = self.abi_c, self.abi_c_stderr
             else:
                 stdout = "CHECK_OK\n"
         else:
@@ -908,9 +926,10 @@ class BootstrapCompilerTests(unittest.TestCase):
                 if row["label"] != bootstrap.ABI_CHECK_LABEL:
                     sibling_accepted.set()
 
-            checked = bootstrap.strict_roots(tasks, jobs, 4096, invoke, record, emit_abi=True)
+            checked, pipeline = bootstrap.strict_roots(tasks, jobs, 4096, invoke, record, emit_abi=True)
             self.assertEqual(recorded, [task[0] for task in tasks])
             self.assertEqual(checked["label"], bootstrap.ABI_CHECK_LABEL)
+            self.assertIsNone(pipeline)
 
         for jobs, early in ((1, False), (2, True), (2, False)):
             with self.subTest(jobs=jobs, early=early):
@@ -936,6 +955,54 @@ class BootstrapCompilerTests(unittest.TestCase):
             bootstrap.strict_roots(tasks, 2, 4096, invoke, lambda _result, row: recorded.append(row["label"]), emit_abi=True)
         self.assertEqual(received, [b""])
         self.assertEqual(recorded, [tasks[0][0]])
+
+    def test_pipeline_and_abi_wait_for_every_check(self):
+        snapshot = self.fixture(pipeline=True)
+        root = self.work / "o"
+        siblings = snapshot["selected"]["roots"][:2]
+        roots = [bootstrap.PIPELINE_ROOT, *siblings, bootstrap.ABI_ROOT]
+        tasks = bootstrap.source_checks(self.root / "producer", root, roots,
+                                        snapshot["selected"]["unit_graph"], label="accept")
+        def check(jobs, rejected):
+            marked, completed, permitted, recorded = set(), set(), {}, []
+
+            def invoke(label, argv, _root, *, stdin_fd=None, on_stderr_line=None, **_options):
+                source = argv[2]
+                row = {"label": label}
+                if stdin_fd is None:
+                    completed.add(source)
+                    stdout = "warning\n" if rejected and source == siblings[-1] else "CHECK_OK\n"
+                    return RunResult("ok", 0, stdout, "", 0.01, 1, argv), row
+                marked.add(source)
+                on_stderr_line(b"CHECK_OK\n")
+                permission = os.read(stdin_fd, 1)
+                permitted[source] = permission
+                if permission:
+                    self.assertEqual(completed, set(siblings))
+                    self.assertEqual(marked, {bootstrap.PIPELINE_ROOT, bootstrap.ABI_ROOT})
+                row["source_accepted"] = True
+                return RunBytesResult("ok", 0 if permission else 1, b"", b"CHECK_OK\n", 0.01, 1, argv), row
+
+            def run_checks():
+                return bootstrap.strict_roots(tasks, jobs, 4096, invoke,
+                    lambda _result, row: recorded.append(row["label"]), emit_abi=True, pipeline_root=root)
+
+            if rejected:
+                with self.assertRaisesRegex(RuntimeError, siblings[-1]):
+                    run_checks()
+                self.assertEqual(recorded, [task[0] for task in tasks[:-1]])
+            else:
+                abi, pipeline = run_checks()
+                self.assertEqual(abi["label"], bootstrap.ABI_CHECK_LABEL)
+                self.assertEqual(pipeline["label"], tasks[0][0])
+                self.assertTrue(pipeline["pipeline_emission"])
+                self.assertEqual(recorded, [task[0] for task in tasks])
+            expected_byte = b"" if rejected else b"1"
+            self.assertEqual(permitted, {bootstrap.PIPELINE_ROOT: expected_byte, bootstrap.ABI_ROOT: expected_byte})
+
+        for jobs, rejected in itertools.product((2, 3), (False, True)):
+            with self.subTest(jobs=jobs, rejected=rejected):
+                check(jobs, rejected)
 
     def test_checked_c_requires_the_final_abi_task_before_scheduling(self):
         snapshot = self.fixture()
@@ -1934,6 +2001,55 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.assertEqual(abi_args[abi_args.index("--producer-sha256") + 1], p2["producer_sha256"])
         self.assertEqual([argv for argv, _root in self.events if len(argv) > 2 and argv[2] == bootstrap.ABI_ROOT],
                          [checked["argv"]])
+
+    @scheduler_host(2)
+    def test_parallel_compact_pipeline_passes_checked_c_to_frontend(self):
+        snapshot = self.fixture(compact_sources=True, pipeline=True)
+        self.expected_workers = snapshot["config"]["jobs"] = 2
+        snapshot["memory_budget_mib"] = 6144
+        write_json_atomic(self.work / "inputs.json", snapshot)
+
+        with patch.object(bootstrap, "run_limited", side_effect=self.fake_run):
+            report = bootstrap.chain(self.work, snapshot, build)
+
+        self.assertTrue(report["pass"])
+        commands = {row["label"]: row for row in report["phases"][-1]["commands"]}
+        self.assertFalse(commands["check-13"].get("pipeline_emission"))
+        row = commands["check-compact-13"]
+        self.assertTrue(row["source_accepted"] and row["checked_c"] and row["pipeline_emission"])
+        self.assertEqual((self.work / row["stdout"]).read_bytes(), self.pipeline_c.encode())
+        self.assertEqual(row["stdout_sha256"], sha256_file(self.work / row["stdout"]))
+        argv = commands["frontend"]["argv"]
+        self.assertEqual(argv[argv.index("--checked-c-sha256") + 1], row["stdout_sha256"])
+        self.assertEqual(argv[argv.index("--producer-sha256") + 1], report["phases"][-1]["producer_sha256"])
+        self.assertLessEqual(row["finished_s"], commands["abi-build"]["started_s"])
+        self.assertLessEqual(commands["abi-laws"]["finished_s"], commands["link"]["started_s"])
+        self.assertEqual(report["peak_allocated_workers"], 2)
+
+    @scheduler_host(2)
+    def test_pipeline_emission_failure_keeps_abi_precedence(self):
+        self.pipeline_code = 17
+        self.expected_workers = 2
+        for abi_passes in (False, True):
+            with self.subTest(abi_passes=abi_passes):
+                self.work = self.root / str(abi_passes)
+                self.work.mkdir()
+                self.abi_stdout = bootstrap.ABI_STDOUT if abi_passes else "invalid laws\n"
+                snapshot = self.fixture(pipeline=True)
+                snapshot["config"]["jobs"] = 2
+                snapshot["memory_budget_mib"] = 6144
+                write_json_atomic(self.work / "inputs.json", snapshot)
+                failure = r"p2/frontend:.*exit=17" if abi_passes else "ABI laws did not return the exact expected protocol"
+                with (patch.object(bootstrap, "run_limited", side_effect=self.fake_run),
+                      self.assertRaisesRegex(RuntimeError, failure)):
+                    bootstrap.chain(self.work, snapshot, build)
+                proof = json.loads((self.work / "report.json").read_text(encoding="utf-8"))
+                self.assertFalse(proof["pass"])
+                commands = {row["label"]: row for row in proof["phases"][-1]["commands"]}
+                self.assertTrue(commands["check-13"]["source_accepted"])
+                self.assertFalse(commands["check-13"]["checked_c"])
+                self.assertIn("abi-laws", commands)
+                self.assertNotIn("frontend", commands)
 
     def test_checked_c_abi_uses_the_fresh_p1_scoped_backend(self):
         from types import SimpleNamespace

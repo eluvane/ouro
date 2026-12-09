@@ -216,23 +216,45 @@ def pipeline_declared_lower_env (specials : List Nat)
         end
     end) decls;
 
-def pipeline_standard_special_ids (st : InternState) (decls : List Decl)
-    : List Nat :=
+-- A role choice depends on the match count, so these lists can be reversed.
+private def pipeline_role_declarations (decls : List Decl)
+    : Pair (List Decl) (List Decl) :=
+  foldl Decl (Pair (List Decl) (List Decl))
+    (fun (roles : Pair (List Decl) (List Decl)) (decl : Decl) =>
+      match decl with
+      | DIntrinsic _ _ _ _ => match roles with
+        | MkPair intrinsics representations =>
+            MkPair (List Decl) (List Decl) (Cons Decl decl intrinsics) representations
+        end
+      | DRepresentation _ _ => match roles with
+        | MkPair intrinsics representations =>
+            MkPair (List Decl) (List Decl) intrinsics (Cons Decl decl representations)
+        end
+      | DDef _ _ _ _ _ => roles
+      | DAxiom _ _ => roles
+      | DInductive _ _ _ _ _ => roles
+      | DEffect _ _ _ => roles
+      | DExtern _ _ _ => roles
+      | DImport _ => roles
+      end) (MkPair (List Decl) (List Decl) (Nil Decl) (Nil Decl)) decls;
+
+private def pipeline_standard_special_ids_with_roles (st : InternState)
+    (intrinsics : List Decl) (representations : List Decl) (decls : List Decl) : List Nat :=
     let string_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 115, 116, 114, 105, 110, 103] : List Nat)
-      True decls in
+      True intrinsics in
     let unit_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 117, 110, 105, 116] : List Nat)
-      False decls in
+      False representations in
     let list_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 108, 105, 115, 116] : List Nat)
-      False decls in
+      False representations in
     let runtime_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101] : List Nat)
-      True decls in
+      True intrinsics in
     let runtime_bind_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101,
-        46, 98, 105, 110, 100] : List Nat) True decls in
+        46, 98, 105, 110, 100] : List Nat) True intrinsics in
     let list_name : Nat := pipeline_role_or_name st name_List list_role in
     let list_ctors : Pair Nat Nat := match list_role with
       | PipelineNoRole => MkPair Nat Nat
@@ -249,23 +271,27 @@ def pipeline_standard_special_ids (st : InternState) (decls : List Decl)
           id_of_name st name_pure, list_name, nil_id, cons_id] : List Nat)
     end;
 
-def pipeline_nominal_special_ids (st : InternState) (decls : List Decl)
+def pipeline_standard_special_ids (st : InternState) (decls : List Decl)
     : List Nat :=
+    pipeline_standard_special_ids_with_roles st decls decls decls;
+
+private def pipeline_nominal_special_ids_with_roles (st : InternState)
+    (representations : List Decl) (decls : List Decl) : List Nat :=
     let maybe_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 109, 97, 121, 98, 101] : List Nat)
-      False decls in
+      False representations in
     let nat_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 110, 97, 116] : List Nat)
-      False decls in
+      False representations in
     let range_bound_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101, 45, 98, 111, 117, 110, 100] : List Nat)
-      False decls in
+      False representations in
     let range_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101] : List Nat)
-      False decls in
+      False representations in
     let bool_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 98, 111, 111, 108] : List Nat)
-      False decls in
+      False representations in
     let maybe_ctors : Pair Nat Nat := match maybe_role with
       | PipelineOneRole selected => pipeline_role_ctors selected decls
       | PipelineNoRole => MkPair Nat Nat Z Z
@@ -278,10 +304,15 @@ def pipeline_nominal_special_ids (st : InternState) (decls : List Decl)
           pipeline_role_id maybe_role, nothing_id, just_id] : List Nat)
     end;
 
+def pipeline_nominal_special_ids (st : InternState) (decls : List Decl)
+    : List Nat :=
+    pipeline_nominal_special_ids_with_roles st decls decls;
+
 def collect_lower_env_from (st : InternState) (decls : List Decl) : LowerEnv :=
+    let (MkPair intrinsics representations) := pipeline_role_declarations decls in
     pipeline_declared_lower_env
-      (append Nat (pipeline_standard_special_ids st decls)
-        (pipeline_nominal_special_ids st decls)) decls;
+      (append Nat (pipeline_standard_special_ids_with_roles st intrinsics representations decls)
+        (pipeline_nominal_special_ids_with_roles st representations decls)) decls;
 
 inductive LoweredDecl : Type :=
   | LoweredDeclOf : Nat -> Pair (Maybe Nat) LoweredSurface -> LoweredDecl;
