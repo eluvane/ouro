@@ -449,84 +449,87 @@ def parse_def_decl
               end)));
 
 -- @bound(cyclo <= 40)
-def parse_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
-    (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
-    match tokenIsKeyword (peek toks) with
-    | Nothing => PErr Decl pos
-    | Just kw =>
-        match eqNat kw kwDef with
-        | True => parse_def_decl parse fuel toks pos
+private def parse_decl_keyword (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (kw : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
+    match eqNat kw kwDef with
+    | True => parse_def_decl parse fuel toks pos
+    | False =>
+        match eqNat kw kwAxiom with
+        | True =>
+            bindParseResult Unit Decl (expect_keyword kwAxiom toks pos)
+              (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+                bindParseResult Nat Decl (expect_ident toks2 pos2)
+                  (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
+                    bindParseResult Unit Decl (expect_colon toks3 pos3)
+                      (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                        bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
+                          (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                            bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
+                              (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
+                                POk Decl (DAxiom n ty) toks6 pos6)))))
         | False =>
-            match eqNat kw kwAxiom with
-            | True =>
-                bindParseResult Unit Decl (expect_keyword kwAxiom toks pos)
-                  (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                    bindParseResult Nat Decl (expect_ident toks2 pos2)
-                      (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                        bindParseResult Unit Decl (expect_colon toks3 pos3)
-                          (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                            bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
-                              (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                                bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
-                                  (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
-                                    POk Decl (DAxiom n ty) toks6 pos6)))))
+            match eqNat kw kwInductive with
+            | True => parse_inductive_decl parse fuel toks pos
             | False =>
-                match eqNat kw kwInductive with
-                | True => parse_inductive_decl parse fuel toks pos
+                match eqNat kw kwEffect with
+                | True =>
+                    bindParseResult Unit Decl (expect_keyword kwEffect toks pos)
+                      (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+                        bindParseResult Nat Decl (expect_ident toks2 pos2)
+                          (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
+                            match is_colon (peek toks3) with
+                            | True =>
+                                -- Colon sugar: effect Ask : String
+                                -- ≡ effect Ask where | Ask : String
+                                bindParseResult Unit Decl (expect_colon toks3 pos3)
+                                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                                    bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
+                                      (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                                        bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
+                                          (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
+                                            POk Decl
+                                              (DEffect n (Nil (Pair Nat Expr))
+                                                (Cons (Pair Nat Expr)
+                                                  (MkPair Nat Expr n ty)
+                                                  (Nil (Pair Nat Expr))))
+                                              toks6 pos6)))
+                            | False =>
+                                bindParseResult Unit Decl (expect_keyword kwWhere toks3 pos3)
+                                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                                    bindParseResult (List (Pair Nat Expr)) Decl (parse_params parse fuel toks4 pos4)
+                                      (fun (ps : List (Pair Nat Expr)) (toks5 : List Token) (pos5 : Nat) =>
+                                        bindParseResult (List (Pair Nat Expr)) Decl (parse_ops parse fuel toks5 pos5)
+                                          (fun (ops : List (Pair Nat Expr)) (toks6 : List Token) (pos6 : Nat) =>
+                                            bindParseResult Unit Decl (skip_optional_semi toks6 pos6)
+                                              (fun (_u3 : Unit) (toks7 : List Token) (pos7 : Nat) =>
+                                                POk Decl (DEffect n ps ops) toks7 pos7))))
+                            end))
                 | False =>
-                    match eqNat kw kwEffect with
+                    match eqNat kw kwImport with
                     | True =>
-                        bindParseResult Unit Decl (expect_keyword kwEffect toks pos)
+                        bindParseResult Unit Decl (expect_keyword kwImport toks pos)
                           (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                            bindParseResult Nat Decl (expect_ident toks2 pos2)
-                              (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                                match is_colon (peek toks3) with
-                                | True =>
-                                    -- Colon sugar: effect Ask : String
-                                    -- ≡ effect Ask where | Ask : String
-                                    bindParseResult Unit Decl (expect_colon toks3 pos3)
-                                      (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                                        bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
-                                          (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                                            bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
-                                              (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
-                                                POk Decl
-                                                  (DEffect n (Nil (Pair Nat Expr))
-                                                    (Cons (Pair Nat Expr)
-                                                      (MkPair Nat Expr n ty)
-                                                      (Nil (Pair Nat Expr))))
-                                                  toks6 pos6)))
-                                | False =>
-                                    bindParseResult Unit Decl (expect_keyword kwWhere toks3 pos3)
-                                      (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                                        bindParseResult (List (Pair Nat Expr)) Decl (parse_params parse fuel toks4 pos4)
-                                          (fun (ps : List (Pair Nat Expr)) (toks5 : List Token) (pos5 : Nat) =>
-                                            bindParseResult (List (Pair Nat Expr)) Decl (parse_ops parse fuel toks5 pos5)
-                                              (fun (ops : List (Pair Nat Expr)) (toks6 : List Token) (pos6 : Nat) =>
-                                                bindParseResult Unit Decl (skip_optional_semi toks6 pos6)
-                                                  (fun (_u3 : Unit) (toks7 : List Token) (pos7 : Nat) =>
-                                                    POk Decl (DEffect n ps ops) toks7 pos7))))
-                                end))
+                            bindParseResult Nat Decl (expect_string toks2 pos2)
+                              (fun (s : Nat) (toks3 : List Token) (pos3 : Nat) =>
+                                bindParseResult Unit Decl (skip_optional_semi toks3 pos3)
+                                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                                    POk Decl (DImport s) toks4 pos4)))
                     | False =>
-                        match eqNat kw kwImport with
-                        | True =>
-                            bindParseResult Unit Decl (expect_keyword kwImport toks pos)
-                              (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                                bindParseResult Nat Decl (expect_string toks2 pos2)
-                                  (fun (s : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                                    bindParseResult Unit Decl (skip_optional_semi toks3 pos3)
-                                      (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                                        POk Decl (DImport s) toks4 pos4)))
-                        | False =>
-                            match eqNat kw kwRepresentation with
-                            | True => parse_representation_decl toks pos
-                            | False => parse_native_decl parse fuel kw toks pos
-                            end
+                        match eqNat kw kwRepresentation with
+                        | True => parse_representation_decl toks pos
+                        | False => parse_native_decl parse fuel kw toks pos
                         end
                     end
                 end
             end
         end
+    end;
+
+def parse_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
+    match tokenIsKeyword (peek toks) with
+    | Nothing => PErr Decl pos
+    | Just kw => parse_decl_keyword parse fuel kw toks pos
     end;
 
 -- One source declaration may yield several ordinary imports. Path IDs, order,
@@ -567,20 +570,18 @@ def parse_import_paths : Nat -> List Token -> Nat -> ParseResult (List Decl) :=
 def parse_declaration_group
     (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (List Decl) :=
-    let importing : Bool :=
-      match tokenIsKeyword (peek toks) with
-      | Nothing => False
-      | Just keyword => eqNat keyword kwImport
-      end in
-    match importing with
-    | True =>
-        bindParseResult Unit (List Decl) (expect_keyword kwImport toks pos)
-          (fun (_u : Unit) (tail : List Token) (position : Nat) =>
-            parse_import_paths fuel tail position)
-    | False =>
-        bindParseResult Decl (List Decl) (parse_decl parse fuel toks pos)
-          (fun (decl : Decl) (tail : List Token) (position : Nat) =>
-            POk (List Decl) [decl] tail position)
+    match tokenIsKeyword (peek toks) with
+    | Nothing => PErr (List Decl) pos
+    | Just keyword => match eqNat keyword kwImport with
+      | True =>
+          bindParseResult Unit (List Decl) (expect_keyword kwImport toks pos)
+            (fun (_u : Unit) (tail : List Token) (position : Nat) =>
+              parse_import_paths fuel tail position)
+      | False =>
+          bindParseResult Decl (List Decl) (parse_decl_keyword parse fuel keyword toks pos)
+            (fun (decl : Decl) (tail : List Token) (position : Nat) =>
+              POk (List Decl) [decl] tail position)
+      end
     end;
 
 def private_decl_names (decl : Decl) : Maybe (List Nat) :=
@@ -600,8 +601,8 @@ def private_decl_names (decl : Decl) : Maybe (List Nat) :=
 def parse_visibility_group
     (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult ParsedFile :=
-  match tokenIsKeyword (peek toks) with
-  | Just keyword => match eqNat keyword kwPrivate with
+  if let TKeyword keyword := (peek toks : Token) then
+    match eqNat keyword kwPrivate with
     | True =>
         bindParseResult Unit ParsedFile (expect_keyword kwPrivate toks pos)
           (fun (_ : Unit) (after : List Token) (next : Nat) =>
@@ -618,12 +619,7 @@ def parse_visibility_group
           (fun (decls : List Decl) (tail : List Token) (end_pos : Nat) =>
             POk ParsedFile (MkParsedFile decls (Nil Nat)) tail end_pos)
     end
-  | Nothing =>
-      bindParseResult (List Decl) ParsedFile
-        (parse_declaration_group parse fuel toks pos)
-        (fun (decls : List Decl) (tail : List Token) (end_pos : Nat) =>
-          POk ParsedFile (MkParsedFile decls (Nil Nat)) tail end_pos)
-  end;
+  else PErr ParsedFile pos;
 
 def parse_file_visibility_with_occurrences (retain : Bool)
     (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)

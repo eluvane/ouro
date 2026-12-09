@@ -333,6 +333,8 @@ def drop (A : Type) : Nat -> List A -> List A :=
 
 
 SOURCE_NAME_COMPARE_OWNER = "compiler/source_name_index.ouro"
+SOURCE_NAME_COMPARE_SCOPE_WRAPPER = "ouro_wrap_source_name_compare_scope"
+SOURCE_NAME_COMPARE_WRAPPER = "ouro_wrap_compact_source_name_compare"
 SOURCE_NAME_COMPARE_SOURCE_SHAPES = (
     *PRELUDE_LIST_LENGTH_SOURCE_SHAPES[:4],
     *NAT_COMPARE_SOURCE_SHAPES[2:],
@@ -681,8 +683,12 @@ def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, 
 
 
 def hook_source_name_compare_scope(text, units, canonical_units, entry, sources, module="", *, installed=False,
-                                   static_index: StaticSymbolIndex | None = None):
-    name, wrapper = "source_name_compare_scope", "ouro_wrap_source_name_compare_scope"
+                                   static_index: StaticSymbolIndex | None = None,
+                                   wrapper=SOURCE_NAME_COMPARE_WRAPPER):
+    name = "source_name_compare_scope"
+    wrappers = (SOURCE_NAME_COMPARE_SCOPE_WRAPPER, SOURCE_NAME_COMPARE_WRAPPER)
+    if wrapper not in wrappers or any(other != wrapper and other in text for other in wrappers):
+        raise RuntimeError("unexpected source name compare scope getter wrapper")
     if SOURCE_NAME_COMPARE_OWNER not in units:
         if wrapper in text:
             raise RuntimeError("source name compare scope source owner is absent")

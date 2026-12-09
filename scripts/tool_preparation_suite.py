@@ -608,15 +608,21 @@ class RepositorySourceContracts(unittest.TestCase):
         self.assertIn("std/json.ouro", units)
         self.assertNotIn("compiler/base.ouro", units)
 
-    def test_native_cli_check_closure_excludes_managed_backend(self):
+    def test_native_cli_check_closure_excludes_native_backends(self):
         check_fixture = "tests/native_cli_check_tests.ouro"
         build_driver = "tools/native_build.ouro"
         host_probe = "tests/frontend_host_codegen.ouro"
-        managed_backend = "compiler/native/managed_stdio_compile.ouro"
+        native_backends = (
+            "compiler/native/lower_source.ouro",
+            "compiler/native/codegen.ouro",
+            "compiler/native/managed_stdio_compile.ouro",
+        )
         closures = frontend.collect_units_many([check_fixture, build_driver, host_probe])
-        self.assertNotIn(managed_backend, closures[check_fixture])
-        self.assertIn(managed_backend, closures[build_driver])
-        self.assertIn(managed_backend, closures[host_probe])
+        for backend in native_backends:
+            with self.subTest(backend=backend):
+                self.assertNotIn(backend, closures[check_fixture])
+                self.assertIn(backend, closures[build_driver])
+                self.assertIn(backend, closures[host_probe])
 
     def test_analyzer_closures_have_unique_declaration_names(self):
         from selfhost_module_cache import declaration_names

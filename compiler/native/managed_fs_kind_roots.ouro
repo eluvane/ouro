@@ -1,0 +1,38 @@
+import "managed_startup_contracts.ouro",
+  "managed_stdio_contracts.ouro",
+  "managed_model.ouro",
+  "lower_model.ouro",
+  "lower_types.ouro",
+  "../primitive_model.ouro",
+  "../primitive_check.ouro",
+  "../primitive_contracts.ouro",
+  "../primitive_registry_base.ouro";
+
+def managed_fs_kind_query_name : List Nat :=
+    ([114,97,119,95,119,105,110,100,111,119,115,95,102,105,108,101,95,109,101,116,97,100,97,116,97] : List Nat);
+
+def managed_fs_kind_query_expected (compiler : ManagedCompiler) : Either NativeLowerError CoreTerm :=
+    let bindings : List PrimitiveResolved := primitive_environment (managed_compiler_entries compiler) in
+    lower_from_primitive CoreTerm (CSort 0)
+      (primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings) (fun (runtime : CoreTerm) =>
+        primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRawPtrType bindings) (fun (pointer : CoreTerm) =>
+          primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveU8Type bindings) (fun (byte : CoreTerm) =>
+            primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveUSizeType bindings) (fun (size : CoreTerm) =>
+              primitive_map CoreTerm CoreTerm (fun (word : CoreTerm) =>
+                primitive_arrow([CApp pointer byte, size, CApp pointer byte] : List CoreTerm, CApp runtime word))
+                (primitive_type_ref PrimitiveU32Type bindings))))));
+
+def managed_fs_kind_roots (compiler : ManagedCompiler) (fuel : Nat) : Either NativeLowerError (List Nat) :=
+    match orb (managed_stdio_has compiler PrimitiveFileKind)
+      (orb(managed_stdio_has compiler PrimitiveFileExists, managed_stdio_has compiler PrimitiveFileIsDirectory)) with
+    | False => Right(NativeLowerError, List Nat, [] : List Nat)
+    | True => lower_bind CoreTerm (List Nat) (managed_fs_kind_query_expected compiler) (fun (expected : CoreTerm) =>
+        lower_bind Nat (List Nat) (managed_runtime_definition compiler fuel managed_fs_kind_query_name expected)
+          (fun (query : Nat) =>
+            (fix resolve (helpers : List ManagedStartupHelper) : Either NativeLowerError (List Nat) :=
+              match helpers with | Nil => Right(NativeLowerError, List Nat, [query] : List Nat)
+              | Cons helper rest => lower_bind CoreTerm (List Nat) (managed_startup_expected compiler helper)
+                  (fun (annotation : CoreTerm) => lower_bind Nat (List Nat)
+                    (managed_runtime_definition compiler fuel (managed_startup_helper_name helper) annotation)
+                    (fun (id : Nat) => lower_map(List Nat, List Nat, Cons Nat id, resolve rest))) end)
+              ([ManagedStartupAllocate, ManagedStartupRelease, ManagedStartupToWide] : List ManagedStartupHelper))) end;
