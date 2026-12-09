@@ -51,6 +51,7 @@ TIMING_REPORT_LIMIT = 8
 TIMING_REPORT_MAX_BYTES = 256 * 1024
 # Allow one coarse last-write timestamp tick outside the monotonic sample windows.
 PHASE_CLOCK_QUANTUM_NS = 20_000_000
+PHASE_CLOCK_READ_ATTEMPTS = 3
 PHASE_CLOCK_SAMPLE_INTERVAL_S = 30
 # Bound the interval in which a filesystem clock adjustment can go unobserved.
 PHASE_CLOCK_MAX_GAP_NS = 2 * PHASE_CLOCK_SAMPLE_INTERVAL_S * 1_000_000_000
@@ -926,10 +927,17 @@ def fixture_log_stamp(path: Path) -> tuple[int, int, int, int, int]:
 
 
 def read_phase_clock(marker: Path) -> PhaseClockReading:
-    before = time.perf_counter_ns()
-    marker.write_bytes(b"phase clock\n")
-    info = marker.stat()
-    return PhaseClockReading(info.st_mtime_ns, before, time.perf_counter_ns(), info.st_dev)
+    for _ in range(PHASE_CLOCK_READ_ATTEMPTS):
+        before = time.perf_counter_ns()
+        marker.write_bytes(b"phase clock\n")
+        info = marker.stat()
+        after = time.perf_counter_ns()
+        elapsed = after - before
+        if elapsed < 0:
+            break
+        if elapsed <= PHASE_CLOCK_QUANTUM_NS:
+            return PhaseClockReading(info.st_mtime_ns, before, after, info.st_dev)
+    raise ValueError("invalid or imprecise monotonic phase clock reading")
 
 
 @contextmanager

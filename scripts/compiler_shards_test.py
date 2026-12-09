@@ -499,6 +499,34 @@ class CompilerShardTests(unittest.TestCase):
             self.assertNotIn("native_fixture_costs", failed)
             self.assertIsNone(failed["fixture_costs"])
 
+    def test_fixture_clock_retries_delayed_reads(self):
+        tick = compiler_shards.PHASE_CLOCK_QUANTUM_NS
+        marker = Mock(spec=Path)
+        marker.stat.side_effect = [
+            SimpleNamespace(st_mtime_ns=10, st_dev=1),
+            SimpleNamespace(st_mtime_ns=20, st_dev=1),
+            SimpleNamespace(st_mtime_ns=30, st_dev=1),
+        ]
+        readings = [0, tick + 1, 2 * tick, 3 * tick + 1, 4 * tick, 5 * tick]
+        with patch.object(compiler_shards.time, "perf_counter_ns", side_effect=readings):
+            reading = compiler_shards.read_phase_clock(marker)
+        self.assertEqual(reading, compiler_shards.PhaseClockReading(30, 4 * tick, 5 * tick, 1))
+        self.assertEqual(marker.write_bytes.call_count, 3)
+
+    def test_fixture_clock_rejects_persistent_delay_and_clock_regression(self):
+        tick = compiler_shards.PHASE_CLOCK_QUANTUM_NS
+        for readings, attempts in (
+            ([0, tick + 1, 2 * tick, 3 * tick + 1, 4 * tick, 5 * tick + 1], 3),
+            ([1, 0], 1),
+        ):
+            with self.subTest(readings=readings):
+                marker = Mock(spec=Path)
+                marker.stat.return_value = SimpleNamespace(st_mtime_ns=10, st_dev=1)
+                with (patch.object(compiler_shards.time, "perf_counter_ns", side_effect=readings),
+                      self.assertRaisesRegex(ValueError, "imprecise monotonic phase clock reading")):
+                    compiler_shards.read_phase_clock(marker)
+                self.assertEqual(marker.write_bytes.call_count, attempts)
+
     def test_fixture_clock_stops_a_sampler_interrupted_during_start(self):
         stopped = Event()
         sampler = Mock(ident=1)
