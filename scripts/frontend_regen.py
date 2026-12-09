@@ -993,6 +993,7 @@ def regenerate(
     jobs: int,
     historical_bridge: bool = False,
     wait_for_abi_slot: Callable[[], bytes] | None = None,
+    parse_bytes: ImportBytesParser | None = None,
 ) -> dict:
     total = Timer()
     work.mkdir(parents=True, exist_ok=True)
@@ -1015,7 +1016,8 @@ def regenerate(
         (cache_root / "gen/frontend-tu").mkdir(parents=True, exist_ok=True)
         (cache_root / "gen/frontend-pack").mkdir(parents=True, exist_ok=True)
         (cache_root / "gen/frontend-final").mkdir(parents=True, exist_ok=True)
-    parse_bytes = SMC.cached_import_parser()
+    if parse_bytes is None:
+        parse_bytes = SMC.cached_import_parser()
     unit_graph, digests, signature = all_frontend_inputs(ouro1, fuel, historical_bridge=historical_bridge,
                                                          parse_bytes=parse_bytes)
     phases: List[dict] = [

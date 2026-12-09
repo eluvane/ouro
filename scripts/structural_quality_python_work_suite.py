@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -72,7 +73,9 @@ class PythonWorkPrecision(unittest.TestCase):
 
     def test_structural_owner_exposes_advisory_evidence(self):
         source = "values = [1] + [2]\n"
-        report = structural.analyze(ROOT, supplied={"fixture.py": source})
+        with patch.object(tokenize, "generate_tokens", wraps=tokenize.generate_tokens) as tokenize_source:
+            report = structural.analyze(ROOT, supplied={"fixture.py": source})
+        tokenize_source.assert_called_once()
         structural.validate_report(report)
         found = [finding for finding in report["findings"] if finding["rule_id"] in PYTHON_WORK_RULES]
         self.assertEqual(len(found), 1)

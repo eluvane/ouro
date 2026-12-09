@@ -126,13 +126,17 @@ def receipt_valid(receipt: dict, executable: Path, expected_sources: dict, produ
         return False
 
 
-def expected_sources(entry: str) -> dict:
+def _expected_source_names(entry: str) -> dict[str, None]:
     names = dict.fromkeys([*frontend_regen.collect_units(entry), *native_tool_build.BUILD_INPUTS,
                           *native_tool_build.RUNTIME,
                           *(path.relative_to(ROOT).as_posix() for path in sorted((ROOT / 'runtime').glob('*.h')))])
     if entry not in names:
         raise ValueError('missing law or boundary source entry')
-    return {name: sha256_path(ROOT / name) for name in names}
+    return names
+
+
+def expected_sources(entry: str) -> dict:
+    return {name: sha256_path(ROOT / name) for name in _expected_source_names(entry)}
 
 
 def boundary_receipt_path(executable: Path) -> Path:
@@ -147,7 +151,7 @@ def boundary_receipt_path(executable: Path) -> Path:
 def input_state(compiler: Path, boundary: Path, budget_path: Path) -> dict:
     paths = {compiler, boundary, boundary_receipt_path(boundary), budget_path,
              ROOT / 'docs/tcb.md', ROOT / 'Ouro.seal', Path(__file__),
-             *(ROOT / name for entry in (LAW_ENTRY, BOUNDARY_ENTRY) for name in expected_sources(entry)),
+             *(ROOT / name for entry in (LAW_ENTRY, BOUNDARY_ENTRY) for name in _expected_source_names(entry)),
              *(ROOT / 'scripts/ourosmith' / name for name in ('host.py', 'limits.py', 'windows_job.py', 'exec_child.py', '__init__.py'))}
     # Match the boundary's full source inventory, so additions cannot escape the hash guard.
     for directory in ('compiler', 'std'):

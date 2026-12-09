@@ -1357,7 +1357,7 @@ def _top_level_symbol_references(symbols, tokens):
 
 def analyze(root, *, supplied=None):
     # Bootstrap imports the lexer from a smaller frozen helper set.
-    from structural_quality_python_work import structural_python_work_findings
+    from structural_quality_python_work import structural_python_work_analysis
 
     paths = sorted(supplied) if supplied is not None else inventory(root)
     bounds = {} if supplied is not None else boundaries(root, paths)
@@ -1384,10 +1384,12 @@ def analyze(root, *, supplied=None):
             sources[path] = source
             if suffix == ".py":
                 found, tree = python_symbols(path, source)
-                if not boundary:
-                    work_findings.extend(structural_python_work_findings(path, source, tree=tree))
-                comments = [(t.start[0], t.string) for t in tokenize.generate_tokens(io.StringIO(source).readline)
-                            if t.type == tokenize.COMMENT]
+                if boundary:
+                    comment_tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+                else:
+                    findings, comment_tokens = structural_python_work_analysis(path, source, tree=tree)
+                    work_findings.extend(findings)
+                comments = [(t.start[0], t.string) for t in comment_tokens if t.type == tokenize.COMMENT]
                 strings, refs = [], set()
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Constant) and isinstance(node.value, str):

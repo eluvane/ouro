@@ -32,7 +32,7 @@ from ourosmith.limits import RunBytesResult, RunResult, clean_env, run_limited, 
 from pack_frontend import hook_prelude_arithmetic
 from repo_support import configure_native_stack, hash_json, memory_aware_jobs, read_json_object_or_none, sha256_file, write_json_atomic
 from scoped_host_export_consumers import BACKEND_ROOT, current_backend_scoped_aliases
-from selfhost_module_cache import quoted_import_targets
+from selfhost_module_cache import cached_import_parser, quoted_import_targets
 
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.current-c-bootstrap.v1"
@@ -1211,7 +1211,8 @@ def worker(args) -> None:
             fail("historical C build requested for a current stage")
         build.build_c(cfg)
     elif args.action == "frontend":
-        for source, units in frontend.iter_unit_closures(snapshot["selected"]["roots"]):
+        parse_bytes = cached_import_parser()
+        for source, units in frontend.iter_unit_closures(snapshot["selected"]["roots"], parse_bytes=parse_bytes):
             if units != graph[source]:
                 fail("worker ordered source closure changed")
         def read_abi_slot():
@@ -1223,7 +1224,8 @@ def worker(args) -> None:
         # Only the pinned historical bridge uses its archived arithmetic bindings.
         frontend.regenerate(ouro1=args.producer, fuel=FUEL, out_c=out / "driver_u.c", work=out / "fe",
             cache_root=out / "k", cache_enabled=False, report_path=out / "frontend.json", jobs=workers,
-            historical_bridge=args.phase == "bridge", wait_for_abi_slot=read_abi_slot if deferred else None)
+            historical_bridge=args.phase == "bridge", wait_for_abi_slot=read_abi_slot if deferred else None,
+            parse_bytes=parse_bytes)
     elif args.action == "link":
         if args.phase in {"p1", "p2"}:
             text = (out / "backend_u.c").read_text(encoding="utf-8")

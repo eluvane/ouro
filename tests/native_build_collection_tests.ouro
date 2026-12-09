@@ -316,6 +316,23 @@ private def native_collect_workspace_laws : IO (List (Pair String Bool)) :=
                end)
          ];
 
+private def native_collect_read_kinds : IO Bool :=
+    let directory : String := "tests/native_build_collection" in
+    do let! empty := collect_read_checked "";
+       let! wrong_kind := collect_read_checked directory;
+       io_pure Bool
+         (match empty with
+          | Right _ => False
+          | Left missing => if let CollectMissing := (missing : CollectReadError) then
+              match wrong_kind with
+              | Right _ => False
+              | Left failure => if let CollectReadFailure cause := (failure : CollectReadError) then
+                  if let FsExpectedFile path := (cause : FsError) then str_eq path directory else False
+                else False
+              end
+            else False
+          end)
+
 def native_collect_laws : IO (List (Pair String Bool)) :=
     let library : String := "tests/native_build_import_lib.ouro" in
     let seed : List String := [library, "seen.ouro", library] in
@@ -326,6 +343,7 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
        let! backslashes := collect_walk collect_fuel [] []
          (str_replace native_collect_root "/" "\\");
        let! missing := collect_walk collect_fuel [] [] native_collect_missing;
+       let! read_kinds := native_collect_read_kinds;
        let! cycle := collect_walk collect_fuel [] [] native_collect_cycle;
        let! exhausted := collect_walk Z [] [] native_collect_root;
        let! captured := native_collect_capture_once;
@@ -340,7 +358,8 @@ def native_collect_laws : IO (List (Pair String Bool)) :=
                 end))
          , MkPair String Bool "collector-normalized-root" (native_collect_units_match normalized)
          , MkPair String Bool "collector-backslash-root" (native_collect_units_match backslashes)
-         , MkPair String Bool "missing-import-ColErr" (native_collect_error_match missing native_collect_missing_error)
+         , MkPair String Bool "missing-import-ColErr"
+             (andb (native_collect_error_match missing native_collect_missing_error) read_kinds)
          , MkPair String Bool "cycle-ColErr" (native_collect_error_match cycle native_collect_cycle_error)
          , MkPair String Bool "fuel-ColErr" (native_collect_error_match exhausted "collect_units: too many units")
          , MkPair String Bool "snapshot-reads-each-unit-once" captured

@@ -423,18 +423,24 @@ class _WorkAnalyzer(ast.NodeVisitor):
                                    "proof": "Closed exact list displays of immutable literal constants; one fresh result, same element identities and order, no observable intermediate references."}
 
 
-def python_redundant_work(path, source, *, tree=None):
-    """Return precise work evidence; malformed Python propagates to the owner."""
+def _python_work_and_comments(path, source, tree):
     parsed = ast.parse(source, filename=path) if tree is None else tree
     analyzer = _WorkAnalyzer(path, source, parsed)
     analyzer.visit(parsed)
-    return sorted(analyzer.findings, key=lambda row: (row["line"], row["column"], row["rule_id"]))
+    findings = sorted(analyzer.findings, key=lambda row: (row["line"], row["column"], row["rule_id"]))
+    return findings, analyzer.comments
 
 
-def structural_python_work_findings(path, source, *, tree=None):
-    """Adapt evidence to the unchanged structural report schema as candidates."""
+def python_redundant_work(path, source, *, tree=None):
+    """Return precise work evidence; malformed Python propagates to the owner."""
+    findings, _comments = _python_work_and_comments(path, source, tree)
+    return findings
+
+
+def structural_python_work_analysis(path, source, *, tree=None):
+    findings, comments = _python_work_and_comments(path, source, tree)
     result = []
-    for finding in python_redundant_work(path, source, tree=tree):
+    for finding in findings:
         identity = f"{path}:{finding['line']}:{finding['column']}:{finding['rule_id']}"
         result.append({
             "id": hashlib.sha256(identity.encode()).hexdigest()[:20],
@@ -446,4 +452,4 @@ def structural_python_work_findings(path, source, *, tree=None):
             "evidence": {"redundant_work": finding},
             "reason": finding["description"], "suggestion": finding["suggestion"], "classification": None,
         })
-    return result
+    return result, comments

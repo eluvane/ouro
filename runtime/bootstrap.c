@@ -482,16 +482,6 @@ static void type_id_push(unsigned long id)
 	g_type_ids[g_ntype++] = id;
 }
 
-static int is_type_id(unsigned long id)
-{
-	int i;
-	for (i = 0; i < g_ntype; i++) {
-		if (g_type_ids[i] == id)
-			return 1;
-	}
-	return 0;
-}
-
 static char *checked_shim_key(ouro_v *bindings, unsigned long id,
 			     unsigned long *length)
 {
@@ -514,6 +504,12 @@ static int shim_id_order(const void *left, const void *right)
 	unsigned long left_id = *(const unsigned long *)left;
 	unsigned long right_id = *(const unsigned long *)right;
 	return (left_id > right_id) - (left_id < right_id);
+}
+
+static int is_type_id(unsigned long id)
+{
+	return g_ntype > 0 && bsearch(&id, g_type_ids, (size_t)g_ntype,
+				     sizeof *g_type_ids, shim_id_order) != 0;
 }
 
 static int is_supported_browser_u64_key(const char *key, unsigned long length)
@@ -602,6 +598,8 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 		type_id_push(as_nat(OURO_F(type_ids, 0)));
 		type_ids = OURO_F(type_ids, 1);
 	}
+	if (g_ntype > 1)
+		qsort(g_type_ids, (size_t)g_ntype, sizeof *g_type_ids, shim_id_order);
 	names = collect_alist(OURO_F(st, 0), &nnames);
 	if (st->n >= 3)
 		strs = collect_alist(OURO_F(st, 2), &nstrs);

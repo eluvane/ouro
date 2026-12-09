@@ -377,15 +377,18 @@ inductive CollectReadError : Type :=
   | CollectReadFailure : FsError -> CollectReadError;
 
 def collect_read_checked (path : String) : IO (Either CollectReadError String) :=
-  do let! exists := fs_exists path;
-     match exists with
-     | False => io_pure(Either CollectReadError String, Left CollectReadError String CollectMissing)
-     | True => do let! loaded := fs_read_checked path;
-                  io_pure (Either CollectReadError String)
-                    (match loaded with
-                     | Left error => Left CollectReadError String (CollectReadFailure error)
-                     | Right source => Right CollectReadError String source end)
-     end;
+  match! fs_read_checked path with
+  | Left error =>
+      let reason : CollectReadError := match error with
+        | FsEmptyPath => CollectMissing
+        | FsMissing _ => CollectMissing
+        | FsExpectedFile _ => CollectReadFailure error
+        | FsExpectedDirectory _ => CollectReadFailure error
+        | FsOperationFailed _ _ => CollectReadFailure error
+        end in
+      io_pure (Either CollectReadError String) (Left CollectReadError String reason)
+  | Right source => io_pure (Either CollectReadError String) (Right CollectReadError String source)
+  end;
 
 private def collect_read_source
   (reader : String -> IO (Either CollectReadError String))

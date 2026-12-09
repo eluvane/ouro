@@ -1567,7 +1567,7 @@ class BootstrapCompilerTests(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, "ABI build requires current P2")):
             bootstrap.worker(args)
 
-    def test_frontend_worker_reads_shared_imports_once(self):
+    def test_frontend_worker_reuses_import_parsing_across_reads(self):
         from types import SimpleNamespace
 
         snapshot = self.fixture()
@@ -1581,13 +1581,25 @@ class BootstrapCompilerTests(unittest.TestCase):
         args = SimpleNamespace(snapshot=self.work / "inputs.json", phase="p1",
                                action="frontend", producer=self.root / "producer")
         write_json_atomic(args.snapshot, snapshot)
+
+        def capture_inputs(**options):
+            graph, digests = bootstrap.frontend.capture_unit_inputs(
+                [first, second], parse_bytes=options["parse_bytes"], source_root=root)
+            self.assertEqual(graph, {first: [first], second: [first, second]})
+            for name in (first, second):
+                path = (root / name).relative_to(self.work).as_posix()
+                self.assertEqual(digests[name].sha256, snapshot["inputs"][path])
+
         with patch.object(bootstrap, "ROOT", root.resolve()), \
              patch.object(bootstrap.frontend, "ROOT", root), \
              patch.object(bootstrap.frontend, "import_targets", wraps=bootstrap.frontend.import_targets) as imports, \
-             patch.object(bootstrap.frontend, "regenerate") as emit:
+             patch.object(bootstrap.frontend.SMC, "quoted_import_targets",
+                          wraps=bootstrap.frontend.SMC.quoted_import_targets) as scan, \
+             patch.object(bootstrap.frontend, "regenerate", side_effect=capture_inputs) as emit:
             bootstrap.worker(args)
 
-        self.assertEqual([call.args[0] for call in imports.call_args_list], [first, second])
+        self.assertEqual([call.args[0] for call in imports.call_args_list], [first, second, first, second])
+        self.assertEqual([call.args[1] for call in scan.call_args_list], [first, second])
         emit.assert_called_once()
 
     def test_frontend_worker_checks_closure_order_before_later_import_errors(self):
