@@ -11,7 +11,7 @@ inductive ImplicitCtorResult : Type :=
 
 -- Collect the whole left-associated application before deciding whether an
 -- argument is explicit or an omitted parameter's value.
-def implicit_app_head (fuel : Nat) (term : Expr)
+private def implicit_app_spine (fuel : Nat) (term : Expr) (arguments : List Expr)
     : Maybe (Pair Nat (List Expr)) :=
   (fix go (remaining : Nat) (part : Expr) (args : List Expr)
       : Maybe (Pair Nat (List Expr)) :=
@@ -52,7 +52,18 @@ def implicit_app_head (fuel : Nat) (term : Expr)
         | EOpen _ _ => Nothing (Pair Nat (List Expr))
         | ENamedCall _ _ => Nothing (Pair Nat (List Expr))
         end
-    end) fuel term (Nil Expr);
+    end) fuel term arguments;
+
+def implicit_app_head (fuel : Nat) (term : Expr)
+    : Maybe (Pair Nat (List Expr)) :=
+  implicit_app_spine fuel term (Nil Expr);
+
+def implicit_app_head_with_arg (fuel : Nat) (function : Expr)
+    (argument : Expr) : Maybe (Pair Nat (List Expr)) :=
+  match fuel with
+  | Z => Nothing (Pair Nat (List Expr))
+  | S next => implicit_app_spine next function (Cons Expr argument (Nil Expr))
+  end;
 
 def implicit_ctor_head_resolved (env : LowerEnv) (name : Nat)
     (args : List Expr) (resolved : Surface)
@@ -481,24 +492,28 @@ def implicit_value_prefix
     (fuel : Nat) (env : LowerEnv) (fixSelf : Maybe Nat)
     (locals : List (Pair Nat Surface)) (ctor : CtorInfo)
     (args : List Expr) : Maybe (List Surface) :=
-  match andb(ltb_nat Z (ctor_implicit_prefix ctor),
-      andb(eqNat(ctor_implicit_prefix ctor, ctor_nparams ctor),
-        andb(ltb_nat Z (ctor_arity ctor),
-          eqNat(length Expr args, ctor_arity ctor)))) with
-  | False => Nothing (List Surface)
-  | True =>
-      match lookup_ctor_type env (ctor_indId ctor) (ctor_idx ctor) with
-      | Nothing => Nothing (List Surface)
-      | Just signature =>
-          match implicit_marked_binders (ctor_nparams ctor) signature with
+  let marked : Nat := ctor_implicit_prefix ctor in
+  match marked with
+  | Z => Nothing (List Surface)
+  | S _ =>
+      let arity : Nat := ctor_arity ctor in
+      match andb(eqNat(marked, ctor_nparams ctor),
+          andb(ltb_nat Z arity, eqNat(length Expr args, arity))) with
+      | False => Nothing (List Surface)
+      | True =>
+          match lookup_ctor_type env (ctor_indId ctor) (ctor_idx ctor) with
           | Nothing => Nothing (List Surface)
-          | Just split =>
-              match split with
-              | MkPair names fields =>
-                  match implicit_collect_field_hints env locals ctor names fields
-                      (implicit_arg_hints lower_run fuel env fixSelf locals args) with
-                  | Nothing => Nothing (List Surface)
-                  | Just known => implicit_prefix_from_known names known
+          | Just signature =>
+              match implicit_marked_binders (ctor_nparams ctor) signature with
+              | Nothing => Nothing (List Surface)
+              | Just split =>
+                  match split with
+                  | MkPair names fields =>
+                      match implicit_collect_field_hints env locals ctor names fields
+                          (implicit_arg_hints lower_run fuel env fixSelf locals args) with
+                      | Nothing => Nothing (List Surface)
+                      | Just known => implicit_prefix_from_known names known
+                      end
                   end
               end
           end

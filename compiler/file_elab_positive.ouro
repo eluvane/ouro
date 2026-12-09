@@ -398,6 +398,42 @@ private def positive_replay_add_global (entry : Entry) (tree : EntryIndex) : Ent
     | MkRoleEntry _ => tree
     end;
 
+-- A fresh insertion always yields a node. Empty signals a duplicate without
+-- allocating a replacement path or a result wrapper at each level.
+private def positive_replay_insert_fresh (key : Nat) (value : EntryIndexValue)
+    : EntryIndex -> EntryIndex :=
+    let canonical_key : Nat := add key Z in
+    fix insert (tree : EntryIndex) : EntryIndex :=
+      match tree with
+      | EntryIndexEmpty => entry_index_node canonical_key value EntryIndexEmpty EntryIndexEmpty
+      | EntryIndexNode _ current stored left right =>
+          match compareNat canonical_key current with
+          | EQ => EntryIndexEmpty
+          | LT =>
+              let updated : EntryIndex := insert left in
+              match updated with
+              | EntryIndexEmpty => EntryIndexEmpty
+              | EntryIndexNode _ _ _ _ _ => entry_index_balance current stored updated right
+              end
+          | GT =>
+              let updated : EntryIndex := insert right in
+              match updated with
+              | EntryIndexEmpty => EntryIndexEmpty
+              | EntryIndexNode _ _ _ _ _ => entry_index_balance current stored left updated
+              end
+          end
+      end;
+
+private def positive_replay_global (name : Nat) (entry : Entry) (entries : List Entry)
+    (tree : EntryIndex) (previous : List PositiveFunctor) : CheckResult PositiveReplay :=
+    let value : EntryIndexValue := EntryIndexActual entry in
+    let fresh : EntryIndex := positive_replay_insert_fresh name value tree in
+    CheckOk PositiveReplay (match fresh with
+      | EntryIndexEmpty => PositiveReplayIndexed
+          (MkCheckEnvironment entries (entry_index_insert name value tree)) (Nil PositiveFunctor)
+      | EntryIndexNode _ _ _ _ _ => PositiveReplayIndexed (MkCheckEnvironment entries fresh) previous
+      end);
+
 private def positive_replay_entry (add_entry : Entry -> EntryIndex -> EntryIndex)
     (fuel : Nat) (entry : Entry) (entries : List Entry)
     (earlier : CheckEnvironment) (previous : List PositiveFunctor) : CheckResult PositiveReplay :=
@@ -429,9 +465,30 @@ private def positive_replay_entry (add_entry : Entry -> EntryIndex -> EntryIndex
            end
        end);
 
+private def positive_replay_certificate_entry (fuel : Nat) (entry : Entry) (entries : List Entry)
+    (earlier : CheckEnvironment) (previous : List PositiveFunctor) : CheckResult PositiveReplay :=
+    match earlier with
+    | MkCheckEnvironment _ tree =>
+        match entry with
+        | MkEntry name _ _ => positive_replay_global name entry entries tree previous
+        | MkBoundEntry name _ _ => positive_replay_global name entry entries tree previous
+        | MkRoleEntry _ => CheckOk PositiveReplay
+            (PositiveReplayIndexed (MkCheckEnvironment entries tree) previous)
+        | MkIndEntry name declaration =>
+            match declaration with
+            | MkIndDecl _ parameters _ _ _ => match parameters with
+                | Nil => positive_replay_global name entry entries tree previous
+                | Cons _ _ => positive_replay_entry positive_replay_add_global fuel entry entries earlier previous
+                end
+            end
+        end
+    end;
+
 -- A variance proof needs the index of its earlier tail. Carry that need down
 -- so the unwind can build the index and certificates together.
-private def positive_replay_checked (add_entry : Entry -> EntryIndex -> EntryIndex)
+private def positive_replay_checked
+    (replay_entry : Nat -> Entry -> List Entry -> CheckEnvironment
+      -> List PositiveFunctor -> CheckResult PositiveReplay)
     : Nat -> Bool -> List Entry -> CheckResult PositiveReplay :=
     fix replay (fuel : Nat) (need_index : Bool) (sig : List Entry) : CheckResult PositiveReplay :=
       match sig with
@@ -452,7 +509,7 @@ private def positive_replay_checked (add_entry : Entry -> EntryIndex -> EntryInd
                   match state with
                   | PositiveReplayUnindexed => CheckOk PositiveReplay state
                   | PositiveReplayIndexed earlier_environment previous =>
-                      positive_replay_entry add_entry fuel' entry sig earlier_environment previous
+                      replay_entry fuel' entry sig earlier_environment previous
                   end)
           end
       end;
@@ -466,7 +523,7 @@ def positive_environment_state_checked
               (check_environment_from_entries sig) (Nil PositiveFunctor)
           | PositiveReplayIndexed environment known => MkPair CheckEnvironment (List PositiveFunctor) environment known
           end)
-        (positive_replay_checked entry_index_add fuel True sig);
+        (positive_replay_checked (positive_replay_entry entry_index_add) fuel True sig);
 
 def positive_environment_checked
     : Nat -> List Entry -> CheckResult (List PositiveFunctor) :=
@@ -476,7 +533,7 @@ def positive_environment_checked
           | PositiveReplayUnindexed => Nil PositiveFunctor
           | PositiveReplayIndexed _ known => known
           end)
-        (positive_replay_checked positive_replay_add_global fuel False sig);
+        (positive_replay_checked positive_replay_certificate_entry fuel False sig);
 
 
 def positive_absent_checked (fuel : Nat) (sig : List Entry) (focus : PositiveFocus) (term : CoreTerm) : CheckResult Bool :=

@@ -209,9 +209,6 @@ private def collect_candidate_offset (src : String) (candidates : CollectCandida
       else quotes in
     minNat imports (minNat opens (minNat aliases (minNat comments (minNat apostrophes quote_start))));
 
-def collect_next_candidate (src : String) : Nat :=
-    collect_candidate_offset src (collect_find_candidates src);
-
 def collect_before (stop : Nat -> Bool) (src : String) : Nat -> Bool :=
     fix before (position : Nat) : Bool :=
       match position with
@@ -244,13 +241,21 @@ def collect_projection_before (src : String) : Nat -> Bool :=
 
 def import_paths (original : String) : Col :=
     let original_size : Nat := str_len original in
+    -- Literal decoding can pass the NUL that stops a host index search.
+    let reuse_positions : Bool := notb (str_contains original (str_of_codes [0])) in
     (fix scan (fuel : Nat) (src : String) (previous_size : Nat) (previous : CollectCandidates)
         (paths : List String) : Col :=
       match fuel with
       | Z => ColErr "collect_units: import scan exhausted"
       | S remaining =>
           let size : Nat := str_len src in
-          let candidates : CollectCandidates := collect_shift_candidates src (sub previous_size size) previous in
+          let consumed : Nat := sub previous_size size in
+          let candidates : CollectCandidates :=
+            if reuse_positions then collect_shift_candidates src consumed previous
+            else match consumed with
+              | Z => previous
+              | S _ => collect_find_candidates src
+              end in
           let index : Nat := collect_candidate_offset src candidates in
           match eqNat(index, size) with
           | True => ColOk (reverse String paths)
@@ -350,17 +355,18 @@ def collect_path_normalize (path : String) : String :=
     | False => normalized
     end;
 
+private def collect_path_parent (base : String) : String :=
+    let directory : String := path_dirname base in
+    if andb (collect_unc_prefix base) (notb (str_starts directory "//")) then
+      str_concat "/" directory
+    else directory;
+
+private def collect_path_from_parent (parent : String) (spelling : String) : String :=
+    collect_path_normalize (str_cat3 parent "/" spelling);
+
 def collect_path_resolve (base : String) (spelling : String) : String :=
-    match path_is_abs spelling with
-    | True => collect_path_normalize spelling
-    | False =>
-        let directory : String := path_dirname base in
-        let preserved : String := match andb (collect_unc_prefix base)
-          (notb (str_starts directory "//")) with
-          | True => str_concat "/" directory
-          | False => directory end in
-        collect_path_normalize (str_cat3 preserved "/" spelling)
-    end;
+    if path_is_abs spelling then collect_path_normalize spelling
+    else collect_path_from_parent (collect_path_parent base) spelling;
 
 def add_unit (path : String) (seen : List String) : List String :=
   match elem String str_eq path seen with
@@ -374,16 +380,28 @@ private def collect_dependencies (State : Type)
   match import_paths source with
   | ColErr error => io_pure (Either String State) (Left String State (str_cat3 error " in " path))
   | ColOk imports =>
-      (fix follow (remaining : List String) (current : State) : IO (Either String State) :=
+      (fix follow (remaining : List String) (current : State) (parent : Maybe String)
+          : IO (Either String State) :=
         match remaining with
         | Nil => io_pure (Either String State) (Right String State current)
         | Cons dependency rest =>
-            do let! result := walk current (collect_path_resolve path dependency);
+            let (MkPair next_parent resolved) :=
+              if path_is_abs dependency then
+                MkPair (Maybe String) String parent (collect_path_normalize dependency)
+              else match parent with
+                | Just directory =>
+                    MkPair (Maybe String) String parent (collect_path_from_parent directory dependency)
+                | Nothing =>
+                    let directory : String := collect_path_parent path in
+                    MkPair (Maybe String) String (Just String directory)
+                      (collect_path_from_parent directory dependency)
+                end in
+            do let! result := walk current resolved;
                match result with
                | Left _ => io_pure (Either String State) result
-               | Right next => follow rest next
+                | Right next => follow rest next next_parent
                end
-        end) imports state
+        end) imports state (Nothing String)
   end;
 
 def collect_after

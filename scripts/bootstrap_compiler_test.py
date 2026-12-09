@@ -1387,13 +1387,13 @@ class BootstrapCompilerTests(unittest.TestCase):
                                                            (19, 19, 20), ("auto", 20, 20), ("auto", 1, 1))):
             self.work = self.root / ("dispatch-" + str(index))
             self.work.mkdir()
-            snapshot = self.fixture()
+            snapshot = self.fixture(pipeline=True)
             with scheduler_host(cpus), patch.object(build.os, "cpu_count", return_value=cpus):
                 snapshot["config"]["jobs"] = bootstrap.bootstrap_workers({"jobs": requested}, build)
             write_json_atomic(self.work / "inputs.json", snapshot)
             for action, phase in (("c0", "c0"), ("frontend", "bridge"), ("frontend", "p1"),
                                   ("frontend", "p2"), ("link", "p1"), ("abi-build", "p2")):
-                with self.subTest(jobs=requested, action=action):
+                with self.subTest(jobs=requested, action=action, phase=phase):
                     out = self.work / "out" / phase
                     out.mkdir(parents=True, exist_ok=True)
                     if action == "link":
@@ -1405,8 +1405,10 @@ class BootstrapCompilerTests(unittest.TestCase):
                     build_abi = Mock(return_value={})
                     native_worker = SimpleNamespace(_build_bootstrap_abi_tool=build_abi,
                                                     BootstrapAbiEmission=native.BootstrapAbiEmission)
+                    checked_c = phase == "p2" and action in {"frontend", "abi-build"}
                     args = SimpleNamespace(snapshot=self.work / "inputs.json", phase=phase, action=action,
-                                           producer=self.root / "producer", checked_c_sha256="1" * 64, producer_sha256="2" * 64)
+                                           producer=self.root / "producer", checked_c_sha256="1" * 64 if checked_c else None,
+                                           producer_sha256="2" * 64 if checked_c else None)
                     with scheduler_host(cpus), patch.object(build.os, "cpu_count", side_effect=AssertionError("worker re-resolved auto jobs")), \
                          patch.dict("sys.modules", {"ouro_build": build, "stage_loop": stage, "native_tool_build": native_worker}), \
                          patch.object(bootstrap, "ROOT", worker_root), \
@@ -1421,6 +1423,13 @@ class BootstrapCompilerTests(unittest.TestCase):
                         self.assertEqual(emit.call_args.kwargs["jobs"], expected)
                         self.assertFalse(emit.call_args.kwargs["cache_enabled"])
                         self.assertEqual(emit.call_args.kwargs["historical_bridge"], phase == "bridge")
+                        expected_pipeline = None
+                        if phase == "p2":
+                            pipeline = bootstrap.PIPELINE_ROOT
+                            expected_pipeline = bootstrap.frontend.CheckedPipelineEmission(
+                                out / "check-13.stdout", "1" * 64, "2" * 64,
+                                ((pipeline, snapshot["inputs"][f"o/{pipeline}"]),), bootstrap.FUEL)
+                        self.assertEqual(emit.call_args.kwargs["checked_pipeline"], expected_pipeline)
                         continue
                     elif action == "link":
                         self.assertEqual(stage.build_stage_binary.call_args.args[3], 1)

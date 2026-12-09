@@ -388,19 +388,30 @@ def positive_test_prior_index : Bool :=
             (probe rest)
       end) ([0, 10, 12, 40, 50, 75, 99] : List Nat);
 
+private def positive_test_replay_non_function (wrapper : Entry) (history : List Entry) : Bool :=
+    match positive_environment_checked positive_test_fuel (Cons Entry wrapper history) with
+    | CheckOk _ => False
+    | CheckErr failure =>
+        if let CheckReductionFailure fault := failure then
+          if let NormalizeNonFunction := fault then True else False
+        else False
+    end;
+
 private def positive_test_replay_reserved_alias : Bool :=
     let family : Entry := MkIndEntry 80 (MkIndDecl 80 [] [] 0 [MkCtor 90 (CInd 80)]) in
     let alias : Entry := MkEntry 90 (CSort 0) (Just CoreTerm (CApp(CSort 0, CSort 0))) in
     let wrapper : Entry := MkIndEntry 70 (positive_test_wrapper 70 (CConst 90)) in
-    let rejects (history : List Entry) : Bool :=
-      match positive_environment_checked positive_test_fuel (Cons Entry wrapper history) with
-      | CheckOk _ => False
-      | CheckErr failure =>
-          if let CheckReductionFailure fault := failure then
-            if let NormalizeNonFunction := fault then True else False
-          else False
-      end in
-    andb (rejects [family, alias]) (rejects [alias, family]);
+    andb (positive_test_replay_non_function wrapper [family, alias])
+      (positive_test_replay_non_function wrapper [alias, family]);
+
+private def positive_test_replay_duplicate_alias : Bool :=
+    let original : Entry := MkEntry 90 (CSort 1) (Just CoreTerm (CSort 0)) in
+    let replacement : Entry := MkEntry 90 (CSort 0) (Just CoreTerm (CApp(CSort 0, CSort 0))) in
+    let history : List Entry :=
+      [replacement, MkIndEntry 30 positive_test_list, original, MkEntry(10, CSort 0, Nothing CoreTerm)] in
+    let wrapper : Entry := MkIndEntry 70 (positive_test_wrapper 70 (CConst 90)) in
+    andb (positive_test_empty (positive_environment_checked positive_test_fuel history))
+      (positive_test_replay_non_function wrapper history);
 
 def positive_test_typed_laws : List PositiveLaw :=
     [ MkPositiveLaw "checked field distinguishes positive proof"
@@ -497,6 +508,8 @@ def positive_test_typed_laws : List PositiveLaw :=
         positive_test_prior_index
     , MkPositiveLaw "constructor reservations preserve alias reduction failures in either order"
         positive_test_replay_reserved_alias
+    , MkPositiveLaw "alias replacement clears prior certificates and supplies its new body"
+        positive_test_replay_duplicate_alias
     , MkPositiveLaw "derived positivity state preserves certificate order and arities"
         (positive_test_state_certificates ([60, 1, 50, 2, 45, 1, 30, 1] : List Nat)
           (positive_environment_state_checked positive_test_fuel positive_test_base))
