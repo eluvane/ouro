@@ -409,10 +409,45 @@ def check_indexed_declarations_with
     indexed_declaration_result
       (check_indexed_declarations_go check_one mode poll fuel Z required check_environment_empty items);
 
+-- The ordered scan proves coverage when it consumes every required occurrence.
+-- The fallback preserves multiplicity and reports the first missing occurrence.
+private def selected_names_in_order : List FileItem -> List Nat -> Bool :=
+  fix scan (items : List FileItem) (required : List Nat) : Bool :=
+    match required with
+    | Nil => True
+    | Cons name pending => match items with
+        | Nil => False
+        | Cons item rest =>
+            if eqNat name (file_item_name item) then scan rest pending
+            else scan rest required
+        end
+    end;
+
+private def missing_selected_name : List FileItem -> List Nat -> Maybe Nat :=
+  fix scan (items : List FileItem) (required : List Nat) : Maybe Nat :=
+    match required with
+    | Nil => Nothing Nat
+    | Cons name _ => match items with
+        | Nil => Just Nat name
+        | Cons item rest => scan rest (remove_selected_name (file_item_name item) required)
+        end
+    end;
+
 def check_indexed_module_with
     (check_one : CheckMode -> Nat -> CheckEnvironment -> FileItem -> IndexedDeclarationResult)
     (fuel : Nat) (required : List Nat) (items : List FileItem) : DeclarationResult :=
-    check_indexed_declarations_with check_one CheckSourceCore keep_checking fuel required items;
+    let result : DeclarationResult :=
+      check_indexed_declarations_with check_one CheckSourceCore keep_checking fuel [] items in
+    match result with
+    | DeclarationsErr _ _ _ => result
+    | DeclarationsOk _ =>
+        if selected_names_in_order items required then result
+        else match missing_selected_name items required with
+        | Nothing => result
+        | Just missing => DeclarationsErr missing CheckDeclarationPlan
+            (CheckMalformedCore (CheckUnboundGlobal missing))
+        end
+    end;
 
 def check_declarations (mode : CheckMode) (poll : Nat -> CheckDirective)
     (fuel : Nat) (items : List FileItem) : DeclarationResult :=

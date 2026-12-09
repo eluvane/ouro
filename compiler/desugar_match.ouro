@@ -369,9 +369,14 @@ def entriesToRows (fuel : Nat) (canon : List Nat) (entries : List (Pair (List Na
         match es with
         | Nil => Nil (Pair(List (Pair(Nat, List Nat)), Expr))
         | Cons e es' =>
+            let subst : List (Pair Nat Nat) := buildSubst (entryVars e) canon in
+            let body : Expr := entryBody e in
+            let renamed : Expr := match subst with
+              | Nil => body
+              | Cons _ _ => rename_expr fuel subst body
+              end in
             Cons (Pair(List (Pair(Nat, List Nat)), Expr))
-              (MkPair (List (Pair(Nat, List Nat))) Expr (entryRest e)
-                (rename_expr(fuel, buildSubst(entryVars e, canon), entryBody e)))
+              (MkPair (List (Pair(Nat, List Nat))) Expr (entryRest e) renamed)
               (go es')
         end) entries;
 
@@ -432,12 +437,12 @@ def desugar_expr : Nat -> Expr -> Expr :=
     | Z => e
     | S fuel' =>
         match e with
-        | EVar n => EVar n
-        | EHole h => EHole h
-        | ESort u => ESort u
-        | ENat n => ENat n
-        | ERange start stop inclusive => ERange start stop inclusive
-        | EStr s => EStr s
+        | EVar _ => e
+        | EHole _ => e
+        | ESort _ => e
+        | ENat _ => e
+        | ERange _ _ _ => e
+        | EStr _ => e
         | EApp f a =>
             EApp(desugar_expr fuel' f, desugar_expr fuel' a)
         | ELam id ann body =>
@@ -507,10 +512,10 @@ def desugar_expr : Nat -> Expr -> Expr :=
         | EBranch vs body rest =>
             EBranch vs (desugar_expr fuel' body)
               (desugar_expr fuel' rest)
-        | ENoBranch => ENoBranch
+        | ENoBranch => e
         | EBinder id ty rest =>
             EBinder(id, desugar_expr fuel' ty, desugar_expr fuel' rest)
-        | ENoBinder => ENoBinder
+        | ENoBinder => e
         | EMultiMatch scruts rows =>
             let scruts' : List Expr :=
               (fix go (xs : List Expr) : List Expr :=

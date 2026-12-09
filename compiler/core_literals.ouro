@@ -8,7 +8,10 @@ def literal_bind (A : Type) (B : Type) (result : CompResult A)
     match result with | CErr failure => CErr B failure | COk value => next value end;
 
 def literal_map (A : Type) (B : Type) (build : A -> B) (result : CompResult A) : CompResult B :=
-    literal_bind A B result (fun (value : A) => COk(B, build value));
+    match result with
+    | CErr failure => CErr B failure
+    | COk value => COk B (build value)
+    end;
 
 def literal_lookup (strings : List (Pair (List Nat) Nat)) (name : Nat) : CompResult (List Nat) :=
     (fix find (remaining : List (Pair (List Nat) Nat)) : CompResult (List Nat) :=
@@ -136,13 +139,15 @@ def literal_item (resolve : CoreTerm -> CompResult CoreTerm) (item : FileItem) :
 
 def resolve_literal_plan (fuel : Nat) (state : InternState)
     : List FileItem -> CompResult (List FileItem) :=
-  fix visit (items : List FileItem) : CompResult (List FileItem) :=
-    match state with
-    | MkIntern _ _ strings _ => match items with
+  match state with
+  | MkIntern _ _ strings _ =>
+      let resolve : CoreTerm -> CompResult CoreTerm := resolve_core_literals strings fuel in
+      fix visit (items : List FileItem) : CompResult (List FileItem) :=
+        match items with
         | Nil => COk(List FileItem, [] : List FileItem)
         | Cons item rest => literal_bind FileItem (List FileItem)
-            (literal_item(fun (term : CoreTerm) => resolve_core_literals strings fuel term, item))
+            (literal_item resolve item)
             (fun (head : FileItem) => literal_map (List FileItem) (List FileItem)
               (fun (tail : List FileItem) => Cons FileItem head tail) (visit rest))
         end
-    end;
+  end;
