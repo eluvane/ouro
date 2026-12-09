@@ -1,6 +1,26 @@
 import "native_gc_fixtures.ouro";
 
+private def gc_test_shadow_descriptor_order : Test :=
+    let rootless : MirFunction := MirFunctionDef 2 [103, 99] [] [MirLocalDef 0 MirRawPtr]
+      (Nothing MirType) 0 [MirBlockDef 0 [] (MirReturn (Nothing MirValue))] in
+    let expected : List Nat := [1, 0, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0, 0, 0, 0, 0] in
+    let matches (symbol : Nat) (object : MirData) : Bool :=
+      match object with
+      | MirDataDef actual writable bytes =>
+          andb(eq_nat actual symbol, andb(notb writable, pe_bytes_equal bytes expected))
+      end in
+    assert_true "Win64 shadow descriptors retain function positions and slot bytes"
+      (match codegen_shadow_data [gc_test_body 1 [], rootless, gc_test_body 3 []] 20 with
+       | Nil => False
+       | Cons first rest => match rest with
+         | Nil => False
+         | Cons second extra =>
+             andb (matches 20 first) (andb (matches 22 second) (nullb MirData extra))
+         end
+       end);
+
 def gc_tests : List Test := [
+    gc_test_shadow_descriptor_order,
     let program : MirProgram := gc_test_heap [gc_test_allocate] [] [] [] MirNoGc in
       assert_true "Context footer preserves the four-entry descriptor table and budget offset"
         (andb (eq_nat(codegen_runtime_budget_offset program, 104))
@@ -11,6 +31,18 @@ def gc_tests : List Test := [
       | Cons object _ => match object with | MirDataDef _ writable bytes =>
           assert_true "Context reserves two zero footer words"
             (andb(writable, pe_bytes_equal(bytes, pe_zeros 120))) end end,
+    let entry : MirFunction := mir_fixture_function [] [MirBlockDef 0 [] (MirReturn mir_fixture_no_value)] in
+    let helper : MirFunction := MirFunctionDef 2 [103] [] [MirLocalDef 0 MirRawPtr] mir_fixture_void 0
+      [MirBlockDef 0 [] (MirJump 1), MirBlockDef 1 [MirManagedContext 0] (MirReturn mir_fixture_no_value)] in
+    let program : MirProgram := MirProgramDef [entry, helper] [] [] 1 in
+      assert_true "A context instruction in a later function and block enables context data"
+        (match codegen_runtime_data program with
+         | Nil => False
+         | Cons object rest => match object with | MirDataDef symbol writable bytes =>
+             andb (eq_nat symbol 4) (andb writable
+               (andb (nullb MirData rest) (pe_bytes_equal bytes (pe_zeros 56))))
+           end
+         end),
     gc_test_inferred "NoGc leaf body" (gc_test_program [gc_test_body 1 []] MirMayGc) [1],
     gc_test_inferred "NoGc includes raw memory and context without managed allocation"
       (gc_test_program [gc_test_body 1 [MirManagedContext 0, MirLoad(1, MirUse 0, codegen_disp 0),

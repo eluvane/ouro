@@ -319,6 +319,21 @@ private def native_syntax_multimatch_wildcards : Bool :=
       else False
     else False;
 
+private def native_syntax_multimatch_spans : Bool :=
+    let entry (binder : Nat) (first : Nat)
+        : Pair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr) :=
+      MkPair (List Nat) (Pair (List (Pair Nat (List Nat))) Expr) [binder]
+        (MkPair (List (Pair Nat (List Nat))) Expr [] (ESpan first (S first) (EVar binder))) in
+    let fields (row : Pair (List (Pair Nat (List Nat))) Expr) : List Nat :=
+      let (MkPair _ body) := row in
+      if let ESpan first past inner := (body : Expr) then
+        if let EVar name := (inner : Expr) then [first, past, name] else []
+      else [] in
+    source_bytes_equal
+      (concat_map (Pair (List (Pair Nat (List Nat))) Expr) Nat fields
+        (entriesToRows 3 [7] [entry 7 1, entry 8 4]))
+      [1, 2, 7, 4, 5, 7];
+
 def native_syntax_import_order : Bool :=
     match resolve_imports
       [ mk_src_unit 1 [DIntrinsic(10, ESort 0, 20, Just(Expr, EVar 11))] []
@@ -514,6 +529,8 @@ def native_syntax_laws : List (Pair String Bool) :=
           "intrinsic:Pointer:match=opaque.key@match;")
     , MkPair String Bool "native-desugar/multimatch-wildcards-preserve-global-reference"
         native_syntax_multimatch_wildcards
+    , MkPair String Bool "native-desugar/multimatch-rename-keeps-body-spans"
+        native_syntax_multimatch_spans
     , MkPair String Bool "native-desugar/extern-metadata-preserved"
         (prim_string_eq (native_syntax_render
           "extern call : (match Tag with | MkTag => Type end) := \"a\" \"b\" \"c\" \"d\" \"e\";" desugar_file)
