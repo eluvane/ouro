@@ -918,25 +918,38 @@ def emit_one(
         del raw_output
         export_index = ScopedExportIndex()
         scoped = has_packed_scopes(text, export_index)
+        static_index = packer.StaticSymbolIndex(text, export_index=export_index)
+
+        def current_static_index() -> packer.StaticSymbolIndex:
+            nonlocal static_index
+            static_index = packer.StaticSymbolIndex.for_text(text, static_index)
+            return static_index
+
         if not historical_bridge:
-            text = packer.hook_prelude_arithmetic(text, units, canonical_units, root, lookup_sources, mod)
+            text = packer.hook_prelude_arithmetic(text, units, canonical_units, root, lookup_sources, mod,
+                                                   static_index=current_static_index())
         if pure_scopes and not scoped:
-            text = packer.hook_module_pure_scopes(text, tuple(units), mod)
+            text = packer.hook_module_pure_scopes(text, tuple(units), mod, static_index=current_static_index())
         if lookup["selected"]:
-            text = packer.hook_lower_ctor_lookup(text, units, canonical_units, root, lookup_sources, mod)
+            text = packer.hook_lower_ctor_lookup(text, units, canonical_units, root, lookup_sources, mod,
+                                                  static_index=current_static_index())
         if module_lookup["selected"]:
-            text = packer.hook_module_lookup(text, units, canonical_units, root, lookup_sources, mod)
+            text = packer.hook_module_lookup(text, units, canonical_units, root, lookup_sources, mod,
+                                              static_index=current_static_index())
         if local_lookup["selected"]:
-            text = packer.hook_lower_local_lookup(text, units, canonical_units, root, lookup_sources, mod)
+            text = packer.hook_lower_local_lookup(text, units, canonical_units, root, lookup_sources, mod,
+                                                   static_index=current_static_index())
         if source_name_compare["selected"]:
-            text = packer.hook_source_name_compare_scope(text, units, canonical_units, root, lookup_sources, mod)
+            text = packer.hook_source_name_compare_scope(text, units, canonical_units, root, lookup_sources, mod,
+                                                          static_index=current_static_index())
         if elem["selected"]:
-            text = packer.hook_elem_scope(text, units, canonical_units, root, lookup_sources, mod)
+            text = packer.hook_elem_scope(text, units, canonical_units, root, lookup_sources, mod,
+                                           static_index=current_static_index())
         if scoped:
             text = current_packed_scoped_aliases(text, units, canonical_units, root, packed_sources(), mod,
                                                 export_index=export_index)
             if pure_scopes:
-                text = packer.hook_module_pure_scopes(text, tuple(units), mod)
+                text = packer.hook_module_pure_scopes(text, tuple(units), mod, static_index=current_static_index())
         tmp_out.write_text(text, encoding="utf-8")
     os.replace(tmp_out, out)
     os.replace(tmp_err, err)

@@ -21,9 +21,10 @@ from unittest.mock import patch
 
 import frontend_regen
 import pack_frontend
-
+import scoped_host_exports
 from build_cache_config_suite import counts
 from local_scheduler import MEMORY_ENV, MIB, Allocation
+from scoped_host_exports import _declarations, _read_export_tables
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_FRONTEND_TUS = len(frontend_regen.FRONTEND_TUS)
@@ -363,9 +364,19 @@ def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_
             reject(replace(emission, path=bad, sha256=frontend_regen.sha256_file(bad)),
                    f"missing export table {module}")
             assert not output.exists() and not (work / filename).exists()
-            report = frontend_regen.regenerate(checked_pipeline=emission, **settings)
+            with (patch.object(scoped_host_exports, "_read_export_tables",
+                               wraps=_read_export_tables) as tables,
+                  patch.object(scoped_host_exports, "_declarations",
+                               wraps=_declarations) as declarations):
+                report = frontend_regen.regenerate(checked_pipeline=emission, **settings)
             reject(emission, "requires a fresh cache-disabled current frontend")
 
+    raw_text = frontend_regen.decode_source_text(raw.read_bytes())
+    parsed_texts = [call.args[0] for call in tables.call_args_list]
+    assert parsed_texts.count(raw_text) == 1
+    assert len(parsed_texts) > 1, "the rewritten C must be parsed too"
+    parsed_sources = [id(call.args[0]) for call in declarations.call_args_list]
+    assert parsed_sources and len(set(parsed_sources)) == len(parsed_sources)
     assert count_lines(log) == 1, "checked pipeline C invoked the producer again"
     assert not cache.exists()
     assert not report["fast_path"] and report["final_cache"] == "disabled"

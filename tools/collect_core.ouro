@@ -172,23 +172,45 @@ def collect_next_index (src : String) (word : String) (best : Nat) : Nat :=
     | Just index => minNat index best
     end;
 
-def collect_next_candidate (src : String) : Nat :=
+private inductive CollectCandidates : Type :=
+  | MkCollectCandidates : Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> CollectCandidates;
+
+private def collect_find_candidate (src : String) (word : String) : Nat :=
+    collect_next_index src word (str_len src);
+
+private def collect_find_candidates (src : String) : CollectCandidates :=
+    let find : String -> Nat := collect_find_candidate src in
+    MkCollectCandidates (find "import") (find "open") (find "as")
+      (find "--") (find "'") (find "\"");
+
+-- Positions are relative to the preceding suffix. Its length denotes an absent match.
+private def collect_shift_candidate (src : String) (consumed : Nat) (word : String)
+    (position : Nat) : Nat :=
+    if ltb_nat position consumed then collect_find_candidate src word else sub position consumed;
+
+private def collect_shift_candidates (src : String) (consumed : Nat)
+    (candidates : CollectCandidates) : CollectCandidates :=
+    if eqNat consumed Z then candidates
+    else
+      let (MkCollectCandidates imports opens aliases comments apostrophes quotes) := candidates in
+      let shift : String -> Nat -> Nat := collect_shift_candidate src consumed in
+      MkCollectCandidates (shift "import" imports) (shift "open" opens) (shift "as" aliases)
+        (shift "--" comments) (shift "'" apostrophes) (shift "\"" quotes);
+
+private def collect_candidate_offset (src : String) (candidates : CollectCandidates) : Nat :=
+    let (MkCollectCandidates imports opens aliases comments apostrophes quotes) := candidates in
     -- An earlier raw opener would contain an earlier double quote.
-    let quote_start : Nat := match str_index src "\"" with
-      | Nothing => str_len src
-      | Just quote =>
-          if leb_nat 2 quote then
-            let start : Nat := sub quote 2 in
-            if eqNat (prim_string_byte_at src start) source_ch_raw_r then
-              if eqNat (prim_string_byte_at src (S start)) source_ch_hash then start
-              else quote
-            else quote
-          else quote
-      end in
-    collect_next_index src "import"
-      (collect_next_index src "open"
-        (collect_next_index src "as"
-          (collect_next_index src "--" (collect_next_index src "'" quote_start))));
+    let quote_start : Nat := if andb (ltb_nat quotes (str_len src)) (leb_nat 2 quotes) then
+        let start : Nat := sub quotes 2 in
+        if eqNat (prim_string_byte_at src start) source_ch_raw_r then
+          if eqNat (prim_string_byte_at src (S start)) source_ch_hash then start
+          else quotes
+        else quotes
+      else quotes in
+    minNat imports (minNat opens (minNat aliases (minNat comments (minNat apostrophes quote_start))));
+
+def collect_next_candidate (src : String) : Nat :=
+    collect_candidate_offset src (collect_find_candidates src);
 
 def collect_before (stop : Nat -> Bool) (src : String) : Nat -> Bool :=
     fix before (position : Nat) : Bool :=
@@ -221,20 +243,24 @@ def collect_projection_before (src : String) : Nat -> Bool :=
     collect_before (fun (byte : Nat) => eqNat byte ch_dot_i) src;
 
 def import_paths (original : String) : Col :=
-    (fix scan (fuel : Nat) (src : String) (paths : List String) : Col :=
+    let original_size : Nat := str_len original in
+    (fix scan (fuel : Nat) (src : String) (previous_size : Nat) (previous : CollectCandidates)
+        (paths : List String) : Col :=
       match fuel with
       | Z => ColErr "collect_units: import scan exhausted"
       | S remaining =>
-          let index : Nat := collect_next_candidate src in
-          match eqNat(index, str_len src) with
+          let size : Nat := str_len src in
+          let candidates : CollectCandidates := collect_shift_candidates src (sub previous_size size) previous in
+          let index : Nat := collect_candidate_offset src candidates in
+          match eqNat(index, size) with
           | True => ColOk (reverse String paths)
           | False =>
-              let candidate : String := str_slice src index (str_len src) in
+              let candidate : String := str_slice src index size in
               match str_starts candidate "--" with
               | True => match str_index candidate "\n" with
                 | Nothing => ColOk (reverse String paths)
                 | Just newline => scan remaining
-                    (str_slice(candidate, add newline 1, str_len candidate)) paths
+                    (str_slice(candidate, add newline 1, str_len candidate)) size candidates paths
                 end
               | False => match str_starts candidate "'" with
                 | True =>
@@ -242,8 +268,9 @@ def import_paths (original : String) : Col :=
                     let candidate_bytes : List Nat := str_codes candidate in
                     match source_char_boundary previous_ident candidate_bytes with
                     | True => scan remaining
-                        (str_of_codes (source_skip_literal candidate_bytes)) paths
-                    | False => scan remaining (str_of_codes (source_skip_ident candidate_bytes)) paths
+                        (str_of_codes (source_skip_literal candidate_bytes)) size candidates paths
+                    | False => scan remaining
+                        (str_of_codes (source_skip_ident candidate_bytes)) size candidates paths
                     end
                 | False => match orb(str_starts candidate "\"",
                     str_starts candidate "r#\"") with
@@ -253,12 +280,12 @@ def import_paths (original : String) : Col :=
                       | True => match source_take_multiline candidate_bytes with
                         | Nothing => ColErr "collect_units: malformed import string"
                         | Just parsed => match parsed with
-                          | MkPair _ tail => scan remaining (str_of_codes tail) paths
+                          | MkPair _ tail => scan remaining (str_of_codes tail) size candidates paths
                           end
                         end
                       | False => match collect_take_literal fuel candidate_bytes with
                         | StrErr => ColErr "collect_units: malformed import string"
-                        | StrOk _ tail => scan remaining (str_of_codes tail) paths
+                        | StrOk _ tail => scan remaining (str_of_codes tail) size candidates paths
                         end
                       end
                   | False =>
@@ -268,12 +295,13 @@ def import_paths (original : String) : Col :=
                           | True => "open" | False => "as" end
                         end in
                       match collect_word_candidate src index word with
-                      | False => scan remaining (str_of_codes (source_skip_ident (str_codes candidate))) paths
+                       | False => scan remaining
+                           (str_of_codes (source_skip_ident (str_codes candidate))) size candidates paths
                       | True => match str_eq word "import" with
                         | False => collect_preprocessed_paths original
                         | True => match collect_projection_before src index with
-                          | True => scan remaining
-                              (str_slice candidate 6 (str_len candidate)) paths
+                           | True => scan remaining
+                               (str_slice candidate 6 (str_len candidate)) size candidates paths
                           | False =>
                               let after : List Nat := skip_ws_i
                                 (str_codes (str_slice candidate 6 (str_len candidate))) in
@@ -281,7 +309,7 @@ def import_paths (original : String) : Col :=
                               | Nil => ColOk (reverse String paths)
                               | Cons quote body => match orb(eqNat quote ch_dq_i,
                               source_is_raw_start (Cons Nat quote body)) with
-                                | False => scan remaining (str_of_codes after) paths
+                                | False => scan remaining (str_of_codes after) size candidates paths
                                 | True => match collect_take_literal fuel (Cons Nat quote body) with
                                   | StrErr => ColErr "collect_units: malformed import string"
                                   | StrOk path tail =>
@@ -290,7 +318,7 @@ def import_paths (original : String) : Col :=
                                       | Left error => ColErr (collect_import_error_message error)
                                       | Right group => match group with
                                         | MkPair group_rest imports =>
-                                            scan remaining (str_of_codes group_rest) imports
+                                            scan remaining (str_of_codes group_rest) size candidates imports
                                         end
                                       end
                                   end
@@ -303,7 +331,7 @@ def import_paths (original : String) : Col :=
                 end
               end
           end
-      end) (add(str_len original, 1)) original (Nil String);
+      end) (add original_size 1) original original_size (collect_find_candidates original) (Nil String);
 
 private def collect_path_separator (byte : Nat) : Bool :=
     orb (eq_nat byte path_sep) (eq_nat byte ch_bslash);

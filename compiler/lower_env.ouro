@@ -160,9 +160,12 @@ def lookup_def_info (name : Nat) (defs : List DefInfo)
       match rest with
       | Nil => Nothing DefInfo
       | Cons info tail =>
-          match eqNat name (def_info_name info) with
-          | True => Just DefInfo info
-          | False => go tail
+          match info with
+          | DefInfoOf current _ _ =>
+              match eqNat name current with
+              | True => Just DefInfo info
+              | False => go tail
+              end
           end
       end) defs;
 
@@ -356,19 +359,26 @@ def wrap_lams_branch (vars : List Nat) (body : Surface) (params : List Surface) 
 
 -- Pattern binders as (name,ann) for locals (nested match sees outer types).
 def branch_binder_pairs (vars0 : List Nat) (params : List Surface) (family : Surface) : List (Pair Nat Surface) :=
-    let lastIdx : Nat :=
-      match length Nat vars0 with
-      | Z => Z
-      | S n' => n'
-      end in
-    (fix go (vs : List Nat) (i : Nat) : List (Pair Nat Surface) :=
+    (fix go (vs : List Nat) (remaining : List Surface) : List (Pair Nat Surface) :=
         match vs with
         | Nil => Nil (Pair Nat Surface)
-        | Cons v vs' =>
-            Cons (Pair Nat Surface)
-              (MkPair Nat Surface v (binder_ann_at i lastIdx params family))
-              (go(vs', S i))
-        end) vars0 Z;
+        | Cons v rest =>
+            match remaining with
+            | Cons annotation tail =>
+                cons_local v annotation (go rest tail)
+            | Nil =>
+                let annotation : Surface :=
+                  match rest with
+                  | Nil => family
+                  | Cons _ _ =>
+                      match params with
+                      | Cons first _ => first
+                      | Nil => SInd Z
+                      end
+                  end in
+                cons_local v annotation (go rest remaining)
+            end
+        end) vars0 params;
 
 def fold_pi : List (Pair Nat Surface) -> Surface -> Surface :=
   fix fold_pi (xs : List (Pair Nat Surface)) (acc : Surface) : Surface :=

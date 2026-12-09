@@ -54,6 +54,16 @@ def native_collect_imports_rejected (source : String) : Bool :=
     | ColOk _ => False
     end;
 
+private def native_collect_candidate_suffixes : Bool :=
+    let comments : String := str_repeat "-- as open ' \" import fake\r\n" 64 in
+    let source : String := str_cat4 comments
+      "def name' : String := r#\"import \"fake.ouro\";\"#; import \"first.ouro\",\r\n"
+      "-- hidden import \"ghost.ouro\"\r\nr#\"second.ouro\"#,; "
+      "import \"first.ouro\";" in
+    andb (native_collect_imports_match source ["first.ouro", "second.ouro", "first.ouro"])
+      (native_collect_error_match (import_paths (str_concat source " import \"broken.ouro\", never;"))
+        "collect_units: expected import path after comma or ';' after trailing comma");
+
 def native_collect_source_laws : List (Pair String Bool) :=
     [ MkPair String Bool "import-multiline-operand"
         (native_collect_imports_match "import\n  \"one.ouro\";" ["one.ouro"])
@@ -129,8 +139,9 @@ def native_collect_source_laws : List (Pair String Bool) :=
         (native_collect_imports_match
           "x123import \"fake.ouro\"; x'as \"fake.ouro\"; import \"real.ouro\";" ["real.ouro"])
     , MkPair String Bool "comments-and-escaped-strings-preserve-next-import"
-        (native_collect_imports_match
+        (andb (native_collect_imports_match
           "\"escaped \\\" -- import fake\" -- open Missing;\nimport \"real.ouro\";" ["real.ouro"])
+          native_collect_candidate_suffixes)
     , MkPair String Bool "plain-source-scan-reaches-trailing-import"
         (native_collect_imports_match
           (str_concat (str_repeat "def plain_value : Nat := 0;\n" 1024)

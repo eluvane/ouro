@@ -86,40 +86,52 @@ def module_open_constructors (opened : List (Pair Nat Nat))
         | Nothing => True
         end) visible);
 
+-- Scan the suffix first so an earlier repeated key replaces a later one.
+private def module_map_keys : List (Pair Nat Nat) -> Pair SourceNameIndex (Maybe Nat) :=
+  fix collect (rows : List (Pair Nat Nat)) : Pair SourceNameIndex (Maybe Nat) :=
+    match rows with
+    | Nil => MkPair SourceNameIndex (Maybe Nat) SourceNameIndexEmpty (Nothing Nat)
+    | Cons row rest => match collect rest with
+      | MkPair seen duplicate => match row with
+        | MkPair key _ =>
+            let indexed_key : List Nat := [add key Z] in
+            match source_name_index_lookup indexed_key seen with
+            | Just _ => MkPair SourceNameIndex (Maybe Nat) seen (Just Nat key)
+            | Nothing => MkPair SourceNameIndex (Maybe Nat)
+                (source_name_index_insert indexed_key Z seen) duplicate
+            end
+        end
+      end
+    end;
+
 def module_duplicate_key : List (Pair Nat Nat) -> Maybe Nat :=
   fun (items : List (Pair Nat Nat)) =>
     match items with
     | Nil => Nothing Nat
     | Cons pair rest => match rest with
       | Nil => Nothing Nat
-      | Cons _ _ =>
-          let suffix : Pair SourceNameIndex (Maybe Nat) :=
-            (fix collect (rows : List (Pair Nat Nat))
-                : Pair SourceNameIndex (Maybe Nat) :=
-              match rows with
-              | Nil => MkPair SourceNameIndex (Maybe Nat)
-                  SourceNameIndexEmpty (Nothing Nat)
-              | Cons row tail => match collect tail with
-                | MkPair seen duplicate => match (row : Pair Nat Nat) with
-                  | MkPair key _ =>
-                      let indexed_key : List Nat := [add key Z] in
-                      MkPair SourceNameIndex (Maybe Nat)
-                        (source_name_index_insert indexed_key Z seen)
-                        (match source_name_index_lookup indexed_key seen with
-                         | Just _ => Just Nat key
-                         | Nothing => duplicate
-                         end)
-                  end
-                end
-              end) rest in
-          match pair with
-          | MkPair key _ => match suffix with
-            | MkPair seen duplicate =>
-                match source_name_index_lookup [add key Z] seen with
-                | Just _ => Just Nat key
-                | Nothing => duplicate
-                end
-            end
+      | Cons _ _ => match pair with
+        | MkPair key _ => match module_map_keys rest with
+          | MkPair seen duplicate =>
+              match source_name_index_lookup [add key Z] seen with
+              | Just _ => Just Nat key
+              | Nothing => duplicate
+              end
+          end
+        end
+      end
+    end;
+
+private def module_overlap_index (known : SourceNameIndex)
+    : List (Pair Nat Nat) -> Maybe Nat :=
+  fix go (items : List (Pair Nat Nat)) : Maybe Nat :=
+    match items with
+    | Nil => Nothing Nat
+    | Cons pair rest => match pair with
+      | MkPair key _ =>
+          match source_name_index_lookup [add key Z] known with
+          | Just _ => Just Nat key
+          | Nothing => go rest
           end
       end
     end;
@@ -141,17 +153,7 @@ def module_overlap_key (refs : List (Pair Nat Nat))
                   (source_name_index_insert [add key Z] Z index)
               end
             end) errors SourceNameIndexEmpty in
-        (fix go (items : List (Pair Nat Nat)) : Maybe Nat :=
-          match items with
-          | Nil => Nothing Nat
-          | Cons pair rest => match pair with
-            | MkPair key _ =>
-                match source_name_index_lookup [add key Z] known with
-                | Just _ => Just Nat key
-                | Nothing => go rest
-                end
-            end
-          end) refs
+        module_overlap_index known refs
     end
   end;
 
@@ -169,6 +171,21 @@ def module_invalid_error_code : List (Pair Nat Nat) -> Maybe Nat :=
         end
     end;
 
+private def module_duplicate_or_overlap (refs : List (Pair Nat Nat))
+    (errors : List (Pair Nat Nat)) : Maybe Nat :=
+  match errors with
+  | Nil => Nothing Nat
+  | Cons _ _ => match refs with
+    | Nil => module_duplicate_key errors
+    | Cons _ _ => match module_map_keys errors with
+      | MkPair known duplicate => match duplicate with
+        | Just key => Just Nat key
+        | Nothing => module_overlap_index known refs
+        end
+      end
+    end
+  end;
+
 -- Run once at the public boundary; duplicate declaration heads themselves are
 -- left intact for the existing checker to reject.
 def module_invalid_maps (heads : List (Pair Nat Nat))
@@ -179,13 +196,9 @@ def module_invalid_maps (heads : List (Pair Nat Nat))
         match module_duplicate_key refs with
         | Just key => Just Nat key
         | Nothing =>
-            match module_duplicate_key errors with
+            match module_duplicate_or_overlap refs errors with
             | Just key => Just Nat key
-            | Nothing =>
-                match module_overlap_key refs errors with
-                | Just key => Just Nat key
-                | Nothing => module_invalid_error_code errors
-                end
+            | Nothing => module_invalid_error_code errors
             end
         end
     end;

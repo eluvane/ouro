@@ -5,6 +5,7 @@
 
 import "x64.ouro",
   "image_types.ouro";
+import "nat_index.ouro" as Index;
 
 inductive PeSection : Type :=
   | PeText : PeSection
@@ -343,16 +344,41 @@ def pe_symbol_rva_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
 def pe_symbol_rva (sections : List PePlacedSection) (symbols : List PeSymbol) (name : Nat) : Either PeError Nat :=
     pe_symbol_rva_with (pe_section_lookup sections) symbols name;
 
+private def pe_first_duplicate_position (symbols : List PeSymbol) : Maybe Nat :=
+    (fix scan (remaining : List PeSymbol) (seen : Index.NatIndex Nat) (position : Nat)
+        (duplicate : Maybe Nat) : Maybe Nat :=
+      match remaining with
+      | Nil => duplicate
+      | Cons symbol rest =>
+        let name : Nat := pe_symbol_id symbol in
+        let next : Nat := add position 1 in
+        match Index.nat_index_lookup Nat seen name with
+        | Nothing => scan rest (Index.nat_index_set Nat name position seen) next duplicate
+        | Just earlier =>
+          let first : Nat := match duplicate with
+            | Nothing => earlier
+            | Just found => minNat earlier found
+            end in
+          scan rest seen next (Just Nat first)
+        end
+      end) symbols (Index.NatIndexEmpty Nat) 0 (Nothing Nat);
+
 def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Either PeError Unit :=
   fun (symbols : List PeSymbol) =>
+    -- Check the duplicate at its original row so an earlier location error still wins.
+    let duplicate : Maybe Nat := pe_first_duplicate_position symbols in
     (fix validate (remaining : List PeSymbol) (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
-        : Either PeError Unit :=
+        (position : Nat) : Either PeError Unit :=
       match remaining with
       | Nil => Right PeError Unit MkUnit
       | Cons symbol rest => match symbol with | PeNamedSymbol name kind offset =>
-        match pe_find_symbol name rest with
-        | Just _ => Left PeError Unit (PeDuplicateSymbol name)
-        | Nothing =>
+        let repeated : Bool := match duplicate with
+          | Nothing => False
+          | Just first => eq_nat position first
+          end in
+        match repeated with
+        | True => Left PeError Unit (PeDuplicateSymbol name)
+        | False =>
           match andb(leb_nat name pe_max_rva, pe_symbol_location_valid kind offset) with
           | False => Left PeError Unit (PeInvalidSymbol name)
           | True =>
@@ -360,7 +386,7 @@ def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Eit
                 (next_lookup : PeSection -> Maybe (Pair PePlacedSection Nat)) : Either PeError Unit :=
               match pe_symbol_rva_in name offset measured with
               | Left error => Left PeError Unit error
-              | Right _ => validate rest next_lookup
+              | Right _ => validate rest next_lookup (add position 1)
               end in
             match lookup kind with
             | Just measured => advance measured lookup
@@ -374,4 +400,4 @@ def pe_validate_symbols (sections : List PePlacedSection) : List PeSymbol -> Eit
             end
           end
         end
-      end end) symbols (fun (_kind : PeSection) => Nothing (Pair PePlacedSection Nat));
+      end end) symbols (fun (_kind : PeSection) => Nothing (Pair PePlacedSection Nat)) 0;
