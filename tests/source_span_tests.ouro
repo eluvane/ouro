@@ -825,6 +825,24 @@ private def ss_keyword_initials (lex : Nat -> List Nat -> LexResult) (open_token
         TIdent 3, TKeyword kwDef, open_token, TEof] [])
   else False;
 
+private def ss_keyword_buckets_agree : Bool :=
+  let agrees (name : List Nat) : Bool :=
+    match classify_ident name, source_lookup_id kw_table name with
+    | Just token, Just expected =>
+        if let TKeyword actual := (token : Token) then eqNat actual expected else False
+    | Nothing, Nothing => True
+    | Nothing, Just _ => False
+    | Just _, Nothing => False
+    end in
+  all (Pair (List Nat) Nat)
+    (fun (row : Pair (List Nat) Nat) =>
+      match row with
+      | MkPair name _ =>
+          andb (agrees name)
+            (andb (agrees (Cons Nat 256 name))
+              (andb (agrees (append Nat name [39])) (agrees (append Nat name [64, 97]))))
+      end) kw_table;
+
 def ss_word_budget (lex : Nat -> List Nat -> LexResult)
     (spanned : Nat -> List Nat -> InternState -> LexSpanned)
     (text : String) (name : String) (expected : Token) (short_fuels : List Nat) : Bool :=
@@ -1108,6 +1126,7 @@ def ss_laws_rest : List (Pair String Bool) :=
     , MkPair String Bool "tokens/keyword-initials-and-universe-levels"
         (andb (ss_keyword_initials lex_all (TIdent 4))
           (ss_keyword_initials lex_all_import (TKeyword kwOpen)))
+    , MkPair String Bool "tokens/keyword-buckets-match-canonical-table" ss_keyword_buckets_agree
      , MkPair String Bool "tokens/identifier-complete-at-fuel-boundary"
          (ss_word_budget lex_all lex_spanned "abc" "abc" (TIdent 1) [4])
      , MkPair String Bool "tokens/identifier-keeps-accumulated-bytes-and-tail"

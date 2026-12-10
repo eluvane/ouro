@@ -18,67 +18,11 @@ import "managed_stdio.ouro",
   "managed_extern.ouro",
   "managed_strings.ouro",
   "lower_constants.ouro",
-  "managed_string_ops.ouro";
-
-inductive ManagedStartupHelper : Type :=
-  | ManagedStartupAllocate : ManagedStartupHelper | ManagedStartupRelease : ManagedStartupHelper
-  | ManagedStartupArgvOpen : ManagedStartupHelper | ManagedStartupArgvAt : ManagedStartupHelper
-  | ManagedStartupArgvClose : ManagedStartupHelper | ManagedStartupWideLength : ManagedStartupHelper
-  | ManagedStartupToWide : ManagedStartupHelper | ManagedStartupFromWide : ManagedStartupHelper
-  | ManagedStartupEnvironment : ManagedStartupHelper;
+  "managed_string_ops.ouro",
+  "managed_startup_contracts.ouro";
 
 inductive ManagedStartupScope : Type :=
   | ManagedStartupScopeOf : List MirValue -> Maybe MirValue -> ManagedStartupScope;
-
-def managed_startup_helper_name (helper : ManagedStartupHelper) : List Nat :=
-    match helper with
-    | ManagedStartupAllocate => managed_stdio_helper_name ManagedStdioAllocate
-    | ManagedStartupRelease => managed_stdio_helper_name ManagedStdioRelease
-    | ManagedStartupArgvOpen => ([114,97,119,95,119,105,110,100,111,119,115,95,97,114,103,118,95,111,112,101,110] : List Nat)
-    | ManagedStartupArgvAt => ([114,97,119,95,119,105,110,100,111,119,115,95,97,114,103,118,95,97,116] : List Nat)
-    | ManagedStartupArgvClose => ([114,97,119,95,119,105,110,100,111,119,115,95,97,114,103,118,95,99,108,111,115,101] : List Nat)
-    | ManagedStartupWideLength => ([114,97,119,95,119,105,110,100,111,119,115,95,119,105,100,101,95,108,101,110,103,116,104] : List Nat)
-    | ManagedStartupToWide => ([114,97,119,95,119,105,110,100,111,119,115,95,117,116,102,56,95,116,111,95,117,116,102,49,54] : List Nat)
-    | ManagedStartupFromWide => ([114,97,119,95,119,105,110,100,111,119,115,95,117,116,102,49,54,95,116,111,95,117,116,102,56] : List Nat)
-    | ManagedStartupEnvironment => ([114,97,119,95,119,105,110,100,111,119,115,95,101,110,118,105,114,111,110,109,101,110,116,95,103,101,116] : List Nat) end;
-
-def managed_startup_status_expected (compiler : ManagedCompiler) (helper : ManagedStartupHelper)
-    : Either NativeLowerError CoreTerm :=
-      let bindings : List PrimitiveResolved := primitive_environment (managed_compiler_entries compiler) in
-      lower_from_primitive CoreTerm (CSort 0)
-        (primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings) (fun (runtime : CoreTerm) =>
-          primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRawPtrType bindings) (fun (pointer : CoreTerm) =>
-            primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveU8Type bindings) (fun (byte : CoreTerm) =>
-              primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveU32Type bindings) (fun (word : CoreTerm) =>
-                primitive_map CoreTerm CoreTerm (fun (size : CoreTerm) =>
-                  let buffer : CoreTerm := CApp pointer byte in
-                  let count : CoreTerm := CApp pointer word in
-                  let owner : CoreTerm := CApp pointer size in
-                  let arguments : List CoreTerm := match helper with
-                    | ManagedStartupArgvOpen => ([owner, count] : List CoreTerm)
-                    | ManagedStartupArgvAt => ([buffer, word, size, owner] : List CoreTerm)
-                    | ManagedStartupArgvClose => ([owner] : List CoreTerm)
-                    | ManagedStartupWideLength => ([buffer, size, count] : List CoreTerm)
-                    | ManagedStartupToWide => ([buffer, size, buffer, size, count] : List CoreTerm)
-                    | ManagedStartupFromWide => ([buffer, size, buffer, size, count] : List CoreTerm)
-                    | ManagedStartupEnvironment => ([buffer, size, buffer, size, count] : List CoreTerm)
-                    | ManagedStartupAllocate => ([] : List CoreTerm)
-                    | ManagedStartupRelease => ([] : List CoreTerm) end in
-                  primitive_arrow(arguments, CApp runtime word))
-                  (primitive_type_ref PrimitiveUSizeType bindings))))));
-
-def managed_startup_expected (compiler : ManagedCompiler) (helper : ManagedStartupHelper)
-    : Either NativeLowerError CoreTerm :=
-    match helper with
-    | ManagedStartupAllocate => managed_stdio_expected compiler ManagedStdioAllocate
-    | ManagedStartupRelease => managed_stdio_expected compiler ManagedStdioRelease
-    | ManagedStartupArgvOpen => managed_startup_status_expected compiler helper
-    | ManagedStartupArgvAt => managed_startup_status_expected compiler helper
-    | ManagedStartupArgvClose => managed_startup_status_expected compiler helper
-    | ManagedStartupWideLength => managed_startup_status_expected compiler helper
-    | ManagedStartupToWide => managed_startup_status_expected compiler helper
-    | ManagedStartupFromWide => managed_startup_status_expected compiler helper
-    | ManagedStartupEnvironment => managed_startup_status_expected compiler helper end;
 
 def managed_startup_helpers (compiler : ManagedCompiler) : List ManagedStartupHelper :=
     let argv : Bool := managed_stdio_has compiler PrimitiveArgv in

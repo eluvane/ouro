@@ -671,13 +671,13 @@ class SourceNameCompareScopeControls(unittest.TestCase):
             units[-1], sources, module, installed=installed)
 
     def test_only_getter_and_prototype_change(self):
-        declaration = "ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw);\n"
+        declaration = "ouro_v *ouro_wrap_compact_source_name_compare(ouro_v *raw);\n"
         for module, qualified in (("", True), ("_lx", True), ("_pl", False)):
             with self.subTest(module=module, qualified=qualified):
                 raw, units, sources = source_name_compare_fixture(module, qualified=qualified)
                 bound = self.hook(raw, units, sources, module)
                 self.assertEqual(bound.replace(declaration, "", 1).replace(
-                    "ouro_wrap_source_name_compare_scope(ouro_fix(ouro_f31_,env))", "ouro_fix(ouro_f31_,env)", 1), raw)
+                    "ouro_wrap_compact_source_name_compare(ouro_fix(ouro_f31_,env))", "ouro_fix(ouro_f31_,env)", 1), raw)
                 with patch.object(PACKER, "_base_ver", wraps=_base_ver) as families:
                     self.assertEqual(self.hook(bound, units, sources, module, installed=True), bound)
                 self.assertEqual([call.args[0] for call in families.call_args_list].count("ouro_f0_31_"), 1)
@@ -692,6 +692,8 @@ class SourceNameCompareScopeControls(unittest.TestCase):
         self.assertEqual(NATIVE.current_native_scoped_aliases(raw, units, units, units[-1], sources), raw)
         with self.assertRaises(RuntimeError):
             self.hook(raw + declaration, units, {})
+        with self.assertRaises(RuntimeError):
+            self.hook(raw + "ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw);\n", units, {})
 
     def test_source_body_type_layout_import_and_visibility_mutations(self):
         raw, units, sources = source_name_compare_fixture()
@@ -704,6 +706,7 @@ class SourceNameCompareScopeControls(unittest.TestCase):
             (PACKER.SOURCE_NAME_COMPARE_OWNER, "def source_name_compare", "private def source_name_compare"),
             ("std/types.ouro", "LT : Ordering\n  | EQ : Ordering\n  | GT : Ordering",
              "EQ : Ordering\n  | LT : Ordering\n  | GT : Ordering"),
+            ("std/types.ouro", 'representation Nat := "ouro.nat";', 'representation Nat := "changed";'),
             ("std/types.ouro", 'representation List := "ouro.list";', 'representation List := "changed";'),
             ("std/data.ouro", "| S n', S m' => compareNat n' m'", "| S n', S m' => EQ"),
             ("std/data.ouro", 'import "prelude.ouro";', 'import "types.ouro";'),
@@ -747,10 +750,10 @@ class SourceNameCompareScopeControls(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.hook(raw, (*units[:-1], units[0], units[-1]), sources)
         bound = self.hook(raw, units, sources)
-        declaration = "ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw);\n"
+        declaration = "ouro_v *ouro_wrap_compact_source_name_compare(ouro_v *raw);\n"
         for changed in (bound.replace(declaration, ""), bound + declaration,
-                        bound.replace("ouro_wrap_source_name_compare_scope(ouro_fix(ouro_f31_,env))",
-                                      "ouro_wrap_module_pure_scope(ouro_fix(ouro_f31_,env),2)")):
+                        bound.replace("ouro_wrap_compact_source_name_compare(ouro_fix(ouro_f31_,env))",
+                                      "ouro_wrap_source_name_compare_scope(ouro_fix(ouro_f31_,env))")):
             with self.assertRaises(RuntimeError):
                 self.hook(changed, units, sources, installed=True)
 
@@ -758,10 +761,14 @@ class SourceNameCompareScopeControls(unittest.TestCase):
         runtime = (REPO / "runtime/frontend_link.c").read_text(encoding="utf-8")
         definition = ("ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw)\n{\n"
                       "\treturn ouro_wrap_module_pure_scope(raw, 2);\n}")
-        self.assertTrue(REGEN.source_name_compare_capability(runtime))
+        scoped_only = definition + "\n#ifndef OURO_FE_FLAT_EXPORTS\n#endif\n"
+        self.assertEqual(REGEN.source_name_compare_wrapper(runtime), "ouro_wrap_compact_source_name_compare")
+        self.assertEqual(REGEN.source_name_compare_wrapper(scoped_only), "ouro_wrap_source_name_compare_scope")
         self.assertFalse(REGEN.source_name_compare_capability("#ifndef OURO_FE_FLAT_EXPORTS\n#endif\n"))
         for changed in (runtime.replace("return ouro_wrap_module_pure_scope(raw, 2);",
                                         "return ouro_wrap_module_pure_scope(raw, 1);", 1),
+                        runtime.replace("ouro_cons(ouro_wrap_source_name_compare_scope(raw), 0)",
+                                        "ouro_cons(raw, 0)", 1),
                         runtime + definition,
                         "#ifndef OURO_FE_FLAT_EXPORTS\n" + definition + "\n#endif\n"):
             with self.assertRaises(RuntimeError):
@@ -807,9 +814,9 @@ class SourceNameCompareScopeControls(unittest.TestCase):
                     self.assertEqual((scope.call_count, ctor.call_count), (2, 2))
                     self.assertEqual((work / "pa.c").read_bytes(), cold_bytes)
                     installed = (work / "pa.c").read_text(encoding="utf-8")
-                    self.assertIn("ouro_wrap_source_name_compare_scope(ouro_fix(ouro_f31_,env))", installed)
+                    self.assertIn("ouro_wrap_compact_source_name_compare(ouro_fix(ouro_f31_,env))", installed)
                     cache = repo / "cache" / (module + "_" + cold.key + ".c")
-                    cache.write_text(installed.replace("ouro_wrap_source_name_compare_scope(ouro_fix(ouro_f31_,env))",
+                    cache.write_text(installed.replace("ouro_wrap_compact_source_name_compare(ouro_fix(ouro_f31_,env))",
                                                      "ouro_fix(ouro_f31_,env)"), encoding="utf-8")
                     REGEN.record_cached_output(cache, cold.key)
                     with self.assertRaises(RuntimeError):
@@ -833,6 +840,21 @@ class SourceNameCompareScopeControls(unittest.TestCase):
                     self.assertNotEqual(REGEN.tu_key("pa", module, root, closure, changed, "16000"), cold.key)
                     self.assertNotEqual(REGEN.pack_key([("pa", piece)], changed), pack)
                     target.write_bytes(saved)
+                runtime = repo / "runtime/frontend_link.c"
+                source = runtime.read_text(encoding="utf-8")
+                start = source.index("static int compact_name_list_cell")
+                end = source.index("ouro_v *ouro_wrap_elem_scope", start)
+                runtime.write_text(source[:start] + source[end:], encoding="utf-8")
+                _graph, scoped_inputs, _full = REGEN.all_frontend_inputs(seed, "16000", historical_bridge=True)
+                scoped_options = {**options, "digests": scoped_inputs, "historical_bridge": True}
+                with patch.object(REGEN.subprocess, "run", side_effect=emit_mock) as calls:
+                    scoped_cold = REGEN.emit_one(**scoped_options)
+                    scoped_warm = REGEN.emit_one(**scoped_options)
+                    self.assertEqual((scoped_cold.cache, scoped_warm.cache, calls.call_count), ("miss", "hit", 1))
+                    self.assertNotEqual(scoped_cold.key, cold.key)
+                    scoped_installed = (work / "pa.c").read_text(encoding="utf-8")
+                    self.assertIn("ouro_wrap_source_name_compare_scope(ouro_fix(ouro_f31_,env))", scoped_installed)
+                    self.assertNotIn("ouro_wrap_compact_source_name_compare", scoped_installed)
 
 
 def lower_local_source(module="", *, units=LOCAL_LOOKUP_UNITS, qualified=True, fast=False):

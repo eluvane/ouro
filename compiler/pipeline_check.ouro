@@ -615,19 +615,29 @@ def filter_definition_cores (names : List Nat)
         end
     end;
 
-private def definition_core_names_match : List Nat -> List (Pair Nat CoreTerm) -> Bool :=
-  fix matches (names : List Nat) (cores : List (Pair Nat CoreTerm)) : Bool :=
-    match names with
+private def definition_core_names_match : List Decl -> List (Pair Nat CoreTerm) -> Bool :=
+  fix matches (decls : List Decl) (cores : List (Pair Nat CoreTerm)) : Bool :=
+    match decls with
     | Nil => match cores with | Nil => True | Cons _ _ => False end
-    | Cons name rest =>
-        match cores with
-        | Nil => False
-        | Cons core tail =>
-            let (MkPair actual _) := core in
-            match eqNat name actual with
-            | True => matches rest tail
-            | False => False
+    | Cons decl rest =>
+        match decl with
+        | DDef name _ _ _ _ =>
+            match cores with
+            | Nil => False
+            | Cons core tail =>
+                let (MkPair actual _) := core in
+                match eqNat name actual with
+                | True => matches rest tail
+                | False => False
+                end
             end
+        | DAxiom _ _ => matches rest cores
+        | DInductive _ _ _ _ _ => matches rest cores
+        | DEffect _ _ _ => matches rest cores
+        | DImport _ => matches rest cores
+        | DIntrinsic _ _ _ _ => matches rest cores
+        | DExtern _ _ _ => matches rest cores
+        | DRepresentation _ _ => matches rest cores
         end
     end;
 
@@ -636,12 +646,11 @@ def build_check_plan_with_annotations
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (fuel : Nat) (env : LowerEnv) (st : InternState) (decls : List Decl)
   (cores : List (Pair Nat CoreTerm)) (annotations : Maybe (List (Pair Nat Surface))) : CheckPlan :=
-    let names : List Nat := definition_names decls in
     -- Alignment proves that the membership filter would keep every body in order.
     let definition_cores : List (Pair Nat CoreTerm) :=
-      match definition_core_names_match names cores with
+      match definition_core_names_match decls cores with
       | True => cores
-      | False => filter_definition_cores names cores
+      | False => filter_definition_cores (definition_names decls) cores
       end in
     match build_definitions_with_annotations lower_expr_env2 elaborate fuel env st decls
       definition_cores annotations with

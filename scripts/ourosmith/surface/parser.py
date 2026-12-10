@@ -165,9 +165,13 @@ def rows(seed):
 
 
 def run_checks(run, directory, saved=None):
+    # Saved probes refer to import_err. Bind that name with the resolver alone.
     run_expressions(run, directory, "parser_contract", rows(run.seed),
-                    ("compiler/parser_parse.ouro", "compiler/pipeline.ouro"), "parser-contract",
-                    saved=saved, definitions=definitions(), optimize_generated=False)
+                    ("compiler/parser_parse.ouro", "compiler/module_names.ouro"), "parser-contract",
+                    saved=saved, definitions=definitions(),
+                    prelude=("private def import_err (A : Type) (code : Nat) (detail : Nat) : CompResult A :=\n"
+                             "    module_import_error A code detail;\n"),
+                    optimize_generated=False)
     run.count("features", "parser:abi-and-grammar")
     if saved is None or "module_rewrite_decls 0" in saved.get("source", ""):
         run.count("features", "module-resolution-fuel")

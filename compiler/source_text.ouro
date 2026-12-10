@@ -343,8 +343,11 @@ def source_drop_prefix : List Nat -> List Nat -> List Nat :=
         end
     end;
 
+private def source_raw_suffix : List Nat :=
+  [source_ch_hash, source_ch_double_quote];
+
 def source_raw_prefix : List Nat :=
-  [source_ch_raw_r, source_ch_hash, source_ch_double_quote];
+  Cons Nat source_ch_raw_r source_raw_suffix;
 
 def source_is_raw_start (src : List Nat) : Bool :=
   source_starts source_raw_prefix src;
@@ -361,14 +364,17 @@ def source_char_boundary (previous_ident : Bool) (src : List Nat) : Bool :=
   | Cons byte _ => andb(notb previous_ident, eq_nat byte source_ch_quote)
   end;
 
+def source_is_literal_start_after_head (previous_ident : Bool) (byte : Nat)
+    (rest : List Nat) : Bool :=
+  if eq_nat byte source_ch_double_quote then True
+  else if eq_nat byte source_ch_raw_r then source_starts source_raw_suffix rest
+  else if previous_ident then False
+  else eq_nat byte source_ch_quote;
+
 def source_is_literal_start (previous_ident : Bool) (src : List Nat) : Bool :=
   match src with
   | Nil => False
-  | Cons byte _ =>
-      if eq_nat byte source_ch_double_quote then True
-      else if eq_nat byte source_ch_raw_r then source_is_raw_start src
-      else if previous_ident then False
-      else eq_nat byte source_ch_quote
+  | Cons byte rest => source_is_literal_start_after_head previous_ident byte rest
   end;
 
 -- Nothing leaves the scan unbounded; Just n allows exactly n source bytes.
@@ -610,22 +616,23 @@ private def source_multiline_extent (src : List Nat) : Maybe (Pair Nat (List Nat
     (fun (_content : List Nat) (tail : List Nat) (delimiters : Nat) (body : List Nat) =>
       MkPair Nat (List Nat) (add delimiters (length Nat body)) tail) False Z src;
 
--- Keep comment bytes and physical line breaks, but hide literal bytes before
--- line-based policy scans. Each output byte keeps its source offset.
+def source_is_comment_after_head (byte : Nat) (rest : List Nat) : Bool :=
+  match eq_nat byte source_ch_dash with
+  | False => False
+  | True => match rest with
+    | Nil => False
+    | Cons next _ => eq_nat next source_ch_dash
+    end
+  end;
+
 def source_is_comment (src : List Nat) : Bool :=
   match src with
   | Nil => False
-  | Cons c rest =>
-      match eq_nat c source_ch_dash with
-      | False => False
-      | True =>
-          match rest with
-          | Nil => False
-          | Cons c2 _ => eq_nat c2 source_ch_dash
-          end
-      end
+  | Cons byte rest => source_is_comment_after_head byte rest
   end;
 
+-- Keep comment bytes and physical line breaks, but hide literal bytes before
+-- line-based policy scans. Each output byte keeps its source offset.
 def source_mask_literal_byte (byte : Nat) : Nat :=
   match orb(eq_nat byte source_ch_lf, eq_nat byte source_ch_cr) with
   | True => byte

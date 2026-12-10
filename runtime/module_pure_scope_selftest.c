@@ -11,6 +11,7 @@
 
 ouro_v *ouro_wrap_module_pure_scope(ouro_v *raw, unsigned long arity);
 ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw);
+ouro_v *ouro_wrap_compact_source_name_compare(ouro_v *raw);
 ouro_v *ouro_wrap_elem_scope(ouro_v *raw);
 ouro_v *ouro_wrap_module_maps_for_scope(ouro_v *raw);
 ouro_v *ouro_wrap_module_rewrite_decls_scope(ouro_v *raw);
@@ -458,6 +459,62 @@ static int source_name_compare_scope_check(void)
 	if (result == 0 || result->tag != 1 || result->n != 0 || name_compare_failed ||
 	    !packed(name_compare_left, binary, sizeof binary) || name_compare_scope_getter() == 0)
 		return fail("source name compare retained partial or static cache after outer leave");
+	name_compare_left = name_compare_right = 0;
+	return 0;
+}
+
+static int compact_source_name_compare_check(void)
+{
+	ouro_v *wrapped = ouro_wrap_compact_source_name_compare(ouro_fix(name_compare_scope_first, 0));
+	ouro_v *empty = ouro_ctor(0, 0, 0);
+	ouro_v *bad = ouro_ctor(73, 0, 0);
+	ouro_v *first = ouro_nat(1);
+	ouro_v *second = ouro_nat(2);
+	ouro_v *maximum = ouro_nat(INT_MAX);
+	ouro_v *one = ouro_ctor(1, 2, (ouro_v *[]){first, empty});
+	ouro_v *two = ouro_ctor(1, 2, (ouro_v *[]){first, one});
+	ouro_v *high = ouro_ctor(1, 2, (ouro_v *[]){maximum, empty});
+	ouro_v *other_high = ouro_ctor(1, 2, (ouro_v *[]){maximum, empty});
+	ouro_v *bad_head = ouro_ctor(1, 2, (ouro_v *[]){bad, empty});
+	ouro_v *bad_tail1 = ouro_ctor(1, 2, (ouro_v *[]){first, bad});
+	ouro_v *bad_tail2 = ouro_ctor(1, 2, (ouro_v *[]){second, bad});
+	ouro_v bad_nat = {.tag = OURO_TAG_NAT, .n = -1};
+	ouro_v *packed_list = ouro_packed(binary, sizeof binary);
+	ouro_v *cat = ouro_apply(ouro_apply(ouro_fast("append"), packed_list), one);
+	const struct { ouro_v *left, *right; int tag; } cases[] = {
+		{empty, empty, 1}, {empty, bad_head, 0}, {bad_head, empty, 2},
+		{one, two, 0}, {two, one, 2}, {high, other_high, 1}, {high, one, 2},
+		{bad_tail1, bad_tail2, 0}, {bad_tail2, bad_tail1, 2}
+	};
+	ouro_v *fallback[] = {
+		bad, ouro_ctor(1, 1, (ouro_v *[]){bad}), bad_head, bad_tail1, 0,
+		ouro_ctor(1, 2, (ouro_v *[]){&bad_nat, empty}),
+		ouro_ctor(1, 2, (ouro_v *[]){ouro_ctor(1, 1, &empty), empty}),
+		ouro_ctor(1, 2, (ouro_v *[]){ouro_nat_u64(UINT64_C(1) << 40), empty}),
+		packed_list, cat
+	};
+	unsigned long before = name_compare_calls, before_partial = name_compare_partial_calls;
+	size_t index;
+
+	if (cat == 0 || cat->tag != OURO_TAG_CAT)
+		return fail("compact source name compare concatenation fixture");
+	for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index++) {
+		ouro_v *result = ouro_apply(ouro_apply(wrapped, cases[index].left), cases[index].right);
+		if (result == 0 || result->tag != cases[index].tag || result->n != 0 ||
+		    name_compare_calls != before || name_compare_partial_calls != before_partial)
+			return fail("compact source name compare order or early return");
+	}
+	for (index = 0; index < sizeof(fallback) / sizeof(fallback[0]); index++) {
+		ouro_v *result;
+		name_compare_left = one;
+		name_compare_right = fallback[index];
+		name_compare_tag = index % 3;
+		result = ouro_apply(ouro_apply(wrapped, one), fallback[index]);
+		if (result == 0 || result->tag != (int)name_compare_tag || result->n != 0 ||
+		    name_compare_failed || name_compare_calls != before + index + 1 ||
+		    name_compare_partial_calls != before_partial + index + 1)
+			return fail("compact source name compare fallback or borrowed input");
+	}
 	name_compare_left = name_compare_right = 0;
 	return 0;
 }
@@ -1984,7 +2041,7 @@ int main(int argc, char **argv)
 	if (result == 0 && strcmp(mode, "all") == 0)
 		result = invalid_maps_scope_check(0) || invalid_maps_scope_check(1) ||
 			lower_ctor_lookup_check() || module_lookup_check() || lower_local_lookup_payload_check() ||
-			source_name_compare_scope_check() ||
+			source_name_compare_scope_check() || compact_source_name_compare_check() ||
 			order_check(3) || elem_scope_check();
 	if (strcmp(mode, "all") != 0 && strcmp(mode, "order") != 0 &&
 	    strcmp(mode, "survivors") != 0 && strcmp(mode, "allocation") != 0)

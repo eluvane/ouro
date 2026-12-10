@@ -288,17 +288,31 @@ def elem_scope_binding(root: str, units: Sequence[str], digests: Mapping[str, "F
     return _ScopeBindingChecks(root, units, digests, parse_bytes, token_cache).elem_scope()
 
 
-def source_name_compare_capability(text: str) -> bool:
-    name = "ouro_wrap_source_name_compare_scope"
-    if name not in text:
-        return False
+def source_name_compare_wrapper(text: str) -> str | None:
+    name = packer.SOURCE_NAME_COMPARE_SCOPE_WRAPPER
+    wrapper = packer.SOURCE_NAME_COMPARE_WRAPPER
+    if name not in text and wrapper not in text:
+        return None
     definition = ("ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw)\n{\n"
                   "\treturn ouro_wrap_module_pure_scope(raw, 2);\n}")
+    has_compact = wrapper in text
     boundary = text.find("#ifndef OURO_FE_FLAT_EXPORTS")
-    if text.count(name) != 1 or text.count(definition) != 1 or (
-            boundary < 0 or text.index(definition) >= boundary):
+    if (text.count(name) != (2 if has_compact else 1) or text.count(definition) != 1
+            or boundary < 0 or text.index(definition) >= boundary):
         raise RuntimeError("malformed, duplicate or conditional source name compare scope runtime capability")
-    return True
+    # Historical bootstrap pairs current helpers with an archived runtime.
+    if not has_compact:
+        return name
+    compact = (f"ouro_v *{wrapper}(ouro_v *raw)\n{{\n"
+               "\treturn ouro_clos(compact_source_name_compare_left,\n"
+               "\t\touro_cons(ouro_wrap_source_name_compare_scope(raw), 0));\n}")
+    if text.count(wrapper) != 1 or text.count(compact) != 1 or text.index(compact) >= boundary:
+        raise RuntimeError("malformed, duplicate or conditional compact source name compare runtime capability")
+    return wrapper
+
+
+def source_name_compare_capability(text: str) -> bool:
+    return source_name_compare_wrapper(text) is not None
 
 
 def source_name_compare_contract(digests: Mapping[str, "FileDigest"], *, token_cache=None) -> dict:
@@ -307,9 +321,9 @@ def source_name_compare_contract(digests: Mapping[str, "FileDigest"], *, token_c
     runtime_text = _read_bound_text(runtime, current,
                                     "selected source name compare scope runtime input changed or is missing",
                                     "frontend runtime")
-    available = source_name_compare_capability(runtime_text)
+    wrapper = source_name_compare_wrapper(runtime_text)
     sources, helpers = {}, []
-    if available:
+    if wrapper is not None:
         for path in ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
             helper = digests.get(path)
             if helper is None or helper != digest(ROOT / path):
@@ -320,7 +334,7 @@ def source_name_compare_contract(digests: Mapping[str, "FileDigest"], *, token_c
                                              "source name compare scope source input changed or is missing: " + path,
                                              "source name compare scope source")
         packer.source_name_compare_source_contract(sources, token_cache=token_cache)
-    return {"capability": available, "runtime": asdict(current), "helpers": helpers,
+    return {"capability": wrapper is not None, "wrapper": wrapper, "runtime": asdict(current), "helpers": helpers,
             "sources": [asdict(digests[path]) for path in sources], "value_arity": 2}
 
 
@@ -874,7 +888,8 @@ def emit_one(
                                           static_index=static_index)
         if source_name_compare["selected"]:
             packer.hook_source_name_compare_scope(original,
-                units, canonical_units, root, lookup_sources, mod, installed=True, static_index=static_index)
+                units, canonical_units, root, lookup_sources, mod, installed=True, static_index=static_index,
+                wrapper=source_name_compare["wrapper"])
         if elem["selected"]:
             packer.hook_elem_scope(original,
                                    units, canonical_units, root, lookup_sources, mod, installed=True,
@@ -941,7 +956,8 @@ def emit_one(
                                                    static_index=current_static_index())
         if source_name_compare["selected"]:
             text = packer.hook_source_name_compare_scope(text, units, canonical_units, root, lookup_sources, mod,
-                                                          static_index=current_static_index())
+                                                          static_index=current_static_index(),
+                                                          wrapper=source_name_compare["wrapper"])
         if elem["selected"]:
             text = packer.hook_elem_scope(text, units, canonical_units, root, lookup_sources, mod,
                                            static_index=current_static_index())

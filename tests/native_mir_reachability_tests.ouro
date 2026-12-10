@@ -1,6 +1,9 @@
 -- The original frontier construction, fuel and error order are retained
 -- as an oracle for the internal monotone-set convergence optimization.
-import "native_mir_validation_tests.ouro";
+import "../compiler/native/mir_flow.ouro",
+  "../compiler/native/mir_model.ouro",
+  "native_mir_test_diagnostics.ouro",
+  "../std/test.ouro";
 
 def mir_reach_reference (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
     (fix go (remaining : Nat) (seen : List Nat) : Either MirError Unit :=
@@ -30,12 +33,15 @@ def mir_reach_same (name : String) (entry : Nat) (blocks : List MirBlock) : Test
 def mir_reach_block (id : Nat) (term : MirTerminator) : MirBlock :=
     MirBlockDef id ([] : List MirInstruction) term;
 
+private def mir_reach_branch_condition : MirValue :=
+    MirBits(MirU8, X64Words64 (pe_word32 1) (X64Bytes32 0 0 0 0));
+
 def mir_reach_linear : List MirBlock :=
     [mir_reach_block(0, MirJump 1), mir_reach_block(1, MirJump 2),
       mir_reach_block(2, MirJump 3), mir_reach_block 3 MirTrap];
 
 def mir_reach_diamond : List MirBlock :=
-    [mir_reach_block(0, MirBranch (mir_fixture_nat MirU8 1) 1 2),
+    [mir_reach_block(0, MirBranch mir_reach_branch_condition 1 2),
       mir_reach_block(1, MirJump 3), mir_reach_block(2, MirJump 3), mir_reach_block 3 MirTrap];
 
 def mir_reach_cycle : List MirBlock :=
@@ -74,7 +80,7 @@ def native_mir_reachability_tests : List Test :=
       mir_reach_same "Reachability keeps arbitrary-input unknown successor behavior" 0
         ([mir_reach_block(0, MirJump 99)] : List MirBlock),
       mir_reach_same "Reachability deduplicates repeated branch successors" 0
-        ([mir_reach_block(0, MirBranch (mir_fixture_nat MirU8 1) 1 1), mir_reach_block 1 MirTrap] : List MirBlock),
+        ([mir_reach_block(0, MirBranch mir_reach_branch_condition 1 1), mir_reach_block 1 MirTrap] : List MirBlock),
       mir_reach_same "Reachability keeps arbitrary-input duplicate block behavior" 0
         ([mir_reach_block(0, MirJump 1), mir_reach_block(0, MirJump 2),
           mir_reach_block 1 MirTrap, mir_reach_block 2 MirTrap] : List MirBlock),
@@ -107,9 +113,9 @@ def native_mir_reachability_tests : List Test :=
             let reached : List Nat := work MkUnit in
             if pe_bytes_equal reached ([1, 2, 0] : List Nat) then ([1, 2, 0, 0] : List Nat)
             else if pe_bytes_equal reached ([3, 4, 1, 2, 0, 0] : List Nat) then reached else ([] : List Nat))
-          3 0 [mir_reach_block(0, MirBranch (mir_fixture_nat MirU8 1) 1 2),
-            mir_reach_block(1, MirBranch (mir_fixture_nat MirU8 1) 2 3),
-            mir_reach_block(2, MirBranch (mir_fixture_nat MirU8 1) 3 4),
+          3 0 [mir_reach_block(0, MirBranch mir_reach_branch_condition 1 2),
+            mir_reach_block(1, MirBranch mir_reach_branch_condition 2 3),
+            mir_reach_block(2, MirBranch mir_reach_branch_condition 3 4),
             mir_reach_block(3, MirJump 4), mir_reach_block(4, MirJump 1)])) "accepted",
       assert_eq "Reachability preserves the first unreachable block ID"
         (mir_reach_result_text (mir_reachable 8 0

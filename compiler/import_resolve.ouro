@@ -6,6 +6,7 @@ import "../std/data.ouro",
   "../std/listx.ouro",
   "base.ouro",
   "ast.ouro",
+  "native/nat_index.ouro",
   "pipeline_abi.ouro";
 
 -- Completed unit paths and accumulated non-import declarations.
@@ -104,9 +105,9 @@ private def collect_source_locals (owner : Maybe Nat)
 -- @bound(stack <= 24)
 -- @bound(steps <= 118)
 -- @bound(cyclo <= 48)
-private def run_source_graph (collect_sources : Bool)
-    : Nat -> List SrcUnit -> SourceRMode -> ResolveResult SourceSt :=
-  fix run (fuel : Nat) (units : List SrcUnit) (mode : SourceRMode) : ResolveResult SourceSt :=
+private def run_source_graph_using (collect_sources : Bool)
+    (find_decls : Nat -> Option (List Decl)) : Nat -> SourceRMode -> ResolveResult SourceSt :=
+  fix run (fuel : Nat) (mode : SourceRMode) : ResolveResult SourceSt :=
     match fuel with
     | Z => match mode with
         | SourceVisit visiting _ => match visiting with | MkPair path _ => RErr SourceSt errFuel path end
@@ -118,9 +119,9 @@ private def run_source_graph (collect_sources : Bool)
                 | True => ROk SourceSt state
                 | False => match memNat path stack with
                     | True => RErr SourceSt errCycle path
-                    | False => match findUnit path units with
+                    | False => match find_decls path with
                         | None => RErr SourceSt errMissing path
-                        | Some decls => run fuel' units
+                        | Some decls => run fuel'
                             (SourceImports path (filter Decl isImport decls) decls
                               (Cons Nat path stack) state)
                         end
@@ -137,16 +138,20 @@ private def run_source_graph (collect_sources : Bool)
                        end))
                 end
             | Cons decl rest => match importDeclPath decl with
-                | Some dependency => match run fuel' units
+                | Some dependency => match run fuel'
                     (SourceVisit (MkPair Nat (List Nat) dependency stack) state) with
                     | RErr code detail => RErr SourceSt code detail
-                    | ROk next => run fuel' units (SourceImports path rest all_decls stack next)
+                    | ROk next => run fuel' (SourceImports path rest all_decls stack next)
                     end
-                | None => run fuel' units (SourceImports path rest all_decls stack state)
+                | None => run fuel' (SourceImports path rest all_decls stack state)
                 end
             end
         end
     end;
+
+private def run_source_graph (collect_sources : Bool)
+    (fuel : Nat) (units : List SrcUnit) (mode : SourceRMode) : ResolveResult SourceSt :=
+  run_source_graph_using collect_sources (fun (path : Nat) => findUnit path units) fuel mode;
 
 -- @bound(nodes <= 279)
 -- @bound(depth <= 48)
@@ -224,15 +229,20 @@ def run_import_paths (fuel : Nat) (units : List SrcUnit) (mode : ImportPathMode)
   | ROk state => match state with | SourceStOf paths _ => ROk (List Nat) paths end
   end;
 
-def resolve_imports_with_sources_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat)
+private def resolve_sources_using (find_decls : Nat -> Option (List Decl))
+    (fuel : Nat) (entry : Nat)
     : ResolveResult (List SourceDecl) :=
-  match run_source_graph True fuel units
+  match run_source_graph_using True find_decls fuel
       (SourceVisit (MkPair Nat (List Nat) entry (Nil Nat)) (SourceStOf (Nil Nat) (Nil SourceDecl))) with
   | RErr code detail => RErr (List SourceDecl) code detail
   | ROk state => match state with
     | SourceStOf _ reversed => ROk (List SourceDecl) (reverse_lin SourceDecl reversed)
     end
   end;
+
+def resolve_imports_with_sources_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat)
+    : ResolveResult (List SourceDecl) :=
+  resolve_sources_using (fun (path : Nat) => findUnit path units) fuel entry;
 
 -- @bound(nodes <= 69)
 -- @bound(depth <= 14)
@@ -262,7 +272,14 @@ def resolve_imports (units : List SrcUnit) (entry : Nat) : ResolveResult (List D
 -- @entry resolve_imports_with_sources
 def resolve_imports_with_sources (units : List SrcUnit) (entry : Nat)
     : ResolveResult (List SourceDecl) :=
-  resolve_imports_with_sources_fuel resolve_imports_cap units entry;
+  let lookup : Nat -> Maybe SrcUnit := nat_index_lookup_from SrcUnit
+    (fun (unit : SrcUnit) => match unit with | MkSrcUnit path _ => path end) units in
+  let find_decls (path : Nat) : Option (List Decl) :=
+    match lookup path with
+    | Nothing => None (List Decl)
+    | Just unit => Some (List Decl) (src_unit_decls unit)
+    end in
+  resolve_sources_using find_decls resolve_imports_cap entry;
 
 def resolve_import_paths_fuel (fuel : Nat) (units : List SrcUnit) (entry : Nat)
     : ResolveResult (List Nat) :=

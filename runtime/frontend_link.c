@@ -254,6 +254,49 @@ ouro_v *ouro_wrap_source_name_compare_scope(ouro_v *raw)
 	return ouro_wrap_module_pure_scope(raw, 2);
 }
 
+static int compact_name_list_cell(ouro_v *value)
+{
+	return value != 0 && ((value->tag == 0 && value->n == 0) ||
+	                     (value->tag == 1 && value->n == 2));
+}
+
+static ouro_v *compact_source_name_compare_right(ouro_env *env, ouro_v *right)
+{
+	ouro_v *original_left = ouro_get(env, 0);
+	ouro_v *original_right = right;
+	ouro_v *left = original_left;
+
+	while (compact_name_list_cell(left) && compact_name_list_cell(right)) {
+		ouro_v *first, *second;
+		if (left->tag == 0)
+			return ouro_ctor(right->tag == 0 ? 1 : 0, 0, 0);
+		if (right->tag == 0)
+			return ouro_ctor(2, 0, 0);
+		first = OURO_F(left, 0);
+		second = OURO_F(right, 0);
+		if (first == 0 || first->tag != OURO_TAG_NAT || first->n < 0 ||
+		    second == 0 || second->tag != OURO_TAG_NAT || second->n < 0)
+			break;
+		if (first->n != second->n)
+			return ouro_ctor(first->n < second->n ? 0 : 2, 0, 0);
+		left = OURO_F(left, 1);
+		right = OURO_F(right, 1);
+	}
+	return ouro_apply(ouro_apply(ouro_get(env, 1), original_left), original_right);
+}
+
+static ouro_v *compact_source_name_compare_left(ouro_env *env, ouro_v *left)
+{
+	return ouro_clos(compact_source_name_compare_right, ouro_cons(left, env));
+}
+
+/* Only the verified source_name_compare getter may use this wrapper. */
+ouro_v *ouro_wrap_compact_source_name_compare(ouro_v *raw)
+{
+	return ouro_clos(compact_source_name_compare_left,
+		ouro_cons(ouro_wrap_source_name_compare_scope(raw), 0));
+}
+
 ouro_v *ouro_wrap_elem_scope(ouro_v *raw)
 {
 	return ouro_wrap_module_pure_scope(raw, 3);
