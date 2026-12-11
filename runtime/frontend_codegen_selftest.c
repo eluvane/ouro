@@ -1524,6 +1524,11 @@ static int test_assembly_labels(void)
 		ouro_ctor(3, 2, (ouro_v *[]){ cgn_unit(4), site }),
 		cgn_atom(ouro_ctor(24, 0, 0))
 	};
+	ouro_v *ordered[] = {
+		cgn_mark_block(4), cgn_jump_block(9),
+		cgn_mark_block(4), cgn_jump_block(4),
+		cgn_mark_block(9), cgn_jump_block(4)
+	};
 	ouro_v *args[] = {
 		cgasm_list(atoms, (int)(sizeof atoms / sizeof atoms[0])),
 		ouro_nat(700),
@@ -1540,6 +1545,11 @@ static int test_assembly_labels(void)
 	fast = cgasm_try(args[0], args[1], args[2]);
 	if (!test_assembly_output_equal(fast, test_apply(g_raw_codegen_assemble, args, 3)))
 		return test_fail("indexed labels changed bytes, fixups or call sites");
+
+	args[0] = cgasm_list(ordered, (int)(sizeof ordered / sizeof ordered[0]));
+	fast = cgasm_try(args[0], args[1], args[2]);
+	if (!test_assembly_output_equal(fast, test_apply(g_raw_codegen_assemble, args, 3)))
+		return test_fail("ordered labels changed the first matching block offset");
 
 	args[0] = test_cons(missing, test_nil());
 	fast = cgasm_try(args[0], args[1], args[2]);

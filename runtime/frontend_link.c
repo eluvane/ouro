@@ -4210,6 +4210,18 @@ static int cgasm_label_order(const void *left, const void *right)
 	return a->off < b->off ? -1 : a->off > b->off;
 }
 
+static void cgasm_sort_labels(cgasm_lab *labs, int n)
+{
+	int i;
+
+	for (i = 1; i < n; i++) {
+		if (cgasm_label_order(&labs[i - 1], &labs[i]) > 0) {
+			qsort(labs, (size_t)n, sizeof *labs, cgasm_label_order);
+			return;
+		}
+	}
+}
+
 static int cgasm_find_label(const cgasm_lab *labs, int n, int kind,
 			    const unsigned long ids[3], unsigned long *off)
 {
@@ -4425,7 +4437,7 @@ static ouro_v *cgasm_try(ouro_v *atoms, ouro_v *base_v, ouro_v *initial_v)
 			unsigned long origin;
 
 			if (nlab > 1 && !labels_sorted) {
-				qsort(labs, (size_t)nlab, sizeof *labs, cgasm_label_order);
+				cgasm_sort_labels(labs, nlab);
 				labels_sorted = 1;
 			}
 			if (cgasm_find_label(labs, nlab, a->lab_kind, a->lab,

@@ -1790,6 +1790,34 @@ def erg_match_bang_laws
        TIdent 13, TKeyword kwEnd, TSemi, TEof] 8 in
     andb expanded missing_with;
 
+private def erg_pi_from_app_laws
+    (frontend : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) : Bool :=
+    let parse_head (tokens : List Token) : ParseResult Value :=
+      frontend erg_parser_fuel MPiFromApp tokens Z (VNat Z) in
+    let variable (id : Nat) (term : Expr) : Bool :=
+      maybe Nat Bool False (eqNat id) (erg_var_name term) in
+    let complete (tokens : List Token) (position : Nat) (check : Expr -> Bool) : Bool :=
+      match parse_head tokens with
+      | PErr _ => False
+      | POk value rest pos =>
+          andb (andb (eqNat pos position) (andb (is_semi (peek rest)) (eqNat (length Token rest) 1)))
+            (maybe Expr Bool False check (asExpr value))
+      end in
+    let application : Bool := complete [TIdent 10, TIdent 11, TSemi] 2 (fun (term : Expr) =>
+      if let EApp head arg := term then andb (variable 10 head) (variable 11 arg) else False) in
+    let arrow : Bool := complete [TIdent 10, TArrow, TIdent 11, TArrow, TIdent 12, TSemi] 5
+      (fun (term : Expr) =>
+        if let EPi _ first rest := term then
+          if let EPi _ second last := rest then
+            andb (variable 10 first) (andb (variable 11 second) (variable 12 last))
+          else False
+        else False) in
+    let malformed : Bool := match parse_head [TIdent 10, TExclam, TSemi] with
+      | PErr pos => eqNat pos 2
+      | POk _ _ _ => False
+      end in
+    andb application (andb arrow malformed);
+
 def erg_call_argument_laws
     (frontend : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) : Bool :=
     let call (tokens : List Token) : ParseResult Value :=
@@ -1851,8 +1879,9 @@ def main : IO Unit :=
     let trailing : Bool := andb
       (erg_trailing_lambda_laws (parse_file parse))
       (erg_trailing_lambda_laws (closed_parse_file parse_a parse_b)) in
-    let call_arguments : Bool := andb (erg_call_argument_laws parse)
-      (erg_call_argument_laws (close_parse parse_a parse_b)) in
+    let call_arguments : Bool := andb
+      (andb (erg_call_argument_laws parse) (erg_call_argument_laws (close_parse parse_a parse_b)))
+      (andb (erg_pi_from_app_laws parse) (erg_pi_from_app_laws (close_parse parse_a parse_b))) in
     let coalesce : Bool := andb (erg_coalesce_laws (parse_file parse))
       (erg_coalesce_laws (closed_parse_file parse_a parse_b)) in
     let match_bang : Bool := andb (erg_match_bang_laws (parse_file parse))

@@ -992,6 +992,18 @@ def ss_expanded (text : String) : Maybe (List Nat) :=
         end
     end;
 
+private def ss_raw_copy (body : List Nat) : Bool :=
+    let literal : List Nat := append Nat source_raw_prefix (append Nat body [34, 35]) in
+    let acc : List Nat := [32, 61] in
+    match source_copy_raw acc (append Nat literal [59, 90]) with
+    | Nothing => False
+    | Just pair => match pair with
+      | MkPair copied tail =>
+          andb (source_bytes_equal copied (source_emit_reversed acc literal))
+            (source_bytes_equal tail [59, 90])
+      end
+    end;
+
 def ss_laws_first : List (Pair String Bool) :=
     [ MkPair String Bool "agree/samples" (all String ss_agrees ss_samples)
     , MkPair String Bool "agree/scoped-open"
@@ -1024,6 +1036,13 @@ def ss_laws_first : List (Pair String Bool) :=
     , MkPair String Bool "spans/raw-source-bytes-and-following-position"
         (ss_spans_expect "def s : String := r#\"A\\n\n-- fake\nB\"#; def n : Nat := 42;"
           ["r#\"A\\n\n-- fake\nB\"#", "42", "Nat"] [])
+    , MkPair String Bool "raw/copy-empty-and-inner-quote-before-backslash"
+        (andb (ss_raw_copy []) (ss_raw_copy [34, 65, 13, 10, 92]))
+    , MkPair String Bool "raw/reject-unterminated-copy"
+        (match source_copy_raw [32] [114, 35, 34, 65, 34] with
+         | Nothing => True
+         | Just _ => False
+         end)
     , MkPair String Bool "spans/malformed-unicode-agrees-with-lexer"
         (ss_agrees "def s : String := \"\\u{D800}\";")
     , MkPair String Bool "tokens/source-whitespace-bytes"

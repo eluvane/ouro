@@ -394,7 +394,10 @@ def source_raw_budget_has_byte (budget : Maybe Nat) : Bool :=
   end;
 
 -- The only raw delimiter is r#"..."#. Backslashes and inner quotes are bytes.
-def source_take_raw_with_budget (budget : Maybe Nat) (src : List Nat)
+-- The lexer needs the body in source order. The preprocessor keeps the
+-- reversed spelling, including both delimiters, in its output accumulator.
+private def source_scan_raw (budget : Maybe Nat) (src : List Nat)
+    (initial : List Nat) (finish : List Nat -> List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
   match source_is_raw_start src with
   | False => Nothing (Pair(List Nat, List Nat))
@@ -416,24 +419,29 @@ def source_take_raw_with_budget (budget : Maybe Nat) (src : List Nat)
                         match source_raw_budget_step left with
                         | Nothing => Nothing (Pair(List Nat, List Nat))
                         | Just after_c =>
-                            match andb(eq_nat c source_ch_double_quote,
-                                source_starts ([source_ch_hash] : List Nat) rest) with
+                            let closes : Bool := if eq_nat c source_ch_double_quote then
+                              source_starts ([source_ch_hash] : List Nat) rest else False in
+                            match closes with
                             | True =>
                                 match source_raw_budget_has_byte after_c with
                                 | False => Nothing (Pair(List Nat, List Nat))
                                 | True => Just(Pair(List Nat, List Nat),
-                                    MkPair(List Nat, List Nat, reverse Nat acc,
+                                    MkPair(List Nat, List Nat, finish acc,
                                       source_drop_prefix ([source_ch_hash] : List Nat) rest))
                                 end
                             | False => body rest after_c (Cons Nat c acc)
                             end
                         end
                     end) (source_drop_prefix source_raw_prefix src)
-                      after_quote (Nil Nat)
+                      after_quote initial
               end
           end
       end
   end;
+
+def source_take_raw_with_budget (budget : Maybe Nat) (src : List Nat)
+    : Maybe (Pair (List Nat) (List Nat)) :=
+  source_scan_raw budget src (Nil Nat) (reverse Nat);
 
 def source_take_raw_bounded (fuel : Nat) (src : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
@@ -923,16 +931,8 @@ def source_skip_line_pos : List Nat -> Nat -> Pair (List Nat) Nat :=
 
 def source_copy_raw (acc : List Nat) (src : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
-  match source_take_raw src with
-  | Nothing => Nothing (Pair(List Nat, List Nat))
-  | Just parsed => match parsed with
-    | MkPair bytes tail =>
-        Just(Pair(List Nat, List Nat),
-          MkPair(List Nat, List Nat,
-            source_emit_reversed acc
-              (take Nat (add(length Nat bytes, 5)) src), tail))
-    end
-  end;
+  source_scan_raw (Nothing Nat) src (source_emit_reversed acc source_raw_prefix)
+    (fun (reversed : List Nat) => Cons Nat source_ch_hash (Cons Nat source_ch_double_quote reversed));
 
 def name_in (n : List Nat) : List (List Nat) -> Bool :=
   fix name_in (xs : List (List Nat)) : Bool :=
