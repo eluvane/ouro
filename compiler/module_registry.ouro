@@ -446,6 +446,22 @@ def module_scope_maps (owner : Nat) (names : List Nat)
     end) names (Nil (Pair Nat Nat)) (Nil (Pair Nat Nat))
       (Nothing (Pair SourceNameIndex SourceNameIndex));
 
+-- As in module_split_marker, only the first @ can separate two nonempty parts.
+-- Filtering the intern table needs no copy of either part.
+private def module_is_marker (name : List Nat) : Bool :=
+  match name with
+  | Nil => False
+  | Cons first rest =>
+      if eqNat first 64 then False
+      else (fix scan (bytes : List Nat) : Bool :=
+        match bytes with
+        | Nil => False
+        | Cons c tail =>
+            if eqNat c 64 then match tail with | Nil => False | Cons _ _ => True end
+            else scan tail
+        end) rest
+  end;
+
 def module_marker_ids (st : InternState) : List (Pair (List Nat) Nat) :=
   match st with
   | MkIntern identifiers _ _ _ =>
@@ -456,9 +472,9 @@ def module_marker_ids (st : InternState) : List (Pair (List Nat) Nat) :=
         | Cons item rest =>
             match item with
             | MkPair spelling _ =>
-                match module_split_marker spelling with
-                | Nothing => go rest
-                | Just _ => Cons (Pair(List Nat) Nat) item (go rest)
+                match module_is_marker spelling with
+                | False => go rest
+                | True => Cons (Pair(List Nat) Nat) item (go rest)
                 end
             end
         end) identifiers

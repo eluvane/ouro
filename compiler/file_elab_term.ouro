@@ -249,27 +249,28 @@ def pi_arity : CoreTerm -> Nat :=
     | CFix _ _ _ _ _ => Z
     end;
 
-def lift_list (d : Nat) : List CoreTerm -> List CoreTerm :=
-    fix lift_list (xs : List CoreTerm) : List CoreTerm :=
-      match xs with
-      | Nil => Nil CoreTerm
-      | Cons x xs' => Cons(CoreTerm, lift d x, lift_list xs')
-      end;
-
-def arg_rels : Nat -> List CoreTerm :=
-  fix arg_rels (k : Nat) : List CoreTerm :=
-    match k with
-    | Z => Nil CoreTerm
-    | S k' => Cons(CoreTerm, CRel k', arg_rels k')
+-- The outermost field comes first in the application and has the largest
+-- de Bruijn index under the case binders.
+def apply_case_rels : Nat -> CoreTerm -> CoreTerm :=
+  fix apply_case_rels (count : Nat) (head : CoreTerm) : CoreTerm :=
+    match count with
+    | Z => head
+    | S rest => apply_case_rels rest (CApp head (CRel rest))
     end;
+
+def apply_case_arguments (head : CoreTerm) (params : List CoreTerm) (depth : Nat) : CoreTerm :=
+    (fix apply_params (xs : List CoreTerm) (term : CoreTerm) : CoreTerm :=
+      match xs with
+      | Nil => apply_case_rels depth term
+      | Cons param rest => apply_params rest (CApp term (lift depth param))
+      end) params head;
 
 def branch_expected (ind : Nat) (nparams : Nat) (params : List CoreTerm) (p : CoreTerm) (j : Nat) (arg_types : List CoreTerm) (index_args : List CoreTerm) : CoreTerm :=
     let k : Nat := length CoreTerm arg_types in
     mk_pis arg_types
       (CApp
           (mk_app(lift k p, index_args))
-          (mk_app (CConstruct ind j nparams)
-            (append(CoreTerm, lift_list k params, arg_rels k))));
+          (apply_case_arguments (CConstruct ind j nparams) params k));
 
 def return_pred_indices_indexed (sig : CheckEnvironment) (ind : Nat) (nindices : Nat)
     (params : List CoreTerm) : Nat -> Nat -> CoreTerm -> CoreTerm -> CheckResult Unit :=
@@ -284,8 +285,7 @@ def return_pred_indices_indexed (sig : CheckEnvironment) (ind : Nat) (nindices :
             | MkPi domain codomain =>
                 match remaining with
                 | Z =>
-                    let expected : CoreTerm := mk_app (CInd ind)
-                      (append(CoreTerm, lift_list nindices params, arg_rels nindices)) in
+                    let expected : CoreTerm := apply_case_arguments (CInd ind) params nindices in
                     check_bind Unit Unit (check_convertible_indexed fuel' sig domain expected)
                       (fun (_same : Unit) =>
                         check_map Nat Unit (fun (_level : Nat) => MkUnit)
