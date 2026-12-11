@@ -22,6 +22,23 @@ def mir_generated (block : MirBlock) : List Nat :=
         match mir_destination instruction with | Nothing => values | Just id => mir_add id values end)
         ([] : List Nat) instructions end;
 
+private def mir_reached_index (ids : List Nat) : EntryIndex :=
+    foldl Nat EntryIndex
+      (fun (tree : EntryIndex) (id : Nat) => entry_index_insert id EntryIndexReserved tree)
+      EntryIndexEmpty ids;
+
+private def mir_reached_id (ids : List Nat) : Nat -> Bool :=
+    match ids with
+    | Nil => fun (_ : Nat) => False
+    | Cons first rest => match rest with
+      | Nil => eqNat first
+      | Cons _ _ =>
+          let index : EntryIndex := mir_reached_index ids in
+          fun (id : Nat) => match entry_index_lookup id index with
+            | Nothing => False | Just _ => True end
+      end
+    end;
+
 -- A host may release a round's temporary allocations after retaining its
 -- exact frontier. The same foldr, frozen seen set and fuel step stay here.
 private def mir_reachable_ids_with
@@ -30,9 +47,7 @@ private def mir_reachable_ids_with
     (fix go (remaining : Nat) (seen : List Nat) : Either MirError (List Nat) :=
       match remaining with | Z => Left MirError (List Nat) MirResourceExhausted | S next =>
         let reached : List Nat := run_ids (fun (_ : Unit) =>
-          let seen_index : EntryIndex := foldl Nat EntryIndex
-            (fun (index : EntryIndex) (id : Nat) => entry_index_insert id EntryIndexReserved index)
-            EntryIndexEmpty seen in
+          let seen_index : EntryIndex := mir_reached_index seen in
           -- Only the new prefix needs deduplication. Keep the callback's original tail, including duplicates.
           let added : List Nat := foldr MirBlock (List Nat) (fun (block : MirBlock) (ids : List Nat) =>
             match entry_index_lookup (mir_block_id block) seen_index with
@@ -54,8 +69,12 @@ def mir_reachable_with
     (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
     match mir_reachable_ids_with run_ids fuel entry blocks with
     | Left error => Left MirError Unit error
-    | Right reached => mir_each MirBlock (fun (block : MirBlock) =>
-        mir_require(mir_has(mir_block_id block, reached), MirUnreachableBlock (mir_block_id block))) blocks end;
+    | Right reached =>
+        -- Equal lengths do not imply equal IDs after the host callback.
+        let contains : Nat -> Bool := mir_reached_id reached in
+        mir_each MirBlock (fun (block : MirBlock) =>
+          let id : Nat := mir_block_id block in
+          mir_require (contains id) (MirUnreachableBlock id)) blocks end;
 
 def mir_reachable (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
     mir_reachable_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks;
@@ -64,10 +83,8 @@ def mir_reachable (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either M
 def mir_reachable_blocks (fuel : Nat) (entry : Nat) (blocks : List MirBlock)
     : Either MirError (List MirBlock) :=
     mapRight MirError (List Nat) (List MirBlock) (fun (reached : List Nat) =>
-      let index : EntryIndex := foldl Nat EntryIndex (fun (tree : EntryIndex) (id : Nat) =>
-        entry_index_insert id EntryIndexReserved tree) EntryIndexEmpty reached in
-      filter MirBlock (fun (block : MirBlock) => match entry_index_lookup (mir_block_id block) index with
-        | Nothing => False | Just _ => True end) blocks)
+      let contains : Nat -> Bool := mir_reached_id reached in
+      filter MirBlock (fun (block : MirBlock) => contains (mir_block_id block)) blocks)
       (mir_reachable_ids_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks);
 
 def mir_predecessor_values (target : Nat) (facts : List MirBlockFact)

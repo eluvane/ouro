@@ -208,15 +208,39 @@ def implicit_nat_keys_equal (left : List Nat) (right : List Nat) : Bool :=
     | Cons x rest, Cons y tail => andb(eqNat x y, same rest tail)
     end) left right;
 
+-- Match the key encoding directly. Binder names count, and unsupported
+-- shapes disagree even with themselves.
 def implicit_hints_agree (left : Surface) (right : Surface) : Bool :=
-  match implicit_hint_key fuel1k left with
-  | Nothing => False
-  | Just a =>
-      match implicit_hint_key fuel1k right with
-      | Nothing => False
-      | Just b => implicit_nat_keys_equal a b
-      end
-  end;
+  (fix same (remaining : Nat) (a : Surface) (b : Surface) : Bool :=
+    match remaining with
+    | Z => False
+    | S next =>
+        match a with
+        | SVar name => if let SVar other := (b : Surface) then eqNat name other else False
+        | SSort level => if let SSort other := (b : Surface) then eqNat level other else False
+        | SInd name => if let SInd other := (b : Surface) then eqNat name other else False
+        | SConst name => if let SConst other := (b : Surface) then eqNat name other else False
+        | SApp fn arg =>
+            if let SApp other_fn other_arg := (b : Surface) then
+              if same next fn other_fn then same next arg other_arg else False
+            else False
+        | SPi binder domain codomain =>
+            if let SPi other other_domain other_codomain := (b : Surface) then
+              if eqNat binder other then
+                if same next domain other_domain then same next codomain other_codomain else False
+              else False
+            else False
+        | SLam _ _ _ => False
+        | SLet _ _ _ _ => False
+        | SConstruct _ _ _ => False
+        | SCase _ _ _ _ => False
+        | SFix _ _ _ _ _ => False
+        | SHole _ => False
+        | SEffectRow _ => False
+        | SPerform _ _ => False
+        | SStr _ _ => False
+        end
+    end) fuel1k left right;
 
 private def implicit_hint_has_key : Nat -> Surface -> Bool :=
   fix supports (remaining : Nat) (part : Surface) : Bool :=
