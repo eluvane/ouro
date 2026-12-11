@@ -46,6 +46,15 @@ unvisited tail untouched. Unsupported key or list shapes call the captured
 original function with the complete original list. This host walk adds no
 declaration acceptance authority and does not establish native independence.
 
+The packed lowerer can also accelerate `lookup_def_info`. The packer checks
+the [lookup body](../compiler/lower_env.ouro), the
+[`DefInfo` layout](../compiler/pipeline_abi.ouro) and the equality and list
+bindings used by `lookup_local`. The index belongs to one lowering call and
+only applies to the original definition list. The first matching row wins,
+even when it has no implicit parameters. Keys outside the index range use
+a linear scan. If the host cannot compare the keys or read the list, it
+calls the original Ouro function from the head of the list.
+
 The parser records each private declaration and its generated members in the
 owning source unit. Module resolution keeps owner-local access and removes
 those members from external plain, selected, qualified, local-open, transitive,

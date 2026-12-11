@@ -47,17 +47,17 @@ static int test_lower_lookup_concat(ouro_v *(*wrap)(ouro_v *), int fields)
 	ouro_v *rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){prefix, right});
 	ouro_v *result = ouro_apply(ouro_apply(lookup, first), rows);
 	unsigned int depth;
-	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? first_row : first))
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 2 ? first : first_row))
 		return test_fail("lower lookup first match in concatenation");
 	result = ouro_apply(ouro_apply(lookup, last), rows);
-	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? last_row : last))
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 2 ? last : last_row))
 		return test_fail("lower lookup right match in concatenation");
 	result = ouro_apply(ouro_apply(lookup, missing), rows);
 	if (result->tag != 0 || result->n != 0)
 		return test_fail("lower lookup miss in concatenation");
 	rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){prefix, bad});
 	result = ouro_apply(ouro_apply(lookup, first), rows);
-	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? first_row : first))
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 2 ? first : first_row))
 		return test_fail("lower lookup read past first match");
 	result = ouro_apply(ouro_apply(lookup, missing), rows);
 	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != missing || OURO_F(result, 1) != rows)
@@ -72,6 +72,40 @@ static int test_lower_lookup_concat(ouro_v *(*wrap)(ouro_v *), int fields)
 	result = ouro_apply(ouro_apply(lookup, first), rows);
 	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != first || OURO_F(result, 1) != rows)
 		return test_fail("lower lookup lost original input on deep concatenation");
+	return 0;
+}
+
+static int test_lower_def_index(void)
+{
+	struct lower_name_index indexes[LOWER_INDEX_COUNT] = {0};
+	struct lower_name_index *previous = lower_name_indexes;
+	struct lower_name_index *index = &indexes[LOWER_DEF_NAMES];
+	ouro_v *page[LOWER_INDEX_PAGE_SIZE] = {0};
+	ouro_v **pages[LOWER_INDEX_PAGE_COUNT] = {page};
+	ouro_v *lookup = ouro_wrap_lower_def_lookup(ouro_clos(test_lookup_fallback_name, 0));
+	ouro_v *key = ouro_nat(7), *missing = ouro_nat(9);
+	ouro_v *first = ouro_ctor(0, 3, (ouro_v *[]){key, ouro_nat(0), test_nil()});
+	ouro_v *second = ouro_ctor(0, 3, (ouro_v *[]){key, ouro_nat(1), test_nil()});
+	ouro_v *tail = test_cons(second, test_nil());
+	ouro_v *rows = test_cons(first, tail);
+	ouro_v *hit, *miss = 0, *other, *fallback;
+	int i;
+	index->source = index->rows.next = rows;
+	index->pages = pages;
+	lower_name_indexes = indexes;
+	for (i = 0; i < LOWER_INDEX_LOOKUPS; ++i)
+		miss = ouro_apply(ouro_apply(lookup, missing), rows);
+	hit = ouro_apply(ouro_apply(lookup, key), rows);
+	other = ouro_apply(ouro_apply(lookup, key), tail);
+	fallback = ouro_apply(ouro_apply(lookup, test_nil()), rows);
+	lower_name_indexes = previous;
+	if (miss->tag != 0 || miss->n != 0 || page[7] != first ||
+	    hit->tag != 1 || hit->n != 1 || OURO_F(hit, 0) != first)
+		return test_fail("lower definition index lost the first unmarked definition");
+	if (other->tag != 1 || other->n != 1 || OURO_F(other, 0) != second)
+		return test_fail("lower definition index escaped its source list");
+	if (fallback->tag != 2 || fallback->n != 2 || OURO_F(fallback, 1) != rows)
+		return test_fail("lower definition lookup lost the original list on fallback");
 	return 0;
 }
 
@@ -2824,6 +2858,10 @@ int main(int argc, char **argv)
 		result = test_lower_contract_context();
 	else if (strcmp(argv[1], "check-module-context") == 0) {
 		result = test_lower_lookup_concat(ouro_wrap_lower_ctor_lookup, 6);
+		if (result == 0)
+			result = test_lower_lookup_concat(ouro_wrap_lower_def_lookup, 3);
+		if (result == 0)
+			result = test_lower_def_index();
 		if (result == 0)
 			result = test_lower_lookup_concat(ouro_wrap_module_lookup, 2);
 		if (result == 0)

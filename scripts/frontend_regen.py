@@ -129,17 +129,21 @@ inductive CtorInfo : Type :=
 )
 
 
-def lower_ctor_lookup_capability(text: str) -> bool:
-    name = "ouro_wrap_lower_ctor_lookup"
+def _lower_info_lookup_capability(text: str, kind: str) -> bool:
+    name = f"ouro_wrap_lower_{kind}_lookup"
     if name not in text:
         return False
-    definition = ("ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw)\n{\n"
-                  "\treturn ouro_clos(lower_ctor_lookup_name, ouro_cons(raw, 0));\n}")
+    definition = (f"ouro_v *{name}(ouro_v *raw)\n{{\n"
+                  f"\treturn ouro_clos(lower_{kind}_lookup_name, ouro_cons(raw, 0));\n}}")
     boundary = text.find("#ifndef OURO_FE_FLAT_EXPORTS")
     if text.count(name) != 1 or text.count(definition) != 1 or (
             boundary < 0 or text.index(definition) >= boundary):
-        raise RuntimeError("malformed, duplicate or conditional lower ctor lookup runtime capability")
+        raise RuntimeError(f"malformed, duplicate or conditional lower {kind} lookup runtime capability")
     return True
+
+
+def lower_ctor_lookup_capability(text: str) -> bool:
+    return _lower_info_lookup_capability(text, "ctor")
 
 
 def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
@@ -148,6 +152,9 @@ def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
     runtime_text = _read_bound_text(runtime, current, "selected lower ctor lookup runtime input changed or is missing",
                                     "frontend runtime")
     available = lower_ctor_lookup_capability(runtime_text)
+    def_info = _lower_info_lookup_capability(runtime_text, "def")
+    if def_info and not available:
+        raise RuntimeError("lower definition lookup requires the lowerer source bindings")
     sources = []
     if available:
         compacted = {}
@@ -162,7 +169,7 @@ def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
                 return re.findall(r"[A-Za-z_][A-Za-z0-9_']*|:=|->|[^\s]", value)
             if len(matches) != 1 or tokens(matches[0]) != tokens(expected):
                 raise RuntimeError("lower ctor lookup source shape changed: " + path)
-    return {"capability": available, "runtime": asdict(current), "sources": sources}
+    return {"capability": available, "def_info": def_info, "runtime": asdict(current), "sources": sources}
 
 
 def lower_ctor_lookup_binding(tag: str, mod: str, root: str, units: Sequence[str],
@@ -828,6 +835,7 @@ def emit_one(
                             close_exports=close_exports)
     key = hash_json({**inputs, **bindings})
     lookup = inputs["lower_ctor_lookup"]
+    def_info = lookup["selected"] and lookup["def_info"]
     module_lookup = bindings["module_lookup"]
     local_lookup = bindings["lower_local_lookup"]
     source_name_compare = bindings["source_name_compare_scope"]
@@ -885,7 +893,7 @@ def emit_one(
         if local_lookup["selected"]:
             packer.hook_lower_local_lookup(original,
                                           units, canonical_units, root, lookup_sources, mod, installed=True,
-                                          static_index=static_index)
+                                          static_index=static_index, def_info=def_info)
         if source_name_compare["selected"]:
             packer.hook_source_name_compare_scope(original,
                 units, canonical_units, root, lookup_sources, mod, installed=True, static_index=static_index,
@@ -953,7 +961,7 @@ def emit_one(
                                               static_index=current_static_index())
         if local_lookup["selected"]:
             text = packer.hook_lower_local_lookup(text, units, canonical_units, root, lookup_sources, mod,
-                                                   static_index=current_static_index())
+                                                   static_index=current_static_index(), def_info=def_info)
         if source_name_compare["selected"]:
             text = packer.hook_source_name_compare_scope(text, units, canonical_units, root, lookup_sources, mod,
                                                           static_index=current_static_index(),

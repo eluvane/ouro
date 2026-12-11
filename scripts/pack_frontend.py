@@ -208,6 +208,28 @@ inductive Surface : Type :=
 )
 LOWER_LOCAL_LOOKUP_SOURCE_PATHS = tuple(dict.fromkeys(
     row[0] for row in LOWER_LOCAL_LOOKUP_SOURCE_SHAPES))
+LOWER_DEF_LOOKUP_SOURCE_SHAPES = (
+    (LOWER_LOCAL_LOOKUP_OWNER, "def", "lookup_def_info", """
+def lookup_def_info (name : Nat) (defs : List DefInfo) : Maybe DefInfo :=
+    (fix go (rest : List DefInfo) : Maybe DefInfo :=
+      match rest with
+      | Nil => Nothing DefInfo
+      | Cons info tail =>
+          match info with
+          | DefInfoOf current _ _ =>
+              match eqNat name current with
+              | True => Just DefInfo info
+              | False => go tail
+              end
+          end
+      end) defs;
+"""),
+    ("compiler/pipeline_abi.ouro", "inductive", "DefInfo", """
+inductive DefInfo : Type :=
+  | DefInfoOf : Nat -> Nat -> List DefParam -> DefInfo;
+"""),
+)
+_LOWER_DEF_LOOKUP_DECL = "ouro_v *ouro_wrap_lower_def_lookup(ouro_v *raw);\n"
 
 
 PRELUDE_ARITHMETIC_OWNER = "std/prelude.ouro"
@@ -1119,16 +1141,26 @@ def lower_local_lookup_source_contract(sources, *, token_cache=None):
 
 
 def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module="", *, installed=False,
-                            static_index: StaticSymbolIndex | None = None):
+                            static_index: StaticSymbolIndex | None = None, def_info=False):
+    if def_info and (module != "_lo" or entry != "compiler/lower.ouro"
+                     or LOWER_LOCAL_LOOKUP_OWNER not in units or "compiler/pipeline_abi.ouro" not in units):
+        raise RuntimeError("lower definition lookup translation-unit route changed")
     if LOWER_LOCAL_LOOKUP_OWNER not in units:
         return text
     static_index = StaticSymbolIndex.for_text(text, static_index)
     lower_local_lookup_source_contract(sources, token_cache=static_index.shape_tokens)
-    routes = (("lookup_local", "lookup_local", (LOWER_LOCAL_LOOKUP_OWNER,)),
+    wrappers = {"lookup_local": "ouro_wrap_module_lookup"}
+    if def_info:
+        # Both lookups use the same verified eqNat, List and Maybe bindings.
+        # The definition lookup returns the complete row, including its prefix.
+        require_source_shapes(sources, LOWER_DEF_LOOKUP_SOURCE_SHAPES, "lower definition lookup",
+                              token_cache=static_index.shape_tokens)
+        wrappers["lookup_def_info"] = "ouro_wrap_lower_def_lookup"
+    routes = (*((name, name, (LOWER_LOCAL_LOOKUP_OWNER,)) for name in wrappers),
               ("eqNat", "eqNat", ("compiler/base.ouro",)))
     getters = scoped_host_export_getters(text, units, canonical_units, entry, sources, routes, module,
                                          export_index=static_index.exports)
-    if set(getters) != {"lookup_local", "eqNat"} or len(set(getters.values())) != 2:
+    if set(getters) != {*wrappers, "eqNat"} or len(set(getters.values())) != len(routes):
         raise RuntimeError("missing or aliased lower local lookup dependency")
     definition_counts = static_index.definition_counts
     static_starts = static_index.starts
@@ -1151,7 +1183,7 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
         tail = f";ouro_static_end();}}return {cache};}}"
         return header, tail, cache, gid
 
-    for name in ("lookup_local", "eqNat"):
+    for name in (*wrappers, "eqNat"):
         getter = getters[name]
         header, tail, cache, gid = envelope(getter)
         fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
@@ -1159,7 +1191,7 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
         if name == "eqNat" and text.count(fast) == 1:
             continue
         raw_pattern = rf"ouro_(?:clos|fix)\(ouro_f{gid}_,env\)"
-        value = rf"ouro_wrap_module_lookup\({raw_pattern}\)" if installed and name == "lookup_local" else raw_pattern
+        value = rf"{wrappers[name]}\({raw_pattern}\)" if installed and name in wrappers else raw_pattern
         unique(re.escape(header) + value + re.escape(tail), name + " getter", symbol=getter)
         for step in range(2):
             suffix = "0_" * step + gid + "_"
@@ -1196,15 +1228,23 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
     if (text.count("ouro_wrap_module_lookup") != expected
             or text.count(_MODULE_LOOKUP_DECL) != int(bool(other or installed))):
         raise RuntimeError("missing, duplicate or unexpected lower local lookup wrapper")
+    if (text.count("ouro_wrap_lower_def_lookup") != 2 * int(def_info and installed)
+            or text.count(_LOWER_DEF_LOOKUP_DECL) != int(def_info and installed)):
+        raise RuntimeError("missing, duplicate or unexpected lower definition lookup wrapper")
     if installed:
         return text
-    header, tail, _cache, gid = envelope(getters["lookup_local"])
-    match = unique(re.escape(header) + rf"(?P<raw>ouro_(?:clos|fix)\(ouro_f{gid}_,env\))"
-                   + re.escape(tail), "raw getter", symbol=getters["lookup_local"])
-    replacement = header + f"ouro_wrap_module_lookup({match.group('raw')})" + tail
-    replacements = [(match.start(), match.end(), replacement)]
-    if not other:
-        replacements.append((include.end(), include.end(), _MODULE_LOOKUP_DECL))
+    replacements = []
+    for name, wrapper in wrappers.items():
+        header, tail, _cache, gid = envelope(getters[name])
+        match = unique(re.escape(header) + rf"(?P<raw>ouro_(?:clos|fix)\(ouro_f{gid}_,env\))"
+                       + re.escape(tail), "raw getter", symbol=getters[name])
+        replacement = header + f"{wrapper}({match.group('raw')})" + tail
+        replacements.append((match.start(), match.end(), replacement))
+    declarations = "" if other else _MODULE_LOOKUP_DECL
+    if def_info:
+        declarations += _LOWER_DEF_LOOKUP_DECL
+    if declarations:
+        replacements.append((include.end(), include.end(), declarations))
     return replace_spans(text, replacements)
 
 

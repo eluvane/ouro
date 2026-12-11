@@ -61,6 +61,7 @@ enum {
 	LOWER_IND_NAMES,
 	LOWER_CTOR_NAMES,
 	LOWER_DECL_TYPES,
+	LOWER_DEF_NAMES,
 	LOWER_INDEX_COUNT,
 	LOWER_INDEX_PAGE_SIZE = 256,
 	LOWER_INDEX_PAGE_COUNT = 256,
@@ -147,12 +148,22 @@ static ouro_v **lower_index_slot(struct lower_name_index *index, unsigned long k
 	return index->pages[page] != 0 ? &index->pages[page][key % LOWER_INDEX_PAGE_SIZE] : 0;
 }
 
+static int lower_row_fields(int kind)
+{
+	switch (kind) {
+	case LOWER_CTOR_NAMES: return 6;
+	case LOWER_DEF_NAMES: return 3;
+	case LOWER_DECL_TYPES: return 2;
+	default: return 0;
+	}
+}
+
 static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **found)
 {
 	struct lower_name_index *index;
 	ouro_v **entry;
 	unsigned long wanted;
-	int fields = kind == LOWER_CTOR_NAMES ? 6 : kind == LOWER_DECL_TYPES ? 2 : 0;
+	int fields = lower_row_fields(kind);
 	if (lower_name_indexes == 0 || source == 0)
 		return 0;
 	index = &lower_name_indexes[kind];
@@ -200,16 +211,21 @@ static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **f
 	}
 }
 
-static ouro_v *lower_ctor_lookup_list(ouro_env *env, ouro_v *original)
+static ouro_v *lower_info_lookup(int kind, ouro_env *env, ouro_v *original)
 {
 	ouro_v *raw = ouro_get(env, 1);
 	ouro_v *name = ouro_get(env, 0);
 	ouro_v *info;
-	if (lower_index_lookup(LOWER_CTOR_NAMES, original, name, &info) ||
-	    lower_list_lookup(original, name, 6, &info))
+	if (lower_index_lookup(kind, original, name, &info) ||
+	    lower_list_lookup(original, name, lower_row_fields(kind), &info))
 		return info != 0 ? ouro_ctor(1, 1, &info) : ouro_ctor(0, 0, 0);
 	/* Retry from the original head with the captured canonical function. */
 	return ouro_apply(ouro_apply(raw, name), original);
+}
+
+static ouro_v *lower_ctor_lookup_list(ouro_env *env, ouro_v *original)
+{
+	return lower_info_lookup(LOWER_CTOR_NAMES, env, original);
 }
 
 static ouro_v *lower_ctor_lookup_name(ouro_env *env, ouro_v *name)
@@ -220,6 +236,21 @@ static ouro_v *lower_ctor_lookup_name(ouro_env *env, ouro_v *name)
 ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw)
 {
 	return ouro_clos(lower_ctor_lookup_name, ouro_cons(raw, 0));
+}
+
+static ouro_v *lower_def_lookup_list(ouro_env *env, ouro_v *original)
+{
+	return lower_info_lookup(LOWER_DEF_NAMES, env, original);
+}
+
+static ouro_v *lower_def_lookup_name(ouro_env *env, ouro_v *name)
+{
+	return ouro_clos(lower_def_lookup_list, ouro_cons(name, env));
+}
+
+ouro_v *ouro_wrap_lower_def_lookup(ouro_v *raw)
+{
+	return ouro_clos(lower_def_lookup_name, ouro_cons(raw, 0));
 }
 
 static ouro_v *module_lookup_list(ouro_env *env, ouro_v *original)
@@ -1439,7 +1470,7 @@ static int lower_mem_nat(ouro_v *name, ouro_v *source)
 static ouro_v *indexed_lower_expr(ouro_env *env, ouro_v *expr)
 {
 	static const char *const projections[LOWER_INDEX_COUNT] = {
-		"env_constIds", "env_indIds", "env_ctors", "env_declTypes"
+		"env_constIds", "env_indIds", "env_ctors", "env_declTypes", "env_defInfos"
 	};
 	struct lower_name_index indexes[LOWER_INDEX_COUNT] = {0};
 	struct lower_name_index *previous = lower_name_indexes;

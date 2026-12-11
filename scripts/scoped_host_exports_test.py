@@ -1019,7 +1019,7 @@ class ScopedHostExports(unittest.TestCase):
         owner, homonym, entry = "compiler/lower_env.ouro", "tools/analyze/drive_env.ouro", "compiler/lower.ouro"
         units = (owner, homonym, entry)
         sources = {unit: (ROOT / unit).read_text(encoding="utf-8") for unit in units}
-        names = ("env_constIds", "env_indIds", "env_ctors", "env_declTypes")
+        names = ("env_constIds", "env_indIds", "env_ctors", "env_declTypes", "env_defInfos")
         self.assertTrue(set(names).isdisjoint(FLAT_FRONTEND_REQUIRED))
         self.assertTrue(set(names).isdisjoint(alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES))
         rows = tuple((f"_ouro_m_0_{name}", getter) for getter, name in enumerate(names, 7))
@@ -1031,8 +1031,8 @@ class ScopedHostExports(unittest.TestCase):
             match = re.search(rf'case (\d+):return "{name}";', installed)
             self.assertIsNotNone(match)
             self.assertIn(f"case {match[1]}:return ouro_g{getter}();", installed)
-        self.assertIn('case 4:return "_ouro_m_1_env_ctors";', installed)
-        self.assertIn("case 4:return ouro_g17();", installed)
+        self.assertIn(f'case {len(names)}:return "_ouro_m_1_env_ctors";', installed)
+        self.assertIn(f"case {len(names)}:return ouro_g17();", installed)
 
     def test_decl_type_routes_bind_the_pipeline_support_getters(self):
         owner, homonym, entry = "compiler/pipeline_support.ouro", "tests/homonym.ouro", UNITS[-1]
@@ -1071,7 +1071,9 @@ class ScopedHostExports(unittest.TestCase):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
         self.assertEqual(len(aliases), 198)
         self.assertEqual(len(set(aliases)), 198)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 63)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 64)
+        self.assertEqual([route for route in PACKED_FRONTEND_EXPORT_ROUTES if route[1] == "env_defInfos"],
+                         [("_lo", "env_defInfos", "env_defInfos", ("compiler/lower_env.ouro",))])
         plan = "checked_program_c_emission_plan_indexed"
         self.assertEqual([(module, name, owners) for module, alias, name, owners in PACKED_FRONTEND_EXPORT_ROUTES
                           if alias == plan], [("_pl", plan, ("compiler/checked_program_output.ouro",))])
