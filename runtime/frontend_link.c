@@ -1307,6 +1307,13 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 		fputs("ouro_rt: invalid PE lifetime arity\n", stderr);
 		exit(1);
 	}
+	/* Only a fresh function scan has four arguments left and no saved
+	   argument. Keep its measured text across per-function contexts. */
+	if (remaining == 4 && env->next->next == 0) {
+		result = context_call(env->next->v, 1, &argument);
+		return ouro_clos(pe_scoped_argument,
+			ouro_cons(ouro_nat(3), ouro_cons(result, 0)));
+	}
 	if (remaining > 1)
 		return ouro_clos(pe_scoped_argument,
 			ouro_cons(ouro_nat(remaining - 1), ouro_cons(argument, env->next)));
@@ -1321,11 +1328,11 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 		env = env->next;
 	}
 #ifdef OURO_FE_FLAT_EXPORTS
-	/* Two arguments identify pe_apply_patches. Four identify pe_function_scan. */
+	/* Two arguments identify pe_apply_patches. Three identify the prepared scan. */
 	apply_patches = count == 2;
 	if (apply_patches)
 		codegen_phase_timing("pe-apply-patches-start");
-	if (count == 4)
+	if (count == 3)
 		scan_ordinal = pe_function_scan_timing_sample();
 	if (scan_ordinal != 0)
 		pe_function_scan_timing("start", scan_ordinal, args[1]);

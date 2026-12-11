@@ -1433,6 +1433,8 @@ static int test_pe_operations(void)
 	ouro_v *measured = ouro_ctor(0, 2, (ouro_v *[]){section, ouro_nat(sizeof(bytes))});
 	ouro_v *arguments[5];
 	ouro_v *fixup = FIND(lo, "pe_resolve_fixup_indexed_with");
+	ouro_v *scan = FIND(lo, "pe_function_scan");
+	ouro_v *prepared;
 	arguments[0] = ouro_nat(2147483647UL);
 	if (test_pe_operation(FIND(lo, "pe_word32"), arguments, 1))
 		return 1;
@@ -1454,11 +1456,15 @@ static int test_pe_operations(void)
 	arguments[2] = ouro_ctor(0, 4, (ouro_v *[]){ouro_nat(7), ouro_nat(1),
 		test_nil(), test_nil()});
 	arguments[3] = test_nil();
-	if (test_pe_operation(FIND(lo, "pe_function_scan"), arguments, 4))
+	if (test_pe_operation(scan, arguments, 4))
+		return 1;
+	prepared = ouro_apply(scan, sections);
+	if (test_pe_operation(prepared, arguments + 1, 3))
 		return 1;
 	arguments[2] = ouro_ctor(0, 4, (ouro_v *[]){ouro_nat(8), ouro_nat(1),
 		test_nil(), test_nil()});
-	if (test_pe_operation(FIND(lo, "pe_function_scan"), arguments, 4))
+	if (test_pe_operation(scan, arguments, 4)
+	    || test_pe_operation(prepared, arguments + 1, 3))
 		return 1;
 	arguments[0] = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(24576), ouro_nat(20480), sections});
 	arguments[1] = test_cons(ouro_ctor(0, 4, (ouro_v *[]){test_nil(),

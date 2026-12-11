@@ -132,8 +132,11 @@ def pe_encode_frame (name : Nat) (frame : PeFrame) : Either PeError PeUnwindInfo
         | Right _ => pe_probed_encoding saved allocation probe end end
     end;
 
-def pe_function_scan (sections : List PePlacedSection) (symbols : List PeSymbol)
-    (function : PeFunction) (cursor : Maybe (Pair Nat (List Nat))) : Either PeError PeFunctionScan :=
+def pe_function_scan (sections : List PePlacedSection) :
+    List PeSymbol -> PeFunction -> Maybe (Pair Nat (List Nat)) -> Either PeError PeFunctionScan :=
+    -- The file size includes padding. Only the original text bounds a function.
+    let measured : Maybe (Pair PePlacedSection Nat) := pe_section_lookup sections PeText in
+    fun (symbols : List PeSymbol) (function : PeFunction) (cursor : Maybe (Pair Nat (List Nat))) =>
     match function with
     | PeCodeFunction name size label frame =>
       match pe_find_symbol name symbols with
@@ -144,12 +147,12 @@ def pe_function_scan (sections : List PePlacedSection) (symbols : List PeSymbol)
           match pe_section_equal section PeText with
           | False => Left PeError PeFunctionScan (PeInvalidFunction name)
           | True =>
-            match pe_find_section PeText sections with
+            match measured with
             | Nothing => Left PeError PeFunctionScan (PeInvalidFunction name)
-            | Just text =>
+            | Just entry =>
+              let (MkPair text bytes_len) := entry in
               match text with
               | PeSectionAt _ rva _ _ bytes =>
-                let bytes_len : Nat := length Nat bytes in
                 match andb (ltb_nat 0 size)
                     (andb(ltb_nat offset bytes_len, leb_nat(size, sub bytes_len offset))) with
                 | False => Left PeError PeFunctionScan (PeInvalidFunction name)
@@ -210,12 +213,14 @@ private def pe_function_symbol (symbols : List PeSymbol) (index : Maybe PeSymbol
 
 def pe_collect_functions (sections : List PePlacedSection) (symbols : List PeSymbol)
     (functions : List PeFunction) : Either PeError (List PeFunctionInfo) :=
-    let index : Maybe PeSymbolIndex := match functions with
+    match functions with
+    | Nil => Right(PeError, List PeFunctionInfo, [] : List PeFunctionInfo)
+    | Cons _ following =>
+    let scan : List PeSymbol -> PeFunction -> Maybe (Pair Nat (List Nat)) -> Either PeError PeFunctionScan :=
+      pe_function_scan sections in
+    let index : Maybe PeSymbolIndex := match following with
       | Nil => Nothing PeSymbolIndex
-      | Cons _ tail => match tail with
-        | Nil => Nothing PeSymbolIndex
-        | Cons _ _ => Just PeSymbolIndex (pe_symbol_index_from_symbols symbols)
-        end
+      | Cons _ _ => Just PeSymbolIndex (pe_symbol_index_from_symbols symbols)
       end in
     (fix go (rest : List PeFunction) (previous_end : Nat)
         (cursor : Maybe (Pair Nat (List Nat))) : Either PeError (List PeFunctionInfo) :=
@@ -223,7 +228,7 @@ def pe_collect_functions (sections : List PePlacedSection) (symbols : List PeSym
       | Nil => Right(PeError, List PeFunctionInfo, [] : List PeFunctionInfo)
       | Cons function tail =>
         -- Keep the scan's lifetime boundary after selecting the original symbol.
-        match pe_function_scan sections (pe_function_symbol symbols index function) function cursor with
+        match scan (pe_function_symbol symbols index function) function cursor with
         | Left err => Left PeError (List PeFunctionInfo) err
         | Right scanned => match scanned with | PeFunctionScanAt info source =>
           match info with
@@ -235,7 +240,8 @@ def pe_collect_functions (sections : List PePlacedSection) (symbols : List PeSym
             end
           end end
         end
-      end) functions 0 (Nothing (Pair(Nat, List Nat)));
+      end) functions 0 (Nothing (Pair(Nat, List Nat)))
+    end;
 
 def pe_entry_rva (name : Nat) : List PeFunctionInfo -> Either PeError Nat :=
   fix pe_entry_rva (functions : List PeFunctionInfo) : Either PeError Nat :=
