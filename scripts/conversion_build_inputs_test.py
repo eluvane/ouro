@@ -71,10 +71,14 @@ class BuildInputsTests(unittest.TestCase):
                 SimpleNamespace(fuel=10), Mock(), self.work / "compiler", out, self.work / "config")
 
     def test_build_accepts_unchanged_generated_inputs(self):
-        receipt = self.build(self.work / "unchanged", compile_fixture)
+        compile_c = Mock(side_effect=compile_fixture)
+        with patch.object(trace.native, "LOOPBACK_LIBRARIES", ("-lws2_32",)):
+            receipt = self.build(self.work / "unchanged", compile_c)
         report = read_json_object(receipt)
         self.assertEqual(report["status"], "pass")
         self.assertEqual(set(report["binaries"]), {"baseline", "instrumented", "replay"})
+        self.assertEqual([call.kwargs["link_libraries"] for call in compile_c.call_args_list],
+                         [("-lws2_32",)] * 3)
 
     def test_build_rejects_changed_shards_before_compiling(self):
         materialize = trace.build.GCS.materialize_generated_c_shards

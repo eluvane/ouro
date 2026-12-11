@@ -95,6 +95,7 @@ def host_settings(cfg, config_path):
         "object_cflags": [*build.object_profile_cflags(cflags, json.loads(compiler_id)["version"]),
                           *native.EXTRA_CFLAGS],
         "link_flags": [*cflags, *build.host_link_flags(cfg)],
+        "link_libraries": list(native.LOOPBACK_LIBRARIES),
         "include_dirs": list(trace.INCLUDES),
         "jobs": build.jobs_value(cfg),
         "environment": {name: os.environ.get(name, "") for name in
@@ -180,7 +181,7 @@ def build_stock(tools, out, cfg, config_path):
         result = build.build_c_executable(
             cfg, name="conversion-stock", sources=sources, output=bin_dir / filename, object_dir=object_dir,
             include_dirs=[ROOT / include for include in trace.INCLUDES], extra_cflags=native.EXTRA_CFLAGS,
-            jobs=host["jobs"], report_path=report_path,
+            link_libraries=native.LOOPBACK_LIBRARIES, jobs=host["jobs"], report_path=report_path,
         )
         if result["compiler_id"] != host["compiler_id"]:
             raise RuntimeError(f"{filename}: C compiler identity changed during the build")
