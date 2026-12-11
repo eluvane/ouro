@@ -5,9 +5,10 @@
 
 ## Summary
 
-Add explicit execution contracts for erased proof parameters, affine buffer
-programs, and specialized Win64 execution. The checker accepts the full
-ordered source program before any execution lowering. The scope is
+This decision covers [erased proof parameters](#proof-parameters-and-bounds),
+[affine buffer programs](#affine-execution), and [specialized Win64
+execution](#win64-execution). The compiler must check the full ordered
+program and its imports before lowering it for execution. The scope is
 experimental and limited to the operations defined here.
 
 ## Motivation
@@ -25,11 +26,14 @@ none of these facts.
 An explicit `ouro.erased.function` binding marks a parameter in a named
 definition's leading telescope. The logical type remains dependent. The
 execution telescope omits marked parameters and keeps the order of the
-remaining parameters. Callers supply the proofs before projection. Calls
-must supply all marked parameters, and a function that requires unreified
-proof arguments cannot escape as an ordinary runtime value. The first
-implementation requires closed erased parameter types and witnesses. The existing
+remaining parameters. Before erasure, a direct call must supply every
+argument in the declared telescope, including proofs. Supplying only the
+marked arguments can still leave an invalid partial call. A function with
+marked parameters cannot escape as an ordinary runtime value. The first
+implementation requires closed erased parameter types and witnesses. The
 local `ouro.erased.apply` form follows the same relevance rules.
+See the [source forms](../syntax.md#checked-execution-erasure) and
+[runtime declarations](../../runtime/checked_erasure.ouro).
 
 Runtime uses of an erased value are errors. Safety proofs may use checked
 definitions and registered primitive types and pure values. The dependency
@@ -46,9 +50,11 @@ MIR and preserves all other reachable effects and live roots.
 
 ### Affine execution
 
-`Sys` is a separate checked fragment for buffer operations. It can own more
-than one allocation. Ownership may move, and the source of a move becomes
-unavailable. Shared and exclusive loans are lexical. Access checks the
+[`Sys`](../architecture.md#structured-buffer-programs) is a separate
+checked fragment for buffer operations. It extends the
+[single-buffer model](../architecture.md#checked-buffer-plans) to multiple
+allocations. A move transfers ownership and makes the source unavailable.
+Shared and exclusive loans are lexical. Access checks the
 owner, range, offset, word width, and initialization state. Writes require a
 valid exclusive right. The result and unrestricted closures cannot carry a
 loan, a raw address, or an owner.
@@ -61,6 +67,8 @@ Repeating a closed `Sys` program acquires new resources. Existing
 effectful allocator APIs keep their failure and callback behavior.
 
 ### Win64 execution
+
+#### Scalar and vector code
 
 Checked scalar self-tail calls may become jumps with parallel argument
 assignment. A local scalar register pass materializes required stack values
@@ -78,6 +86,8 @@ and a bounded specialization budget. Optional analysis exhaustion keeps the
 baseline lowering. An accepted MIR rewrite passes structural, dataflow,
 and GC validation with the same resource limits as the baseline.
 
+#### Binary64 calls
+
 The experimental `win64-binary64` foreign ABI accepts one through four
 `U64` bit carriers and returns `Runtime U64`. The arguments and return use
 the corresponding Win64 XMM registers. The first ABI excludes mixed,
@@ -86,9 +96,13 @@ foreign function's own numeric behavior. The portable binary64 arithmetic
 contract uses round-to-nearest ties-to-even and canonicalizes NaNs. It does
 not depend on a process floating-point control setting.
 
-The first threaded operation starts closed compiler-selected workers on
-disjoint owned data and an immutable input snapshot. Each worker has its
-own allocation domain. Start and join synchronization protect publication
+#### Parallel reduction
+
+The [parallel U32 reduction](../architecture.md#windows-parallel-u32-reduction)
+starts two closed compiler-selected workers. They either own separate input
+copies or read ranges of one immutable snapshot. Each worker checks its
+sum for overflow and reports failure if the sum exceeds `U32`. Each has its own
+allocation domain. Start and join synchronization protect publication
 of inputs and results. The caller joins workers before releasing inputs or
 examining returned values. No managed pointer may cross the thread boundary.
 The fragment excludes shared mutable Ouro objects, user-provided thread
@@ -122,13 +136,16 @@ decision.
 ## Validation
 
 Run accepted and rejected source fixtures through canonical checking and
-supported emitters. Test the erased definition and emitted call together.
-Compare guards, scalar loops, and register materialization against the
-baseline on identical inputs. Exercise retained roots, initialized storage,
-tail sizes and page boundaries, alias and move errors, and failure cleanup.
-Check binary64 bit results and XMM calling conventions separately. Exercise
-worker overlap and partial launch failure. Measure compile budget and code
-size separately from runtime performance.
+supported emitters. Measure compile budget and code size separately from
+runtime performance.
+
+| Contract | Required evidence |
+| --- | --- |
+| [Proof erasure](../../tests/compiler_erasure_cases.ouro) | Check the definition and emitted call together. Reject runtime proof uses, partial calls, and witnesses that depend on axioms. |
+| [Buffer programs](../../tests/compiler/systems/checked_tests.ouro) | Exercise initialization, alias and move errors, and cleanup on failure. |
+| [Native lowering](../architecture.md#direct-windows-backend) | Compare guards, scalar loops, and register materialization with the baseline on identical inputs. Exercise live roots, tail sizes, and page boundaries. |
+| [Binary64 arithmetic](../../tests/native_managed/source_binary64.ouro) and [foreign ABI](../../tests/native_binary64_abi_mir_tests.ouro) | Check bit results separately from XMM calling conventions. |
+| [Parallel reduction](../../tests/native_managed/source_parallel_u32.ouro) | Exercise worker overlap, overflow, and partial launch failure. |
 
 ## Documentation
 

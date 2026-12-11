@@ -1,32 +1,69 @@
 # Effects and IO
 
-The compiler lowers supported effects and handlers to Core, then checks the
-complete declaration closure. The standard library and runtime adapters
-provide console, filesystem, process, clock, and other host operations.
+Use `IO A` for a program that interacts with the host and returns a value
+of type `A`. [Experimental handlers](#experimental-handlers) support a
+separate, restricted source rewrite. The compiler checks the resulting
+Core declarations and their imports without executing host operations.
 
 ## IO programs
 
 An IO program declares [`main : IO Unit`](getting_started.md#run-a-native-program).
-The compiler lowers [`do` and `let!`](syntax.md#io-and-do) through the IO
-representation. The typechecker remains pure.
+In [`std/runtime.ouro`](../std/runtime.ouro), `IO A` is a transparent alias
+of `Runtime A`. `io_pure A value` returns the value in an action. The
+expression `io_bind A B action next` runs `action` and passes its result
+to `next : A -> IO B` when the combined action executes.
+
+[`do` and `let!`](syntax.md#io-and-do) express the same sequencing. An
+ordinary `let` can store an action. Running that action twice performs
+the operation twice. To reuse its result, bind the result once with
+`let!`. For example, two executions of `readLine` consume successive
+input, while printing a bound line twice needs only one read.
+
+### Handling errors
+
+For `IO (Either E A)`, `match!` executes one action and exposes either
+the error or the value. In a source file at the repository root, this
+program writes the contents of `README.md` to stdout. Run it from that
+directory so that the host resolves the input path there.
+
+```ouro
+import "std/fs.ouro";
+
+-- @entry main
+def main : IO Unit :=
+  match! fs_read_checked "README.md" with
+  | Left error => do eprintln (fs_error_message error);
+                     exit 1
+  | Right contents => print contents
+  end;
+```
+
+`Left` is a value. The error branch chooses to report it on stderr and
+exit with status 1. An empty file yields `Right ""`. Some runtime failures,
+such as failure to release raw storage after a native read, terminate the
+process before either branch can run. Check the operation's failure
+contract before relying on recovery.
 
 ## Runtime surface
 
-`std/string_prims.ouro` declares `String` and its checked string intrinsics.
-`std/runtime.ouro` imports those declarations and defines the checked stream,
-exit, argument, environment, clock, filesystem, temporary-file, and process
-intrinsics. [Trusted computing base](tcb.md)
+Here **native** means the experimental Windows x86-64 managed backend.
+The **C host** is the transitional runtime under `runtime/` used by
+`scripts/build_tool.sh`. A checked declaration establishes the primitive's
+identity and signature. Backend availability and runtime failures depend on
+the selected host.
 
-Use these standard-library modules for higher-level operations.
+| Task | Standard-library entry points | Runtime details |
+| --- | --- | --- |
+| Read and write streams | [`std/io.ouro`](../std/io.ouro) provides `readLine`, `print`, `println`, and `eprintln` | [Console streams and exit](#console-streams-and-exit) |
+| Inspect the host | `argv`, `env_get`, and `now` in the same module | [Clock, arguments, and environment](#clock-arguments-and-environment) |
+| Access files and directories | [`std/fs.ouro`](../std/fs.ouro) provides checked reads, writes, copies, and renames | [File IO](#file-reads-and-writes) · [Listing](#directory-queries-and-listing) · [Mutations](#filesystem-mutations-and-path-resolution) |
+| Launch a command | `proc_exec` in `std/io.ouro` or the bounded runners in [`std/process.ouro`](../std/process.ouro) | [Child processes](#child-processes) · [Bounded capture](#bounded-capture) |
+| Exchange HTTP messages | [`std/http.ouro`](../std/http.ouro) and [`std/http_server.ouro`](../std/http_server.ouro) | [Native POST](#networking) · [C loopback service](#inbound-loopback-service) |
 
-- `std/io.ouro` for console IO, arguments, environment variables, time, exit,
-  and child processes;
-- `std/fs.ouro` for files and directories;
-- `std/async.ouro` for the current sequential sleep helper;
-- `std/http.ouro` for HTTP message handling and the native Windows POST helper.
-
-Programs built with `scripts/build_tool.sh` link the C runtime and IO host under
-`runtime/`.
+[`std/string_prims.ouro`](../std/string_prims.ouro) declares `String` and
+its checked intrinsics. `std/runtime.ouro` imports those declarations and
+defines the stream, exit, argument, environment, clock, filesystem,
+temporary-file, and process intrinsics.
 
 ### Console streams and exit
 
@@ -38,24 +75,39 @@ no-op because these writes are synchronous; native `exit` accepts a Nat
 through 4294967295 and uses status 73 when conversion overflows. The
 transitional C host retains its existing text-stream and exit behavior.
 
-Native `readLine` and `readBytes` are reusable deferred actions. `readLine`
-consumes through LF or at most 8,191 bytes, removing only LF and retaining
-CR. Bytes beyond that limit remain for the next read. `readBytes n` waits
-for `n` bytes or EOF; a short result means EOF. Neither action reads ahead,
-and `readBytes 0` returns an empty string without inspecting stdin. Native
-input preserves NUL and other byte values. The transitional C byte reader
-also packs the actual byte count, including embedded NUL; its line reader
-still uses the text String bridge. C byte-read limits and allocation/stream
-failure reporting retain their legacy behavior. Native count overflow, invalid handles, OS
-errors, allocation failure, and failed staging cleanup terminate with
-status 73. The existing `IO String` signatures remain unchanged.
+Native `readLine` and `prim_stdin_read_bytes` are reusable deferred actions.
+`readLine` consumes through LF or at most 8,191 bytes. It removes only LF
+and retains CR. Bytes beyond that limit remain for the next read. An empty
+result can mean an empty line or EOF.
+
+`prim_stdin_read_bytes n` waits for `n` bytes or EOF. A short result means EOF.
+Neither action reads ahead, and `prim_stdin_read_bytes 0` returns an empty
+string without inspecting stdin. Native input preserves NUL and other byte
+values. [`read_all`](practical_stdlib.md#linedata-processors) uses the byte
+reader with a fixed budget. It can reach that budget without reporting
+truncation.
+
+Native count overflow, invalid handles, OS errors, allocation failure,
+and failed staging cleanup terminate with status 73.
+
+The [C stream adapter](../runtime/ouro_io.c) uses `fgets` and `strlen`
+for lines and `fputs` for output. An embedded NUL can truncate the text.
+The byte reader packs the actual count from `fread`, including embedded
+NUL. It does not distinguish an input error from EOF, and failure to
+allocate the temporary read buffer also returns an empty string.
 
 ### Clock, arguments, and environment
 
-Native `now` reads UTC on each execution of the action and returns decimal
+Native `now : IO String` reads UTC on each execution and returns decimal
 Unix-epoch milliseconds rounded down, including negative values before 1970.
-It uses the Windows 8+ precise wall clock; allocation, query, and cleanup
+It uses the Windows 8+ precise wall clock. Allocation, query, and cleanup
 failures terminate with status 73. Wall time is not a monotonic interval clock.
+
+For a sequential Windows delay, [`std/async.ouro`](../std/async.ouro)
+provides `sleep_s n` and `delay_then A n action`. Each execution waits
+for `n` one-second intervals on the current thread. Zero skips the OS wait.
+`delay_then` then runs the supplied action and preserves its result. These
+helpers provide no scheduler or cancellation.
 
 Native `argv` is a reusable deferred action. It retains `argv[0]`, order,
 and empty arguments, converting Windows UTF-16 strictly to managed UTF-8
@@ -111,35 +163,50 @@ prefix or a truncated file. The C writer uses one transfer and does not
 promise native positive-partial retries. Publishers still verify staged
 bytes before replacing an existing output.
 
-The separate deferred `ouro.fs.read_file_status` operation returns ordinary
-`Pair Nat String`: zero carries exactly the captured file length, including
-all binary bytes; a nonzero status carries an empty body. Native statuses
-retain the full Win32 error; the transitional C host uses errno. Positive
-partial reads retry. Native EOF before the captured length is reached returns
-`ERROR_HANDLE_EOF` (38); any earlier prefix is discarded. This still does
-not provide an atomic snapshot. `fs_read_checked` retains its existing
-precheck errors and maps later OS open, length and read failures to
-`FsOperationFailed "read OS status=..." path`. Native and Windows C paths
-reject malformed UTF-8; other C hosts retain byte-path fopen rules. Path
-validation, compiler storage/progress guards, allocation exhaustion and failed close/release
-remain terminal status 73. Cleanup attempts every owned release; a cleanup
-failure dominates the recoverable read error. Legacy `fs_read` and writes
-keep their preceding contracts.
-The raw status channel does not distinguish provider validation from an OS
-verdict: for example, code 87 can originate from either. A nonzero code
-remains a failure and never supplies a partial body.
+#### Checked file operations
+
+`fs_read_checked` first checks the path and file kind. It preserves those
+errors and maps subsequent OS open, length, and read failures to
+`FsOperationFailed "read OS status=..." path`. The deferred operation
+`prim_fs_read_file_status` (registry key `ouro.fs.read_file_status`) supplies
+a `Pair Nat String`. Status zero carries every byte of the captured length.
+A nonzero status carries an empty body. Positive partial reads retry.
+Native EOF before the captured length returns `ERROR_HANDLE_EOF` (38)
+and discards the prefix.
+
+Native statuses preserve the full Win32 error. A code can also come from
+provider validation, so code 87 alone cannot identify its origin. The C
+host uses `errno`. Native and Windows C paths reject malformed UTF-8.
+Other C hosts use byte paths with `fopen`. Runtime path validation,
+compiler storage and progress guards, allocation exhaustion, and failed
+close or release remain terminal with status 73. Cleanup attempts every
+owned release. A cleanup failure takes precedence over a recoverable read
+error.
+
+`fs_write_checked` rejects an empty path or a directory, attempts parent
+creation, calls `fs_write`, then checks that the destination is a file.
+It cannot turn a fatal write failure into `Left` or verify the written
+bytes by checking the file kind. See the
+[filesystem reference](practical_stdlib.md#filesystem-workspace-and-config)
+for bounded reads and other checked wrappers.
 
 ### Source file replacement
 
-`ouro.fs.replace_file source stage backup` is a separate deferred three-path
-operation. It returns zero only after publication; nonzero retains the OS
-error. Native path conversion, allocation and cleanup retain the fatal status
-73 contract. The checked `fs_replace_file` wrapper rejects empty paths with
-`FsReplaceFailed 87` before conversion on both backends. All paths must
-designate distinct ordinary, single-link files on one
-volume, and backup must be an empty private reservation. It flushes and closes
-the candidate before replacement. It never falls back to copying into the
-source or deleting the source first.
+[`std/fs_replace.ouro`](../std/fs_replace.ouro) provides
+`fs_replace_file source stage backup`. It returns `FsReplaced` or
+`FsReplaceFailed status` in IO. The wrapper rejects empty paths with
+`FsReplaceFailed 87` before conversion on both backends. All three paths
+must designate distinct ordinary, single-link files on one volume.
+`backup` must be an empty private reservation.
+
+The deferred intrinsic `prim_fs_replace_file` (registry key
+`ouro.fs.replace_file`) flushes and closes the candidate before
+replacement. It returns zero only after publication. A nonzero result
+preserves the provider status. The operation never falls back to copying
+into the source or deleting the source first. Native path conversion,
+allocation, and cleanup failures remain fatal with status 73. Inspect all
+three paths after a failure and verify the installed bytes before removing
+the backup.
 
 On Windows, `ReplaceFileW` runs with neither ACL nor merge errors ignored. The
 adapter checks source/stage owner and primary-group equality, and prepares the
@@ -286,18 +353,28 @@ every owned conversion buffer, preserving the result as a managed root
 during cleanup. Shared managed-heap exhaustion remains outside these local
 cleanup scopes. Resolution provides no atomic filesystem snapshot; the
 transitional C host retains its previous error and cleanup behavior.
-Temporary-file and process-capture lowering also have native runtime owners;
-the compiler producer and compatibility launchers remain host-bound.
+
+### Temporary files
+
+`prim_fs_temp_file` creates a private empty file and returns its unique
+path. `prim_fs_temp_file_in directory` uses an existing directory supplied
+by the caller. An empty path result signals failure. After success, the
+caller owns removal of the file. The compiler producer and compatibility
+launchers remain host-bound.
 
 ### Child processes
 
-`prim_process_capture` returns an exit code and separate stdout/stderr strings
-as `Pair Nat (Pair String String)`. `prim_proc_exec` wraps that checked action
-into the existing `ProcResult`, preserving `proc_exec` consumers. Reusing a
-stored action launches another child. Child execution does not inherit the
-caller's stdin; this API has no timeout or cancellation argument. The
-transitional C Windows adapter retains its private-directory command launcher.
-The typed scientific examples build their execution-evidence layer on this API.
+`proc_exec command arguments` returns an `IO ProcResult`. Inspect
+`proc_code`, `proc_stdout`, and `proc_stderr` separately. Running a stored
+action again launches another child. The child does not inherit stdin.
+This API has no timeout or cancellation argument. For a finite budget, use
+[bounded capture](#bounded-capture).
+
+`prim_process_capture` returns the exit code and separate
+stdout/stderr strings as `Pair Nat (Pair String String)`. `prim_proc_exec`
+wraps that result in `ProcResult`. The transitional C Windows adapter uses
+a private-directory command launcher. The typed scientific examples build
+their execution evidence on this API.
 
 `prim_process_inherit` is a separate deferred action with the checked result
 `Pair Nat Nat`: OS error and child exit. The native owner inherits all three
@@ -312,30 +389,45 @@ and partial application do not create a child.
 
 ### Bounded capture
 
-Bounded captured processes use a native Windows Job for the child tree. The
-capture limits require a positive finite timeout, a positive memory cap, one
-CPU, and explicit stdout/stderr byte caps; zero byte caps require empty
-streams. The `_with_input` actions send an exact binary stdin String. A
-completed nonzero child exit is a result, while timeout, OS or cleanup failure,
-observed memory violation, and overflow are typed failures. Overflow never
-returns truncated success.
+`process_run_captured_bounded limits command arguments` returns
+`IO (Either ProcessCaptureError ProcessCaptureResult)`. The
+`_with_input` variant takes an additional binary `String` for stdin.
+The default input is empty. The checked wrapper validates
+`ProcessCaptureLimitsOf timeout memory cpu output error` before launch.
 
-The owner waits for the contained tree to stop before reading private capture
-files, with a separate five-second cleanup budget. Captures are flushed before
-measuring their length and removed on close. The execution timeout begins at
-launch; argument/input preparation and filesystem IO are not separately
-bounded. The cap measures aggregate committed Job memory rather than resident
-memory. Windows may not deliver a memory event for every denied allocation,
-so absence of an event is not complete resource attribution. The Windows C
-host uses a narrow adapter with the same typed reply contract; the POSIX C
-host returns OS status 120 without launching a child. There is no streaming
-pipeline or separate cancellation token.
+| Field | Accepted values |
+| --- | --- |
+| `timeout` | 1 through `2^32 - 2` milliseconds |
+| `memory` | 1 through `2^44 - 1` MiB |
+| `cpu` | 1 |
+| `output`, `error` | 0 through `2^64 - 48` bytes for each respective stream. Zero requires an empty stream. |
+
+A nonzero child exit can still produce `Right`. Use
+`process_capture_proc_result` to inspect the child result and
+`process_capture_peak_bytes` for the measured peak. Invalid limits, timeout,
+reported OS or cleanup errors, observed memory violations, output overflow,
+and protocol errors produce `Left`. Overflow never returns truncated success.
+
+Windows uses a Job to contain the child tree. The runtime waits for the
+tree to stop before reading private capture files, with a separate
+five-second cleanup budget. The runtime flushes capture files before
+measuring their length and removes them on close. The execution timeout
+begins at launch. Argument and input preparation and filesystem IO have
+no separate time bound. The cap measures aggregate committed Job memory.
+Windows can deny an allocation without reporting a memory event, so the
+event count alone cannot establish resource use.
+
+The Windows C host uses an adapter with the same typed reply contract.
+The POSIX C host returns OS status 120 without launching a child. There
+is no streaming pipeline or separate cancellation token.
 
 ### Bounded capture with a child directory
 
-The separate `ouro.process.capture_bounded_at` action adds a literal child cwd
-between argv and the existing request. Its request and tagged reply retain the
-bounded-capture representation. The checked `_at` APIs reject empty, relative,
+Use `process_run_captured_bounded_at limits directory command arguments`
+to set the child's working directory. The lower-level intrinsic
+`ouro.process.capture_bounded_at` places the directory between argv and the
+request. Its request and tagged reply retain the bounded-capture
+representation. The checked `_at` APIs reject empty, relative,
 drive-relative, NUL-containing or malformed UTF-8 directories before launch;
 valid input must be drive-rooted or have a double-backslash Windows prefix
 (including UNC). The checked wrappers return
@@ -355,26 +447,61 @@ host returns OS status 120. The analyzer owns its scheduling and validation.
 
 ## Experimental handlers
 
-The repository includes a narrow one-shot handler subset using `effect`,
-`perform`, and `handle`. It exists to exercise parsing, lowering, and checked
-examples; it is not a complete algebraic-effects system.
+The [tutorial](../samples/tutorial/06_effects.ouro) and the
+[Ask example](../samples/examples/effect_ask_handler.ouro) declare one
+operation with no arguments. The handler supplies a `String` at the
+`perform Ask` expression. This version uses a repository-root import path.
 
-Examples live in:
+```ouro
+import "std/string_prims.ouro";
 
-- `samples/tutorial/06_effects.ouro`;
-- `samples/examples/effect_demo.ouro`;
-- `samples/examples/effect_ask_handler.ouro`;
-- `samples/examples/effect_nested_ask.ouro`;
-- `samples/examples/effect_ask_io.ouro`.
+effect Ask : String;
 
-Check a sample with:
+def answer : String :=
+  handle perform Ask with
+  | Ask k => k "Ouro"
+  | pure x => x
+  end;
+```
+
+In this example, the compiler replaces `perform Ask` with `"Ouro"` and
+lowers the `pure` clause to the equivalent of
+`let x : String := "Ouro" in x`. The result is a pure string. Declaring
+an operation supplies no implementation for host IO.
+
+Check the original tutorial from the repository root.
 
 ```sh
 sh scripts/ouro1.sh check samples/tutorial/06_effects.ouro
 ```
 
-The current implementation does not promise effect rows, multi-shot
-continuations, general handler composition, or a stable public handler syntax.
+The supported rewrite has these limits.
+
+- Use `effect Name where` for a group of operations. The
+  [two-operation example](../samples/examples/effect_demo.ouro) handles
+  `perform write (perform read (S Z))`. The clause `| write (n) k => k n`
+  names the operation argument in parentheses and the continuation last.
+- For a matched operation, the clause needs one binder per supplied
+  argument and a direct call `k value`. The resumed value cannot use `k`
+  again. Nesting the call in a larger expression such as
+  `add n (k value)` falls outside the rewrite.
+- The [nested example](../samples/examples/effect_nested_ask.ouro) uses
+  the nearest handler with a matching clause. Its inner `Ask` supplies
+  `"inner"`.
+- End the clauses with `| pure x => body`. The compiler binds `x` to
+  the rewritten computation at the expected result type. For `IO Unit`,
+  `x` is the action itself. The [IO example](../samples/examples/effect_ask_io.ouro)
+  supplies a name while leaving the write and exit as runtime actions.
+  A [pure-only handler](../samples/examples/io_handler_do_bind.ouro) can
+  also return an existing IO action unchanged.
+
+The [rewrite](../compiler/lower_rewrite.ouro) operates on source expressions.
+The [declaration plan](../compiler/pipeline_check.ouro) represents operation
+signatures as axioms. The checker validates the declarations and resulting
+Core, including imports. This does not establish that every operation has a
+handler. The implementation provides no general effect-row checking,
+multi-shot continuations, or arbitrary handler composition. The syntax is
+experimental.
 
 ## Networking
 
@@ -395,9 +522,15 @@ does not establish native execution, portability, or isolated-host bootstrap.
 
 ### Inbound loopback service
 
-`std/http_server.ouro` exposes `http_serve_loopback` for executables built by
-`scripts/build_tool.sh` on the C path. The checked host action can bind only
-IPv4 `127.0.0.1`. The program chooses a port (`0` asks the OS for one) and a
+`std/http_server.ouro` exposes
+`http_serve_loopback port connections bound handler` for executables built
+by `scripts/build_tool.sh` on the C path. The pure handler maps `HttpReq`
+to `HttpResp`. The action returns `IO (Either HttpServeError Unit)`, with
+distinct errors for invalid configuration, accept timeout, and transport
+failure.
+
+The checked host action can bind only IPv4 `127.0.0.1`. The program
+chooses a port (`0` asks the OS for one) and a
 budget of 1–1024 accepted connections. The bound-port callback runs before
 the first accept. The host owns all sockets; it closes each connection before
 accepting the next and closes the listener on return. A read action is usable
@@ -411,11 +544,14 @@ HTTP/1.1 request and at most one response. The request head is limited to
 `Content-Length`. It closes incomplete connections without a response.
 There is no TLS, keep-alive, chunked framing, or concurrent request handling.
 
-Loopback limits reachability, not identity. Do not use this example to expose
-secrets or privileged operations. The [validate-http example](practical_stdlib.md#http-messages-and-requests)
+Loopback restricts reachability. It does not authenticate callers.
+Do not use this example to expose secrets or privileged operations.
+The [validate-http example](practical_stdlib.md#http-messages-and-requests)
 shows how to run and test the service.
 
 ## Trust boundary
 
-The [trusted computing base](tcb.md#outside-the-checker) defines what checking
-establishes and which host operations remain outside it.
+The [pure checker](tcb.md#pure-dependency-closure) verifies primitive
+identities and signatures. [Runtime calls](tcb.md#runtime-calls-and-filesystem-operations)
+and [child process guarantees](tcb.md#child-process-guarantees) depend on
+the host, the runtime implementation, and the behavior of the built artifact.

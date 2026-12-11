@@ -6,6 +6,10 @@ Use this standard when designing, reviewing, or optimizing code. Target a cost
 that matters to a defined workload. Preserve behavior and verify the effect
 with evidence appropriate to the claim.
 
+For Ouro, start with the [implemented optimizations and their contracts](research/optimization_contracts.md).
+The [source-check measurements](research/cold_conversion.md) show how to
+separate work inside a compiler operation from the cost of the full command.
+
 `MUST` and `MUST NOT` express requirements. `SHOULD` expresses a preferred
 practice that requires a reason to depart from. `MAY` permits a choice when the
 stated conditions hold.
@@ -40,8 +44,8 @@ In automated work, follow the repository's instructions and the authorized
 scope. Inspect the working tree, implementation, callers, and existing checks
 before editing. Make the smallest coherent change in the component that owns
 the cost. Justify new dependencies in terms of performance, security,
-licensing, and maintenance. Stop when the code meets the requirement or the next change would
-need an unauthorized contract change or an unacceptable risk.
+licensing, and maintenance. Stop when the code meets the requirement or the
+next change would need an unauthorized contract change or an unacceptable risk.
 
 ## Find and prioritize the cost
 
@@ -88,10 +92,11 @@ initialization, updates, sorting, intermediate representations, and amortized
 costs. A linear operation inside a loop can make total work quadratic. A
 streaming path can lose its memory bound if it materializes the full input.
 
-Choose a structure for the operations callers need. Hash tables suit key
-lookups when hashing is suitable. Ordered trees also support range queries.
+Choose a structure for the operations callers need. Hash tables support
+exact key lookups. Ordered trees also support range queries.
 Queues and deques support access at the ends. Compact arrays suit sequential
 scans.
+
 A set can pay for itself when membership checks are frequent. Check build and
 update costs, memory, equality, collisions, duplicates, ordering, and
 thread safety. A scan can be cheaper for small inputs. Complexity describes
@@ -193,7 +198,22 @@ Keep an abstraction if it serves a contract or a useful design boundary.
 Before replacing it for performance, establish its runtime cost. Favor a
 change to the algorithm or external calls when those costs dominate.
 
+In Ouro, preserve checking of the full import closure, the first failure,
+and the distinction between rejection and resource exhaustion. A cache hit
+or matching stage outputs cannot establish acceptance. Check emitted code
+and run the target program when the claim concerns target behavior.
+[Compiler checking](kernel_design.md) · [Bootstrap and caches](build.md#cache-model)
+
 ## Measure the effect
+
+### Choose an Ouro workload
+
+| Question | Procedure | What the result covers |
+| --- | --- | --- |
+| Did conversion get faster? | [Core conversion experiment](build.md#core-conversion-experiment) | Prepared comparisons and verdict checks. Measure [whole source checks](build.md#conversion-queries-from-source-checks) separately. |
+| Did a resolver change reduce compilation time? | [Stock P2 comparison](build.md#measuring-resolver-changes-in-stock-p2) | Source collection and checking in fresh processes. C emission and bootstrap need separate timing. |
+| Did a tool get faster? | [Local command timings](ci.md#measure-command-latency-locally) or [paired lint runs](research/optimization_contracts.md#compare-tool-performance) | Command latency or a fixed corpus with prebuilt binaries. Record provisioning and cache state. |
+| Did the Windows U32 sum get faster? | [U32 sum benchmark](research/optimization_contracts.md#measure-the-u32-sum) | Process startup, input, computation, and output. Inspect MIR separately for loop structure. |
 
 ### Select metrics and a baseline
 
@@ -214,6 +234,11 @@ operating system or container limits, and relevant external dependencies.
 Keep measurement boundaries and conditions comparable. Record repetitions,
 aggregation, variability, and any excluded runs. Preserve the command and
 raw results when available.
+
+Name the memory metric. The Windows Job commit peak, process resident set,
+cumulative allocation volume, and [managed heap sample](tcb.md#managed-heap-observations)
+answer different questions. A native heap sample includes unswept objects.
+The C adapter returns `Nothing` when this measurement is unavailable.
 
 ### Control measurement conditions
 
@@ -238,6 +263,14 @@ Compare the target metric and relevant regressions in CPU, memory, I/O,
 latency, throughput, startup, or errors. State any differences in semantics,
 durability, transaction size, or configuration that affect the comparison.
 Exclude failed and incorrect runs from successful results and record why.
+
+For paired runs, keep each pair and its execution order. State the sign of a
+delta or the numerator of a ratio. The median of paired differences can
+differ from the difference of the two medians. For example, in the
+[lexer series](research/cold_conversion.md#whole-check-measurements), the
+hybrid median exceeded the reference median by 23.407 ms, yet the median
+hybrid-minus-reference difference within a round was −2.040 ms. The paired
+differences ranged from −165.238 to +112.779 ms.
 
 Report measured improvements only when supported by comparable runs. If a
 baseline or measurement is unavailable, give the reason. Report proven changes

@@ -1,10 +1,10 @@
 # Shared work across Ouro toolchain requests
 
-This research note records observations and an experiment plan for
-`main@06d648a`. The target was a 20× speedup for the same operation, result,
-and resource budget. The candidate must take at most 5% of the baseline
-time. Compare cold operations with cold operations and repeated requests
-with repeated requests.
+This study of `main@06d648a` asked whether sharing work could make a
+toolchain operation 20× faster. The study found no evidence of that speedup.
+It would require the same result and resource budget in at most 5% of
+the baseline time. Cold operations and repeated requests have separate
+baselines.
 
 The recorded C emission run for `pipeline.ouro` spent about 51 of its
 56 seconds before returning checked bodies. That leaves too little time in
@@ -12,12 +12,17 @@ the C backend for a 20× improvement from backend changes alone. Repeated
 editor navigation offers a separate experiment. Bootstrap batches may
 share work across roots when their contexts match.
 
-The compiler now uses the first and last name positions described in
-hypothesis A. The language server uses a bounded navigation cache that
-implements part of hypothesis C. Both observations apply to the later
-implementation. The measurements in this note still describe the earlier
-baseline, and they establish no speedup for either change.
-[Compiler preflight](../../compiler/compiler.ouro) · [LSP navigation](../tooling.md#language-server)
+| Hypothesis | What exists today | What to measure |
+| --- | --- | --- |
+| [A. Declaration positions](#a-index-declaration-positions-for-a-cold-compilation) | [Compiler preflight](../../compiler/compiler.ouro) indexes the first and last positions of each name. | The effect on preflight and on the complete cold check. |
+| [B. Shared operations](#b-share-equal-operations-across-a-batch-of-roots) | The import collector shares file reads within a batch. | How often preprocessing or parsing receives equivalent inputs and state. |
+| [C. Request-specific reuse](#c-refresh-only-the-representation-a-request-needs) | [LSP navigation](../tooling.md#language-server) has a bounded cache of per-file facts. | Repeated navigation, reauthorization and edit-to-diagnostic time separately. |
+| [D. Intermediate representations](#d-reduce-intermediate-representations-on-the-cold-path) | The [source-check profiles](cold_conversion.md#stock-compiler-and-resolver-measurements) include resolver and lowering costs. | Which intermediate allocations can be removed while preserving failure order. |
+
+The [historical baseline](#baseline-and-reproduction) predates the
+position index and navigation cache. It supplies no before-and-after
+comparison for either implementation. Use the [current measurement procedures](#measure-the-current-checkout)
+for a new series.
 
 ## 1. Fundamental bottlenecks
 
@@ -98,7 +103,7 @@ added 100,976,994,664 bytes to the allocation counter. At the end,
 31,249,064 bytes were live (`runtime/ouro_rt.c:ouro_heap_report`). The
 counter measures total allocation volume. The interval includes
 environment construction, lowering, preflight compilation, plan
-construction, and checking. It does not isolate kernel time.
+construction, and checking. It does not isolate declaration-checking time.
 
 ### Per-declaration profile
 
@@ -194,7 +199,8 @@ same workload. A cheap original scan or an expensive index can erase the
 benefit. A different rejection at a duplicate, forward reference, or fuel
 boundary invalidates the candidate. The work in `bounded_check_item`
 remains in either path.
-[Position queries](../../compiler/compiler.ouro) · [C-host selection](../../runtime/frontend_link.c)
+[Position queries](../../compiler/compiler.ouro) · [C-host selection](../../runtime/frontend_link.c) ·
+[Future-reference tests](../../tests/compiler_future_reference_tests.ouro)
 
 ### B. Share equal operations across a batch of roots
 
@@ -228,16 +234,18 @@ The first request pays for the index, and freshness still requires disk
 reads without a reliable snapshot.
 
 At `06d648a`, the path from `on_sym` to `lsp_index` extracted symbols
-on repeated queries. The server now retains a bounded cache of
-declarations and import spellings keyed by path and exact bytes. It
-reauthorizes and rereads disk imports for each request. This implements
-local reuse, while the proposed reverse-edge updates and reuse of
-analysis facts still need separate evaluation. Changes to local facts
-can require a new decision over the full analysis graph.
+on repeated queries. Today hover, definition and completion can reuse
+declarations and import spellings keyed by path and exact bytes.
+Workspace symbol requests can share entries across open documents.
+The server still authorizes import paths and rereads the files it visits.
+The [LSP suite](../../scripts/lsp_suite.sh) exercises unannounced disk
+edits and removed imports after the cache is warm. Reverse-edge updates
+and reuse of analysis facts still need separate evaluation. Changes to
+local facts can require a new decision over the full analysis graph.
 [Language server reference](../tooling.md#language-server) · [Navigation implementation](../../tools/lsp.ouro)
 
-Measure authorization, reading and hashing the imports, response lookup
-and serialization, and queueing. Any unavoidable cost above 5% of the
+Measure authorization, reading and comparing import bytes, response lookup,
+serialization and queueing. Any unavoidable cost above 5% of the
 baseline rules out 20× for that operation. A stale clean diagnostic fails
 the correctness test independently of its latency.
 
@@ -386,9 +394,11 @@ and the baseline `on_watched_files` rechecked open buffers. Measure the
 implemented bounded cache on repeated hover and definition requests.
 Treat reverse edges and narrower refresh as a separate, medium-cost
 experiment. Preserve full text synchronization, open buffers as roots,
-disk imports, the `OURO_ROOT` boundary, UTF-16 positions, limits, and the
-existing checker and formatter calls. Measure edit-to-diagnostic latency
-separately from navigation requests.
+disk imports for navigation, the `OURO_ROOT` boundary, UTF-16 positions,
+limits and the existing checker and formatter calls. Measure diagnostics
+separately for the two checker paths. Native checks use the open workspace
+snapshot throughout the closure. Hosted checks report `TOOL_ERROR` for a
+reachable open dependency with unsaved changes.
 [Language server source](../../tools/lsp.ouro) · [Language server reference](../tooling.md#language-server)
 
 ### Compiler and bootstrap
@@ -560,10 +570,39 @@ and fuel `200000`. It emitted no image. The second archived P1
 frontend run is recorded in
 `_build/verify-9822874-win/bootstrap/d2bcf6c46feb-_riu8omi/out/p1/frontend.json`.
 
+### Measure the current checkout
+
+Start with the [source build](../getting_started.md#build-the-bootstrap-toolchain)
+and record the producer hash, source revision and cache state. For a
+narrow command-latency series, run from the repository root in a POSIX
+shell. Use a distinct output file for each revision.
+
+```sh
+sh scripts/perf_core_toolchain.sh --command check-std-io --repeat 5 \
+  --out _build/perf/check-std-io.json
+```
+
+This times the wrapper checking `std/io.ouro` in the existing cache state.
+The direct pipeline timings above excluded input collection and the wrapper.
+For a paired comparison of prebuilt compilers, use the [stock P2 procedure](../build.md#measuring-resolver-changes-in-stock-p2).
+For [source conversion](cold_conversion.md), record query counts separately
+from whole-check wall time. Neither procedure reproduces the historical
+producer without its archived inputs.
+
+For phase attribution, the current [profiling host](../../runtime/n1_host_main.c)
+accepts `--check-profile --timings` in that order, then the root, a required
+output path and the ordered unit paths, including the root. It uses fuel
+200,000 and returns after checking without writing an image.
+[Frontend counters](../../runtime/frontend_link.c) report `lower-expr`,
+`preflight` and `fallback-elaborate` totals alongside individual declaration
+checks. Keep instrumented runs separate from the final timing comparison.
+
 ### Controlled experiments
 
-1. Compare navigation with the bounded cache enabled and disabled in
-   the same language server. Use the same frames, visit order, path
+1. Compare the cached and uncached index paths in a controlled server
+   experiment. The internal `LspIndexUncached` mode is available to the
+   implementation. This comparison needs a harness that selects the mode
+   for each request. Use the same frames, visit order, path
    authorization, buffer versions, and disk bytes. Keep diagnostics,
    scheduling, and formatting fixed. Record open, repeated hover and
    definition, an invalid unsaved edit, its correction, a change to an
@@ -604,12 +643,13 @@ frontend run is recorded in
 | LSP | Start one fresh process per session for each variant. Measure first response, repeated navigation, version changes, and edit-to-authoritative-diagnostic latency. Count reads and extractions, and run a long enough series to exercise eviction. | Same reference protocol and input. Detect stale results, omitted updates, and changes to the selected symbol when names coincide. |
 | Lint, analysis, and fixes | Use the same family and complete profile on a small file and a fixed corpus. Record files per second, child launches, repeated import collection, `AnalysisUnit`, base, structured, and global pass times, and retained data. | Same order, IDs, severity, edits, witness ranges, directives, suppressions, strict and deny modes, first fatal, and exit status. Compare fix proposals and resulting bytes. Keep all global work, families, and limits. |
 
-Use the repository's benchmark commands for comparable runs.
-`scripts/perf_core_toolchain.sh` measures latency.
-`scripts/bench_suite.py` with `quality/linter_bench.json` uses a fixed
-corpus, with one warm-up and five fresh processes by default.
-`scripts/kernel_profile.py` with `quality/kernel_baseline.json`
-covers checking, building, and running laws.
+For [paired lint timings](optimization_contracts.md#compare-tool-performance),
+`scripts/bench_suite.py` uses a fixed corpus and prebuilt tools. Its default
+lint series runs one warm-up and five measured processes per variant.
+For checker laws, `scripts/kernel_profile.py` requires a compiler and
+repository gate. It checks the source, then builds and runs the laws under
+the configured native tool cache modes. The default comparison uses
+`quality/kernel_baseline.json`.
 [CI validation](../ci.md#validation-matrix) · [CI performance evidence](../ci.md#performance-evidence) · [Quality contracts](../quality.md)
 
 The archived

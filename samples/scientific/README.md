@@ -16,13 +16,12 @@ typed input
   -> typed output with provenance
 ```
 
-The main modules are:
-
-- `identity.ouro` — source, content, transformation, and derived-artifact
-  identities;
-- `execution_evidence.ouro` — process attempts and successful typed evidence;
-- `transformation.ouro` — shared transformation metadata;
-- `external_tool.ouro` — the process runner facade.
+| Module | Responsibility |
+| --- | --- |
+| [`identity.ouro`](identity.ouro) | Source, content, transformation, and derived-artifact identities |
+| [`execution_evidence.ouro`](execution_evidence.ouro) | Process attempts and typed evidence of success |
+| [`transformation.ouro`](transformation.ouro) | Invocation validation and transformation identity |
+| [`external_tool.ouro`](external_tool.ouro) | Process execution and output checks |
 
 The input and output parameters are type indices. Evidence produced for one
 stage cannot be passed to a completion function for another stage without a
@@ -34,34 +33,55 @@ The runner records the declared tool and version, ordered arguments and
 parameters, environment and determinism declarations, input identities, output
 contract, exit status, and stdout/stderr metadata.
 
-Use a dedicated output path. Before launch, the runner removes the file at
-that path. It creates successful stage evidence only when the process exits
-with status zero and leaves a new regular output file. Failures retain
-diagnostic metadata.
+Use a dedicated output path. After validating the invocation, `runExternalTool`
+attempts to remove any existing file there. It refuses to launch if
+`fs_file_exists` still reports a file. After a successful exit, it checks
+the path again. A file must be present to return `Right`. These checks
+cannot establish who wrote the file if another process shares the path.
+
+Match the returned `Either` before using the evidence. A zero value from
+`externalToolErrorStatus` can mean that the tool never ran or that it exited
+successfully but left no output. Use `externalToolErrorCode` to distinguish
+the cases.
+
+| Error code | Execution attempt available through `externalToolErrorAttempt` |
+| --- | --- |
+| `invalid_spec` or `output_preparation_failed` | None |
+| `process_failed` | Exit status and stderr metadata. The runner substitutes empty stdout. |
+| `expected_output_missing` | Exit status and metadata for both streams |
 
 ## Identity and reproducibility
 
-Artifact identity, optional content identity, and transformation identity are
-separate concepts. The current runner does not hash scientific output files, so
-a transformation hash is never presented as a file-content digest.
+`invocationTransformationIdentity` hashes the declared invocation with SHA-256.
+The hash covers the ordered arguments, declared input identities and output
+contract, including the output path. The derived artifact carries this
+transformation identity and leaves its optional content digest absent.
 
-Complete transformation metadata supports stable identification of an
-invocation. It does not prove bit-for-bit determinism, enforce the declared
-environment, or verify that the executable version is truthful.
+`reproducibilityFor` marks the metadata complete only for a declared pinned
+environment and deterministic tool. The runner cannot guarantee bit-for-bit
+determinism, enforce the declared environment, or verify the executable version.
 
 ## Scope
 
 This example does not inspect scientific file formats or prove scientific
-correctness. Constructors remain ordinary public values in the current module
-system, so the example is a checked API pattern rather than a capability
-security boundary.
+correctness. Constructors remain public, so callers can construct evidence
+directly. The type indices distinguish stages but cannot certify that a caller
+used the runner.
 
 It is not a scheduler, workflow DSL, container runtime, cache, provenance
 database, or distributed executor.
 
-Check `samples/scientific/external_tool.ouro` with the
-[module checker](../../docs/tooling.md#check-and-evaluate).
-Suite selection is documented in [CI](../../docs/ci.md).
+After [building the toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain),
+check the runner and its imports from the repository root in a POSIX-compatible
+shell.
+
+```sh
+sh scripts/ouro1.sh check samples/scientific/external_tool.ouro
+```
+
+Expect `CHECK_OK`. The [module checker](../../docs/tooling.md#check-and-evaluate)
+does not launch the external process. The [sample suite](../../docs/ci.md#validation-matrix)
+checks these four library modules and runs their fixture programs.
 
 The domain-specific examples are in
 [`samples/bioinformatics/`](../bioinformatics/README.md).

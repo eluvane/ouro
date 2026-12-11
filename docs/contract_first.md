@@ -6,12 +6,16 @@ applicable mandatory contracts and the recorded results show what was checked.
 
 This standard applies to automated development in Ouro when the maintainer
 directs its use, including subsequent development tasks in the repository.
-It supplements the repository's automation policy, contributor workflow, and
-product specifications. Follow the permissions and scope of the task. During
-handoff or context recovery, carry forward this standard's location, the
-agreed requirements and scope, and the state of their contracts.
-[Repository automation policy](../AGENTS.md) ·
-[Contributing to Ouro](../CONTRIBUTING.md)
+It supplements the [repository automation policy](../AGENTS.md),
+[contributor workflow](../CONTRIBUTING.md) and product specifications.
+Follow the permissions and scope of the task. During handoff or context
+recovery, carry forward this standard's location, the agreed requirements
+and scope, and the state of their contracts.
+
+For a small fix, start with the [contract record](#contract-record-template)
+and the [development workflow](#development-workflow). The
+[import example](#example-of-an-import-regression) separates the checker
+law from the end-to-end test needed to cover the same requirement.
 
 `MUST` and `MUST NOT` express requirements. A departure from `SHOULD` requires
 a recorded reason and an assessment of its consequences. `MAY` permits a
@@ -40,15 +44,13 @@ evidence for the cases they cover. A test expectation MUST have a basis in a
 requirement, a governing contract, or an agreed decision.
 [Ouro documentation index](README.md)
 
-Use the native toolchain contract for current requirements. Treat the
-historical proposal and roadmap goals according to their status. An accepted
-request for comments (RFC) records a decision. Verify implementation status
-before claiming the feature is available. Base public semantics on governing
-specifications and accepted decisions.
-[Native toolchain contract](design.md#native-toolchain-contract) ·
-[Historical proposal](ouro.md) ·
-[Roadmap](roadmap.md) ·
-[RFC process](rfc/README.md)
+The [native toolchain contract](design.md#native-toolchain-contract) defines
+the target. The [roadmap](roadmap.md) sets acceptance criteria for each
+transition stage. Check the [current build path](build.md#entry-points),
+implementation and tests before claiming a capability is available. The
+[original proposal](ouro.md) is historical. An accepted
+[request for comments](rfc/README.md) records a decision. Base public
+semantics on governing specifications and accepted decisions.
 
 When sources disagree, record the conflicting claims, references, affected
 behavior, and evidence. Apply a documented priority or status when it
@@ -368,12 +370,11 @@ validation gap and identify the backend that actually ran.
   [Bootstrap tests](../scripts/bootstrap_compiler_test.py) ·
   [Artifact drift check](../scripts/generated_artifact_drift_check.py)
 
-With no input, the user runner discovers `*_test.ouro` files. Compiler laws
-in `*_tests.ouro` run through explicit suite registration. An imported support
-fixture can be checked as a dependency. Verify case execution separately from
-a build or fixture listing.
-[User test discovery](tooling.md#user-tests) ·
-[Compiler suite inventory](../tools/test/suites.ouro)
+With no input, the [user runner](tooling.md#user-tests) discovers
+`*_test.ouro` files. The [compiler suite](../tools/test/suites.ouro)
+registers `*_tests.ouro` laws explicitly in `compiler_check_suite_fixtures`.
+A build can check an imported support fixture without running its assertions.
+Verify that the runner executed the selected case.
 
 ## Trust, compatibility, and generated artifacts
 
@@ -503,13 +504,26 @@ checking, including bodies the entry point never references.
   also verify that no checked snapshot or emitted output is produced in a
   fresh output directory. The valid counterpart must return the complete
   accepted environment. A crash or timeout fails the regression.
-- The law `bad earlier imported body cannot be skipped` checks declaration
-  acceptance. Select and register an end-to-end import case to observe the
-  snapshot and emission boundary. Record the exact typed expectation from
-  the specification and fixture before editing.
-  [Module laws](../tests/compiler_module_tests.ouro) ·
-  [Compiler suite inventory](../tools/test/suites.ouro) ·
-  [Anvil](ouro_smith.md)
+
+### What the existing law covers
+
+The [module law](../tests/compiler_module_tests.ouro) named
+`bad earlier imported body cannot be skipped` calls `check_module` with
+budget `200` and required declaration `91`. The earlier declaration `90`
+has an invalid body. The assertion checks declaration `90`, body phase
+`2` and projected failure code `1`. The [compiler suite](../tools/test/suites.ouro)
+registers the fixture as `compiler_module`.
+
+### What the regression still needs
+
+The law supplies the declaration plan directly. It cannot detect an import
+collector that omits a body or an emitter that writes output after failure.
+Select or register an end-to-end case with separate source files and fresh
+output directories for the valid and invalid inputs. Record the expected
+diagnostic and output paths before editing. Check both exit statuses and
+inspect the files produced. If the contract requires a specific typed error,
+assert that error at the checker boundary. Several typed failures can share
+a [diagnostic code](kernel_design.md#entry-points-and-results).
 
 Run the selected cases on the baseline. If the declaration law already
 passes, find the failing boundary or revise the hypothesis. Once a case

@@ -1,17 +1,17 @@
 # Practical application surface
 
-`tools/app_surface.ouro` validates JSON, reports on CSV and configuration,
-scans directories, and runs commands. It composes checked APIs from the
-[practical standard library](practical_stdlib.md).
+[`tools/app_surface.ouro`](../tools/app_surface.ouro) validates and minifies
+JSON, projects CSV columns, reads configuration, scans directories, and
+runs `echo`. This walkthrough uses two repository files and a small CSV
+table to show what each command prints.
 
 ## What it exercises
 
-`tools/app_surface_lib.ouro` composes the modules imported by
-`std/practical.ouro`, plus `std/fs_walk.ouro` for bounded deterministic scans.
-JSON minification and CSV column selection return a typed `AppSurfaceError`
-when input cannot produce the requested output. The CLI renders these errors
-with `app_surface_error_message`. See the [module guide](practical_stdlib.md#modules)
-for API choices and limits.
+The entry point handles arguments, IO, and exit status.
+[`tools/app_surface_lib.ouro`](../tools/app_surface_lib.ouro) builds the
+reports and implements the transformations. JSON minification, CSV
+selection, and TSV projection return `Either AppSurfaceError String`.
+The CLI renders the error with `app_surface_error_message`.
 
 ## Build and run
 
@@ -25,33 +25,84 @@ sh scripts/build_tool.sh tools/app_surface.ouro _build/tools/ouro-app-surface
 
 The help command prints the command list and exits with status 0.
 
-Substitute the paths to your own small JSON, CSV, and config input files.
-The CSV examples expect header columns named `name` and `status`. For
-`run echo`, a POSIX C host looks up an external `echo` on `PATH`. The
+### Validate JSON and inspect configuration
+
+Use the [browser example's export manifest](../samples/examples/browser_maximum/exports.json)
+and the [sample configuration](../samples/examples/app_config.kv).
+
+```sh
+./_build/tools/ouro-app-surface json validate samples/examples/browser_maximum/exports.json
+./_build/tools/ouro-app-surface config report samples/examples/app_config.kv
+```
+
+Each command prints one JSON object and exits 0 for these inputs.
+
+```json
+{"kind":"ouro.app_surface.json.validate","pass":true,"message":"valid_json"}
+```
+
+```json
+{"kind":"ouro.app_surface.config.report","keys":3}
+```
+
+To print the data itself, use `json minify` or `config normalize`.
+Both write to stdout and leave the input file unchanged.
+
+```sh
+./_build/tools/ouro-app-surface json minify samples/examples/browser_maximum/exports.json
+./_build/tools/ouro-app-surface config normalize samples/examples/app_config.kv
+```
+
+### Select and project CSV columns
+
+The first command creates or replaces `_build/app-surface.csv`.
+
+```sh
+printf 'name,count\nalpha,2\nbeta,3\n' > _build/app-surface.csv
+./_build/tools/ouro-app-surface csv report _build/app-surface.csv
+./_build/tools/ouro-app-surface csv select _build/app-surface.csv count
+./_build/tools/ouro-app-surface csv tsv _build/app-surface.csv name,count
+```
+
+`csv report` counts three rows including the header, two data rows, and two
+columns. `csv select` prints `2` and `3` on separate lines. `csv tsv`
+includes the header and separates fields with a tab.
+
+Try a missing column to check the error path.
+
+```sh
+./_build/tools/ouro-app-surface csv select _build/app-surface.csv status
+```
+
+Expect `error: missing column: status` on stderr and exit status 1.
+If a selected field contains a tab or line break, `csv tsv` reports the path
+and projected row number on stderr and exits 1 before writing TSV. The
+header counts as row 1.
+
+### Scan files and capture a process
+
+For `run echo`, a POSIX C host looks up an external `echo` on `PATH`. The
 Windows C host uses a POSIX shell, such as the one installed with Git for
 Windows. Set `OURO_POSIX_SH` to its executable path if needed.
 
 ```sh
-./_build/tools/ouro-app-surface json validate data/report.json
-./_build/tools/ouro-app-surface json minify data/report.json
-./_build/tools/ouro-app-surface csv report data/table.csv
-./_build/tools/ouro-app-surface csv select data/table.csv status
-./_build/tools/ouro-app-surface csv tsv data/table.csv name,status
-./_build/tools/ouro-app-surface config normalize tool.conf
-./_build/tools/ouro-app-surface config report tool.conf
 ./_build/tools/ouro-app-surface fs scan std
 ./_build/tools/ouro-app-surface run echo ouro
 ```
 
-Usage errors and typed file-read errors go to stderr with exit status 1.
-`json validate` emits compact JSON on stdout and exits 0 for accepted input
-or 1 for invalid JSON. `fs scan` emits its report on stdout and exits 0 for
-a complete walk or 1 for a returned incomplete walk. `run echo` writes a
-JSON process report and exits with the status in that report.
+`fs scan` reports the root and file count and exits 0 for a complete walk. `run echo`
+reports the command, child exit status, and byte counts for both streams.
+The captured text stays out of the report.
 
-If a selected field contains a tab or line break, `csv tsv` reports the path
-and projected row number on stderr and exits 1 before writing TSV. The
-header counts as row 1.
+### Interpret failures
+
+| Condition | Stream and diagnostic | Exit status |
+| --- | --- | --- |
+| Usage error or typed file-read error | stderr, `error:` and a diagnostic | 1 |
+| Invalid JSON passed to `json validate` | stdout, JSON report with `"pass":false` and `"message":"invalid_json"` | 1 |
+| Invalid JSON passed to `json minify` | stderr, `error: invalid json` | 1 |
+| Incomplete `fs scan` | stdout, JSON report identifying a truncated, unreadable, or unsafe path | 1 |
+| Completed `run echo` | stdout, JSON process report | The reported child status |
 
 ## Writing a similar tool
 
@@ -77,8 +128,10 @@ Process execution uses a program and an argument list through the
 
 ## Data limits
 
-`json minify` emits compact JSON. Each CSV record occupies one input line.
-Configuration uses line-based `key=value` entries. See the supported
+Both JSON commands use `parse_json` to check syntax. They do not validate
+a schema or apply the explicit byte and work limits of `parse_json_checked`.
+Each CSV record occupies one input line. Configuration uses line-based
+`key=value` entries. See the supported
 [JSON and CSV formats](practical_stdlib.md#json-csv-and-tables) and
 [config format](practical_stdlib.md#filesystem-workspace-and-config).
 
@@ -92,4 +145,6 @@ python3 scripts/anvil.py replay --layer surface --seed 1 --case stdlib_applicati
 sh scripts/ouro1.sh test tests/practical_application_surface_tests.ouro
 ```
 
-The [build command](#build-and-run) above compiles the tool itself.
+These checks exercise [the application helpers](../tests/practical_application_surface_tests.ouro).
+Use the [CLI examples](#build-and-run) to check argument handling, streams,
+and exit status separately.

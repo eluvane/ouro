@@ -1,44 +1,54 @@
 # Roadmap
 
-These stages define the acceptance criteria for a standalone native Ouro
-toolchain. Use the criteria to distinguish a working component from a
-completed transition stage.
+The [native toolchain contract](design.md#native-toolchain-contract) sets the
+goal of a standalone Ouro release. The stages below define what each part of
+the transition must demonstrate.
 
 ## Current direction
 
-The [native toolchain contract](design.md#native-toolchain-contract) defines
-the target. The [transition baseline](build.md#native-transition-baseline)
-records the recovery revision and starting measurements.
+The [compiler checker](kernel_design.md) has replaced independent OCaml and
+Python Core replay. The [transition baseline](build.md#native-transition-baseline)
+records the recovery revision, earlier host dependencies and measurements.
+
+[Program builds](tooling.md#native-program-compile) can emit a Windows
+x86-64 PE32+ executable directly. Building the compiler still requires a
+[C bootstrap](build.md#c-bootstrap). Required build and validation steps
+depend on [host tools](build.md#native-transition-dependency-owners).
+The [experimental Linux backend](architecture.md#experimental-linux-backend)
+can emit freestanding ELF64 images for a scalar subset. A Linux runtime,
+CLI target selection and a native seed remain outside that subset.
 
 ## Transition stages
 
-| Stage | Required outcome before moving on |
+P0–P11 identify transition milestones. The C bootstrap also uses the names
+P1 and P2 for two successive compiler builds. It compares their generated
+frontend and backend C. P7 requires a separate comparison of complete
+unsigned native images.
+
+| Stage | Acceptance criteria |
 | --- | --- |
-| P0. Contract and baseline | Preserve a recoverable working revision; record commands, host/tool versions, bootstrap hashes, retained language/runtime slice, external dependency owners, and measured cold/warm build, checking, program, and LSP workloads. |
-| P1. Complete Ouro checking | One checker validates every supported declaration and its import closure, including effect roots; malformed, unsupported, type, resource, cancellation, and internal failures remain distinguishable. Positive and negative tests cover the migrated rules. |
-| P2. Remove the OCaml dependency | All consumers use authoritative Ouro checking and the retained semantic corpus passes before removing OCaml/Dune/opam, independent replay requirements, and unused kernel-protocol consumers. |
+| P0. Contract and baseline | Preserve a recoverable working revision. Record commands, host and tool versions, bootstrap hashes, the [retained language and runtime](design.md#retained-slice-and-experimental-limits), and external dependency owners. Measure cold and warm builds, checking, program execution and LSP workloads. |
+| P1. Complete Ouro checking | One checker validates every supported declaration in the full import closure, including imported bodies and effect roots. Typed failures distinguish malformed input, unsupported features, type errors, resource limits, cancellation and internal errors. Positive and negative tests cover the migrated rules. |
+| P2. Remove the OCaml dependency | Migrate all consumers to the Ouro checker and pass the retained semantic corpus before removing OCaml, Dune, opam, independent replay requirements and unused kernel protocol consumers. |
 | P3. Native systems foundation | Define and implement typed machine operations, pointers, memory layouts, ABI calls, binary IO, and runtime contracts through a bootstrap-compatible compiler path. |
 | P4. Direct Windows executable | Ouro emits a minimal x86-64 PE32+ image with tested instruction encodings, ABI calls, imports, fixups, and relocations, without external code generation or linking. |
 | P5. Ouro runtime and platform layer | Object layout, closures, thunks, allocation, an exact non-moving collector, shadow-stack roots, startup, IO, and resource cleanup work in Ouro. GC and long-running workloads demonstrate reclamation. |
 | P6. Native program coverage | Native lowering supports the retained runtime language slice, standard library, real programs, error paths, and diagnostics. Differential behavior tests remain separate from stage comparison. |
-| P7. Native self-hosting | A native compiler builds its successor and the next stage from identical declared inputs; complete unsigned images compare deterministically, with seed provenance and a recovery path. |
+| P7. Native self-hosting | A native compiler builds its successor, which builds the next compiler from the same declared inputs. The complete unsigned images match. Document seed provenance and a recovery path. |
 | P8. Native build and tools | Native CLI, dependency/build orchestration, tests, formatting, analysis, LSP, and mandatory repository/release checks replace their required Python/shell implementations. All active intrinsics and platform APIs work. |
-| P9. Retire the legacy path | Remove C emission, C runtime/host adapters, generated C seed, obsolete caches/configuration, and temporary fallbacks after their replacements and native rebuilding pass. Historical bootstrap remains recoverable from Git. |
+| P9. Retire the legacy path | After the replacements and native rebuild pass their checks, remove C emission, the C runtime and host adapters, the generated C seed, obsolete caches and configuration, and temporary fallbacks from the native path. Keep historical bootstrap recoverable from Git. |
 | P10. Standalone distribution | A published seed and release bundle pass use, rebuild, dependency/artifact inspection, and behavior acceptance on an isolated Windows host without the removed toolchains. Documentation matches the supported surface. |
-| P11. Next target | Add Linux x86-64 using the shared native compiler and target-specific ABI, ELF writer, and OS adapter; require independent target acceptance. |
+| P11. Next target | Support Linux x86-64 with the shared native compiler, a target-specific ABI, an ELF writer and an OS adapter. Demonstrate acceptance independently on Linux. |
 
-The compiler-owned Ouro checker has replaced the independent replay owners.
-The C bootstrap/runtime and host orchestration remain active; this does not
-establish P3–P11. Current commands and performance-reporting rules are in
-[Build](build.md), [CI](ci.md), and [Tooling](tooling.md).
-
-Later stages replace functions before deleting their implementations. Renaming
-files, hiding binary dependencies, or making a failing gate optional does not
-complete a stage.
+Keep each implementation and its required checks until the replacement meets
+the contract and every consumer has migrated. Required checks must remain
+blocking throughout the transition. The
+[experimental browser target](rfc/README.md#rfc-0006-browser-extension-libraries)
+has separate acceptance criteria for its C-to-Wasm build.
 
 ## Acceptance and compatibility
 
-Native acceptance has four separate obligations:
+A standalone release must meet all four obligations.
 
 1. The release bundle checks, builds, runs, tests, formats, analyzes, and serves
    LSP on a clean supported host.
@@ -50,17 +60,17 @@ Native acceptance has four separate obligations:
 4. Compiler and negative tests, runtime/GC stress, stdlib, and tools meet their
    behavioral and resource contracts independently of stage equality.
 
-Final isolation must use a VM or runner where the removed toolchains are absent;
-changing `PATH` alone does not prove independence. Every supported target needs
-its own evidence. Previously supported targets are ported or explicitly removed
-from the release support set before legacy retirement.
+Use a VM or runner without the removed toolchains. Changing `PATH` alone
+leaves those tools accessible by absolute path. Record the evidence for each
+supported target separately. Port previously supported targets or explicitly
+remove them from the release support set before legacy retirement.
 
-Existing supported syntax, dependent types, structural recursion, and useful IO
-remain the default compatibility target. Experimental capabilities are retained,
-temporarily limited with explicit diagnostics, or removed by a documented
-breaking change. General recursion, type computation, unsafe operations, and
-effects need separate semantic decisions; the native transition does not
-silently redefine them.
+Preserve supported syntax, dependent types, structural recursion and the
+documented IO operations. Follow the [compatibility policy](stability.md)
+for experimental capabilities. Retain them, limit them temporarily with
+explicit diagnostics, or document their removal as a breaking change.
+Changes to recursion, type computation, unsafe operations or effects require
+separate semantic decisions.
 
 ## Research directions
 
@@ -69,8 +79,8 @@ hole-driven development, self-applicable metaprogramming, richer effect models,
 and formal study of checking and compilation. Maintaining an independent OCaml
 kernel is no longer a research or release requirement.
 
-These remain research directions rather than release promises. A negative result
-is useful when it is reproducible and changes the project direction honestly.
+These topics have no release commitments. Record reproducible negative results
+when they change the research direction.
 
 ## Major risks
 
@@ -81,10 +91,10 @@ is useful when it is reproducible and changes the project direction honestly.
 - **Runtime correctness.** Roots, closure capture, ABI boundaries, and resource
   cleanup need negative tests and sustained workloads, beyond toy executables.
 - **Hidden dependencies.** Native binaries may still invoke or embed removed
-  implementations; process and artifact inspection must test the actual path.
+  implementations. Inspect processes and artifacts from the actual release.
 - **Performance and scope.** Direct code generation does not guarantee speed.
   Measure useful workloads and finish the Windows vertical slice before adding
   platforms or speculative backend frameworks.
 
-Progress is reflected in [GitHub releases](https://github.com/eluvane/ouro/releases). Completed engineering
-history remains in Git rather than accumulating in this document.
+See [CI](ci.md) for validation and performance reporting, and
+[GitHub releases](https://github.com/eluvane/ouro/releases) for published versions.

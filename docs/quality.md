@@ -1,13 +1,23 @@
 # Quality tools
 
-Use `ouro1 lint` for language, proven style, and semantic diagnostics in
-Ouro source. Use `ouro1 analyze` for repository and structured analysis.
-The strict and structural gates enforce repository policy. The compiler
-determines which programs pass typechecking.
+Use `ouro1 lint` to check Ouro source and `ouro1 analyze` to inspect
+repository policy or individual definitions. The compiler determines
+whether a program passes typechecking.
 
 ## Commands
 
-Run source lint and the release policy gate from the repository root.
+After [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain),
+run commands from the repository root in a POSIX-compatible shell.
+
+| Task | Command |
+| --- | --- |
+| Check one file with language, style and [Shed](clippy_grade_firewall.md) lint | `sh scripts/ouro1.sh lint --deny --profile project std/args.ouro` |
+| Check the default repository scope against base analyzer policy | `sh scripts/ouro1.sh analyze --strict` |
+| Review a file with the [style analyzer profile](#code-review-profile) | `sh scripts/ouro1.sh analyze --enable-style --scope std/args.ouro` |
+| Check repository-wide duplicates, unused code and fallback paths | [Structural gate](#repository-structural-gate) |
+
+For a broader check, run source lint across the four trees and then the
+release policy gate. The two commands use [different failure criteria](#levels-and-profiles).
 
 ```sh
 sh scripts/ouro1.sh lint --deny --profile project std compiler tools samples
@@ -24,7 +34,8 @@ Use the [formatter](tooling.md#formatter) for layout and the
 Use the [redundant-work audit](../tools/analyze/README.md#redundant-work-audit)
 to combine performance diagnostics with Python AST and C frontend evidence.
 It reports incomplete coverage and provides a narrow certified Python edit path.
-The strict quality gates retain their existing authority and severity.
+See [fixtures and reports](#fixtures-and-reports) for the strict gate's
+output files.
 
 ## Native input boundary and host adapter retirement
 
@@ -98,14 +109,14 @@ retains its separate contract.
 worker accepts candidate bytes on stdin or `SOURCE file PATH`. It reads each
 normalized imported path once and checks file kinds in dependency order before
 passing the captured bytes to the compiler. POSIX C-host
-bounded capture returns OS status 120; the frontend then uses file mode and
-`process_run_spec_checked` without changing the C runtime. The POSIX file-mode
-path does not apply the bounded 120s/memory caps; a hanging worker is still
-refused when the child exits, but timeout/memory events exist only on the
-bounded-capture host. Formatter writes skip the gate only when the original
+bounded capture returns OS status 120. The frontend then uses file mode and
+`process_run_spec_checked`. On this path the 120-second deadline and memory
+cap do not apply. If the worker hangs, the caller can wait indefinitely.
+Formatter writes skip the gate only when the original
 is already a compiler rejection; a compiling file cannot be replaced by a
-rejected candidate. Token and fixpoint
-checks still do not establish compiler acceptance by themselves. The syntax suite checks public fix/write/check/repeat behavior;
+rejected candidate. Token and fixpoint checks alone cannot establish
+compiler acceptance. The syntax suite checks repeated CLI runs in write
+and check modes.
 `scripts/fs_replace_suite.py` independently observes source bytes, metadata,
 identity/refusal boundaries and Ouro recovery states. A simulated partial state
 tests recovery policy, not the operating system's production of that failure.
@@ -236,14 +247,15 @@ token stream once, including here-document bodies.
 
 ## Analyzer families
 
-The base analyzer checks repository graph, public API, trust imports,
-suppressions, and a strict format subset. Optional structured families parse
-each source through the compiler frontend. The canonical
+The base analyzer checks the repository graph, public API and suppressions.
+`--strict` adds a format subset. Import-graph trust and dead-code checks
+require explicit flags. Optional structured families parse each source
+through the compiler frontend. The
 [family/flag inventory](../tools/analyze/README.md#analyzer-families) and
 [bounded execution contract](../tools/analyze/README.md#bounded-execution)
-live with the analyzer. `--enable-strict` selects promoted structured families;
-ordinary `analyze --strict` remains the base runner. The
-[nightly sweep](ci.md#local-profiles) checks the promoted set.
+live with the analyzer. `--enable-strict` selects the structured families
+checked by the [nightly sweep](ci.md#local-profiles). Combine it with
+`--strict` to run both sets of checks.
 
 Public definition fingerprints include the complete header through the body
 `:=`, excluding that delimiter and the body. The native extractor and Python
@@ -295,21 +307,24 @@ Constructor sections and recursion-sensitive eta forms keep their existing
 exemptions. A Bool identity uses its specific rule rather than a second generic
 reconstruction diagnostic.
 
-The fixer applies certified syntax repairs. Use `fix --check` to list pending
-edits and proposals that require review. It exits 1 while either remains.
-[Autofixer applicability](tooling.md#autofixer)
+The [fixer](tooling.md#autofixer) applies certified syntax repairs. Use
+`fix --check` to list pending edits and proposals that require review.
+It exits 1 while either remains. Set `file` to the file under review.
 
 ```sh
-sh scripts/ouro1.sh fix --check path/to/file.ouro
+file=std/args.ouro
+sh scripts/ouro1.sh fix --check "$file"
 ```
 
 Check the binder's scope and public signature before manually renaming an
-unused parameter to `_unused`. Format the file and rerun the style analyzer
-after applying the rename.
+unused parameter to `_unused`. After applying the rename, verify the
+formatting, rerun the analyzer and check for pending edits. If the layout
+needs adjustment, `fmt --write` updates the file in place.
 
 ```sh
-sh scripts/ouro1.sh fmt --write path/to/file.ouro
-sh scripts/ouro1.sh analyze --enable-style --scope path/to/file.ouro
+sh scripts/ouro1.sh fmt --check "$file"
+sh scripts/ouro1.sh analyze --enable-style --scope "$file"
+sh scripts/ouro1.sh fix --check "$file"
 ```
 
 `tests/analyze/precision/style.ouro` covers binder scope, evaluation, and eta
@@ -325,14 +340,14 @@ inconsistent clean-count banner merely because a process returned zero.
 
 ## Diagnostic registry
 
-`quality/diagnostics.json` is the canonical policy registry for repository
+[The diagnostic registry](../quality/diagnostics.json) defines repository
 quality diagnostics. Each entry records a stable `OURO-*` code, its analyzer,
 replacement guidance, fixture coverage, and level by profile. A `status` of
 `retired` means the rule is not active: the emitter is gone. Retirement is
 not an allow/warn hide and is recorded in `quality/lint_rule_audit.json`.
 
 Shed uses stable rule IDs such as `OURO-CLIPPY-CHECKED-001` from
-`quality/clippy_grade_rules.json`. Run `python3 scripts/shed.py --validate-rules`
+[its rule inventory](../quality/clippy_grade_rules.json). Run `python3 scripts/shed.py --validate-rules`
 to check the inventory. The fixtures in `quality/fixtures/clippy_grade/manifest.json`
 exercise those rules.
 
@@ -348,7 +363,8 @@ hand-maintained Markdown table.
 
 ## Levels and profiles
 
-Levels are:
+The strict firewall interprets the levels in `quality/diagnostics.json`
+as follows.
 
 | Level | Meaning |
 | --- | --- |
@@ -357,14 +373,20 @@ Levels are:
 | `deny` | Blocks unless covered by explicit migration debt |
 | `forbid` | Blocks and cannot be weakened by a source suppression |
 
-Shed retains `allow`, `info`, `warn`, `deny`, and `fatal`.
-`info` is nonblocking. In strict and release profiles, a narrow rule-id
-suppression may cover `deny`; `fatal` cannot be locally suppressed and retains
-the non-weakenable policy of `forbid`.
-`--warn-only` exists only for migration discovery and CI reporting; it does not
-change the rule inventory.
+The choice of command matters when a finding has level `warn`.
 
-Profiles are:
+- **Native lint** fails on every emitted finding, including project warnings.
+  `--deny` makes this behavior explicit. The CLI accepts `project`, `strict`
+  and `release`.
+- **Shed reports** use `allow`, `info`, `warn`, `deny` and `fatal`. An
+  unsuppressed `deny` or any `fatal` fails the gate. A narrow suppression
+  can cover `deny`. A `fatal` finding cannot be suppressed. The reporter
+  rejects `--warn-only` in strict and release profiles. See
+  [Shed commands](clippy_grade_firewall.md#run-it) for report mode.
+- **The analyzer wrapper** exits nonzero on any diagnostic or rejected
+  source. Its `--strict` option selects base policy checks.
+
+The strict firewall registry defines five profiles.
 
 | Profile | Intended use |
 | --- | --- |
@@ -388,10 +410,11 @@ profile for full PR validation.
 
 ## Suppressions
 
-A source suppression must name one diagnostic, include a reason, and stay
-narrowly scoped. Unknown, blanket, stale, file-wide, or reasonless suppressions
-are errors in strict profiles. Trust-boundary diagnostics cannot be locally
-disabled.
+Name one diagnostic, include a reason and keep the scope narrow. The
+[base analyzer](../tools/analyze/README.md#suppressions) checks
+`ouro-lint:disable` directives for unknown, blanket, stale, file-wide,
+forbidden and reasonless suppressions. It forbids suppressing
+`OURO-ARCH005` and `OURO-TRUST*` in source.
 
 Shed suppressions use this form and apply only to the comment line and
 the following line:
@@ -421,50 +444,50 @@ kernel acceptance or makes analyzer output part of the logical TCB.
 
 ## Migration debt
 
-Known legacy findings are recorded in
-`quality/strict_debt_manifest.json`, not hidden by broad suppressions. A debt
-entry identifies the code, path scope, permitted count, reason, replacement,
-and tracking design record.
-
-The gate fails when debt grows. When debt shrinks, the manifest is updated so
-the improvement remains visible. New code should not reopen a retired
-compatibility form merely because older source once used it.
-
-The generated migration report is written under `_build/quality/`.
-
-Shed rules currently use project `warn` levels and strict/release
-`deny` levels for most remaining semantic proofs. `ouro1 lint --deny` still
-blocks every emitted finding, including project-warn rows. `tools/lint.ouro
---selftest` owns deterministic native lint fixture discovery, verdicts, and
-artifacts. The compatibility lint suite compiler-checks the split Shed
-modules, then runs the Shed fixture suite. Production discovery is
-`ouro1 lint --deny` on the live trees; `--warn-only` is not the green path.
-The split modules, `structural_main.ouro`, and `main.ouro` are required
-`CHECK_OK` gates.
+The [strict debt manifest](../quality/strict_debt_manifest.json) currently
+has no entries. Each entry identifies a diagnostic code, path scope,
+permitted count, reason, replacement and tracking design record. The actual
+count must match exactly. Growth fails the gate. A decrease requires
+updating the manifest and migration guidance. Do not reopen a retired
+compatibility form in new code.
 
 ## Fixtures and reports
 
-`quality/fixtures/manifest.json` connects diagnostics to accepted and rejected
-fixtures. Good fixtures must remain clean; bad fixtures must produce the
-expected stable code.
+[The fixture manifest](../quality/fixtures/manifest.json) records the
+profile and diagnostic expectations for each case. Check both the required
+`codes` and the `must_not` list. A case can test the absence of a retired
+diagnostic even when its required code list is empty.
 
-`quality/fixtures/clippy_grade/manifest.json` embeds the Shed fixtures. The
-suite materializes them under `_build` and covers bad and good examples for
+The native lint selftest in `tools/lint.ouro` owns discovery, verdicts and
+artifacts for its fixtures. The Shed phase of `scripts/lint_suite.sh`
+requires `CHECK_OK` for `core.ouro`, `scan.ouro`, `structural_main.ouro`
+and `main.ouro` in `tools/clippy/` before running the Shed fixture suite.
+
+[The Shed manifest](../quality/fixtures/clippy_grade/manifest.json) embeds
+its fixtures. The suite materializes them under `_build` and covers bad
+and good examples for
 redundant code, logic, checked APIs, imports, naming, error handling, CLI
 workflows, and maintainability.
 
-The strict firewall can write:
+Look under `_build/quality/` for the default report paths.
 
-- a JSON report;
-- SARIF for CI consumers;
-- a Markdown migration report.
+| Check | Output |
+| --- | --- |
+| Strict firewall | `strict-quality-firewall.json`, `strict-quality-firewall.sarif`, `migration-report.md` |
+| Structural gate | `structural-quality.json` |
+| [Shed report mode](clippy_grade_firewall.md#run-it) | `clippy-grade-firewall.json`, `clippy-grade-firewall.sarif` |
 
-Shed writes JSON and SARIF to explain its gate result. Compiler and kernel
+Use the exit status and the report from the same run. Compiler and kernel
 tests remain required for their separate acceptance contracts.
 
 Ouro-native repository reports keep a stable `repo-gate.json` shape. The
 Ouro-native CI runner writes `ci-summary.json`, per-gate JSON files, and
 `host-bound.json` for the host dependency inventory.
+
+For the evidence behind earlier rule changes, see the historical
+[precision report](../quality/quality_precision_pass.md) and
+[semantic proof report](../quality/semantic_proof_pass.md). Each records
+the compiler stage used and the checks that could not finish.
 
 ## Project style
 

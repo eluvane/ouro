@@ -64,7 +64,17 @@ correctness. Process and reproducibility limits are defined in the
 
 ## Run the suite
 
-Use the samples suite from [CI](../../docs/ci.md). It checks the reusable layer,
-both vertical slices, executable fixtures, golden output, and negative
-type-error cases. Individual modules use the
-[module checker](../../docs/tooling.md#check-and-evaluate).
+After [building the toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain),
+run the [sample suite](../../docs/ci.md#validation-matrix) from the repository
+root in a POSIX-compatible shell.
+
+```sh
+sh scripts/samples_suite.sh
+```
+
+The [sample registry](../../tools/test/sample_cases.ouro) includes the shared
+modules, two programs with expected stdout in [`hela_rnaseq.golden`](hela_rnaseq.golden)
+and [`variant_calling.golden`](variant_calling.golden), and the `bad_*` cases.
+Those cases must fail checking with `type mismatch`. Use the
+[module checker](../../docs/tooling.md#check-and-evaluate) to check one file
+without running a fixture.

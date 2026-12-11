@@ -1,49 +1,74 @@
 # Core artifacts and checked snapshots
 
-Use `ouro.checked-program.v1` to compare complete, checked declaration
-snapshots. The [serializer](../compiler/checked_program_output.ouro) runs
-after declaration checking succeeds. Request this format with
-[`--emit-checked-program`](tooling.md#check-and-evaluate).
+Use `ouro.checked-program.v1` to compare what the compiler checked before
+and after a source transformation. The [archived JSON format](#archived-json-format)
+describes inputs to the retired replay tools. Neither format can be loaded
+as an accepted program.
 
 ## Current checked snapshot
 
-The snapshot contains declared types, bodies, inductive descriptors, intrinsic
-and extern contracts, representation roles, and emission order. Its Ouro
-serializer resolves global identifiers to names and preserves local de Bruijn
-indices. Surface transformation tests compare the entire framed output rather
-than a subset of declaration names or printer summaries.
+Run `check` with [`--emit-checked-program`](tooling.md#check-and-evaluate)
+for each input with the same compiler and fuel. Use separate output paths
+and compare the entire files only if both commands succeed. The
+[C driver](../runtime/bootstrap.c) serializes the program before opening
+the destination. A failed check or serialization can leave an older file
+in place. A failed write or close can leave incomplete output.
 
-The format serves diagnostic comparison only. The checker consumes typed
-declarations. Native lowering rechecks a supplied `CheckedProgram` and its
-metadata even when caches and build receipts are present.
+The [Ouro serializer](../compiler/checked_program_output.ouro) writes two
+ASCII lines, each terminated by LF. The first is `ouro.checked-program.v1`.
+The second contains two consecutive lists. Each list starts with its element
+count. Every natural number, including the last, ends with one ASCII space.
+
+| List | Order | Contents |
+| --- | --- | --- |
+| Environment entries | Newest declaration first | Tag `0` for a type and optional body, `1` for an inductive descriptor, `2` for a typed intrinsic or extern binding, `3` for a representation role. |
+| Emission bodies | Emission order | Each definition's resolved name and checked Core body, before executable erasure. |
+
+Global references carry the interned spelling as a list of numbers. Local
+references carry de Bruijn indices. Renumbering interned names or renaming
+a local binder can therefore leave the snapshot unchanged. A change to a
+literal byte, a primitive key or a GC policy can change the snapshot even
+when the declaration names stay the same.
+
+The [serializer tests](../tests/compiler_checked_output_tests.ouro) check
+exact encodings and error order. For example, `CSort 3` emits `1 3` followed
+by a space. Exhaustion returns `ErrCode 44 0`. An unknown name or unresolved
+string literal returns `ErrCode 46` with the offending identifier.
+
+The [Anvil reader](../scripts/ourosmith/surface/run.py) checks framing.
+Surface transformation tests compare complete snapshots. These comparisons
+do not reconstruct declarations or check their types. Native lowering
+[rechecks the typed program](tcb.md#native-replay)
+and its metadata independently of the dump.
 
 ## Archived JSON format
 
-`ouro.kernel-core-artifact.v1` was the JSON transport for the retired OCaml
-and Python kernel replay tools. The schema, RFC, and corpus preserve the
-format for recovery and migration.
-[Archived schema](spec/ouro.kernel-core-artifact.v1.schema.json) ·
-[RFC 0002](rfc/0002-kernel-core-artifact.md) ·
-[Archived corpus](../quality/smith/corpus/kernel/)
+The [archived schema](spec/ouro.kernel-core-artifact.v1.schema.json) defines
+the JSON transport for the retired OCaml and Python replay tools. It permits
+exactly four top-level fields. The `kind` must be
+`ouro.kernel-core-artifact.v1`, `name` names the case, `expect` records
+`accept` or `reject`, and `decls` contains the ordered declarations.
+Declaration kinds are `def`, `axiom` and `ind`. Terms use tagged arrays such
+as `Rel`, `Sort` and `StringLit`.
 
-An archived artifact has four required fields. `kind` identifies the format,
-`name` names the case, `expect` records `accept` or `reject`, and `decls`
-contains the ordered declarations. The declaration kinds are `def`, `axiom`,
-and `ind`. The historical replay contract required a body for an ordinary
-`def`. Terms use tagged arrays such as `Rel`, `Sort`, and `StringLit`. Use
-the archived schema for the full field and tag definitions.
+The [archived corpus](../quality/smith/corpus/kernel/) includes negative
+cases and fixture metadata. For example,
+[`unmarked_axiom.json`](../quality/smith/corpus/kernel/unmarked_axiom.json)
+has `origin` and `reason` fields outside the schema. Its `def` has a null body
+and `admit` set to false. The schema permits a null body, but the
+[historical replay contract](rfc/0002-kernel-core-artifact.md) required an
+explicit admission for a bodyless constant. A schema check alone cannot
+reproduce that rejection.
 
 ## Retained contracts
 
-The semantic contracts now execute as typed Ouro fixtures: scope and reference
-errors, declaration ordering and duplicates, explicit assumptions, universes,
-inductives and positivity, case metadata and motives, structural recursion,
-substitution, conversion, string normalization, and resource outcomes.
-The retained laws, compiler property suites, and Anvil Core laws cover
-these cases.
-[Retained laws](../tests/compiler_retained_tests.ouro) ·
-[Anvil](ouro_smith.md)
+For a semantic regression, start with the
+[retained laws](../tests/compiler_retained_tests.ouro), compiler property
+suites and [Anvil Core laws](ouro_smith.md). These typed Ouro fixtures cover
+scope and references, declaration order and duplicates, explicit assumptions,
+universes, inductives and positivity, case metadata and motives, structural
+recursion, substitution, conversion, string normalization and resource limits.
 
-The historical JSON decoder and private OCaml facade, memo, and replay APIs
-are retired. Compiler inputs have their own shape, type, and failure checks.
-[Compiler checking](kernel_design.md)
+The historical JSON decoder and private OCaml facade, memo and replay APIs
+are retired. Use the [compiler checking entry points](kernel_design.md#entry-points-and-results)
+to check an ordered declaration list and inspect a typed rejection.

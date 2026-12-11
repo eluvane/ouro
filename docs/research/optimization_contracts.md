@@ -1,22 +1,32 @@
 # Ouro optimization contracts
 
-This record maps the optimization research at revision
-`7893ec8c418b2786a5d1d538e8cd9027850f90f8` to the current compiler. Changes
-use the existing checked native pipeline. Target execution is a separate
-acceptance obligation.
+This record maps the optimization proposals from revision
+`7893ec8c418b2786a5d1d538e8cd9027850f90f8` to the current compiler and
+[RFC 0005](../rfc/0005-performance-execution-contracts.md). The tables
+identify implemented cases, their limits and the evidence to collect.
+Compiler laws, target execution and measured speedups are separate claims.
+
+Use the [proposal inventory](#proposal-inventory) to find a transformation
+and the [validation procedures](#validation-order) to test it. For compiler
+latency, see [conversion and resolver measurements](cold_conversion.md)
+and [shared work across requests](toolchain_performance_architecture.md).
 [Contract-first development](../contract_first.md) ·
 [Optimization standard](../code_optimization.md)
 
 ## Dependencies
 
 ```text
+Current pipeline
 Complete checked Core and checked primitive identities
   -> Scalar lowering -> constant folding and named callbacks -> MIR
   -> Managed lowering -> checked words, U32 workers and guarded Nat specialization -> MIR
   -> Raw buffer range contract -> aligned scalar access
   -> Immutable String storage -> retained read-only views and direct SHA-256 block reads
-MIR validation and existing GC/ABI checks -> x64 literal shifts -> PE or supported ELF execution
+Validated MIR -> eligible guard and self-tail rewrites -> MIR, GC and ABI checks
+Win64 code generation -> local register reuse and SSE2 U32 sum selection -> PE
+Shared x64 literal shifts -> PE or supported ELF execution
 
+Proposed generalizations
 Execution order, traps, and resource observation contract
   -> Shared executable IR design
   -> Call and closure analysis -> specialization and representation selection
@@ -34,7 +44,7 @@ Layout, effects and alias analysis
 | Requirement | Contract | Acceptance coverage |
 | --- | --- | --- |
 | `REQ-OPT-PAIRED` Paired measurements | `CON-OPT-PAIRED` Run the same case in both prebuilt directories for each pair under the existing bounded runner. Preserve pair order and raw samples, require stable inputs and binary directories, and publish ratios only after response parity. | Host-only protocol tests with synthetic samples and mutations. |
-| `REQ-OPT-CONVERT` Fold scalar conversions | `CON-OPT-CONVERT` Fold only checked, valid fixed-width integer constants. Preserve signedness, prior emitted work, typed failures, and dynamic conversions. | Scalar lowering laws and Linux source cases. |
+| `REQ-OPT-CONVERT` Fold scalar conversions | `CON-OPT-CONVERT` After source checking, fold canonical fixed-width integer constants for wrapping, extension and reinterpretation. Preserve signedness, prior emitted work, typed failures and dynamic conversions. Scalar checked word-to-word conversions remain unsupported. | Scalar lowering laws and Linux source cases. |
 | `REQ-OPT-FOLD` Fold scalar operators | `CON-OPT-FOLD` Use the checked primitive identity and canonical `MirBits` operands. Preserve wrapping, signed interpretation, width masking, and work already emitted for the operands. | Scalar lowering laws and a Windows target fixture. |
 | `REQ-OPT-SHIFT` Select x64 immediate shifts | `CON-OPT-SHIFT` Apply the existing width mask and choose a signed right shift only for `I32`. Keep the dynamic count path and result normalization. Both C-hosted and Ouro codegen select the same instructions. | Assembly byte laws and C dispatch parity. |
 | `REQ-OPT-LOOP` Direct named loop callbacks | `CON-OPT-LOOP` Use a known, checked first-order declaration as a loop callback through ordinary saturated call lowering. Initialize the cell once. Run the condition before each step, including the first. Each call reads the current state. Keep typed signature and unsupported-callback failures. | Windows scalar source fixtures, including a zero-iteration loop and an effect ordering case. |
@@ -48,26 +58,26 @@ Layout, effects and alias analysis
 | `REQ-OPT-VIEW` Read immutable bytes as words | `CON-OPT-VIEW` Retain the original immutable `String` in every nonempty view. Check word alignment, extent and index under one format definition for the views. Keep construction private and return typed errors for rejected extents. | Binary byte and little-endian word fixtures, extent and index boundaries, and a private-constructor rejection. |
 | `REQ-OPT-INDEX` Reuse checked index evidence | `CON-OPT-INDEX` Construct `Index extent` only after checking `index < extent` and target representability. Construct `IndexedU32View extent` only after checking the entire immutable range. A read needs matching extents at checking time and can reuse the element bound. Individual String byte accesses retain their checks. | Boundary reads on two views sharing an extent, and rejection of private constructors and mismatched extents. |
 | `REQ-PERF-COST` Sum a dense `U32` view | `CON-PERF-COST-01` Sum the initialized little-endian words modulo 2^32. Recheck backing length, alignment and extent before an indexed load. An empty range has sum zero. The native loop has no call or allocation and uses a fixed frame. | Managed MIR laws, C runtime laws, Windows byte and checksum fixtures, and the independent benchmark oracle. |
-| `REQ-OPT-SSE2` Sum complete vector lanes | `CON-OPT-SSE2` The C host with SSE2 support uses complete 16-byte ranges for packed `U32` addition. Reduce the lanes modulo 2^32 and process the remaining words with the scalar path. Use the same checked range for scalar builds. | All byte alignments, lane and tail boundaries, wraparound, and a protected following page. |
+| `REQ-OPT-SSE2` Sum complete vector lanes | `CON-OPT-SSE2` The C host with SSE2 support and the [Win64 sum selector](../../compiler/native/codegen_u32_sum.ouro) use complete 16-byte ranges for packed `U32` addition. Reduce the lanes modulo 2^32 and process remaining words on the scalar path. Win64 retains the original scalar loop for unrecognized shapes. | Check byte alignments, lane and tail boundaries, wraparound and a protected following page. Exercise both targets separately. |
 | `REQ-OPT-SHA256` Read a complete SHA-256 block from its source | `CON-OPT-SHA256` Use the existing byte access and compression logic on complete 64-byte blocks. Keep stream counts and partial tails unchanged. | Streaming hash regression with binary data, a block-crossing split, an empty update and final bytes. |
 
 ## Proposal inventory
 
 | Report section | Current implementation and follow-on work | State |
 | --- | --- | --- |
-| §3, §8 phase measurement, cache reuse and indexing | Focused quality scenarios use the existing runner. Full phase attribution, indexes and memory improvements require representative measurements. Reusing positivity certificates must preserve the exact remaining fuel and rejection order. | Focused runner available. Measurements and reuse deferred. |
+| §3, §8 phase measurement, cache reuse and indexing | The compiler indexes declaration positions. Conversion traces and resolver profiles measure selected phases. Reusing positivity certificates must preserve remaining fuel and rejection order. | [Source-check results](cold_conversion.md) cover particular workloads. Cross-root reuse needs separate evidence. |
 | §5.1 calls and inlining | Named scalar loop callbacks and continuations use direct calls. Managed saturated calls can use checked U32 workers. | Narrow call slices. General capture trimming, arity raising and inlining deferred. |
 | §5.2 specialization | Checked word operations reuse the managed optional result path. Nat multiplication and recognized repeated-subtraction quotient and remainder use guarded machine operations. | Exact-body specializations. General specialization deferred. |
-| §5.3, §6 relevance and proof erasure | Checked `apply_erased` sites use an inline binder and a closed witness with strict dependency checks. | Direct applications supported. A general relevance telescope and higher-order ABI remain open. |
+| §5.3, §6 relevance and proof erasure | Checked `apply_erased` sites and [named erased parameters](../../tests/native_managed/source_checked_erased_function.ouro) preserve the logical type. Execution omits marked arguments after relevance and dependency checks. | Closed proof types and witnesses. Calls must supply the marked arguments. General higher-order erasure remains open. |
 | §5.4 compile-time evaluation | Bounded scalar folding stays in lowering after admission. A mandatory `comptime` contract needs a policy for budgets and static failure. | Narrow scalar slice. Mandatory evaluation deferred. |
-| §5.5 tails and loops | The checked scalar loop has a CFG representation. Win64 tail calls have a bounded ABI path. General constant-stack obligations depend on call and effect analysis. | Existing path with narrow callback extension. General guarantee deferred. |
+| §5.5 tails and loops | [Scalar self-tail calls](../../compiler/native/mir_tail_loop.ouro) can become backedges with parallel argument assignment. Win64 tail calls also have a bounded ABI path. | Only eligible calls. A general constant-stack guarantee needs call and effect analysis. |
 | §5.6 unboxing and layout | Small managed U32 workers keep intermediate values unboxed behind the existing ABI. | Bounded worker. Aggregate layout decisions remain open. |
-| §5.7 arrays and bounds | Raw helpers validate the access range. Read-only views over immutable String storage validate extent and index and retain the source. | Library views. Compiler resource checking and bounds elimination pending. |
-| §5.8 ownership, mutation and regions | A closed buffer plan checks ownership, lexical loans, initialized ranges and one deferred write capture before Win64 execution. | The [systems design decisions](../rfc/README.md#systems-design-decisions) still govern broader integration. |
+| §5.7 arrays and bounds | Read-only views retain immutable String storage. [Guard reuse](../../compiler/native/mir_dominating_guards.ouro) can remove a repeated branch when a chain of unique predecessors establishes the same comparison and preserves the operands. | General bounds elimination and memory versioning remain open. |
+| §5.8 ownership, mutation and regions | Alongside the single-buffer plan, [structured buffer programs](../architecture.md#structured-buffer-programs) check multiple owners, moves, lexical loans, initialization and one-shot actions. | Confined to the checked fragment. The [systems design decisions](../rfc/README.md#systems-design-decisions) govern broader integration. |
 | §5.9 effect summaries | The heap observer contract allows changes to physical requested bytes. Existing GC effects continue to apply. | Trap, divergence, alias and effect summaries remain open for general motion and elimination. |
 | §5.10 fusion and rewrite rules | Existing collection and string tooling identifies avoidable materialization. Automatic and user rules need an executable equivalence and effect protocol. | Deferred behind executable IR and effect analysis. |
-| §5.11 intrinsics and SIMD | The C host uses SSE2 for checked dense sums when compiled with SSE2. The scalar fallback uses the same extent and wrapping behavior. | Native vector IR, ABI and target dispatch remain open. |
-| §5.12 parallelism | Two Win64 jobs can execute in separate processes with bounded waits and owned cleanup. | Shared-memory threads need the D12 ownership, synchronization and collector decisions. |
+| §5.11 intrinsics and SIMD | The C host and Win64 each have a specialized SSE2 path for dense wrapping U32 sums. | General vector IR, ABI and target dispatch remain open. |
+| §5.12 parallelism | Win64 supports a bounded pair of processes and a separate [two-thread U32 reduction](../architecture.md#windows-parallel-u32-reduction). The latter checks overflow and gives each worker a private heap. | D12 covers closed workers. Shared mutable objects, public atomics and general thread entry points remain outside the contract. |
 | §5.13, §7 guarantees and optimizer pipeline | Existing MIR/GC validation remains authoritative for its structural contracts. Shared executable IR, SSA, register allocation, `noalloc` and `tailrec` need verification and agreed observation boundaries. | Shared IR and public guarantees blocked on architecture decisions. Low-level optimization is staged. |
 | §7.5 incremental compilation and PGO | Existing build receipts and the benchmark runner support reproducible evidence. Semantic caches need precise dependencies, versioning and unchanged typed failures. | Deferred. No acceptance authority from cache hits. |
 
@@ -78,7 +88,9 @@ selection clear interfaces before introducing new IR or public syntax.
 ## Performance design coverage
 
 The M01–M18 identifiers refer to the separate *High-performance Ouro*
-design. The approved read-only scope is recorded in [D07 and D08](../rfc/README.md#systems-design-decisions).
+design. [D07 and D08](../rfc/README.md#systems-design-decisions) cover
+read-only storage. [RFC 0005](../rfc/0005-performance-execution-contracts.md)
+defines the additional proof, buffer and Win64 contracts.
 The [heap observation contract](../tcb.md#managed-heap-observations) governs
 allocation-changing optimizations.
 
@@ -87,39 +99,46 @@ allocation-changing optimizations.
 | M01 Machine arithmetic | Managed Windows implements checked add, sub, mul, div and rem for the five existing word types. C host binds wrapping U32 add and sub. New widths, floating-point rules, and full backend parity remain open. |
 | M02 Representations and unboxing | The narrow U32 worker has a scalar interior and an existing boxed bridge. Aggregate selection, unboxed sums, and general specialization remain open. |
 | M03 Layout and dense storage | The read-only Windows slice uses retained immutable String storage. The view module owns the String byte format. Native value and FFI layouts still follow the existing ABI rules. SystemsCore checking, an aggregate layout engine and unboxed dense lowering are pending. |
-| M04 Erasure | The compiler checks relevance and transitive proof dependencies at direct `apply_erased` sites. General erased function types remain open. |
-| M05 Checked indexing | The indexed view and private checked index share a static extent. General dominating facts and memory versions remain open. |
-| M06 Ownership | The checked Win64 buffer plan models an owner, loans, initialized storage, drop and a single deferred write action. General resource-carrying values remain open. |
+| M04 Erasure | The compiler checks relevance and transitive proof dependencies for direct applications and marked parameters in named definitions. General erased function types remain open. |
+| M05 Checked indexing | The indexed view and private checked index share a static extent. MIR can reuse an identical integer comparison along a bounded predecessor path. General memory versions remain open. |
+| M06 Ownership | Checked `Sys` programs track scoped owners, lexical loans, moves, initialization and deferred captures. General resource-carrying values remain open. |
 | M07 Regions | Windows launch uses one private workspace for command text, cursor and startup storage. General arenas, stack placement and escape analysis remain open. |
 | M08 GC | The approved observer describes physical requested bytes in the current build. Allocation domains and collector policy experiments still require evidence. |
 | M09 Calls | Known eligible U32 calls use direct workers. Scalar loops and bind can use named first-order callbacks. Partial applications and unknown functions use the boxed path. |
-| M10 Loops | Existing scalar CFG loops support the named path. General self-tail lowering and mixed loop-carried representations remain open. |
+| M10 Loops | Scalar loops support named callbacks and eligible self-tail calls. Mixed loop-carried representations remain open. |
 | M11 Specialization | The first worker uses a bounded exact body classification. Representation-directed cross-module specialization is pending. |
 | M12 Byte pipelines | Immutable views offer a dense read interface. SHA-256 reads complete blocks directly from the input String. ASCII trim scans byte boundaries, and import scanning bounds the Unicode escape slice passed to the decoder. |
-| M13 SSA and registers | Win64 keeps one-use comparison and indexed-load temporaries in flags and a volatile register for adjacent consumers. General SSA and register allocation remain open. |
+| M13 SSA and registers | [Win64 local register reuse](../../compiler/native/codegen_registers.ouro) keeps scalar values in R8 and R9 over bounded spans. Calls end a span. General SSA and global register allocation remain open. |
 | M14 Alias and escape | Existing raw contracts remain in use. No new alias or escape fact is inferred from a raw address. |
 | M15 Compile-time evaluation | Scalar folding evaluates exact canonical operands during lowering. Mandatory staging and an evaluator for general checked terms are pending. |
-| M16 SIMD | The C host has a checked SSE2 sum with a scalar tail and fallback. Native vector legality and target selection remain open. |
-| M17 Parallel execution | The Win64 process pair joins separate jobs under a shared deadline. In-process memory, transfer and collector coordination remain D12 work. |
+| M16 SIMD | The C host and Win64 implement specialized SSE2 sums with scalar tails. General vector selection remains open. |
+| M17 Parallel execution | Win64 joins separate processes under a shared deadline. Closed reduction threads use private copies or read ranges of one immutable snapshot. The caller joins them before releasing storage. |
 | M18 IPO and build budgets | The managed `U32` worker can inline checked saturated calls within one aggregate budget. General checked summaries and LTO remain open. |
 
 ## Roadmap acceptance
+
+R0–R8 identify validation work for the performance design. The
+[native toolchain roadmap](../roadmap.md#transition-stages) has its own
+P0–P11 acceptance criteria.
 
 | Milestone | Remaining acceptance work |
 | --- | --- |
 | R0 Baseline | Use the seeded sum corpus and independent checksum oracle with Windows producer receipts. Record allocation evidence separately from timing. |
 | R1 Workers | Run managed MIR and Windows target fixtures. Measure producer time and image bytes. Extend worker coverage only after results for U32. |
-| R2 Immutable storage | The U32 sum uses a checked read-only view and a scalar MIR loop. Run bounds, overflow, alignment, lifetime and target execution cases. Broader SystemsCore integration remains subject to the accepted systems scope. |
-| R3 Evidence | Check direct erasure and private static extent evidence. Extend to a relevance telescope and general dominating guards with separate acceptance rules. |
-| R4 Resources | Validate and execute closed Win64 buffer plans. Wider ownership, loans and once-only actions need checked frontend and artifact integration. |
-| R5 Loops | Validate adjacent scalar selection in the existing MIR and Win64 backend. Shared executable IR, general tail loops and register allocation remain open. |
+| R2 Immutable storage | The U32 sum uses a checked read-only view and a scalar MIR loop. Check the Win64 vector prefix and scalar tail against the same oracle. Run bounds, overflow, alignment, lifetime and target execution cases. |
+| R3 Evidence | Check direct and named erasure, private index evidence and guard reuse. Include missing proofs, changed operands and branches with more than one predecessor. |
+| R4 Resources | Validate and execute both single-buffer plans and structured programs. Exercise move errors, invalid loans, unrun captures and cleanup on failure. |
+| R5 Loops | Check scalar self-tail argument swaps and register materialization across calls and exits. Compare the transformed and original programs on the same inputs. |
 | R6 Consumers | Compare byte-oriented trim and import scanning on identical inputs. Measure the separate streaming SHA-256 workload before claiming its end-to-end gain. |
 | R7 Allocation policy | Verify combined launch workspace size and cleanup over repeated launches. Collector and pool choices require independent sustained evidence. |
-| R8 Target extensions | Check the C SSE2 sum, bounded `U32` inlining, binary64 addition, the fixed-arity Win64 binary64 ABI and isolated Windows jobs independently. General vector IR, mixed floating-point signatures, LTO and shared-memory concurrency remain open. |
+| R8 Target extensions | Check C and Win64 SSE2 sums, bounded `U32` inlining, binary64 addition, the fixed-arity Win64 binary64 ABI, process pairs and closed reduction threads independently. Include partial thread launch failure. |
 
 ## Acceptance state
 
-| Implemented in source | Static review | Evidence pending |
+The last column identifies the evidence needed for a specific build.
+The presence of a fixture does not establish that it passed on that build.
+
+| Implemented in source | Static review | Evidence required |
 | --- | --- | --- |
 | Scalar constant conversion for PE and ELF | Validity, exact bytes, dynamic fallback and prior MIR work | Compiler laws and target execution |
 | Scalar arithmetic folding for PE and ELF | Width, signedness, shift masking, and operand order | Compiler laws and target execution |
@@ -131,6 +150,9 @@ allocation-changing optimizations.
 | Aligned U32 raw buffer access | Effective addresses, guard order and rejection without writes | Windows PE execution |
 | Read-only immutable views | Source retention, full extent and private constructor | Checker rejection and Windows PE execution |
 | Dense immutable U32 sum | Checked range and aligned indexed loads with scalar wrapping accumulation | Full managed MIR suite and native allocation counts |
+| Win64 vector prefix | Complete groups of four words and a scalar tail | Compare checksums at lane boundaries and inspect emitted instructions |
+| Guard and self-tail rewrites | Operand preservation and parallel assignment | [Guard laws](../../tests/native_mir_dominating_guards_tests.ouro) and [tail laws](../../tests/native_tail_tests.ouro) |
+| Closed Win64 workers | Ownership, start and join order, overflow and cleanup | [Worker identity checks](../../tests/native_parallel_worker_replay_tests.ouro) and [Windows reduction cases](../../tests/native_managed/source_parallel_u32.ouro) |
 | Streaming SHA-256 String blocks | Big-endian word assembly and shared compression | Hash and stream laws on both hosts |
 | C host U32 wrapping operations | Packed word checks and host modular arithmetic | C IO suite |
 | x64 immediate shift selection | Widths, encodings and C-hosted dispatch to the canonical emitter | Assembly laws, C-host parity and target execution |
@@ -139,32 +161,48 @@ allocation-changing optimizations.
 ## Validation order
 
 Run from the repository root with the [build prerequisites](../getting_started.md#requirements).
-The commands below build artifacts or execute workloads. Use a separate
-validation session and fresh output directories.
+Choose the checks for the transformation under review. Use fresh output
+directories and a POSIX-compatible shell for the `sh` examples. The Windows
+target examples require a Windows x86-64 host. Stop on any unexpected exit
+or output before interpreting a timing report.
 
 ### Build and run the compiler laws
 
+The following drivers run on the C host. The MIR driver includes the
+[register tests](../../tests/native_codegen_register_tests.ouro).
+
 ```sh
+set -e
 sh scripts/bootstrap.sh
 sh scripts/build_tool.sh tests/native_lower_tests.ouro _build/opt-validation/native-lower
 sh scripts/build_tool.sh tests/native_linux_source_tests.ouro _build/opt-validation/linux-source
 sh scripts/build_tool.sh tests/native_managed_phase_tests.ouro _build/opt-validation/managed-phase
 sh scripts/build_tool.sh tests/native_mir_tests.ouro _build/opt-validation/native-mir
+sh scripts/build_tool.sh tests/native_mir_dominating_guards_tests.ouro _build/opt-validation/guards
+sh scripts/build_tool.sh tests/native_tail_tests.ouro _build/opt-validation/tails
+sh scripts/build_tool.sh tests/native_parallel_worker_replay_tests.ouro _build/opt-validation/worker-replay
 sh scripts/build_tool.sh tests/native_small_nat_tests.ouro _build/opt-validation/small-nat-shapes
 sh scripts/build_tool.sh tests/native_small_nat_boundary_tests.ouro _build/opt-validation/small-nat-boundary
 _build/opt-validation/native-lower
 _build/opt-validation/linux-source
 _build/opt-validation/managed-phase
 _build/opt-validation/native-mir
+_build/opt-validation/guards
+_build/opt-validation/tails
+_build/opt-validation/worker-replay
 _build/opt-validation/small-nat-shapes
 _build/opt-validation/small-nat-boundary
 ```
 
-Use a Windows x86-64 host for the following target cases. Keep the compiler
-laws separate from execution evidence. The native lower test driver emits
-decimal bytes for a PE built through the scalar path.
+### Execute Windows target cases
+
+The `native-lower` driver built above emits decimal bytes for a PE through
+the scalar path. The second loop builds managed programs from source.
+Check the expected exit code even for a successful program returning a
+nonzero value.
 
 ```sh
+set -e
 for case in loop_named_zero loop_named_order named_bind constant_conversions constant_arithmetic; do
   _build/opt-validation/native-lower --image "$case" > "_build/opt-validation/$case.csv" || exit 1
   python3 -c 'import sys; from pathlib import Path; Path(sys.argv[2]).write_bytes(bytes(map(int, Path(sys.argv[1]).read_text().strip().split(","))))' \
@@ -178,7 +216,8 @@ for case in loop_named_zero loop_named_order named_bind constant_conversions con
   esac
   test "$status" -eq "$expected" || exit 1
 done
-for case in checked_words immutable_views immutable_index checked_erased_apply systems_buffer u32_worker; do
+for case in checked_words immutable_views immutable_index checked_erased_apply \
+            checked_erased_function systems_buffer systems_checked u32_worker; do
   sh scripts/ouro1.sh build "tests/native_managed/source_$case.ouro" --out "_build/opt-validation/$case.exe" || exit 1
   status=0
   "_build/opt-validation/$case.exe" > "_build/opt-validation/$case.stdout" || status=$?
@@ -189,6 +228,9 @@ test ! -s _build/opt-validation/immutable_views.stdout || exit 1
 test ! -s _build/opt-validation/immutable_index.stdout || exit 1
 test ! -s _build/opt-validation/checked_erased_apply.stdout || exit 1
 test ! -s _build/opt-validation/systems_buffer.stdout || exit 1
+test ! -s _build/opt-validation/systems_checked.stdout || exit 1
+printf 'ERASED_TELESCOPE\n' > _build/opt-validation/erased.expected
+cmp _build/opt-validation/erased.expected _build/opt-validation/checked_erased_function.stdout
 printf 'U32_WORKER\n' > _build/opt-validation/u32_worker.expected
 cmp _build/opt-validation/u32_worker.expected _build/opt-validation/u32_worker.stdout || exit 1
 sh scripts/ouro1.sh build tests/native_managed/source_small_nat.ouro --out _build/opt-validation/small-nat.exe || exit 1
@@ -202,6 +244,16 @@ sh scripts/ouro1.sh check tests/native_managed/reject/source_immutable_view_cons
   > _build/opt-validation/immutable-view-reject.log 2>&1 || status=$?
 test "$status" -eq 1 || exit 1
 grep -q 'CErr code=95 ' _build/opt-validation/immutable-view-reject.log || exit 1
+```
+
+### Check host bindings and Windows integration
+
+The following checks cover the hosted runtime, native binary64 and a pair
+of child processes. The [closed reduction threads](../../tests/native_managed/source_parallel_u32.ouro)
+have a separate fixture for input validation, overflow and cleanup.
+
+```sh
+set -e
 python3 scripts/frontend_host_suite.py --compiler _build/c/ouro1 --out _build/opt-validation/frontend-host
 sh scripts/runtime_io_suite.sh
 sh scripts/ouro1.sh build tests/native_managed/source_binary64.ouro --out _build/opt-validation/binary64.exe
@@ -228,7 +280,12 @@ with the provisioned [direct-PE test runner](../ci.md#native-tool-acceptance).
 
 ### Reproduce generated stages
 
+For changes that affect generated code, use the
+[generated artifact procedure](../build.md#generated-artifacts-and-stage-loop).
+The following commands check reproduction. Promotion is a separate operation.
+
 ```sh
+set -e
 sh scripts/stage_loop.sh
 python3 scripts/generated_artifact_drift_check.py --mode hashes
 python3 scripts/generated_artifact_drift_check.py --mode frontend
@@ -236,45 +293,59 @@ python3 scripts/generated_artifact_drift_check.py --mode stage-loop
 sh scripts/doc_suite.sh
 ```
 
-Use the [generated artifact procedure](../build.md#generated-artifacts-and-stage-loop)
-for any separately authorized promotion. The checked word and view modules
-are in the runtime vocabulary. The standard-library API signatures remain the
-same.
-
 ### Measure the U32 sum
 
-Use the Windows x86-64 kernel and a C-hosted native-build producer with its
-build receipt. The corpus contains binary little-endian words and expected
-checksums computed with host integers. Use fresh output directories.
+On Windows x86-64, start with the [bootstrap compiler](../build.md#c-bootstrap).
+Build the C-hosted producer and retain its adjacent `.build.json` receipt.
+The benchmark records the producer hash and checks the receipt when present.
+The corpus contains 0 to 1,048,576 little-endian words per case. The host
+computes the expected checksums independently using integer arithmetic
+modulo 2^32.
 
 ```powershell
+python -B scripts/native_tool_build.py tools/native_build.ouro _build/opt-validation/ouro-native-build.exe `
+  --compiler _build/c/ouro1 --fuel 60000
 python scripts/bench_suite.py --sum-u32-corpus --out _build/sum-u32-corpus
 python scripts/bench_suite.py --sum-u32-build --source samples/bench/sum_u32.ouro --producer _build/opt-validation/ouro-native-build.exe --out _build/sum-u32-bin
 python scripts/bench_suite.py --sum-u32-manifest _build/sum-u32-corpus/manifest.json --corpus _build/sum-u32-corpus --bin-dir _build/sum-u32-bin --label candidate --out _build/sum-u32-report
 ```
 
-Use `--source-root` in the build command for a separate source checkout and
-`--pair-with` in the measurement command for its recorded executable directory.
-The report binds the inputs, expected checksums, producer and PE image to the
-observed runs. Wall time covers the program from startup through file read and
-checksum output. The managed MIR test covers loop shape separately.
+Keep `sum-u32.exe`, its build receipt and both build logs together. For a
+second checkout, select its producer and pass `--source-root` to
+`--sum-u32-build`. Supply the resulting baseline directory with `--pair-with`
+when measuring the candidate. Keep the report outside the corpus and both
+binary directories.
+
+The default series has three warm-ups and twenty measured processes per
+case and variant. Each process must print the decimal checksum followed
+by a single LF, leave stderr empty and exit with status zero.
+Wall time includes startup, input and checksum output.
+The report does not isolate loop time, allocation or compiler costs.
 
 ### Compare tool performance
 
-Prepare executable directories for base and candidate with the same build
-options. Each directory must contain `ouro-lint` and its companions. Use
-one immutable corpus, separately from both source checkouts.
+Build `ouro-lint` and its companions with the same options in two separate
+checkouts. Set `BASE_BIN` to the baseline binary directory and `CORPUS` to
+one fixed source tree containing the [manifest inputs](../../quality/linter_bench.json).
+Keep the baseline and candidate binary directories disjoint. The following
+commands run in the candidate checkout.
 
 ```sh
+set -e
 sh scripts/build_tool.sh tools/lint.ouro _build/opt-validation/after-bin/ouro-lint
-python3 scripts/bench_suite.py --quality-manifest quality/linter_bench.json --corpus /fixed/corpus \
-  --bin-dir _build/opt-validation/after-bin --pair-with /before/bin --pair-seed 0 \
+python3 scripts/bench_suite.py --quality-manifest quality/linter_bench.json --corpus "$CORPUS" \
+  --bin-dir _build/opt-validation/after-bin --pair-with "$BASE_BIN" --pair-seed 0 \
   --label HEAD --out _build/opt-validation/lint-paired --repeats 7 \
   --case language-small --case semantic-small
 ```
 
-Build the base binaries from its checkout with the same `build_tool.sh`
-command and its own output directory. The comparison checks exit status and
-stdout and stderr bytes within each pair. Use independent correctness oracles
-for the workloads. This command measures hosted lint. Native code quality
-still needs matched Windows workloads and allocation and image-size evidence.
+The seed controls which variant runs first in each pair. The runner checks
+exit status, stdout and stderr bytes and verifies the input and binary
+directories again after sampling. In `report.json`, each entry in
+`wall_time_ratios` is the baseline time divided by the paired candidate
+time. The runner excludes warm-ups.
+A ratio above one means the candidate was faster for that pair.
+`median_wall_time_ratio` summarizes those ratios. Agreement between tools
+still requires an independent correctness check. This command measures
+hosted lint. Assess generated Windows code with matched target workloads,
+allocation measurements and image sizes.

@@ -17,38 +17,43 @@ Keeping old and new spellings indefinitely increases formatter, analyzer,
 documentation, and maintenance cost. Immediate parser removal is also risky
 when the bootstrap compiler and project source must migrate together.
 
-A repository profile provides a middle path: precise rules can block new debt
-without claiming that every discouraged form has already disappeared from the
-language grammar.
+A repository profile can block new uses of a discouraged form while the
+parser still accepts it during migration.
 
 ## Decision
 
-`quality/diagnostics.json` records the diagnostic, replacement, profile levels,
-and fixture coverage. `scripts/strict_quality_firewall.py` enforces the
-registry, suppression rules, and debt manifest.
+The [diagnostic registry](../../quality/diagnostics.json) records each
+diagnostic, its replacement, profile levels, and fixture coverage. The
+[strict firewall](../../tools/strict/main.ouro) checks the registry,
+suppression rules, and debt manifest. The
+[Python launcher](../../scripts/strict_quality_firewall.py) delegates
+ordinary profile checks to that tool.
 
-The strict project style prefers:
+The decision established these [project style](../quality.md#project-style)
+preferences.
 
-- records and projections over repeated manual accessors;
-- typed list literals over literal-shaped constructor chains;
-- `do let!` over retired bind notation;
-- pipes where final-argument data flow is clearer;
-- local opens and explicit aliases over namespace leakage;
-- structured diagnostics over ad-hoc panic text;
-- documented public APIs and bounded modules.
+- Use records and projections in place of repeated manual accessors.
+- Use typed list literals for literal-shaped constructor chains.
+- Use `do let!` in place of retired bind notation.
+- Use pipes where they clarify data flow into the final argument.
+- Limit names in scope with local opens and explicit aliases.
+- Use structured diagnostics in place of ad hoc panic text.
+- Document public APIs and keep modules focused.
 
 A rule may block source only when its replacement is implemented, documented,
 and covered by fixtures. Broader or uncertain rules remain warnings.
 
 ## Compatibility
 
-External experiments can use the `baseline` profile. Project, compiler, and
-release profiles are stricter.
+External experiments can use the `baseline` profile. See
+[levels and profiles](../quality.md#levels-and-profiles) for the scope of
+`project`, `strict`, `compiler`, and `release`.
 
-Existing repository debt is recorded in `quality/strict_debt_manifest.json`.
-The gate rejects debt growth and requires the manifest to be updated when debt
-shrinks. A future parser-level removal requires a separate compatibility
-decision.
+The [migration debt manifest](../../quality/strict_debt_manifest.json)
+caps existing findings. The gate rejects debt growth and requires a lower
+cap when debt shrinks. The [structural gate](../quality.md#repository-structural-gate)
+has no debt allowance. Removing a form from the parser requires a separate
+compatibility decision.
 
 ## Trust
 
@@ -58,6 +63,8 @@ change kernel semantics.
 
 ## Validation and documentation
 
-The decision is covered by the quality fixture manifest, strict firewall,
-analyzer and lint suites, [Quality tools](../quality.md),
-and [Surface syntax](../syntax.md).
+The [fixture manifest](../../quality/fixtures/manifest.json) pairs accepted
+and rejected cases with stable codes. Accepted cases must stay clean and
+rejected cases must produce the expected code. See the [analyzer and lint
+suites](../ci.md#validation-matrix) and [surface syntax](../syntax.md) for
+the separate checks on policy and language behavior.

@@ -1,13 +1,31 @@
 # Surface syntax
 
-Look up source forms accepted by the toolchain. See the
-[pre-1.0 compatibility policy](stability.md) when upgrading existing code.
+Use this page to read and write Ouro modules. For a first program, follow
+[Getting started](getting_started.md). To see how shorthand expands and
+where inference stops, see [Ergonomic syntax](language/ergonomic_syntax.md).
+
+| Task | Reference |
+| --- | --- |
+| Bring names into scope | [Imports and visibility](#modules-and-imports) |
+| Define a function or supply its arguments | [Dependent functions](#definitions-and-dependent-functions) · [Application and pipes](#application-and-the-pipe-operator) |
+| Represent and inspect data | [Inductives and matching](#inductive-data-and-pattern-matching) · [Lists](#lists) · [Records](#records) |
+| Check a recursive or type-level definition | [Structural recursion](#structural-recursion) · [Universes, axioms, and holes](#universes-axioms-and-holes) |
+| Work with literals and host operations | [Numbers and strings](#numbers-and-strings) · [IO](#io-and-do) · [Native declarations](#experimental-native-declarations) |
+
+Read each example separately unless it refers to an earlier declaration.
+Expression fragments assume their names are in scope. Import
+[`std/types.ouro`](../std/types.ouro) for
+`Nat`, `Bool`, `List`, `Pair`, `Maybe`, `Either`, and `Unit`, or
+[`std/prelude.ouro`](../std/prelude.ouro) for those types and functions
+such as `add` and `map`. Examples that define their own `Nat` stand alone.
 
 ## Modules and imports
 
-Each source file is a module. Resolve import paths from the directory
-containing the importing file. In these examples, `std/` paths assume a source
-file at the repository root. Each import block is a separate example.
+Each source file is a module. A relative path starts in the importing file's
+directory. The `std/` paths below assume a source file at the repository root.
+The [`check` command](tooling.md#check-and-evaluate) resolves the import
+graph and checks each dependency. A cycle or missing file fails the check,
+even if the program never uses an imported name.
 
 ```ouro
 import "std/listx.ouro";
@@ -41,8 +59,8 @@ local names and a final comma:
 import "std/listx.ouro" as Lists exposing (nth as at, foldl,);
 ```
 
-`at` is available as a bare name and inside `open Lists in ...`;
-`Lists.nth` keeps the original qualified name. `Lists.at` is not a member.
+Use `at` as a bare name or inside `open Lists in ...`. The qualified name
+stays `Lists.nth`. The alias has no member `Lists.at`.
 `exposing ()` exposes no names. Unlisted members cannot be used bare,
 qualified through that alias, or through its local open. Repeating the same
 canonical import with different exposing clauses is an error. A selected name
@@ -65,21 +83,23 @@ private declarations and bodies still pass the full checker. `private` does
 not apply to `import` or `representation`; explicit re-export control is
 separate from visibility.
 
-Plain imports keep unique short names available. A local term binder takes
-precedence over a bare module name, followed by a declaration owned by the
-current file, an innermost local open, and then a unique imported short name.
-When aliases or selective imports occur in the reached graph, a bare name not
-selected by these scopes is ambiguous when two visible imports bind it; use an
-alias or local open to select the intended declaration. A graph of plain
-imports without aliases, selection, or private declarations retains the
-existing duplicate-declaration error for a collision; with private declarations,
-colliding public names are still rejected. An alias cannot select a declaration only imported
-transitively by its file. Aliases and exposing clauses are local to the
-importing file, and a local term binder does not change the meaning of
-`N.member`.
-Two supplied source units with the same normalized path are rejected, even
-when their path spellings differ; importing one unit through both spellings
-still selects the same module.
+For a bare name, lookup takes the first applicable choice in this order.
+
+1. A local term binder.
+2. A declaration in the current file.
+3. The innermost local open that supplies the name.
+4. A unique visible imported name.
+
+If the graph includes an alias or selective import, two visible imports
+can make the last choice ambiguous. Qualify the name or use a local open.
+Plain imports alone reject colliding public declarations, even when some
+other declarations are private. Aliases and exposing clauses are local to
+the importing file. A local term binder does not change the meaning of
+`N.member`, and `N` cannot select a transitive dependency's declarations.
+
+Importing one unit through two spellings of its path selects the same
+module. Supplying two source units with the same normalized path is an error.
+
 Collisions of the legacy `IO`, `io_bind`, and `pure` lowering names report
 ambiguity even for qualified uses until those forms carry module-local
 operation metadata. Unambiguous `do` programs keep their current behavior.
@@ -104,7 +124,8 @@ re-exports and nested module declarations are not supported.
 
 ## Definitions and dependent functions
 
-A definition names a term and its type:
+In `def name (x : A) : B := value;`, the compiler checks `value` against
+`B` with `x` in scope. The type `B` can refer to `x`.
 
 ```ouro
 def id (A : Type) (x : A) : A := x;
@@ -113,24 +134,32 @@ def apply (A : Type) (B : A -> Type)
   f x;
 ```
 
-Function types use `->`. A named binder makes the result type dependent on the
-argument:
+`A -> B -> C` groups as `A -> (B -> C)`. In `(x : A) -> B x`, the result
+type depends on the argument. In `apply` above, `B` is a function that maps
+each value of `A` to a type. Supplying `x` to `f` gives a term of type
+`B x`. The earlier parameters `A` and `B` are themselves explicit arguments.
+
+An annotation gives the checker an expected type. Here the type of `copy`
+supplies the parameter type for the short lambda. The call checks `Z`
+against `Nat` and returns a `Nat`.
 
 ```ouro
-(x : A) -> B x
+import "std/types.ouro";
+
+def copy : Nat -> Nat := fun x => x;
+def copied : Nat := let value : Nat := Z in copy value;
 ```
 
-Lambdas and local bindings use:
+You can also annotate a lambda binder or local value directly.
 
 ```ouro
-fun (x : A) => body
-let x : A := value in body
+let copy : Nat -> Nat := fun (x : Nat) => x in copy Z
 ```
 
-Short lambdas such as `fun x => body` and `fun x y => body` use an expected
-function type when available. Its parameter types can also guide nested
-callbacks and matches in the lambda body; ambiguous or missing context still
-requires an annotation. [Ergonomic syntax](language/ergonomic_syntax.md#expected-types-in-short-lambdas)
+Short lambdas can bind several names, as in `fun x y => body`. An expected
+function type can also guide nested callbacks and matches in the lambda
+body. If that context is ambiguous or missing, annotate the parameter.
+[Ergonomic syntax](language/ergonomic_syntax.md#expected-types-in-short-lambdas)
 describes the bounded rule.
 
 A local helper can put its typed parameters next to its name:
@@ -202,6 +231,10 @@ for typing and precedence.
 
 ## Inductive data and pattern matching
 
+An `inductive` declaration gives a type and the constructors that produce
+its values. A `match` inspects one constructor at a time. In `pred`, the
+`S` branch binds its single field to `k` for that branch only.
+
 ```ouro
 inductive Nat : Type :=
   | Z : Nat
@@ -213,6 +246,57 @@ def pred (n : Nat) : Nat :=
   | S k => k
   end;
 ```
+
+Write one flat constructor pattern per subject, with a name or `_` for
+each field. The checker verifies the constructor family, field counts,
+branch types, and coverage. For example, omitting the `Z` branch leaves
+`pred Z` uncovered. Use a second `match` to inspect a field.
+
+### Parameters and indices
+
+A parameter before the colon stays fixed across a family's constructors.
+An index in the family type after the colon can vary in their results.
+This example uses the shape of the
+[equality fixture](../tests/language_ergonomics/support.ouro).
+
+```ouro
+import "std/types.ouro";
+
+inductive Equal (A : Type) (x : A) : A -> Type :=
+  | Refl : Equal A x x;
+
+def same_zero : Equal Nat Z Z := Refl Nat Z;
+```
+
+Here `A` and `x` are parameters. The final argument to `Equal` is an
+index. `Refl Nat Z` fixes that index to `Z`, so the same body fails against
+`Equal Nat Z (S Z)`. The checker compares types by
+[conversion](kernel_design.md#conversion-and-cumulativity).
+For example, a reducible definition of zero can stand for `Z`.
+
+### Matching several values
+
+Separate subjects and corresponding patterns with commas. The compiler
+expands the rows into nested matches. This example covers all four pairs
+of Boolean constructors.
+
+```ouro
+import "std/types.ouro";
+
+def both (a b : Bool) : Bool :=
+  match a, b with
+  | True, True => True
+  | True, False => False
+  | False, True => False
+  | False, False => False
+  end;
+```
+
+See [`multimatch.ouro`](../samples/examples/multimatch.ouro) for a recursive
+case and a three-subject match. A field wildcard `_` ignores one field.
+Constructor alternatives and a catch-all row are outside this syntax.
+
+### Destructuring and conditionals
 
 A total constructor pattern can also bind fields in a local expression or a
 pure expression block:
@@ -263,6 +347,8 @@ subject explicitly.
 A result type does not select a subject family; an unresolved subject fails
 checking rather than guessing from the pattern.
 
+### Omitting marked type parameters
+
 A family can opt in to omitting a leading universe parameter on saturated
 constructor calls:
 
@@ -295,11 +381,6 @@ def explicit : Nat := identity Nat Z;
 Only exact saturated source calls use bounded value and expected type hints;
 explicit calls remain valid. See [Marked definition parameters](language/ergonomic_syntax.md#marked-definition-parameters).
 
-Matches are constructor-based. The current implementation does not provide the
-full pattern language of a mature functional language; advanced patterns,
-or-patterns, and general wildcard exhaustiveness are outside the maintained
-surface.
-
 ## Structural recursion
 
 Recursive definitions use an explicit `fix`:
@@ -313,29 +394,47 @@ def add : Nat -> Nat -> Nat :=
     end;
 ```
 
-The compiler checker verifies structural recursion metadata and decreasing
-arguments. General unrestricted recursion is not part of the supported Core.
+For a `fix` with value parameters, lowering selects the first parameter
+whose type is not a universe. Put the input you will match on first, after
+any leading type parameters. Here `n` is the structural input and `k` is
+a strict subterm of `S k`. The call `add k m` decreases that input.
+Replacing it with `add n m` fails because `n` is unchanged. Decreasing
+only the second argument would also fail.
+
+Supply the recursive function's declared arguments at each recursive call.
+The checker rejects a recursive function that escapes as a value. See the
+[structural recursion rules](kernel_design.md#inductives-cases-and-structural-recursion)
+for nested fixpoints. General recursion is unsupported.
 
 ## Universes, axioms, and holes
 
-`Type` classifies ordinary types. The core has universe levels; the surface
-keeps the common case compact.
+`Type` and `Type0` name the same universe. Ordinary types such as `Nat`
+inhabit it. Each universe inhabits the next one, so `Type` has type
+`Type1`. The universe level of a function type is the greater of the
+levels of its domain and result type. For example, `Nat -> Nat` inhabits
+`Type` and `(A : Type) -> A -> A` inhabits `Type1`.
+[Cumulativity](kernel_design.md#conversion-and-cumulativity) lets you use
+`Nat` where `Type1` is expected, since `Nat` has type `Type`.
+
+An `axiom` is an explicit assumption. It gives a name a checked type
+without supplying an implementation.
 
 ```ouro
 axiom externalValue : Nat;
 ```
 
-Axioms are explicit trusted assumptions. They are not ordinary implementations.
-
-Anonymous holes use `_`; named holes use `?name`:
+To request a goal during development, use a hole in expression position.
+Write `_` for an anonymous hole or `?name` for a named one. This example
+deliberately fails checking.
 
 ```ouro
 def pending : Nat := ?result;
 ```
 
-The frontend can report goals for holes, but unresolved holes are rejected by
-the packaged checking path. They belong in tutorials and negative fixtures, not
-released code.
+The expected type of `?result` is `Nat`. Replace it with a term of that
+type, such as `Z`, to finish the definition. The frontend can report a
+goal, but the checker rejects unresolved holes. See the
+[named-hole example](../samples/tutorial/04_holes.ouro).
 
 ## Experimental native declarations
 
@@ -372,12 +471,19 @@ The checker preserves the normalized specialization, including through type
 aliases. A pointer specialization stores an address; it does not make the
 pointed-to object a scalar or establish its lifetime or alignment.
 
-An extern has exactly five quoted fields, in order: target, calling convention,
-library, symbol, and GC policy. The initial checked target and convention are
-`windows-x86_64` and `win64`; GC policy is `maygc` or `nogc`. Unknown field values
-remain intact through parsing so the declaration checker can report an
-unsupported value. Missing or extra fields, unquoted metadata, and a missing
-final `;` are parse errors. Variadic extern syntax is not supported.
+An extern has exactly five quoted fields in this order.
+
+| Field | Example | Meaning |
+| --- | --- | --- |
+| Target | `"windows-x86_64"` | Checked target platform |
+| Calling convention | `"win64"` | Ordinary Win64 calls or the experimental `"win64-binary64"` convention below |
+| Library | `"kernel32.dll"` | DLL that exports the symbol |
+| Symbol | `"GetCurrentProcessId"` | Name to import |
+| GC policy | `"maygc"` | `"maygc"` or `"nogc"` |
+
+The parser preserves unknown field values for declaration diagnostics.
+Missing or extra fields, unquoted metadata, and a missing final `;` are
+parse errors. Variadic extern syntax is unsupported.
 
 The experimental `win64-binary64` convention passes one to four `U64`
 bit patterns in the Win64 floating-point argument registers. The result
@@ -492,9 +598,19 @@ unregistered declarations cannot receive a range literal. See
 [finite Nat ranges](practical_stdlib.md#finite-nat-ranges) for iteration and
 bounded collection.
 
-Character literals use single quotes and produce the existing `Nat` scalar
-ordinal. They contain exactly one Unicode scalar, rather than one UTF-8 byte
-or one grapheme cluster:
+### Characters, strings, and bytes
+
+| Spelling | Type | Value |
+| --- | --- | --- |
+| `'€'` | `Nat` | One Unicode scalar value, 8364 |
+| `"€"` | `String` | Three UTF-8 bytes |
+| `"\n"` | `String` | One LF byte |
+| `r#"\n"#` | `String` | A backslash followed by `n` |
+| `b"\x00\xFF"` | `List Nat` | Two elements, 0 and 255 |
+
+Character literals use single quotes and contain exactly one Unicode scalar.
+Several scalars can form a single visible character, so a grapheme cluster
+can be too long for a character literal.
 
 ```ouro
 def letter : Nat := 'A';
@@ -548,6 +664,15 @@ removed from every nonempty content line. A nonempty line without that exact
 prefix is a lexical error; an entirely empty line remains empty. Spaces and
 tabs are compared as bytes, without converting tab widths. Interior LF and
 CRLF sequences and all other bytes survive unchanged.
+
+With LF line endings, this value is the same as `"first\n  second"`.
+
+```ouro
+def lines : String := """
+  first
+    second
+  """;
+```
 
 Backslashes do not introduce escapes in this form, so `\n` is two
 bytes. Three quotes in the middle of a content line are data; only a triple
@@ -603,16 +728,16 @@ def inferred : List Nat := let values := [Z, S Z] in values;
 def nested : List (List Nat) := let rows := [[Z], []] in rows;
 ```
 
-A local type ascription can provide the expected element type.
-
-The compiler checks an expression against its ascribed type even when an
-enclosing untyped local binding does not use the expression's value.
+A local type ascription can supply the missing element type. For example,
+`let items := ([] : List Nat) in items` fixes the type before checking
+the body. The compiler checks the ascription even if the body ignores
+`items`.
 
 Untyped `[]` and ambiguous list literals still require context. If the first
 element has no inferable type, annotate the literal or binding; later elements
 do not resolve it.
-This is a bounded first-element hint, not general type unification. A free
-local type name shadowed by a later binding also needs an explicit `List A`
+Inference uses a bounded first-element hint. A free local type name
+shadowed by a later binding also needs an explicit `List A`
 annotation so the earlier type is not rebound under the later name.
 Heterogeneous lists are rejected. A nonempty list may end with a comma;
 `[]` remains the empty spelling. List literals lower to the standard `Nil`
@@ -634,7 +759,7 @@ The tail must have the same exact nominal `List A` type. With no expected
 type, a direct, unambiguous `List A` type hint from the tail suffices, as in
 `let tail := [..rest] in tail`; an untyped empty tail does not. The compiler
 binds each prefix value in source order and then the tail once before
-constructing the `Cons` spine. It allocates a new cell for each prefix value
+constructing the `Cons` spine. It builds one `Cons` per prefix value
 and reuses the tail list. A spread with no prefix returns the tail directly.
 A spread must be the sole final tail inside `[...]`. One comma before `]`
 is optional. Nonfinal, multiple, or doubled-comma spreads are syntax errors. See
@@ -643,8 +768,9 @@ lowering boundary.
 
 ## Records
 
-Records are a bounded surface form over a single-constructor inductive type and
-generated accessors:
+The compiler expands a record into a single-constructor inductive type and
+accessors. A literal supplies every field. An update starts from a value
+and supplies only the fields to change.
 
 ```ouro
 record Point : Type where
@@ -670,6 +796,8 @@ source does not change the constructor's declared field order. Unknown,
 duplicate, and missing fields remain errors; an unbound punned value is a
 compiler error.
 
+### Selecting fields
+
 `let { x, y } : Point := value in body` binds selected fields of a local
 nominal record in `body`. The annotation is a direct record name, fields are
 distinct, and `in` is mandatory. The subject is checked as that record type and
@@ -693,6 +821,8 @@ constructor or accessor. The ordinary `preprocess_records` text-only helper
 rejects an expansion that requires this metadata; compile through the checked
 source or unit entry point instead.
 
+### Updating fields
+
 `{ origin with x := S Z }` creates a new `Point`, copying every unchanged field.
 The expected annotation supplies the nominal record type and the compiler checks
 both the base and changed field values against it. Multiple changed fields are
@@ -707,6 +837,9 @@ literal ascription such as `({ x := Z, y := Z } : Point)` supplies the expected
 nominal type for its own value. That type does not flow into unrelated function
 arguments. Updates without a known nominal result type and dependent record
 fields remain unsupported.
+
+### Imported field types
+
 For an imported record, a changed field with a single-name type gets its
 temporary annotation from the record declaration's import scope. This includes
 a type declared there, a unique plain import, a selected local rename, and an
@@ -756,8 +889,11 @@ x |> f a     -- f a x
 x |> f |> g  -- g (f x)
 ```
 
-Use `|>` when the data flow is clearer than nested application and the final
-argument convention is obvious.
+Application binds more tightly than `|>`, which binds more tightly than
+`??`. For example, `items |> length Nat` means `length Nat items`.
+Use parentheses when piping a fallback result, as in
+`(maybeItems ?? []) |> length Nat` for `maybeItems : Maybe (List Nat)`.
+See the [combined example](../samples/examples/language_ergonomics_core.ouro).
 
 ## IO and `do`
 
@@ -776,13 +912,23 @@ def echo : IO Unit :=
      println line;
 ```
 
-The pure binding requires a semicolon and a following statement. It scopes
-over the remaining statements, not its own value. Binding an `IO A` value
-leaves that action deferred; use `let!` to run it and bind its result.
-The final statement supplies the `do` expression's result. For `IO A`, make it
-an action of type `IO A`, such as `io_pure A value` for a pure result.
-`let!` is valid only inside a `do` expression. The older `<-` binding spelling
-is not accepted by the strict project profile.
+The `echo` body uses the same bind as
+`io_bind String Unit readLine (fun (line : String) => println line)`.
+The first type argument names the payload read by the action. The second
+names the payload returned by the rest of the block.
+
+| Statement | Meaning when running the block |
+| --- | --- |
+| `let action := readLine;` | Bind the action itself. It remains deferred. |
+| `let! line := readLine;` | Run the action and bind its `String` result. |
+| `println line;` | Run the action, discard its result, and continue. |
+| `io_pure Nat 1` | Finish with an action returning `1`. |
+
+A pure binding requires a semicolon and a following statement. Its name
+scopes over the remaining statements and is absent from its own value.
+The final statement supplies the block's result. For `IO A`, use an
+action of type `IO A`. Use `let!` only inside `do`. The parser recognizes
+the older `<-` spelling, but the strict project profile rejects it.
 
 Use `match!` to run one `IO` action and match its result directly:
 
@@ -803,12 +949,10 @@ rules apply. For `Either`, write the error handling in the `Left` arm.
 
 ## Effects and handlers
 
-The repository contains a narrow one-shot `effect`, `perform`, and `handle`
-slice used by examples and fixtures. It is experimental and does not constitute
-a general algebraic-effects implementation.
-
-See [Effects and IO](effects_design.md) for the supported shape and runtime
-boundary.
+The experimental forms `effect`, `perform`, and `handle` support a restricted
+one-shot rewrite. A handler can supply a value to a matching operation
+using a direct continuation call. See [Experimental handlers](effects_design.md#experimental-handlers)
+for a complete example and the limits of this rewrite.
 
 ## Comments and declarations
 
@@ -829,7 +973,8 @@ constructor arms with `|`.
 
 ## Current limits
 
-The [design goals](design.md#language-direction) and
-[stability policy](stability.md#experimental-areas) describe planned and
-experimental language areas. Unrestricted recursion, general implicit
-arguments, and type classes are outside this surface.
+Unrestricted recursion, general implicit arguments, and type classes are
+outside this surface. See the [design goals](design.md#language-direction)
+for the direction of the language and the
+[pre-1.0 compatibility policy](stability.md#experimental-areas) when
+upgrading existing code.

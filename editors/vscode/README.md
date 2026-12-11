@@ -1,8 +1,9 @@
 # Ouro for VS Code
 
-The extension highlights Ouro source and connects to the experimental
-language server over stdio. See the
-[supported language-server requests](../../docs/tooling.md#language-server).
+The extension highlights `.ouro` files. Configure the experimental language
+server for diagnostics, hover, definition lookup, completion, symbols and
+formatting. The server communicates over standard input and output.
+[Supported requests and limits](../../docs/tooling.md#language-server)
 
 ## Build
 
@@ -17,42 +18,81 @@ npm ci
 npm run compile
 ```
 
-Open this directory in VS Code and press `F5` to launch an Extension Development
-Host.
+For a local installation, copy or symlink the compiled extension directory,
+including `out/` and its runtime dependencies, into your VS Code extensions
+directory. For development, open `editors/vscode` in VS Code and use the
+Extension Development Host to try the compiled extension.
 
-For a local installation, copy or symlink the directory into your VS Code
-extensions directory after compiling it.
+Run `npm test` from `editors/vscode` to lint, compile and check the launch
+policy, manifest paths and server lifecycle. The lifecycle tests use a
+mock client. The [LSP suite](../../docs/ci.md#validation-matrix) exercises
+the server protocol without VS Code.
 
 ## Toolchain
 
-Build the server from the Ouro repository root using the
-[source-build prerequisites](../../docs/getting_started.md#requirements).
-Set the machine-scoped `ouro.server.command` to the full path to the built
-executable.
+Open a trusted folder containing the source and its imports. VS Code
+disables the extension in Restricted Mode. Configure the command, arguments
+and root in **User** settings. Workspace settings cannot select an executable.
+Choose one of the following setups and replace the example paths.
 
-```sh
-sh scripts/build_tool.sh tools/lsp.ouro _build/tools/ouro-lsp
+### Native Windows x86-64
+
+Prepare the [standalone native tools](../../docs/tooling.md#standalone-native-tools).
+Keep `coil.exe`, `ouro-lsp.exe`, `ouro-native-build.exe` and `ouro-fmt.exe`
+together. Use a separate argument for the `lsp` subcommand.
+
+```json
+{
+  "ouro.server.command": "C:/src/ouro/_build/native/coil.exe",
+  "ouro.server.args": ["lsp"]
+}
 ```
 
-Open a workspace you trust. The extension starts only the command configured
-in machine settings, and VS Code disables it in Restricted Mode. Set
-`ouro.root` to the toolchain checkout when the first workspace folder points
-elsewhere.
+### C-hosted server
+
+Follow the [hosted server setup](../../docs/tooling.md#hosted-language-server)
+to build the server and formatter. Start VS Code with the two exported
+environment variables from that setup. Open the Ouro checkout as the first
+workspace folder. For a checkout at `/home/me/ouro`, use these settings.
+
+```json
+{
+  "ouro.server.command": "/home/me/ouro/_build/tools/ouro-lsp",
+  "ouro.server.args": []
+}
+```
+
+### Check the connection
+
+With the checkout open, select **Go to Definition** on `add` in the
+definition of `four` in [nat.ouro](../../samples/examples/nat.ouro).
+The editor should move to the declaration of `add` in the same file.
 
 ## Settings
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `ouro.root` | First workspace folder | Machine-scoped Ouro repository used by the server |
-| `ouro.server.command` | disabled | Machine-scoped trusted LSP command |
-| `ouro.server.args` | `[]` | Additional server arguments |
-| `ouro.trace.server` | `off` | JSON-RPC tracing in the Ouro output channel |
+| `ouro.root` | First workspace folder | Working directory and `OURO_ROOT` passed to the server |
+| `ouro.server.command` | Empty | Trusted executable. An empty value disables server launch. |
+| `ouro.server.args` | `[]` | Separate argument strings passed to the executable |
+| `ouro.trace.server` | `off` | JSON-RPC tracing. Other values are `messages` and `verbose`. |
+
+The client selects local files in Ouro language mode and watches
+`**/*.ouro` for changes. The server uses one root even in a multi-root
+workspace. Set `ouro.root` to an absolute path if the first folder is
+unsuitable or no folder is open. The root must contain the files and
+imports the server reads. For the hosted setup, use the toolchain checkout.
 
 ## Troubleshooting
 
-After rebuilding, run **Ouro: Restart Language Server** from the command
-palette. If the server fails to start, check Workspace Trust and the executable
-path. For protocol errors, set `ouro.trace.server` to `verbose` and inspect
-the **Ouro** output channel.
+After rebuilding the server or editing launch settings, run
+**Ouro: Restart Language Server** from the Command Palette.
 
-The protocol suite listed in [CI](../../docs/ci.md) runs without VS Code.
+- If launch fails, check Workspace Trust, the executable path and the
+  selected root. Native `coil lsp` [rejects hosted overrides](../../docs/tooling.md#native-tool-dispatch).
+- If formatting fails or a hosted check reports a scratch file error,
+  ensure the selected root has an existing, writable `_build/` directory.
+- If a hosted check reports an unsaved import, save that dependency and
+  retry. The native checker can use open buffers for imports.
+- For protocol errors, set `ouro.trace.server` to `verbose` and inspect the
+  **Ouro** output channel.

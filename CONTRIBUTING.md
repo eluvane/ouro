@@ -5,8 +5,11 @@ documentation.
 
 ## Set up the repository
 
-Follow the [source setup and bootstrap procedure](docs/getting_started.md#build-the-bootstrap-toolchain).
+For code changes, start with the [build requirements](docs/getting_started.md#requirements)
+and [bootstrap procedure](docs/getting_started.md#build-the-bootstrap-toolchain).
 See [Build and bootstrap](docs/build.md) for cache and build configuration.
+For a prose edit, you can run the [Markdown check](#documentation-and-compatibility)
+with Git and Python before building Ouro.
 
 ## Choose a change
 
@@ -22,12 +25,28 @@ language and trust decisions belong in an [RFC](docs/rfc/README.md).
 ## Build and test
 
 Run the smallest suite listed for the changed area in the
-[validation matrix](docs/ci.md#validation-matrix). Before opening a pull
+[validation matrix](docs/ci.md#validation-matrix). For compiler work, use the
+[feature map](docs/architecture.md#from-a-feature-to-its-tests) to find the
+owning module, positive examples and rejection cases. Before opening a pull
 request, also run the [local PR profile](docs/ci.md#local-profiles) when
 feasible. Report failures and incomplete checks with their cause, including
 missing tools, timeouts, or resource limits.
 
 ## Documentation and compatibility
+
+Use the [documentation index](docs/README.md) to find the page that owns
+the behavior. Link to it from related pages. Run the following check from
+the repository root for changes to maintained Markdown.
+
+```sh
+python3 -B scripts/docs_text_gate.py
+```
+
+This checks local link paths and compares the README example with
+[`nat.ouro`](samples/examples/nat.ouro). Check heading anchors separately.
+For changed commands or examples, also run the affected example and the
+[relevant suite](docs/ci.md#validation-matrix). The text check does not
+execute code blocks.
 
 Update tests or fixtures and the canonical documentation in the same pull
 request as a user-visible change. Describe the resulting behavior for the
@@ -49,11 +68,13 @@ schemas need review against the applicable [architecture](docs/architecture.md),
 
 ## Opening a pull request
 
-Use the official [eluvane/ouro repository](https://github.com/eluvane/ouro).
-Explain the change and reason, give concrete reproduction and validation
-results, and identify material compatibility, trust, or release impact. Keep
-unrelated cleanup and local build output out of the diff. [CI](docs/ci.md)
-describes the required checks.
+Use the official [eluvane/ouro repository](https://github.com/eluvane/ouro)
+and the [pull request template](.github/pull_request_template.md).
+Explain what changes for callers or readers and why. Include a reproducer,
+the commands you ran, their results and any gaps in coverage. Identify
+material compatibility, trust or release effects and consult the
+[review roles](.github/workflow-owners.md) for the affected areas.
+Keep unrelated cleanup and local build output out of the diff.
 
 ## License and contribution terms
 

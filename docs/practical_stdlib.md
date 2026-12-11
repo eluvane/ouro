@@ -1,8 +1,12 @@
 # Practical standard library surface
 
-Use these modules to write small Ouro programs that parse data, read files,
-validate arguments, or run commands. Expression snippets belong inside a
-definition with the relevant modules imported and any input variables in scope.
+Use these modules to parse data, read files, validate arguments, or run
+commands. For complete programs with inputs and expected output, start with
+[Practical programs](practical_programs.md#runnable-examples).
+
+Imports below assume a source file one directory below the repository root.
+Adjust the relative paths for your file. Put expression snippets inside a
+definition with the indicated inputs in scope.
 
 ## Modules
 
@@ -11,20 +15,25 @@ Choose a module by task. Look up exact signatures in the
 
 | Task | Modules |
 | --- | --- |
-| Shared types and results | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `std/result.ouro` |
-| Lists and iterators | `std/collections.ouro`, `std/iter.ouro`, `std/range.ouro` |
-| Text and numbers | `std/string.ouro`, `std/text.ouro`, `std/num.ouro`, `std/utf8_scalar.ouro` |
-| Bounded counts by domain | `std/natx.ouro` |
-| Checked bytes, views, hexadecimal and sequential binary reads | `std/bytes.ouro`, `std/byte_view.ouro`, `std/hex.ouro`, `std/byte_cursor.ouro`, `std/leb128.ouro` |
+| Shared types and [results](#fallible-values) | `std/types.ouro`, `std/prelude.ouro`, `std/data.ouro`, `std/result.ouro` |
+| [Function composition](#function-composition) and [callbacks](#callback-sections) | `std/logic.ouro` |
+| Lists and [iterators](#lazy-iterators) | `std/collections.ouro`, `std/iter.ouro`, `std/range.ouro` |
+| Text and [numbers](#numbers) | `std/string.ouro`, `std/text.ouro`, `std/num.ouro`, `std/format.ouro`, `std/utf8_scalar.ouro` |
+| [Bounded counts by domain](#bounded-counts) | `std/natx.ouro` |
+| [Checked bytes](#checked-bytes), views, hexadecimal and sequential binary reads | `std/bytes.ouro`, `std/byte_view.ouro`, `std/hex.ouro`, `std/byte_cursor.ouro`, `std/leb128.ouro` |
 | Validate an octet list against the browser's 16 KiB limit | `std/byte_validation.ouro` |
-| SHA-256 and HMAC | `std/crypto.ouro` |
-| CLI and configuration | `std/args.ouro`, `std/cli.ouro`, `std/config.ouro`, `std/configx.ouro` |
-| IO and runtime actions | `std/io.ouro`, `std/runtime.ouro` |
-| Files and workspace | `std/fs.ouro`, `std/fsx.ouro`, `std/fs_walk.ouro`, `std/fs_replace.ouro`, `std/workspace.ouro` |
-| Data | `std/lines.ouro`, `std/json.ouro`, `std/jsonx.ouro`, `std/csv.ouro`, `std/table.ouro`, `std/tablex.ouro` |
-| Process and reports | `std/process.ouro`, `std/processx.ouro`, `std/validation.ouro`, `std/report.ouro`, `std/workflow.ouro` |
+| [SHA-256 and HMAC](#one-shot-sha-256-and-hmac), [incremental SHA-256](#incremental-sha-256) | `std/crypto.ouro` |
+| [CLI arguments](#cli-arguments) and configuration | `std/args.ouro`, `std/cli.ouro`, `std/config.ouro`, `std/configx.ouro` |
+| [IO and runtime actions](effects_design.md#runtime-surface) | `std/io.ouro`, `std/runtime.ouro`, `std/async.ouro`, `std/executable.ouro` |
+| [Files and workspace](#filesystem-workspace-and-config) | `std/fs.ouro`, `std/fsx.ouro`, `std/fs_walk.ouro`, `std/fs_bounded.ouro`, `std/fs_replace.ouro`, `std/workspace.ouro` |
+| [Line processing](#linedata-processors) and [structured data](#json-csv-and-tables) | `std/lines.ouro`, `std/json.ouro`, `std/jsonx.ouro`, `std/csv.ouro`, `std/table.ouro`, `std/tablex.ouro` |
+| [JSON-RPC](#json-rpc) and [HTTP](#http-messages-and-requests) | `std/jsonrpc.ouro`, `std/http.ouro` |
+| [Processes](#process-runners-and-command-workflows) and [reports](#validation-and-reports) | `std/process.ouro`, `std/processx.ouro`, `std/validation.ouro`, `std/report.ouro`, `std/workflow.ouro` |
 
-`std/practical.ouro` imports the practical helpers as a convenience umbrella.
+[`std/practical.ouro`](../std/practical.ouro) groups common collection,
+text, CLI, file, data, and workflow imports. Import specialized modules
+such as `std/crypto.ouro` and `std/http.ouro` separately.
+
 `std/string_prims.ouro` declares the `String` type and its pure primitives
 without importing platform IO. `std/executable.ouro` supplies the current
 image-path query.
@@ -38,8 +47,8 @@ It stops at the first unequal element.
 
 ## Function composition
 
-`std/logic.ouro` provides `compose A B C after before : A -> C`. It applies
-`before` to the input, then `after` to the intermediate value:
+[`std/logic.ouro`](api/std_logic.md) provides `compose A B C after before : A -> C`. It applies
+`before` to the input, then `after` to the intermediate value.
 
 ```ouro
 import "../std/logic.ouro";
@@ -49,14 +58,16 @@ def twice_then_increment : Nat -> Nat :=
   compose Nat Nat Nat (add 1) (mul 2);
 ```
 
+`twice_then_increment 4` returns `9`.
+
 ## Callback sections
 
 `std/logic.ouro` provides `flip A B C f right left`, which calls an ordinary
 binary function as `f left right`. Partially applying `flip A B C f right`
 produces a typed `A -> C` callback with the right argument fixed.
 
-This uses ordinary partial application; the parameter types remain explicit
-and no placeholder syntax is introduced.
+For example, `flip Nat Nat Nat sub 2` takes a number and subtracts two
+from it. Applying that callback to `5` yields `3`.
 
 ## Fallible values
 
@@ -99,13 +110,14 @@ missing values when that is the intended behavior.
 
 ## CLI arguments
 
-Use `cli_from_argv` when a native program reads `argv`. Pass the option names
-that should behave as boolean flags. Strict command entry points can call
-`args_argv_options_complete` before parsing to reject non-boolean long options
-whose value is absent.
+Run the `argv` action from `std/io.ouro` and pass the full list to
+`cli_from_argv`. It skips the program path at index zero. If the list
+already starts with the first user argument, use `cli_parse`.
 
-Obtain the argument list by running the `argv` action from `std/io.ouro`
-before passing it to this helper.
+Pass flag names without dashes. A declared flag such as `--verbose` leaves
+the next word available as a positional argument. Supply option values as
+`--limit 4` or `--limit=4`. Use the `=` form if a value starts with `-`.
+Use `--` to treat all following words as positional.
 
 ```ouro
 import "../std/cli.ouro";
@@ -118,9 +130,16 @@ def render_limit (av : List String) : String :=
     end;
 ```
 
+For `["tool", "--verbose", "--limit", "4"]`, `render_limit` returns
+`"4"`. A missing limit returns `"missing required option --limit"`.
+
+For strict parsing, call `args_argv_options_complete` with the same flag
+names and full argument list first. This checks whether non-flag long
+options have values. Check allowed option names and value types separately.
 `cli_required`, `cli_required_nat`, `cli_required_bool`, and
 `cli_required_pos` return `Either CliError A`. Handle the error branch
-before using the value.
+before using the value. Read a bare flag with `cli_flag` and a boolean
+value such as `--enabled=false` with `cli_required_bool`.
 
 ## Line/data processors
 
@@ -131,8 +150,8 @@ byte chunk, including a short chunk, and stops on an empty read or after
 the accumulated bytes, up to 256 MiB, without a truncation status. The file
 helpers use the checked file-read path.
 
-This expression filters comment and blank lines from `input : String` and
-sums the parsed natural numbers.
+This expression drops blank lines and lines whose trimmed text starts
+with `#`. It then sums the natural numbers in `input : String`.
 
 ```ouro
 let rows : List String := line_data_lines "#" (lines_from_text input) in
@@ -140,7 +159,15 @@ let values : List Nat := line_nat_values rows in
 report_render (report_add_nat "sum" (nat_sum values) report_empty)
 ```
 
-Useful helpers include `line_number`, `line_nonblank_only`, `line_without_comments`, `line_fields_ws`, `line_field_csv_or`, `line_chunks`, `line_tail`, `line_transform_text`, and `line_transform_report`.
+`line_nat_values` splits each remaining line on whitespace and skips fields
+that fail to parse. For example, `"2 bad 3"` contributes `5`. For strict
+input, use `list_traverse_maybe String Nat str_parse_nat` on the fields
+from `line_fields_ws`. To preserve original line numbers for diagnostics,
+apply `line_number` before filtering. It counts from one.
+
+Other helpers include `line_nonblank_only`, `line_without_comments`,
+`line_field_csv_or`, `line_chunks`, `line_tail`, `line_transform_text`,
+and `line_transform_report`.
 
 ## Strings and text
 
@@ -166,7 +193,12 @@ separator; a Nat above 255 matches no byte. Tokens split on space, tab, CR, and
 LF. Byte-list construction takes each Nat modulo 256. Decimal rendering
 preserves the complete Nat value, including values beyond machine-word range.
 
-`std/text.ouro` is the preferred module for small text-processing tools. It covers whitespace tokenization (`str_tokens`), trimmed lines (`str_lines_trimmed`), nonblank lines (`str_nonblank_lines`), split-last (`str_split_last`), safe prefix/suffix removal, simple delimited extraction (`str_between`), and typed parsing (`str_parse_nat`, `str_parse_bool`).
+Use `std/text.ouro` for whitespace tokenization (`str_tokens`), trimmed lines
+(`str_lines_trimmed`), nonblank lines (`str_nonblank_lines`), splitting at the
+last separator (`str_split_last`), prefix or suffix removal, and delimited
+extraction (`str_between`). `str_parse_nat` trims its input before parsing.
+`str_parse_bool` trims and lowercases the input and accepts `true`/`false`,
+`yes`/`no`, `on`/`off`, and `1`/`0`. Both parsers return `Nothing` on failure.
 
 `std/bytes.ouro` provides hex and Base64 helpers. `hex_decode_str` accepts an
 even number of hexadecimal digits, in either case, and preserves decoded zero
@@ -272,7 +304,15 @@ def read_network_word (text : String) : Either BytesError Nat :=
     end;
 ```
 
-`read_network_word "01020304"` returns `Right 16909060`.
+The limit of eight counts hexadecimal digits. Reading the word requires
+four decoded bytes. These calls illustrate the two checks.
+
+| Input to `read_network_word` | Result |
+| --- | --- |
+| `"01020304"` | `Right 16909060` |
+| `"0102"` | `Left (BytesOutOfBounds 0)` |
+| `"010Z"` | `Left (BytesInvalidHexDigit 3)` |
+| `"0102030405"` | `Left (BytesInputLimit 8)` |
 
 ## One-shot SHA-256 and HMAC
 
@@ -286,6 +326,9 @@ Use `sha256_bytes_checked` and `hmac_sha256_bytes_checked` to enforce the
 length requirement. They return `Left (Sha256BitLengthExceeded bits)` with
 the attempted hash input length before building the padded message.
 `be64_len_checked` checks the same limit for a bit count directly.
+The length checks assume octets. If the values come from an arbitrary
+`List Nat`, validate them with [`bytes_from_list_checked`](#checked-bytes)
+before hashing.
 
 ## Incremental SHA-256
 
@@ -324,7 +367,14 @@ allocations or runtime heap.
 
 ## Lists and data
 
-Use `std/collections.ouro` when a program needs common list operations that are intentionally outside the small prelude: `nth_maybe`, `filter_map`, `map_indexed`, `indexed`, `find_index`, `split_at`, `chunks_of`, `list_take_last`, `list_drop_last`, `adjacent_pairs`, `dedup_adjacent`, `partition_map`, and `list_collect_results`.
+[`std/collections.ouro`](api/std_collections.md) extends the small prelude.
+
+| Task | Helpers |
+| --- | --- |
+| Look up or index items | `nth_maybe`, `map_indexed`, `indexed`, `find_index` |
+| Split a list or take a suffix | `split_at`, `chunks_of`, `list_take_last`, `list_drop_last` |
+| Compare neighbors | `adjacent_pairs`, `dedup_adjacent` |
+| Process optional values and results | `filter_map`, `partition_map`, `list_collect_results` |
 
 `split_at A n xs` returns the first `n` items and the remaining list. For a
 count beyond the end, the prefix is the whole list and the suffix is empty.
@@ -365,16 +415,18 @@ let selected : Iterator (List Nat) String Nat :=
 collect_list (List Nat) String Nat 4 selected
 ```
 
-This returns `Right [2]`. `collect_list` requires an explicit maximum number
-of pulls and returns `Either (IterCollectError E) (List A)`. Each yield, skip,
-failure, or end observation costs one pull. Zero pulls always gives
-`IterPullLimit`, even for an empty source; a list of `n` items needs `n + 1`
-pulls to observe its end. A source failure returns `IterSourceFailure` and
-stops; a pull limit returns `IterPullLimit`. Neither returns a partial list as
-success. `iter_take 0` does not pull its upstream source, though collecting
-its own end still costs one pull. Iterators built from lists are finite, while
-a custom iterator need not be; the pull limit bounds calls to its step
-function, not the work performed inside each step.
+This returns `Right [2]`. The four pulls skip `1`, yield `2`, skip `3`, and
+observe the end. With a budget of three, the last observation would fail
+with `Left IterPullLimit` even though the filter has already emitted `2`.
+
+`collect_list` returns `Either (IterCollectError E) (List A)`. Each yield,
+skip, failure, or end observation costs one pull. A list of `n` items needs
+`n + 1` pulls. A source failure returns `IterSourceFailure` and exhaustion
+returns `IterPullLimit`. Neither error carries a partial list. Even an empty
+source needs one pull. Taking zero items avoids pulling the upstream source,
+but observing the end of the resulting iterator still costs one pull.
+A custom iterator can run indefinitely. Its pull budget bounds the number
+of calls to the step function. Each call can do additional work.
 
 `iter_fold State Error Item Acc step initial max_pulls source` consumes the
 same bounded pull sequence without building a list. A skip keeps the
@@ -397,15 +449,16 @@ constant-allocation or automatically fused pipeline is promised.
 ## Finite Nat ranges
 
 `std/range.ouro` builds finite `Nat` range values for the pull iterator API.
-The literal `0..10` calls the represented four-field `NatRange` constructor
-with step one and `RangeExclusive`; `0..=10` uses `RangeInclusive`. Literal
-endpoints are required in this syntax. These are values, not eagerly
-materialized lists; consuming them requires `iter_from_nat_range` and an
-explicit pull budget. The compiler validates the nominal Nat, bound, and
-range representation roles before checked construction. An alias to the
-registered `NatRange` keeps that identity; an unrelated same-shaped type
-does not. Use the functions below when endpoints are computed or a different
-step is needed.
+The literal `0..10` constructs `MkNatRange 0 10 1 RangeExclusive`.
+`0..=10` uses `RangeInclusive`. Both require literal endpoints. Creating
+a range allocates no list of elements. Pass it to `iter_from_nat_range`
+and supply an explicit pull budget to `collect_list` or `iter_fold`.
+
+The compiler checks the registered `Nat`, bound, and range representations
+before constructing the value. An alias to the registered `NatRange` keeps
+that identity. An unrelated type with the same shape does not.
+
+Use the following helpers for computed endpoints or a different step.
 `nat_range_exclusive start stop` omits `stop`; `nat_range_inclusive start stop`
 includes it when the step lands exactly on it. Both start with step one. The
 original endpoints determine direction: `start < stop` ascends, `start > stop`
@@ -445,7 +498,14 @@ above. This lazy, directional API is separate from the eager
 
 ## Numbers
 
-Use `std/num.ouro` for practical `Nat` helpers: `nat_eq`, `nat_lt`, `nat_le`, `nat_compare`, `nat_min`, `nat_max`, `nat_clamp`, checked division/modulo, `nat_range_count`, `nat_range_closed`, `nat_sum`, `nat_product`, `nat_min_list`, `nat_max_list`, `nat_count`, and `nat_mean_floor`.
+[`std/num.ouro`](api/std_num.md) provides the following `Nat` operations.
+
+| Task | Helpers and boundary cases |
+| --- | --- |
+| Compare or constrain values | `nat_eq`, `nat_lt`, `nat_le`, `nat_compare`, `nat_min`, `nat_max`, `nat_clamp` |
+| Divide or take a remainder | `nat_div_checked` and `nat_mod_checked` return `Left` for a zero divisor. |
+| Build an ascending list | `nat_range_count start count` takes a count. `nat_range_closed lo hi` includes both endpoints and returns `[]` when `hi < lo`. |
+| Summarize a list | `nat_sum`, `nat_product`, `nat_min_list`, `nat_max_list`, `nat_count`, and `nat_mean_floor`. The floor mean of an empty list is zero. |
 
 `nat_min_list` and `nat_max_list` use `fallback` only for an empty list. On a
 nonempty list, the result is an element of that list, regardless of `fallback`.
@@ -504,7 +564,7 @@ or compiler guard failures, and failed raw cleanup remain terminal. See the
 
 The experimental `std/fs_bounded.ouro` API
 `fs_read_bounded_checked byte_cap path` returns
-`IO (Either FsBoundedReadError String)` on Windows x86-64 native Runtime.
+`IO (Either FsBoundedReadError String)` on the Windows x86-64 native runtime.
 It sizes the opened handle and rejects an excessive length before allocating
 payload storage. Empty files are accepted with cap zero; all returned bytes,
 including NUL, are preserved. The cap is a `Nat` and is not narrowed to a word.
@@ -552,12 +612,16 @@ def inspect_input : IO (Either FsError FsPathKind) :=
     fs_kind_checked "input.txt";
 ```
 
-For security-sensitive inventory, use `fs_walk_checked` from `std/fs_walk.ouro`.
-It sorts children and distinguishes complete, truncated, unreadable, and unsafe
-walks. The compatibility `fs_walk` returns an empty list for every non-complete
-result and must not be used to infer that a directory is empty.
+For a checked inventory, use `fs_walk_checked` from `std/fs_walk.ouro`.
+It sorts each directory's children, checks resolved paths against the root,
+and counts every visited entry, including the root, against a budget of
+16,384. Only `FsWalkComplete` carries a list of files. `FsWalkTruncated`,
+`FsWalkUnreadable`, and `FsWalkUnsafe` identify the path that stopped the walk.
+The simpler `fs_walk` omits the resolved-path checks and returns an empty list
+on failure. That result cannot establish that a directory is empty.
 
-The workspace helpers `fsx_list_files_filtered` and `fsx_copy_tree_checked`
+The helpers `fsx_list_files_filtered` and `fsx_copy_tree_checked` in
+[`std/workspace.ouro`](api/std_workspace.md)
 return `FsOperationFailed` when the checked walk is incomplete or unsafe.
 Copying starts only after a complete inventory. `fsx_remove_tree_checked`
 rejects empty paths with `FsEmptyPath`. Links and reparse points are rejected
@@ -574,7 +638,9 @@ def read_tool_config : IO (Either FsError Config) :=
 `std/config.ouro` parses line-based `key=value` entries. It strips text
 from the first `#` in each line, skips blank lines and lines without `=`,
 and trims keys and values. Later duplicate keys win. `config_get_nat`
-and `config_get_bool` return typed errors for missing or malformed values.
+and `config_get_bool` distinguish `ConfigMissing` from `ConfigBadNat` and
+`ConfigBadBool`. The `_or` variants return the supplied default in both cases.
+Use the typed getters if a malformed setting must stop the program.
 
 Use `std/configx.ouro` to collect field errors from `cfg : Config` in one pass.
 
@@ -592,10 +658,10 @@ supplied path with `path_join`. A joined path can still resolve outside the
 root, so callers that need confinement must validate paths separately.
 
 `workspace_make` returns an `IO (Either FsError Workspace)` action that
-ensures the root directory exists when it runs. The registered example runs
-that action with `let!`, checks the result, and writes and copies files
+ensures the root directory exists when it runs. The
+[workspace tool example](../samples/examples/workflow_workspace_tool.ouro)
+runs that action with `let!`, checks the result, and writes and copies files
 using fixed relative paths.
-[Workspace tool example](../samples/examples/workflow_workspace_tool.ouro)
 
 Temp and backup helpers supply paths for callers to manage. Their names can
 be predictable, and publication guarantees depend on the operation used.
@@ -614,15 +680,34 @@ let rows : List (List String) := table_from_csv text in
 table_col_named rows "status"
 ```
 
-`std/jsonx.ouro` adds typed accessors for small JSON documents.
+`table_col_named` omits the header and skips rows missing that cell.
+If the header lacks the column, the result is also an empty list. Use
+`table_require_col` to distinguish a missing column from one with no data.
+
+`std/tablex.ouro` validates required columns and projects them in the requested
+order.
 
 ```ouro
-let doc : Json := jsonx_parse_or_null text in
+tablex_csv_project_required text ["name", "status"]
+```
+
+A header-only table is accepted when it contains every required column.
+An empty table provides no header. Validation checks column names only.
+For a short data row, `table_cell` returns `Nothing` for a missing cell
+and projection fills it with an empty string.
+
+`std/jsonx.ouro` adds typed accessors for small JSON documents. Given
+`doc : Json`, this expression returns `Just` with the field value when
+`name` is a string. A missing field or a different type gives `Nothing`.
+
+```ouro
 jsonx_get_string doc "name"
 ```
 
+`parse_json text` returns `Nothing` on a parse error and `Just JNull` for
+the valid input `"null"`. `jsonx_parse_or_null` maps both cases to `JNull`.
 The base JSON parser caps recursive structure at 128 levels. JSON string
-decoding uses an Ouro byte scanner and a balanced byte builder: work is linear
+decoding uses an Ouro byte scanner and a balanced byte builder. Work is linear
 and call depth is logarithmic in the string length, including on the C host.
 
 `json_print` escapes every control byte from 0 through 31 in string values and
@@ -643,23 +728,13 @@ parse_json_checked limits text
 ```
 
 Both functions require valid UTF-8 and unique object keys. Errors carry
-zero-based byte offsets. The printer returns complete UTF-8 bytes on success.
+zero-based byte offsets. On success, `parse_json_checked` returns a `Json`
+value and `json_print_checked` returns the complete UTF-8 bytes as `List Nat`.
 `json_print_fuel` and `json_print` can substitute `null` at their depth limit.
 `json_number_valid` checks the full number grammar and `json_number_to_nat`
 converts unsigned integer lexemes with an inclusive bound.
 `json_lookup` returns the first matching field, including `Just JNull` for a
 present null.
-
-`std/tablex.ouro` validates required columns and projects them in the requested
-order.
-
-```ouro
-tablex_csv_project_required text ["name", "status"]
-```
-
-A header-only table is accepted when it contains every required column.
-An empty table provides no header. `table_cell` returns `Nothing` when a data
-row is shorter than the named column.
 
 ## JSON-RPC
 
@@ -668,6 +743,8 @@ JSON-RPC 2.0 body with explicit JSON limits. `RpcJsonError` reports a codec
 failure and `RpcEnvelopeError` reports a protocol failure. For a value already
 decoded by a JSON parser, `rpc_decode_envelope` checks the JSON-RPC structure.
 `rpc_frame` and `rpc_take` handle LSP `Content-Length` framing separately.
+The length counts body bytes. A successful `rpc_take` returns the body
+and the remaining input. Pass only the body to `rpc_parse_checked`.
 
 A request with no `id` is an `RpcNotification`. A request with `id: null` is
 an `RpcRequest` with `RpcNullId`. Numeric IDs retain their JSON spelling.
@@ -715,15 +792,32 @@ let cmd : CommandSpec := command_spec "echo" ["ouro"] in
 process_stdout_checked cmd
 ```
 
-`command_render` and `process_plan_render` produce display text, not shell
-commands. `process_run_inherited` and `process_run_spec_inherited` preserve a
-completed child's exit code in `IO (Either ProcessRunError Nat)`. Their
-`_checked` variants turn a nonzero exit into `ProcessExited`. Use the
-captured-bounded variants to set explicit timeout, memory, and stream limits.
-Their `_with_input` forms provide exact binary stdin. A nonzero child exit is still a completed
-capture. Timeout, stream overflow, observed memory violation, OS refusal, and
-incomplete cleanup are typed errors. The [runtime contract](effects_design.md#runtime-surface)
-owns process containment and host limitations.
+Pass the spec directly to a runner. Reserve `command_render` and
+`process_plan_render` for display. Choose the runner according to the
+streams and exit status the caller needs.
+
+| API | Result for a completed child |
+| --- | --- |
+| `process_run_spec` | `ProcResult` with the exit code and both captured streams |
+| `process_run_spec_checked` | `Right` with the result on exit 0, otherwise `Left (ProcessFailed program status stderr)` |
+| `process_run_expected_codes` | `Right` with both captured streams for a listed exit code. An empty list rejects every exit code. |
+| `process_stdout_checked` | Only stdout on success, the same `ProcessFailed` on a nonzero exit |
+| `process_run_spec_inherited` | `Right` with the exit code, including nonzero codes. The child inherits the parent's streams. |
+| `process_run_spec_captured_bounded` | `Right` with a `ProcessCaptureResult`, including for nonzero exits |
+
+Ordinary capture has no timeout argument and does not inherit stdin.
+`process_run_inherited` and `process_run_spec_inherited` return
+`IO (Either ProcessRunError Nat)`. Their `_checked` variants turn a nonzero
+exit into `ProcessExited`. Inherited execution requires native Windows.
+The C host reports `ProcessUnavailable` with OS status 120.
+
+Bounded capture accepts timeout, memory, CPU, and stream limits. Its
+`_with_input` forms supply exact binary stdin. Timeout, stream overflow,
+observed memory violation, OS refusal, and incomplete cleanup are typed
+errors. Native Windows and the Windows C adapter support bounded capture.
+The POSIX C host returns OS status 120 without launching the child. See
+[child processes](effects_design.md#child-processes) and
+[bounded capture](effects_design.md#bounded-capture) for platform limits.
 
 `process_run_captured_bounded_at limits directory program arguments` and
 `process_run_captured_bounded_at_with_input limits directory program arguments input`
@@ -736,9 +830,9 @@ and directory followed by a `CommandSpec`. They return
 `process_directory_error_code` and `process_directory_error_message`
 render either case. Directory validation requires a drive-rooted path or a
 double-backslash Windows prefix (including UNC), with strict UTF-8 and no NUL.
-Relative and drive-relative paths are refused before limits or launch. The path and argv stay literal,
-and the parent's cwd is preserved. These actions initially support native
-Windows and the Windows C adapter; POSIX C reports unsupported execution.
+Relative and drive-relative paths are refused before checking the limits
+or launching a process. The path and arguments stay literal, and the
+parent's working directory stays unchanged.
 
 `std/workflow.ouro` composes parsed arguments, config, validation, execution,
 and report/error rendering with conventional exit codes. It does not implement
@@ -804,8 +898,10 @@ report_render
     (report_add "status" "ok" report_empty))
 ```
 
-`time_now_nat` and `time_elapsed` wrap the existing time primitive. They do not add timezone or calendar semantics.
-In the experimental Windows native path, `now` is a deferred action returning
+`time_now_nat` parses the timestamp and returns `IO (Maybe Nat)`.
+`time_elapsed A act` returns the duration with the action's result. It
+substitutes zero for either timestamp that fails to parse. On the
+experimental Windows native path, `now` is a deferred action returning
 decimal Unix-epoch milliseconds, rounded down. It reads the clock again when
 a stored action is reused; wall-clock changes can affect elapsed measurements.
 
@@ -828,9 +924,18 @@ small executable tools.
 
 ## Running checks
 
-Find focused standard-library and sample checks in the
-[CI validation matrix](ci.md#validation-matrix). [Anvil](ouro_smith.md)
-covers generated workflow and runtime compositions.
+After [building the toolchain](getting_started.md#build-the-bootstrap-toolchain),
+run the two assertion programs from the repository root in a POSIX-compatible
+shell. Use explicit filenames because these files end in `_tests.ouro`
+and [test discovery](tooling.md#user-tests) looks for `_test.ouro`.
+
+```sh
+sh scripts/ouro1.sh test tests/practical_stdlib_tests.ouro
+sh scripts/ouro1.sh test tests/workflow_stdlib_tests.ouro
+```
+
+The [sample suite](ci.md#validation-matrix) also checks registered examples.
+[Anvil](ouro_smith.md) covers generated workflow and runtime compositions.
 
 ## Current limits
 

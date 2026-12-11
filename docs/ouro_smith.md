@@ -2,28 +2,46 @@
 
 <a name="ourosmith"></a>
 
-Anvil generates test programs and typed Core from seeds. It checks
-construction laws and independent surface and runtime expectations, then
-saves minimized failures for replay. Ouro programs generate and check Core.
-Python supervises processes and validates reports.
+Anvil generates test programs and typed Core from seeds. Ouro programs
+generate and check Core. Python supervises processes, checks independent
+surface and runtime expectations and validates reports. Use a
+[profile](#profiles-and-expectations) to test a range of seeds or
+[replay a finding](#findings-and-replay) to investigate one failure.
 
-Run the commands from the repository root. Full profiles require Python 3,
-a C compiler, and a POSIX-compatible shell. On Windows, use native Python
-and a Windows shell executable such as Git Bash's `sh.exe`. Set `OURO_SH`
-to the shell executable's path if the runner cannot find it.
-[Build requirements](getting_started.md#requirements)
+## Run Anvil
 
-Use a fresh `--out` directory for each run whose results you want to keep.
-A profile run removes its old `report.json` before starting. When it writes
-a new report, it replaces the entire `findings/` directory for that run.
+Run commands from the repository root with the
+[build prerequisites](getting_started.md#requirements). On Windows, use
+native Python and a Windows shell executable such as Git Bash's `sh.exe`.
+Set `OURO_SH` to the shell executable's path if the runner cannot find it.
+Anvil uses the configured `ouro1` and can build it if missing. To select a
+specific compiler for a profile, pass `--compiler` with the path to an
+existing binary inside the checkout.
+
+Profile output defaults to `_build/smith/<profile>/`. Use a fresh `--out`
+directory inside the checkout for each result you want to keep. A profile
+run removes its old `report.json` before starting. When it writes a new
+report, it replaces the entire `findings/` directory for that run.
+
+Choose one command. `--list` checks the strategy inventory and writes
+`_build/smith/inventory/inventory.json`. The two profile commands execute
+generated cases and write `report.json` in the selected directory.
 
 ```sh
-python3 scripts/anvil.py --self-test
-python3 scripts/anvil.py --profile pr --out _build/smith/pr
-python3 scripts/anvil.py --profile kernel --out _build/smith/kernel
-python3 scripts/anvil.py --profile nightly --out _build/smith/nightly
-python3 scripts/anvil.py --faults --profile pr --out _build/smith/faults
 python3 scripts/anvil.py --list
+python3 scripts/anvil.py --profile kernel --out _build/smith/kernel
+python3 scripts/anvil.py --profile pr --out _build/smith/pr
+```
+
+For `nightly`, first complete the
+[stage loop](build.md#generated-artifacts-and-stage-loop). The parity
+recipe looks for `_build/stage_loop/result.json` and verifies the recorded
+stage binary in that directory. A missing fixpoint fails `nightly`.
+The PR profile records an absent fixpoint as unavailable. Both profiles
+reject an invalid recorded fixpoint.
+
+```sh
+python3 scripts/anvil.py --profile nightly --out _build/smith/nightly
 ```
 
 The original OuroSmith command, `python3 scripts/ouro_smith.py`, remains
@@ -32,30 +50,38 @@ available for existing scripts.
 Profiles use the Ouro checker. Missing tools, exhausted resources, incomplete
 protocols, and stale build receipts prevent a passing report.
 
-Surface samples compile their generated C and link and execute a fresh program
-on every probe. The parser contract and analyzer line-splitting probes compile
-their generated C at `-O0` and their runtime objects at `-O1`. Crypto probes
-use `-O2` for both. Other probes compile at `-O1`.
-Only the unchanged runtime translation units use the existing
-verified C object cache, shared across recipe and seed workers. Its keys include
-the selected C compiler bytes, flags, source and header dependencies; object and
-depfile hashes are checked before reuse. `OURO_CACHE=0` uses fresh object paths.
-The compile deadline also covers the Python build child and its C
-subprocesses on a cache miss. Memory limits apply at the host-specific
-scope described under [Process limits and fault injection](#process-limits-and-fault-injection).
-
 ## Profiles and expectations
 
-`quality/smith/seeds.json` defines the seed ranges and generation budgets.
-The PR profile uses 40 seeds; kernel uses 100; nightly uses 400 with deeper
-terms. `--seed N` chooses the start of the range, `--seeds N` changes its size,
-and `--seed-list 1,7,23` selects specific cases. A custom seed selection is a
-focused run; it does not establish full-profile strategy coverage.
+The [seed registry](../quality/smith/seeds.json) defines the inclusive
+ranges and generation budgets. The [runner](../scripts/anvil.py) selects
+the default layers. The default profile is `pr`.
+
+| Profile | Layers | Seed range | Depth | Maximum definitions | Shrink budget |
+| --- | --- | --- | --- | --- | --- |
+| `pr` | `kernel`, `surface` | 1–40 (40 seeds) | 4 | 4 | 40 |
+| `kernel` | `kernel` | 1–100 (100 seeds) | 5 | 5 | 60 |
+| `nightly` | `kernel`, `surface` | 100000–100399 (400 seeds) | 6 | 6 | 200 |
+
+Use `--layer kernel` or `--layer surface` to restrict the run. `--seed N`
+sets the start of the range and `--seeds N` sets its size. For one seed,
+use both options or pass `--seed-list` with that seed alone.
+
+```sh
+python3 scripts/anvil.py run --profile pr --layer kernel --seed-list 17 --out _build/smith/core-17
+```
+
+`--seed-list 1,7,23` selects distinct seeds in the given order. If the
+selection differs from the profile's ordered range, the inventory check
+records a nonblocking gap and sets `checked_exercised` to `false` in
+`sections.completeness` for that layer. A focused run can pass without
+establishing full-profile strategy coverage.
 
 Full surface profiles count each successful generated seed case and mutation
 by its zero-based position in the profile and its seed. Completeness checks
 the exact case IDs and requires one observation per ID. Both profiles mutate
-their first two seeds. Nightly also mutates every twentieth position.
+positions 0 and 1. Nightly also mutates positions 20, 40 and so on.
+
+### What each layer checks
 
 | Layer | Expectations |
 | --- | --- |
@@ -68,17 +94,20 @@ their first two seeds. Nightly also mutates every twentieth position.
 | Library and IO | Python string, path, collection, JSON, CSV, hash, filesystem, and process contracts; native output and file bytes must match. |
 | Analyzer traversal | Independent node counts for all analyzer AST constructors, adapter shapes, deep paths, binder shadowing, and byte-preserving line splitting. |
 
-Kernel profiles keep their randomly generated definitions and add an explicit
+Kernel runs keep their randomly generated definitions and add an explicit
 nested-recursion witness. String signatures also exercise concatenation with
 distinct, nonempty operands, independently of random term selection.
+
+### Strategy inventory
 
 The source inventory is extracted from constructor tables, tokens, diagnostics,
 and canonical checker error classes. Constructor extraction ignores comments and
 string literals, including embedded declaration delimiters.
 `quality/smith/strategies.json` maps these items to
 generators, negative cases, properties, or explicit exceptions. A full-profile
-run checks both the registry and executed coverage. Regenerate the registry
-after implementing a strategy:
+run checks both the registry and executed coverage. After implementing a
+strategy, the following command rewrites both `quality/smith/strategies.json`
+and `quality/smith/diagnostic_contract.json`. Review both diffs.
 
 ```sh
 python3 scripts/anvil.py inventory --write
@@ -86,8 +115,9 @@ python3 scripts/anvil.py inventory --write
 
 `quality/smith/diagnostic_contract.json` records the exact accepted diagnostic
 classes. A crash, timeout, or unrelated rejection does not satisfy a negative
-case. Exceptions remain visible in the inventory; they are not executed
-properties.
+case. The inventory lists exceptions separately from executed properties.
+
+### Limits of the evidence
 
 Surface transformations compare the compiler's complete
 [`CheckedProgram` snapshot](tooling.md#check-and-evaluate): declared types,
@@ -112,51 +142,87 @@ Protocol generation bounds numeric values independently of the seed magnitude.
 
 ## Findings and replay
 
-Reports and generated inputs default to `_build/smith/`. Set `--out` to
-write them to another directory within the checkout. A finding records
-the seed, profile, generator hash, input, failed property, expected and actual
-results, and failure classification. Supported classifications distinguish
-wrong acceptance, wrong rejection, diagnostic disagreement, divergence,
-crash, timeout, memory exhaustion, and unavailable oracles.
+Inspect the exit status and [report](../scripts/ourosmith/report.py) in
+the selected output directory. A completed profile exits with 0 for
+`pass=true` or 1 for `pass=false`. Check `summary.layers` for executed
+cases, `findings` for failed properties, `skips` for unavailable checks
+and `gaps` for incomplete coverage. Findings, skips, empty runs,
+abstentions and blocking gaps prevent a pass. The report fingerprint
+excludes `timing_s`. Compare full runs with the same configuration and
+source state to check determinism.
 
-Replay the saved input directly, including a minimized input:
+A finding records the seed, profile, generator hash, input, failed
+property, expected and actual results, and classification. It distinguishes
+wrong acceptance, wrong rejection, diagnostic disagreement, divergence,
+property violations, crashes, timeouts, memory exhaustion, generator
+errors and unavailable oracles.
+
+### Reproduce a failure
+
+For a saved `kernel` or `surface` finding, replace `ID` with its `id` from
+`report.json`. The first command uses the saved `minimal_input`. The other
+two regenerate cases from the current sources with the default PR budgets.
+Use the original profile and generation bounds when replaying a seed.
 
 ```sh
-python3 scripts/anvil.py --replay --finding _build/smith/pr/findings/ID.json
-python3 scripts/anvil.py replay --layer surface --seed 17 --case surface-17
-python3 scripts/anvil.py replay --layer kernel --seed 17 --case core-17
+python3 scripts/anvil.py replay --finding _build/smith/pr/findings/ID.json --out _build/smith/saved
+python3 scripts/anvil.py replay --layer surface --seed 17 --case surface-17 --out _build/smith/replay-surface
+python3 scripts/anvil.py replay --layer kernel --seed 17 --case core-17 --out _build/smith/replay-core
 ```
 
 Replaying a generated `surface-<seed>-runtime_io` case uses the selected Ouro
 compiler and the host C toolchain. Its report records the Ouro compiler hash.
 Full surface runs and saved surface findings prepare the complete tool set.
 
-Seed replay uses the current generator. Saved surface inputs preserve their
-source and dependencies. Saved Core cases contain an exact native seed recipe:
-profile, seed, depth, definition bound, and generator hash. A changed generator
-hash rejects replay; recover the matching generator sources or port the case to
-an explicit typed Ouro regression. Shrinking must retain the exact failed law
-and diagnostic class. Promote a reviewed finding with a unique descriptive name:
+Saved surface inputs can contain an expression tree, a mutation with
+source and dependencies, or a recipe. A generated Core finding stores
+the profile, seed, depth, definition bound and generator hash. It replays
+the whole seed. A changed generator hash rejects the recipe. Recover the
+matching generator sources or port the case to an explicit typed Ouro
+regression. Shrinking must retain the exact failed law and diagnostic class.
+
+For a `kernel-corpus` finding, use the retained law or recipe name with
+`corpus --only`. For example, run the retained laws with `nat_id` selected.
+
+```sh
+python3 scripts/anvil.py corpus --only nat_id
+```
+
+### Retain a regression
+
+Promote a reviewed `kernel` or `surface` finding with a unique descriptive
+name. This writes a repository file and refuses to overwrite an existing
+case. Use lowercase letters, digits, underscores or hyphens, beginning
+with a letter or digit.
 
 ```sh
 python3 scripts/anvil.py --update-corpus _build/smith/pr/findings/ID.json --name regression_name
+```
+
+For a Core recipe, `corpus --check` validates the saved files without
+executing any laws. The second command runs the selected recipe and all
+55 [retained Core laws](../tests/compiler_retained_tests.ouro). Selecting
+a retained law by name also runs the entire typed runner. Default kernel
+layer runs include all retained laws and all saved native recipes.
+
+```sh
 python3 scripts/anvil.py corpus --check
 python3 scripts/anvil.py corpus --only regression_name
 ```
 
-Typed retained Core laws live in `tests/compiler_retained_tests.ouro`; saved
-native recipes live under `quality/smith/corpus/native/`. The former JSON cases
-under `quality/smith/corpus/kernel/` are archived migration data. Every Core
-profile executes all 55 retained laws; `corpus --only` still executes that full
-typed runner and reports the actual count. Optional saved recipes add their
-own complete law runs. Promotion refuses to overwrite an existing case.
-Surface regressions remain in `quality/smith/regressions/` and run automatically.
+Native recipes live under `quality/smith/corpus/native/`. The former JSON
+cases under `quality/smith/corpus/kernel/` are archived migration data.
+Surface regressions go to `quality/smith/regressions/`. The surface runner
+loads them after generated cases. Verify a promoted surface finding with
+the surface layer.
 
-The report fingerprint excludes timing measurements. Compare two full runs
-with the same configuration and source state to check determinism. Skips,
-empty runs, abstentions, and blocking completeness gaps cannot produce PASS.
+```sh
+python3 scripts/anvil.py run --profile pr --layer surface --out _build/smith/surface
+```
 
 ## Process limits and fault injection
+
+### Process and build limits
 
 Anvil runs native checks with a timeout and a scrubbed environment.
 Surface probes use their case directories. Core law drivers run from the
@@ -174,8 +240,20 @@ recipes. They provide resource bounds only.
 
 The strict checks and builds for native law drivers request 3072 MiB.
 The scheduler assigns memory to each prepared surface tool. Generated
-programs use `--memory-mb` at execution time. A preparation failure fails
-the run.
+programs use `--memory-mb` at execution time. The ordinary defaults are
+20 seconds and 2048 MiB. Use `--timeout` and `--memory-mb` to override them.
+A preparation failure fails the run.
+
+Surface execution probes compile their generated C, link and execute a
+fresh program. The parser contract and analyzer line-splitting probes compile
+their generated C at `-O0` and their runtime objects at `-O1`. Crypto probes
+use `-O2` for both. Other probes compile at `-O1`.
+Only unchanged runtime translation units use the verified C object cache
+shared across recipe and seed workers. Its keys include the selected C
+compiler bytes, flags, source and header dependencies. The build checks
+object and depfile hashes before reuse. `OURO_CACHE=0` uses fresh object
+paths. The compile deadline also covers the Python build child and its C
+subprocesses on a cache miss.
 
 Hosted surface checks use the selected producer and the prepared collector and
 formatter from the source-bound tool map. They retain the ordinary runtime
@@ -183,6 +261,8 @@ deadline; helper preparation stays outside those commands.
 The user test runner recipe builds both fixtures with the selected producer.
 For default discovery, `ouro1 test` verifies the prepared runner against that
 producer before searching the fixture directory and running its tests.
+
+### Scheduling and memory measurements
 
 Generated manifest suites run disjoint prefix batches against the same complete
 manifest. Batches contain at most 29 IDs to leave deadline headroom for
@@ -225,12 +305,23 @@ and each large recipe's `overlapping_recipes`, `paired_rss_samples` and
 `paired_peak_tree_rss_mib`. The peak covers the Anvil process tree during
 sampled overlap. It is absent when no valid sample was collected.
 
+### Self-test and fault injection
+
+Run the harness self-test separately from the fault campaign. Fault
+injection builds modified copies of the components under test.
+
+```sh
+python3 scripts/anvil.py --self-test
+python3 scripts/anvil.py --faults --profile pr --out _build/smith/faults
+```
+
 The harness self-test exercises actual memory exhaustion and descendant
 termination, protocol validation, saved-input replay, and failure reporting.
 The blocking `smith-selftest` CI gate runs it before the generated profile in
 the PR `smith` group. Nightly and Manual run it in a separate required
 `smith-selftest` group; `trust` keeps stage-loop and the generated Nightly
 profile in the same checkout.
+
 Checker fault injection patches temporary copies of the canonical Ouro
 checker and builds the designated detector with exact input receipts. Each
 mutant requires a clean unmodified baseline and the named semantic failure.
@@ -246,10 +337,11 @@ must detect that fault; an unrelated crash does not count as its detection.
 
 The parity recipe compares generated inputs through the direct compiler,
 host wrapper, native runtime, and `eval`, using Python results and exact
-rejection contracts. A recorded stage fixpoint must match the exercised
-binary hash. Nightly requires that fixpoint; PR reports its absence explicitly.
+rejection contracts. The [stage requirements](#run-anvil) apply to this recipe.
 Saved parity and IO inputs include their source, dependencies, expected
 results, process helper, arguments, environment value, and stdin as applicable.
+
+### Prepare suite inputs
 
 By default, `prepare` writes specifications into a fresh directory on each call.
 
@@ -266,24 +358,27 @@ The runtime and user-test suites pass `--stable` to give identical generated
 inputs the same path within their output directory. Each invocation verifies
 the complete input tree before passing it to the native runner. Test output
 stays in the suite's working directory.
-Manifest checks require `CHECK_OK` on acceptance and exit 1 on rejection;
-crash exit codes cannot satisfy a negative row.
+Manifest checks require `CHECK_OK` on acceptance and exit 1 on rejection.
+Crash exit codes cannot satisfy a negative row.
 
 ## Migration from the manual corpus
 
 The legacy `test/` tree has been retired. The checked-in migration matrix
 preserves the approval snapshot from before retirement, including the original
 Git revision and file hashes. Run a fresh audit when generators, strategies,
-or consumers change:
+or consumers change. The validation command runs the full set of migration
+checks. The audit below writes its matrix to `_build/smith/migration/`.
 
 ```sh
 python3 scripts/anvil.py validate --out _build/smith/validation
-python3 scripts/anvil.py migration --report _build/smith/validation/pr/report.json --validation _build/smith/validation --write
+python3 scripts/anvil.py migration --report _build/smith/validation/pr/report.json --validation _build/smith/validation
 ```
 
-`quality/smith/migration_matrix.json` records covered categories and gaps.
-Removing the old corpus requires complete category mappings, preserved unique
-contracts, independent oracles, fault evidence for each critical layer,
+Use `migration --write` with the same arguments only for an approved update
+to `quality/smith/migration_matrix.json`. This archive records covered
+categories and gaps. The retirement criteria include complete category
+mappings, preserved unique contracts, independent oracles, fault evidence
+for each critical layer,
 deterministic PR runs, a complete nightly run, updated consumers, recovery
 evidence, and passing aggregate gates. The migration command reports missing
 evidence and does not delete files. `validate` records every required command,
@@ -293,11 +388,12 @@ The matrix retains the original Git revision and tree, file hashes, and category
 mappings. After retirement, the audit reconstructs these from local Git objects
 before checking fresh validation results. Missing history, altered categories,
 or incomplete archive data block the audit.
-A failed audit writes its report under `--out` and preserves the verified
-retirement archive.
-The full PR run executes after CI's tool rebuilds and can supply the first deterministic report
-when its source and binary hashes still match. The validation journal records
-the actual CI command and hashes of its log and report. Missing or stale
-evidence triggers a fresh PR run; the second PR run always executes separately.
-See [CI](ci.md) for the existing aggregate
-and [compiler checking](kernel_design.md) for the acceptance boundary.
+An audit with evidence gaps writes its report under `--out` and preserves
+the verified retirement archive.
+
+The full PR run executes after CI rebuilds the tools. It can supply the
+first deterministic report when its source and binary hashes still match.
+The validation journal records the actual CI command and hashes of its log
+and report. Missing or stale evidence triggers a fresh PR run. The second
+PR run always executes separately. See [CI](ci.md#local-profiles) for the
+aggregate and [compiler checking](kernel_design.md) for the acceptance boundary.

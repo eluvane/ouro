@@ -1,30 +1,39 @@
 # Trusted computing base
 
-The Ouro compiler determines which declarations it accepts. This page
-describes that checking boundary, the host it relies on, and the limits of
-its assurance. See [Architecture](architecture.md) for data flow and
-[Build and bootstrap](build.md) for host and seed requirements.
+The trusted computing base depends on the claim being made. To review a
+change, identify which part of the toolchain must behave correctly.
+
+| Question | What to examine |
+| --- | --- |
+| Did the compiler check the intended source and imports? | [Source resolution](#source-resolution), declaration order and the [pure checker](#pure-dependency-closure). |
+| Can native lowering use a supplied program? | [Exact replay](#native-replay), primitive metadata, emission bodies and proof dependencies. |
+| Will the executable behave as intended? | [Host and runtime assumptions](#current-host-assumptions), target-specific lowering and execution tests. |
+| What does a successful build establish? | [Project metadata and evidence](#project-metadata-and-evidence), [bootstrap inputs](build.md#c-bootstrap) and [assurance limits](#assurance-limits). |
 
 ## Compiler checking boundary
 
-`compiler/file_elab.ouro` checks the complete ordered declaration set, including
-imported bodies and effect roots. It checks declared types, body types,
-inductive parameters and constructors, positivity, structural recursion, and
-primitive contracts. Rejected, exhausted, cancelled, and malformed operations
-remain errors. Parser success and a successful lowering traversal do not
-establish declaration acceptance.
+The [source pipeline](architecture.md#source-and-frontend) must supply every
+reached declaration, including imported bodies and effect roots. The pure
+checker receives an ordered plan. It has no filesystem access to discover
+an omitted unit. To check a source tree, use the
+[compiler entry points](kernel_design.md#core-and-declarations) with the
+complete import closure.
 
-Emission selects bodies through an index derived only from the accepted
-definition entries. Requested order, first-definition lookup, and typed
-missing/bodyless failures are preserved; the index adds no acceptance authority.
-Positivity certificate invalidation uses the earlier environment's actual
-entries; constructor reservations alone do not invalidate a certificate.
+[`compiler/file_elab.ouro`](../compiler/file_elab.ouro) checks declared
+types, bodies, inductive parameters and constructors, positivity, structural
+recursion and primitive contracts. Malformed input, rejection, exhaustion
+and cancellation remain errors. Only a completed traversal returns the
+accepted environment. Positivity certificates depend on actual entries
+in the earlier environment. Constructor reservations alone do not
+invalidate a certificate.
+
+### Source resolution
 
 `compiler/module_registry.ouro` and `compiler/module_names.ouro` resolve
 source-module names before the ordered declaration plan reaches the checker.
-They cannot authorize an unchecked import: each reached declaration and body
-still enters the same compiler-owned checking path. The module pass adds no
-checker allowlist dependency or host IO authority.
+They determine what a name denotes and which declarations are visible.
+Visibility controls references. It never removes a reached declaration
+from the checker input.
 
 The name cache lives within one rewrite batch and derives only from that batch's
 immutable member list. It stores no declaration-checking results.
@@ -40,8 +49,7 @@ declaration acceptance authority and does not establish native independence.
 The parser records each private declaration and its generated members in the
 owning source unit. Module resolution keeps owner-local access and removes
 those members from external plain, selected, qualified, local-open, transitive,
-and generated record-grant scopes. Visibility never removes a declaration from
-the ordered checker input.
+and generated record-grant scopes.
 
 Record preprocessing uses canonical source paths and local import bindings to
 select the shape of a qualified literal or projection. It preserves the
@@ -57,59 +65,59 @@ would require this metadata. Dotted expression references left after import
 preprocessing still undergo projection validation when the record registry is empty.
 Comments and quoted literals cannot activate that path, and an unknown prefix
 cannot establish a module owner.
+
 When a qualified reference resolves to a global name also used by a lexical
 binder, the module pass interns a distinct binder ID before lowering. It
 rewrites bound uses with that ID and keeps the qualified reference attached to
 the global declaration.
 The direct declaration compiler rejects any residual expression-level `open`
-before desugaring or lowering; only module resolution may erase that scope.
+before desugaring or lowering. Only module resolution may erase that scope.
 
 The declaration plan derives definition membership from its supplied name
-list using the existing numeric-name index. Filtering retains core order,
-duplicate bodies, and complete terms; the index does not replace checking.
+list using the numeric-name index. Filtering retains Core order, duplicate
+bodies and complete terms.
+
+Character literals are decoded by `compiler/source_text.ouro` and the lexer
+into `TNat`/`ENat` values. The decoder rejects noncanonical UTF-8, surrogates,
+out-of-range scalars and multi-scalar payloads before ordinary Nat checking.
+Preprocessors and tools preserve or skip the original quoted bytes at an
+identifier boundary. Literal validation remains with the decoder. This
+syntax adds no Core form, primitive type, runtime role or bootstrap ABI.
 
 ### Diagnostic metadata
 
-Frontend failure metadata adds no acceptance authority.
-`compile_program_with_location` records the failing occurrence and resolved
-name beside the existing future-slot, duplicate, future-global, surface or
-core phase. `compile_program_with_owner` erases the occurrence;
-`compile_program_result` and `compile_program_located_result` project the
-original `CompResult`. The same traversal still uses the existing contexts,
-seen names, future list, fuel and structural core checks.
+The [frontend](architecture.md#source-and-frontend) attaches diagnostic
+data to the result of the original traversal. The renderer can report a
+known owner or span. It cannot infer a missing owner from the root path,
+the first matching name or a source scan.
 
-`lower_expr_env2_with_cause` and `lower_run_with_cause` produce root-only
-diagnostic metadata at the actual list and named-hole owners. The ordinary
-lowering APIs erase that metadata without changing `LowerVal`, `Surface` or
-hole IDs. `compile_checked_from_decls_with_origin`,
-`stitch_checked_source_with_origin`, `stitch_checked_units_with_origin`, and
-the corresponding `driver.compile_checked_*_with_origin` APIs transport those results through
-the existing complete declaration plan. `source_result_comp` retains the
-original error or checked payload; `source_failure_diagnostic` exposes the
-known owner to the split C renderer. The renderer neither scans source for a
-possible cause nor uses absent spans as offsets. Source-unit association
-comes from the resolver's ordered declarations, rather than the root path or
-a first name match. Publicly constructed envelopes remain diagnostic data,
-not a substitute for compiler-owned acceptance. See
-[Architecture](architecture.md#source-and-frontend) for the root-cause and
-span limits.
+| Producer | Information retained |
+| --- | --- |
+| `compile_program_with_location` | Failing occurrence, resolved name and phase (future slot, duplicate, future global, surface or Core). `compile_program_with_owner` drops the occurrence. `compile_program_result` and `compile_program_located_result` recover the original `CompResult`. |
+| `lower_expr_env2_with_cause` and `lower_run_with_cause` | Direct list and named-hole failures. Ordinary lowering drops the cause and preserves `LowerVal`, `Surface` and hole IDs. |
+| [Driver](../compiler/driver.ouro) `compile_checked_*_with_origin` | The resolved declaration's source unit and cause when known. `source_result_comp` retains the error or checked payload. `source_failure_diagnostic` supplies the known owner to the split C renderer. |
 
-The additive original-origin factory retains the same checked source packet
-and intern table. Its sparse preprocessing regions and parser occurrences
-are diagnostic data; the typed sidecar cannot replace import, body, effect or
-declaration checking. Invalid regions refuse the map-required projection
-without replacing the original `SourceResult`; valid ambiguous ownership
-remains unknown. Public constructors remain forgeable and do not authenticate
-a native address map or admit a program. The opt-in path materializes source
-boundaries and validates region composition; it adds no IO, intrinsic or
-checker authority. Boundary materialization remeasures retained suffixes and
-output prefixes; composition and occurrence joins also revisit lists. This
-nonlinear path requires separate retained-budget measurement before a large
-source consumer uses it.
+`compile_checked_from_decls_with_origin`, `stitch_checked_source_with_origin`
+and `stitch_checked_units_with_origin` carry these results through the same
+declaration plan. Contexts, seen names, future declarations, fuel and
+structural Core checks still determine the preflight result.
+
+The optional `compile_checked_units_with_source_origins` entry keeps the
+checked source packet and intern table alongside a map of preprocessing
+regions and parser occurrences. Invalid regions prevent use of the map and
+leave the original `SourceResult` available. Ambiguous ownership stays
+unknown. Public constructors allow callers to construct these records, so
+they cannot authenticate a native address map or establish acceptance.
+
+Building the map requires no additional IO or intrinsics. It measures
+retained suffixes and output prefixes repeatedly and revisits lists when
+composing regions and matching occurrences. Measure time and retained
+storage separately before using this nonlinear path on large inputs.
 
 ### Pure dependency closure
 
-The checker has a deliberately small, pure dependency closure:
+The [boundary policy](../tools/repo_gate/compiler_boundary.ouro) lists the
+modules allowed in the pure checker.
 
 | Responsibility | Modules |
 | --- | --- |
@@ -122,31 +130,78 @@ The checker has a deliberately small, pure dependency closure:
 | Dependent refinement and constructors | `compiler/file_refine_scope.ouro`, `compiler/file_refine_case.ouro`, `compiler/file_refine.ouro`, `compiler/constructor_closures.ouro` |
 | Execution relevance and proof provenance | `compiler/execution_erasure.ouro`, `compiler/proof_dependencies.ouro` |
 
-These modules may import only modules in this list. They contain no host
-intrinsics, externs, axioms, or effect operations. Checked primitive declarations
-are input data; the pure checker verifies their identities and signatures
-without performing their runtime operations. Representation annotations on
-the shared data types do not grant host access. `std/types.ouro` holds their
-existing declarations separately from the executable helpers in `std/prelude.ouro`
-and `std/data.ouro`; it is subject to the same pure-source checks.
+These modules may import only other modules on the list. Primitive and
+foreign declarations in the program being checked are data. The checker
+verifies their identities and signatures without running them. The shared
+types in `std/types.ouro` follow the same restrictions as the helpers in
+`std/prelude.ouro` and `std/data.ouro`. Representation annotations grant no
+host access.
 
-The `compiler-boundary` repository profile checks these imports using the
-shared positional tokenizer. Comments and string contents cannot add imports
-or declarations. Missing, unreadable, unsafe, or truncated source inventories
-are blocking errors. A new checker dependency requires an intentional update
-to both the allowlist and this page.
+The `compiler-boundary` repository profile runs three blocking checks.
+
+| Check | What fails |
+| --- | --- |
+| `compiler-checker-dependencies` | Imports outside the allowlist, invalid import paths, empty modules or the tokens `axiom`, `intrinsic`, `extern`, `effect`, `perform` and `handle` in checker code. |
+| `compiler-checked-value-owners` | References to the [restricted constructors](#checked-values) outside their allowed compiler modules, including qualified references. |
+| `compiler-boundary-documentation` | A missing boundary or checked-values heading, module path or constructor owner on this page. |
+
+The source checks use the shared positional tokenizer. Comments and quoted
+text cannot introduce imports or declarations. An unreadable, unsafe or
+truncated source inventory blocks the profile. The documentation check
+looks for required text. Reviewers must still check that the descriptions
+match the implementation. A new checker dependency requires an intentional
+update to the allowlist and this page. See the
+[boundary fixtures](../tests/repo_gate_boundary_tests.ouro) and
+[CI profiles](ci.md#local-profiles).
 
 ## Checked values
 
-`compiler/checked_program.ouro` owns the `CheckedProgram` representation.
-`compiler/pipeline_support.ouro` materializes it only after declaration checking
-succeeds. `compiler/checked_program_output.ouro` serializes its complete checked
-declarations and emission metadata for diagnostic comparisons.
-`compiler/native/lower_boundary.ouro` rechecks supplied declarations and
-metadata before native lowering, including a publicly constructed wrapper.
-The Ouro automatic lowering path gives the managed and scalar branches the
-same privately constructed `NativeRecheckedProgram`. It binds the replayed
-program to the fuel used to check it. Direct lowering entries run their own replay.
+The [checked program](../compiler/checked_program.ouro) carries the intern
+table, environment entries and an ordered list of definition bodies for
+emission. Its constructor is public. CI restricts which compiler modules
+may refer to the following constructors.
+
+| Constructor | Allowed compiler modules |
+| --- | --- |
+| `CheckedProgramOf` | `compiler/checked_program.ouro`, `compiler/pipeline_support.ouro`, `compiler/checked_program_output.ouro`, `compiler/native/lower_boundary.ouro` |
+| `DeclarationsOk` | `compiler/file_check_model.ouro`, `compiler/file_elab.ouro`, `compiler/pipeline_support.ouro`, `compiler/native/lower_boundary.ouro` |
+
+The [source pipeline](../compiler/pipeline_support.ouro) resolves literals,
+checks the declaration plan and checks execution erasure before constructing
+a program. It looks up each requested body in an index of accepted
+definitions and axioms. Lookup preserves the requested order and uses the
+first matching entry. A missing or bodyless item returns `ErrCode 46` with
+the requested name.
+
+### Native replay
+
+The [native boundary](../compiler/native/lower_boundary.ouro) treats the
+contents of a supplied `CheckedProgram` as unverified. The public
+`lower_recheck_program` entry performs three checks in order.
+
+1. Rebuild the declaration list from oldest to newest and check it in
+   `CheckExactCore` mode from an empty environment. A rejected declaration
+   reports its name, phase and failure. Resource exhaustion stops replay.
+2. Compare entry IDs and kinds, primitive identities, execution and GC
+   policies, specializations, foreign ABI signatures and representation
+   roles. A mismatch produces `LowerMetadataMismatch`.
+3. Compare the supplied emission list with all definition bodies from the
+   fresh environment in declaration order. A different length, an ID out
+   of order or a body that fails bounded Core equality produces
+   `LowerBodyMismatch`. Exhaustion is a separate error.
+
+Replay covers the supplied declarations. It retains the supplied intern
+table and cannot establish the origin or completeness of a source tree.
+The [lowering tests](../tests/native_lower_tests.ouro) exercise forged
+metadata, invalid declarations and missing or duplicated bodies.
+
+[`native_prepare_rechecked_program`](../compiler/native/lower.ouro) then
+checks execution erasure and binds the replayed program to its fuel in a
+privately constructed `NativeRecheckedProgram`. Automatic lowering passes
+the same value to the managed and scalar branches. Direct lowering entries
+that take a `CheckedProgram` run their own replay.
+
+### Emission and proof dependencies
 
 `compiler/erasure_checked.ouro` derives emission bodies with normalized sort
 annotations and computed type arguments using the canonical checker operations.
@@ -172,13 +227,15 @@ operations for open reduction. Its line-scoped `PERF-024` exception is paired
 with the managed phase test, which requires the single-pass callee in both
 emission paths for the actual standard library.
 
-Executable erasure uses the checked `ouro.erased.apply` and
-`ouro.erased.function` identities. Source acceptance and native replay
-check all reached bodies. A relevance walk rejects runtime occurrences of
-erased binders, including through nested lambdas and fixpoints. A bounded
-dependency walk inspects the original checked witness, its declared type,
-and their transitive checked signatures and bodies. It includes inductive
-constructor types and intrinsic specializations. It rejects axioms,
+[Executable erasure](../compiler/execution_erasure.ouro) uses the checked
+`ouro.erased.apply` and `ouro.erased.function` identities. When either marker
+is present, source checking and native preparation inspect all reached
+definition bodies. A relevance walk rejects runtime occurrences of erased
+binders, including through nested lambdas and fixpoints. The bounded
+[dependency walk](../compiler/proof_dependencies.ouro) inspects the original
+checked witness, its declared type and their transitive checked signatures
+and bodies. It includes inductive constructor types and intrinsic
+specializations. It rejects axioms,
 externs, runtime actions, erasure markers and unbound references. Both walks
 fail on resource exhaustion. The emission view leaves the accepted logical
 terms intact and uses type-erased binders to preserve local indices. Calls
@@ -186,29 +243,20 @@ to a named erased telescope must provide checked witnesses for its marked
 slots. The projected call retains the original order of the other operands.
 [Checked execution erasure](syntax.md#checked-execution-erasure)
 
-The static gate restricts references to `CheckedProgramOf` in compiler sources
-to those four modules. References to `DeclarationsOk` are restricted to
-`compiler/file_check_model.ouro`, `compiler/file_elab.ouro`,
-`compiler/pipeline_support.ouro`, and `compiler/native/lower_boundary.ouro`.
-Ouro currently exposes constructors through its module model: this is an
-ownership policy enforced by CI, not an unforgeable type-level seal. Callers
-must use the checking entry points; a wrapper constructor alone is not evidence
-that its contents were checked.
-
-The diagnostic `ouro.checked-program.v1` dump contains types, bodies, binding
-contracts, representation roles, and emission order. It is not a serialized
-permission to skip checking. Caches, generated outputs, analyzer reports, and
-build receipts remain outside compiler acceptance.
-
-Character literals are decoded by `compiler/source_text.ouro` and the lexer
-into existing `TNat`/`ENat` values. The decoder rejects noncanonical UTF-8,
-surrogates, out-of-range scalars, and multi-scalar payloads before normal Nat
-checking. Preprocessors and tooling only preserve or skip the original quoted
-bytes at an identifier boundary; they do not authenticate a literal or bypass
-checking. This syntax adds no Core form, primitive type, runtime role, or
-bootstrap ABI.
+The [`ouro.checked-program.v1` dump](kernel_core_artifact.md#current-checked-snapshot)
+supports diagnostic comparison. It cannot authorize skipping any of these
+checks. Caches, generated outputs, analyzer reports and build receipts also
+remain outside compiler acceptance.
 
 ## Current host assumptions
+
+The [C producer](#c-producer-and-windows-paths) depends on the
+[frontend's allocation lifetimes](#frontend-allocation-lifetimes) and
+[allocation scopes for pure calls](#c-hosted-pure-calls). For a Windows
+executable, also check [native lowering](#native-lowering-and-pe-validation),
+[MIR validation](#mir-budgets-and-validation-order) and the
+[managed heap](#native-windows-managed-heap). The [browser runtime](#browser-runtime-lifetimes)
+has separate ownership and suspension rules.
 
 ### C producer and Windows paths
 
@@ -406,9 +454,16 @@ excludes the block cache.
 
 The [C root registration calls](../runtime/ouro_rt.c) are stubs. The
 [browser scheduler](../runtime/browser/tasks.mjs) carries JS-owned values.
-Suspending an Ouro closure or constructor across host calls requires a managed
-heap with roots for values used at allocation points, globals, pending
-continuations, callbacks and host-held values. The
+A [diagnostic bridge](../tests/browser/checked_wasm_closure.c) retains one
+Ouro closure in a dedicated allocation bank across a timer. It exposes a
+generation token, rejects stale completion or cancellation and resets the
+bank when the pending closure finishes or is cancelled. The
+[timer test](../tests/browser/checked_wasm_closure.mjs) checks that live
+storage returns to its baseline on both paths.
+
+This single slot leaves general suspension of Ouro values outside the
+browser ABI. General suspension needs roots for values live at allocation
+points, globals, pending continuations, callbacks and host-held values. The
 [Windows managed runtime](architecture.md#windows-heap-and-liveness) implements
 exact roots on its own target.
 
@@ -938,8 +993,11 @@ native-stage evidence or a replacement for the C lifetime owner.
 
 ## Guardrails
 
-Hardening requires all retained laws across uncached, fresh cached, and reused
-cached executables, with source and producer receipts and a per-run budget.
+The [hardening profile](../scripts/kernel_profile.py) requires all retained
+laws in three modes. It builds without a cache, builds with a fresh cache,
+then reuses that cache. Each mode requires source and producer receipts and
+an execution within budget. The profile also requires all three
+[boundary checks](#pure-dependency-closure).
 The scale and depth profiles require complete probe protocols, current inputs,
 and exact typed results. Crashes, timeouts, missing rows, and stale receipts
 cannot satisfy these contracts. [CI](ci.md#local-profiles) owns their commands
@@ -947,9 +1005,12 @@ and required profiles.
 
 ## Assurance limits
 
-Accepted declarations are well-typed under the implemented rules and explicit
-assumptions. This does not establish an axiom's truth, the user's intended
-behavior, foreign-code safety, GC correctness, or a formal proof of the
-compiler's metatheory. Native self-hosting and matching stage bytes establish
-rebuild behavior only when those stages actually run; they do not prove
-compiler correctness.
+The checker applies its typing rules to the supplied declarations under
+explicit assumptions. An axiom's truth, the user's intended behavior,
+foreign-code safety, GC correctness and the compiler's metatheory require
+separate evidence.
+
+Matching stage bytes show reproducibility for the stages and inputs actually
+compared. A claim of toolchain independence also requires an isolated host,
+inspection of the built artifacts and behavior tests on each supported target.
+See the [acceptance criteria](roadmap.md#acceptance-and-compatibility).

@@ -1,33 +1,50 @@
 # Conversion during Ouro source checks
 
-The cold-compiler proposal asks whether replacing conversion can reduce a full
-Windows self-build. This experiment measures an earlier boundary. It follows
-comparisons made while the checked-unit frontend checks repository sources.
-On the seven roots below, the partial comparator decided 66,542 of 67,159
-calls. The first six-round Linux series showed no consistent reduction in the
-wall time of a full source check from changing conversion.
+The partial comparator decided 66,542 of 67,159 conversion calls on seven
+source roots. The six-round WSL2 series showed no consistent reduction in
+whole-check wall time. A call count gives each comparison the same weight,
+even when the cost of reduction varies.
+
+The original proposal targeted a full self-build by an installed native
+Windows compiler. This study covers three narrower questions.
+
+| Question | Evidence |
+| --- | --- |
+| Which conversion queries can the candidate decide? | [Capture and replay](#recorded-requests) and live checks against the reference worker |
+| Does using the candidate reduce checking time? | [Whole-check timings](#whole-check-measurements) with and without instrumentation |
+| Where else does the frontend spend time? | [Resolver and lowering profiles](#stock-compiler-and-resolver-measurements) and [one cold C-hosted bootstrap pair](#cold-windows-source-bootstrap) with a resolver change |
+
+These are [historical working-tree measurements](#reproduction-and-scope).
+The bootstrap pair tested an index in the module resolver. It did not
+test a replacement for conversion.
 
 ## What executes
 
 The experiment builds one program from the compiler and library sources in the
 working tree. An ordinary invocation collects a root and its ordered imports
-and calls `compile_checked_units` with the native-build default fuel of
-16,000. The C host uses the repository frontend link. Each check constructs
+and calls `compile_checked_units` with the [native check fuel](../../tools/native_build_args.ouro)
+of 16,000. The native build driver defaults to 200,000 for program builds.
+The C host uses the repository frontend link. Each check constructs
 the environment from the source declarations. The reference calls the
 generated `conv_checked_worker` from `compiler/file_elab_core.ouro` with the
 original fuel, environment, left term and right term.
 
-The candidate compares the numeric payloads of rigid `CRel`, `CSort` and
-`CInd` atoms at positive fuel. It also uses the reference's
-`eqTerm_checked` for positive structural equality. After structural inequality,
-it can reduce a surface beta or let expression with the checked weak-head
-normalizer. A decision on that path requires two rigid atomic results.
-It can also compare bare constant IDs when checked weak-head normalization
-of each operand actually returns a constant. This preserves unfolding of
-transparent definitions, failures in normalization and the original fuel.
-These operations reuse compiler code. The comparison targets the original
-worker with its fixed normalization-work budget. The separate API with a
-caller-supplied work budget has different exhaustion cases.
+The [query comparator](../../samples/bench/conversion/query_demand.ouro)
+uses the original fuel and the compiler's own reduction operations.
+
+1. Zero fuel gives `DemandExhausted`. With positive fuel, two rigid atoms
+   (`CRel`, `CSort` or `CInd`) can be compared by tag and numeric payload.
+2. For other pairs, `eqTerm_checked` can establish equality. Structural
+   inequality alone leaves conversion undecided.
+3. After a mismatch, each side must yield an admissible atom. A `let` or a
+   direct lambda application can reduce to a rigid atom or a constant. For
+   other applications and bare constants, the checked weak-head normalizer
+   must return a constant. This prevents a transparent definition from being
+   compared by ID before unfolding.
+
+The comparison targets the original worker with its fixed normalization-work
+budget. The separate API with a caller-supplied work budget has different
+exhaustion cases.
 
 Capture always returns the original worker value. Replay reconstructs the
 recorded arguments, checks the exact reference outcome, then checks every
@@ -36,7 +53,6 @@ the reference result to the frontend. The experimental hybrid constructs the
 corresponding `Normalized Bool` for a decision. For `Unsupported` and
 `Exhausted` it calls the original worker and returns its value. Live tests
 exercise false, exact malformed reasons, fuel exhaustion and eta fallback.
-[Query comparator](../../samples/bench/conversion/query_demand.ouro) ·
 [Reference worker](../../compiler/file_elab_core.ouro) ·
 [Live-result tests](../../scripts/conversion_live_result_test.py)
 
@@ -76,15 +92,17 @@ reference results and diagnostics matched across the two versions.
 Independent WSL and Windows builds of the extended comparator also agreed
 on all seven roots. The complete source archive, ordered trace and encoded
 replay input had matching SHA-256 digests on both hosts.
-Error and exhaustion handling have separate synthetic tests. A structural mismatch at a Pi domain
-still requires the reference to visit its codomain, which may contain a
-malformed application or exhaust the fuel.
+
+Error and exhaustion handling have separate synthetic tests. A structural
+mismatch at a Pi domain still requires the reference to visit its codomain,
+which may contain a malformed application or exhaust the fuel.
 [Differential tests](../../scripts/conversion_differential_test.py)
 
-Both comparators decided 105,707 of the 107,083 lexer calls. The remaining
-1,376 calls took the fallback. Capturing every query in one pass reached the
-serializer's traversal limit. Four contiguous windows of up to 32,768
-queries produced a complete replay. Each pass independently counts the
+The lexer and driver are separate scale cases, excluded from the table.
+Both versions of the candidate decided 105,707 of the 107,083 lexer calls.
+The remaining 1,376 calls took the fallback. Capturing every query in
+one pass reached the serializer's traversal limit. Four contiguous windows
+of up to 32,768 queries produced a complete replay. Each pass counts the
 entire invocation. The joined stream matched its count, exact outcome
 histogram and 64-bit FNV-1a digest in return order. A separate live
 verification of `compiler/driver.ouro` reached 1,536,957 calls, with
@@ -96,7 +114,9 @@ These are milliseconds per fresh process in WSL2. Each root ran alone on
 one logical CPU with a four-GiB cgroup memory ceiling, zero swap allowance
 and a three-GiB child address-space limit. The bounded launcher, source
 collection, checking and exit all contribute to wall time. The ordinary
-file cache was warm. Six rounds balanced the order of the three variants.
+file cache was warm. The baseline uses the uninstrumented executable.
+Reference and hybrid use the instrumented executable. Six rounds exercised
+all six orders of the three variants.
 The delta is the median of the six within-round differences, hybrid minus
 instrumented reference. The range gives the smallest and largest such
 difference.
@@ -118,17 +138,18 @@ and successor verification require their own measurements.
 ## Stock compiler and resolver measurements
 
 The stock experiment links the same frontend with `runtime/bootstrap.c`,
-the repository runtime and the existing stage0 C backend. The ordinary
-`ouro1 check ROOT 16000 --unit ... --emit-checked-program PATH` command
-checked the core suite, result library, bad import, rejected constructor
-and lexer in WSL. Control, live verification, hybrid, capture, and the
+the repository runtime and the existing stage0 C backend. The
+[comparison script](../../scripts/conversion_stock_check.py) invokes each
+compiler image directly. By default it passes `check ROOT 16000 --emit-checked-program PATH`
+and one `--unit FILE` per source file. The WSL run covered the core suite,
+result library, bad import, rejected constructor and lexer.
+Control, live verification, hybrid, capture, and the
 previously built P2 agreed on all five. For the lexer, the complete
 4,990,604-byte checked program had SHA-256
 `cefdfc77b95fc3de0b4a640cb77a5d10407d31371c0018e7fca93c2f9f959873`.
 The 32,768 recorded queries from the first lexer window and the full
 population counts matched the stock CLI. Windows also reproduced the
 result-library artifact and its conversion trace.
-[Stock CLI comparison](../../scripts/conversion_stock_check.py)
 
 The source checks below ran in separate processes on a single WSL logical
 CPU. Allocation counters sum all allocated bytes over the measured calls.
@@ -227,11 +248,39 @@ were based on `a0aca62f`, with SHA-256
 `da2299424652c10205017ea71a3d9bf19fd5973de1bee3ccdea0d3d9073b5c1d`,
 respectively.
 
-Use the build guide for the capture, replay, process limits and timing
-commands. The offline verifier checks source archive members, trace and wire
-hashes, and per-part counts. Given two corpora with the same roots, selections
-and closure hashes, it compares the ordered trace and wire bytes by SHA-256.
-The ordinary checkers and stage tools retain their existing acceptance paths.
-[Build and measurement commands](../build.md#conversion-queries-from-source-checks) ·
+The base commit alone cannot reconstruct the local inputs. To repeat the
+protocol on a new revision, follow the [build and measurement commands](../build.md#conversion-queries-from-source-checks)
+from the repository root. The default corpus covers the seven roots in
+the table. Request scale roots separately. A windowed capture rechecks the
+whole root for each window. A stride above one samples the population.
+
+Verify a completed corpus offline with the first command. For the optional
+comparison, set `SECOND_CORPUS` to a second capture directory.
+
+```sh
+python3 -B scripts/conversion_trace_compare.py _build/conversion/corpus
+python3 -B scripts/conversion_trace_compare.py _build/conversion/corpus "$SECOND_CORPUS"
+```
+
+The verifier checks source archive members, trace and wire hashes, and
+per-part counts. Raw trace and wire comparison requires matching source
+closures, window sizes and strides. For two complete captures with different
+window sizes it can still compare the ordered query profiles. A null
+`trace_and_wire_sha256_equal` means the raw comparison was unavailable.
+
+To compare the stock CLI on one root, use the completed trace build, a
+separate output directory and the bootstrap compiler. Keep the same host
+compiler and settings for both builds.
+
+```sh
+python3 -B scripts/conversion_stock_build.py --tools _build/conversion/tools \
+  --out _build/conversion/stock --jobs 4 --opt-level O1
+python3 -B scripts/conversion_stock_check.py --tools _build/conversion/stock \
+  --producer _build/c/ouro1 --root std/result.ouro --out _build/conversion/stock-result
+```
+
+The stock comparison checks the full accepted artifact or the first
+refusal. It supplies separate evidence from timing. The ordinary checkers
+and stage tools retain their existing acceptance paths.
 [Offline verifier](../../scripts/conversion_trace_compare.py) ·
 [Checked artifact contract](../kernel_core_artifact.md)

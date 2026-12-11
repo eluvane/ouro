@@ -45,18 +45,21 @@ The following areas are especially likely to change before 1.0:
 
 ## Import migration
 
-An alias identifies the file named in its import. If older code used an
-alias to reach a transitive declaration, import the declaring file directly
-and use its alias. Qualify a bare name that becomes ambiguous after adding
-an import to an aliased graph. A graph of plain imports still rejects
-colliding public declarations.
+The [module syntax reference](syntax.md#modules-and-imports) describes
+the implemented rules. [RFC 0004](rfc/0004-module-identity.md) records the
+proposal and its rationale. When updating an older module, check these
+cases first.
 
-The compiler reserves `private` as a declaration modifier. Rename any binder
-or declaration named `private` in older code before upgrading. Scoped local
-opens and private declarations are supported. Selective imports and
-visibility remain pre-1.0 surfaces. The [module syntax reference](syntax.md#modules-and-imports)
-describes supported forms. [RFC 0004](rfc/0004-module-identity.md) remains
-proposed.
+| Symptom | Migration |
+| --- | --- |
+| An alias no longer finds a transitive declaration | Import the declaring file directly and qualify the name with its alias. |
+| A new import makes a bare name ambiguous | Qualify the reference or use [a local open](syntax.md#local-opens). A graph of plain imports still rejects colliding public declarations. |
+| A selected name works bare but fails after the alias | Use the original name after the alias. For `nth as at`, write `at` or `Lists.nth` when the alias is `Lists`. |
+| A binder or declaration is named `private` | Rename it. The compiler reserves `private` as a declaration modifier. |
+
+After changing an import, [check the importing module](tooling.md#check-and-evaluate).
+An `exposing` clause restricts visible names. The checker still checks
+every declaration in the imported modules, including private bodies.
 
 ## Assurance is separate from compatibility
 

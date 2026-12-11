@@ -1,22 +1,25 @@
 # Getting started
 
-Build the toolchain from source, check a module, and evaluate a natural-number
-expression. The last exercise runs a Windows x86-64 executable.
+Build the compiler, typecheck a module and evaluate an expression on the
+build host. The [native program exercise](#run-a-native-program) also needs
+an environment that can run Windows x86-64 executables.
 
 ## Requirements
 
-Install the following tools before building.
-
-- Git to clone the repository
-- Python 3.12 recommended. The default bootstrap cache needs Python 3.10
-  or later.
-- A POSIX-compatible shell
-- A GCC-compatible C compiler available as `cc` or `gcc`
+Use a POSIX-compatible shell with Python 3.10 or later (3.12 recommended)
+and a GCC-compatible C compiler available as `cc` or `gcc`. Use Git to
+clone the repository. The [bootstrap inputs](build.md#pinned-recovery-inputs)
+are in the checkout, so the build can run offline.
 
 Linux and macOS provide a POSIX shell. On Windows, use WSL with a Linux C
-compiler or Git Bash with a Windows C compiler such as MinGW-w64. The Windows
-PE exercise requires an environment that can execute the image. The current
-toolchain and compiler-checking suites run without OCaml, opam, or Dune.
+compiler or Git Bash with a Windows C compiler such as MinGW-w64. Use the
+same shell and toolchain for the build and the exercises. The shell scripts
+look for `python3` and then `python`. Set `PYTHON` to an interpreter path to
+override that choice. OCaml, opam and Dune are unnecessary.
+
+The bootstrap rejects an effective memory budget below 3,072 MiB. To limit
+parallel work, add `--jobs 1` to the bootstrap command. See
+[worker and memory limits](build.md#bootstrap-workers-and-memory).
 
 ## Build the bootstrap toolchain
 
@@ -35,9 +38,12 @@ cache data to `_cache/ouro/`.
 sh scripts/bootstrap.sh
 ```
 
-A successful build exits with status 0. With normal verbosity, the build
-driver also reports `BUILD: OK`.
-See [build commands and configuration](build.md#entry-points) for details.
+A successful build exits with status 0 and reports `BUILD: OK` at normal
+verbosity. The driver installs the compiler at `_build/c/ouro1` by default.
+Use `scripts/ouro1.sh` for the following commands. It prepares additional
+tools, including the import collector, on first use. If the wrapper cannot
+find the compiler, check the [output directory settings](build.md#configuration)
+with `sh scripts/ouro1.sh config show`.
 
 ## Check a module
 
@@ -45,9 +51,18 @@ See [build commands and configuration](build.md#entry-points) for details.
 sh scripts/ouro1.sh check samples/tutorial/02_nat.ouro
 ```
 
-`check` resolves relative imports and typechecks the module and its dependencies.
-It prints `CHECK_OK` on success. A failure includes an `OURO-*` diagnostic
-when one is available.
+`check` prints `CHECK_OK` on stdout when the module and its imports pass
+typechecking. It does not execute the program. Import paths are relative to
+the file containing the import. To inspect the dependency order for a
+module with imports, run the collector separately.
+
+```sh
+sh scripts/ouro1.sh collect samples/demo/01_hello.ouro
+```
+
+The entry file comes last. If collection fails, check the paths and look
+for an import cycle. If typechecking fails, keep the diagnostic on stderr,
+including any `OURO-*` code, with the input and command.
 
 ## Evaluate an expression
 
@@ -56,15 +71,30 @@ sh scripts/ouro1.sh eval samples/examples/nat.ouro --print four
 sh scripts/ouro1.sh eval samples/examples/nat.ouro --eval 'add four two'
 ```
 
-`--print` evaluates the declaration `four`. `--eval` evaluates an expression
-in the module's scope. The results are four and six, printed as `Nat`
-constructors. Evaluation defaults to `Nat`. Pass `--type TYPE` when the
-expression has another type.
+`--print` selects the declaration `four`. `--eval` uses an expression in the
+same [module](../samples/examples/nat.ouro). The two commands print these
+values on stdout, in order.
+
+```text
+S (S (S (S Z))) : Nat
+S (S (S (S (S (S Z))))) : Nat
+```
+
+The wrapper adds a temporary definition beside the source file, so the
+source directory must be writable. The result type defaults to `Nat`.
+Pass `--type TYPE` for another result type. The wrapper compiles the checked
+program to C, links it with the host runtime and runs it. The
+`EVAL_BACKEND` line goes to stderr. See [check and evaluate](tooling.md#check-and-evaluate)
+for the difference between evaluation and typechecking.
 
 ## Run a native program
 
-The example in `samples/demo/01_hello.ouro` declares `main : IO Unit` to run
-standard-library IO actions. See the
+On a host that cannot run Windows executables, try the
+[C-hosted program examples](practical_programs.md#runnable-examples).
+
+The [hello demo](../samples/demo/01_hello.ouro) declares `main : IO Unit`
+to run standard-library IO actions. The import below assumes the demo's
+location in `samples/demo/`. See the
 [native declaration reference](syntax.md#experimental-native-declarations)
 for the supported managed entry types.
 
@@ -74,7 +104,7 @@ import "../../std/io.ouro";
 -- @entry main
 def main : IO Unit :=
   do println "hello";
-     exit 0
+      exit 0
 ```
 
 In a POSIX-compatible shell that can execute Windows x86-64 PE files, build
@@ -92,8 +122,9 @@ To build and execute it in one command, use `run`, which writes the image to
 sh scripts/ouro1.sh run samples/demo/01_hello.ouro
 ```
 
-The program prints `hello`. The echo samples in `samples/demo/` also read
-one line from stdin. See the [native build command reference](tooling.md#native-program-compile)
+The program prints [`hello`](../samples/demo/01_hello.golden). The
+[echo demos](../samples/demo/README.md) also read one line from stdin.
+See the [native build command reference](tooling.md#native-program-compile)
 for target and output options.
 
 ## Format, test, and document code
@@ -101,7 +132,13 @@ for target and output options.
 ```sh
 sh scripts/ouro1.sh fmt --check samples/demo/01_hello.ouro
 sh scripts/ouro1.sh test samples/examples/test_demo.ouro
+sh scripts/ouro1.sh doc --out _build/api std/io.ouro
 ```
+
+The formatter checks the file without rewriting it. The test runner checks,
+builds and runs [two assertions](../samples/examples/test_demo.ouro) and
+ends a successful run with `test: ok`. The last command writes a local
+preview of the IO API under `_build/api/`.
 
 The repository also provides analyzers, a linter, a local package manager, an
 experimental language server, and a VS Code extension. See

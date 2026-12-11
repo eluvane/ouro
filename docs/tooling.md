@@ -1,89 +1,95 @@
 # Tooling
 
-Use `scripts/ouro1.sh` to check, evaluate, build, and run source. The
-`scripts/coil.sh` wrapper maps project commands to the same toolchain,
-including `coil add`, `coil install`, and `coil lock`. `coil doctor`
-prints the native target and rejects `legacy-c`.
+After [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain),
+run the `sh` examples from the checkout root in a POSIX-compatible shell
+unless a command specifies another directory.
 
-Run the shell examples from the repository root in a POSIX-compatible shell
-after [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain).
-The wrapper builds most programs under `tools/` on first use and rebuilds
-them when their sources change. Provision the
-[standalone PE tools](#standalone-native-tools) separately for native LSP,
-package verification, and user tests.
+| Launcher | When to use it |
+| --- | --- |
+| `sh scripts/ouro1.sh` | Hosted commands. The wrapper builds most tools on demand. |
+| `sh scripts/coil.sh` | The same hosted toolchain with project shortcuts such as `add`, `install` and `lock`. |
+| `coil.exe` | Native Windows x86-64 commands. [Prepare its sibling executables](#standalone-native-tools) separately. |
+
+- [Check or evaluate a module](#check-and-evaluate), [compile a Windows program](#native-program-compile) or [select a named program](#named-programs).
+- [Build a Wasm library](#browser-library-build), [package an extension](#package-a-browser-extension) or [run a browser probe](#browser-extension-probe).
+- [Format](#formatter), [apply fixes](#autofixer), [analyze and lint](#analyzer-and-linter), [test](#user-tests) or [generate API pages](#documentation-generator).
+- [Manage packages](pkg.md#commands), [start the language server](#language-server) or [configure VS Code](../editors/vscode/README.md).
 
 ## Check and evaluate
 
-Replace `path/to/module.ouro` with a source file. Replace the declaration
-name, expression, and type with forms valid in that module.
+Use the [natural-number example](../samples/examples/nat.ouro) to check a
+module, inspect its dependency order and evaluate two terms.
 
 ```sh
-sh scripts/ouro1.sh check path/to/module.ouro
-sh scripts/ouro1.sh eval path/to/module.ouro --print name --type TYPE
-sh scripts/ouro1.sh eval path/to/module.ouro --eval 'expression' --type TYPE
+sh scripts/ouro1.sh check samples/examples/nat.ouro
+sh scripts/ouro1.sh collect samples/examples/nat.ouro
+sh scripts/ouro1.sh eval samples/examples/nat.ouro --print four
+sh scripts/ouro1.sh eval samples/examples/nat.ouro --eval 'add four two' --type Nat
 ```
 
-`check` resolves imports and typechecks the complete module closure. It resolves
-relative source paths from the caller's directory. `eval` resolves relative paths
-from the repository root. It checks a declaration or expression in the module's
-scope, emits C, and runs the resulting program with the C runtime. Evaluation
-defaults to `Nat`. Use `--type TYPE` for another result type.
+`check` typechecks the module and all its imports. Look for `CHECK_OK`.
+`collect` prints the source paths in dependency order, entry file last.
+Both resolve relative input paths from the caller's directory. To set the
+check budget, pass the fuel after the file name. The hosted default is
+`OURO1_CHECK_FUEL` or `16000` if unset.
 
-For compiler diagnostics and transformation tests, `check` can write its complete
-checked program:
+`eval` resolves relative paths from the checkout root. Choose one of
+`--print NAME` and `--eval EXPR`. The wrapper checks the term in the module's
+scope, emits C, and runs the resulting program with the C runtime. The two
+examples print four and six as `Nat` constructors. The default result type
+is `Nat`. Use `--type TYPE` for another type and `--fuel N` to override the
+evaluation command's default compiler budget of `2000`. The wrapper creates
+a temporary source file beside the input, so that directory must be writable.
+
+For compiler diagnostics and transformation tests, use `check` to write the
+complete checked program.
 
 ```sh
-sh scripts/ouro1.sh check path/to/module.ouro --emit-checked-program _build/module.checked
+sh scripts/ouro1.sh check samples/examples/nat.ouro --emit-checked-program _build/nat.checked
 ```
 
 The internal `ouro.checked-program.v1` output is a deterministic, byte-preserving
-diagnostic stream; serialization errors fail before opening the file.
+diagnostic stream. Serialization errors fail before opening the file.
 `compiler/checked_program_output.ouro` owns its format. The
 [legacy JSON replay format](kernel_core_artifact.md) is archived.
 
-`collect` exposes the dependency order used by `check`:
-
-```sh
-sh scripts/ouro1.sh collect path/to/module.ouro
-```
-
 ## Native program compile
 
-`ouro1 build FILE.ouro` compiles the checked import closure to a Windows PE.
-Replace `FILE.ouro` with the entry file. Without a source argument,
-`ouro1 build --profile` builds the toolchain.
+`build FILE.ouro` checks the entry file and its imports and emits a Windows
+PE executable. The default program backend is `native` and the only native
+target is `x86_64-windows`. Use `doctor` to inspect the target, backend and
+fuel settings. The native builder rejects `legacy-c`.
 
 ```sh
-sh scripts/ouro1.sh build FILE.ouro --target x86_64-windows
-sh scripts/ouro1.sh build FILE.ouro --backend native --out _build/native/app.exe
-sh scripts/ouro1.sh build --profile dev
-sh scripts/ouro1.sh build --profile release
+sh scripts/coil.sh doctor
+sh scripts/ouro1.sh build samples/demo/01_hello.ouro --target x86_64-windows
+sh scripts/ouro1.sh build samples/demo/01_hello.ouro --backend native --out _build/native/app.exe
 ```
 
-The native program path accepts the `native` backend and `x86_64-windows`
-target. Each native program build option requires a value and may appear once.
-The wrapper treats `build` as program compile when any argument ends with
-`.ouro`; otherwise it forwards to the toolchain driver. `ouro1 run FILE.ouro`
-compiles to
-`_build/native/run/<stem>.exe` and executes that image. Run it on Windows x86-64.
+The first build writes `_build/native/01_hello.exe`. The second selects a
+different output path. Each option requires a value and may appear once.
+With a source path, the hosted wrapper resolves relative input and output
+paths from the checkout root. `run FILE.ouro [PROGRAM_ARG ...]` builds
+`_build/native/run/<stem>.exe` and executes it on Windows x86-64.
 
-[Build](build.md#host-bound-build-boundary) owns output publication and host
-limits; [Design](design.md#native-toolchain-contract) owns the native target.
+The hosted wrapper routes `--target wasm32` to the [browser builder](#browser-library-build).
+Otherwise, an argument ending in `.ouro` selects program compilation.
+Without one, `sh scripts/ouro1.sh build --profile dev` and
+`sh scripts/ouro1.sh build --profile release` build the toolchain.
+See [output publication and host limits](build.md#host-bound-build-boundary)
+and the [native target contract](design.md#native-toolchain-contract).
 
-`tools/coil.ouro` provides the native CLI entry for `doctor`, `check`, program
-`build`, `run FILE.ouro [PROGRAM_ARG ...]`, and `fmt [--check | --write] PATH...`.
-Its check command collects the complete import closure and accepts library
-modules without an executable entry point. Check fuel defaults to 16000; program
-build and run retain the positional
-producer's 200000 budget. Unknown, repeated, or incomplete check/build options
-return nonzero before compilation.
+The [native CLI](../tools/coil.ouro) checks library modules without requiring
+an executable entry point. Native `coil check` defaults to 16000 fuel.
+Program builds and runs use 200000. Unknown, repeated, or incomplete
+check/build options return nonzero before compilation.
 
 Native `coil run` checks, builds and atomically publishes
 `_build/native/run/<stem>.exe`, then runs it with inherited stdin, stdout, stderr,
 current directory and environment. Every argument after the source is passed
-literally, including `--out` and `--`; run has no build options. The child owns
-stdout without a preceding build-path line. Build or process setup/wait errors
-produce a `coil:` diagnostic and exit 1; completed child exit codes, including
+literally, including `--out` and `--`. The command has no build options. The
+child owns stdout without a preceding build-path line. Build or process setup/wait errors
+produce a `coil:` diagnostic and exit 1. Completed child exit codes, including
 259, are preserved. Process cancellation uses the inherited-process runtime's
 owned-job cleanup contract.
 
@@ -102,7 +108,7 @@ programs {
 
 Run from the directory containing `Ouro.seal`. Use quoted relative `.ouro`
 paths with forward slashes. Each entry file declares the imports for its own
-program.
+program. Put `--program NAME` immediately after the command.
 
 ```sh
 coil check --program quick
@@ -125,44 +131,58 @@ unqualified names are visible inside a file.
 
 ### Native tool dispatch
 
-`coil fmt` locates the fixed `ouro-fmt.exe` beside its loaded Windows image and
-passes every following argument unchanged. The formatter owns option validation
-and diagnostics. It inherits stdin, stdout, stderr, current directory and
-environment; its completed exit code is preserved. Image-path or process errors
-produce a `coil:` diagnostic and exit 1. The existing wrappers still own the
-remaining tool commands during migration.
+For these commands, native `coil.exe` looks for a fixed executable beside
+its loaded Windows image. It forwards the remaining arguments unchanged.
+The child validates options and inherits stdin, stdout, stderr, the working
+directory and the environment. The launcher preserves the completed child's
+Windows exit code. Image or process failures produce a `coil:` diagnostic
+on stderr and exit 1.
 
-Native `coil analyze` forwards literal arguments to the fixed
-`ouro-analyze.exe` beside its loaded image, with inherited streams and working
-directory. The analyzer owns option validation and runs the separately named
-raw base and drive siblings with a provisional per-worker policy. This SOURCE
-route does not establish bundle provisioning, native IO acceptance or RSS
-parity; retained analyzer gates and launchers remain required. See the
-[native bounded entry](../tools/analyze/README.md#native-bounded-entry) for exact
-provisioning and the policy metric.
+| Command | Executable | Additional requirements |
+| --- | --- | --- |
+| [`coil fmt`](#formatter) | `ouro-fmt.exe` | [Compiler worker for writes](#standalone-native-tools) |
+| [`coil analyze`](../tools/analyze/README.md#native-bounded-entry) | `ouro-analyze.exe` | Separate base and drive workers |
+| [`coil lsp`](#language-server) | `ouro-lsp.exe` | Native checker, formatter and an authorized workspace root |
+| [`coil pkg`](pkg.md#native-commands) | `ouro-pkg.exe` | Native checker for package verification |
+| [`coil test`](#user-tests) | `ouro-test.exe` | Native checker and builder |
+| [`coil toolchain rebuild`](#native-successor-rebuild) | `ouro-toolchain.exe` | Accepted native producer |
 
+The analyzer applies a provisional policy per worker. The dispatch code alone
+cannot establish that a bundle was provisioned or that native IO and memory
+use meet their targets. Keep the existing analyzer launchers and gates.
 
-`coil lsp` runs the fixed `ouro-lsp.exe` beside its loaded Windows image, passing
-all following arguments unchanged with inherited stdin, stdout, stderr, cwd and
-environment. The server owns framed stdout; the launcher prints no startup line
-and preserves the completed child DWORD exit code. Image/process errors produce
-a `coil:` diagnostic on stderr and exit 1. Before launch it refuses a hosted
-override returned by `prim_env_get` for `OURO_TEST_CHECK`, `OURO_PKG_CHECK`,
-`OURO_HOSTED_COMPILER_WRAPPER` or `OURO_HOSTED_FMT`, reporting the first key in
-that order. `OURO_ROOT` keeps its authorization meaning; tools must be provisioned
-explicitly. The standalone hosted LSP keeps its existing compatibility behavior.
-
-For native `coil pkg [PACKAGE_ARG ...]`, provisioning, forwarding and hosted
-checker refusal rules are in the [package guide](pkg.md#commands).
-
+`coil lsp` reserves stdout for the server's protocol frames. It prints no
+startup line. Before launch it checks `OURO_TEST_CHECK`, `OURO_PKG_CHECK`,
+`OURO_HOSTED_COMPILER_WRAPPER` and `OURO_HOSTED_FMT` in order. It refuses
+the first override returned by `prim_env_get`. The standalone
+[hosted server](#hosted-language-server) uses those settings separately.
 
 ## Browser library build
 
-Use the hosted wrapper with `--target wasm32` to build an experimental browser
-library. For a single unary export the default signature is `Bool -> Bool`. Use
-`--signature u64` for a `U64 -> U64` export with exact JavaScript `BigInt`
-arguments and results. Provide a prepared Ouro C compiler, the pinned LLVM
-and Emscripten inputs, and the Binaryen validator.
+Use the hosted wrapper with `--target wasm32` to build an experimental
+library for a [custom popup](#use-an-ouro-function-in-your-extension),
+[packaged application](#package-a-browser-extension) or
+[browser probe](#browser-extension-probe). The build uses prepared local tools.
+Set the following shell variables to absolute paths before running the examples.
+
+| Variable | Required input |
+| --- | --- |
+| `OURO1_COMPILER` | The built Ouro compiler that emits C, normally `_build/c/ouro1` or `_build/c/ouro1.exe` |
+| `LLVM_BIN` | Directory containing `clang` and `lld` 21.1.5 |
+| `EMSCRIPTEN_ROOT` | Emscripten 6.0.8-git root with the [pinned revision](../scripts/browser_wasm_build.py), system sources and sysroot |
+| `WASM_OPT` | Binaryen 132 `wasm-opt` executable |
+
+The builder also uses Node.js for validation. Put `node` on `PATH` or
+pass `--node FILE`. Choose a new output directory for each build. On
+Windows, the direct command is `python -B scripts/browser_wasm_build.py`
+followed by the arguments after `build`.
+
+### Choose the exports
+
+For one unary export, use `--export NAME`. The default signature is
+`Bool -> Bool`. Use `--signature u64` for `MachineU64 -> MachineU64`
+with exact JavaScript `BigInt` arguments and results. For byte lists, see
+[the owned-byte profile](#pass-bytes-between-ouro-and-an-extension).
 
 ```sh
 sh scripts/ouro1.sh build tests/browser/checked_wasm_bool.ouro --target wasm32 \
@@ -175,7 +195,8 @@ sh scripts/ouro1.sh build tests/browser/checked_wasm_u64.ouro --target wasm32 \
 ```
 
 Use `--abi FILE` to declare several exports or a function with multiple
-arguments. The v1 schema accepts closed libraries with up to 64 named exports.
+arguments. Omit both `--export` and `--signature` in this mode.
+The v1 schema accepts closed libraries with up to 64 named exports.
 Each export takes up to 32 `bool` or `u64` arguments and returns one of those
 types. An empty parameter list exports a checked value as a zero-argument
 function. The compiler checks every declaration against the named Ouro value.
@@ -190,25 +211,33 @@ After loading this library, `library.exports.choose(true, 9007199254740993n, 0n)
 returns `9007199254740993n`. See the [ABI declaration](../tests/browser/checked_wasm_library_abi.json)
 and its [Ouro definitions](../tests/browser/checked_wasm_library.ouro).
 
-For a project outside the Ouro checkout, pass `--project-root` and the path to
-its entry file. Imports are relative to the file that contains them. The project
+### Build an external project
+
+Set `PROJECT` to the absolute path of the project directory. Pass that
+directory with `--project-root` and give the entry file as a separate
+argument. Imports are relative to the file that contains them. The project
 root reserves `std/` and `runtime/` for the toolchain's modules. For an entry in
 `src/main.ouro`, use `import "../std/types.ouro";` for the standard Bool type
 and `import "helper.ouro";` for a file alongside the entry.
 
-For installed packages, first write a [version 2 package lock](pkg.md#lockfile-and-verification).
-Add `--locked` to the browser build to check each imported package's complete
-installed tree, including its binary assets. The compiler receipt records the
-lockfile SHA-256 and the package digests. This offline check uses the local
-`_ouro_pkgs/` directory. Its limits are 256 KiB for the lockfile, 1,024 tree
-entries and 64 MiB of file bytes across checked packages, and 512 UTF-8 bytes
-per project-relative path. Each package must contain a regular `Ouro.seal`.
+The following example assumes the project exports `invert : Bool -> Bool`
+and has a [version 2 package lock](pkg.md#lockfile-and-verification).
+Omit `--locked` for a project without a lock.
 
 ```sh
-sh scripts/ouro1.sh build "$PROJECT/src/main.ouro" --project-root "$PROJECT" --target wasm32 \
+sh scripts/ouro1.sh build "$PROJECT/src/main.ouro" --project-root "$PROJECT" --locked --target wasm32 \
   --export invert --compiler "$OURO1_COMPILER" --llvm-bin "$LLVM_BIN" \
   --emscripten-root "$EMSCRIPTEN_ROOT" --wasm-opt "$WASM_OPT" --out "$PROJECT/build/browser"
 ```
+
+`--locked` requires `--project-root`. It checks each imported package's
+complete installed tree in `_ouro_pkgs/`, including binary assets. The
+compiler receipt records the lockfile SHA-256 and package digests. This
+offline check allows 256 KiB for the lockfile, 1,024 tree entries and 64 MiB
+of file bytes across checked packages, and 512 UTF-8 bytes per project-relative
+path. Each package must contain a regular `Ouro.seal`.
+
+### Use 64-bit arithmetic
 
 Import `MachineU64` from `runtime/word_u64.ouro` in browser programs. The native
 `U64` type aliases the same registered type. Import
@@ -243,14 +272,14 @@ successor applications at execution time. For large public word inputs, pass
 a `BigInt` through the `u64` ABI. The native C regression fixtures construct
 large `Nat` boundaries from small operands using packed prelude arithmetic.
 
-Run `python -B scripts/browser_wasm_build.py` with the arguments after `build`
-when using the builder directly on Windows.
+### Inspect the build
 
-The output directory must be new. It receives the library `module.wasm`, its
-schema `abi.json`, the JavaScript loader `abi.mjs`, and their hashes in
-`manifest.json`. The receipt also lists the Ouro sources and records the
-C sources and headers Clang reported for each translation unit. The builder
-hashes those inputs before compilation, checks the compiler's dependency list,
+The output directory contains the library `module.wasm`, its schema `abi.json`,
+the JavaScript loader `abi.mjs`, and their hashes in the compiler receipt
+`manifest.json`. The [receipt](build.md#browser-build-inventory) lists the
+Ouro sources and the C sources and headers Clang reported for each
+translation unit. The builder hashes those inputs before compilation,
+checks the compiler's dependency list,
 and rechecks their bytes before linking. It also rechecks the prepared tool
 executables before publishing. Each publication attempt checks the recorded
 build scripts, loader, byte bridge template and requested ABI when present.
@@ -265,6 +294,7 @@ When an export fails its requested signature, the builder reports the source
 file, export name, and expected Ouro type alongside the checker diagnostic.
 A uniquely located declaration also gets a one-based line and UTF-8 byte
 column in the captured source.
+The builder accepts up to 32 source files, 64 KiB each and 256 KiB in total.
 If a nested import is missing or exceeds a source-collection limit, the
 diagnostic shows the import path from the entry file to the failing source.
 For example, an import of `std/bytes.ouro` reaches the native runtime through
@@ -355,14 +385,18 @@ node scripts/browser_extension.mjs app chrome _build/browser-maximum "$sample/ap
 node scripts/browser_extension.mjs app firefox _build/browser-maximum "$sample/app" _build/maximum-firefox
 ```
 
-Start with a new output directory. The application directory contains
+Each package needs a new output directory outside the library and application
+directories. Its parent must already exist. The application directory contains
 `popup.html`, `popup.mjs`, `background.mjs` and `app.json`. Set the extension
 name and version in `app.json` and list any extra local assets there. For
 example, `{"name":"Unsigned integer maximum","version":"1.0.0","assets":["popup.css"]}`
 includes the popup stylesheet. The packager verifies the compiler receipt,
 the ABI and the exact loader, generates the Manifest V3 background entry for
 the selected browser, and records the package hashes in `build.json`. This
-profile requests zero browser or host permissions.
+profile requests zero browser or host permissions. The package's
+`manifest.json` is the browser manifest. Keep the separate compiler receipt
+in `_build/browser-maximum` for [browser checks](ci.md#checked-browser-wasm-build)
+and the inventory command below.
 
 Select `"adapters": ["dom"]` in `app.json` to use `bindTextForm` from
 `./webextension/dom.mjs`. Pass a form, its named text inputs, its submit
@@ -475,10 +509,9 @@ Use `--executable` to select an installed Chromium binary.
 
 ## Standalone native tools
 
-On Windows x86-64, run the following PowerShell commands from the repository
-root after placing `coil.exe` and its `ouro-native-build.exe` worker in
-`_build/native`. The commands
-build the native tools and the compiler worker required for formatter writes.
+On Windows x86-64, place `coil.exe` and its `ouro-native-build.exe` worker
+in `_build/native`. Run these PowerShell commands from the repository root
+to build the native tools and the compiler worker required for formatter writes.
 
 ```powershell
 .\_build\native\coil.exe build tools/fmt.ouro --out _build/native/ouro-fmt.exe
@@ -491,7 +524,7 @@ build the native tools and the compiler worker required for formatter writes.
 
 Invoke the formatter through `coil fmt` or `ouro-fmt.exe`. Formatter writes that
 change source require the `ouro-fix-check.exe` compiler worker beside the
-formatter; a missing worker refuses the write. The worker checks the complete
+formatter. A missing worker prevents the write. The worker checks the complete
 import closure, and accepted original units require an accepted candidate before
 publication. Editor snippets rejected by the compiler retain the formatter's
 existing token and fixpoint checks.
@@ -515,17 +548,20 @@ constant constructors without changing those limits.
 Native `coil` currently exposes `doctor`, `check`, `build`, `run`, `fmt`, `test`,
 `lsp`, `pkg`, `analyze`, and `toolchain rebuild`.
 Other tool dispatch and automatic tool builds are separate work. The retained
-shell suites still own their fixture preparation and assertions; native acceptance
+shell suites still prepare fixtures and check results. Native acceptance
 must provision direct-PE candidates and their siblings before running those
 assertions. A C-host candidate cannot exercise the bounded native process API.
+Use `--native-tools DIR` in the [native acceptance suites](ci.md#native-tool-acceptance)
+to test the provisioned tools.
+
+### Hosted package and test wrappers
+
 The hosted `ouro1 pkg` wrapper supplies `OURO_PKG_CHECK` when both that
 variable and `OURO_TEST_CHECK` are empty or unset. The hosted `ouro1 test`
 wrapper sets `OURO_TEST_CHECK` when it is empty or unset and also provides
 defaults for `OURO_TEST_BUILD` and `OURO_HOSTED_COMPILER_WRAPPER` in that case.
 With `OURO_TEST_CHECK` set, the runner uses the hosted C process interface for
 test executables.
-Use `--native-tools DIR` in the retained suites to test the provisioned native
-tools. [Native tool acceptance](ci.md#local-profiles)
 
 ## Native successor rebuild
 
@@ -552,42 +588,50 @@ time-of-check to time-of-use races if another process modifies these paths.
 N1 is the fixed loaded-image sibling. N1 builds N2, then N2 builds N3 from the
 same copied inputs and fixed native target, entry and fuel. Source, configuration
 and producer bytes are checked before and after successful stages. The complete
-unsigned N2/N3 images are compared, including padding and bytes after NUL; no
-cache, prefix comparison or seed promotion is used. A successful comparison
-prints only `NATIVE_REBUILD_COMPARE_OK`. Completed child streams, the ordered
+unsigned N2/N3 images are compared, including padding and bytes after NUL.
+The command uses no cache, prefix comparison or seed promotion. A successful
+comparison prints only `NATIVE_REBUILD_COMPARE_OK`. Completed child streams, the ordered
 inventory and policy are retained under the output directory. Failures leave
 that owned directory for inspection and return nonzero.
 
-The accepted snapshot is limited to 256 MiB in total; discovery separately
-bounds each source file by 256 MiB and does not promise a total allocation bound.
+The accepted snapshot is limited to 256 MiB in total. Discovery separately
+limits each source file to 256 MiB. The file limits do not guarantee a
+bound on total allocation.
 Each complete image is limited to 512 MiB. Each child tree has its own
 900-second deadline, 3072 MiB, one CPU and 16 MiB per captured stream, with empty
 stdin. The pair therefore does not have a single 900-second deadline.
 Malformed native path encoding and raw allocation or cleanup can still exit 73.
 The four hosted overrides refused by native `coil test` are also refused here.
-Provisioning and native N1 behavior remain prerequisites: image inspection and
-stage equality do not establish the [native toolchain contract](design.md#native-toolchain-contract)
+Provisioning and native N1 behavior remain prerequisites. Image inspection
+and stage equality cannot establish the [native toolchain contract](design.md#native-toolchain-contract)
 or isolated-host independence.
 
 ## Formatter
 
+Preview formatted text on stdout, check a file without changing it or
+write the result in place. Replace the sample path with your file.
+
 ```sh
-sh scripts/ouro1.sh fmt path/to/module.ouro
-sh scripts/ouro1.sh fmt --check path/to/module.ouro
-sh scripts/ouro1.sh fmt --write path/to/module.ouro
+sh scripts/ouro1.sh fmt samples/demo/01_hello.ouro
+sh scripts/ouro1.sh fmt --check samples/demo/01_hello.ouro
+sh scripts/ouro1.sh fmt --write samples/demo/01_hello.ouro
 ```
+
+`--check` reports `path: needs formatting` on stderr and exits 1 if any
+file differs. A successful write prints `formatted path` for each changed
+file. Already formatted files produce no output in either mode.
 
 For both `fmt` and `fix`, a directory argument selects the sorted `.ouro`
 files beneath it. Discovery skips `_build`, `_cache`, `_opam`, `_tools`,
 `.git`, and `node_modules`. Explicit files remain accepted regardless of
 extension or skipped directory names. A directory with no selected sources
 exits 1 with `path: no .ouro files` and does not write. Missing paths report
-`path: no such file`; other valid roots are processed and the command exits 1.
+`path: no such file`. The tool processes other valid roots and exits 1.
 
 The formatter normalizes line endings, tabs, trailing whitespace, match-arm
 spacing, spaces around `|>`, and the final newline. It is intentionally a
-conservative text formatter rather than a complete AST pretty-printer, so it
-preserves comments and hand-aligned continuation lines.
+conservative text formatter that preserves comments and hand-aligned
+continuation lines.
 Unknown options, conflicting write/check modes and mixed file/selftest modes
 exit `2` before reading or changing source files.
 
@@ -595,7 +639,7 @@ exit `2` before reading or changing source files.
 idempotence, multiline, write/refusal and tree-drift checks through Ouro-owned
 worker orchestration. Each worker and each tree file runs in a separate process.
 `--selftest-plan` keeps the shell orchestration used by `fmt_suite.sh`. That suite
-retains its fixture preparation and host checks; it does not by itself exercise
+retains its fixture preparation and host checks. It does not by itself exercise
 the public `--selftest` orchestration.
 
 For a flat comma call already spread across lines, with each argument and the
@@ -607,9 +651,9 @@ Nested groups and declaration parameter lists keep their existing layout.
 ## Autofixer
 
 ```sh
-sh scripts/ouro1.sh fix path/to/module.ouro
-sh scripts/ouro1.sh fix --check path/to/module.ouro
-sh scripts/ouro1.sh fix --write path/to/module.ouro
+sh scripts/ouro1.sh fix samples/demo/01_hello.ouro
+sh scripts/ouro1.sh fix --check samples/demo/01_hello.ouro
+sh scripts/ouro1.sh fix --write samples/demo/01_hello.ouro
 ```
 
 Directory selection follows the [formatter](#formatter) rules above.
@@ -617,9 +661,10 @@ Directory selection follows the [formatter](#formatter) rules above.
 `fix` rewrites the mechanical part of what the linter reports. It works on a
 positional token stream of the original text, so comments, string bodies, and
 untouched formatting survive, and it reruns its rules until nothing changes.
-Without a mode flag it prints the fixed text; `--check` exits `1` and lists the
-pending edits on stderr as `path:line: rule: message`; `--write` saves the file
-and prints the applied edits. Every rule is conservative: when a construct does
+Without a mode flag it prints the fixed text. `--check` exits 1 for pending
+edits or suggestions that need review. It reports them on stderr as
+`path:line: rule: message`. `--write` saves automatic edits and prints them
+on stdout. It leaves review suggestions on stderr. When a construct does
 not match the expected shape exactly, the fixer leaves it alone.
 When the candidate differs from the input, review locations use
 `path (candidate):line` to refer to the rewritten and formatted text.
@@ -627,10 +672,10 @@ Unknown options, conflicting `--check`/`--write`, and mixed selftest/file modes
 exit `2` before reading or changing source files. Use `--` before a filename
 that starts with a dash.
 
-A prepared `ouro-fix` executable runs its rewrite rules directly.
-There is no Python rewrite fallback and no Python CLI wrapper: the former
-`scripts/syntax_quality_fix.py` command is removed, and suites invoke the
-native binary with `--check`, `--write`, and file arguments.
+A prepared `ouro-fix` executable runs its rewrite rules directly, without
+a Python wrapper or fallback. The former `scripts/syntax_quality_fix.py`
+command is removed. Suites invoke the native binary with `--check`,
+`--write`, and file arguments.
 
 Every preview/check and each automatic transformation class requires compiler
 verification. [Safe rewrites](quality.md#precision-and-safe-rewrites) own
@@ -642,9 +687,9 @@ staging, replacement, recovery, and refusal conditions.
 | `do-bind` | automatic syntax canonicalization to `do let! x := action;` |
 | `double-semi` | automatic removal of a redundant separator |
 | `dead-let`, `identity-let` | review required to preserve binding identity and evaluation |
-| `list-literal`, `peano-literal` | review required; constructor/provider identity is not a textual proof |
-| `unused-binder`, `unreachable-arm` | review required; no automatic renaming or arm removal |
-| `import-alias`, `list-type`, `nonrec-fix` | review required; no automatic API/resolution-affecting rewrite |
+| `list-literal`, `peano-literal` | review required to confirm constructor and provider identity |
+| `unused-binder`, `unreachable-arm` | review required before renaming a binder or removing an arm |
+| `import-alias`, `list-type`, `nonrec-fix` | review required for changes to APIs or name resolution |
 
 Review proposals remain visible without changing source. Unknown rules,
 conflicting edits, cycles, and reopened formatting fail. The
@@ -656,7 +701,7 @@ records remaining convergence limits.
 ```sh
 sh scripts/ouro1.sh analyze --strict
 sh scripts/ouro1.sh lint --deny --profile project std samples
-sh scripts/ouro1.sh lint --family language path/to/file.ouro
+sh scripts/ouro1.sh lint --family language samples/demo/01_hello.ouro
 ```
 
 `analyze --strict` runs the base repository policy checks for architecture,
@@ -682,10 +727,10 @@ structural worker. Runs with all families and prepared CI runs use the complete
 bundle.
 
 `lint --shard N/M` partitions the completed, deduplicated native inventory
-in its stable order: shard 1 receives the first file, shard 2 the second, and
+in its stable order. Shard 1 receives the first file, shard 2 the second, and
 so on cyclically. Run all shards over the same roots and source revision to
-cover the complete inventory; each selected file retains all requested families.
-Indices satisfy `1 <= N <= M <= 128`; invalid or empty shard selections fail.
+cover the complete inventory. Each selected file retains all requested families.
+Indices satisfy `1 <= N <= M <= 128`. Invalid or empty shard selections fail.
 Both tools prune build and dependency directories during discovery. The analyzer
 defaults to `std`, `compiler`, `tools/analyze`, and `samples`. Give an explicit
 scope and `--include-fixtures` to include analyzer diagnostic fixtures. The
@@ -702,6 +747,20 @@ fallbacks, and cross-language candidates. See
 
 ## User tests
 
+Run a single test from the checkout root with the hosted launcher.
+
+```sh
+sh scripts/ouro1.sh test samples/examples/test_demo.ouro
+```
+
+Name a file explicitly or give a directory to discover `*_test.ouro`
+files. The runner checks each file. It also builds and runs files whose
+source contains both `-- @entry` and `def main`, as in
+[test_demo.ouro](../samples/examples/test_demo.ouro). For a runnable test,
+a sibling file with the same stem and the extension `.golden` supplies
+the expected stdout. The comparison strips carriage returns from both
+texts. See [the test helpers](../std/test.ouro) for assertions.
+
 On Windows x86-64, provision `coil.exe`, its checked build backend, and the
 standalone test runner before running these PowerShell examples.
 [Standalone native tools](#standalone-native-tools)
@@ -713,11 +772,9 @@ standalone test runner before running these PowerShell examples.
 .\_build\native\ouro-test.exe path/to/test-directory
 ```
 
-`coil test` runs the fixed `ouro-test.exe` beside its loaded Windows image with
-unchanged arguments and inherited stdin, stdout, stderr, cwd and environment.
-Runner exit codes are preserved; image/process failures produce a `coil:`
-diagnostic and exit 1. Option validation, discovery, manifests and retained
-`--native-suite` inventories remain owned by the runner.
+Native [`coil test` dispatch](#native-tool-dispatch) runs `ouro-test.exe`.
+The runner validates options, discovers files and handles manifests and
+`--native-suite` inventories.
 
 This public native command refuses a hosted override returned by `prim_env_get`
 for `OURO_TEST_CHECK`, `OURO_TEST_BUILD`, `OURO_PKG_CHECK` or
@@ -726,26 +783,26 @@ for `OURO_TEST_CHECK`, `OURO_TEST_BUILD`, `OURO_PKG_CHECK` or
 compatibility behavior. `OURO_TEST_OUT` and the runner's output and report
 settings retain their meanings.
 
-`std/test.ouro` provides the current assertion and test-runner helpers. A
-sibling `.golden` file is compared with program output when present.
 The hosted `ouro1 test` wrapper keeps successful tool-build logs in
-`_build/c/ouro-test.build.log`; failed builds print their complete diagnostics.
+`_build/c/ouro-test.build.log`. Failed builds print their complete diagnostics.
 An ordinary failing test reports `FAIL run <path>` and `test: failed`, with
 exit status 1.
+
 With no input, `ouro-test.exe` discovers `*_test.ouro` below the current
-directory. Directory entries are sorted; input-root order, duplicate roots
-and explicitly named files are preserved. Discovery excludes `_build`,
+directory. It sorts directory entries and preserves input-root order,
+duplicate roots and explicitly named files. Discovery excludes `_build`,
 `_cache`, `_opam`, `_tools`, `.git`, `bad`, `future`, `fixtures` and `bench`.
 Unknown or incomplete long options, including `--out` without a directory,
-print usage and exit 2. `--out DIR` selects the native binary directory;
-`OURO_TEST_OUT` remains the default when `--out` is omitted. An empty discovery
-result prints `test: no tests found` and exits 1.
+print usage and exit 2. `--out DIR` selects the native binary directory.
+The default is `OURO_TEST_OUT` or `_build/ouro_test` when unset. If discovery
+finds no tests, the runner prints `test: no tests found` and exits 1.
 An unreadable or exhausted native inventory fails explicitly. Native checks and
 builds use sibling `coil.exe` and pass fixture stdin through bounded capture.
-The hosted wrapper handles ordinary path discovery in the shell and passes a
-list to the runner. Manifest and native-suite modes are forwarded directly.
-Repository-owned check batches use the same native tool in strict manifest
-mode, for example:
+
+The hosted wrapper expands ordinary paths in the shell and splits the
+result on whitespace. Use the standalone runner for paths containing spaces.
+Manifest and native-suite modes are forwarded directly. Repository-owned
+check batches use the same native tool in strict manifest mode.
 
 ```sh
 python3 scripts/anvil.py manifest --prefix=IMP.,ERGO.,REC. \
@@ -756,32 +813,42 @@ Repository and compiler tests use additional suites documented in
 [Contributing](../CONTRIBUTING.md). The retained `ouro1-test` suite row
 restarts the loaded standalone runner on its success fixture and requires
 `test: ok`. Public `coil test` dispatch needs its own loaded-image, argv,
-hosted-override refusal and full runner execution probes; that standalone row
+hosted-override refusal and full runner execution probes. The standalone row
 does not establish them.
 For an explicit manifest, `--root` defaults to its containing directory.
 The native formatter, fixer, documentation, lint, and test selftests receive
-generated inputs from [Anvil](ouro_smith.md); the suite wrappers prepare
+generated inputs from [Anvil](ouro_smith.md). The suite wrappers prepare
 those inputs before invoking the native assertions.
 
 ## Documentation generator
 
-Generate a preview under `_build/api` or check committed API pages with the
-documentation suite.
+For a preview, set `--out` explicitly. The default destination is the
+committed `docs/api/` directory. Each write replaces the index with one for
+just the supplied modules, even when the directory contains other pages.
 
 ```sh
 sh scripts/ouro1.sh doc --out _build/api std/io.ouro
-sh scripts/doc_suite.sh
+sh scripts/ouro1.sh doc --check --out _build/api std/io.ouro
 ```
 
-`doc` extracts declaration-adjacent documentation comments and writes one
-Markdown page per module plus an index. `docs/api/` is the committed generated
-reference for the standard library. `--check` reports drift without modifying
-files. A missing source or an unreadable `--files-from` list is an error.
-The [CLI](../tools/doc.ouro) and LSP share the [declaration scanner](../tools/doc/model.ouro).
-The suite runs the [generator self-tests](../tools/doc/selftest.ouro) and checks
-the committed pages. If the shared scanner changes, also run
-`sh scripts/lsp_suite.sh` for hover and symbol lookup.
-[Build](build.md#generated-artifacts-and-stage-loop) owns committed API regeneration.
+The first command writes `std_io.md` and `README.md`. The second compares
+both files with the expected text without rewriting them. `--files-from LIST`
+appends one source path per nonempty line to the positional inputs. A missing
+source or unreadable list fails the command.
+
+The [CLI](../tools/doc.ouro) and LSP share a
+[line-based scanner](../tools/doc/model.ouro). Start each declaration at
+column one. Put `--` comments immediately above it, without a blank line.
+Separate the module introduction from the first declaration with a blank
+line. The scanner omits markers such as `-- @entry`. It extracts source
+signatures without typechecking or following imports. For example, the
+[practical module](api/std_practical.md) imports helpers but declares none.
+
+Run `sh scripts/doc_suite.sh` for the [generator self-tests](../tools/doc/selftest.ouro)
+and the complete committed reference. If the shared scanner changes, also
+run `sh scripts/lsp_suite.sh` for hover and symbol lookup. Follow the
+[API regeneration procedure](build.md#regenerate-the-api-reference) when
+changing the published pages.
 
 ## Repository gates and CI runner
 
@@ -803,6 +870,13 @@ local registries, installation, locks, and verification.
 
 ## Language server
 
+The experimental server speaks the Language Server Protocol (LSP) over
+standard input and output. Start it from an editor or another LSP client.
+The server waits for framed requests. For VS Code, follow the
+[extension setup](../editors/vscode/README.md#toolchain).
+
+### Native Windows server
+
 On Windows x86-64, provision `coil.exe`, `ouro-native-build.exe`,
 `ouro-lsp.exe`, and `ouro-fmt.exe` before starting the server. Run these
 commands from the workspace root, with the tools at `_build/native` and
@@ -813,21 +887,39 @@ $env:OURO_ROOT = (Get-Location).Path
 .\_build\native\coil.exe lsp
 ```
 
-The experimental language server communicates over standard input/output and
-currently provides:
+### Hosted language server
 
-- diagnostics;
-- watched-file refresh of open buffers;
-- hover and definition lookup;
-- completion and document/workspace symbols;
-- document formatting;
-- full-text document synchronization.
+Use the [source-build prerequisites](getting_started.md#requirements).
+From the checkout root, build both executables and set the hosted checker
+and formatter paths in the environment inherited by the client. This is
+the configuration used by the [hosted LSP suite](../scripts/lsp_suite.sh).
 
-Positions use UTF-16 code units, including after Unicode string contents;
-compiler byte columns are converted before publishing diagnostics. Definition
+```sh
+sh scripts/build_tool.sh tools/lsp.ouro _build/tools/ouro-lsp
+sh scripts/build_tool.sh tools/fmt.ouro _build/tools/ouro-fmt
+export OURO_HOSTED_COMPILER_WRAPPER="$PWD/scripts/ouro1.sh"
+export OURO_HOSTED_FMT="$PWD/_build/tools/ouro-fmt"
+```
+
+Use the actual executable names, including `.exe` on Windows. The client
+must pass the absolute checkout path as `OURO_ROOT` to `ouro-lsp` and
+provide `sh` on `PATH`. The VS Code extension sets `OURO_ROOT` from its
+selected folder. Leave `OURO_TEST_CHECK` and `OURO_PKG_CHECK` unset.
+The server checks them in that order before `OURO_HOSTED_COMPILER_WRAPPER`.
+Switch to an environment without hosted overrides before running native
+[`coil lsp`](#native-tool-dispatch).
+
+### Requests and document updates
+
+The server provides diagnostics, hover, definition lookup, completion,
+document and workspace symbols, and document formatting. It uses full-text
+document synchronization and refreshes open buffers on watched-file changes.
+
+Positions use UTF-16 code units, including after Unicode string contents.
+The server converts compiler byte columns before publishing diagnostics. Definition
 and symbol URIs percent-encode path bytes so spaces, `%`, `#`, `?`, and Unicode
 retain their file identity. Malformed JSON-RPC request envelopes receive
-`Invalid Request` (`-32600`); valid notifications receive no response.
+`Invalid Request` (`-32600`). Valid notifications receive no response.
 Direct requests to `textDocument/prepareRename` and `textDocument/rename`
 receive `Method not found` (`-32601`).
 
@@ -854,7 +946,8 @@ A full edit over the source byte limit makes that open document unavailable.
 Checks that reach it fail until the client sends a valid newer edit or closes it.
 
 The server waits for each checker or formatter response before reading its
-next request. Checks and formatting run with process limits. Missing checker
+next request. Native checks and formatting use the
+[child process limits](#standalone-native-tools). Missing checker
 tools or check process failures produce diagnostics. A formatter failure
 returns a `null` result.
 
@@ -869,15 +962,19 @@ request. The server uses the open buffer for each document, authorizes import
 paths again, and reads the imported files from disk. The cache retains at most
 64 entries, with a cost limit per entry for text and rows.
 
+### Workspace paths and limits
+
 For a Windows workspace on a UNC share, the server reads and emits URIs of
 the form `file://server/share/path`. A remote file URI must identify the
 workspace share.
 
-The explicitly configured `OURO_ROOT` remains the authorization boundary
-for file URIs,
-imports, diagnostics, formatting, and symbol indexing. Absolute imports,
-traversal, links/reparse points, non-file URIs, and canonical paths outside that
-root are rejected. Protocol frames are limited to 1 MiB, one retained document
+The explicitly configured `OURO_ROOT` is the authorization boundary for
+file URIs, imports, diagnostics, formatting and symbol indexing. Imports
+resolve relative to the importing document. The server rejects absolute
+imports, non-file URIs, file links and reparse points, and resolved paths
+outside the root.
+
+Protocol frames are limited to 1 MiB, one retained document
 to 512 KiB, and all open document text to 2 MiB. A checker snapshot holds up
 to 512 documents, with a 16 MiB encoded limit. Formatting and hosted checks
 use exclusive scratch files under the root's existing `_build` directory
@@ -893,16 +990,27 @@ capabilities are described [above](#language-server).
 
 ## Building standalone tools
 
-[Build and bootstrap](build.md#entry-points) owns tool emission and host
-requirements. [Anvil](ouro_smith.md) owns generated tool properties and
-replay commands.
+To build a C-hosted tool, run `sh scripts/build_tool.sh ENTRY.ouro OUTPUT [FUEL]`
+from a POSIX-compatible shell. Relative entry and output paths start at
+the caller's directory. The default fuel is 60000. The default
+`OURO_BUILD_TOOL_MODE=native` uses the [C bootstrap](build.md#entry-points)
+and host compiler. For direct Windows PE builds with `coil.exe`, see
+[standalone native tools](#standalone-native-tools). See [Anvil](ouro_smith.md)
+for generated tool properties and replay commands.
 
 ## Text-file statistics
 
 `tools/lines.ouro` reports line, byte, empty-line, and non-empty-line counts.
 LF and CRLF both end a line. The byte count includes the full line ending.
-If a directory walk is incomplete, the command prints the reason and path to
-stderr and exits with status 1.
-Build it with `sh scripts/build_tool.sh tools/lines.ouro _build/tools/ouro-lines`.
-The command accepts `--summary`, `--ext EXT`, `--contains TEXT`, and input paths;
-`sh scripts/lines_suite.sh` exercises its maintained behavior.
+
+```sh
+sh scripts/build_tool.sh tools/lines.ouro _build/tools/ouro-lines
+_build/tools/ouro-lines --summary --ext .ouro --contains 'import' samples/demo
+```
+
+`--summary` omits per-file rows. `--contains TEXT` counts lines containing
+the text. Directory searches include `.ouro`, `.md`, `.py`, `.sh`, `.c` and
+`.h` by default. Explicit files can have any extension. `--ext EXT` filters
+both. If a directory walk is incomplete, the command prints the reason and
+path to stderr and exits with status 1. Run `sh scripts/lines_suite.sh`
+for the text-file statistics suite.

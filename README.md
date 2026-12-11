@@ -6,12 +6,14 @@
   </picture>
 </p>
 
-Ouro is an experimental dependently typed language. Its compiler checks
-programs and their imports before evaluation or native compilation. See the
-[pre-1.0 compatibility policy](docs/stability.md) before adopting it.
+Ouro is an experimental dependently typed programming language. The compiler
+checks each definition against its declared type, including definitions in
+imported modules. The [pre-1.0 compatibility policy](docs/stability.md)
+describes what can change between releases.
 
-This example defines addition by structural recursion and adds two natural
-numbers.
+In [this example](samples/examples/nat.ouro), `Z` represents zero and `S`
+constructs the successor of a natural number. The recursive call to `add`
+uses `n'`, the smaller number obtained by matching `S n'`.
 
 <!-- readme-example: samples/examples/nat.ouro -->
 ```ouro
@@ -36,10 +38,24 @@ def four : Nat := add two two;
 
 ## Quick start
 
-Follow [Getting started](docs/getting_started.md) to build the toolchain and
-evaluate `four`.
+Follow [Getting started](docs/getting_started.md#build-the-bootstrap-toolchain)
+to build the compiler. From the repository root, evaluate the example in a
+POSIX shell.
 
-- [Language and tool documentation](docs/README.md)
+```sh
+sh scripts/ouro1.sh eval samples/examples/nat.ouro --print four
+```
+
+The result on stdout is `S (S (S (S Z))) : Nat`. The evaluator compiles
+and runs C on the host. The default [native program build](docs/tooling.md#native-program-compile)
+produces a Windows x86-64 executable. The [browser target](docs/tooling.md#browser-library-build)
+builds a WebAssembly library with a separate toolchain.
+
+## Explore Ouro
+
+- [Tutorial](samples/tutorial/README.md), [syntax](docs/syntax.md) and [standard library](docs/practical_stdlib.md)
+- [Compiler architecture](docs/architecture.md), [bootstrap](docs/build.md#c-bootstrap) and [trust boundary](docs/tcb.md)
+- [Documentation index](docs/README.md)
 - [Contribution workflow](CONTRIBUTING.md)
 - [Security reporting](SECURITY.md)
 - [Ouro website](https://eluvane.github.io/ouro/)

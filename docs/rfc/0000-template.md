@@ -8,8 +8,8 @@
 
 ## Summary
 
-State the proposed decision and who it affects. Mark behavior as proposed
-until implementation evidence is available.
+State the decision under review and who it affects. Distinguish the
+[RFC status](README.md#process) from the behavior available in the toolchain.
 
 ## Motivation
 
@@ -23,8 +23,9 @@ to review and test.
 
 ## Compatibility and migration
 
-Describe affected source, artifacts, commands, packages, or trusted
-components. Explain how existing users and repository code migrate.
+Identify affected source, artifacts, commands, packages, and trusted
+components. For a [breaking change](../stability.md#what-counts-as-breaking),
+show how users and repository code migrate.
 
 ## Trust and security
 
@@ -37,13 +38,14 @@ Record credible alternatives and why they were not selected.
 
 ## Validation
 
-Name the checks that would establish implementation and acceptance. Describe
-expected results and distinguish proposed checks from results already observed.
+Link the relevant [checks](../ci.md#validation-matrix) and fixtures. Describe
+what should succeed and what must fail. Separate acceptance criteria from
+observations and identify any gaps in the evidence.
 
 ## Documentation
 
-List the canonical user, contributor, and architecture pages that
-must change.
+Link the [canonical pages](../README.md) that need updates and identify
+the behavior each page should document.
 
 ## Unresolved questions
 

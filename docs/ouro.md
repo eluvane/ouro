@@ -1,25 +1,28 @@
 # Ouro concept and native transition
 
-This record preserves the early research proposal and identifies the native
-toolchain design that superseded it. The proposal's comparative references
-were last checked on 2026-07-27.
+This page preserves Ouro's early research proposal. Its comparison with other
+systems reflects the references checked on 2026-07-27.
 
 ## Current direction: standalone native Ouro
 
-The accepted native product target is in [Design](design.md); staged acceptance
-is in [Roadmap](roadmap.md). [Architecture](architecture.md), [Build](build.md),
-and [TCB](tcb.md) describe current implementation and host assumptions. The
-research proposal below predates that decision and does not supersede it.
+The [Ouro compiler checker](kernel_design.md) now owns program acceptance.
+The [native toolchain contract](design.md#native-toolchain-contract) requires
+a standalone release that can build its successor. The
+[roadmap](roadmap.md#transition-stages) defines the evidence for each stage.
+See [Architecture](architecture.md), [Build](build.md) and the
+[trusted computing base](tcb.md) for the current implementation and host
+dependencies.
 
 ## Historical research concept
 
-Sections 1–27 and the appendices below retain the earlier research proposal for
-context. Their fixed independent-kernel requirement, optional self-hosting,
-backend alternatives, phase ordering, and implementation-status claims are
-superseded by the current direction above. They do not impose additional
-release gates or authorize an alternative permanent backend. Consult the
-canonical [Syntax](syntax.md) and [Tooling](tooling.md) pages for current language
-behavior. The research labels below apply only within this historical proposal:
+Sections 1–27 and the appendices preserve the original proposal. Its fixed
+independent kernel, optional self-hosting, backend alternatives and phase
+order have been superseded. The proposed experiments and checkpoints impose
+no release gates. The implementation notes, including the stage0 and syntax
+status in section 27, describe the project at the time. For current behavior
+see [Syntax](syntax.md) and [Tooling](tooling.md).
+
+The following labels apply only within the historical proposal.
 
 - **Fixed** — a direction invariant that changes only through an explicit
   architectural review.

@@ -1,8 +1,36 @@
 # Packages
 
-The package tool resolves dependencies from a local directory registry, copies
-their source into `_ouro_pkgs/`, and records the resolved files in
-`Ouro.lock`. Import installed packages through ordinary relative paths.
+Declare direct dependencies in `Ouro.seal`. The package tool resolves them
+and their dependencies from a local registry, copies each package into
+`_ouro_pkgs/`, and records its version, source and tree digest in `Ouro.lock`.
+Import the installed source through ordinary relative paths.
+
+## Try the sample registry
+
+After [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain),
+run this example from the checkout root in a POSIX-compatible shell. It
+creates a new project under `_build/`. Choose a fresh directory if the
+example has already run.
+
+```sh
+(
+  set -e
+  checkout=$(pwd)
+  mkdir _build/pkg-example
+  cd _build/pkg-example
+  sh "$checkout/scripts/coil.sh" pkg init --name app --registry "$checkout/samples/pkg/registry"
+  sh "$checkout/scripts/coil.sh" pkg add greet --range '^0.1.0'
+  sh "$checkout/scripts/coil.sh" pkg install --sha256
+  sh "$checkout/scripts/coil.sh" pkg list
+  sh "$checkout/scripts/coil.sh" pkg verify --sha256
+)
+```
+
+In the `list` output, `deps:` includes only `greet`. The `locked:` section
+also includes `hello` because [greet declares it](../samples/pkg/registry/greet/Ouro.seal).
+Both resolve to `0.1.0`. Successful verification prints `verify: ok` and
+exits with status 0. See [installation and imports](#installation-and-imports)
+for the path to use in your own source.
 
 ## Commands
 
@@ -40,38 +68,36 @@ sh "$ouro_checkout/scripts/coil.sh" pkg --help
 ```
 
 `scripts/coil.sh pkg` uses `scripts/ouro1.sh pkg`, which builds the hosted
-package tool on demand. The shell wrapper also accepts `coil resolve` and
-`coil seal` as aliases for `coil lock`.
+package tool on demand. The shell wrapper also accepts the package commands
+below without the `pkg` prefix, plus `resolve` and `seal` as aliases for
+`lock`. Use the `pkg` prefix with native `coil.exe`.
 
 ### Command forms
 
-Brackets enclose optional arguments. Replace `NAME`, `DIR`, and `RANGE` with
-your values.
+Pass these arguments to `ouro-pkg` or `coil pkg`. Brackets enclose optional
+arguments. Replace `NAME`, `DIR`, and `RANGE` with your values.
 
-```text
-init [--name NAME] [--registry DIR]
-add NAME [--range RANGE]
-install [--sha256]
-lock [--sha256]
-remove NAME
-update [--sha256]
-list
-verify [--sha256]
-```
+| Arguments | Effect |
+| --- | --- |
+| `init [--name NAME] [--registry DIR]` | Create `Ouro.seal` for a project at version `0.1.0`. Defaults to project `app` and registry `samples/pkg/registry` relative to the project. Refuses an existing manifest. |
+| `add NAME [--range RANGE]` | Add a direct dependency with default range `*`. Validate the range before writing. Print `updated` when replacing a range. |
+| `remove NAME` | Remove a direct dependency. Fail if the project does not declare it. |
+| `install [--sha256]`, `lock [--sha256]`, `update [--sha256]` | Resolve from the registry, install the selected packages and replace the lockfile. All three commands run the same operation. |
+| `list` | Show the project, direct dependencies and locked versions and digests. |
+| `verify [--sha256]` | Check installed trees and their Ouro sources against the existing lock. |
 
 `--help` and `help` print usage and exit 0. A missing value for `--name`,
-`--registry`, or `--range` is an error. `add` validates the range before
-changing `Ouro.seal` and prints `updated` when it replaces an existing
-dependency range. `remove` fails if the name is absent from the manifest's
-direct dependencies. On success it updates only `Ouro.seal`. Run `install`
-to refresh the lockfile after changing dependencies.
+`--registry`, or `--range` is an error. `add` and `remove` change only
+`Ouro.seal`. Run `install` after changing dependencies. To check for drift
+against a trusted lock, run `verify` **before** reinstalling.
 
 ## Seal
 
 Write `Ouro.seal` in the versioned seal format. Version 1 starts with
 `seal 1` and uses named blocks with `key = value` entries. Outside strings,
-`#` and `--` start comments. Use double quotes for strings. The format has
-no string escapes.
+`#` and `--` start comments. A valid dependency key such as `my--lib`
+can contain `--` before the equals sign. Use double quotes for strings.
+The format has no string escapes.
 
 ```text
 seal 1
@@ -95,9 +121,18 @@ other blocks. See [Build configuration](build.md#configuration) for `build`
 and `cache`, [Trusted computing base](tcb.md) for `trust`, and
 [Named programs](tooling.md#named-programs) for `programs`.
 
-Supported ranges include `*`, exact versions, `^x.y.z`, `~x.y.z`, and the
-ordinary comparison operators. Relative registry paths resolve from the
-project directory.
+Relative registry paths resolve from the project directory. Each dependency
+accepts one range. Quote ranges in the shell so it passes `*`, `<` and `>`
+literally.
+
+| Range | Accepted versions |
+| --- | --- |
+| `*` | Any valid version |
+| `1.2.3` or `=1.2.3` | Exactly `1.2.3` |
+| `>`, `>=`, `<` or `<=` followed by a version | One comparison, such as `>=0.1.0` |
+| `~1.2.3` | At least `1.2.3` and below `1.3.0` |
+| `^1.2.3` | At least `1.2.3` and below `2.0.0` |
+| `^0.2.3` or `^0.0.3` | From the specified version up to the next minor version, exclusive. The upper bounds are `0.3.0` and `0.1.0`, respectively. |
 
 Package and dependency names are single path segments of at most 128 bytes.
 Use ASCII letters, digits, and the characters `-`, `.`, and `_`. Start and
@@ -125,9 +160,25 @@ symlinks, Windows reparse points, resolved paths outside that tree, unreadable
 entries, and incomplete walks. The tool reports file read errors as it copies
 the files.
 
-See the [sample project and local registry](../samples/pkg/).
+The [sample project](../samples/pkg/app/Ouro.seal) uses the adjacent
+[registry](../samples/pkg/registry/). Its [entry file](../samples/pkg/app/src/main.ouro)
+imports the registry copy directly so it can be checked before installation.
 
 ## Installation and imports
+
+From a module in your project's `src/` directory, import the installed
+copy of `greet` by relative path.
+
+```ouro
+import "../_ouro_pkgs/greet/src/lib.ouro";
+```
+
+The [greet module](../samples/pkg/registry/greet/src/lib.ouro) imports
+`../../hello/src/lib.ouro`. The same path works in both trees because
+`greet` and `hello` are siblings. Edit the registry source and reinstall
+to change a package. Reinstalling can overwrite edits in `_ouro_pkgs/`.
+
+### Publication and recovery
 
 `install`, `lock`, and `update` copy dependencies into a temporary directory
 in the project. Resolution reads each copied `Ouro.seal`. After staging, the
@@ -148,7 +199,8 @@ Package commands that read installed state stop when they detect the marker.
 The native Windows file-kind query reports the same value for an absent
 entry and an OS query failure. The locked browser builder reports errors
 when it cannot inspect the marker. Programs that directly open `_ouro_pkgs`
-files must coordinate with package updates. [Filesystem query contract](effects_design.md#directory-queries-and-listing)
+files must coordinate with package updates. See the
+[filesystem query contract](effects_design.md#directory-queries-and-listing).
 
 To recover from a trusted backup of a completed installation, restore the
 project to a fresh directory. Restore `Ouro.lock` and the complete `_ouro_pkgs/`
@@ -156,25 +208,9 @@ tree from the same backup at their original project-relative paths. Leave the
 interrupted project and its recovery directory in place.
 
 From the restored project directory, use your [package launcher](#commands)
-to verify a version 2 lock.
-
-```sh
-coil pkg verify --sha256
-```
-
-For a trusted versionless backup, use `coil pkg verify` to check its rolling
-digest. Resume work in the restored copy after verification prints `verify: ok`
-and exits with status 0.
-
-For example, a module in the project's `src/` directory can import a
-vendored package by relative path.
-
-```ouro
-import "../_ouro_pkgs/greet/src/lib.ouro";
-```
-
-`_ouro_pkgs/` is generated output. Edit the source package or registry entry,
-then reinstall.
+to run `verify --sha256` for a version 2 lock. For a trusted versionless
+backup, use `verify` to check its rolling digest. Resume work in the restored
+copy after verification prints `verify: ok` and exits with status 0.
 
 ## Lockfile and verification
 
@@ -183,17 +219,24 @@ source paths, and a digest of each installed tree. The default for a new
 project is the versionless rolling digest. Run `coil pkg lock --sha256` to
 write a version 2 lock. Its `source` is the package directory relative to the
 configured local registry. Relocating the registry preserves the lock bytes.
-Subsequent installs and updates preserve the version.
+Subsequent installs and updates preserve the lock format.
+
 `list` and `verify` can read old locks without rewriting them. Pass
 `--sha256` to `verify` to require version 2 even when the package list is
 empty. `list` and `verify` reject an unreadable or malformed
 lockfile. With a valid manifest and no lockfile, `list` prints `locked: none`.
 `verify` requires a lockfile.
 
-`verify` walks only the vendored trees listed in `Ouro.lock`. It recomputes
-each tree's digest and checks every `.ouro` file in that tree after the digest
+`verify` takes its inventory from `Ouro.lock`. It does not resolve the
+current manifest or look for unlisted packages. It recomputes each listed
+tree's digest and checks every `.ouro` file in that tree after the digest
 matches. Checker success requires exit 0 and `CHECK_OK` without `CHECK_FAIL`.
-Process errors fail verification.
+Process errors fail verification. Before reporting success the verifier
+rereads the lock and rejects a change to its contents.
+
+For a [locked browser build](tooling.md#build-an-external-project), use a version
+2 lock and pass both `--project-root DIR` and `--locked` to the builder.
+That build verifies the packages reached by its imports.
 
 Version 2 tree hashes cover all regular files, including `Ouro.seal` and
 binary assets. The hash input starts with the ASCII string `ouro-pkg-tree-v2`
@@ -222,5 +265,5 @@ package contract. The seal and lock formats follow the
 ## Package suite
 
 Use the [CI validation matrix](ci.md#validation-matrix) for the hosted package
-suite. For native acceptance, use the [CI provisioning procedure](ci.md#local-profiles)
+suite. For native acceptance, use the [CI provisioning procedure](ci.md#native-tool-acceptance)
 for direct-PE candidates, their sibling tools, and a fresh output directory.

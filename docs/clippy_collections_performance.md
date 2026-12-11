@@ -1,9 +1,26 @@
 # Collection and string composition diagnostics
 
-[Shed](clippy_grade_firewall.md) reports redundant collection and string
-traversals when it can prove the relevant equivalence. The registry IDs are
-`OURO-CLIPPY-PERF-008` through `OURO-CLIPPY-PERF-023` and
+[Shed](clippy_grade_firewall.md) reports redundant list and string
+traversals when it can establish a [composition law](#rule-laws).
+This page covers `OURO-CLIPPY-PERF-008` through `OURO-CLIPPY-PERF-023` and
 `OURO-CLIPPY-REDUNDANT-022` through `OURO-CLIPPY-REDUNDANT-025`.
+See [collection composition laws](clippy_grade_firewall.md#collection-composition-laws)
+for the separate `OURO-CLIPPY-COLLECTION-*` family.
+
+For example, the [PERF-008 fixture](../tests/clippy_semantic/fixtures/collections-perf-008-bad.ouro)
+imports `std/listx.ouro` and constructs a temporary list just to count
+its elements.
+
+```ouro
+def collection_example (xs : List Bool) : Nat :=
+    length Bool (map Bool Bool notb xs);
+```
+
+The [matching good fixture](../tests/clippy_semantic/fixtures/collections-perf-008-good.ouro)
+uses `length Bool xs`. The two expressions return the same count. Removing
+the map also skips every call to `notb`. This is why the rule requires
+[callback totality](#callback-totality-and-ownership) even when the mapped
+values never reach the caller.
 
 ## Integration and proof boundary
 
@@ -11,13 +28,14 @@ The [policy registry](../quality/clippy_grade_rules.json) defines the rule IDs.
 `CmCollectionLaw` enumerates the recognized laws and `CmCollectionProof law`
 packs one into `CmProofKind`. `cc_rule` maps each law to its registry ID.
 
-`semantic_collections.ouro` consumes `ClippyCallFact` and the existing resolved
-`CmApiIndex`. `cm_collection_laws_with_bindings` invokes it at the existing
-sorted producer join. The production definition fold still builds each
-semantic definition once. The existing repeated-work consumer and completed
-traversal failure boundary are retained. No second AST traversal, source grep,
-source-spelling test, per-call search through the event stream, or new dataflow
-graph is introduced. Old fact-only entry points remain available.
+[The detector](../tools/clippy/semantic_collections.ouro) consumes
+`ClippyCallFact` values and a resolved `CmApiIndex`. In
+[semantic_rules.ouro](../tools/clippy/semantic_rules.ouro),
+`cm_collection_laws_with_bindings` matches a consumer to the call that
+produced its argument. It uses the same sorted facts as repeated-work
+analysis. The definition fold builds each semantic definition once. This
+avoids a second AST traversal, source matching and a search of the entire
+event stream for each call. The fact-only entry points remain available.
 
 The local API discriminators refine existing canonical contract keys because
 map/filter share work role 20, string normalizers share role 42, and reversals
@@ -26,8 +44,8 @@ matching canonical module/export contract, matching direct contract role and
 cost, and exact arity. A same-spelled user function or a changing wrapper does
 not acquire an API law from its name or inferred work role.
 
-Every collection proof requires the existing owner, subject, and completed
-traversal obligations, together with:
+Each proof must establish the owner, subject and completion of the traversal.
+The detector also requires all of the following.
 
 - resolved callees, known non-IO arguments, pure calls, and exact arity;
 - the consumed value's exact producer identity, branch identity and effect epoch;
@@ -44,8 +62,8 @@ an allocation/traversal law, not a promise of measurable speedup on every input.
 
 ### Callback totality and ownership
 
-Purity alone does not permit skipping or reordering calls: a pure function can
-be partial or nonterminating. The initial total-callback vocabulary accepts
+Purity alone cannot justify skipping or reordering calls. A pure function
+can be partial or fail to terminate. The detector accepts
 only direct unary canonical `notb`, `str_len`, `str_trim`, `str_ltrim`,
 `str_rtrim`, `str_lower`, and `str_upper`. Filters additionally require the
 known Boolean predicate `notb`. This deliberately leaves many valid fusions
@@ -59,9 +77,11 @@ Repeated filtering and side-trim after full trim are the two exceptions:
 they remove only the outer traversal and can preserve the inner result and
 its other consumers. A second occurrence is not treated as exclusive ownership.
 
-All 20 rules are review-only: baseline/project `warn`, strict/release `deny`.
-No replacement range, edit, or machine-applicable fix is added. Review must
-preserve argument evaluation, ordering, ownership, public types and comments.
+All 20 rules require manual review. The [Shed reporter](clippy_grade_firewall.md#run-it)
+assigns `warn` in baseline and project and `deny` in strict and release.
+Native lint fails on any emitted warning. A diagnostic may identify an
+expression span, but it supplies no automatic edit. Preserve argument
+evaluation, ordering, ownership, public types and comments.
 
 ## Rule laws
 
@@ -70,7 +90,7 @@ total callback obligation above; `fresh` means no binding of the intermediate
 producer. Every row also requires the shared proof boundary above. Every row
 has its own bad/good fixture and native detector/equivalence law.
 
-| Rule ID | Proof inhabitant | Reported pattern and safe direction | Additional conditions / exclusions |
+| Rule ID | Law constructor | Reported pattern and proposed change | Additional conditions / exclusions |
 | --- | --- | --- | --- |
 | OURO-CLIPPY-PERF-008 | CcLengthMap | `length (map f xs)` → `length xs` | `T(f)`, fresh mapped cells; no removal of unknown callbacks. |
 | OURO-CLIPPY-PERF-009 | CcLengthFilter | `length (filter p xs)` → `count_if p xs` | `T(p)`, fresh selected cells; same predicate and element type. |
@@ -92,6 +112,13 @@ has its own bad/good fixture and native detector/equivalence law.
 | OURO-CLIPPY-REDUNDANT-023 | CcTrimSide | `str_trim (str_ltrim s)` / `str_trim (str_rtrim s)` → `str_trim s` | Fresh canonical side trim; full trim already includes both boundaries. |
 | OURO-CLIPPY-REDUNDANT-024 | CcSideTrim | `str_ltrim (str_trim s)` / `str_rtrim (str_trim s)` → inner trim | Canonical full trim; preserve any other consumers of the inner result. |
 | OURO-CLIPPY-REDUNDANT-025 | CcCaseAbsorption | `str_lower (str_upper s)` → `str_lower s`, and the opposite direction | Fresh inner normalization; specifically the registered ASCII case semantics, not locale-sensitive or Unicode case folding. |
+
+For nested `take` calls with positive literal counts, `PERF-016` covers
+a strictly smaller outer count. `PERF-007` covers an equal or larger outer
+count. If the direct canonical call pair also qualifies for
+[`COLLECTION-015`](clippy_grade_firewall.md#collection-composition-laws),
+Shed emits only `PERF-016` for that pair. The broader collection rule can
+still apply to a proven transparent wrapper.
 
 The list laws follow the definitions of `map`, `append`, `length`, `filter`,
 `take`, `drop`, `reverse`, `rev_append`, `reverse_lin`, `foldl`, `foldr` and
@@ -117,8 +144,9 @@ The existing Python runner only launches the native semantic worker and
 validates its registered proof protocol and exact diagnostic inventory; it
 does not recognize patterns or reimplement the detector.
 
-The law suite imports `tests/clippy_semantic/collection_laws.ouro` and checks
-the following properties.
+The [proof tests](../tests/clippy_semantic/proofs.ouro) import
+[collection_laws.ouro](../tests/clippy_semantic/collection_laws.ouro)
+and check the following properties.
 
 - A positive production-join case for every rule, plus independent producer
   and consumer mutations of purity, role, cost, argument availability, IO,
@@ -139,6 +167,18 @@ check missing, false, unknown, and duplicate evidence for every required premise
 
 ## Validation commands
 
-Use the [CI validation matrix](ci.md#validation-matrix) to select focused checks.
-See the [local profiles](ci.md#local-profiles) for Shed suite phases and fixture
-routing. Require results from the executed suite before reporting a pass.
+Use a POSIX-compatible shell from the repository root with the
+[bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain).
+Choose the check that exercises the changed behavior.
+
+| Change | Command |
+| --- | --- |
+| Proof premises or value laws | `python3 scripts/clippy_grade_suite.py --laws-only` |
+| Source recognition, expected codes or alias resolution | `python3 scripts/clippy_grade_suite.py --precision-only` |
+| Integration with native lint and the Shed reporter | `sh scripts/lint_suite.sh --phase=shed` |
+
+The first two commands run the corresponding Shed suites across rule
+families. For a source failure, inspect the case's stdout and stderr under
+`_build/quality/clippy-grade-suite/semantic-precision/` and compare the
+observed IDs with the [precision inventory](../tests/clippy_semantic/cases.json).
+See [CI](ci.md#local-profiles) for broader validation.
