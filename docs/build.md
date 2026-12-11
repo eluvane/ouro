@@ -557,10 +557,22 @@ The lowerer refresh copies six slices of the pinned Ouro sources verbatim
 into `bridge/compiler/lower.ouro`. They implement compact Nat helpers,
 literal dispatch and the checked expression-ascription obligation. The other
 67 members, historical checker, runtime, stage0 pair and import graph remain
-pinned.
+pinned. To check the installed bundles in a current checkout, use the
+`bootstrap_inputs.py` verification commands below.
+
+To reproduce the historical update, use a separate copy of the repository.
+Both commands below require the six **complete files** named in
+[`SOURCE_BLOBS`](../scripts/refresh_lower_bridge.py) at their recorded Git
+blob IDs. The current lowerer has changed. In the separate copy, restore
+each file from the original source snapshot or export the raw bytes with
+`git cat-file blob <id>` if the object is available locally. Check each
+file with `git hash-object --no-filters <path>`. Keep the original LF line
+endings. A `product source blob changed` error means the source prerequisite
+failed before the archive comparison.
+
 The original independent `refresh_nat_bridge.py` and `refresh_ascription_bridge.py`
 retain their exact source and predecessor guards. Inspect the composed
-candidate and run its tests before installing it.
+candidate and run its tests in the prepared copy.
 
 ```sh
 python3 -B scripts/refresh_lower_bridge.py
