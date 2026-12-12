@@ -5,6 +5,14 @@ import "native_mir_phase_fixtures.ouro",
 def mir_callback_run_facts (work : Unit -> Either MirError (List MirBlockFact))
     : Either MirError (List MirBlockFact) := work MkUnit;
 
+private def mir_callback_drop_entry (work : Unit -> Either MirError (List MirBlockFact))
+    : Either MirError (List MirBlockFact) :=
+    mapRight MirError (List MirBlockFact) (List MirBlockFact)
+      (fun (_ : List MirBlockFact) => [MirFact 1 []]) (work MkUnit);
+
+private def mir_callback_value_error (_ : Unit -> Either MirError (List Nat)) : Either MirError (List Nat) :=
+    Left MirError (List Nat) (MirInvalidCall 71);
+
 def mir_callback_flow_reference (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) : Either MirError Unit :=
     match mir_reachable fuel entry blocks with | Left err => Left MirError Unit err | Right _ =>
@@ -170,6 +178,16 @@ def native_mir_callback_tests : List Test :=
       mir_phase_expect "Flow callback receives fuel entry arguments locals and blocks" (MirInvalidCall 15)
         (mir_check_function_with mir_callback_run_unit mir_callback_flow_error
           (mir_phase_functions([mir_callback_capture_function] : List MirFunction, 4)) 5 mir_callback_capture_function),
+      mir_phase_expect "Indexed flow checks reachability before reading incoming values" (MirUnreachableBlock 1)
+        (mir_check_indexed_flow_with mir_callback_run_unit mir_callback_run_facts mir_callback_value_error
+          8 0 [] [] [MirBlockDef 0 [] MirTrap, MirBlockDef 1 [] MirTrap]),
+      mir_phase_expect "Indexed flow propagates the incoming value error" (MirInvalidCall 71)
+        (mir_check_indexed_flow_with mir_callback_run_unit mir_callback_run_facts mir_callback_value_error
+          8 0 [] [] [MirBlockDef 0 [] (MirJump 1), MirBlockDef 1 [] MirTrap]),
+      mir_phase_expect "Indexed flow preserves a missing entry fact across publication" (MirUnknownBlock 0)
+        (mir_check_indexed_flow_with mir_callback_run_unit mir_callback_drop_entry
+          (fun (work : Unit -> Either MirError (List Nat)) => work MkUnit)
+          8 0 [] [] [MirBlockDef 0 [] (MirJump 1), MirBlockDef 1 [] MirTrap]),
       mir_phase_expect "Declared flow retains reachability before predecessor errors" (MirUnreachableBlock 1)
         (mir_check_declared_flow_with mir_callback_run_unit mir_callback_run_facts mir_callback_predecessor_error 8 0 ([] : List Nat) ([] : List Nat)
           ([MirBlockDef 0 ([] : List MirInstruction) MirTrap, MirBlockDef 1 ([] : List MirInstruction) MirTrap] : List MirBlock)),

@@ -2862,10 +2862,9 @@ ouro_v *ouro_wrap_mir_reachable(ouro_v *raw)
 		ouro_clos(mir_reachable_ids, 0));
 }
 
-/* The Ouro callbacks retain phase order and exact typed results. A nested
-   heap context releases one unit phase or complete flow round without
-   freeing the thunk's borrowed captures. Copying the
-   complete round together preserves sharing between its block facts. */
+/* A unit check, incoming set or complete flow round borrows its inputs.
+   Copy the entire result before releasing the nested context so block
+   facts in the same round keep their shared tails. */
 static ouro_v *mir_check_phase(ouro_env *env, ouro_v *work)
 {
 	return mir_reachable_ids(env, work);
@@ -2877,21 +2876,18 @@ static ouro_v *cf_function(ouro_env *env, ouro_v *function)
 {
 	ouro_heap_context *context;
 	ouro_v *r;
-	ouro_v *run_unit;
+	ouro_v *run_phase;
 	ouro_v *check_flow;
-	ouro_v *predecessors;
 
 	g_cf_count++;
 	if ((g_cf_count % 25UL) == 0UL)
 		fe_progress("n1-host: checkfn %lu live=%llu\n",
 			g_cf_count, ouro_heap_live_bytes());
 	context = ouro_heap_context_enter();
-	run_unit = ouro_clos(mir_check_phase, 0);
-	predecessors = ouro_clos(mir_settled_first_argument,
-		ouro_cons(FIND(lo, "mir_predecessor_declared"), 0));
-	check_flow = ouro_apply(ouro_apply(ouro_apply(FIND(lo, "mir_check_declared_flow_with"),
-		run_unit), run_unit), predecessors);
-	r = ouro_apply(ouro_apply(FIND(lo, "mir_check_function_with"), run_unit), check_flow);
+	run_phase = ouro_clos(mir_check_phase, 0);
+	check_flow = ouro_apply(ouro_apply(ouro_apply(FIND(lo, "mir_check_indexed_flow_with"),
+		run_phase), run_phase), run_phase);
+	r = ouro_apply(ouro_apply(FIND(lo, "mir_check_function_with"), run_phase), check_flow);
 	r = ouro_apply(ouro_apply(ouro_apply(r, ouro_get(env, 1)), ouro_get(env, 0)), function);
 	return ouro_heap_context_leave(context, r);
 }

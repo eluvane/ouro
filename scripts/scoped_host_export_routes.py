@@ -133,6 +133,7 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("mir_check_declared_flow_with", "mir_check_declared_flow_with", ("compiler/native/mir_flow.ouro",)),
     ("mir_check_function", "mir_check_function", ("compiler/native/mir.ouro",)),
     ("mir_check_function_with", "mir_check_function_with", ("compiler/native/mir.ouro",)),
+    ("mir_check_indexed_flow_with", "mir_check_indexed_flow_with", ("compiler/native/mir_flow.ouro",)),
     ("mir_check_instruction_with", "mir_check_instruction_with", ("compiler/native/mir_types.ouro",)),
     ("mir_check_program", "mir_check_program", ("compiler/native/mir.ouro",)),
     ("mir_count_data", "mir_count_data", ("compiler/native/mir.ouro",)),

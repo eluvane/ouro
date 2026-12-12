@@ -2,6 +2,7 @@
 -- local set and descend by predecessor intersection; entry starts at arguments.
 -- This handles loop backedges without assuming that a loop runs even once.
 import "mir_types.ouro",
+  "nat_index.ouro",
   "../../std/types.ouro",
   "mir_model.ouro",
   "x64.ouro",
@@ -64,6 +65,11 @@ private def mir_reachable_ids_with
         | True => Right MirError (List Nat) reached end end)
       fuel ([entry] : List Nat);
 
+private def mir_require_reached (contains : Nat -> Bool) (blocks : List MirBlock) : Either MirError Unit :=
+    mir_each MirBlock (fun (block : MirBlock) =>
+      let id : Nat := mir_block_id block in
+      mir_require (contains id) (MirUnreachableBlock id)) blocks;
+
 def mir_reachable_with
     (run_ids : (Unit -> List Nat) -> List Nat)
     (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
@@ -71,13 +77,58 @@ def mir_reachable_with
     | Left error => Left MirError Unit error
     | Right reached =>
         -- Equal lengths do not imply equal IDs after the host callback.
-        let contains : Nat -> Bool := mir_reached_id reached in
-        mir_each MirBlock (fun (block : MirBlock) =>
-          let id : Nat := mir_block_id block in
-          mir_require (contains id) (MirUnreachableBlock id)) blocks end;
+        mir_require_reached (mir_reached_id reached) blocks end;
 
 def mir_reachable (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
     mir_reachable_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks;
+
+-- Direct flow callers can supply several blocks with the same ID. Each of
+-- those blocks contributes edges when that ID becomes reachable.
+private def mir_successor_index (blocks : List MirBlock) : NatIndex (List Nat) :=
+    foldl MirBlock (NatIndex (List Nat)) (fun (index : NatIndex (List Nat)) (block : MirBlock) =>
+      let id : Nat := mir_block_id block in
+      let targets : List Nat := mir_successors block in
+      let edges : List Nat := match nat_index_lookup (List Nat) index id with
+        | Nothing => targets | Just prior => append Nat targets prior end in
+      nat_index_set (List Nat) id edges index)
+      (NatIndexEmpty (List Nat)) blocks;
+
+private def mir_discover_target (state : Pair EntryIndex (List Nat)) (target : Nat)
+    : Pair EntryIndex (List Nat) :=
+    match state with | MkPair seen pending =>
+      match entry_index_try_reserve target seen with
+      | Nothing => state
+      | Just updated => MkPair EntryIndex (List Nat) updated (Cons Nat target pending)
+      end end;
+
+private def mir_expand_block (edges : NatIndex (List Nat)) (state : Pair EntryIndex (List Nat))
+    (id : Nat) : Pair EntryIndex (List Nat) :=
+    match nat_index_lookup (List Nat) edges id with
+    | Nothing => state
+    | Just targets => foldl Nat (Pair EntryIndex (List Nat)) mir_discover_target state targets
+    end;
+
+-- The enclosing unit check observes only membership. No callback can
+-- replace a frontier here. The final level still spends a convergence step.
+private def mir_declared_reachable (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
+    match fuel with
+    | Z => Left MirError Unit MirResourceExhausted
+    | S _ =>
+      let edges : NatIndex (List Nat) := mir_successor_index blocks in
+      (fix visit (remaining : Nat) (seen : EntryIndex) (frontier : List Nat) : Either MirError Unit :=
+        match remaining with
+        | Z => Left MirError Unit MirResourceExhausted
+        | S next =>
+            match foldl Nat (Pair EntryIndex (List Nat)) (mir_expand_block edges)
+                (MkPair EntryIndex (List Nat) seen []) frontier with
+            | MkPair updated pending => match pending with
+              | Nil => mir_require_reached (fun (id : Nat) =>
+                  match entry_index_lookup id updated with | Nothing => False | Just _ => True end) blocks
+              | Cons _ _ => visit next updated pending
+              end
+            end
+        end) fuel (entry_index_reserve entry EntryIndexEmpty) [entry]
+    end;
 
 -- CFG rewrites can use the same reachability check before publishing new blocks.
 def mir_reachable_blocks (fuel : Nat) (entry : Nat) (blocks : List MirBlock)
@@ -87,11 +138,19 @@ def mir_reachable_blocks (fuel : Nat) (entry : Nat) (blocks : List MirBlock)
       filter MirBlock (fun (block : MirBlock) => contains (mir_block_id block)) blocks)
       (mir_reachable_ids_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks);
 
+private def mir_precedes (target : Nat) (block : MirBlock) : Bool :=
+    match block with | MirBlockDef _ _ term => match term with
+      | MirJump id => eqNat target id
+      | MirBranch _ yes no => if eqNat target yes then True else eqNat target no
+      | MirReturn _ => False
+      | MirTrap => False
+      end end;
+
 def mir_predecessor_values (target : Nat) (facts : List MirBlockFact)
     : List MirBlock -> List Nat -> Either MirError (List Nat) :=
   fix mir_predecessor_values (blocks : List MirBlock) (common : List Nat) : Either MirError (List Nat) :=
     match blocks with | Nil => Right MirError (List Nat) common
-    | Cons block rest => match mir_has(target, mir_successors block) with
+    | Cons block rest => match mir_precedes target block with
       | False => mir_predecessor_values rest common
       | True => match mir_fact_at(mir_block_id block, facts) with
         | Left err => Left MirError (List Nat) err
@@ -103,14 +162,14 @@ def mir_predecessor_values (target : Nat) (facts : List MirBlockFact)
 -- intersection seed directly; only later predecessors require an intersection.
 -- Empty intersections cannot grow. Later predecessor lookups must still report
 -- missing facts in the original order.
-def mir_predecessor_declared (target : Nat) (facts : List MirBlockFact)
+private def mir_declared_inputs (target : Nat) (lookup : Nat -> Either MirError (List Nat))
     (blocks : List MirBlock) (locals : List Nat) : Either MirError (List Nat) :=
     (fix scan (pending : List MirBlock) (common : Maybe (List Nat)) : Either MirError (List Nat) :=
       match pending with | Nil => Right MirError (List Nat)
         (match common with | Nothing => locals | Just values => values end)
-      | Cons block rest => match mir_has(target, mir_successors block) with
+      | Cons block rest => match mir_precedes target block with
         | False => scan rest common
-        | True => match mir_fact_at(mir_block_id block, facts) with
+        | True => match lookup (mir_block_id block) with
           | Left err => Left MirError (List Nat) err
           | Right incoming => scan rest (Just (List Nat) (match common with
               | Nothing => mir_union(mir_generated block, incoming)
@@ -119,28 +178,41 @@ def mir_predecessor_declared (target : Nat) (facts : List MirBlockFact)
           end end end)
       blocks (Nothing (List Nat));
 
+def mir_predecessor_declared (target : Nat) (facts : List MirBlockFact)
+    : List MirBlock -> List Nat -> Either MirError (List Nat) :=
+    mir_declared_inputs target (fun (id : Nat) => mir_fact_at id facts);
+
 -- Publish each descending fact before visiting the next block. Forward paths
 -- then propagate in one pass instead of moving facts one edge per pass.
 -- Block/error order, predecessor intersection and the final fixed-
 -- point check stay the same; backedges still require convergence and fuel.
+private def mir_flow_step_by (A : Type)
+    (read : Nat -> A -> Either MirError (List Nat)) (publish : Nat -> List Nat -> A -> A)
+    (entry : Nat) (args : List Nat) (facts : A) (rest : List MirBlock)
+    : Either MirError (List MirBlockFact) :=
+    (fix step (pending : List MirBlock) (known : A) : Either MirError (List MirBlockFact) :=
+      match pending with | Nil => Right(MirError, List MirBlockFact, [] : List MirBlockFact)
+      | Cons block tail =>
+        let id : Nat := mir_block_id block in
+        let incoming : Either MirError (List Nat) := match eq_nat id entry with
+          | True => Right MirError (List Nat) args | False => read id known end in
+        match incoming with | Left err => Left MirError (List MirBlockFact) err | Right values =>
+          let updated : A := publish id values known in
+          mapRight MirError (List MirBlockFact) (List MirBlockFact)
+            (fun (remaining : List MirBlockFact) => Cons MirBlockFact (MirFact id values) remaining)
+            (step tail updated) end end) rest facts;
+
 def mir_flow_step_with
     (predecessors : Nat -> List MirBlockFact -> List MirBlock -> List Nat -> Either MirError (List Nat))
     (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) (facts : List MirBlockFact) (rest : List MirBlock)
     : Either MirError (List MirBlockFact) :=
-    (fix step (pending : List MirBlock) (known : List MirBlockFact) : Either MirError (List MirBlockFact) :=
-      match pending with | Nil => Right(MirError, List MirBlockFact, [] : List MirBlockFact)
-      | Cons block tail =>
-        let id : Nat := mir_block_id block in
-        let incoming : Either MirError (List Nat) := match eq_nat id entry with
-          | True => Right MirError (List Nat) args | False => predecessors id known blocks locals end in
-        match incoming with | Left err => Left MirError (List MirBlockFact) err | Right values =>
-          let updated : List MirBlockFact := map MirBlockFact MirBlockFact (fun (fact : MirBlockFact) =>
-            match fact with | MirFact key _ => match eq_nat id key with
-              | True => MirFact key values | False => fact end end) known in
-          mapRight MirError (List MirBlockFact) (List MirBlockFact)
-            (fun (remaining : List MirBlockFact) => Cons MirBlockFact (MirFact id values) remaining)
-            (step tail updated) end end) rest facts;
+    mir_flow_step_by (List MirBlockFact)
+      (fun (id : Nat) (known : List MirBlockFact) => predecessors id known blocks locals)
+      (fun (id : Nat) (values : List Nat) => map MirBlockFact MirBlockFact (fun (fact : MirBlockFact) =>
+        match fact with | MirFact key _ => match eq_nat id key with
+          | True => MirFact key values | False => fact end end))
+      entry args facts rest;
 
 def mir_facts_equal : List MirBlockFact -> List MirBlockFact -> Bool :=
   fix mir_facts_equal (left : List MirBlockFact) (right : List MirBlockFact) : Bool :=
@@ -154,9 +226,9 @@ def mir_facts_equal : List MirBlockFact -> List MirBlockFact -> Bool :=
 
 -- Retain a complete round before releasing its temporaries. This keeps shared
 -- predecessor lists together; convergence and fuel remain outside the callback.
-def mir_flow_facts_with
+private def mir_flow_facts_by
     (run_facts : (Unit -> Either MirError (List MirBlockFact)) -> Either MirError (List MirBlockFact))
-    (predecessors : Nat -> List MirBlockFact -> List MirBlock -> List Nat -> Either MirError (List Nat))
+    (step : List MirBlockFact -> Either MirError (List MirBlockFact))
     (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) : Either MirError (List MirBlockFact) :=
     let initial : List MirBlockFact := map MirBlock MirBlockFact
@@ -164,22 +236,84 @@ def mir_flow_facts_with
         (match eq_nat(entry, mir_block_id block) with | True => args | False => locals end)) blocks in
     (fix go (remaining : Nat) (facts : List MirBlockFact) : Either MirError (List MirBlockFact) :=
       match remaining with | Z => Left MirError (List MirBlockFact) MirResourceExhausted | S next =>
-        match run_facts (fun (_ : Unit) => mir_flow_step_with predecessors entry args locals blocks facts blocks) with
+        match run_facts (fun (_ : Unit) => step facts) with
         | Left err => Left MirError (List MirBlockFact) err
         | Right updated => match mir_facts_equal facts updated with
           | True => Right MirError (List MirBlockFact) updated | False => go next updated end end end) fuel initial;
+
+def mir_flow_facts_with
+    (run_facts : (Unit -> Either MirError (List MirBlockFact)) -> Either MirError (List MirBlockFact))
+    (predecessors : Nat -> List MirBlockFact -> List MirBlock -> List Nat -> Either MirError (List Nat))
+    (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
+    (blocks : List MirBlock) : Either MirError (List MirBlockFact) :=
+    mir_flow_facts_by run_facts (fun (facts : List MirBlockFact) =>
+      mir_flow_step_with predecessors entry args locals blocks facts blocks) fuel entry args locals blocks;
 
 def mir_flow_facts (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) : Either MirError (List MirBlockFact) :=
     mir_flow_facts_with (fun (work : Unit -> Either MirError (List MirBlockFact)) => work MkUnit)
       mir_predecessor_values fuel entry args locals blocks;
 
+private def mir_index_predecessor (block : MirBlock) (target : Nat) (index : NatIndex (List MirBlock))
+    : NatIndex (List MirBlock) :=
+    let tail : List MirBlock := match nat_index_lookup (List MirBlock) index target with
+      | Nothing => [] | Just prior => prior end in
+    nat_index_set (List MirBlock) target (Cons MirBlock block tail) index;
+
+-- The first predecessor sets the order of the incoming IDs. Keep declaration
+-- order and include a branch with two identical targets only once.
+private def mir_predecessor_index (blocks : List MirBlock) : NatIndex (List MirBlock) :=
+    foldr MirBlock (NatIndex (List MirBlock)) (fun (block : MirBlock) (index : NatIndex (List MirBlock)) =>
+      match block with | MirBlockDef _ _ term => match term with
+        | MirJump id => mir_index_predecessor block id index
+        | MirBranch _ yes no =>
+            let added : NatIndex (List MirBlock) := mir_index_predecessor block yes index in
+            match eqNat yes no with | True => added | False => mir_index_predecessor block no added end
+        | MirReturn _ => index
+        | MirTrap => index
+        end end)
+      (NatIndexEmpty (List MirBlock)) blocks;
+
+private def mir_indexed_fact (index : NatIndex (List Nat)) (id : Nat) : Either MirError (List Nat) :=
+    match nat_index_lookup (List Nat) index id with
+    | Nothing => Left MirError (List Nat) (MirUnknownBlock id)
+    | Just values => Right MirError (List Nat) values
+    end;
+
+-- A round callback may omit a fact. The list update only replaces existing
+-- keys, so a later lookup must still report the missing block.
+private def mir_publish_fact (id : Nat) (values : List Nat) (index : NatIndex (List Nat)) : NatIndex (List Nat) :=
+    match nat_index_lookup (List Nat) index id with
+    | Nothing => index
+    | Just _ => nat_index_set (List Nat) id values index
+    end;
+
+private def mir_fact_index (facts : List MirBlockFact) : NatIndex (List Nat) :=
+    -- Right-to-left insertion keeps the first fact for each ID, as in mir_fact_at.
+    foldr MirBlockFact (NatIndex (List Nat))
+      (fun (fact : MirBlockFact) (index : NatIndex (List Nat)) =>
+        match fact with | MirFact id values => nat_index_set (List Nat) id values index end)
+      (NatIndexEmpty (List Nat)) facts;
+
+private def mir_indexed_flow_step
+    (run_values : (Unit -> Either MirError (List Nat)) -> Either MirError (List Nat))
+    (edges : NatIndex (List MirBlock)) (entry : Nat) (args : List Nat) (locals : List Nat)
+    (blocks : List MirBlock) (facts : List MirBlockFact) : Either MirError (List MirBlockFact) :=
+    mir_flow_step_by (NatIndex (List Nat))
+      (fun (id : Nat) (known : NatIndex (List Nat)) => run_values (fun (_ : Unit) =>
+        match nat_index_lookup (List MirBlock) edges id with
+        | Nothing => Right MirError (List Nat) locals
+        | Just incoming => mir_declared_inputs id (mir_indexed_fact known) incoming locals
+        end))
+      mir_publish_fact entry args (mir_fact_index facts) blocks;
+
 def mir_check_initialized (block : Nat) (initialized : List Nat) (value : MirValue) : Either MirError Unit :=
     match value with | MirBits _ _ => Right MirError Unit MkUnit
     | MirUse id => mir_require(mir_has id initialized, MirUninitialized block id) end;
 
-def mir_check_block_uses (facts : List MirBlockFact) (block : MirBlock) : Either MirError Unit :=
-    match block with | MirBlockDef id instructions term => match mir_fact_at id facts with
+private def mir_check_block_uses_by (lookup : Nat -> Either MirError (List Nat))
+    (block : MirBlock) : Either MirError Unit :=
+    match block with | MirBlockDef id instructions term => match lookup id with
     | Left err => Left MirError Unit err | Right incoming =>
       (fix go (rest : List MirInstruction) (initialized : List Nat) : Either MirError Unit :=
         match rest with
@@ -191,21 +325,47 @@ def mir_check_block_uses (facts : List MirBlockFact) (block : MirBlock) : Either
               | Nothing => initialized | Just dest => mir_add dest initialized end in
             go tail after end end) instructions incoming end end;
 
--- Only mir_check_function calls this path, after every instruction has passed
--- local/type validation. Public flow helpers keep arbitrary-input semantics.
+def mir_check_block_uses (facts : List MirBlockFact) : MirBlock -> Either MirError Unit :=
+    mir_check_block_uses_by (fun (id : Nat) => mir_fact_at id facts);
+
+private def mir_check_flow_by
+    (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
+    (solve : Unit -> Either MirError (List MirBlockFact))
+    (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
+    match run_unit (fun (_ : Unit) => mir_declared_reachable fuel entry blocks) with
+    | Left err => Left MirError Unit err
+    | Right _ => match solve MkUnit with
+      | Left err => Left MirError Unit err
+      | Right facts => run_unit (fun (_ : Unit) =>
+          mir_each MirBlock (mir_check_block_uses_by (mir_indexed_fact (mir_fact_index facts))) blocks)
+      end end;
+
 def mir_check_declared_flow_with
     (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
     (run_facts : (Unit -> Either MirError (List MirBlockFact)) -> Either MirError (List MirBlockFact))
     (predecessors : Nat -> List MirBlockFact -> List MirBlock -> List Nat -> Either MirError (List Nat))
     (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) : Either MirError Unit :=
-    match run_unit (fun (_ : Unit) => mir_reachable fuel entry blocks) with | Left err => Left MirError Unit err | Right _ =>
-      match mir_flow_facts_with run_facts predecessors fuel entry args locals blocks with
-      | Left err => Left MirError Unit err
-      | Right facts => run_unit (fun (_ : Unit) => mir_each MirBlock (mir_check_block_uses facts) blocks) end end;
+    mir_check_flow_by run_unit (fun (_ : Unit) =>
+      mir_flow_facts_with run_facts predecessors fuel entry args locals blocks) fuel entry blocks;
+
+-- Function validation has checked local types and block IDs. The host can
+-- scope each incoming set here. Arbitrary predecessor callbacks still need
+-- the complete ordered lists passed by mir_check_declared_flow_with.
+def mir_check_indexed_flow_with
+    (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
+    (run_facts : (Unit -> Either MirError (List MirBlockFact)) -> Either MirError (List MirBlockFact))
+    (run_values : (Unit -> Either MirError (List Nat)) -> Either MirError (List Nat))
+    (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
+    (blocks : List MirBlock) : Either MirError Unit :=
+    mir_check_flow_by run_unit (fun (_ : Unit) =>
+      let step : List MirBlockFact -> Either MirError (List MirBlockFact) :=
+        mir_indexed_flow_step run_values (mir_predecessor_index blocks) entry args locals blocks in
+      mir_flow_facts_by run_facts step fuel entry args locals blocks) fuel entry blocks;
 
 def mir_check_declared_flow (fuel : Nat) (entry : Nat) (args : List Nat) (locals : List Nat)
     (blocks : List MirBlock) : Either MirError Unit :=
-    mir_check_declared_flow_with (fun (work : Unit -> Either MirError Unit) => work MkUnit)
+    mir_check_indexed_flow_with (fun (work : Unit -> Either MirError Unit) => work MkUnit)
       (fun (work : Unit -> Either MirError (List MirBlockFact)) => work MkUnit)
-      mir_predecessor_declared fuel entry args locals blocks;
+      (fun (work : Unit -> Either MirError (List Nat)) => work MkUnit)
+      fuel entry args locals blocks;

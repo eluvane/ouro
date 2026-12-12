@@ -587,24 +587,32 @@ locals and function arguments are supplied. It returns the complete typed
 result and borrows those caller-owned inputs. The outer
 function mark and captured program remain live. Phase order, declared-flow
 facts, fuel, and error selection stay in the existing Ouro callbacks.
-Within reachability, `mir_reachable_with` exposes the exact round's frontier
-construction as a pure `run_ids` callback. Its public runner is identity;
-the C host copies the complete reached-ID list before freeing a nested
-round context. The original `foldr`, frozen `seen` set, convergence step,
-fuel consumption and first unreachable-block error remain Ouro-owned.
-This limits temporary lifetime to one round; it does not impose a new
-graph algorithm or promise a fixed memory bound for an individual round.
-Declared-flow analysis similarly runs each complete `mir_flow_step_with`
-through a pure `run_facts` callback. The public runner is identity; the C
-host copies the complete typed result before freeing that round's context,
-preserving shared lists across its block facts. Predecessor intersection,
-immediate fact publication, convergence comparison, fuel and error order
-remain in Ouro. The caller retains prior facts until the comparison finishes.
-Inside that round, the C host scopes each canonical `mir_predecessor_declared`
-call after target, facts, blocks and locals are supplied. It retains the complete
-typed list or error in the active round before releasing predecessor temporaries;
-all four captures remain live. This changes allocation lifetime, not predecessor
-selection, intersection, fact publication, convergence, fuel or error order.
+
+[Function validation](../compiler/native/mir_flow.ouro) uses
+`mir_check_indexed_flow_with` after the instruction and block checks.
+Reachability indexes successors and expands only the newly reached IDs.
+Each level costs one fuel step, including the final level that finds no
+new IDs. The first unreachable block is reported in declaration order.
+The separate `mir_reachable_with` interface lets a callback supply the
+next reached-ID list. It keeps the original right fold and frozen seen
+set because the callback can observe order and return duplicate IDs.
+Its C runner retains the entire list before releasing a round.
+
+Definite assignment starts with the arguments at entry and all declared
+locals elsewhere. The predecessor index preserves declaration order. The
+first predecessor supplies the initial values. Each intersection preserves
+their order and multiplicity. A block publishes its incoming fact before
+the next block reads it. Ouro compares complete rounds and charges fuel
+through the confirming round. `mir_check_declared_flow_with` still passes
+the complete ordered lists to custom predecessor callbacks.
+
+The C runner scopes the reachability check, each incoming set, each
+assignment round and the final use check. It retains the complete typed
+result or error before releasing a context. Copying all facts together
+preserves shared tails. Borrowed inputs and the previous round remain
+live until their consumers finish. These scopes impose no fixed upper
+bound on the memory needed for one phase.
+
 Retained MIR and codegen contexts follow each supplied
 argument and are cleared before frontend compilation resets permanent storage.
 Neither successful GC annotation nor executable

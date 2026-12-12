@@ -133,6 +133,7 @@ FLAT_FRONTEND_REQUIRED = frozenset(
     "lower_recheck_program_with",
     "mir_check_declared_flow_with",
     "mir_check_function_with",
+    "mir_check_indexed_flow_with",
     "mir_count_data",
     "mir_count_functions",
     "mir_count_libraries",

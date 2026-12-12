@@ -134,6 +134,18 @@ def mir_validation_tests : List Test :=
         (notb (mir_set_equal([256, pe_byte2_place] : List Nat, [256] : List Nat))),
       assert_true "MIR set equality rejects empty versus repeated elements"
         (notb (mir_set_equal([] : List Nat, [256, 256] : List Nat))),
+      mir_test_exact_values "MIR predecessor scan recognizes both arms and ignores non-edges" [301]
+        (mir_predecessor_values 8 [MirFact 1 [300, 301], MirFact 2 [301, 302]]
+          [MirBlockDef 0 [] MirTrap, MirBlockDef 1 [] (MirBranch (MirUse 9) 8 7),
+            MirBlockDef 2 [] (MirBranch (MirUse 9) 7 8), MirBlockDef 3 [] (MirJump 7),
+            MirBlockDef 4 [] (MirReturn (Nothing MirValue))] [302, 301, 300]),
+      assert_true "MIR declared scan keeps the first missing fact after an empty intersection"
+        (match mir_predecessor_declared 8 [MirFact 1 []]
+          [MirBlockDef 1 [] (MirJump 8), MirBlockDef 2 [] (MirBranch (MirUse 9) 7 8),
+            MirBlockDef 3 [] (MirJump 8)] [300] with
+         | Right _ => False
+         | Left err => if let MirUnknownBlock id := (err : MirError) then eqNat id 2 else False
+         end),
       mir_test_exact_values "MIR public predecessor helper intersects an arbitrary ordered subset" ([301, 300] : List Nat)
         (mir_predecessor_values 1 ([MirFact(0, [300, 301] : List Nat)] : List MirBlockFact)
           mir_test_manual_predecessors ([301, 300, 2] : List Nat)),
@@ -282,6 +294,14 @@ def mir_validation_tests : List Test :=
       mir_test_reject "MIR node budget exhaustion is not acceptance" MirResourceExhausted (MirLimitsWith 0 100 100) mir_fixture_control,
       mir_test_reject "MIR flow fuel exhaustion is not a fixed point" MirResourceExhausted (MirLimitsWith 1000 1000 0) mir_fixture_control,
       mir_test_reject "MIR data budget exhaustion is explicit" MirResourceExhausted (MirLimitsWith 1000 1 1000) mir_fixture_memory,
+      assert_true "MIR intersection retains repeated IDs below the dense prefix limit"
+        (pe_bytes_equal (mir_intersection [3,0,2,3] [0,1,2,3]) [3,0,2,3]),
+      assert_true "MIR intersection checks a gap and keeps matches after it"
+        (pe_bytes_equal (mir_intersection [3,2,1,3] [0,1,3,3]) [3,1,3]),
+      assert_true "MIR intersection recognizes incoming IDs among new destinations"
+        (pe_bytes_equal (mir_intersection [7,5,0] [9,7,6,5,0]) [7,5,0]),
+      assert_true "MIR intersection keeps repeated and reordered matches after a partial subsequence"
+        (pe_bytes_equal (mir_intersection [7,7,5,6,8] [9,7,6,5]) [7,7,5,6]),
       assert_true "MIR intersection preserves unordered left duplicates"
         (pe_bytes_equal(mir_intersection([301, 300, 301, 2, 300, 7] : List Nat,
           [7, 301, 300, 301] : List Nat), [301, 300, 301, 300, 7] : List Nat)),

@@ -1069,8 +1069,11 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 198)
-        self.assertEqual(len(set(aliases)), 198)
+        self.assertEqual(len(aliases), 199)
+        self.assertEqual(len(set(aliases)), 199)
+        indexed_flow = "mir_check_indexed_flow_with"
+        self.assertIn(indexed_flow, FLAT_FRONTEND_REQUIRED)
+        self.assertIn((indexed_flow, indexed_flow, ("compiler/native/mir_flow.ouro",)), FLAT_HOST_EXPORT_ROUTES)
         self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 64)
         self.assertEqual([route for route in PACKED_FRONTEND_EXPORT_ROUTES if route[1] == "env_defInfos"],
                          [("_lo", "env_defInfos", "env_defInfos", ("compiler/lower_env.ouro",))])
