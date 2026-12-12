@@ -406,6 +406,9 @@ list. `iter_map`, `iter_filter`, and `iter_take` defer work until a pull;
 filtering a rejected item returns a skip step, so one pull never searches an
 unbounded prefix. `iter_take` counts emitted items, not skipped source steps.
 
+For the examples below, import `std/iter.ouro` for the iterator operations
+and `std/string_prims.ouro` for the error type `String`.
+
 ```ouro
 let source : Iterator (List Nat) String Nat :=
   iter_from_list String Nat ([1, 2, 3] : List Nat) in

@@ -70,7 +70,9 @@ The first build writes `_build/native/01_hello.exe`. The second selects a
 different output path. Each option requires a value and may appear once.
 With a source path, the hosted wrapper resolves relative input and output
 paths from the checkout root. `run FILE.ouro [PROGRAM_ARG ...]` builds
-`_build/native/run/<stem>.exe` and executes it on Windows x86-64.
+`_build/native/run/<stem>.exe`, prints its path on stdout and executes it
+on Windows x86-64. The wrapper suppresses the build path for
+[`run --program NAME`](#named-programs).
 
 The hosted wrapper routes `--target wasm32` to the [browser builder](#browser-library-build).
 Otherwise, an argument ending in `.ouro` selects program compilation.

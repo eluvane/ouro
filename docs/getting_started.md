@@ -115,14 +115,15 @@ sh scripts/ouro1.sh build samples/demo/01_hello.ouro
 ./_build/native/01_hello.exe
 ```
 
-To build and execute it in one command, use `run`, which writes the image to
-`_build/native/run/01_hello.exe`.
+To build and execute it in one command, use `run`. The wrapper prints the
+path to `_build/native/run/01_hello.exe` on stdout before the program runs.
 
 ```sh
 sh scripts/ouro1.sh run samples/demo/01_hello.ouro
 ```
 
-The program prints [`hello`](../samples/demo/01_hello.golden). The
+The program prints [`hello`](../samples/demo/01_hello.golden). To capture
+only that line, run the executable directly as shown above. The
 [echo demos](../samples/demo/README.md) also read one line from stdin.
 See the [native build command reference](tooling.md#native-program-compile)
 for target and output options.

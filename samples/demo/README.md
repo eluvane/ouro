@@ -1,14 +1,17 @@
 # Demo samples
 
 Each demo defines `main : IO Unit`. The matching `.stdin` file supplies
-input and the `.golden` file records expected stdout.
+input and the `.golden` file records the program's stdout. Run the executable
+directly when comparing output. The [hosted `run FILE.ouro` command](../../docs/tooling.md#native-program-compile)
+also prints the executable path.
 
 Start with [Getting started](../../docs/getting_started.md#run-a-native-program)
 to build and run [`01_hello.ouro`](01_hello.ouro). Then run the echo demo
 from the repository root in a POSIX-compatible shell on Windows x86-64.
 
 ```sh
-sh scripts/ouro1.sh run samples/demo/02_io_echo.ouro < samples/demo/02_io_echo.stdin
+sh scripts/ouro1.sh build samples/demo/02_io_echo.ouro
+./_build/native/02_io_echo.exe < samples/demo/02_io_echo.stdin
 ```
 
 [`02_io_echo.ouro`](02_io_echo.ouro) reads `alpha` and prints
