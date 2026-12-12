@@ -24,14 +24,8 @@ def lebNat (n : Nat) (m : Nat) : Bool :=
 
 -- A present null value returns Just JNull.
 def json_lookup (value : Json) (key : String) : Maybe Json :=
-    match value with
-    | JObj fields => lookup String Json prim_string_eq key fields
-    | JNull => Nothing Json
-    | JBool _ => Nothing Json
-    | JNum _ => Nothing Json
-    | JStr _ => Nothing Json
-    | JArr _ => Nothing Json
-    end;
+    if let JObj fields := value then lookup String Json prim_string_eq key fields
+    else Nothing Json;
 
 -- Host byte lookup is constant time on a compact string.  parse_json compacts
 -- once before walking, instead of restarting from a linked-list head for every
@@ -463,35 +457,20 @@ private def json_finish_number (s : String) (start : Nat) (after_mantissa : Nat)
 
 def parse_num (s : String) (i : Nat) : ParseR :=
     let after_sign : Nat :=
-      match eqNat(json_ch_at s i, 45) with
-      | True => S i
-      | False => i
-      end in
+      if eqNat(json_ch_at s i, 45) then S i else i in
     let first : Nat := json_ch_at s after_sign in
-    match json_is_digit first with
-    | False => PErr after_sign
-    | True =>
+    if json_is_digit first then
       let after_int : Nat :=
-        match eqNat first 48 with
-        | True => S after_sign
-        | False => json_consume_digits(s, S after_sign)
-        end in
+        if eqNat first 48 then S after_sign else json_consume_digits(s, S after_sign) in
       let delimiter : Nat := json_ch_at s after_int in
-      match andb(eqNat first 48, json_is_digit delimiter) with
-      | True => PErr after_int
-      | False =>
-        match eqNat delimiter 46 with
-        | False => json_finish_number s i after_int delimiter
-        | True =>
-          let frac_start : Nat := S after_int in
-          let after_frac : Nat := json_consume_digits s frac_start in
-          match eqNat after_frac frac_start with
-          | True => PErr frac_start
-          | False => json_finish_number s i after_frac (json_ch_at s after_frac)
-          end
-        end
-      end
-    end;
+      if andb(eqNat first 48, json_is_digit delimiter) then PErr after_int
+      else if eqNat delimiter 46 then
+        let frac_start : Nat := S after_int in
+        let after_frac : Nat := json_consume_digits s frac_start in
+        if eqNat after_frac frac_start then PErr frac_start
+        else json_finish_number s i after_frac (json_ch_at s after_frac)
+      else json_finish_number s i after_int delimiter
+    else PErr after_sign;
 
 -- Check the complete JSON number lexeme, without whitespace.
 def json_number_valid (lexeme : String) : Bool :=
@@ -525,37 +504,20 @@ def json_number_to_nat (maximum : Nat) (lexeme : String) : Maybe Nat :=
 def parse_head (fuel : Nat) (s : String) (i0 : Nat) : ParseHead :=
     let i : Nat := skip_ws fuel s i0 in
     let c : Nat := json_ch_at s i in
-    match eqNat c ch_quote with
-    | True => PHReady (parse_string_lit fuel s i)
-    | False => match eqNat c ch_lbrace with
-      | True => PHObject i
-      | False => match eqNat c ch_lbrack with
-        | True => PHArray i
-        | False => match orb (eqNat c ch_minus) (is_digit c) with
-          | True => PHReady (parse_num s i)
-          | False => match eqNat c 110 with
-            | True => match starts_with_at s i ([110, 117, 108, 108] : List Nat) with
-              | True => PHReady (POk(JNull, add i 4))
-              | False => PHError i
-              end
-            | False => match eqNat c 116 with
-              | True => match starts_with_at s i ([116, 114, 117, 101] : List Nat) with
-                | True => PHReady (POk(JBool True, add i 4))
-                | False => PHError i
-                end
-              | False => match eqNat c 102 with
-                | True => match starts_with_at s i ([102, 97, 108, 115, 101] : List Nat) with
-                  | True => PHReady (POk(JBool False, add i 5))
-                  | False => PHError i
-                  end
-                | False => PHError i
-                end
-              end
-            end
-          end
-        end
-      end
-    end;
+    if eqNat c ch_quote then PHReady (parse_string_lit fuel s i)
+    else if eqNat c ch_lbrace then PHObject i
+    else if eqNat c ch_lbrack then PHArray i
+    else if orb (eqNat c ch_minus) (is_digit c) then PHReady (parse_num s i)
+    else if eqNat c 110 then
+      if starts_with_at s i ([110, 117, 108, 108] : List Nat) then PHReady (POk(JNull, add i 4))
+      else PHError i
+    else if eqNat c 116 then
+      if starts_with_at s i ([116, 114, 117, 101] : List Nat) then PHReady (POk(JBool True, add i 4))
+      else PHError i
+    else if eqNat c 102 then
+      if starts_with_at s i ([102, 97, 108, 115, 101] : List Nat) then PHReady (POk(JBool False, add i 5))
+      else PHError i
+    else PHError i;
 
 def parse_val : Nat -> Nat -> String -> Nat -> ParseR :=
   fix parse_val (depth : Nat) (fuel : Nat) (s : String) (i0 : Nat) : ParseR :=

@@ -18,12 +18,10 @@ def native_syntax_intern_text : List (Pair (List Nat) Nat) -> Nat -> String :=
     match entries with
     | Nil => "<missing>"
     | Cons entry rest =>
-        match entry with
-        | MkPair codes found =>
-            match eqNat id found with
-            | True => prim_string_of_char_codes codes
-            | False => native_syntax_intern_text rest id
-            end
+        let (MkPair codes found) := entry in
+        match eqNat id found with
+        | True => prim_string_of_char_codes codes
+        | False => native_syntax_intern_text rest id
         end
     end;
 
@@ -31,9 +29,8 @@ def native_syntax_name (st : InternState) (id : Nat) : String :=
     native_syntax_intern_text(unit_intern_ids st, id);
 
 def native_syntax_string (st : InternState) (id : Nat) : String :=
-    match st with
-    | MkIntern _ _ strings _ => native_syntax_intern_text strings id
-    end;
+    let (MkIntern _ _ strings _) := st in
+    native_syntax_intern_text strings id;
 
 def native_syntax_expr : Expr -> InternState -> String :=
   fix native_syntax_expr (expr : Expr) (st : InternState) : String :=
@@ -158,22 +155,19 @@ def native_syntax_lex_bad (name : String) (source : String) : Pair String Bool :
 def native_syntax_byte_payload (source : String) (expected : List Nat) : Bool :=
     if let StepTok token tail _ := (next_token (add(prim_string_length source, 8))
         (prim_string_to_char_codes source) empty_intern : Step) then
-      match tokenIsByteString token with
-      | Nothing => False
-      | Just bytes => andb(source_bytes_equal bytes expected, nullb Nat tail)
-      end
+      if let Just bytes := (tokenIsByteString token : Maybe (List Nat)) then
+        andb(source_bytes_equal bytes expected, nullb Nat tail)
+      else False
     else False;
 
 def native_syntax_raw_budget_ok (fuel : Nat) (source : String)
     (expected_tail : String) : Bool :=
   if let StepTok token tail st :=
     (next_token fuel (prim_string_to_char_codes source) empty_intern : Step) then
-    match tokenIsString token with
-    | Nothing => False
-    | Just id =>
-        andb (prim_string_eq (native_syntax_string st id) "")
-          (prim_string_eq (prim_string_of_char_codes tail) expected_tail)
-    end
+    if let Just id := (tokenIsString token : Maybe Nat) then
+      andb (prim_string_eq (native_syntax_string st id) "")
+        (prim_string_eq (prim_string_of_char_codes tail) expected_tail)
+    else False
   else False;
 
 def native_syntax_raw_budget_bad (fuel : Nat) (source : String) : Bool :=
@@ -191,10 +185,9 @@ def native_syntax_string_long_budget : Bool :=
   andb
     (match source_take_string (S body_fuel) source [] with
      | Nothing => False
-     | Just parsed => match parsed with
-       | MkPair bytes tail =>
-           andb (source_bytes_equal bytes expected) (source_bytes_equal tail [59, 90])
-       end
+     | Just parsed =>
+         let (MkPair bytes tail) := parsed in
+         andb (source_bytes_equal bytes expected) (source_bytes_equal tail [59, 90])
      end)
     (match source_take_string body_fuel source [] with
      | Nothing => True | Just _ => False end);
@@ -203,11 +196,10 @@ def native_syntax_multiline_bytes (source : String) (expected : String)
     (expected_tail : String) : Bool :=
   match source_take_multiline (prim_string_to_char_codes source) with
   | Nothing => False
-  | Just parsed => match parsed with
-    | MkPair bytes tail =>
-        andb (prim_string_eq (prim_string_of_char_codes bytes) expected)
-          (prim_string_eq (prim_string_of_char_codes tail) expected_tail)
-    end
+  | Just parsed =>
+      let (MkPair bytes tail) := parsed in
+      andb (prim_string_eq (prim_string_of_char_codes bytes) expected)
+        (prim_string_eq (prim_string_of_char_codes tail) expected_tail)
   end;
 
 private def native_syntax_multiline_budget_case (fuel : Nat) (input : String)
@@ -216,11 +208,10 @@ private def native_syntax_multiline_budget_case (fuel : Nat) (input : String)
   andb
     (match source_take_multiline_bounded fuel source with
      | Nothing => False
-     | Just parsed => match parsed with
-       | MkPair bytes tail =>
-           andb (source_bytes_equal bytes expected)
-             (source_bytes_equal tail (prim_string_to_char_codes "tail"))
-       end
+     | Just parsed =>
+         let (MkPair bytes tail) := parsed in
+         andb (source_bytes_equal bytes expected)
+           (source_bytes_equal tail (prim_string_to_char_codes "tail"))
      end)
     (match source_take_multiline_bounded (sub fuel 1) source with
      | Nothing => True | Just _ => False end);
@@ -236,9 +227,9 @@ private def native_syntax_multiline_extent (spelling : String) (following : Stri
   let source : List Nat := append Nat literal tail in
   let copied : Bool := match source_copy_literal_at False [] source with
     | Nothing => False
-    | Just part => match part with | MkPair reversed after =>
+    | Just part =>
+        let (MkPair reversed after) := part in
         andb (source_bytes_equal (reverse_lin Nat reversed) literal) (source_bytes_equal after tail)
-      end
     end in
   let (MkPair after past) := source_skip_quote_pos (drop Nat 1 source) source_ch_double_quote 41 in
   andb copied (andb (source_bytes_equal after tail)
@@ -272,36 +263,28 @@ def native_syntax_import_text (source : String) : String :=
     end;
 
 def native_syntax_keyword (name : String) (expected : Nat) : Bool :=
-    match classify_ident (prim_string_to_char_codes name) with
-    | Nothing => False
-    | Just token =>
-        andb (eqNat(token_tag token, tagKeyword))
-          (match tokenIsKeyword token with
-           | Nothing => False
-           | Just keyword => eqNat keyword expected
-           end)
-    end;
+    if let Just token := (classify_ident (prim_string_to_char_codes name) : Maybe Token) then
+      andb (eqNat(token_tag token, tagKeyword))
+        (if let Just keyword := (tokenIsKeyword token : Maybe Nat) then eqNat keyword expected
+         else False)
+    else False;
 
 def native_syntax_refs : List Fact -> List Nat :=
   fix native_syntax_refs (facts : List Fact) : List Nat :=
     match facts with
     | Nil => Nil Nat
     | Cons fact rest =>
-        match fact with
-        | MkFact kind _ target _ _ =>
-            if let FReference := (kind : FactKind) then
-              Cons Nat target (native_syntax_refs rest)
-            else native_syntax_refs rest
-        end
+        let (MkFact kind _ target _ _) := fact in
+        if let FReference := (kind : FactKind) then
+          Cons Nat target (native_syntax_refs rest)
+        else native_syntax_refs rest
     end;
 
 def native_syntax_opaque_refs (decl : Decl) (expected : List Nat) : Bool :=
-    match facts_of_decl [10] [10] 7 decl with
-    | MkPair facts bodies =>
-        andb (source_bytes_equal(native_syntax_refs facts, expected))
-          (andb (nullb TypedAst bodies)
-            (nullb(TypedAst, collect_typed_asts [decl])))
-    end;
+    let (MkPair facts bodies) := facts_of_decl [10] [10] 7 decl in
+    andb (source_bytes_equal(native_syntax_refs facts, expected))
+      (andb (nullb TypedAst bodies)
+        (nullb(TypedAst, collect_typed_asts [decl])));
 
 def native_syntax_match_source : String :=
     "intrinsic Pointer : (match Tag with | MkTag => Type end) := \"opaque.key\" (match Tag with | MkTag => Type end);";
@@ -368,40 +351,32 @@ def native_syntax_representation_import_order : Bool :=
     end;
 
 def native_syntax_representation_facts : Bool :=
-    match facts_of_decl [10] [10] 7 (DRepresentation 10 20) with
-    | MkPair facts bodies =>
-        andb (nullb TypedAst bodies)
-          (andb (nullb(TypedAst, collect_typed_asts [DRepresentation 10 20]))
-            (match facts with
-             | Nil => False
-             | Cons fact rest =>
-                 andb (nullb Fact rest)
-                   (match fact with
-                    | MkFact kind source target flags span =>
-                        if let FReference := (kind : FactKind) then
-                          andb (eqNat source 10)
-                            (andb (eqNat target 10)
-                              (andb(eqNat flags flagNone, eqNat span 7)))
-                        else False
-                    end)
-             end))
-    end;
+    let (MkPair facts bodies) := facts_of_decl [10] [10] 7 (DRepresentation 10 20) in
+    andb (nullb TypedAst bodies)
+      (andb (nullb(TypedAst, collect_typed_asts [DRepresentation 10 20]))
+        (match facts with
+         | Nil => False
+         | Cons fact rest =>
+             andb (nullb Fact rest)
+               (let (MkFact kind source target flags span) := fact in
+                if let FReference := (kind : FactKind) then
+                  andb (eqNat source 10)
+                    (andb (eqNat target 10)
+                      (andb(eqNat flags flagNone, eqNat span 7)))
+                else False)
+         end));
 
 def native_syntax_ident_slice (fuel : Nat) (source : List Nat) (acc : List Nat)
     (expected : List Nat) (remaining : List Nat) : Bool :=
-    match take_ident fuel source acc with
-    | MkPair spelling tail => andb(source_bytes_equal spelling expected,
-        source_bytes_equal tail remaining)
-    end;
+    let (MkPair spelling tail) := take_ident fuel source acc in
+    andb(source_bytes_equal spelling expected, source_bytes_equal tail remaining);
 
 def native_syntax_import_ident_bounds : Bool :=
     let name : List Nat := prim_string_to_char_codes "alias@member" in
     let exact_fuel : Nat := length Nat name in
     let matches (fuel : Nat) (remaining : List Nat) : Bool :=
-      match take_import_ident fuel (append Nat name remaining) [] with
-      | MkPair spelling tail => andb(source_bytes_equal spelling name,
-          source_bytes_equal tail remaining)
-      end in
+      let (MkPair spelling tail) := take_import_ident fuel (append Nat name remaining) [] in
+      andb(source_bytes_equal spelling name, source_bytes_equal tail remaining) in
     andb (matches exact_fuel [59, 90])
       (andb (matches (S exact_fuel) [59, 90]) (matches (S exact_fuel) []));
 

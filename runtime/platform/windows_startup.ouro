@@ -176,16 +176,14 @@ def raw_windows_wide_length (text : RawPtr U8) (capacity : USize) (count : RawPt
 def raw_windows_startup_string_result (empty_allowed : Bool) (actual : U32) (capacity : USize)
     (count : RawPtr U32) (one : USize) : Runtime U32 :=
     let zero : U32 := u32_sub actual actual in
-    match u32_equal actual zero with
-    | True => runtime_bind U32 U32 windows_get_last_error (fun (error : U32) =>
-        match u32_equal error zero with
-        | False => runtime_pure U32 error
-        | True => match empty_allowed with
-          | True => raw_windows_store_count count zero
-          | False => runtime_pure(U32, raw_windows_general_error one) end end)
-    | False => runtime_bind U32 U32 (raw_windows_store_count count actual) (fun (_stored : U32) =>
-        runtime_pure U32 (match usize_less(raw_u32_to_size actual, capacity) with
-          | True => zero | False => raw_windows_insufficient_buffer one end)) end;
+    if u32_equal actual zero then runtime_bind U32 U32 windows_get_last_error (fun (error : U32) =>
+      if u32_equal error zero then
+        if empty_allowed then raw_windows_store_count count zero
+        else runtime_pure(U32, raw_windows_general_error one)
+      else runtime_pure U32 error)
+    else runtime_bind U32 U32 (raw_windows_store_count count actual) (fun (_stored : U32) =>
+      runtime_pure U32 (if usize_less(raw_u32_to_size actual, capacity)
+        then zero else raw_windows_insufficient_buffer one));
 
 def raw_windows_startup_buffer (buffer : RawPtr U8) (capacity : USize) (count : RawPtr U32) (one : USize) : Runtime Bool :=
     match usize_less(raw_windows_int_max one, capacity) with

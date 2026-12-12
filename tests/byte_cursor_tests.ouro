@@ -6,57 +6,46 @@ private def byte_cursor_test_position (cursor : ByteCursor) (offset : Nat) (rema
 
 private def byte_cursor_test_word (read : Either ByteCursorError (Pair Nat ByteCursor))
     (expected : String) (offset : Nat) (remaining : Nat) : Bool :=
-    match read with
-    | Left _ => False
-    | Right result => match result with | MkPair word cursor =>
-        andb (str_eq (str_of_nat word) expected) (byte_cursor_test_position cursor offset remaining)
-      end
-    end;
+    if let Right result := read then
+      let (MkPair word cursor) := result in
+      andb (str_eq (str_of_nat word) expected) (byte_cursor_test_position cursor offset remaining)
+    else False;
 
 private def byte_cursor_test_short (A : Type) (result : Either ByteCursorError A)
     (offset : Nat) (requested : Nat) (available : Nat) : Bool :=
-    match result with
-    | Left error => match error with | ByteCursorTruncated at width remaining =>
-        andb (eq_nat at offset) (andb (eq_nat width requested) (eq_nat remaining available))
-      end
-    | Right _ => False
-    end;
+    if let Left error := result then
+      let (ByteCursorTruncated at width remaining) := error in
+      andb (eq_nat at offset) (andb (eq_nat width requested) (eq_nat remaining available))
+    else False;
 
 private def byte_cursor_test_after_advance (cursor : ByteCursor) (count : Nat) (test : ByteCursor -> Bool) : Bool :=
-    match byte_cursor_advance cursor count with
-    | Left _ => False
-    | Right advanced => test advanced
-    end;
+    if let Right advanced := byte_cursor_advance cursor count then
+      test advanced
+    else False;
 
 private def byte_cursor_test_sequence (start : ByteCursor) : Bool :=
-    match byte_cursor_read_u8 start with
-    | Left _ => False
-    | Right first => match first with | MkPair byte next =>
-        andb (eq_nat byte Z)
-          (andb (byte_cursor_test_position next 1 9)
-            (andb (byte_cursor_test_word (byte_cursor_read_u8 next) "255" 2 8)
-              (andb (byte_cursor_test_word (byte_cursor_read_u16 next ByteLittleEndian) "511" 3 7)
-                (byte_cursor_test_word (byte_cursor_read_u8 start) "0" 1 9))))
-      end
-    end;
+    if let Right first := byte_cursor_read_u8 start then
+      let (MkPair byte next) := first in
+      andb (eq_nat byte Z)
+        (andb (byte_cursor_test_position next 1 9)
+          (andb (byte_cursor_test_word (byte_cursor_read_u8 next) "255" 2 8)
+            (andb (byte_cursor_test_word (byte_cursor_read_u16 next ByteLittleEndian) "511" 3 7)
+              (byte_cursor_test_word (byte_cursor_read_u8 start) "0" 1 9))))
+    else False;
 
 private def byte_cursor_test_max_u64 : Bool :=
-    match bytes_from_list_checked 8 [255, 255, 255, 255, 255, 255, 255, 255] with
-    | Left _ => False
-    | Right input =>
-        let cursor : ByteCursor := byte_cursor_from_checked input in
-        andb (byte_cursor_test_word (byte_cursor_read_u64 cursor ByteBigEndian) "18446744073709551615" 8 0)
-          (byte_cursor_test_word (byte_cursor_read_u64 cursor ByteLittleEndian) "18446744073709551615" 8 0)
-    end;
+    if let Right input := bytes_from_list_checked 8 [255, 255, 255, 255, 255, 255, 255, 255] then
+      let cursor : ByteCursor := byte_cursor_from_checked input in
+      andb (byte_cursor_test_word (byte_cursor_read_u64 cursor ByteBigEndian) "18446744073709551615" 8 0)
+        (byte_cursor_test_word (byte_cursor_read_u64 cursor ByteLittleEndian) "18446744073709551615" 8 0)
+    else False;
 
 private def byte_cursor_test_empty : Bool :=
-    match bytes_from_list_checked Z [] with
-    | Left _ => False
-    | Right input =>
-        let cursor : ByteCursor := byte_cursor_from_checked input in
-        andb (byte_cursor_test_position cursor Z Z)
-          (byte_cursor_test_short (Pair Nat ByteCursor) (byte_cursor_read_u8 cursor) Z 1 Z)
-    end;
+    if let Right input := bytes_from_list_checked Z [] then
+      let cursor : ByteCursor := byte_cursor_from_checked input in
+      andb (byte_cursor_test_position cursor Z Z)
+        (byte_cursor_test_short (Pair Nat ByteCursor) (byte_cursor_read_u8 cursor) Z 1 Z)
+    else False;
 
 private def byte_cursor_cases (cursor : ByteCursor) : List Test :=
     [ assert_true "byte cursor starts at offset zero" (byte_cursor_test_position cursor 0 10)
@@ -94,15 +83,14 @@ private def byte_cursor_cases (cursor : ByteCursor) : List Test :=
 
 private def byte_cursor_test_uleb128_word (reader : ByteCursor -> Either ByteLeb128Error (Pair Nat ByteCursor))
     (bytes : List Nat) (expected : String) (offset : Nat) (remaining : Nat) : Bool :=
-    match bytes_from_list_checked (length Nat bytes) bytes with
-    | Left _ => False
-    | Right input => match reader (byte_cursor_from_checked input) with
+    if let Right input := bytes_from_list_checked (length Nat bytes) bytes then
+      match reader (byte_cursor_from_checked input) with
       | Left _ => False
-      | Right result => match result with | MkPair word next =>
+      | Right result =>
+          let (MkPair word next) := result in
           andb (str_eq (str_of_nat word) expected) (byte_cursor_test_position next offset remaining)
-        end
       end
-    end;
+    else False;
 
 private def byte_cursor_test_uleb128_error_details (error : ByteLeb128Error) : Pair Nat Nat :=
     match error with
@@ -115,51 +103,45 @@ private def byte_cursor_test_uleb128_error_details (error : ByteLeb128Error) : P
 
 private def byte_cursor_test_uleb128_error (reader : ByteCursor -> Either ByteLeb128Error (Pair Nat ByteCursor))
     (bytes : List Nat) (start : Nat) (expected : ByteLeb128Error) : Bool :=
-    match bytes_from_list_checked (length Nat bytes) bytes with
-    | Left _ => False
-    | Right input => byte_cursor_test_after_advance (byte_cursor_from_checked input) start (fun (cursor : ByteCursor) =>
+    if let Right input := bytes_from_list_checked (length Nat bytes) bytes then
+      byte_cursor_test_after_advance (byte_cursor_from_checked input) start (fun (cursor : ByteCursor) =>
         match reader cursor with
         | Right _ => False
-        | Left actual => match byte_cursor_test_uleb128_error_details actual with
-          | MkPair kind offset => match byte_cursor_test_uleb128_error_details expected with
-            | MkPair expected_kind expected_offset => andb (eq_nat kind expected_kind) (eq_nat offset expected_offset)
-            end
-          end
+        | Left actual =>
+            let (MkPair kind offset) := byte_cursor_test_uleb128_error_details actual in
+            let (MkPair expected_kind expected_offset) := byte_cursor_test_uleb128_error_details expected in
+            andb (eq_nat kind expected_kind) (eq_nat offset expected_offset)
         end)
-    end;
+    else False;
 
 private def byte_cursor_test_uleb128_length_prefix : Bool :=
-    match bytes_from_list_checked 3 [128, 1, 42] with
-    | Left _ => False
-    | Right input =>
-        let cursor : ByteCursor := byte_cursor_from_checked input in
-        match byte_cursor_read_uleb128_u32 cursor with
-        | Left _ => False
-        | Right result => match result with | MkPair count next =>
-            andb (byte_cursor_test_short ByteCursor (byte_cursor_advance next count) 2 128 1)
-              (byte_cursor_test_word (byte_cursor_read_u8 cursor) "128" 1 2)
-          end
-        end
-    end;
+    if let Right input := bytes_from_list_checked 3 [128, 1, 42] then
+      let cursor : ByteCursor := byte_cursor_from_checked input in
+      match byte_cursor_read_uleb128_u32 cursor with
+      | Left _ => False
+      | Right result =>
+          let (MkPair count next) := result in
+          andb (byte_cursor_test_short ByteCursor (byte_cursor_advance next count) 2 128 1)
+            (byte_cursor_test_word (byte_cursor_read_u8 cursor) "128" 1 2)
+      end
+    else False;
 
 private def byte_cursor_test_uleb128_suffix : Bool :=
-    match bytes_from_list_checked 5 [42, 128, 1, 127, 9] with
-    | Left _ => False
-    | Right input =>
-        byte_cursor_test_after_advance (byte_cursor_from_checked input) 1 (fun (cursor : ByteCursor) =>
-          match byte_cursor_read_uleb128_u32 cursor with
-          | Left _ => False
-          | Right first => match first with | MkPair word next =>
-              match byte_cursor_read_uleb128_u64 next with
-              | Left _ => False
-              | Right second => match second with | MkPair last after =>
-                  andb (eq_nat word 128)
-                    (andb (eq_nat last 127) (byte_cursor_test_word (byte_cursor_read_u8 after) "9" 5 0))
-                end
-              end
+    if let Right input := bytes_from_list_checked 5 [42, 128, 1, 127, 9] then
+      byte_cursor_test_after_advance (byte_cursor_from_checked input) 1 (fun (cursor : ByteCursor) =>
+        match byte_cursor_read_uleb128_u32 cursor with
+        | Left _ => False
+        | Right first =>
+            let (MkPair word next) := first in
+            match byte_cursor_read_uleb128_u64 next with
+            | Left _ => False
+            | Right second =>
+                let (MkPair last after) := second in
+                andb (eq_nat word 128)
+                  (andb (eq_nat last 127) (byte_cursor_test_word (byte_cursor_read_u8 after) "9" 5 0))
             end
-          end)
-    end;
+        end)
+    else False;
 
 private def byte_cursor_uleb128_cases : List Test :=
     [ assert_true "unsigned LEB128 accepts 0 and stops at the end of 127"

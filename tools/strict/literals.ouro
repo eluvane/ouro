@@ -16,35 +16,25 @@ def st_group_go : List FxTok -> Nat -> List FxTok
     match ts with
     | Nil => Nothing (Pair(List FxTok, List FxTok))
     | Cons t rest =>
-        match st_opens t with
-        | True => go(rest, S depth, Cons FxTok t acc)
-        | False =>
-            match st_closes t with
-            | False => go rest depth (Cons FxTok t acc)
-            | True =>
-                match depth with
-                | Z => Just (Pair(List FxTok, List FxTok))
-                    (MkPair (List FxTok) (List FxTok)
-                      (reverse_lin(FxTok, Cons FxTok t acc)) rest)
-                | S d2 => go rest d2 (Cons FxTok t acc)
-                end
-            end
-        end
+        if st_opens t then go(rest, S depth, Cons FxTok t acc)
+        else if st_closes t then
+          match depth with
+          | Z => Just (Pair(List FxTok, List FxTok))
+              (MkPair (List FxTok) (List FxTok)
+                (reverse_lin(FxTok, Cons FxTok t acc)) rest)
+          | S d2 => go rest d2 (Cons FxTok t acc)
+          end
+        else go rest depth (Cons FxTok t acc)
     end;
 
 def st_atom (ts : List FxTok) : Maybe (Pair (List FxTok) (List FxTok)) :=
     match ts with
     | Nil => Nothing (Pair(List FxTok, List FxTok))
     | Cons t rest =>
-        match st_opens t with
-        | True => st_group_go rest Z ([t] : List FxTok)
-        | False =>
-            match fx_is_kind t fx_k_sym with
-            | True => Nothing (Pair(List FxTok, List FxTok))
-            | False => Just (Pair(List FxTok, List FxTok))
-                (MkPair(List FxTok, List FxTok, [t] : List FxTok, rest))
-            end
-        end
+        if st_opens t then st_group_go rest Z ([t] : List FxTok)
+        else if fx_is_kind t fx_k_sym then Nothing (Pair(List FxTok, List FxTok))
+        else Just (Pair(List FxTok, List FxTok))
+          (MkPair(List FxTok, List FxTok, [t] : List FxTok, rest))
     end;
 
 def st_first_tok (ts : List FxTok) : FxTok :=
@@ -64,14 +54,9 @@ def st_unparen (ts : List FxTok) : List FxTok :=
     match ts with
     | Nil => ts
     | Cons t rest =>
-        match fx_is_word t "(" with
-        | False => ts
-        | True =>
-            match fx_is_word(st_last_tok ts, ")") with
-            | True => init FxTok rest
-            | False => ts
-            end
-        end
+        if fx_is_word t "(" then
+          if fx_is_word(st_last_tok ts, ")") then init FxTok rest else ts
+        else ts
     end;
 
 inductive StChain : Type :=
@@ -196,13 +181,10 @@ def st_literal_spans_from_tokens (src : String) (tokens : List FxTok) : List (Pa
     st_literal_spans_go src (S (length FxTok tokens)) tokens Z (Nil (Pair Nat Nat));
 
 def st_literal_spans (src : String) : List (Pair Nat Nat) :=
-    match str_contains src "Cons" with
-    | False => Nil (Pair Nat Nat)
-    | True => match str_contains src "Nil" with
-      | False => Nil (Pair Nat Nat)
-      | True => st_literal_spans_from_tokens src (fx_lex src)
-      end
-    end;
+    if str_contains src "Cons" then
+      if str_contains src "Nil" then st_literal_spans_from_tokens src (fx_lex src)
+      else Nil (Pair Nat Nat)
+    else Nil (Pair Nat Nat);
 
 def st_literal_lines : List String -> Nat -> List Nat -> List Nat :=
   fix go (lines : List String) (line : Nat) (acc : List Nat) : List Nat :=
@@ -219,22 +201,15 @@ def st_empty_end (line : Nat) (last : FxTok) (tokens : List FxTok) : Maybe Nat :
     match tokens with
     | Nil => Just(Nat, fx_tok_end last)
     | Cons token rest =>
-        match ltb_nat(line, fx_tok_line token) with
-        | True => Just(Nat, fx_tok_end last)
-        | False =>
-            match fx_has_code token fx_c_semi with
-            | False => Nothing Nat
-            | True =>
-                match rest with
-                | Nil => Just(Nat, fx_tok_end token)
-                | Cons after _ =>
-                    match ltb_nat(line, fx_tok_line after) with
-                    | True => Just(Nat, fx_tok_end token)
-                    | False => Nothing Nat
-                    end
-                end
-            end
-        end
+        if ltb_nat(line, fx_tok_line token) then Just(Nat, fx_tok_end last)
+        else if fx_has_code token fx_c_semi then
+          match rest with
+          | Nil => Just(Nat, fx_tok_end token)
+          | Cons after _ =>
+              if ltb_nat(line, fx_tok_line after) then Just(Nat, fx_tok_end token)
+              else Nothing Nat
+          end
+        else Nothing Nat
     end;
 
 def st_empty_at (assignment : FxTok) (tokens : List FxTok) : Maybe Nat :=
@@ -269,12 +244,9 @@ def st_empty_literal_spans_from_tokens (input : List FxTok) (closed_lines : List
           match st_empty_at token rest with
           | Nothing => go rest acc
           | Just finish =>
-              match mem Nat eq_nat (fx_tok_line token) closed_lines with
-              | True => go rest acc
-              | False =>
-                  go rest (Cons (Pair Nat Nat)
-                    (MkPair Nat Nat (fx_tok_start token) finish) acc)
-              end
+              if mem Nat eq_nat (fx_tok_line token) closed_lines then go rest acc
+              else go rest (Cons (Pair Nat Nat)
+                (MkPair Nat Nat (fx_tok_start token) finish) acc)
           end
       end) input (Nil (Pair Nat Nat));
 

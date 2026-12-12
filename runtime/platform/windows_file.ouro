@@ -16,9 +16,8 @@ extern windows_seek_file : RawPtr U8 -> U64 -> RawPtr U8 -> U32 -> Runtime U32 :
     "windows-x86_64" "win64" "kernel32.dll" "SetFilePointerEx" "nogc";
 
 def raw_windows_bool_status (status : U32) (one : USize) : Runtime U32 :=
-    match u32_equal(status, u32_sub status status) with
-    | True => raw_windows_last_failure one
-    | False => runtime_pure(U32, u32_sub status status) end;
+    if u32_equal(status, u32_sub status status) then raw_windows_last_failure one
+    else runtime_pure(U32, u32_sub status status);
 
 def raw_windows_handle_valid (stream_handle : RawPtr U8) (one : USize) : Runtime Bool :=
     let zero : USize := usize_sub one one in
@@ -94,14 +93,13 @@ def raw_windows_file_restore_count (count : RawPtr U32) (saved : U32) (error : U
 def raw_windows_file_result (writing : Bool) (requested : U32) (count : RawPtr U32)
     (saved : U32) (status : U32) (one : USize) : Runtime U32 :=
     let zero : U32 := u32_sub status status in
-    match u32_equal status zero with
-    | True => runtime_bind U32 U32 (raw_windows_last_failure one)
-        (fun (error : U32) => raw_windows_file_restore_count count saved error)
-    | False => runtime_bind U32 U32 (raw_load_u32 count) (fun (actual : U32) =>
-        match raw_bool_and (raw_bool_not (u32_less requested actual))
-          (match writing with | False => True | True => raw_bool_not (u32_equal actual zero) end) with
-        | False => raw_windows_file_restore_count count saved (raw_windows_general_error one)
-        | True => runtime_pure U32 zero end) end;
+    if u32_equal status zero then runtime_bind U32 U32 (raw_windows_last_failure one)
+      (fun (error : U32) => raw_windows_file_restore_count count saved error)
+    else runtime_bind U32 U32 (raw_load_u32 count) (fun (actual : U32) =>
+      if raw_bool_and (raw_bool_not (u32_less requested actual))
+        (if writing then raw_bool_not (u32_equal actual zero) else True) then
+        runtime_pure U32 zero
+      else raw_windows_file_restore_count count saved (raw_windows_general_error one));
 
 -- One synchronous operation, at most U32::MAX bytes. Buffers/count may change
 -- only after validation. OS failure may have transferred a prefix; count is

@@ -208,19 +208,17 @@ def match_arms (lines : List (List Nat)) : List (Pair String Nat) :=
     match ls with
     | Nil => reverse(Pair String Nat, acc)
     | Cons cs rest =>
-        match drop_while Nat is_ws cs with
-        | Cons p after_pipe =>
-            if eq_nat p ch_pipe then
-              match arm_key_cs after_pipe with
-              | Nothing => go rest (S n) acc
-              | Just key =>
-                  go rest (S n)
-                    (Cons (Pair String Nat)
-                      (MkPair String Nat key n) acc)
-              end
-            else go rest (S n) acc
-        | Nil => go rest (S n) acc
-        end
+        let next : List (Pair String Nat) :=
+          match drop_while Nat is_ws cs with
+          | Cons p after_pipe =>
+              if eq_nat p ch_pipe then
+                if let Just key := arm_key_cs after_pipe then
+                  Cons (Pair String Nat) (MkPair String Nat key n) acc
+                else acc
+              else acc
+          | Nil => acc
+          end in
+        go rest (S n) next
     end) lines (S Z) (Nil (Pair String Nat));
 
 def idents_in_cs (codes : List Nat) : List String :=
@@ -288,41 +286,31 @@ def refs_for_file_indexed (file : Nat) (lines : List (List Nat)) (index : Analyz
           if orb(eq_nat kind 2, eq_nat kind 3) then
             let parsed : Maybe (Pair String Nat) :=
               if eq_nat kind 3 then parse_kw_name_cs cs kw_axiom_cs else parse_kw_name_cs cs kw_def_cs in
-            match parsed with
-            | Just p =>
-                let (MkPair nm _) := p in
-                local_slot (str_codes nm)
-            | Nothing => cur
-            end
+            if let Just p := parsed then
+              let (MkPair nm _) := p in
+              local_slot (str_codes nm)
+            else cur
           else cur in
-        match eq_nat source_slot no_idx with
-        | True => go rest source_slot acc
-        | False =>
-            let toks : List String := idents_in_cs cs in
-            let acc2 : List ARef :=
-              (fix tk (ts : List String) (a : List ARef) : List ARef :=
-                match ts with
-                | Nil => a
-                | Cons nm ts' =>
-                    let name : List Nat := str_codes nm in
-                    let local_target : Nat := local_slot name in
-                    match orb(kw_token nm, eq_nat local_target source_slot) with
-                    | True => tk ts' a
-                    | False =>
-                        match eq_nat local_target no_idx with
-                        | True =>
-                            -- The text pass has no import-resolution facts.
-                            let global_target : Nat :=
-                              source_name_index_lookup name globals ?? no_idx in
-                            if eq_nat global_target no_idx then tk ts' a
-                            else tk(ts', Cons ARef (MkARef source_slot global_target) a)
-                        | False =>
-                            tk(ts', Cons ARef (MkARef source_slot local_target) a)
-                        end
-                    end
-                end) toks acc in
-            go rest source_slot acc2
-        end
+        if eq_nat source_slot no_idx then go rest source_slot acc
+        else
+          let toks : List String := idents_in_cs cs in
+          let acc2 : List ARef :=
+            (fix tk (ts : List String) (a : List ARef) : List ARef :=
+              match ts with
+              | Nil => a
+              | Cons nm ts' =>
+                  let name : List Nat := str_codes nm in
+                  let local_target : Nat := local_slot name in
+                  if orb(kw_token nm, eq_nat local_target source_slot) then tk ts' a
+                  else if eq_nat local_target no_idx then
+                    -- The text pass has no import-resolution facts.
+                    let global_target : Nat :=
+                      source_name_index_lookup name globals ?? no_idx in
+                    if eq_nat global_target no_idx then tk ts' a
+                    else tk(ts', Cons ARef (MkARef source_slot global_target) a)
+                  else tk(ts', Cons ARef (MkARef source_slot local_target) a)
+              end) toks acc in
+          go rest source_slot acc2
     end) lines no_idx (Nil ARef);
 
 def head_seen (stk : List (List String)) : List String :=

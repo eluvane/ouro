@@ -528,19 +528,11 @@ def top_has_assign (src : List Nat) : Bool :=
         | Cons c rest =>
             match rest with
             | Cons c2 _ =>
-                match andb (eqNat depth Z)
-                      (andb(eqNat c ch_colon_p, eqNat c2 ch_eq_p)) with
-                | True => True
-                | False =>
-                    match source_is_comment xs with
-                    | True => go fuel2 (source_skip_line rest) False depth
-                    | False =>
-                        match source_is_literal_start literal_prior xs with
-                        | True => go fuel2 (source_skip_literal xs) False depth
-                        | False => go fuel2 rest (source_is_ident_char c) (bump_depth c depth)
-                        end
-                    end
-                end
+                if andb (eqNat depth Z) (andb(eqNat c ch_colon_p, eqNat c2 ch_eq_p)) then True
+                else if source_is_comment xs then go fuel2 (source_skip_line rest) False depth
+                else if source_is_literal_start literal_prior xs then
+                    go fuel2 (source_skip_literal xs) False depth
+                else go fuel2 rest (source_is_ident_char c) (bump_depth c depth)
             | Nil => False
             end
         end
@@ -575,19 +567,11 @@ def top_has_with (src : List Nat) : Bool :=
         match xs with
         | Nil => False
         | Cons c rest =>
-            match andb(eqNat depth Z, andb(notb prior_ident, word_at w_with xs)) with
-            | True => True
-            | False =>
-                match source_is_comment xs with
-                | True => go fuel2 (source_skip_line rest) depth False
-                | False =>
-                    match source_is_literal_start prior_ident xs with
-                    | True => go fuel2 (source_skip_literal xs) depth False
-                    | False => go fuel2 rest (bump_depth c depth)
-                        (source_is_ident_char c)
-                    end
-                end
-            end
+            if andb(eqNat depth Z, andb(notb prior_ident, word_at w_with xs)) then True
+            else if source_is_comment xs then go fuel2 (source_skip_line rest) depth False
+            else if source_is_literal_start prior_ident xs then
+                go fuel2 (source_skip_literal xs) depth False
+            else go fuel2 rest (bump_depth c depth) (source_is_ident_char c)
         end
     end) (length Nat src) src Z False;
 
@@ -609,22 +593,13 @@ def src_has_record_keyword (src : List Nat) : Bool :=
         match xs with
         | Nil => False
         | Cons c rest =>
-            match source_is_comment xs with
-            | True => go(fuel2, source_skip_line rest, False)
-            | False =>
-                match source_is_literal_start literal_prior xs with
-                | True => go(fuel2, source_skip_literal xs, False)
-                | False =>
-                    match source_is_ident_start c with
-                    | True =>
-                        match source_word_at w_record xs with
-                        | True => True
-                        | False => go fuel2 (source_skip_ident rest) True
-                        end
-                    | False => go fuel2 rest (source_is_ident_char c)
-                    end
-                end
-            end
+            if source_is_comment xs then go(fuel2, source_skip_line rest, False)
+            else if source_is_literal_start literal_prior xs then
+                go(fuel2, source_skip_literal xs, False)
+            else if source_is_ident_start c then
+                if source_word_at w_record xs then True
+                else go fuel2 (source_skip_ident rest) True
+            else go fuel2 rest (source_is_ident_char c)
         end
     end) (length Nat src) src False;
 
@@ -699,72 +674,50 @@ def records_maybe_needed (src : List Nat) : Bool :=
         match xs with
         | Nil => False
         | Cons c rest =>
-            match source_is_comment xs with
-            | True => go(fuel2, source_skip_line rest, False)
-            | False =>
-                match source_is_literal_start literal_prior xs with
-                | True => go(fuel2, source_skip_literal xs, False)
-                | False =>
-                    match source_is_ident_start c with
-                    | True =>
-                        match source_take_ident xs with
-                        | MkPair id after =>
-                            match source_bytes_equal id w_record with
-                            | True => True
-                            | False =>
-                                match source_bytes_equal id w_let_p with
-                                | False => go fuel2 after True
-                                | True =>
-                                    match skip_ws_p after with
-                                    | Cons brace brace_tail =>
-                                        match eqNat brace ch_lbrace_p with
-                                        | False => go fuel2 after True
-                                        | True =>
-                                            match matching_brace (Cons Nat brace brace_tail) with
-                                            | Nothing => go fuel2 after True
-                                            | Just block =>
-                                                match block with
-                                                | MkPair body tail =>
-                                                    orb(go fuel2 (strip_braces body) False, go fuel2 tail False)
-                                                end
-                                            end
-                                        end
-                                    | Nil => go fuel2 after True
-                                    end
-                                end
-                            end
-                        end
-                    | False =>
-                        match eqNat c ch_dot_p with
-                        | True => True
-                        | False =>
-                            match eqNat c ch_lbrace_p with
-                            | True =>
-                                match matching_brace xs with
-                                | Nothing => go fuel2 rest (source_is_ident_char c)
-                                | Just p =>
-                                    match p with
+            if source_is_comment xs then go(fuel2, source_skip_line rest, False)
+            else if source_is_literal_start literal_prior xs then
+                go(fuel2, source_skip_literal xs, False)
+            else if source_is_ident_start c then
+                match source_take_ident xs with
+                | MkPair id after =>
+                    if source_bytes_equal id w_record then True
+                    else if source_bytes_equal id w_let_p then
+                        match skip_ws_p after with
+                        | Cons brace brace_tail =>
+                            if eqNat brace ch_lbrace_p then
+                                match matching_brace (Cons Nat brace brace_tail) with
+                                | Nothing => go fuel2 after True
+                                | Just block =>
+                                    match block with
                                     | MkPair body tail =>
-                                        let inner : List Nat := strip_braces body in
-                                        match record_trailing_lambda_parts inner with
-                                        | Just parts =>
-                                            orb(go fuel2 (snd (List Nat) (List Nat) parts) False,
-                                              go fuel2 tail False)
-                                        | Nothing =>
-                                            match orb (top_has_assign inner)
-                                                  (orb(top_starts_pun inner, top_has_with inner)) with
-                                            | True => True
-                                            | False => go fuel2 tail False
-                                            end
-                                        end
+                                        orb(go fuel2 (strip_braces body) False, go fuel2 tail False)
                                     end
                                 end
-                            | False => go fuel2 rest (source_is_ident_char c)
-                            end
+                            else go fuel2 after True
+                        | Nil => go fuel2 after True
+                        end
+                    else go fuel2 after True
+                end
+            else if eqNat c ch_dot_p then True
+            else if eqNat c ch_lbrace_p then
+                match matching_brace xs with
+                | Nothing => go fuel2 rest (source_is_ident_char c)
+                | Just p =>
+                    match p with
+                    | MkPair body tail =>
+                        let inner : List Nat := strip_braces body in
+                        match record_trailing_lambda_parts inner with
+                        | Just parts =>
+                            orb(go fuel2 (snd (List Nat) (List Nat) parts) False,
+                              go fuel2 tail False)
+                        | Nothing =>
+                            if orb (top_has_assign inner)
+                                (orb(top_starts_pun inner, top_has_with inner)) then True
+                            else go fuel2 tail False
                         end
                     end
                 end
-            end
+            else go fuel2 rest (source_is_ident_char c)
         end
     end) (length Nat src) src False;
 
@@ -825,23 +778,16 @@ def field_type_has_top_arrow (input : List Nat) : Bool :=
         match xs with
         | Nil => False
         | Cons c rest =>
-            match source_is_comment xs with
-            | True => go remaining (source_skip_line rest) False depth
-            | False =>
-                match source_is_literal_start literal_prior xs with
-                | True => go remaining (source_skip_literal xs) False depth
-                | False =>
-                    match rest with
-                    | Nil => False
-                    | Cons next _ =>
-                        match andb(eqNat depth Z,
-                              andb(eqNat c 45, eqNat next 62)) with
-                        | True => True
-                        | False => go remaining rest (source_is_ident_char c) (bump_depth c depth)
-                        end
-                    end
+            if source_is_comment xs then go remaining (source_skip_line rest) False depth
+            else if source_is_literal_start literal_prior xs then
+                go remaining (source_skip_literal xs) False depth
+            else
+                match rest with
+                | Nil => False
+                | Cons next _ =>
+                    if andb(eqNat depth Z, andb(eqNat c 45, eqNat next 62)) then True
+                    else go remaining rest (source_is_ident_char c) (bump_depth c depth)
                 end
-            end
         end
     end) (S (length Nat input)) input False Z;
 

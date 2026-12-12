@@ -28,19 +28,13 @@ def managed_arm_bind : Nat -> Nat -> ManagedScope -> CoreTerm -> MirValue -> Nat
     match remaining with
     | Z => Right NativeLowerError ManagedArm (ManagedArmOf scope branch field state)
     | S more => match fuel with | Z => Left NativeLowerError ManagedArm LowerResourceExhausted
-      | S next => match lower_term_view branch with
-        | LowerLambdaTerm annotation body => match is_sort_ann annotation with
+      | S next => if let LowerLambdaTerm annotation body := (lower_term_view branch : LowerTermView) then
+          match is_sort_ann annotation with
           | True => bind_fields next more (Cons(Maybe MirValue, Nothing MirValue, scope)) body scrutinee field state
           | False => lower_bind ManagedResult ManagedArm (managed_load MirManagedPtr scrutinee (add(56, mul 8 field)) state)
               (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf value after =>
                 bind_fields next more (Cons(Maybe MirValue, Just MirValue value, scope)) body scrutinee (S field) after end) end
-        | LowerLocalTerm _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9)
-        | LowerApplyTerm _ _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9)
-        | LowerLetTerm _ _ _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9)
-        | LowerGlobalTerm _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9)
-        | LowerConstructorTerm _ _ _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9)
-        | LowerCaseTerm _ _ _ _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9)
-        | LowerOtherTerm _ => Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9) end end end;
+        else Left NativeLowerError ManagedArm (LowerUnsupportedTerm 9) end end;
 
 -- Count erased and live binders before generating loads, so a malformed
 -- object cannot make field binding read beyond the declared payload range.
@@ -48,16 +42,10 @@ def managed_arm_count : Nat -> Nat -> CoreTerm -> Either NativeLowerError Nat :=
   fix count_fields (fuel : Nat) (remaining : Nat) (branch : CoreTerm) : Either NativeLowerError Nat :=
     match remaining with | Z => Right NativeLowerError Nat 0
     | S more => match fuel with | Z => Left NativeLowerError Nat LowerResourceExhausted
-      | S next => match lower_term_view branch with
-        | LowerLambdaTerm annotation body => lower_map Nat Nat (fun (fields : Nat) =>
+      | S next => if let LowerLambdaTerm annotation body := (lower_term_view branch : LowerTermView) then
+          lower_map Nat Nat (fun (fields : Nat) =>
             match is_sort_ann annotation with | True => fields | False => S fields end) (count_fields next more body)
-        | LowerLocalTerm _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9)
-        | LowerApplyTerm _ _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9)
-        | LowerLetTerm _ _ _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9)
-        | LowerGlobalTerm _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9)
-        | LowerConstructorTerm _ _ _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9)
-        | LowerCaseTerm _ _ _ _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9)
-        | LowerOtherTerm _ => Left NativeLowerError Nat (LowerUnsupportedTerm 9) end end end;
+        else Left NativeLowerError Nat (LowerUnsupportedTerm 9) end end;
 
 def managed_selected_arm (step : ManagedStep) (fuel : Nat) (scope : ManagedScope) (arity : Nat)
     (branch : CoreTerm) (scrutinee : MirValue) (count : MirValue) (state : ManagedState)
@@ -116,17 +104,11 @@ def managed_case_body (compiler : ManagedCompiler) (step : ManagedStep) (fuel : 
 
 def managed_nat_selected (step : ManagedStep) (scope : ManagedScope) (branch : CoreTerm)
     (predecessor : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    match lower_term_view branch with
-    | LowerLambdaTerm annotation body => lower_bind Unit ManagedResult
+    if let LowerLambdaTerm annotation body := (lower_term_view branch : LowerTermView) then
+      lower_bind Unit ManagedResult
         (lower_require(notb (is_sort_ann annotation), LowerUnsupportedTerm 9))
         (fun (_ : Unit) => step (Cons(Maybe MirValue, Just MirValue predecessor, scope)) body state)
-    | LowerLocalTerm _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9)
-    | LowerApplyTerm _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9)
-    | LowerLetTerm _ _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9)
-    | LowerGlobalTerm _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9)
-    | LowerConstructorTerm _ _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9)
-    | LowerCaseTerm _ _ _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9)
-    | LowerOtherTerm _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9) end;
+    else Left NativeLowerError ManagedResult (LowerUnsupportedTerm 9);
 
 def managed_nat_case_arms (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (scrutinee : MirValue) (zero_branch : CoreTerm) (successor_branch : CoreTerm) (state : ManagedState)

@@ -35,9 +35,7 @@ private def buffer_load_scalar (base : RawPtr U8) (capacity : USize) (offset : U
     (width : USize) (layout : SystemsBufferLayout) : Runtime (Maybe SystemsBufferScalar) :=
     -- The reservation and each checked offset are aligned to width.
     runtime_bind Bool (Maybe SystemsBufferScalar) (raw_buffer_range base capacity offset width) (fun (valid : Bool) =>
-      match valid with
-      | False => runtime_pure (Maybe SystemsBufferScalar) (Nothing SystemsBufferScalar)
-      | True => match layout with
+      if valid then match layout with
         | SystemsBufferU8 =>
             runtime_bind (RawPtr U8) (Maybe SystemsBufferScalar) (raw_add U8 base offset) (fun (cell : RawPtr U8) =>
               runtime_bind U8 (Maybe SystemsBufferScalar) (raw_load_u8 cell) (fun (value : U8) =>
@@ -46,7 +44,7 @@ private def buffer_load_scalar (base : RawPtr U8) (capacity : USize) (offset : U
             runtime_bind U32 (Maybe SystemsBufferScalar) (raw_load_word_at base offset) (fun (value : U32) =>
               runtime_pure (Maybe SystemsBufferScalar) (Just SystemsBufferScalar (SystemsBufferWord value)))
         end
-      end);
+      else runtime_pure (Maybe SystemsBufferScalar) (Nothing SystemsBufferScalar));
 
 private def buffer_scalar_to_nat (scalar : SystemsBufferScalar) : Nat :=
     match scalar with
@@ -66,10 +64,8 @@ private def buffer_run_instruction (base : RawPtr U8) (capacity : USize) (width 
     | Just offset => match instruction with
       | SystemsBufferStoreAt _ scalar =>
           runtime_bind Bool BufferExecution (buffer_run_store base capacity offset scalar) (fun (stored : Bool) =>
-            runtime_pure BufferExecution (match stored with
-              | False => BufferExecutionFailed (SystemsBufferStoreRejected byte_offset)
-              | True => BufferExecutionPending pending reversed
-              end))
+            runtime_pure BufferExecution (if stored then BufferExecutionPending pending reversed
+              else BufferExecutionFailed (SystemsBufferStoreRejected byte_offset)))
       | SystemsBufferLoadAt _ =>
           runtime_bind (Maybe SystemsBufferScalar) BufferExecution (buffer_load_scalar base capacity offset width layout)
             (fun (loaded : Maybe SystemsBufferScalar) => runtime_pure BufferExecution (match loaded with
@@ -121,11 +117,9 @@ private def buffer_run_body (base : RawPtr U8) (capacity : USize) (width : USize
 private def buffer_release_pages (base : RawPtr U8) (one : U8) : Runtime Bool :=
     -- Release failure preserves ownership. Terminate before returning a result.
     runtime_bind Bool Bool (raw_pages_release base) (fun (released : Bool) =>
-      match released with
-      | True => runtime_pure Bool True
-      | False => runtime_bind Unit Bool (raw_windows_panic_code (u8_to_u32 one))
-          (fun (_ : Unit) => runtime_pure Bool False)
-      end);
+      if released then runtime_pure Bool True
+      else runtime_bind Unit Bool (raw_windows_panic_code (u8_to_u32 one))
+        (fun (_ : Unit) => runtime_pure Bool False));
 
 private def buffer_take_pages (capacity : USize) (width : USize) : Runtime (Maybe (RawPtr U8)) :=
     runtime_bind (RawPtr U8) (Maybe (RawPtr U8)) (raw_pages_allocate capacity width) (fun (base : RawPtr U8) =>
@@ -136,10 +130,8 @@ private def buffer_take_pages (capacity : USize) (width : USize) : Runtime (Mayb
 private def buffer_run_release (base : RawPtr U8) (one : U8) (result : SystemsBufferResult)
     : Runtime SystemsBufferResult :=
     runtime_bind Bool SystemsBufferResult (buffer_release_pages base one) (fun (released : Bool) =>
-      match released with
-      | True => runtime_pure SystemsBufferResult result
-      | False => buffer_run_error SystemsBufferReleaseFailed
-      end);
+      if released then runtime_pure SystemsBufferResult result
+      else buffer_run_error SystemsBufferReleaseFailed);
 
 private def buffer_run_allocate (image : SystemsBufferImage) (capacity : USize) (width : USize) (one : U8)
     : Runtime SystemsBufferResult :=
@@ -241,10 +233,8 @@ private def systems_run_access (reservation : SysReservation) (access : SystemsB
     | Just offset => match access with
       | SystemsBufferStoreAt _ value =>
           runtime_bind Bool SysExecution (buffer_run_store base capacity offset value) (fun (stored : Bool) =>
-            match stored with
-            | False => systems_run_failed (SystemsStoreRejected identity byte_offset) live
-            | True => runtime_pure SysExecution (SysRunning pending live reversed)
-            end)
+            if stored then runtime_pure SysExecution (SysRunning pending live reversed)
+            else systems_run_failed (SystemsStoreRejected identity byte_offset) live)
       | SystemsBufferLoadAt _ =>
           let load : Runtime (Maybe SystemsBufferScalar) :=
             buffer_load_scalar base capacity offset (SysReservation_width reservation) (SysReservation_layout reservation) in
@@ -279,11 +269,10 @@ private def systems_run_step (one : U8) (pending : List SystemsInstruction) (liv
     | SysRelease identity => match locate identity with
       | Nothing => systems_run_failed (SystemsReservationUnavailable identity) live
       | Just reservation => runtime_bind Bool SysExecution (buffer_release_pages (SysReservation_base reservation) one)
-          (fun (released : Bool) => match released with
-            | False => runtime_pure SysExecution (SysReleaseStopped identity)
-            | True => runtime_pure SysExecution
-                (SysRunning pending (systems_remove_reservation identity live) reversed)
-            end)
+          (fun (released : Bool) =>
+            if released then runtime_pure SysExecution
+              (SysRunning pending (systems_remove_reservation identity live) reversed)
+            else runtime_pure SysExecution (SysReleaseStopped identity))
       end
     | SysFail reason => systems_run_failed (SystemsRaised reason) live
     end;

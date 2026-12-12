@@ -128,10 +128,7 @@ def pe_bytes_equal (left : List Nat) (right : List Nat) : Bool :=
       | Nil, Cons _ _ => False
       | Cons _ _, Nil => False
       | Cons left_head left_tail, Cons right_head right_tail =>
-          match eq_nat left_head right_head with
-          | True => equal left_tail right_tail
-          | False => False
-          end
+          if eq_nat left_head right_head then equal left_tail right_tail else False
       end) left right;
 
 -- A whole section can be much larger than an instruction's byte list. Keep
@@ -191,10 +188,7 @@ def pe_library_equal (left : List Nat) (right : List Nat) : Bool :=
       | Nil, Cons _ _ => False
       | Cons _ _, Nil => False
       | Cons left_head left_tail, Cons right_head right_tail =>
-          match eq_nat(pe_lower_ascii left_head, pe_lower_ascii right_head) with
-          | True => equal left_tail right_tail
-          | False => False
-          end
+          if eq_nat(pe_lower_ascii left_head, pe_lower_ascii right_head) then equal left_tail right_tail else False
       end) left right;
 
 def pe_align (alignment : Nat) (value : Nat) : Nat :=
@@ -259,38 +253,30 @@ def pe_find_section (kind : PeSection) : List PePlacedSection -> Maybe PePlacedS
     match sections with
     | Nil => Nothing PePlacedSection
     | Cons section rest =>
-      match section with
-      | PeSectionAt tag _ _ _ _ =>
-        match pe_section_equal kind tag with | True => Just PePlacedSection section | False => pe_find_section rest end
-      end
+      let (PeSectionAt tag _ _ _ _) := section in
+      if pe_section_equal kind tag then Just PePlacedSection section else pe_find_section rest
     end;
 
 def pe_layout_empty : PeLayout := PeLayoutAt pe_section_alignment pe_header_size ([] : List PePlacedSection);
 
 def pe_advance (alignment : Nat) (start : Nat) (size : Nat) : Either PeError Nat :=
-    match andb(leb_nat start pe_max_rva, leb_nat(size, sub pe_max_rva alignment)) with
-    | False => Left PeError Nat PeImageTooLarge
-    | True =>
+    if andb(leb_nat start pe_max_rva, leb_nat(size, sub pe_max_rva alignment)) then
       let rounded : Nat := pe_align(alignment, maxNat 1 size) in
-      match leb_nat(rounded, sub pe_max_rva start) with
-      | False => Left PeError Nat PeImageTooLarge
-      | True => Right PeError Nat (add start rounded)
-      end
-    end;
+      if leb_nat(rounded, sub pe_max_rva start) then Right PeError Nat (add start rounded)
+      else Left PeError Nat PeImageTooLarge
+    else Left PeError Nat PeImageTooLarge;
 
 def pe_place_section (layout : PeLayout) (kind : PeSection) (bytes : List Nat) : Either PeError PeLayout :=
-    match layout with
-    | PeLayoutAt next_rva next_file sections =>
-      let size : Nat := length Nat bytes in
-      match pe_advance pe_section_alignment next_rva size with
+    let (PeLayoutAt next_rva next_file sections) := layout in
+    let size : Nat := length Nat bytes in
+    match pe_advance pe_section_alignment next_rva size with
+    | Left err => Left PeError PeLayout err
+    | Right end_rva =>
+      match pe_advance pe_file_alignment next_file size with
       | Left err => Left PeError PeLayout err
-      | Right end_rva =>
-        match pe_advance pe_file_alignment next_file size with
-        | Left err => Left PeError PeLayout err
-        | Right end_file => Right PeError PeLayout
-            (PeLayoutAt end_rva end_file
-              (append PePlacedSection sections ([PeSectionAt kind next_rva next_file (sub end_file next_file) bytes] : List PePlacedSection)))
-        end
+      | Right end_file => Right PeError PeLayout
+          (PeLayoutAt end_rva end_file
+            (append PePlacedSection sections ([PeSectionAt kind next_rva next_file (sub end_file next_file) bytes] : List PePlacedSection)))
       end
     end;
 
@@ -314,31 +300,23 @@ private def pe_symbol_location_valid (kind : PeSection) (offset : Nat) : Bool :=
 
 private def pe_symbol_rva_in (name : Nat) (offset : Nat) (measured : Pair PePlacedSection Nat)
     : Either PeError Nat :=
-    match measured with | MkPair section size =>
-      match section with | PeSectionAt _ rva _ _ _ =>
-        match ltb_nat offset size with
-        | False => Left PeError Nat (PeInvalidSymbol name)
-        | True => Right PeError Nat (add rva offset)
-        end
-      end
-    end;
+    let (MkPair section size) := measured in
+    let (PeSectionAt _ rva _ _ _) := section in
+    if ltb_nat offset size then Right PeError Nat (add rva offset)
+    else Left PeError Nat (PeInvalidSymbol name);
 
 def pe_symbol_rva_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat))
     (symbols : List PeSymbol) (name : Nat) : Either PeError Nat :=
     match pe_find_symbol name symbols with
     | Nothing => Left PeError Nat (PeMissingSymbol name)
     | Just symbol =>
-      match symbol with
-      | PeNamedSymbol _ kind offset =>
-        match pe_symbol_location_valid kind offset with
-        | False => Left PeError Nat (PeInvalidSymbol name)
-        | True =>
-          match lookup kind with
-          | Nothing => Left PeError Nat (PeInvalidSymbol name)
-          | Just measured => pe_symbol_rva_in name offset measured
-          end
+      let (PeNamedSymbol _ kind offset) := symbol in
+      if pe_symbol_location_valid kind offset then
+        match lookup kind with
+        | Nothing => Left PeError Nat (PeInvalidSymbol name)
+        | Just measured => pe_symbol_rva_in name offset measured
         end
-      end
+      else Left PeError Nat (PeInvalidSymbol name)
     end;
 
 def pe_symbol_rva (sections : List PePlacedSection) (symbols : List PeSymbol) (name : Nat) : Either PeError Nat :=

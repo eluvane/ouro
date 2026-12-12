@@ -92,6 +92,9 @@ def managed_reach_equal (left : Either NativeLowerError (List Nat))
     match left with | Left _ => andb(managed_reach_resource left, managed_reach_resource right)
     | Right ids => match right with | Left _ => False | Right other => pe_bytes_equal ids other end end;
 
+private def managed_reach_expected (result : Either NativeLowerError (List Nat)) (expected : List Nat) : Bool :=
+    managed_reach_equal(result, Right NativeLowerError (List Nat) expected);
+
 def managed_reach_equivalent (entries : List Entry) (body_fuel : Nat) (fuel : Nat)
     (pending : List Nat) (seen : List Nat) : Bool :=
     let reference : Either NativeLowerError (List Nat) := managed_reach_reference entries body_fuel fuel pending seen in
@@ -139,10 +142,9 @@ def managed_reach_numeric (_ : Unit) : Bool :=
     let entries : List Entry := [MkEntry(packed, CSort 0, Just CoreTerm (CConst wide)),
       MkEntry(wide, CSort 0, Nothing CoreTerm), MkEntry(boundary, CSort 0, Nothing CoreTerm)] in
     andb (managed_reach_all_fuels entries ([raw, boundary, packed] : List Nat) [])
-      (andb (managed_reach_equal(managed_raw_reachable entries 2 4 [raw, boundary, packed] [],
-          Right NativeLowerError (List Nat) [boundary, wide, raw]))
-        (managed_reach_equal(managed_raw_reachable entries 0 2 [packed, raw] [raw, raw, wide],
-          Right NativeLowerError (List Nat) [raw, raw, wide])));
+      (andb (managed_reach_expected(managed_raw_reachable entries 2 4 [raw, boundary, packed] [],
+        [boundary, wide, raw]))
+        (managed_reach_expected(managed_raw_reachable entries 0 2 [packed, raw] [raw, raw, wide], [raw, raw, wide])));
 
 def managed_reach_checked_source (_ : Unit) : Bool :=
     match compile_checked_source 1000 (prim_string_to_char_codes
@@ -153,8 +155,8 @@ def managed_reach_checked_source (_ : Unit) : Bool :=
           | Left _ => False | Right dependency =>
             let entries : List Entry := checked_program_entries checked in
             andb (managed_reach_all_fuels entries [entry] [])
-              (managed_reach_equal(managed_raw_reachable entries 2 2 [entry] [],
-                Right NativeLowerError (List Nat) [dependency, entry])) end end end end;
+              (managed_reach_expected(managed_raw_reachable entries 2 2 [entry] [],
+                [dependency, entry])) end end end end;
 
 def managed_reach_tests (_ : Unit) : List StartupTest :=
     [startup_test_assert "raw and indexed reachability retain ordered references and duplicate fuel"
@@ -165,43 +167,38 @@ def managed_reach_tests (_ : Unit) : List StartupTest :=
         (managed_reach_all_fuels [MkEntry(10, CSort 0, Just CoreTerm (CConst 10))] [10] []),
       startup_test_assert "first bodyless duplicate wins even when the later body cannot be traversed"
         (andb (managed_reach_all_fuels managed_reach_duplicates [10] [])
-          (managed_reach_equal(managed_raw_reachable managed_reach_duplicates 0 1 [10] [],
-            Right NativeLowerError (List Nat) [10]))),
+          (managed_reach_expected(managed_raw_reachable managed_reach_duplicates 0 1 [10] [], [10]))),
       startup_test_assert "reversing duplicate declarations selects the first definition body"
         (andb (managed_reach_all_fuels (reverse Entry managed_reach_duplicates) [10] [])
-          (managed_reach_equal(managed_raw_reachable (reverse Entry managed_reach_duplicates) 2 2 [10] [],
-            Right NativeLowerError (List Nat) [90, 10]))),
+          (managed_reach_expected(managed_raw_reachable (reverse Entry managed_reach_duplicates) 2 2 [10] [],
+            [90, 10]))),
       startup_test_assert "constructor reservations and role metadata do not shadow actual globals"
         (andb (managed_reach_all_fuels managed_reach_reserved [12, 13, 10, 11, 12, 13] [])
-          (managed_reach_equal(managed_raw_reachable managed_reach_reserved 2 7 [12, 13, 10, 11, 12, 13] [],
-            Right NativeLowerError (List Nat) [20, 11, 10]))),
+          (managed_reach_expected(managed_raw_reachable managed_reach_reserved 2 7 [12, 13, 10, 11, 12, 13] [],
+            [20, 11, 10]))),
       startup_test_assert "bound intrinsics remain reachable without inspecting a body"
         (andb (managed_reach_all_fuels managed_reach_binding [50, 50] [])
-          (managed_reach_equal(managed_raw_reachable managed_reach_binding 0 2 [50, 50] [],
-            Right NativeLowerError (List Nat) [50]))),
+          (managed_reach_expected(managed_raw_reachable managed_reach_binding 0 2 [50, 50] [], [50]))),
       startup_test_assert "initial seen retains duplicate and missing IDs in their complete order"
         (andb (managed_reach_all_fuels managed_reach_cycle [10, 20, 77, 99] [99, 10, 99, 77])
-          (managed_reach_equal(managed_raw_reachable managed_reach_cycle 2 5 [10, 20, 77, 99] [99, 10, 99, 77],
-            Right NativeLowerError (List Nat) [20, 99, 10, 99, 77]))),
+          (managed_reach_expected(managed_raw_reachable managed_reach_cycle 2 5 [10, 20, 77, 99] [99, 10, 99, 77],
+            [20, 99, 10, 99, 77]))),
       startup_test_assert "empty pending returns initial seen before either fuel refusal"
         (andb (managed_reach_equivalent managed_reach_graph 0 0 [] [99, 10, 99])
-          (managed_reach_equal(managed_raw_reachable managed_reach_graph 0 0 [] [99, 10, 99],
-            Right NativeLowerError (List Nat) [99, 10, 99]))),
+          (managed_reach_expected(managed_raw_reachable managed_reach_graph 0 0 [] [99, 10, 99], [99, 10, 99]))),
       startup_test_assert "nonempty zero fuel refuses before missing-ID lookup"
         (andb (managed_reach_equivalent [] 0 0 [99] [])
           (managed_reach_resource (managed_raw_reachable [] 0 0 [99] []))),
       startup_test_assert "missing globals skip body traversal and never enter seen"
         (andb (managed_reach_all_fuels managed_reach_duplicates [77, 10, 77] [])
-          (managed_reach_equal(managed_raw_reachable [] 0 1 [77] [], Right NativeLowerError (List Nat) []))),
+          (managed_reach_expected(managed_raw_reachable [] 0 1 [77] [], []))),
       startup_test_assert "seen globals bypass body failure but duplicate visits still consume fuel"
-        (andb (managed_reach_equal(managed_raw_reachable managed_reach_graph 0 1 [10] [10],
-            Right NativeLowerError (List Nat) [10]))
+        (andb (managed_reach_expected(managed_raw_reachable managed_reach_graph 0 1 [10] [10], [10]))
           (andb (managed_reach_resource (managed_raw_reachable managed_reach_graph 0 1 [10] []))
             (managed_reach_resource (managed_raw_reachable managed_reach_duplicates 0 1 [10, 10] [])))),
       startup_test_assert "ordered reference traversal preserves the exact successful fuel boundary"
         (andb (managed_reach_resource (managed_raw_reachable managed_reach_graph 4 3 [10] []))
-          (managed_reach_equal(managed_raw_reachable managed_reach_graph 4 4 [10] [],
-            Right NativeLowerError (List Nat) [30, 20, 10]))),
+          (managed_reach_expected(managed_raw_reachable managed_reach_graph 4 4 [10] [], [30, 20, 10]))),
       startup_test_assert "wide and Peano-built IDs retain numeric membership and original payloads" (managed_reach_numeric MkUnit),
       startup_test_assert "checked and strict-replayed source feeds the same raw and indexed traversal"
         (managed_reach_checked_source MkUnit)];
@@ -426,12 +423,23 @@ def managed_entry_dispatch_family_payload (entries : List Entry) : Bool :=
                   (match lower_core_list_equal 500 0 [first_type, last_type] [CInd 10, CInd 10] with
                    | Left _ => False | Right _ => True end) end end end) end end end;
 
+private def managed_entry_dispatch_value (compiler : ManagedCompiler) (fuel : Nat) (id : Nat)
+    : Either NativeLowerError ManagedResult :=
+    managed_global_value compiler managed_entry_dispatch_step fuel id (managed_phase_state []);
+
+private def managed_entry_dispatch_spine (compiler : ManagedCompiler) (fuel : Nat) (id : Nat)
+    : Either NativeLowerError ManagedResult :=
+    managed_spine_global compiler managed_entry_dispatch_step ([] : List (Maybe MirValue)) fuel
+      (MkPair Nat (List CoreTerm) id []) managed_entry_dispatch_fallback (managed_phase_state []);
+
+private def managed_entry_dispatch_unknown (compiler : ManagedCompiler) (fuel : Nat) (id : Nat) : Bool :=
+    andb (managed_lookup_error ManagedResult 1 id (managed_entry_dispatch_value compiler fuel id))
+      (managed_lookup_error ManagedResult 1 id (managed_entry_dispatch_spine compiler fuel id));
+
 def managed_entry_dispatch_pair (entries : List Entry) (id : Nat) : Bool :=
     let compiler : ManagedCompiler := managed_lookup_raw entries in
     andb (managed_entry_index_same entries id)
-      (managed_entry_dispatch_plain (managed_spine_global compiler managed_entry_dispatch_step
-        ([] : List (Maybe MirValue)) 0
-        (MkPair Nat (List CoreTerm) id []) managed_entry_dispatch_fallback (managed_phase_state [])));
+      (managed_entry_dispatch_plain (managed_entry_dispatch_spine compiler 0 id));
 
 def managed_entry_dispatch_bound (_ : Unit) : Bool :=
     let bound : Entry := MkBoundEntry 7 (CSort 1)
@@ -440,15 +448,11 @@ def managed_entry_dispatch_bound (_ : Unit) : Bool :=
     let definition : Entry := MkEntry(7, CSort 1, Just CoreTerm (CSort 0)) in
     let compiler : ManagedCompiler := managed_lookup_raw [bodyless, bound] in
     let reversed : ManagedCompiler := managed_lookup_raw [bound, bodyless] in
-    andb (managed_lookup_error ManagedResult 1 7
-      (managed_global_value compiler managed_entry_dispatch_step 0 7 (managed_phase_state [])))
+    andb (managed_lookup_error ManagedResult 1 7 (managed_entry_dispatch_value compiler 0 7))
       (andb (managed_entry_dispatch_pair [bodyless, bound] 7)
-        (andb (managed_entry_dispatch_rejected 2
-          (managed_global_value reversed managed_entry_dispatch_step 0 7 (managed_phase_state [])))
+        (andb (managed_entry_dispatch_rejected 2 (managed_entry_dispatch_value reversed 0 7))
           (andb (managed_entry_index_same [bound, bodyless] 7)
-            (andb (managed_entry_dispatch_rejected 2 (managed_spine_global reversed managed_entry_dispatch_step
-              ([] : List (Maybe MirValue)) 0
-              (MkPair Nat (List CoreTerm) 7 []) managed_entry_dispatch_fallback (managed_phase_state [])))
+            (andb (managed_entry_dispatch_rejected 2 (managed_entry_dispatch_spine reversed 0 7))
               (andb (managed_entry_index_same [bodyless, definition] 7)
                 (andb (managed_entry_dispatch_pair [definition, bodyless] 7)
                   (managed_entry_dispatch_called_in [definition, bodyless] 7)))))));
@@ -464,23 +468,14 @@ def managed_entry_dispatch_reserved (_ : Unit) : Bool :=
         (andb (managed_entry_dispatch_called_in ordered 7)
           (andb (managed_entry_dispatch_family_payload ordered)
             (andb (managed_entry_index_same ordered 10)
-          (andb (managed_entry_dispatch_rejected 1
-            (managed_global_value compiler managed_entry_dispatch_step 0 10 (managed_phase_state [])))
-            (andb (managed_lookup_error ManagedResult 1 11
-              (managed_global_value compiler managed_entry_dispatch_step 0 11 (managed_phase_state [])))
-              (managed_lookup_error ManagedResult 1 11 (managed_spine_global compiler managed_entry_dispatch_step
-                ([] : List (Maybe MirValue)) 0
-                (MkPair Nat (List CoreTerm) 11 []) managed_entry_dispatch_fallback (managed_phase_state [])))))))))
+              (andb (managed_entry_dispatch_rejected 1 (managed_entry_dispatch_value compiler 0 10))
+                (managed_entry_dispatch_unknown compiler 0 11))))))
       [entries, reverse Entry entries];
 
 def managed_entry_dispatch_missing (_ : Unit) : Bool :=
     let compiler : ManagedCompiler := managed_lookup_raw
       [MkRoleEntry (PrimitiveRoleOf PrimitiveNatRole (PrimitiveInductiveOf 7 0 0 (CSort 0) []))] in
-    all Nat (fun (fuel : Nat) => andb (managed_lookup_error ManagedResult 1 7
-        (managed_global_value compiler managed_entry_dispatch_step fuel 7 (managed_phase_state [])))
-      (managed_lookup_error ManagedResult 1 7 (managed_spine_global compiler managed_entry_dispatch_step
-        ([] : List (Maybe MirValue)) fuel
-        (MkPair Nat (List CoreTerm) 7 []) managed_entry_dispatch_fallback (managed_phase_state [])))) [0, 4];
+    all Nat (fun (fuel : Nat) => managed_entry_dispatch_unknown compiler fuel 7) [0, 4];
 
 def managed_entry_dispatch_rename (_ : Unit) : Bool :=
     let compiler : ManagedCompiler := managed_lookup_raw [MkBoundEntry 7 (CSort 0)
@@ -490,8 +485,7 @@ def managed_entry_dispatch_rename (_ : Unit) : Bool :=
         (match lower_core_equal 500 0 term (CRel 0) with | Left _ => 9003 | Right _ =>
           match andb(eqNat(length (Maybe MirValue) scope) 1, managed_phase_empty state) with
           | True => 9002 | False => 9004 end end)) in
-    andb (managed_lookup_error ManagedResult 0 7
-      (managed_global_value compiler managed_entry_dispatch_step 0 7 (managed_phase_state [])))
+    andb (managed_lookup_error ManagedResult 0 7 (managed_entry_dispatch_value compiler 0 7))
       (andb (managed_entry_dispatch_plain (managed_spine_global compiler step ([] : List (Maybe MirValue)) 0
         (MkPair Nat (List CoreTerm) 7 [CRel 0]) managed_entry_dispatch_fallback (managed_phase_state [])))
         (managed_lookup_error ManagedResult 1 9002 (managed_spine_global compiler step
@@ -508,11 +502,7 @@ def managed_entry_dispatch_numeric (_ : Unit) : Bool :=
     andb (all Nat managed_entry_dispatch_called [0, peano, wide, 10])
       (andb (managed_entry_dispatch_pair entries peano)
         (andb (managed_entry_dispatch_pair entries (add (mul boundary boundary) 1))
-          (all Nat (fun (missing : Nat) => andb (managed_lookup_error ManagedResult 1 missing
-              (managed_global_value compiler managed_entry_dispatch_step 0 missing (managed_phase_state [])))
-            (managed_lookup_error ManagedResult 1 missing (managed_spine_global compiler managed_entry_dispatch_step
-              ([] : List (Maybe MirValue)) 0
-              (MkPair Nat (List CoreTerm) missing []) managed_entry_dispatch_fallback (managed_phase_state [])))) [1, S wide])));
+          (all Nat (fun (missing : Nat) => managed_entry_dispatch_unknown compiler 0 missing) [1, S wide])));
 
 def managed_entry_dispatch_tests (_ : Unit) : List StartupTest :=
     [startup_test_assert "global value preserves exact call state and pending order at zero fuel" (managed_entry_dispatch_called 7),

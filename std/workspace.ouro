@@ -10,9 +10,7 @@ inductive Workspace : Type :=
   | MkWorkspace : String -> Workspace;
 
 def workspace_root (w : Workspace) : String :=
-    match w with
-    | MkWorkspace root => root
-    end;
+    let (MkWorkspace root) := w in root;
 
 -- This lexical join preserves both path strings as given. Validate the
 -- result separately when it must stay under the workspace root.
@@ -23,11 +21,10 @@ def workspace_dir (w : Workspace) (relative : String) : String :=
     workspace_file w relative;
 
 def workspace_make (root : String) : IO (Either FsError Workspace) :=
-    do let! made := fs_mkdir_p_checked root;
-       match made with
-       | Left e => fs_err Workspace e
-       | Right _ => fs_ok(Workspace, MkWorkspace root)
-       end
+    match! fs_mkdir_p_checked root with
+    | Left e => fs_err Workspace e
+    | Right _ => fs_ok(Workspace, MkWorkspace root)
+    end
 
 def workspace_ensure_dir (w : Workspace) (relative : String) : IO (Either FsError Unit) :=
     fs_mkdir_p_checked (workspace_dir w relative);
@@ -53,8 +50,7 @@ def workspace_timestamped_temp_path (w : Workspace) (prefix : String) (suffix : 
 
 def workspace_write_temp_text (w : Workspace) (prefix : String) (suffix : String) (content : String) : IO (Either FsError String) :=
     do let! path := workspace_timestamped_temp_path w prefix suffix;
-       let! wrote := fsx_write_text path content;
-       match wrote with
+       match! fsx_write_text path content with
        | Left e => fs_err String e
        | Right _ => fs_ok String path
        end
@@ -63,39 +59,34 @@ def fsx_backup_path (path : String) : String :=
     str_concat path ".bak";
 
 def fsx_backup_before_overwrite (path : String) : IO (Either FsError Unit) :=
-    do let! exists := fs_is_file path;
-       match exists with
-       | False => fs_ok Unit MkUnit
-       | True => fs_copy_checked(path, fsx_backup_path path)
-       end
+    match! fs_is_file path with
+    | False => fs_ok Unit MkUnit
+    | True => fs_copy_checked(path, fsx_backup_path path)
+    end
 
 def fsx_write_backup_checked (path : String) (content : String) : IO (Either FsError Unit) :=
-    do let! backed := fsx_backup_before_overwrite path;
-       match backed with
-       | Left e => fs_err Unit e
-       | Right _ => fsx_write_text path content
-       end
+    match! fsx_backup_before_overwrite path with
+    | Left e => fs_err Unit e
+    | Right _ => fsx_write_text path content
+    end
 
 def fsx_read_transform_write_checked (src : String) (dst : String) (f : String -> String) : IO (Either FsError Unit) :=
-    do let! text := fsx_read_text src;
-       match text with
-       | Left e => fs_err Unit e
-       | Right content => fsx_write_text(dst, f content)
-       end
+    match! fsx_read_text src with
+    | Left e => fs_err Unit e
+    | Right content => fsx_write_text(dst, f content)
+    end
 
 private def fsx_walk_files_checked (root : String) : IO (Either FsError (List String)) :=
-    do let! ready := fs_check_dir root;
-       match ready with
-       | Left e => fs_err(List String, e)
-       | Right _ =>
-         do let! walked := fs_walk_checked root;
-            match walked with
-            | FsWalkComplete files => fs_ok (List String) files
-            | FsWalkTruncated path => fs_err(List String, FsOperationFailed "walk limit" path)
-            | FsWalkUnreadable path => fs_err(List String, FsOperationFailed "walk unreadable" path)
-            | FsWalkUnsafe path => fs_err(List String, FsOperationFailed "walk unsafe entry" path)
-            end
-       end
+    match! fs_check_dir root with
+    | Left e => fs_err(List String, e)
+    | Right _ =>
+      match! fs_walk_checked root with
+      | FsWalkComplete files => fs_ok (List String) files
+      | FsWalkTruncated path => fs_err(List String, FsOperationFailed "walk limit" path)
+      | FsWalkUnreadable path => fs_err(List String, FsOperationFailed "walk unreadable" path)
+      | FsWalkUnsafe path => fs_err(List String, FsOperationFailed "walk unsafe entry" path)
+      end
+    end
 
 def fsx_list_files_filtered (root : String) (p : String -> Bool) : IO (Either FsError (List String)) :=
     do let! listed := fsx_walk_files_checked root;
@@ -114,20 +105,18 @@ def fsx_copy_one_under (src_root : String) (dst_root : String) (state : Either F
     end;
 
 def fsx_copy_tree_checked (src_root : String) (dst_root : String) : IO (Either FsError Unit) :=
-    do let! listed := fsx_walk_files_checked src_root;
-       match listed with
-       | Left e => fs_err Unit e
-       | Right files =>
-         do let! made := fs_mkdir_p_checked dst_root;
-            match made with
-            | Left e => fs_err Unit e
-            | Right _ =>
-                io_fold String (Either FsError Unit)
-                  (fsx_copy_one_under src_root dst_root)
-                  (Right FsError Unit MkUnit)
-                  files
-            end
-       end
+    match! fsx_walk_files_checked src_root with
+    | Left e => fs_err Unit e
+    | Right files =>
+      match! fs_mkdir_p_checked dst_root with
+      | Left e => fs_err Unit e
+      | Right _ =>
+        io_fold String (Either FsError Unit)
+          (fsx_copy_one_under src_root dst_root)
+          (Right FsError Unit MkUnit)
+          files
+      end
+    end
 
 -- Remove children before their parent directory. Return success without
 -- removing entries if the initial root check reports `FsPathUnavailable`.

@@ -47,20 +47,17 @@ def raw_windows_realpath_open (path : RawPtr U8) (units : USize) (owner : RawPtr
 def raw_windows_realpath_result (buffer : RawPtr U8) (capacity : USize)
     (count : RawPtr U32) (actual : U32) (one : USize) : Runtime U32 :=
     let zero : USize := usize_sub one one in
-    match u32_equal(actual, u32_sub actual actual) with
-    | True => runtime_pure(U32, raw_size_to_u32 one)
-    | False => let size : USize := raw_u32_to_size actual in
-        match usize_less(raw_windows_int_max one, size) with
-        | True => runtime_pure(U32, raw_windows_general_error one)
-        | False => match usize_equal capacity zero with
-          | True => match usize_less one size with
-            | False => runtime_pure(U32, raw_windows_general_error one)
-            | True => raw_windows_store_count count actual end
-          | False => match usize_less size capacity with
-            | False => runtime_pure(U32, raw_windows_insufficient_buffer one)
-            | True => runtime_bind Bool U32 (raw_windows_path_valid buffer size one) (fun (valid : Bool) =>
-                match valid with | False => runtime_pure(U32, raw_windows_general_error one)
-                | True => raw_windows_store_count count actual end) end end end end;
+    if u32_equal(actual, u32_sub actual actual) then runtime_pure(U32, raw_size_to_u32 one)
+    else let size : USize := raw_u32_to_size actual in
+      if usize_less(raw_windows_int_max one, size) then runtime_pure(U32, raw_windows_general_error one)
+      else if usize_equal capacity zero then
+        if usize_less one size then raw_windows_store_count count actual
+        else runtime_pure(U32, raw_windows_general_error one)
+      else if usize_less size capacity then
+        runtime_bind Bool U32 (raw_windows_path_valid buffer size one) (fun (valid : Bool) =>
+          if valid then raw_windows_store_count count actual
+          else runtime_pure(U32, raw_windows_general_error one))
+      else runtime_pure(U32, raw_windows_insufficient_buffer one);
 
 -- Capacity zero performs one sizing query with NULL output. A positive
 -- capacity is the number of caller-owned WCHAR slots, including the NUL.

@@ -9,54 +9,34 @@ inductive Semver : Type :=
   | MkSemver : Nat -> Nat -> Nat -> Semver;
 
 def sv_major (v : Semver) : Nat :=
-    match v with
-    | MkSemver a _ _ => a
-    end;
+    let (MkSemver a _ _) := v in a;
 
 def sv_minor (v : Semver) : Nat :=
-    match v with
-    | MkSemver _ b _ => b
-    end;
+    let (MkSemver _ b _) := v in b;
 
 def sv_patch (v : Semver) : Nat :=
-    match v with
-    | MkSemver _ _ c => c
-    end;
+    let (MkSemver _ _ c) := v in c;
 
 def sv_show (v : Semver) : String :=
-    match v with
-    | MkSemver a b c =>
-        str_cat3 (str_concat(prim_string_of_nat a, "."))
-          (str_concat(prim_string_of_nat b, "."))
-          (prim_string_of_nat c)
-    end;
+    let (MkSemver a b c) := v in
+    str_cat3 (str_concat(prim_string_of_nat a, "."))
+      (str_concat(prim_string_of_nat b, "."))
+      (prim_string_of_nat c);
 
 -- Field i of a dotted version; a missing or empty field reads as 0.
 def sv_field (parts : List String) (i : Nat) : Maybe Nat :=
     let s : String := nth String "" i parts in
-    match str_null s with
-    | True => Just Nat Z
-    | False => parse_nat s
-    end;
+    if str_null s then Just Nat Z else parse_nat s;
 
 def sv_parse (s : String) : Maybe Semver :=
     let parts : List String := str_split(str_trim s, ch_dot) in
-    match ltb_nat(3, length String parts) with
-    | True => Nothing Semver
-    | False =>
-      match sv_field parts Z with
-      | Nothing => Nothing Semver
-      | Just a =>
-        match sv_field(parts, S Z) with
-        | Nothing => Nothing Semver
-        | Just b =>
-          match sv_field(parts, S (S Z)) with
-          | Nothing => Nothing Semver
-          | Just c => Just(Semver, MkSemver a b c)
-          end
-        end
-      end
-    end;
+    if ltb_nat(3, length String parts) then Nothing Semver
+    else if let Just a := sv_field parts Z then
+      if let Just b := sv_field(parts, S Z) then
+        if let Just c := sv_field(parts, S (S Z)) then Just(Semver, MkSemver a b c)
+        else Nothing Semver
+      else Nothing Semver
+    else Nothing Semver;
 
 def sv_cmp (a : Semver) (b : Semver) : Ordering :=
     match compareNat(sv_major a, sv_major b) with
@@ -102,9 +82,7 @@ def sv_caret_limit (v : Semver) : Semver :=
     end;
 
 def sv_tilde_limit (v : Semver) : Semver :=
-    match v with
-    | MkSemver a b _ => MkSemver a (S b) Z
-    end;
+    let (MkSemver a b _) := v in MkSemver a (S b) Z;
 
 inductive SvRange : Type :=
   | SvAny : SvRange
@@ -119,14 +97,9 @@ inductive SvRange : Type :=
 -- Parse the range operand and apply `mk`. Return `SvBad` for an empty or
 -- invalid operand.
 def sv_range_of (mk : Semver -> SvRange) (rest : String) : SvRange :=
-    match str_null (str_trim rest) with
-    | True => SvBad
-    | False =>
-      match sv_parse rest with
-      | Nothing => SvBad
-      | Just v => mk v
-      end
-    end;
+    if str_null (str_trim rest) then SvBad
+    else if let Just v := sv_parse rest then mk v
+    else SvBad;
 
 def sv_caret (v : Semver) : SvRange := SvBetween(v, sv_caret_limit v);
 
@@ -145,38 +118,15 @@ def sv_below (v : Semver) : SvRange := SvBelow v;
 -- Longest operator first, so ">=" is not read as ">".
 def sv_range_parse (s : String) : SvRange :=
     let t : String := str_trim s in
-    match orb(str_null t, str_eq t "*") with
-    | True => SvAny
-    | False =>
-      match str_strip_prefix t ">=" with
-      | Just r => sv_range_of sv_at_least r
-      | Nothing =>
-        match str_strip_prefix t "<=" with
-        | Just r => sv_range_of sv_at_most r
-        | Nothing =>
-          match str_strip_prefix t "^" with
-          | Just r => sv_range_of sv_caret r
-          | Nothing =>
-            match str_strip_prefix t "~" with
-            | Just r => sv_range_of sv_tilde r
-            | Nothing =>
-              match str_strip_prefix t ">" with
-              | Just r => sv_range_of sv_greater r
-              | Nothing =>
-                match str_strip_prefix t "<" with
-                | Just r => sv_range_of sv_below r
-                | Nothing =>
-                  match str_strip_prefix t "=" with
-                  | Just r => sv_range_of sv_exact r
-                  | Nothing => sv_range_of sv_exact t
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end;
+    if orb(str_null t, str_eq t "*") then SvAny
+    else if let Just r := str_strip_prefix t ">=" then sv_range_of sv_at_least r
+    else if let Just r := str_strip_prefix t "<=" then sv_range_of sv_at_most r
+    else if let Just r := str_strip_prefix t "^" then sv_range_of sv_caret r
+    else if let Just r := str_strip_prefix t "~" then sv_range_of sv_tilde r
+    else if let Just r := str_strip_prefix t ">" then sv_range_of sv_greater r
+    else if let Just r := str_strip_prefix t "<" then sv_range_of sv_below r
+    else if let Just r := str_strip_prefix t "=" then sv_range_of sv_exact r
+    else sv_range_of sv_exact t;
 
 def sv_in_range (r : SvRange) (v : Semver) : Bool :=
     match r with
@@ -191,10 +141,8 @@ def sv_in_range (r : SvRange) (v : Semver) : Bool :=
     end;
 
 def sv_matches (range : String) (version : String) : Bool :=
-    match sv_parse version with
-    | Nothing => False
-    | Just v => sv_in_range(sv_range_parse range, v)
-    end;
+    if let Just v := sv_parse version then sv_in_range(sv_range_parse range, v)
+    else False;
 
 def sv_sort (vs : List Semver) : List Semver :=
     sort_insert Semver sv_le vs;
@@ -202,10 +150,7 @@ def sv_sort (vs : List Semver) : List Semver :=
 def sv_parse_all (vs : List String) : List Semver :=
     foldr String (List Semver)
       (fun (s : String) (acc : List Semver) =>
-        match sv_parse s with
-        | Nothing => acc
-        | Just v => Cons Semver v acc
-        end)
+        if let Just v := sv_parse s then Cons Semver v acc else acc)
       (Nil Semver) vs;
 
 -- Highest version satisfying the range, Nothing when none does.
@@ -213,18 +158,12 @@ def sv_best (range : String) (vs : List Semver) : Maybe Semver :=
     let r : SvRange := sv_range_parse range in
     foldr Semver (Maybe Semver)
       (fun (v : Semver) (acc : Maybe Semver) =>
-        match sv_in_range r v with
-        | False => acc
-        | True =>
+        if sv_in_range r v then
           match acc with
           | Nothing => Just Semver v
-          | Just w =>
-            match sv_lt w v with
-            | True => Just Semver v
-            | False => acc
-            end
+          | Just w => if sv_lt w v then Just Semver v else acc
           end
-        end)
+        else acc)
       (Nothing Semver) vs;
 
 def sv_best_str (range : String) (vs : List String) : Maybe String :=

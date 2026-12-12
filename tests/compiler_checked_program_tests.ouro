@@ -27,15 +27,13 @@ def program_test_result : CompResult CheckedProgram :=
     compile_checked_units(mul 100 50, prim_string_to_char_codes "main.ouro", program_test_files);
 
 def program_test_name (state : InternState) (name : String) : Maybe Nat :=
-    match state with
-    | MkIntern names _ _ _ => source_lookup_id(names, prim_string_to_char_codes name)
-    end;
+    let (MkIntern names _ _ _) := state in
+    source_lookup_id(names, prim_string_to_char_codes name);
 
 def program_test_named (program : CheckedProgram) (name : String) (check : Nat -> Bool) : Bool :=
-    match program_test_name(checked_program_intern program, name) with
-    | Nothing => False
-    | Just id => check id
-    end;
+    if let Just id := (program_test_name(checked_program_intern program, name) : Maybe Nat) then
+      check id
+    else False;
 
 def program_test_word (program : CheckedProgram) : Bool :=
     program_test_named program "Word" (fun (id : Nat) =>
@@ -58,52 +56,38 @@ def program_test_extern (program : CheckedProgram) : Bool :=
         | Nil => False
         | Cons entry rest =>
             if let MkBoundEntry name _ binding := (entry : Entry) then
-              match eqNat name id with
-              | False => find rest
-              | True =>
-                  match binding with
-                  | PrimitiveIntrinsicBinding _ _ _ _ => False
-                  | PrimitiveExternBinding external =>
-                      match external with
-                      | CheckedExternOf _ _ dll symbol signature gc =>
-                          andb (source_bytes_equal(dll, prim_string_to_char_codes "kernel32.dll"))
-                            (andb (source_bytes_equal(symbol, prim_string_to_char_codes "GetCurrentProcessId"))
-                              (andb (match gc with | PrimitiveMayGc => True | PrimitiveNoGc => False end)
-                                (match signature with
-                                 | PrimitiveAbiSignatureOf args result =>
-                                     andb (match args with | Nil => True | Cons _ _ => False end)
-                                       (match result with
-                                        | Nothing => False
-                                        | Just value =>
-                                            if let PrimitiveAbiWord word := (value : PrimitiveAbiValue) then
-                                              primitive_word_equal word PrimitiveWordU32
-                                            else False
-                                        end)
-                                 end)))
-                      end
-                  end
-              end
+              if eqNat name id then
+                if let PrimitiveExternBinding external := (binding : PrimitiveBinding) then
+                  let (CheckedExternOf _ _ dll symbol signature gc) := external in
+                  andb (source_bytes_equal(dll, prim_string_to_char_codes "kernel32.dll"))
+                    (andb (source_bytes_equal(symbol, prim_string_to_char_codes "GetCurrentProcessId"))
+                      (andb (match gc with | PrimitiveMayGc => True | PrimitiveNoGc => False end)
+                        (let (PrimitiveAbiSignatureOf args result) := signature in
+                         andb (match args with | Nil => True | Cons _ _ => False end)
+                           (if let Just value := (result : Maybe PrimitiveAbiValue) then
+                              if let PrimitiveAbiWord word := (value : PrimitiveAbiValue) then
+                                primitive_word_equal word PrimitiveWordU32
+                              else False
+                            else False))))
+                else False
+              else find rest
             else find rest
         end) (checked_program_entries program));
 
 def program_test_literal_pool (program : CheckedProgram) (expected : List Nat) : Bool :=
-    match checked_program_intern program with
-    | MkIntern _ _ strings _ =>
-        (fix find (remaining : List (Pair (List Nat) Nat)) : Bool :=
-          match remaining with
-          | Nil => False
-          | Cons pair rest => match pair with
-              | MkPair bytes literal =>
-                  match source_bytes_equal bytes expected with
-                  | False => find rest
-                  | True => match plan_string(checked_program_intern program, literal) with
-                      | Nothing => False
-                      | Just payload => source_bytes_equal payload expected
-                      end
-                  end
-              end
-          end) strings
-    end;
+    let (MkIntern _ _ strings _) := checked_program_intern program in
+    (fix find (remaining : List (Pair (List Nat) Nat)) : Bool :=
+      match remaining with
+      | Nil => False
+      | Cons pair rest =>
+          let (MkPair bytes literal) := pair in
+          if source_bytes_equal bytes expected then
+            match plan_string(checked_program_intern program, literal) with
+            | Nothing => False
+            | Just payload => source_bytes_equal payload expected
+            end
+          else find rest
+      end) strings;
 
 def program_test_literal (program : CheckedProgram) : Bool :=
     program_test_named program "text" (fun (id : Nat) =>
@@ -121,18 +105,14 @@ def program_test_order (program : CheckedProgram) : Bool :=
     match checked_program_cores program with
     | Nil => False
     | Cons first_pair remaining =>
-        match first_pair with
-        | MkPair first _ =>
-            match remaining with
-            | Nil => False
-            | Cons second_pair rest =>
-                match second_pair with
-                | MkPair second _ =>
-                    andb (match rest with | Nil => True | Cons _ _ => False end)
-                      (andb (program_test_named program "text" (fun (id : Nat) => eqNat first id))
-                        (program_test_named program "identity" (fun (id : Nat) => eqNat second id)))
-                end
-            end
+        let (MkPair first _) := first_pair in
+        match remaining with
+        | Nil => False
+        | Cons second_pair rest =>
+            let (MkPair second _) := second_pair in
+            andb (match rest with | Nil => True | Cons _ _ => False end)
+              (andb (program_test_named program "text" (fun (id : Nat) => eqNat first id))
+                (program_test_named program "identity" (fun (id : Nat) => eqNat second id)))
         end
     end;
 
@@ -141,14 +121,12 @@ def program_test_exact_bodies (program : CheckedProgram) : Bool :=
       match cores with
       | Nil => True
       | Cons pair rest =>
-          match pair with
-          | MkPair name emitted =>
+          let (MkPair name emitted) := pair in
           match checked_emitted_body(name, checked_program_entries program) with
           | Nothing => False
           | Just checked =>
               andb (check_bool (check_from_normalize(Bool, eqTerm_checked 100 emitted checked)))
                 (compare rest)
-          end
           end
       end) (checked_program_cores program);
 

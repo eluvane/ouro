@@ -1,0 +1,167 @@
+import "file_check_environment.ouro",
+  "primitive_contracts.ouro",
+  "../std/natx.ouro";
+
+private def work_scalar_type (env : CheckEnvironment) (name : Nat) : Bool :=
+  if let Just entry := check_environment_lookup name env then
+    if let MkBoundEntry _ _ binding := entry then
+      if let PrimitiveIntrinsicBinding primitive _ _ _ := binding then
+        if primitive_id_equal primitive PrimitiveStringType then True
+        else if primitive_id_equal primitive PrimitiveU32Type then True
+        else primitive_id_equal primitive PrimitiveU64Type
+      else False
+    else False
+  else False;
+
+private def work_data_type (env : CheckEnvironment) : CoreTerm -> Bool :=
+  fix go (ty : CoreTerm) : Bool :=
+    match ty with
+    | CInd _ => True
+    | CConst name => work_scalar_type env name
+    | CApp head _ => go head
+    | CRel _ => False | CSort _ => False | CPi _ _ => False
+    | CLam _ _ => False | CLetIn _ _ _ => False | CConstruct _ _ _ => False
+    | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False
+    | CStrLit _ _ => False | CStrBytes _ _ => False
+    end;
+
+private def work_saturated (env : CheckEnvironment) : Nat -> CoreTerm -> Bool :=
+  fix go (argc : Nat) (ty : CoreTerm) : Bool :=
+    match argc with
+    | Z => work_data_type env ty
+    | S rest => if let CPi _ result := ty then go rest result else False
+    end;
+
+private def work_computes : CoreTerm -> Bool :=
+  fix go (body : CoreTerm) : Bool :=
+    match body with
+    | CLam _ inner => go inner
+    | CFix _ _ _ _ _ => True
+    | CLetIn value _ inner => if go value then True else go inner
+    | CApp fn _ => if let CConst _ := (fn : CoreTerm) then True else go fn
+    | CRel _ => False | CSort _ => False | CPi _ _ => False | CInd _ => False
+    | CConst _ => False | CConstruct _ _ _ => False | CCase _ _ _ _ => False
+    | CStrLit _ _ => False | CStrBytes _ _ => False
+    end;
+
+private def work_string_op (op : PrimitiveStringOp) : Bool :=
+  match op with
+  | PrimitiveStringReplace => True | PrimitiveStringSplit => True
+  | PrimitiveStringToCodes => True | PrimitiveStringOfCodes => True
+  | PrimitiveStringTokens => True | PrimitiveStringIndex => True
+  | PrimitiveStringContains => True
+  | PrimitiveStringLength => False | PrimitiveStringByteAt => False
+  | PrimitiveStringEqual => False | PrimitiveStringLessEqual => False
+  | PrimitiveStringSlice => False | PrimitiveStringOfNat => False
+  | PrimitiveStringStarts => False | PrimitiveStringEnds => False
+  | PrimitiveStringConcat => False
+  end;
+
+private def work_eligible (env : CheckEnvironment) (name : Nat) (argc : Nat) : Bool :=
+  match check_environment_lookup name env with
+  | Nothing => False
+  | Just entry => match entry with
+    | MkEntry _ ty value =>
+        if let Just body := (value : Maybe CoreTerm) then
+          if work_saturated env argc ty then work_computes body else False
+        else False
+    | MkBoundEntry _ ty binding =>
+        if let PrimitiveIntrinsicBinding primitive execution _ _ := (binding : PrimitiveBinding) then
+          if let PrimitivePureValue := execution then
+            if let PrimitiveStringOperation op := primitive then
+              if work_string_op op then work_saturated env argc ty else False
+            else False
+          else False
+        else False
+    | MkRoleEntry _ => False | MkIndEntry _ _ => False
+    end
+  end;
+
+-- A let moves outer references up one index. Its own index zero is a new binding.
+private def work_same_arg (shift : Nat) (first : CoreTerm) (second : CoreTerm) : Bool :=
+  match first with
+  | CRel index => if let CRel actual := second then eqNat (add index shift) actual else False
+  | CInd name => if let CInd actual := second then eqNat name actual else False
+  | CConst name => if let CConst actual := second then eqNat name actual else False
+  | CStrBytes bytes ty => if let CStrBytes other actual := second then
+      if eqNat ty actual then eq_nat_list bytes other else False
+    else False
+  | CStrLit key ty => if let CStrLit other actual := second then andb (eqNat key other) (eqNat ty actual) else False
+  | CConstruct _ _ _ => False | CSort _ => False | CPi _ _ => False
+  | CLam _ _ => False | CApp _ _ => False | CLetIn _ _ _ => False
+  | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False
+  end;
+
+private def work_pair (env : CheckEnvironment) (shift : Nat) (first second : CoreTerm) : Maybe Nat :=
+  (fix compare (left : CoreTerm) (right : CoreTerm) (argc : Nat) (dynamic : Bool) : Maybe Nat :=
+    match left with
+    | CApp fn arg =>
+        if let CApp other value := right then
+          if work_same_arg shift arg value then
+            compare fn other (S argc) (if let CRel _ := (arg : CoreTerm) then True else dynamic)
+          else Nothing Nat
+        else Nothing Nat
+    | CConst name =>
+        if dynamic then
+          if let CConst other := right then
+            if eqNat name other then
+              if work_eligible env name argc then Just Nat name else Nothing Nat
+            else Nothing Nat
+          else Nothing Nat
+        else Nothing Nat
+    | CRel _ => Nothing Nat | CSort _ => Nothing Nat | CPi _ _ => Nothing Nat
+    | CLam _ _ => Nothing Nat | CLetIn _ _ _ => Nothing Nat | CInd _ => Nothing Nat
+    | CConstruct _ _ _ => Nothing Nat | CCase _ _ _ _ => Nothing Nat
+    | CFix _ _ _ _ _ => Nothing Nat | CStrLit _ _ => Nothing Nat | CStrBytes _ _ => Nothing Nat
+    end) first second Z False;
+
+-- Only strict arguments and the immediately enclosing let share a result.
+-- A deferred body or an alternative starts a separate evaluation path.
+private def work_in_body (env : CheckEnvironment) : CoreTerm -> Maybe CoreTerm -> Maybe Nat :=
+  fix go (term : CoreTerm) (prior : Maybe CoreTerm) : Maybe Nat :=
+    match term with
+    | CApp fn arg =>
+        let bound : Maybe Nat := match prior with
+          | Nothing => Nothing Nat
+          | Just previous => work_pair env 1 previous term
+          end in
+        if let Just _ := bound then bound
+        else
+          let siblings : Maybe Nat := if let CApp _ left := (fn : CoreTerm) then work_pair env Z left arg
+            else Nothing Nat in
+          if let Just _ := siblings then siblings
+          else
+            let head : Maybe Nat := go fn prior in
+            if let Just _ := head then head else go arg prior
+    | CLetIn value _ body =>
+        let result : Maybe Nat := go value prior in
+        if let Just _ := result then result
+        else go body (if let CApp _ _ := (value : CoreTerm) then Just CoreTerm value else Nothing CoreTerm)
+    | CCase _ _ subject arms =>
+        let result : Maybe Nat := go subject prior in
+        if let Just _ := result then result
+        else (fix branches (rest : List CoreTerm) : Maybe Nat :=
+          match rest with
+          | Nil => Nothing Nat
+          | Cons arm tail =>
+              let found : Maybe Nat := go arm (Nothing CoreTerm) in
+              if let Just _ := found then found else branches tail
+          end) arms
+    | CLam _ body => go body (Nothing CoreTerm)
+    | CFix _ _ _ _ body => go body (Nothing CoreTerm)
+    | CRel _ => Nothing Nat | CSort _ => Nothing Nat | CPi _ _ => Nothing Nat
+    | CConst _ => Nothing Nat | CInd _ => Nothing Nat | CConstruct _ _ _ => Nothing Nat
+    | CStrLit _ _ => Nothing Nat | CStrBytes _ _ => Nothing Nat
+    end;
+
+def first_repeated_work (env : CheckEnvironment) : List (Pair Nat CoreTerm) -> Maybe (Pair Nat Nat) :=
+  fix scan (definitions : List (Pair Nat CoreTerm)) : Maybe (Pair Nat Nat) :=
+    match definitions with
+    | Nil => Nothing (Pair Nat Nat)
+    | Cons definition rest =>
+        let (MkPair owner body) := definition in
+        match work_in_body env body (Nothing CoreTerm) with
+        | Nothing => scan rest
+        | Just callee => Just (Pair Nat Nat) (MkPair Nat Nat owner callee)
+        end
+    end;

@@ -8,19 +8,13 @@ inductive Args : Type :=
   | MkArgs : List String -> Map String -> List String -> Args;
 
 def args_positional (a : Args) : List String :=
-    match a with
-    | MkArgs ps _ _ => ps
-    end;
+    let (MkArgs ps _ _) := a in ps;
 
 def args_opts (a : Args) : Map String :=
-    match a with
-    | MkArgs _ os _ => os
-    end;
+    let (MkArgs _ os _) := a in os;
 
 def args_flags (a : Args) : List String :=
-    match a with
-    | MkArgs _ _ fs => fs
-    end;
+    let (MkArgs _ _ fs) := a in fs;
 
 def args_empty : Args :=
     MkArgs(Nil String, map_empty String, Nil String);
@@ -88,41 +82,31 @@ def args_parse_go : Nat -> List String -> Args -> Bool -> List String -> Args :=
           match remaining with
           | Nil => reverse_lists state
           | Cons w rest =>
-            match positional_only with
-            | True => go fuel2 (prepend_pos state w) True rest
-            | False =>
-              match str_eq w "--" with
-              | True => go fuel2 state True rest
-              | False =>
-                match long_name w with
-                | Just name =>
-                  match str_split_first name "=" with
-                  | Just kv =>
-                    match kv with
-                    | MkPair k v => go fuel2 (args_add_opt state k v) False rest
-                    end
-                  | Nothing =>
-                    match str_set_mem name bools with
-                    | True => go fuel2 (prepend_flag state name) False rest
-                    | False =>
-                      match rest with
-                      | Cons nxt rest2 =>
-                        match is_dashed nxt with
-                        | False => go fuel2 (args_add_opt state name nxt) False rest2
-                        | True => go fuel2 (prepend_flag state name) False rest
-                        end
-                      | Nil => reverse_lists state
-                      end
-                    end
-                  end
+            if positional_only then go fuel2 (prepend_pos state w) True rest
+            else if str_eq w "--" then go fuel2 state True rest
+            else
+              match long_name w with
+              | Just name =>
+                match str_split_first name "=" with
+                | Just kv =>
+                  let (MkPair k v) := kv in
+                  go fuel2 (args_add_opt state k v) False rest
                 | Nothing =>
-                  match short_name w with
-                  | Just name => go fuel2 (prepend_flag state name) False rest
-                  | Nothing => go fuel2 (prepend_pos state w) False rest
-                  end
+                  if str_set_mem name bools then go fuel2 (prepend_flag state name) False rest
+                  else
+                    match rest with
+                    | Cons nxt rest2 =>
+                      if is_dashed nxt then go fuel2 (prepend_flag state name) False rest
+                      else go fuel2 (args_add_opt state name nxt) False rest2
+                    | Nil => reverse_lists state
+                    end
+                end
+              | Nothing =>
+                match short_name w with
+                | Just name => go fuel2 (prepend_flag state name) False rest
+                | Nothing => go fuel2 (prepend_pos state w) False rest
                 end
               end
-            end
           end
         end
     in
@@ -152,33 +136,20 @@ def args_of_argv_bools (bools : List String) (argv : List String) : Args :=
 -- The value can follow `=` or be the next word if it does not start with `-`.
 def args_argv_options_complete (bools : List String) (argv : List String) : Bool :=
     let complete_long (next : List String -> Bool) (name : String) (rest : List String) : Bool :=
-        match str_set_mem name bools with
-        | True => next rest
-        | False =>
+        if str_set_mem name bools then next rest
+        else
           match rest with
           | Nil => False
-          | Cons nxt rest2 =>
-            match is_dashed nxt with
-            | True => False
-            | False => next rest2
-            end
+          | Cons nxt rest2 => if is_dashed nxt then False else next rest2
           end
-        end
     in
     let complete_step (next : List String -> Bool) (w : String) (rest : List String) : Bool :=
-        match str_eq w "--" with
-        | True => True
-        | False =>
-          match str_starts w "--" with
-          | False => next rest
-          | True =>
-            -- Check the separator before slicing to avoid copying inline values.
-            match str_contains w "=" with
-            | True => next rest
-            | False => complete_long next (str_drop w 2) rest
-            end
-          end
-        end
+        if str_eq w "--" then True
+        else if str_starts w "--" then
+          -- Check the separator before slicing to avoid copying inline values.
+          if str_contains w "=" then next rest
+          else complete_long next (str_drop w 2) rest
+        else next rest
     in
     let go : Nat -> List String -> Bool :=
       fix go (fuel : Nat) (ws : List String) : Bool :=
@@ -197,9 +168,7 @@ def args_argv_options_complete (bools : List String) (argv : List String) : Bool
     go(S (length String ws), ws);
 
 def opt_show (p : Pair String String) : String :=
-    match p with
-    | MkPair k v => str_cat3 k "=" v
-    end;
+    let (MkPair k v) := p in str_cat3 k "=" v;
 
 def args_show (a : Args) : String :=
     let rows : List String :=

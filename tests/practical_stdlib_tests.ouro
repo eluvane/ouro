@@ -24,41 +24,26 @@ def sample_cfg : Config :=
     config_parse "name=ouro\nthreads=4\nenabled=true\n";
 
 def check_cfg_threads : Bool :=
-    match config_get_nat sample_cfg "threads" with
-    | Left _ => False
-    | Right n => eq_nat n 4
-    end;
+    if let Right n := config_get_nat sample_cfg "threads" then eq_nat n 4 else False;
 
 def check_string_index (value : Maybe Nat) (expected : Nat) : Bool :=
-    match value with
-    | Nothing => False
-    | Just index => eq_nat index expected
-    end;
+    if let Just index := value then eq_nat index expected else False;
 
 def check_string_index_missing (value : Maybe Nat) : Bool :=
     match value with | Nothing => True | Just _ => False end;
 
 def check_cfg_enabled : Bool :=
-    match config_get_bool sample_cfg "enabled" with
-    | Left _ => False
-    | Right b => b
-    end;
+    if let Right b := config_get_bool sample_cfg "enabled" then b else False;
 
 def sample_args : Args :=
     cli_parse (["verbose"] : List String)
       (["run", "--limit", "5", "--verbose"] : List String);
 
 def check_cli_limit : Bool :=
-    match cli_required_nat sample_args "limit" with
-    | Left _ => False
-    | Right n => eq_nat n 5
-    end;
+    if let Right n := cli_required_nat sample_args "limit" then eq_nat n 5 else False;
 
 def check_cli_pos : Bool :=
-    match cli_required_pos sample_args 0 "command" with
-    | Left _ => False
-    | Right cmd => str_eq cmd "run"
-    end;
+    if let Right cmd := cli_required_pos sample_args 0 "command" then str_eq cmd "run" else False;
 
 def sample_table : List (List String) :=
     table_from_csv "name,count\nalpha,2\nbeta,3\n";
@@ -67,18 +52,12 @@ def first_record : Map String :=
     head(Map String, map_empty String, table_records sample_table);
 
 def check_table_lookup : Bool :=
-    match table_lookup first_record "count" with
-    | Nothing => False
-    | Just value => str_eq value "2"
-    end;
+    if let Just value := table_lookup first_record "count" then str_eq value "2" else False;
 
 -- Repeated keys in a config file keep the later value. Pair construction and
 -- map union must agree, including keys the override does not mention.
 def polish_stdlib_show (cfg : Config) (key : String) : String :=
-    match config_get cfg key with
-    | Nothing => "NOTHING"
-    | Just value => value
-    end;
+    if let Just value := config_get cfg key then value else "NOTHING";
 
 def polish_stdlib_file : Config :=
     config_parse "keep=yes\nlimit=1\nname=ouro\nlimit=4\nlimit=9\n";
@@ -112,41 +91,32 @@ def practical_maybe_traverse_empty : Maybe (List Nat) :=
     list_traverse_maybe String Nat str_parse_nat ([] : List String);
 
 def check_maybe_traverse_values : Bool :=
-    match practical_maybe_traverse_values with
-    | Nothing => False
-    | Just values => list_eq(Nat, eq_nat, values, [1, 2, 3] : List Nat)
-    end;
+    if let Just values := practical_maybe_traverse_values then
+      list_eq(Nat, eq_nat, values, [1, 2, 3] : List Nat)
+    else False;
 
 def check_maybe_traverse_failure (value : Maybe (List Nat)) : Bool :=
     maybe (List Nat) Bool True (fun (_ : List Nat) => False) value;
 
 def check_maybe_traverse_empty : Bool :=
-    match practical_maybe_traverse_empty with
-    | Nothing => False
-    | Just values => list_eq(Nat, eq_nat, values, [] : List Nat)
-    end;
+    if let Just values := practical_maybe_traverse_empty then
+      list_eq(Nat, eq_nat, values, [] : List Nat)
+    else False;
 
 def practical_maybe_bind_none : Bool :=
-    match maybe_bind Nat Nat (Nothing Nat)
-        (fun (value : Nat) => Just Nat (S value)) with
-    | Nothing => True
-    | Just _ => False
-    end;
+    if let Nothing := maybe_bind Nat Nat (Nothing Nat)
+        (fun (value : Nat) => Just Nat (S value)) then True else False;
 
 def practical_maybe_bind_just : Bool :=
-    match maybe_bind String Nat (Just String "3") str_parse_nat with
-    | Nothing => False
-    | Just value => eq_nat value 3
-    end;
+    if let Just value := maybe_bind String Nat (Just String "3") str_parse_nat then
+      eq_nat value 3
+    else False;
 
 def practical_maybe_bind_nested : Bool :=
-    match maybe_bind Nat Nat (Just Nat 2)
+    if let Nothing := maybe_bind Nat Nat (Just Nat 2)
         (fun (value : Nat) =>
           maybe_bind Nat Nat (Nothing Nat)
-            (fun (next : Nat) => Just Nat (add value next))) with
-    | Nothing => True
-    | Just _ => False
-    end;
+            (fun (next : Nat) => Just Nat (add value next))) then True else False;
 
 def practical_result_success : String :=
     result_unwrap_or_else Nat String (fun (e : Nat) => str_of_nat e)
@@ -230,61 +200,35 @@ def practical_map_accum_empty : Bool :=
 
 def practical_iter_values (expected : List Nat)
     (result : Either (IterCollectError String) (List Nat)) : Bool :=
-    match result with
-    | Left _ => False
-    | Right actual => list_eq Nat eq_nat actual expected
-    end;
+    if let Right actual := result then list_eq Nat eq_nat actual expected else False;
 
 def practical_iter_limit
     (result : Either (IterCollectError String) (List Nat)) : Bool :=
-    match result with
-    | Left problem =>
-        match problem with
-        | IterPullLimit => True
-        | IterSourceFailure _ => False
-        end
-    | Right _ => False
-    end;
+    if let Left problem := result then
+      if let IterPullLimit := problem then True else False
+    else False;
 
 def practical_iter_failure
     (result : Either (IterCollectError String) (List Nat)) : Bool :=
-    match result with
-    | Left problem =>
-        match problem with
-        | IterPullLimit => False
-        | IterSourceFailure message => str_eq message "third pull"
-        end
-    | Right _ => False
-    end;
+    if let Left problem := result then
+      if let IterSourceFailure message := problem then str_eq message "third pull" else False
+    else False;
 
 def practical_iter_fold_value (expected : Nat)
     (result : Either (IterCollectError String) Nat) : Bool :=
-    match result with
-    | Left _ => False
-    | Right actual => eq_nat actual expected
-    end;
+    if let Right actual := result then eq_nat actual expected else False;
 
 def practical_iter_fold_limit
     (result : Either (IterCollectError String) Nat) : Bool :=
-    match result with
-    | Left problem =>
-        match problem with
-        | IterPullLimit => True
-        | IterSourceFailure _ => False
-        end
-    | Right _ => False
-    end;
+    if let Left problem := result then
+      if let IterPullLimit := problem then True else False
+    else False;
 
 def practical_iter_fold_failure (expected : String)
     (result : Either (IterCollectError String) Nat) : Bool :=
-    match result with
-    | Left problem =>
-        match problem with
-        | IterPullLimit => False
-        | IterSourceFailure message => str_eq message expected
-        end
-    | Right _ => False
-    end;
+    if let Left problem := result then
+      if let IterSourceFailure message := problem then str_eq message expected else False
+    else False;
 
 def practical_iter_with_skip : Iterator Nat String Nat :=
     MkIterator Nat String Nat Z
@@ -328,46 +272,30 @@ def practical_iter_take_after_skips
 
 def practical_range_values (range : NatRange) (max_pulls : Nat)
     (expected : List Nat) : Bool :=
-    match iter_from_nat_range range with
-    | Left _ => False
-    | Right source =>
-        match collect_list NatRangeCursor NatRangeError Nat
-            max_pulls source with
-        | Left _ => False
-        | Right actual => list_eq Nat eq_nat actual expected
-        end
-    end;
+    if let Right source := iter_from_nat_range range then
+      if let Right actual := collect_list NatRangeCursor NatRangeError Nat max_pulls source then
+        list_eq Nat eq_nat actual expected
+      else False
+    else False;
 
 def practical_range_by_values (step : Nat) (range : NatRange)
     (max_pulls : Nat) (expected : List Nat) : Bool :=
-    match nat_range_by step range with
-    | Left _ => False
-    | Right stepped =>
-        practical_range_values stepped max_pulls expected
-    end;
+    if let Right stepped := nat_range_by step range then
+      practical_range_values stepped max_pulls expected
+    else False;
 
 def practical_range_limit (range : NatRange) (max_pulls : Nat) : Bool :=
-    match iter_from_nat_range range with
-    | Left _ => False
-    | Right source =>
-        match collect_list NatRangeCursor NatRangeError Nat
-            max_pulls source with
-        | Left problem =>
-            match problem with
-            | IterSourceFailure _ => False
-            | IterPullLimit => True
-            end
-        | Right _ => False
-        end
-    end;
+    if let Right source := iter_from_nat_range range then
+      if let Left problem := collect_list NatRangeCursor NatRangeError Nat max_pulls source then
+        if let IterPullLimit := problem then True else False
+      else False
+    else False;
 
 def practical_range_rejects_zero (A : Type)
     (result : Either NatRangeError A) : Bool :=
-    match result with
-    | Left problem =>
-        let (RangeZeroStep) := problem in True
-    | Right _ => False
-    end;
+    if let Left problem := result then
+      let (RangeZeroStep) := problem in True
+    else False;
 
 def practical_range_zero_pull : Bool :=
     if let IterFail problem := (nat_range_pull
@@ -384,16 +312,12 @@ def practical_range_cursor_done (range : NatRange)
     else False;
 
 def practical_range_filtered : Bool :=
-    match iter_from_nat_range (nat_range_inclusive 5 0) with
-    | Left _ => False
-    | Right source =>
-        match collect_list NatRangeCursor NatRangeError Nat 7
-            (iter_filter NatRangeCursor NatRangeError Nat evenb source) with
-        | Left _ => False
-        | Right actual =>
-            list_eq Nat eq_nat actual ([4, 2, 0] : List Nat)
-        end
-    end;
+    if let Right source := iter_from_nat_range (nat_range_inclusive 5 0) then
+      if let Right actual := collect_list NatRangeCursor NatRangeError Nat 7
+          (iter_filter NatRangeCursor NatRangeError Nat evenb source) then
+        list_eq Nat eq_nat actual ([4, 2, 0] : List Nat)
+      else False
+    else False;
 
 def practical_composed_predicate : Nat -> Bool :=
     compose Nat String Bool

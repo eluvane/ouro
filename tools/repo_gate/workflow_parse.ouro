@@ -96,10 +96,8 @@ def workflow_frames_pop (indent : Nat) : List WorkflowFrame -> List WorkflowFram
     match frames with
     | Nil => Nil WorkflowFrame
     | Cons frame rest =>
-        match leb_nat(indent, workflow_frame_indent frame) with
-        | True => workflow_frames_pop rest
-        | False => frames
-        end
+        if leb_nat(indent, workflow_frame_indent frame) then workflow_frames_pop rest
+        else frames
     end;
 
 
@@ -111,10 +109,7 @@ def workflow_parent_path (frames : List WorkflowFrame) : String :=
 
 
 def workflow_child_path (parent : String) (key : String) : String :=
-    match str_null parent with
-    | True => key
-    | False => str_cat3 parent "/" key
-    end;
+    if str_null parent then key else str_cat3 parent "/" key;
 
 
 def workflow_expected_indent (frames : List WorkflowFrame) : Nat :=
@@ -151,64 +146,46 @@ def workflow_strip_comment_codes (initial_single : Bool) (initial_double : Bool)
       (boundary : Bool) (after_word : Bool) : Maybe (List Nat) :=
     match codes with
     | Nil =>
-        match orb single double with
-        | True => Nothing (List Nat)
-        | False => Just(List Nat, Nil Nat)
-        end
+        if orb single double then Nothing (List Nat) else Just(List Nat, Nil Nat)
     | Cons c rest =>
-        match escaped with
-        | True =>
-            match go rest single double False (is_ws c) (is_alnum c) with
-            | Nothing => Nothing (List Nat)
-            | Just tail => Just(List Nat, Cons Nat c tail)
-            end
-        | False =>
-            match andb(double, eq_nat c ch_bslash) with
-            | True =>
-                match go rest single double True False False with
-                | Nothing => Nothing (List Nat)
-                | Just tail => Just(List Nat, Cons Nat c tail)
-                end
-            | False =>
-                match andb (notb double) (andb (eq_nat c ch_squote) (orb single (notb after_word))) with
-                | True =>
-                    match go rest (notb single) double False False False with
-                    | Nothing => Nothing (List Nat)
-                    | Just tail => Just(List Nat, Cons Nat c tail)
-                    end
-                | False =>
-                    match andb(notb single, eq_nat c ch_quote) with
-                    | True =>
-                        match go rest single (notb double) False False False with
-                        | Nothing => Nothing (List Nat)
-                        | Just tail => Just(List Nat, Cons Nat c tail)
-                        end
-                    | False =>
-                        match andb (andb(notb single, notb double))
-                                (andb(boundary, eq_nat c ch_hash)) with
-                        | True => Just(List Nat, Nil Nat)
-                        | False =>
-                            match go rest single double False (is_ws c) (is_alnum c) with
-                            | Nothing => Nothing (List Nat)
-                            | Just tail => Just(List Nat, Cons Nat c tail)
-                            end
-                        end
-                    end
-                end
-            end
-        end
+        if escaped then
+          match go rest single double False (is_ws c) (is_alnum c) with
+          | Nothing => Nothing (List Nat)
+          | Just tail => Just(List Nat, Cons Nat c tail)
+          end
+        else if andb(double, eq_nat c ch_bslash) then
+          match go rest single double True False False with
+          | Nothing => Nothing (List Nat)
+          | Just tail => Just(List Nat, Cons Nat c tail)
+          end
+        else if andb (notb double)
+            (andb (eq_nat c ch_squote) (orb single (notb after_word))) then
+          match go rest (notb single) double False False False with
+          | Nothing => Nothing (List Nat)
+          | Just tail => Just(List Nat, Cons Nat c tail)
+          end
+        else if andb(notb single, eq_nat c ch_quote) then
+          match go rest single (notb double) False False False with
+          | Nothing => Nothing (List Nat)
+          | Just tail => Just(List Nat, Cons Nat c tail)
+          end
+        else if andb (andb(notb single, notb double)) (andb(boundary, eq_nat c ch_hash)) then
+          Just(List Nat, Nil Nat)
+        else
+          match go rest single double False (is_ws c) (is_alnum c) with
+          | Nothing => Nothing (List Nat)
+          | Just tail => Just(List Nat, Cons Nat c tail)
+          end
     end) initial_codes initial_single initial_double initial_escaped initial_boundary False;
 
 
 def workflow_strip_comment (line : String) : Maybe String :=
-    match orb (str_contains line "#") (orb(str_contains line "'", str_contains line "\"")) with
-    | False => Just String line
-    | True =>
-        match workflow_strip_comment_codes False False False True (str_codes line) with
-        | Nothing => Nothing String
-        | Just codes => Just(String, str_of_codes codes)
-        end
-    end;
+    if orb (str_contains line "#") (orb(str_contains line "'", str_contains line "\"")) then
+      match workflow_strip_comment_codes False False False True (str_codes line) with
+      | Nothing => Nothing String
+      | Just codes => Just(String, str_of_codes codes)
+      end
+    else Just String line;
 
 
 def workflow_block_scalar (value : String) : Bool :=
@@ -219,16 +196,12 @@ def workflow_block_scalar (value : String) : Bool :=
 def workflow_scalar_unquote (value : String) : String :=
     let cleaned : String := str_trim value in
     let n : Nat := str_len cleaned in
-    match ltb_nat n 2 with
-    | True => cleaned
-    | False =>
-        match orb
-                (andb(str_starts cleaned "\"", str_ends cleaned "\""))
-                (andb(str_starts cleaned "'", str_ends cleaned "'")) with
-        | True => str_slice cleaned 1 (sub n 2)
-        | False => cleaned
-        end
-    end;
+    if ltb_nat n 2 then cleaned
+    else if orb
+        (andb(str_starts cleaned "\"", str_ends cleaned "\""))
+        (andb(str_starts cleaned "'", str_ends cleaned "'")) then
+      str_slice cleaned 1 (sub n 2)
+    else cleaned;
 
 
 def workflow_scalar_normalized (value : String) : String :=
@@ -256,12 +229,9 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
     let (MkWorkflowParseState frames seen entries issues _) := state in
     let parents : List WorkflowFrame := workflow_frames_pop indent frames in
     let issues0 : List GateIssue :=
-      match eq_nat(indent, workflow_expected_indent parents) with
-      | True => issues
-      | False => workflow_issue_add
-          (workflow_line_reason "unsupported YAML indentation" line_no)
-          path issues
-      end in
+      if eq_nat(indent, workflow_expected_indent parents) then issues
+      else workflow_issue_add
+        (workflow_line_reason "unsupported YAML indentation" line_no) path issues in
     match str_split_first content ":" with
     | Nothing =>
         MkWorkflowParseState parents seen entries
@@ -273,33 +243,25 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
         let value : String := str_trim raw_value in
         let parent : String := workflow_parent_path parents in
         let item_path : String :=
-          match sequence with
-          | True => workflow_child_path parent
-              (str_cat3 "[" (show_nat line_no) "]")
-          | False => parent
-          end in
+          if sequence then workflow_child_path parent (str_cat3 "[" (show_nat line_no) "]")
+          else parent in
         let field_path : String := workflow_child_path item_path key in
         let issues1 : List GateIssue :=
-          match workflow_key_valid key with
-          | True => issues0
-          | False => workflow_issue_add
-              (workflow_line_reason "unsupported quoted or complex YAML key" line_no)
-              path issues0
-          end in
+          if workflow_key_valid key then issues0
+          else workflow_issue_add
+            (workflow_line_reason "unsupported quoted or complex YAML key" line_no)
+            path issues0 in
         let issues2 : List GateIssue :=
-          match workflow_value_ambiguous key value with
-          | True => workflow_issue_add
+          if workflow_value_ambiguous key value then
+            workflow_issue_add
               (workflow_line_reason "YAML aliases, merges, tags, and flow mappings are not allowed" line_no)
               path issues1
-          | False => issues1
-          end in
+          else issues1 in
         let issues3 : List GateIssue :=
-          match elem String str_eq field_path seen with
-          | True => workflow_issue_add
-              (workflow_line_reason "duplicate YAML mapping key" line_no)
+          if elem String str_eq field_path seen then
+            workflow_issue_add (workflow_line_reason "duplicate YAML mapping key" line_no)
               path issues2
-          | False => issues2
-          end in
+          else issues2 in
         let next_frames : List WorkflowFrame :=
           match sequence with
           | True =>
@@ -321,10 +283,9 @@ def workflow_parse_mapping (path : String) (line_no : Nat) (indent : Nat)
               end
           end in
         let next_block : WorkflowBlock :=
-          match workflow_block_scalar value with
-          | True => WorkflowInBlock (if sequence then add indent 2 else indent) field_path
-          | False => WorkflowNoBlock
-          end in
+          if workflow_block_scalar value then
+            WorkflowInBlock (if sequence then add indent 2 else indent) field_path
+          else WorkflowNoBlock in
         MkWorkflowParseState next_frames
           (Cons String field_path seen)
           (Cons WorkflowEntry
@@ -339,24 +300,20 @@ def workflow_parse_sequence_scalar (path : String) (line_no : Nat)
     let (MkWorkflowParseState frames seen entries issues _) := state in
     let parents : List WorkflowFrame := workflow_frames_pop indent frames in
     let issues0 : List GateIssue :=
-      match eq_nat(indent, workflow_expected_indent parents) with
-      | True => issues
-      | False => workflow_issue_add
-          (workflow_line_reason "unsupported YAML indentation" line_no)
-          path issues
-      end in
+      if eq_nat(indent, workflow_expected_indent parents) then issues
+      else workflow_issue_add
+        (workflow_line_reason "unsupported YAML indentation" line_no) path issues in
     let cleaned : String := str_trim value in
     let ambiguous : Bool :=
       orb (str_starts cleaned "{")
         (orb (str_starts cleaned "&")
           (orb(str_starts cleaned "*", str_starts cleaned "!"))) in
     let issues1 : List GateIssue :=
-      match ambiguous with
-      | True => workflow_issue_add
+      if ambiguous then
+        workflow_issue_add
           (workflow_line_reason "YAML aliases, tags, and flow mappings are not allowed" line_no)
           path issues0
-      | False => issues0
-      end in
+      else issues0 in
     MkWorkflowParseState parents seen
       (Cons WorkflowEntry (WorkflowSequenceItem (workflow_parent_path parents) cleaned) entries)
       issues1 WorkflowNoBlock;
@@ -369,32 +326,24 @@ def workflow_parse_active_line (path : String) (line_no : Nat) (raw : String)
         (workflow_line_reason "unterminated YAML quote" line_no) state
     | Just uncommented =>
         let cleaned : String := str_trim uncommented in
-        match str_null cleaned with
-        | True => state
-        | False =>
-            let indent : Nat := workflow_line_indent uncommented in
-            match str_starts cleaned "- " with
-            | False =>
-                workflow_parse_mapping path line_no indent False cleaned state
-            | True =>
-                let item : String := str_trim (str_drop cleaned 2) in
-                match str_contains item ":" with
-                | True => workflow_parse_mapping path line_no indent True item state
-                | False => workflow_parse_sequence_scalar path line_no indent item state
-                end
-            end
-        end
+        if str_null cleaned then state
+        else
+          let indent : Nat := workflow_line_indent uncommented in
+          if str_starts cleaned "- " then
+            let item : String := str_trim (str_drop cleaned 2) in
+            if str_contains item ":" then workflow_parse_mapping path line_no indent True item state
+            else workflow_parse_sequence_scalar path line_no indent item state
+          else workflow_parse_mapping path line_no indent False cleaned state
     end;
 
 
 def workflow_parse_step (path : String) (line_no : Nat) (raw : String)
     (state : WorkflowParseState) : WorkflowParseState :=
     let state0 : WorkflowParseState :=
-      match workflow_line_has_tab raw with
-      | True => workflow_state_add_issue path
+      if workflow_line_has_tab raw then
+        workflow_state_add_issue path
           (workflow_line_reason "tabs are not allowed in workflow YAML" line_no) state
-      | False => state
-      end in
+      else state in
     match str_null (str_trim raw) with
     | True => state0
     | False =>
@@ -403,19 +352,14 @@ def workflow_parse_step (path : String) (line_no : Nat) (raw : String)
         | WorkflowNoBlock => workflow_parse_active_line path line_no raw state0
         | WorkflowInBlock header_indent block_path =>
             let indent : Nat := workflow_line_indent raw in
-            match gtb_nat indent header_indent with
-            | False =>
-                workflow_parse_active_line path line_no raw
-                  (MkWorkflowParseState frames seen entries issues WorkflowNoBlock)
-            | True =>
-                let body : String := str_trim raw in
-                match str_starts body "#" with
-                | True => state0
-                | False => MkWorkflowParseState frames seen
-                    (Cons WorkflowEntry (WorkflowBody block_path body) entries)
-                    issues block
-                end
-            end
+            if gtb_nat indent header_indent then
+              let body : String := str_trim raw in
+              if str_starts body "#" then state0
+              else MkWorkflowParseState frames seen
+                (Cons WorkflowEntry (WorkflowBody block_path body) entries)
+                issues block
+            else workflow_parse_active_line path line_no raw
+              (MkWorkflowParseState frames seen entries issues WorkflowNoBlock)
         end
     end;
 

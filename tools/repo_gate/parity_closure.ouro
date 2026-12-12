@@ -115,12 +115,9 @@ def parity_markdown_inventory_result (docs : List String)
       match base_count with
       | Nothing => Nil GateIssue
       | Just base =>
-          match gtb_nat current base with
-          | True =>
-              [ gate_issue "Markdown inventory grew relative to base ref"
-                  "docs/README.md" ]
-          | False => Nil GateIssue
-          end
+          if gtb_nat current base then
+            [ gate_issue "Markdown inventory grew relative to base ref" "docs/README.md" ]
+          else Nil GateIssue
       end in
     gate_check_metrics "markdown-inventory-parity" metrics issues;
 
@@ -175,11 +172,8 @@ def parity_version_result (seal : Either FsError String)
           andb (notb (str_null baseline))
             (andb(str_eq baseline package_version, str_eq baseline lock_version)) in
         let issues : List GateIssue :=
-          match ok with
-          | True => Nil GateIssue
-          | False =>
-              [ gate_issue "version baseline drift across seal/vscode files" "Ouro.seal" ]
-          end in
+          if ok then Nil GateIssue
+          else [ gate_issue "version baseline drift across seal/vscode files" "Ouro.seal" ] in
         gate_check_metrics "version-baseline-parity"
           [ gate_metric "ouro_seal" baseline
           , gate_metric "vscode_package" package_version
@@ -195,11 +189,9 @@ def parity_compiled_version_result (seal : Either FsError String)
     | True =>
         let baseline : String := parity_seal_version (parity_read_text seal) in
         let issues : List GateIssue :=
-          match str_eq baseline compiled with
-          | True => check_issues current
-          | False => issue_add "compiled tool source version differs from Ouro.seal"
-              "tools/native_build_args.ouro" (check_issues current)
-          end in
+          if str_eq baseline compiled then check_issues current
+          else issue_add "compiled tool source version differs from Ouro.seal"
+            "tools/native_build_args.ouro" (check_issues current) in
         gate_check_metrics "version-baseline-parity"
           (snoc GateMetric (check_metrics current)
             (gate_metric "compiled_tool" compiled)) issues
@@ -241,14 +233,11 @@ def parity_action_line_issues (path : String) (line : String) (issues : List Gat
             | Just refpair =>
                 let (MkPair _ ref) := refpair in
                 let issues1 : List GateIssue :=
-                  match parity_hex40 ref with
-                  | True => issues
-                  | False => issue_add "external action is not pinned to a full 40-character commit SHA" path issues
-                  end in
-                match str_contains comment "v" with
-                | True => issues1
-                | False => issue_add "pinned action lacks a readable version comment" path issues1
-                end
+                  if parity_hex40 ref then issues
+                  else issue_add "external action is not pinned to a full 40-character commit SHA"
+                    path issues in
+                if str_contains comment "v" then issues1
+                else issue_add "pinned action lacks a readable version comment" path issues1
             end
         end
     end;
@@ -371,12 +360,9 @@ def control_wrapper_token_issues (owner : String) (text : String)
     (tokens : List String) (issues : List GateIssue) : List GateIssue :=
   foldl String (List GateIssue)
     (fun (acc : List GateIssue) (token : String) =>
-      match str_contains text token with
-      | False => acc
-      | True =>
-          issue_add (str_concat "full-wrapper contains forbidden policy token: " token)
-            owner acc
-      end)
+      if str_contains text token then
+        issue_add (str_concat "full-wrapper contains forbidden policy token: " token) owner acc
+      else acc)
     issues tokens;
 
 
@@ -399,13 +385,10 @@ def control_reference_native_use_issues (root : String) (h : HostPath) (issues :
     | True =>
         wf_with_file_text root "tools/ci_gate/gates.ouro" issues
           (fun (native_gates : String) =>
-            match str_contains(native_gates, host_path h) with
-            | False => issues
-            | True =>
-                issue_add
-                  "reference-only script is used by native CI profile definitions"
-                  (host_path h) issues
-            end)
+            if str_contains(native_gates, host_path h) then
+              issue_add "reference-only script is used by native CI profile definitions"
+                (host_path h) issues
+            else issues)
     end;
 
 
@@ -425,44 +408,31 @@ def control_removable_present_issues (root : String) (h : HostPath) (issues : Li
 def control_row_issues (root : String) (h : HostPath) (issues : List GateIssue)
     : IO (List GateIssue) :=
     let issues0 : List GateIssue :=
-      match control_allowed_migration (host_kind h) with
-      | True => issues
-      | False => issue_add "inventory row has invalid migration_status" (host_path h) issues
-      end in
+      if control_allowed_migration (host_kind h) then issues
+      else issue_add "inventory row has invalid migration_status" (host_path h) issues in
     let issues1 : List GateIssue :=
-      match str_null (host_path h) with
-      | True => issue_add "inventory row has empty path" "tools/ci_gate/host_inventory.ouro" issues0
-      | False => issues0
-      end in
+      if str_null (host_path h) then
+        issue_add "inventory row has empty path" "tools/ci_gate/host_inventory.ouro" issues0
+      else issues0 in
     let issues2 : List GateIssue :=
-      match str_null (host_role h) with
-      | True => issue_add "inventory row has empty role" (host_path h) issues1
-      | False => issues1
-      end in
+      if str_null (host_role h) then
+        issue_add "inventory row has empty role" (host_path h) issues1
+      else issues1 in
     let issues3 : List GateIssue :=
-      match control_allowed_parity (host_parity h) with
-      | True => issues2
-      | False => issue_add "inventory row has invalid parity_status" (host_path h) issues2
-      end in
+      if control_allowed_parity (host_parity h) then issues2
+      else issue_add "inventory row has invalid parity_status" (host_path h) issues2 in
     let issues4 : List GateIssue :=
-      match control_allowed_removal (host_removal h) with
-      | True => issues3
-      | False => issue_add "inventory row has invalid removal_eligibility" (host_path h) issues3
-      end in
+      if control_allowed_removal (host_removal h) then issues3
+      else issue_add "inventory row has invalid removal_eligibility" (host_path h) issues3 in
     let issues5 : List GateIssue :=
-      match control_bad_blocker (host_blocker h) with
-      | False => issues4
-      | True => issue_add "inventory row has broad or empty blocker" (host_path h) issues4
-      end in
+      if control_bad_blocker (host_blocker h) then
+        issue_add "inventory row has broad or empty blocker" (host_path h) issues4
+      else issues4 in
     let issues6 : List GateIssue :=
-      match nullb(String, host_evidence h) with
-      | True => issue_add "inventory row has no evidence" (host_path h) issues5
-      | False =>
-          match control_has_independent_evidence h with
-          | True => issues5
-          | False => issue_add "inventory row has no independent evidence" (host_path h) issues5
-          end
-      end in
+      if nullb(String, host_evidence h) then
+        issue_add "inventory row has no evidence" (host_path h) issues5
+      else if control_has_independent_evidence h then issues5
+      else issue_add "inventory row has no independent evidence" (host_path h) issues5 in
     do let! issues7 := control_replacement_issues root h issues6;
        let! issues8 := control_evidence_list_issues(root, host_path h, host_evidence h, issues7);
        let! issues9 := control_wrapper_issues root h issues8;
@@ -549,10 +519,7 @@ def control_duplicate_paths_go (initial_previous : Maybe String) (initial_paths 
         match previous with
         | Nothing => tail
         | Just value =>
-            match str_eq value path with
-            | True => Cons String path tail
-            | False => tail
-            end
+            if str_eq value path then Cons String path tail else tail
         end
     end) initial_paths initial_previous;
 
@@ -571,11 +538,9 @@ def control_path_list_issues (message : String) (paths : List String)
 def control_inventory_coverage_issues (tracked_ok : Bool) (tracked : List String)
     (inventory : List String) (issues : List GateIssue) : List GateIssue :=
     let issues0 : List GateIssue :=
-      match tracked_ok with
-      | True => issues
-      | False => issue_add "unable to enumerate repository-visible scripts with git ls-files"
-          "tools/ci_gate/host_inventory.ouro" issues
-      end in
+      if tracked_ok then issues
+      else issue_add "unable to enumerate repository-visible scripts with git ls-files"
+        "tools/ci_gate/host_inventory.ouro" issues in
     let missing : List String := control_paths_missing_from tracked inventory in
     let stale : List String := control_paths_missing_from inventory tracked in
     let duplicates : List String := control_duplicate_paths inventory in
@@ -617,40 +582,31 @@ def control_inventory_coverage_selftests_check : IO GateCheck :=
         (host_script "scripts/a.py" "selftest" "host capability"
           ([ "scripts/a.py", "docs/a.md" ] : List String)) in
     let issues0 : List GateIssue :=
-      match nullb GateIssue exact with
-      | True => Nil GateIssue
-      | False => [ gate_issue "coverage self-test rejected exact inventory" "selftest" ]
-      end in
+      if nullb GateIssue exact then Nil GateIssue
+      else [ gate_issue "coverage self-test rejected exact inventory" "selftest" ] in
     let issues1 : List GateIssue :=
-      match nullb GateIssue missing with
-      | False => issues0
-      | True => issue_add "coverage self-test accepted missing tracked script" "selftest" issues0
-      end in
+      if nullb GateIssue missing then
+        issue_add "coverage self-test accepted missing tracked script" "selftest" issues0
+      else issues0 in
     let issues2 : List GateIssue :=
-      match nullb GateIssue stale with
-      | False => issues1
-      | True => issue_add "coverage self-test accepted stale inventory row" "selftest" issues1
-      end in
+      if nullb GateIssue stale then
+        issue_add "coverage self-test accepted stale inventory row" "selftest" issues1
+      else issues1 in
     let issues3 : List GateIssue :=
-      match nullb GateIssue duplicate with
-      | False => issues2
-      | True => issue_add "coverage self-test accepted duplicate inventory row" "selftest" issues2
-      end in
+      if nullb GateIssue duplicate then
+        issue_add "coverage self-test accepted duplicate inventory row" "selftest" issues2
+      else issues2 in
     let issues4 : List GateIssue :=
-      match nullb GateIssue unavailable with
-      | False => issues3
-      | True => issue_add "coverage self-test accepted unavailable git inventory" "selftest" issues3
-      end in
+      if nullb GateIssue unavailable then
+        issue_add "coverage self-test accepted unavailable git inventory" "selftest" issues3
+      else issues3 in
     let issues5 : List GateIssue :=
-      match self_only_evidence with
-      | False => issues4
-      | True => issue_add "coverage self-test accepted self-only evidence" "selftest" issues4
-      end in
+      if self_only_evidence then
+        issue_add "coverage self-test accepted self-only evidence" "selftest" issues4
+      else issues4 in
     let issues6 : List GateIssue :=
-      match independent_evidence with
-      | True => issues5
-      | False => issue_add "coverage self-test rejected independent evidence" "selftest" issues5
-      end in
+      if independent_evidence then issues5
+      else issue_add "coverage self-test rejected independent evidence" "selftest" issues5 in
     io_pure(GateCheck, gate_check "script-inventory-coverage-selftests" issues6);
 
 
@@ -707,11 +663,9 @@ def control_pending_migration_issues (rows : List HostPath)
     (issues : List GateIssue) : List GateIssue :=
   foldl HostPath (List GateIssue)
     (fun (acc : List GateIssue) (h : HostPath) =>
-      match str_eq(host_kind h, "migrate") with
-      | True => issue_add "migration_status=migrate is not allowed in retirement"
-          (host_path h) acc
-      | False => acc
-      end)
+      if str_eq(host_kind h, "migrate") then
+        issue_add "migration_status=migrate is not allowed in retirement" (host_path h) acc
+      else acc)
     issues rows;
 
 

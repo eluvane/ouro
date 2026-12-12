@@ -43,20 +43,14 @@ def parse_drive_args : List String -> List String -> List String
     | Nil => Right DriveArgError DriveArgs (MkDriveArgs flags scopes)
     | Cons a rest =>
         if prim_string_eq a "--scope" then
-          match rest with
-          | Nil => Left DriveArgError DriveArgs (DriveMissingValue a)
-          | Cons p more => go more flags (snoc String scopes p)
-          end
-        else
-          if prim_string_eq a "--api-baseline" then
-            match rest with
-            | Nil => Left DriveArgError DriveArgs (DriveMissingValue a)
-            | Cons _ more => go more flags scopes
-            end
-          else
-            if prim_string_starts a "--" then
-              go rest (snoc String flags (strip_dashes a)) scopes
-            else go rest flags (snoc String scopes a)
+          if let Cons p more := rest then go more flags (snoc String scopes p)
+          else Left DriveArgError DriveArgs (DriveMissingValue a)
+        else if prim_string_eq a "--api-baseline" then
+          if let Cons _ more := rest then go more flags scopes
+          else Left DriveArgError DriveArgs (DriveMissingValue a)
+        else if prim_string_starts a "--" then
+          go rest (snoc String flags (strip_dashes a)) scopes
+        else go rest flags (snoc String scopes a)
     end;
 
 def has_flag (a : DriveArgs) (name : String) : Bool :=
@@ -101,15 +95,11 @@ def drive_union_flags : List String :=
 
 def drive_flag_known (flag : String) : Bool :=
     if elem String prim_string_eq flag drive_passive_flags then True
+    else if elem String prim_string_eq flag drive_union_flags then True
     else
-      if elem String prim_string_eq flag drive_union_flags then True
-      else
-        match flag_families flag with
-        | Nil => False
-        | Cons family rest =>
-            all String (fun (f : String) => elem String prim_string_eq f all_families)
-              (Cons String family rest)
-        end;
+      let families : List String := flag_families flag in
+      if let Nil := families then False
+      else all String (fun (f : String) => elem String prim_string_eq f all_families) families;
 
 def drive_unknown_flag (a : DriveArgs) : Maybe String :=
     find(String, fun (flag : String) => notb (drive_flag_known flag), drive_flags a);
@@ -127,11 +117,7 @@ def join_comma : List String -> String :=
   fix join_comma (xs : List String) : String :=
     match xs with
     | Nil => ""
-    | Cons x rest =>
-        match rest with
-        | Nil => x
-        | Cons _ _ => concat(x, concat(",", join_comma rest))
-        end
+    | Cons x rest => if let Nil := rest then x else concat(x, concat(",", join_comma rest))
     end;
 
 def fixture_prefixes : List String := analyze_fixture_prefixes;
@@ -142,10 +128,8 @@ def default_scopes : List String :=
     ["std", "compiler", "tools/analyze", "samples"];
 
 def scopes_of (a : DriveArgs) : List String :=
-    match drive_scopes a with
-    | Nil => default_scopes
-    | Cons x xs => Cons String x xs
-    end;
+    let scopes : List String := drive_scopes a in
+    if let Nil := scopes then default_scopes else scopes;
 
 def gather_paths (inc : Bool) (scopes : List String)
     : IO (Either QualityInputError (List String)) :=
@@ -241,11 +225,8 @@ def start (argv : List String) : IO Unit :=
             if has_flag a "print-families" then
               do println (concat("ANALYZE_FAMILIES families=", join_comma fams));
                  exit Z
-            else
-              match fams with
-              | Nil => exit Z
-              | Cons f more => run_families(a, Cons String f more)
-              end
+            else if let Nil := fams then exit Z
+            else run_families a fams
         end
     end;
 

@@ -62,6 +62,11 @@ def pr_range_roles : List PrimitiveRoleBinding :=
     append PrimitiveRoleBinding pr_roles
       ([pr_range_bound_binding, pr_range_binding] : List PrimitiveRoleBinding);
 
+private def pr_reject_specialization (name : String) (id : PrimitiveId) (typ : CoreTerm) : Test :=
+    pr_error CoreTerm name PrimitiveUnexpectedSpecialization
+      (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles id
+        (Just(CoreTerm, typ)));
+
 def pr_context_tests : List Test :=
     [pr_ok Unit "all checked type and inductive identities" (pr_context pr_bindings pr_roles),
      pr_ok Unit "Range roles bind exact nominal Nat and bound families"
@@ -135,8 +140,7 @@ def pr_context_tests : List Test :=
        ([CPi (CSort 0) (CPi (CSort 0) (CPi (CRel 1) (CPi (CRel 2)
          (CApp(CApp(CInd 50, CRel 3), CRel 2)))))] : List CoreTerm),
      pr_error CoreTerm "call specialization is required" PrimitiveSpecializationRequired (pr_expected PrimitiveFnCall),
-     pr_error CoreTerm "other keys reject specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles PrimitiveU32Type (Just(CoreTerm, CConst 11)))];
+     pr_reject_specialization "other keys reject specialization" PrimitiveU32Type (CConst 11)];
 
 def pr_runtime (typ : CoreTerm) : CoreTerm := CApp(CConst 16, typ);
 def pr_pointer (typ : CoreTerm) : CoreTerm := CApp(CConst 15, typ);
@@ -161,9 +165,7 @@ def pr_template_tests : List Test :=
          (filter PrimitiveRoleBinding (fun (role : PrimitiveRoleBinding) =>
            notb (primitive_role_equal(primitive_role_kind role, PrimitiveNatRole))) pr_roles)
          PrimitiveProcessInherit (Nothing CoreTerm)),
-     pr_error CoreTerm "inherited process rejects specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles
-         PrimitiveProcessInherit (Just(CoreTerm, CConst 18))),
+     pr_reject_specialization "inherited process rejects specialization" PrimitiveProcessInherit (CConst 18),
      pr_signature "process capture status and both streams" PrimitiveProcessCapture
        (CPi (CConst 18) (CPi (CApp(CInd 43, CConst 18))
          (pr_runtime (CApp (CApp(CInd 45, CInd 40))
@@ -212,25 +214,19 @@ def pr_template_tests : List Test :=
          (filter PrimitiveRoleBinding (fun (role : PrimitiveRoleBinding) =>
            notb (primitive_role_equal (primitive_role_kind role) PrimitiveMaybeRole)) pr_roles)
          PrimitiveStringSumU32 (Nothing CoreTerm)),
-     pr_error CoreTerm "String sum rejects specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles
-         PrimitiveStringSumU32 (Just(CoreTerm, CConst 11))),
+     pr_reject_specialization "String sum rejects specialization" PrimitiveStringSumU32 (CConst 11),
      pr_signature_result "erased application needs no primitive types or roles"
        (CPi(CSort 0, CPi(CSort 0, CPi(CPi(CRel 1, CRel 1), CPi(CRel 2, CRel 2)))))
        (primitive_expected_signature primitive_default_fuel pr_nf (Nil PrimitiveResolved) (Nil PrimitiveRoleBinding)
          PrimitiveErasedApply (Nothing CoreTerm)),
-     pr_error CoreTerm "erased application rejects specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles
-         PrimitiveErasedApply (Just(CoreTerm, CConst 11))),
+     pr_reject_specialization "erased application rejects specialization" PrimitiveErasedApply (CConst 11),
      pr_signature_result "erased function retains a dependent logical signature"
        (CPi(CSort 0, CPi(CPi(CRel 0, CSort 0),
          CPi(CPi(CRel 1, CApp(CRel 1, CRel 0)), CPi(CRel 2, CApp(CRel 2, CRel 0))))))
        (primitive_expected_signature primitive_default_fuel pr_nf [] [] PrimitiveErasedFunction (Nothing CoreTerm)),
      pr_signature "parallel launch accepts two raw pointers and returns a deferred handle" PrimitiveParallelU32Start
        (CPi(pr_pointer (CConst 10), CPi(pr_pointer (CConst 11), pr_runtime (pr_pointer (CConst 10))))),
-     pr_error CoreTerm "parallel launch rejects specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles
-         PrimitiveParallelU32Start (Just(CoreTerm, CConst 11)))];
+     pr_reject_specialization "parallel launch rejects specialization" PrimitiveParallelU32Start (CConst 11)];
 
 def pr_abi_text (value : PrimitiveAbiValue) : String :=
     match value with | PrimitiveAbiWord word => str_concat("word", str_of_nat (primitive_word_code word))
@@ -433,9 +429,8 @@ def pr_misc_tests : List Test :=
          eq_nat(primitive_id_code PrimitiveParallelU32Start, add primitive_byte_base 24))),
      assert_eq "parallel launch closed spelling" (str_of_codes (primitive_key PrimitiveParallelU32Start))
        "ouro.parallel.u32.start",
-     pr_error CoreTerm "heap observation rejects specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles
-         PrimitiveManagedAllocatedRequestedBytes (Just(CoreTerm, CInd 40))),
+     pr_reject_specialization "heap observation rejects specialization"
+       PrimitiveManagedAllocatedRequestedBytes (CInd 40),
      pr_error PrimitiveId "embedded NUL key" PrimitiveUnknownKey (primitive_decode(primitive_default_fuel, [111, 0] : List Nat)),
      pr_error PrimitiveId "non-ASCII key" PrimitiveUnknownKey (primitive_decode(primitive_default_fuel, [128] : List Nat)),
      pr_error PrimitiveId "excess key length" PrimitiveUnknownKey (primitive_decode(primitive_default_fuel, replicate Nat 65 129)),
@@ -550,6 +545,33 @@ def pr_storage_tests : List Test :=
             (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles PrimitiveRawLoad
               (Just(CoreTerm, CConst 11)))] : List Test));
 
+private def pr_requires_type (name : String) (id : PrimitiveId) (missing : PrimitiveId) : Test :=
+    pr_error CoreTerm name (PrimitiveMissingType missing)
+      (primitive_expected_signature primitive_default_fuel pr_nf
+        (filter PrimitiveResolved (fun (binding : PrimitiveResolved) => match binding with
+          | PrimitiveResolvedAs _ current _ => notb (primitive_id_equal current missing) end) pr_bindings)
+        pr_roles id (Nothing CoreTerm));
+
+private def pr_normalization_failure (name : String) (id : PrimitiveId) : Test :=
+    pr_error CoreTerm name PrimitiveResourceExhausted
+      (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles id (Nothing CoreTerm));
+
+private def pr_zero_budget (name : String) (id : PrimitiveId) : Test :=
+    pr_error CoreTerm name PrimitiveResourceExhausted
+      (primitive_expected_signature 0 pr_nf pr_bindings pr_roles id (Nothing CoreTerm));
+
+private def pr_deferred (name : String) (id : PrimitiveId) : Test :=
+    assert_true name
+      (match primitive_execution id with
+       | PrimitiveRuntimeAction => True
+       | PrimitivePureValue => False
+       | PrimitiveTypeOnly => False
+       end);
+
+private def pr_may_gc (name : String) (id : PrimitiveId) : Test :=
+    assert_true name
+      (match primitive_gc id with | PrimitiveMayGc => True | PrimitiveNoGc => False end);
+
 def pr_stdio_ids : List PrimitiveId :=
     [PrimitiveStdoutWrite, PrimitiveStderrWrite, PrimitiveStdoutFlush, PrimitiveProcessExit];
 
@@ -562,11 +584,7 @@ def pr_stdio_tests : List Test :=
         pr_signature "flush is a zero-argument action" PrimitiveStdoutFlush (pr_runtime (CInd 42)),
         pr_signature "exit consumes structural Nat and returns an action" PrimitiveProcessExit
           (CPi(CInd 40, pr_runtime (CInd 42))),
-        pr_error CoreTerm "stdout requires registered String" (PrimitiveMissingType PrimitiveStringType)
-          (primitive_expected_signature primitive_default_fuel pr_nf
-            (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-              | PrimitiveResolvedAs _ id _ => notb (primitive_id_equal id PrimitiveStringType) end) pr_bindings)
-            pr_roles PrimitiveStdoutWrite (Nothing CoreTerm)),
+        pr_requires_type "stdout requires registered String" PrimitiveStdoutWrite PrimitiveStringType,
         pr_error CoreTerm "exit requires the Nat role" (PrimitiveMissingRole PrimitiveNatRole)
           (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings
             (filter PrimitiveRoleBinding (fun (role : PrimitiveRoleBinding) => match role with
@@ -574,26 +592,17 @@ def pr_stdio_tests : List Test :=
             PrimitiveProcessExit (Nothing CoreTerm))] : List Test)
       (concat_map PrimitiveId Test (fun (id : PrimitiveId) =>
         let key : String := str_of_codes (primitive_key id) in
-        ([pr_error CoreTerm (str_concat key " rejects specialization") PrimitiveUnexpectedSpecialization
-            (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles id (Just(CoreTerm, CConst 11))),
-          pr_error CoreTerm (str_concat key " requires registered Runtime") (PrimitiveMissingType PrimitiveRuntimeType)
-            (primitive_expected_signature primitive_default_fuel pr_nf
-              (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-                | PrimitiveResolvedAs _ current _ => notb (primitive_id_equal current PrimitiveRuntimeType) end) pr_bindings)
-              pr_roles id (Nothing CoreTerm)),
+        ([pr_reject_specialization (str_concat key " rejects specialization") id (CConst 11),
+          pr_requires_type (str_concat key " requires registered Runtime") id PrimitiveRuntimeType,
           pr_error CoreTerm (str_concat key " requires the Unit role") (PrimitiveMissingRole PrimitiveUnitRole)
             (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings
               (filter PrimitiveRoleBinding (fun (role : PrimitiveRoleBinding) => match role with
                 | PrimitiveRoleOf current _ => notb (eqNat(primitive_role_code current, primitive_role_code PrimitiveUnitRole)) end) pr_roles)
               id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " propagates normalization failure") PrimitiveResourceExhausted
-            (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " has bounded signature work") PrimitiveResourceExhausted
-            (primitive_expected_signature 0 pr_nf pr_bindings pr_roles id (Nothing CoreTerm)),
-          assert_true (str_concat key " keeps execution deferred")
-            (match primitive_execution id with | PrimitiveRuntimeAction => True | PrimitivePureValue => False | PrimitiveTypeOnly => False end),
-          assert_true (str_concat key " accounts for managed action construction")
-            (match primitive_gc id with | PrimitiveMayGc => True | PrimitiveNoGc => False end)] : List Test)) pr_stdio_ids);
+          pr_normalization_failure (str_concat key " propagates normalization failure") id,
+          pr_zero_budget (str_concat key " has bounded signature work") id,
+          pr_deferred (str_concat key " keeps execution deferred") id,
+          pr_may_gc (str_concat key " accounts for managed action construction") id] : List Test)) pr_stdio_ids);
 
 def pr_startup_tests : List Test :=
     append Test
@@ -606,60 +615,32 @@ def pr_startup_tests : List Test :=
         let key : String := str_of_codes (primitive_key id) in
         let role : PrimitiveRole := match primitive_id_equal id PrimitiveArgv with
           | True => PrimitiveListRole | False => PrimitiveMaybeRole end in
-        ([pr_error CoreTerm (str_concat key " rejects specialization") PrimitiveUnexpectedSpecialization
-            (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles id (Just(CoreTerm, CConst 18))),
-          pr_error CoreTerm (str_concat key " requires checked Runtime") (PrimitiveMissingType PrimitiveRuntimeType)
-            (primitive_expected_signature primitive_default_fuel pr_nf
-              (filter PrimitiveResolved (fun (binding : PrimitiveResolved) => match binding with
-                | PrimitiveResolvedAs _ current _ => notb (primitive_id_equal current PrimitiveRuntimeType) end) pr_bindings)
-              pr_roles id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " requires checked String") (PrimitiveMissingType PrimitiveStringType)
-            (primitive_expected_signature primitive_default_fuel pr_nf
-              (filter PrimitiveResolved (fun (binding : PrimitiveResolved) => match binding with
-                | PrimitiveResolvedAs _ current _ => notb (primitive_id_equal current PrimitiveStringType) end) pr_bindings)
-              pr_roles id (Nothing CoreTerm)),
+        ([pr_reject_specialization (str_concat key " rejects specialization") id (CConst 18),
+          pr_requires_type (str_concat key " requires checked Runtime") id PrimitiveRuntimeType,
+          pr_requires_type (str_concat key " requires checked String") id PrimitiveStringType,
           pr_error CoreTerm (str_concat key " requires the exact container role") (PrimitiveMissingRole role)
             (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings
               (filter PrimitiveRoleBinding (fun (binding : PrimitiveRoleBinding) => match binding with
                 | PrimitiveRoleOf current _ => notb (primitive_role_equal current role) end) pr_roles)
               id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " preserves normalization failure") PrimitiveResourceExhausted
-            (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " bounds signature work") PrimitiveResourceExhausted
-            (primitive_expected_signature 0 pr_nf pr_bindings pr_roles id (Nothing CoreTerm)),
-          assert_true (str_concat key " is a deferred action")
-            (match primitive_execution id with | PrimitiveRuntimeAction => True | PrimitivePureValue => False | PrimitiveTypeOnly => False end),
-          assert_true (str_concat key " accounts for GC construction")
-            (match primitive_gc id with | PrimitiveMayGc => True | PrimitiveNoGc => False end)] : List Test))
+          pr_normalization_failure (str_concat key " preserves normalization failure") id,
+          pr_zero_budget (str_concat key " bounds signature work") id,
+          pr_deferred (str_concat key " is a deferred action") id,
+          pr_may_gc (str_concat key " accounts for GC construction") id] : List Test))
         ([PrimitiveArgv, PrimitiveEnvGet] : List PrimitiveId));
 
 def pr_time_tests : List Test :=
     [pr_signature "time returns a deferred managed String" PrimitiveTimeNow (pr_runtime (CConst 18)),
-     pr_error CoreTerm "time requires registered String" (PrimitiveMissingType PrimitiveStringType)
-       (primitive_expected_signature primitive_default_fuel pr_nf
-         (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-           | PrimitiveResolvedAs _ id _ => notb (primitive_id_equal id PrimitiveStringType) end) pr_bindings)
-         pr_roles PrimitiveTimeNow (Nothing CoreTerm)),
-     pr_error CoreTerm "time requires registered Runtime" (PrimitiveMissingType PrimitiveRuntimeType)
-       (primitive_expected_signature primitive_default_fuel pr_nf
-         (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-           | PrimitiveResolvedAs _ id _ => notb (primitive_id_equal id PrimitiveRuntimeType) end) pr_bindings)
-         pr_roles PrimitiveTimeNow (Nothing CoreTerm)),
-     pr_error CoreTerm "time rejects specialization" PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles PrimitiveTimeNow
-         (Just(CoreTerm, CConst 18))),
-     pr_error CoreTerm "time propagates normalization failure" PrimitiveResourceExhausted
-       (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles PrimitiveTimeNow (Nothing CoreTerm)),
-     pr_error CoreTerm "time has bounded signature work" PrimitiveResourceExhausted
-       (primitive_expected_signature 0 pr_nf pr_bindings pr_roles PrimitiveTimeNow (Nothing CoreTerm)),
+     pr_requires_type "time requires registered String" PrimitiveTimeNow PrimitiveStringType,
+     pr_requires_type "time requires registered Runtime" PrimitiveTimeNow PrimitiveRuntimeType,
+     pr_reject_specialization "time rejects specialization" PrimitiveTimeNow (CConst 18),
+     pr_normalization_failure "time propagates normalization failure" PrimitiveTimeNow,
+     pr_zero_budget "time has bounded signature work" PrimitiveTimeNow,
      pr_ok CoreTerm "time needs no unrelated data representation"
        (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings ([] : List PrimitiveRoleBinding)
          PrimitiveTimeNow (Nothing CoreTerm)),
-     assert_true "time keeps execution deferred"
-       (match primitive_execution PrimitiveTimeNow with | PrimitiveRuntimeAction => True
-         | PrimitivePureValue => False | PrimitiveTypeOnly => False end),
-     assert_true "time accounts for managed action construction"
-       (match primitive_gc PrimitiveTimeNow with | PrimitiveMayGc => True | PrimitiveNoGc => False end)];
+     pr_deferred "time keeps execution deferred" PrimitiveTimeNow,
+     pr_may_gc "time accounts for managed action construction" PrimitiveTimeNow];
 
 def pr_stdin_tests : List Test :=
     append Test
@@ -668,26 +649,13 @@ def pr_stdin_tests : List Test :=
         let key : String := prim_string_of_char_codes (primitive_key id) in
         ([pr_signature (str_concat key " preserves argument, effect and result") id
             (match bytes with | False => pr_runtime (CConst 18) | True => CPi(CInd 40, pr_runtime (CConst 18)) end),
-          pr_error CoreTerm (str_concat key " requires registered String") (PrimitiveMissingType PrimitiveStringType)
-            (primitive_expected_signature primitive_default_fuel pr_nf
-              (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-                | PrimitiveResolvedAs _ current _ => notb (primitive_id_equal current PrimitiveStringType) end) pr_bindings)
-              pr_roles id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " requires registered Runtime") (PrimitiveMissingType PrimitiveRuntimeType)
-            (primitive_expected_signature primitive_default_fuel pr_nf
-              (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-                | PrimitiveResolvedAs _ current _ => notb (primitive_id_equal current PrimitiveRuntimeType) end) pr_bindings)
-              pr_roles id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " rejects specialization") PrimitiveUnexpectedSpecialization
-            (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles id (Just(CoreTerm, CConst 18))),
-          pr_error CoreTerm (str_concat key " preserves normalization failure") PrimitiveResourceExhausted
-            (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles id (Nothing CoreTerm)),
-          pr_error CoreTerm (str_concat key " bounds signature work") PrimitiveResourceExhausted
-            (primitive_expected_signature 0 pr_nf pr_bindings pr_roles id (Nothing CoreTerm)),
-          assert_true (str_concat key " is a deferred action")
-            (match primitive_execution id with | PrimitiveRuntimeAction => True | PrimitivePureValue => False | PrimitiveTypeOnly => False end),
-          assert_true (str_concat key " accounts for managed construction")
-            (match primitive_gc id with | PrimitiveMayGc => True | PrimitiveNoGc => False end)] : List Test))
+          pr_requires_type (str_concat key " requires registered String") id PrimitiveStringType,
+          pr_requires_type (str_concat key " requires registered Runtime") id PrimitiveRuntimeType,
+          pr_reject_specialization (str_concat key " rejects specialization") id (CConst 18),
+          pr_normalization_failure (str_concat key " preserves normalization failure") id,
+          pr_zero_budget (str_concat key " bounds signature work") id,
+          pr_deferred (str_concat key " is a deferred action") id,
+          pr_may_gc (str_concat key " accounts for managed construction") id] : List Test))
         ([False, True] : List Bool))
       ([pr_error CoreTerm "byte input requires the canonical Nat role" (PrimitiveMissingRole PrimitiveNatRole)
           (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings
@@ -702,16 +670,11 @@ def pr_stdin_tests : List Test :=
             PrimitiveStdinReadBytes (Nothing CoreTerm))] : List Test);
 def pr_file_and_directory_checks (id : PrimitiveId) : List Test :=
     let key : String := prim_string_of_char_codes (primitive_key id) in
-    [ pr_error CoreTerm (str_concat key " rejects specialization") PrimitiveUnexpectedSpecialization
-        (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles id (Just(CoreTerm, CConst 18))),
-      pr_error CoreTerm (str_concat key " propagates normalization failure") PrimitiveResourceExhausted
-        (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles id (Nothing CoreTerm)),
-      pr_error CoreTerm (str_concat key " bounds signature work") PrimitiveResourceExhausted
-        (primitive_expected_signature 0 pr_nf pr_bindings pr_roles id (Nothing CoreTerm)),
-      assert_true (str_concat key " is deferred")
-        (match primitive_execution id with | PrimitiveRuntimeAction => True | PrimitivePureValue => False | PrimitiveTypeOnly => False end),
-      assert_true (str_concat key " retains GC metadata")
-        (match primitive_gc id with | PrimitiveMayGc => True | PrimitiveNoGc => False end)];
+    [ pr_reject_specialization (str_concat key " rejects specialization") id (CConst 18),
+      pr_normalization_failure (str_concat key " propagates normalization failure") id,
+      pr_zero_budget (str_concat key " bounds signature work") id,
+      pr_deferred (str_concat key " is deferred") id,
+      pr_may_gc (str_concat key " retains GC metadata") id];
 
 def pr_file_tests : List Test :=
     append Test
@@ -732,23 +695,11 @@ def pr_fs_action_contract (key : String) (id : PrimitiveId) (signature_note : St
     (expected : CoreTerm) (role : PrimitiveRole) (role_name : String)
     (budget_note : String) : List Test :=
     [ pr_signature (str_concat key signature_note) id expected,
-     pr_error CoreTerm (str_concat key " requires registered String") (PrimitiveMissingType PrimitiveStringType)
-       (primitive_expected_signature primitive_default_fuel pr_nf
-         (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-           | PrimitiveResolvedAs _ id _ => notb (primitive_id_equal id PrimitiveStringType) end) pr_bindings)
-         pr_roles id (Nothing CoreTerm)),
-     pr_error CoreTerm (str_concat key " requires registered Runtime") (PrimitiveMissingType PrimitiveRuntimeType)
-       (primitive_expected_signature primitive_default_fuel pr_nf
-         (filter PrimitiveResolved (fun (resolved : PrimitiveResolved) => match resolved with
-           | PrimitiveResolvedAs _ id _ => notb (primitive_id_equal id PrimitiveRuntimeType) end) pr_bindings)
-         pr_roles id (Nothing CoreTerm)),
-     pr_error CoreTerm (str_concat key " rejects specialization") PrimitiveUnexpectedSpecialization
-       (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings pr_roles id
-         (Just(CoreTerm, CConst 18))),
-     pr_error CoreTerm (str_concat key " propagates normalization failure") PrimitiveResourceExhausted
-       (primitive_expected_signature primitive_default_fuel pr_nf_error pr_bindings pr_roles id (Nothing CoreTerm)),
-     pr_error CoreTerm (str_concat key budget_note) PrimitiveResourceExhausted
-       (primitive_expected_signature 0 pr_nf pr_bindings pr_roles id (Nothing CoreTerm)),
+     pr_requires_type (str_concat key " requires registered String") id PrimitiveStringType,
+     pr_requires_type (str_concat key " requires registered Runtime") id PrimitiveRuntimeType,
+     pr_reject_specialization (str_concat key " rejects specialization") id (CConst 18),
+     pr_normalization_failure (str_concat key " propagates normalization failure") id,
+     pr_zero_budget (str_concat key budget_note) id,
      pr_error CoreTerm (str_cat4 key " requires the canonical " role_name " role") (PrimitiveMissingRole role)
        (primitive_expected_signature primitive_default_fuel pr_nf pr_bindings ([] : List PrimitiveRoleBinding)
          id (Nothing CoreTerm)),
@@ -757,11 +708,8 @@ def pr_fs_action_contract (key : String) (id : PrimitiveId) (signature_note : St
          (filter PrimitiveRoleBinding (fun (binding : PrimitiveRoleBinding) => match binding with
            | PrimitiveRoleOf current _ => primitive_role_equal current role end) pr_roles)
          id (Nothing CoreTerm)),
-     assert_true (str_concat key " keeps execution deferred")
-       (match primitive_execution id with | PrimitiveRuntimeAction => True
-         | PrimitivePureValue => False | PrimitiveTypeOnly => False end),
-     assert_true (str_concat key " accounts for managed action construction")
-       (match primitive_gc id with | PrimitiveMayGc => True | PrimitiveNoGc => False end)];
+     pr_deferred (str_concat key " keeps execution deferred") id,
+     pr_may_gc (str_concat key " accounts for managed action construction") id];
 
 def pr_fs_kind_tests : List Test :=
     pr_fs_action_contract "file kind" PrimitiveFileKind

@@ -16,24 +16,14 @@ def last_expr : List Expr -> Expr :=
   fix last_expr (xs : List Expr) : Expr :=
     match xs with
     | Nil => EHole (Nothing Nat)
-    | Cons e rest =>
-        match rest with
-        | Nil => e
-        | Cons _ _ => last_expr rest
-        end
+    | Cons e rest => if let Nil := rest then e else last_expr rest
     end;
 
 def adapt_pats (pats : List Nat) (body : Ast) (rest : Ast) : Ast :=
-    match pats with
-    | Nil => rest
-    | Cons ctor binders => ABranch ctor binders body rest
-    end;
+    if let Cons ctor binders := pats then ABranch ctor binders body rest else rest;
 
 def adapt_ann (ad : Expr -> Ast) (ann : Maybe Expr) : Ast :=
-    match ann with
-    | Nothing => ANoBinder
-    | Just t => ad t
-    end;
+    if let Just t := ann then ad t else ANoBinder;
 
 def adapt_list (ad : Expr -> Ast) : List Expr -> List Ast :=
   fix adapt_list (xs : List Expr) : List Ast :=
@@ -212,15 +202,13 @@ def adapt : Expr -> Ast :=
           | EBinder n ty rest => ABinder(n, descend ty, descend rest)
           | ENoBinder => ANoBinder
           | EMultiMatch scruts rows =>
-              match scruts with
-              | Nil => AMatch(AList (Nil Ast), adapt_rows descend rows)
-              | Cons s rest0 =>
-                  match rest0 with
-                  | Nil => AMatch(descend s, adapt_rows descend rows)
-                  | Cons _ _ =>
-                      AMatch(AList (adapt_list descend scruts), adapt_rows descend rows)
+              AMatch (match scruts with
+                | Nil => AList (Nil Ast)
+                | Cons s rest0 => match rest0 with
+                  | Nil => descend s
+                  | Cons _ _ => AList (adapt_list descend scruts)
                   end
-              end
+                end) (adapt_rows descend rows)
           | EStr n => AStr n
           | EDoBind n rhs => ALet(n, ANoBinder, descend rhs, ADo (Nil Ast))
           | EList xs => AList (adapt_list descend xs)

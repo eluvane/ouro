@@ -228,21 +228,15 @@ def fx_in_list_literal (prev : List FxTok) (after : List FxTok) : Bool :=
 
 -- "let name :=" directly before the expression, with no type annotation.
 def fx_let_untyped (prev : List FxTok) : Maybe FxTok :=
-    match prev with
-    | Nil => Nothing FxTok
-    | Cons a prev2 =>
-        match prev2 with
-        | Nil => Nothing FxTok
-        | Cons name prev3 =>
-            match prev3 with
-            | Nil => Nothing FxTok
-            | Cons l _ =>
-                if andb(fx_is_word a ":=", andb(fx_is_ident name, fx_is_word l "let")) then
-                  Just FxTok name
-                else Nothing FxTok
-            end
-        end
-    end;
+    if let Cons a prev2 := prev then
+      if let Cons name prev3 := prev2 then
+        if let Cons l _ := prev3 then
+          if andb(fx_is_word a ":=", andb(fx_is_ident name, fx_is_word l "let")) then
+            Just FxTok name
+          else Nothing FxTok
+        else Nothing FxTok
+      else Nothing FxTok
+    else Nothing FxTok;
 
 def fx_list_edit (src : String) (t : FxTok) (prev : List FxTok) (after : List FxTok)
     (ty_atom : List FxTok) (stop : Nat) (elems : List String) : List FxEdit :=
@@ -292,17 +286,12 @@ def fx_cons_hit (src : String) (t : FxTok) (rest : List FxTok) (prev : List FxTo
 -- A bare Nil inside a user-written literal is left alone: the literal may be
 -- the only thing that fixes its element type.
 def fx_nil_hit (src : String) (t : FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit :=
-    match st_atom rest with
-    | Nothing => Nil FxEdit
-    | Just ty_at =>
-        let (MkPair ty_atom rest2) := ty_at in
-        let bound : Bool := match fx_let_untyped prev with
-          | Just _ => True
-          | Nothing => fx_annotated_list prev ty_atom
-          end in
-        if bound then fx_list_edit src t prev rest2 ty_atom (fx_toks_end ty_atom) (Nil String)
-        else Nil FxEdit
-    end;
+    if let Just ty_at := st_atom rest then
+      let (MkPair ty_atom rest2) := ty_at in
+      let bound : Bool := if let Just _ := fx_let_untyped prev then True else fx_annotated_list prev ty_atom in
+      if bound then fx_list_edit src t prev rest2 ty_atom (fx_toks_end ty_atom) (Nil String)
+      else Nil FxEdit
+    else Nil FxEdit;
 
 -- Leaf of an S tower whose argument groups nest exactly.
 def fx_tower_leaf : Nat -> List FxTok -> Nat -> Maybe (Pair Nat FxTok) :=
@@ -357,17 +346,13 @@ def fx_peano_edit (t : FxTok) (prev : List FxTok) (after : List FxTok) (stop : N
 
 -- S (S (S Z)) -> 3;  S (S (S n)) -> n |> S |> S |> S
 def fx_succ_hit (t : FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit :=
-    match st_atom rest with
-    | Nothing => Nil FxEdit
-    | Just arg_at =>
-        let (MkPair arg after) := arg_at in
-        match fx_tower_leaf(fx_fuel_small, st_unparen arg, S Z) with
-        | Nothing => Nil FxEdit
-        | Just leaf_at =>
-            let (MkPair depth leaf) := leaf_at in
-            fx_peano_edit t prev after (fx_toks_end arg) depth leaf
-        end
-    end;
+    if let Just arg_at := st_atom rest then
+      let (MkPair arg after) := arg_at in
+      if let Just leaf_at := fx_tower_leaf(fx_fuel_small, st_unparen arg, S Z) then
+        let (MkPair depth leaf) := leaf_at in
+        fx_peano_edit t prev after (fx_toks_end arg) depth leaf
+      else Nil FxEdit
+    else Nil FxEdit;
 
 -- Built-in names an import alias must not shadow.
 def fx_reserved_aliases : List String :=
@@ -460,20 +445,13 @@ def fx_split_top (ts : List FxTok) : List (List FxTok) :=
     fx_split_top_go(ts, Z, Nil FxTok, Nil (List FxTok));
 
 def fx_elem_is_string (el : List FxTok) : Bool :=
-    match el with
-    | Nil => False
-    | Cons t rest =>
-        match rest with
-        | Nil => fx_is_kind t fx_k_str
-        | Cons _ _ => False
-        end
-    end;
+    if let Cons t rest := el then
+      if let Nil := rest then fx_is_kind t fx_k_str else False
+    else False;
 
 def fx_elem_is_nat (el : List FxTok) : Bool :=
-    match el with
-    | Nil => False
-    | Cons t _ => orb(fx_is_kind t fx_k_num, orb(fx_is_word t "Z", fx_is_word t "S"))
-    end;
+    if let Cons t _ := el then orb(fx_is_kind t fx_k_num, orb(fx_is_word t "Z", fx_is_word t "S"))
+    else False;
 
 -- Element type of a literal whose elements are all strings or all naturals.
 def fx_literal_elem_type (elems : List (List FxTok)) : Maybe String :=

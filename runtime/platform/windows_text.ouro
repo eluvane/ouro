@@ -27,13 +27,12 @@ def raw_windows_utf8_page (one : USize) : U32 :=
 def raw_windows_conversion_result (actual : U32) (capacity : USize)
     (count : RawPtr U32) (one : USize) : Runtime U32 :=
     let zero : USize := usize_sub one one in
-    match u32_equal(actual, u32_sub actual actual) with
-    | True => raw_windows_last_failure one
-    | False => let size : USize := raw_u32_to_size actual in
-        match raw_bool_and (raw_bool_not (usize_less(raw_windows_int_max one, size)))
-          (match usize_equal capacity zero with | True => True | False => raw_bool_not (usize_less capacity size) end) with
-        | False => runtime_pure(U32, raw_windows_general_error one)
-        | True => raw_windows_store_count count actual end end;
+    if u32_equal(actual, u32_sub actual actual) then raw_windows_last_failure one
+    else let size : USize := raw_u32_to_size actual in
+      if raw_bool_and (raw_bool_not (usize_less(raw_windows_int_max one, size)))
+        (if usize_equal capacity zero then True else raw_bool_not (usize_less capacity size)) then
+        raw_windows_store_count count actual
+      else runtime_pure(U32, raw_windows_general_error one);
 
 def raw_windows_utf8_convert (source : RawPtr U8) (bytes : USize) (target : RawPtr U8)
     (capacity : USize) (count : RawPtr U32) (one : USize) : Runtime U32 :=
@@ -41,12 +40,11 @@ def raw_windows_utf8_convert (source : RawPtr U8) (bytes : USize) (target : RawP
     let two : USize := usize_add one one in
     let four : USize := usize_add two two in
     let eight : USize := usize_add four four in
-    match usize_equal bytes zero with
-    | True => raw_windows_store_count(count, raw_size_to_u32 zero)
-    | False => runtime_bind U32 U32 (windows_multi_byte_to_wide_char
-        (raw_windows_utf8_page one) (raw_size_to_u32 eight) source (raw_size_to_u32 bytes)
-        (match usize_equal capacity zero with | True => raw_null U8 | False => target end) (raw_size_to_u32 capacity))
-        (fun (actual : U32) => raw_windows_conversion_result actual capacity count one) end;
+    if usize_equal bytes zero then raw_windows_store_count(count, raw_size_to_u32 zero)
+    else runtime_bind U32 U32 (windows_multi_byte_to_wide_char
+      (raw_windows_utf8_page one) (raw_size_to_u32 eight) source (raw_size_to_u32 bytes)
+      (if usize_equal capacity zero then raw_null U8 else target) (raw_size_to_u32 capacity))
+      (fun (actual : U32) => raw_windows_conversion_result actual capacity count one);
 
 def raw_windows_utf16_convert (source : RawPtr U8) (units : USize) (target : RawPtr U8)
     (capacity : USize) (count : RawPtr U32) (one : USize) : Runtime U32 :=
@@ -54,14 +52,13 @@ def raw_windows_utf16_convert (source : RawPtr U8) (units : USize) (target : Raw
     let two : USize := usize_add one one in
     let four : USize := usize_add two two in
     let seven : USize := usize_sub(usize_add four four, one) in
-    match usize_equal units zero with
-    | True => raw_windows_store_count(count, raw_size_to_u32 zero)
-    | False => runtime_bind U32 U32 (windows_wide_char_to_multi_byte
-        (raw_windows_utf8_page one) (u32_shift_left(raw_size_to_u32 one, raw_size_to_u32 seven))
-        source (raw_size_to_u32 units)
-        (match usize_equal capacity zero with | True => raw_null U8 | False => target end) (raw_size_to_u32 capacity)
-        (raw_null U8) (raw_null U8))
-        (fun (actual : U32) => raw_windows_conversion_result actual capacity count one) end;
+    if usize_equal units zero then raw_windows_store_count(count, raw_size_to_u32 zero)
+    else runtime_bind U32 U32 (windows_wide_char_to_multi_byte
+      (raw_windows_utf8_page one) (u32_shift_left(raw_size_to_u32 one, raw_size_to_u32 seven))
+      source (raw_size_to_u32 units)
+      (if usize_equal capacity zero then raw_null U8 else target) (raw_size_to_u32 capacity)
+      (raw_null U8) (raw_null U8))
+      (fun (actual : U32) => raw_windows_conversion_result actual capacity count one);
 
 -- Returns zero on success and a nonzero Win32 error on failure. Success
 -- writes the exact UTF-16 unit count. Capacity zero queries the required size;

@@ -406,79 +406,61 @@ def st_hd_snoc : List (Pair String Bool) -> String -> Bool
           Cons(Pair String Bool, head, go rest name tabs)
       end;
 
+private def st_lex_string_result (s : String) (pos : Nat) (line : Nat)
+    (rt : List STTok) (rc : List (Pair Nat String)) (hd : List (Pair String Bool))
+    (result : Either StLexError Nat) : STStep :=
+    match result with
+    | Left message => STFail message
+    | Right stop =>
+        let text : String := prim_string_slice s pos (sub stop pos) in
+        STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
+          (Cons STTok (MkSTTok text pos stop line) rt) rc hd
+    end;
+
 -- String, identifier, number and operator tails of one iteration.
 def st_lex_tail (s : String) (slen : Nat) (pos : Nat) (line : Nat)
     (rt : List STTok) (rc : List (Pair Nat String)) (hd : List (Pair String Bool))
     (language : String) : STStep :=
-    if
-      andb(st_lang_eq language "ouro",
-        st_starts_at s pos "\"\"\"") then
-      match st_multiline_scan s slen pos line with
-      | Left message => STFail message
-      | Right stop =>
-          let text : String := prim_string_slice s pos (sub stop pos) in
-          STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
-            (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-      end
+    if andb(st_lang_eq language "ouro", st_starts_at s pos "\"\"\"") then
+      st_lex_string_result s pos line rt rc hd (st_multiline_scan s slen pos line)
+    else if andb(st_lang_eq language "ouro",
+        prim_string_eq(prim_string_slice s pos 3, "r#\"")) then
+      st_lex_string_result s pos line rt rc hd
+        (st_raw_scan s slen (add(sub slen pos, 1)) (add pos 3) line)
+    else if andb(st_lang_eq language "ouro",
+        prim_string_eq(prim_string_slice s pos 2, "b\"")) then
+      st_lex_string_result s pos line rt rc hd
+        (st_str_scan s slen 34 True (add(sub slen pos, 2)) (add pos 2) line)
     else
-      if
-        andb(st_lang_eq language "ouro",
-          prim_string_eq(prim_string_slice s pos 3, "r#\"")) then
-        match st_raw_scan s slen (add(sub slen pos, 1)) (add pos 3) line with
-        | Left message => STFail message
-        | Right stop =>
+      match st_str_quote s slen pos language with
+      | Just qi =>
+          let (MkPair quote escapes) := qi in
+          st_lex_string_result s pos line rt rc hd
+            (st_str_scan s slen quote escapes (add(sub slen pos, 2)) (add pos 1) line)
+      | Nothing =>
+          if st_ident_start (prim_string_byte_at s pos) then
+            let q0 : Nat := add(pos, st_first_width s slen pos) in
+            let stop : Nat :=
+              st_ident_tail s slen language (add(sub slen q0, 1)) q0 in
             let text : String := prim_string_slice s pos (sub stop pos) in
             STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
               (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-        end
-      else
-        if
-          andb(st_lang_eq language "ouro",
-            prim_string_eq(prim_string_slice s pos 2, "b\"")) then
-          match st_str_scan s slen 34 True
-              (add(sub slen pos, 2)) (add pos 2) line with
-          | Left message => STFail message
-          | Right stop =>
-              let text : String := prim_string_slice s pos (sub stop pos) in
-              STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
-                (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-          end
-        else
-          match st_str_quote s slen pos language with
-          | Just qi => let (MkPair quote escapes) := qi in
-            match st_str_scan s slen quote escapes
-                (add(sub slen pos, 2)) (add pos 1) line with
-            | Left message => STFail message
-            | Right stop =>
-                let text : String := prim_string_slice s pos (sub stop pos) in
-                STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
-                  (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-            end
-          | Nothing =>
-              if st_ident_start (prim_string_byte_at s pos) then
-                let q0 : Nat := add(pos, st_first_width s slen pos) in
-                let stop : Nat :=
-                  st_ident_tail s slen language (add(sub slen q0, 1)) q0 in
-                let text : String := prim_string_slice s pos (sub stop pos) in
-                STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
-                  (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-              else
-                if st_is_digit (prim_string_byte_at s pos) then
-                  let stop : Nat := st_num_tail(s, slen, add(sub slen pos, 1), add pos 1) in
-                  let text : String := prim_string_slice s pos (sub stop pos) in
-                  STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
-                    (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-                else
-                  let op : String := st_op_match s pos st_operators in
-                  let width : Nat := if eq_nat(prim_string_length op, 0) then st_first_width s slen pos
-                    else prim_string_length op in
-                  let text : String := if eq_nat(prim_string_length op, 0) then
-                      prim_string_slice s pos width
-                    else op in
-                  let stop : Nat := add pos width in
-                  STNext stop (add(line, st_count_nl_at s (add width 1) pos stop))
-                    (Cons STTok (MkSTTok text pos stop line) rt) rc hd
-          end;
+          else if st_is_digit (prim_string_byte_at s pos) then
+            let stop : Nat := st_num_tail(s, slen, add(sub slen pos, 1), add pos 1) in
+            let text : String := prim_string_slice s pos (sub stop pos) in
+            STNext stop (add(line, st_count_nl_at s (add(sub stop pos, 1)) pos stop))
+              (Cons STTok (MkSTTok text pos stop line) rt) rc hd
+          else
+            let op : String := st_op_match s pos st_operators in
+            let width : Nat := if eq_nat(prim_string_length op, 0) then st_first_width s slen pos
+              else prim_string_length op in
+            let text : String := if eq_nat(prim_string_length op, 0) then
+                prim_string_slice s pos width
+              else op in
+            let stop : Nat := add pos width in
+            STNext stop (add(line, st_count_nl_at s (add width 1) pos stop))
+              (Cons STTok (MkSTTok text pos stop line) rt) rc hd
+      end;
 
 -- Block-comment consumption shared by both dispatch shapes.
 def st_lex_block (s : String) (slen : Nat) (pos : Nat) (line : Nat)

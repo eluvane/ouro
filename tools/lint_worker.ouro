@@ -24,10 +24,9 @@ def lint_path_basename (path : String) : String :=
 
 def lint_path_stem (path : String) : String :=
     let base : String := lint_path_basename path in
-    match prim_string_ends base ".ouro" with
-    | True => prim_string_slice base Z (sub(prim_string_length base, 5))
-    | False => base
-    end;
+    if prim_string_ends base ".ouro" then
+      prim_string_slice base Z (sub(prim_string_length base, 5))
+    else base;
 
 def lint_cat4 (a : String) (b : String) (c : String) (d : String) : String :=
     concat(a, concat(b, concat c d));
@@ -44,10 +43,8 @@ def lint_fixture_names : List String :=
     [ "bad_undeclared_perform.ouro", "04_holes.ouro" ];
 
 def lint_keep_discovered (roots : List String) (path : String) : Bool :=
-    match mem_str (lint_path_basename path) lint_fixture_names with
-    | True => mem_str path roots
-    | False => True
-    end;
+    if mem_str (lint_path_basename path) lint_fixture_names then mem_str path roots
+    else True;
 
 def gather (roots : List String) : IO (Either QualityInputError (List String)) :=
     let normalized : List String := map String String quality_normalize_path roots in
@@ -161,10 +158,8 @@ def lint_select_for (path : String)
     match facts with
     | Nil => Nothing (List ImportSelector)
     | Cons fact rest => let (MkLintSelectFact target selectors) := fact in
-      match prim_string_eq target path with
-      | True => Just (List ImportSelector) selectors
-      | False => find rest
-      end
+      if prim_string_eq target path then Just (List ImportSelector) selectors
+      else find rest
     end;
 
 def lint_qualified_selected_for_path (path : String)
@@ -188,11 +183,9 @@ def lint_name_fact_for (path : String)
     match facts with
     | Nil => Nothing (Pair (List String) (List String))
     | Cons fact rest => let (MkLintNameFact target names ctors) := fact in
-      match prim_string_eq target path with
-      | True => Just (Pair (List String) (List String))
-          (known_pair names ctors)
-      | False => find rest
-      end
+      if prim_string_eq target path then
+        Just (Pair (List String) (List String)) (known_pair names ctors)
+      else find rest
     end;
 
 def lint_selected_inventory (selected : List LintSelectFact)
@@ -215,10 +208,8 @@ def lint_selected_inventory (selected : List LintSelectFact)
             let original_name : String := nstr original in
             let local_name : String := nstr local in
             known_pair
-              (match mem_str original_name source_names with
-               | True => Cons String local_name ns | False => ns end)
-              (match mem_str original_name source_ctors with
-               | True => Cons String local_name cs | False => cs end))
+              (if mem_str original_name source_names then Cons String local_name ns else ns)
+              (if mem_str original_name source_ctors then Cons String local_name cs else cs))
           (known_pair names ctors) selectors
       end)
     (known_pair (Nil String) (Nil String)) selected;
@@ -350,15 +341,12 @@ def lint_cache_lookup (cache : LintHarvestCache) (canonical : String)
     match lint_cache_get cache canonical with
     | Nothing => LintCacheMiss
     | Just cached =>
-        match lint_cache_row_ok cached with
-        | False => LintCacheStale
-        | True => let (MkLintCachedFile _ stored_len stored_hash _ _ _) := cached in
-          match andb (eqNat(stored_len, prim_string_length src))
-              (lint_hash_eq(stored_hash, lint_content_hash src)) with
-          | True => LintCacheHit cached
-          | False => LintCacheStale
-          end
-        end
+        if lint_cache_row_ok cached then
+          let (MkLintCachedFile _ stored_len stored_hash _ _ _) := cached in
+          if andb (eqNat(stored_len, prim_string_length src))
+              (lint_hash_eq(stored_hash, lint_content_hash src)) then LintCacheHit cached
+          else LintCacheStale
+        else LintCacheStale
     end;
 
 def lint_cache_put (cache : LintHarvestCache) (canonical : String)
@@ -403,13 +391,12 @@ def lint_cache_facts (canonical : String) (src : String)
     (cache : LintHarvestCache) : Either QualityInputError LintFileFacts :=
     match lint_cache_lookup cache canonical src with
     | LintCacheHit cached =>
-        match lint_cache_row_ok cached with
-        | False => Left QualityInputError LintFileFacts
-            (QualityInvalidInput (concat "truncated quality fact row: " canonical))
-        | True => let (MkLintCachedFile _ _ _ imports harvested ctors2) := cached in
+        if lint_cache_row_ok cached then
+          let (MkLintCachedFile _ _ _ imports harvested ctors2) := cached in
           Right QualityInputError LintFileFacts
             (MkLintFileFacts imports harvested ctors2 cache)
-        end
+        else Left QualityInputError LintFileFacts
+          (QualityInvalidInput (concat "truncated quality fact row: " canonical))
     | LintCacheMiss => lint_cache_fresh_facts canonical src cache
     | LintCacheStale => lint_cache_fresh_facts canonical src cache
     end;
@@ -557,11 +544,9 @@ def lint_batch_inprocess : List String -> LintHarvestCache -> Nat -> IO Nat :=
 def lint_child_status (result : ProcResult) : Nat :=
     match proc_code result with
     | Z =>
-        match andb (prim_string_eq(proc_stdout result, ""))
-            (prim_string_eq(proc_stderr result, "")) with
-        | True => Z
-        | False => S Z
-        end
+        if andb (prim_string_eq(proc_stdout result, ""))
+            (prim_string_eq(proc_stderr result, "")) then Z
+        else S Z
     | S code => S code
     end;
 
@@ -605,10 +590,8 @@ def lint_process_batch (exe : String) (paths : List String) : IO Nat :=
              print (proc_stdout result);
              eprint (proc_stderr result);
              let status : Nat := lint_child_status result in
-             match lint_crash_status status with
-             | False => io_pure Nat status
-             | True => lint_paths_isolated exe paths
-             end
+             if lint_crash_status status then lint_paths_isolated exe paths
+             else io_pure Nat status
       end
     end;
 

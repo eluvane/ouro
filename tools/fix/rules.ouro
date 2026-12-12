@@ -26,19 +26,13 @@ def fx_rename_edit (seg : List FxTok) (name_tok : FxTok) (after : List FxTok) (l
 
 -- ( name : ... )
 def fx_group_binder (grp : List FxTok) : Maybe FxTok :=
-    match grp with
-    | Nil => Nothing FxTok
-    | Cons _ rest =>
-        match rest with
-        | Nil => Nothing FxTok
-        | Cons name rest2 =>
-            match rest2 with
-            | Nil => Nothing FxTok
-            | Cons colon _ =>
-                if andb(fx_is_ident name, fx_is_word colon ":") then Just FxTok name else Nothing FxTok
-            end
-        end
-    end;
+    if let Cons _ rest := grp then
+      if let Cons name rest2 := rest then
+        if let Cons colon _ := rest2 then
+          if andb(fx_is_ident name, fx_is_word colon ":") then Just FxTok name else Nothing FxTok
+        else Nothing FxTok
+      else Nothing FxTok
+    else Nothing FxTok;
 
 -- Binder tokens of a telescope paired with the tokens following their group.
 -- Bare identifiers count only for fun parameters.
@@ -322,11 +316,7 @@ def fx_columns (pat : List FxTok) : List (List FxTok) :=
 def fx_column_slots (ctors : List String) (col : List FxTok) : List FxTok :=
     match col with
     | Nil => Nil FxTok
-    | Cons _h rest =>
-        match rest with
-        | Nil => filter FxTok (fx_is_slot ctors) col
-        | Cons _ _ => filter FxTok (fx_is_slot ctors) rest
-        end
+    | Cons _h rest => filter FxTok (fx_is_slot ctors) (if let Nil := rest then col else rest)
     end;
 
 -- | pat => body: rename slots the body never mentions.
@@ -485,16 +475,12 @@ def fx_arm_deletes (src : String) (ctors : List String) (end_tok : FxTok)
 
 -- match scrutinee with | arms end: remove arms an earlier arm already covers.
 def fx_match_edits (src : String) (ctors : List String) (rest : List FxTok) : List FxEdit :=
-    match fx_find_with fx_fuel_stmt rest Z with
-    | Nothing => Nil FxEdit
-    | Just after_with =>
-        match fx_arms fx_fuel_arms after_with (Nil FxArm) with
-        | Nothing => Nil FxEdit
-        | Just parsed =>
-            let (MkPair arms end_tok) := parsed in
-            fx_arm_deletes src ctors end_tok arms (Nil FxArm) (Nil FxEdit)
-        end
-    end;
+    if let Just after_with := fx_find_with fx_fuel_stmt rest Z then
+      if let Just parsed := fx_arms fx_fuel_arms after_with (Nil FxArm) then
+        let (MkPair arms end_tok) := parsed in
+        fx_arm_deletes src ctors end_tok arms (Nil FxArm) (Nil FxEdit)
+      else Nil FxEdit
+    else Nil FxEdit;
 
 -- Return-type colon and ":=" of a fix header, after skipping its telescope.
 def fx_fix_header : Nat -> List FxTok -> Maybe (Pair FxTok FxTok) :=
@@ -524,10 +510,8 @@ def fx_fix_header : Nat -> List FxTok -> Maybe (Pair FxTok FxTok) :=
 
 -- First token of the declaration's right-hand side.
 def fx_def_rhs_head (seg : List FxTok) : Maybe FxTok :=
-    match fx_find_sym ":=" fx_fuel_stmt seg Z with
-    | Nothing => Nothing FxTok
-    | Just after => fx_maybe_head after
-    end;
+    if let Just after := fx_find_sym ":=" fx_fuel_stmt seg Z then fx_maybe_head after
+    else Nothing FxTok;
 
 def fx_same_tok (a : FxTok) (b : FxTok) : Bool :=
     eqNat(fx_tok_start a, fx_tok_start b);
@@ -540,10 +524,7 @@ def fx_nonrec_fix_edits (seg : List FxTok) (t : FxTok) (rest : List FxTok) : Lis
     match rest with
     | Nil => Nil FxEdit
     | Cons name after_name =>
-        let head_ok : Bool := match fx_def_rhs_head seg with
-          | Nothing => False
-          | Just h => fx_same_tok h t
-          end in
+        let head_ok : Bool := if let Just h := fx_def_rhs_head seg then fx_same_tok h t else False in
         let shape_ok : Bool := if head_ok then
             andb(fx_is_ident name, fx_is_word(fx_first_tok after_name, "("))
           else False in

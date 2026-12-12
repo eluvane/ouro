@@ -48,13 +48,12 @@ private def cg_s_take_token_index : Nat -> Nat -> List CgSTokenMark
     end;
 
 def cg_s_index_spans (spans : Maybe TokenSpans) : Maybe CgSSourceSpans :=
-    match spans with
-    | Nothing => Nothing CgSSourceSpans
-    | Just value => let (MkTokenSpans total marks) := value in
+    if let Just value := spans then
+      let (MkTokenSpans total marks) := value in
       let count : Nat := length CgSTokenMark marks in
       let (MkPair index _) := cg_s_take_token_index (S count) count marks in
       Just CgSSourceSpans (CgSSourceSpansOf total index)
-    end;
+    else Nothing CgSSourceSpans;
 
 private def cg_s_token_mark : CgSTokenIndex -> Nat -> Maybe CgSTokenMark :=
   fix go (tokens : CgSTokenIndex) (ordinal : Nat) : Maybe CgSTokenMark :=
@@ -71,17 +70,14 @@ private def cg_s_token_range (spans : CgSSourceSpans) (first : Nat) (past : Nat)
     : Maybe (Pair Nat Nat) :=
     let (CgSSourceSpansOf total index) := spans in
     if ltb_nat first past then
-      match cg_s_token_mark index first with
-      | Nothing => Nothing (Pair Nat Nat)
-      | Just opening =>
-          match cg_s_token_mark index (sub past 1) with
-          | Nothing => Nothing (Pair Nat Nat)
-          | Just closing => let (MkPair start _) := opening in
-            let (MkPair _ stop) := closing in
-            Just (Pair Nat Nat) (MkPair Nat Nat
-              (sub total (length Nat start)) (sub total (length Nat stop)))
-          end
-      end
+      if let Just opening := cg_s_token_mark index first then
+        if let Just closing := cg_s_token_mark index (sub past 1) then
+          let (MkPair start _) := opening in
+          let (MkPair _ stop) := closing in
+          Just (Pair Nat Nat) (MkPair Nat Nat
+            (sub total (length Nat start)) (sub total (length Nat stop)))
+        else Nothing (Pair Nat Nat)
+      else Nothing (Pair Nat Nat)
     else Nothing (Pair Nat Nat);
 
 -- Rewritten source has no exact token map. Cache that result within the root.
@@ -106,15 +102,12 @@ private def cg_s_node_range (spans : CgSSourceSpans) (table : List (Pair Nat (Pa
 -- node during the traversal that produced it.
 def cg_s_locate (spans : Maybe CgSSourceSpans) (table : List (Pair Nat (Pair Nat Nat)))
     (proofs : List CgSProof) : List CgSProof :=
-    match spans with
-    | Nothing => proofs
-    | Just tokens => map CgSProof CgSProof (fun (proof : CgSProof) =>
+    if let Just tokens := spans then
+      map CgSProof CgSProof (fun (proof : CgSProof) =>
         let (MkCgSProof code owner node range evidence) := proof in
-        match range with
-        | Just _ => proof
-        | Nothing => MkCgSProof code owner node (cg_s_node_range tokens table node) evidence
-        end) proofs
-    end;
+        if let Just _ := (range : Maybe (Pair Nat Nat)) then proof
+        else MkCgSProof code owner node (cg_s_node_range tokens table node) evidence) proofs
+    else proofs;
 
 def cg_s_rule (fact : CgSFact) : Maybe String :=
     match fact with

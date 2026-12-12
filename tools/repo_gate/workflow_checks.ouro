@@ -61,11 +61,9 @@ def workflow_required_mapping_issue (path : String) (entries : List WorkflowEntr
     | Nothing => workflow_issue_add
         (str_concat "missing required workflow mapping: " wanted) path issues
     | Just value =>
-        match str_null (str_trim value) with
-        | True => issues
-        | False => workflow_issue_add
-            (str_concat "workflow mapping must use block form: " wanted) path issues
-        end
+        if str_null (str_trim value) then issues
+        else workflow_issue_add
+          (str_concat "workflow mapping must use block form: " wanted) path issues
     end;
 
 
@@ -79,10 +77,8 @@ def workflow_required_structure_issues (path : String)
     match workflow_field_value_at entries "permissions/contents" with
     | Nothing => workflow_issue_add "top-level permissions must explicitly set contents: read" path issues0
     | Just value =>
-        match str_eq(workflow_scalar_normalized value, "read") with
-        | True => issues0
-        | False => workflow_issue_add "top-level permissions must explicitly set contents: read" path issues0
-        end
+        if str_eq(workflow_scalar_normalized value, "read") then issues0
+        else workflow_issue_add "top-level permissions must explicitly set contents: read" path issues0
     end;
 
 
@@ -144,24 +140,18 @@ def workflow_dangerous_entry_issues (path : String) (entry : WorkflowEntry)
         let key : String := workflow_entry_key entry in
         let value : String := workflow_scalar_normalized (workflow_entry_value entry) in
         let issues0 : List GateIssue :=
-          match str_eq entry_path "on/pull_request_target" with
-          | True => workflow_issue_add "privileged pull_request_target trigger" path issues
-          | False => issues
-          end in
+          if str_eq entry_path "on/pull_request_target" then
+            workflow_issue_add "privileged pull_request_target trigger" path issues
+          else issues in
         let issues1 : List GateIssue :=
-          match str_eq key "continue-on-error" with
-          | False => issues0
-          | True =>
-              match str_eq value "false" with
-              | True => issues0
-              | False => workflow_issue_add "masked failing check" path issues0
-              end
-          end in
+          if str_eq key "continue-on-error" then
+            if str_eq value "false" then issues0
+            else workflow_issue_add "masked failing check" path issues0
+          else issues0 in
         let issues2 : List GateIssue :=
-          match str_eq value "write-all" with
-          | True => workflow_issue_add "write-all permissions" path issues1
-          | False => issues1
-          end in
+          if str_eq value "write-all" then
+            workflow_issue_add "write-all permissions" path issues1
+          else issues1 in
         workflow_action_issue path entry issues2
     end;
 
@@ -360,17 +350,13 @@ def workflow_permission_entry_issues (path : String) (doc : WorkflowDoc) (attest
                   else if pages_write_path entry_path then pages_write_allowed_doc path doc
                   else andb attested (elem String str_eq entry_path
                     ["jobs/attest/permissions/id-token", "jobs/attest/permissions/attestations"]) in
-                match allowed with
-                | True => issues0
-                | False => workflow_issue_add
-                    "write permission is allowed only for guarded release publication, release attestation, or Pages publication"
-                    path issues0
-                end
+                if allowed then issues0
+                else workflow_issue_add
+                  "write permission is allowed only for guarded release publication, release attestation, or Pages publication"
+                  path issues0
             | False =>
-                match orb(str_eq value "read", str_eq value "none") with
-                | True => issues0
-                | False => workflow_issue_add "unsupported workflow permission value" path issues0
-                end
+                if orb(str_eq value "read", str_eq value "none") then issues0
+                else workflow_issue_add "unsupported workflow permission value" path issues0
             end
         end
     end;
@@ -571,10 +557,8 @@ def workflow_permission_issues_for_doc (path : String) (doc : WorkflowDoc)
       workflow_issue_add "release attestation must verify sealed archive checksums, sign them, and require the uploaded receipt under the publication guard" path issues1
       else issues1 in
     let routed : List GateIssue := workflow_route_issues path entries checked in
-    match orb composite (workflow_has_upload_action entries) with
-    | True => routed
-    | False => workflow_issue_add "missing report artifact upload" path routed
-    end;
+    if orb composite (workflow_has_upload_action entries) then routed
+    else workflow_issue_add "missing report artifact upload" path routed;
 
 
 def workflow_permission_issues_for_text (path : String) (text : String) (issues : List GateIssue)

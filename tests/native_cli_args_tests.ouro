@@ -33,16 +33,20 @@ def native_cli_test_check (words : List String) (source : String) (fuel : Nat)
       else False
     end;
 
+private def native_cli_test_build_request (request : NativeBuildRequest)
+    (source : String) (output : String) : Bool :=
+    andb (str_eq(native_build_request_source request, source))
+      (andb (str_eq(native_build_request_out request, output))
+        (andb (str_eq(native_build_request_backend request, "native"))
+          (andb (str_eq(native_build_request_target request, "x86_64-windows"))
+            (andb (str_eq(native_build_request_entry request, "main"))
+              (eq_nat(native_build_request_fuel request, mul 200 1000))))));
+
 def native_cli_test_build (words : List String) (source : String) (output : String) : Bool :=
     match native_cli_parse words with
     | Left _ => False
     | Right command => if let NativeCliBuild request := (command : NativeCliCommand) then
-        andb (str_eq(native_build_request_source request, source))
-          (andb (str_eq(native_build_request_out request, output))
-            (andb (str_eq(native_build_request_backend request, "native"))
-              (andb (str_eq(native_build_request_target request, "x86_64-windows"))
-                (andb (str_eq(native_build_request_entry request, "main"))
-                  (eq_nat(native_build_request_fuel request, mul 200 1000))))))
+        native_cli_test_build_request request source output
       else False
     end;
 
@@ -51,15 +55,12 @@ def native_cli_test_run (words : List String) (source : String) (output : String
     match native_cli_parse words with
     | Left _ => False
     | Right command => if let NativeCliRun request actual := (command : NativeCliCommand) then
-        andb (list_eq String str_eq actual arguments)
-          (andb (str_eq(native_build_request_source request, source))
-            (andb (str_eq(native_build_request_out request, output))
-              (andb (str_eq(native_build_request_backend request, "native"))
-                (andb (str_eq(native_build_request_target request, "x86_64-windows"))
-                  (andb (str_eq(native_build_request_entry request, "main"))
-                    (eq_nat(native_build_request_fuel request, mul 200 1000)))))))
+        andb (list_eq String str_eq actual arguments) (native_cli_test_build_request request source output)
       else False
     end;
+
+private def native_cli_test_run_source (source : String) (output : String) : Bool :=
+    native_cli_test_run (["run", source] : List String) source output (Nil String);
 
 private def native_cli_test_program_build (words : List String) (output : String) : Bool :=
     match native_cli_parse words with
@@ -132,6 +133,15 @@ def native_cli_test_pkg_command (image : String) (arguments : List String)
     native_cli_test_sibling_command native_cli_pkg_words native_cli_pkg_sibling
       image arguments program expected;
 
+private def native_cli_test_missing_parent (sibling : String) (arguments : List String) : Bool :=
+    match native_sibling_command_checked (Right ExecutablePathError String "coil.exe")
+        sibling arguments with
+    | Right _ => False
+    | Left error => if let NativeSiblingParentError actual := (error : NativeSiblingError) then
+        str_eq actual "coil.exe"
+      else False
+    end;
+
 def native_cli_args_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-cli-args/doctor"
         (match native_cli_parse (["doctor"] : List String) with
@@ -159,8 +169,7 @@ def native_cli_args_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-cli-args/unknown-command"
         (native_cli_test_error(["compile", "main.ouro"] : List String, "unknown-command"))
     , MkPair String Bool "native-cli-args/run-not-silently-captured"
-        (native_cli_test_run (["run", "main.ouro"] : List String)
-          "main.ouro" "_build/native/run/main.exe" (Nil String))
+        (native_cli_test_run_source "main.ouro" "_build/native/run/main.exe")
     , MkPair String Bool "native-cli-args/program-check-budget-artifact"
         (match native_cli_parse ["check", "--program", "demo-app", "17", "--emit-checked-program", "out dir/check.dump"] with
          | Left _ => False
@@ -267,20 +276,15 @@ def native_cli_args_laws : List (Pair String Bool) :=
         (native_cli_test_run (["run", "каталог/雪 file.ouro", "hello"] : List String)
           "каталог/雪 file.ouro" "_build/native/run/雪 file.exe" (["hello"] : List String))
     , MkPair String Bool "native-cli-args/run-host-separators"
-        (native_cli_test_run (["run", "C:\\dir name\\main.ouro"] : List String)
-          "C:\\dir name\\main.ouro" "_build/native/run/main.exe" (Nil String))
+        (native_cli_test_run_source "C:\\dir name\\main.ouro" "_build/native/run/main.exe")
     , MkPair String Bool "native-cli-args/run-leading-dot-basename"
-        (native_cli_test_run (["run", "src/.ouro"] : List String)
-          "src/.ouro" "_build/native/run/.exe" (Nil String))
+        (native_cli_test_run_source "src/.ouro" "_build/native/run/.exe")
     , MkPair String Bool "native-cli-args/run-last-source-suffix"
-        (native_cli_test_run (["run", "src/main.ouro.ouro"] : List String)
-          "src/main.ouro.ouro" "_build/native/run/main.ouro.exe" (Nil String))
+        (native_cli_test_run_source "src/main.ouro.ouro" "_build/native/run/main.ouro.exe")
     , MkPair String Bool "native-cli-args/run-dashed-source-is-positional"
-        (native_cli_test_run (["run", "-main.ouro"] : List String)
-          "-main.ouro" "_build/native/run/-main.exe" (Nil String))
+        (native_cli_test_run_source "-main.ouro" "_build/native/run/-main.exe")
     , MkPair String Bool "native-cli-args/run-relative-dashed-source"
-        (native_cli_test_run (["run", "./-main.ouro"] : List String)
-          "./-main.ouro" "_build/native/run/-main.exe" (Nil String))
+        (native_cli_test_run_source "./-main.ouro" "_build/native/run/-main.exe")
     , MkPair String Bool "native-cli-args/run-build-options-are-child-arguments"
         (native_cli_test_run (["run", "main.ouro", "--backend", "legacy-c", "--target", "linux",
           "--out", "other.exe", "--entry", "other", "--fuel", "0"] : List String)
@@ -367,13 +371,7 @@ def native_cli_args_laws : List (Pair String Bool) :=
            else False
          end)
     , MkPair String Bool "native-cli-args/fmt-image-without-parent-fails-closed"
-        (match native_sibling_command_checked (Right ExecutablePathError String "coil.exe")
-          native_cli_fmt_sibling ["source.ouro"] with
-         | Right _ => False
-         | Left error => if let NativeSiblingParentError actual := (error : NativeSiblingError) then
-             str_eq actual "coil.exe"
-           else False
-         end)
+        (native_cli_test_missing_parent native_cli_fmt_sibling ["source.ouro"])
     , MkPair String Bool "native-cli-args/test-explicit-path"
         (native_cli_test_runner_words ["coil.exe", "test", "path/a_test.ouro"]
           (Just (List String) ["path/a_test.ouro"]))
@@ -448,13 +446,7 @@ def native_cli_args_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-cli-args/lsp-image-cleanup-retains-query-cause"
         (native_cli_test_lsp_image_error (ExecutablePathCleanupFailed (Just ExecutablePathError ExecutablePathQueryFailed)))
     , MkPair String Bool "native-cli-args/lsp-image-without-parent-fails-closed"
-        (match native_sibling_command_checked (Right ExecutablePathError String "coil.exe")
-          native_cli_lsp_sibling (Nil String) with
-         | Right _ => False
-         | Left error => if let NativeSiblingParentError actual := (error : NativeSiblingError) then
-             str_eq actual "coil.exe"
-           else False
-         end)
+        (native_cli_test_missing_parent native_cli_lsp_sibling (Nil String))
     , MkPair String Bool "native-cli-args/lsp-no-hosted-overrides"
         (native_cli_test_artifact (native_cli_lsp_hosted_override
           (Nothing String) (Nothing String) (Nothing String) (Nothing String)) (Nothing String))

@@ -13,14 +13,12 @@ def raw_process_managed_release_cell (owner : RawPtr U8) (offset : USize) : Runt
 runtime_bind USize U32 (raw_to_bits U8 owner) (fun (anchor : USize) =>
 let one : USize := raw_process_one anchor in
 runtime_bind USize U32 (raw_process_load owner offset) (fun (bits : USize) =>
-match usize_equal(bits, usize_sub one one) with
-| True => runtime_pure(U32, raw_size_to_u32 (usize_sub one one))
-| False => runtime_bind (RawPtr U8) U32 (raw_from_bits U8 bits) (fun (page : (RawPtr U8)) =>
-runtime_bind Bool U32 (raw_pages_release page) (fun (released : Bool) =>
-match released with
-| False => runtime_pure(U32, raw_windows_general_error one)
-| True => runtime_bind Unit U32 (raw_process_store owner offset (usize_sub one one)) (fun (_cleared : Unit) =>
-runtime_pure(U32, raw_size_to_u32 (usize_sub one one))) end)) end));
+if usize_equal(bits, usize_sub one one) then runtime_pure(U32, raw_size_to_u32 (usize_sub one one))
+else runtime_bind (RawPtr U8) U32 (raw_from_bits U8 bits) (fun (page : (RawPtr U8)) =>
+  runtime_bind Bool U32 (raw_pages_release page) (fun (released : Bool) =>
+    if released then runtime_bind Unit U32 (raw_process_store owner offset (usize_sub one one))
+      (fun (_cleared : Unit) => runtime_pure(U32, raw_size_to_u32 (usize_sub one one)))
+    else runtime_pure(U32, raw_windows_general_error one)))));
 
 def raw_process_managed_node_free (owner : RawPtr U8) : Runtime U32 :=
 runtime_bind USize U32 (raw_to_bits U8 owner) (fun (anchor : USize) =>
@@ -96,13 +94,11 @@ runtime_bind (RawPtr U8) U32 (raw_add U8 node (raw_process_eight (usize_add one 
 runtime_bind (RawPtr U8) U32 (raw_add U8 node (raw_process_eight one)) (fun (count_bytes : (RawPtr U8)) =>
 runtime_bind (RawPtr U32) U32 (raw_cast U8 U32 count_bytes) (fun (count : (RawPtr U32)) =>
 runtime_bind U32 U32 (raw_windows_utf8_to_utf16 source bytes text bytes count) (fun (status : U32) =>
-match u32_equal(status, raw_size_to_u32 (usize_sub one one)) with
-| False => runtime_pure U32 status
-| True => runtime_bind U32 U32 (raw_load_u32 count) (fun (units : U32) =>
-runtime_bind Bool U32 (raw_process_string_valid text (raw_u32_to_size units) one) (fun (valid : Bool) =>
-runtime_pure U32 (match valid with
-| True => raw_size_to_u32 (usize_sub one one)
-| False => raw_windows_parameter_error one end))) end))))));
+if u32_equal(status, raw_size_to_u32 (usize_sub one one)) then
+  runtime_bind U32 U32 (raw_load_u32 count) (fun (units : U32) =>
+    runtime_bind Bool U32 (raw_process_string_valid text (raw_u32_to_size units) one) (fun (valid : Bool) =>
+      runtime_pure U32 (if valid then raw_size_to_u32 (usize_sub one one) else raw_windows_parameter_error one)))
+else runtime_pure U32 status))))));
 
 def raw_windows_process_managed_push (owner : RawPtr U8) (source : RawPtr U8) (bytes : USize) : Runtime U32 :=
 runtime_bind USize U32 (raw_to_bits U8 owner) (fun (anchor : USize) =>

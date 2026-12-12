@@ -7,22 +7,14 @@ import "compiler_test_list_equal.ouro";
 
 def module_name_error (A : Type) (code : Nat) (detail : Nat)
     (result : ResolveResult A) : Bool :=
-    match result with
-    | ROk _ => False
-    | RErr actual at => andb(eqNat actual code, eqNat at detail)
-    end;
+    if let RErr actual at := result then andb(eqNat actual code, eqNat at detail)
+    else False;
 
 def module_name_ok (A : Type) (result : ResolveResult A) : Bool :=
-    match result with
-    | ROk _ => True
-    | RErr _ _ => False
-    end;
+    if let ROk _ := result then True else False;
 
 def module_name_nat (want : Nat) (result : ResolveResult Nat) : Bool :=
-    match result with
-    | ROk got => eqNat got want
-    | RErr _ _ => False
-    end;
+    if let ROk got := result then eqNat got want else False;
 
 def module_name_var (want : Nat) (expr : Expr) : Bool :=
     if let EVar name := (expr : Expr) then eqNat name want else False;
@@ -52,63 +44,44 @@ def module_name_representation (target : Nat) (label : Nat)
     (decl : Decl) : Bool :=
     if let DRepresentation name actual := (decl : Decl) then andb(eqNat name target, eqNat actual label) else False;
 
+private def module_name_single_member (wanted : Nat) (members : List (Pair Nat Expr)) : Bool :=
+    match members with
+    | Nil => False
+    | Cons pair rest =>
+        let (MkPair actual _) := pair in
+        andb(eqNat actual wanted, match rest with | Nil => True | Cons _ _ => False end)
+    end;
+
 def module_name_inductive (head : Nat) (ctor : Nat)
     (decl : Decl) : Bool :=
     if let DInductive name _ _ ctors _ := (decl : Decl) then
-      andb (eqNat name head)
-        (match ctors with
-         | Nil => False
-         | Cons pair rest =>
-             let (MkPair actual _) := pair in
-             andb(eqNat actual ctor,
-               match rest with | Nil => True | Cons _ _ => False end)
-         end)
+      andb (eqNat name head) (module_name_single_member ctor ctors)
     else False;
 
 def module_name_effect (head : Nat) (op : Nat)
     (decl : Decl) : Bool :=
     if let DEffect name _ operations := (decl : Decl) then
-      andb (eqNat name head)
-        (match operations with
-         | Nil => False
-         | Cons pair rest =>
-             let (MkPair actual _) := pair in
-             andb(eqNat actual op,
-               match rest with | Nil => True | Cons _ _ => False end)
-         end)
+      andb (eqNat name head) (module_name_single_member op operations)
     else False;
 
 def module_name_single (check : Decl -> Bool)
     (result : ResolveResult (List Decl)) : Bool :=
-    match result with
-    | RErr _ _ => False
-    | ROk decls =>
-        match decls with
-        | Nil => False
-        | Cons first rest =>
-            match rest with
-            | Nil => check first
-            | Cons _ _ => False
-            end
-        end
-    end;
+    if let ROk decls := result then
+      if let Cons first rest := (decls : List Decl) then
+        if let Nil := (rest : List Decl) then check first else False
+      else False
+    else False;
 
 def module_name_two_defs (result : ResolveResult (List Decl)) : Bool :=
-    match result with
-    | RErr _ _ => False
-    | ROk decls =>
-        match decls with
-        | Nil => False
-        | Cons first rest =>
-            match rest with
-            | Nil => False
-            | Cons second tail =>
-                andb(module_name_def 110 2 3 first,
-                  andb(module_name_def 110 2 3 second,
-                    match tail with | Nil => True | Cons _ _ => False end))
-            end
-        end
-    end;
+    if let ROk decls := result then
+      if let Cons first rest := (decls : List Decl) then
+        if let Cons second tail := (rest : List Decl) then
+          andb(module_name_def 110 2 3 first,
+            andb(module_name_def 110 2 3 second,
+              match tail with | Nil => True | Cons _ _ => False end))
+        else False
+      else False
+    else False;
 
 def module_name_pattern_pair (head : Nat) (bound_name : Nat)
     (result : ResolveResult (Pair Nat (List Nat))) : Bool :=
@@ -1582,33 +1555,16 @@ def module_overlap_key_previous (refs : List (Pair Nat Nat))
 
 def module_invalid_maps_previous (heads : List (Pair Nat Nat))
     (refs : List (Pair Nat Nat)) (errors : List (Pair Nat Nat)) : Maybe Nat :=
-    match module_duplicate_key_previous heads with
-    | Just key => Just Nat key
-    | Nothing =>
-        match module_duplicate_key_previous refs with
-        | Just key => Just Nat key
-        | Nothing =>
-            match module_duplicate_key_previous errors with
-            | Just key => Just Nat key
-            | Nothing =>
-                match module_overlap_key_previous refs errors with
-                | Just key => Just Nat key
-                | Nothing => module_invalid_error_code errors
-                end
-            end
-        end
-    end;
+    if let Just key := (module_duplicate_key_previous heads : Maybe Nat) then Just Nat key
+    else if let Just key := (module_duplicate_key_previous refs : Maybe Nat) then Just Nat key
+    else if let Just key := (module_duplicate_key_previous errors : Maybe Nat) then Just Nat key
+    else if let Just key := (module_overlap_key_previous refs errors : Maybe Nat) then Just Nat key
+    else module_invalid_error_code errors;
 
 def module_map_key_equal (left : Maybe Nat) (right : Maybe Nat) : Bool :=
   match left with
-  | Nothing => match right with
-    | Nothing => True
-    | Just _ => False
-    end
-  | Just key => match right with
-    | Nothing => False
-    | Just other => eq_nat key other
-    end
+  | Nothing => if let Nothing := right then True else False
+  | Just key => if let Just other := right then eq_nat key other else False
   end;
 
 def module_duplicate_key_case (items : List (Pair Nat Nat))
