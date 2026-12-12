@@ -1,0 +1,39 @@
+name: Repeated work verification
+on:
+  push:
+    branches: [fix/repeated-work]
+permissions:
+  contents: read
+  actions: read
+env:
+  OURO_CI: "1"
+  OURO_PACK_STRICT: "1"
+  OURO_JOBS: "3"
+  OURO_CCACHE: disabled
+  OURO_REPRODUCIBLE: "1"
+defaults:
+  run:
+    shell: bash
+jobs:
+  compiler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Bootstrap and compare generated C
+        run: |
+          ulimit -s unlimited
+          python3 -u scripts/ouro_build.py build --jobs 3 --bootstrap-report _build/bootstrap/build-timing.json
+          tar czf compiler.tar.gz _build/c/ouro1 _build/c/ouro1.bootstrap.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: compiler
+          path: compiler.tar.gz
+          retention-days: 2
+          if-no-files-found: error
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          find _build/bootstrap -type f -name '*.stderr' -size +0 -print -exec tail -n 12 {} \;
