@@ -1305,7 +1305,7 @@ checks their signaled state before closing the outer supervising Job.
 Memory events, timeouts, malformed verdicts, changed inputs, and missing
 images fail; `ENFORCEMENT_GAP` cannot count as an expected child failure.
 The same required Windows owner also emits the current public `coil` entry,
-all 132 CLI argument laws, and a source-owned sibling transport fixture. Its
+all 139 CLI argument laws, and a source-owned sibling transport fixture. Its
 33 public-route cases cover `lsp` and `pkg`, retained `fmt` and `test`, literal
 arguments, inherited binary streams/cwd/environment, present-empty hosted
 selectors, refusal priority, missing siblings and completed DWORD statuses.

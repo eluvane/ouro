@@ -421,15 +421,16 @@ def native_collect_build (driver : String) (source : String) (output : String)
        end
 
 def native_collect_reject (driver : String) (source : String) (output : String)
-    (previous : String) (diagnostic : String) : IO Bool :=
+    (previous : String) (diagnostics : List String) : IO Bool :=
     do let! result := process_run_expected(command_spec driver [source, output], S Z);
        let! preserved := native_collect_matches output previous;
        match result with
        | Left error => do eprintln (process_error_message error); io_pure Bool False
        | Right rejected =>
+           let message : String := str_replace (proc_stderr rejected) "\r" "" in
            io_pure Bool (andb preserved
              (andb (str_eq(proc_stdout rejected, ""))
-               (str_contains(str_replace (proc_stderr rejected) "\r" "", diagnostic))))
+               (all String (str_contains message) diagnostics)))
        end
 
 def native_collect_checks (driver : String) (directory : String)
@@ -442,11 +443,12 @@ def native_collect_checks (driver : String) (directory : String)
          "./tests/native_build_collection/positive path/./main.ouro" output [];
        let! same_normalized := native_collect_matches output image;
        let! missing := native_collect_reject driver native_collect_missing output image
-         (str_cat3 "native-build: " native_collect_missing_error "\n");
+         [str_cat3 "native-build: " native_collect_missing_error "\n"];
        let! cycle := native_collect_reject driver native_collect_cycle output image
-         (str_cat3 "native-build: " native_collect_cycle_error "\n");
+         [str_cat3 "native-build: " native_collect_cycle_error "\n"];
        let! invalid := native_collect_reject driver native_collect_bad_import output image
-         "native-build: source:41:";
+         ["native-build: source:41:", "\n --> tests/native_build_collection/bad_import/bad.ouro:4:1\n",
+          "4 | def invalid_imported_body : Nat := Type;\n  | ^^^^", "^^^^ declaration\n"];
        precision_run "native-build-collection"
          (append (Pair String Bool) rows
            [ MkPair String Bool "direct-build-path-only-stdout" True

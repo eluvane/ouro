@@ -39,7 +39,10 @@ with `OURO-WORK-001`. For example, if `work` computes a `Nat` from a local
 `let value : Nat := work n in plus value value`. Check nested arguments and
 intervening `let` bindings too. A wrapper that forwards `n` to `work` can
 trigger the same diagnostic. Run the same command again after the edit.
-The compiler leaves the source unchanged.
+When the two direct calls can be located, the diagnostic underlines
+`first call` and `repeated call`. For a forwarded call or an ambiguous
+pair, it can show the enclosing declaration instead. The compiler leaves
+the source unchanged.
 
 `eval` resolves relative paths from the checkout root. Choose one of
 `--print NAME` and `--eval EXPR`. The wrapper checks the term in the module's
@@ -93,6 +96,11 @@ The [native CLI](../tools/coil.ouro) checks library modules without requiring
 an executable entry point. Native `coil check` defaults to 16000 fuel.
 Program builds and runs use 200000. Unknown, repeated, or incomplete
 check/build options return nonzero before compilation.
+
+For an unknown command such as `coil chek`, the CLI suggests `check`
+and exits with status 2. A suggestion requires a single matching command
+within one insertion, deletion, replacement or swap of adjacent letters.
+The CLI never runs a suggested command.
 
 Native `coil run` checks, builds and atomically publishes
 `_build/native/run/<stem>.exe`, then runs it with inherited stdin, stdout, stderr,

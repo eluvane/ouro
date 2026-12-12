@@ -2,7 +2,7 @@
 
 Result-style helpers over Either; Right is success and Left is the typed error.
 
-Declarations: 18.
+Declarations: 19.
 
 ## def result_ok
 
@@ -107,6 +107,13 @@ def result_map2 (E : Type) (A : Type) (B : Type) (C : Type)
 
 ```ouro
 def result_require (E : Type) (e : E) (b : Bool) : Either E Unit
+```
+
+## def result_ensure
+
+```ouro
+def result_ensure (E : Type) (A : Type) (e : E) (p : A -> Bool)
+    (r : Either E A) : Either E A
 ```
 
 ## def result_to_unit

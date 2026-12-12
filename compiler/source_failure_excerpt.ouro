@@ -1,0 +1,64 @@
+import "path.ouro",
+  "pipeline_support.ouro",
+  "source_excerpt.ouro",
+  "source_failure_locations.ouro";
+
+private def excerpt_declaration : List Nat := [100, 101, 99, 108, 97, 114, 97, 116, 105, 111, 110];
+private def excerpt_first_call : List Nat := [102, 105, 114, 115, 116, 32, 99, 97, 108, 108];
+private def excerpt_repeated_call : List Nat := [114, 101, 112, 101, 97, 116, 101, 100, 32, 99, 97, 108, 108];
+
+private def excerpt_render_failure (fuel : Nat) (state : InternState) (name : Nat) (error : CompError)
+    (span : Maybe (Pair Nat Nat)) (path : List Nat) (source : List Nat) : List Nat :=
+  let show (interval : Pair Nat Nat) (label : List Nat) : List Nat :=
+    let (MkPair start past) := interval in source_excerpt path source start past label in
+  match span with
+  | Just interval => show interval excerpt_declaration
+  | Nothing => match source_failure_locations fuel source state name error with
+    | FailureLocationUnknown => []
+    | FailureLocationOf declaration calls =>
+        match calls with
+        | Nothing => show declaration excerpt_declaration
+        | Just sites =>
+            let (MkPair first repeated) := sites in
+            match show first excerpt_first_call with
+            | Nil => show declaration excerpt_declaration
+            | Cons byte rest => match show repeated excerpt_repeated_call with
+              | Nil => show declaration excerpt_declaration
+              | Cons head tail => Cons Nat byte (append Nat rest (Cons Nat head tail))
+              end
+            end
+        end
+    end
+  end;
+
+-- @export source_failure_excerpt; @doc docs/tcb.md
+def source_failure_excerpt (fuel : Nat) (state : InternState) (failure : SourceFailure)
+    (input : Either (List Nat) (List (Pair (List Nat) (List Nat)))) : List Nat :=
+  let (SourceFailureOf error metadata) := failure in
+  let (MkPair owner _) := metadata in
+  match owner with
+  | Nothing => []
+  | Just selected => let (SourceFailureOwnerOf declaration origin) := selected in
+    let (MkPair name _) := declaration in
+    let (MkPair unit span) := origin in
+    let show : List Nat -> List Nat -> List Nat := excerpt_render_failure fuel state name error span in
+    match input with
+    | Left source => show [60, 105, 110, 112, 117, 116, 62] source
+    | Right files => match unit with
+      | Nothing => []
+      | Just id =>
+          let path : List Nat := str_of_id state id in
+          if nullb Nat path then [] else
+          let matches : List (Pair (List Nat) (List Nat)) := filter (Pair (List Nat) (List Nat))
+            (fun (file : Pair (List Nat) (List Nat)) =>
+              let (MkPair spelling _) := file in source_bytes_equal (canon_path [] spelling) path) files in
+          match matches with
+          | Nil => []
+          | Cons file rest => match rest with
+            | Nil => let (MkPair _ source) := file in show path source
+            | Cons _ _ => []
+            end
+          end
+      end
+    end
+  end;

@@ -885,11 +885,11 @@ static void print_units_diag(ouro_v *files, ouro_v *r)
 	                      code, cerr_det(r));
 }
 
-/* Only the compiler-owned envelope selects declaration, unit and cause. The
-   renderer never searches source or turns an absent span into byte zero. */
-static void print_source_result_diag(ouro_v *source_result, ouro_v *raw_result, ouro_v *src)
+static void print_source_result_diag(ouro_v *source_result, ouro_v *raw_result,
+				     ouro_v *fuel, ouro_v *src, ouro_v *files)
 {
 	ouro_v *failure, *view, *diagnostic, *owner, *info, *unit, *cause, *phase;
+	ouro_v *render;
 	const char *phase_name;
 	char pathbuf[MAX_PATH];
 	char namebuf[256];
@@ -941,14 +941,14 @@ static void print_source_result_diag(ouro_v *source_result, ouro_v *raw_result, 
 				fprintf(stderr, "%s: OURO-LIST-001: list literal without known List A context in %s (%s)\n",
 					pathbuf, namebuf, phase_name);
 				fputs("  hint: Add a declaration/ascription such as : List Nat.\n", stderr);
-				return;
+				goto excerpt;
 			}
 		}
 		if (root != 0 && root->tag == 1 && root->n >= 1) {
 			fprintf(stderr, "%s: OURO-HOLE-001: unresolved named hole in %s (%s)\n",
 				pathbuf, namebuf, phase_name);
 			fputs("  hint: Replace the named hole before release/profile checking.\n", stderr);
-			return;
+			goto excerpt;
 		}
 	}
 	if (phase->tag == 4 && code == 66) {
@@ -959,15 +959,28 @@ static void print_source_result_diag(ouro_v *source_result, ouro_v *raw_result, 
 		fprintf(stderr, "%s: OURO-WORK-001: repeated pure call to %s in %s (core)\n",
 			pathbuf, callee, namebuf);
 		fputs("  hint: Bind the result once with let and reuse it.\n", stderr);
-		return;
+		goto excerpt;
 	}
 	if (phase->tag == 4 && code >= 41 && code <= 49 &&
 	    name <= INT_MAX && (int)name == cerr_det(raw_result)) {
 		(void)print_prep_diag(pathbuf, src, code, cerr_det(raw_result));
-		return;
+		goto excerpt;
 	}
 	fprintf(stderr, "%s: compilation failed in %s (%s); code=%d detail=%d\n",
 		pathbuf, namebuf, phase_name, code, cerr_det(raw_result));
+excerpt:
+	if (src == 0 && files == 0)
+		return;
+	render = FIND_OPTIONAL(pl, "source_failure_excerpt");
+	if (render != 0) {
+		ouro_v *input = src != 0 ? ouro_ctor(0, 1, &src) : ouro_ctor(1, 1, &files);
+		ouro_v *text = ouro_apply(ouro_apply(ouro_apply(ouro_apply(render, fuel),
+			g_last_intern), failure), input);
+		if (!list_done(text)) {
+			ouro_write_codes(text, stderr);
+			fputc('\n', stderr);
+		}
+	}
 }
 
 static ouro_v *pair_fst(ouro_v *p)
@@ -1031,7 +1044,7 @@ static ouro_v *compile_to_cores_impl(ouro_v *fuel, ouro_v *src)
 	pair = ouro_apply(ouro_apply(packed_stitch_source(), fuel), src);
 	r = ouro_apply(FIND(pl, "source_result_comp"), pair_fst(pair));
 	g_last_intern = pair_snd(pair);
-	print_source_result_diag(pair_fst(pair), r, src);
+	print_source_result_diag(pair_fst(pair), r, fuel, src, 0);
 	return publish_checked_result(r);
 }
 
@@ -2024,11 +2037,13 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 	ouro_perm_select(0);
 	fuel = ouro_clone_perm_deep(fuel);
 	root = ouro_clone_perm_deep(root);
-	/* Keep lexer inputs in its bank. Legacy remapping reads the expanded
-	   sources after that bank is released. */
-	if (mode != FE_UNITS_LEGACY)
+	/* Raw diagnostics need the packed input after the lexer bank is released.
+	   Only legacy remapping also needs the expanded sources at that point. */
+	if (with_state)
 		ouro_perm_select(1);
 	files = ouro_clone_perm_deep(files);
+	if (mode == FE_UNITS_RAW)
+		ouro_perm_select(1);
 	g_last_intern = FIND(lx, "empty_intern");
 	g_last_checked_program = 0;
 
@@ -2126,7 +2141,7 @@ static ouro_v *compile_units_source_impl(ouro_v *fuel, ouro_v *root, ouro_v *fil
 		r = ouro_apply(FIND(pl, "source_result_comp"), source_result);
 	g_last_intern = st2;
 	if (!with_state)
-		print_source_result_diag(source_result, r, 0);
+		print_source_result_diag(source_result, r, fuel, 0, mode == FE_UNITS_RAW ? files : 0);
 	if (with_state) {
 		g_last_checked_program = 0;
 		ouro_perm_reset_bank(0);

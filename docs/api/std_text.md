@@ -2,7 +2,7 @@
 
 Text-processing helpers for CLI and data programs.
 
-Declarations: 18.
+Declarations: 19.
 
 ## def str_split_last
 
@@ -56,6 +56,12 @@ def str_char_any (p : Nat -> Bool) (s : String) : Bool
 
 ```ouro
 def str_is_blank (s : String) : Bool
+```
+
+## def str_trim_nonempty
+
+```ouro
+def str_trim_nonempty (s : String) : Maybe String
 ```
 
 ## def str_nonblank_lines

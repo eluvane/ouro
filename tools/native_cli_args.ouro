@@ -130,10 +130,41 @@ def native_cli_error_code (error : NativeCliError) : String :=
     | NativeCliBuildRejected _ => "rejected-build"
     end;
 
-def native_cli_error_message (error : NativeCliError) : String :=
+private def native_cli_one_edit : List Nat -> List Nat -> Bool :=
+  fix one_edit (typed : List Nat) (expected : List Nat) : Bool :=
+    match typed, expected with
+    | Nil, Nil => False
+    | Nil, Cons _ rest => nullb Nat rest
+    | Cons _ rest, Nil => nullb Nat rest
+    | Cons x xs, Cons y ys =>
+        if eq_nat x y then one_edit xs ys
+        else if list_eq Nat eq_nat xs ys then True
+        else if list_eq Nat eq_nat xs expected then True
+        else if list_eq Nat eq_nat typed ys then True
+        else if let Cons next_x rest_x := (xs : List Nat) then
+          if let Cons next_y rest_y := (ys : List Nat) then
+            andb(eq_nat x next_y, andb(eq_nat y next_x, list_eq Nat eq_nat rest_x rest_y))
+          else False
+        else False
+    end;
+
+private def native_cli_unknown_command (word : String) (forwarded : List String) : String :=
+    let message : String := str_concat "unknown command: " word in
+    if is_dashed word then message
+    else
+      let commands : List String := append String ["doctor", "check", "build", "run"] forwarded in
+      let typed : List Nat := str_codes word in
+      match filter String (fun (command : String) =>
+        native_cli_one_edit typed (str_codes command)) commands with
+      | Nil => message
+      | Cons name rest => if nullb String rest then str_cat4 message "\nDid you mean '" name "'?"
+        else message
+      end;
+
+private def native_cli_error_text (forwarded : List String) (error : NativeCliError) : String :=
     match error with
     | NativeCliMissingCommand => "missing command"
-    | NativeCliUnknownCommand word => str_concat "unknown command: " word
+    | NativeCliUnknownCommand word => native_cli_unknown_command word forwarded
     | NativeCliUnknownOption word => str_concat "unknown option: " word
     | NativeCliDuplicateOption word => str_concat "duplicate option: " word
     | NativeCliMissingValue word => str_concat "missing value for " word
@@ -144,6 +175,12 @@ def native_cli_error_message (error : NativeCliError) : String :=
     | NativeCliInvalidFuel value => str_concat "invalid check fuel: " value
     | NativeCliBuildRejected message => message
     end;
+
+def native_cli_error_message (error : NativeCliError) : String :=
+    native_cli_error_text (Nil String) error;
+
+def coil_error_message (error : NativeCliError) : String :=
+    native_cli_error_text ["fmt", "test", "lsp", "pkg", "analyze", "toolchain"] error;
 
 -- args_parse intentionally accepts a wider grammar and stores only the last
 -- value for an option. Reject unsupported and repeated input before using it.
