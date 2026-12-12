@@ -75,7 +75,9 @@ class SuiteCacheTests(unittest.TestCase):
         known = {gate.name for gate in ci_gate.gates()} | ci_gate.SCOPED_PR_GATES
         cases = (("analyzer", "analyzer-drive", "analyzer"), ("lint", "lint", "lint-fixtures"))
         jobs = {"analyzer": ["analyze-precision-affected"], "lint-fixtures": ["lint-fixtures"], "checks-language-tools": ["fix"]}
-        self.assertTrue(set(prepared.CACHE_TOOLS).isdisjoint(prepared.prepared_families(jobs)))
+        shared = prepared.prepared_families(jobs)
+        self.assertEqual(shared["analyzer-drive"], ["analyzer", "checks-language-tools"])
+        self.assertEqual(shared["lint"], ["checks-language-tools", "lint-fixtures"])
         paths = ci_gate.workflow_job(workflow, "paths")
         digest = ci_gate.workflow_step(paths, "Hash tracked suite inputs")
         self.assertEqual(ci_gate.workflow_field(digest, "uses", 8), "./.github/actions/suite-cache-key")
@@ -92,6 +94,7 @@ class SuiteCacheTests(unittest.TestCase):
                 self.assertLess(after, action.index("    - name: Restore cache"))
                 self.assertLess(after, action.index("    - name: Run checks"))
                 setup = action[before:after]
+                self.assertIn("!fromJSON(inputs.row)." + family.replace("-", "_") + " &&", setup)
                 self.assertIn("github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository", setup)
                 self.assertIn("(inputs.prepared-tools-mode == 'enabled' || inputs.prepared-tools-mode == 'with-smith')", setup)
                 self.assertNotIn("vars.", setup)
@@ -105,8 +108,10 @@ class SuiteCacheTests(unittest.TestCase):
                 self.assertIn(f"import --family {family} --archive _build/ci/prepared/{family}.zip", install)
                 self.assertIn(' --sha256 "$TOOL_SHA256" --gates-json "$GATES"', install)
                 self.assertIn("steps." + key + "-cache.outputs.cache-published == 'true' && steps." + key + "-cache.outputs.input-key", action)
-                demand = {tool: [producer] if any(prepared.consumes(tool, gate) for gate in ci_gate.HOSTED_PR_GROUPS[producer]) else []
-                          for tool in prepared.FAMILIES}
+                demand = prepared.prepared_families({producer: ci_gate.HOSTED_PR_GROUPS[producer], "checks-parity": ["parity"]})
+                self.assertFalse(demand[family])
+                dedicated = ci_gate.workflow_job(workflow, "prepare-" + family)
+                self.assertIn("Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}", dedicated)
                 for job_id in sorted({"quick-firewall", compiler_workflow_job(producer, demand)}):
                     job = ci_gate.workflow_job(workflow, job_id)
                     seal = "Prepared tool cache ${{ steps.compiler.outputs." + key + "-key }} ${{ steps.compiler.outputs." + key + "-sha256 }}"

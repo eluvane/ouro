@@ -28,14 +28,16 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 KIND = "ouro.ci-prepared-tool.v2"
 PRODUCTION_LINT = "production-lint"
-FAMILIES = ("test", "collector", "repo-gate", "smith", PRODUCTION_LINT)
 DEFAULT_MODE = "with-smith"
 CACHE_TOOLS = {"analyzer-drive": ("tools/analyze/drive_main.ouro", "ouro-analyze-drive"),
                "lint": ("tools/lint.ouro", "ouro-lint")}
-CACHE_FAMILIES = tuple(family for family in (*FAMILIES, *CACHE_TOOLS) if family not in ("smith", PRODUCTION_LINT))
+CACHE_FAMILIES = ("test", "collector", "repo-gate", *CACHE_TOOLS)
+FAMILIES = (*CACHE_FAMILIES, "smith", PRODUCTION_LINT)
 PREPARED_ENV = {family: f"OURO_CI_PREPARED_{family.replace('-', '_').upper()}_SHA256" for family in FAMILIES}
-REPO_GATES = {"github-workflow-gate", "github-project-gate", "host-bound-inventory", "compiler-boundary", "docs-examples"}
-COLLECTOR_GATES = {"analyze-precision", "lint-clippy", "parity", "parity-smoke", "pkg"}
+REPO_GATES = {"github-workflow-gate", "github-project-gate", "host-bound-inventory", "compiler-boundary", "docs-examples", "memory-budget"}
+COLLECTOR_GATES = {"analyze-precision", "lint-clippy", "parity", "parity-smoke", "pkg", "memory-budget"}
+TOOL_DIR_ENV = {"analyzer-drive": "OURO_PR_ANALYZER_DRIVE", "lint": "OURO_PR_LINT_TOOLS",
+                "collector": "OURO_PR_COLLECTOR", "repo-gate": "OURO_PR_REPO_GATE"}
 METADATA = "prepared.json"
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 SMITH_FINGERPRINTS = "ouro.ci-smith-tool-fingerprints.v1"
@@ -44,7 +46,7 @@ SMITH_PRODUCER_HASHES = ("compiler_key", "compiler_sha256", "compiler_receipt_sh
 
 def consumes(family: str, gate: str) -> bool:
     if family == "analyzer-drive":
-        return gate in {"analyze-precision", "analyze-precision-affected", "fix"}
+        return gate in {"analyze-precision", "analyze-precision-affected", "fix", "memory-budget"}
     if family == PRODUCTION_LINT:
         return bool(re.fullmatch(r"lint-production-[1-4]", gate))
     if family == "lint":
@@ -73,7 +75,9 @@ def prepared_families(job_gates: dict[str, Sequence[str]], *, mode: str = DEFAUL
         raise ValueError("invalid prepared tool mode")
     result = {}
     for family in FAMILIES:
-        jobs = sorted(job for job, gates in job_gates.items() if any(consumes(family, gate) for gate in gates))
+        jobs = sorted(job for job, gates in job_gates.items()
+                      if any(consumes(family, gate) and not (family == "lint" and consumes(PRODUCTION_LINT, gate))
+                             for gate in gates))
         result[family] = jobs if len(jobs) > 1 and (family != "smith" or mode == "with-smith") else []
     return result
 
@@ -540,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("--github-output", required=True, type=Path)
     consume.add_argument("--sha256", required=True)
     consume.add_argument("--gates-json", required=True)
+    consume.add_argument("--shared", action="store_true")
     args = parser.parse_args(argv)
     started = time.perf_counter()
     try:
@@ -548,6 +553,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.tested_sha is not None and args.family != PRODUCTION_LINT:
             raise ValueError("--tested-sha is only supported by production-lint")
+        if args.action == "import" and args.shared and args.family not in CACHE_TOOLS:
+            raise ValueError("--shared requires a lint or analyzer-drive archive")
         packet = build_path(args.archive)
         if packet.name != args.family + ".zip":
             raise ValueError("prepared archive filename must match its selected family")
@@ -564,7 +571,8 @@ def main(argv: list[str] | None = None) -> int:
             with args.github_output.open("a", encoding="utf-8") as output:
                 output.write(f"sha256={digest}\nartifact=prepared-{args.family}-{workflow['GITHUB_RUN_ID']}-{attempt}\n")
         else:
-            outputs = destinations(args.family, json.loads(args.gates_json), compiler)
+            gate_names = json.loads(args.gates_json)
+            outputs = destinations(args.family, gate_names, compiler)
             digest = args.sha256
             with tempfile.TemporaryDirectory(dir=packet.parent) as temporary:
                 stage = Path(temporary)
@@ -572,10 +580,10 @@ def main(argv: list[str] | None = None) -> int:
                 install_tool(origin, digest, stage, outputs, compiler, parse_bytes=parse_bytes)
             if args.family != PRODUCTION_LINT:
                 with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
-                    if args.family in CACHE_TOOLS:
-                        flag = "OURO_PR_ANALYZER_DRIVE" if args.family == "analyzer-drive" else "OURO_PR_LINT_TOOLS"
+                    if args.family in TOOL_DIR_ENV and (args.family in CACHE_TOOLS or "memory-budget" in gate_names):
+                        flag = TOOL_DIR_ENV[args.family]
                         env.write(f"{flag}={compiler.parent.as_posix()}\n")
-                    else:
+                    if args.family not in CACHE_TOOLS or args.shared:
                         env.write(f"{PREPARED_ENV[args.family]}={digest}\n")
                     if args.family == "test":
                         env.write("OURO_CI_PREPARED_TEST=1\n")

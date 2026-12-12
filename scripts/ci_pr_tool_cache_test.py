@@ -133,10 +133,10 @@ class PullRequestToolCacheTests(unittest.TestCase):
                         group, lanes = suites[family]
                         job = tuple(f"{workflow_field(workflow_job(workflow, lane), 'name', 4)} ({group})"
                                     for lane in lanes)
-                        artifact = ""
+                        job += (workflow_field(workflow_job(workflow, "prepare-" + family), "name", 4),)
                     else:
                         job = workflow_field(workflow_job(workflow, "prepare-" + family), "name", 4)
-                        artifact = f"prepared-{family}-{{run_id}}-{{attempt}}"
+                    artifact = f"prepared-{family}-{{run_id}}-{{attempt}}"
                     download.assert_called_with(marker, job, f"Prepared tool cache {self.key} ", family + ".zip",
                                                 self.runner / ("ouro-pr-tool-" + family) / "seed.zip", artifact_name=artifact)
             download.side_effect = OSError("offline")
@@ -144,7 +144,7 @@ class PullRequestToolCacheTests(unittest.TestCase):
                 self.assertEqual(cache.main(["lookup", "--family", "test"]), 0)
             self.assertEqual(self.output.read_text(), "")
 
-    def test_stage_reuses_dedicated_artifact_and_only_uploads_suite_packet_once(self):
+    def test_stage_publishes_only_a_marker_for_each_verified_packet(self):
         for family in ("test", "analyzer-drive", "lint"):
             with self.subTest(family=family):
                 packet = cache.packet_path(family)
@@ -153,11 +153,8 @@ class PullRequestToolCacheTests(unittest.TestCase):
                 digest = sha256_file(packet)
                 key = cache.input_key(family, self.compiler, self.identity, None)
                 marker = cache.stage_marker(family, key, digest)
-                if family == "test":
-                    self.assertEqual(marker, self.runner / "ouro-pr-tool-test/marker.txt")
-                    self.assertEqual(marker.read_text(), f"test {key} {digest}\n")
-                else:
-                    self.assertEqual(marker, packet)
+                self.assertEqual(marker, self.runner / f"ouro-pr-tool-{family}/marker.txt")
+                self.assertEqual(marker.read_text(), f"{family} {key} {digest}\n")
                 with self.assertRaisesRegex(ValueError, "changed"):
                     cache.stage_marker(family, key, "f" * 64)
 

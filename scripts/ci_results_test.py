@@ -507,7 +507,8 @@ class HostedResultTests(unittest.TestCase):
                  "compiler-checking-1", "compiler-checking-2", "lint-production-1", "lint-production-4")
         for with_pkg, checks_owner in ((False, "prepared-repo-gate"), (True, "prepared-collector-repo-gate")):
             selected = ci_gate.PathSelection("pr", True, False, False, False, (), reason="matrix contract",
-                                             gates=(*gates, "pkg") if with_pkg else gates)
+                                             gates=(*gates, "pkg", "fix", "analyze-precision", "lint-fixtures", "lint-clippy")
+                                             if with_pkg else gates)
             with patch.object(ci_gate, "compiler_input_key", return_value=self.key), patch("ci_plan.policy_digest", return_value=self.key), \
                     patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "enabled"}):
                 plan, outputs = ci_gate.hosted_plan(selected, "d" * 40, self.sha, pr_head=None, dependency_review=False)
@@ -515,6 +516,9 @@ class HostedResultTests(unittest.TestCase):
                         "checks": checks_owner, "tests": "prepared-all", "compiler-1": "prepared-test-collector",
                         "compiler-2": "prepared-test-collector", "lint-production-1": "prepared-production-lint",
                         "lint-production-4": "prepared-production-lint"}
+            if with_pkg:
+                expected.update({"checks-language-tools": "prepared-language-tools", "analyzer": "prepared-analyzer-drive-collector",
+                                 "lint-fixtures": "prepared-lint", "lint-clippy": "prepared-lint-collector"})
             self.assertEqual({name: row["workflow_job"] for name, row in plan["jobs"].items() if row["gate_ids"]}, expected)
             digest = hash_json(plan)
             needs = {name: {"result": "success" if name in {*expected.values(), "paths", "host-compiler"} else "skipped"}
@@ -538,6 +542,12 @@ class HostedResultTests(unittest.TestCase):
                 self.record(reports[group], group=group)
             with self.subTest(checks_owner=checks_owner):
                 self.verify(plan=plan, needs=needs, digest=digest, attempt=2)
+            if with_pkg:
+                for family in ("lint", "analyzer-drive"):
+                    producer = "prepare-" + family
+                    wrong = {"result": "success", "outputs": {"sha256": archives["collector"]}}
+                    with self.subTest(producer=producer), self.assertRaisesRegex(ValueError, "build identity|prepared"):
+                        self.verify(plan=plan, needs={**needs, producer: wrong}, digest=digest, attempt=2)
             for producer in ({"result": "failure"}, {"result": "success", "outputs": {"sha256": ""}}):
                 with self.subTest(producer=producer), self.assertRaisesRegex(ValueError, "prepare-production-lint"):
                     self.verify(plan=plan, needs={**needs, "prepare-production-lint": producer}, digest=digest)

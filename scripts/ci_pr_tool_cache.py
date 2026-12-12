@@ -16,8 +16,8 @@ from repo_support import hash_json, sha256_file
 from selfhost_module_cache import cached_import_parser
 
 
-SUITE_PRODUCERS = {"analyzer-drive": ("PR (analyzer)", "Prepared collector (analyzer)"),
-                  "lint": ("PR (lint-fixtures)",)}
+SUITE_PRODUCERS = {"analyzer-drive": ("PR (analyzer)", "Prepared collector (analyzer)", "Prepare analyzer-drive"),
+                  "lint": ("PR (lint-fixtures)", "Prepare lint")}
 
 
 def input_key(family, compiler, identity, parse_bytes):
@@ -56,7 +56,7 @@ def restore(family: str, key: str) -> tuple[str, str] | None:
     directory = cache_directory(family)
     directory.mkdir(exist_ok=True)
     producer = SUITE_PRODUCERS.get(family, "Prepare " + family)
-    artifact = "" if family in SUITE_PRODUCERS else f"prepared-{family}-{{run_id}}-{{attempt}}"
+    artifact = f"prepared-{family}-{{run_id}}-{{attempt}}"
     return restore_packet(location(family, key), producer, f"Prepared tool cache {key} ", family + ".zip",
                           directory / "seed.zip", artifact_name=artifact)
 
@@ -128,8 +128,6 @@ def stage_marker(family: str, key: str, digest: str) -> Path:
     packet = packet_path(family)
     if sha256_file(packet) != digest:
         raise ValueError("current prepared tool changed before cache publication")
-    if family in SUITE_PRODUCERS:
-        return packet
     directory = cache_directory(family)
     directory.mkdir(exist_ok=True)
     marker = directory / "marker.txt"

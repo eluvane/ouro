@@ -56,6 +56,7 @@ class PreparedToolTests(unittest.TestCase):
             ci_gate.Gate("test", [], ("pr",), env=(("TEST_SUITE_OUT", "_build/test_suite"),)),
             ci_gate.Gate("runtime-io", [], ("pr",), env=(("RUNTIME_IO_OUT", "_build/runtime_io"),)),
             ci_gate.Gate("parity", [], ("pr",)), ci_gate.Gate("compiler-boundary", [], ("pr",)),
+            ci_gate.Gate("memory-budget", [], ("pr",)),
             *(ci_gate.Gate(f"lint-production-{index}", [], ("nightly",),
                            env=(("LINT_SUITE_OUT", f"_build/lint_suite-production-{index}"),)) for index in range(1, 5)),
         ]))
@@ -137,9 +138,10 @@ class PreparedToolTests(unittest.TestCase):
         self.assertNotIn("actions/cache/", action)
         steps = re.split(r"^    - name: [^\n]*\n", action, flags=re.MULTILINE)[1:]
         mode, download, verify, inputs, lookup, reuse, build, upload, stage, marker = steps
-        for step in (download, verify, upload):
+        for step in (download, verify):
             self.assertEqual(field(step, "if", 6), "${{ inputs.mode == 'producer' }}")
-        self.assertIn('producer/test|producer/collector|producer/repo-gate|producer/smith|producer/production-lint)\n'
+        self.assertIn('producer/test|producer/collector|producer/repo-gate|producer/smith|producer/production-lint|'
+                      'producer/lint|producer/analyzer-drive)\n'
                       '    test -n "$COMPILER_ARTIFACT" ;;', field(mode, "run", 6))
         self.assertIn('test "${OURO_CI_VERIFIED_COMPILER_SHA256:-}" = "$COMPILER_SHA256"', field(mode, "run", 6))
         self.assertRegex(field(download, "uses", 6), r"^actions/download-artifact@[0-9a-f]{40}(?: # .+)?$")
@@ -169,6 +171,9 @@ class PreparedToolTests(unittest.TestCase):
             'python3 scripts/ci_prepared_tools.py export --family "$FAMILY" --archive "_build/ci/prepared/$FAMILY.zip" '
             '--github-output "$GITHUB_OUTPUT"'])
         self.assertRegex(field(upload, "uses", 6), r"^actions/upload-artifact@[0-9a-f]{40}(?: # .+)?$")
+        self.assertEqual(field(upload, "if", 6),
+                         "${{ inputs.mode == 'producer' || (inputs.mode == 'suite-producer' && steps.bundle.outputs.sha256 != '') }}")
+        self.assertEqual(field(upload, "retention-days", 8), "${{ inputs.mode == 'producer' && 30 || 7 }}")
         self.assertEqual(field(upload, "name", 8), artifact)
         self.assertEqual(field(upload, "path", 8), "_build/ci/prepared/${{ inputs.family }}.zip")
         self.assertEqual(field(upload, "if-no-files-found", 8), "error")
@@ -198,13 +203,16 @@ class PreparedToolTests(unittest.TestCase):
     def test_only_shared_selected_families_get_producers(self):
         jobs = {"tests": ["test", "runtime-io", "compiler-boundary"], "docs": ["github-workflow-gate"]}
         self.assertEqual(prepared.prepared_families(jobs), {"test": [], "collector": [],
-                         "repo-gate": ["docs", "tests"], "smith": [], "production-lint": []})
+                         "repo-gate": ["docs", "tests"], "smith": [], "production-lint": [], "lint": [], "analyzer-drive": []})
         jobs.update({"shard": ["compiler-checking-16"], "parity": ["parity"], "editor": [],
                      "analysis": ["analyze-precision"], "lint": ["lint-clippy"], "packages": ["pkg"],
                      "inventory": ["host-bound-inventory"]})
         self.assertEqual(prepared.prepared_families(jobs), {"test": ["shard", "tests"],
                          "collector": ["analysis", "lint", "packages", "parity", "shard", "tests"],
-                         "repo-gate": ["docs", "inventory", "tests"], "smith": [], "production-lint": []})
+                         "repo-gate": ["docs", "inventory", "tests"], "smith": [], "production-lint": [], "lint": [], "analyzer-drive": []})
+        jobs.update({"fix": ["fix"], "production": ["lint-production-1"]})
+        self.assertEqual(prepared.prepared_families(jobs)["lint"], ["fix", "lint"])
+        self.assertEqual(prepared.prepared_families(jobs)["analyzer-drive"], ["analysis", "fix"])
         jobs["smith"] = ["ouro-smith"]
         self.assertEqual(prepared.prepared_families(jobs, mode="with-smith")["smith"], [])
         jobs["trust"] = ["stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"]
@@ -214,7 +222,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertEqual(prepared.prepared_families(jobs, mode="enabled")["smith"], [])
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "disabled"}):
             self.assertEqual(prepared.prepared_families(jobs, mode=prepared.prepared_tools_mode()),
-                             {"test": [], "collector": [], "repo-gate": [], "smith": [], "production-lint": []})
+                             {"test": [], "collector": [], "repo-gate": [], "smith": [], "production-lint": [], "lint": [], "analyzer-drive": []})
         with patch.dict(os.environ, {"OURO_CI_PREPARED_TOOLS": "typo"}), self.assertRaises(ValueError):
             prepared.prepared_tools_mode()
         with self.assertRaises(ValueError):
@@ -396,6 +404,32 @@ class PreparedToolTests(unittest.TestCase):
                                     for filename in prepared.payload_files(entry, name)))
         self.assertEqual((self.root / "job-env").read_text().splitlines(), fingerprints)
 
+    def test_memory_preparation_verifies_only_imports_for_its_compiler_directory(self):
+        import memory_budget_suite as memory
+
+        for family in ("collector", "repo-gate", "analyzer-drive"):
+            self.packet = self.packet.with_name(family + ".zip")
+            digest = self.export()
+            options = ["--shared"] if family == "analyzer-drive" else []
+            self.cli("import", "--gates-json", '["memory-budget"]', "--sha256", digest, *options)
+        flags = dict(line.split("=", 1) for line in (self.root / "job-env").read_text().splitlines())
+        cases = [case for case in memory.CASES if case.label in {
+            "native-check-fmt", "analyzer-drive-largest-file", "docs-examples-gate", "tool-emission-analyze"}]
+        result = Namespace(stdout="", stderr="", ok=True, classify=lambda: "pass", returncode=0, elapsed_s=0)
+        shared = {"ouro-collect", "ouro-analyze-drive", "ouro-repo-gate"}
+        env = {**flags, "OURO_C_BUILD_DIR": self.compiler.parent.as_posix()}
+        with (patch.object(memory, "run_limited", return_value=result), patch.object(memory, "build_memory_mib", return_value=4096),
+              patch.object(memory, "rel", side_effect=str), redirect_stdout(io.StringIO())):
+            for change in ({}, {"OURO_CACHE": "0"}, {"OURO_C_BUILD_DIR": str(self.root)}, {"OURO1_COMPILER": "alternate"}):
+                with self.subTest(change=change), patch.dict(os.environ, {**env, **change}, clear=True):
+                    rows = memory.prepare_tools(cases, self.root)
+                    self.assertEqual({row["tool"] for row in rows if "--verify-published" in row["command"]},
+                                     set() if change else shared)
+                    self.assertIn("tool-emission-analyze", [row["tool"] for row in rows])
+            result.ok = False
+            with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(SystemExit, "ouro-collect"):
+                memory.prepare_tools(cases, self.root)
+
     def test_optional_suite_packets_verify_the_whole_tool_before_enabling_consumers(self):
         self.builder.side_effect = self.build_family
         environment = self.root / "job-env"
@@ -420,6 +454,13 @@ class PreparedToolTests(unittest.TestCase):
                 self.packet.write_bytes(original)
                 self.consume(gates=json.dumps([gate]), digest=digest)
                 self.assertEqual(environment.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix()])
+                environment.unlink()
+                self.cli("import", "--gates-json", json.dumps([gate]), "--sha256", "0" * 64, "--shared",
+                         expected=1, message="producer output")
+                self.assertFalse(environment.exists())
+                self.cli("import", "--gates-json", json.dumps([gate]), "--sha256", digest, "--shared")
+                self.assertEqual(environment.read_text().splitlines(), [flag + "=" + self.compiler.parent.as_posix(),
+                                                                         prepared.PREPARED_ENV[family] + "=" + digest])
                 self.assertTrue(all((self.compiler.parent / member).is_file() for member in prepared.payload_files(entry, name)))
         self.assertEqual(self.builder.call_count, 2)
 

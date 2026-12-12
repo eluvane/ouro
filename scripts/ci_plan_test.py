@@ -233,13 +233,28 @@ def prepared_group_contract_failures(ci) -> list[str]:
         }),
         (("github-workflow-gate", "pkg", "compiler-boundary", "test", "parity", "runtime-io", "memory-budget"), {
             "checks": "prepared-collector-repo-gate", "tests": "prepared-all", "checks-parity": "prepared-collector",
-            "runtime-io": "prepared-test-collector", "analysis": "quick-firewall",
+            "runtime-io": "prepared-test-collector", "analysis": "prepared-collector-repo-gate",
+        }),
+        (("memory-budget", "fix", "github-project-gate"), {
+            "analysis": "prepared-analyzer-drive-repo-gate", "checks-language-tools": "prepared-analyzer-drive",
+            "checks": "prepared-repo-gate",
+        }),
+        (("memory-budget", "analyze-precision", "github-project-gate"), {
+            "analysis": "prepared-analyzer-drive-collector-repo-gate", "analyzer": "prepared-analyzer-drive-collector",
+            "checks": "prepared-repo-gate",
         }),
         (("ouro-smith", "stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"), {
             "smith": "quick-firewall", "trust": "quick-firewall",
         }),
         (("stage-loop-fixpoint-and-generated-drift", "ouro-smith-nightly"), {"trust": "quick-firewall"}),
         (("ouro-smith",), {"smith": "quick-firewall"}),
+        (("lint-fixtures", "lint-clippy", "lint-semantic-contracts", "analyze-precision", "fix"), {
+            "lint-fixtures": "prepared-lint", "lint-clippy": "prepared-lint-collector", "lint-contracts": "prepared-lint",
+            "analyzer": "prepared-analyzer-drive-collector", "checks-language-tools": "prepared-language-tools",
+        }),
+        (("analyze-precision", "fix"), {
+            "analyzer": "prepared-analyzer-drive", "checks-language-tools": "prepared-analyzer-drive",
+        }),
         (("lint-production-1", "fmt"), {
             "lint-production-1": "quick-firewall", "checks-language-tools": "quick-firewall",
         }),
