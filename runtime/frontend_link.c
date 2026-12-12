@@ -974,7 +974,8 @@ excerpt:
 	render = FIND_OPTIONAL(pl, "source_failure_excerpt");
 	if (render != 0) {
 		ouro_v *input = src != 0 ? ouro_ctor(0, 1, &src) : ouro_ctor(1, 1, &files);
-		ouro_v *text = ouro_apply(ouro_apply(ouro_apply(ouro_apply(render, fuel),
+		ouro_v *with_parser = ouro_apply(render, FIND(pf, "parse_file_visibility_with_occurrences"));
+		ouro_v *text = ouro_apply(ouro_apply(ouro_apply(ouro_apply(with_parser, fuel),
 			g_last_intern), failure), input);
 		if (!list_done(text)) {
 			ouro_write_codes(text, stderr);

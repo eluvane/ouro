@@ -7,13 +7,13 @@ private def excerpt_declaration : List Nat := [100, 101, 99, 108, 97, 114, 97, 1
 private def excerpt_first_call : List Nat := [102, 105, 114, 115, 116, 32, 99, 97, 108, 108];
 private def excerpt_repeated_call : List Nat := [114, 101, 112, 101, 97, 116, 101, 100, 32, 99, 97, 108, 108];
 
-private def excerpt_render_failure (fuel : Nat) (state : InternState) (name : Nat) (error : CompError)
+private def excerpt_render_failure (locate : List Nat -> SourceFailureLocation)
     (span : Maybe (Pair Nat Nat)) (path : List Nat) (source : List Nat) : List Nat :=
   let show (interval : Pair Nat Nat) (label : List Nat) : List Nat :=
     let (MkPair start past) := interval in source_excerpt path source start past label in
   match span with
   | Just interval => show interval excerpt_declaration
-  | Nothing => match source_failure_locations fuel source state name error with
+  | Nothing => match locate source with
     | FailureLocationUnknown => []
     | FailureLocationOf declaration calls =>
         match calls with
@@ -32,7 +32,10 @@ private def excerpt_render_failure (fuel : Nat) (state : InternState) (name : Na
   end;
 
 -- @export source_failure_excerpt; @doc docs/tcb.md
-def source_failure_excerpt (fuel : Nat) (state : InternState) (failure : SourceFailure)
+def source_failure_excerpt
+    (parse_file : Bool -> (Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) ->
+      Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (List ParsedSourceOccurrence)))
+    (fuel : Nat) (state : InternState) (failure : SourceFailure)
     (input : Either (List Nat) (List (Pair (List Nat) (List Nat)))) : List Nat :=
   let (SourceFailureOf error metadata) := failure in
   let (MkPair owner _) := metadata in
@@ -41,7 +44,9 @@ def source_failure_excerpt (fuel : Nat) (state : InternState) (failure : SourceF
   | Just selected => let (SourceFailureOwnerOf declaration origin) := selected in
     let (MkPair name _) := declaration in
     let (MkPair unit span) := origin in
-    let show : List Nat -> List Nat -> List Nat := excerpt_render_failure fuel state name error span in
+    let locate : List Nat -> SourceFailureLocation :=
+      source_failure_locations (parse_file True parse_spanned) fuel state name error in
+    let show : List Nat -> List Nat -> List Nat := excerpt_render_failure locate span in
     match input with
     | Left source => show [60, 105, 110, 112, 117, 116, 62] source
     | Right files => match unit with

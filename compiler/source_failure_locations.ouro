@@ -1,4 +1,4 @@
-import "parser_file.ouro",
+import "module_registry_base.ouro",
   "source_spans.ouro",
   "source_origin.ouro",
   "pipeline_abi.ouro",
@@ -135,10 +135,7 @@ private def location_definition (name : Nat) (rows : List ParsedSourceOccurrence
   let matching : List ParsedSourceOccurrence := filter ParsedSourceOccurrence
     (fun (row : ParsedSourceOccurrence) =>
       let (ParsedSourceOccurrenceOf decl _) := row in
-      match private_decl_names decl with
-      | Nothing => False
-      | Just names => elem Nat eqNat name names
-      end) rows in
+      elem Nat eqNat name (module_decl_names [decl])) rows in
   let unknown : Maybe (Pair Expr (Pair Nat Nat)) := Nothing (Pair Expr (Pair Nat Nat)) in
   if let Cons row rest := matching then
     if let Nil := (rest : List ParsedSourceOccurrence) then
@@ -154,12 +151,13 @@ inductive SourceFailureLocation : Type :=
   | FailureLocationUnknown : SourceFailureLocation
   | FailureLocationOf : Pair Nat Nat -> Maybe (Pair (Pair Nat Nat) (Pair Nat Nat)) -> SourceFailureLocation;
 
-def source_failure_locations (fuel : Nat) (source : List Nat) (state : InternState)
-    (name : Nat) (error : CompError) : SourceFailureLocation :=
+def source_failure_locations
+    (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (List ParsedSourceOccurrence)))
+    (fuel : Nat) (state : InternState) (name : Nat) (error : CompError)
+    (source : List Nat) : SourceFailureLocation :=
   let (MkLexSpanned result spans) := lex_spanned_import fuel source state in
   if let LexOk tokens _ := (result : LexResult) then
-    if let POk captured _ _ :=
-        parse_file_visibility_with_occurrences True parse_spanned fuel tokens Z then
+    if let POk captured _ _ := parse_file fuel tokens Z then
       let (MkPair parsed rows) := captured in
       if let Just definition := location_definition name rows then
         let (MkPair body range) := definition in

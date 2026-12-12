@@ -499,6 +499,7 @@ class ScopedHostExports(unittest.TestCase):
             "tests/frontend_host_codegen.ouro": FLAT_FRONTEND_REQUIRED | FHS_REQUIRED,
         }
         closures = frontend.collect_units_many([*(root for _suffix, root in packed), *flat])
+        self.assertNotIn("compiler/parser_file.ouro", closures["compiler/pipeline.ouro"])
         for suffix, root in packed:
             with self.subTest(root=root):
                 _packed_routes(suffix, root, closures[root])
@@ -1069,15 +1070,18 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 200)
-        self.assertEqual(len(set(aliases)), 200)
+        self.assertEqual(len(aliases), 201)
+        self.assertEqual(len(set(aliases)), 201)
         excerpt = ("source_failure_excerpt", "source_failure_excerpt", ("compiler/source_failure_excerpt.ouro",))
         self.assertIn(excerpt, FLAT_HOST_EXPORT_ROUTES)
         self.assertIn(("_pl", *excerpt), PACKED_FRONTEND_EXPORT_ROUTES)
+        parse = "parse_file_visibility_with_occurrences"
+        self.assertIn((parse, parse, ("compiler/parser_file.ouro",)), FLAT_HOST_EXPORT_ROUTES)
+        self.assertIn(("_pf", parse, parse, ("compiler/parser_file.ouro",)), PACKED_FRONTEND_EXPORT_ROUTES)
         indexed_flow = "mir_check_indexed_flow_with"
         self.assertIn(indexed_flow, FLAT_FRONTEND_REQUIRED)
         self.assertIn((indexed_flow, indexed_flow, ("compiler/native/mir_flow.ouro",)), FLAT_HOST_EXPORT_ROUTES)
-        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 65)
+        self.assertEqual(len(PACKED_FRONTEND_EXPORT_ROUTES), 66)
         self.assertEqual([route for route in PACKED_FRONTEND_EXPORT_ROUTES if route[1] == "env_defInfos"],
                          [("_lo", "env_defInfos", "env_defInfos", ("compiler/lower_env.ouro",))])
         plan = "checked_program_c_emission_plan_indexed"
