@@ -9,6 +9,7 @@ import "../compiler/native/diagnostics.ouro",
   "../compiler/file_check_model.ouro",
   "../compiler/checked_program.ouro",
   "../compiler/checked_program_output.ouro",
+  "../compiler/source_failure_excerpt.ouro",
   "../std/io.ouro",
   "native_build_args.ouro",
   "native_build_output.ouro",
@@ -47,7 +48,7 @@ inductive NativeBuildFailure : Type :=
   | NativeBuildCollection : String -> NativeBuildFailure
   | NativeBuildConfiguration : NativeBuildError -> NativeBuildFailure
   | NativeBuildSource : NativeSourceError -> NativeBuildFailure
-  | NativeBuildCheck : SourceFailure -> InternState -> NativeBuildFailure;
+  | NativeBuildCheck : SourceFailure -> InternState -> String -> NativeBuildFailure;
 
 def native_build_check_phase (phase : CompileProgramPhase) : String :=
     match phase with
@@ -159,8 +160,14 @@ def native_build_error_message (error : NativeBuildFailure) : String :=
     | NativeBuildCollection message => message
     | NativeBuildConfiguration message => message
     | NativeBuildSource failure => managed_driver_source_error failure
-    | NativeBuildCheck failure state => native_build_check_message failure state
+    | NativeBuildCheck failure state excerpt =>
+        prim_string_concat (native_build_check_message failure state) excerpt
     end;
+
+def native_build_check_excerpt (fuel : Nat) (files : NativeBuildFiles)
+    (failure : SourceFailure) (state : InternState) : String :=
+    prim_string_of_char_codes (source_failure_excerpt fuel state failure
+      (Right (List Nat) NativeBuildFiles files));
 
 -- NativeBuildRequest is a public constructor. Validate the backend and target
 -- for direct core callers as well as for parsed command-line requests.
@@ -239,7 +246,8 @@ def native_build_check_files_with_origin (fuel : Nat) (root : String) (files : N
       compile_checked_units_with_origin fuel
         (prim_string_to_char_codes (native_build_normalize root)) files in
     match result with
-    | SourceErr failure => Left NativeBuildFailure CheckedProgram (NativeBuildCheck failure state)
+    | SourceErr failure => Left NativeBuildFailure CheckedProgram
+        (NativeBuildCheck failure state (native_build_check_excerpt fuel files failure state))
     | SourceOk checked => Right NativeBuildFailure CheckedProgram checked
     end;
 

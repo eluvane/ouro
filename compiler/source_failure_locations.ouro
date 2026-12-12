@@ -1,0 +1,176 @@
+import "parser_file.ouro",
+  "source_spans.ouro",
+  "source_origin.ouro",
+  "pipeline_abi.ouro",
+  "../std/listx.ouro";
+
+-- A forwarding definition can hide a call to the reported callee. Only
+-- mark two sites when no other eligible call could account for the error.
+private def location_nonforwarding_body : Expr -> Bool :=
+  fix go (expr : Expr) : Bool :=
+    match expr with
+    | ESpan _ _ inner => go inner
+    | ELam _ _ inner => go inner
+    | EAscribe inner _ => go inner
+    | EVar _ => True | EStr _ => True | ENat _ => True | EFix _ _ _ _ => True
+    | EApp _ _ => False | ELet _ _ _ _ => False | EHole _ => False | ESort _ => False
+    | EPi _ _ _ => False | EMatch _ _ => False | EEffectRow _ _ => False
+    | EPerform _ _ => False | EDo _ => False | EHandle _ _ => False
+    | EBranch _ _ _ => False | ENoBranch => False | EBinder _ _ _ => False
+    | ENoBinder => False | EMultiMatch _ _ => False | EDoBind _ _ => False
+    | EList _ => False | EFallible _ _ _ _ => False | EOpen _ _ => False
+    | EListSpread _ _ => False | ENamedCall _ _ => False | ERange _ _ _ => False
+    | EIf _ _ _ => False | EIfLet _ _ _ _ => False | ECoalesce _ _ => False
+    end;
+
+private def location_nonforwarding (decls : List Decl) (name : Nat) : Bool :=
+  any Decl (fun (decl : Decl) => match decl with
+    | DDef current _ body _ _ =>
+        if eqNat current name then location_nonforwarding_body body else False
+    | DIntrinsic current _ _ _ => eqNat current name
+    | DAxiom _ _ => False | DInductive _ _ _ _ _ => False | DEffect _ _ _ => False
+    | DImport _ => False | DExtern _ _ _ => False | DRepresentation _ _ => False
+    end) decls;
+
+private inductive LocationShape : Type :=
+  | LocationName : Nat -> LocationShape
+  | LocationLiteral : LocationShape
+  | LocationCompound : LocationShape;
+
+private inductive LocationScan : Type :=
+  | LocationScanned : LocationShape -> List (Pair Nat Nat) -> LocationScan
+  | LocationAmbiguous : LocationScan;
+
+private def location_application (decls : List Decl) (callee : Nat) (complete : Bool)
+    (at : Maybe (Pair Nat Nat)) (fn : LocationShape) (arg : LocationShape)
+    (seen : List (Pair Nat Nat)) : LocationScan :=
+  let nested : LocationScan := LocationScanned LocationCompound seen in
+  if let LocationCompound := arg then nested
+  else if let LocationName name := fn then
+    if complete then
+      if eqNat name callee then
+        match at with
+        | Nothing => LocationAmbiguous
+        | Just span => LocationScanned LocationCompound (Cons (Pair Nat Nat) span seen)
+        end
+      else if location_nonforwarding decls name then nested else LocationAmbiguous
+    else LocationScanned fn seen
+  else nested;
+
+private def location_call_tokens (decls : List Decl) (callee : Nat) (body : Expr)
+    : LocationScan :=
+  let absent : Maybe (Pair Nat Nat) := Nothing (Pair Nat Nat) in
+  (fix visit (expr : Expr) (top : Bool) (complete : Bool) (at : Maybe (Pair Nat Nat))
+      (seen : List (Pair Nat Nat)) : LocationScan :=
+    match expr with
+    | ESpan first past inner =>
+        visit inner top complete (Just (Pair Nat Nat) (MkPair Nat Nat first past)) seen
+    | EAscribe inner _ => visit inner top complete at seen
+    | ELam name _ inner =>
+        if andb top (notb (eqNat name callee)) then visit inner True True absent seen
+        else LocationAmbiguous
+    | ELet name _ value inner =>
+        if eqNat name callee then LocationAmbiguous
+        else match visit value False True absent seen with
+        | LocationAmbiguous => LocationAmbiguous
+        | LocationScanned _ before => match visit inner False complete absent before with
+            | LocationAmbiguous => LocationAmbiguous
+            | LocationScanned _ after => LocationScanned LocationCompound after
+            end
+        end
+    | EApp fn arg => match visit fn False False absent seen with
+        | LocationAmbiguous => LocationAmbiguous
+        | LocationScanned head before => match visit arg False True absent before with
+            | LocationAmbiguous => LocationAmbiguous
+            | LocationScanned argument after =>
+                location_application decls callee complete at head argument after
+            end
+        end
+    | EVar name => LocationScanned (LocationName name) seen
+    | EStr _ => LocationScanned LocationLiteral seen
+    | ENat _ => LocationScanned LocationLiteral seen
+    | EFix _ _ _ _ => LocationAmbiguous | EHole _ => LocationAmbiguous | ESort _ => LocationAmbiguous
+    | EPi _ _ _ => LocationAmbiguous | EMatch _ _ => LocationAmbiguous
+    | EEffectRow _ _ => LocationAmbiguous | EPerform _ _ => LocationAmbiguous
+    | EDo _ => LocationAmbiguous | EHandle _ _ => LocationAmbiguous
+    | EBranch _ _ _ => LocationAmbiguous | ENoBranch => LocationAmbiguous
+    | EBinder _ _ _ => LocationAmbiguous | ENoBinder => LocationAmbiguous
+    | EMultiMatch _ _ => LocationAmbiguous | EDoBind _ _ => LocationAmbiguous
+    | EList _ => LocationAmbiguous | EFallible _ _ _ _ => LocationAmbiguous
+    | EOpen _ _ => LocationAmbiguous | EListSpread _ _ => LocationAmbiguous
+    | ENamedCall _ _ => LocationAmbiguous | ERange _ _ _ => LocationAmbiguous
+    | EIf _ _ _ => LocationAmbiguous | EIfLet _ _ _ _ => LocationAmbiguous
+    | ECoalesce _ _ => LocationAmbiguous
+    end) body True True absent [];
+
+private def location_call_ranges (spans : TokenSpans) (decls : List Decl)
+    (callee : Nat) (body : Expr) : Maybe (Pair (Pair Nat Nat) (Pair Nat Nat)) :=
+  let unknown : Maybe (Pair (Pair Nat Nat) (Pair Nat Nat)) :=
+    Nothing (Pair (Pair Nat Nat) (Pair Nat Nat)) in
+  match location_call_tokens decls callee body with
+  | LocationAmbiguous => unknown
+  | LocationScanned _ calls => match calls with
+    | Nil => unknown
+    | Cons second tail => match tail with
+      | Nil => unknown
+      | Cons first rest => match rest with
+        | Cons _ _ => unknown
+        | Nil =>
+          let (MkPair start stop) := first in
+          let (MkPair next past) := second in
+          if compiler_le_nat stop next then
+            maybe_bind (Pair Nat Nat) (Pair (Pair Nat Nat) (Pair Nat Nat))
+              (token_span_bytes spans start stop)
+              (fun (left : Pair Nat Nat) =>
+                mapMaybe (Pair Nat Nat) (Pair (Pair Nat Nat) (Pair Nat Nat))
+                  (MkPair (Pair Nat Nat) (Pair Nat Nat) left) (token_span_bytes spans next past))
+          else unknown
+        end
+      end
+    end
+  end;
+
+private def location_definition (name : Nat) (rows : List ParsedSourceOccurrence)
+    : Maybe (Pair Expr (Pair Nat Nat)) :=
+  let matching : List ParsedSourceOccurrence := filter ParsedSourceOccurrence
+    (fun (row : ParsedSourceOccurrence) =>
+      let (ParsedSourceOccurrenceOf decl _) := row in
+      match private_decl_names decl with
+      | Nothing => False
+      | Just names => elem Nat eqNat name names
+      end) rows in
+  let unknown : Maybe (Pair Expr (Pair Nat Nat)) := Nothing (Pair Expr (Pair Nat Nat)) in
+  if let Cons row rest := matching then
+    if let Nil := (rest : List ParsedSourceOccurrence) then
+      let (ParsedSourceOccurrenceOf decl occurrence) := row in
+      let (MkPair _ range) := occurrence in
+      if let DDef _ _ body _ _ := decl then
+        Just (Pair Expr (Pair Nat Nat)) (MkPair Expr (Pair Nat Nat) body range)
+      else unknown
+    else unknown
+  else unknown;
+
+inductive SourceFailureLocation : Type :=
+  | FailureLocationUnknown : SourceFailureLocation
+  | FailureLocationOf : Pair Nat Nat -> Maybe (Pair (Pair Nat Nat) (Pair Nat Nat)) -> SourceFailureLocation;
+
+def source_failure_locations (fuel : Nat) (source : List Nat) (state : InternState)
+    (name : Nat) (error : CompError) : SourceFailureLocation :=
+  let (MkLexSpanned result spans) := lex_spanned_import fuel source state in
+  if let LexOk tokens _ := result then
+    if let POk captured _ _ :=
+        parse_file_visibility_with_occurrences True parse_spanned fuel tokens Z then
+      let (MkPair parsed rows) := captured in
+      if let Just definition := location_definition name rows then
+        let (MkPair body range) := definition in
+        let (MkPair first past) := range in
+        if let Just span := token_span_bytes spans first past then
+          let (MkParsedFile decls _) := parsed in
+          let (ErrCode code detail) := error in
+          FailureLocationOf span
+            (if eqNat code repeated_work_code then location_call_ranges spans decls detail body
+             else Nothing (Pair (Pair Nat Nat) (Pair Nat Nat)))
+        else FailureLocationUnknown
+      else FailureLocationUnknown
+    else FailureLocationUnknown
+  else FailureLocationUnknown;

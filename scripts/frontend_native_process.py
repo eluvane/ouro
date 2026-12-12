@@ -144,7 +144,7 @@ def verify_api_result(result):
 
 CLI_ENTRIES = ("tools/coil.ouro", "tests/native_managed/cli_route_child.ouro", "tests/native_cli_args_tests.ouro")
 CLI_NAMES = ("coil.exe", "cli-route-child.exe", "native_cli_args_tests.exe")
-CLI_LAW_COUNT = 132
+CLI_LAW_COUNT = 139
 CLI_SIBLINGS = {"lsp": "ouro-lsp.exe", "pkg": "ouro-pkg.exe", "fmt": "ouro-fmt.exe", "test": "ouro-test.exe"}
 CLI_OVERRIDES = {"lsp": ("OURO_TEST_CHECK", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER", "OURO_HOSTED_FMT"),
                  "pkg": ("OURO_TEST_CHECK", "OURO_PKG_CHECK", "OURO_HOSTED_COMPILER_WRAPPER")}

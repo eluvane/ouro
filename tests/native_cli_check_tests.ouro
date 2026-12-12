@@ -1,5 +1,6 @@
 -- In-memory inputs exercise the same checker function called by coil check.
 import "analyze/precision/assertions.ouro",
+  "../compiler/source_excerpt.ouro",
   "../tools/native_build_core.ouro",
   "../tools/native_build_programs.ouro";
 
@@ -81,7 +82,7 @@ def native_cli_check_origin_rejection (expected : Nat) (expected_unit : Maybe St
     (legacy : CompResult CheckedProgram) (reported : Either NativeBuildFailure CheckedProgram) : Bool :=
     match reported with
     | Right _ => False
-    | Left error => if let NativeBuildCheck failure state := (error : NativeBuildFailure) then
+    | Left error => if let NativeBuildCheck failure state excerpt := (error : NativeBuildFailure) then
         let (SourceFailureOf original metadata) := failure in
         let (ErrCode code detail) := original in
         andb(eq_nat code expected,
@@ -107,7 +108,9 @@ def native_cli_check_origin_rejection (expected : Nat) (expected_unit : Maybe St
                 andb(match span with | Nothing => True | Just _ => False end,
                   match unit with
                   | Nothing => False
-                  | Just path => str_eq (str_of_codes (str_of_id state path)) expected_path
+                  | Just path => andb(str_eq (str_of_codes (str_of_id state path)) expected_path,
+                      andb(str_starts excerpt (str_cat3 "\n --> " expected_path ":"),
+                        str_ends excerpt "^^^^ declaration"))
                   end))))
             end))))
       else False
@@ -116,7 +119,7 @@ def native_cli_check_origin_rejection (expected : Nat) (expected_unit : Maybe St
 def native_cli_check_origin_list_cause : Bool :=
     match native_cli_check_origin_single (str_concat native_cli_check_nat "def bad : Nat := [];") with
     | Right _ => False
-    | Left error => if let NativeBuildCheck failure state := (error : NativeBuildFailure) then
+    | Left error => if let NativeBuildCheck failure state excerpt := (error : NativeBuildFailure) then
         let (SourceFailureOf original metadata) := failure in
         let (ErrCode code detail) := original in
         andb(eq_nat code 2, andb(eq_nat detail 0,
@@ -140,7 +143,8 @@ def native_cli_check_origin_list_cause : Bool :=
               end,
               andb(match span with | Nothing => True | Just _ => False end,
                 andb(str_starts (native_build_error_message error) "source:2:0 diagnostic=64 ",
-                  str_ends (native_build_error_message error) "span=unknown cause=list:expected-not-list")))
+                  andb(str_ends (native_build_check_message failure state) "span=unknown cause=list:expected-not-list",
+                    str_contains excerpt "def bad : Nat := [];"))))
           end))))
       else False
     end;
@@ -152,12 +156,34 @@ def native_cli_check_origin_interval (state : InternState) (span : Maybe (Pair N
           (Just SourceFailureOwner
             (SourceFailureOwnerOf (MkPair Nat CompileProgramPhase 7 CompileSurfacePhase)
               (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) (Just Nat 9) span)))
-          (Just LowerRootCause (LowerRootNamedHole 13)))) state;
+          (Just LowerRootCause (LowerRootNamedHole 13)))) state "";
+
+private def native_cli_check_excerpt_file : Bool :=
+    let path : String := "actual/unit.ouro" in
+    let state : InternState := MkIntern [] 1 [MkPair (List Nat) Nat (str_codes path) 9] 10 in
+    let error : NativeBuildFailure :=
+      native_cli_check_origin_interval state (Just (Pair Nat Nat) (MkPair Nat Nat 3 11)) in
+    if let NativeBuildCheck failure _ _ := error then
+      let file : Pair (List Nat) (List Nat) := native_cli_check_unit path "--\nabc defg\n" in
+      let alias : Pair (List Nat) (List Nat) := native_cli_check_unit "actual/./unit.ouro" "different" in
+      let show (files : List (Pair (List Nat) (List Nat))) : String :=
+        native_build_check_excerpt 5000 files failure state in
+      andb(str_eq (show [file]) "\n --> actual/unit.ouro:2:1\n2 | abc defg\n  | ^^^^^^^^ declaration",
+        andb(str_null (show [file, alias]), str_null (show [native_cli_check_unit "other.ouro" "abc defg"])))
+    else False;
+
+private def native_cli_check_bad_excerpt : Bool :=
+    let source : List Nat := str_codes "ёx" in
+    all (Pair Nat Nat) (fun (range : Pair Nat Nat) =>
+      let (MkPair start past) := range in
+      str_null (str_of_codes (source_excerpt [] source start past [])))
+      [MkPair Nat Nat 0 0, MkPair Nat Nat 2 1, MkPair Nat Nat 0 4,
+       MkPair Nat Nat 0 1, MkPair Nat Nat 1 2];
 
 def native_cli_check_origin_public_error (source : String) (prefix : String) (cause : String) : Bool :=
     match native_cli_check_origin_single source with
     | Right _ => False
-    | Left error => if let NativeBuildCheck failure _ := (error : NativeBuildFailure) then
+    | Left error => if let NativeBuildCheck failure _ _ := (error : NativeBuildFailure) then
         let (SourceFailureOf original _) := failure in
         let (ErrCode code detail) := original in
         let message : String := native_build_error_message error in
@@ -176,7 +202,7 @@ def native_cli_check_origin_unclassified (error : CompError) (owner : Maybe Sour
     (cause : Maybe LowerRootCause) : Bool :=
     let failure : SourceFailure := SourceFailureOf error
       (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause) owner cause) in
-    str_starts (native_build_error_message (NativeBuildCheck failure empty_intern))
+    str_starts (native_build_error_message (NativeBuildCheck failure empty_intern ""))
       (prim_string_concat (managed_driver_source_error (NativeSourceCheckError error)) " owner=");
 
 private def native_cli_check_work_source (body : String) : String :=
@@ -208,22 +234,26 @@ private def native_cli_check_work_owner (state : InternState) (owner : Maybe Sou
           end))
     else False;
 
-private def native_cli_check_work_rejected (path : String) (legacy : CompResult CheckedProgram)
+private def native_cli_check_work_rejected (path : String) (direct : Bool) (legacy : CompResult CheckedProgram)
     (reported : Either NativeBuildFailure CheckedProgram) : Bool :=
     match legacy, reported with
     | COk _, Left _ => False
     | COk _, Right _ => False
     | CErr _, Right _ => False
     | CErr previous, Left error =>
-        if let NativeBuildCheck failure state := (error : NativeBuildFailure) then
+        if let NativeBuildCheck failure state excerpt := (error : NativeBuildFailure) then
           let (SourceFailureOf original metadata) := failure in
           let (ErrCode code callee) := original in
           let (ErrCode before_code before_callee) := previous in
           let (MkPair owner cause) := metadata in
           let message : String := native_build_error_message error in
+          let marked : Bool := if direct then
+              andb(str_contains excerpt "^^^^ first call", str_ends excerpt "^^^^ repeated call")
+            else andb(str_ends excerpt "^^^^ declaration", notb (str_contains excerpt "first call")) in
           let diagnostic : Bool :=
-            andb(str_contains message (str_concat "source:66:" (str_of_nat callee)),
-              andb(str_contains message "OURO-WORK-001", str_contains message "let")) in
+            andb(str_starts message (str_concat "source:66:" (str_of_nat callee)),
+              andb(str_contains message "OURO-WORK-001", andb(str_contains message "let",
+                andb(marked, str_starts excerpt (str_cat3 "\n --> " path ":"))))) in
           andb(andb(eq_nat code 66, str_eq (str_of_codes (name_of_id state callee)) "work"),
             andb(andb(eq_nat before_code code, eq_nat before_callee callee),
               andb(native_cli_check_work_owner state owner path,
@@ -241,10 +271,14 @@ private def native_cli_check_work_paths : List (Pair String Bool) :=
           "let a : Nat := plus (work n) n in let b : Nat := plus m a in plus b (work n);"))
     , MkPair String Bool "native-cli-check/forwarded-argument"
         (let source : String := native_cli_check_work_source "plus (work n) (select m n);" in
-         native_cli_check_work_rejected "main.ouro" (native_cli_check_single source)
+         native_cli_check_work_rejected "main.ouro" False (native_cli_check_single source)
            (native_cli_check_origin_single source))
     , MkPair String Bool "native-cli-check/forwarded-distinct-argument"
         (native_cli_check_ok (check "plus (work n) (select n m);"))
+    , MkPair String Bool "native-cli-check/three-sites-do-not-guess-a-pair"
+        (let source : String := native_cli_check_work_source "plus (work n) (plus (work m) (work n));" in
+         native_cli_check_work_rejected "main.ouro" False (native_cli_check_single source)
+           (native_cli_check_origin_single source))
     , MkPair String Bool "native-cli-check/alias-keeps-binding"
         (native_cli_check_error 66 (check "let x : Nat := n in plus (work n) (work x);"))
     , MkPair String Bool "native-cli-check/independent-sibling-bindings"
@@ -279,12 +313,12 @@ def native_cli_check_laws : List (Pair String Bool) :=
     , MkPair String Bool "native-cli-check/root-bad-body"
         (native_cli_check_error(41, native_cli_check_single (str_concat native_cli_check_nat "def value : Nat := Type;")))
     , MkPair String Bool "native-cli-check/rejects-repeated-work-in-arguments"
-        (native_cli_check_work_rejected "main.ouro" (native_cli_check_single native_cli_check_work_duplicate)
+        (native_cli_check_work_rejected "main.ouro" True (native_cli_check_single native_cli_check_work_duplicate)
           (native_cli_check_origin_single native_cli_check_work_duplicate))
     , MkPair String Bool "native-cli-check/rejects-repeated-work-across-lets-in-import"
         (let dependency : String := native_cli_check_work_source
            "let a : Nat := work n in let b : Nat := work n in plus a b;" in
-         native_cli_check_work_rejected "dep.ouro" (native_cli_check_dependency dependency)
+         native_cli_check_work_rejected "dep.ouro" True (native_cli_check_dependency dependency)
            (native_cli_check_origin_dependency dependency))
     , MkPair String Bool "native-cli-check/accepts-work-shared-with-let"
         (let source : String := native_cli_check_work_source "let a : Nat := work n in plus a a;" in
@@ -371,6 +405,19 @@ def native_cli_check_laws : List (Pair String Bool) :=
             (native_build_check_files_with_origin 0 "main.ouro" files))
     , MkPair String Bool "native-cli-check/located-root-list-cause-not-guessed-span"
         native_cli_check_origin_list_cause
+    , MkPair String Bool "native-cli-check/excerpt-needs-unique-captured-file"
+        native_cli_check_excerpt_file
+    , MkPair String Bool "native-cli-check/excerpt-rejects-invalid-byte-ranges"
+        native_cli_check_bad_excerpt
+    , MkPair String Bool "native-cli-check/excerpt-clips-multiline-range-after-tab-and-unicode"
+        (str_eq (str_of_codes (source_excerpt (str_codes "src.ouro") (str_codes "pre\r\n\tёж work n\r\nend")
+          11 22 (str_codes "first call")))
+          "\n --> src.ouro:2:8\n2 |     ёж work n\n  |        ^^^^^^ first call")
+    , MkPair String Bool "native-cli-check/excerpt-uses-one-caret-per-scalar"
+        (str_eq (str_of_codes (source_excerpt [] (str_codes "ёж!") 0 4 [])) "\n1 | ёж!\n  | ^^")
+    , MkPair String Bool "native-cli-check/excerpt-escapes-terminal-controls"
+        (str_eq (str_of_codes (source_excerpt [27] [27, 91, 120] 2 3 []))
+          "\n --> ?:1:3\n1 | ?[x\n  |   ^")
     , MkPair String Bool "native-cli-check/explicit-byte-interval-preserved"
         (let state : InternState := MkIntern [] 1 [MkPair (List Nat) Nat (str_codes "actual/unit.ouro") 9] 10 in
           str_eq (native_build_error_message

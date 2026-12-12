@@ -110,6 +110,7 @@ the first matching name or a source scan.
 | `compile_program_with_location` | Failing occurrence, resolved name and phase (future slot, duplicate, future global, surface or Core). `compile_program_with_owner` drops the occurrence. `compile_program_result` and `compile_program_located_result` recover the original `CompResult`. |
 | `lower_expr_env2_with_cause` and `lower_run_with_cause` | Direct list and named-hole failures. Ordinary lowering drops the cause and preserves `LowerVal`, `Surface` and hole IDs. |
 | [Driver](../compiler/driver.ouro) `compile_checked_*_with_origin` | The resolved declaration's source unit and cause when known. `source_result_comp` retains the error or checked payload. `source_failure_diagnostic` supplies the known owner to the split C renderer. |
+| [Source excerpts](../compiler/source_failure_excerpt.ouro) `source_failure_excerpt` | After rejection, render the reported owner from the captured single input or unit list. This lookup cannot change the checker result or diagnostic code. |
 
 `compile_checked_from_decls_with_origin`, `stitch_checked_source_with_origin`
 and `stitch_checked_units_with_origin` carry these results through the same

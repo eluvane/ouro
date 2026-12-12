@@ -961,10 +961,15 @@ def chain(work: Path, snapshot: dict, build, *, historical_cache: Path | None = 
             result = run("behavior-" + variant, argv, root, negative=variant == "bad")
             if variant == "good" and (result.stdout != "CHECK_OK\n" or result.stderr):
                 fail("current P2 positive behavior was not accepted")
-            expected = ("bootstrap-bad.ouro: type mismatch in exact_index\nCHECK_FAIL: front end rejected the input\n"
-                        "ouro1: CErr tag=0 n=1\nouro1: CErr code=41 det=82\n")
-            if variant == "bad" and (result.returncode != 1 or result.stdout or result.stderr != expected):
-                fail("current P2 negative behavior did not preserve the exact rejection")
+            if variant == "bad":
+                definition = PROBE.replace("INDEX", "2").splitlines()[6]
+                expected = ("bootstrap-bad.ouro: type mismatch in exact_index\n\n"
+                            " --> bootstrap-bad.ouro:7:1\n"
+                            f"7 | {definition}\n  | {'^' * len(definition)} declaration\n"
+                            "CHECK_FAIL: front end rejected the input\n"
+                            "ouro1: CErr tag=0 n=1\nouro1: CErr code=41 det=82\n")
+                if result.returncode != 1 or result.stdout or result.stderr != expected:
+                    fail("current P2 negative behavior did not preserve the exact rejection")
             if sha256_file(producer) != p2_sha256:
                 fail(f"current P2 compiler changed after behavior-{variant}")
         report.update(binary=producer.relative_to(work).as_posix(), binary_sha256=p2_sha256, **{"pass": True})

@@ -540,6 +540,18 @@ def main() -> int:
         assert_no_path_warning(coil_help.stdout, "coil.sh help")
         assert_no_python(log, "coil.sh help")
 
+        for word, suggestion in (("chek", "check"), ("buidl", "build"), ("lis", "list"),
+                                 ("doctar", "doctor"), ("runn", "run"), ("lst", None),
+                                 ("fit", None), ("--check", None), ("compile", None)):
+            unknown = subprocess.run(["sh", "scripts/coil.sh", word], cwd=ROOT, env=env,
+                                     text=True, capture_output=True, timeout=10)
+            expected = f"coil: unknown command: {word}\n"
+            if suggestion:
+                expected += f"Did you mean '{suggestion}'?\n"
+            if unknown.returncode != 2 or unknown.stderr != expected or unknown.stdout != coil_help.stdout:
+                raise AssertionError(f"unexpected coil diagnostic for {word}: {unknown}")
+        assert_no_python(log, "coil.sh unknown command")
+
         ergo = run([
             *manifest_cmd, "--prefix=ERGO.", "--out=_build/ergonomics_suite",
             "--suite-label=ERGONOMICS_SUITE",
