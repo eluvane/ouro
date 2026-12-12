@@ -13,16 +13,21 @@ private def excerpt_control (value : Nat) : Bool :=
 private def excerpt_safe (value : Nat) (bytes : List Nat) : List Nat :=
   if excerpt_control value then [63] else bytes;
 
+-- The checker cannot see that source_take_scalar returns a shorter suffix.
+-- Each step consumes at least one byte and one display cell.
 private def excerpt_heading (text : List Nat) : List Nat :=
-  (fix go (rest : List Nat) (acc : List Nat) : List Nat :=
+  (fix go (fuel : Nat) (rest : List Nat) (acc : List Nat) : List Nat :=
     match rest with
     | Nil => reverse_lin Nat acc
-    | Cons _ _ => match source_take_scalar rest with
-      | Nothing => []
-      | Just item => let (MkPair value tail) := item in
-          go tail (rev_append Nat (excerpt_safe value (utf8_scalar_bytes value)) acc)
+    | Cons _ _ => match fuel with
+      | Z => []
+      | S next => match source_take_scalar rest with
+        | Nothing => []
+        | Just item => let (MkPair value tail) := item in
+            go next tail (rev_append Nat (excerpt_safe value (utf8_scalar_bytes value)) acc)
+        end
       end
-    end) text [];
+    end) (length Nat text) text [];
 
 private def excerpt_end_valid : Nat -> List Nat -> Bool :=
   fix go (distance : Nat) (rest : List Nat) : Bool :=
@@ -42,7 +47,8 @@ private def excerpt_cells (value : Nat) (bytes : List Nat) : Pair Nat (List Nat)
   else MkPair Nat (List Nat) 1 (excerpt_safe value bytes);
 
 private def excerpt_tail (source : List Nat) (span : Nat) : Pair Nat (List Nat) :=
-  (fix go (rest : List Nat) (left : Nat) (room : Nat) (width : Nat) (acc : List Nat)
+  let limit : Nat := 96 in
+  (fix go (fuel : Nat) (rest : List Nat) (left : Nat) (room : Nat) (width : Nat) (acc : List Nat)
       : Pair Nat (List Nat) :=
     match rest with
     | Nil => MkPair Nat (List Nat) width (reverse_lin Nat acc)
@@ -50,15 +56,18 @@ private def excerpt_tail (source : List Nat) (span : Nat) : Pair Nat (List Nat) 
         if orb(eq_nat byte source_ch_lf, eq_nat byte source_ch_cr) then
           MkPair Nat (List Nat) width (reverse_lin Nat acc)
         else if eq_nat room 0 then MkPair Nat (List Nat) width (rev_append Nat acc [46, 46, 46])
-        else match source_take_scalar rest with
-        | Nothing => MkPair Nat (List Nat) 0 []
-        | Just item => let (MkPair value tail) := item in
-            let bytes : List Nat := utf8_scalar_bytes value in
-            let (MkPair count cells) := excerpt_cells value bytes in
-            go tail (sub left (length Nat bytes)) (sub room count)
-              (if eq_nat left 0 then width else add width count) (rev_append Nat cells acc)
+        else match fuel with
+        | Z => MkPair Nat (List Nat) 0 []
+        | S next => match source_take_scalar rest with
+          | Nothing => MkPair Nat (List Nat) 0 []
+          | Just item => let (MkPair value tail) := item in
+              let bytes : List Nat := utf8_scalar_bytes value in
+              let (MkPair count cells) := excerpt_cells value bytes in
+              go next tail (sub left (length Nat bytes)) (sub room count)
+                (if eq_nat left 0 then width else add width count) (rev_append Nat cells acc)
+          end
         end
-    end) source span 96 0 [];
+    end) limit source span limit 0 [];
 
 private def excerpt_render (path : List Nat) (label : List Nat) (line : Nat) (column : Nat)
     (before : List Nat) (kept : Nat) (source : List Nat) (span : Nat) : List Nat :=
@@ -84,17 +93,19 @@ def source_excerpt (path : List Nat) (source : List Nat) (start : Nat) (past : N
     (label : List Nat) : List Nat :=
   if ltb_nat start past then
     let span : Nat := sub past start in
-    (fix seek (rest : List Nat) (left : Nat) (line : Nat) (column : Nat)
+    (fix seek (fuel : Nat) (rest : List Nat) (left : Nat) (line : Nat) (column : Nat)
         (before : List Nat) (kept : Nat) (cr : Bool) : List Nat :=
       match left with
       | Z => if excerpt_end_valid span rest then
           excerpt_render path label line column before kept rest span else []
-      | S next => match rest with
-        | Nil => []
-        | Cons byte tail =>
-            if eq_nat byte source_ch_cr then seek tail next (S line) 0 [] 0 True
+      | S next => match fuel with
+        | Z => []
+        | S less => match rest with
+          | Nil => []
+          | Cons byte tail =>
+            if eq_nat byte source_ch_cr then seek less tail next (S line) 0 [] 0 True
             else if eq_nat byte source_ch_lf then
-              seek tail next (if cr then line else S line) 0 [] 0 False
+              seek less tail next (if cr then line else S line) 0 [] 0 False
             else match source_take_scalar rest with
             | Nothing => []
             | Just item => let (MkPair value more) := item in
@@ -103,10 +114,11 @@ def source_excerpt (path : List Nat) (source : List Nat) (start : Nat) (past : N
                 if ltb_nat left size then [] else
                   let (MkPair count cells) := excerpt_cells value bytes in
                   let retain : Bool := leb_nat left 40 in
-                  seek more (sub left size) line (add column count)
+                  seek less more (sub left size) line (add column count)
                     (if retain then rev_append Nat cells before else before)
                     (if retain then add kept count else kept) False
             end
+          end
         end
-      end) source start 1 0 [] 0 False
+      end) start source start 1 0 [] 0 False
   else [];
