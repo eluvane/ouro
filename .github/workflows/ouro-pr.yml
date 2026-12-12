@@ -55,6 +55,20 @@ jobs:
       prepared_required: ${{ steps.changes.outputs.prepared_required }}
       prepared_production_lint_required: ${{ steps.changes.outputs.prepared_production_lint_required }}
       prepared_production_lint_matrix: ${{ steps.changes.outputs.prepared_production_lint_matrix }}
+      prepared_lint_required: ${{ steps.changes.outputs.prepared_lint_required }}
+      prepared_lint_matrix: ${{ steps.changes.outputs.prepared_lint_matrix }}
+      prepared_lint_collector_required: ${{ steps.changes.outputs.prepared_lint_collector_required }}
+      prepared_lint_collector_matrix: ${{ steps.changes.outputs.prepared_lint_collector_matrix }}
+      prepared_analyzer_drive_required: ${{ steps.changes.outputs.prepared_analyzer_drive_required }}
+      prepared_analyzer_drive_matrix: ${{ steps.changes.outputs.prepared_analyzer_drive_matrix }}
+      prepared_analyzer_drive_collector_required: ${{ steps.changes.outputs.prepared_analyzer_drive_collector_required }}
+      prepared_analyzer_drive_collector_matrix: ${{ steps.changes.outputs.prepared_analyzer_drive_collector_matrix }}
+      prepared_language_tools_required: ${{ steps.changes.outputs.prepared_language_tools_required }}
+      prepared_language_tools_matrix: ${{ steps.changes.outputs.prepared_language_tools_matrix }}
+      prepared_analyzer_drive_repo_gate_required: ${{ steps.changes.outputs.prepared_analyzer_drive_repo_gate_required }}
+      prepared_analyzer_drive_repo_gate_matrix: ${{ steps.changes.outputs.prepared_analyzer_drive_repo_gate_matrix }}
+      prepared_analyzer_drive_collector_repo_gate_required: ${{ steps.changes.outputs.prepared_analyzer_drive_collector_repo_gate_required }}
+      prepared_analyzer_drive_collector_repo_gate_matrix: ${{ steps.changes.outputs.prepared_analyzer_drive_collector_repo_gate_matrix }}
       prepared_collector_required: ${{ steps.changes.outputs.prepared_collector_required }}
       prepared_collector_matrix: ${{ steps.changes.outputs.prepared_collector_matrix }}
       prepared_repo_gate_required: ${{ steps.changes.outputs.prepared_repo_gate_required }}
@@ -74,10 +88,11 @@ jobs:
       python_lint: ${{ steps.changes.outputs.python_lint }}
       shell_lint: ${{ steps.changes.outputs.shell_lint }}
       portable: ${{ steps.changes.outputs.portable }}
-      portable_runner: ${{ github.event_name == 'push' && 'macos-26-intel' || 'macos-latest' }}
       windows: ${{ steps.changes.outputs.windows }}
       dependency_manifests: ${{ steps.changes.outputs.dependency_manifests }}
       prepare_test: ${{ steps.changes.outputs.prepare_test }}
+      prepare_lint: ${{ steps.changes.outputs.prepare_lint }}
+      prepare_analyzer_drive: ${{ steps.changes.outputs.prepare_analyzer_drive }}
       prepare_collector: ${{ steps.changes.outputs.prepare_collector }}
       prepare_repo_gate: ${{ steps.changes.outputs.prepare_repo_gate }}
       prepare_smith: ${{ steps.changes.outputs.prepare_smith }}
@@ -440,6 +455,78 @@ jobs:
         if: ${{ steps.tools.outputs.cache-published == 'true' }}
         run: 'true'
 
+  prepare-lint:
+    name: Prepare lint
+    cache-mode: none
+    needs: [ paths, host-compiler ]
+    if: ${{ needs.paths.outputs.prepare_lint == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact: ${{ steps.tools.outputs.artifact }}
+      sha256: ${{ steps.tools.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
+      - name: Prepare verified tools
+        id: tools
+        uses: ./.github/actions/prepare-tools
+        with:
+          family: lint
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+
+      - name: Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}
+        if: ${{ steps.tools.outputs.cache-published == 'true' }}
+        run: 'true'
+
+  prepare-analyzer-drive:
+    name: Prepare analyzer-drive
+    cache-mode: none
+    needs: [ paths, host-compiler ]
+    if: ${{ needs.paths.outputs.prepare_analyzer_drive == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact: ${{ steps.tools.outputs.artifact }}
+      sha256: ${{ steps.tools.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Linux worker budget
+        env:
+          OURO_JOBS: ${{ vars.OURO_PR_JOBS || 'auto' }}
+        run: python3 scripts/ci_pr_resources.py >> "$GITHUB_ENV"
+
+      - name: Prepare verified tools
+        id: tools
+        uses: ./.github/actions/prepare-tools
+        with:
+          family: analyzer-drive
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+
+      - name: Prepared tool cache ${{ steps.tools.outputs.input-key }} ${{ steps.tools.outputs.sha256 }}
+        if: ${{ steps.tools.outputs.cache-published == 'true' }}
+        run: 'true'
+
   prepare-collector:
     name: Prepare collector
     cache-mode: none
@@ -763,6 +850,285 @@ jobs:
       - name: Prepared tool cache ${{ steps.compiler.outputs.analyzer-key }} ${{ steps.compiler.outputs.analyzer-sha256 }}
         if: ${{ steps.compiler.outputs.analyzer-key != '' && steps.compiler.outputs.analyzer-sha256 != '' }}
         run: 'true'
+
+  prepared-lint:
+    name: Prepared lint
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-lint ]
+    if: ${{ needs.paths.outputs.prepared_lint_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_lint_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_lint_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-lint: ${{ toJSON(needs.prepare-lint.outputs) }}
+
+  prepared-lint-collector:
+    name: Prepared lint and collector
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-lint, prepare-collector ]
+    if: ${{ needs.paths.outputs.prepared_lint_collector_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_lint_collector_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_lint_collector_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-lint: ${{ toJSON(needs.prepare-lint.outputs) }}
+          prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
+
+  prepared-analyzer-drive:
+    name: Prepared analyzer-drive
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-analyzer-drive ]
+    if: ${{ needs.paths.outputs.prepared_analyzer_drive_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-analyzer-drive: ${{ toJSON(needs.prepare-analyzer-drive.outputs) }}
+
+  prepared-analyzer-drive-collector:
+    name: Prepared analyzer-drive and collector
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-analyzer-drive, prepare-collector ]
+    if: ${{ needs.paths.outputs.prepared_analyzer_drive_collector_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_collector_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_collector_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-analyzer-drive: ${{ toJSON(needs.prepare-analyzer-drive.outputs) }}
+          prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
+
+  prepared-language-tools:
+    name: Prepared lint and analyzer-drive
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-lint, prepare-analyzer-drive ]
+    if: ${{ needs.paths.outputs.prepared_language_tools_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_language_tools_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_language_tools_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-lint: ${{ toJSON(needs.prepare-lint.outputs) }}
+          prepared-analyzer-drive: ${{ toJSON(needs.prepare-analyzer-drive.outputs) }}
+
+  prepared-analyzer-drive-repo-gate:
+    name: Prepared analyzer-drive and repo-gate
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-analyzer-drive, prepare-repo-gate ]
+    if: ${{ needs.paths.outputs.prepared_analyzer_drive_repo_gate_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_repo_gate_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_repo_gate_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-analyzer-drive: ${{ toJSON(needs.prepare-analyzer-drive.outputs) }}
+          prepared-repo-gate: ${{ toJSON(needs.prepare-repo-gate.outputs) }}
+
+  prepared-analyzer-drive-collector-repo-gate:
+    name: Prepared analyzer-drive and collector and repo-gate
+    permissions:
+      contents: read
+      actions: read
+    needs: [ paths, host-compiler, prepare-analyzer-drive, prepare-collector, prepare-repo-gate ]
+    if: ${{ needs.paths.outputs.prepared_analyzer_drive_collector_repo_gate_required == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_collector_repo_gate_matrix).include.*.group }}
+        include: ${{ fromJSON(needs.paths.outputs.prepared_analyzer_drive_collector_repo_gate_matrix).include }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run compiler validation
+        id: compiler
+        uses: ./.github/actions/pr-compiler-group
+        with:
+          row: ${{ toJSON(matrix) }}
+          worker-budget: ${{ vars.OURO_PR_JOBS || 'auto' }}
+          prepared-tools-mode: ${{ vars.OURO_CI_PREPARED_TOOLS || 'enabled' }}
+          suite-cache-digest: ${{ needs.paths.outputs.suite_cache_digest }}
+          compiler-key: ${{ needs.host-compiler.outputs.key }}
+          changed-paths: ${{ needs.paths.outputs.changed_paths }}
+          selection-key: ${{ needs.paths.outputs.selection_key }}
+          full: ${{ needs.paths.outputs.full }}
+          docs-text: ${{ needs.paths.outputs.docs_text }}
+          portable: ${{ needs.paths.outputs.portable }}
+          plan-digest: ${{ needs.paths.outputs.plan_digest }}
+          compiler-artifact: ${{ needs.host-compiler.outputs.artifact }}
+          compiler-sha256: ${{ needs.host-compiler.outputs.sha256 }}
+          prepared-analyzer-drive: ${{ toJSON(needs.prepare-analyzer-drive.outputs) }}
+          prepared-collector: ${{ toJSON(needs.prepare-collector.outputs) }}
+          prepared-repo-gate: ${{ toJSON(needs.prepare-repo-gate.outputs) }}
 
   prepared-repo-gate:
     name: Prepared repo gate
@@ -1166,7 +1532,7 @@ jobs:
   native-kernel-regressions:
     name: Kernel
     cache-mode: none
-    needs: [ paths, fast-host, dependency-review, host-compiler, prepare-test, prepare-collector, prepare-repo-gate, prepare-smith, prepare-production-lint, stage-fixpoint, quick-firewall, prepared-production-lint, prepared-smith, prepared-nightly, prepared-collector, prepared-repo-gate, prepared-test-collector, prepared-collector-repo-gate, prepared-all, kernel-validation, docs, portable-kernel-smoke, windows-validation, editor, site ]
+    needs: [ paths, fast-host, dependency-review, host-compiler, prepare-test, prepare-lint, prepare-analyzer-drive, prepare-collector, prepare-repo-gate, prepare-smith, prepare-production-lint, stage-fixpoint, quick-firewall, prepared-production-lint, prepared-smith, prepared-nightly, prepared-lint, prepared-lint-collector, prepared-analyzer-drive, prepared-analyzer-drive-collector, prepared-language-tools, prepared-analyzer-drive-repo-gate, prepared-analyzer-drive-collector-repo-gate, prepared-collector, prepared-repo-gate, prepared-test-collector, prepared-collector-repo-gate, prepared-all, kernel-validation, docs, portable-kernel-smoke, windows-validation, editor, site ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1233,6 +1599,8 @@ jobs:
              "dependency-review":{"result":"${{ needs.dependency-review.result }}"},
              "host-compiler":{"result":"${{ needs.host-compiler.result }}"},
              "prepare-test":{"result":"${{ needs.prepare-test.result }}"},
+             "prepare-lint":{"result":"${{ needs.prepare-lint.result }}"},
+             "prepare-analyzer-drive":{"result":"${{ needs.prepare-analyzer-drive.result }}"},
              "prepare-collector":{"result":"${{ needs.prepare-collector.result }}"},
              "prepare-repo-gate":{"result":"${{ needs.prepare-repo-gate.result }}"},
              "prepare-smith":{"result":"${{ needs.prepare-smith.result }}"},
@@ -1242,6 +1610,13 @@ jobs:
              "prepared-production-lint":{"result":"${{ needs.prepared-production-lint.result }}"},
              "prepared-smith":{"result":"${{ needs.prepared-smith.result }}"},
              "prepared-nightly":{"result":"${{ needs.prepared-nightly.result }}"},
+             "prepared-lint":{"result":"${{ needs.prepared-lint.result }}"},
+             "prepared-lint-collector":{"result":"${{ needs.prepared-lint-collector.result }}"},
+             "prepared-analyzer-drive":{"result":"${{ needs.prepared-analyzer-drive.result }}"},
+             "prepared-analyzer-drive-collector":{"result":"${{ needs.prepared-analyzer-drive-collector.result }}"},
+             "prepared-language-tools":{"result":"${{ needs.prepared-language-tools.result }}"},
+             "prepared-analyzer-drive-repo-gate":{"result":"${{ needs.prepared-analyzer-drive-repo-gate.result }}"},
+             "prepared-analyzer-drive-collector-repo-gate":{"result":"${{ needs.prepared-analyzer-drive-collector-repo-gate.result }}"},
              "prepared-collector":{"result":"${{ needs.prepared-collector.result }}"},
              "prepared-repo-gate":{"result":"${{ needs.prepared-repo-gate.result }}"},
              "prepared-test-collector":{"result":"${{ needs.prepared-test-collector.result }}"},
@@ -1548,9 +1923,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix:
-        runner:
-          - ${{ needs.paths.outputs.portable_runner }}
+        runner: ${{ fromJSON(github.event_name != 'push' && '["macos-latest"]' || github.event.repository.visibility == 'public' && '["macos-26-intel","macos-latest"]' || '["macos-26-intel"]') }}
     permissions:
       contents: read
       actions: read
@@ -1689,7 +2064,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: portable-${{ needs.paths.outputs.portable_runner }}
+          name: portable-${{ matrix.runner }}
           if-no-files-found: ignore
           retention-days: 14
           path: |

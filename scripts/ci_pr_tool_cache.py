@@ -16,8 +16,8 @@ from repo_support import hash_json, sha256_file
 from selfhost_module_cache import cached_import_parser
 
 
-SUITE_PRODUCERS = {"analyzer-drive": ("PR (analyzer)", "Prepared collector (analyzer)"),
-                  "lint": ("PR (lint-fixtures)",)}
+SUITE_PRODUCERS = {"analyzer-drive": ("PR (analyzer)", "Prepared collector (analyzer)", "Prepare analyzer-drive"),
+                  "lint": ("PR (lint-fixtures)", "Prepare lint")}
 
 
 def input_key(family, compiler, identity, parse_bytes):

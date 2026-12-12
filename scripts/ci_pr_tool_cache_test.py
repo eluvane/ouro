@@ -133,6 +133,7 @@ class PullRequestToolCacheTests(unittest.TestCase):
                         group, lanes = suites[family]
                         job = tuple(f"{workflow_field(workflow_job(workflow, lane), 'name', 4)} ({group})"
                                     for lane in lanes)
+                        job += (workflow_field(workflow_job(workflow, "prepare-" + family), "name", 4),)
                         artifact = ""
                     else:
                         job = workflow_field(workflow_job(workflow, "prepare-" + family), "name", 4)

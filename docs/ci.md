@@ -662,8 +662,12 @@ For each scoped check, its job's `planned_commands` entry contains the exact
 argument list. For `lint-changed-fast` this includes every selected production file.
 Fast groups run the CI routing self-test and selected host checks independently
 of the shared compiler. Groups in `quick-firewall` can start as soon as
-`Host compiler` is ready. For each of `test`, `collector` and `repo-gate`,
-two or more consumer groups select one producer. Each prepared validation job
+`Host compiler` is ready. For each of `test`, `collector`, `repo-gate`, `lint`
+and `analyzer-drive`, two or more consumer groups select one producer.
+The lint archive includes the linter and its three companions. Production lint
+shards keep their own package and lint bundle. Before memory measurements,
+the budget suite verifies shared copies of the collector, analyzer driver and
+repository gate. The measured install cases still run. Each prepared validation job
 waits only for the producers in its plan. A group that needs `test` and
 `collector` can start even when `repo-gate` is still running. Before installing
 each tool, the job verifies its archive digest, host, compiler receipt and inputs.
@@ -673,10 +677,11 @@ When portable checks are selected, `fast-host` checks Python syntax on Linux.
 `kernel_hardening_suite.py`. Its report is in the `checker-Linux` artifact.
 The portable job starts after `Paths`. It builds or verifies `ouro1` with its
 [macOS bootstrap cache](#caches) and runs the same hardening suite. Branch
-pushes use the `macos-26-intel` runner pool. Pull requests, merge groups and
-manual runs use `macos-latest` on ARM64. A push warms the Intel bootstrap
-cache. An ARM64 PR can reuse a verified compiler from an earlier run of that
-PR or rebuild on a cache miss.
+pushes use `macos-26-intel`. In public repositories they also run
+`macos-latest` on ARM64 in parallel. Each runner publishes separate reports
+and can warm its own historical cache. Pull requests, merge groups and manual
+runs use ARM64 only. A PR checks for a verified compiler from the same PR
+before looking for historical stages from a successful protected push.
 When the plan selects `Windows`, that job verifies MinGW GCC 16.1.0, restores
 or builds the Windows compiler, then runs `sh scripts/windows_targeted.sh`.
 The C build of `ouro-native-build.exe` uses the job's CPU and memory allocation.

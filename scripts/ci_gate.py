@@ -2633,17 +2633,21 @@ def pr_compiler_action_contract_failures(content: str) -> list[str]:
             or workflow_field(install, "COMPILER_SHA256", 10) != "${{ inputs.compiler-sha256 }}"
             or workflow_field(install, "run", 8) != 'python3 scripts/ci_gate.py --compiler-artifact import --compiler-sha256 "$COMPILER_SHA256"'):
         failures.append("every compiler worker must verify the compiler archive before using restored tool data")
-    for family in ("test", "collector", "repo-gate", "production-lint"):
+    for family in ("test", "collector", "repo-gate", "production-lint", "lint", "analyzer-drive"):
         fetch = workflow_step(steps, "Download prepared " + family)
         accept = workflow_step(steps, "Verify and install prepared " + family)
-        enabled = "${{ fromJSON(inputs.row)." + family.replace("-", "_") + " }}"
+        flag = "fromJSON(inputs.row)." + family.replace("-", "_")
+        enabled = "${{ " + flag + " }}"
+        shared = family in {"lint", "analyzer-drive"}
+        if shared and "!" + flag + " &&" not in workflow_field(workflow_step(steps, "Prepare or restore " + family), "if", 8):
+            failures.append(f"workers must skip the separate {family} lookup when using a shared archive")
         if (any(workflow_field(step, "if", 8) != enabled for step in (fetch, accept))
                 or workflow_field(fetch, "name", 10) != "${{ fromJSON(inputs.prepared-" + family + ").artifact }}"
                 or any(workflow_field(fetch, key, 10) for key in ("run-id", "repository", "github-token"))
                 or workflow_field(accept, "TOOL_SHA256", 10) != "${{ fromJSON(inputs.prepared-" + family + ").sha256 }}"
                 or workflow_field(accept, "GATES", 10) != "${{ toJSON(fromJSON(inputs.row).gates) }}"
                 or workflow_field(accept, "run", 8) != f"python3 scripts/ci_prepared_tools.py import --family {family}"
-                f' --archive _build/ci/prepared/{family}.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"'
+                f' --archive _build/ci/prepared/{family}.zip --sha256 "$TOOL_SHA256" --gates-json "$GATES"' + (" --shared" if shared else "")
                 or not steps.find(install) < steps.find(fetch) < steps.find(accept) < steps.find(workflow_step(steps, "Run checks"))):
             failures.append(f"compiler workers must verify the selected {family} archive before checking its gates")
     production_evidence = workflow_step(steps, "Require prepared production-lint evidence")
@@ -2739,16 +2743,16 @@ def pr_kernel_result_failures(content: str) -> list[str]:
             or workflow_needs(job) != jobs - {kernel_id, cancellation_id} or workflow_needs(job) != PR_WORKFLOW_JOBS):
         failures.append("Kernel must always inspect every CI branch on the tested checkout")
     portable = workflow_job(content, "portable-kernel-smoke")
-    platform = "${{ needs.paths.outputs.portable_runner }}"
+    runners = """${{ fromJSON(github.event_name != 'push' && '["macos-latest"]' || github.event.repository.visibility == 'public' && '["macos-26-intel","macos-latest"]' || '["macos-26-intel"]') }}"""
     hardening = workflow_step(portable, "Run portable kernel hardening")
-    if (workflow_field(workflow_job(content, "paths"), "portable_runner", 6) != "${{ github.event_name == 'push' && 'macos-26-intel' || 'macos-latest' }}"
-            or workflow_needs(portable) != {"paths"} or workflow_field(portable, "if", 4) != "${{ needs.paths.outputs.portable == 'true' }}"
+    if (workflow_needs(portable) != {"paths"} or workflow_field(portable, "if", 4) != "${{ needs.paths.outputs.portable == 'true' }}"
             or workflow_field(portable, "name", 4) != "Portable"
             or workflow_field(portable, "runs-on", 4) != "${{ matrix.runner }}"
-            or workflow_field(portable, "matrix", 6) != f"runner:\n  - {platform}"
-            or workflow_field(workflow_step(portable, "Upload reports"), "name", 10) != "portable-" + platform
+            or workflow_field(portable, "fail-fast", 6) != "false"
+            or workflow_field(portable, "matrix", 6) != "runner: " + runners
+            or workflow_field(workflow_step(portable, "Upload reports"), "name", 10) != "portable-${{ matrix.runner }}"
             or workflow_field(hardening, "if", 8) or workflow_field(hardening, "run", 8) != "python3 scripts/kernel_hardening_suite.py --out _build/portable_compiler"):
-        failures.append("Portable must run kernel hardening on Intel macOS for pushes and Apple Silicon for other events")
+        failures.append("Portable must check Intel for pushes and Apple Silicon for public pushes and other events")
     cancellation = workflow_job(content, cancellation_id)
     report = workflow_step(cancellation, "Report cancelled Portable")
     cancellation_condition = ("${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
@@ -3142,6 +3146,9 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("", "fromJSON(inputs.prepared-test).sha256", "fromJSON(inputs.prepared-collector).sha256"),
         ("", "TOOL_SHA256: ${{ fromJSON(inputs.prepared-repo-gate).sha256 }}", "TOOL_SHA256: ''"),
         ("", "!fromJSON(inputs.row).production_lint &&", "true &&"),
+        ("", "!fromJSON(inputs.row).analyzer_drive &&", "true &&"),
+        ("", ' --gates-json "$GATES" --shared', ' --gates-json "$GATES"'),
+        ("", "fromJSON(inputs.prepared-lint).sha256", "fromJSON(inputs.prepared-collector).sha256"),
         ("", "    - name: Verify and install prepared production-lint\n",
          "    - name: Verify and install prepared production-lint\n      continue-on-error: true\n"),
         ("", "fromJSON(inputs.prepared-smith).sha256", "fromJSON(inputs.prepared-test).sha256"),
@@ -3163,10 +3170,13 @@ def hosted_workflow_selftest_failures() -> list[str]:
         ("native-kernel-regressions", "prepared-production-lint, ", ""),
         ("native-kernel-regressions", "windows-validation, ", ""),
         ("native-kernel-regressions", "portable-kernel-smoke, ", ""),
-        ("paths", "github.event_name == 'push' && 'macos-26-intel'", "github.event_name == 'pull_request' && 'macos-26-intel'"),
+        ("portable-kernel-smoke", "github.event_name != 'push'", "github.event_name != 'pull_request'"),
         ("portable-kernel-smoke", "    name: Portable\n", "    name: Portable (${{ matrix.runner }})\n"),
         ("portable-kernel-smoke", "runs-on: ${{ matrix.runner }}", "runs-on: ubuntu-latest"),
-        ("portable-kernel-smoke", "- ${{ needs.paths.outputs.portable_runner }}", "- macos-latest"),
+        ("portable-kernel-smoke", '["macos-26-intel","macos-latest"]', '["macos-26-intel"]'),
+        ("portable-kernel-smoke", '["macos-26-intel","macos-latest"]', '["macos-latest"]'),
+        ("portable-kernel-smoke", "fail-fast: false", "fail-fast: true"),
+        ("portable-kernel-smoke", "name: portable-${{ matrix.runner }}", "name: portable"),
         ("portable-kernel-smoke", "      - name: Run portable kernel hardening\n", "      - name: Run portable kernel hardening\n        if: false\n"),
         ("report-portable-cancellation", "needs: portable-kernel-smoke",
          "needs: [ portable-kernel-smoke, native-kernel-regressions ]"),

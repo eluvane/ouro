@@ -307,9 +307,14 @@ def prepare_tools(cases: Sequence[Case], out: Path) -> list[dict[str, Any]]:
     reports: list[dict[str, Any]] = []
     memory_mib = build_memory_mib()
     env = {**os.environ, MEMORY_ENV: str(memory_mib)}
+    prepared = {"ouro-collect": "OURO_PR_COLLECTOR", "ouro-analyze-drive": "OURO_PR_ANALYZER_DRIVE",
+                "ouro-repo-gate": "OURO_PR_REPO_GATE"}
     for entry, name, target in requests:
         command = [sys.executable, "scripts/native_tool_build.py", entry,
                    str(target), "--compiler", str(compiler)]
+        if (name in prepared and not env.get("OURO1_COMPILER") and env.get("OURO_CACHE") != "0"
+                and env.get(prepared[name]) == target.parent.resolve().as_posix()):
+            command.append("--verify-published")
         print(f"MEMORY_PREPARE_START {name}", flush=True)
         result = run_limited(command, cwd=ROOT, env=env, timeout_s=900, memory_mb=memory_mib)
         log = out / f"prepare-{name}.log"
