@@ -129,10 +129,12 @@ failure, a discarded inference result or a later checker failure. A generic
 lowering failure retains code 2 and its original detail.
 
 `compile_checked_units_with_origin` returns the result and intern table.
-The renderer can print the known unit and declaration. The span is
-`Nothing`, so it omits line and column. The single-input
+The span remains `Nothing`. After rejection, the CLI can parse the original
+bytes of the reported unit with token spans to underline a unique definition
+or two direct calls. Missing or ambiguous source data leaves the diagnostic
+without an excerpt. This step does not run the checker again. The single-input
 `compile_checked_source_with_origin` takes no path and reports `<input>`.
-The older drivers and diagnostic remapping APIs retain their own messages.
+The older diagnostic remapping APIs retain their own messages.
 
 For original byte ranges, `compile_checked_units_with_source_origins`
 also records the boundaries of record expansion, body rewrites and parsed

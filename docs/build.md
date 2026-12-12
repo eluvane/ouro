@@ -934,8 +934,9 @@ releases compilation temporaries before scanning source for diagnostics. A
 large rejected module therefore does not retain both phases' temporary heaps.
 
 C-hosted `native-build` links the same `frontend_link` functions and routes
-`compile_checked_units` through them, so a compiler-sized PE build does not
-keep every parse and elaboration temporary in one bump arena.
+`compile_checked_units_with_origin` through them. It passes the checked
+program directly to lowering. On a check failure, the driver renders an
+excerpt from the input files it already collected.
 The curried entry isolates compilation banks from the caller and copies its
 result and diagnostic metadata back into the caller's restored allocation
 context before freeing those banks. Caller closures and earlier results retain

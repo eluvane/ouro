@@ -42,6 +42,31 @@ usage() {
 		"  coil doctor"
 }
 
+suggest_command() {
+	case "$1" in -*) return ;; esac
+	COIL_TYPED="$1" LC_ALL=C awk '
+	function one_edit(a, b, i, d) {
+		d = length(a) - length(b)
+		if (d < -1 || d > 1 || a == b) return 0
+		for (i = 1; substr(a, i, 1) == substr(b, i, 1); ++i) {}
+		if (d == 1) return substr(a, i+1) == substr(b, i)
+		if (d == -1) return substr(a, i) == substr(b, i+1)
+		return substr(a, i+1) == substr(b, i+1) ||
+			(substr(a, i, 1) == substr(b, i+1, 1) && substr(a, i+1, 1) == substr(b, i, 1) &&
+			 substr(a, i+2) == substr(b, i+2))
+	}
+	BEGIN {
+		commands = "check collect eval rebuild analyze lint fmt fix test doc lsp build run cache config clean"
+		count = split(commands " init add remove install lock update list verify resolve seal pkg doctor help", names)
+		for (n = 1; n <= count; ++n) {
+			if (!one_edit(ENVIRON["COIL_TYPED"], names[n])) continue
+			if (match_name != "") exit
+			match_name = names[n]
+		}
+		if (match_name != "") printf "Did you mean \047%s\047?\n", match_name
+	}'
+}
+
 cmd=${1:-}
 case "$cmd" in
 	""|-h|--help|help)
@@ -72,7 +97,8 @@ case "$cmd" in
 		exec sh "$OURO1" "$@"
 		;;
 	*)
-		echo "coil: unknown command: $cmd" >&2
+		printf 'coil: unknown command: %s\n' "$cmd" >&2
+		suggest_command "$cmd" >&2
 		usage
 		exit 2
 		;;

@@ -71,6 +71,13 @@ from it. Applying that callback to `5` yields `3`.
 
 ## Fallible values
 
+`str_trim_nonempty` in `std/text.ouro` trims both ends of a string and
+returns `Nothing` if no text remains. To take the first usable value,
+`find_map` in `std/collections.ouro` stops at the first `Just` and returns
+`Nothing` if every conversion fails. For example,
+`find_map String String str_trim_nonempty [" ", " blue ", "red"]`
+returns `Just String "blue"`.
+
 `std/data.ouro` provides `maybe_unwrap_or_else A fallback value` for a
 `Maybe A`. The fallback has type `Unit -> A` and is called only for `Nothing`;
 `Just x` returns `x`. Use `fromMaybe` when the default is already a value.
@@ -81,6 +88,11 @@ returns the value on `Right`; on `Left` it calls `fallback : E -> A` with the
 original error. The fallback is called only for `Left`. Use `result_bind` to
 continue with another fallible operation and `result_map_err` to change an
 error type while retaining the result.
+
+`result_ensure E A error predicate result` checks a successful value.
+It preserves the original `Right` when the predicate holds and returns
+`Left E A error` otherwise. An existing `Left` passes through without
+calling the predicate.
 
 `std/data.ouro` provides `maybe_bind A B value next` to continue a `Maybe`
 computation. It calls `next : A -> Maybe B` only for `Just`; `Nothing` passes

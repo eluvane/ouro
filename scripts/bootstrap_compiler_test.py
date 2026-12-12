@@ -53,7 +53,11 @@ class BootstrapCompilerTests(unittest.TestCase):
         self.different_c = False
         self.abi_stdout = bootstrap.ABI_STDOUT
         self.bad_stdout = ""
-        self.bad_stderr = ("bootstrap-bad.ouro: type mismatch in exact_index\nCHECK_FAIL: front end rejected the input\n"
+        definition = 'def exact_index : IndexTag (prim_string_index "abc" "b") := IndexProof (Just Nat 2);'
+        self.bad_stderr = ("bootstrap-bad.ouro: type mismatch in exact_index\n\n"
+                           " --> bootstrap-bad.ouro:7:1\n"
+                           f"7 | {definition}\n  | {'^' * len(definition)} declaration\n"
+                           "CHECK_FAIL: front end rejected the input\n"
                            "ouro1: CErr tag=0 n=1\nouro1: CErr code=41 det=82\n")
         self.abi_c = '#include "ouro_rt.h"\r\n/* UTF-8 C: café */\r\n'
         self.abi_c_stderr = "CHECK_OK\nouro1: walking cores\r\n"
@@ -2307,6 +2311,8 @@ class BootstrapCompilerTests(unittest.TestCase):
             "maybe-only-index": ("", expected.replace("det=82", "det=80"), 1, "ok"),
             "wrong-index": ("", expected.replace("det=82", "det=83"), 1, "ok"),
             "wrong-declaration": ("", expected.replace("exact_index", "other_index"), 1, "ok"),
+            "wrong-location": ("", expected.replace(":7:1", ":1:1"), 1, "ok"),
+            "short-underline": ("", expected.replace("^ declaration", " declaration"), 1, "ok"),
             "wrong-code": ("", expected.replace("code=41", "code=40"), 1, "ok"),
             "missing-line": ("", "".join(expected.splitlines(keepends=True)[1:]), 1, "ok"),
             "extra-line": ("", expected + "unexpected diagnostic\n", 1, "ok"),

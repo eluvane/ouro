@@ -75,6 +75,9 @@ def polish_stdlib_from_pairs : Config :=
 def polish_stdlib_direct : Map String :=
     map_from_pairs String polish_stdlib_pairs;
 
+private def practical_first_nat : List String -> Maybe Nat :=
+    find_map String Nat str_parse_nat;
+
 def practical_maybe_traverse_values : Maybe (List Nat) :=
     list_traverse_maybe String Nat str_parse_nat
       (["1", "2", "3"] : List String);
@@ -117,6 +120,9 @@ def practical_maybe_bind_nested : Bool :=
         (fun (value : Nat) =>
           maybe_bind Nat Nat (Nothing Nat)
             (fun (next : Nat) => Just Nat (add value next))) then True else False;
+
+private def practical_ensure_two : Either String Nat -> Either String Nat :=
+    result_ensure String Nat "expected two" (eq_nat 2);
 
 def practical_result_success : String :=
     result_unwrap_or_else Nat String (fun (e : Nat) => str_of_nat e)
@@ -661,10 +667,26 @@ def main : IO Unit :=
           (check_string_index (str_index_from "雪x" "" 4) 4)
       , assert_true "string index UTF-8 empty pattern past end"
           (check_string_index_missing (str_index_from "雪x" "" 5))
+      , assert_true "trim nonempty keeps interior text"
+          (if let Just text := str_trim_nonempty " \t雪  x \r\n" then
+             str_eq text "雪  x"
+           else False)
+      , assert_true "trim nonempty rejects whitespace"
+          (if let Nothing := str_trim_nonempty " \t\r\n" then True else False)
+      , assert_true "trim nonempty rejects empty input"
+          (if let Nothing := str_trim_nonempty "" then True else False)
       , assert_true "config bool" check_cfg_enabled
       , assert_true "cli nat" check_cli_limit
       , assert_true "cli positional" check_cli_pos
       , assert_true "table lookup" check_table_lookup
+      , assert_true "find map returns the first successful conversion"
+          (if let Just value := practical_first_nat ["bad", "2", "3"] then
+             eq_nat value 2
+           else False)
+      , assert_true "find map has no successful conversion"
+          (if let Nothing := practical_first_nat ["bad", "invalid"] then True else False)
+      , assert_true "find map on an empty list"
+          (if let Nothing := practical_first_nat ([] : List String) then True else False)
       , assert_true "maybe traverse preserves order" check_maybe_traverse_values
       , assert_true "maybe traverse preserves first failure"
           (check_maybe_traverse_failure practical_maybe_traverse_first_failure)
@@ -674,6 +696,18 @@ def main : IO Unit :=
       , assert_true "maybe bind keeps Nothing" practical_maybe_bind_none
       , assert_true "maybe bind applies callback to Just" practical_maybe_bind_just
       , assert_true "nested maybe bind propagates Nothing" practical_maybe_bind_nested
+      , assert_true "result ensure keeps a matching value"
+          (if let Right value := practical_ensure_two (Right String Nat 2) then
+             eq_nat value 2
+           else False)
+      , assert_true "result ensure rejects a mismatched value"
+          (if let Left error := practical_ensure_two (Right String Nat 3) then
+             str_eq error "expected two"
+           else False)
+      , assert_true "result ensure preserves the original error"
+          (if let Left error := practical_ensure_two (Left String Nat "parse") then
+             str_eq error "parse"
+           else False)
       , assert_eq "result fallback keeps success" practical_result_success "ok"
       , assert_eq "result fallback receives error" practical_result_failure "7"
       , assert_true "maybe lazy fallback keeps present value"

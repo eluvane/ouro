@@ -11,7 +11,7 @@ Browse declaration signatures and source comments by module. `ouro doc` generate
 - [std/bytes.ouro](std_bytes.md) — 48 declarations
 - [std/char.ouro](std_char.md) — 72 declarations
 - [std/cli.ouro](std_cli.md) — 18 declarations
-- [std/collections.ouro](std_collections.md) — 25 declarations
+- [std/collections.ouro](std_collections.md) — 26 declarations
 - [std/config.ouro](std_config.md) — 23 declarations
 - [std/configx.ouro](std_configx.md) — 18 declarations
 - [std/crypto.ouro](std_crypto.md) — 47 declarations
@@ -61,7 +61,7 @@ Browse declaration signatures and source comments by module. `ouro doc` generate
 - [std/range.ouro](std_range.md) — 12 declarations
 - [std/record_demo.ouro](std_record_demo.md) — 6 declarations
 - [std/report.ouro](std_report.md) — 23 declarations
-- [std/result.ouro](std_result.md) — 18 declarations
+- [std/result.ouro](std_result.md) — 19 declarations
 - [std/runtime.ouro](std_runtime.md) — 34 declarations
 - [std/semver.ouro](std_semver.md) — 29 declarations
 - [std/string.ouro](std_string.md) — 36 declarations
@@ -71,7 +71,7 @@ Browse declaration signatures and source comments by module. `ouro doc` generate
 - [std/tablex.ouro](std_tablex.md) — 14 declarations
 - [std/tactics.ouro](std_tactics.md) — 21 declarations
 - [std/test.ouro](std_test.md) — 9 declarations
-- [std/text.ouro](std_text.md) — 18 declarations
+- [std/text.ouro](std_text.md) — 19 declarations
 - [std/types.ouro](std_types.md) — 8 declarations
 - [std/utf8_scalar.ouro](std_utf8_scalar.md) — 3 declarations
 - [std/validation.ouro](std_validation.md) — 20 declarations

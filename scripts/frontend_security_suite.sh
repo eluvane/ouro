@@ -225,6 +225,18 @@ expect_source_owner imported-bad "$TRACE_INPUTS/import-bad.ouro" \
 	'bad-list.ouro: OURO-LIST-001: list literal without known List A context in bad (surface)' 'import-bad.ouro: OURO-LIST-001' \
 	--unit "$TRACE_INPUTS/bad-list.ouro" --unit "$TRACE_INPUTS/import-bad.ouro"
 
+for label in root-list imported-bad; do
+	err="$OUT/owner-$label.err"
+	location='<input>:2:1'
+	if [ "$label" = imported-bad ]; then location='bad-list.ouro:2:1'; fi
+	if ! grep -Fq "$location" "$err" || ! grep -Fq '2 | def bad : Nat := [];' "$err" ||
+		! grep -Fq '  | ^^^^^^^^^^^^^^^^^^^^ declaration' "$err"; then
+		cat "$err" >&2
+		echo "FRONTEND_SECURITY_FAIL owner-$label excerpt" >&2
+		exit 1
+	fi
+done
+
 host_jobs=1
 if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_OS:-}/${RUNNER_ARCH:-}" = Windows/X64 ]; then
 	host_jobs=auto

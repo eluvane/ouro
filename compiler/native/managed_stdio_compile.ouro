@@ -76,22 +76,24 @@ def native_lower_auto (fuel : Nat) (limits : MirLimits) (entry : Nat)
     native_lower_auto_with NativeLoweredProgram fuel checked
       (native_managed_lower_rechecked limits entry) (native_scalar_lower_rechecked limits entry);
 
+def native_compile_checked_auto (fuel : Nat) (limits : MirLimits) (entry_name : List Nat)
+    (checked : CheckedProgram)
+    : Either NativeSourceError NativeImage :=
+    let (MkIntern names _ _ _) := checked_program_intern checked in
+    match source_lookup_id names entry_name with
+    | Nothing =>
+        Left NativeSourceError NativeImage (NativeSourceLowerError (LowerInvalidEntry 0))
+    | Just entry =>
+        match native_lower_auto fuel limits entry checked with
+        | Left error => Left NativeSourceError NativeImage error
+        | Right lowered => native_emit_image limits lowered
+        end
+    end;
+
 def native_compile_units_auto (fuel : Nat) (limits : MirLimits) (entry_name : List Nat)
     (root : List Nat) (files : List (Pair (List Nat) (List Nat)))
     : Either NativeSourceError NativeImage :=
     match compile_checked_units fuel root files with
     | CErr err => Left NativeSourceError NativeImage (NativeSourceCheckError err)
-    | COk checked =>
-      match checked_program_intern checked with
-      | MkIntern names _ _ _ =>
-        match source_lookup_id names entry_name with
-        | Nothing =>
-            Left NativeSourceError NativeImage (NativeSourceLowerError (LowerInvalidEntry 0))
-        | Just entry =>
-          match native_lower_auto fuel limits entry checked with
-          | Left error => Left NativeSourceError NativeImage error
-          | Right lowered => native_emit_image limits lowered
-          end
-        end
-      end
+    | COk checked => native_compile_checked_auto fuel limits entry_name checked
     end;

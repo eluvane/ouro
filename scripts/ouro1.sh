@@ -243,6 +243,9 @@ ensure_native_build() {
 		"$ROOT/compiler/pipeline_abi.ouro" \
 		"$ROOT/compiler/pipeline_support.ouro" \
 		"$ROOT/compiler/repeated_work.ouro" \
+		"$ROOT/compiler/source_failure_locations.ouro" \
+		"$ROOT/compiler/source_failure_excerpt.ouro" \
+		"$ROOT/compiler/source_excerpt.ouro" \
 		"$COMPILER" \
 		"$ROOT/compiler/native/lower_source.ouro" \
 		"$ROOT/compiler/native/managed_stdio_compile.ouro" \
