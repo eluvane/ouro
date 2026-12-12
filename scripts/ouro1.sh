@@ -234,11 +234,16 @@ ensure_native_build() {
 		NATIVE_BUILD="$C_BUILD_DIR/ouro-native-build.exe"
 	fi
 	if [ ! -x "$NATIVE_BUILD" ] || [ -n "$(find "$ROOT/tools/native_build.ouro" \
+		"$ROOT/tools/native_build_core.ouro" \
 		"$ROOT/tools/native_build_args.ouro" \
 		"$ROOT/tools/native_build_programs.ouro" \
 		"$ROOT/tools/native_cli_args.ouro" \
 		"$ROOT/tools/pkg/seal.ouro" \
 		"$ROOT/tools/collect_core.ouro" \
+		"$ROOT/compiler/pipeline_abi.ouro" \
+		"$ROOT/compiler/pipeline_support.ouro" \
+		"$ROOT/compiler/repeated_work.ouro" \
+		"$COMPILER" \
 		"$ROOT/compiler/native/lower_source.ouro" \
 		"$ROOT/compiler/native/managed_stdio_compile.ouro" \
 		"$ROOT/compiler/native/diagnostics.ouro" \

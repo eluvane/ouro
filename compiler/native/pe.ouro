@@ -106,12 +106,9 @@ def pe_file_header : List Nat :=
       ([240, 0, 34, 0] : List Nat)] : List (List Nat));
 
 private def pe_prepend_section_payload (measured : Pair PePlacedSection Nat) (tail : List Nat) : List Nat :=
-    match measured with | MkPair section size =>
-      match section with
-      | PeSectionAt _ _ _ raw_size bytes =>
-        append Nat bytes (append Nat (pe_zeros (sub raw_size size)) tail)
-      end
-    end;
+    let (MkPair section size) := measured in
+    let (PeSectionAt _ _ _ raw_size bytes) := section in
+    append Nat bytes (append Nat (pe_zeros (sub raw_size size)) tail);
 
 def pe_serialize_image_with
     (run_check : (Unit -> Either PeError (List Nat)) -> Either PeError (List Nat))
@@ -216,22 +213,20 @@ def pe_complete_image (layout : PeLayout) (entry : Nat) (imports : PeImportTable
 
 def pe_link_program (layout : PeLayout) (symbols : List PeSymbol) (imports : PeImportTable)
     (fixups : List PeFixup) (functions : List PeFunction) (entry : Nat) : Either PeError PeImage :=
-    match imports with
-    | PeImportTableData _ targets _ _ _ =>
-      match pe_plan_fixups (pe_layout_sections layout) symbols targets fixups with
+    let (PeImportTableData _ targets _ _ _) := imports in
+    match pe_plan_fixups (pe_layout_sections layout) symbols targets fixups with
+    | Left err => Left PeError PeImage err
+    | Right patches =>
+      let patched_layout : PeLayout := pe_apply_patches layout patches in
+      match pe_collect_functions (pe_layout_sections patched_layout) symbols functions with
       | Left err => Left PeError PeImage err
-      | Right patches =>
-        let patched_layout : PeLayout := pe_apply_patches layout patches in
-        match pe_collect_functions (pe_layout_sections patched_layout) symbols functions with
+      | Right checked_functions =>
+        match pe_entry_rva entry checked_functions with
         | Left err => Left PeError PeImage err
-        | Right checked_functions =>
-          match pe_entry_rva entry checked_functions with
+        | Right entry_rva =>
+          match pe_build_relocations(pe_layout_sections patched_layout, patches) with
           | Left err => Left PeError PeImage err
-          | Right entry_rva =>
-            match pe_build_relocations(pe_layout_sections patched_layout, patches) with
-            | Left err => Left PeError PeImage err
-            | Right relocations => pe_complete_image patched_layout entry_rva imports checked_functions relocations
-            end
+          | Right relocations => pe_complete_image patched_layout entry_rva imports checked_functions relocations
           end
         end
       end
@@ -258,10 +253,8 @@ def pe_prepare_imports (layout : PeLayout) (symbols : List PeSymbol) (libraries 
 -- Public image writer: malformed data, unresolved symbols, invalid unwind
 -- descriptions, and out-of-range patches return an error without image bytes.
 def pe_write_image (program : PeProgram) : Either PeError PeImage :=
-    match program with
-    | PeProgramParts text read_only writable symbols libraries fixups functions entry =>
-      match pe_input_layout text read_only writable with
-      | Left err => Left PeError PeImage err
-      | Right layout => pe_prepare_imports layout symbols libraries fixups functions entry
-      end
+    let (PeProgramParts text read_only writable symbols libraries fixups functions entry) := program in
+    match pe_input_layout text read_only writable with
+    | Left err => Left PeError PeImage err
+    | Right layout => pe_prepare_imports layout symbols libraries fixups functions entry
     end;

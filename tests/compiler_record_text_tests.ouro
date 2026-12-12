@@ -5,22 +5,31 @@ import "../std/test.ouro",
   "../compiler/preprocess_record.ouro",
   "compiler_record_destructure_text.ouro";
 
+private def record_test_no_imports : ImpReg :=
+  MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
+    (Nil (List Nat)) (Nil (Pair (List Nat) (List Nat))))
+    (Nil ImpRule);
+
 def record_test_preprocess (reg : RecReg) (source : List Nat)
     : Pair RecReg PrepResult :=
   let (MkPair next tagged) :=
-    preprocess_records_reg (Nil Nat)
-      (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-        (Nil (List Nat)) (Nil (Pair (List Nat) (List Nat))))
-        (Nil ImpRule))
-      reg source in
+    preprocess_records_reg (Nil Nat) record_test_no_imports reg source in
   let (MkPair _ result) := tagged in MkPair RecReg PrepResult next result;
 
 def record_test_type_to_rec (reg : RecReg) (source : List Nat) : Maybe Nat :=
-  type_to_rec reg (Nil Nat)
-    (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat)))
-      (Nil (List Nat)) (Nil (Pair (List Nat) (List Nat))))
-      (Nil ImpRule))
-    source;
+  type_to_rec reg (Nil Nat) record_test_no_imports source;
+
+private def record_test_first_type (reg : RecReg) (source : String) : Bool :=
+    match record_test_type_to_rec reg (str_codes source) with
+    | Nothing => False
+    | Just index => eqNat index Z
+    end;
+
+private def record_test_unknown_type (reg : RecReg) (source : String) : Bool :=
+    match record_test_type_to_rec reg (str_codes source) with
+    | Nothing => True
+    | Just _ => False
+    end;
 
 def record_test_split (parts : Pair (List Nat) (List Nat)) : String :=
     let (MkPair before after) := parts in str_cat3(str_of_codes before, "|", str_of_codes after);
@@ -29,6 +38,13 @@ def record_test_brace (source : String) : String :=
     match matching_brace (str_codes source) with
     | Nothing => "<none>"
     | Just parts => record_test_split parts
+    end;
+
+private def record_test_local_boundary (source : String) : String :=
+    match take_local_boundary (str_codes source) with
+    | RecLocalBoundaryNone => "<none>"
+    | RecLocalBoundaryAt value separator body =>
+        str_cat3(str_of_codes value, "|", str_of_codes (append Nat separator body))
     end;
 
 def record_test_fields : List RecField :=
@@ -604,48 +620,21 @@ def record_test_scanners : List Test :=
     , assert_eq "source prefix preserves the source for an empty tail"
         (str_of_codes (source_prefix_before_tail (str_codes "ab") (Nil Nat))) "ab"
     , assert_eq "local delimiter skips nested let-in before the outer in"
-        (match take_local_boundary (str_codes
-            "let inner : Address := home in inner in item.city") with
-         | RecLocalBoundaryNone => "<none>"
-         | RecLocalBoundaryAt value separator body =>
-             str_cat3(str_of_codes value, "|", str_of_codes
-               (append Nat separator body))
-         end)
+        (record_test_local_boundary "let inner : Address := home in inner in item.city")
         "let inner : Address := home in inner |in item.city"
     , assert_eq "local delimiter skips expression-level open alias in"
-        (match take_local_boundary (str_codes "open A in value in body") with
-         | RecLocalBoundaryNone => "<none>"
-         | RecLocalBoundaryAt value separator body =>
-             str_cat3(str_of_codes value, "|", str_of_codes
-               (append Nat separator body))
-         end)
+        (record_test_local_boundary "open A in value in body")
         "open A in value |in body"
     , assert_eq "local delimiter skips fallible do and nested match ends"
-        (match take_local_boundary (str_codes
-            "let? (Bad, Good) : Result do let x : Nat := Z; match x with | Z => Z end; x end in body") with
-         | RecLocalBoundaryNone => "<none>"
-         | RecLocalBoundaryAt value separator body =>
-             str_cat3(str_of_codes value, "|", str_of_codes
-               (append Nat separator body))
-         end)
+        (record_test_local_boundary
+          "let? (Bad, Good) : Result do let x : Nat := Z; match x with | Z => Z end; x end in body")
         "let? (Bad, Good) : Result do let x : Nat := Z; match x with | Z => Z end; x end |in body"
     , assert_eq "local delimiter skips a handler end before outer in"
-        (match take_local_boundary (str_codes
-            "handle action with | Choice => Z end in body") with
-         | RecLocalBoundaryNone => "<none>"
-         | RecLocalBoundaryAt value separator body =>
-             str_cat3(str_of_codes value, "|", str_of_codes
-               (append Nat separator body))
-         end)
+        (record_test_local_boundary "handle action with | Choice => Z end in body")
         "handle action with | Choice => Z end |in body"
     , assert_eq "local delimiter skips a nested fallible block"
-        (match take_local_boundary (str_codes
-            "let? (Bad, Good) : Result do let? (Bad, Good) : Result do Z end; Z end in body") with
-         | RecLocalBoundaryNone => "<none>"
-         | RecLocalBoundaryAt value separator body =>
-             str_cat3(str_of_codes value, "|", str_of_codes
-               (append Nat separator body))
-         end)
+        (record_test_local_boundary
+          "let? (Bad, Good) : Result do let? (Bad, Good) : Result do Z end; Z end in body")
         "let? (Bad, Good) : Result do let? (Bad, Good) : Result do Z end; Z end |in body"
     , assert_true "block prepass crosses an ordinary local before record local"
         record_test_block_local_context
@@ -670,36 +659,18 @@ def record_test_scanners : List Test :=
     , assert_true "typed local shadow selects the inner nominal accessor"
         record_test_local_shadow
     , assert_true "nominal metadata ignores a trailing type comment"
-        (match record_test_type_to_rec record_test_nested_registry (str_codes "Address -- type\n") with
-         | Nothing => False
-         | Just index => eqNat index Z
-         end)
+        (record_test_first_type record_test_nested_registry "Address -- type\n")
     , assert_true "compound type is not a nominal record"
-        (match record_test_type_to_rec record_test_nested_registry (str_codes "Address -> Address") with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (record_test_unknown_type record_test_nested_registry "Address -> Address")
     , assert_true "grouped nominal type resolves through nested parentheses"
-        (match record_test_type_to_rec record_test_registry (str_codes "((Point))") with
-         | Nothing => False
-         | Just index => eqNat index Z
-         end)
+        (record_test_first_type record_test_registry "((Point))")
     , assert_true "grouped nominal type accepts comments and whitespace"
-        (match record_test_type_to_rec record_test_registry
-            (str_codes " ( -- before\n ( Point -- inside\n ) ) -- after\n") with
-         | Nothing => False
-         | Just index => eqNat index Z
-         end)
+        (record_test_first_type record_test_registry
+          " ( -- before\n ( Point -- inside\n ) ) -- after\n")
     , assert_true "grouped type rejects tokens after the closing parenthesis"
-        (match record_test_type_to_rec record_test_registry (str_codes "(Point) Other") with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (record_test_unknown_type record_test_registry "(Point) Other")
     , assert_true "grouped type rejects compound inner expressions"
-        (match record_test_type_to_rec record_test_registry (str_codes "(Point -> Point)") with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (record_test_unknown_type record_test_registry "(Point -> Point)")
     , assert_eq "record value scan keeps comment newline before comma"
         (record_test_split (take_until_comma_or_end (str_codes " Z -- kept\n, y")))
         " Z -- kept\n|, y"
@@ -840,14 +811,14 @@ def record_test_scanners : List Test :=
     , assert_true "internal record alias avoids a source identifier"
         (match record_fresh_alias 0
             (record_bare_atoms (str_codes "def _ouro_r_0_0 : Type := Type;"))
-            (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat))) [] []) []) with
+            record_test_no_imports with
          | Nothing => False
          | Just alias => source_bytes_equal alias (str_codes "_ouro_r_0_1")
          end)
     , assert_true "internal field type alias avoids a source identifier"
         (match record_fresh_type_alias 0
             (record_bare_atoms (str_codes "def _ouro_t_0_0 : Type := Type;"))
-            (MkImpReg (MkPair (List (List Nat)) (List (Pair (List Nat) (List Nat))) [] []) []) with
+            record_test_no_imports with
          | Nothing => False
          | Just alias => source_bytes_equal alias (str_codes "_ouro_t_0_1")
          end)

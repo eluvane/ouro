@@ -17,8 +17,8 @@ def windows_bounded_read_os (phase : String) (status : U32) : IO WindowsBoundedR
 def windows_bounded_read_close (close : RawPtr U8 -> IO U32) (file_handle : RawPtr U8)
     (outcome : WindowsBoundedReadOutcome) : IO WindowsBoundedReadOutcome :=
     do let! status := close file_handle;
-       io_pure(WindowsBoundedReadOutcome, match u32_equal(status, u32_sub status status) with
-         | True => outcome | False => WindowsBoundedReadGuard end);
+       io_pure WindowsBoundedReadOutcome (if u32_equal(status, u32_sub status status)
+         then outcome else WindowsBoundedReadGuard);
 
 -- These raw bytes are owned, fully initialized and already within the cap.
 def windows_bounded_read_bytes (base : RawPtr U8) (one : USize)
@@ -39,25 +39,19 @@ def windows_bounded_read_complete
     (file_handle : RawPtr U8) (size : USize) (length_cell : RawPtr USize)
     (count : RawPtr U32) (probe : RawPtr U8) (one : USize) : IO WindowsBoundedReadOutcome :=
     do let! status := read file_handle probe one count;
-       match u32_equal(status, u32_sub status status) with
-       | False => windows_bounded_read_os "read" status
-       | True => do let! actual := raw_load_u32 count;
-                    match u32_less(raw_size_to_u32 one, actual) with
-                    | True => io_pure(WindowsBoundedReadOutcome, WindowsBoundedReadGuard)
-                    | False => match u32_equal(actual, u32_sub actual actual) with
-                    | False => windows_bounded_read_error FsBoundedReadChanged
-                    | True => do let! measured := measure file_handle length_cell;
-                                 match u32_equal(measured, u32_sub measured measured) with
-                                 | False => windows_bounded_read_os "length" measured
-                                 | True => do let! after := raw_load_usize length_cell;
-                                              match usize_equal size after with
-                                              | False => windows_bounded_read_error FsBoundedReadChanged
-                                              | True => io_pure(WindowsBoundedReadOutcome,
-                                                  WindowsBoundedReadValue (Right FsBoundedReadError String ""))
-                                              end
-                                 end
-                    end end
-       end;
+       if u32_equal(status, u32_sub status status) then
+         do let! actual := raw_load_u32 count;
+            if u32_less(raw_size_to_u32 one, actual) then io_pure(WindowsBoundedReadOutcome, WindowsBoundedReadGuard)
+            else if u32_equal(actual, u32_sub actual actual) then
+              do let! measured := measure file_handle length_cell;
+                 if u32_equal(measured, u32_sub measured measured) then
+                   do let! after := raw_load_usize length_cell;
+                      if usize_equal size after then io_pure(WindowsBoundedReadOutcome,
+                        WindowsBoundedReadValue (Right FsBoundedReadError String ""))
+                      else windows_bounded_read_error FsBoundedReadChanged
+                 else windows_bounded_read_os "length" measured
+            else windows_bounded_read_error FsBoundedReadChanged
+       else windows_bounded_read_os "read" status;
 
 -- Each positive transfer consumes at least one byte; S(size) bounds retries.
 def windows_bounded_read_transfer
@@ -69,24 +63,18 @@ def windows_bounded_read_transfer
   fix transfer (fuel : Nat) (remaining : USize) (offset : USize) : IO WindowsBoundedReadOutcome :=
     match fuel with
     | Z => io_pure(WindowsBoundedReadOutcome, WindowsBoundedReadGuard)
-    | S rest => match usize_equal(remaining, usize_sub one one) with
-      | True => windows_bounded_read_complete measure read file_handle size length_cell count probe one
-      | False => let requested : USize := match usize_less remaining chunk with
-          | True => remaining | False => chunk end in
+    | S rest => if usize_equal(remaining, usize_sub one one) then
+        windows_bounded_read_complete measure read file_handle size length_cell count probe one
+      else let requested : USize := if usize_less remaining chunk then remaining else chunk in
         do let! target := raw_add U8 base offset;
            let! status := read file_handle target requested count;
-           match u32_equal(status, u32_sub status status) with
-           | False => windows_bounded_read_os "read" status
-           | True => do let! actual := raw_load_u32 count;
-                        let got : USize := raw_u32_to_size actual in
-                        match usize_less requested got with
-                        | True => io_pure(WindowsBoundedReadOutcome, WindowsBoundedReadGuard)
-                        | False => match usize_equal(got, usize_sub one one) with
-                          | True => windows_bounded_read_error FsBoundedReadChanged
-                          | False => transfer(rest, usize_sub remaining got, usize_add offset got)
-                          end end
-           end
-      end
+           if u32_equal(status, u32_sub status status) then
+             do let! actual := raw_load_u32 count;
+                let got : USize := raw_u32_to_size actual in
+                if usize_less requested got then io_pure(WindowsBoundedReadOutcome, WindowsBoundedReadGuard)
+                else if usize_equal(got, usize_sub one one) then windows_bounded_read_error FsBoundedReadChanged
+                else transfer(rest, usize_sub remaining got, usize_add offset got)
+           else windows_bounded_read_os "read" status
     end;
 
 -- Fixed scratch contains an aligned length cell [0,8), count [8,12), probe [12,13).
@@ -140,33 +128,30 @@ def windows_bounded_read_contents_with
        let! count := raw_cast U8 U32 count_bytes;
        let! probe := raw_add U8 count_bytes four;
        let! status := measure file_handle length_cell;
-       match u32_equal(status, u32_sub status status) with
-       | False => do let! outcome := windows_bounded_read_os "length" status;
-                     windows_bounded_read_close close file_handle outcome
-       | True => do let! size := raw_load_usize length_cell;
-                    match fs_bounded_read_length cap (bounded_file_usize_to_nat size) with
-                    | Left error => do let! outcome := windows_bounded_read_error error;
-                                       windows_bounded_read_close close file_handle outcome
-                    | Right bytes => match usize_equal(size, usize_sub one one) with
-                      | True => do let! outcome := windows_bounded_read_complete measure read file_handle size length_cell count probe one;
-                                   windows_bounded_read_close close file_handle outcome
-                      | False => do let! base := allocate size eight;
-                                    let! bits := raw_to_bits U8 base;
-                                    match usize_equal(bits, usize_sub one one) with
-                                    | True => windows_bounded_read_close close file_handle WindowsBoundedReadGuard
-                                    | False => do let! outcome := windows_bounded_read_transfer measure read file_handle
-                                                    base size length_cell count probe one chunk (S bytes) size (usize_sub one one);
-                                                  let! value := match outcome with
-                                                    | WindowsBoundedReadGuard => io_pure(WindowsBoundedReadOutcome, outcome)
-                                                    | WindowsBoundedReadValue result => match result with
-                                                      | Left _ => io_pure(WindowsBoundedReadOutcome, outcome)
-                                                      | Right _ => pack 65536 (S bytes) base bytes (usize_sub one one)
-                                                      end end;
-                                                  let! closed := windows_bounded_read_close close file_handle value;
-                                                  let! released := release base;
-                                                  io_pure(WindowsBoundedReadOutcome, match released with
-                                                    | True => closed | False => WindowsBoundedReadGuard end)
-                                    end
-                      end
-                    end
-       end;
+       if u32_equal(status, u32_sub status status) then
+         do let! size := raw_load_usize length_cell;
+            match fs_bounded_read_length cap (bounded_file_usize_to_nat size) with
+            | Left error => do let! outcome := windows_bounded_read_error error;
+                               windows_bounded_read_close close file_handle outcome
+            | Right bytes => if usize_equal(size, usize_sub one one) then
+                do let! outcome := windows_bounded_read_complete measure read file_handle size
+                     length_cell count probe one;
+                   windows_bounded_read_close close file_handle outcome
+              else do let! base := allocate size eight;
+                      let! bits := raw_to_bits U8 base;
+                      if usize_equal(bits, usize_sub one one) then
+                        windows_bounded_read_close close file_handle WindowsBoundedReadGuard
+                      else do let! outcome := windows_bounded_read_transfer measure read file_handle
+                                base size length_cell count probe one chunk (S bytes) size (usize_sub one one);
+                              let! value := match outcome with
+                                | WindowsBoundedReadGuard => io_pure(WindowsBoundedReadOutcome, outcome)
+                                | WindowsBoundedReadValue result => match result with
+                                  | Left _ => io_pure(WindowsBoundedReadOutcome, outcome)
+                                  | Right _ => pack 65536 (S bytes) base bytes (usize_sub one one)
+                                  end end;
+                              let! closed := windows_bounded_read_close close file_handle value;
+                              let! released := release base;
+                              io_pure WindowsBoundedReadOutcome (if released then closed else WindowsBoundedReadGuard)
+            end
+       else do let! outcome := windows_bounded_read_os "length" status;
+               windows_bounded_read_close close file_handle outcome;

@@ -23,8 +23,10 @@ def is_ouro_ext (path : String) : Bool :=
 def is_js_ext (path : String) : Bool :=
     str_eq(ext_of path, ".js");
 
-def is_ml_ext (path : String) : Bool :=
-    orb(str_eq(ext_of path, ".ml"), str_eq(ext_of path, ".mli"));
+private def ml_extension (ext : String) : Bool :=
+    orb(str_eq ext ".ml", str_eq ext ".mli");
+
+def is_ml_ext (path : String) : Bool := ml_extension (ext_of path);
 
 def is_sh_ext (path : String) : Bool :=
     str_eq(ext_of path, ".sh");
@@ -32,41 +34,26 @@ def is_sh_ext (path : String) : Bool :=
 def is_py_ext (path : String) : Bool :=
     str_eq(ext_of path, ".py");
 
+private def extension_bucket (ext : String) : CodeBucket :=
+    if str_eq ext ".ouro" then BkOuro
+    else if str_eq ext ".js" then BkJsHost
+    else if ml_extension ext then BkOcamlRest
+    else if orb(str_eq ext ".sh", str_eq ext ".py") then BkShellPy
+    else BkSkip;
+
 def is_code_ext (path : String) : Bool :=
-    orb (is_ouro_ext path)
-      (orb (is_js_ext path)
-        (orb (is_ml_ext path)
-          (orb(is_sh_ext path, is_py_ext path))));
+    if let BkSkip := extension_bucket (ext_of path) then False else True;
 
 def bucket_of (path : String) : CodeBucket :=
-    match path_skip_build path with
-    | True => BkSkip
-    | False =>
-      match is_code_ext path with
-      | False => BkSkip
-      | True =>
-        match is_ouro_ext path with
-        | True => BkOuro
-        | False =>
-          match path_under "compiler/stage0/" path with
-          | True => BkJsGenerated
-          | False =>
-            match is_js_ext path with
-            | True => BkJsHost
-            | False =>
-              match path_under "lib/kernel/" path with
-              | True => BkOcamlKernel
-              | False =>
-                match is_ml_ext path with
-                | True => BkOcamlRest
-                | False => BkShellPy
-                end
-              end
-            end
-          end
-        end
-      end
-    end;
+    if path_skip_build path then BkSkip
+    else
+      let bucket : CodeBucket := extension_bucket (ext_of path) in
+      if let BkSkip := bucket then BkSkip
+      else if let BkOuro := bucket then BkOuro
+      else if path_under "compiler/stage0/" path then BkJsGenerated
+      else if let BkJsHost := bucket then BkJsHost
+      else if path_under "lib/kernel/" path then BkOcamlKernel
+      else bucket;
 
 def bucket_name (b : CodeBucket) : String :=
     match b with
@@ -86,29 +73,24 @@ def share_zero : ShareAcc :=
     MkShare Z Z Z Z Z Z Z;
 
 def share_add (a : ShareAcc) (b : CodeBucket) (n : Nat) : ShareAcc :=
-    match a with
-    | MkShare ouro jsgen jshost kern rest shpy files =>
-      match b with
-      | BkOuro => MkShare (add ouro n) jsgen jshost kern rest shpy (S files)
-      | BkJsGenerated => MkShare ouro (add jsgen n) jshost kern rest shpy (S files)
-      | BkJsHost => MkShare ouro jsgen (add jshost n) kern rest shpy (S files)
-      | BkOcamlKernel => MkShare ouro jsgen jshost (add kern n) rest shpy (S files)
-      | BkOcamlRest => MkShare ouro jsgen jshost kern (add rest n) shpy (S files)
-      | BkShellPy => MkShare ouro jsgen jshost kern rest (add shpy n) (S files)
-      | BkSkip => a
-      end
+    let (MkShare ouro jsgen jshost kern rest shpy files) := a in
+    match b with
+    | BkOuro => MkShare (add ouro n) jsgen jshost kern rest shpy (S files)
+    | BkJsGenerated => MkShare ouro (add jsgen n) jshost kern rest shpy (S files)
+    | BkJsHost => MkShare ouro jsgen (add jshost n) kern rest shpy (S files)
+    | BkOcamlKernel => MkShare ouro jsgen jshost (add kern n) rest shpy (S files)
+    | BkOcamlRest => MkShare ouro jsgen jshost kern (add rest n) shpy (S files)
+    | BkShellPy => MkShare ouro jsgen jshost kern rest (add shpy n) (S files)
+    | BkSkip => a
     end;
 
 def share_total (a : ShareAcc) : Nat :=
-    match a with
-    | MkShare ouro jsgen jshost kern rest shpy _ =>
-      add(ouro, add(jsgen, add(jshost, add(kern, add rest shpy))))
-    end;
+    let (MkShare ouro jsgen jshost kern rest shpy _) := a in
+    add(ouro, add(jsgen, add(jshost, add(kern, add rest shpy))));
 
 def share_ouro (a : ShareAcc) : Nat :=
-    match a with
-    | MkShare ouro _ _ _ _ _ _ => ouro
-    end;
+    let (MkShare ouro _ _ _ _ _ _) := a in
+    ouro;
 
 def share_non_ouro (a : ShareAcc) : Nat :=
     sub(share_total a, share_ouro a);

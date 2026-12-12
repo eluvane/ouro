@@ -28,9 +28,8 @@ def ss_patterns : List (Pair Nat (List Nat)) -> List Nat -> List Nat :=
     match pats with
     | Nil => Cons Nat 0 acc
     | Cons pat rest =>
-        match pat with
-        | MkPair ctor names => Cons Nat 1 (Cons Nat ctor (ss_nats(names, ss_patterns rest acc)))
-        end
+        let (MkPair ctor names) := pat in
+        Cons Nat 1 (Cons Nat ctor (ss_nats(names, ss_patterns rest acc)))
     end;
 
 def ss_expr : Expr -> List Nat -> List Nat :=
@@ -86,13 +85,9 @@ def ss_expr : Expr -> List Nat -> List Nat :=
               match cs with
               | Nil => Cons Nat 0 tail
               | Cons clause rest =>
-                  match clause with
-                  | MkPair op payload =>
-                      match payload with
-                      | MkPair names body =>
-                          Cons Nat 1 (Cons Nat op (ss_nats(names, ss_expr(body, go rest tail))))
-                      end
-                  end
+                  let (MkPair op payload) := clause in
+                  let (MkPair names body) := payload in
+                  Cons Nat 1 (Cons Nat op (ss_nats(names, ss_expr(body, go rest tail))))
               end) clauses acc))
     | EBranch pats body rest => Cons Nat 16 (ss_nats(pats, ss_expr(body, ss_expr rest acc)))
     | ENoBranch => Cons Nat 17 acc
@@ -109,9 +104,8 @@ def ss_expr : Expr -> List Nat -> List Nat :=
                 match rs with
                 | Nil => Cons Nat 0 tail
                 | Cons row rest =>
-                    match row with
-                    | MkPair pats body => Cons Nat 1 (ss_patterns(pats, ss_expr(body, go rest tail)))
-                    end
+                    let (MkPair pats body) := row in
+                    Cons Nat 1 (ss_patterns(pats, ss_expr(body, go rest tail)))
                 end) rows acc))
     | EStr s => Cons Nat 21 (Cons Nat s acc)
     | EDoBind n rhs => Cons Nat 22 (Cons Nat n (ss_expr rhs acc))
@@ -144,10 +138,8 @@ def ss_expr : Expr -> List Nat -> List Nat :=
             match items with
             | Nil => remaining
             | Cons row rest =>
-                match row with
-                | MkPair label value =>
-                    Cons Nat label (ss_expr value (go rest remaining))
-                end
+                let (MkPair label value) := row in
+                Cons Nat label (ss_expr value (go rest remaining))
             end) rows acc))
     end;
 
@@ -156,9 +148,8 @@ def ss_pairs : List (Pair Nat Expr) -> List Nat -> List Nat :=
     match items with
     | Nil => Cons Nat 0 acc
     | Cons item rest =>
-        match item with
-        | MkPair name e => Cons Nat 1 (Cons Nat name (ss_expr(e, ss_pairs rest acc)))
-        end
+        let (MkPair name e) := item in
+        Cons Nat 1 (Cons Nat name (ss_expr(e, ss_pairs rest acc)))
     end;
 
 def ss_decl (d : Decl) (acc : List Nat) : List Nat :=
@@ -231,9 +222,8 @@ def ss_interned : List (Pair (List Nat) Nat) -> List Nat -> List Nat :=
     match entries with
     | Nil => Cons Nat 0 acc
     | Cons entry rest =>
-        match entry with
-        | MkPair name id => Cons Nat 1 (ss_nats(name, Cons Nat id (ss_interned rest acc)))
-        end
+        let (MkPair name id) := entry in
+        Cons Nat 1 (ss_nats(name, Cons Nat id (ss_interned rest acc)))
     end;
 
 def ss_seeded_lexer_order (run : InternState -> LexResult) : Bool :=
@@ -244,18 +234,16 @@ def ss_seeded_lexer_order (run : InternState -> LexResult) : Bool :=
     let strings : List (Pair (List Nat) Nat) :=
       [MkPair(List Nat, Nat, text, 3), MkPair(List Nat, Nat, text, 2)] in
     if let LexOk tokens final := (run (MkIntern identifiers 8 strings 4) : LexResult) then
-      match final with
-      | MkIntern ids next_id texts next_string =>
-          andb (source_bytes_equal
-            (ss_tokens tokens (Nil Nat))
-            (ss_tokens ([TIdent 7, TNat 42, TString 3, TEof] : List Token) (Nil Nat)))
-            (andb(eqNat next_id 8,
-              andb(eqNat next_string 4,
-                andb(source_bytes_equal (ss_interned(ids, Nil Nat))
-                  (ss_interned(identifiers, Nil Nat)),
-                  source_bytes_equal (ss_interned(texts, Nil Nat))
-                    (ss_interned(strings, Nil Nat))))))
-      end
+      let (MkIntern ids next_id texts next_string) := final in
+      andb (source_bytes_equal
+        (ss_tokens tokens (Nil Nat))
+        (ss_tokens ([TIdent 7, TNat 42, TString 3, TEof] : List Token) (Nil Nat)))
+        (andb(eqNat next_id 8,
+          andb(eqNat next_string 4,
+            andb(source_bytes_equal (ss_interned(ids, Nil Nat))
+              (ss_interned(identifiers, Nil Nat)),
+              source_bytes_equal (ss_interned(texts, Nil Nat))
+                (ss_interned(strings, Nil Nat))))))
     else False;
 
 def ss_lexer_eof
@@ -278,10 +266,9 @@ def ss_parse_with (parser : Nat -> Mode -> List Token -> Nat -> Value -> ParseRe
     (fuel : Nat) (tokens : List Token) : SsParse :=
     match parse_file_visibility parser fuel tokens 0 with
     | PErr position => SsParseError position
-    | POk parsed remaining past => match parsed with
-      | MkParsedFile decls private_names =>
-          SsParsed decls private_names (length Token remaining) past
-      end
+    | POk parsed remaining past =>
+        let (MkParsedFile decls private_names) := parsed in
+        SsParsed decls private_names (length Token remaining) past
     end;
 
 -- Same declarations after stripping, same unconsumed tokens and end position,
@@ -347,11 +334,8 @@ def ss_ranges : Expr -> Nat -> Nat -> List SsRange -> List SsRange :=
             match items with
             | Nil => remaining
             | Cons row rest =>
-                match row with
-                | MkPair _ value =>
-                    ss_ranges value outer_first outer_past
-                      (go rest remaining)
-                end
+                let (MkPair _ value) := row in
+                ss_ranges value outer_first outer_past (go rest remaining)
             end) rows acc)
     | EVar _ => acc
     | EHole _ => acc
@@ -410,12 +394,9 @@ def ss_ranges : Expr -> Nat -> Nat -> List SsRange -> List SsRange :=
               match cs with
               | Nil => tail
               | Cons clause rest =>
-                  match clause with
-                  | MkPair _ payload =>
-                      match payload with
-                      | MkPair _ body => ss_ranges body outer_first outer_past (go rest tail)
-                      end
-                  end
+                  let (MkPair _ payload) := clause in
+                  let (MkPair _ body) := payload in
+                  ss_ranges body outer_first outer_past (go rest tail)
               end) clauses acc)
     | EBranch _ body rest => ss_ranges body outer_first outer_past (ss_ranges rest outer_first outer_past acc)
     | EBinder _ ty rest => ss_ranges ty outer_first outer_past (ss_ranges rest outer_first outer_past acc)
@@ -429,9 +410,8 @@ def ss_ranges : Expr -> Nat -> Nat -> List SsRange -> List SsRange :=
               match rs with
               | Nil => tail
               | Cons row rest =>
-                  match row with
-                  | MkPair _ body => ss_ranges body outer_first outer_past (go rest tail)
-                  end
+                  let (MkPair _ body) := row in
+                  ss_ranges body outer_first outer_past (go rest tail)
               end) rows acc)
     | EDoBind _ rhs => ss_ranges rhs outer_first outer_past acc
     | EList elements =>
@@ -456,9 +436,8 @@ def ss_pair_ranges (outer : Nat) : List (Pair Nat Expr) -> List SsRange -> List 
     match items with
     | Nil => acc
     | Cons item rest =>
-        match item with
-        | MkPair _ e => ss_ranges e 0 outer (ss_pair_ranges rest acc)
-        end
+        let (MkPair _ e) := item in
+        ss_ranges e 0 outer (ss_pair_ranges rest acc)
     end;
 
 def ss_decl_ranges (outer : Nat) (d : Decl) (acc : List SsRange) : List SsRange :=
@@ -618,12 +597,10 @@ private def ss_token_index_span_from_opening (total : Nat) (tree : SsTokenIndex)
     (opening : SsTokenPoint) (past : Nat) : Maybe (Pair Nat Nat) :=
     match ss_token_index_lookup (sub past 1) tree with
     | Nothing => Nothing (Pair Nat Nat)
-    | Just closing => match opening with
-      | MkSsTokenPoint _ first_mark => match closing with
-        | MkSsTokenPoint _ last_mark =>
-            token_span_bytes (MkTokenSpans total [first_mark, last_mark]) 0 2
-        end
-      end
+    | Just closing =>
+        let (MkSsTokenPoint _ first_mark) := opening in
+        let (MkSsTokenPoint _ last_mark) := closing in
+        token_span_bytes (MkTokenSpans total [first_mark, last_mark]) 0 2
     end;
 
 def ss_token_index_span_bytes (total : Nat) (tree : SsTokenIndex) (first : Nat) (past : Nat)
@@ -659,54 +636,47 @@ private def ss_fold_slices_part (A : Type) (codes : List Nat) (part : Nat) (part
           let ranges : List SsRange :=
             foldl Decl (List SsRange) (fun (acc : List SsRange) (d : Decl) => ss_decl_ranges count d acc)
               (Nil SsRange) decls in
-          match lex_spanned_tokens lexed with
-          | MkTokenSpans total marks =>
-              match ss_token_index_make_with_count tokens marks (fun (_ : Unit) => count) with
-              | Nothing => Nothing A
-              | Just indexed =>
-          (fix go (rs : List SsRange) (acc : A) (slot : Nat) : Maybe A :=
-            match rs with
-            | Nil => Just(A, acc)
-            | Cons r rest =>
-                let next : Nat := match eqNat (S slot) parts with
-                  | True => Z | False => S slot end in
-                match eqNat slot part with
-                | False => go rest acc next
-                | True =>
-                match r with
-                | MkSsRange first past nested inner =>
-                    match ss_token_index_lookup first indexed with
-                    | Nothing => Nothing A
-                    | Just point => match point with
-                      | MkSsTokenPoint suffix _ =>
-                    let valid_bounds : Bool := andb(nested, ltb_nat past count) in
-                    let fragment : List Token := ss_token_fragment suffix Z (sub past first) in
-                    match andb(valid_bounds, ss_reparses_fragment fuel fragment inner) with
-                    | False => Nothing A
+          let (MkTokenSpans total marks) := lex_spanned_tokens lexed in
+          match ss_token_index_make_with_count tokens marks (fun (_ : Unit) => count) with
+          | Nothing => Nothing A
+          | Just indexed =>
+              (fix go (rs : List SsRange) (acc : A) (slot : Nat) : Maybe A :=
+                match rs with
+                | Nil => Just(A, acc)
+                | Cons r rest =>
+                    let next : Nat := match eqNat (S slot) parts with
+                      | True => Z | False => S slot end in
+                    match eqNat slot part with
+                    | False => go rest acc next
                     | True =>
-                        let range_bytes : Maybe (Pair Nat Nat) :=
-                          if ltb_nat first past then ss_token_index_span_from_opening total indexed point past
-                          else Nothing (Pair Nat Nat) in
-                        match range_bytes with
+                        let (MkSsRange first past nested inner) := r in
+                        match ss_token_index_lookup first indexed with
                         | Nothing => Nothing A
-                        | Just bytes =>
-                            match bytes with
-                            | MkPair first_byte past_byte =>
-                                let slice : String := prim_string_slice text first_byte (sub past_byte first_byte) in
-                                match ss_exact_slice_fragment (prim_string_to_char_codes slice)
-                                    (fun (_ : Unit) => fragment) with
-                                | False => Nothing A
-                                | True => go rest (step slice acc) next
+                        | Just point =>
+                            let (MkSsTokenPoint suffix _) := point in
+                            let valid_bounds : Bool := andb(nested, ltb_nat past count) in
+                            let fragment : List Token := ss_token_fragment suffix Z (sub past first) in
+                            match andb(valid_bounds, ss_reparses_fragment fuel fragment inner) with
+                            | False => Nothing A
+                            | True =>
+                                let range_bytes : Maybe (Pair Nat Nat) :=
+                                  if ltb_nat first past then ss_token_index_span_from_opening total indexed point past
+                                  else Nothing (Pair Nat Nat) in
+                                match range_bytes with
+                                | Nothing => Nothing A
+                                | Just bytes =>
+                                    let (MkPair first_byte past_byte) := bytes in
+                                    let slice : String := prim_string_slice text first_byte (sub past_byte first_byte) in
+                                    match ss_exact_slice_fragment (prim_string_to_char_codes slice)
+                                        (fun (_ : Unit) => fragment) with
+                                    | False => Nothing A
+                                    | True => go rest (step slice acc) next
+                                    end
                                 end
                             end
                         end
                     end
-                      end
-                    end
-                end
-                end
-            end) ranges initial Z
-              end
+                end) ranges initial Z
           end
       end
     else Nothing A
@@ -808,12 +778,10 @@ def ss_lowfuel_numeric : Bool :=
 
 def ss_identifier_state (st : InternState) (expected : List (Pair (List Nat) Nat))
     (expected_next : Nat) : Bool :=
-  match st with
-  | MkIntern ids next_id strings next_string =>
-      andb (andb(source_bytes_equal (ss_interned ids []) (ss_interned expected []),
-          eqNat next_id expected_next))
-        (andb(nullb (Pair (List Nat) Nat) strings, eqNat next_string 0))
-  end;
+  let (MkIntern ids next_id strings next_string) := st in
+  andb (andb(source_bytes_equal (ss_interned ids []) (ss_interned expected []),
+      eqNat next_id expected_next))
+    (andb(nullb (Pair (List Nat) Nat) strings, eqNat next_string 0));
 
 def ss_character_state (st : InternState) : Bool := ss_identifier_state st [] 1;
 
@@ -836,12 +804,10 @@ private def ss_keyword_buckets_agree : Bool :=
     end in
   all (Pair (List Nat) Nat)
     (fun (row : Pair (List Nat) Nat) =>
-      match row with
-      | MkPair name _ =>
-          andb (agrees name)
-            (andb (agrees (Cons Nat 256 name))
-              (andb (agrees (append Nat name [39])) (agrees (append Nat name [64, 97]))))
-      end) kw_table;
+      let (MkPair name _) := row in
+      andb (agrees name)
+        (andb (agrees (Cons Nat 256 name))
+          (andb (agrees (append Nat name [39])) (agrees (append Nat name [64, 97]))))) kw_table;
 
 def ss_word_budget (lex : Nat -> List Nat -> LexResult)
     (spanned : Nat -> List Nat -> InternState -> LexSpanned)
@@ -863,9 +829,9 @@ def ss_word_budget (lex : Nat -> List Nat -> LexResult)
       (andb (complete (lex_spanned_result lexed))
         (match token_span_bytes (lex_spanned_tokens lexed) 0 1 with
         | Nothing => False
-        | Just offsets => match offsets with
-          | MkPair first past => andb (eqNat first 0) (eqNat past (length Nat codes))
-          end
+        | Just offsets =>
+            let (MkPair first past) := offsets in
+            andb (eqNat first 0) (eqNat past (length Nat codes))
         end)));
 
 def ss_word_error_state : Bool :=
@@ -886,10 +852,9 @@ def ss_character_token (codes : List Nat) (expected : Nat) : Bool :=
         (ss_tokens ([TNat expected, TEof] : List Token) (Nil Nat)))
         (match token_span_bytes (lex_spanned_tokens lexed) 0 1 with
          | Nothing => False
-         | Just offsets => match offsets with
-           | MkPair first past =>
-               andb(eqNat first 2, eqNat past (add 2 (length Nat codes)))
-           end
+         | Just offsets =>
+             let (MkPair first past) := offsets in
+             andb(eqNat first 2, eqNat past (add 2 (length Nat codes)))
          end))
   else False;
 
@@ -897,53 +862,48 @@ def ss_character_valid : List (Pair (List Nat) Nat) -> Bool :=
   fix go (cases : List (Pair (List Nat) Nat)) : Bool :=
     match cases with
     | Nil => True
-    | Cons row rest => match row with
-      | MkPair codes expected =>
-          andb (ss_character_token codes expected) (go rest)
-      end
+    | Cons row rest =>
+        let (MkPair codes expected) := row in
+        andb (ss_character_token codes expected) (go rest)
     end;
 
 def ss_character_invalid : List (Pair String (List Nat)) -> Bool :=
   fix go (cases : List (Pair String (List Nat))) : Bool :=
     match cases with
     | Nil => True
-    | Cons row rest => match row with
-      | MkPair _ codes =>
-          andb (if let LexMalformed st := (lex_all 64 codes : LexResult) then
+    | Cons row rest =>
+        let (MkPair _ codes) := row in
+        andb (if let LexMalformed st := (lex_all 64 codes : LexResult) then
+            ss_character_state st
+          else False)
+          (andb (if let LexMalformed st :=
+              (lex_spanned_result (lex_spanned 64 codes empty_intern) : LexResult) then
               ss_character_state st
-            else False)
-            (andb (if let LexMalformed st :=
-                (lex_spanned_result (lex_spanned 64 codes empty_intern) : LexResult) then
-                ss_character_state st
-              else False) (go rest))
-      end
+            else False) (go rest))
     end;
+
+private def ss_character_lowfuel_result (result : LexResult) : Bool :=
+  match result with
+  | LexOk _ _ => False
+  | LexMalformed st => ss_character_state st
+  | LexExhausted st => ss_character_state st
+  end;
 
 def ss_character_lowfuel (fuel : Nat) : Bool :=
   let codes : List Nat := ([39, 97, 39] : List Nat) in
-  andb (match lex_all fuel codes with
-    | LexOk _ _ => False
-    | LexMalformed st => ss_character_state st
-    | LexExhausted st => ss_character_state st
-    end)
-    (match lex_spanned_result (lex_spanned fuel codes empty_intern) with
-    | LexOk _ _ => False
-    | LexMalformed st => ss_character_state st
-    | LexExhausted st => ss_character_state st
-    end);
+  andb (ss_character_lowfuel_result (lex_all fuel codes))
+    (ss_character_lowfuel_result (lex_spanned_result (lex_spanned fuel codes empty_intern)));
 
 def ss_character_primes : Bool :=
   if let LexOk tokens st := (lex_all 64 (prim_string_to_char_codes "'a''b' name'") : LexResult) then
-    match st with
-    | MkIntern ids next_id strings next_string =>
-        andb (source_bytes_equal (ss_tokens tokens (Nil Nat))
-          (ss_tokens ([TNat 97, TNat 98, TIdent 1, TEof] : List Token) (Nil Nat)))
-          (andb (source_bytes_equal (ss_interned ids (Nil Nat))
-            (ss_interned ([MkPair (List Nat) Nat
-              ([110, 97, 109, 101, 39] : List Nat) 1] : List (Pair (List Nat) Nat)) (Nil Nat)))
-            (andb(eqNat next_id 2,
-              andb(nullb (Pair (List Nat) Nat) strings, eqNat next_string 0))))
-    end
+    let (MkIntern ids next_id strings next_string) := st in
+    andb (source_bytes_equal (ss_tokens tokens (Nil Nat))
+      (ss_tokens ([TNat 97, TNat 98, TIdent 1, TEof] : List Token) (Nil Nat)))
+      (andb (source_bytes_equal (ss_interned ids (Nil Nat))
+        (ss_interned ([MkPair (List Nat) Nat
+          ([110, 97, 109, 101, 39] : List Nat) 1] : List (Pair (List Nat) Nat)) (Nil Nat)))
+        (andb(eqNat next_id 2,
+          andb(nullb (Pair (List Nat) Nat) strings, eqNat next_string 0))))
   else False;
 
 def ss_samples : List String :=
@@ -975,20 +935,16 @@ def ss_samples : List String :=
     ];
 
 def ss_expanded (text : String) : Maybe (List Nat) :=
-    match preprocess_imports_reg empty_imp_reg
-        (prim_string_to_char_codes text) with
-    | MkPair aliases imported => match imported with
-      | ImpErr _ _ => Nothing (List Nat)
-      | ImpOk prepared =>
-          match preprocess_records_reg (Nil Nat) aliases
-              empty_rec_reg prepared with
-          | MkPair _ tagged => match tagged with
-            | MkPair _ result => match result with
-              | PrepErr _ _ => Nothing (List Nat)
-              | PrepOk expanded => Just(List Nat, expanded)
-              end
-            end
-          end
+    let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg
+      (prim_string_to_char_codes text) in
+    match imported with
+    | ImpErr _ _ => Nothing (List Nat)
+    | ImpOk prepared =>
+        let (MkPair _ tagged) := preprocess_records_reg (Nil Nat) aliases empty_rec_reg prepared in
+        let (MkPair _ result) := tagged in
+        match result with
+        | PrepErr _ _ => Nothing (List Nat)
+        | PrepOk expanded => Just(List Nat, expanded)
         end
     end;
 
@@ -997,11 +953,10 @@ private def ss_raw_copy (body : List Nat) : Bool :=
     let acc : List Nat := [32, 61] in
     match source_copy_raw acc (append Nat literal [59, 90]) with
     | Nothing => False
-    | Just pair => match pair with
-      | MkPair copied tail =>
-          andb (source_bytes_equal copied (source_emit_reversed acc literal))
-            (source_bytes_equal tail [59, 90])
-      end
+    | Just pair =>
+        let (MkPair copied tail) := pair in
+        andb (source_bytes_equal copied (source_emit_reversed acc literal))
+          (source_bytes_equal tail [59, 90])
     end;
 
 def ss_laws_first : List (Pair String Bool) :=
@@ -1304,23 +1259,21 @@ def ss_token_index_examples : List String :=
 def ss_token_index_tail_agrees (tree : SsTokenIndex) (tokens : List Token) (position : Nat) : Bool :=
     match ss_token_index_lookup position tree with
     | Nothing => match drop Token position tokens with | Nil => True | Cons _ _ => False end
-    | Just point => match point with
-      | MkSsTokenPoint suffix _ =>
-          source_bytes_equal (ss_tokens suffix (Nil Nat))
-            (ss_tokens (drop Token position tokens) (Nil Nat))
-      end
+    | Just point =>
+        let (MkSsTokenPoint suffix _) := point in
+        source_bytes_equal (ss_tokens suffix (Nil Nat))
+          (ss_tokens (drop Token position tokens) (Nil Nat))
     end;
 
 def ss_token_index_tails_agree (text : String) : Bool :=
     let codes : List Nat := prim_string_to_char_codes text in
     let lexed : LexSpanned := lex_spanned_import (ss_fuel codes) codes empty_intern in
     if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
-      match lex_spanned_tokens lexed with
-      | MkTokenSpans _ marks => match ss_token_index_make tokens marks with
-        | Nothing => False
-        | Just tree => all Nat (ss_token_index_tail_agrees tree tokens)
-            (ss_token_index_positions (add (length Token tokens) 2))
-        end
+      let (MkTokenSpans _ marks) := lex_spanned_tokens lexed in
+      match ss_token_index_make tokens marks with
+      | Nothing => False
+      | Just tree => all Nat (ss_token_index_tail_agrees tree tokens)
+          (ss_token_index_positions (add (length Token tokens) 2))
       end
     else False;
 
@@ -1338,15 +1291,14 @@ def ss_token_index_bytes_agree (text : String) : Bool :=
     let codes : List Nat := prim_string_to_char_codes text in
     let lexed : LexSpanned := lex_spanned_import (ss_fuel codes) codes empty_intern in
     if let LexOk tokens _ := (lex_spanned_result lexed : LexResult) then
-      match lex_spanned_tokens lexed with
-      | MkTokenSpans total marks => match ss_token_index_make tokens marks with
-        | Nothing => False
-        | Just tree =>
-            let positions : List Nat := ss_token_index_positions (add (length Token tokens) 2) in
-            all Nat (fun (first : Nat) => all Nat (fun (past : Nat) =>
-              ss_token_index_bytes_equal (ss_token_index_span_bytes total tree first past)
-                (token_span_bytes (lex_spanned_tokens lexed) first past)) positions) positions
-        end
+      let (MkTokenSpans total marks) := lex_spanned_tokens lexed in
+      match ss_token_index_make tokens marks with
+      | Nothing => False
+      | Just tree =>
+          let positions : List Nat := ss_token_index_positions (add (length Token tokens) 2) in
+          all Nat (fun (first : Nat) => all Nat (fun (past : Nat) =>
+            ss_token_index_bytes_equal (ss_token_index_span_bytes total tree first past)
+              (token_span_bytes (lex_spanned_tokens lexed) first past)) positions) positions
       end
     else False;
 
@@ -1373,16 +1325,15 @@ def ss_token_index_reparse_controls : Bool :=
     | Nothing => False
     | Just tree => match ss_token_index_lookup 2 tree with
       | Nothing => False
-      | Just point => match point with
-        | MkSsTokenPoint suffix _ =>
-            let expected : Expr := ELam 7 (Nothing Expr) (EVar 7) in
-            andb (ss_reparses 100 suffix 0 5 expected)
-              (andb (notb (ss_reparses 100 suffix 0 5 (ELam 8 (Nothing Expr) (EVar 7))))
-                (andb (notb (ss_reparses 100 suffix 0 5 (ELam 7 (Nothing Expr) (EVar 8))))
-                  (andb (notb (ss_reparses 100 suffix 0 4 expected))
-                    (andb (notb (ss_reparses 100 suffix 0 6 expected))
-                      (notb (ss_reparses 0 suffix 0 5 expected))))))
-        end
+      | Just point =>
+          let (MkSsTokenPoint suffix _) := point in
+          let expected : Expr := ELam 7 (Nothing Expr) (EVar 7) in
+          andb (ss_reparses 100 suffix 0 5 expected)
+            (andb (notb (ss_reparses 100 suffix 0 5 (ELam 8 (Nothing Expr) (EVar 7))))
+              (andb (notb (ss_reparses 100 suffix 0 5 (ELam 7 (Nothing Expr) (EVar 8))))
+                (andb (notb (ss_reparses 100 suffix 0 4 expected))
+                  (andb (notb (ss_reparses 100 suffix 0 6 expected))
+                    (notb (ss_reparses 0 suffix 0 5 expected))))))
       end
     end;
 
@@ -1531,8 +1482,9 @@ def ss_run_child (program : String) (args : List String) (label : String) : IO U
        end
 
 def ss_run_part (program : String) (path : String) (parts : Nat) (part : Nat) : IO Unit :=
-    ss_run_child program ["--source-span-part", path, show_nat part, show_nat parts]
-      (str_cat4 "source-spans: failed " path " part " (str_concat (show_nat part) ": "));
+    let part_text : String := show_nat part in
+    ss_run_child program ["--source-span-part", path, part_text, show_nat parts]
+      (str_cat4 "source-spans: failed " path " part " (str_concat part_text ": "));
 
 def ss_run_file (program : String) (path : String) : IO Unit :=
     let parts : List Nat := ss_file_parts path in

@@ -93,12 +93,10 @@ def fs_walk_fuel : Nat := mul 128 128;
 
 
 def fs_walk (root : String) : IO (List String) :=
-    do let! walked := fs_walk_go fs_walk_fuel
-         ([root] : List String) (Nil String);
-       match walked with
-       | Nothing => io_pure(List String, Nil String)
-       | Just files => io_pure(List String, files)
-       end
+    match! fs_walk_go fs_walk_fuel ([root] : List String) (Nil String) with
+    | Nothing => io_pure(List String, Nil String)
+    | Just files => io_pure(List String, files)
+    end
 
 
 -- Only the .ouro files under a root, sorted is not promised.
@@ -148,10 +146,8 @@ def fs_err (A : Type) (e : FsError) : IO (Either FsError A) :=
     io_pure(Either FsError A, Left FsError A e);
 
 def fs_nonempty_path (path : String) : Either FsError Unit :=
-    match str_null path with
-    | True => Left FsError Unit FsEmptyPath
-    | False => Right FsError Unit MkUnit
-    end;
+    if str_null path then Left FsError Unit FsEmptyPath
+    else Right FsError Unit MkUnit;
 
 -- No-follow classification; an OS query failure does not establish absence.
 inductive FsPathKind : Type :=
@@ -168,27 +164,19 @@ def fs_kind_checked (path : String) : IO (Either FsError FsPathKind) :=
         io_bind Nat (Either FsError FsPathKind) (prim_fs_kind path)
           (fun (kind : Nat) =>
             fs_ok FsPathKind
-              (match eq_nat kind Z with
-              | True => FsPathUnavailable
-              | False => match eq_nat kind (S Z) with
-                | True => FsRegularFile
-                | False => match eq_nat kind (S (S Z)) with
-                  | True => FsDirectory
-                  | False => FsUnsafeEntry
-                  end
-                end
-              end))
+              (if eq_nat kind Z then FsPathUnavailable
+               else if eq_nat kind (S Z) then FsRegularFile
+               else if eq_nat kind (S (S Z)) then FsDirectory
+               else FsUnsafeEntry))
     end;
 
 def fs_is_file (path : String) : IO Bool :=
     io_bind Bool Bool (fs_exists path)
       (fun (exists : Bool) =>
-        match exists with
-        | False => io_pure Bool False
-        | True =>
-            io_bind Bool Bool (fs_is_dir path)
-              (fun (isdir : Bool) => io_pure(Bool, notb isdir))
-        end);
+        if exists then
+          io_bind Bool Bool (fs_is_dir path)
+            (fun (isdir : Bool) => io_pure(Bool, notb isdir))
+        else io_pure Bool False);
 
 def fs_file_exists (path : String) : IO Bool := fs_is_file path;
 
@@ -201,16 +189,12 @@ private def fs_check_path_kind (path : String) (matches_kind : Bool -> Bool)
     | Right _ =>
         io_bind Bool (Either FsError Unit) (fs_exists path)
           (fun (exists : Bool) =>
-            match exists with
-            | False => fs_err(Unit, FsMissing path)
-            | True =>
-                io_bind Bool (Either FsError Unit) (fs_is_dir path)
-                  (fun (is_directory : Bool) =>
-                    match matches_kind is_directory with
-                    | True => fs_ok Unit MkUnit
-                    | False => fs_err(Unit, wrong_kind path)
-                    end)
-            end)
+            if exists then
+              io_bind Bool (Either FsError Unit) (fs_is_dir path)
+                (fun (is_directory : Bool) =>
+                  if matches_kind is_directory then fs_ok Unit MkUnit
+                  else fs_err(Unit, wrong_kind path))
+            else fs_err(Unit, FsMissing path))
     end;
 
 def fs_check_file (path : String) : IO (Either FsError Unit) :=

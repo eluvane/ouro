@@ -31,9 +31,10 @@ runtime_bind (RawPtr U8) U32 (raw_from_bits(U8, usize_sub(usize_sub one one, one
   match usize_equal(bits, usize_sub one one) with
 | True => raw_windows_last_failure one
 | False => runtime_bind Unit U32 (raw_process_store owner (raw_capture_owner_completion_port one) bits) (fun (_owned : Unit) =>
-  runtime_bind Unit U32 (raw_process_store workspace (raw_capture_workspace_completion_key one) one) (fun (_key : Unit) =>
+  let key_offset : USize := raw_capture_workspace_completion_key one in
+  runtime_bind Unit U32 (raw_process_store workspace key_offset one) (fun (_key : Unit) =>
   runtime_bind Unit U32 (raw_process_store workspace (raw_capture_workspace_completion_port one) bits) (fun (_stored_port : Unit) =>
-  runtime_bind (RawPtr U8) U32 (raw_add U8 workspace (raw_capture_workspace_completion_key one)) (fun (association : (RawPtr U8)) =>
+  runtime_bind (RawPtr U8) U32 (raw_add U8 workspace key_offset) (fun (association : (RawPtr U8)) =>
   runtime_bind U32 U32 (windows_set_process_job(job, raw_size_to_u32 (usize_add(usize_add(usize_add(usize_add one one, one), usize_add(usize_add one one, one)), one)), association, raw_size_to_u32 (usize_shift_left(one, raw_size_to_u32 (usize_add(usize_add one one, usize_add one one)))))) (fun (associated : U32) =>
   raw_windows_bool_status associated one))))) end))));
 
@@ -99,25 +100,20 @@ def raw_process_bounded_spawn (owner : RawPtr U8) (table : RawPtr U8) (count : U
 def raw_process_bounded_directory (owner : RawPtr U8) (table : RawPtr U8) (count : USize) : Runtime U32 :=
     runtime_bind USize U32 (raw_to_bits U8 owner) (fun (anchor : USize) =>
       let one : USize := raw_process_one anchor in
-      match usize_less count (usize_add one one) with
-      | True => runtime_pure(U32, raw_windows_parameter_error one)
-      | False =>
-          let last : USize := usize_sub count one in
-          let offset : USize := raw_process_eight (usize_add last last) in
-          runtime_bind USize U32 (raw_process_load table offset) (fun (bits : USize) =>
-            runtime_bind (RawPtr U8) U32 (raw_from_bits U8 bits) (fun (directory : RawPtr U8) =>
-              runtime_bind USize U32 (raw_process_load table (usize_add offset (raw_process_eight one)))
-                (fun (units : USize) =>
-                  runtime_bind Bool U32 (raw_windows_path_valid directory units one) (fun (valid : Bool) =>
-                    match valid with
-                    | False => runtime_pure(U32, raw_windows_parameter_error one)
-                    | True => runtime_bind Bool U32 (raw_process_absolute_directory directory units one)
-                        (fun (absolute : Bool) => match absolute with
-                          | False => runtime_pure(U32, raw_windows_parameter_error one)
-                          | True => raw_process_bounded_spawn_at owner table last directory
-                          end)
-                    end))))
-      end);
+      if usize_less count (usize_add one one) then runtime_pure(U32, raw_windows_parameter_error one)
+      else
+        let last : USize := usize_sub count one in
+        let offset : USize := raw_process_eight (usize_add last last) in
+        runtime_bind USize U32 (raw_process_load table offset) (fun (bits : USize) =>
+          runtime_bind (RawPtr U8) U32 (raw_from_bits U8 bits) (fun (directory : RawPtr U8) =>
+            runtime_bind USize U32 (raw_process_load table (usize_add offset (raw_process_eight one)))
+              (fun (units : USize) =>
+                runtime_bind Bool U32 (raw_windows_path_valid directory units one) (fun (valid : Bool) =>
+                  if valid then runtime_bind Bool U32 (raw_process_absolute_directory directory units one)
+                    (fun (absolute : Bool) =>
+                      if absolute then raw_process_bounded_spawn_at owner table last directory
+                      else runtime_pure(U32, raw_windows_parameter_error one))
+                  else runtime_pure(U32, raw_windows_parameter_error one))))));
 
 def raw_process_bounded_table_at (explicit_directory : Bool)
     (owner : RawPtr U8) (table : RawPtr U8) (count : USize) : Runtime U32 :=
@@ -130,23 +126,20 @@ match u8_from_nat 1 with
 | Just running => runtime_bind USize U32 (runtime_loop USize (usize_sub one one)
 (fun (index : USize) => runtime_pure(U8, match usize_less index count with | True => running | False => u8_sub running running end))
 (fun (index : USize) => raw_process_managed_table_step owner table index)) (fun (_filled : USize) =>
-match explicit_directory with
-| False => raw_process_bounded_spawn owner table count
-| True => raw_process_bounded_directory owner table count end) end)));
+if explicit_directory then raw_process_bounded_directory owner table count
+else raw_process_bounded_spawn owner table count) end)));
 
 def raw_process_bounded_launch_at (explicit_directory : Bool) (owner : RawPtr U8) : Runtime U32 :=
 runtime_bind USize U32 (raw_to_bits U8 owner) (fun (anchor : USize) =>
 let one : USize := raw_process_one anchor in
 runtime_bind USize U32 (raw_process_load(owner, raw_process_eight (usize_add(usize_add(usize_add(usize_add(usize_add(usize_add one one, one), one), one), one), one)))) (fun (count : USize) =>
-match usize_equal(count, usize_sub one one) with
-| True => runtime_pure(U32, raw_windows_parameter_error one)
-| False => runtime_bind (RawPtr U8) U32 (raw_pages_allocate(raw_process_eight (usize_add count count), raw_process_eight one)) (fun (table : (RawPtr U8)) =>
-runtime_bind USize U32 (raw_to_bits U8 table) (fun (bits : USize) =>
-match usize_equal(bits, usize_sub one one) with
-| True => runtime_pure(U32, raw_windows_general_error one)
-| False => runtime_bind U32 U32 (raw_process_bounded_table_at explicit_directory owner table count) (fun (status : U32) =>
-runtime_bind Bool U32 (raw_pages_release table) (fun (freed : Bool) =>
-match freed with
-| True => runtime_pure U32 status
-| False => runtime_bind Unit U32 (raw_windows_panic_code (raw_size_to_u32 (usize_add(raw_process_eight (usize_add(raw_process_eight one, one)), one)))) (fun (_fatal : Unit) =>
-runtime_pure(U32, raw_windows_general_error one)) end)) end)) end));
+if usize_equal(count, usize_sub one one) then runtime_pure(U32, raw_windows_parameter_error one)
+else runtime_bind (RawPtr U8) U32 (raw_pages_allocate(raw_process_eight (usize_add count count), raw_process_eight one))
+  (fun (table : (RawPtr U8)) => runtime_bind USize U32 (raw_to_bits U8 table) (fun (bits : USize) =>
+    if usize_equal(bits, usize_sub one one) then runtime_pure(U32, raw_windows_general_error one)
+    else runtime_bind U32 U32 (raw_process_bounded_table_at explicit_directory owner table count) (fun (status : U32) =>
+      runtime_bind Bool U32 (raw_pages_release table) (fun (freed : Bool) =>
+        if freed then runtime_pure U32 status
+        else runtime_bind Unit U32 (raw_windows_panic_code
+          (raw_size_to_u32 (usize_add(raw_process_eight (usize_add(raw_process_eight one, one)), one))))
+          (fun (_fatal : Unit) => runtime_pure(U32, raw_windows_general_error one))))))));

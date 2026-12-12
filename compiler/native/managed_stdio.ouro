@@ -34,15 +34,11 @@ def managed_stdio_buffer_bytes : Nat := mul 16 native_byte_base;
 def managed_stdio_chunk_bytes : Nat := sub managed_stdio_buffer_bytes 4;
 
 def managed_stdio_operation (primitive : PrimitiveId) : Maybe ManagedStdioOperation :=
-    match primitive_id_equal primitive PrimitiveStdoutWrite with
-    | True => Just ManagedStdioOperation ManagedStdoutWrite
-    | False => match primitive_id_equal primitive PrimitiveStderrWrite with
-      | True => Just ManagedStdioOperation ManagedStderrWrite
-      | False => match primitive_id_equal primitive PrimitiveStdoutFlush with
-        | True => Just ManagedStdioOperation ManagedStdoutFlush
-        | False => match primitive_id_equal primitive PrimitiveProcessExit with
-          | True => Just ManagedStdioOperation ManagedProcessExit
-          | False => Nothing ManagedStdioOperation end end end end;
+    if primitive_id_equal primitive PrimitiveStdoutWrite then Just ManagedStdioOperation ManagedStdoutWrite
+    else if primitive_id_equal primitive PrimitiveStderrWrite then Just ManagedStdioOperation ManagedStderrWrite
+    else if primitive_id_equal primitive PrimitiveStdoutFlush then Just ManagedStdioOperation ManagedStdoutFlush
+    else if primitive_id_equal primitive PrimitiveProcessExit then Just ManagedStdioOperation ManagedProcessExit
+    else Nothing ManagedStdioOperation;
 
 def managed_stdio_helpers (compiler : ManagedCompiler) : List ManagedStdioHelper :=
     let stdout : Bool := managed_stdio_has compiler PrimitiveStdoutWrite in
@@ -78,9 +74,10 @@ def managed_stdio_runtime (compiler : ManagedCompiler) (stderr : Bool) : Either 
 -- A same-named function or different foreign symbol cannot replace this ABI.
 def managed_stdio_exit_symbol (compiler : ManagedCompiler) : Either NativeLowerError Nat :=
     match compiler with | ManagedCompilerOf _ _ _ _ _ _ id _ _ _ =>
-      let bindings : List PrimitiveResolved := primitive_environment (managed_compiler_entries compiler) in
+      let entries : List Entry := managed_compiler_entries compiler in
+      let bindings : List PrimitiveResolved := primitive_environment entries in
       lower_bind CoreTerm Nat (lower_from_primitive CoreTerm (CSort 0)
-        (primitive_runtime_argument_expected bindings (primitive_roles_environment (managed_compiler_entries compiler))
+        (primitive_runtime_argument_expected bindings (primitive_roles_environment entries)
           (primitive_type_ref PrimitiveU32Type bindings))) (fun (expected : CoreTerm) =>
         match lower_find_contract(id, managed_compiler_raw compiler) with
         | Nothing => Left NativeLowerError Nat (LowerInvalidCall id)
@@ -282,25 +279,16 @@ def managed_stdio_partial (compiler : ManagedCompiler) (operation : ManagedStdio
 
 def managed_stdio_value (compiler : ManagedCompiler) (operation : ManagedStdioOperation) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    match operation with
-    | ManagedStdoutFlush => managed_stdio_flush compiler state
-    | ManagedStdoutWrite => managed_stdio_partial compiler operation state
-    | ManagedStderrWrite => managed_stdio_partial compiler operation state
-    | ManagedProcessExit => managed_stdio_partial compiler operation state end;
+    if let ManagedStdoutFlush := (operation : ManagedStdioOperation) then managed_stdio_flush compiler state
+    else managed_stdio_partial compiler operation state;
 
 def managed_stdio_primitive (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (operation : ManagedStdioOperation) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    match operation with
-    | ManagedStdoutFlush => lower_bind Unit ManagedResult
+    if let ManagedStdoutFlush := (operation : ManagedStdioOperation) then
+      lower_bind Unit ManagedResult
         (lower_require(nullb CoreTerm arguments, LowerInvalidCall 0))
         (fun (_ : Unit) => managed_stdio_flush compiler state)
-    | ManagedStdoutWrite => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
+    else lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
         lower_bind ManagedResult ManagedResult (step scope term state) (fun (value : ManagedResult) => match value with
-          | ManagedResultOf argument next => managed_stdio_unary compiler operation argument next end))
-    | ManagedStderrWrite => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-        lower_bind ManagedResult ManagedResult (step scope term state) (fun (value : ManagedResult) => match value with
-          | ManagedResultOf argument next => managed_stdio_unary compiler operation argument next end))
-    | ManagedProcessExit => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
-        lower_bind ManagedResult ManagedResult (step scope term state) (fun (value : ManagedResult) => match value with
-          | ManagedResultOf argument next => managed_stdio_unary compiler operation argument next end)) end;
+          | ManagedResultOf argument next => managed_stdio_unary compiler operation argument next end));

@@ -80,14 +80,7 @@ def json_str_or (j : Json) (d : String) : String :=
     fromMaybe String d (JsonAccess.jsonx_as_string j);
 
 def json_nat_or (j : Json) (d : Nat) : Nat :=
-    match j with
-    | JNum s => fromMaybe Nat d (parse_nat s)
-    | JNull => d
-    | JBool _ => d
-    | JStr _ => d
-    | JArr _ => d
-    | JObj _ => d
-    end;
+    if let JNum s := j then fromMaybe Nat d (parse_nat s) else d;
 
 def json_field_str (j : Json) (k : String) (d : String) : String :=
     maybe Json String d (fun (v : Json) => json_str_or v d) (json_obj_get j k);
@@ -388,30 +381,53 @@ inductive RpcCorrelationError : Type :=
   | RpcUnknownResponseId : RpcCorrelationError
   | RpcRepeatedResponseId : RpcCorrelationError;
 
-private def rpc_correlate_id (initial_pending : List String) (remaining : List String) (id : RpcId)
-    : Either RpcCorrelationError (List String) :=
+private inductive RpcCorrelationState : Type :=
+  | RpcPendingIds : List String -> List String -> RpcCorrelationState;
+
+private def rpc_consume_id (key : String) : List String -> Maybe (List String) :=
+    fix consume (pending : List String) : Maybe (List String) :=
+      match pending with
+      | Nil => Nothing (List String)
+      | Cons candidate rest =>
+        if prim_string_eq key candidate then
+          Just (List String) (Collections.list_remove String prim_string_eq key rest)
+        else
+          match consume rest with
+          | Nothing => Nothing (List String)
+          | Just kept => Just (List String) (Cons String candidate kept)
+          end
+      end;
+
+private def rpc_correlate_id (state : RpcCorrelationState) (id : RpcId)
+    : Either RpcCorrelationError RpcCorrelationState :=
     if let RpcStringId key := id then
-      if mem String prim_string_eq key remaining then
-        Right RpcCorrelationError (List String) (Collections.list_remove String prim_string_eq key remaining)
-      else
-        if mem String prim_string_eq key initial_pending then Left RpcCorrelationError (List String) RpcRepeatedResponseId
-        else Left RpcCorrelationError (List String) RpcUnknownResponseId
-    else Left RpcCorrelationError (List String) RpcUnsupportedResponseId;
+      let (RpcPendingIds remaining retired) := state in
+      if let Just kept := rpc_consume_id key remaining then
+        Right RpcCorrelationError RpcCorrelationState (RpcPendingIds kept (Cons String key retired))
+      else if mem String prim_string_eq key retired then
+        Left RpcCorrelationError RpcCorrelationState RpcRepeatedResponseId
+      else Left RpcCorrelationError RpcCorrelationState RpcUnknownResponseId
+    else Left RpcCorrelationError RpcCorrelationState RpcUnsupportedResponseId;
 
 -- The client uses unique string IDs. Retired IDs cannot be issued again.
 def rpc_correlate_responses (pending : List String) (envelope : RpcEnvelope)
     : Either RpcCorrelationError (List String) :=
-    let correlate : List String -> RpcMessage -> Either RpcCorrelationError (List String) :=
-      fun (remaining : List String) (message : RpcMessage) =>
+    let correlate : RpcCorrelationState -> RpcMessage -> Either RpcCorrelationError RpcCorrelationState :=
+      fun (state : RpcCorrelationState) (message : RpcMessage) =>
         match message with
-        | RpcSuccess id _ => rpc_correlate_id pending remaining id
-        | RpcErrorResponse id _ => rpc_correlate_id pending remaining id
-        | RpcRequest _ _ _ => Left RpcCorrelationError (List String) RpcExpectedResponse
-        | RpcNotification _ _ => Left RpcCorrelationError (List String) RpcExpectedResponse
+        | RpcSuccess id _ => rpc_correlate_id state id
+        | RpcErrorResponse id _ => rpc_correlate_id state id
+        | RpcRequest _ _ _ => Left RpcCorrelationError RpcCorrelationState RpcExpectedResponse
+        | RpcNotification _ _ => Left RpcCorrelationError RpcCorrelationState RpcExpectedResponse
         end in
-    match envelope with
-    | RpcSingle message => correlate pending message
-    | RpcBatch first rest =>
-      Collections.list_try_fold_result RpcCorrelationError RpcMessage (List String) correlate pending
-        (Cons RpcMessage first rest)
-    end;
+    let initial : RpcCorrelationState := RpcPendingIds pending (Nil String) in
+    let result : Either RpcCorrelationError RpcCorrelationState :=
+      match envelope with
+      | RpcSingle message => correlate initial message
+      | RpcBatch first rest =>
+        Collections.list_try_fold_result RpcCorrelationError RpcMessage RpcCorrelationState correlate initial
+          (Cons RpcMessage first rest)
+      end in
+    Result.result_map RpcCorrelationError RpcCorrelationState (List String)
+      (fun (state : RpcCorrelationState) => let (RpcPendingIds remaining _) := state in remaining)
+      result;

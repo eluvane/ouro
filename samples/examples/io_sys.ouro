@@ -6,7 +6,7 @@ import "../../std/fs.ouro",
   "../../std/string_prims.ouro";
 
 -- @entry main
-def show_flag (b : Bool) : String := match b with | True => "T" | False => "F" end;
+def show_flag (b : Bool) : String := if b then "T" else "F";
 
 def print_line (s : String) : IO Unit := println s;
 
@@ -16,19 +16,16 @@ def step_time : IO Unit :=
       exit 0
 
 def step_proc : IO Unit :=
-  do let! r := process_run_checked("node", ["-e", "console.log(6*7)"] : List String);
-      match r with
-      | Left e =>
-          do print_line (process_error_message e);
-             exit 1
-      | Right result =>
-          match result with
-          | MkProcResult code stdout _err =>
-              do print_line (concat("proc-code=", prim_string_of_nat code));
-                 print (concat "proc-out=" stdout);
-                 step_time
-          end
-      end
+  match! process_run_checked("node", ["-e", "console.log(6*7)"] : List String) with
+  | Left e =>
+      do print_line (process_error_message e);
+         exit 1
+  | Right result =>
+      let (MkProcResult code stdout _err) := result in
+      do print_line (concat("proc-code=", prim_string_of_nat code));
+         print (concat "proc-out=" stdout);
+         step_time
+  end
 
 def step_ls : IO Unit :=
   do let! entries := fs_list "_build/m7/lsdir";
@@ -43,29 +40,26 @@ def step_exists : IO Unit :=
       step_ls
 
 def step_fs_read : IO Unit :=
-  do let! read_result := fs_read_checked "_build/m7/io_fs_probe.txt";
-      match read_result with
-      | Left e =>
-          do print_line (fs_error_message e);
-             exit 1
-      | Right text =>
-          do print_line (concat "fs=" text);
-             step_exists
-      end
+  match! fs_read_checked "_build/m7/io_fs_probe.txt" with
+  | Left e =>
+      do print_line (fs_error_message e);
+         exit 1
+  | Right text =>
+      do print_line (concat "fs=" text);
+         step_exists
+  end
 
 def step_fs_write : IO Unit :=
-  do let! wrote := fs_write_checked "_build/m7/io_fs_probe.txt" "fs-ok-42";
-      match wrote with
-      | Left e =>
-          do print_line (fs_error_message e);
-             exit 1
-      | Right _ => step_fs_read
-      end
+  match! fs_write_checked "_build/m7/io_fs_probe.txt" "fs-ok-42" with
+  | Left e =>
+      do print_line (fs_error_message e);
+         exit 1
+  | Right _ => step_fs_read
+  end
 
 def step_env : IO Unit :=
   do let! gate := env_get "OURO_IO_GATE";
-      print_line
-        (concat("env=", match gate with | Nothing => "none" | Just value => value end));
+      print_line (concat "env=" (gate ?? "none"));
       step_fs_write
 
 def main : IO Unit :=

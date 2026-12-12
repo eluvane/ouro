@@ -6,16 +6,12 @@ import "mir_flow.ouro",
 
 -- A tail continuation can copy the result and take unconditional jumps.
 def mir_tail_move (value : Nat) (instruction : MirInstruction) : Maybe Nat :=
-    match instruction with
-    | MirMove dest source => match source with | MirUse id =>
-        match eq_nat id value with | True => Just Nat dest | False => Nothing Nat end
-      | MirBits _ _ => Nothing Nat end
-    | MirBinaryOp _ _ _ _ => Nothing Nat | MirCompare _ _ _ _ => Nothing Nat
-    | MirConvert _ _ _ => Nothing Nat | MirLoad _ _ _ => Nothing Nat
-    | MirStore _ _ _ => Nothing Nat | MirLoadAt _ _ _ => Nothing Nat
-    | MirStoreAt _ _ _ => Nothing Nat | MirAddress _ _ => Nothing Nat
-    | MirPointerAdd _ _ _ => Nothing Nat | MirCall _ _ _ _ => Nothing Nat
-    | MirManagedAlloc _ _ _ _ _ => Nothing Nat | MirManagedContext _ => Nothing Nat end;
+    if let MirMove dest source := (instruction : MirInstruction) then
+      match source with
+      | MirUse id => if eq_nat id value then Just Nat dest else Nothing Nat
+      | MirBits _ _ => Nothing Nat
+      end
+    else Nothing Nat;
 
 def mir_tail_moves (value : Nat) (instructions : List MirInstruction) : Maybe Nat :=
     (fix aliases (rest : List MirInstruction) (current : Nat) : Maybe Nat :=
@@ -42,19 +38,18 @@ def mir_tail_result (blocks : List MirBlock) (value : Nat) (instructions : List 
 private def mir_tail_loop_arguments (id : Nat) (blocks : List MirBlock) (term : MirTerminator)
     (instruction : MirInstruction) (rest : List MirInstruction) : Maybe (List MirValue) :=
     let absent : Maybe (List MirValue) := Nothing (List MirValue) in
-    match instruction with
-    | MirCall gc dest target args => match gc with | MirMayGc => absent | MirNoGc =>
-      match dest, target with
-      | Just local, MirDirect callee => match eq_nat id callee with
-        | False => absent
-        | True => match mir_tail_result blocks local rest term with
-          | False => absent | True => Just (List MirValue) args end end
-      | Just _, MirIndirect _ _ => absent
-      | Nothing, MirDirect _ => absent | Nothing, MirIndirect _ _ => absent end end
-    | MirMove _ _ => absent | MirBinaryOp _ _ _ _ => absent | MirCompare _ _ _ _ => absent
-    | MirConvert _ _ _ => absent | MirLoad _ _ _ => absent | MirStore _ _ _ => absent
-    | MirLoadAt _ _ _ => absent | MirStoreAt _ _ _ => absent | MirAddress _ _ => absent
-    | MirPointerAdd _ _ _ => absent | MirManagedAlloc _ _ _ _ _ => absent | MirManagedContext _ => absent end;
+    if let MirCall gc dest target args := (instruction : MirInstruction) then
+      match gc with
+      | MirMayGc => absent
+      | MirNoGc => match dest, target with
+        | Just local, MirDirect callee =>
+          if eq_nat id callee then
+            if mir_tail_result blocks local rest term then Just (List MirValue) args else absent
+          else absent
+        | Just _, MirIndirect _ _ => absent
+        | Nothing, MirDirect _ => absent | Nothing, MirIndirect _ _ => absent end
+      end
+    else absent;
 
 private def mir_tail_loop_site (id : Nat) (blocks : List MirBlock) (term : MirTerminator)
     (instructions : List MirInstruction) : Maybe (Pair Nat (List MirValue)) :=

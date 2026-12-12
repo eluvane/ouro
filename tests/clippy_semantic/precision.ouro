@@ -53,12 +53,16 @@ def cp_operation_state (call : ClippyCallFact) : CmState :=
     cm_collection_operand_laws cp_operation_intern cp_ctx call
       (cm_bool_operand_laws cp_operation_apis cp_ctx call
         (cm_nat_bound_laws cp_ctx call (cm_nat_operand_laws cp_ctx call cp_state)));
-def cp_operation_exact (state : CmState) (expected : String) : Bool :=
-    match cm_findings cp_decl "operation law" (cm_events state) with
+
+private def cp_exact_rule (proofs : List CgSProof) (expected : String) : Bool :=
+    match proofs with
     | Nil => False
     | Cons proof rest => let (MkCgSProof rule _ _ _ _) := proof in
       andb(nullb CgSProof rest, prim_string_eq rule expected)
     end;
+
+def cp_operation_exact (state : CmState) (expected : String) : Bool :=
+    cp_exact_rule (cm_findings cp_decl "operation law" (cm_events state)) expected;
 def cp_operation_reports (role : Nat) (args : List CmValue) (expected : String) : Bool :=
     cp_operation_exact(cp_operation_state (cp_operation_call role args), expected);
 def cp_operation_clean (role : Nat) (args : List CmValue) : Bool :=
@@ -69,11 +73,7 @@ def cp_nested_outer (role : Nat) (callee : Nat) (args : List CmValue) : ClippyCa
     CmCall 20 callee 1 0 role True 1 args False;
 def cp_nested_result : CmValue := CmValueOf 6 30 0 False False False;
 def cp_nested_exact (calls : List ClippyCallFact) (expected : String) : Bool :=
-    match cm_nested_laws cp_decl "operation law" calls with
-    | Nil => False
-    | Cons proof rest => let (MkCgSProof rule _ _ _ _) := proof in
-      andb(nullb CgSProof rest, prim_string_eq rule expected)
-    end;
+    cp_exact_rule (cm_nested_laws cp_decl "operation law" calls) expected;
 def cp_nested_clean (outer : ClippyCallFact) (inner : ClippyCallFact) : Bool :=
     nullb(CgSProof, cm_nested_pair cp_decl "operation law" outer inner);
 
@@ -101,136 +101,93 @@ def cp_named_tainted : Bool :=
     let (MkPair scope bound) := cm_bind(400, CmValueOf 1 400 0 False True False, cp_ctx, cp_state) in
     cp_named_transfer scope bound (EVar 400) True;
 
+private def cp_report_case (name : String) (role : Nat) (args : List CmValue)
+    (expected : String) : Pair String Bool :=
+    MkPair String Bool name (cp_operation_reports role args expected);
+
+private def cp_clean_case (name : String) (role : Nat) (args : List CmValue) : Pair String Bool :=
+    MkPair String Bool name (cp_operation_clean role args);
+
 def cp_arithmetic_text_laws : List (Pair String Bool) :=
-    [ MkPair String Bool "neutral-add-left"
-        (cp_operation_reports 27 [cp_nat_literal 0, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-008")
-    , MkPair String Bool "neutral-add-right"
-        (cp_operation_reports 27 [cp_operation_local 40, cp_nat_literal 0] "OURO-CLIPPY-REDUNDANT-008")
-    , MkPair String Bool "neutral-sub-right"
-        (cp_operation_reports 28 [cp_operation_local 40, cp_nat_literal 0] "OURO-CLIPPY-REDUNDANT-008")
-    , MkPair String Bool "neutral-mul-left"
-        (cp_operation_reports 29 [cp_nat_literal 1, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-008")
-    , MkPair String Bool "neutral-mul-right"
-        (cp_operation_reports 29 [cp_operation_local 40, cp_nat_literal 1] "OURO-CLIPPY-REDUNDANT-008")
-    , MkPair String Bool "neutral-divide-one"
-        (cp_operation_reports 30 [cp_operation_local 40, cp_nat_literal 1] "OURO-CLIPPY-REDUNDANT-008")
-    , MkPair String Bool "erasing-mul-left"
-        (cp_operation_reports 29 [cp_nat_literal 0, cp_operation_local 40] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "erasing-mul-right"
-        (cp_operation_reports 29 [cp_operation_local 40, cp_nat_literal 0] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "erasing-sub-from-zero"
-        (cp_operation_reports 28 [cp_nat_literal 0, cp_operation_local 40] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "erasing-sub-alias"
-        (cp_operation_reports 28 [cp_operation_local 40, cp_operation_local 40] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "erasing-mod-one"
-        (cp_operation_reports 31 [cp_operation_local 40, cp_nat_literal 1] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "erasing-sub-zero-zero"
-        (cp_operation_reports 28 [cp_nat_literal 0, cp_nat_literal 0] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "erasing-mul-zero-one"
-        (cp_operation_reports 29 [cp_nat_literal 0, cp_nat_literal 1] "OURO-CLIPPY-LOGIC-010")
-    , MkPair String Bool "zero-divisor-30"
-        (cp_operation_reports 30 [cp_operation_local 40, cp_nat_literal 0] "OURO-CLIPPY-LOGIC-007")
-    , MkPair String Bool "zero-divisor-31"
-        (cp_operation_reports 31 [cp_operation_local 40, cp_nat_literal 0] "OURO-CLIPPY-LOGIC-007")
-    , MkPair String Bool "order-less-zero"
-        (cp_operation_reports 26 [cp_operation_local 40, cp_nat_literal 0] "OURO-CLIPPY-LOGIC-008")
-    , MkPair String Bool "order-zero-less-equal"
-        (cp_operation_reports 32 [cp_nat_literal 0, cp_operation_local 40] "OURO-CLIPPY-LOGIC-008")
-    , MkPair String Bool "order-reflexive-less-equal"
-        (cp_operation_reports 32 [cp_operation_local 40, cp_operation_local 40] "OURO-CLIPPY-LOGIC-008")
-    , MkPair String Bool "existing-irreflexive-rule-owns-zero-self"
-        (cp_operation_clean 26 [cp_nat_literal 0, cp_nat_literal 0])
-    , MkPair String Bool "inverted-bounds-33"
-        (cp_operation_reports 33 [cp_nat_literal 9, cp_nat_literal 2, cp_operation_local 40] "OURO-CLIPPY-LOGIC-009")
-    , MkPair String Bool "inverted-bounds-34"
-        (cp_operation_reports 34 [cp_nat_literal 9, cp_nat_literal 2, cp_operation_local 40] "OURO-CLIPPY-LOGIC-009")
-    , MkPair String Bool "ordered-bounds-33"
-        (cp_operation_clean 33 [cp_nat_literal 2, cp_nat_literal 9, cp_operation_local 40])
-    , MkPair String Bool "unknown-bounds-33"
-        (cp_operation_clean 33 [cp_operation_local 40, cp_operation_local 41, cp_operation_local 42])
-    , MkPair String Bool "ordered-bounds-34"
-        (cp_operation_clean 34 [cp_nat_literal 2, cp_nat_literal 9, cp_operation_local 40])
-    , MkPair String Bool "unknown-bounds-34"
-        (cp_operation_clean 34 [cp_operation_local 40, cp_operation_local 41, cp_operation_local 42])
-    , MkPair String Bool "empty-concat-left"
-        (cp_operation_reports 21 [cp_text_literal 7, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-009")
-    , MkPair String Bool "empty-concat-right"
-        (cp_operation_reports 21 [cp_operation_local 40, cp_text_literal 7] "OURO-CLIPPY-REDUNDANT-009")
-    , MkPair String Bool "nonempty-concat"
-        (cp_operation_clean 21 [cp_text_literal 8, cp_operation_local 40])
-    , MkPair String Bool "missing-intern-is-not-empty"
-        (cp_operation_clean 21 [cp_text_literal 99, cp_operation_local 40])
-    , MkPair String Bool "list-node-is-not-empty-string"
-        (cp_operation_clean 21 [CmValueOf 5 7 0 False False True, cp_operation_local 40])
+    let operand : CmValue := cp_operation_local 40 in
+    let nat_zero : CmValue := cp_nat_literal 0 in
+    let nat_one : CmValue := cp_nat_literal 1 in
+    [ cp_report_case "neutral-add-left" 27 [nat_zero, operand] "OURO-CLIPPY-REDUNDANT-008"
+    , cp_report_case "neutral-add-right" 27 [operand, nat_zero] "OURO-CLIPPY-REDUNDANT-008"
+    , cp_report_case "neutral-sub-right" 28 [operand, nat_zero] "OURO-CLIPPY-REDUNDANT-008"
+    , cp_report_case "neutral-mul-left" 29 [nat_one, operand] "OURO-CLIPPY-REDUNDANT-008"
+    , cp_report_case "neutral-mul-right" 29 [operand, nat_one] "OURO-CLIPPY-REDUNDANT-008"
+    , cp_report_case "neutral-divide-one" 30 [operand, nat_one] "OURO-CLIPPY-REDUNDANT-008"
+    , cp_report_case "erasing-mul-left" 29 [nat_zero, operand] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "erasing-mul-right" 29 [operand, nat_zero] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "erasing-sub-from-zero" 28 [nat_zero, operand] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "erasing-sub-alias" 28 [operand, operand] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "erasing-mod-one" 31 [operand, nat_one] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "erasing-sub-zero-zero" 28 [nat_zero, nat_zero] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "erasing-mul-zero-one" 29 [nat_zero, nat_one] "OURO-CLIPPY-LOGIC-010"
+    , cp_report_case "zero-divisor-30" 30 [operand, nat_zero] "OURO-CLIPPY-LOGIC-007"
+    , cp_report_case "zero-divisor-31" 31 [operand, nat_zero] "OURO-CLIPPY-LOGIC-007"
+    , cp_report_case "order-less-zero" 26 [operand, nat_zero] "OURO-CLIPPY-LOGIC-008"
+    , cp_report_case "order-zero-less-equal" 32 [nat_zero, operand] "OURO-CLIPPY-LOGIC-008"
+    , cp_report_case "order-reflexive-less-equal" 32 [operand, operand] "OURO-CLIPPY-LOGIC-008"
+    , cp_clean_case "existing-irreflexive-rule-owns-zero-self" 26 [nat_zero, nat_zero]
+    , cp_report_case "inverted-bounds-33" 33
+        [cp_nat_literal 9, cp_nat_literal 2, operand] "OURO-CLIPPY-LOGIC-009"
+    , cp_report_case "inverted-bounds-34" 34
+        [cp_nat_literal 9, cp_nat_literal 2, operand] "OURO-CLIPPY-LOGIC-009"
+    , cp_clean_case "ordered-bounds-33" 33 [cp_nat_literal 2, cp_nat_literal 9, operand]
+    , cp_clean_case "unknown-bounds-33" 33 [operand, cp_operation_local 41, cp_operation_local 42]
+    , cp_clean_case "ordered-bounds-34" 34 [cp_nat_literal 2, cp_nat_literal 9, operand]
+    , cp_clean_case "unknown-bounds-34" 34 [operand, cp_operation_local 41, cp_operation_local 42]
+    , cp_report_case "empty-concat-left" 21 [cp_text_literal 7, operand] "OURO-CLIPPY-REDUNDANT-009"
+    , cp_report_case "empty-concat-right" 21 [operand, cp_text_literal 7] "OURO-CLIPPY-REDUNDANT-009"
+    , cp_clean_case "nonempty-concat" 21 [cp_text_literal 8, operand]
+    , cp_clean_case "missing-intern-is-not-empty" 21 [cp_text_literal 99, operand]
+    , cp_clean_case "list-node-is-not-empty-string" 21 [CmValueOf 5 7 0 False False True, operand]
     ];
 
 def cp_boolean_collection_laws : List (Pair String Bool) :=
-    [ MkPair String Bool "Boolean-identity-and"
-        (cp_operation_reports 35 [cp_operation_global 100, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-010")
-    , MkPair String Bool "Boolean-idempotence-and"
-        (cp_operation_reports 35 [cp_operation_local 40, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-010")
-    , MkPair String Bool "Boolean-absorber-and"
-        (cp_operation_reports 35 [cp_operation_global 101, cp_operation_local 40] "OURO-CLIPPY-LOGIC-011")
-    , MkPair String Bool "different-Boolean-values-and"
-        (cp_operation_clean 35 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "shadowed-constructor-and"
-        (cp_operation_clean 35 [cp_operation_local 100, cp_operation_local 40])
-    , MkPair String Bool "unknown-constructor-and"
-        (cp_operation_clean 35 [cp_operation_global 999, cp_operation_local 40])
-    , MkPair String Bool "Boolean-identity-or"
-        (cp_operation_reports 36 [cp_operation_global 101, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-010")
-    , MkPair String Bool "Boolean-idempotence-or"
-        (cp_operation_reports 36 [cp_operation_local 40, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-010")
-    , MkPair String Bool "Boolean-absorber-or"
-        (cp_operation_reports 36 [cp_operation_global 100, cp_operation_local 40] "OURO-CLIPPY-LOGIC-011")
-    , MkPair String Bool "different-Boolean-values-or"
-        (cp_operation_clean 36 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "shadowed-constructor-or"
-        (cp_operation_clean 36 [cp_operation_local 101, cp_operation_local 40])
-    , MkPair String Bool "unknown-constructor-or"
-        (cp_operation_clean 36 [cp_operation_global 999, cp_operation_local 40])
-    , MkPair String Bool "zero-list-count-40"
-        (cp_operation_reports 40 [cp_operation_global 200, cp_nat_literal 0, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-011")
-    , MkPair String Bool "nonzero-list-count-40"
-        (cp_operation_clean 40 [cp_operation_global 200, cp_nat_literal 2, cp_operation_local 40])
-    , MkPair String Bool "unknown-list-count-40"
-        (cp_operation_clean 40 [cp_operation_global 200, cp_operation_local 41, cp_operation_local 40])
-    , MkPair String Bool "zero-list-count-41"
-        (cp_operation_reports 41 [cp_operation_global 200, cp_nat_literal 0, cp_operation_local 40] "OURO-CLIPPY-REDUNDANT-011")
-    , MkPair String Bool "nonzero-list-count-41"
-        (cp_operation_clean 41 [cp_operation_global 200, cp_nat_literal 2, cp_operation_local 40])
-    , MkPair String Bool "unknown-list-count-41"
-        (cp_operation_clean 41 [cp_operation_global 200, cp_operation_local 41, cp_operation_local 40])
-    , MkPair String Bool "unrelated-arguments-27"
-        (cp_operation_clean 27 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-28"
-        (cp_operation_clean 28 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-29"
-        (cp_operation_clean 29 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-30"
-        (cp_operation_clean 30 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-31"
-        (cp_operation_clean 31 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-26"
-        (cp_operation_clean 26 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-32"
-        (cp_operation_clean 32 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-35"
-        (cp_operation_clean 35 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-36"
-        (cp_operation_clean 36 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unrelated-arguments-21"
-        (cp_operation_clean 21 [cp_operation_local 40, cp_operation_local 41])
-    , MkPair String Bool "unknown-operation"
-        (cp_operation_clean 0 [cp_operation_local 40, cp_nat_literal 0])
-    , MkPair String Bool "unknown-value"
-        (cp_operation_clean 27 [cm_unknown 40, cp_nat_literal 0])
-    , MkPair String Bool "partial-call"
-        (cp_operation_clean 27 [cp_nat_literal 0])
-    , MkPair String Bool "overapplied-call"
-        (cp_operation_clean 27 [cp_operation_local 40, cp_nat_literal 0, cp_operation_local 41])
-    , MkPair String Bool "IO-Nat-is-not-a-literal"
-        (cp_operation_clean 30 [cp_operation_local 40, cm_as_io (cp_nat_literal 0)])
+    let operand : CmValue := cp_operation_local 40 in
+    let other : CmValue := cp_operation_local 41 in
+    let bool_true : CmValue := cp_operation_global 100 in
+    let bool_false : CmValue := cp_operation_global 101 in
+    let element_type : CmValue := cp_operation_global 200 in
+    let nat_zero : CmValue := cp_nat_literal 0 in
+    [ cp_report_case "Boolean-identity-and" 35 [bool_true, operand] "OURO-CLIPPY-REDUNDANT-010"
+    , cp_report_case "Boolean-idempotence-and" 35 [operand, operand] "OURO-CLIPPY-REDUNDANT-010"
+    , cp_report_case "Boolean-absorber-and" 35 [bool_false, operand] "OURO-CLIPPY-LOGIC-011"
+    , cp_clean_case "different-Boolean-values-and" 35 [operand, other]
+    , cp_clean_case "shadowed-constructor-and" 35 [cp_operation_local 100, operand]
+    , cp_clean_case "unknown-constructor-and" 35 [cp_operation_global 999, operand]
+    , cp_report_case "Boolean-identity-or" 36 [bool_false, operand] "OURO-CLIPPY-REDUNDANT-010"
+    , cp_report_case "Boolean-idempotence-or" 36 [operand, operand] "OURO-CLIPPY-REDUNDANT-010"
+    , cp_report_case "Boolean-absorber-or" 36 [bool_true, operand] "OURO-CLIPPY-LOGIC-011"
+    , cp_clean_case "different-Boolean-values-or" 36 [operand, other]
+    , cp_clean_case "shadowed-constructor-or" 36 [cp_operation_local 101, operand]
+    , cp_clean_case "unknown-constructor-or" 36 [cp_operation_global 999, operand]
+    , cp_report_case "zero-list-count-40" 40
+        [element_type, nat_zero, operand] "OURO-CLIPPY-REDUNDANT-011"
+    , cp_clean_case "nonzero-list-count-40" 40 [element_type, cp_nat_literal 2, operand]
+    , cp_clean_case "unknown-list-count-40" 40 [element_type, other, operand]
+    , cp_report_case "zero-list-count-41" 41
+        [element_type, nat_zero, operand] "OURO-CLIPPY-REDUNDANT-011"
+    , cp_clean_case "nonzero-list-count-41" 41 [element_type, cp_nat_literal 2, operand]
+    , cp_clean_case "unknown-list-count-41" 41 [element_type, other, operand]
+    , cp_clean_case "unrelated-arguments-27" 27 [operand, other]
+    , cp_clean_case "unrelated-arguments-28" 28 [operand, other]
+    , cp_clean_case "unrelated-arguments-29" 29 [operand, other]
+    , cp_clean_case "unrelated-arguments-30" 30 [operand, other]
+    , cp_clean_case "unrelated-arguments-31" 31 [operand, other]
+    , cp_clean_case "unrelated-arguments-26" 26 [operand, other]
+    , cp_clean_case "unrelated-arguments-32" 32 [operand, other]
+    , cp_clean_case "unrelated-arguments-35" 35 [operand, other]
+    , cp_clean_case "unrelated-arguments-36" 36 [operand, other]
+    , cp_clean_case "unrelated-arguments-21" 21 [operand, other]
+    , cp_clean_case "unknown-operation" 0 [operand, nat_zero]
+    , cp_clean_case "unknown-value" 27 [cm_unknown 40, nat_zero]
+    , cp_clean_case "partial-call" 27 [nat_zero]
+    , cp_clean_case "overapplied-call" 27 [operand, nat_zero, other]
+    , cp_clean_case "IO-Nat-is-not-a-literal" 30 [operand, cm_as_io (cp_nat_literal 0)]
     , MkPair String Bool "effectful-operation-has-no-proof"
         (cp_no_finding (cp_operation_state (CmCall 20 300 1 0 27 False 0 [cp_operation_local 40, cp_nat_literal 0] False)))
     , MkPair String Bool "absent-constructor-metadata"

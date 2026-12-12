@@ -215,22 +215,15 @@ def skip_ws : Nat -> List Nat -> List Nat :=
         match src with
         | Nil => Nil Nat
         | Cons c rest =>
-            match source_is_ws c with
-            | True => skip_ws fuel' rest
-            | False =>
-                match eqNat c ch_dash with
-                | True =>
-                    match rest with
-                    | Nil => src
-                    | Cons c2 rest2 =>
-                        match eqNat c2 ch_dash with
-                        | True => skip_ws(fuel', skip_line fuel' rest2)
-                        | False => src
-                        end
-                    end
-                | False => src
+            if source_is_ws c then skip_ws fuel' rest
+            else if eqNat c ch_dash then
+                match rest with
+                | Nil => src
+                | Cons c2 rest2 =>
+                    if eqNat c2 ch_dash then skip_ws(fuel', skip_line fuel' rest2)
+                    else src
                 end
-            end
+            else src
         end
     end;
 
@@ -256,56 +249,37 @@ def number_digit (base : Nat) (c : Nat) : Maybe Nat :=
     match source_hex_digit c with
     | Nothing => Nothing Nat
     | Just digit =>
-        match compiler_lt_nat digit base with
-        | True => Just Nat digit
-        | False => Nothing Nat
-        end
+        if compiler_lt_nat digit base then Just Nat digit else Nothing Nat
     end;
 
 def number_digits : List Nat -> Nat -> Nat -> Bool -> Maybe Nat :=
   fix number_digits (chars : List Nat) (base : Nat) (acc : Nat) (after_digit : Bool)
       : Maybe Nat :=
     match chars with
-    | Nil =>
-        match after_digit with
-        | True => Just Nat acc
-        | False => Nothing Nat
-        end
+    | Nil => if after_digit then Just Nat acc else Nothing Nat
     | Cons c rest =>
-        match eqNat c ch_under with
-        | True =>
-            match after_digit with
-            | True => number_digits rest base acc False
-            | False => Nothing Nat
-            end
-        | False =>
+        if eqNat c ch_under then
+            if after_digit then number_digits rest base acc False else Nothing Nat
+        else
             match number_digit base c with
             | Nothing => Nothing Nat
             | Just digit => number_digits rest base (add(mul acc base, digit)) True
             end
-        end
     end;
 
 def parse_number (chars : List Nat) : Maybe Nat :=
     match chars with
     | Nil => Nothing Nat
     | Cons first rest =>
-        match eqNat first ch_zero with
-        | False => number_digits chars 10 Z False
-        | True =>
+        if eqNat first ch_zero then
             match rest with
             | Nil => Just Nat Z
             | Cons marker digits =>
-                match orb(eqNat marker 120, eqNat marker 88) with
-                | True => number_digits digits 16 Z False
-                | False =>
-                    match orb(eqNat marker 98, eqNat marker 66) with
-                    | True => number_digits digits 2 Z False
-                    | False => number_digits chars 10 Z False
-                    end
-                end
+                if orb(eqNat marker 120, eqNat marker 88) then number_digits digits 16 Z False
+                else if orb(eqNat marker 98, eqNat marker 66) then number_digits digits 2 Z False
+                else number_digits chars 10 Z False
             end
-        end
+        else number_digits chars 10 Z False
     end;
 
 -- The import-aware lexer accepts `@` inside preprocessed names. Ordinary
@@ -444,78 +418,43 @@ def lexer_step_plain (step : LexerStep InternState) : Step :=
   end;
 
 def lexer_tok_simple1 (State : Type) (c : Nat) (rest : List Nat) (st : State) : Maybe (LexerStep State) :=
-    match eqNat c ch_lparen with
-    | True => Just(LexerStep State, LexerToken State TLparen rest st)
-    | False =>
-        match eqNat c ch_rparen with
-        | True => Just(LexerStep State, LexerToken State TRparen rest st)
-        | False =>
-            match eqNat c ch_bar with
-            | True =>
-                match rest with
-                | Nil => Just(LexerStep State, LexerToken State TBar rest st)
-                | Cons c2 rest2 =>
-                    match eqNat c2 ch_gt with
-                    | True => Just(LexerStep State, LexerToken State TPipe rest2 st)
-                    | False => Just(LexerStep State, LexerToken State TBar rest st)
-                    end
-                end
-            | False =>
-                match eqNat c ch_semi with
-                | True => Just(LexerStep State, LexerToken State TSemi rest st)
-                | False =>
-                    match eqNat c ch_comma with
-                    | True => Just(LexerStep State, LexerToken State TComma rest st)
-                    | False => Nothing (LexerStep State)
-                    end
-                end
-            end
+    if eqNat c ch_lparen then Just(LexerStep State, LexerToken State TLparen rest st)
+    else if eqNat c ch_rparen then Just(LexerStep State, LexerToken State TRparen rest st)
+    else if eqNat c ch_bar then
+        match rest with
+        | Nil => Just(LexerStep State, LexerToken State TBar rest st)
+        | Cons c2 rest2 =>
+            if eqNat c2 ch_gt then Just(LexerStep State, LexerToken State TPipe rest2 st)
+            else Just(LexerStep State, LexerToken State TBar rest st)
         end
-    end;
+    else if eqNat c ch_semi then Just(LexerStep State, LexerToken State TSemi rest st)
+    else if eqNat c ch_comma then Just(LexerStep State, LexerToken State TComma rest st)
+    else Nothing (LexerStep State);
 
 def lexer_tok_simple2 (State : Type) (c : Nat) (rest : List Nat) (st : State) : Maybe (LexerStep State) :=
-    match eqNat c ch_lbrace with
-    | True => Just(LexerStep State, LexerToken State TBraceL rest st)
-    | False =>
-        match eqNat c ch_rbrace with
-        | True => Just(LexerStep State, LexerToken State TBraceR rest st)
-        | False =>
-            match eqNat c ch_bang with
-            | True => Just(LexerStep State, LexerToken State TExclam rest st)
-            | False =>
-                match eqNat c ch_lbracket with
-                | True => Just(LexerStep State, LexerToken State TBracketL rest st)
-                | False =>
-                    match eqNat c ch_rbracket with
-                    | True => Just(LexerStep State, LexerToken State TBracketR rest st)
-                    | False => Nothing (LexerStep State)
-                    end
-                end
-            end
-        end
-    end;
+    if eqNat c ch_lbrace then Just(LexerStep State, LexerToken State TBraceL rest st)
+    else if eqNat c ch_rbrace then Just(LexerStep State, LexerToken State TBraceR rest st)
+    else if eqNat c ch_bang then Just(LexerStep State, LexerToken State TExclam rest st)
+    else if eqNat c ch_lbracket then Just(LexerStep State, LexerToken State TBracketL rest st)
+    else if eqNat c ch_rbracket then Just(LexerStep State, LexerToken State TBracketR rest st)
+    else Nothing (LexerStep State);
 
 def lexer_tok_hole (State : Type)
     (intern_ident_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (rest : List Nat) (st : State) : LexerStep State :=
     match rest with
     | Nil => LexerToken(State, THole (Just Nat Z), Nil Nat, st)
     | Cons c2 rest2 =>
-        match eqNat c2 ch_qmark with
-        | True => LexerToken State TCoalesce rest2 st
-        | False =>
-            match source_is_ident_start c2 with
-            | False => LexerToken State (THole (Just Nat Z)) rest st
-            | True =>
-                match take_ident(fuel', Cons Nat c2 rest2, Nil Nat) with
-                | MkPair name src' =>
-                    if source_word_end src' then
-                        match intern_ident_fn st name with
-                        | MkPair id st' => LexerToken State (THole (Just Nat id)) src' st'
-                        end
-                    else LexerExhausted State st
-                end
+        if eqNat c2 ch_qmark then LexerToken State TCoalesce rest2 st
+        else if source_is_ident_start c2 then
+            match take_ident(fuel', Cons Nat c2 rest2, Nil Nat) with
+            | MkPair name src' =>
+                if source_word_end src' then
+                    match intern_ident_fn st name with
+                    | MkPair id st' => LexerToken State (THole (Just Nat id)) src' st'
+                    end
+                else LexerExhausted State st
             end
-        end
+        else LexerToken State (THole (Just Nat Z)) rest st
     end;
 
 def lexer_tok_string (State : Type)
@@ -557,49 +496,33 @@ def lexer_tok_colon (State : Type) (rest : List Nat) (st : State) : LexerStep St
     match rest with
     | Nil => LexerToken State TColon (Nil Nat) st
     | Cons c2 rest2 =>
-        match eqNat c2 ch_eq with
-        | True => LexerToken State TColonEq rest2 st
-        | False => LexerToken State TColon rest st
-        end
+        if eqNat c2 ch_eq then LexerToken State TColonEq rest2 st
+        else LexerToken State TColon rest st
     end;
 
 def lexer_tok_arrowish (State : Type) (c : Nat) (rest : List Nat) (st : State) : LexerStep State :=
-    match eqNat c ch_dash with
-    | True =>
+    if eqNat c ch_dash then
         match rest with
         | Nil => LexerMalformed State st
         | Cons c2 rest2 =>
-            match eqNat c2 ch_gt with
-            | True => LexerToken State TArrow rest2 st
-            | False => LexerMalformed State st
-            end
+            if eqNat c2 ch_gt then LexerToken State TArrow rest2 st
+            else LexerMalformed State st
         end
-    | False =>
-        match eqNat c ch_eq with
-        | True =>
-            match rest with
-            | Nil => LexerMalformed State st
-            | Cons c2 rest2 =>
-                match eqNat c2 ch_gt with
-                | True => LexerToken State TFatArrow rest2 st
-                | False => LexerMalformed State st
-                end
-            end
-        | False =>
-            match eqNat c ch_lt with
-            | True =>
-                match rest with
-                | Nil => LexerMalformed State st
-                | Cons c2 rest2 =>
-                    match eqNat c2 ch_dash with
-                    | True => LexerToken State TBind rest2 st
-                    | False => LexerMalformed State st
-                    end
-                end
-            | False => LexerMalformed State st
-            end
+    else if eqNat c ch_eq then
+        match rest with
+        | Nil => LexerMalformed State st
+        | Cons c2 rest2 =>
+            if eqNat c2 ch_gt then LexerToken State TFatArrow rest2 st
+            else LexerMalformed State st
         end
-    end;
+    else if eqNat c ch_lt then
+        match rest with
+        | Nil => LexerMalformed State st
+        | Cons c2 rest2 =>
+            if eqNat c2 ch_dash then LexerToken State TBind rest2 st
+            else LexerMalformed State st
+        end
+    else LexerMalformed State st;
 
 def lexer_tok_nat_or_ident (State : Type)
     (intern_ident_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat) (st : State) : LexerStep State :=
@@ -677,67 +600,43 @@ def lexer_next_token_char (State : Type)
         match lexer_tok_simple2 State c rest st with
         | Just s => s
         | Nothing =>
-            match eqNat c ch_qmark with
-            | True => lexer_tok_hole State intern_ident_fn fuel' rest st
-            | False =>
-                match eqNat c source_ch_quote with
-                | True => lexer_tok_character State (S fuel') (Cons Nat c rest) st
-                | False =>
-                match eqNat c ch_dq with
-                | True =>
-                    match source_is_multiline_start (Cons Nat c rest) with
-                    | True => lexer_tok_multiline State intern_string_fn fuel' (Cons Nat c rest) st
-                    | False => lexer_tok_string State intern_string_fn fuel' rest st
-                    end
-                | False =>
-                    match source_is_byte_start (Cons Nat c rest) with
-                    | True => lexer_tok_byte_string State fuel'
-                        (source_drop_prefix source_byte_prefix (Cons Nat c rest)) st
-                    | False =>
-                    match source_is_raw_start (Cons Nat c rest) with
-                    | True =>
-                        match source_take_raw_bounded (S fuel') (Cons Nat c rest) with
-                        | Nothing => LexerMalformed State st
-                        | Just parsed => match parsed with
-                          | MkPair content tail =>
-                              match intern_string_fn st content with
-                                | MkPair id st' => LexerToken State (TString id) tail st'
-                                end
-                          end
-                        end
-                    | False =>
-                    match eqNat c 46 with
-                    | True =>
-                        match rest with
-                        | Cons next tail =>
-                            match eqNat next 46 with
-                            | True =>
-                                match tail with
-                                | Cons after_dots more =>
-                                    match eqNat after_dots ch_eq with
-                                    | True => LexerToken State TDotDotEq more st
-                                    | False => LexerToken State TDotDot tail st
-                                    end
-                                | Nil => LexerToken State TDotDot tail st
-                                end
-                            | False => LexerMalformed State st
-                            end
-                        | Nil => LexerMalformed State st
-                        end
-                    | False => match eqNat c ch_colon with
-                    | True => lexer_tok_colon State rest st
-                    | False =>
-                        match orb(orb(eqNat c ch_dash, eqNat c ch_eq), eqNat c ch_lt) with
-                        | True => lexer_tok_arrowish State c rest st
-                        | False => lexer_tok_nat_or_ident State intern_ident_fn fuel' c rest st
-                        end
-                    end
-                    end
-                    end
-                    end
+            if eqNat c ch_qmark then lexer_tok_hole State intern_ident_fn fuel' rest st
+            else if eqNat c source_ch_quote then
+                lexer_tok_character State (S fuel') (Cons Nat c rest) st
+            else if eqNat c ch_dq then
+                if source_is_multiline_start (Cons Nat c rest) then
+                    lexer_tok_multiline State intern_string_fn fuel' (Cons Nat c rest) st
+                else lexer_tok_string State intern_string_fn fuel' rest st
+            else if source_is_byte_start (Cons Nat c rest) then
+                lexer_tok_byte_string State fuel'
+                  (source_drop_prefix source_byte_prefix (Cons Nat c rest)) st
+            else if source_is_raw_start (Cons Nat c rest) then
+                match source_take_raw_bounded (S fuel') (Cons Nat c rest) with
+                | Nothing => LexerMalformed State st
+                | Just parsed => match parsed with
+                  | MkPair content tail =>
+                      match intern_string_fn st content with
+                      | MkPair id st' => LexerToken State (TString id) tail st'
+                      end
+                  end
                 end
-            end
-            end
+            else if eqNat c 46 then
+                match rest with
+                | Cons next tail =>
+                    if eqNat next 46 then
+                        match tail with
+                        | Cons after_dots more =>
+                            if eqNat after_dots ch_eq then LexerToken State TDotDotEq more st
+                            else LexerToken State TDotDot tail st
+                        | Nil => LexerToken State TDotDot tail st
+                        end
+                    else LexerMalformed State st
+                | Nil => LexerMalformed State st
+                end
+            else if eqNat c ch_colon then lexer_tok_colon State rest st
+            else if orb(orb(eqNat c ch_dash, eqNat c ch_eq), eqNat c ch_lt) then
+                lexer_tok_arrowish State c rest st
+            else lexer_tok_nat_or_ident State intern_ident_fn fuel' c rest st
         end
     end;
 

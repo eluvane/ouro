@@ -312,11 +312,12 @@ def banner (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (supps : List ASupp)
     (okbase : Bool) : String :=
   let nexp : Nat := count_if ADecl ADecl_is_export decls in
-  let nfiles : Nat := length AFile files in
+  let nfiles : String := str_of_nat (length AFile files) in
+  let strict : Bool := o_strict o in
   let p1 : String :=
     str_cat4 "ANALYZE_OK profile="
-      (match (o_strict o) with | True => "strict" | False => "standard" end)
-      " files=" (str_of_nat nfiles) in
+      (match strict with | True => "strict" | False => "standard" end)
+      " files=" nfiles in
   let p2 : String :=
     str_cat4 p1 " imports=" (str_of_nat (length AEdge edges))
       (str_concat(" decls=", str_of_nat (length ADecl decls))) in
@@ -325,7 +326,7 @@ def banner (o : AOpts) (files : List AFile) (edges : List AEdge)
       (str_concat(" exports=", str_of_nat nexp)) in
   let p4 : String :=
     str_cat4 p3 " constructors=" (str_of_nat (count_kind kind_ctor decls))
-      (str_concat(" modules=", str_of_nat nfiles)) in
+      (str_concat(" modules=", nfiles)) in
   let p5 : String :=
     str_cat4 p4 " branches=" (str_of_nat (count_kind kind_branch decls))
       (str_concat(" suppressions=", str_of_nat (length ASupp supps))) in
@@ -337,7 +338,7 @@ def banner (o : AOpts) (files : List AFile) (edges : List AEdge)
       " api_surface=" (tok okbase "baseline" "baseline-required") in
   let p8 : String :=
     str_cat4 p7 " format="
-      (tok(o_strict o, "strict-subset", tok (on_fmt o) "opt-in" "facts-only"))
+      (tok(strict, "strict-subset", tok (on_fmt o) "opt-in" "facts-only"))
       " trust=" in
   str_cat3 p8 (tok (on_trust o) "effects-taint-import" "effects-taint-required")
     " structured=ouro-analyze-drive";
@@ -559,30 +560,17 @@ def analyze_scope_values : List String -> List String :=
     | Nil => Nil String
     | Cons word rest =>
         if str_eq word "--" then Nil String
-        else
-          if str_eq word "--scope" then
-            match rest with
-            | Nil => Nil String
-            | Cons scope more => Cons String scope (go more)
-            end
-          else
-            match str_strip_prefix word "--scope=" with
-            | Just scope => Cons String scope (go rest)
-            | Nothing =>
-                if str_eq word "--api-baseline" then
-                  match rest with
-                  | Nil => Nil String
-                  | Cons _ more => go more
-                  end
-                else go rest
-            end
+        else if str_eq word "--scope" then
+          if let Cons scope more := rest then Cons String scope (go more) else Nil String
+        else if let Just scope := str_strip_prefix word "--scope=" then Cons String scope (go rest)
+        else if str_eq word "--api-baseline" then
+          if let Cons _ more := rest then go more else Nil String
+        else go rest
     end;
 
 def scopes_of (a : Args) (argv : List String) : List String :=
-  match append(String, analyze_scope_values (tail String argv), args_positional a) with
-  | Nil => default_scopes
-  | Cons scope rest => Cons String scope rest
-  end;
+  let scopes : List String := append(String, analyze_scope_values (tail String argv), args_positional a) in
+  if let Nil := scopes then default_scopes else scopes;
 
 def finalize_opts (o : AOpts) : AOpts :=
   if andb(o_fix o, notb (o_bexp o)) then o_clear_base o else o;

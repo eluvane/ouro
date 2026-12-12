@@ -8,89 +8,67 @@ def parse_record_fields (input : List Nat) (initial : List RecField) : RecParse 
     | Z => RecPErr rec_code_malformed
     | S remaining =>
         let xs1 : List Nat := skip_ws_p xs in
-        match word_at w_end xs1 with
-        | True =>
+        if word_at w_end xs1 then
             let after : List Nat := skip_ws_p (source_drop_prefix w_end xs1) in
-            match after with
-            | Cons c rest =>
-                match eqNat c ch_semi_p with
-                | True =>
-                    RecPOk (MkRecInfo(Nil Nat, Nil Nat, Nil Nat, reverse RecField fs,
-                      empty_rec_owner_scope))
-                      (Nil Nat) rest
-                | False =>
-                    RecPOk (MkRecInfo(Nil Nat, Nil Nat, Nil Nat, reverse RecField fs,
-                      empty_rec_owner_scope))
-                      (Nil Nat) after
-                end
-            | Nil =>
-                RecPOk (MkRecInfo(Nil Nat, Nil Nat, Nil Nat, reverse RecField fs,
-                  empty_rec_owner_scope))
-                  (Nil Nat) (Nil Nat)
-            end
-        | False =>
-            match word_at w_constructor xs1 with
-            | True =>
-                match source_take_ident (skip_ws_p (source_drop_prefix w_constructor xs1)) with
-                | MkPair ctor rest =>
-                    match ctor with
+            let tail : List Nat :=
+              match after with
+              | Cons c rest => if eqNat c ch_semi_p then rest else after
+              | Nil => Nil Nat
+              end in
+            RecPOk (MkRecInfo(Nil Nat, Nil Nat, Nil Nat, reverse RecField fs,
+              empty_rec_owner_scope))
+              (Nil Nat) tail
+        else if word_at w_constructor xs1 then
+            match source_take_ident (skip_ws_p (source_drop_prefix w_constructor xs1)) with
+            | MkPair ctor rest =>
+                match ctor with
+                | Nil => RecPErr rec_code_malformed
+                | Cons _ _ =>
+                    match skip_ws_p rest with
+                    | Cons c rest2 =>
+                        if eqNat c ch_semi_p then
+                            match parse_record_fields remaining rest2 fs with
+                            | RecPErr e => RecPErr e
+                            | RecPOk ri sort tail =>
+                                match ri with
+                                | MkRecInfo _ n _ fs2 imports =>
+                                    RecPOk (MkRecInfo (Nil Nat) n ctor fs2 imports) sort tail
+                                end
+                            end
+                        else RecPErr rec_code_malformed
                     | Nil => RecPErr rec_code_malformed
-                    | Cons _ _ =>
+                    end
+                end
+            end
+        else
+            match source_take_ident xs1 with
+            | MkPair fld rest =>
+                match fld with
+                | Nil => RecPErr rec_code_malformed
+                | Cons _ _ =>
+                    if field_named fld fs then RecPErr rec_code_dup
+                    else
                         match skip_ws_p rest with
                         | Cons c rest2 =>
-                            match eqNat c ch_semi_p with
-                            | True =>
-                                match parse_record_fields remaining rest2 fs with
-                                | RecPErr e => RecPErr e
-                                | RecPOk ri sort tail =>
-                                    match ri with
-                                    | MkRecInfo _ n _ fs2 imports =>
-                                        RecPOk (MkRecInfo (Nil Nat) n ctor fs2 imports) sort tail
+                            if eqNat c ch_colon_p then
+                                match take_until_char ch_semi_p rest2 with
+                                | MkPair ty rest3 =>
+                                    match rest3 with
+                                    | Cons sc rest4 =>
+                                        if eqNat sc ch_semi_p then
+                                            parse_record_fields remaining rest4
+                                              (Cons RecField
+                                                (MkRecField(fld, trim_left_bytes ty))
+                                                fs)
+                                        else RecPErr rec_code_malformed
+                                    | Nil => RecPErr rec_code_malformed
                                     end
                                 end
-                            | False => RecPErr rec_code_malformed
-                            end
+                            else RecPErr rec_code_malformed
                         | Nil => RecPErr rec_code_malformed
                         end
-                    end
-                end
-            | False =>
-                match source_take_ident xs1 with
-                | MkPair fld rest =>
-                    match fld with
-                    | Nil => RecPErr rec_code_malformed
-                    | Cons _ _ =>
-                        match field_named fld fs with
-                        | True => RecPErr rec_code_dup
-                        | False =>
-                            match skip_ws_p rest with
-                            | Cons c rest2 =>
-                                match eqNat c ch_colon_p with
-                                | True =>
-                                    match take_until_char ch_semi_p rest2 with
-                                    | MkPair ty rest3 =>
-                                        match rest3 with
-                                        | Cons sc rest4 =>
-                                            match eqNat sc ch_semi_p with
-                                            | True =>
-                                                parse_record_fields remaining rest4
-                                                  (Cons RecField
-                                                    (MkRecField(fld, trim_left_bytes ty))
-                                                    fs)
-                                            | False => RecPErr rec_code_malformed
-                                            end
-                                        | Nil => RecPErr rec_code_malformed
-                                        end
-                                    end
-                                | False => RecPErr rec_code_malformed
-                                end
-                            | Nil => RecPErr rec_code_malformed
-                            end
-                        end
-                    end
                 end
             end
-        end
     end) (S (length Nat input)) input initial;
 
 def parse_record (src : List Nat) : RecParse :=
@@ -284,11 +262,7 @@ def lookup_val (idx : Nat) : List (Pair Nat (List Nat)) -> List Nat :=
     | Nil => Nil Nat
     | Cons p rest =>
         match p with
-        | MkPair i v =>
-            match eqNat i idx with
-            | True => v
-            | False => lookup_val rest
-            end
+        | MkPair i v => if eqNat i idx then v else lookup_val rest
         end
     end;
 
@@ -310,42 +284,35 @@ def parse_literal_field_value (field : List Nat) (after : List Nat)
   match after with
   | Nil => Just(Pair(List Nat, List Nat), MkPair(List Nat, List Nat, field, Nil Nat))
   | Cons c rest =>
-      match eqNat c ch_comma_p with
-      | True => Just(Pair(List Nat, List Nat), MkPair(List Nat, List Nat, field, rest))
-      | False =>
-          match eqNat c ch_colon_p with
-          | False => Nothing (Pair(List Nat, List Nat))
-          | True =>
-              match rest with
-              | Nil => Nothing (Pair(List Nat, List Nat))
-              | Cons equals value_src =>
-                  match eqNat equals ch_eq_p with
-                  | False => Nothing (Pair(List Nat, List Nat))
-                  | True =>
-                      match take_until_comma_or_end value_src with
-                      | MkPair raw remainder =>
-                          -- Keep a trailing comment's newline before generated parentheses.
-                          let value : List Nat := skip_ws_p raw in
-                          match value with
-                          | Nil => Nothing (Pair(List Nat, List Nat))
-                          | Cons _ _ =>
-                              let next : List Nat := skip_ws_p remainder in
-                              match next with
-                              | Nil => Just(Pair(List Nat, List Nat),
-                                  MkPair(List Nat, List Nat, raw, Nil Nat))
-                              | Cons comma tail =>
-                                  match eqNat comma ch_comma_p with
-                                  | True => Just(Pair(List Nat, List Nat),
-                                      MkPair(List Nat, List Nat, raw, tail))
-                                  | False => Nothing (Pair(List Nat, List Nat))
-                                  end
-                              end
+      if eqNat c ch_comma_p then
+          Just(Pair(List Nat, List Nat), MkPair(List Nat, List Nat, field, rest))
+      else if eqNat c ch_colon_p then
+          match rest with
+          | Nil => Nothing (Pair(List Nat, List Nat))
+          | Cons equals value_src =>
+              if eqNat equals ch_eq_p then
+                  match take_until_comma_or_end value_src with
+                  | MkPair raw remainder =>
+                      -- Keep a trailing comment's newline before generated parentheses.
+                      let value : List Nat := skip_ws_p raw in
+                      match value with
+                      | Nil => Nothing (Pair(List Nat, List Nat))
+                      | Cons _ _ =>
+                          let next : List Nat := skip_ws_p remainder in
+                          match next with
+                          | Nil => Just(Pair(List Nat, List Nat),
+                              MkPair(List Nat, List Nat, raw, Nil Nat))
+                          | Cons comma tail =>
+                              if eqNat comma ch_comma_p then
+                                  Just(Pair(List Nat, List Nat),
+                                    MkPair(List Nat, List Nat, raw, tail))
+                              else Nothing (Pair(List Nat, List Nat))
                           end
                       end
                   end
-              end
+              else Nothing (Pair(List Nat, List Nat))
           end
-      end
+      else Nothing (Pair(List Nat, List Nat))
   end;
 
 def fill_literal_go (fs : List RecField) (ctor : List Nat) (n : Nat)
@@ -357,51 +324,42 @@ def fill_literal_go (fs : List RecField) (ctor : List Nat) (n : Nat)
     | Z => RwErr rec_code_malformed
     | S remaining =>
         let xs1 : List Nat := skip_ws_p xs in
-        match xs1 with
-        | Nil =>
-            match all_seen n seen with
-            | False => RwErr rec_code_missing
-            | True => RwOk(build_ctor_app ctor fs vals, Nil Nat)
-            end
-        | Cons c _ =>
-            match eqNat c ch_rbrace_p with
-            | True =>
-                match all_seen n seen with
-                | False => RwErr rec_code_missing
-                | True => RwOk(build_ctor_app ctor fs vals, Nil Nat)
-                end
-            | False =>
-                match source_take_ident xs1 with
-                | MkPair fld rest =>
-                    match fld with
-                    | Nil => RwErr rec_code_malformed
-                    | Cons _ _ =>
-                        match parse_literal_field_value fld (skip_ws_p rest) with
-                        | Nothing => RwErr rec_code_malformed
-                        | Just parsed =>
-                            match parsed with
-                            | MkPair value tail =>
-                                match find_field_idx fld fs with
-                                | Nothing => RwErr rec_code_unknown
-                                | Just idx =>
-                                    match memNat idx seen with
-                                    | True => RwErr rec_code_dup
-                                    | False =>
-                                        match rewrite_value idx value with
-                                        | RwErr code => RwErr code
-                                        | RwOk rewritten _ =>
-                                            fill_literal_go remaining tail (Cons Nat idx seen)
-                                              (Cons (Pair(Nat, List Nat))
-                                                (MkPair Nat (List Nat) idx rewritten) vals)
-                                        end
+        let at_end : Bool :=
+          match xs1 with
+          | Nil => True
+          | Cons c _ => eqNat c ch_rbrace_p
+          end in
+        if at_end then
+            if all_seen n seen then RwOk(build_ctor_app ctor fs vals, Nil Nat)
+            else RwErr rec_code_missing
+        else
+            match source_take_ident xs1 with
+            | MkPair fld rest =>
+                match fld with
+                | Nil => RwErr rec_code_malformed
+                | Cons _ _ =>
+                    match parse_literal_field_value fld (skip_ws_p rest) with
+                    | Nothing => RwErr rec_code_malformed
+                    | Just parsed =>
+                        match parsed with
+                        | MkPair value tail =>
+                            match find_field_idx fld fs with
+                            | Nothing => RwErr rec_code_unknown
+                            | Just idx =>
+                                if memNat idx seen then RwErr rec_code_dup
+                                else
+                                    match rewrite_value idx value with
+                                    | RwErr code => RwErr code
+                                    | RwOk rewritten _ =>
+                                        fill_literal_go remaining tail (Cons Nat idx seen)
+                                          (Cons (Pair(Nat, List Nat))
+                                            (MkPair Nat (List Nat) idx rewritten) vals)
                                     end
-                                end
                             end
                         end
                     end
                 end
             end
-        end
     end) (S (length Nat input)) input initial_seen initial_vals;
 
 def fill_literal (fs : List RecField) (ctor : List Nat) (inner : List Nat)

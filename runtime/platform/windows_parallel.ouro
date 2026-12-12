@@ -36,16 +36,14 @@ private def parallel_process_copy_argument (value : String) (scratch : RawPtr U8
     (one : USize) (running : U8) : Runtime U32 :=
     let zero : USize := usize_sub one one in
     do let! cursor := runtime_loop USize zero
-         (fun (offset : USize) => runtime_pure U8 (match usize_less offset bytes with
-           | True => running | False => u8_sub running running end))
+         (fun (offset : USize) => runtime_pure U8 (if usize_less offset bytes then running else u8_sub running running))
          (fun (offset : USize) => match u8_from_nat (prim_string_byte_at value (parallel_process_usize_to_nat offset)) with
            | Nothing => runtime_pure(USize, usize_add bytes one)
            | Just byte => do let! address := raw_add U8 scratch offset;
                              raw_store_u8 address byte;
                              runtime_pure(USize, usize_add offset one)
            end);
-       runtime_pure U32 (match usize_equal cursor bytes with
-         | True => raw_size_to_u32 zero | False => raw_windows_parameter_error one end);
+       runtime_pure U32 (if usize_equal cursor bytes then raw_size_to_u32 zero else raw_windows_parameter_error one);
 
 private def parallel_process_stage_step (owner : RawPtr U8) (scratch : RawPtr U8) (one : USize)
     (running : U8) (overflow : U32) (stage : ParallelArgumentStage) : Runtime ParallelArgumentStage :=
@@ -55,17 +53,15 @@ private def parallel_process_stage_step (owner : RawPtr U8) (scratch : RawPtr U8
       | Nil => runtime_pure ParallelArgumentStage stage
       | Cons value rest => match usize_from_nat (str_len value) with
         | Nothing => runtime_pure(ParallelArgumentStage, ParallelArgumentsFailed overflow)
-        | Just bytes => match usize_less bytes budget with
-          | False => runtime_pure(ParallelArgumentStage, ParallelArgumentsFailed overflow)
-          | True => do let! copied := parallel_process_copy_argument value scratch bytes one running;
-                       match parallel_process_status_zero copied with
-                       | False => runtime_pure(ParallelArgumentStage, ParallelArgumentsFailed copied)
-                       | True => do let! staged := raw_windows_process_managed_push owner scratch bytes;
-                                    runtime_pure ParallelArgumentStage (match parallel_process_status_zero staged with
-                                      | False => ParallelArgumentsFailed staged
-                                      | True => ParallelArgumentsAt rest (usize_sub budget (usize_add bytes one)) end)
-                       end
-          end
+        | Just bytes => if usize_less bytes budget then
+            do let! copied := parallel_process_copy_argument value scratch bytes one running;
+               if parallel_process_status_zero copied then
+                 do let! staged := raw_windows_process_managed_push owner scratch bytes;
+                    runtime_pure ParallelArgumentStage (if parallel_process_status_zero staged
+                      then ParallelArgumentsAt rest (usize_sub budget (usize_add bytes one))
+                      else ParallelArgumentsFailed staged)
+               else runtime_pure(ParallelArgumentStage, ParallelArgumentsFailed copied)
+          else runtime_pure(ParallelArgumentStage, ParallelArgumentsFailed overflow)
         end
       end
     end;
@@ -92,10 +88,8 @@ private def parallel_process_stage_arguments (owner : RawPtr U8) (scratch : RawP
 private def parallel_process_wait_error (task : ParallelProcessTask) (command : CommandSpec)
     (status : U32) : Runtime ParallelProcessResult :=
     match u32_from_nat 258 with
-    | Just timeout => match u32_equal status timeout with
-      | True => parallel_process_error (ParallelProcessTimedOut task)
-      | False => parallel_process_error (ParallelProcessWaitFailed task (parallel_process_os_error command status))
-      end
+    | Just timeout => if u32_equal status timeout then parallel_process_error (ParallelProcessTimedOut task)
+        else parallel_process_error (ParallelProcessWaitFailed task (parallel_process_os_error command status))
     | Nothing => parallel_process_error (ParallelProcessWaitFailed task (parallel_process_os_error command status))
     end;
 
@@ -103,48 +97,46 @@ private def parallel_process_join (first : CommandSpec) (second : CommandSpec) (
     (second_owner : RawPtr U8) (timeout : U32) (one : USize) : Runtime ParallelProcessResult :=
     do let! started := windows_capture_ticks;
        let! first_status := raw_process_inherit_wait_for first_owner timeout one;
-       match parallel_process_status_zero first_status with
-       | False => parallel_process_wait_error ParallelProcessFirst first first_status
-       | True => do let! now := windows_capture_ticks;
-                    let budget : USize := raw_u32_to_size timeout;
-                    let elapsed : USize := usize_sub (u64_to_usize now) (u64_to_usize started);
-                    let remaining : USize := match usize_less elapsed budget with
-                      | True => usize_sub budget elapsed | False => usize_sub one one end;
-                    let! second_status := raw_process_inherit_wait_for second_owner (raw_size_to_u32 remaining) one;
-                    match parallel_process_status_zero second_status with
-                    | False => parallel_process_wait_error ParallelProcessSecond second second_status
-                    | True => do let exit_offset : USize := raw_process_inherit_exit_offset one;
-                                 let! first_exit := raw_load_word_at first_owner exit_offset;
-                                 let! second_exit := raw_load_word_at second_owner exit_offset;
-                                 runtime_pure ParallelProcessResult (Right ParallelProcessError (Pair Nat Nat)
-                                   (MkPair Nat Nat (parallel_process_u32_to_nat first_exit) (parallel_process_u32_to_nat second_exit)))
-                    end
-       end;
+       if parallel_process_status_zero first_status then
+         do let! now := windows_capture_ticks;
+            let budget : USize := raw_u32_to_size timeout;
+            let elapsed : USize := usize_sub (u64_to_usize now) (u64_to_usize started);
+            let remaining : USize := if usize_less elapsed budget then usize_sub budget elapsed else usize_sub one one;
+            let! second_status := raw_process_inherit_wait_for second_owner (raw_size_to_u32 remaining) one;
+            if parallel_process_status_zero second_status then
+              do let exit_offset : USize := raw_process_inherit_exit_offset one;
+                 let! first_exit := raw_load_word_at first_owner exit_offset;
+                 let! second_exit := raw_load_word_at second_owner exit_offset;
+                 runtime_pure ParallelProcessResult (Right ParallelProcessError (Pair Nat Nat)
+                   (MkPair Nat Nat (parallel_process_u32_to_nat first_exit) (parallel_process_u32_to_nat second_exit)))
+            else parallel_process_wait_error ParallelProcessSecond second second_status
+       else parallel_process_wait_error ParallelProcessFirst first first_status;
 
 private def parallel_process_launch (first : CommandSpec) (second : CommandSpec) (first_owner : RawPtr U8)
     (second_owner : RawPtr U8) (timeout : U32) (one : USize) : Runtime ParallelProcessResult :=
     do let! first_status := raw_process_inherit_start_owned first_owner one;
-       match parallel_process_status_zero first_status with
-       | False => parallel_process_error (ParallelProcessSetupFailed ParallelProcessFirst (parallel_process_os_error first first_status))
-       | True => do let! second_status := raw_process_inherit_start_owned second_owner one;
-                    match parallel_process_status_zero second_status with
-                    | False => parallel_process_error (ParallelProcessSetupFailed ParallelProcessSecond (parallel_process_os_error second second_status))
-                    | True => parallel_process_join first second first_owner second_owner timeout one
-                    end
-       end;
+       if parallel_process_status_zero first_status then
+         do let! second_status := raw_process_inherit_start_owned second_owner one;
+            if parallel_process_status_zero second_status then
+              parallel_process_join first second first_owner second_owner timeout one
+            else parallel_process_error (ParallelProcessSetupFailed ParallelProcessSecond
+              (parallel_process_os_error second second_status))
+       else parallel_process_error (ParallelProcessSetupFailed ParallelProcessFirst
+         (parallel_process_os_error first first_status));
 
 private def parallel_process_stage (first : CommandSpec) (second : CommandSpec) (first_owner : RawPtr U8)
     (second_owner : RawPtr U8) (scratch : RawPtr U8) (budget : USize) (timeout : U32) (one : USize)
     : Runtime ParallelProcessResult :=
     do let! first_status := parallel_process_stage_arguments first_owner scratch one (command_argv first) budget;
-       match parallel_process_status_zero first_status with
-       | False => parallel_process_error (ParallelProcessSetupFailed ParallelProcessFirst (parallel_process_os_error first first_status))
-       | True => do let! second_status := parallel_process_stage_arguments second_owner scratch one (command_argv second) budget;
-                    match parallel_process_status_zero second_status with
-                    | False => parallel_process_error (ParallelProcessSetupFailed ParallelProcessSecond (parallel_process_os_error second second_status))
-                    | True => parallel_process_launch first second first_owner second_owner timeout one
-                    end
-       end;
+       if parallel_process_status_zero first_status then
+         do let! second_status := parallel_process_stage_arguments second_owner scratch one
+              (command_argv second) budget;
+            if parallel_process_status_zero second_status then
+              parallel_process_launch first second first_owner second_owner timeout one
+            else parallel_process_error (ParallelProcessSetupFailed ParallelProcessSecond
+              (parallel_process_os_error second second_status))
+       else parallel_process_error (ParallelProcessSetupFailed ParallelProcessFirst
+         (parallel_process_os_error first first_status));
 
 private def parallel_process_owned (first : CommandSpec) (second : CommandSpec) (first_owner : RawPtr U8)
     (owner_bytes : USize) (budget : USize) (timeout : U32) (one : USize) : Runtime ParallelProcessResult :=
@@ -173,10 +165,8 @@ private def parallel_process_allocate (first : CommandSpec) (second : CommandSpe
     let allocation : USize := usize_add (usize_add owner_bytes owner_bytes) budget in
     do let! owner := raw_pages_allocate allocation (raw_process_eight one);
        let! address := raw_to_bits U8 owner;
-       match usize_equal address (usize_sub one one) with
-       | True => parallel_process_error ParallelProcessAllocationFailed
-       | False => parallel_process_owned first second owner owner_bytes budget timeout one
-       end;
+       if usize_equal address (usize_sub one one) then parallel_process_error ParallelProcessAllocationFailed
+       else parallel_process_owned first second owner owner_bytes budget timeout one;
 
 -- Start both jobs before waiting. The positive, finite timeout covers the
 -- two waits together. Tasks inherit standard streams, directory, and
@@ -187,10 +177,9 @@ def process_run_pair_inherited (timeout_ms : Nat) (first : CommandSpec) (second 
     | Just one, Just timeout =>
         let zero : U32 := raw_size_to_u32 (usize_sub one one) in
         let infinite : U32 := u32_sub zero (raw_size_to_u32 one) in
-        match raw_bool_and (u32_less zero timeout) (u32_less timeout infinite) with
-        | True => parallel_process_allocate first second timeout one
-        | False => parallel_process_error (ParallelProcessInvalidTimeout timeout_ms)
-        end
+        if raw_bool_and (u32_less zero timeout) (u32_less timeout infinite) then
+          parallel_process_allocate first second timeout one
+        else parallel_process_error (ParallelProcessInvalidTimeout timeout_ms)
     | Just _, Nothing => parallel_process_error (ParallelProcessInvalidTimeout timeout_ms)
     | Nothing, Just _ => parallel_process_error ParallelProcessAllocationFailed
     | Nothing, Nothing => parallel_process_error ParallelProcessAllocationFailed

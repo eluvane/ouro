@@ -13,14 +13,10 @@ def command_spec (program : String) (args : List String) : CommandSpec :=
     MkCommandSpec program args;
 
 def command_program (cmd : CommandSpec) : String :=
-    match cmd with
-    | MkCommandSpec program _ => program
-    end;
+    let (MkCommandSpec program _) := cmd in program;
 
 def command_args (cmd : CommandSpec) : List String :=
-    match cmd with
-    | MkCommandSpec _ args => args
-    end;
+    let (MkCommandSpec _ args) := cmd in args;
 
 def command_add_arg (cmd : CommandSpec) (arg : String) : CommandSpec :=
     MkCommandSpec(command_program cmd, snoc String (command_args cmd) arg);
@@ -56,39 +52,31 @@ def process_run_expected_codes (cmd : CommandSpec) (expected : List Nat) : IO (E
        end
 
 def process_stdout_checked (cmd : CommandSpec) : IO (Either ProcessError String) :=
-    do let! result := process_run_spec_checked cmd;
-       match result with
-       | Left e => io_pure(Either ProcessError String, Left ProcessError String e)
-       | Right r => io_pure(Either ProcessError String, Right ProcessError String (proc_stdout r))
-       end
+    match! process_run_spec_checked cmd with
+    | Left e => io_pure(Either ProcessError String, Left ProcessError String e)
+    | Right r => io_pure(Either ProcessError String, Right ProcessError String (proc_stdout r))
+    end
 
 def process_require_empty_stderr (cmd : CommandSpec) (result : ProcResult) : Either ProcessError ProcResult :=
-    match str_null (proc_stderr result) with
-    | True => Right ProcessError ProcResult result
-    | False => Left ProcessError ProcResult (ProcessFailed(command_program cmd, proc_code result, proc_stderr result))
-       end;
+    if str_null (proc_stderr result) then Right ProcessError ProcResult result
+    else Left ProcessError ProcResult (ProcessFailed(command_program cmd, proc_code result, proc_stderr result));
 
 def process_run_expected (cmd : CommandSpec) (expected : Nat) : IO (Either ProcessError ProcResult) :=
     process_run_expected_codes cmd [expected];
 
 def process_run_quiet_checked (cmd : CommandSpec) : IO (Either ProcessError ProcResult) :=
-    do let! result := process_run_spec_checked cmd;
-       match result with
-       | Left e => io_pure(Either ProcessError ProcResult, Left ProcessError ProcResult e)
-       | Right r => io_pure(Either ProcessError ProcResult, process_require_empty_stderr cmd r)
-       end
+    match! process_run_spec_checked cmd with
+    | Left e => io_pure(Either ProcessError ProcResult, Left ProcessError ProcResult e)
+    | Right r => io_pure(Either ProcessError ProcResult, process_require_empty_stderr cmd r)
+    end
 
 def process_plan_empty : ProcessPlan := MkProcessPlan (Nil CommandSpec);
 
 def process_plan_add (plan : ProcessPlan) (cmd : CommandSpec) : ProcessPlan :=
-    match plan with
-    | MkProcessPlan cmds => MkProcessPlan (snoc CommandSpec cmds cmd)
-    end;
+    let (MkProcessPlan cmds) := plan in MkProcessPlan (snoc CommandSpec cmds cmd);
 
 def process_plan_commands (plan : ProcessPlan) : List CommandSpec :=
-    match plan with
-    | MkProcessPlan cmds => cmds
-    end;
+    let (MkProcessPlan cmds) := plan in cmds;
 
 def process_plan_render (plan : ProcessPlan) : String :=
     str_join(" | ", map CommandSpec String command_render (process_plan_commands plan));
@@ -98,16 +86,14 @@ def process_run_specs_checked : List CommandSpec -> IO (Either ProcessError (Lis
       match cmds with
       | Nil => io_pure(Either(ProcessError, List ProcResult), Right(ProcessError, List ProcResult, Nil ProcResult))
       | Cons cmd rest =>
-        do let! first := process_run_spec_checked cmd;
-           match first with
-           | Left e => io_pure(Either(ProcessError, List ProcResult), Left ProcessError (List ProcResult) e)
-           | Right result =>
-             do let! tail_results := process_run_specs_checked rest;
-                match tail_results with
-                | Left e => io_pure(Either(ProcessError, List ProcResult), Left ProcessError (List ProcResult) e)
-                | Right rs => io_pure(Either(ProcessError, List ProcResult), Right(ProcessError, List ProcResult, Cons ProcResult result rs))
-                end
-           end
+        match! process_run_spec_checked cmd with
+        | Left e => io_pure(Either(ProcessError, List ProcResult), Left ProcessError (List ProcResult) e)
+        | Right result =>
+          match! process_run_specs_checked rest with
+          | Left e => io_pure(Either(ProcessError, List ProcResult), Left ProcessError (List ProcResult) e)
+          | Right rs => io_pure(Either(ProcessError, List ProcResult), Right(ProcessError, List ProcResult, Cons ProcResult result rs))
+          end
+        end
       end;
 
 def process_run_plan_checked (plan : ProcessPlan) : IO (Either ProcessError (List ProcResult)) :=

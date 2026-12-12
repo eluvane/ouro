@@ -94,24 +94,17 @@ def import_alias_error (alias : List Nat) (aliases : List (List Nat)) : Nat :=
     match alias with
     | Nil => imp_code_malformed
     | Cons _ _ =>
-        match reserved_alias alias with
-        | True => imp_code_badname
-        | False =>
-            match name_in alias aliases with
-            | True => imp_code_dup
-            | False => Z
-            end
-        end
+        if reserved_alias alias then imp_code_badname
+        else if name_in alias aliases then imp_code_dup
+        else Z
     end;
 
 -- A legacy alias must stay on a single import. Otherwise erasing `as Alias`
 -- would accidentally grant meaning to an alias inside a parser-owned group.
 def import_single_alias_error (alias : List Nat) (aliases : List (List Nat))
     (after : List Nat) : Nat :=
-    match source_starts(n1i 44, skip_ws_i after) with
-    | True => imp_code_malformed
-    | False => import_alias_error alias aliases
-    end;
+    if source_starts(n1i 44, skip_ws_i after) then imp_code_malformed
+    else import_alias_error alias aliases;
 
 def copy_ws_i (acc : List Nat) (src : List Nat)
     : Pair (List Nat) (List Nat) :=
@@ -119,18 +112,10 @@ def copy_ws_i (acc : List Nat) (src : List Nat)
     match xs with
     | Nil => MkPair(List Nat, List Nat, a, Nil Nat)
     | Cons c rest =>
-        match comment with
-        | True => go(rest, Cons Nat c a, notb (eqNat c source_ch_lf))
-        | False =>
-            match source_is_ws c with
-            | True => go rest (Cons Nat c a) False
-            | False =>
-                match source_is_comment xs with
-                | True => go rest (Cons Nat c a) True
-                | False => MkPair(List Nat, List Nat, a, xs)
-                end
-            end
-        end
+        if comment then go(rest, Cons Nat c a, notb (eqNat c source_ch_lf))
+        else if source_is_ws c then go rest (Cons Nat c a) False
+        else if source_is_comment xs then go rest (Cons Nat c a) True
+        else MkPair(List Nat, List Nat, a, xs)
     end) src acc False;
 
 inductive ImpSelectors : Type :=
@@ -144,11 +129,8 @@ def import_selector_conflict (original : List Nat) (local : List Nat)
     | Nil => False
     | Cons item rest => match item with
       | MkImportSelector old new =>
-          match orb(source_bytes_equal original old,
-              source_bytes_equal local new) with
-          | True => True
-          | False => go rest
-          end
+          if orb(source_bytes_equal original old, source_bytes_equal local new) then True
+          else go rest
       end
     end;
 
@@ -220,20 +202,18 @@ inductive ImpClause : Type :=
 
 def import_clause (spelling : List Nat) (after : List Nat) : ImpClause :=
   let first : List Nat := skip_ws_i after in
-  match source_word_at w_exposing first with
-  | False => ImpClauseOk (ImpPlain spelling) after
-  | True => match import_selectors first with
+  if source_word_at w_exposing first then
+    match import_selectors first with
     | ImpSelectorsBad => ImpClauseBad
     | ImpSelectorsOk selectors tail =>
         match skip_ws_i tail with
         | Nil => ImpClauseBad
-        | Cons delimiter _ => match eqNat delimiter ch_semi_i with
-          | True => ImpClauseOk (ImpSelected spelling selectors) tail
-          | False => ImpClauseBad
-          end
+        | Cons delimiter _ =>
+            if eqNat delimiter ch_semi_i then ImpClauseOk (ImpSelected spelling selectors) tail
+            else ImpClauseBad
         end
     end
-  end;
+  else ImpClauseOk (ImpPlain spelling) after;
 
 def imports_maybe_needed (src : List Nat) : Bool :=
   (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool :=
@@ -244,65 +224,50 @@ def imports_maybe_needed (src : List Nat) : Bool :=
         | Nil => False
         | Cons c rest =>
             if eqNat c source_ch_space then go remaining rest False
-            else match source_is_comment_after_head c rest with
-            | True => go(remaining, source_skip_line rest, False)
-            | False =>
-                match eqNat c ch_marker_i with
-                | True => True
-                | False =>
-                    match source_is_literal_start_after_head literal_prior c rest with
-                    | True =>
-                        let tail : List Nat :=
-                          if eqNat c ch_dq_i then source_skip_string rest
-                          else source_skip_literal xs in
-                        go remaining tail False
-                    | False =>
-                        let needed : Bool :=
-                          if eqNat c import_open_head then source_word_at import_open_tail rest
-                          else if eqNat c import_as_head then source_word_at import_as_tail rest
-                          else if eqNat c import_exposing_head then source_word_at import_exposing_tail rest
-                          else False in
-                        if needed then True
-                        else if source_is_ident_start c then go remaining (source_skip_ident rest) True
-                        else go remaining rest (source_is_ident_char c)
-                    end
-                end
-            end
+            else if source_is_comment_after_head c rest then
+                go(remaining, source_skip_line rest, False)
+            else if eqNat c ch_marker_i then True
+            else if source_is_literal_start_after_head literal_prior c rest then
+                let tail : List Nat :=
+                  if eqNat c ch_dq_i then source_skip_string rest
+                  else source_skip_literal xs in
+                go remaining tail False
+            else
+                let needed : Bool :=
+                  if eqNat c import_open_head then source_word_at import_open_tail rest
+                  else if eqNat c import_as_head then source_word_at import_as_tail rest
+                  else if eqNat c import_exposing_head then source_word_at import_exposing_tail rest
+                  else False in
+                if needed then True
+                else if source_is_ident_start c then go remaining (source_skip_ident rest) True
+                else go remaining rest (source_is_ident_char c)
         end
     end) (S (length Nat src)) src False;
 
 def import_path_spelling (src : List Nat) : Maybe (List Nat) :=
-  match source_is_multiline_start src with
-  | True => Nothing (List Nat)
-  | False => match source_is_raw_start src with
-    | True =>
-        match source_take_raw src with
-        | Nothing => Nothing (List Nat)
-        | Just parsed => match parsed with
-          | MkPair path _ => Just(List Nat, path)
-          end
-        end
-    | False =>
-        match src with
-        | Nil => Nothing (List Nat)
-        | Cons quote rest =>
-            match eqNat quote ch_dq_i with
-            | False => Nothing (List Nat)
-            | True =>
-                match take_string (S (length Nat rest)) rest (Nil Nat) with
-                | StrErr => Nothing (List Nat)
-                | StrOk path _ => Just(List Nat, path)
-                end
-              end
-        end
+  if source_is_multiline_start src then Nothing (List Nat)
+  else if source_is_raw_start src then
+    match source_take_raw src with
+    | Nothing => Nothing (List Nat)
+    | Just parsed => match parsed with
+      | MkPair path _ => Just(List Nat, path)
       end
-  end;
+    end
+  else
+    match src with
+    | Nil => Nothing (List Nat)
+    | Cons quote rest =>
+        if eqNat quote ch_dq_i then
+          match take_string (S (length Nat rest)) rest (Nil Nat) with
+          | StrErr => Nothing (List Nat)
+          | StrOk path _ => Just(List Nat, path)
+          end
+        else Nothing (List Nat)
+    end;
 
 def import_mask_byte (byte : Nat) : Nat :=
-  match orb(eqNat byte source_ch_lf, eqNat byte source_ch_cr) with
-  | True => byte
-  | False => source_ch_space
-  end;
+  if orb(eqNat byte source_ch_lf, eqNat byte source_ch_cr) then byte
+  else source_ch_space;
 
 -- Erased import aliases and top-level opens use equal-length whitespace;
 -- expression opens remain in place for lexical module resolution.

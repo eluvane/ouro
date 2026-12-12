@@ -53,6 +53,11 @@ def native_origin_map_known (mapping : NativeSourceMap) (rva : Nat) (symbol : Na
     (path : String) : Bool :=
     native_origin_map_known_span mapping rva symbol generated path native_origin_map_span;
 
+private def native_origin_map_unknown (mapping : NativeSourceMap) (rva : Nat) (symbol : Nat) : Bool :=
+    if let Right found := native_debug_locate_rva mapping rva then
+      if let NativePcUnknown id := found then eqNat id symbol else False
+    else False;
+
 def native_origin_map_boundaries : Bool := native_origin_map_probe
     (fun (packet : CheckedSourcePacket) (state : InternState) (metadata : SourceOriginMetadata) (source : Nat) =>
       match native_debug_build_map packet state metadata native_origin_map_image (native_origin_map_rows source) [] with
@@ -60,7 +65,7 @@ def native_origin_map_boundaries : Bool := native_origin_map_probe
       | Right mapping => andb (native_origin_map_known mapping 100 800 False "main.ouro")
           (andb (native_origin_map_known mapping 109 800 False "main.ouro")
             (andb (native_origin_map_known mapping 110 801 True "main.ouro")
-              (andb (match native_debug_locate_rva mapping 120 with | Right found => match found with | NativePcUnknown id => eqNat id 900 | NativePcOutside => False | NativePcKnown _ _ => False end | Left _ => False end)
+              (andb (native_origin_map_unknown mapping 120 900)
                 (andb (match native_debug_locate_rva mapping 130 with | Right found => match found with | NativePcOutside => True | NativePcUnknown _ => False | NativePcKnown _ _ => False end | Left _ => False end)
                   (match native_debug_locate_pc mapping 8192 8293 with
                    | Right found => match found with | NativePcKnown id _ => eqNat id 800 | NativePcOutside => False | NativePcUnknown _ => False end | Left _ => False end)))))
@@ -112,32 +117,26 @@ def native_origin_map_ambiguous : Bool := native_origin_map_probe
         (MkPair (List SourceModuleSlot) (List SourceCheckedOwner) (checked_source_packet_slots packet) (append SourceCheckedOwner duplicate owners)) in
       match native_debug_build_map repeated state metadata native_origin_map_image (native_origin_map_rows source) [] with
       | Left _ => False
-      | Right mapping => match native_debug_locate_rva mapping 100 with
-        | Right found => match found with | NativePcUnknown id => eqNat id 800 | NativePcOutside => False | NativePcKnown _ _ => False end | Left _ => False
-        end
+      | Right mapping => native_origin_map_unknown mapping 100 800
       end);
 
+private def native_origin_invalid_range (lookup : Either NativeDebugError NativePcSource) (symbol : Nat) : Bool :=
+    if let Left error := lookup then
+      if let NativeDebugInvalidRange id := error then eqNat id symbol else False
+    else False;
+
 def native_origin_map_bad_ranges : Bool :=
-    match native_debug_locate_rva (NativeSourceMapOf
+    native_origin_invalid_range (native_debug_locate_rva (NativeSourceMapOf
       [NativeFunctionSourceAt 1 100 110 (Nothing NativeSourceLocation),
-       NativeFunctionSourceAt 2 109 120 (Nothing NativeSourceLocation)]) 109 with
-    | Left error => if let NativeDebugInvalidRange id := (error : NativeDebugError) then eqNat id 2 else False
-    | Right _ => False
-    end;
+       NativeFunctionSourceAt 2 109 120 (Nothing NativeSourceLocation)]) 109) 2;
 
 def native_origin_map_invalid_bounds : Bool :=
-    andb (match native_debug_locate_rva (NativeSourceMapOf
-        [NativeFunctionSourceAt 1 100 100 (Nothing NativeSourceLocation)]) 100 with
-      | Left error => if let NativeDebugInvalidRange id := (error : NativeDebugError) then eqNat id 1 else False
-      | Right _ => False end)
-      (andb (match native_debug_locate_rva (NativeSourceMapOf
-          [NativeFunctionSourceAt 2 pe_max_rva (S pe_max_rva) (Nothing NativeSourceLocation)]) pe_max_rva with
-        | Left error => if let NativeDebugInvalidRange id := (error : NativeDebugError) then eqNat id 2 else False
-        | Right _ => False end)
-        (match native_debug_locate_pc (NativeSourceMapOf
-            [NativeFunctionSourceAt 3 10 10 (Nothing NativeSourceLocation)]) 100 99 with
-          | Left error => if let NativeDebugInvalidRange id := (error : NativeDebugError) then eqNat id 3 else False
-          | Right _ => False end));
+    andb (native_origin_invalid_range (native_debug_locate_rva (NativeSourceMapOf
+        [NativeFunctionSourceAt 1 100 100 (Nothing NativeSourceLocation)]) 100) 1)
+      (andb (native_origin_invalid_range (native_debug_locate_rva (NativeSourceMapOf
+          [NativeFunctionSourceAt 2 pe_max_rva (S pe_max_rva) (Nothing NativeSourceLocation)]) pe_max_rva) 2)
+        (native_origin_invalid_range (native_debug_locate_pc (NativeSourceMapOf
+            [NativeFunctionSourceAt 3 10 10 (Nothing NativeSourceLocation)]) 100 99) 3));
 
 def native_origin_map_resolved (packet : CheckedSourcePacket) (state : InternState)
     (path : String) (local : String) : Maybe Nat :=
@@ -204,9 +203,7 @@ def native_origin_map_record : Bool :=
         | Just accessor => match source_origin_compilation_metadata compiled with
           | Left _ => False
           | Right metadata => match native_debug_build_map packet state metadata native_origin_map_image
-              [NativeFunctionOriginOf 800 (NativeFunctionSource accessor False),
-               NativeFunctionOriginOf 801 (NativeFunctionSource accessor True),
-               NativeFunctionOriginOf 900 NativeFunctionUnknown] [] with
+              (native_origin_map_rows accessor) [] with
             | Left _ => False
             | Right mapping => let expected : Pair Nat Nat := MkPair Nat Nat
                 (length Nat (prim_string_to_char_codes native_origin_map_prefix))
@@ -218,6 +215,11 @@ def native_origin_map_record : Bool :=
         end
       end end;
 
+private def native_origin_unknown_owner (symbol : Nat) (rows : List NativeFunctionOrigin) : Bool :=
+    if let Right owner := native_debug_origin symbol rows then
+      if let NativeFunctionUnknown := owner then True else False
+    else False;
+
 def native_origin_map_pe_only : Bool :=
     let checked : CheckedProgram := CheckedProgramOf empty_intern ([] : List Entry) ([] : List (Pair Nat CoreTerm)) in
     let mir : MirProgram := MirProgramDef
@@ -228,10 +230,8 @@ def native_origin_map_pe_only : Bool :=
     let rows : List NativeFunctionOrigin := native_debug_image_origins lowered native_origin_map_image
       [NativeFunctionOriginOf 800 (NativeFunctionSource 7 True)] in
     andb (eqNat (length NativeFunctionOrigin rows) 3)
-      (andb (match native_debug_origin 801 rows with
-        | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end | Left _ => False end)
-        (andb (match native_debug_origin 900 rows with
-          | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end | Left _ => False end)
+      (andb (native_origin_unknown_owner 801 rows)
+        (andb (native_origin_unknown_owner 900 rows)
           (match native_debug_origin 800 (native_debug_image_origins lowered native_origin_map_image []) with
             | Left error => if let NativeDebugMissingFunction id := (error : NativeDebugError) then eqNat id 800 else False
             | Right _ => False end)));
@@ -318,6 +318,40 @@ def native_origin_map_bad_import : Bool :=
     | Right _, Right _, Right _ => False
     end;
 
+private def native_origin_work_files (body : String) : List (Pair (List Nat) (List Nat)) :=
+    [compiler_test_unit "main.ouro" (lower_fixture_join
+      [lower_fixture_base, "def work (x : W) : W := mulw x x; def demo (x : W) : W := ", body,
+       "; def main : Runtime W := bind W W pid (fun (x : W) => pure W (demo x));"])];
+
+private def native_origin_work_error (state : InternState) (result : Either NativeSourceError NativeImage) : Bool :=
+    if let Left failure := result then
+      if let NativeSourceCheckError error := failure then
+        let (ErrCode code detail) := error in
+        andb (eqNat code 66) (pe_bytes_equal (name_of_id state detail) (prim_string_to_char_codes "work"))
+      else False
+    else False;
+
+private def native_origin_repeated_work : Bool :=
+    let root : List Nat := prim_string_to_char_codes "main.ouro" in
+    let files : List (Pair (List Nat) (List Nat)) := native_origin_work_files "add (work x) (work x)" in
+    let ordinary : Either NativeSourceError NativeImage := native_compile_units_auto lower_fixture_fuel
+      mir_default_limits lower_fixture_main root files in
+    let observed : NativeDebugCompilation := native_compile_units_auto_with_source_origins lower_fixture_fuel
+      mir_default_limits lower_fixture_main root files [] in
+    let (NativeDebugCompilationOf compiled image mapping) := observed in
+    let (MkPair _ state) := source_origin_compilation_original compiled in
+    match mapping with
+    | Right _ => False
+    | Left error => if let NativeDebugNoImage := (error : NativeDebugError) then
+        andb (native_origin_work_error state ordinary) (native_origin_work_error state image)
+      else False
+    end;
+
+private def native_origin_shared_work : Bool :=
+    if let Right _ := native_compile_units_auto lower_fixture_fuel mir_default_limits lower_fixture_main
+        (prim_string_to_char_codes "main.ouro") (native_origin_work_files "let y : W := work x in add y y")
+    then True else False;
+
 def native_origin_map_order (mapping : NativeSourceMap) (expected : List Nat) : Bool :=
     match mapping with | NativeSourceMapOf rows =>
       (fix compare (remaining : List NativeFunctionSourceRange) (symbols : List Nat) : Bool :=
@@ -353,10 +387,8 @@ def native_origin_map_indexed_order : Bool := native_origin_map_probe
             (andb (native_origin_map_known mapping 120 2001 False "main.ouro")
               (andb (native_origin_map_known mapping 139 3 True "main.ouro")
                 (andb (native_origin_map_known mapping 140 800 False "main.ouro")
-                  (andb (match native_debug_locate_rva mapping 100 with
-                    | Right found => match found with | NativePcUnknown id => eqNat id 4000 | NativePcOutside => False | NativePcKnown _ _ => False end | Left _ => False end)
-                    (match native_debug_locate_rva mapping 159 with
-                      | Right found => match found with | NativePcUnknown id => eqNat id 900 | NativePcOutside => False | NativePcKnown _ _ => False end | Left _ => False end))))))
+                  (andb (native_origin_map_unknown mapping 100 4000)
+                    (native_origin_map_unknown mapping 159 900))))))
       end);
 
 def native_origin_map_late_duplicate : Bool :=
@@ -406,10 +438,8 @@ def native_origin_map_occurrence_ambiguity : Bool := native_origin_map_probe
               (MkPair (List SourceModuleSlot) (List OwnedSourceOccurrence) slots (append OwnedSourceOccurrence occurrences repeated)) entries in
             match native_debug_build_map packet state ambiguous native_origin_map_image (native_origin_map_rows source) [] with
             | Left _ => False
-            | Right mapping => andb (match native_debug_locate_rva mapping 100 with
-              | Right found => match found with | NativePcUnknown id => eqNat id 800 | NativePcOutside => False | NativePcKnown _ _ => False end | Left _ => False end)
-              (match native_debug_locate_rva mapping 110 with
-                | Right found => match found with | NativePcUnknown id => eqNat id 801 | NativePcOutside => False | NativePcKnown _ _ => False end | Left _ => False end)
+            | Right mapping => andb (native_origin_map_unknown mapping 100 800)
+              (native_origin_map_unknown mapping 110 801)
             end
           end
         end end end
@@ -431,9 +461,9 @@ def native_origin_map_scalar_index : Bool :=
     andb (eqNat (length NativeFunctionOrigin rows) 4)
       (andb (match native_debug_origin 7 rows with
         | Right owner => match owner with | NativeFunctionSource source generated => match generated with | False => eqNat source 7 | True => False end | NativeFunctionUnknown => False end | Left _ => False end)
-        (andb (match native_debug_origin 4000 rows with | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end | Left _ => False end)
-          (andb (match native_debug_origin 900 rows with | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end | Left _ => False end)
-            (match native_debug_origin 2001 rows with | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end | Left _ => False end))));
+        (andb (native_origin_unknown_owner 4000 rows)
+          (andb (native_origin_unknown_owner 900 rows)
+            (native_origin_unknown_owner 2001 rows))));
 
 def native_origin_map_refusal_order : Bool := native_origin_map_probe
     (fun (packet : CheckedSourcePacket) (state : InternState) (metadata : SourceOriginMetadata) (source : Nat) =>
@@ -455,21 +485,17 @@ def native_origin_transport_state (capture : NativeOriginCapture) : ManagedState
     ManagedStateOf 2000 ([] : List MirFunction) ([] : List MirData) ([] : List Nat) ([] : List Nat)
       (lower_empty_state 0) capture;
 
+private def native_origin_generated_from (source : Nat) (owner : NativeFunctionOwner) : Bool :=
+    if let NativeFunctionSource id generated := owner then andb (eqNat source id) generated else False;
+
 def native_origin_transport_count (source : Nat) (rows : List NativeFunctionOrigin) : Nat :=
     length NativeFunctionOrigin (filter NativeFunctionOrigin (fun (row : NativeFunctionOrigin) => match row with
-      | NativeFunctionOriginOf _ owner => match owner with
-        | NativeFunctionUnknown => False
-        | NativeFunctionSource id generated => andb (eqNat source id) generated
-        end end) rows);
+      | NativeFunctionOriginOf _ owner => native_origin_generated_from source owner end) rows);
 
 def native_origin_transport_getter (compiler : ManagedCompiler) (source : Nat) (rows : List NativeFunctionOrigin) : Bool :=
-    match native_debug_origin (managed_global_symbol compiler source) rows with
-    | Left _ => False
-    | Right owner => match owner with
-      | NativeFunctionUnknown => False
-      | NativeFunctionSource id generated => andb (eqNat source id) generated
-      end
-    end;
+    if let Right owner := native_debug_origin (managed_global_symbol compiler source) rows then
+      native_origin_generated_from source owner
+    else False;
 
 def native_origin_transport_probe (enabled : Bool) : Bool :=
     match compile_checked_source 5000 (prim_string_to_char_codes native_origin_transport_source) with
@@ -515,10 +541,7 @@ def native_origin_transport_unknown : Bool :=
       (NativeOriginsEnabled (Nothing Nat) ([] : List NativeFunctionOrigin)) in
     let function : MirFunction := MirFunctionDef 77 [102] ([] : List MirLocal) ([] : List MirLocal)
       (Nothing MirType) 0 [MirBlockDef 0 ([] : List MirInstruction) MirTrap] in
-    match native_debug_origin 77 (native_origins_rows (managed_origins (managed_add_function function state))) with
-    | Left _ => False
-    | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end
-    end;
+    native_origin_unknown_owner 77 (native_origins_rows (managed_origins (managed_add_function function state)));
 
 def native_origin_transport_recheck : Bool :=
     let forged : CheckedProgram := CheckedProgramOf empty_intern
@@ -576,8 +599,7 @@ def native_origin_transport_state_fields : Bool :=
       let capture : NativeOriginCapture := managed_origins stored in
       andb (match native_origins_parent capture with | Just id => eqNat id 777 | Nothing => False end)
         (andb (eqNat (length NativeFunctionOrigin (native_origins_rows capture)) 1)
-          (match native_debug_origin 70 (native_origins_rows capture) with
-            | Right owner => match owner with | NativeFunctionUnknown => True | NativeFunctionSource _ _ => False end | Left _ => False end))
+          (native_origin_unknown_owner 70 (native_origins_rows capture)))
       end
     end;
 
@@ -597,6 +619,8 @@ def native_source_debug_tests : List StartupTest :=
      startup_test_assert "source metadata refusal preserves successful image" native_origin_map_metadata_failure,
      startup_test_assert "source maps and path mapping preserve complete unsigned image bytes" native_origin_map_unsigned_image,
      startup_test_assert "invalid imported body preserves compiler refusal" native_origin_map_bad_import,
+     startup_test_assert "native and debug compilation reject repeated work and identify the callee" native_origin_repeated_work,
+     startup_test_assert "sharing work with let permits native image emission" native_origin_shared_work,
      startup_test_assert "indexed joins retain sparse PE order and original source IDs" native_origin_map_indexed_order,
      startup_test_assert "PC lookups validate duplicate rows after an earlier hit" native_origin_map_late_duplicate,
      startup_test_assert "indexed unit paths refuse missing or duplicate unit IDs" native_origin_map_unit_ambiguity,

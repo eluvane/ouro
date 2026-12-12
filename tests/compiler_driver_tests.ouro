@@ -141,9 +141,6 @@ def driver_test_coalesce_env : LowerEnv :=
 def driver_test_coalesce_const_id (term : Surface) : Maybe Nat :=
   if let SConst name := (term : Surface) then Just Nat name else Nothing Nat;
 
-def driver_test_coalesce_var_id (term : Surface) : Maybe Nat :=
-  if let SVar name := (term : Surface) then Just Nat name else Nothing Nat;
-
 def driver_test_coalesce_lambda (term : Surface) : Maybe (Pair Nat Surface) :=
   if let SLam binder _ body := (term : Surface) then
     Just (Pair Nat Surface) (MkPair Nat Surface binder body)
@@ -181,9 +178,7 @@ def driver_test_coalesce_case : Bool :=
                                     | Nothing => False
                                     | Just branch =>
                                         let (MkPair binder body) := branch in
-                                        match driver_test_coalesce_var_id body with
-                                        | Nothing => False
-                                        | Just used =>
+                                        if let SVar used := (body : Surface) then
                                             andb(eqNat family 20,
                                               andb(eqNat params 1,
                                                 andb(eqNat missing_arity 0,
@@ -191,7 +186,7 @@ def driver_test_coalesce_case : Bool :=
                                                     andb(eqNat operand 9001,
                                                       andb(eqNat fallback 9002,
                                                         eqNat binder used))))))
-                                        end
+                                        else False
                                     end
                                 end
                             end
@@ -210,13 +205,11 @@ def driver_test_coalesce_fresh_motive : Bool :=
     match driver_test_coalesce_lambda body with
     | Nothing => False
     | Just inner => let (MkPair scrutinee output_ty) := inner in
-      match driver_test_coalesce_var_id output_ty with
-      | Nothing => False
-      | Just output =>
+      if let SVar output := (output_ty : Surface) then
           andb(eqNat output Z,
             andb(notb(eqNat param Z),
               andb(notb(eqNat scrutinee Z), notb(eqNat param scrutinee))))
-      end
+      else False
     end
   end;
 
@@ -913,10 +906,9 @@ def driver_test_open_offsets : DriverLaw :=
       match prepared with
       | ImpErr _ _ => False
       | ImpOk expanded =>
-          andb(eqNat (length Nat original) (length Nat expanded),
-            source_bytes_equal suffix
-              (drop Nat (sub (length Nat expanded) (length Nat suffix))
-                expanded))
+          let size : Nat := length Nat expanded in
+          andb(eqNat (length Nat original) size,
+            source_bytes_equal suffix (drop Nat (sub size (length Nat suffix)) expanded))
       end) "source";
 
 def driver_test_import_prefix : DriverLaw :=
@@ -996,10 +988,11 @@ def driver_test_path (prefix : String) (leaf : String) : String :=
     prim_string_concat(prefix, prim_string_concat("/", leaf));
 
 def driver_test_relocated (prefix : String) : CompResult CheckedProgram :=
-    compile_checked_units driver_test_fuel
-      (prim_string_to_char_codes (driver_test_path prefix "main.ouro"))
-      ([ compiler_test_unit (driver_test_path prefix "main.ouro")
-           "import \"a.ouro\" as A; import \"b.ouro\" as B; def left : Type := A.Shared; def right : Type := B.Shared;"
+    let root : Pair (List Nat) (List Nat) := compiler_test_unit (driver_test_path prefix "main.ouro")
+      "import \"a.ouro\" as A; import \"b.ouro\" as B; def left : Type := A.Shared; def right : Type := B.Shared;" in
+    let (MkPair path _) := root in
+    compile_checked_units driver_test_fuel path
+      ([ root
        , compiler_test_unit (driver_test_path prefix "a.ouro") "axiom Shared : Type;"
        , compiler_test_unit (driver_test_path prefix "b.ouro") "axiom Shared : Type;"
        ] : List (Pair(List Nat, List Nat)));
@@ -1068,6 +1061,36 @@ def driver_test_surface_laws : List DriverLaw :=
         (compile_source(driver_test_fuel, driver_test_source "def bad : Nat := Type;"))
     ];
 
+private def driver_test_accept_units (name : String)
+    (root : String) (dependency : String) : DriverLaw :=
+    driver_test_accept (List (Pair Nat CoreTerm)) name
+      (driver_test_units root dependency);
+
+private def driver_test_reject_units (name : String) (code : Nat)
+    (root : String) (dependency : String) : DriverLaw :=
+    driver_test_error (List (Pair Nat CoreTerm)) name code
+      (driver_test_units root dependency);
+
+private def driver_test_accept_pair (name : String)
+    (root : String) (left : String) (right : String) : DriverLaw :=
+    driver_test_accept (List (Pair Nat CoreTerm)) name
+      (driver_test_module_pair root left right);
+
+private def driver_test_reject_pair (name : String) (code : Nat)
+    (root : String) (left : String) (right : String) : DriverLaw :=
+    driver_test_error (List (Pair Nat CoreTerm)) name code
+      (driver_test_module_pair root left right);
+
+private def driver_test_accept_owner (name : String)
+    (root : String) (owner : String) (target : String) (shadow : String) : DriverLaw :=
+    driver_test_accept (List (Pair Nat CoreTerm)) name
+      (driver_test_record_owner_modules root owner target shadow);
+
+private def driver_test_reject_owner (name : String) (code : Nat)
+    (root : String) (owner : String) (target : String) (shadow : String) : DriverLaw :=
+    driver_test_error (List (Pair Nat CoreTerm)) name code
+      (driver_test_record_owner_modules root owner target shadow);
+
 def driver_test_import_laws : List DriverLaw :=
     [ driver_test_error CheckedProgram "source-only checking rejects an unresolved import" 92
         (compile_checked_source driver_test_fuel
@@ -1106,239 +1129,167 @@ def driver_test_import_laws : List DriverLaw :=
           ([] : List Nat) driver_test_fuel empty_intern
           ([DIntrinsic 77 (ESort 0) 1 (Just Expr (EOpen 88 (ENat 0)))]
             : List Decl))
-    , driver_test_accept (List (Pair Nat CoreTerm)) "accept a checked dependency"
-        (driver_test_units driver_test_import_root driver_test_nat)
-    , driver_test_accept (List (Pair Nat CoreTerm)) "braced Unicode import resolves the checked dependency"
-        (driver_test_units "import \"\\u{64}ep.ouro\"; def value : Nat := Z;"
-          driver_test_nat)
-    , driver_test_error (List (Pair Nat CoreTerm)) "malformed Unicode import is lexical failure" 11
-        (driver_test_units "import \"\\u{D800}.ouro\"; def value : Nat := Z;"
-          driver_test_nat)
-    , driver_test_accept (List (Pair Nat CoreTerm)) "conversion uses a checked imported body"
-        (driver_test_units "import \"dep.ouro\"; def value : Alias := Z;"
-          (prim_string_concat driver_test_nat "def Alias : Type := Nat;"))
-    , driver_test_accept (List (Pair Nat CoreTerm)) "import alias uses shared nominal declarations"
-        (driver_test_units "import \"dep.ouro\" as D; def value : D.Nat := D.Z;"
-          driver_test_nat)
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "alias-qualified marked definition infers its imported type"
-        (driver_test_units
-          "import \"dep.ouro\" as D; def value : D.Nat := D.id D.Z;"
-          (prim_string_concat driver_test_nat
-            "def id {A : Type} (x : A) : A := x;"))
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "scoped open resolves a marked definition and its value"
-        (driver_test_units
-          "import \"dep.ouro\" as D; def value : D.Nat := open D in id Z;"
-          (prim_string_concat driver_test_nat
-            "def id {A : Type} (x : A) : A := x;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "alias-qualified marked definition still checks its value" 41
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : D.Nat := D.id D.Nat D.Nat;"
-          (prim_string_concat driver_test_nat
-            "def id {A : Type} (x : A) : A := x;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "scoped open cannot infer from a universe-valued argument" 41
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : D.Nat := open D in id Type;"
-          (prim_string_concat driver_test_nat
-            "def id {A : Type} (x : A) : A := x;"))
-    , driver_test_error (List (Pair Nat CoreTerm)) "reject an unused imported invalid body" 41
-        (driver_test_units driver_test_import_root driver_test_bad_dependency)
+    , driver_test_accept_units "accept a checked dependency"
+        driver_test_import_root driver_test_nat
+    , driver_test_accept_units "braced Unicode import resolves the checked dependency"
+        "import \"\\u{64}ep.ouro\"; def value : Nat := Z;"
+        driver_test_nat
+    , driver_test_reject_units "malformed Unicode import is lexical failure" 11
+        "import \"\\u{D800}.ouro\"; def value : Nat := Z;"
+        driver_test_nat
+    , driver_test_accept_units "conversion uses a checked imported body"
+        "import \"dep.ouro\"; def value : Alias := Z;"
+        (prim_string_concat driver_test_nat "def Alias : Type := Nat;")
+    , driver_test_accept_units "import alias uses shared nominal declarations"
+        "import \"dep.ouro\" as D; def value : D.Nat := D.Z;"
+        driver_test_nat
+    , driver_test_accept_units "alias-qualified marked definition infers its imported type"
+        "import \"dep.ouro\" as D; def value : D.Nat := D.id D.Z;"
+        (prim_string_concat driver_test_nat
+          "def id {A : Type} (x : A) : A := x;")
+    , driver_test_accept_units "scoped open resolves a marked definition and its value"
+        "import \"dep.ouro\" as D; def value : D.Nat := open D in id Z;"
+        (prim_string_concat driver_test_nat
+          "def id {A : Type} (x : A) : A := x;")
+    , driver_test_reject_units "alias-qualified marked definition still checks its value" 41
+        "import \"dep.ouro\" as D; def bad : D.Nat := D.id D.Nat D.Nat;"
+        (prim_string_concat driver_test_nat
+          "def id {A : Type} (x : A) : A := x;")
+    , driver_test_reject_units "scoped open cannot infer from a universe-valued argument" 41
+        "import \"dep.ouro\" as D; def bad : D.Nat := open D in id Type;"
+        (prim_string_concat driver_test_nat
+          "def id {A : Type} (x : A) : A := x;")
+    , driver_test_reject_units "reject an unused imported invalid body" 41
+        driver_test_import_root driver_test_bad_dependency
     , MkDriverLaw "private metadata reports the first name missing from its own unit"
         driver_test_private_name_validation ""
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a selected public API still checks an unused private body" 41
-        (driver_test_units
-          "import \"dep.ouro\" exposing (Nat, api); def result : Nat := api;"
-          (prim_string_concat driver_test_nat
-            "def api : Nat := Z; private def helper : Nat := Type;"))
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "a private helper remains available to its owner"
-        (driver_test_units
-          "import \"dep.ouro\"; def result : Nat := api;"
-          (prim_string_concat driver_test_nat
-            "private\n def helper : Nat := Z; def api : Nat := helper;"))
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an owner can construct a private type behind a public alias"
-        (driver_test_units
-          "import \"dep.ouro\"; def result : Pub := value;"
-          "private inductive Hidden : Type := | Make : Hidden; def Pub : Type := Hidden; def value : Pub := Make;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a plain import cannot reach a private helper" 95
-        (driver_test_units
-          "import \"dep.ouro\"; def bad : Nat := helper;"
-          (prim_string_concat driver_test_nat "private def helper : Nat := Z;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an alias cannot reach a private helper" 95
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : D.Nat := D.helper;"
-          (prim_string_concat driver_test_nat "private def helper : Nat := Z;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "exposing rejects a private direct member" 95
-        (driver_test_units
-          "import \"dep.ouro\" exposing (helper); def bad : Type := Type;"
-          (prim_string_concat driver_test_nat "private def helper : Nat := Z;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "local open cannot reach a private helper" 95
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : D.Nat := open D in helper;"
-          (prim_string_concat driver_test_nat "private def helper : Nat := Z;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a transitive plain import cannot re-export a private helper" 95
-        (driver_test_module_pair
-          "import \"b.ouro\"; def bad : Nat := helper;"
-          (prim_string_concat driver_test_nat "private def helper : Nat := Z;")
-          "import \"a.ouro\";")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "separate owners may share a private spelling"
-        (driver_test_module_pair
-          "import \"a.ouro\"; import \"b.ouro\"; def first : Type := A; def second : Type := B;"
-          "private axiom Hidden : Type; axiom A : Type;"
-          "private axiom Hidden : Type; axiom B : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "public collisions remain errors in a plain graph with private names" 96
-        (driver_test_module_pair
-          "import \"a.ouro\"; import \"b.ouro\";"
-          "private axiom Left : Type; axiom Shared : Type;"
-          "private axiom Right : Type; axiom Shared : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a private constructor cannot escape through a public type alias" 95
-        (driver_test_units
-          "import \"dep.ouro\"; def bad : Pub := Make;"
-          "private inductive Hidden : Type := | Make : Hidden; def Pub : Type := Hidden;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a private record accessor cannot escape through an alias" 95
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : Type := D.Point_x;"
-          (prim_string_concat driver_test_nat
-            "private record Point : Type where x : Nat; end;"))
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an owner can use a private record accessor"
-        (driver_test_units
-          "import \"dep.ouro\"; def result : Nat := api;"
-          (prim_string_concat driver_test_nat
-            "private record Point : Type where x : Nat; end; def api : Nat := Point_x (MkPoint Z);"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an alias cannot perform a private effect operation" 95
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : D.Nat := perform D.write(D.Z);"
-          (prim_string_concat driver_test_nat
-            "private effect Console where | write : Nat -> Nat;"))
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an owner can perform a private effect operation"
-        (driver_test_units
-          "import \"dep.ouro\"; def result : Nat := api;"
-          (prim_string_concat driver_test_nat
-            "private effect Console where | write : Nat -> Nat def api : Nat := handle perform write(Z) with | write (n) k => k n | pure x => x end;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "record projection cannot grant a private imported accessor" 95
-        (driver_test_units
-          "import \"dep.ouro\" as D; def bad : D.Nat := D.point.x;"
-          (prim_string_concat driver_test_nat
-            "private record Point : Type where x : Nat; end; def point : Point := MkPoint Z;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a private imported body still receives full checking" 41
-        (driver_test_units
-          "import \"dep.ouro\"; def good : Nat := Z;"
-          (prim_string_concat driver_test_nat
-            "private def broken : Nat := Type;"))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "private cannot modify an import declaration" 10
-        (driver_test_units "private import \"dep.ouro\";" driver_test_nat)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "private cannot modify a representation declaration" 10
-        (driver_test_units "private representation Nat := \"ouro.nat\";" driver_test_nat)
-    , driver_test_error (List (Pair Nat CoreTerm)) "preserve imported parse failure" 10
-        (driver_test_units driver_test_import_root "def")
-    , driver_test_error (List (Pair Nat CoreTerm)) "preserve imported lexical failure" 11
-        (driver_test_units driver_test_import_root "@")
+    , driver_test_reject_units "a selected public API still checks an unused private body" 41
+        "import \"dep.ouro\" exposing (Nat, api); def result : Nat := api;"
+        (prim_string_concat driver_test_nat
+          "def api : Nat := Z; private def helper : Nat := Type;")
+    , driver_test_accept_units "a private helper remains available to its owner"
+        "import \"dep.ouro\"; def result : Nat := api;"
+        (prim_string_concat driver_test_nat
+          "private\n def helper : Nat := Z; def api : Nat := helper;")
+    , driver_test_accept_units "an owner can construct a private type behind a public alias"
+        "import \"dep.ouro\"; def result : Pub := value;"
+        "private inductive Hidden : Type := | Make : Hidden; def Pub : Type := Hidden; def value : Pub := Make;"
+    , driver_test_reject_units "a plain import cannot reach a private helper" 95
+        "import \"dep.ouro\"; def bad : Nat := helper;"
+        (prim_string_concat driver_test_nat "private def helper : Nat := Z;")
+    , driver_test_reject_units "an alias cannot reach a private helper" 95
+        "import \"dep.ouro\" as D; def bad : D.Nat := D.helper;"
+        (prim_string_concat driver_test_nat "private def helper : Nat := Z;")
+    , driver_test_reject_units "exposing rejects a private direct member" 95
+        "import \"dep.ouro\" exposing (helper); def bad : Type := Type;"
+        (prim_string_concat driver_test_nat "private def helper : Nat := Z;")
+    , driver_test_reject_units "local open cannot reach a private helper" 95
+        "import \"dep.ouro\" as D; def bad : D.Nat := open D in helper;"
+        (prim_string_concat driver_test_nat "private def helper : Nat := Z;")
+    , driver_test_reject_pair "a transitive plain import cannot re-export a private helper" 95
+        "import \"b.ouro\"; def bad : Nat := helper;"
+        (prim_string_concat driver_test_nat "private def helper : Nat := Z;")
+        "import \"a.ouro\";"
+    , driver_test_accept_pair "separate owners may share a private spelling"
+        "import \"a.ouro\"; import \"b.ouro\"; def first : Type := A; def second : Type := B;"
+        "private axiom Hidden : Type; axiom A : Type;"
+        "private axiom Hidden : Type; axiom B : Type;"
+    , driver_test_reject_pair "public collisions remain errors in a plain graph with private names" 96
+        "import \"a.ouro\"; import \"b.ouro\";"
+        "private axiom Left : Type; axiom Shared : Type;"
+        "private axiom Right : Type; axiom Shared : Type;"
+    , driver_test_reject_units "a private constructor cannot escape through a public type alias" 95
+        "import \"dep.ouro\"; def bad : Pub := Make;"
+        "private inductive Hidden : Type := | Make : Hidden; def Pub : Type := Hidden;"
+    , driver_test_reject_units "a private record accessor cannot escape through an alias" 95
+        "import \"dep.ouro\" as D; def bad : Type := D.Point_x;"
+        (prim_string_concat driver_test_nat
+          "private record Point : Type where x : Nat; end;")
+    , driver_test_accept_units "an owner can use a private record accessor"
+        "import \"dep.ouro\"; def result : Nat := api;"
+        (prim_string_concat driver_test_nat
+          "private record Point : Type where x : Nat; end; def api : Nat := Point_x (MkPoint Z);")
+    , driver_test_reject_units "an alias cannot perform a private effect operation" 95
+        "import \"dep.ouro\" as D; def bad : D.Nat := perform D.write(D.Z);"
+        (prim_string_concat driver_test_nat
+          "private effect Console where | write : Nat -> Nat;")
+    , driver_test_accept_units "an owner can perform a private effect operation"
+        "import \"dep.ouro\"; def result : Nat := api;"
+        (prim_string_concat driver_test_nat
+          "private effect Console where | write : Nat -> Nat def api : Nat := handle perform write(Z) with | write (n) k => k n | pure x => x end;")
+    , driver_test_reject_units "record projection cannot grant a private imported accessor" 95
+        "import \"dep.ouro\" as D; def bad : D.Nat := D.point.x;"
+        (prim_string_concat driver_test_nat
+          "private record Point : Type where x : Nat; end; def point : Point := MkPoint Z;")
+    , driver_test_reject_units "a private imported body still receives full checking" 41
+        "import \"dep.ouro\"; def good : Nat := Z;"
+        (prim_string_concat driver_test_nat
+          "private def broken : Nat := Type;")
+    , driver_test_reject_units "private cannot modify an import declaration" 10
+        "private import \"dep.ouro\";" driver_test_nat
+    , driver_test_reject_units "private cannot modify a representation declaration" 10
+        "private representation Nat := \"ouro.nat\";" driver_test_nat
+    , driver_test_reject_units "preserve imported parse failure" 10
+        driver_test_import_root "def"
+    , driver_test_reject_units "preserve imported lexical failure" 11
+        driver_test_import_root "@"
     , driver_test_error (List (Pair Nat CoreTerm)) "reject a missing imported unit" 92
         (compile_units driver_test_fuel (prim_string_to_char_codes "main.ouro")
           ([compiler_test_unit "main.ouro" driver_test_import_root]
             : List (Pair(List Nat, List Nat))))
-    , driver_test_error (List (Pair Nat CoreTerm)) "reject an import cycle" 91
-        (driver_test_units "import \"dep.ouro\";" "import \"main.ouro\";")
+    , driver_test_reject_units "reject an import cycle" 91
+        "import \"dep.ouro\";" "import \"main.ouro\";"
     , driver_test_accept (List (Pair Nat CoreTerm))
         "aliases select distinct direct declarations with the same short name"
         driver_test_alias_collision
     , driver_test_selected_identity
     , driver_test_selected_record_shadow
     , driver_test_export_dedup
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "qualified selected names stay usable across a short-name collision"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Shared); import \"b.ouro\" as B exposing (Shared); def left : Type := A.Shared; def right : Type := B.Shared;"
-          "axiom Shared : Type;" "axiom Shared : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "bare selected short-name collision remains ambiguous" 96
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Shared); import \"b.ouro\" as B exposing (Shared); def bad : Type := Shared;"
-          "axiom Shared : Type;" "axiom Shared : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an exposing rename hides the original bare spelling" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := Visible;"
-          "axiom Visible : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an exposing rename does not rename the qualified member" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := A.Pick;"
-          "axiom Visible : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an exposing list hides unlisted qualified members" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := A.Hidden;"
-          "axiom Visible : Type; axiom Hidden : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an opened exposing alias retains the selected local spelling" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := open A in Visible;"
-          "axiom Visible : Type;" "axiom Other : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an opened renamed constructor keeps its constructor kind"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Value, Make as Pick); def use (value : A.Value) : A.Value := open A in match value with | Pick => Pick end;"
-          "inductive Value : Type := | Make : Value;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a hidden constructor cannot become a pattern binder" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (Value); def bad (value : Value) : Value := match value with | Make => Make end;"
-          "inductive Value : Type := | Make : Value;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "empty exposing grants no imported bare names" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (); def bad : Type := Visible;"
-          "axiom Visible : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "exposing checks a selected name against direct owner declarations" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (Hidden); def good : Type := Type;"
-          "import \"b.ouro\";" "axiom Hidden : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "one canonical import cannot receive conflicting selectors" 98
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (Visible as First); import \"./a.ouro\" exposing (Visible as Second);"
-          "axiom Visible : Type;" "axiom Other : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "plain import inherits only a dependency's selected rename"
-        (driver_test_module_pair
-          "import \"b.ouro\"; def value : Type := Pick;"
-          "axiom Visible : Type; axiom Hidden : Type;"
-          "import \"a.ouro\" exposing (Visible as Pick);")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "plain import cannot resurrect transitive selectively hidden name" 95
-        (driver_test_module_pair
-          "import \"b.ouro\"; def bad : Type := Hidden;"
-          "axiom Visible : Type; axiom Hidden : Type;"
-          "import \"a.ouro\" exposing (Visible as Pick);")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an independent plain path exposes the same original owner"
-        (driver_test_module_pair
-          "import \"b.ouro\"; import \"a.ouro\"; def value : Type := Hidden;"
-          "axiom Visible : Type; axiom Hidden : Type;"
-          "import \"a.ouro\" exposing (Visible as Pick);")
+    , driver_test_accept_pair "qualified selected names stay usable across a short-name collision"
+        "import \"a.ouro\" as A exposing (Shared); import \"b.ouro\" as B exposing (Shared); def left : Type := A.Shared; def right : Type := B.Shared;"
+        "axiom Shared : Type;" "axiom Shared : Type;"
+    , driver_test_reject_pair "bare selected short-name collision remains ambiguous" 96
+        "import \"a.ouro\" as A exposing (Shared); import \"b.ouro\" as B exposing (Shared); def bad : Type := Shared;"
+        "axiom Shared : Type;" "axiom Shared : Type;"
+    , driver_test_reject_pair "an exposing rename hides the original bare spelling" 95
+        "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := Visible;"
+        "axiom Visible : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "an exposing rename does not rename the qualified member" 95
+        "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := A.Pick;"
+        "axiom Visible : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "an exposing list hides unlisted qualified members" 95
+        "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := A.Hidden;"
+        "axiom Visible : Type; axiom Hidden : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "an opened exposing alias retains the selected local spelling" 95
+        "import \"a.ouro\" as A exposing (Visible as Pick); def bad : Type := open A in Visible;"
+        "axiom Visible : Type;" "axiom Other : Type;"
+    , driver_test_accept_pair "an opened renamed constructor keeps its constructor kind"
+        "import \"a.ouro\" as A exposing (Value, Make as Pick); def use (value : A.Value) : A.Value := open A in match value with | Pick => Pick end;"
+        "inductive Value : Type := | Make : Value;" "axiom Other : Type;"
+    , driver_test_reject_pair "a hidden constructor cannot become a pattern binder" 95
+        "import \"a.ouro\" exposing (Value); def bad (value : Value) : Value := match value with | Make => Make end;"
+        "inductive Value : Type := | Make : Value;" "axiom Other : Type;"
+    , driver_test_reject_pair "empty exposing grants no imported bare names" 95
+        "import \"a.ouro\" exposing (); def bad : Type := Visible;"
+        "axiom Visible : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "exposing checks a selected name against direct owner declarations" 95
+        "import \"a.ouro\" exposing (Hidden); def good : Type := Type;"
+        "import \"b.ouro\";" "axiom Hidden : Type;"
+    , driver_test_reject_pair "one canonical import cannot receive conflicting selectors" 98
+        "import \"a.ouro\" exposing (Visible as First); import \"./a.ouro\" exposing (Visible as Second);"
+        "axiom Visible : Type;" "axiom Other : Type;"
+    , driver_test_accept_pair "plain import inherits only a dependency's selected rename"
+        "import \"b.ouro\"; def value : Type := Pick;"
+        "axiom Visible : Type; axiom Hidden : Type;"
+        "import \"a.ouro\" exposing (Visible as Pick);"
+    , driver_test_reject_pair "plain import cannot resurrect transitive selectively hidden name" 95
+        "import \"b.ouro\"; def bad : Type := Hidden;"
+        "axiom Visible : Type; axiom Hidden : Type;"
+        "import \"a.ouro\" exposing (Visible as Pick);"
+    , driver_test_accept_pair "an independent plain path exposes the same original owner"
+        "import \"b.ouro\"; import \"a.ouro\"; def value : Type := Hidden;"
+        "axiom Visible : Type; axiom Hidden : Type;"
+        "import \"a.ouro\" exposing (Visible as Pick);"
     , driver_test_accept (List (Pair Nat CoreTerm))
         "repeated plain diamonds keep one exported declaration identity"
         (compile_units driver_test_fuel (prim_string_to_char_codes "main.ouro")
@@ -1360,71 +1311,51 @@ def driver_test_import_laws : List DriverLaw :=
            , compiler_test_unit "c.ouro"
                "import \"a.ouro\" exposing (Visible as Chosen);"
            ] : List (Pair(List Nat, List Nat))))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a hidden imported body still fails checking" 41
-        (driver_test_module_pair
-          "import \"b.ouro\"; def good : Type := Pick;"
-          "axiom Visible : Type; def Hidden : Visible := Type;"
-          "import \"a.ouro\" exposing (Visible as Pick);")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "direct selected record cannot borrow a hidden constructor" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Nat, Z, Point); def made : A.Point := {x := A.Z};"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
-          "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "direct selected record cannot borrow a hidden accessor" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A exposing (Nat, Point); def projected (p : A.Point) : A.Nat := p.x;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
-          "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "record sugar cannot resurrect a transitive hidden constructor" 95
-        (driver_test_module_pair
-          "import \"b.ouro\"; def made : Point := {x := Z};"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
-          "import \"a.ouro\" exposing (Nat, Z, Point);")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "record projection cannot resurrect a transitive hidden accessor" 95
-        (driver_test_module_pair
-          "import \"b.ouro\"; def selected : Nat := point.x;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end; def point : Point := MkPoint Z;"
-          "import \"a.ouro\" exposing (Nat, Z, Point, MkPoint, point);")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an unrelated selector keeps represented Nat List and String literals"
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (Visible); import \"b.ouro\"; def values : List Nat := [Z]; def number : Nat := S Z; def text : String := \"ok\";"
-          "axiom Visible : Type;"
-          "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\"; inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\"; intrinsic String : Type := \"ouro.string\";")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "a pure handler clause remains available with unrelated selection"
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (Visible); inductive Nat : Type := | Z : Nat; effect Console where | write : Nat -> Nat def handled : Nat := handle perform write(Z) with | write (n) k => k n | pure x => x end;"
-          "axiom Visible : Type; axiom pure : Type;"
-          "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "the pure handler label does not expose a hidden ordinary value" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" exposing (Visible); def bad : Type := pure;"
-          "axiom Visible : Type; axiom pure : Type;"
-          "axiom Other : Type;")
+    , driver_test_reject_pair "a hidden imported body still fails checking" 41
+        "import \"b.ouro\"; def good : Type := Pick;"
+        "axiom Visible : Type; def Hidden : Visible := Type;"
+        "import \"a.ouro\" exposing (Visible as Pick);"
+    , driver_test_reject_pair "direct selected record cannot borrow a hidden constructor" 95
+        "import \"a.ouro\" as A exposing (Nat, Z, Point); def made : A.Point := {x := A.Z};"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+        "axiom Other : Type;"
+    , driver_test_reject_pair "direct selected record cannot borrow a hidden accessor" 95
+        "import \"a.ouro\" as A exposing (Nat, Point); def projected (p : A.Point) : A.Nat := p.x;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+        "axiom Other : Type;"
+    , driver_test_reject_pair "record sugar cannot resurrect a transitive hidden constructor" 95
+        "import \"b.ouro\"; def made : Point := {x := Z};"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+        "import \"a.ouro\" exposing (Nat, Z, Point);"
+    , driver_test_reject_pair "record projection cannot resurrect a transitive hidden accessor" 95
+        "import \"b.ouro\"; def selected : Nat := point.x;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end; def point : Point := MkPoint Z;"
+        "import \"a.ouro\" exposing (Nat, Z, Point, MkPoint, point);"
+    , driver_test_accept_pair "an unrelated selector keeps represented Nat List and String literals"
+        "import \"a.ouro\" exposing (Visible); import \"b.ouro\"; def values : List Nat := [Z]; def number : Nat := S Z; def text : String := \"ok\";"
+        "axiom Visible : Type;"
+        "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; representation Nat := \"ouro.nat\"; inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\"; intrinsic String : Type := \"ouro.string\";"
+    , driver_test_accept_pair "a pure handler clause remains available with unrelated selection"
+        "import \"a.ouro\" exposing (Visible); inductive Nat : Type := | Z : Nat; effect Console where | write : Nat -> Nat def handled : Nat := handle perform write(Z) with | write (n) k => k n | pure x => x end;"
+        "axiom Visible : Type; axiom pure : Type;"
+        "axiom Other : Type;"
+    , driver_test_reject_pair "the pure handler label does not expose a hidden ordinary value" 95
+        "import \"a.ouro\" exposing (Visible); def bad : Type := pure;"
+        "axiom Visible : Type; axiom pure : Type;"
+        "axiom Other : Type;"
     , driver_test_scoped_open
     , driver_test_source_guard_open
     , driver_test_open_offsets
     , driver_test_import_prefix
     , driver_test_plain_import_offsets
     , driver_test_open_current_owner
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an open does not leak past its expression" 96
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def inside : Type := open A in Shared; def outside : Type := Shared;"
-          "axiom Shared : Type;" "axiom Shared : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an opened constructor remains a constructor in match patterns"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def use (value : A.Value) : A.Value := open A in match value with | Make => Make end;"
-          "inductive Value : Type := | Make : Value;"
-          "axiom Make : Type;")
+    , driver_test_reject_pair "an open does not leak past its expression" 96
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def inside : Type := open A in Shared; def outside : Type := Shared;"
+        "axiom Shared : Type;" "axiom Shared : Type;"
+    , driver_test_accept_pair "an opened constructor remains a constructor in match patterns"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def use (value : A.Value) : A.Value := open A in match value with | Make => Make end;"
+        "inductive Value : Type := | Make : Value;"
+        "axiom Make : Type;"
     , driver_test_error (List (Pair Nat CoreTerm))
         "an open cannot borrow a transitive conflicting declaration" 96
         (compile_units driver_test_fuel (prim_string_to_char_codes "main.ouro")
@@ -1435,25 +1366,19 @@ def driver_test_import_laws : List DriverLaw :=
            , compiler_test_unit "c.ouro" "axiom Shared : Type;"
            , compiler_test_unit "d.ouro" "axiom Shared : Type;"
            ] : List (Pair(List Nat, List Nat))))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an open requires a file-local alias" 83
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def value : Type := open B in Shared;"
-          "axiom Shared : Type;" "axiom Other : Type;")
+    , driver_test_reject_pair "an open requires a file-local alias" 83
+        "import \"a.ouro\" as A; def value : Type := open B in Shared;"
+        "axiom Shared : Type;" "axiom Other : Type;"
     , driver_test_bad "an open without any alias reports unknown alias" 83
         "def value : Nat := open Missing in Z;"
     , driver_test_bad "a nested unknown open keeps the source diagnostic" 83
         "def value : Nat := (open Missing in Z);"
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an open still checks an unused imported body" 41
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def value : Nat := open A in Z;"
-          driver_test_nat "axiom Other : Type; def hidden : Other := Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "plain colliding imports still reject duplicate declarations" 45
-        (driver_test_module_pair
-          "import \"a.ouro\"; import \"b.ouro\";"
-          "axiom Shared : Type;" "axiom Shared : Type;")
+    , driver_test_reject_pair "an open still checks an unused imported body" 41
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def value : Nat := open A in Z;"
+        driver_test_nat "axiom Other : Type; def hidden : Other := Type;"
+    , driver_test_reject_pair "plain colliding imports still reject duplicate declarations" 45
+        "import \"a.ouro\"; import \"b.ouro\";"
+        "axiom Shared : Type;" "axiom Shared : Type;"
     , driver_test_error (List (Pair Nat CoreTerm))
         "unreached alias file does not change plain import collision behavior" 45
         (compile_units driver_test_fuel (prim_string_to_char_codes "main.ouro")
@@ -1465,76 +1390,52 @@ def driver_test_import_laws : List DriverLaw :=
                "import \"unused.ouro\" as U; axiom Other : Type;"
            , compiler_test_unit "unused.ouro" "axiom Unused : Type;"
            ] : List (Pair(List Nat, List Nat))))
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "module identity preserves cross-module type mismatch" 41
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : A.Value := B.BV;"
-          "inductive Value : Type := | AV : Value;"
-          "inductive Value : Type := | BV : Value;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "qualified Nat types with the same short name stay distinct"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def custom : A.Nat := A.Zero; def standard : B.Nat := B.Z;"
-          "inductive Nat : Type := | Zero : Nat;" driver_test_nat)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a custom Nat value cannot inhabit another module's Nat" 41
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : A.Nat := B.Z;"
-          "inductive Nat : Type := | Zero : Nat;" driver_test_nat)
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "string literals use the checked intrinsic across a name collision"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def text : A.String := \"ok\";"
-          "intrinsic String : Type := \"ouro.string\";"
-          "axiom String : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "string literals cannot inhabit an unrelated colliding String" 41
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : B.String := \"ok\";"
-          "intrinsic String : Type := \"ouro.string\";"
-          "axiom String : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "renamed String intrinsic still types a colliding transparent alias"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def text : A.String := \"ok\";"
-          "intrinsic Text : Type := \"ouro.string\"; def String : Type := Text;"
-          "axiom String : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "list literals select represented List and its own constructors"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def items : A.List Item := [One];"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "unrepresented colliding List gives no list literal context" 64
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def wrong : B.List Item := [One];"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "unrepresented colliding List uses its explicit constructors"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def empty : B.List Item := B.Nil Item; def items : B.List Item := B.Cons Item One empty;"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "list literals follow the second module's represented family"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def items : B.List Item := [One];"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "one module's List value cannot inhabit another module's List" 41
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def wrong : B.List Item := A.Cons Item One (A.Nil Item);"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "duplicate List roles reject instead of selecting the first" 45
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def items : A.List Item := A.Nil Item;"
-          "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
-          "inductive List (A : Type) : Type := | Empty : List A | Push : A -> List A -> List A; representation List := \"ouro.list\";")
+    , driver_test_reject_pair "module identity preserves cross-module type mismatch" 41
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : A.Value := B.BV;"
+        "inductive Value : Type := | AV : Value;"
+        "inductive Value : Type := | BV : Value;"
+    , driver_test_accept_pair "qualified Nat types with the same short name stay distinct"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def custom : A.Nat := A.Zero; def standard : B.Nat := B.Z;"
+        "inductive Nat : Type := | Zero : Nat;" driver_test_nat
+    , driver_test_reject_pair "a custom Nat value cannot inhabit another module's Nat" 41
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : A.Nat := B.Z;"
+        "inductive Nat : Type := | Zero : Nat;" driver_test_nat
+    , driver_test_accept_pair "string literals use the checked intrinsic across a name collision"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def text : A.String := \"ok\";"
+        "intrinsic String : Type := \"ouro.string\";"
+        "axiom String : Type;"
+    , driver_test_reject_pair "string literals cannot inhabit an unrelated colliding String" 41
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : B.String := \"ok\";"
+        "intrinsic String : Type := \"ouro.string\";"
+        "axiom String : Type;"
+    , driver_test_accept_pair "renamed String intrinsic still types a colliding transparent alias"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def text : A.String := \"ok\";"
+        "intrinsic Text : Type := \"ouro.string\"; def String : Type := Text;"
+        "axiom String : Type;"
+    , driver_test_accept_pair "list literals select represented List and its own constructors"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def items : A.List Item := [One];"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+    , driver_test_reject_pair "unrepresented colliding List gives no list literal context" 64
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def wrong : B.List Item := [One];"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+    , driver_test_accept_pair "unrepresented colliding List uses its explicit constructors"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def empty : B.List Item := B.Nil Item; def items : B.List Item := B.Cons Item One empty;"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+    , driver_test_accept_pair "list literals follow the second module's represented family"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def items : B.List Item := [One];"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
+    , driver_test_reject_pair "one module's List value cannot inhabit another module's List" 41
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def wrong : B.List Item := A.Cons Item One (A.Nil Item);"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A;"
+    , driver_test_reject_pair "duplicate List roles reject instead of selecting the first" 45
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; inductive Item : Type := | One : Item; def items : A.List Item := A.Nil Item;"
+        "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; representation List := \"ouro.list\";"
+        "inductive List (A : Type) : Type := | Empty : List A | Push : A -> List A -> List A; representation List := \"ouro.list\";"
     , driver_test_good "unambiguous legacy do wrappers still lower"
         "axiom IO : Type -> Type; axiom io_bind : (A : Type) -> (B : Type) -> IO A -> (A -> IO B) -> IO B; axiom initial : IO Nat; def action : IO Nat := do let! x := initial; initial"
     , driver_test_good "do can use registered Runtime and bind without legacy wrapper names"
@@ -1569,140 +1470,94 @@ def driver_test_import_laws : List DriverLaw :=
     , driver_test_bad "do rejects a named non-runtime List value as an action" 41
         (prim_string_concat driver_test_runtime_io
           "inductive List (A : Type) : Type := | Nil : List A | Cons : A -> List A -> List A; def items : List Nat := Nil Nat; def action : IO Nat := do let! value := items; keep value;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "root IO wrapper cannot shadow an imported IO during do lowering" 96
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def IO (T : Type) : Type := T; def bad : IO Type := do let! x := A.action; A.action"
-          "axiom IO : Type -> Type; axiom action : IO Type;"
-          "axiom Other : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "lexical binder wins over ambiguous imported name"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def choose (Shared : Type) : Type := Shared;"
-          "axiom Shared : Type;" "axiom Shared : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "constructors keep their declaring module identity"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def first : A.Left := A.Mk; def second : B.Right := B.Mk;"
-          "inductive Left : Type := | Mk : Left;"
-          "inductive Right : Type := | Mk : Right;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "qualified constructor pattern resolves through its direct owner"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def choose (value : A.Choice) : A.Choice := match value with | A.Chosen => A.Chosen end;"
-          "inductive Choice : Type := | Chosen : Choice;"
-          "axiom Other : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "selective imports preserve qualified constructor patterns"
-        (driver_test_units
-          "import \"dep.ouro\" as D exposing (Choice, First, Second); def exchange (v : D.Choice) : D.Choice := match v with | D.First => D.Second | D.Second => D.First end;"
-          "inductive Choice : Type := | First : Choice | Second : Choice;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "qualified non-constructor cannot become a pattern binder" 98
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def choose (value : Type) : Type := match value with | A.other => Type end;"
-          "axiom other : Type;" "axiom Other : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "generated record constructor and accessor belong to their file"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def point : A.Point := A.MkPoint A.Z; def value : A.Nat := A.Point_x point;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
-          "axiom Other : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "foreign qualified field annotation uses the declaring alias"
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          driver_test_record_owner_qualified driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "foreign plain field annotation uses the declaring import"
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          driver_test_record_owner_plain driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "foreign renamed field annotation uses the declaring selection"
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          driver_test_record_owner_selected driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "foreign local type alias cannot bind to the caller's alias"
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def Alias : Type := C.Count; def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          driver_test_record_owner_type_alias driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "nested qualified record field follows the declaring alias"
-        (driver_test_record_owner_modules
-          driver_test_record_owner_nested_root
-          "import \"b.ouro\" as C exposing (Inner, MkInner, Inner_x, inner); record Outer : Type where inner : C.Inner; end; def outer : Outer := MkOuter C.inner;"
-          driver_test_record_owner_nested_target "axiom Inner : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "nested imported record literal uses the declaring field type"
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Outer, MkOuter); import \"b.ouro\" as R exposing (Count, Seed, Inner, MkInner); import \"c.ouro\" as C exposing (Inner); def created : A.Outer := { inner := { x := R.Seed } };"
-          "import \"b.ouro\" as C exposing (Inner, MkInner, Inner_x, inner); record Outer : Type where inner : C.Inner; end; def outer : Outer := MkOuter C.inner;"
-          driver_test_record_owner_nested_target "axiom Inner : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "nested renamed record field follows the declaring selection"
-        (driver_test_record_owner_modules
-          driver_test_record_owner_nested_root
-          "import \"b.ouro\" exposing (Inner as Small, inner); record Outer : Type where inner : Small; end; def outer : Outer := MkOuter inner;"
-          driver_test_record_owner_nested_target "axiom Inner : Type;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "opaque record field replacement uses the owner's hidden nominal type"
-        (driver_test_units
-          "import \"dep.ouro\" as A exposing (Box, MkBox, Box_inner, box); def replaced : A.Box := { A.box with inner := A.Box_inner A.box };"
-          "inductive Nat : Type := | Z : Nat; record Inner : Type where x : Nat; end; record Box : Type where inner : Inner; end; def box : Box := MkBox (MkInner Z);")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "owner-local non-record type shadows an imported record hint" 75
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Outer, outer); import \"b.ouro\" as R exposing (Count, Seed, Inner, MkInner, Inner_x); def wrong : A.Outer := { A.outer with inner.x := R.Seed };"
-          "import \"b.ouro\"; axiom Inner : Type; record Outer : Type where inner : Inner; end; axiom outer : Outer;"
-          driver_test_record_owner_nested_target "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "caller Shadow cannot supply a missing imported field type" 95
-        (driver_test_units
-          "import \"dep.ouro\" as B exposing (Inner, MkInner, Inner_leaf, inner); axiom Shadow : Type; def updated : B.Inner := { B.inner with leaf := B.Inner_leaf B.inner };"
-          "record Inner : Type where leaf : Shadow; end; axiom inner : Inner;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "caller alias cannot rebind a foreign field annotation" 41
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def wrong : A.Box := { A.box with value := C.Wrong };"
-          driver_test_record_owner_qualified driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a field annotation grant does not expose its hidden type name" 95
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box }; def leaked : Type := A.Alias;"
-          driver_test_record_owner_type_alias driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "record owner cannot use a hidden selected field type" 95
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          "import \"b.ouro\" as C exposing (seed); record Box : Type where value : C.Count; end; def box : Box := MkBox C.seed;"
-          driver_test_record_owner_target driver_test_record_owner_shadow)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "ambiguous owner field type is rejected before caller rebinding" 96
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          "import \"b.ouro\"; import \"c.ouro\"; record Box : Type where value : Count; end; def box : Box := MkBox Seed;"
-          driver_test_record_owner_target driver_test_record_owner_shadow)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "field type grant does not reveal a hidden constructor" 95
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, Box_value, box); def hidden : A.Box := { A.box with value := A.Box_value A.box };"
-          driver_test_record_owner_qualified driver_test_record_owner_target
-          driver_test_record_owner_shadow)
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "unused invalid imported field dependency is still checked" 41
-        (driver_test_record_owner_modules
-          "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box };"
-          driver_test_record_owner_qualified
-          "inductive Count : Type := | Seed : Count; def seed : Count := Seed; def invalid : Count := Type;"
-          driver_test_record_owner_shadow)
+    , driver_test_reject_pair "root IO wrapper cannot shadow an imported IO during do lowering" 96
+        "import \"a.ouro\" as A; def IO (T : Type) : Type := T; def bad : IO Type := do let! x := A.action; A.action"
+        "axiom IO : Type -> Type; axiom action : IO Type;"
+        "axiom Other : Type;"
+    , driver_test_accept_pair "lexical binder wins over ambiguous imported name"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def choose (Shared : Type) : Type := Shared;"
+        "axiom Shared : Type;" "axiom Shared : Type;"
+    , driver_test_accept_pair "constructors keep their declaring module identity"
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def first : A.Left := A.Mk; def second : B.Right := B.Mk;"
+        "inductive Left : Type := | Mk : Left;"
+        "inductive Right : Type := | Mk : Right;"
+    , driver_test_accept_pair "qualified constructor pattern resolves through its direct owner"
+        "import \"a.ouro\" as A; def choose (value : A.Choice) : A.Choice := match value with | A.Chosen => A.Chosen end;"
+        "inductive Choice : Type := | Chosen : Choice;"
+        "axiom Other : Type;"
+    , driver_test_accept_units "selective imports preserve qualified constructor patterns"
+        "import \"dep.ouro\" as D exposing (Choice, First, Second); def exchange (v : D.Choice) : D.Choice := match v with | D.First => D.Second | D.Second => D.First end;"
+        "inductive Choice : Type := | First : Choice | Second : Choice;"
+    , driver_test_reject_pair "qualified non-constructor cannot become a pattern binder" 98
+        "import \"a.ouro\" as A; def choose (value : Type) : Type := match value with | A.other => Type end;"
+        "axiom other : Type;" "axiom Other : Type;"
+    , driver_test_accept_pair "generated record constructor and accessor belong to their file"
+        "import \"a.ouro\" as A; def point : A.Point := A.MkPoint A.Z; def value : A.Nat := A.Point_x point;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+        "axiom Other : Type;"
+    , driver_test_accept_owner "foreign qualified field annotation uses the declaring alias"
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        driver_test_record_owner_qualified driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_accept_owner "foreign plain field annotation uses the declaring import"
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        driver_test_record_owner_plain driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_accept_owner "foreign renamed field annotation uses the declaring selection"
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        driver_test_record_owner_selected driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_accept_owner "foreign local type alias cannot bind to the caller's alias"
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def Alias : Type := C.Count; def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        driver_test_record_owner_type_alias driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_accept_owner "nested qualified record field follows the declaring alias"
+        driver_test_record_owner_nested_root
+        "import \"b.ouro\" as C exposing (Inner, MkInner, Inner_x, inner); record Outer : Type where inner : C.Inner; end; def outer : Outer := MkOuter C.inner;"
+        driver_test_record_owner_nested_target "axiom Inner : Type;"
+    , driver_test_accept_owner "nested imported record literal uses the declaring field type"
+        "import \"a.ouro\" as A exposing (Outer, MkOuter); import \"b.ouro\" as R exposing (Count, Seed, Inner, MkInner); import \"c.ouro\" as C exposing (Inner); def created : A.Outer := { inner := { x := R.Seed } };"
+        "import \"b.ouro\" as C exposing (Inner, MkInner, Inner_x, inner); record Outer : Type where inner : C.Inner; end; def outer : Outer := MkOuter C.inner;"
+        driver_test_record_owner_nested_target "axiom Inner : Type;"
+    , driver_test_accept_owner "nested renamed record field follows the declaring selection"
+        driver_test_record_owner_nested_root
+        "import \"b.ouro\" exposing (Inner as Small, inner); record Outer : Type where inner : Small; end; def outer : Outer := MkOuter inner;"
+        driver_test_record_owner_nested_target "axiom Inner : Type;"
+    , driver_test_accept_units "opaque record field replacement uses the owner's hidden nominal type"
+        "import \"dep.ouro\" as A exposing (Box, MkBox, Box_inner, box); def replaced : A.Box := { A.box with inner := A.Box_inner A.box };"
+        "inductive Nat : Type := | Z : Nat; record Inner : Type where x : Nat; end; record Box : Type where inner : Inner; end; def box : Box := MkBox (MkInner Z);"
+    , driver_test_reject_owner "owner-local non-record type shadows an imported record hint" 75
+        "import \"a.ouro\" as A exposing (Outer, outer); import \"b.ouro\" as R exposing (Count, Seed, Inner, MkInner, Inner_x); def wrong : A.Outer := { A.outer with inner.x := R.Seed };"
+        "import \"b.ouro\"; axiom Inner : Type; record Outer : Type where inner : Inner; end; axiom outer : Outer;"
+        driver_test_record_owner_nested_target "axiom Other : Type;"
+    , driver_test_reject_units "caller Shadow cannot supply a missing imported field type" 95
+        "import \"dep.ouro\" as B exposing (Inner, MkInner, Inner_leaf, inner); axiom Shadow : Type; def updated : B.Inner := { B.inner with leaf := B.Inner_leaf B.inner };"
+        "record Inner : Type where leaf : Shadow; end; axiom inner : Inner;"
+    , driver_test_reject_owner "caller alias cannot rebind a foreign field annotation" 41
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); import \"c.ouro\" as C exposing (Count, Wrong); def wrong : A.Box := { A.box with value := C.Wrong };"
+        driver_test_record_owner_qualified driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_reject_owner "a field annotation grant does not expose its hidden type name" 95
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box }; def leaked : Type := A.Alias;"
+        driver_test_record_owner_type_alias driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_reject_owner "record owner cannot use a hidden selected field type" 95
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        "import \"b.ouro\" as C exposing (seed); record Box : Type where value : C.Count; end; def box : Box := MkBox C.seed;"
+        driver_test_record_owner_target driver_test_record_owner_shadow
+    , driver_test_reject_owner "ambiguous owner field type is rejected before caller rebinding" 96
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        "import \"b.ouro\"; import \"c.ouro\"; record Box : Type where value : Count; end; def box : Box := MkBox Seed;"
+        driver_test_record_owner_target driver_test_record_owner_shadow
+    , driver_test_reject_owner "field type grant does not reveal a hidden constructor" 95
+        "import \"a.ouro\" as A exposing (Box, Box_value, box); def hidden : A.Box := { A.box with value := A.Box_value A.box };"
+        driver_test_record_owner_qualified driver_test_record_owner_target
+        driver_test_record_owner_shadow
+    , driver_test_reject_owner "unused invalid imported field dependency is still checked" 41
+        "import \"a.ouro\" as A exposing (Box, MkBox, Box_value, box); def updated : A.Box := { A.box with value := A.Box_value A.box };"
+        driver_test_record_owner_qualified
+        "inductive Count : Type := | Seed : Count; def seed : Count := Seed; def invalid : Count := Type;"
+        driver_test_record_owner_shadow
     , driver_test_qualified_record_projection
     , driver_test_local_record_equivalence
     , driver_test_unaliased_record_shadow
@@ -1711,46 +1566,32 @@ def driver_test_import_laws : List DriverLaw :=
     , driver_test_good
         "custom record constructor still permits a literal in its own file"
         "record Point : Type where constructor BuildPoint; x : Nat; end; def made : Point := {x := Z};"
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "plain imported record sugar keeps the legacy no-alias closure"
-        (driver_test_units
-          "import \"dep.ouro\"; def made : Point := {x := Z}; def get (p : Point) : Nat := p.x;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "record field destructure rejects an imported record owner" 73
-        (driver_test_units
-          "import \"dep.ouro\"; def bad : Nat := let { x } : Point := {x := Z} in x;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "plain imported record sugar survives a nested alias graph"
-        (driver_test_module_pair
-          "import \"a.ouro\"; def made : Point := {x := Z}; def get (p : Point) : Nat := p.x;"
-          "import \"b.ouro\" as B; record Point : Type where x : B.Nat; end;"
-          "inductive Nat : Type := | Z : Nat;")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "plain imported record sugar keeps its owner under a shadowing accessor"
-        (driver_test_module_pair
-          "import \"a.ouro\"; def Point_x (p : Point) : Nat := Z; def get (p : Point) : Nat := p.x;"
-          "import \"b.ouro\" as B; record Point : Type where x : B.Nat; end;"
-          "inductive Nat : Type := | Z : Nat;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "qualified literal cannot borrow another module's record shape" 73
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : A.Point := {x := B.Z};"
-          "axiom Point : Type;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "qualified projection rejects a forged same-type accessor" 77
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def bad : B.Nat := A.point.x;"
-          "import \"b.ouro\" as B; def point : B.Point := B.MkPoint B.Z; def Point_x (p : B.Point) : B.Nat := B.S B.Z;"
-          "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; record Point : Type where x : Nat; end;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "qualified projection rejects a transitive record owner" 77
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def bad : B.Nat := A.point.x;"
-          "import \"b.ouro\" as B; def point : B.Point := B.MkPoint B.Z;"
-          "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;")
+    , driver_test_accept_units "plain imported record sugar keeps the legacy no-alias closure"
+        "import \"dep.ouro\"; def made : Point := {x := Z}; def get (p : Point) : Nat := p.x;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+    , driver_test_reject_units "record field destructure rejects an imported record owner" 73
+        "import \"dep.ouro\"; def bad : Nat := let { x } : Point := {x := Z} in x;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+    , driver_test_accept_pair "plain imported record sugar survives a nested alias graph"
+        "import \"a.ouro\"; def made : Point := {x := Z}; def get (p : Point) : Nat := p.x;"
+        "import \"b.ouro\" as B; record Point : Type where x : B.Nat; end;"
+        "inductive Nat : Type := | Z : Nat;"
+    , driver_test_accept_pair "plain imported record sugar keeps its owner under a shadowing accessor"
+        "import \"a.ouro\"; def Point_x (p : Point) : Nat := Z; def get (p : Point) : Nat := p.x;"
+        "import \"b.ouro\" as B; record Point : Type where x : B.Nat; end;"
+        "inductive Nat : Type := | Z : Nat;"
+    , driver_test_reject_pair "qualified literal cannot borrow another module's record shape" 73
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def wrong : A.Point := {x := B.Z};"
+        "axiom Point : Type;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
+    , driver_test_reject_pair "qualified projection rejects a forged same-type accessor" 77
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def bad : B.Nat := A.point.x;"
+        "import \"b.ouro\" as B; def point : B.Point := B.MkPoint B.Z; def Point_x (p : B.Point) : B.Nat := B.S B.Z;"
+        "inductive Nat : Type := | Z : Nat | S : Nat -> Nat; record Point : Type where x : Nat; end;"
+    , driver_test_reject_pair "qualified projection rejects a transitive record owner" 77
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def bad : B.Nat := A.point.x;"
+        "import \"b.ouro\" as B; def point : B.Point := B.MkPoint B.Z;"
+        "inductive Nat : Type := | Z : Nat; record Point : Type where x : Nat; end;"
     , driver_test_good
         "local record sugar coexists with an explicit accessor call"
         "record Point : Type where x : Nat; end; def explicit (p : Point) : Nat := Point_x p; def sugar (p : Point) : Nat := p.x;"
@@ -1760,21 +1601,15 @@ def driver_test_import_laws : List DriverLaw :=
     , driver_test_good
         "local record literal ignores a same-named typed binder"
         "record Point : Type where x : Nat; end; def make (MkPoint : Nat -> Point) : Point := {x := Z};"
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "unqualified colliding imports are ambiguous" 96
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def value : Type := Shared;"
-          "axiom Shared : Type;" "axiom Shared : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "qualified lookup cannot borrow a transitive declaration" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def value : Type := A.Hidden;"
-          "import \"b.ouro\";" "axiom Hidden : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "qualified lookup rejects a missing direct name" 95
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def value : Type := A.Missing;"
-          "axiom Present : Type;" "axiom Other : Type;")
+    , driver_test_reject_pair "unqualified colliding imports are ambiguous" 96
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def value : Type := Shared;"
+        "axiom Shared : Type;" "axiom Shared : Type;"
+    , driver_test_reject_pair "qualified lookup cannot borrow a transitive declaration" 95
+        "import \"a.ouro\" as A; def value : Type := A.Hidden;"
+        "import \"b.ouro\";" "axiom Hidden : Type;"
+    , driver_test_reject_pair "qualified lookup rejects a missing direct name" 95
+        "import \"a.ouro\" as A; def value : Type := A.Missing;"
+        "axiom Present : Type;" "axiom Other : Type;"
     , driver_test_accept (List (Pair Nat CoreTerm))
         "the same alias spelling is local to each source file"
         driver_test_alias_scope
@@ -1782,11 +1617,9 @@ def driver_test_import_laws : List DriverLaw :=
         "the same opened alias spelling is local to each source file"
         driver_test_open_file_scope
     , driver_test_relocation_law
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "equivalent import spellings select one canonical module"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"./a.ouro\" as Again; def left : Type := A.Shared; def right : Type := Again.Shared;"
-          "axiom Shared : Type;" "axiom Other : Type;")
+    , driver_test_accept_pair "equivalent import spellings select one canonical module"
+        "import \"a.ouro\" as A; import \"./a.ouro\" as Again; def left : Type := A.Shared; def right : Type := Again.Shared;"
+        "axiom Shared : Type;" "axiom Other : Type;"
     , driver_test_error (List (Pair Nat CoreTerm))
         "two supplied bodies cannot claim one normalized module path" 98
         (compile_units driver_test_fuel (prim_string_to_char_codes "main.ouro")
@@ -1795,52 +1628,36 @@ def driver_test_import_laws : List DriverLaw :=
            , compiler_test_unit "a.ouro" "axiom Shared : Type;"
            , compiler_test_unit "./a.ouro" "axiom Other : Type;"
            ] : List (Pair(List Nat, List Nat))))
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "an alias qualifier wins over a same-spelled local binder"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def use (A : Type) : Type := A.Shared;"
-          "axiom Shared : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a qualified spelling cannot declare a new global" 98
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def A.Shared : Type := Type;"
-          "axiom Shared : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "a qualified spelling cannot bind a local" 98
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def use (A.Shared : Type) : Type := Type;"
-          "axiom Shared : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "source identifiers cannot forge generated module identities" 98
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; import \"b.ouro\" as B; def _ouro_m_0_Shared : Type := Type; def left : Type := A.Shared; def right : Type := B.Shared;"
-          "axiom Shared : Type;" "axiom Shared : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an unbound dotted prefix remains an invalid record projection" 77
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def value : Type := Unknown.Shared;"
-          "axiom Shared : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "raw qualified marker syntax is rejected" 11
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def value : Type := A@Shared;"
-          "axiom Shared : Type;" "axiom Other : Type;")
+    , driver_test_accept_pair "an alias qualifier wins over a same-spelled local binder"
+        "import \"a.ouro\" as A; def use (A : Type) : Type := A.Shared;"
+        "axiom Shared : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "a qualified spelling cannot declare a new global" 98
+        "import \"a.ouro\" as A; def A.Shared : Type := Type;"
+        "axiom Shared : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "a qualified spelling cannot bind a local" 98
+        "import \"a.ouro\" as A; def use (A.Shared : Type) : Type := Type;"
+        "axiom Shared : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "source identifiers cannot forge generated module identities" 98
+        "import \"a.ouro\" as A; import \"b.ouro\" as B; def _ouro_m_0_Shared : Type := Type; def left : Type := A.Shared; def right : Type := B.Shared;"
+        "axiom Shared : Type;" "axiom Shared : Type;"
+    , driver_test_reject_pair "an unbound dotted prefix remains an invalid record projection" 77
+        "import \"a.ouro\" as A; def value : Type := Unknown.Shared;"
+        "axiom Shared : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "raw qualified marker syntax is rejected" 11
+        "import \"a.ouro\" as A; def value : Type := A@Shared;"
+        "axiom Shared : Type;" "axiom Other : Type;"
     , driver_test_good "raw marker text in comments remains inert"
         "-- A@Shared\ndef value : Nat := Z;"
     , driver_test_accept (List (Pair Nat CoreTerm))
         "raw marker text in strings remains literal"
         (driver_test_compile
           "intrinsic String : Type := \"ouro.string\"; def value : String := \"A@Shared\";")
-    , driver_test_accept (List (Pair Nat CoreTerm))
-        "raw code-like text is inert across module and nested record resolution"
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; inductive Nat : Type := | Z : Nat; intrinsic String : Type := \"ouro.string\"; record Address : Type where city : Nat; zip : Nat; end; record User : Type where address : Address; label : String; end; def text : String := r#\"import \"missing.ouro\" as Ghost;\nopen Ghost in A.Missing; record Fake : Type where x : Nat; end; Point_x; A@Shared; address.zip := Lost\"#; def home : Address := { city := Z, zip := Z }; def user : User := { address := home, label := text }; def updated : User := { user with address.city := Z, label := r#\"address.zip := Missing, open Ghost in X\"# }; def selected : Type := open A in Shared;"
-          "axiom Shared : Type;" "axiom Other : Type;")
-    , driver_test_error (List (Pair Nat CoreTerm))
-        "an unused imported invalid body remains checked with aliases" 41
-        (driver_test_module_pair
-          "import \"a.ouro\" as A; def value : Nat := Z;"
-          driver_test_bad_dependency "axiom Other : Type;")
+    , driver_test_accept_pair "raw code-like text is inert across module and nested record resolution"
+        "import \"a.ouro\" as A; inductive Nat : Type := | Z : Nat; intrinsic String : Type := \"ouro.string\"; record Address : Type where city : Nat; zip : Nat; end; record User : Type where address : Address; label : String; end; def text : String := r#\"import \"missing.ouro\" as Ghost;\nopen Ghost in A.Missing; record Fake : Type where x : Nat; end; Point_x; A@Shared; address.zip := Lost\"#; def home : Address := { city := Z, zip := Z }; def user : User := { address := home, label := text }; def updated : User := { user with address.city := Z, label := r#\"address.zip := Missing, open Ghost in X\"# }; def selected : Type := open A in Shared;"
+        "axiom Shared : Type;" "axiom Other : Type;"
+    , driver_test_reject_pair "an unused imported invalid body remains checked with aliases" 41
+        "import \"a.ouro\" as A; def value : Nat := Z;"
+        driver_test_bad_dependency "axiom Other : Type;"
     ];
 
 def driver_test_effect_laws : List DriverLaw :=

@@ -15,42 +15,24 @@ def utf8_scalar_valid (value : Nat) : Bool :=
 
 -- The caller must first establish utf8_scalar_valid value.
 def utf8_scalar_bytes (value : Nat) : List Nat :=
-    match leb_nat value 127 with
-    | True => [value]
-    | False =>
-      match ltb_nat(value, mul 32 64) with
-      | True =>
-        match divmod_nat value 64 with
-        | MkPair high low => [add 192 high, add 128 low]
-        end
-      | False =>
-        let group : Nat := mul 64 64 in
-        match ltb_nat(value, mul 16 group) with
-        | True =>
-          match divmod_nat value group with
-          | MkPair high rest =>
-            match divmod_nat rest 64 with
-            | MkPair middle low => [add 224 high, add 128 middle, add 128 low]
-            end
-          end
-        | False =>
-          let wide_group : Nat := mul 64 group in
-          match divmod_nat value wide_group with
-          | MkPair high rest =>
-            match divmod_nat rest group with
-            | MkPair middle low =>
-              match divmod_nat low 64 with
-              | MkPair third last => [add 240 high, add 128 middle, add 128 third, add 128 last]
-              end
-            end
-          end
-        end
-      end
-    end;
+    if leb_nat value 127 then [value]
+    else if ltb_nat(value, mul 32 64) then
+      let (MkPair high low) := divmod_nat value 64 in
+      [add 192 high, add 128 low]
+    else
+      let group : Nat := mul 64 64 in
+      if ltb_nat(value, mul 16 group) then
+        let (MkPair high rest) := divmod_nat value group in
+        let (MkPair middle low) := divmod_nat rest 64 in
+        [add 224 high, add 128 middle, add 128 low]
+      else
+        let wide_group : Nat := mul 64 group in
+        let (MkPair high rest) := divmod_nat value wide_group in
+        let (MkPair middle low) := divmod_nat rest group in
+        let (MkPair third last) := divmod_nat low 64 in
+        [add 240 high, add 128 middle, add 128 third, add 128 last];
 
 -- Reject invalid scalars instead of encoding an out-of-range byte sequence.
 def utf8_scalar_checked (value : Nat) : Maybe (List Nat) :=
-    match utf8_scalar_valid value with
-    | True => Just(List Nat, utf8_scalar_bytes value)
-    | False => Nothing (List Nat)
-    end;
+    if utf8_scalar_valid value then Just(List Nat, utf8_scalar_bytes value)
+    else Nothing (List Nat);

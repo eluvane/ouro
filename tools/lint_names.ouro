@@ -182,14 +182,12 @@ def harvest_public_symbols (src : String) : Pair (List String) (List String) :=
         let (MkPair next entry) := public_declaration_line (line_codes line) pending in
         let (MkPair hidden body) := entry in
         let begins_ind : Bool := starts_n kw_ind body in
-        let ctor_hidden : Bool := match begins_ind with
-          | True => hidden | False => andb in_ind hidden_ind end in
-        let next_names : List String := match orb hidden ctor_hidden with
-          | True => names | False => harvest_kw_line body names end in
+        let ctor_hidden : Bool := if begins_ind then hidden else andb in_ind hidden_ind in
+        let next_names : List String :=
+          if orb hidden ctor_hidden then names else harvest_kw_line body names in
         if orb in_ind begins_ind then
           go rest next (notb (has_semi body)) ctor_hidden next_names
-            (match ctor_hidden with
-             | True => ctors | False => harvest_bars body ctors end)
+            (if ctor_hidden then ctors else harvest_bars body ctors)
         else go rest next False False next_names ctors
     end) (src_lines src) False False False [] [];
 
@@ -340,30 +338,19 @@ def expand_module_lines : List String -> List Nat -> List (List Nat)
           | Nothing => raw
           | Just k => ncodes (prim_string_slice ln Z k)
           end) in
-        match andb (starts_n kw_mod t)
-          (match pref with | Nil => True | Cons _ _ => False end) with
-        | True =>
-            let (MkPair name after) := take_ident_n (skip_ws_n (drop_n kw_mod t)) in
-            match andb
-              (match name with | Nil => False | Cons _ _ => True end)
-              (starts_n(kw_where, skip_ws_n after)) with
-            | True => go rest name acc
-            | False => go rest pref (Cons (List Nat) raw acc)
-            end
-        | False =>
-            match andb (starts_n kw_end t)
-              (match pref with | Nil => False | Cons _ _ => True end) with
-            | True => go rest (Nil Nat) acc
-            | False =>
-                match andb
-                  (orb(starts_n kw_def t, starts_n kw_axiom t))
-                  (match pref with | Nil => False | Cons _ _ => True end) with
-                | True =>
-                    go rest pref (Cons(List Nat, rewrite_mod_def pref raw, acc))
-                | False => go rest pref (Cons (List Nat) raw acc)
-                end
-            end
-        end
+        if andb (starts_n kw_mod t)
+            (match pref with | Nil => True | Cons _ _ => False end) then
+          let (MkPair name after) := take_ident_n (skip_ws_n (drop_n kw_mod t)) in
+          if andb (match name with | Nil => False | Cons _ _ => True end)
+              (starts_n(kw_where, skip_ws_n after)) then go rest name acc
+          else go rest pref (Cons (List Nat) raw acc)
+        else if andb (starts_n kw_end t)
+            (match pref with | Nil => False | Cons _ _ => True end) then
+          go rest (Nil Nat) acc
+        else if andb (orb(starts_n kw_def t, starts_n kw_axiom t))
+            (match pref with | Nil => False | Cons _ _ => True end) then
+          go rest pref (Cons(List Nat, rewrite_mod_def pref raw, acc))
+        else go rest pref (Cons (List Nat) raw acc)
     end;
 
 -- One `\n` after every line. The host splitter yields an empty last segment

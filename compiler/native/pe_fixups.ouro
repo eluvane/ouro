@@ -61,13 +61,11 @@ def pe_symbol_index_right_heavy (key : Nat) (value : PeSymbol)
 
 def pe_symbol_index_balance (key : Nat) (value : PeSymbol)
     (left : PeSymbolIndex) (right : PeSymbolIndex) : PeSymbolIndex :=
-    match ltb_nat(S (pe_symbol_index_height right), pe_symbol_index_height left) with
-    | True => pe_symbol_index_left_heavy key value left right
-    | False => match ltb_nat(S (pe_symbol_index_height left), pe_symbol_index_height right) with
-        | True => pe_symbol_index_right_heavy key value left right
-        | False => pe_symbol_index_node key value left right
-        end
-    end;
+    if ltb_nat(S (pe_symbol_index_height right), pe_symbol_index_height left) then
+      pe_symbol_index_left_heavy key value left right
+    else if ltb_nat(S (pe_symbol_index_height left), pe_symbol_index_height right) then
+      pe_symbol_index_right_heavy key value left right
+    else pe_symbol_index_node key value left right;
 
 -- Normalize a possibly Peano-built ID once, so comparisons inside the tree
 -- do not repeatedly decode its unary prefix in the extracted runtime.
@@ -113,19 +111,16 @@ def pe_target_rva_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat)) 
 
 def pe_patch_bounds_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat)) (section : PeSection)
     (patch_offset : Nat) (width : Nat) : Either PeError (Pair PePlacedSection Nat) :=
-    match pe_input_section section with
-    | False => Left(PeError, Pair PePlacedSection Nat, PeInvalidFixup patch_offset)
-    | True =>
+    if pe_input_section section then
       match lookup section with
       | Nothing => Left(PeError, Pair PePlacedSection Nat, PeInvalidFixup patch_offset)
-      | Just measured => match measured with | MkPair _ size =>
-          match andb(leb_nat patch_offset size, leb_nat(width, sub size patch_offset)) with
-          | False => Left(PeError, Pair PePlacedSection Nat, PeInvalidFixup patch_offset)
-          | True => Right PeError (Pair PePlacedSection Nat) measured
-          end
-        end
+      | Just measured =>
+        let (MkPair _ size) := measured in
+        if andb(leb_nat patch_offset size, leb_nat(width, sub size patch_offset)) then
+          Right PeError (Pair PePlacedSection Nat) measured
+        else Left(PeError, Pair PePlacedSection Nat, PeInvalidFixup patch_offset)
       end
-    end;
+    else Left(PeError, Pair PePlacedSection Nat, PeInvalidFixup patch_offset);
 
 def pe_patch_bounds (sections : List PePlacedSection) (kind : PeSection)
     (offset : Nat) (width : Nat) : Either PeError PePlacedSection :=
@@ -144,31 +139,24 @@ def pe_patch_slot (sections : List PePlacedSection) (kind : PeSection)
 
 def pe_relative_bytes (offset : Nat) (origin : Nat) (target : Nat) : Either PeError (List Nat) :=
     let displacement : X64Displacement :=
-      match leb_nat origin target with
-      | True => X64Forward (pe_word32 (sub target origin))
-      | False => X64Backward (pe_word32 (sub origin target))
-      end in
+      if leb_nat origin target then X64Forward (pe_word32 (sub target origin))
+      else X64Backward (pe_word32 (sub origin target)) in
     mapLeft X64EncodeError (List Nat) PeError
       (fun (_ : X64EncodeError) => PeRelativeOverflow offset) (x64_displacement_bytes displacement);
 
 def pe_relative_patch_in_with (lookup : PeSection -> Maybe (Pair PePlacedSection Nat)) (symbols : List PeSymbol)
     (imports : List (Pair Nat Nat)) (kind : PeSection) (offset : Nat)
     (next_instruction : Nat) (target : PeTarget) (measured : Pair PePlacedSection Nat) : Either PeError PePatch :=
-    match measured with | MkPair section size =>
-      match section with
-      | PeSectionAt _ rva _ _ _ =>
-        match andb(leb_nat(add offset 4, next_instruction), leb_nat next_instruction size) with
-        | False => Left PeError PePatch (PeInvalidFixup offset)
-        | True =>
-          match pe_target_rva_with lookup symbols imports target with
-          | Left err => Left PeError PePatch err
-          | Right target_rva => mapRight PeError (List Nat) PePatch
-              (fun (encoded : List Nat) => PePatchAt kind offset encoded False)
-              (pe_relative_bytes offset (add rva next_instruction) target_rva)
-          end
-        end
+    let (MkPair section size) := measured in
+    let (PeSectionAt _ rva _ _ _) := section in
+    if andb(leb_nat(add offset 4, next_instruction), leb_nat next_instruction size) then
+      match pe_target_rva_with lookup symbols imports target with
+      | Left err => Left PeError PePatch err
+      | Right target_rva => mapRight PeError (List Nat) PePatch
+          (fun (encoded : List Nat) => PePatchAt kind offset encoded False)
+          (pe_relative_bytes offset (add rva next_instruction) target_rva)
       end
-    end;
+    else Left PeError PePatch (PeInvalidFixup offset);
 
 def pe_relative_patch_in (sections : List PePlacedSection) (symbols : List PeSymbol)
     (imports : List (Pair Nat Nat)) (kind : PeSection) (offset : Nat)
@@ -397,21 +385,16 @@ def pe_relocation_addresses (sections : List PePlacedSection) : List PePatch -> 
     match patches with
     | Nil => Right(PeError, List Nat, [] : List Nat)
     | Cons patch rest =>
-      match patch with
-      | PePatchAt kind offset _ absolute =>
-        match absolute with
-        | False => pe_relocation_addresses rest
-        | True =>
-          match pe_find_section kind sections with
-          | Nothing => Left(PeError, List Nat, PeInvalidFixup offset)
-          | Just section =>
-            match section with
-            | PeSectionAt _ rva _ _ _ => mapRight PeError (List Nat) (List Nat)
-                (fun (tail : List Nat) => Cons Nat (add rva offset) tail) (pe_relocation_addresses rest)
-            end
-          end
+      let (PePatchAt kind offset _ absolute) := patch in
+      if absolute then
+        match pe_find_section kind sections with
+        | Nothing => Left(PeError, List Nat, PeInvalidFixup offset)
+        | Just section =>
+          let (PeSectionAt _ rva _ _ _) := section in
+          mapRight PeError (List Nat) (List Nat)
+            (fun (tail : List Nat) => Cons Nat (add rva offset) tail) (pe_relocation_addresses rest)
         end
-      end
+      else pe_relocation_addresses rest
     end;
 
 def pe_page_offset (rva : Nat) : Nat :=
@@ -435,11 +418,9 @@ def pe_encode_relocations (addresses : List Nat) : List Nat :=
         let offset : Nat := pe_page_offset rva in
         let next_page : Nat := sub rva offset in
         let entry : Nat := add(mul 160 native_byte_base, offset) in
-        match eq_nat page next_page with
-        | True => go tail page (Cons Nat entry entries) blocks
-        | False => go tail next_page ([entry] : List Nat)
-            (Cons(List Nat, pe_relocation_block page entries, blocks))
-        end
+        if eq_nat page next_page then go tail page (Cons Nat entry entries) blocks
+        else go tail next_page ([entry] : List Nat)
+          (Cons(List Nat, pe_relocation_block page entries, blocks))
       end) addresses 0 ([] : List Nat) ([] : List (List Nat));
 
 def pe_build_relocations (sections : List PePlacedSection) (patches : List PePatch) : Either PeError (List Nat) :=

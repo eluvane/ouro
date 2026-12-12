@@ -31,22 +31,19 @@ def windows_executable_read (base : RawPtr U8) (one : USize)
 def windows_executable_convert (wide : RawPtr U8) (units : USize) (utf8 : RawPtr U8)
     (capacity : USize) (count : RawPtr U32) (one : USize) : Runtime WindowsExecutableResult :=
     runtime_bind Bool WindowsExecutableResult (raw_windows_path_valid wide units one) (fun (valid : Bool) =>
-      match valid with
-      | False => windows_executable_fail ExecutablePathInvalidPath
-      | True => runtime_bind U32 WindowsExecutableResult
-          (raw_windows_utf16_to_utf8 wide units utf8 capacity count) (fun (status : U32) =>
-            match u32_equal(status, u32_sub status status) with
-            | False => windows_executable_fail ExecutablePathConversionFailed
-            | True => runtime_bind U32 WindowsExecutableResult (raw_load_u32 count) (fun (actual : U32) =>
-                match executable_path_byte_length (executable_u32_to_nat actual)
-                  (executable_u32_to_nat (raw_size_to_u32 capacity)) with
-                | Left error => windows_executable_fail error
-                | Right bytes => runtime_bind String WindowsExecutableResult
-                    (windows_executable_read utf8 one bytes (usize_sub one one) ([] : List Nat))
-                    (fun (value : String) => runtime_pure(WindowsExecutableResult, executable_path_value value))
-                end)
-            end)
-      end);
+      if valid then runtime_bind U32 WindowsExecutableResult
+        (raw_windows_utf16_to_utf8 wide units utf8 capacity count) (fun (status : U32) =>
+          if u32_equal(status, u32_sub status status) then
+            runtime_bind U32 WindowsExecutableResult (raw_load_u32 count) (fun (actual : U32) =>
+              match executable_path_byte_length (executable_u32_to_nat actual)
+                (executable_u32_to_nat (raw_size_to_u32 capacity)) with
+              | Left error => windows_executable_fail error
+              | Right bytes => runtime_bind String WindowsExecutableResult
+                  (windows_executable_read utf8 one bytes (usize_sub one one) ([] : List Nat))
+                  (fun (value : String) => runtime_pure(WindowsExecutableResult, executable_path_value value))
+              end)
+          else windows_executable_fail ExecutablePathConversionFailed)
+      else windows_executable_fail ExecutablePathInvalidPath);
 
 -- The owner is partitioned into 32768 UTF-16 units, 98304 UTF-8 bytes, then
 -- a disjoint aligned four-byte count cell. Capacity includes the wide NUL.
@@ -88,10 +85,9 @@ def windows_executable_path_checked : Runtime WindowsExecutableResult :=
         let allocation_bytes : USize := usize_add(usize_add wide_bytes utf8_capacity, four) in
         runtime_bind (RawPtr U8) WindowsExecutableResult (raw_pages_allocate allocation_bytes eight)
           (fun (owner : RawPtr U8) => runtime_bind USize WindowsExecutableResult (raw_to_bits U8 owner)
-            (fun (address : USize) => match usize_equal(address, usize_sub one one) with
-              | True => windows_executable_fail ExecutablePathAllocationFailed
-              | False => windows_executable_owned owner wide_capacity one
-              end))
+            (fun (address : USize) =>
+              if usize_equal(address, usize_sub one one) then windows_executable_fail ExecutablePathAllocationFailed
+              else windows_executable_owned owner wide_capacity one))
     | Just _, Nothing => windows_executable_fail ExecutablePathConstantsFailed
     | Nothing, Just _ => windows_executable_fail ExecutablePathConstantsFailed
     | Nothing, Nothing => windows_executable_fail ExecutablePathConstantsFailed

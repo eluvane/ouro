@@ -10,27 +10,29 @@ import "lower_uses.ouro",
   "lower_env.ouro";
 
 
-def split_last_nat : List Nat -> Maybe (Pair (List Nat) Nat) :=
-  fix split_last_nat (xs : List Nat) : Maybe (Pair (List Nat) Nat) :=
+private def split_handler_last (A : Type) : List A -> Maybe (Pair (List A) A) :=
+  fix go (xs : List A) : Maybe (Pair (List A) A) :=
     match xs with
-    | Nil => Nothing (Pair(List Nat, Nat))
+    | Nil => Nothing (Pair (List A) A)
     | Cons x rest =>
         match rest with
         | Nil =>
-            Just (Pair(List Nat, Nat))
-              (MkPair(List Nat, Nat, Nil Nat, x))
+            Just (Pair (List A) A) (MkPair (List A) A (Nil A) x)
         | Cons _ _ =>
-            match split_last_nat rest with
-            | Nothing => Nothing (Pair(List Nat, Nat))
+            match go rest with
+            | Nothing => Nothing (Pair (List A) A)
             | Just p =>
                 match p with
                 | MkPair init last =>
-                    Just (Pair(List Nat, Nat))
-                      (MkPair(List Nat, Nat, Cons Nat x init, last))
+                    Just (Pair (List A) A)
+                      (MkPair (List A) A (Cons A x init) last)
                 end
             end
         end
     end;
+
+def split_last_nat : List Nat -> Maybe (Pair (List Nat) Nat) :=
+  split_handler_last Nat;
 
 def split_last_handler_clause :
     List (Pair Nat (Pair (List Nat) Expr)) ->
@@ -38,53 +40,7 @@ def split_last_handler_clause :
         (Pair
           (List (Pair Nat (Pair (List Nat) Expr)))
           (Pair Nat (Pair (List Nat) Expr))) :=
-  fix split_last_handler_clause
-    (xs : List (Pair Nat (Pair (List Nat) Expr)))
-    : Maybe
-        (Pair
-          (List (Pair Nat (Pair (List Nat) Expr)))
-          (Pair Nat (Pair (List Nat) Expr))) :=
-    match xs with
-    | Nil =>
-        Nothing
-          (Pair
-            (List (Pair(Nat, Pair(List Nat, Expr))))
-            (Pair(Nat, Pair(List Nat, Expr))))
-    | Cons x rest =>
-        match rest with
-        | Nil =>
-            Just
-              (Pair
-                (List (Pair(Nat, Pair(List Nat, Expr))))
-                (Pair(Nat, Pair(List Nat, Expr))))
-              (MkPair
-                (List (Pair(Nat, Pair(List Nat, Expr))))
-                (Pair(Nat, Pair(List Nat, Expr)))
-                (Nil (Pair(Nat, Pair(List Nat, Expr)))) x)
-        | Cons _ _ =>
-            match split_last_handler_clause rest with
-            | Nothing =>
-                Nothing
-                  (Pair
-                    (List (Pair(Nat, Pair(List Nat, Expr))))
-                    (Pair(Nat, Pair(List Nat, Expr))))
-            | Just p =>
-                match p with
-                | MkPair init last =>
-                    Just
-                      (Pair
-                        (List (Pair(Nat, Pair(List Nat, Expr))))
-                        (Pair(Nat, Pair(List Nat, Expr))))
-                      (MkPair
-                        (List (Pair(Nat, Pair(List Nat, Expr))))
-                        (Pair(Nat, Pair(List Nat, Expr)))
-                        (Cons
-                          (Pair(Nat, Pair(List Nat, Expr))) x init)
-                        last)
-                end
-            end
-        end
-    end;
+  split_handler_last (Pair Nat (Pair (List Nat) Expr));
 
 def find_handler_clause
     (op : Nat)
@@ -102,10 +58,8 @@ def find_handler_clause
           | Cons clause xs' =>
               match clause with
               | MkPair name _ =>
-                  match eqNat name op with
-                  | True => Just(Pair(Nat, Pair(List Nat, Expr)), clause)
-                  | False => find xs'
-                  end
+                  if eqNat name op then Just(Pair(Nat, Pair(List Nat, Expr)), clause)
+                  else find xs'
               end
           end) clauses
     end) stack;
@@ -158,14 +112,9 @@ def resume_value_expr (fuel : Nat) (k : Nat) : Expr -> Maybe Expr :=
         match expr_as_var f with
         | Nothing => Nothing Expr
         | Just k2 =>
-            match eqNat k k2 with
-            | True =>
-                match expr_uses_var fuel k value with
-                | True => Nothing Expr
-                | False => Just Expr value
-                end
-            | False => Nothing Expr
-            end
+            if eqNat k k2 then
+                if expr_uses_var fuel k value then Nothing Expr else Just Expr value
+            else Nothing Expr
         end
     | EVar _ => Nothing Expr
     | EHole _ => Nothing Expr
@@ -207,10 +156,8 @@ def pure_handler_clause
     | Cons clause rest =>
         match clause with
         | MkPair op _ =>
-            match is_pure_handler_op env op with
-            | True => Just(Pair(Nat, Pair(List Nat, Expr)), clause)
-            | False => find rest
-            end
+            if is_pure_handler_op env op then Just(Pair(Nat, Pair(List Nat, Expr)), clause)
+            else find rest
         end
     end) clauses;
 
@@ -225,10 +172,7 @@ def operation_handler_clauses
       | MkPair init last =>
           match last with
           | MkPair op _ =>
-              match is_pure_handler_op env op with
-              | True => init
-              | False => clauses
-              end
+              if is_pure_handler_op env op then init else clauses
           end
       end
   end;

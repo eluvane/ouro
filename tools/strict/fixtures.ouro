@@ -104,6 +104,12 @@ def st_has_max (item : Json) : Bool :=
     | Just _ => True
     end;
 
+private def st_debt_count_issue (path : String) (eid : String)
+    (message : String) (actual : Nat) (label : String) (limit : Nat) : QrIssue :=
+    st_issue (str_cat3 "debt entry " eid
+      (str_cat3 message (prim_string_of_nat actual)
+        (prim_string_concat label (prim_string_of_nat limit)))) path;
+
 def st_debt_json_issues (root : String) (items : List Json) (usage : List Nat)
     : List QrIssue :=
     let path : String := qr_rel(root, st_debt_path root) in
@@ -117,49 +123,38 @@ def st_debt_json_issues (root : String) (items : List Json) (usage : List Nat)
               prim_string_concat "debt["
               (prim_string_concat(prim_string_of_nat idx, "]"))) in
             let actual : Nat := st_nth_usage usage idx in
-            let acc1 : List QrIssue := match st_has_max item with
-              | False => st_add_issue acc
-                  (st_issue(str_cat3 "debt entry " eid " lacks max_count", path))
-              | True =>
-                  let maxc : Nat := (qr_parse_nat_field item "max_count" ?? 0) in
-                  let minc : Maybe Nat := match qr_get item "min_count" with
-                    | Nothing => Just Nat maxc
-                    | Just _ => qr_parse_nat_field item "min_count"
-                    end in
-                  let acc2 : List QrIssue := match ltb_nat maxc actual with
-                    | False => acc
-                    | True => st_add_issue acc
-                        (st_issue (str_cat3 "debt entry " eid
-                          (str_cat3 " exceeded cap actual="
-                            (prim_string_of_nat actual)
-                            (prim_string_concat " max="
-                              (prim_string_of_nat maxc)))) path)
-                    end in
-                  match minc with
-                  | Nothing => acc2
-                  | Just want => match ltb_nat actual want with
-                    | False => acc2
-                    | True => st_add_issue acc2
-                        (st_issue (str_cat3 "debt entry " eid
-                          (str_cat3 " is stale actual="
-                            (prim_string_of_nat actual)
-                            (prim_string_concat " expected="
-                              (prim_string_of_nat want)))) path)
-                    end
-                  end
-              end in
+            let acc1 : List QrIssue :=
+              if st_has_max item then
+                let maxc : Nat := (qr_parse_nat_field item "max_count" ?? 0) in
+                let minc : Maybe Nat := match qr_get item "min_count" with
+                  | Nothing => Just Nat maxc
+                  | Just _ => qr_parse_nat_field item "min_count"
+                  end in
+                let acc2 : List QrIssue :=
+                  if ltb_nat maxc actual then
+                    st_add_issue acc (st_debt_count_issue path eid
+                      " exceeded cap actual=" actual " max=" maxc)
+                  else acc in
+                match minc with
+                | Nothing => acc2
+                | Just want =>
+                    if ltb_nat actual want then
+                      st_add_issue acc2 (st_debt_count_issue path eid
+                        " is stale actual=" actual " expected=" want)
+                    else acc2
+                end
+              else st_add_issue acc
+                (st_issue(str_cat3 "debt entry " eid " lacks max_count", path)) in
             let acc2 : List QrIssue :=
               (fix fields (ks : List String) (out : List QrIssue)
                   : List QrIssue :=
                 match ks with
                 | Nil => out
                 | Cons key more =>
-                    match ltb_nat(0, prim_string_length (qr_str_or item key "")) with
-                    | True => fields more out
-                    | False => fields more (st_add_issue out
-                        (st_issue (str_cat3 "debt entry " eid
-                          (prim_string_concat " missing " key)) path))
-                    end
+                    if ltb_nat(0, prim_string_length (qr_str_or item key "")) then fields more out
+                    else fields more (st_add_issue out
+                      (st_issue (str_cat3 "debt entry " eid
+                        (prim_string_concat " missing " key)) path))
                 end) ["reason", "replacement", "tracking"] acc1 in
             go rest (add idx 1) acc2
         end) items 0 []);
@@ -303,14 +298,12 @@ def st_coverage_issues (root : String) (diags : List QrDiag)
           match fw with
           | Nil => go rest out
           | Cons _ _ =>
-              match elem String prim_string_eq code covered with
-              | True => go rest out
-              | False => go rest (st_add_issue out
-                  (st_issue (prim_string_concat
-                    "registered fixture diagnostic " (prim_string_concat
-                      code " missing from fixture manifest coverage"))
-                    manifest))
-              end
+              if elem String prim_string_eq code covered then go rest out
+              else go rest (st_add_issue out
+                (st_issue (prim_string_concat
+                  "registered fixture diagnostic " (prim_string_concat
+                    code " missing from fixture manifest coverage"))
+                  manifest))
           end
       end) diags acc;
 

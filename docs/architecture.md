@@ -166,6 +166,21 @@ bodyless definition stops emission. See [compiler checking](kernel_design.md)
 for the rules and typed failures and the [TCB](tcb.md#compiler-checking-boundary)
 for the checker's pure dependencies.
 
+Before returning a checked program, the pipeline checks the selected bodies
+for [repeated work](../compiler/repeated_work.ouro). The check follows
+strict arguments, nested expressions and successive `let` bindings. Each
+branch, lambda and recursive body starts a separate search. A local alias
+keeps the identity of its binding. Shadowed variables have distinct identities.
+
+The check covers fully applied calls to computing definitions with data
+results, including `USize`, and selected pure string operations. It compares
+resolved callees and simple arguments, including at least one local variable.
+It follows up to eight direct forwarding calls, substituting the arguments
+at each step. It skips partial applications, external calls and actions
+that return `Runtime`. The first match stops compilation with
+[`OURO-WORK-001`](tooling.md#check-and-evaluate). Error 66 carries the
+callee ID. Source diagnostics also identify the enclosing definition.
+
 [`CheckedProgram`](../compiler/checked_program.ouro) holds the intern tables,
 the accepted environment entries and an ordered list of named Core bodies.
 The [diagnostic snapshot](kernel_core_artifact.md) records checked content

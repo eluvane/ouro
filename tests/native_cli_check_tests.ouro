@@ -179,6 +179,93 @@ def native_cli_check_origin_unclassified (error : CompError) (owner : Maybe Sour
     str_starts (native_build_error_message (NativeBuildCheck failure empty_intern))
       (prim_string_concat (managed_driver_source_error (NativeSourceCheckError error)) " owner=");
 
+private def native_cli_check_work_source (body : String) : String :=
+    str_cat4 native_cli_check_nat
+      "def plus (x : Nat) (y : Nat) : Nat := x; def work (n : Nat) : Nat := plus n n; def forward (x : Nat) : Nat := work x; def select (a : Nat) (b : Nat) : Nat := forward b; "
+      "def demo (n : Nat) (m : Nat) : Nat := " body;
+
+private def native_cli_check_work_duplicate : String :=
+    native_cli_check_work_source "plus (work n) (work n);";
+
+private def native_cli_check_replace (last : String) : CompResult CheckedProgram :=
+    native_cli_check_single (str_cat4
+      "intrinsic String : Type := \"ouro.string\"; intrinsic join : String -> String -> String := \"ouro.string.concat\"; "
+      "intrinsic replace : String -> String -> String -> String := \"ouro.string.replace\"; "
+      "def demo (s : String) : String := join (replace s \"x\" \"y\") (replace s \"x\" "
+      (str_cat3 "\"" last "\");"));
+
+private def native_cli_check_work_owner (state : InternState) (owner : Maybe SourceFailureOwner)
+    (path : String) : Bool :=
+    if let Just selected := owner then
+      let (SourceFailureOwnerOf declaration origin) := selected in
+      let (MkPair name phase) := declaration in
+      let (MkPair unit _span) := origin in
+      andb(str_eq (str_of_codes (name_of_id state name)) "demo",
+        andb((if let CompileCorePhase := (phase : CompileProgramPhase) then True else False),
+          match unit with
+          | Nothing => False
+          | Just id => str_eq (str_of_codes (str_of_id state id)) path
+          end))
+    else False;
+
+private def native_cli_check_work_rejected (path : String) (legacy : CompResult CheckedProgram)
+    (reported : Either NativeBuildFailure CheckedProgram) : Bool :=
+    match legacy, reported with
+    | COk _, Left _ => False
+    | COk _, Right _ => False
+    | CErr _, Right _ => False
+    | CErr previous, Left error =>
+        if let NativeBuildCheck failure state := (error : NativeBuildFailure) then
+          let (SourceFailureOf original metadata) := failure in
+          let (ErrCode code callee) := original in
+          let (ErrCode before_code before_callee) := previous in
+          let (MkPair owner cause) := metadata in
+          let message : String := native_build_error_message error in
+          let diagnostic : Bool :=
+            andb(str_contains message (str_concat "source:66:" (str_of_nat callee)),
+              andb(str_contains message "OURO-WORK-001", str_contains message "let")) in
+          andb(andb(eq_nat code 66, str_eq (str_of_codes (name_of_id state callee)) "work"),
+            andb(andb(eq_nat before_code code, eq_nat before_callee callee),
+              andb(native_cli_check_work_owner state owner path,
+                andb(match cause with | Nothing => True | Just _ => False end, diagnostic))))
+        else False
+    end;
+
+private def native_cli_check_work_paths : List (Pair String Bool) :=
+    let check (body : String) : CompResult CheckedProgram :=
+      native_cli_check_single (native_cli_check_work_source body) in
+    [ MkPair String Bool "native-cli-check/nested-sibling-calls"
+        (native_cli_check_error 66 (check "plus (plus (work n) m) (plus m (work n));"))
+    , MkPair String Bool "native-cli-check/repeat-across-bindings"
+        (native_cli_check_error 66 (check
+          "let a : Nat := plus (work n) n in let b : Nat := plus m a in plus b (work n);"))
+    , MkPair String Bool "native-cli-check/forwarded-argument"
+        (let source : String := native_cli_check_work_source "plus (work n) (select m n);" in
+         native_cli_check_work_rejected "main.ouro" (native_cli_check_single source)
+           (native_cli_check_origin_single source))
+    , MkPair String Bool "native-cli-check/forwarded-distinct-argument"
+        (native_cli_check_ok (check "plus (work n) (select n m);"))
+    , MkPair String Bool "native-cli-check/alias-keeps-binding"
+        (native_cli_check_error 66 (check "let x : Nat := n in plus (work n) (work x);"))
+    , MkPair String Bool "native-cli-check/independent-sibling-bindings"
+        (native_cli_check_ok (check
+          "plus (let x : Nat := plus n m in work x) (let x : Nat := plus m n in work x);"))
+    , MkPair String Bool "native-cli-check/same-binding-in-alternatives"
+        (native_cli_check_ok (check "match m with | Z => forward n | S _ => work n end;"))
+    , MkPair String Bool "native-cli-check/repeat-inside-one-alternative"
+        (native_cli_check_error 66 (check
+          "match m with | Z => n | S x => plus (work x) (forward x) end;"))
+    , MkPair String Bool "native-cli-check/repeated-size"
+        (native_cli_check_error 66 (native_cli_check_single (str_cat4
+          "intrinsic USize : Type := \"ouro.usize\"; "
+          "intrinsic add : USize -> USize -> USize := \"ouro.usize.add.wrap\"; "
+          "def twice (n : USize) : USize := add n n; "
+          "def demo (n : USize) : USize := add (twice n) (twice n);")))
+    , MkPair String Bool "native-cli-check/deferred-call"
+        (native_cli_check_ok (check
+          "let a : Nat := work n in let f : Nat -> Nat := fun (x : Nat) => plus (work n) x in f a;"))
+    ];
+
 def native_cli_check_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-cli-check/module-without-main"
         (native_cli_check_ok (native_cli_check_single "axiom Library : Type;"))
@@ -191,6 +278,49 @@ def native_cli_check_laws : List (Pair String Bool) :=
         (native_cli_check_error(41, native_cli_check_dependency (str_concat native_cli_check_nat "def hidden : Nat := Type;")))
     , MkPair String Bool "native-cli-check/root-bad-body"
         (native_cli_check_error(41, native_cli_check_single (str_concat native_cli_check_nat "def value : Nat := Type;")))
+    , MkPair String Bool "native-cli-check/rejects-repeated-work-in-arguments"
+        (native_cli_check_work_rejected "main.ouro" (native_cli_check_single native_cli_check_work_duplicate)
+          (native_cli_check_origin_single native_cli_check_work_duplicate))
+    , MkPair String Bool "native-cli-check/rejects-repeated-work-across-lets-in-import"
+        (let dependency : String := native_cli_check_work_source
+           "let a : Nat := work n in let b : Nat := work n in plus a b;" in
+         native_cli_check_work_rejected "dep.ouro" (native_cli_check_dependency dependency)
+           (native_cli_check_origin_dependency dependency))
+    , MkPair String Bool "native-cli-check/accepts-work-shared-with-let"
+        (let source : String := native_cli_check_work_source "let a : Nat := work n in plus a a;" in
+         native_cli_check_origin_success (native_cli_check_single source) (native_cli_check_origin_single source))
+    , MkPair String Bool "native-cli-check/distinct-arguments-are-distinct-work"
+        (native_cli_check_ok (native_cli_check_single
+          (native_cli_check_work_source "plus (work n) (work m);")))
+    , MkPair String Bool "native-cli-check/shadowed-argument-is-distinct-work"
+        (native_cli_check_ok (native_cli_check_single
+          (native_cli_check_work_source "let a : Nat := work n in let n : Nat := m in plus a (work n);")))
+    , MkPair String Bool "native-cli-check/separate-branches-do-not-repeat-work"
+        (native_cli_check_ok (native_cli_check_single
+          (native_cli_check_work_source "match m with | Z => work n | S _ => work n end;")))
+    , MkPair String Bool "native-cli-check/rejects-same-string-operation"
+        (native_cli_check_error 66 (native_cli_check_replace "y"))
+    , MkPair String Bool "native-cli-check/different-replacement-text"
+        (native_cli_check_ok (native_cli_check_replace "z"))
+    , MkPair String Bool "native-cli-check/partial-application"
+        (native_cli_check_ok (native_cli_check_single (str_cat4 native_cli_check_nat
+          "def plus (x : Nat) (y : Nat) : Nat := x; def step (x : Nat) (y : Nat) : Nat := plus x y; "
+          "def choose (x : Nat -> Nat) (y : Nat -> Nat) : Nat -> Nat := x; "
+          "def demo (n : Nat) : Nat -> Nat := choose (step n) (step n);")))
+    , MkPair String Bool "native-cli-check/constructor-wrapper"
+        (native_cli_check_ok (native_cli_check_single (str_cat4 native_cli_check_nat
+          "inductive Box : Type := | Boxed : Nat -> Nat -> Box; def box (n : Nat) : Box := Boxed n n; "
+          "def choose (x : Box) (y : Box) : Box := x; "
+          "def demo (n : Nat) : Box := choose (box n) (box n);")))
+    , MkPair String Bool "native-cli-check/runtime-actions"
+        (native_cli_check_ok (native_cli_check_single (str_cat4 native_cli_check_nat
+          "intrinsic Runtime : Type -> Type := \"ouro.runtime\"; intrinsic pure : (A : Type) -> A -> Runtime A := \"ouro.runtime.pure\"; "
+          "def action (x : Nat) : Runtime Nat := pure Nat x; def pick (a : Runtime Nat) (b : Runtime Nat) : Runtime Nat := a; "
+          "def demo (x : Nat) : Runtime Nat := pick (action x) (action x);")))
+    , MkPair String Bool "native-cli-check/later-type-error-precedes-repeated-work"
+        (let source : String := str_concat native_cli_check_work_duplicate " def broken : Nat := Type;" in
+         native_cli_check_origin_rejection 41 (Just String "main.ouro") (native_cli_check_single source)
+           (native_cli_check_origin_single source))
     , MkPair String Bool "native-cli-check/missing-unit"
         (native_cli_check_error(92, native_cli_check_single "import \"absent.ouro\"; axiom Library : Type;"))
     , MkPair String Bool "native-cli-check/duplicate-declaration"
@@ -332,4 +462,5 @@ private def native_cli_check_snapshot : IO Bool :=
 def main : IO Unit :=
     do let! snapshot := native_cli_check_snapshot;
        precision_run "native-cli-check" (append (Pair String Bool) native_cli_check_laws
-         [MkPair String Bool "native-cli-check/captured-bytes-reach-checker" snapshot]);
+         (Cons (Pair String Bool) (MkPair String Bool "native-cli-check/captured-bytes-reach-checker" snapshot)
+           native_cli_check_work_paths));

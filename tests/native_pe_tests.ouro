@@ -130,25 +130,29 @@ private def pe_test_prefix_checks : List Test :=
 
 def pe_test_cursor_checks : List Test :=
     let symbols : List PeSymbol := [PeNamedSymbol 1 PeText 0] in
+    let text_bytes : List Nat := pe_zeros 32 in
+    let data_bytes : List Nat := pe_zeros 16 in
     let sections : List PePlacedSection :=
-      [PeSectionAt PeText pe_section_alignment 0 32 (pe_zeros 32),
-       PeSectionAt PeReadOnly (mul 2 pe_section_alignment) 0 16 (pe_zeros 16),
-       PeSectionAt PeWritable (mul 3 pe_section_alignment) 0 16 (pe_zeros 16)] in
+      [PeSectionAt PeText pe_section_alignment 0 32 text_bytes,
+       PeSectionAt PeReadOnly (mul 2 pe_section_alignment) 0 16 data_bytes,
+       PeSectionAt PeWritable (mul 3 pe_section_alignment) 0 16 data_bytes] in
     let fixups : List PeFixup := [PeRva32 PeText 4 (PeSymbolTarget 1), PeRva32 PeText 8 (PeSymbolTarget 1),
       PeVa64 PeText 24 (PeSymbolTarget 1), PeRva32 PeReadOnly 0 (PeSymbolTarget 1), PeVa64 PeWritable 8 (PeSymbolTarget 1)] in
     match pe_plan_fixups sections symbols ([] : List (Pair Nat Nat)) fixups with
     | Left error => [test_fail("PE forward fixup cursor", pe_test_error_text error)]
     | Right patches =>
+      let rva : List Nat := pe_le32 pe_section_alignment in
+      let address : List Nat := pe_va64 pe_section_alignment in
+      let padding : List Nat := pe_zeros 12 in
       [pe_test_bytes "PE fixup cursor preserves adjacent slots gaps and mixed widths"
-        (pe_apply_section_patches PeText (pe_zeros 32) patches)
-        (pe_join ([pe_zeros 4, pe_le32 pe_section_alignment, pe_le32 pe_section_alignment, pe_zeros 12,
-          pe_va64 pe_section_alignment] : List (List Nat))),
+        (pe_apply_section_patches PeText text_bytes patches)
+        (pe_join ([pe_zeros 4, rva, rva, padding, address] : List (List Nat))),
        pe_test_bytes "PE fixup cursor resets at read-only section start"
-        (pe_apply_section_patches PeReadOnly (pe_zeros 16) patches)
-        (append(Nat, pe_le32 pe_section_alignment, pe_zeros 12)),
+        (pe_apply_section_patches PeReadOnly data_bytes patches)
+        (append(Nat, rva, padding)),
        pe_test_bytes "PE fixup cursor skips the first writable prefix"
-        (pe_apply_section_patches PeWritable (pe_zeros 16) patches)
-        (append(Nat, pe_zeros 8, pe_va64 pe_section_alignment)),
+        (pe_apply_section_patches PeWritable data_bytes patches)
+        (append(Nat, pe_zeros 8, address)),
        pe_test_error (List PePatch) "PE forward fixup checks bytes after a gap" (PeNonzeroFixup 20)
         (pe_plan_fixups
           ([PeSectionAt PeText pe_section_alignment 0 32 (append(Nat, pe_zeros 20, Cons Nat 1 (pe_zeros 11)))] : List PePlacedSection)
@@ -634,9 +638,10 @@ def pe_test_reject_fixup_work (_ : Unit -> Either PeError PeFixupStep) : Either 
     Left(PeError, PeFixupStep, PeInstructionError (X64ShiftOutOfRange X64Bits64 511));
 
 def pe_test_fixup_step_checks : List Test :=
+    let read_start : Nat := mul 2 pe_section_alignment in
     let text : PePlacedSection := PeSectionAt PeText pe_section_alignment 0 pe_file_alignment
       (append Nat (pe_zeros 12) [41,42,43,44]) in
-    let read : PePlacedSection := PeSectionAt PeReadOnly (mul 2 pe_section_alignment) 0 pe_file_alignment
+    let read : PePlacedSection := PeSectionAt PeReadOnly read_start 0 pe_file_alignment
       (append Nat (pe_zeros 4) [51,52]) in
     let sections : List PePlacedSection := [text, read] in
     let measured : List (Pair PePlacedSection Nat) := map PePlacedSection (Pair PePlacedSection Nat) pe_section_measure sections in
@@ -647,11 +652,13 @@ def pe_test_fixup_step_checks : List Test :=
     let first : PeFixup := PeRva32 PeText 8 (PeSymbolTarget 1) in
     let work : Unit -> Either PeError PeFixupStep := pe_plan_fixup_step lookup index [] first
       0 4 True (append Nat (pe_zeros 8) [41,42,43,44]) in
+    let text_rva : List Nat := pe_le32 pe_section_alignment in
+    let read_rva : List Nat := pe_le32 read_start in
     [ pe_test_fixup_step "PE fixup step retains patch and forward gap cursor"
-        (pe_run_fixup_step work) (PePatchAt PeText 8 (pe_le32 pe_section_alignment) False) 0 12 [41,42,43,44]
+        (pe_run_fixup_step work) (PePatchAt PeText 8 text_rva False) 0 12 [41,42,43,44]
     , pe_test_fixup_step "PE fixup step resets the cursor on section change"
         (pe_plan_fixup_step lookup index [] (PeRva32 PeReadOnly 0 (PeSymbolTarget 2)) 0 12 True [255] MkUnit)
-        (PePatchAt PeReadOnly 0 (pe_le32(mul 2 pe_section_alignment)) False) 1 4 [51,52]
+        (PePatchAt PeReadOnly 0 read_rva False) 1 4 [51,52]
     , pe_test_error PeFixupStep "PE fixup step retains bounds before target and order" (PeInvalidFixup 13)
         (pe_plan_fixup_step lookup index [] (PeRva32 PeText 13 (PeSymbolTarget 99)) 1 99 True [255] MkUnit)
     , pe_test_error PeFixupStep "PE fixup step retains original nonzero slot before target and order" (PeNonzeroFixup 12)
@@ -670,9 +677,9 @@ def pe_test_fixup_step_checks : List Test :=
     , pe_test_size_patches "PE callback planner preserves forward patch order"
         (pe_plan_fixups_with pe_run_fixup_step sections symbols []
           [PeRva32 PeText 0 (PeSymbolTarget 1), first, PeRva32 PeReadOnly 0 (PeSymbolTarget 2)])
-        [PePatchAt PeText 0 (pe_le32 pe_section_alignment) False,
-         PePatchAt PeText 8 (pe_le32 pe_section_alignment) False,
-         PePatchAt PeReadOnly 0 (pe_le32(mul 2 pe_section_alignment)) False]
+        [PePatchAt PeText 0 text_rva False,
+         PePatchAt PeText 8 text_rva False,
+         PePatchAt PeReadOnly 0 read_rva False]
     ];
 
 def pe_test_size_cache_checks : List Test :=

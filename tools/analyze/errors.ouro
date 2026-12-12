@@ -77,13 +77,11 @@ def errh_either_string (ids : ErrIds) (t : Ast) : Bool :=
 -- `IO (Either String A)` is the host error channel. Only a bare
 -- `Either String` result is the untyped-error smell.
 def errh_type_issues (ids : ErrIds) (a : Ast) : List ErrIssue :=
-    match ast_declared_type a with
-    | Nothing => errh_inil
-    | Just t =>
-        let result : Ast := ast_result_type t in
-        if errh_is_call_of(errh_io ids, result) then errh_inil
-        else if errh_either_string ids result then errh_one (IStringError Z) else errh_inil
-    end;
+    if let Just t := ast_declared_type a then
+      let result : Ast := ast_result_type t in
+      if errh_is_call_of(errh_io ids, result) then errh_inil
+      else if errh_either_string ids result then errh_one (IStringError Z) else errh_inil
+    else errh_inil;
 
 -- Every payload binder is a wildcard, a discard, or never read.
 def errh_drops_payload (discards : List Nat) (m : AstArm) : Bool :=
@@ -172,10 +170,8 @@ def errh_arm_issue (ids : ErrIds) (discards : List Nat) (m : AstArm) : List ErrI
     end;
 
 def errh_match_issues (ids : ErrIds) (discards : List Nat) (branches : Ast) : List ErrIssue :=
-    match ast_arms branches with
-    | Nothing => errh_inil
-    | Just arms => concat_map AstArm ErrIssue (errh_arm_issue ids discards) arms
-    end;
+    if let Just arms := ast_arms branches then concat_map AstArm ErrIssue (errh_arm_issue ids discards) arms
+    else errh_inil;
 
 def errh_discarded (discards : List Nat) (x : Nat) (body : Ast) : Bool :=
     match x with
@@ -324,28 +320,28 @@ def errh_walk (ids : ErrIds) (discards : List Nat) : Ast -> List ErrIssue :=
       match fuel with
       | Z => errh_inil
       | S remaining =>
-          let descend (child : Ast) (names : List Nat) : List ErrIssue :=
+          let descend (names : List Nat) (child : Ast) : List ErrIssue :=
             errh_walk remaining child names in
           let children : List ErrIssue :=
             match a with
             | ALam id ann body =>
-                errh_append(descend ann bound, descend body (Cons Nat id bound))
+                errh_append(descend bound ann, descend (Cons Nat id bound) body)
             | APi id dom cod =>
-                errh_append(descend dom bound, descend cod (Cons Nat id bound))
+                errh_append(descend bound dom, descend (Cons Nat id bound) cod)
             | ALet id ann value body =>
-                errh_append(descend ann bound,
-                  errh_append(descend value bound, descend body (Cons Nat id bound)))
+                errh_append(descend bound ann,
+                  errh_append(descend bound value, descend (Cons Nat id bound) body))
             | ABinder id ty rest =>
-                errh_append(descend ty bound, descend rest (Cons Nat id bound))
+                errh_append(descend bound ty, descend (Cons Nat id bound) rest)
             | AFix id binders ret body =>
                 let scoped : List Nat :=
                   append Nat (ast_binder_ids binders) (Cons Nat id bound) in
-                errh_append(descend binders (Cons Nat id bound),
-                  errh_append(descend ret scoped, descend body scoped))
+                errh_append(descend (Cons Nat id bound) binders,
+                  errh_append(descend scoped ret, descend scoped body))
             | ABranch _ names body rest =>
-                errh_append(descend body (append Nat names bound), descend rest bound)
+                errh_append(descend (append Nat names bound) body, descend bound rest)
             | AClause _ names body rest =>
-                errh_append(descend body (append Nat names bound), descend rest bound)
+                errh_append(descend (append Nat names bound) body, descend bound rest)
             | AVar _ => errh_inil
             | AHole _ => errh_inil
             | ASort _ => errh_inil
@@ -355,32 +351,21 @@ def errh_walk (ids : ErrIds) (discards : List Nat) : Ast -> List ErrIssue :=
             | ANoBinder => errh_inil
             | ANoBranch => errh_inil
             | ANoClause => errh_inil
-            | AApp _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | AAscribe _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | AMatch _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | ACoalesce _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | AIf _ _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
+            | AApp _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | AAscribe _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | AMatch _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | ACoalesce _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | AIf _ _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | AIfLet _ names subject yes no =>
-                errh_append (descend subject bound)
-                  (errh_append (descend yes (append Nat names bound))
-                    (descend no bound))
-            | APerform _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | AHandle _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | ADo _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | AList _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | AListSpread _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
-            | ANamedCall _ _ => concat_map Ast ErrIssue
-                (fun (child : Ast) => descend child bound) (ast_children a)
+                errh_append (descend bound subject)
+                  (errh_append (descend (append Nat names bound) yes)
+                    (descend bound no))
+            | APerform _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | AHandle _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | ADo _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | AList _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | AListSpread _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
+            | ANamedCall _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             end in
           let here : List ErrIssue := errh_node_issues ids discards bound a in
           errh_append here children

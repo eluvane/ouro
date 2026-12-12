@@ -263,12 +263,10 @@ def perf_arm_ignores_binders (m : AstArm) : Bool :=
 def perf_length_scrut (ids : PerfIds) (bound : List Nat) (scrut : Ast)
     (branches : Ast) : List PerfIssue :=
     if perf_is_length ids bound scrut then
-      match ast_arms branches with
-      | Nothing => perf_inil
-      | Just arms =>
-          if all AstArm perf_arm_ignores_binders arms then perf_one (ILengthCompare (S Z))
-          else perf_inil
-      end
+      if let Just arms := ast_arms branches then
+        if all AstArm perf_arm_ignores_binders arms then perf_one (ILengthCompare (S Z))
+        else perf_inil
+      else perf_inil
     else perf_inil;
 
 def perf_calls_any (recs : List Nat) (a : Ast) : Bool :=
@@ -330,10 +328,8 @@ private def perf_binding_ordinal (binding : PerfBinding) : Nat :=
 private def perf_eval_if (scope : PerfScope) (condition : Ast)
     (yes : PerfEval) (no : PerfEval) : PerfEval :=
     let (MkPerfScope bindings _ _) := scope in
-    match lookup Nat PerfBinding eq_nat (ast_var_or_zero condition) bindings with
-    | Nothing => perf_eval_branch PerfEither yes no
-    | Just binding => perf_eval_branch (PerfGuard (perf_binding_ordinal binding)) yes no
-    end;
+    perf_eval_branch (if let Just binding := lookup Nat PerfBinding eq_nat (ast_var_or_zero condition) bindings then
+      PerfGuard (perf_binding_ordinal binding) else PerfEither) yes no;
 
 private def perf_bind (track : Bool) (level : Nat)
     : List Nat -> PerfSites -> PerfBindings -> Pair PerfSites PerfBindings :=
@@ -402,10 +398,9 @@ private def perf_is_recursion (scope : PerfScope) (callee : Nat) : Bool :=
     let (MkPair _ recursive) := loop_context in
     match recursive with
     | Z => False
-    | S _ => match lookup Nat PerfBinding eq_nat callee bindings with
-      | Nothing => False
-      | Just binding => eq_nat (perf_binding_ordinal binding) recursive
-      end
+    | S _ => if let Just binding := lookup Nat PerfBinding eq_nat callee bindings then
+        eq_nat (perf_binding_ordinal binding) recursive
+      else False
     end;
 
 private def perf_profile_evidence (definitions : Maybe SourceNameIndex) (ctor_like : List Nat)
@@ -637,10 +632,8 @@ private def perf_repeated_keys (keys : List PerfKey) : List PerfKey :=
         end) (reverse_lin PerfKey keys) SourceNameIndexEmpty SourceNameIndexEmpty [] in
     filter PerfKey (fun (key : PerfKey) =>
       let (MkPerfKey code _ _ _ _) := key in
-      match source_name_index_lookup code repeated with
-      | Nothing => False
-      | Just _ => True
-      end) (reverse_lin PerfKey reversed);
+      if let Just _ := source_name_index_lookup code repeated then True else False)
+      (reverse_lin PerfKey reversed);
 
 private def perf_call_issues (include_locals : Bool)
     (ids : PerfIds) (ctor_like : List Nat) (definitions : Maybe SourceNameIndex) (params : List Nat)

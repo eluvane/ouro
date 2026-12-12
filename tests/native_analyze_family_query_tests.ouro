@@ -66,74 +66,64 @@ def native_analyze_family_query_invalid_names : List String :=
 def native_analyze_family_query_invalid_utf8 : List String :=
     native_analyze_invalid_wire_strings;
 
+private def native_analyze_family_query_roundtrip (names : String) : Bool :=
+    native_analyze_family_query_accept (native_analyze_family_query_result names) names;
+
+private def native_analyze_family_query_malformed (output : String) : Bool :=
+    native_analyze_family_query_error (MkProcResult Z output "") "malformed";
+
+private def native_analyze_family_query_stderr (errors : String) (expected : String) : Bool :=
+    native_analyze_family_query_error
+      (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n") errors) expected;
+
 def native_analyze_family_query_rows : List (Pair String Bool) :=
   [ MkPair String Bool "family-query/accept/LF"
-      (native_analyze_family_query_accept (native_analyze_family_query_result "dataflow") "dataflow")
+      (native_analyze_family_query_roundtrip "dataflow")
   , MkPair String Bool "family-query/accept/CRLF"
       (native_analyze_family_query_accept
         (MkProcResult Z (native_analyze_family_query_wire "dataflow,perf" "\r\n") "")
         "dataflow,perf")
   , MkPair String Bool "family-query/accept/style-order"
-      (native_analyze_family_query_accept
-        (native_analyze_family_query_result "dataflow,metrics,simplify,perf,naming")
-        "dataflow,metrics,simplify,perf,naming")
+      (native_analyze_family_query_roundtrip "dataflow,metrics,simplify,perf,naming")
   , MkPair String Bool "family-query/accept/all-owner-order"
-      (native_analyze_family_query_accept
-        (native_analyze_family_query_result native_analyze_family_query_all)
-        native_analyze_family_query_all)
+      (native_analyze_family_query_roundtrip native_analyze_family_query_all)
   , MkPair String Bool "family-query/accept/emitted-order-retained"
-      (native_analyze_family_query_accept
-        (native_analyze_family_query_result "trust,effects") "trust,effects")
+      (native_analyze_family_query_roundtrip "trust,effects")
   , MkPair String Bool "family-query/accept/owner-can-evolve-names"
-      (native_analyze_family_query_accept
-        (native_analyze_family_query_result "next_family,_") "next_family,_")
+      (native_analyze_family_query_roundtrip "next_family,_")
   , MkPair String Bool "family-query/accept/no-hardcoded-19-cap"
-      (native_analyze_family_query_accept
-        (native_analyze_family_query_result "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t")
-        "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t")
+      (native_analyze_family_query_roundtrip "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t")
   , MkPair String Bool "family-query/output/missing"
       (native_analyze_family_query_error (MkProcResult Z "" "") "missing")
   , MkPair String Bool "family-query/output/empty-line"
-      (native_analyze_family_query_error (MkProcResult Z "\n" "") "malformed")
+      (native_analyze_family_query_malformed "\n")
   , MkPair String Bool "family-query/output/invalid-names"
       (all String (fun (names : String) => native_analyze_family_query_error
         (native_analyze_family_query_result names) "families")
         native_analyze_family_query_invalid_names)
   , MkPair String Bool "family-query/output/wrong-marker"
-      (native_analyze_family_query_error
-        (MkProcResult Z "ANALYZE_DRIVE families=dataflow\n" "") "malformed")
+      (native_analyze_family_query_malformed "ANALYZE_DRIVE families=dataflow\n")
   , MkPair String Bool "family-query/output/wrong-field"
-      (native_analyze_family_query_error
-        (MkProcResult Z "ANALYZE_FAMILIES family=dataflow\n" "") "malformed")
+      (native_analyze_family_query_malformed "ANALYZE_FAMILIES family=dataflow\n")
   , MkPair String Bool "family-query/output/partial-marker"
-      (native_analyze_family_query_error
-        (MkProcResult Z "ANALYZE_FAMILIES fam\n" "") "malformed")
+      (native_analyze_family_query_malformed "ANALYZE_FAMILIES fam\n")
   , MkPair String Bool "family-query/output/leading-bytes"
-      (native_analyze_family_query_error
-        (MkProcResult Z " ANALYZE_FAMILIES families=dataflow\n" "") "malformed")
+      (native_analyze_family_query_malformed " ANALYZE_FAMILIES families=dataflow\n")
   , MkPair String Bool "family-query/output/BOM"
-      (native_analyze_family_query_error
-        (MkProcResult Z (str_concat (str_of_codes [239, 187, 191])
-          (native_analyze_family_query_wire "dataflow" "\n")) "") "malformed")
+      (native_analyze_family_query_malformed
+        (str_concat (str_of_codes [239, 187, 191]) (native_analyze_family_query_wire "dataflow" "\n")))
   , MkPair String Bool "family-query/output/repeated-identical"
       (let row : String := native_analyze_family_query_wire "dataflow" "\n" in
-        native_analyze_family_query_error (MkProcResult Z (str_concat row row) "") "malformed")
+        native_analyze_family_query_malformed (str_concat row row))
   , MkPair String Bool "family-query/output/repeated-different"
-      (native_analyze_family_query_error
-        (MkProcResult Z (str_concat (native_analyze_family_query_wire "dataflow" "\n")
-          (native_analyze_family_query_wire "perf" "\n")) "") "malformed")
+      (native_analyze_family_query_malformed (str_concat (native_analyze_family_query_wire "dataflow" "\n")
+        (native_analyze_family_query_wire "perf" "\n")))
   , MkPair String Bool "family-query/output/leading-empty-row"
-      (native_analyze_family_query_error
-        (MkProcResult Z (str_concat "\n" (native_analyze_family_query_wire "dataflow" "\n")) "")
-        "malformed")
+      (native_analyze_family_query_malformed (str_concat "\n" (native_analyze_family_query_wire "dataflow" "\n")))
   , MkPair String Bool "family-query/output/trailing-empty-row"
-      (native_analyze_family_query_error
-        (MkProcResult Z (str_concat (native_analyze_family_query_wire "dataflow" "\n") "\n") "")
-        "malformed")
+      (native_analyze_family_query_malformed (str_concat (native_analyze_family_query_wire "dataflow" "\n") "\n"))
   , MkPair String Bool "family-query/output/extra-row"
-      (native_analyze_family_query_error
-        (MkProcResult Z (str_concat (native_analyze_family_query_wire "dataflow" "\n") "noise\n") "")
-        "malformed")
+      (native_analyze_family_query_malformed (str_concat (native_analyze_family_query_wire "dataflow" "\n") "noise\n"))
   , MkPair String Bool "family-query/output/no-final-newline"
       (native_analyze_family_query_error
         (MkProcResult Z (native_analyze_family_query_wire "dataflow" "") "") "stdout-newline")
@@ -153,26 +143,20 @@ def native_analyze_family_query_rows : List (Pair String Bool) :=
         (MkProcResult Z (str_concat (native_analyze_family_query_wire "dataflow" "\n")
           (str_concat (str_of_codes [128]) "\n")) "") "stdout-encoding")
   , MkPair String Bool "family-query/stderr/complete-error"
-      (native_analyze_family_query_error
-        (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n") "error\n") "stderr")
+      (native_analyze_family_query_stderr "error\n" "stderr")
   , MkPair String Bool "family-query/stderr/blank-is-nonempty"
-      (native_analyze_family_query_error
-        (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n") "\n") "stderr")
+      (native_analyze_family_query_stderr "\n" "stderr")
   , MkPair String Bool "family-query/stderr/valid-unicode"
-      (native_analyze_family_query_error
-        (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n")
-          (str_concat (str_of_codes [230, 188, 162, 240, 159, 152, 128]) "\r\n")) "stderr")
+      (native_analyze_family_query_stderr
+        (str_concat (str_of_codes [230, 188, 162, 240, 159, 152, 128]) "\r\n") "stderr")
   , MkPair String Bool "family-query/stderr/rejection-is-not-query-success"
-      (native_analyze_family_query_error
-        (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n")
-          "std/io.ouro: structured analyzer could not build the unit: parse-fail\n") "stderr")
+      (native_analyze_family_query_stderr
+        "std/io.ouro: structured analyzer could not build the unit: parse-fail\n" "stderr")
   , MkPair String Bool "family-query/stderr/unterminated"
-      (native_analyze_family_query_error
-        (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n") "error") "stderr-newline")
+      (native_analyze_family_query_stderr "error" "stderr-newline")
   , MkPair String Bool "family-query/encoding/stderr"
-      (all String (fun (bytes : String) => native_analyze_family_query_error
-        (MkProcResult Z (native_analyze_family_query_wire "dataflow" "\n")
-          (str_concat bytes "\n")) "stderr-encoding") native_analyze_family_query_invalid_utf8)
+      (all String (fun (bytes : String) => native_analyze_family_query_stderr (str_concat bytes "\n") "stderr-encoding")
+        native_analyze_family_query_invalid_utf8)
   , MkPair String Bool "family-query/exit/nonzero"
       (all Nat (fun (code : Nat) => native_analyze_family_query_error
         (MkProcResult code (native_analyze_family_query_wire "dataflow" "\n") "") "exit")

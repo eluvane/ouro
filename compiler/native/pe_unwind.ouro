@@ -32,11 +32,10 @@ def pe_validate_saved (name : Nat) : List X64Register -> Either PeError Unit :=
     match registers with
     | Nil => Right PeError Unit MkUnit
     | Cons reg rest =>
-      match andb (pe_nonvolatile reg)
-          (notb (elem(Nat, eq_nat, x64_register_code reg, map X64Register Nat x64_register_code rest))) with
-      | False => Left PeError Unit (PeUnsupportedFrame name)
-      | True => pe_validate_saved rest
-      end
+      if andb (pe_nonvolatile reg)
+          (notb (elem(Nat, eq_nat, x64_register_code reg, map X64Register Nat x64_register_code rest))) then
+        pe_validate_saved rest
+      else Left PeError Unit (PeUnsupportedFrame name)
     end;
 
 def pe_push_info : List X64Register -> Nat -> Either PeError PePushInfo :=
@@ -51,11 +50,10 @@ def pe_push_info : List X64Register -> Nat -> Either PeError PePushInfo :=
         match pe_push_info rest next_offset with
         | Left err => Left PeError PePushInfo err
         | Right info =>
-          match info with
-          | PePushInfoData tail codes end_offset => Right PeError PePushInfo
-              (PePushInfoData (append Nat bytes tail)
-                (append Nat codes ([next_offset, mul(16, x64_register_code reg)] : List Nat)) end_offset)
-          end
+          let (PePushInfoData tail codes end_offset) := info in
+          Right PeError PePushInfo
+            (PePushInfoData (append Nat bytes tail)
+              (append Nat codes ([next_offset, mul(16, x64_register_code reg)] : List Nat)) end_offset)
         end
       end
     end;
@@ -78,18 +76,16 @@ def pe_frame_with_allocation (saved : List X64Register) (allocation : Nat)
     match pe_push_info saved 0 with
     | Left err => Left PeError PeUnwindInfo err
     | Right pushes =>
-      match pushes with
-      | PePushInfoData push_bytes push_codes push_size =>
-        match x64_encode_block allocation_instructions with
-        | Left err => Left PeError PeUnwindInfo (PeInstructionError err)
-        | Right stack_bytes =>
-          let prolog_size : Nat := add(push_size, length Nat stack_bytes) in
-          let slots : Nat := add(length X64Register saved, pe_allocation_slots allocation) in
-          let allocation_codes : List Nat := pe_allocation_codes prolog_size allocation in
-          Right PeError PeUnwindInfo
-            (PeUnwindInfoData (append Nat push_bytes stack_bytes)
-              (pe_pad(4, pe_join ([([1, prolog_size, slots, 0] : List Nat), allocation_codes, push_codes] : List (List Nat)))))
-        end
+      let (PePushInfoData push_bytes push_codes push_size) := pushes in
+      match x64_encode_block allocation_instructions with
+      | Left err => Left PeError PeUnwindInfo (PeInstructionError err)
+      | Right stack_bytes =>
+        let prolog_size : Nat := add(push_size, length Nat stack_bytes) in
+        let slots : Nat := add(length X64Register saved, pe_allocation_slots allocation) in
+        let allocation_codes : List Nat := pe_allocation_codes prolog_size allocation in
+        Right PeError PeUnwindInfo
+          (PeUnwindInfoData (append Nat push_bytes stack_bytes)
+            (pe_pad(4, pe_join ([([1, prolog_size, slots, 0] : List Nat), allocation_codes, push_codes] : List (List Nat)))))
       end
     end;
 
@@ -107,29 +103,25 @@ def pe_encode_frame (name : Nat) (frame : PeFrame) : Either PeError PeUnwindInfo
     match frame with
     | PeLeaf => Right PeError PeUnwindInfo (PeUnwindInfoData([] : List Nat, [1, 0, 0, 0] : List Nat))
     | PeCallFrame saved allocation =>
-      match leb_nat pe_section_alignment allocation with
-      | True => Left PeError PeUnwindInfo (PeStackProbeRequired name)
-      | False =>
-        match andb (leb_nat 32 allocation)
-            (andb (eq_nat(mod_nat allocation 8, 0))
-              (eq_nat(mod_nat(add(allocation, mul(8, length X64Register saved)), 16), 8))) with
-        | False => Left PeError PeUnwindInfo (PeUnsupportedFrame name)
-        | True =>
-          match pe_validate_saved name saved with
-          | Left err => Left PeError PeUnwindInfo err
-          | Right _ => pe_frame_encoding saved allocation
-          end
+      if leb_nat pe_section_alignment allocation then Left PeError PeUnwindInfo (PeStackProbeRequired name)
+      else if andb (leb_nat 32 allocation)
+          (andb (eq_nat(mod_nat allocation 8, 0))
+            (eq_nat(mod_nat(add(allocation, mul(8, length X64Register saved)), 16), 8))) then
+        match pe_validate_saved name saved with
+        | Left err => Left PeError PeUnwindInfo err
+        | Right _ => pe_frame_encoding saved allocation
         end
-      end
+      else Left PeError PeUnwindInfo (PeUnsupportedFrame name)
     | PeProbedFrame saved allocation probe =>
-      match andb (leb_nat pe_section_alignment allocation)
+      if andb (leb_nat pe_section_alignment allocation)
           (andb (leb_nat allocation pe_max_rva)
             (andb (eq_nat(mod_nat allocation 8, 0))
-              (eq_nat(mod_nat(add(allocation, mul(8, length X64Register saved)), 16), 8)))) with
-      | False => Left PeError PeUnwindInfo (PeUnsupportedFrame name)
-      | True => match pe_validate_saved name saved with
+              (eq_nat(mod_nat(add(allocation, mul(8, length X64Register saved)), 16), 8)))) then
+        match pe_validate_saved name saved with
         | Left err => Left PeError PeUnwindInfo err
-        | Right _ => pe_probed_encoding saved allocation probe end end
+        | Right _ => pe_probed_encoding saved allocation probe
+        end
+      else Left PeError PeUnwindInfo (PeUnsupportedFrame name)
     end;
 
 def pe_function_scan (sections : List PePlacedSection) :
@@ -230,15 +222,14 @@ def pe_collect_functions (sections : List PePlacedSection) (symbols : List PeSym
         -- Keep the scan's lifetime boundary after selecting the original symbol.
         match scan (pe_function_symbol symbols index function) function cursor with
         | Left err => Left PeError (List PeFunctionInfo) err
-        | Right scanned => match scanned with | PeFunctionScanAt info source =>
-          match info with
-          | PeFunctionInfoData name start end_rva _ _ =>
-            match leb_nat previous_end start with
-            | False => Left(PeError, List PeFunctionInfo, PeUnorderedFunction name)
-            | True => mapRight PeError (List PeFunctionInfo) (List PeFunctionInfo)
-                (fun (remaining : List PeFunctionInfo) => Cons PeFunctionInfo info remaining) (go tail end_rva (Just(Pair(Nat, List Nat), MkPair Nat (List Nat) start source)))
-            end
-          end end
+        | Right scanned =>
+          let (PeFunctionScanAt info source) := scanned in
+          let (PeFunctionInfoData name start end_rva _ _) := info in
+          if leb_nat previous_end start then
+            mapRight PeError (List PeFunctionInfo) (List PeFunctionInfo)
+              (fun (remaining : List PeFunctionInfo) => Cons PeFunctionInfo info remaining)
+              (go tail end_rva (Just(Pair(Nat, List Nat), MkPair Nat (List Nat) start source)))
+          else Left(PeError, List PeFunctionInfo, PeUnorderedFunction name)
         end
       end) functions 0 (Nothing (Pair(Nat, List Nat)))
     end;
@@ -248,10 +239,8 @@ def pe_entry_rva (name : Nat) : List PeFunctionInfo -> Either PeError Nat :=
     match functions with
     | Nil => Left PeError Nat (PeMissingEntry name)
     | Cons info rest =>
-      match info with
-      | PeFunctionInfoData key start _ _ _ =>
-        match eq_nat key name with | True => Right PeError Nat start | False => pe_entry_rva rest end
-      end
+      let (PeFunctionInfoData key start _ _ _) := info in
+      if eq_nat key name then Right PeError Nat start else pe_entry_rva rest
     end;
 
 def pe_encode_function_tables : List PeFunctionInfo -> Nat -> PeFunctionTables :=
@@ -259,17 +248,14 @@ def pe_encode_function_tables : List PeFunctionInfo -> Nat -> PeFunctionTables :
     match functions with
     | Nil => PeFunctionTablesData([] : List Nat, [] : List Nat, [] : List Nat, [] : List PeFunctionAddress)
     | Cons info rest =>
-      match info with
-      | PeFunctionInfoData name start end_rva label metadata =>
-        match pe_encode_function_tables(rest, add(unwind_rva, length Nat metadata)) with
-        | PeFunctionTablesData pdata xdata names addresses =>
-          PeFunctionTablesData
-            (pe_join ([pe_le32 start, pe_le32 end_rva, pe_le32 unwind_rva, pdata] : List (List Nat)))
-            (append Nat metadata xdata)
-            (pe_join ([pe_le32 name, pe_le32 start, pe_le32 end_rva, pe_le32 (length Nat label), pe_pad 4 label, names] : List (List Nat)))
-            (Cons PeFunctionAddress (PeFunctionAt name start end_rva label) addresses)
-        end
-      end
+      let (PeFunctionInfoData name start end_rva label metadata) := info in
+      let (PeFunctionTablesData pdata xdata names addresses) :=
+        pe_encode_function_tables(rest, add(unwind_rva, length Nat metadata)) in
+      PeFunctionTablesData
+        (pe_join ([pe_le32 start, pe_le32 end_rva, pe_le32 unwind_rva, pdata] : List (List Nat)))
+        (append Nat metadata xdata)
+        (pe_join ([pe_le32 name, pe_le32 start, pe_le32 end_rva, pe_le32 (length Nat label), pe_pad 4 label, names] : List (List Nat)))
+        (Cons PeFunctionAddress (PeFunctionAt name start end_rva label) addresses)
     end;
 
 def pe_function_map_header (count : Nat) : List Nat :=

@@ -103,40 +103,21 @@ def st_parse : List String -> StOpts -> Either StParseError StOpts :=
     match ws with
     | Nil => Right StParseError StOpts acc
     | Cons w rest =>
-        match prim_string_eq w "--include-fixtures" with
-        | True => go(rest, st_set_fixtures acc)
-        | False => match prim_string_eq w "--skip-fixture-check" with
-          | True => go(rest, st_set_skip acc)
-          | False => match prim_string_eq w "--list-diagnostics" with
-            | True => go(rest, st_set_list acc)
-            | False =>
-                match rest with
-                | Nil => Left StParseError StOpts (StParseMissingValue w)
-                | Cons v more =>
-                    match prim_string_eq w "--profile" with
-                    | True => go(more, st_set_profile acc v)
-                    | False => match prim_string_eq w "--scope" with
-                      | True => go(more, st_add_scope acc v)
-                      | False => match prim_string_eq w "--report" with
-                        | True => go(more, st_set_report acc v)
-                        | False => match prim_string_eq w "--sarif" with
-                          | True => go(more, st_set_sarif acc v)
-                          | False => match prim_string_eq w "--migration-report" with
-                            | True => go(more, st_set_migration acc v)
-                            | False => match prim_string_eq w "--scan-source" with
-                              | True => go(more, st_set_scan acc v)
-                              | False => Left StParseError StOpts
-                                  (StParseUnknownOption w)
-                              end
-                            end
-                          end
-                        end
-                      end
-                    end
-                end
-            end
+        if prim_string_eq w "--include-fixtures" then go(rest, st_set_fixtures acc)
+        else if prim_string_eq w "--skip-fixture-check" then go(rest, st_set_skip acc)
+        else if prim_string_eq w "--list-diagnostics" then go(rest, st_set_list acc)
+        else
+          match rest with
+          | Nil => Left StParseError StOpts (StParseMissingValue w)
+          | Cons v more =>
+              if prim_string_eq w "--profile" then go(more, st_set_profile acc v)
+              else if prim_string_eq w "--scope" then go(more, st_add_scope acc v)
+              else if prim_string_eq w "--report" then go(more, st_set_report acc v)
+              else if prim_string_eq w "--sarif" then go(more, st_set_sarif acc v)
+              else if prim_string_eq w "--migration-report" then go(more, st_set_migration acc v)
+              else if prim_string_eq w "--scan-source" then go(more, st_set_scan acc v)
+              else Left StParseError StOpts (StParseUnknownOption w)
           end
-        end
     end;
 
 def st_fail (msg : String) : IO Unit :=
@@ -317,10 +298,7 @@ def st_emit (root : String) (cfg : QrConfig) (opts : StOpts)
        let! _p2 := st_print_issues issues;
        let! _p3 := println (st_status_line root (st_opts_profile opts)
          file_count findings passed report_path);
-       match passed with
-       | True => exit 0
-       | False => exit 1
-       end
+       if passed then exit 0 else exit 1
 
 def st_after_debt (root : String) (cfg : QrConfig) (opts : StOpts)
     (scopes : List String) (files : List String) (findings : List QrFinding)
@@ -363,14 +341,12 @@ def st_start (root : String) (opts : StOpts) : IO Unit :=
     match! st_load_cfg root MkUnit with
     | Left err => st_fail err
     | Right cfg =>
-        match st_opts_list opts with
-        | True => st_list_diags(qr_cfg_map cfg, st_opts_profile opts)
-        | False =>
-            match st_opts_scan opts with
-            | Just display => st_scan_source_cmd root cfg opts display
-            | Nothing => st_run root cfg opts
-            end
-        end
+        if st_opts_list opts then st_list_diags(qr_cfg_map cfg, st_opts_profile opts)
+        else
+          match st_opts_scan opts with
+          | Just display => st_scan_source_cmd root cfg opts display
+          | Nothing => st_run root cfg opts
+          end
     end
 
 def main : IO Unit :=

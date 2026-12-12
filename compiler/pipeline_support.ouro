@@ -28,6 +28,7 @@ import "source_text.ouro",
   "lower_decl_types.ouro",
   "checked_program.ouro",
   "execution_erasure.ouro",
+  "repeated_work.ouro",
   "core_literals.ouro";
 
 def pipeline_thousand : Nat := fuel1k;
@@ -111,15 +112,11 @@ def pipeline_role_choice (st : InternState) (key : List Nat)
         (fun (choice : PipelineRoleChoice) (decl : Decl) =>
           match decl with
           | DIntrinsic name _ current _ =>
-              match andb(is_intrinsic, eqNat current label) with
-              | True => pipeline_add_role choice name
-              | False => choice
-              end
+              if andb(is_intrinsic, eqNat current label) then pipeline_add_role choice name
+              else choice
           | DRepresentation name current =>
-              match andb(notb is_intrinsic, eqNat current label) with
-              | True => pipeline_add_role choice name
-              | False => choice
-              end
+              if andb(notb is_intrinsic, eqNat current label) then pipeline_add_role choice name
+              else choice
           | DDef _ _ _ _ _ => choice
           | DAxiom _ _ => choice
           | DInductive _ _ _ _ _ => choice
@@ -170,10 +167,7 @@ def pipeline_runtime_hint (st : InternState) (name : List Nat)
   | PipelineNoRole => ordinary
   | PipelineDuplicateRole => Z
   | PipelineOneRole role_name =>
-      match pipeline_declares_const ordinary decls with
-      | True => ordinary
-      | False => role_name
-      end
+      if pipeline_declares_const ordinary decls then ordinary else role_name
   end;
 
 def pipeline_declared_lower_env (specials : List Nat)
@@ -1272,13 +1266,8 @@ def checked_emitted_body (name : Nat) : List Entry -> Maybe CoreTerm :=
         end
     end;
 
-def checked_emitted_cores (checked : List Entry)
+private def checked_emitted_cores_in (environment : CheckEnvironment)
     : List (Pair Nat CoreTerm) -> CompResult (List (Pair Nat CoreTerm)) :=
-  let environment : CheckEnvironment := check_environment_from_entries
-    (filter Entry (fun (entry : Entry) => match entry with
-      | MkEntry _ _ _ => True
-      | MkIndEntry _ _ => False | MkBoundEntry _ _ _ => False | MkRoleEntry _ => False
-      end) checked) in
   fix emit (cores : List (Pair Nat CoreTerm)) : CompResult (List (Pair Nat CoreTerm)) :=
     match cores with
     | Nil => COk(List (Pair Nat CoreTerm), Nil (Pair Nat CoreTerm))
@@ -1297,10 +1286,19 @@ def checked_emitted_cores (checked : List Entry)
         end
     end;
 
+def checked_emitted_cores (checked : List Entry)
+    : List (Pair Nat CoreTerm) -> CompResult (List (Pair Nat CoreTerm)) :=
+  checked_emitted_cores_in (check_environment_from_entries
+    (filter Entry (fun (entry : Entry) => match entry with
+      | MkEntry _ _ _ => True
+      | MkIndEntry _ _ => False | MkBoundEntry _ _ _ => False | MkRoleEntry _ => False
+      end) checked));
+
 inductive CheckedEmittedResult : Type :=
   | CheckedEmittedError : CompError -> CheckedEmittedResult
   | CheckedEmittedDeclarationError : List FileItem -> Nat -> CheckPhase -> CheckFailure -> CheckedEmittedResult
-  | CheckedEmittedOk : CheckedProgram -> CheckedEmittedResult;
+  | CheckedEmittedOk : CheckedProgram -> CheckedEmittedResult
+  | CheckedRepeatedWork : Nat -> Nat -> CheckedEmittedResult;
 
 def checked_emitted_declaration_error (name : Nat) (phase : CheckPhase)
     (failure : CheckFailure) : CompError :=
@@ -1312,6 +1310,7 @@ def checked_emitted_comp_result (result : CheckedEmittedResult) : CompResult Che
   | CheckedEmittedDeclarationError _ name phase failure =>
       CErr CheckedProgram (checked_emitted_declaration_error name phase failure)
   | CheckedEmittedOk checked => COk CheckedProgram checked
+  | CheckedRepeatedWork _ callee => CErr CheckedProgram (ErrCode repeated_work_code callee)
   end;
 
 private def check_emitted_plan_result
@@ -1330,10 +1329,18 @@ private def check_emitted_plan_result
             match execution_erasure_check_entries fuel checked with
             | Just failure => let (MkPair name error) := failure in
                 CheckedEmittedDeclarationError resolved name CheckDeclarationBody error
-            | Nothing => match checked_emitted_cores checked cores with
-              | CErr failure => CheckedEmittedError failure
-              | COk emitted => CheckedEmittedOk (CheckedProgramOf st checked emitted)
-              end
+            | Nothing =>
+                let env : CheckEnvironment := check_environment_from_entries checked in
+                match checked_emitted_cores_in env cores with
+                | CErr failure => CheckedEmittedError failure
+                | COk emitted =>
+                    match first_repeated_work env emitted with
+                    | Nothing => CheckedEmittedOk (CheckedProgramOf st checked emitted)
+                    | Just repeated =>
+                        let (MkPair owner callee) := repeated in
+                        CheckedRepeatedWork owner callee
+                    end
+                end
             end
         | DeclarationsErr name phase failure =>
             CheckedEmittedDeclarationError resolved name phase failure
@@ -1432,6 +1439,18 @@ def checked_emitted_source_result (sources : List SourceDecl) (decls : List Decl
   match result with
   | CheckedEmittedError error => SourceErr CheckedProgram (source_failure_unknown error)
   | CheckedEmittedOk checked => SourceOk CheckedProgram checked
+  | CheckedRepeatedWork name callee =>
+      let unit : Maybe Nat := match source_checked_definition_units name sources decls with
+        | Nil => Nothing Nat
+        | Cons path rest => match rest with | Nil => path | Cons _ _ => Nothing Nat end
+        end in
+      let owner : SourceFailureOwner :=
+        SourceFailureOwnerOf (MkPair Nat CompileProgramPhase name CompileCorePhase)
+          (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) unit (Nothing (Pair Nat Nat))) in
+      SourceErr CheckedProgram
+        (SourceFailureOf (ErrCode repeated_work_code callee)
+          (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
+            (Just SourceFailureOwner owner) (Nothing LowerRootCause)))
   | CheckedEmittedDeclarationError items name phase failure =>
       let owner : Maybe SourceFailureOwner := match phase with
         | CheckDeclarationType => source_checked_definition_owner items name sources decls

@@ -52,14 +52,10 @@ def sym_arm_issues (ctor_like : List Nat) (var : Nat) (forced : Nat)
 
 def sym_match_issues (ctor_like : List Nat) (pc : List (Pair Nat Nat))
     (scrut : Ast) (branches : Ast) : List SymIssue :=
-    match ast_var_id (ast_peel_ascribe scrut) with
-    | Nothing => sym_inil
-    | Just var =>
-        match sym_forced pc var with
-        | Nothing => sym_inil
-        | Just forced => sym_arm_issues ctor_like var forced branches
-        end
-    end;
+    if let Just var := ast_var_id (ast_peel_ascribe scrut) then
+      if let Just forced := sym_forced pc var then sym_arm_issues ctor_like var forced branches
+      else sym_inil
+    else sym_inil;
 
 -- Arms extend the path condition for the scrutinised variable; binders that
 -- shadow a recorded variable drop its entry.
@@ -69,11 +65,9 @@ def sym_arms (explore : Ast -> List (Pair Nat Nat) -> List SymIssue)
     if let ABranch ctor ids body rest := b then
       let pc1 : List (Pair Nat Nat) := sym_forget ids pc in
       let pc2 : List (Pair Nat Nat) :=
-        match scrut with
-        | Nothing => pc1
-        | Just var =>
-            if mem Nat eq_nat var ids then pc1 else Cons(Pair Nat Nat, MkPair Nat Nat var ctor, pc1)
-        end in
+        if let Just var := scrut then
+          if mem Nat eq_nat var ids then pc1 else Cons(Pair Nat Nat, MkPair Nat Nat var ctor, pc1)
+        else pc1 in
       sym_append(explore body pc2, sym_arms rest)
     else sym_inil;
 
@@ -88,16 +82,12 @@ def sym_same_args (shadowed : List Nat) : List Nat -> List Ast -> Bool :=
     match params with
     | Nil => match args with | Nil => True | Cons _ _ => False end
     | Cons p ps =>
-        match args with
-        | Nil => False
-        | Cons a rest =>
-            match ast_var_id (ast_peel_ascribe a) with
-            | Nothing => False
-            | Just id =>
-                andb (eq_nat id p)
-                  (andb(notb (mem Nat eq_nat id shadowed), sym_same_args ps rest))
-            end
-        end
+        if let Cons a rest := args then
+          if let Just id := ast_var_id (ast_peel_ascribe a) then
+            andb (eq_nat id p)
+              (andb(notb (mem Nat eq_nat id shadowed), sym_same_args ps rest))
+          else False
+        else False
     end;
 
 -- A recursive call passing all parameters unchanged loops whenever reached.

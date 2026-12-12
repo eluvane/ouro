@@ -30,11 +30,8 @@ def nat_range_by (step : Nat) (range : NatRange)
     match step with
     | Z => Left NatRangeError NatRange RangeZeroStep
     | S _ =>
-        match range with
-        | MkNatRange start stop _ bound =>
-            Right NatRangeError NatRange
-              (MkNatRange start stop step bound)
-        end
+        let (MkNatRange start stop _ bound) := range in
+        Right NatRangeError NatRange (MkNatRange start stop step bound)
     end;
 
 def nat_range_at_stop (bound : NatRangeBound) : Bool :=
@@ -44,92 +41,69 @@ def nat_range_at_stop (bound : NatRangeBound) : Bool :=
     end;
 
 def nat_range_in_bounds (range : NatRange) (current : Nat) : Bool :=
-    match range with
-    | MkNatRange start stop _ bound =>
-        match compareNat start stop with
-        | LT =>
-            andb (geb_nat current start)
-              (match compareNat current stop with
-               | LT => True
-               | EQ => nat_range_at_stop bound
-               | GT => False
-               end)
-        | GT =>
-            andb (leb_nat current start)
-              (match compareNat current stop with
-               | LT => False
-               | EQ => nat_range_at_stop bound
-               | GT => True
-               end)
-        | EQ => andb (eq_nat current start) (nat_range_at_stop bound)
-        end
+    let (MkNatRange start stop _ bound) := range in
+    match compareNat start stop with
+    | LT =>
+        andb (geb_nat current start)
+          (match compareNat current stop with
+           | LT => True
+           | EQ => nat_range_at_stop bound
+           | GT => False
+           end)
+    | GT =>
+        andb (leb_nat current start)
+          (match compareNat current stop with
+           | LT => False
+           | EQ => nat_range_at_stop bound
+           | GT => True
+           end)
+    | EQ => andb (eq_nat current start) (nat_range_at_stop bound)
     end;
 
 -- Ascending steps avoid copying the distance to a large endpoint.
 -- Descending steps check that distance before Nat's saturating subtraction.
 def nat_range_next (range : NatRange) (current : Nat) : Maybe Nat :=
-    match range with
-    | MkNatRange start stop step _ =>
-        match compareNat start stop with
-        | LT =>
-            match eq_nat step Z with
-            | True => Just Nat current
-            | False =>
-                match leb_nat step stop with
-                | False => Nothing Nat
-                | True =>
-                    let next : Nat := add current step in
-                    match leb_nat next stop with
-                    | True => Just Nat next
-                    | False => Nothing Nat
-                    end
-                end
-            end
-        | GT =>
-            match leb_nat step (sub current stop) with
-            | True => Just Nat (sub current step)
-            | False => Nothing Nat
-            end
-        | EQ => Nothing Nat
-        end
+    let (MkNatRange start stop step _) := range in
+    match compareNat start stop with
+    | LT =>
+        if eq_nat step Z then Just Nat current
+        else if leb_nat step stop then
+          let next : Nat := add current step in
+          if leb_nat next stop then Just Nat next else Nothing Nat
+        else Nothing Nat
+    | GT =>
+        if leb_nat step (sub current stop) then Just Nat (sub current step)
+        else Nothing Nat
+    | EQ => Nothing Nat
     end;
 
 def nat_range_pull (cursor : NatRangeCursor)
     : IterStep NatRangeCursor NatRangeError Nat :=
-    match cursor with
-    | MkNatRangeCursor range position =>
-        match range with
-        | MkNatRange _ _ step _ =>
-            match step with
-            | Z => IterFail NatRangeCursor NatRangeError Nat RangeZeroStep
-            | S _ =>
-                match position with
-                | Nothing => IterDone NatRangeCursor NatRangeError Nat
-                | Just current =>
-                    match nat_range_in_bounds range current with
-                    | False => IterDone NatRangeCursor NatRangeError Nat
-                    | True =>
-                        IterYield NatRangeCursor NatRangeError Nat current
-                          (MkNatRangeCursor range
-                            (nat_range_next range current))
-                    end
-                end
-            end
+    let (MkNatRangeCursor range position) := cursor in
+    let (MkNatRange _ _ step _) := range in
+    match step with
+    | Z => IterFail NatRangeCursor NatRangeError Nat RangeZeroStep
+    | S _ =>
+        match position with
+        | Nothing => IterDone NatRangeCursor NatRangeError Nat
+        | Just current =>
+            if nat_range_in_bounds range current then
+              IterYield NatRangeCursor NatRangeError Nat current
+                (MkNatRangeCursor range (nat_range_next range current))
+            else IterDone NatRangeCursor NatRangeError Nat
         end
     end;
 
 def iter_from_nat_range (range : NatRange)
     : Either NatRangeError
         (Iterator NatRangeCursor NatRangeError Nat) :=
-    match range with
-    | MkNatRange start _ step _ =>
-        match step with
-        | Z =>
-            Left NatRangeError (Iterator NatRangeCursor NatRangeError Nat)
-              RangeZeroStep
-        | S _ =>
-            Right NatRangeError (Iterator NatRangeCursor NatRangeError Nat)
-              (MkIterator NatRangeCursor NatRangeError Nat
-                (MkNatRangeCursor range (Just Nat start)) nat_range_pull)
-        end
+    let (MkNatRange start _ step _) := range in
+    match step with
+    | Z =>
+        Left NatRangeError (Iterator NatRangeCursor NatRangeError Nat)
+          RangeZeroStep
+    | S _ =>
+        Right NatRangeError (Iterator NatRangeCursor NatRangeError Nat)
+          (MkIterator NatRangeCursor NatRangeError Nat
+            (MkNatRangeCursor range (Just Nat start)) nat_range_pull)
     end;

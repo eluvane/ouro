@@ -22,10 +22,7 @@ def path_join (parts : List String) : String :=
     str_join "/" parts;
 
 def path_has_drive (p : String) : Bool :=
-    match ltb_nat(str_len p, 2) with
-    | True => False
-    | False => str_eq(str_slice p 1 1, ":")
-    end;
+    if ltb_nat(str_len p, 2) then False else str_eq(str_slice p 1 1, ":");
 
 private def path_is_abs_slashes (p : String) : Bool :=
     orb(str_starts p "/", path_has_drive p);
@@ -50,33 +47,17 @@ def path_dirname (p : String) : String :=
     let normalized : String := path_from_host p in
     let parts : List String := path_split_slashes normalized in
     match parts with
-    | Nil =>
-      match path_is_abs_slashes normalized with
-      | True => "/"
-      | False => "."
-      end
+    | Nil => if path_is_abs_slashes normalized then "/" else "."
     | Cons _ _ =>
       let d : String := path_join (init String parts) in
-      match path_has_drive normalized with
-      | True =>
-        match eq_nat(str_len d, 2) with
-        | True => str_concat d "/"
-        | False =>
-          match andb(str_null d, str_eq(str_slice normalized 2 1, "/")) with
-          | True => str_concat (str_slice normalized Z 2) "/"
-          | False => d
-          end
-        end
-      | False =>
-        match path_is_abs_slashes normalized with
-        | True => path_absolute_slash_parent normalized parts d
-        | False =>
-          match str_null d with
-          | True => "."
-          | False => d
-          end
-        end
-      end
+      if path_has_drive normalized then
+        if eq_nat(str_len d, 2) then str_concat d "/"
+        else if andb(str_null d, str_eq(str_slice normalized 2 1, "/")) then
+          str_concat (str_slice normalized Z 2) "/"
+        else d
+      else if path_is_abs_slashes normalized then path_absolute_slash_parent normalized parts d
+      else if str_null d then "."
+      else d
     end;
 
 private def path_basename_ext (base : String) : String :=
@@ -84,10 +65,8 @@ private def path_basename_ext (base : String) : String :=
     | Nothing => ""
     | Just i =>
       let cut : Nat := S i in
-      match eq_nat(cut, str_len base) with
-      | True => ""
-      | False => str_slice base (sub(str_len base, cut)) cut
-      end
+      if eq_nat(cut, str_len base) then ""
+      else str_slice base (sub(str_len base, cut)) cut
     end;
 
 -- The extension includes its dot ("lib.ouro" -> ".ouro"), which is what
@@ -99,10 +78,8 @@ def path_ext (p : String) : String :=
 def path_stem (p : String) : String :=
     let base : String := path_basename p in
     let ext : String := path_basename_ext base in
-    match str_null ext with
-    | True => base
-    | False => str_slice base Z (sub(str_len base, str_len ext))
-    end;
+    if str_null ext then base
+    else str_slice base Z (sub(str_len base, str_len ext));
 
 def path_has_ext (p : String) (ext : String) : Bool :=
     str_eq(path_ext p, ext);
@@ -130,15 +107,11 @@ def path_is_code (p : String) : Bool :=
 
 private def path_under_slashes (prefix : String) (p : String) : Bool :=
     let prefix_size : Nat := str_len prefix in
-    match andb (notb (eq_nat prefix_size Z)) (str_starts p prefix) with
-    | False => False
-    | True =>
-      match str_ends prefix "/" with
-      | True => True
-      | False => orb(eq_nat prefix_size (str_len p),
+    if andb (notb (eq_nat prefix_size Z)) (str_starts p prefix) then
+      if str_ends prefix "/" then True
+      else orb(eq_nat prefix_size (str_len p),
           eq_nat (prim_string_byte_at p prefix_size) path_sep)
-      end
-    end;
+    else False;
 
 -- True when `p` is `prefix` itself or a descendant after a `/` boundary.
 -- `"a"` does not contain `"apple"`; a prefix that already ends in `/` is the boundary.
@@ -150,18 +123,13 @@ def path_under (prefix : String) (p : String) : Bool :=
 def path_relative (root : String) (p : String) : String :=
     let normalized_root : String := path_from_host root in
     let normalized_path : String := path_from_host p in
-    match str_eq normalized_root "." with
-    | True => normalized_path
-    | False =>
-        match path_under_slashes normalized_root normalized_path with
-        | False => normalized_path
-        | True =>
-            let boundary : Nat := str_len normalized_root in
-            let start : Nat := if eq_nat (prim_string_byte_at normalized_path boundary) path_sep
-              then S boundary else boundary in
-            str_slice normalized_path start (sub(str_len normalized_path, start))
-        end
-    end;
+    if str_eq normalized_root "." then normalized_path
+    else if path_under_slashes normalized_root normalized_path then
+      let boundary : Nat := str_len normalized_root in
+      let start : Nat := if eq_nat (prim_string_byte_at normalized_path boundary) path_sep
+        then S boundary else boundary in
+      str_slice normalized_path start (sub(str_len normalized_path, start))
+    else normalized_path;
 
 def path_skip_build (p : String) : Bool :=
     let normalized : String := path_from_host p in
@@ -171,35 +139,18 @@ def path_skip_build (p : String) : Bool :=
 
 def path_norm_pop (absolute : Bool) (acc : List String) : List String :=
     match acc with
-    | Nil =>
-        match absolute with
-        | True => Nil String
-        | False => ([ ".." ] : List String)
-        end
+    | Nil => if absolute then Nil String else ([ ".." ] : List String)
     | Cons head rest =>
-        match andb(absolute, path_has_drive head) with
-        | True => acc
-        | False =>
-            match str_eq head ".." with
-            | True =>
-                match absolute with
-                | True => acc
-                | False => Cons String ".." acc
-                end
-            | False => rest
-            end
-        end
+      if andb(absolute, path_has_drive head) then acc
+      else if str_eq head ".." then
+        if absolute then acc else Cons String ".." acc
+      else rest
     end;
 
 def path_norm_step (absolute : Bool) (seg : String) (acc : List String) : List String :=
-    match str_eq seg "." with
-    | True => acc
-    | False =>
-        match str_eq seg ".." with
-        | True => path_norm_pop absolute acc
-        | False => Cons String seg acc
-        end
-    end;
+    if str_eq seg "." then acc
+    else if str_eq seg ".." then path_norm_pop absolute acc
+    else Cons String seg acc;
 
 def path_normalize_go (absolute : Bool) (parts : List String)
     (acc : List String) : List String :=
@@ -217,32 +168,15 @@ def path_normalize (p : String) : String :=
     let segments : List String := path_split_slashes normalized in
     let parts : List String := reverse_lin(String, path_normalize_go(absolute, segments, Nil String)) in
     let body : String := path_join parts in
-    match absolute with
-    | True =>
-        match drive with
-        | True =>
-            match eq_nat(str_len body, 2) with
-            | True => str_concat body "/"
-            | False => body
-            end
-        | False =>
-            match str_null body with
-            | True => "/"
-            | False => str_concat "/" body
-            end
-        end
-    | False =>
-        match str_null body with
-        | True => "."
-        | False => body
-        end
-    end;
+    if absolute then
+      if drive then
+        if eq_nat(str_len body, 2) then str_concat body "/" else body
+      else if str_null body then "/" else str_concat "/" body
+    else if str_null body then "." else body;
 
 def path_join_normalized (parts : List String) : String :=
     path_normalize (path_join parts);
 
 def path_resolve_from_file (base : String) (spell : String) : String :=
-  match path_is_abs spell with
-  | True => path_normalize spell
-  | False => path_join_normalized ([ path_dirname base, spell ] : List String)
-  end;
+    if path_is_abs spell then path_normalize spell
+    else path_join_normalized ([ path_dirname base, spell ] : List String);

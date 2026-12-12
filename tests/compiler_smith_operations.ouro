@@ -11,13 +11,15 @@ def smith_enum_branches : Nat -> Nat -> List CoreTerm :=
     end;
 
 def smith_tree_case (seed : Nat) (left : CoreTerm) (right : CoreTerm) : SmithWitness :=
-    let payload : CoreTerm := smith_data_value(smith_payload seed, property_seed seed 48) in
-    let leaf : CoreTerm := match smith_tree_payload seed with
+    let payload_shape : SmithData := smith_payload seed in
+    let payload : CoreTerm := smith_data_value(payload_shape, property_seed seed 48) in
+    let has_payload : Bool := smith_tree_payload seed in
+    let leaf : CoreTerm := match has_payload with
       | True => CApp(CConstruct 80 0 0, payload) | False => CConstruct 80 0 0 end in
-    let leaf_branch : CoreTerm := match smith_tree_payload seed with
-      | True => CLam(smith_data_type (smith_payload seed), CApp(CConstruct 80 0 0, CRel 0))
+    let leaf_branch : CoreTerm := match has_payload with
+      | True => CLam(smith_data_type payload_shape, CApp(CConstruct 80 0 0, CRel 0))
       | False => CConstruct 80 0 0 end in
-    let arity : Nat := match smith_tree_payload seed with | True => 1 | False => 0 end in
+    let arity : Nat := match has_payload with | True => 1 | False => 0 end in
     let select_leaf : Bool := smith_choose seed 49 in
     let input : CoreTerm := match select_leaf with
       | True => leaf | False => smith_apply2 (CConstruct 80 1 0) left right end in
@@ -31,7 +33,8 @@ def smith_elimination_cases (seed : Nat) : List (Pair String SmithWitness) :=
     let value : CoreTerm := smith_numeral number in
     let bool : Nat := smith_choice seed 51 2 in
     let inverse : Nat := match bool with | Z => 1 | S _ => 0 end in
-    let tag : Nat := smith_choice seed 52 (smith_enum_size seed) in
+    let enum_size : Nat := smith_enum_size seed in
+    let tag : Nat := smith_choice seed 52 enum_size in
     let option_some : Bool := smith_choose seed 53 in
     let option : CoreTerm := match option_some with
       | True => smith_apply2 (CConstruct 44 1 1) retained_nat value
@@ -41,8 +44,9 @@ def smith_elimination_cases (seed : Nat) : List (Pair String SmithWitness) :=
     let list_values : List CoreTerm := match list_empty with
       | True => Nil CoreTerm | False => [value, smith_numeral (S number)] end in
     let list_normal : CoreTerm := match list_empty with | True => retained_zero | False => value end in
-    let payload_type : CoreTerm := smith_data_type (smith_payload seed) in
-    let payload : CoreTerm := smith_data_value(smith_payload seed, property_seed seed 55) in
+    let shape : SmithData := smith_payload seed in
+    let payload_type : CoreTerm := smith_data_type shape in
+    let payload : CoreTerm := smith_data_value(shape, property_seed seed 55) in
     let boxed : CoreTerm := smith_data_type (smith_data_shape(2, property_seed seed 56)) in
     [ smith_named "case-nat-field"
         (smith_result 0 retained_nat
@@ -55,8 +59,8 @@ def smith_elimination_cases (seed : Nat) : List (Pair String SmithWitness) :=
           (CConstruct 20 inverse 0) True)
     , smith_named "case-enum-coverage"
         (smith_result 0 retained_nat
-          (CCase (MkCaseInfo 60 0 (replicate Nat 0 (smith_enum_size seed)))
-            (CLam(CInd 60, retained_nat)) (CConstruct 60 tag 0) (smith_enum_branches(smith_enum_size seed, 0)))
+          (CCase (MkCaseInfo 60 0 (replicate Nat 0 enum_size))
+            (CLam(CInd 60, retained_nat)) (CConstruct 60 tag 0) (smith_enum_branches(enum_size, 0)))
           (smith_numeral tag) True)
     , smith_named "case-option-parameter"
         (smith_result 0 retained_nat
@@ -108,6 +112,7 @@ def smith_string_cases (seed : Nat) : List (Pair String SmithWitness) :=
     let right : List Nat := append Nat ([114, 105, 103, 104, 116] : List Nat) seed_bytes in
     let bytes : List Nat := smith_ascii (property_seed seed 60) in
     let literal : CoreTerm := CStrBytes bytes 18 in
+    let codes : CoreTerm := smith_codes bytes in
     let start : Nat := smith_choice seed 61 9 in
     let count : Nat := smith_choice seed 62 9 in
     let number : Nat := smith_choice seed 63 100 in
@@ -116,7 +121,7 @@ def smith_string_cases (seed : Nat) : List (Pair String SmithWitness) :=
       | True => bytes | False => append Nat bytes ([33] : List Nat) end in
     let bool : Nat := match equal with | True => 0 | False => 1 end in
     let neutral : CoreTerm := CLam smith_string_type
-      (smith_apply2(CConst 220, CRel 0, CStrBytes bytes 18)) in
+      (smith_apply2(CConst 220, CRel 0, literal)) in
     [ smith_named "string-concat-order"
         (smith_result 11 smith_string_type
           (smith_apply2(CConst 220, CStrBytes left 18, CStrBytes right 18)) (CStrBytes(append Nat left right, 18)) True)
@@ -130,8 +135,8 @@ def smith_string_cases (seed : Nat) : List (Pair String SmithWitness) :=
     , smith_named "string-of-nat-decimal"
         (smith_result 11 smith_string_type (CApp(CConst 224, smith_numeral number)) (CStrBytes(smith_decimal 12 number, 18)) True)
     , smith_named "string-to-codes"
-        (smith_result 4 smith_codes_type (CApp(CConst 225, literal)) (smith_codes bytes) True)
+        (smith_result 4 smith_codes_type (CApp(CConst 225, literal)) codes True)
     , smith_named "string-of-codes"
-        (smith_result 11 smith_string_type (CApp(CConst 226, smith_codes bytes)) literal True)
+        (smith_result 11 smith_string_type (CApp(CConst 226, codes)) literal True)
     , smith_named("string-neutral-argument", smith_leaf 12 (CPi smith_string_type smith_string_type) neutral False)
     ];

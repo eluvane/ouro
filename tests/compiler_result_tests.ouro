@@ -24,19 +24,14 @@ def result_kind (A : Type) (result : CheckResult A) : Nat :=
     end;
 
 def result_step_code (expected : Nat) (step : StepResult) : Bool :=
-    match step with
-    | StepErr actual name => andb(eqNat actual expected, eqNat name 90)
-    | StepOk _ => False
-    end;
+    if let StepErr actual name := step then andb(eqNat actual expected, eqNat name 90) else False;
 
 def result_unknown_global : Bool :=
-    match infer_checked(100, Nil Entry, Nil CoreTerm, IGTerm (CConst 77)) with
-    | CheckOk _ => False
-    | CheckErr failure =>
-        if let CheckMalformedCore fault := (failure : CheckFailure) then
-          if let CheckUnboundGlobal name := (fault : CheckCoreFault) then eqNat name 77 else False
-        else False
-    end;
+    if let CheckErr failure := infer_checked(100, Nil Entry, Nil CoreTerm, IGTerm (CConst 77)) then
+      if let CheckMalformedCore fault := (failure : CheckFailure) then
+        if let CheckUnboundGlobal name := (fault : CheckCoreFault) then eqNat name 77 else False
+      else False
+    else False;
 
 -- The cyclic environment is deliberately unchecked input to the reduction
 -- probe. An unfinished reduction must report its limit when conversion needs it.
@@ -45,22 +40,18 @@ def result_cycle : List Entry :=
      MkEntry(71, CSort 0, Just(CoreTerm, CConst 70))];
 
 def result_zero_fix_arity : Bool :=
-    match infer_checked 100 [] [] (IGTerm (CFix 90 0 0 (CSort 0) (CRel 0))) with
-    | CheckOk _ => False
-    | CheckErr failure => if let CheckMalformedCore fault := (failure : CheckFailure) then
+    if let CheckErr failure := infer_checked 100 [] [] (IGTerm (CFix 90 0 0 (CSort 0) (CRel 0))) then
+      if let CheckMalformedCore fault := (failure : CheckFailure) then
         if let CheckFixMetadata := (fault : CheckCoreFault) then True else False
       else False
-    end;
+    else False;
 
 def result_comp_error_is (A : Type) (result : CompResult A)
     (code : Nat) (detail : Nat) : Bool :=
-    match result with
-    | COk _ => False
-    | CErr error => match error with
-        | ErrCode actual_code actual_detail =>
-            andb(eqNat actual_code code, eqNat actual_detail detail)
-        end
-    end;
+    if let CErr error := result then
+      let (ErrCode actual_code actual_detail) := error in
+      andb(eqNat actual_code code, eqNat actual_detail detail)
+    else False;
 
 def result_core_pairs_equal : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) -> Bool :=
   fix compare (actual : List (Pair Nat CoreTerm)) (expected : List (Pair Nat CoreTerm)) : Bool :=
@@ -68,43 +59,35 @@ def result_core_pairs_equal : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTer
     | Nil => match expected with | Nil => True | Cons _ _ => False end
     | Cons found rest => match expected with
         | Nil => False
-        | Cons wanted tail => match found with | MkPair name core =>
-            match wanted with | MkPair expected_name expected_core =>
-                andb(eqNat name expected_name,
-                  andb(eqTerm 200 core expected_core, compare rest tail))
-            end end
+        | Cons wanted tail =>
+            let (MkPair name core) := found in
+            let (MkPair expected_name expected_core) := wanted in
+            andb(eqNat name expected_name,
+              andb(eqTerm 200 core expected_core, compare rest tail))
         end
     end;
 
 def result_comp_success_is (result : CompResult (List (Pair Nat CoreTerm)))
     (expected : List (Pair Nat CoreTerm)) : Bool :=
-    match result with
-    | CErr _ => False
-    | COk cores => result_core_pairs_equal cores expected
-    end;
+    if let COk cores := result then result_core_pairs_equal cores expected else False;
 
 def result_owned_success (surfaces : List (Pair Nat Surface))
     (expected : List (Pair Nat CoreTerm)) : Bool :=
     let reported : CompileProgramResult := compile_program_with_owner surfaces in
-    andb (match reported with
-      | CompileProgramErr _ _ => False
-      | CompileProgramOk cores => result_core_pairs_equal cores expected
-      end)
+    andb (if let CompileProgramOk cores := reported then result_core_pairs_equal cores expected else False)
       (andb(result_comp_success_is (compile_program_result reported) expected,
         result_comp_success_is (compile_program surfaces) expected));
 
 def result_owned_rejection (surfaces : List (Pair Nat Surface)) (expected_owner : Nat)
     (expected_phase : CompileProgramPhase) (code : Nat) (detail : Nat) : Bool :=
     let reported : CompileProgramResult := compile_program_with_owner surfaces in
-    andb (match reported with
-      | CompileProgramOk _ => False
-      | CompileProgramErr owned error => match owned with | MkPair owner phase =>
-          match error with | ErrCode actual_code actual_detail =>
-            andb(eqNat owner expected_owner,
-              andb(eqNat (compiler_test_compile_phase_nat phase) (compiler_test_compile_phase_nat expected_phase),
-                andb(eqNat actual_code code, eqNat actual_detail detail)))
-          end end
-      end)
+    andb (if let CompileProgramErr owned error := reported then
+          let (MkPair owner phase) := owned in
+          let (ErrCode actual_code actual_detail) := error in
+          andb(eqNat owner expected_owner,
+            andb(eqNat (compiler_test_compile_phase_nat phase) (compiler_test_compile_phase_nat expected_phase),
+              andb(eqNat actual_code code, eqNat actual_detail detail)))
+        else False)
       (andb(result_comp_error_is (List (Pair Nat CoreTerm)) (compile_program_result reported) code detail,
         result_comp_error_is (List (Pair Nat CoreTerm)) (compile_program surfaces) code detail));
 
@@ -124,18 +107,15 @@ def result_perform_args : Nat -> List Surface :=
 def result_location_rejection (surfaces : List (Pair Nat Surface)) (owner : Nat)
     (phase : CompileProgramPhase) (ordinal : Nat) (code : Nat) (detail : Nat) : Bool :=
   let result : CompileProgramLocatedResult := compile_program_with_location surfaces in
-  andb (match result with
-    | CompileProgramLocatedOk _ => False
-    | CompileProgramLocatedErr location error => match location with
-      | CompileProgramLocationOf declaration actual_ordinal => match declaration with
-        | MkPair actual_owner actual_phase => match error with
-          | ErrCode actual_code actual_detail =>
-              andb(eqNat owner actual_owner,
-                andb(eqNat (compiler_test_compile_phase_nat phase) (compiler_test_compile_phase_nat actual_phase),
-                  andb(eqNat ordinal actual_ordinal,
-                    andb(eqNat code actual_code, eqNat detail actual_detail))))
-          end end end
-    end)
+  andb (if let CompileProgramLocatedErr location error := result then
+        let (CompileProgramLocationOf declaration actual_ordinal) := location in
+        let (MkPair actual_owner actual_phase) := declaration in
+        let (ErrCode actual_code actual_detail) := error in
+        andb(eqNat owner actual_owner,
+          andb(eqNat (compiler_test_compile_phase_nat phase) (compiler_test_compile_phase_nat actual_phase),
+            andb(eqNat ordinal actual_ordinal,
+              andb(eqNat code actual_code, eqNat detail actual_detail))))
+      else False)
     (result_comp_error_is (List (Pair Nat CoreTerm)) (compile_program_located_result result) code detail);
 
 def result_located_cores_equal : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) -> Bool :=
@@ -188,46 +168,39 @@ def result_item_program_is (surfaces : List (Pair Nat Surface))
 def result_item_rejection (name : Nat) (surface : Surface) (future : List Nat)
     (ctx : List Nat) (seen : List Nat) (phase : CompileProgramPhase)
     (code : Nat) (detail : Nat) : Bool :=
-  match compile_program_item_pure name surface future ctx seen with
-  | Right _ => False
-  | Left failed => match failed with | MkPair actual_phase error =>
-      match error with | ErrCode actual_code actual_detail =>
-          andb(eqNat (compiler_test_compile_phase_nat actual_phase) (compiler_test_compile_phase_nat phase),
-            andb(eqNat actual_code code, eqNat actual_detail detail))
-      end end
-  end;
+  if let Left failed := compile_program_item_pure name surface future ctx seen then
+    let (MkPair actual_phase error) := failed in
+    let (ErrCode actual_code actual_detail) := error in
+    andb(eqNat (compiler_test_compile_phase_nat actual_phase) (compiler_test_compile_phase_nat phase),
+      andb(eqNat actual_code code, eqNat actual_detail detail))
+  else False;
 
 def result_item_success (name : Nat) (surface : Surface) (future : List Nat)
     (ctx : List Nat) (seen : List Nat) (expected_future : List Nat) (expected_core : CoreTerm) : Bool :=
-  match compile_program_item_pure name surface future ctx seen with
-  | Left _ => False
-  | Right compiled => match compiled with | MkPair future_rest core =>
-      andb(eqList future_rest expected_future, eqList (encode 200 core) (encode 200 expected_core))
-      end
-  end;
+  if let Right compiled := compile_program_item_pure name surface future ctx seen then
+    let (MkPair future_rest core) := compiled in
+    andb(eqList future_rest expected_future, eqList (encode 200 core) (encode 200 expected_core))
+  else False;
 
 def result_item_probe (name : Nat) (surface : Surface) (future : List Nat)
     (ctx : List Nat) (seen : List Nat)
     : Either (Pair CompileProgramPhase CompError) (Pair (List Nat) CoreTerm) :=
   let shape : Bool :=
-    match eqNat name 12 with
-    | True => andb(eqList future [12, 13, 14, 15], andb(eqList ctx [], eqList seen []))
-    | False => match eqNat name 13 with
-      | True => andb(eqList future [13, 14, 15], andb(eqList ctx [12], eqList seen [12]))
-      | False => match eqNat name 14 with
-        | True => andb(eqList future [14, 15], andb(eqList ctx [13, 12], eqList seen [13, 12]))
-        | False => False
-        end
-      end
-    end in
+    if eqNat name 12 then
+      andb(eqList future [12, 13, 14, 15], andb(eqList ctx [], eqList seen []))
+    else if eqNat name 13 then
+      andb(eqList future [13, 14, 15], andb(eqList ctx [12], eqList seen [12]))
+    else if eqNat name 14 then
+      andb(eqList future [14, 15], andb(eqList ctx [13, 12], eqList seen [13, 12]))
+    else False in
   match shape with
   | False => Left (Pair CompileProgramPhase CompError) (Pair (List Nat) CoreTerm)
       (MkPair CompileProgramPhase CompError CompileFutureSlotPhase (ErrCode 49 124))
-  | True => match eqNat name 14 with
-      | True => Left (Pair CompileProgramPhase CompError) (Pair (List Nat) CoreTerm)
+  | True =>
+      if eqNat name 14 then
+        Left (Pair CompileProgramPhase CompError) (Pair (List Nat) CoreTerm)
           (MkPair CompileProgramPhase CompError CompileCorePhase (ErrCode 49 123))
-      | False => compile_program_item_pure name surface future ctx seen
-      end
+      else compile_program_item_pure name surface future ctx seen
   end;
 
 def result_source_original_error : Bool :=

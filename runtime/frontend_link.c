@@ -951,6 +951,16 @@ static void print_source_result_diag(ouro_v *source_result, ouro_v *raw_result, 
 			return;
 		}
 	}
+	if (phase->tag == 4 && code == 66) {
+		char callee[256];
+		int id = cerr_det(raw_result);
+		if (decl_name_from_intern(id, callee, (int)sizeof callee) <= 0)
+			snprintf(callee, sizeof callee, "declaration#%d", id);
+		fprintf(stderr, "%s: OURO-WORK-001: repeated pure call to %s in %s (core)\n",
+			pathbuf, callee, namebuf);
+		fputs("  hint: Bind the result once with let and reuse it.\n", stderr);
+		return;
+	}
 	if (phase->tag == 4 && code >= 41 && code <= 49 &&
 	    name <= INT_MAX && (int)name == cerr_det(raw_result)) {
 		(void)print_prep_diag(pathbuf, src, code, cerr_det(raw_result));

@@ -52,15 +52,14 @@ def windows_fs_create_convert (owner : RawPtr U8) (bytes : USize) (wide_capacity
             (raw_store_u32(count, raw_size_to_u32 (usize_sub one one)))
             (fun (_ : Unit) => runtime_bind U32 WindowsFsCreateResult
               (raw_windows_utf8_to_utf16 owner bytes wide (usize_sub wide_capacity one) count)
-              (fun (status : U32) => match u32_equal(status, u32_sub status status) with
-                | False => windows_fs_create_fail FsCreateDirConversionFailed
-                | True => runtime_bind U32 WindowsFsCreateResult (raw_load_u32 count)
-                    (fun (actual : U32) => match fs_create_dir_wide_count (fs_create_u32_to_nat actual)
-                        (fs_create_u32_to_nat (raw_size_to_u32 wide_capacity)) with
-                      | Left error => windows_fs_create_fail error
-                      | Right _ => windows_fs_create_terminated wide (raw_u32_to_size actual) one create
-                      end)
-                end)))));
+              (fun (status : U32) => if u32_equal(status, u32_sub status status) then
+                runtime_bind U32 WindowsFsCreateResult (raw_load_u32 count)
+                  (fun (actual : U32) => match fs_create_dir_wide_count (fs_create_u32_to_nat actual)
+                      (fs_create_u32_to_nat (raw_size_to_u32 wide_capacity)) with
+                    | Left error => windows_fs_create_fail error
+                    | Right _ => windows_fs_create_terminated wide (raw_u32_to_size actual) one create
+                    end)
+                else windows_fs_create_fail FsCreateDirConversionFailed)))));
 
 -- All allocated paths converge on one release of the original base. Operations
 -- are explicit only so native fault fixtures can observe the same owning path.
@@ -96,10 +95,9 @@ def windows_fs_create_with (allocate : USize -> USize -> Runtime (RawPtr U8))
         | Left error => windows_fs_create_fail error
         | Right bytes => runtime_bind (RawPtr U8) WindowsFsCreateResult (allocate allocation_bytes eight)
             (fun (owner : RawPtr U8) => runtime_bind USize WindowsFsCreateResult (raw_to_bits U8 owner)
-              (fun (address : USize) => match usize_equal(address, usize_sub one one) with
-                | True => windows_fs_create_fail FsCreateDirAllocationFailed
-                | False => windows_fs_create_owned path bytes owner one wide_capacity release create
-                end))
+              (fun (address : USize) =>
+                if usize_equal(address, usize_sub one one) then windows_fs_create_fail FsCreateDirAllocationFailed
+                else windows_fs_create_owned path bytes owner one wide_capacity release create))
         end
     | Just _, Nothing => windows_fs_create_fail FsCreateDirConstantsFailed
     | Nothing, Just _ => windows_fs_create_fail FsCreateDirConstantsFailed

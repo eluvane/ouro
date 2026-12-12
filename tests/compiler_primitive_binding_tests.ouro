@@ -33,17 +33,14 @@ def binding_pid : FileItem := FExtern 103 binding_runtime_u32
 def binding_check (items : List FileItem) : DeclarationResult :=
     check_declarations CheckExactCore keep_checking (mul 20 50) items;
 def binding_ok (count : Nat) (items : List FileItem) : Bool :=
-    match binding_check items with
-    | DeclarationsErr _ _ _ => False
-    | DeclarationsOk entries => eqNat(length Entry entries, count)
-    end;
+    if let DeclarationsOk entries := (binding_check items : DeclarationResult) then
+      eqNat(length Entry entries, count)
+    else False;
 def binding_rejected (name : Nat) (code : Nat) (items : List FileItem) : Bool :=
-    match binding_check items with
-    | DeclarationsOk _ => False
-    | DeclarationsErr actual phase failure =>
-        andb (eqNat actual name)
-          (eqNat(declaration_failure_code CheckExactCore phase failure, code))
-    end;
+    if let DeclarationsErr actual phase failure := (binding_check items : DeclarationResult) then
+      andb (eqNat actual name)
+        (eqNat(declaration_failure_code CheckExactCore phase failure, code))
+    else False;
 
 -- Check one item directly so traversal cannot reduce the oversized budget.
 def binding_large_budget : Nat := add primitive_max_fuel 1;
@@ -62,26 +59,27 @@ def binding_item_rejected (fuel : Nat) (code : Nat) (item : FileItem) : Bool :=
     end;
 
 def binding_native_metadata : Bool :=
-    match binding_check ([binding_u32, binding_add] : List FileItem) with
-    | DeclarationsErr _ _ _ => False
-    | DeclarationsOk entries =>
-        match entries with
-        | Nil => False
-        | Cons entry _ =>
-            if let MkBoundEntry name typ metadata := (entry : Entry) then
-              andb (eqNat name 102)
-                (andb (check_succeeded(Unit, check_convertible 100 entries typ binding_add_type))
-                  (match metadata with
-                   | PrimitiveExternBinding _ => False
-                   | PrimitiveIntrinsicBinding id execution gc _ =>
-                       andb (primitive_id_equal id
-                         (PrimitiveWordOperation PrimitiveWordU32 PrimitiveAddWrap))
-                         (andb (match execution with | PrimitivePureValue => True
-                                | PrimitiveTypeOnly => False | PrimitiveRuntimeAction => False end)
-                           (match gc with | PrimitiveNoGc => True | PrimitiveMayGc => False end))
-                   end))
-            else False
-        end
+    if let DeclarationsOk entries :=
+        (binding_check ([binding_u32, binding_add] : List FileItem) : DeclarationResult) then
+      if let Cons entry _ := (entries : List Entry) then
+        if let MkBoundEntry name typ metadata := (entry : Entry) then
+          andb (eqNat name 102)
+            (andb (check_succeeded(Unit, check_convertible 100 entries typ binding_add_type))
+              (if let PrimitiveIntrinsicBinding id execution gc _ := (metadata : PrimitiveBinding) then
+                 andb (primitive_id_equal id (PrimitiveWordOperation PrimitiveWordU32 PrimitiveAddWrap))
+                   (andb (match execution with | PrimitivePureValue => True
+                          | PrimitiveTypeOnly => False | PrimitiveRuntimeAction => False end)
+                     (match gc with | PrimitiveNoGc => True | PrimitiveMayGc => False end))
+               else False))
+        else False
+      else False
+    else False;
+
+private def binding_normalizes_to (entries : List Entry) (term : CoreTerm) (expected : CoreTerm) : Bool :=
+    match normalize_checked 100 entries term with
+    | Normalized normal => check_bool (check_from_normalize(Bool, eqTerm_checked 100 expected normal))
+    | NormalizeExhausted => False
+    | NormalizeMalformed _ => False
     end;
 
 def binding_opaque : Bool :=
@@ -90,9 +88,7 @@ def binding_opaque : Bool :=
     | DeclarationsOk entries =>
         let call : CoreTerm := CApp(CApp(CConst 102, CConst 104), CConst 104) in
         andb (match lookup_const 102 entries with | Nothing => True | Just _ => False end)
-          (match normalize_checked 100 entries call with
-           | Normalized normal => check_bool (check_from_normalize(Bool, eqTerm_checked 100 call normal))
-           | NormalizeExhausted => False | NormalizeMalformed _ => False end)
+          (binding_normalizes_to entries call call)
     end;
 
 def binding_string_sum_base : List FileItem :=
@@ -131,10 +127,7 @@ def binding_string_sum_opaque : Bool :=
         let one : CoreTerm := CApp(CConstruct 102 1 0, zero) in
         let bytes : CoreTerm := CStrBytes([1, 0, 0, 0] : List Nat, 100) in
         let call : CoreTerm := CApp(CApp(CApp(CConst 118, bytes), zero), one) in
-        match normalize_checked 100 entries call with
-        | Normalized normal => check_bool (check_from_normalize(Bool, eqTerm_checked 100 call normal))
-        | NormalizeExhausted => False | NormalizeMalformed _ => False
-        end
+        binding_normalizes_to entries call call
     end;
 
 private def binding_erased_apply (result : CoreTerm) : FileItem :=
@@ -160,49 +153,35 @@ private def binding_erased_apply_opaque : Bool :=
     let zero : CoreTerm := CConstruct 102 0 0 in
     let call : CoreTerm := CApp(CApp(CApp(CApp(CConst 119, natural), natural), CLam(natural, zero)), zero) in
     let base : List FileItem := append FileItem compiler_binding_nat_base ([binding_erased_apply (CRel 2)] : List FileItem) in
-    match compiler_binding_check_last base (FDef(120, natural, call)) with
-    | DeclarationsErr _ _ _ => False
-    | DeclarationsOk entries =>
-        match normalize_checked 100 entries (CConst 120) with
-        | Normalized normal => check_bool (check_from_normalize(Bool, eqTerm_checked 100 call normal))
-        | NormalizeExhausted => False | NormalizeMalformed _ => False
-        end
-    end;
+    if let DeclarationsOk entries :=
+        (compiler_binding_check_last base (FDef(120, natural, call)) : DeclarationResult) then
+      binding_normalizes_to entries (CConst 120) call
+    else False;
 
 def binding_extern_metadata : Bool :=
-    match binding_check ([binding_u32, binding_runtime, binding_pid] : List FileItem) with
-    | DeclarationsErr _ _ _ => False
-    | DeclarationsOk entries =>
-        match entries with
-        | Nil => False
-        | Cons entry _ =>
-            if let MkBoundEntry name _ metadata := (entry : Entry) then
-              andb (eqNat name 103)
-                (match metadata with
-                 | PrimitiveIntrinsicBinding _ _ _ _ => False
-                 | PrimitiveExternBinding checked =>
-                     match checked with
-                     | CheckedExternOf _ _ dll symbol signature gc =>
-                         andb (primitive_bytes_equal dll
-                           ([107, 101, 114, 110, 101, 108, 51, 50, 46, 100, 108, 108] : List Nat))
-                           (andb (primitive_bytes_equal symbol
-                             ([71, 101, 116, 67, 117, 114, 114, 101, 110, 116, 80, 114, 111, 99, 101, 115, 115, 73, 100] : List Nat))
-                             (andb (match gc with | PrimitiveMayGc => True | PrimitiveNoGc => False end)
-                               (match signature with
-                                | PrimitiveAbiSignatureOf args result =>
-                                    andb (eqNat(length PrimitiveAbiValue args, 0))
-                                      (match result with
-                                       | Nothing => False
-                                       | Just value => match value with
-                                         | PrimitiveAbiWord word => primitive_word_equal word PrimitiveWordU32
-                                         | PrimitiveAbiPointer _ => False | PrimitiveAbiFunction _ => False end
-                                       end)
-                                end)))
-                     end
-                 end)
-            else False
-        end
-    end;
+    if let DeclarationsOk entries :=
+        (binding_check ([binding_u32, binding_runtime, binding_pid] : List FileItem) : DeclarationResult) then
+      if let Cons entry _ := (entries : List Entry) then
+        if let MkBoundEntry name _ metadata := (entry : Entry) then
+          andb (eqNat name 103)
+            (if let PrimitiveExternBinding checked := (metadata : PrimitiveBinding) then
+               let (CheckedExternOf _ _ dll symbol signature gc) := checked in
+               andb (primitive_bytes_equal dll
+                 ([107, 101, 114, 110, 101, 108, 51, 50, 46, 100, 108, 108] : List Nat))
+                 (andb (primitive_bytes_equal symbol
+                   ([71, 101, 116, 67, 117, 114, 114, 101, 110, 116, 80, 114, 111, 99, 101, 115, 115, 73, 100] : List Nat))
+                   (andb (match gc with | PrimitiveMayGc => True | PrimitiveNoGc => False end)
+                     (let (PrimitiveAbiSignatureOf args result) := signature in
+                      andb (eqNat(length PrimitiveAbiValue args, 0))
+                        (if let Just value := (result : Maybe PrimitiveAbiValue) then
+                           match value with
+                           | PrimitiveAbiWord word => primitive_word_equal word PrimitiveWordU32
+                           | PrimitiveAbiPointer _ => False | PrimitiveAbiFunction _ => False end
+                         else False))))
+             else False)
+        else False
+      else False
+    else False;
 
 def binding_raw_pointer : FileItem := FIntrinsic 107 (CPi(CSort 0, CSort 0))
     (primitive_key PrimitiveRawPtrType) (Nothing CoreTerm);
@@ -223,22 +202,16 @@ def binding_specialization_equal (actual : Maybe CoreTerm) (expected : Maybe Cor
 
 def binding_specialization_metadata (name : Nat) (id : PrimitiveId) (expected : Maybe CoreTerm)
     (items : List FileItem) : Bool :=
-    match binding_check items with
-    | DeclarationsErr _ _ _ => False
-    | DeclarationsOk entries =>
-        match entries with
-        | Nil => False
-        | Cons entry _ =>
-            if let MkBoundEntry actual _ binding := (entry : Entry) then
-              andb (eqNat actual name)
-                (match binding with
-                 | PrimitiveExternBinding _ => False
-                 | PrimitiveIntrinsicBinding registered _ _ specialization =>
-                     andb(primitive_id_equal id registered, binding_specialization_equal specialization expected)
-                 end)
-            else False
-        end
-    end;
+    if let DeclarationsOk entries := (binding_check items : DeclarationResult) then
+      if let Cons entry _ := (entries : List Entry) then
+        if let MkBoundEntry actual _ binding := (entry : Entry) then
+          andb (eqNat actual name)
+            (if let PrimitiveIntrinsicBinding registered _ _ specialization := (binding : PrimitiveBinding) then
+               andb(primitive_id_equal id registered, binding_specialization_equal specialization expected)
+             else False)
+        else False
+      else False
+    else False;
 
 def binding_laws : List BindingLaw :=
     [ BindingLawOf "registered type and operation retain native metadata" binding_native_metadata

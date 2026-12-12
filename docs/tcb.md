@@ -27,6 +27,11 @@ accepted environment. Positivity certificates depend on actual entries
 in the earlier environment. Constructor reservations alone do not
 invalidate a certificate.
 
+The [repeated work check](architecture.md#checking-and-checked-data) can
+reject a source build after declaration and erasure checks. It reads the
+accepted environment and emission bodies. It cannot change a body, accept
+a rejected declaration or authorize native replay.
+
 ### Source resolution
 
 `compiler/module_registry.ouro` and `compiler/module_names.ouro` resolve

@@ -17,57 +17,46 @@ def raw_windows_security_denied (one : USize) : U32 :=
 
 def raw_windows_security_sid (owner : Bool) (descriptor : RawPtr U8)
     (cell : RawPtr USize) (defaulted : RawPtr U32) : Runtime U32 :=
-    match owner with
-    | True => windows_security_owner descriptor cell defaulted
-    | False => windows_security_group descriptor cell defaulted
-    end;
+    if owner then windows_security_owner descriptor cell defaulted
+    else windows_security_group descriptor cell defaulted;
 
 def raw_windows_security_equal (first : RawPtr USize) (second : RawPtr USize) (one : USize) : Runtime U32 :=
     runtime_bind USize U32 (raw_load_usize first) (fun (left : USize) =>
       runtime_bind USize U32 (raw_load_usize second) (fun (right : USize) =>
         let zero : USize := usize_sub one one in
-        match raw_bool_and(raw_bool_not (usize_equal left zero), raw_bool_not (usize_equal right zero)) with
-        | False => runtime_pure(U32, raw_windows_security_denied one)
-        | True => runtime_bind (RawPtr U8) U32 (raw_from_bits U8 left) (fun (a : RawPtr U8) =>
+        if raw_bool_and(raw_bool_not (usize_equal left zero), raw_bool_not (usize_equal right zero)) then
+          runtime_bind (RawPtr U8) U32 (raw_from_bits U8 left) (fun (a : RawPtr U8) =>
             runtime_bind (RawPtr U8) U32 (raw_from_bits U8 right) (fun (b : RawPtr U8) =>
               runtime_bind U32 U32 (windows_equal_sid a b) (fun (equal : U32) =>
-                runtime_pure U32 (match u32_equal(equal, raw_size_to_u32 zero) with
-                  | True => raw_windows_security_denied one | False => raw_size_to_u32 zero end))))
-        end));
+                runtime_pure U32 (if u32_equal(equal, raw_size_to_u32 zero)
+                  then raw_windows_security_denied one else raw_size_to_u32 zero))))
+        else runtime_pure(U32, raw_windows_security_denied one)));
 
 def raw_windows_security_identity (owner : Bool) (source : RawPtr U8) (stage : RawPtr U8)
     (first : RawPtr USize) (second : RawPtr USize) (defaulted : RawPtr U32) (one : USize) : Runtime U32 :=
     runtime_bind U32 U32 (raw_windows_security_sid owner source first defaulted) (fun (loaded : U32) =>
-      match u32_equal(loaded, u32_sub loaded loaded) with
-      | True => raw_windows_last_failure one
-      | False => runtime_bind U32 U32 (raw_windows_security_sid owner stage second defaulted) (fun (next : U32) =>
-          match u32_equal(next, u32_sub next next) with
-          | True => raw_windows_last_failure one
-          | False => raw_windows_security_equal first second one
-          end)
-      end);
+      if u32_equal(loaded, u32_sub loaded loaded) then raw_windows_last_failure one
+      else runtime_bind U32 U32 (raw_windows_security_sid owner stage second defaulted) (fun (next : U32) =>
+        if u32_equal(next, u32_sub next next) then raw_windows_last_failure one
+        else raw_windows_security_equal first second one));
 
 def raw_windows_security_identities (source : RawPtr U8) (stage : RawPtr U8)
     (first : RawPtr USize) (second : RawPtr USize) (count : RawPtr U32) (one : USize) : Runtime U32 :=
     runtime_bind U32 U32 (raw_windows_security_identity True source stage first second count one)
-      (fun (owner : U32) => match u32_equal(owner, u32_sub owner owner) with
-        | False => runtime_pure U32 owner
-        | True => raw_windows_security_identity False source stage first second count one
-        end);
+      (fun (owner : U32) =>
+        if u32_equal(owner, u32_sub owner owner) then
+          raw_windows_security_identity False source stage first second count one
+        else runtime_pure U32 owner);
 
 def raw_windows_security_read (source : RawPtr U8) (stage : RawPtr U8)
     (source_sd : RawPtr U8) (stage_sd : RawPtr U8) (capacity : U32)
     (first : RawPtr USize) (second : RawPtr USize) (count : RawPtr U32) (one : USize) : Runtime U32 :=
     let flags : U32 := raw_size_to_u32 (usize_add(usize_add one one, one)) in
     runtime_bind U32 U32 (windows_file_security source flags source_sd capacity count) (fun (loaded : U32) =>
-      match u32_equal(loaded, u32_sub loaded loaded) with
-      | True => raw_windows_last_failure one
-      | False => runtime_bind U32 U32 (windows_file_security stage flags stage_sd capacity count) (fun (copied : U32) =>
-          match u32_equal(copied, u32_sub copied copied) with
-          | True => raw_windows_last_failure one
-          | False => raw_windows_security_identities source_sd stage_sd first second count one
-          end)
-      end);
+      if u32_equal(loaded, u32_sub loaded loaded) then raw_windows_last_failure one
+      else runtime_bind U32 U32 (windows_file_security stage flags stage_sd capacity count) (fun (copied : U32) =>
+        if u32_equal(copied, u32_sub copied copied) then raw_windows_last_failure one
+        else raw_windows_security_identities source_sd stage_sd first second count one));
 
 -- Two bounded self-relative descriptors of 256 bytes each, two aligned
 -- pointer cells, and one DWORD count/defaulted cell. Oversized or unavailable
@@ -92,10 +81,7 @@ def raw_windows_file_same_security_owner (source : RawPtr U8) (stage : RawPtr U8
     let bytes : USize := usize_add(usize_add capacity capacity, usize_add(eight, usize_add eight four)) in
     runtime_bind (RawPtr U8) U32 (raw_pages_allocate bytes eight) (fun (base : RawPtr U8) =>
       runtime_bind USize U32 (raw_to_bits U8 base) (fun (address : USize) =>
-        match usize_equal(address, usize_sub one one) with
-        | True => runtime_pure(U32, raw_size_to_u32 eight)
-        | False => runtime_bind U32 U32 (raw_windows_security_storage source stage base capacity eight one)
-            (fun (result : U32) => runtime_bind Bool U32 (raw_pages_release base) (fun (released : Bool) =>
-              runtime_pure U32 (match released with
-                | True => result | False => raw_windows_general_error one end)))
-        end));
+        if usize_equal(address, usize_sub one one) then runtime_pure(U32, raw_size_to_u32 eight)
+        else runtime_bind U32 U32 (raw_windows_security_storage source stage base capacity eight one)
+          (fun (result : U32) => runtime_bind Bool U32 (raw_pages_release base) (fun (released : Bool) =>
+            runtime_pure U32 (if released then result else raw_windows_general_error one)))));

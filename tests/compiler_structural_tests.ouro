@@ -161,6 +161,15 @@ def structural_test_match_order : List Test :=
         (same (lower []) (expected [] []))
     ];
 
+private def structural_test_present (A : Type) (value : Maybe A) : Bool :=
+    match value with
+    | Nothing => False
+    | Just _ => True
+    end;
+
+private def structural_test_absent (A : Type) (value : Maybe A) : Bool :=
+    notb (structural_test_present A value);
+
 def structural_test_lower_hints : List Test :=
     [ assert_true "Pi-bound type variable remains a usable hint"
         (notb (surface_hint_has_placeholder
@@ -187,44 +196,32 @@ def structural_test_lower_hints : List Test :=
     , assert_true "shadowed let retains its existing substituted hint"
         structural_test_hint_shadowed_let
     , assert_true "expected Pi domain can type an unannotated lambda local"
-        (match lambda_domain_hint ([] : List (Pair Nat Surface))
-            (Just(Surface, SPi 7 (SInd 9) (SInd 10))) with
-         | Nothing => False
-         | Just _ => True
-         end)
+        (structural_test_present Surface
+          (lambda_domain_hint ([] : List (Pair Nat Surface))
+            (Just(Surface, SPi 7 (SInd 9) (SInd 10)))))
     , assert_true "expected Pi domain may depend on an outer local"
-        (match lambda_domain_hint
+        (structural_test_present Surface
+          (lambda_domain_hint
             ([MkPair Nat Surface 7 (SSort 0)] : List (Pair Nat Surface))
-            (Just(Surface, SPi 8 (SVar 7) (SVar 7))) with
-         | Nothing => False
-         | Just _ => True
-         end)
+            (Just(Surface, SPi 8 (SVar 7) (SVar 7)))))
     , assert_true "unknown expected Pi domain cannot become a local hint"
-        (match lambda_domain_hint ([] : List (Pair Nat Surface))
-            (Just(Surface, SPi 8 (SVar 99) (SSort 0))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent Surface
+          (lambda_domain_hint ([] : List (Pair Nat Surface))
+            (Just(Surface, SPi 8 (SVar 99) (SSort 0)))))
     , assert_true "shadowed expected Pi domain cannot become a local hint"
-        (match lambda_domain_hint
+        (structural_test_absent Surface
+          (lambda_domain_hint
             ([MkPair Nat Surface 7 (SSort 0), MkPair Nat Surface 7 (SSort 0)]
               : List (Pair Nat Surface))
-            (Just(Surface, SPi 8 (SVar 7) (SSort 0))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            (Just(Surface, SPi 8 (SVar 7) (SSort 0)))))
     , assert_true "dummy expected Pi domain cannot become a local hint"
-        (match lambda_domain_hint ([] : List (Pair Nat Surface))
-            (Just(Surface, SPi 0 (SInd 0) (SInd 10))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent Surface
+          (lambda_domain_hint ([] : List (Pair Nat Surface))
+            (Just(Surface, SPi 0 (SInd 0) (SInd 10)))))
     , assert_true "hole expected Pi domain cannot become a local hint"
-        (match lambda_domain_hint ([] : List (Pair Nat Surface))
-            (Just(Surface, SPi 8 (SHole 4) (SSort 0))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent Surface
+          (lambda_domain_hint ([] : List (Pair Nat Surface))
+            (Just(Surface, SPi 8 (SHole 4) (SSort 0)))))
     , assert_true "dependent Pi codomain follows a renamed lambda binder"
         (match lambda_body_expected
             (Just(Surface, SPi 7 (SSort 0)
@@ -249,17 +246,13 @@ def structural_test_lower_hints : List Test :=
                notb(surface_mentions_name 8 9 codomain))
          end)
     , assert_true "unused Pi binder leaves nested lambda name untouched"
-        (match lambda_body_expected
-            (Just(Surface, SPi 7 (SSort 0) (SPi 9 (SSort 0) (SVar 9)))) 9 with
-         | Nothing => False
-         | Just _ => True
-         end)
+        (structural_test_present Surface
+          (lambda_body_expected
+            (Just(Surface, SPi 7 (SSort 0) (SPi 9 (SSort 0) (SVar 9)))) 9))
     , assert_true "renaming a Pi binder cannot capture an inner binder"
-        (match lambda_body_expected
-            (Just(Surface, SPi 7 (SSort 0) (SPi 9 (SVar 7) (SVar 9)))) 9 with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent Surface
+          (lambda_body_expected
+            (Just(Surface, SPi 7 (SSort 0) (SPi 9 (SVar 7) (SVar 9)))) 9))
     , assert_true "exhausted codomain scan declines a dependent hint"
         (surface_mentions_name 0 7 (SSort 0))
     ];
@@ -379,41 +372,31 @@ def structural_test_implicit : List Test :=
             (Just(Surface, SApp (SInd 10) (SVar 7)))
             structural_implicit_ctor) 7)
     , assert_true "escaped expected parameter cannot supply the prefix"
-        (match implicit_expected_prefix ([] : List (Pair Nat Surface))
+        (structural_test_absent (List Surface)
+          (implicit_expected_prefix ([] : List (Pair Nat Surface))
             (Just(Surface, SApp (SInd 10) (SVar 7)))
-            structural_implicit_ctor with
-         | Nothing => True
-         | Just _ => False
-         end)
+            structural_implicit_ctor))
     , assert_true "shadowed expected parameter cannot supply the prefix"
-        (match implicit_expected_prefix
+        (structural_test_absent (List Surface)
+          (implicit_expected_prefix
             ([MkPair Nat Surface 7 (SSort 0), MkPair Nat Surface 7 (SSort 0)]
               : List (Pair Nat Surface))
             (Just(Surface, SApp (SInd 10) (SVar 7)))
-            structural_implicit_ctor with
-         | Nothing => True
-         | Just _ => False
-         end)
+            structural_implicit_ctor))
     , assert_true "expected hole cannot supply the prefix"
-        (match implicit_expected_prefix ([] : List (Pair Nat Surface))
+        (structural_test_absent (List Surface)
+          (implicit_expected_prefix ([] : List (Pair Nat Surface))
             (Just(Surface, SApp (SInd 10) (SHole 7)))
-            structural_implicit_ctor with
-         | Nothing => True
-         | Just _ => False
-         end)
+            structural_implicit_ctor))
     , assert_true "wrong family cannot supply the prefix"
-        (match implicit_expected_prefix ([] : List (Pair Nat Surface))
+        (structural_test_absent (List Surface)
+          (implicit_expected_prefix ([] : List (Pair Nat Surface))
             (Just(Surface, SApp (SInd 20) (SInd 9)))
-            structural_implicit_ctor with
-         | Nothing => True
-         | Just _ => False
-         end)
+            structural_implicit_ctor))
     , assert_true "unsaturated expected family cannot supply the prefix"
-        (match implicit_expected_prefix ([] : List (Pair Nat Surface))
-            (Just(Surface, SInd 10)) structural_implicit_ctor with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent (List Surface)
+          (implicit_expected_prefix ([] : List (Pair Nat Surface))
+            (Just(Surface, SInd 10)) structural_implicit_ctor))
     , assert_true "marked Pi binders retain declaration order"
         (match implicit_marked_binders 2
             (SPi 7 (SSort 0) (SPi 9 (SSort 0)
@@ -461,47 +444,37 @@ def structural_test_implicit : List Test :=
             ([Just(Surface, SInd 20), Just(Surface, SInd 9)]
               : List (Maybe Surface))) 9)
     , assert_true "repeated direct fields reject conflicting hints"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_repeated_ctor [7]
             structural_implicit_repeated_fields
             ([Just(Surface, SInd 9), Just(Surface, SInd 20)]
-              : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+              : List (Maybe Surface))))
     , assert_true "unknown direct value hint cannot complete a parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             structural_implicit_field_signature
-            ([Nothing Surface] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Nothing Surface] : List (Maybe Surface))))
     , assert_true "unknown first value cannot borrow a later field hint"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_repeated_ctor [7]
             structural_implicit_repeated_fields
             ([Nothing Surface, Just(Surface, SInd 9)]
-              : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+              : List (Maybe Surface))))
     , assert_true "unknown inductive value type cannot supply a parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             structural_implicit_field_signature
-            ([Just(Surface, SInd 39)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SInd 39)] : List (Maybe Surface))))
     , assert_true "escaped value type variable cannot supply a parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             structural_implicit_field_signature
-            ([Just(Surface, SVar 99)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SVar 99)] : List (Maybe Surface))))
     , assert_true "bound value type variable supplies a parameter"
         (structural_implicit_first_var
           (structural_implicit_value_prefix
@@ -509,21 +482,17 @@ def structural_test_implicit : List Test :=
             structural_implicit_ctor [7] structural_implicit_field_signature
             ([Just(Surface, SVar 99)] : List (Maybe Surface))) 99)
     , assert_true "bound term variable cannot masquerade as a Type0 hint"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([MkPair Nat Surface 99 (SInd 9)] : List (Pair Nat Surface))
             structural_implicit_ctor [7] structural_implicit_field_signature
-            ([Just(Surface, SVar 99)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SVar 99)] : List (Maybe Surface))))
     , assert_true "Type1 variable cannot supply a Type0 parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([MkPair Nat Surface 99 (SSort 1)] : List (Pair Nat Surface))
             structural_implicit_ctor [7] structural_implicit_field_signature
-            ([Just(Surface, SVar 99)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SVar 99)] : List (Maybe Surface))))
     , assert_true "known inductive application is a Type0 value hint"
         (implicit_type0_hint structural_implicit_value_env
           ([] : List (Pair Nat Surface)) 8
@@ -533,83 +502,61 @@ def structural_test_implicit : List Test :=
           ([] : List (Pair Nat Surface)) 8
           (SPi 31 (SInd 9) (SInd 9)))
     , assert_true "shadowed value type variable cannot supply a parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([MkPair Nat Surface 99 (SSort 0),
               MkPair Nat Surface 99 (SSort 0)] : List (Pair Nat Surface))
             structural_implicit_ctor [7] structural_implicit_field_signature
-            ([Just(Surface, SVar 99)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SVar 99)] : List (Maybe Surface))))
     , assert_true "hole value type cannot supply a parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             structural_implicit_field_signature
-            ([Just(Surface, SHole 99)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SHole 99)] : List (Maybe Surface))))
     , assert_true "first universe argument stays an explicit partial call"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             structural_implicit_field_signature
-            ([Just(Surface, SSort 0)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SSort 0)] : List (Maybe Surface))))
     , assert_true "nested field domain does not guess a marked parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             (SPi 8 (SApp (SInd 21) (SVar 7))
               (SApp (SInd 10) (SVar 7)))
             ([Just(Surface, SApp (SInd 21) (SInd 9))]
-              : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+              : List (Maybe Surface))))
     , assert_true "constructor result must directly retain its marked parameter"
-        (match structural_implicit_value_prefix
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix
             ([] : List (Pair Nat Surface)) structural_implicit_ctor [7]
             (SPi 8 (SVar 7) (SApp (SInd 10) (SInd 9)))
-            ([Just(Surface, SInd 9)] : List (Maybe Surface)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([Just(Surface, SInd 9)] : List (Maybe Surface))))
     , assert_true "duplicate marked binder names decline value inference"
-        (match implicit_marked_binders 2
-            (SPi 7 (SSort 0) (SPi 7 (SSort 0) (SInd 10))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent (Pair (List Nat) Surface)
+          (implicit_marked_binders 2
+            (SPi 7 (SSort 0) (SPi 7 (SSort 0) (SInd 10)))))
     , assert_true "exhausted hint shape scan declines value inference"
-        (match implicit_hint_key 0 (SInd 9) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent (List Nat)
+          (implicit_hint_key 0 (SInd 9)))
     , assert_true "actual constructor head resolves for marked lookup"
-        (match implicit_ctor_head 8 structural_implicit_env (Nothing Nat)
-            ([] : List (Pair Nat Surface)) (EVar 11) with
-         | Nothing => False
-         | Just _ => True
-         end)
+        (structural_test_present (Pair CtorInfo (List Expr))
+          (implicit_ctor_head 8 structural_implicit_env (Nothing Nat)
+            ([] : List (Pair Nat Surface)) (EVar 11)))
     , assert_true "local binder shadows the marked constructor"
-        (match implicit_ctor_head 8 structural_implicit_env (Nothing Nat)
+        (structural_test_absent (Pair CtorInfo (List Expr))
+          (implicit_ctor_head 8 structural_implicit_env (Nothing Nat)
             ([MkPair Nat Surface 11 (SSort 0)] : List (Pair Nat Surface))
-            (EVar 11) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            (EVar 11)))
     , assert_true "fix-self binder shadows the marked constructor"
-        (match implicit_ctor_head 8 structural_implicit_env (Just(Nat, 11))
-            ([] : List (Pair Nat Surface)) (EVar 11) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent (Pair CtorInfo (List Expr))
+          (implicit_ctor_head 8 structural_implicit_env (Just(Nat, 11))
+            ([] : List (Pair Nat Surface)) (EVar 11)))
     , assert_true "exhausted constructor spine scan supplies no head"
-        (match implicit_app_head 0 (EVar 11) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent (Pair Nat (List Expr))
+          (implicit_app_head 0 (EVar 11)))
     ];
 
 def structural_implicit_def_fields : Surface :=
@@ -685,12 +632,10 @@ def structural_test_implicit_defs : List Test :=
                   end) (SInd 20))
          end)
     , assert_true "exhausted marked def type matcher provides no constraint"
-        (match implicit_match_def_type 0 structural_implicit_def_env
+        (structural_test_absent (List (Pair Nat Surface))
+          (implicit_match_def_type 0 structural_implicit_def_env
             ([] : List (Pair Nat Surface)) [7]
-            ([] : List (Pair Nat Surface)) (SVar 7) (SInd 9) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            ([] : List (Pair Nat Surface)) (SVar 7) (SInd 9)))
     , assert_true "map callback and List argument determine both parameters"
         (match implicit_collect_def_hints structural_implicit_def_env
             ([] : List (Pair Nat Surface)) [7, 8]
@@ -710,72 +655,56 @@ def structural_test_implicit_defs : List Test :=
              end
          end)
     , assert_true "expected result conflicts with callback codomain"
-        (match implicit_collect_def_hints structural_implicit_def_env
+        (structural_test_absent (List (Pair Nat Surface))
+          (implicit_collect_def_hints structural_implicit_def_env
             ([] : List (Pair Nat Surface)) [7, 8]
             structural_implicit_def_fields
             ([Just(Surface, SPi 99 (SInd 9) (SInd 20)),
               Just(Surface, SApp (SInd 22) (SInd 9))]
               : List (Maybe Surface))
-            (Just(Surface, SApp (SInd 22) (SInd 21))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            (Just(Surface, SApp (SInd 22) (SInd 21)))))
     , assert_true "unknown first callback cannot borrow a later List hint"
-        (match implicit_collect_def_hints structural_implicit_def_env
+        (structural_test_absent (List (Pair Nat Surface))
+          (implicit_collect_def_hints structural_implicit_def_env
             ([] : List (Pair Nat Surface)) [7, 8]
             structural_implicit_def_fields
             ([Nothing Surface, Just(Surface, SApp (SInd 22) (SInd 9))]
-              : List (Maybe Surface)) (Nothing Surface) with
-         | Nothing => True
-         | Just _ => False
-         end)
+              : List (Maybe Surface)) (Nothing Surface)))
     , assert_true "first callback with a non-Type0 local hint cannot infer"
-        (match implicit_collect_def_hints structural_implicit_def_env
+        (structural_test_absent (List (Pair Nat Surface))
+          (implicit_collect_def_hints structural_implicit_def_env
             ([MkPair Nat Surface 99 (SInd 9)] : List (Pair Nat Surface))
             [7, 8] structural_implicit_def_fields
             ([Just(Surface, SVar 99),
               Just(Surface, SApp (SInd 22) (SInd 9))]
-              : List (Maybe Surface)) (Nothing Surface) with
-         | Nothing => True
-         | Just _ => False
-         end)
+              : List (Maybe Surface)) (Nothing Surface)))
     , assert_true "explicit type argument stays an explicit partial def call"
-        (match implicit_collect_def_hints structural_implicit_def_env
+        (structural_test_absent (List (Pair Nat Surface))
+          (implicit_collect_def_hints structural_implicit_def_env
             ([] : List (Pair Nat Surface)) [7]
             (SPi 10 (SVar 7) (SVar 7))
             ([Just(Surface, SSort 0)] : List (Maybe Surface))
-            (Just(Surface, SPi 0 (SInd 9) (SInd 9))) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            (Just(Surface, SPi 0 (SInd 9) (SInd 9)))))
     , assert_true "dependent callback Pi requests an annotation"
-        (match implicit_match_def_type 16 structural_implicit_def_env
+        (structural_test_absent (List (Pair Nat Surface))
+          (implicit_match_def_type 16 structural_implicit_def_env
             ([] : List (Pair Nat Surface)) [7]
             ([] : List (Pair Nat Surface))
             (SPi 10 (SVar 7) (SVar 10))
-            (SPi 99 (SInd 9) (SInd 9)) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            (SPi 99 (SInd 9) (SInd 9))))
     , assert_true "marked def head requires a global constant"
-        (match implicit_def_head 8 structural_implicit_def_env (Nothing Nat)
-            ([] : List (Pair Nat Surface)) (EVar 30) with
-         | Nothing => False
-         | Just _ => True
-         end)
+        (structural_test_present (Pair DefInfo (List Expr))
+          (implicit_def_head 8 structural_implicit_def_env (Nothing Nat)
+            ([] : List (Pair Nat Surface)) (EVar 30)))
     , assert_true "local binder shadows marked def metadata"
-        (match implicit_def_head 8 structural_implicit_def_env (Nothing Nat)
+        (structural_test_absent (Pair DefInfo (List Expr))
+          (implicit_def_head 8 structural_implicit_def_env (Nothing Nat)
             ([MkPair Nat Surface 30 (SInd 9)] : List (Pair Nat Surface))
-            (EVar 30) with
-         | Nothing => True
-         | Just _ => False
-         end)
+            (EVar 30)))
     , assert_true "fix-self name shadows marked def metadata"
-        (match implicit_def_head 8 structural_implicit_def_env (Just(Nat, 30))
-            ([] : List (Pair Nat Surface)) (EVar 30) with
-         | Nothing => True
-         | Just _ => False
-         end)
+        (structural_test_absent (Pair DefInfo (List Expr))
+          (implicit_def_head 8 structural_implicit_def_env (Just(Nat, 30))
+            ([] : List (Pair Nat Surface)) (EVar 30)))
     ];
 
 def structural_named_env : LowerEnv :=

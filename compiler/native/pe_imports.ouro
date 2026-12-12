@@ -45,17 +45,11 @@ def pe_validate_import_names : List PeImport -> Either PeError Unit :=
     match imports with
     | Nil => Right PeError Unit MkUnit
     | Cons item rest =>
-      match item with
-      | PeNamedImport name bytes =>
-        match andb(leb_nat name pe_max_rva, pe_name_valid bytes) with
-        | False => Left PeError Unit PeInvalidName
-        | True =>
-          match pe_import_name_present bytes rest with
-          | True => Left PeError Unit (PeDuplicateImport name)
-          | False => pe_validate_import_names rest
-          end
-        end
-      end
+      let (PeNamedImport name bytes) := item in
+      if andb(leb_nat name pe_max_rva, pe_name_valid bytes) then
+        if pe_import_name_present bytes rest then Left PeError Unit (PeDuplicateImport name)
+        else pe_validate_import_names rest
+      else Left PeError Unit PeInvalidName
     end;
 
 def pe_validate_libraries : List PeLibrary -> Either PeError Unit :=
@@ -63,25 +57,18 @@ def pe_validate_libraries : List PeLibrary -> Either PeError Unit :=
     match libraries with
     | Nil => Right PeError Unit MkUnit
     | Cons library rest =>
-      match library with
-      | PeImportLibrary name imports =>
-        match pe_name_valid name with
-        | False => Left PeError Unit PeInvalidName
-        | True =>
-          match imports with
-          | Nil => Left PeError Unit PeEmptyLibrary
-          | Cons _ _ =>
-            match pe_library_present name rest with
-            | True => Left PeError Unit PeDuplicateLibrary
-            | False =>
-              match pe_validate_import_names imports with
-              | Left err => Left PeError Unit err
-              | Right _ => pe_validate_libraries rest
-              end
+      let (PeImportLibrary name imports) := library in
+      if pe_name_valid name then
+        match imports with
+        | Nil => Left PeError Unit PeEmptyLibrary
+        | Cons _ _ =>
+          if pe_library_present name rest then Left PeError Unit PeDuplicateLibrary
+          else match pe_validate_import_names imports with
+            | Left err => Left PeError Unit err
+            | Right _ => pe_validate_libraries rest
             end
-          end
         end
-      end
+      else Left PeError Unit PeInvalidName
     end;
 
 def pe_validate_import_ids : List PeImport -> Either PeError Unit :=
@@ -105,12 +92,10 @@ def pe_import_strings_size : List PeLibrary -> Nat :=
     match libraries with
     | Nil => 0
     | Cons library rest =>
-      match library with
-      | PeImportLibrary name imports =>
-        add (pe_align(2, S (length Nat name)))
-          (add (foldr PeImport Nat (fun (item : PeImport) (size : Nat) => add(pe_import_name_size item, size)) 0 imports)
-            (pe_import_strings_size rest))
-      end
+      let (PeImportLibrary name imports) := library in
+      add (pe_align(2, S (length Nat name)))
+        (add (foldr PeImport Nat (fun (item : PeImport) (size : Nat) => add(pe_import_name_size item, size)) 0 imports)
+          (pe_import_strings_size rest))
     end;
 
 def pe_encode_import_names : List PeImport -> Nat -> Nat -> PeImportNames :=
@@ -118,17 +103,14 @@ def pe_encode_import_names : List PeImport -> Nat -> Nat -> PeImportNames :=
     match imports with
     | Nil => PeImportNamesData([] : List Nat, [] : List Nat, [] : List (Pair Nat Nat))
     | Cons item rest =>
-      match item with
-      | PeNamedImport name bytes =>
-        let hint : List Nat := [0, 0] in
-        let payload : List (List Nat) := [hint, bytes, ([0] : List Nat)] in
-        let encoded : List Nat := pe_pad(2, pe_join payload) in
-        match pe_encode_import_names(rest, add(name_rva, length Nat encoded), add iat_rva 8) with
-        | PeImportNamesData thunks names targets =>
-          PeImportNamesData (append Nat (pe_le64_rva name_rva) thunks) (append Nat encoded names)
-            (Cons(Pair Nat Nat, MkPair Nat Nat name iat_rva, targets))
-        end
-      end
+      let (PeNamedImport name bytes) := item in
+      let hint : List Nat := [0, 0] in
+      let payload : List (List Nat) := [hint, bytes, ([0] : List Nat)] in
+      let encoded : List Nat := pe_pad(2, pe_join payload) in
+      let (PeImportNamesData thunks names targets) :=
+        pe_encode_import_names(rest, add(name_rva, length Nat encoded), add iat_rva 8) in
+      PeImportNamesData (append Nat (pe_le64_rva name_rva) thunks) (append Nat encoded names)
+        (Cons(Pair Nat Nat, MkPair Nat Nat name iat_rva, targets))
     end;
 
 def pe_encode_import_libraries : List PeLibrary -> Nat -> Nat -> Nat -> PeImportParts :=
@@ -137,25 +119,20 @@ def pe_encode_import_libraries : List PeLibrary -> Nat -> Nat -> Nat -> PeImport
     match libraries with
     | Nil => PeImportPartsData([] : List Nat, [] : List Nat, [] : List Nat, [] : List (Pair Nat Nat))
     | Cons library rest =>
-      match library with
-      | PeImportLibrary name imports =>
-        let dll_name : List Nat := pe_pad(2, append Nat name ([0] : List Nat)) in
-        let thunk_size : Nat := mul(8, S (length PeImport imports)) in
-        let dll_name_size : Nat := length Nat dll_name in
-        match pe_encode_import_names imports (add(name_rva, dll_name_size)) iat_rva with
-        | PeImportNamesData thunks names targets =>
-          match pe_encode_import_libraries rest
-              (add(name_rva, add(dll_name_size, length Nat names)))
-              (add ilt_rva thunk_size) (add iat_rva thunk_size) with
-          | PeImportPartsData next_descriptors next_thunks next_names next_targets =>
-            PeImportPartsData
-              (pe_join ([pe_le32 ilt_rva, pe_zeros 8, pe_le32 name_rva, pe_le32 iat_rva, next_descriptors] : List (List Nat)))
-              (pe_join ([thunks, pe_zeros 8, next_thunks] : List (List Nat)))
-              (pe_join ([dll_name, names, next_names] : List (List Nat)))
-              (append (Pair Nat Nat) targets next_targets)
-          end
-        end
-      end
+      let (PeImportLibrary name imports) := library in
+      let dll_name : List Nat := pe_pad(2, append Nat name ([0] : List Nat)) in
+      let thunk_size : Nat := mul(8, S (length PeImport imports)) in
+      let dll_name_size : Nat := length Nat dll_name in
+      let (PeImportNamesData thunks names targets) :=
+        pe_encode_import_names imports (add(name_rva, dll_name_size)) iat_rva in
+      let (PeImportPartsData next_descriptors next_thunks next_names next_targets) :=
+        pe_encode_import_libraries rest (add(name_rva, add(dll_name_size, length Nat names)))
+          (add ilt_rva thunk_size) (add iat_rva thunk_size) in
+      PeImportPartsData
+        (pe_join ([pe_le32 ilt_rva, pe_zeros 8, pe_le32 name_rva, pe_le32 iat_rva, next_descriptors] : List (List Nat)))
+        (pe_join ([thunks, pe_zeros 8, next_thunks] : List (List Nat)))
+        (pe_join ([dll_name, names, next_names] : List (List Nat)))
+        (append (Pair Nat Nat) targets next_targets)
     end;
 
 def pe_import_table_unchecked (base_rva : Nat) (libraries : List PeLibrary) : Either PeError PeImportTable :=
@@ -170,20 +147,17 @@ def pe_import_table_unchecked (base_rva : Nat) (libraries : List PeLibrary) : Ei
       let iat_offset : Nat := add ilt_offset thunk_size in
       let names_offset : Nat := add iat_offset thunk_size in
       let size : Nat := add(names_offset, pe_import_strings_size libraries) in
-      match leb_nat(size, sub pe_max_rva base_rva) with
-      | False => Left PeError PeImportTable PeImageTooLarge
-      | True =>
+      if leb_nat(size, sub pe_max_rva base_rva) then
         let names_at : Nat := add base_rva names_offset in
         let ilt_at : Nat := add base_rva ilt_offset in
         let iat_at : Nat := add base_rva iat_offset in
-        match pe_encode_import_libraries libraries names_at ilt_at iat_at with
-        | PeImportPartsData descriptors thunks names targets =>
-          Right PeError PeImportTable
-            (PeImportTableData
-              (pe_join ([descriptors, pe_zeros 20, pe_zeros (sub ilt_offset directory_size), thunks, thunks, names] : List (List Nat)))
-              targets (add base_rva iat_offset) thunk_size directory_size)
-        end
-      end
+        let (PeImportPartsData descriptors thunks names targets) :=
+          pe_encode_import_libraries libraries names_at ilt_at iat_at in
+        Right PeError PeImportTable
+          (PeImportTableData
+            (pe_join ([descriptors, pe_zeros 20, pe_zeros (sub ilt_offset directory_size), thunks, thunks, names] : List (List Nat)))
+            targets (add base_rva iat_offset) thunk_size directory_size)
+      else Left PeError PeImportTable PeImageTooLarge
     end;
 
 def pe_build_imports (base_rva : Nat) (libraries : List PeLibrary) : Either PeError PeImportTable :=

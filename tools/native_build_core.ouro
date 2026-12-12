@@ -58,13 +58,16 @@ def native_build_check_phase (phase : CompileProgramPhase) : String :=
     | CompileCorePhase => "core"
     end;
 
+private def native_build_check_text (codes : List Nat) : String :=
+    match codes with
+    | Nil => "unknown"
+    | Cons _ _ => prim_string_of_char_codes codes
+    end;
+
 def native_build_check_unit (state : InternState) (unit : Maybe Nat) : String :=
     match unit with
     | Nothing => "unknown"
-    | Just path => match str_of_id state path with
-      | Nil => "unknown"
-      | Cons first rest => prim_string_of_char_codes (Cons Nat first rest)
-      end
+    | Just path => native_build_check_text (str_of_id state path)
     end;
 
 def native_build_check_span (span : Maybe (Pair Nat Nat)) : String :=
@@ -123,7 +126,7 @@ def native_build_check_prefix (failure : SourceFailure) : String :=
     end;
 
 def native_build_check_message (failure : SourceFailure) (state : InternState) : String :=
-    let (SourceFailureOf _ metadata) := failure in
+    let (SourceFailureOf error metadata) := failure in
     let (MkPair owner cause) := metadata in
     let origin : String := match owner with
       | Nothing => "owner=unknown phase=unknown unit=unknown span=unknown"
@@ -135,9 +138,20 @@ def native_build_check_message (failure : SourceFailure) (state : InternState) :
           " unit=", native_build_check_unit state unit,
           " span=", native_build_check_span span] : List String)
       end in
-    managed_driver_join(" ",
+    let message : String := managed_driver_join(" ",
       [native_build_check_prefix failure, origin,
-        prim_string_concat "cause=" (native_build_check_cause cause)] : List String);
+        prim_string_concat "cause=" (native_build_check_cause cause)] : List String) in
+    let (ErrCode code detail) := error in
+    if eq_nat code repeated_work_code then
+      let caller : String := match owner with
+        | Nothing => "unknown"
+        | Just selected => let (SourceFailureOwnerOf declaration _) := selected in
+          let (MkPair name _) := declaration in
+          native_build_check_text (name_of_id state name)
+        end in
+      managed_driver_join("", [message, " callee=", native_build_check_text (name_of_id state detail),
+        " owner_name=", caller] : List String)
+    else message;
 
 def native_build_error_message (error : NativeBuildFailure) : String :=
     match error with

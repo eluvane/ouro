@@ -17,11 +17,14 @@ def ci_empty_intern (intern : InternState) : Bool :=
     andb (andb(nullb(Pair(List Nat, Nat), names), eq_nat next_name 1))
       (andb(nullb(Pair(List Nat, Nat), strings), eq_nat next_string 0));
 
+private def ci_stripped_symbols (symbols : List ScDecl) : Bool :=
+    all ScDecl (fun (decl : ScDecl) => match sc_decl_body decl with
+      | Nothing => True | Just _ => False end) symbols;
+
 def ci_compact (harvest : CmHarvest) : Bool :=
     let (MkHarvest intern symbols _ decls origins) := harvest in
     andb (ci_empty_intern intern)
-      (andb (all ScDecl (fun (decl : ScDecl) => match sc_decl_body decl with
-        | Nothing => True | Just _ => False end) symbols)
+      (andb (ci_stripped_symbols symbols)
         (andb (nullb Decl (cm_parsed_decls decls))
           (match origins with
            | Cons fact rest => andb (nullb CsOriginFact rest) (let (CsOriginOf owner name origin) :=
@@ -53,8 +56,10 @@ def ci_analyze (intern : InternState) (cache : CmParseCache) (symbols : List ScD
       end
     end;
 
-def ci_request (source : String) (intern : InternState) (cache : CmParseCache) : Maybe CiSnapshot :=
-    match cm_load_file_cached_flat (MkPair String String "wrapper.ouro" ci_wrapper_source) intern cache with
+private def ci_load_request (wrapper_file : Pair String String) (source : String)
+    (intern : InternState) (cache : CmParseCache)
+    (check : List ScDecl -> CmParseCache -> Bool) : Maybe CiSnapshot :=
+    match cm_load_file_cached_flat wrapper_file intern cache with
     | Left _ => Nothing CiSnapshot
     | Right wrapper => let (MkPair wh wc) := wrapper in
       let (MkHarvest wi ws _ _ wo) := wh in
@@ -63,24 +68,34 @@ def ci_request (source : String) (intern : InternState) (cache : CmParseCache) :
       | Cons decl _ => match cm_load_file_cached_flat (MkPair String String "target.ouro" source) wi wc with
         | Left _ => Nothing CiSnapshot
         | Right target => let (MkPair th tc) := target in
-          let (MkHarvest ti ts _ _ target_origins) :=
-            th in
-          ci_analyze ti tc (append ScDecl ws ts) (append CsOriginFact wo target_origins)
-            (sc_decl_name decl)
-            (andb (all ScDecl (fun (item : ScDecl) => match sc_decl_body item with
-              | Nothing => True | Just _ => False end) (append ScDecl ws ts))
-              (match cm_cache_lookup tc "target.ouro" ci_target_before with
-               | CmCacheHit stored => ci_compact stored
-               | CmCacheMiss => False | CmCacheStale => False end))
+          let (MkHarvest ti ts _ _ target_origins) := th in
+          let symbols : List ScDecl := append ScDecl ws ts in
+          ci_analyze ti tc symbols (append CsOriginFact wo target_origins)
+            (sc_decl_name decl) (check symbols tc)
         end
       end
     end;
 
+def ci_request (source : String) (intern : InternState) (cache : CmParseCache) : Maybe CiSnapshot :=
+    ci_load_request (MkPair String String "wrapper.ouro" ci_wrapper_source) source intern cache
+      (fun (symbols : List ScDecl) (updated : CmParseCache) =>
+        andb (ci_stripped_symbols symbols)
+          (match cm_cache_lookup updated "target.ouro" ci_target_before with
+           | CmCacheHit stored => ci_compact stored
+           | CmCacheMiss => False | CmCacheStale => False end));
+
 def ci_identity_summary (summary : CsFunctionContract) : Bool :=
-    andb (cs_pure summary) (match cs_result summary with
-      | CsArgumentResult position => eq_nat position 1
-      | CsUnknownResult => False | CsRequiredResult => False | CsSourceResult => False
-      | CsSuccessResult => False | CsFailureResult => False | CsPolicyResult => False end);
+    andb (cs_pure summary)
+      (if let CsArgumentResult position := (cs_result summary : CsResult) then eq_nat position 1 else False);
+
+private def ci_edit_invalidated_summary (edited : CiSnapshot) (path : String) (wrapper : String)
+    (before : String) (after : String) : Bool :=
+    let (CiSnapshotOf _ next rejected _) := edited in
+    andb (notb (cs_complete rejected))
+      (andb (notb (cs_pure rejected))
+        (andb (ci_cache_hit next path wrapper)
+          (andb (ci_cache_hit next "target.ouro" after)
+            (eq_nat (prim_string_length before) (prim_string_length after)))));
 
 -- The wrapper's bytes and delegate ID stay unchanged. Only its callee changes,
 -- with equal source length, so a cached completed contract would be unsound.
@@ -101,13 +116,8 @@ def ci_cache_law : Bool :=
                   (andb (ci_cache_hit reused "wrapper.ouro" ci_wrapper_source)
                     (match ci_request ci_target_after updated reused with
                      | Nothing => False
-                     | Just edited => let (CiSnapshotOf _ next rejected _) := edited in
-                       andb (notb (cs_complete rejected))
-                         (andb (notb (cs_pure rejected))
-                           (andb (ci_cache_hit next "wrapper.ouro" ci_wrapper_source)
-                             (andb (ci_cache_hit next "target.ouro" ci_target_after)
-                               (eq_nat (prim_string_length ci_target_before)
-                                 (prim_string_length ci_target_after)))))
+                     | Just edited => ci_edit_invalidated_summary edited "wrapper.ouro" ci_wrapper_source
+                         ci_target_before ci_target_after
                      end))
               end)
          end)
@@ -123,24 +133,8 @@ def ci_global_target_after : String :=
     "inductive Choice : Type := | Other : Choice;\ndef Value : Choice := Other;\n";
 
 def ci_global_request (source : String) (intern : InternState) (cache : CmParseCache) : Maybe CiSnapshot :=
-    match cm_load_file_cached_flat (MkPair String String "ignored.ouro" ci_global_wrapper_source) intern cache with
-    | Left _ => Nothing CiSnapshot
-    | Right wrapper => let (MkPair wh wc) := wrapper in
-      let (MkHarvest wi ws _ _ wo) := wh in
-      match ws with
-      | Nil => Nothing CiSnapshot
-      | Cons decl _ => match cm_load_file_cached_flat (MkPair String String "target.ouro" source) wi wc with
-        | Left _ => Nothing CiSnapshot
-        | Right target => let (MkPair th tc) := target in
-          let (MkHarvest ti ts _ _ target_origins) :=
-            th in
-          ci_analyze ti tc (append ScDecl ws ts) (append CsOriginFact wo target_origins)
-            (sc_decl_name decl)
-            (all ScDecl (fun (item : ScDecl) => match sc_decl_body item with
-              | Nothing => True | Just _ => False end) (append ScDecl ws ts))
-        end
-      end
-    end;
+    ci_load_request (MkPair String String "ignored.ouro" ci_global_wrapper_source) source intern cache
+      (fun (symbols : List ScDecl) (_ : CmParseCache) => ci_stripped_symbols symbols);
 
 def ci_global_proven (snapshot : CiSnapshot) : Bool :=
     let (CiSnapshotOf intern _ summary compact) := snapshot in
@@ -165,13 +159,8 @@ def ci_global_cache_law : Bool :=
              (andb (ci_cache_hit reused "ignored.ouro" ci_global_wrapper_source)
                (match ci_global_request ci_global_target_after updated reused with
                 | Nothing => False
-                | Just edited => let (CiSnapshotOf _ next rejected _) := edited in
-                  andb (notb (cs_complete rejected))
-                    (andb (notb (cs_pure rejected))
-                      (andb (ci_cache_hit next "ignored.ouro" ci_global_wrapper_source)
-                        (andb (ci_cache_hit next "target.ouro" ci_global_target_after)
-                          (eq_nat (prim_string_length ci_global_target_before)
-                            (prim_string_length ci_global_target_after)))))
+                | Just edited => ci_edit_invalidated_summary edited "ignored.ouro" ci_global_wrapper_source
+                    ci_global_target_before ci_global_target_after
                 end))
          end)
     end;
@@ -185,9 +174,7 @@ def ci_global_duplicate_source (source : String) : Bool :=
         (match sc_index_sorted (quality_sort ScDecl
           (fun (a : ScDecl) (b : ScDecl) => leb_nat(sc_decl_name a, sc_decl_name b)) symbols) with
          | Right _ => False
-         | Left error => match error with
-           | ScIndexAmbiguous => True | ScIndexExhausted => False | ScIndexIncomplete => False
-           | ScIndexPartial => False | ScUnresolved _ => False | ScSignatureExhausted => False end
+         | Left error => if let ScIndexAmbiguous := (error : ScError) then True else False
          end)
     end;
 

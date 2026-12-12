@@ -68,6 +68,33 @@ def native_analyze_report_stream_bytes : Nat :=
 def native_analyze_report_large_count : String :=
     str_concat "1" (str_repeat "0" 1001);
 
+private def native_analyze_report_accept_path (path : String) : Bool :=
+    native_analyze_report_accept
+      (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
+      (MkProcResult 1 (str_concat (native_analyze_report_finding path)
+        native_analyze_report_found) "") "1" "1" "0" "dataflow";
+
+private def native_analyze_report_malformed (code : Nat) (output : String) (errors : String) : Bool :=
+    native_analyze_report_error native_analyze_report_expected (MkProcResult code output errors)
+      "missing, malformed or repeated structured completion report";
+
+private def native_analyze_report_unreported (code : Nat) (output : String) : Bool :=
+    native_analyze_report_error native_analyze_report_expected (MkProcResult code output "")
+      "structured worker emitted unreported output";
+
+private def native_analyze_report_bad_triplet (field : String) (replacement : String) : Bool :=
+    native_analyze_report_unreported 1
+      (str_replace native_analyze_report_good_finding field replacement);
+
+private def native_analyze_report_bad_header (field : String) (replacement : String) : Bool :=
+    native_analyze_report_error native_analyze_report_expected
+      (MkProcResult 1 (str_replace native_analyze_report_good_finding field replacement) "")
+      "structured diagnostic counts disagree with the completion report";
+
+private def native_analyze_report_extra_prefix (fragment : String) (count : Nat) : Bool :=
+    native_analyze_report_unreported Z (str_concat (str_repeat fragment count)
+      (str_concat "\n" native_analyze_report_clean));
+
 def native_analyze_report_rows : List (Pair String Bool) :=
   [ MkPair String Bool "native-report/clean/LF"
       (native_analyze_report_accept native_analyze_report_expected
@@ -88,24 +115,12 @@ def native_analyze_report_rows : List (Pair String Bool) :=
         (MkProcResult 1 (str_concat (native_analyze_report_finding "std/io.ouro")
           (str_replace native_analyze_report_found "\n" "\r\n")) "") "1" "1" "0" "dataflow")
   , MkPair String Bool "native-report/finding/unicode-colon-space-path"
-      (let path : String := "C:/каталог/漢字 file.ouro" in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+      (native_analyze_report_accept_path "C:/каталог/漢字 file.ouro")
   , MkPair String Bool "native-report/finding/delimiter-text-in-path"
-      (let path : String := "a: warning[noise:1:2.ouro" in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+      (native_analyze_report_accept_path "a: warning[noise:1:2.ouro")
   , MkPair String Bool "native-report/finding/UTF8-scalar-boundaries"
       (all String (fun (suffix : String) =>
-        let path : String := str_concat "std/" suffix in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+        native_analyze_report_accept_path (str_concat "std/" suffix))
         native_analyze_report_utf8_paths)
   , MkPair String Bool "native-report/finding/UTF8-advice"
       (native_analyze_report_accept native_analyze_report_expected
@@ -223,31 +238,24 @@ def native_analyze_report_rows : List (Pair String Bool) :=
         (MkProcResult 1 "ANALYZE_DRIVE files=1 findings=0 rejected=1 families=dataflow\n"
           (str_chomp (native_analyze_report_rejection "std/io.ouro"))) "stderr-newline")
   , MkPair String Bool "native-report/completion/missing-priority"
-      (native_analyze_report_error native_analyze_report_expected (MkProcResult 137 "" "failure\n")
-        "missing, malformed or repeated structured completion report")
+      (native_analyze_report_malformed 137 "" "failure\n")
   , MkPair String Bool "native-report/completion/repeated-priority"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 137 (str_concat native_analyze_report_clean native_analyze_report_clean) "failure\n")
-        "missing, malformed or repeated structured completion report")
+      (native_analyze_report_malformed 137
+        (str_concat native_analyze_report_clean native_analyze_report_clean) "failure\n")
   , MkPair String Bool "native-report/completion/native-counts-canonical-ASCII"
-      (all String (fun (count : String) => native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat "ANALYZE_DRIVE files="
-          (str_concat count " findings=0 rejected=0 families=dataflow\n")) "")
-        "missing, malformed or repeated structured completion report") ["01", "+1", "-1", "١", " 1", ""])
+      (all String (fun (count : String) => native_analyze_report_malformed Z
+        (str_concat "ANALYZE_DRIVE files=" (str_concat count " findings=0 rejected=0 families=dataflow\n")) "")
+        ["01", "+1", "-1", "١", " 1", ""])
   , MkPair String Bool "native-report/completion/unsupported-fields"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_replace native_analyze_report_clean "findings=0" "findings=0 extra=0") "")
-        "missing, malformed or repeated structured completion report")
+      (native_analyze_report_malformed Z
+        (str_replace native_analyze_report_clean "findings=0" "findings=0 extra=0") "")
   , MkPair String Bool "native-report/completion/families-malformed"
-      (all String (fun (families : String) => native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat "ANALYZE_DRIVE files=1 findings=0 rejected=0 families="
-          (str_concat families "\n")) "") "missing, malformed or repeated structured completion report")
+      (all String (fun (families : String) => native_analyze_report_malformed Z
+        (str_concat "ANALYZE_DRIVE files=1 findings=0 rejected=0 families=" (str_concat families "\n")) "")
         ["", "dataflow,dataflow", "dataflow,", "Dataflow", "data flow"])
   , MkPair String Bool "native-report/completion/finding-after-terminal"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_concat native_analyze_report_found
-          (native_analyze_report_finding "std/io.ouro")) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_unreported 1
+        (str_concat native_analyze_report_found (native_analyze_report_finding "std/io.ouro")))
   , MkPair String Bool "native-report/files/priority-before-output"
       (native_analyze_report_error native_analyze_report_expected
         (MkProcResult 137 "extra\nANALYZE_DRIVE files=0 findings=0 rejected=0 families=effects\n" "failure\n")
@@ -283,62 +291,39 @@ def native_analyze_report_rows : List (Pair String Bool) :=
         (MkProcResult 137 (str_concat "extra\n" native_analyze_report_clean) "failure\n")
         "structured worker emitted an unexpected error")
   , MkPair String Bool "native-report/stdout/priority-before-exit"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 137 (str_concat "extra\n" native_analyze_report_clean) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_unreported 137 (str_concat "extra\n" native_analyze_report_clean))
   , MkPair String Bool "native-report/exit/findings-cannot-exit-zero"
       (native_analyze_report_error native_analyze_report_expected
         (MkProcResult Z native_analyze_report_good_finding "")
         "structured exit code disagrees with the completion report")
   , MkPair String Bool "native-report/triplet/missing-hint"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding
-          "  hint: Use the original name; the binding adds nothing.\n" "") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_bad_triplet "  hint: Use the original name; the binding adds nothing.\n" "")
   , MkPair String Bool "native-report/triplet/missing-witness"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding
-          "  witness: def main: let copy aliases a name\n" "") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_bad_triplet "  witness: def main: let copy aliases a name\n" "")
   , MkPair String Bool "native-report/triplet/wrong-hint-prefix"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding "  hint: " " hint: ") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_bad_triplet "  hint: " " hint: ")
   , MkPair String Bool "native-report/triplet/wrong-witness-prefix"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding "  witness: " "  proof: ") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_bad_triplet "  witness: " "  proof: ")
   , MkPair String Bool "native-report/triplet/extra-hint"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding
-          "  witness: " "  hint: extra\n  witness: ") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_bad_triplet "  witness: " "  hint: extra\n  witness: ")
   , MkPair String Bool "native-report/triplet/partial-at-EOF"
       (native_analyze_report_error native_analyze_report_expected
         (MkProcResult 1 (str_concat native_analyze_report_found
           "std/io.ouro:6:1: warning[OURO-DF003] dataflow/alias: message\n  hint: x\n  witness: x") "")
         "stdout-newline")
   , MkPair String Bool "native-report/triplet/orphan-advice"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat "  hint: x\n  witness: y\n" native_analyze_report_clean) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_unreported Z (str_concat "  hint: x\n  witness: y\n" native_analyze_report_clean))
   , MkPair String Bool "native-report/header/unsupported-severity"
-      (all String (fun (label : String) => native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding "warning[" (str_concat label "[")) "")
-        "structured diagnostic counts disagree with the completion report") ["info", "fatal", "warn"])
+      (all String (fun (label : String) => native_analyze_report_bad_header "warning[" (str_concat label "["))
+        ["info", "fatal", "warn"])
   , MkPair String Bool "native-report/header/malformed-code"
-      (all String (fun (code : String) => native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding "OURO-DF003" code) "")
-        "structured diagnostic counts disagree with the completion report")
+      (all String (fun (code : String) => native_analyze_report_bad_header "OURO-DF003" code)
         ["OURO-", "OURO-DF", "OURO-003", "OURO-Df003", "OURO-DF٠٠٣", "DF003"])
   , MkPair String Bool "native-report/header/noncanonical-location"
-      (all String (fun (line : String) => native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding ":6:1:" line) "")
-        "structured diagnostic counts disagree with the completion report") [":06:1:", ":٦:1:", ":6:01:", ":6:-1:"])
+      (all String (fun (line : String) => native_analyze_report_bad_header ":6:1:" line)
+        [":06:1:", ":٦:1:", ":6:01:", ":6:-1:"])
   , MkPair String Bool "native-report/header/malformed-owner-or-rule"
-      (all String (fun (rule : String) => native_analyze_report_error native_analyze_report_expected
-        (MkProcResult 1 (str_replace native_analyze_report_good_finding "dataflow/alias" rule) "")
-        "structured diagnostic counts disagree with the completion report")
+      (all String (fun (rule : String) => native_analyze_report_bad_header "dataflow/alias" rule)
         ["Dataflow/alias", "dataflow/", "/alias", "dataflow/Bad", "dataflow/bad rule"])
   , MkPair String Bool "native-report/rejection/malformed-reason"
       (all String (fun (reason : String) => native_analyze_report_error native_analyze_report_expected
@@ -355,74 +340,34 @@ def native_analyze_report_rows : List (Pair String Bool) :=
           "std/io.ouro: checked filesystem read failed\n")
         "structured diagnostic counts disagree with the completion report")
   , MkPair String Bool "native-report/output/query-is-not-completion"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z "ANALYZE_FAMILIES families=dataflow\n" "")
-        "missing, malformed or repeated structured completion report")
+      (native_analyze_report_malformed Z "ANALYZE_FAMILIES families=dataflow\n" "")
   , MkPair String Bool "native-report/output/base-is-not-structured-completion"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z "ANALYZE_OK profile=default files=1\n" "")
-        "missing, malformed or repeated structured completion report")
+      (native_analyze_report_malformed Z "ANALYZE_OK profile=default files=1\n" "")
   , MkPair String Bool "native-report/output/query-plus-completion"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat "ANALYZE_FAMILIES families=dataflow\n" native_analyze_report_clean) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_unreported Z
+        (str_concat "ANALYZE_FAMILIES families=dataflow\n" native_analyze_report_clean))
   , MkPair String Bool "native-report/output/extra-final-row"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat native_analyze_report_clean "extra\n") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_unreported Z (str_concat native_analyze_report_clean "extra\n"))
   , MkPair String Bool "native-report/output/extra-blank-row"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat native_analyze_report_clean "\n") "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_unreported Z (str_concat native_analyze_report_clean "\n"))
   , MkPair String Bool "native-report/header/delimiter-heavy-nonheader"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat (str_repeat "note: value: " 256)
-          (str_concat "\n" native_analyze_report_clean)) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_extra_prefix "note: value: " 256)
   , MkPair String Bool "native-report/header/delimiter-heavy-partial-prefixes"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat (str_repeat "a: warning a: error a: : " 256)
-          (str_concat "\n" native_analyze_report_clean)) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_extra_prefix "a: warning a: error a: : " 256)
   , MkPair String Bool "native-report/header/literal-path-after-delimiters"
-      (let path : String := str_concat (str_repeat "segment: " 64) "file.ouro" in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+      (native_analyze_report_accept_path (str_concat (str_repeat "segment: " 64) "file.ouro"))
   , MkPair String Bool "native-report/path/completion-marker-file"
-      (let path : String := "ANALYZE_DRIVE.ouro" in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+      (native_analyze_report_accept_path "ANALYZE_DRIVE.ouro")
   , MkPair String Bool "native-report/path/completion-marker-directory"
-      (let path : String := "ANALYZE_DRIVE/foo.ouro" in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+      (native_analyze_report_accept_path "ANALYZE_DRIVE/foo.ouro")
   , MkPair String Bool "native-report/header/delimiter-heavy-full-prefixes"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat (str_repeat ": warning[" 256)
-          (str_concat "\n" native_analyze_report_clean)) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_extra_prefix ": warning[" 256)
   , MkPair String Bool "native-report/header/repeated-near-header-code"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat (str_repeat "file:1:1: warning[OURO-DF] dataflow/alias: " 128)
-          (str_concat "\n" native_analyze_report_clean)) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_extra_prefix "file:1:1: warning[OURO-DF] dataflow/alias: " 128)
   , MkPair String Bool "native-report/header/repeated-near-header-rule"
-      (native_analyze_report_error native_analyze_report_expected
-        (MkProcResult Z (str_concat (str_repeat "file:1:1: warning[OURO-DF003] dataflow/" 128)
-          (str_concat "\n" native_analyze_report_clean)) "")
-        "structured worker emitted unreported output")
+      (native_analyze_report_extra_prefix "file:1:1: warning[OURO-DF003] dataflow/" 128)
   , MkPair String Bool "native-report/header/literal-path-after-full-prefixes"
-      (let path : String := str_concat (str_repeat ": warning[" 64) "file.ouro" in
-        native_analyze_report_accept
-          (MkBoundedDriveExpected (Just String "1") (Just String "dataflow") (Just String path))
-          (MkProcResult 1 (str_concat (native_analyze_report_finding path)
-            native_analyze_report_found) "") "1" "1" "0" "dataflow")
+      (native_analyze_report_accept_path (str_concat (str_repeat ": warning[" 64) "file.ouro"))
   ];
 
 def main : IO Unit := precision_run "native-analyze-report" native_analyze_report_rows;

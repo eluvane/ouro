@@ -27,10 +27,14 @@ def pe_recovery_encode_atom (offset : Nat) (atom : PeRecoveryAtom) : Either PeEr
     | PeRecoveryReference instruction target =>
       match pe_recovery_encode_instruction instruction with
       | Left err => Left PeError PeRecoveryPart err
-      | Right bytes => match leb_nat 4 (length Nat bytes) with
+      | Right bytes =>
+        let size : Nat := length Nat bytes in
+        match leb_nat 4 size with
         | False => Left PeError PeRecoveryPart (PeInvalidFixup offset)
-        | True => Right PeError PeRecoveryPart (PeRecoveryParts bytes []
-            ([PeRel32 PeText (sub(add offset (length Nat bytes), 4)) (add offset (length Nat bytes)) target] : List PeFixup))
+        | True =>
+          let next_offset : Nat := add offset size in
+          Right PeError PeRecoveryPart (PeRecoveryParts bytes []
+            ([PeRel32 PeText (sub next_offset 4) next_offset target] : List PeFixup))
         end
       end
     end;
@@ -44,13 +48,14 @@ def pe_recovery_emit : List PeRecoveryAtom -> Nat -> Either PeError PeRecoveryPa
     | Cons atom rest => match pe_recovery_encode_atom offset atom with
       | Left err => Left PeError PeRecoveryPart err
       | Right part => match part with | PeRecoveryParts bytes symbols fixups =>
-        match andb (leb_nat offset pe_max_rva) (leb_nat (length Nat bytes) (sub pe_max_rva offset)) with
+        let size : Nat := length Nat bytes in
+        match andb (leb_nat offset pe_max_rva) (leb_nat size (sub pe_max_rva offset)) with
         | False => Left PeError PeRecoveryPart PeImageTooLarge
         | True => mapRight PeError PeRecoveryPart PeRecoveryPart
             (fun (tail : PeRecoveryPart) => match tail with | PeRecoveryParts tail_bytes tail_symbols tail_fixups =>
               PeRecoveryParts (append Nat bytes tail_bytes) (append PeSymbol symbols tail_symbols)
                 (append PeFixup fixups tail_fixups) end)
-            (emit rest (add offset (length Nat bytes)))
+            (emit rest (add offset size))
         end end
       end
     end;

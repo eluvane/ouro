@@ -23,52 +23,45 @@ def config_tool_report (cfg : Config) (output : String) : String :=
         (report_add "prefix" (config_get_or cfg "prefix" "OUT") report_empty));
 
 def config_tool_prepare (w : Workspace) : IO (Either FsError Unit) :=
-    do let! cfg_written := workspace_write_text w "tool.conf" "prefix=OUT\n";
-       match cfg_written with
-       | Left e => fs_err Unit e
-       | Right _ => workspace_write_text w "input.txt" "alpha\n# skip\nbeta\n"
-       end
+    match! workspace_write_text w "tool.conf" "prefix=OUT\n" with
+    | Left e => fs_err Unit e
+    | Right _ => workspace_write_text w "input.txt" "alpha\n# skip\nbeta\n"
+    end
 
 -- @entry main
 def main : IO Unit :=
-    do let! made := workspace_make config_tool_root;
-       match made with
-       | Left e =>
-         do eprintln (fs_error_message e);
-            exit 1
-       | Right w =>
-         do let! prepared := config_tool_prepare w;
-            match prepared with
+    match! workspace_make config_tool_root with
+    | Left e =>
+      do eprintln (fs_error_message e);
+         exit 1
+    | Right w =>
+      match! config_tool_prepare w with
+      | Left e =>
+        do eprintln (fs_error_message e);
+           exit 1
+      | Right _ =>
+        match! fsx_read_config (workspace_file w "tool.conf") with
+        | Left e =>
+          do eprintln (fs_error_message e);
+             exit 1
+        | Right cfg =>
+          match! fsx_read_transform_write_checked
+            (workspace_file w "input.txt")
+            (workspace_file w "output.txt")
+            (transform_text cfg) with
+          | Left e =>
+            do eprintln (fs_error_message e);
+               exit 1
+          | Right _ =>
+            match! workspace_read_text w "output.txt" with
             | Left e =>
               do eprintln (fs_error_message e);
                  exit 1
-            | Right _ =>
-              do let! cfg_read := fsx_read_config (workspace_file w "tool.conf");
-                 match cfg_read with
-                 | Left e =>
-                   do eprintln (fs_error_message e);
-                      exit 1
-                 | Right cfg =>
-                   do let! transformed :=
-                        fsx_read_transform_write_checked
-                          (workspace_file w "input.txt")
-                          (workspace_file w "output.txt")
-                          (transform_text cfg);
-                      match transformed with
-                      | Left e =>
-                        do eprintln (fs_error_message e);
-                           exit 1
-                      | Right _ =>
-                        do let! output_read := workspace_read_text w "output.txt";
-                           match output_read with
-                           | Left e =>
-                             do eprintln (fs_error_message e);
-                                exit 1
-                           | Right text =>
-                             do println (config_tool_report cfg text);
-                                exit 0
-                           end
-                      end
-                 end
+            | Right text =>
+              do println (config_tool_report cfg text);
+                 exit 0
             end
-       end
+          end
+        end
+      end
+    end

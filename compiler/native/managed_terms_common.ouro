@@ -26,36 +26,33 @@ import "managed_word.ouro",
 
 def managed_path_intrinsic_value (compiler : ManagedCompiler) (primitive : PrimitiveId)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    match managed_fs_mutation_operation primitive with
-    | Just create => managed_fs_mutation_value compiler create state
-    | Nothing => match primitive_id_equal primitive PrimitiveFileCopy with
-      | True => managed_copy_value compiler state
-      | False => match managed_directory_operation primitive with
-        | Just listable => managed_directory_value compiler listable state
-        | Nothing => match primitive_id_equal primitive PrimitiveFileRealpath with
-          | True => managed_realpath_value compiler state
-          | False => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive) end end end end;
+    if let Just create := managed_fs_mutation_operation primitive then
+      managed_fs_mutation_value compiler create state
+    else if primitive_id_equal primitive PrimitiveFileCopy then managed_copy_value compiler state
+    else if let Just listable := managed_directory_operation primitive then
+      managed_directory_value compiler listable state
+    else if primitive_id_equal primitive PrimitiveFileRealpath then managed_realpath_value compiler state
+    else Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive);
 
 def managed_file_intrinsic_value (compiler : ManagedCompiler) (primitive : PrimitiveId)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    match managed_file_operation primitive with
-    | Just writing => managed_file_value compiler writing state
-    | Nothing => match primitive_id_equal primitive PrimitiveFileReadStatus with
-      | True => managed_file_read_status_value compiler state
-      | False => match primitive_id_equal primitive PrimitiveFileKind with
-        | True => managed_fs_kind_value compiler state
-        | False => match managed_fs_predicate_operation primitive with
-          | Just directory => managed_fs_predicate_value compiler directory state
-          | Nothing => managed_path_intrinsic_value compiler primitive state end end end end;
+    if let Just writing := managed_file_operation primitive then
+      managed_file_value compiler writing state
+    else if primitive_id_equal primitive PrimitiveFileReadStatus then managed_file_read_status_value compiler state
+    else if primitive_id_equal primitive PrimitiveFileKind then managed_fs_kind_value compiler state
+    else if let Just directory := managed_fs_predicate_operation primitive then
+      managed_fs_predicate_value compiler directory state
+    else managed_path_intrinsic_value compiler primitive state;
 
 def managed_eta_value (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat)
     (id : Nat) (annotation : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let environment : CheckEnvironment := managed_compiler_environment compiler in
     lower_bind CoreTerm ManagedResult
-      (lower_normalize fuel (managed_compiler_environment compiler) annotation)
+      (lower_normalize fuel environment annotation)
       (fun (normal : CoreTerm) => lower_bind CoreTerm ManagedResult
         (managed_eta_expand fuel normal (CConst id)) (fun (expanded : CoreTerm) =>
           lower_bind Unit ManagedResult
-            (lower_check Unit id (check_term_checked_indexed fuel (managed_compiler_environment compiler)
+            (lower_check Unit id (check_term_checked_indexed fuel environment
               ([] : List CoreTerm) expanded annotation))
             (fun (_ : Unit) => step ([] : List (Maybe MirValue)) expanded state)));
 
@@ -81,12 +78,12 @@ def managed_global_body (compiler : ManagedCompiler) (fuel : Nat) (id : Nat) : E
     let environment : CheckEnvironment := managed_compiler_environment compiler in
     match check_environment_type id environment, check_environment_const id environment with
     | Just annotation, Just body => lower_bind CoreTerm CoreTerm
-        (lower_check CoreTerm id (close_constructors_checked_indexed fuel (managed_compiler_environment compiler) body))
+        (lower_check CoreTerm id (close_constructors_checked_indexed fuel environment body))
         (fun (closed : CoreTerm) => lower_bind Unit CoreTerm
-          (lower_check Unit id (check_term_checked_indexed fuel (managed_compiler_environment compiler)
+          (lower_check Unit id (check_term_checked_indexed fuel environment
             ([] : List CoreTerm) closed annotation))
           (fun (_ : Unit) => lower_check CoreTerm id
-            (erasure_prepare_closed_indexed fuel (managed_compiler_environment compiler)
+            (erasure_prepare_closed_indexed fuel environment
               (managed_compiler_types compiler) closed)))
     | Nothing, Just _ => Left NativeLowerError CoreTerm (LowerUnknownGlobal id)
     | Just _, Nothing => Left NativeLowerError CoreTerm (LowerUnknownGlobal id)

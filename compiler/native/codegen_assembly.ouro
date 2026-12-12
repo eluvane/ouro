@@ -43,11 +43,10 @@ def codegen_measure : List CodegenAtom -> Nat -> Either NativeCodegenError Codeg
         | False => Left NativeCodegenError CodegenLayout NativeCodeTooLarge
         | True => mapRight NativeCodegenError CodegenLayout CodegenLayout
             (fun (layout : CodegenLayout) => match layout with | CodegenLayoutOf labels measured =>
-              CodegenLayoutOf (match atom with
-                | CodegenMark label => Cons CodegenLabelAt (CodegenLabelOffset label offset) labels
-                | CodegenInstruction _ => labels | CodegenJump _ => labels | CodegenJumpIf _ _ => labels
-                | CodegenDirectCall _ => labels | CodegenImportCall _ => labels
-                | CodegenSymbolAddress _ _ => labels | CodegenBoundary _ _ => labels end)
+              CodegenLayoutOf
+                (if let CodegenMark label := (atom : CodegenAtom) then
+                   Cons CodegenLabelAt (CodegenLabelOffset label offset) labels
+                 else labels)
                 (Cons CodegenMeasured (CodegenMeasuredAtom atom bytes) measured) end)
             (measure(rest, add(offset, length Nat bytes))) end end end;
 
@@ -97,11 +96,9 @@ def codegen_prepend (base : Nat) (offset : Nat) (atom : CodegenAtom)
       let absolute : Nat := add base offset in
       CodegenEncodedParts (append Nat bytes tail)
         (append PeFixup (codegen_atom_fixups absolute atom) fixups)
-        (match atom with
-          | CodegenBoundary block site => Cons NativeCallSite (NativeCallAt block site (add pe_section_alignment absolute)) calls
-          | CodegenInstruction _ => calls | CodegenJump _ => calls | CodegenJumpIf _ _ => calls
-          | CodegenDirectCall _ => calls | CodegenImportCall _ => calls | CodegenSymbolAddress _ _ => calls
-          | CodegenMark _ => calls end) end;
+        (if let CodegenBoundary block site := (atom : CodegenAtom) then
+           Cons NativeCallSite (NativeCallAt block site (add pe_section_alignment absolute)) calls
+         else calls) end;
 
 def codegen_emit_atoms (labels : List CodegenLabelAt) (base : Nat)
     : List CodegenAtom -> Nat -> Either NativeCodegenError CodegenEncoded :=

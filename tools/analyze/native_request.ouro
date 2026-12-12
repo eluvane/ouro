@@ -71,8 +71,10 @@ def native_analyze_root_boundary (path : String) : Bool :=
     let normalized : String := quality_normalize_path path in
     andb(native_analyze_root_path_valid normalized,
       orb(str_eq normalized "/", if path_has_drive normalized then eq_nat (str_len normalized) 3
-      else andb(str_starts normalized "//", eq_nat (length String (path_split normalized))
-        (if native_analyze_root_extended_unc (path_split normalized) then 4 else 2))));
+      else
+        let parts : List String := path_split normalized in
+        andb(str_starts normalized "//", eq_nat (length String parts)
+          (if native_analyze_root_extended_unc parts then 4 else 2))));
 
 def native_analyze_root_key (path : String) : String :=
     let normalized : String := str_lower (quality_normalize_path path) in
@@ -89,8 +91,8 @@ def native_analyze_root_directory (path : String) : IO (Either NativeAnalyzeRoot
     match! fs_kind_checked path with
     | Left error => io_pure (Either NativeAnalyzeRootError String)
         (Left NativeAnalyzeRootError String (NativeAnalyzeRootFilesystem path error))
-    | Right entry => match entry with
-      | FsDirectory => do let! resolved := prim_fs_realpath path;
+    | Right entry => if let FsDirectory := (entry : FsPathKind) then
+        do let! resolved := prim_fs_realpath path;
           let canonical : String := quality_normalize_path resolved in
           if str_null canonical then io_pure (Either NativeAnalyzeRootError String)
               (Left NativeAnalyzeRootError String (NativeAnalyzeRootResolve path))
@@ -99,20 +101,12 @@ def native_analyze_root_directory (path : String) : IO (Either NativeAnalyzeRoot
           else do let! checked := fs_kind_checked canonical;
               io_pure (Either NativeAnalyzeRootError String) (match checked with
               | Left error => Left NativeAnalyzeRootError String (NativeAnalyzeRootFilesystem canonical error)
-              | Right actual => match actual with
-                | FsDirectory => Right NativeAnalyzeRootError String canonical
-                | FsPathUnavailable => Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory canonical)
-                | FsRegularFile => Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory canonical)
-                | FsUnsafeEntry => Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory canonical)
-                end
+              | Right actual => if let FsDirectory := (actual : FsPathKind) then
+                  Right NativeAnalyzeRootError String canonical
+                else Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory canonical)
               end)
-      | FsPathUnavailable => io_pure (Either NativeAnalyzeRootError String)
+      else io_pure (Either NativeAnalyzeRootError String)
           (Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory path))
-      | FsRegularFile => io_pure (Either NativeAnalyzeRootError String)
-          (Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory path))
-      | FsUnsafeEntry => io_pure (Either NativeAnalyzeRootError String)
-          (Left NativeAnalyzeRootError String (NativeAnalyzeRootDirectory path))
-      end
     end;
 
 def native_analyze_root_absence_checked (directory : String)
@@ -436,15 +430,11 @@ def native_analyze_source_read (flags : List String) (rel : String) (path : Stri
     | Just bytes => do let! read := fs_read_bounded_checked bytes path;
         io_pure (Either NativeAnalyzeInputError String) (match read with
           | Right contents => Right NativeAnalyzeInputError String contents
-          | Left error => Left NativeAnalyzeInputError String (match error with
-            | FsBoundedReadTooLarge _ size => if native_analyze_global_requested flags then
-                NativeAnalyzeGlobalFileBound rel size else NativeAnalyzeDriveBound rel size
-            | FsBoundedReadInvalidPath => NativeAnalyzeSourceBoundedRead path error
-            | FsBoundedReadPathTooLong => NativeAnalyzeSourceBoundedRead path error
-            | FsBoundedReadUnsafeEntry => NativeAnalyzeSourceBoundedRead path error
-            | FsBoundedReadChanged => NativeAnalyzeSourceBoundedRead path error
-            | FsBoundedReadOsError _ _ => NativeAnalyzeSourceBoundedRead path error
-            end)
+          | Left error => Left NativeAnalyzeInputError String
+              (if let FsBoundedReadTooLarge _ size := (error : FsBoundedReadError) then
+                if native_analyze_global_requested flags then NativeAnalyzeGlobalFileBound rel size
+                else NativeAnalyzeDriveBound rel size
+              else NativeAnalyzeSourceBoundedRead path error)
           end)
     end;
 

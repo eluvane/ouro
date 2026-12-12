@@ -67,19 +67,16 @@ private def native_debug_origin_index (origins : List NativeFunctionOrigin) : Na
 
 private def native_debug_origin_at (symbol : Nat) (index : NativeDebugOriginIndex)
     : Either NativeDebugError NativeFunctionOwner :=
-    match index with | NativeDebugOriginIndexOf sources seen duplicates generated =>
-      match native_debug_index_has symbol duplicates with
-      | True => Left NativeDebugError NativeFunctionOwner (NativeDebugDuplicateFunction symbol)
-      | False => match native_debug_index_has symbol seen with
-        | False => Left NativeDebugError NativeFunctionOwner (NativeDebugMissingFunction symbol)
-        | True => Right NativeDebugError NativeFunctionOwner
-            (match source_name_index_lookup (native_debug_id_key symbol) sources with
-             | Nothing => NativeFunctionUnknown
-             | Just source => NativeFunctionSource source (native_debug_index_has symbol generated)
-             end)
-        end
-      end
-    end;
+    let (NativeDebugOriginIndexOf sources seen duplicates generated) := index in
+    if native_debug_index_has symbol duplicates then
+      Left NativeDebugError NativeFunctionOwner (NativeDebugDuplicateFunction symbol)
+    else if native_debug_index_has symbol seen then
+      Right NativeDebugError NativeFunctionOwner
+        (match source_name_index_lookup (native_debug_id_key symbol) sources with
+         | Nothing => NativeFunctionUnknown
+         | Just source => NativeFunctionSource source (native_debug_index_has symbol generated)
+         end)
+    else Left NativeDebugError NativeFunctionOwner (NativeDebugMissingFunction symbol);
 
 private inductive NativeDebugOwnerIndex : Type :=
   | NativeDebugOwnerIndexOf : SourceNameIndex -> SourceNameIndex -> SourceNameIndex
@@ -204,24 +201,22 @@ private def native_debug_unit_index (state : InternState) : NativeDebugUnitIndex
 
 private def native_debug_unit_path_at (unit : Nat) (index : NativeDebugUnitIndex)
     : Either NativeDebugError (List Nat) :=
-    match index with | NativeDebugUnitIndexOf paths duplicates =>
-      match native_debug_index_has unit duplicates with
-      | True => Left NativeDebugError (List Nat) (NativeDebugUnknownUnit unit)
-      | False => let canonical_unit : Nat := add unit Z in
-        (fix lookup (tree : SourceNameIndex) : Either NativeDebugError (List Nat) :=
-          match tree with
-          | SourceNameIndexEmpty => Left NativeDebugError (List Nat) (NativeDebugUnknownUnit unit)
-          | SourceNameIndexNode _ key _ left right => match key with
-            | Nil => Left NativeDebugError (List Nat) (NativeDebugUnknownUnit unit)
-            | Cons current path => match compareNat canonical_unit current with
-              | EQ => Right NativeDebugError (List Nat) path
-              | LT => lookup left
-              | GT => lookup right
-              end
+    let (NativeDebugUnitIndexOf paths duplicates) := index in
+    if native_debug_index_has unit duplicates then Left NativeDebugError (List Nat) (NativeDebugUnknownUnit unit)
+    else
+      let canonical_unit : Nat := add unit Z in
+      (fix lookup (tree : SourceNameIndex) : Either NativeDebugError (List Nat) :=
+        match tree with
+        | SourceNameIndexEmpty => Left NativeDebugError (List Nat) (NativeDebugUnknownUnit unit)
+        | SourceNameIndexNode _ key _ left right => match key with
+          | Nil => Left NativeDebugError (List Nat) (NativeDebugUnknownUnit unit)
+          | Cons current path => match compareNat canonical_unit current with
+            | EQ => Right NativeDebugError (List Nat) path
+            | LT => lookup left
+            | GT => lookup right
             end
-          end) paths
-      end
-    end;
+          end
+        end) paths;
 
 def native_debug_path_table : List (Pair (List Nat) (List Nat)) -> Either NativeDebugError Unit :=
   fix validate (paths : List (Pair (List Nat) (List Nat))) : Either NativeDebugError Unit :=
@@ -299,10 +294,9 @@ private def native_debug_extra_origins_at (addresses : EntryIndex)
   fix validate (origins : List NativeFunctionOrigin) : Either NativeDebugError Unit :=
     match origins with
     | Nil => Right NativeDebugError Unit MkUnit
-    | Cons row rest => match native_debug_index_has (native_origin_symbol row) addresses with
-      | False => Left NativeDebugError Unit (NativeDebugUnexpectedFunction (native_origin_symbol row))
-      | True => validate rest
-      end
+    | Cons row rest =>
+      if native_debug_index_has (native_origin_symbol row) addresses then validate rest
+      else Left NativeDebugError Unit (NativeDebugUnexpectedFunction (native_origin_symbol row))
     end;
 
 def native_debug_extra_origins (addresses : List PeFunctionAddress) (origins : List NativeFunctionOrigin)
@@ -362,14 +356,12 @@ private def native_debug_validate_rows_at : Nat -> EntryIndex -> List NativeFunc
     (fix validate (rows : List NativeFunctionSourceRange) (previous : Nat) (seen : EntryIndex) : Either NativeDebugError Unit :=
     match rows with
     | Nil => Right NativeDebugError Unit MkUnit
-    | Cons row rest => match row with | NativeFunctionSourceAt symbol first last _ =>
-      match native_debug_index_has symbol seen with
-      | True => Left NativeDebugError Unit (NativeDebugDuplicateFunction symbol)
-      | False => match andb (leb_nat previous first) (andb (ltb_nat first last) (leb_nat last pe_max_rva)) with
-        | False => Left NativeDebugError Unit (NativeDebugInvalidRange symbol)
-        | True => validate rest last (entry_index_reserve symbol seen)
-        end
-      end end
+    | Cons row rest =>
+      let (NativeFunctionSourceAt symbol first last _) := row in
+      if native_debug_index_has symbol seen then Left NativeDebugError Unit (NativeDebugDuplicateFunction symbol)
+      else if andb (leb_nat previous first) (andb (ltb_nat first last) (leb_nat last pe_max_rva)) then
+        validate rest last (entry_index_reserve symbol seen)
+      else Left NativeDebugError Unit (NativeDebugInvalidRange symbol)
     end) initial_rows initial_end_rva initial_seen;
 
 def native_debug_validate_rows (previous : Nat) (seen : List Nat) (rows : List NativeFunctionSourceRange)
@@ -379,14 +371,14 @@ def native_debug_find_rva (rva : Nat) : List NativeFunctionSourceRange -> Native
   fix find (rows : List NativeFunctionSourceRange) : NativePcSource :=
     match rows with
     | Nil => NativePcOutside
-    | Cons row rest => match row with | NativeFunctionSourceAt symbol first last location =>
-      match andb (leb_nat first rva) (ltb_nat rva last) with
-      | False => find rest
-      | True => match location with
+    | Cons row rest =>
+      let (NativeFunctionSourceAt symbol first last location) := row in
+      if andb (leb_nat first rva) (ltb_nat rva last) then
+        match location with
         | Nothing => NativePcUnknown symbol
         | Just source => NativePcKnown symbol source
         end
-      end end
+      else find rest
     end;
 
 -- Public map constructors are forgeable. Every lookup validates the full layout.
@@ -398,11 +390,8 @@ def native_debug_locate_rva (mapping : NativeSourceMap) (rva : Nat) : Either Nat
 
 def native_debug_locate_pc (mapping : NativeSourceMap) (loaded_base : Nat) (pc : Nat)
     : Either NativeDebugError NativePcSource :=
-    match mapping with | NativeSourceMapOf rows =>
-      native_debug_bind Unit NativePcSource (native_debug_validate_rows 0 ([] : List Nat) rows)
-        (fun (_ : Unit) => Right NativeDebugError NativePcSource
-          (match ltb_nat pc loaded_base with
-           | True => NativePcOutside
-           | False => native_debug_find_rva (sub pc loaded_base) rows
-           end))
-      end;
+    let (NativeSourceMapOf rows) := mapping in
+    native_debug_bind Unit NativePcSource (native_debug_validate_rows 0 ([] : List Nat) rows)
+      (fun (_ : Unit) => Right NativeDebugError NativePcSource
+        (if ltb_nat pc loaded_base then NativePcOutside
+         else native_debug_find_rva (sub pc loaded_base) rows));

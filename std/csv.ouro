@@ -15,25 +15,20 @@ inductive CsvTable : Type :=
   | MkTable : List (List String) -> CsvTable;
 
 def csv_unescape (s : String) : String :=
-    match andb(leb_nat 2 (str_len s),
-      andb(str_starts s "\"", str_ends s "\"")) with
-    | False => s
-    | True =>
+    if andb(leb_nat 2 (str_len s),
+      andb(str_starts s "\"", str_ends s "\"")) then
       let inner : String := str_slice s 1 (sub(str_len s, 2)) in
       str_replace inner "\"\"" "\""
-    end;
+    else s;
 
 def csv_escape (s : String) : String :=
-    match orb(str_contains s ",", orb(str_contains s "\"", str_contains s "\n")) with
-    | False => s
-    | True => str_cat3 "\"" (str_replace s "\"" "\"\"") "\""
-    end;
+    if orb(str_contains s ",", orb(str_contains s "\"", str_contains s "\n")) then
+      str_cat3 "\"" (str_replace s "\"" "\"\"") "\""
+    else s;
 
 def csv_split_row (s : String) : List String :=
   -- The C host split primitive stops at NUL. The byte scanner preserves the remaining fields.
-  match orb(str_contains s "\"", str_contains s (str_of_codes [ch_nul])) with
-  | False => str_split s ch_comma
-  | True =>
+  if orb(str_contains s "\"", str_contains s (str_of_codes [ch_nul])) then
     (fix scan (fuel : Nat) (pending : List Nat) (reversed_field : List Nat) (in_quotes : Bool)
         (reversed_fields : List String) : List String :=
       match fuel with
@@ -42,35 +37,25 @@ def csv_split_row (s : String) : List String :=
         match pending with
         | Nil => reverse_lin(String, Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
         | Cons byte rest =>
-          match in_quotes with
-          | True =>
-            match eq_nat byte ch_quote with
-            | True =>
+          if in_quotes then
+            if eq_nat byte ch_quote then
               match rest with
               | Cons next_byte after_next =>
-                match eq_nat next_byte ch_quote with
-                | True => scan remaining_fuel after_next (Cons Nat ch_quote reversed_field) True reversed_fields
-                | False => scan remaining_fuel rest reversed_field False reversed_fields
-                end
+                if eq_nat next_byte ch_quote then
+                  scan remaining_fuel after_next (Cons Nat ch_quote reversed_field) True reversed_fields
+                else scan remaining_fuel rest reversed_field False reversed_fields
               | Nil => scan remaining_fuel rest reversed_field False reversed_fields
               end
-            | False => scan remaining_fuel rest (Cons Nat byte reversed_field) True reversed_fields
-            end
-          | False =>
-            match eq_nat byte ch_quote with
-            | True => scan remaining_fuel rest reversed_field True reversed_fields
-            | False =>
-              match eq_nat byte ch_comma with
-              | True =>
-                scan remaining_fuel rest (Nil Nat) False
-                  (Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
-              | False => scan remaining_fuel rest (Cons Nat byte reversed_field) False reversed_fields
-              end
-            end
-          end
+            else scan remaining_fuel rest (Cons Nat byte reversed_field) True reversed_fields
+          else if eq_nat byte ch_quote then
+            scan remaining_fuel rest reversed_field True reversed_fields
+          else if eq_nat byte ch_comma then
+            scan remaining_fuel rest (Nil Nat) False
+              (Cons String (str_of_codes (reverse_lin Nat reversed_field)) reversed_fields)
+          else scan remaining_fuel rest (Cons Nat byte reversed_field) False reversed_fields
         end
       end) (S (str_len s)) (str_codes s) (Nil Nat) False (Nil String)
-  end;
+  else str_split s ch_comma;
 
 private def csv_parse_rows (keep : String -> Bool) (split_row : String -> List String)
     (text : String) : List (List String) :=
@@ -133,11 +118,7 @@ def pipe_lookup (table : String) (key : String) : Maybe String :=
       | Nil => Nothing String
       | Cons r rest =>
         match r with
-        | Cons k vs =>
-          match str_eq k key with
-          | True => Just(String, str_join "|" vs)
-          | False => go rest
-          end
+        | Cons k vs => if str_eq k key then Just(String, str_join "|" vs) else go rest
         | Nil => go rest
         end
       end) (pipe_parse table);

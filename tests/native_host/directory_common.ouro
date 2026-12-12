@@ -1,6 +1,12 @@
 import "../../runtime/platform/windows_directory.ouro",
   "host_test_common.ouro";
 
+def directory_path_zero_byte (pattern : RawPtr U8) (offset : USize) (write_error : U32) : Runtime Unit :=
+    match u8_from_nat 0 with
+    | Just byte => host_test_write pattern offset byte
+    | Nothing => windows_exit_process write_error
+    end;
+
 -- Bound the fixture traversal and emit each successful Win32 record verbatim.
 def directory_test_entry (stream : RawPtr U8) (search : RawPtr U8) (data : RawPtr U8)
     (written : RawPtr U32) (total : RawPtr USize) (anchor : USize) : Runtime USize :=
@@ -9,13 +15,18 @@ def directory_test_entry (stream : RawPtr U8) (search : RawPtr U8) (data : RawPt
     let two : USize := usize_add one one in
     let four : USize := usize_add two two in
     runtime_bind USize USize (raw_load_usize total) (fun (seen : USize) =>
-  runtime_bind Unit USize (host_test_require(usize_less(seen, host_test_times_eight two), raw_size_to_u32 (host_test_times_eight (usize_add(host_test_times_eight one, two))))) (fun (bounded : Unit) =>
-  runtime_bind U32 USize (raw_windows_file_write stream data (host_test_times_eight (usize_add(host_test_times_eight (usize_add(host_test_times_eight one, one)), two))) written) (fun (write : U32) =>
-  runtime_bind Unit USize (host_test_require(u32_equal(write, raw_size_to_u32 zero), raw_size_to_u32 (usize_add(host_test_times_eight (usize_add(host_test_times_eight one, one)), four)))) (fun (write_ok : Unit) =>
+  let entry_limit : USize := host_test_times_eight two in
+  let eight : USize := host_test_times_eight one in
+  let bound_error : USize := host_test_times_eight (usize_add(eight, two)) in
+  runtime_bind Unit USize (host_test_require(usize_less(seen, entry_limit), raw_size_to_u32 bound_error)) (fun (bounded : Unit) =>
+  let seventy_two : USize := host_test_times_eight (usize_add(eight, one)) in
+  let record_bytes : USize := host_test_times_eight (usize_add(seventy_two, two)) in
+  runtime_bind U32 USize (raw_windows_file_write stream data record_bytes written) (fun (write : U32) =>
+  runtime_bind Unit USize (host_test_require(u32_equal(write, raw_size_to_u32 zero), raw_size_to_u32 (usize_add(seventy_two, four)))) (fun (write_ok : Unit) =>
   runtime_bind U32 USize (raw_load_u32 written) (fun (actual : U32) =>
-  runtime_bind Unit USize (host_test_require(u32_equal(actual, raw_size_to_u32 (host_test_times_eight (usize_add(host_test_times_eight (usize_add(host_test_times_eight one, one)), two)))), raw_size_to_u32 (usize_add(host_test_times_eight (usize_add(host_test_times_eight one, two)), one)))) (fun (complete : Unit) =>
+  runtime_bind Unit USize (host_test_require(u32_equal(actual, raw_size_to_u32 record_bytes), raw_size_to_u32 (usize_add(bound_error, one)))) (fun (complete : Unit) =>
   runtime_bind Unit USize (raw_store_usize(total, usize_add seen one)) (fun (incremented : Unit) =>
-  runtime_bind U32 USize (raw_windows_directory_next search data (host_test_times_eight (usize_add(host_test_times_eight (usize_add(host_test_times_eight one, one)), two)))) (fun (next : U32) =>
+  runtime_bind U32 USize (raw_windows_directory_next search data record_bytes) (fun (next : U32) =>
   runtime_pure(USize, raw_u32_to_size next)))))))));
 
 -- Every validation failure must preserve all 592 output bytes.

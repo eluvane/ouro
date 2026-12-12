@@ -74,12 +74,8 @@ def index_link_issues (text : String) (targets : List String)
     (issues : List GateIssue) : List GateIssue :=
   foldl String (List GateIssue)
     (fun (acc : List GateIssue) (target : String) =>
-      match str_contains(text, link_marker target) with
-      | True => acc
-      | False =>
-          issue_add (str_concat "documentation index missing link: " target)
-            "docs/README.md" acc
-      end)
+      if str_contains(text, link_marker target) then acc
+      else issue_add (str_concat "documentation index missing link: " target) "docs/README.md" acc)
     issues targets;
 
 
@@ -87,12 +83,9 @@ def docs_index_check (root : String) (targets : List String) : IO GateCheck :=
     gate_from_file "docs-index-links" root "docs/README.md"
       (fun (text : String) =>
         let issues : List GateIssue :=
-          match str_null text with
-          | True =>
-              ([ gate_issue "missing documentation index" "docs/README.md" ]
-                : List GateIssue)
-          | False => index_link_issues text targets (Nil GateIssue)
-          end in
+          if str_null text then
+            ([ gate_issue "missing documentation index" "docs/README.md" ] : List GateIssue)
+          else index_link_issues text targets (Nil GateIssue) in
         gate_check "docs-index-links" issues)
 
 
@@ -154,12 +147,8 @@ def markdown_line_link_issues (root : String) (doc : String)
         | True => scan next rest issues
         | False =>
             let candidate : String :=
-              match path_is_abs target with
-              | True => path_normalize target
-              | False =>
-                  path_join_normalized
-                    ([path_dirname doc, target] : List String)
-              end in
+              if path_is_abs target then path_normalize target
+              else path_join_normalized ([path_dirname doc, target] : List String) in
             match link_escapes_repo candidate with
             | True =>
                 scan next rest
@@ -273,10 +262,9 @@ def documented_lines_issues (root : String) (doc : String)
     (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
     (fun (acc : List GateIssue) (line : String) =>
-      match documented_line_may_have_path line with
-      | True => documented_tokens_issues root doc (str_tokens line) acc
-      | False => io_pure(List GateIssue, acc)
-      end)
+      if documented_line_may_have_path line then
+        documented_tokens_issues root doc (str_tokens line) acc
+      else io_pure(List GateIssue, acc))
     issues lines;
 
 
@@ -372,10 +360,8 @@ def readme_example_check (root : String) : IO GateCheck :=
                   | Nothing =>
                       [ gate_issue "README Ouro example block is missing" "README.md" ]
                   | Just block =>
-                      match str_eq(str_trim block, str_trim source_text) with
-                      | True => Nil GateIssue
-                      | False => [ gate_issue(str_concat "README example drifted from " source, "README.md") ]
-                      end
+                      if str_eq(str_trim block, str_trim source_text) then Nil GateIssue
+                      else [ gate_issue(str_concat "README example drifted from " source, "README.md") ]
                   end in
                 io_pure(GateCheck, gate_check "readme-example-marker" issues)
             end
@@ -389,12 +375,9 @@ def active_syntax_token_issues (text : String) (tokens : List String)
     let lower_text : String := str_lower text in
     foldl String (List GateIssue)
       (fun (acc : List GateIssue) (token : String) =>
-        match str_contains(lower_text, str_lower token) with
-        | True => acc
-        | False =>
-            issue_add (str_concat "syntax documentation missing active form: " token)
-              "docs/syntax.md" acc
-        end)
+        if str_contains(lower_text, str_lower token) then acc
+        else issue_add (str_concat "syntax documentation missing active form: " token)
+          "docs/syntax.md" acc)
       issues tokens;
 
 
@@ -519,15 +502,12 @@ def generated_api_presence_check (root : String) : IO GateCheck :=
        let pages : Nat := count_if String api_std_page rels in
        let stds : Nat := count_if String std_module_path rels in
        let base_issues : List GateIssue :=
-         match index with
-         | True => Nil GateIssue
-         | False => [ gate_issue "missing generated API index" "docs/api/README.md" ]
-         end in
+         if index then Nil GateIssue
+         else [ gate_issue "missing generated API index" "docs/api/README.md" ] in
        let issues : List GateIssue :=
-         match ltb_nat pages 10 with
-         | False => base_issues
-         | True => issue_add "generated API reference looks too small" "docs/api" base_issues
-         end in
+         if ltb_nat pages 10 then
+           issue_add "generated API reference looks too small" "docs/api" base_issues
+         else base_issues in
        io_pure GateCheck
          (gate_check_metrics "generated-api-presence"
            ([ nat_metric "std_modules" stds, nat_metric "api_pages" pages ] : List GateMetric) issues)
@@ -546,12 +526,9 @@ def wording_pattern_issues (doc : String) (text : String)
     let lower_text : String := str_lower text in
     foldl String (List GateIssue)
       (fun (acc : List GateIssue) (pattern : String) =>
-        match str_contains lower_text pattern with
-        | False => acc
-        | True =>
-            issue_add (str_concat "public documentation contains internal wording: " pattern)
-              doc acc
-        end)
+        if str_contains lower_text pattern then
+          issue_add (str_concat "public documentation contains internal wording: " pattern) doc acc
+        else acc)
       issues patterns;
 
 
@@ -581,21 +558,19 @@ def required_phrase_list_issues (doc : String) (text : String)
     (phrases : List String) (issues : List GateIssue) : List GateIssue :=
   foldl String (List GateIssue)
     (fun (acc : List GateIssue) (phrase : String) =>
-      match str_contains text phrase with
-      | True => acc
-      | False =>
-          issue_add (str_concat "missing public contract phrase: " phrase) doc acc
-      end)
+      if str_contains text phrase then acc
+      else issue_add (str_concat "missing public contract phrase: " phrase) doc acc)
     issues phrases;
 
 
 def required_phrase_row_issues (root : String) (row : Pair String (List String))
     (issues : List GateIssue) : IO (List GateIssue) :=
     let (MkPair doc phrases) := row in
-    match! fs_is_file (repo_join root doc) with
+    let path : String := repo_join root doc in
+    match! fs_is_file path with
     | False => io_pure(List GateIssue, issues)
     | True =>
-        match! fs_read_checked (repo_join root doc) with
+        match! fs_read_checked path with
         | Left e =>
             io_pure (List GateIssue)
               (issue_add (fs_error_message e) doc issues)
@@ -632,18 +607,15 @@ def readme_shape_check (root : String) : IO GateCheck :=
     let heading_count : Nat := count_if String (fun (line : String) => str_starts line "#") lines in
     let issues0 : List GateIssue := Nil GateIssue in
     let issues1 : List GateIssue :=
-      match gtb_nat line_count 180 with
-      | True =>
-          [ gate_issue
-              (str_concat("root README is too long for a landing page: ", prim_string_of_nat line_count))
-              "README.md" ]
-      | False => issues0
-      end in
+      if gtb_nat line_count 180 then
+        [ gate_issue
+            (str_concat("root README is too long for a landing page: ", prim_string_of_nat line_count))
+            "README.md" ]
+      else issues0 in
     let issues2 : List GateIssue :=
-      match gtb_nat heading_count 14 with
-      | True => issue_add "root README has too many headings" "README.md" issues1
-      | False => issues1
-      end in
+      if gtb_nat heading_count 14 then
+        issue_add "root README has too many headings" "README.md" issues1
+      else issues1 in
     io_pure GateCheck
       (gate_check_metrics "readme-shape"
         ([ nat_metric "lines" line_count, nat_metric "headings" heading_count ] : List GateMetric) issues2)
@@ -670,17 +642,14 @@ def pull_request_template_check (root : String) : IO GateCheck :=
             (Nil GateIssue) in
         let line_count : Nat := length String lines in
         let issues1 : List GateIssue :=
-          match gtb_nat line_count 45 with
-          | True => issue_add "pull request template is too long" ".github/pull_request_template.md" issues0
-          | False => issues0
-          end in
+          if gtb_nat line_count 45 then
+            issue_add "pull request template is too long" ".github/pull_request_template.md" issues0
+          else issues0 in
         let issues2 : List GateIssue :=
-          match gtb_nat boxes 5 with
-          | True =>
-              issue_add "pull request template has too many mandatory checkboxes"
-                ".github/pull_request_template.md" issues1
-          | False => issues1
-          end in
+          if gtb_nat boxes 5 then
+            issue_add "pull request template has too many mandatory checkboxes"
+              ".github/pull_request_template.md" issues1
+          else issues1 in
         io_pure GateCheck
           (gate_check_metrics "pull-request-template-shape"
             ([ nat_metric "lines" line_count, nat_metric "checkboxes" boxes ] : List GateMetric) issues2)
@@ -691,11 +660,9 @@ def issue_form_issues (root : String) (form : String) (issues : List GateIssue)
     : IO (List GateIssue) :=
     wf_with_file_text root form issues
       (fun (text : String) =>
-        match str_null text with
-        | True => issue_add "missing issue form" form issues
-        | False =>
-            required_phrase_list_issues form text issue_form_required_tokens issues
-        end)
+        if str_null text then
+          issue_add "missing issue form" form issues
+        else required_phrase_list_issues form text issue_form_required_tokens issues)
 
 
 def issue_forms_issues (root : String) (forms : List String)
