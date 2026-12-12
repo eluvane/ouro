@@ -72,13 +72,18 @@ static ouro_v *compile_qualified_record(void)
 		ouro_string_codes("probe.ouro")), files);
 }
 
-static int intern_has_name(ouro_v *intern, const char *name)
+static ouro_v *intern_name_id(ouro_v *intern, const char *name)
 {
 	ouro_v *found;
 	if (intern == 0 || intern->tag != 0 || intern->n != 4)
 		return 0;
 	found = ouro_apply(ouro_apply(export_value("source_lookup_id"), OURO_F(intern, 0)), ouro_string_codes(name));
-	return found != 0 && found->tag == 1 && found->n == 1;
+	return found != 0 && found->tag == 1 && found->n == 1 ? OURO_F(found, 0) : 0;
+}
+
+static int intern_has_name(ouro_v *intern, const char *name)
+{
+	return intern_name_id(intern, name) != 0;
 }
 
 static ouro_v *checked_intern(ouro_v *result)
@@ -127,12 +132,15 @@ static int retained_result_check(void)
 {
 	ouro_v *first = compile_one("axiom First : Type;");
 	ouro_v *first_intern = ouro_fe_last_intern();
+	ouro_v *first_id = intern_name_id(first_intern, "First");
 	ouro_v *second;
 	ouro_v *qualified;
 	ouro_v *raw_files;
 	ouro_v *raw;
-	if (!intern_has_name(first_intern, "First") || checked_intern(first) != first_intern)
+	if (first_id == 0 || checked_intern(first) != first_intern)
 		return fail("initial checked result");
+	if (first_id->tag != OURO_TAG_NAT || first_id->n != 1)
+		return fail("first identifier did not retain packed ID 1");
 	second = compile_one("axiom Second : Type;");
 	if (!has_name(second, "Second") || checked_intern(second) != ouro_fe_last_intern())
 		return fail("second checked result");
