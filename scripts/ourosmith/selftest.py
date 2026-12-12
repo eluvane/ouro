@@ -86,6 +86,25 @@ class HarnessTests(unittest.TestCase):
                 with self.assertRaises((UnicodeError, ValueError)):
                     checked_program_snapshot(path)
 
+    def test_checked_snapshot_validates_across_token_boundaries(self):
+        from ourosmith.surface.run import checked_program_snapshot
+
+        header = "ouro.checked-program.v1\n"
+        prefix = "0 " * 32768
+        long_token = "1" + "0" * 70000
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "program.checked"
+            for body in (prefix + "123 " + prefix + "7 ", long_token + " 0 "):
+                text = header + body + "\n"
+                path.write_bytes(text.encode("ascii"))
+                self.assertEqual(checked_program_snapshot(path), text)
+            for body in ("", " ", "0", "0  ", prefix + "012 ", prefix + "1  2 ",
+                         prefix + "1 02 ", prefix + "1 \n2 ", long_token + "x "):
+                with self.subTest(tail=body[-16:]):
+                    path.write_bytes((header + body + "\n").encode("ascii"))
+                    with self.assertRaisesRegex(ValueError, "snapshot"):
+                        checked_program_snapshot(path)
+
     def test_native_tool_selection_is_exact_and_fail_closed(self):
         from ourosmith.host import TOOLS, ensure_tools
 

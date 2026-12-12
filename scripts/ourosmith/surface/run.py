@@ -18,6 +18,9 @@ from ourosmith.surface import gen
 from ourosmith.surface.mutate import Mutation, mutations
 from ourosmith.surface.recipe_pool import LARGE_RECIPES, measure_recipe_pool, overlap_enabled
 
+_SNAPSHOT_HEADER = "ouro.checked-program.v1\n"
+_SNAPSHOT_TOKENS = re.compile(r"(?:(?:0|[1-9][0-9]*) )+")
+
 
 def checked_program_snapshot(path: Path) -> str:
     """Read the compiler's complete, alpha-stable diagnostic snapshot.
@@ -26,9 +29,18 @@ def checked_program_snapshot(path: Path) -> str:
     This host checks framing only; there is no JSON replay or host type synthesis.
     """
     text = path.read_text(encoding="ascii")
-    header, separator, payload = text.partition("\n")
-    if header != "ouro.checked-program.v1" or separator != "\n" or not re.fullmatch(r"(?:(?:0|[1-9][0-9]*) )+\n", payload):
+    if not text.startswith(_SNAPSHOT_HEADER) or not text.endswith(" \n"):
         raise ValueError("invalid checked-program snapshot")
+    start = len(_SNAPSHOT_HEADER)
+    end = len(text) - 1
+    # Bound the regex backtracking stack by the number of tokens per match.
+    # A decimal numeral may cross 64 KiB, so split only after a space.
+    while start < end:
+        space = text.find(" ", start + 64 * 1024, end)
+        stop = end if space < 0 else space + 1
+        if _SNAPSHOT_TOKENS.fullmatch(text, start, stop) is None:
+            raise ValueError("invalid checked-program snapshot")
+        start = stop
     return text
 
 
