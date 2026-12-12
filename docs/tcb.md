@@ -563,6 +563,10 @@ Patch application, indexed fixup resolution, function scanning and 32-bit field
 encoding also run in nested allocation contexts. These boundaries preserve
 their complete canonical result and caller-owned inputs while releasing
 operation-local temporaries; the host does not implement the PE decisions.
+After `pe_patch_prefix_step` splits a list, the host may store its complete
+prefix as packed bytes. It keeps the original pair if the prefix contains a
+value above 255 or exceeds 1024 elements. The suffix still comes from Ouro
+and may share storage with the caller.
 
 ### MIR budgets and validation order
 

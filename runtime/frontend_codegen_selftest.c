@@ -1200,16 +1200,12 @@ static int test_lower_contract_context(void)
 	return 0;
 }
 
-static int test_pe_operation(ouro_v *wrapped, ouro_v **arguments, int count)
+static int test_pe_operation_against(ouro_v *wrapped, ouro_v *raw, ouro_v **arguments, int count)
 {
-	ouro_v *raw, *reference, *first = 0, *last = 0;
+	ouro_v *reference, *first = 0, *last = 0;
 	ouro_heap_context *context;
 	unsigned long long before, retained, start;
 	int i;
-	if (wrapped == 0 || wrapped->tag != OURO_TAG_CLOS
-	    || wrapped->u.c.fn != pe_scoped_argument)
-		return test_fail("PE operation lifetime hook missing");
-	raw = ouro_get(wrapped->u.c.env, 1);
 	before = ouro_heap_live_bytes();
 	context = ouro_heap_context_enter();
 	reference = test_apply(raw, arguments, count);
@@ -1227,6 +1223,14 @@ static int test_pe_operation(ouro_v *wrapped, ouro_v **arguments, int count)
 	if (!test_pe_value_equal(first, reference) || !test_pe_value_equal(last, reference))
 		return test_fail("PE operation complete result changed");
 	return 0;
+}
+
+static int test_pe_operation(ouro_v *wrapped, ouro_v **arguments, int count)
+{
+	if (wrapped == 0 || wrapped->tag != OURO_TAG_CLOS
+	    || wrapped->u.c.fn != pe_scoped_argument)
+		return test_fail("PE operation lifetime hook missing");
+	return test_pe_operation_against(wrapped, ouro_get(wrapped->u.c.env, 1), arguments, count);
 }
 
 static int test_pe_patch_bytes(ouro_v *actual, const unsigned char *expected, unsigned long size)
@@ -1309,14 +1313,17 @@ static int test_pe_patch_prefixes(void)
 	ouro_v *step = FIND(lo, "pe_patch_prefix_step"), *source, *pair, *suffix;
 	ouro_v *first, *wide, *wide_source, *tail;
 	unsigned long i;
-	if (step == 0 || step->tag != OURO_TAG_CLOS || step->u.c.fn != pe_scoped_argument
-	    || as_nat(ouro_get(step->u.c.env, 0)) != 1UL)
+	if (step == 0 || step->tag != OURO_TAG_CLOS || step->u.c.fn != pe_patch_prefix_argument)
 		return test_fail("PE prefix step context hook missing");
 	for (i = 0; i < sizeof(chunk); i++)
-		chunk[i] = (unsigned char)(i % 251UL);
+		chunk[i] = (unsigned char)i;
 	source = ouro_packed(chunk, sizeof(chunk));
-	if (test_pe_operation(step, &source, 1))
+	if (test_pe_operation_against(step, ouro_get(step->u.c.env, 0), &source, 1))
 		return 1;
+	pair = ouro_apply(step, source);
+	if (pair == 0 || pair->tag != 0 || pair->n != 2 || OURO_F(pair, 0) == 0
+	    || OURO_F(pair, 0)->tag != OURO_TAG_BYTES || !test_pe_patch_bytes(OURO_F(pair, 0), chunk, 1024))
+		return test_fail("PE byte prefix was not retained as a complete packed block");
 	for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
 		pair = test_contract_scoped(FIND(lo, "pe_patch_prefix"),
 			(ouro_v *[]){ouro_nat(counts[i]), source}, 2);
@@ -1334,6 +1341,9 @@ static int test_pe_patch_prefixes(void)
 	wide = ouro_nat_u64(UINT64_C(4294967313));
 	tail = test_cons(wide, test_nil());
 	wide_source = test_cons(first, tail);
+	if (test_pe_operation_against(step, ouro_get(step->u.c.env, 0), &wide_source, 1)
+	    || test_pe_operation_against(step, ouro_get(step->u.c.env, 0), &tail, 1))
+		return 1;
 	pair = test_contract_scoped(FIND(lo, "pe_patch_prefix"),
 		(ouro_v *[]){ouro_nat(1), wide_source}, 2);
 	if (pair == 0 || pair->tag != 0 || pair->n != 2

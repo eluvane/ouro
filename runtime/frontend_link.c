@@ -1398,10 +1398,37 @@ ouro_v *ouro_wrap_pe_apply_patches(ouro_v *raw)
 	return ouro_clos(pe_scoped_argument, ouro_cons(ouro_nat(2), ouro_cons(raw, 0)));
 }
 
-/* The unary pure step uses the same complete-result context protocol. */
+/* Only compact a complete byte prefix from the Ouro split. The same step
+   accepts arbitrary Nats and may return a suffix owned by its caller. */
+static ouro_v *pe_pack_prefix(ouro_v *pair)
+{
+	unsigned char bytes[1024];
+	unsigned long count = 0, byte;
+	ouro_v *cursor;
+	if (pair == 0 || pair->tag != 0 || pair->n != 2)
+		return pair;
+	cursor = OURO_F(pair, 0);
+	while (cursor != 0 && cursor->tag == 1 && cursor->n == 2) {
+		if (count == sizeof(bytes) || !ouro_nat_to_ulong(OURO_F(cursor, 0), &byte) || byte > 255)
+			return pair;
+		bytes[count++] = (unsigned char)byte;
+		cursor = OURO_F(cursor, 1);
+	}
+	if (count == 0 || cursor == 0 || cursor->tag != 0 || cursor->n != 0)
+		return pair;
+	return ouro_ctor(0, 2, (ouro_v *[]){ouro_packed(bytes, count), OURO_F(pair, 1)});
+}
+
+static ouro_v *pe_patch_prefix_argument(ouro_env *env, ouro_v *input)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *pair = ouro_apply(ouro_get(env, 0), input);
+	return ouro_heap_context_leave(context, pe_pack_prefix(pair));
+}
+
 ouro_v *ouro_wrap_pe_patch_prefix_step(ouro_v *raw)
 {
-	return ouro_wrap_pe_word32(raw);
+	return ouro_clos(pe_patch_prefix_argument, ouro_cons(raw, 0));
 }
 
 /* The thunk and its immutable captures predate the complete-result context. */
