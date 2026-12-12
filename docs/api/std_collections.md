@@ -2,7 +2,7 @@
 
 Practical collection helpers layered over the small prelude/listx core.
 
-Declarations: 25.
+Declarations: 26.
 
 ## def nth_maybe
 
@@ -20,6 +20,12 @@ def list_get_or (A : Type) (fallback : A) (i : Nat) (xs : List A) : A
 
 ```ouro
 def filter_map (A : Type) (B : Type) (f : A -> Maybe B) : List A -> List B
+```
+
+## def find_map
+
+```ouro
+def find_map (A : Type) (B : Type) (f : A -> Maybe B) : List A -> Maybe B
 ```
 
 ## def map_indexed
