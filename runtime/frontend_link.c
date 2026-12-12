@@ -61,6 +61,7 @@ enum {
 	LOWER_IND_NAMES,
 	LOWER_CTOR_NAMES,
 	LOWER_DECL_TYPES,
+	LOWER_DEF_NAMES,
 	LOWER_INDEX_COUNT,
 	LOWER_INDEX_PAGE_SIZE = 256,
 	LOWER_INDEX_PAGE_COUNT = 256,
@@ -147,12 +148,22 @@ static ouro_v **lower_index_slot(struct lower_name_index *index, unsigned long k
 	return index->pages[page] != 0 ? &index->pages[page][key % LOWER_INDEX_PAGE_SIZE] : 0;
 }
 
+static int lower_row_fields(int kind)
+{
+	switch (kind) {
+	case LOWER_CTOR_NAMES: return 6;
+	case LOWER_DEF_NAMES: return 3;
+	case LOWER_DECL_TYPES: return 2;
+	default: return 0;
+	}
+}
+
 static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **found)
 {
 	struct lower_name_index *index;
 	ouro_v **entry;
 	unsigned long wanted;
-	int fields = kind == LOWER_CTOR_NAMES ? 6 : kind == LOWER_DECL_TYPES ? 2 : 0;
+	int fields = lower_row_fields(kind);
 	if (lower_name_indexes == 0 || source == 0)
 		return 0;
 	index = &lower_name_indexes[kind];
@@ -200,16 +211,21 @@ static int lower_index_lookup(int kind, ouro_v *source, ouro_v *name, ouro_v **f
 	}
 }
 
-static ouro_v *lower_ctor_lookup_list(ouro_env *env, ouro_v *original)
+static ouro_v *lower_info_lookup(int kind, ouro_env *env, ouro_v *original)
 {
 	ouro_v *raw = ouro_get(env, 1);
 	ouro_v *name = ouro_get(env, 0);
 	ouro_v *info;
-	if (lower_index_lookup(LOWER_CTOR_NAMES, original, name, &info) ||
-	    lower_list_lookup(original, name, 6, &info))
+	if (lower_index_lookup(kind, original, name, &info) ||
+	    lower_list_lookup(original, name, lower_row_fields(kind), &info))
 		return info != 0 ? ouro_ctor(1, 1, &info) : ouro_ctor(0, 0, 0);
 	/* Retry from the original head with the captured canonical function. */
 	return ouro_apply(ouro_apply(raw, name), original);
+}
+
+static ouro_v *lower_ctor_lookup_list(ouro_env *env, ouro_v *original)
+{
+	return lower_info_lookup(LOWER_CTOR_NAMES, env, original);
 }
 
 static ouro_v *lower_ctor_lookup_name(ouro_env *env, ouro_v *name)
@@ -220,6 +236,21 @@ static ouro_v *lower_ctor_lookup_name(ouro_env *env, ouro_v *name)
 ouro_v *ouro_wrap_lower_ctor_lookup(ouro_v *raw)
 {
 	return ouro_clos(lower_ctor_lookup_name, ouro_cons(raw, 0));
+}
+
+static ouro_v *lower_def_lookup_list(ouro_env *env, ouro_v *original)
+{
+	return lower_info_lookup(LOWER_DEF_NAMES, env, original);
+}
+
+static ouro_v *lower_def_lookup_name(ouro_env *env, ouro_v *name)
+{
+	return ouro_clos(lower_def_lookup_list, ouro_cons(name, env));
+}
+
+ouro_v *ouro_wrap_lower_def_lookup(ouro_v *raw)
+{
+	return ouro_clos(lower_def_lookup_name, ouro_cons(raw, 0));
 }
 
 static ouro_v *module_lookup_list(ouro_env *env, ouro_v *original)
@@ -1307,6 +1338,13 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 		fputs("ouro_rt: invalid PE lifetime arity\n", stderr);
 		exit(1);
 	}
+	/* Only a fresh function scan has four arguments left and no saved
+	   argument. Keep its measured text across per-function contexts. */
+	if (remaining == 4 && env->next->next == 0) {
+		result = context_call(env->next->v, 1, &argument);
+		return ouro_clos(pe_scoped_argument,
+			ouro_cons(ouro_nat(3), ouro_cons(result, 0)));
+	}
 	if (remaining > 1)
 		return ouro_clos(pe_scoped_argument,
 			ouro_cons(ouro_nat(remaining - 1), ouro_cons(argument, env->next)));
@@ -1321,11 +1359,11 @@ static ouro_v *pe_scoped_argument(ouro_env *env, ouro_v *argument)
 		env = env->next;
 	}
 #ifdef OURO_FE_FLAT_EXPORTS
-	/* Two arguments identify pe_apply_patches. Four identify pe_function_scan. */
+	/* Two arguments identify pe_apply_patches. Three identify the prepared scan. */
 	apply_patches = count == 2;
 	if (apply_patches)
 		codegen_phase_timing("pe-apply-patches-start");
-	if (count == 4)
+	if (count == 3)
 		scan_ordinal = pe_function_scan_timing_sample();
 	if (scan_ordinal != 0)
 		pe_function_scan_timing("start", scan_ordinal, args[1]);
@@ -1360,10 +1398,37 @@ ouro_v *ouro_wrap_pe_apply_patches(ouro_v *raw)
 	return ouro_clos(pe_scoped_argument, ouro_cons(ouro_nat(2), ouro_cons(raw, 0)));
 }
 
-/* The unary pure step uses the same complete-result context protocol. */
+/* Only compact a complete byte prefix from the Ouro split. The same step
+   accepts arbitrary Nats and may return a suffix owned by its caller. */
+static ouro_v *pe_pack_prefix(ouro_v *pair)
+{
+	unsigned char bytes[1024];
+	unsigned long count = 0, byte;
+	ouro_v *cursor;
+	if (pair == 0 || pair->tag != 0 || pair->n != 2)
+		return pair;
+	cursor = OURO_F(pair, 0);
+	while (cursor != 0 && cursor->tag == 1 && cursor->n == 2) {
+		if (count == sizeof(bytes) || !ouro_nat_to_ulong(OURO_F(cursor, 0), &byte) || byte > 255)
+			return pair;
+		bytes[count++] = (unsigned char)byte;
+		cursor = OURO_F(cursor, 1);
+	}
+	if (count == 0 || cursor == 0 || cursor->tag != 0 || cursor->n != 0)
+		return pair;
+	return ouro_ctor(0, 2, (ouro_v *[]){ouro_packed(bytes, count), OURO_F(pair, 1)});
+}
+
+static ouro_v *pe_patch_prefix_argument(ouro_env *env, ouro_v *input)
+{
+	ouro_heap_context *context = ouro_heap_context_enter();
+	ouro_v *pair = ouro_apply(ouro_get(env, 0), input);
+	return ouro_heap_context_leave(context, pe_pack_prefix(pair));
+}
+
 ouro_v *ouro_wrap_pe_patch_prefix_step(ouro_v *raw)
 {
-	return ouro_wrap_pe_word32(raw);
+	return ouro_clos(pe_patch_prefix_argument, ouro_cons(raw, 0));
 }
 
 /* The thunk and its immutable captures predate the complete-result context. */
@@ -1432,7 +1497,7 @@ static int lower_mem_nat(ouro_v *name, ouro_v *source)
 static ouro_v *indexed_lower_expr(ouro_env *env, ouro_v *expr)
 {
 	static const char *const projections[LOWER_INDEX_COUNT] = {
-		"env_constIds", "env_indIds", "env_ctors", "env_declTypes"
+		"env_constIds", "env_indIds", "env_ctors", "env_declTypes", "env_defInfos"
 	};
 	struct lower_name_index indexes[LOWER_INDEX_COUNT] = {0};
 	struct lower_name_index *previous = lower_name_indexes;
@@ -2824,10 +2889,9 @@ ouro_v *ouro_wrap_mir_reachable(ouro_v *raw)
 		ouro_clos(mir_reachable_ids, 0));
 }
 
-/* The Ouro callbacks retain phase order and exact typed results. A nested
-   heap context releases one unit phase or complete flow round without
-   freeing the thunk's borrowed captures. Copying the
-   complete round together preserves sharing between its block facts. */
+/* A unit check, incoming set or complete flow round borrows its inputs.
+   Copy the entire result before releasing the nested context so block
+   facts in the same round keep their shared tails. */
 static ouro_v *mir_check_phase(ouro_env *env, ouro_v *work)
 {
 	return mir_reachable_ids(env, work);
@@ -2839,21 +2903,18 @@ static ouro_v *cf_function(ouro_env *env, ouro_v *function)
 {
 	ouro_heap_context *context;
 	ouro_v *r;
-	ouro_v *run_unit;
+	ouro_v *run_phase;
 	ouro_v *check_flow;
-	ouro_v *predecessors;
 
 	g_cf_count++;
 	if ((g_cf_count % 25UL) == 0UL)
 		fe_progress("n1-host: checkfn %lu live=%llu\n",
 			g_cf_count, ouro_heap_live_bytes());
 	context = ouro_heap_context_enter();
-	run_unit = ouro_clos(mir_check_phase, 0);
-	predecessors = ouro_clos(mir_settled_first_argument,
-		ouro_cons(FIND(lo, "mir_predecessor_declared"), 0));
-	check_flow = ouro_apply(ouro_apply(ouro_apply(FIND(lo, "mir_check_declared_flow_with"),
-		run_unit), run_unit), predecessors);
-	r = ouro_apply(ouro_apply(FIND(lo, "mir_check_function_with"), run_unit), check_flow);
+	run_phase = ouro_clos(mir_check_phase, 0);
+	check_flow = ouro_apply(ouro_apply(ouro_apply(FIND(lo, "mir_check_indexed_flow_with"),
+		run_phase), run_phase), run_phase);
+	r = ouro_apply(ouro_apply(FIND(lo, "mir_check_function_with"), run_phase), check_flow);
 	r = ouro_apply(ouro_apply(ouro_apply(r, ouro_get(env, 1)), ouro_get(env, 0)), function);
 	return ouro_heap_context_leave(context, r);
 }
@@ -4210,6 +4271,18 @@ static int cgasm_label_order(const void *left, const void *right)
 	return a->off < b->off ? -1 : a->off > b->off;
 }
 
+static void cgasm_sort_labels(cgasm_lab *labs, int n)
+{
+	int i;
+
+	for (i = 1; i < n; i++) {
+		if (cgasm_label_order(&labs[i - 1], &labs[i]) > 0) {
+			qsort(labs, (size_t)n, sizeof *labs, cgasm_label_order);
+			return;
+		}
+	}
+}
+
 static int cgasm_find_label(const cgasm_lab *labs, int n, int kind,
 			    const unsigned long ids[3], unsigned long *off)
 {
@@ -4425,7 +4498,7 @@ static ouro_v *cgasm_try(ouro_v *atoms, ouro_v *base_v, ouro_v *initial_v)
 			unsigned long origin;
 
 			if (nlab > 1 && !labels_sorted) {
-				qsort(labs, (size_t)nlab, sizeof *labs, cgasm_label_order);
+				cgasm_sort_labels(labs, nlab);
 				labels_sorted = 1;
 			}
 			if (cgasm_find_label(labs, nlab, a->lab_kind, a->lab,
@@ -4779,19 +4852,16 @@ ouro_v *ouro_wrap_codegen_parts(ouro_v *raw)
 /* Only the canonical transfer may authorize removing managed roots. */
 static ouro_v *g_raw_live_ins;
 
-static ouro_v *cli_block(ouro_env *env, ouro_v *block)
+static ouro_v *codegen_scoped_apply(ouro_env *env, ouro_v *argument)
 {
-	ouro_v *facts = ouro_get(env, 0);
-	ouro_v *slots = ouro_get(env, 1);
-	ouro_heap_context *context = ouro_heap_context_enter();
-	ouro_v *result = ouro_apply(ouro_apply(ouro_apply(g_raw_live_ins,
-		slots), facts), block);
-	return ouro_heap_context_leave(context, result);
+	return context_call(ouro_get(env, 0), 1, &argument);
 }
 
 static ouro_v *cli_facts(ouro_env *env, ouro_v *facts)
 {
-	return ouro_clos(cli_block, ouro_cons(facts, env));
+	ouro_v *args[] = {ouro_get(env, 0), facts};
+	ouro_v *annotate = context_call(g_raw_live_ins, 2, args);
+	return ouro_clos(codegen_scoped_apply, ouro_cons(annotate, 0));
 }
 
 static ouro_v *cli_slots(ouro_env *env, ouro_v *slots)
@@ -4808,18 +4878,11 @@ ouro_v *ouro_wrap_codegen_live_instructions(ouro_v *raw)
 
 static ouro_v *g_raw_clear_roots;
 
-static ouro_v *cdroot_live(ouro_env *env, ouro_v *live)
-{
-	ouro_heap_context *context = ouro_heap_context_enter();
-	ouro_v *result = ouro_apply(ouro_apply(g_raw_clear_roots,
-		ouro_get(env, 0)), live);
-	return ouro_heap_context_leave(context, result);
-}
-
 static ouro_v *cdroot_slots(ouro_env *env, ouro_v *slots)
 {
+	ouro_v *clear = context_call(g_raw_clear_roots, 1, &slots);
 	(void)env;
-	return ouro_clos(cdroot_live, ouro_cons(slots, 0));
+	return ouro_clos(codegen_scoped_apply, ouro_cons(clear, 0));
 }
 
 ouro_v *ouro_wrap_codegen_clear_dead_roots(ouro_v *raw)
@@ -6232,10 +6295,9 @@ typedef struct {
 	int position_count;
 	size_t scanned;
 	int index_attempted;
-	/* The generated export getters retain these callbacks for the image lifetime. */
-	ouro_v *annotate;
 	ouro_v *clear_roots;
-	/* This closure captures read counts for this function body only. */
+	/* Both closures capture this body's slots and liveness facts. */
+	ouro_v *annotate;
 	ouro_v *select_block;
 } cgb_block_context;
 
@@ -6566,9 +6628,9 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		|| block->n != 3 || !cons_list;
 	if (needs_annotations) {
 		if (blocks->annotate == 0)
-			blocks->annotate = FIND(lo, "codegen_live_instructions");
-		part = ouro_apply(ouro_apply(ouro_apply(blocks->annotate, slots->source),
-					     facts), block);
+			blocks->annotate = ouro_apply(ouro_apply(FIND(lo, "codegen_live_instructions"),
+				slots->source), facts);
+		part = ouro_apply(blocks->annotate, block);
 		if (part != 0 && part->tag == 0 && part->n == 1) {
 			free(insns);
 			return part;
@@ -6628,9 +6690,9 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		    || (ins->tag == 10 && ins->n >= 1
 			&& OURO_F(ins, 0) != 0 && OURO_F(ins, 0)->tag == 1))) {
 			if (blocks->clear_roots == 0)
-				blocks->clear_roots = FIND(lo, "codegen_clear_dead_roots");
-			part = ouro_apply(ouro_apply(blocks->clear_roots,
-				slots->source), OURO_F(annotation, 1));
+				blocks->clear_roots = ouro_apply(FIND(lo, "codegen_clear_dead_roots"),
+					slots->source);
+			part = ouro_apply(blocks->clear_roots, OURO_F(annotation, 1));
 			atoms = cgn_cat(atoms, part);
 		}
 		part = cgb_ins_atoms(program, slots, id, site, ins, args_ready ? &call_args : 0);

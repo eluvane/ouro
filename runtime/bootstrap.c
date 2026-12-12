@@ -586,6 +586,7 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 	int nnames = 0;
 	int nstrs = 0;
 	int names_descending = 1;
+	int body_end = nids;
 	int i;
 	int j;
 	if (st == 0 || st->n < 1)
@@ -633,7 +634,12 @@ static void emit_runtime_shims(ouro_v *st, ouro_v **ids, int nids,
 		char *checked_key;
 		const char *key;
 		const char *maker;
-		if (sorted_body_ids != 0) {
+		if (sorted_body_ids != 0 && names_descending) {
+			/* No later name can match a larger body ID. */
+			while (body_end > 0 && sorted_body_ids[body_end - 1] > names[i].id)
+				body_end--;
+			skip = body_end > 0 && sorted_body_ids[body_end - 1] == names[i].id;
+		} else if (sorted_body_ids != 0) {
 			skip = bsearch(&names[i].id, sorted_body_ids, (size_t)nids,
 				       sizeof *sorted_body_ids, shim_id_order) != 0;
 		} else {

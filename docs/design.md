@@ -1,32 +1,26 @@
 # Design goals
 
-The project aims to build a standalone native toolchain for a language with
-dependent types and checked generation. See [Syntax](syntax.md) and
-[Tooling](tooling.md) for the supported forms and commands.
+Ouro is an experimental dependently typed programming language. The goal is
+a standalone native toolchain that checks handwritten and generated programs
+by the same rules. See [Syntax](syntax.md) and [Tooling](tooling.md) for
+the forms and commands available today.
 
 ## Language direction
 
-Ouro is being developed as a standalone programming language and native
-toolchain. Dependent types, metaprogramming, and checked generation support
-writing programs; an independent proof-assistant kernel is not a permanent
-product requirement.
+- Build the programming model around dependent functions and inductive data.
+- Keep elaboration explicit and bounded.
+- Require the compiler to check the output of metaprograms and generators.
+- Keep runtime effects out of pure type computation.
+- Implement the runtime and standard library in Ouro.
+- Define compatibility and package conventions before 1.0.
 
-The language direction includes:
-
-- dependent functions and inductive data as the core programming model;
-- explicit, bounded elaboration rather than opaque inference;
-- generated development whose output passes the ordinary compiler checker;
-- a clear boundary between pure type computation and runtime effects;
-- a runtime and useful standard library implemented in Ouro;
-- clear compatibility and package conventions before 1.0.
-
-Features are added only when the implementation, diagnostics, formatter,
-examples, and trust story can move together. The [roadmap](roadmap.md) records
-the current priorities.
+Language features need matching diagnostics, formatter support, examples and
+a documented trust boundary. The [roadmap](roadmap.md) separates release
+requirements from research on synthesis and metaprogramming.
 
 ## Native toolchain contract
 
-The target compilation path is:
+The following path defines the target for a standalone release.
 
 ```text
 Ouro source and imports
@@ -43,20 +37,23 @@ before they enter a checked environment. Generators, caches, effect lowering,
 and tooling cannot bypass that boundary. Unsupported input, exhausted resources,
 and cancellation are errors, never successful checks.
 
-The first native target is Windows x86-64 with a direct PE32+ writer. Machine
-code, symbols, fixups, imports, and relocations are owned by Ouro. The standard
-path must not generate C, LLVM IR, or Wasm, invoke an external assembler/linker,
-or embed a foreign code-generation library. Windows APIs remain platform
-dependencies; calling a system ABI does not require a C implementation.
+Windows x86-64 is the first standalone release target. Ouro must generate
+machine code, manage symbols, fixups, imports and relocations, and write
+the PE32+ image directly.
 
-The initial managed heap is an exact, single-threaded, non-moving mark-and-sweep
-collector, with roots maintained by code generation through a shadow stack.
+The standard native path must not generate C, LLVM IR or Wasm, invoke an
+external assembler or linker, or embed a foreign code-generation library.
+Windows APIs remain declared platform dependencies. Calling a system ABI
+does not require a C implementation.
+
+The initial managed heap uses an exact, single-threaded, non-moving
+mark-and-sweep collector. Generated code maintains a shadow stack of roots.
 The collector must reclaim unreachable objects in long-running workloads.
 Process-lifetime allocation is only an intermediate smoke-test mechanism.
 Typed machine operations, raw pointers, layouts, and extern calls form an
 explicit unsafe systems area of Ouro with defined runtime contracts.
 
-The supported release must build its successor using a published native seed
+The standalone release must build its successor using a published native seed
 and current Ouro sources. Normal use, native rebuilding, CLI, package/build
 tools, and required repository gates must work without C/OCaml implementations,
 CRT startup, Python, Bash, or Node. Seed provenance, unsigned stage comparison,
@@ -64,9 +61,13 @@ behavioral tests, and clean-host acceptance provide separate evidence. Git,
 the CI runner, signing tools, the website, and editor extensions remain external
 environment or integration components.
 
-Linux x86-64 follows the Windows vertical slice with its own ABI, executable
-writer, and platform adapter. Each retained target requires its own acceptance
-evidence; unsupported targets must be identified explicitly.
+Linux x86-64 follows Windows in the release plan. It needs its own ABI,
+executable writer and platform adapter. Each retained target requires separate
+acceptance evidence. Identify unsupported targets explicitly.
+
+The [experimental browser library](rfc/README.md#rfc-0006-browser-extension-libraries)
+has a separate build and runtime contract. Its C-to-Wasm route provides no
+evidence of native toolchain independence.
 
 ## Semantic and migration boundaries
 
@@ -77,30 +78,34 @@ contract. Runtime loops, IO, and raw memory operations must not become arbitrary
 computation inside type conversion. A resource limit cannot establish equality.
 Unsafe or partial execution must not silently create trusted proofs.
 
-Program acceptance now belongs to the Ouro compiler checker; independent
-OCaml and Python Core replay are retired. Generated C, the C runtime, and host
-build scripts remain, as described in [Architecture](architecture.md),
-[Build](build.md), and [TCB](tcb.md). Retained semantic laws, source mutants,
-scale, and depth probes cover compiler checking. Each remaining legacy
-component is removed only after its required behavior has a working replacement.
-Strict, cache, and generated-artifact gates remain in force until replacements cover
-their retained contracts.
+The [Ouro compiler checker](kernel_design.md) owns program acceptance. It
+replaced independent OCaml and Python Core replay. Semantic laws, source
+mutants, scale tests and depth probes exercise the checker.
+
+The [direct Windows backend](architecture.md#direct-windows-backend) can emit
+an executable while the compiler itself still depends on the
+[C bootstrap](build.md#c-bootstrap). The build still relies on generated C,
+the C runtime and host scripts. See the [current host assumptions](tcb.md#current-host-assumptions).
+Retire a component only after its replacement covers the required behavior
+and its consumers have migrated. Preserve strict checks, cache validation
+and generated-artifact gates throughout the transition.
 
 ## Retained slice and experimental limits
 
-The transition starts from the documented C-hosted language/runtime slice at
-`8ee4a175828f7eb803ca71f19bbd4c24de9b91b1`. The disposition below constrains
-migration; it does not claim broader support than the linked references and
-their fixtures establish.
+The [transition baseline](build.md#native-transition-baseline) identifies
+the historical C-hosted language and runtime used for comparison.
+The table gives the migration requirements and current experimental limits.
+Check [stages and targets](architecture.md#stages-and-targets) for the
+operations available on each backend.
 
 | Area | Migration disposition and boundary |
 | --- | --- |
 | Pure language | Retain dependent functions, universes, explicit assumptions, inductive data, constructor matching, structural recursion, and documented literal/record/pipe sugar from [Syntax](syntax.md). `Nat` must not silently acquire machine-integer overflow semantics. |
-| Modules | Retain relative imports, bounded aliases, and local opens. The current flat namespace is not a mature module system. P1 must check imported declarations and bodies completely; root preflight is insufficient. |
-| IO and data tools | Retain the documented `main : IO Unit`, sequencing/`let!`, console, arguments, environment, files/directories, time, and child-process capture used by [practical programs](practical_programs.md). Preserve checked-wrapper errors; process stdin and host behavior remain limited to their documented contracts. |
+| Modules | Retain relative imports, bounded aliases and local opens. [Selective imports and private declarations](syntax.md#modules-and-imports) restrict visibility. The compiler must check every declaration and body in the import closure, including hidden and unused ones. |
+| IO and data tools | Retain `main : IO Unit`, sequencing, `let!`, console IO, arguments, environment, files, directories, time and child-process capture used by [practical programs](practical_programs.md). Preserve checked wrapper errors and the documented limits on process stdin and host behavior. |
 | One-shot handlers | Temporarily limit support to the existing [handler subset](effects_design.md#experimental-handlers) and cases that lower to checked Core. General effect rows, multi-shot continuations, and arbitrary composition remain unsupported. Effect declarations cannot exempt a module from checking. |
 | Holes and generation | Retain goal reporting and checked candidate generation where implemented. Unresolved holes remain rejected by the packaged checking path. Synthesis or metaprograms cannot mutate acceptance rules. |
-| Networking | Retain the HTTP message codec. Experimental native Windows POST transport uses WinHTTP through `std/http.ouro`; the C host has no request transport. Response/error tests and isolated native execution evidence remain required for P8 acceptance. |
+| Networking | Retain the HTTP message codec. The experimental native Windows backend uses WinHTTP for [outbound POST](effects_design.md#networking). The C host reports outbound transport as unavailable and provides a separate [inbound loopback service](effects_design.md#inbound-loopback-service). P8 still requires response and error tests and isolated native execution. |
 | Async helpers | Retain the sequential `sleep_s` and `delay_then` helpers through Windows native `Sleep`. Finite one-second waits preserve full `Nat` inputs without an external command. This blocking helper does not provide concurrency or cancellation. |
 | Packages and editor tooling | Retain local package resolution and the existing CLI/LSP functions, with their [pre-1.0 compatibility limits](stability.md#experimental-areas). Package-format changes, incremental behavior, and wider registry support require their own tests and migration decisions. |
 
@@ -117,10 +122,18 @@ sustained workloads. [Backends and runtime](architecture.md#backends-and-runtime
 
 ## Proposed systems foundation
 
-This draft proposes a resource-checked systems fragment alongside the pure
-language and managed runtime. Stage E1 specifies the fragment and tests its
-rules in bounded models under the working assumptions in D01–D06.
-[Systems design decisions](rfc/README.md#systems-design-decisions)
+This proposal adds resource checking alongside the pure language and managed
+runtime. E1 tests the rules in bounded models under the
+[D01–D06 working assumptions](rfc/README.md#systems-design-decisions).
+The general permissions and capture rules below remain proposals.
+
+[RFC 0005](rfc/0005-performance-execution-contracts.md) covers a narrower
+experimental implementation. It includes [explicit proof erasure](syntax.md#checked-execution-erasure),
+[structured buffer programs](architecture.md#structured-buffer-programs)
+and a [Windows parallel U32 reduction](architecture.md#windows-parallel-u32-reduction).
+The implemented `Sys` is a closed buffer program. Each run acquires fresh
+storage. The proposed `Sys A` below describes a more general action that can
+capture resources.
 
 ### Motivation
 
@@ -139,7 +152,7 @@ facts. A pure function can allocate managed memory when executed. Conversion
 must leave allocations, raw memory operations, system actions, foreign calls
 and potentially nonterminating loops unevaluated.
 
-The systems fragment checks an operation against the ordinary typing context
+The proposed fragment checks an operation against the ordinary typing context
 and a resource context. The resource context records live permissions, active
 loans and initialized places. Each operation yields its result type, effects
 and the remaining resource context. Effects and resource state are tracked
@@ -285,8 +298,9 @@ byte-readable layout, validity for every bit pattern and C ABI suitability are
 distinct compiler-checked properties. Layout and ABI support require an
 explicit target and representation class.
 
-The first slice is single-threaded. Transfer between threads and sharing across
-threads require separate permissions. Volatile access denotes an observable
+The E1 models are single-threaded. The Win64 reduction uses closed workers
+with private heaps. General transfer and sharing across threads require
+separate permissions. Volatile access denotes an observable
 memory event at a defined width. Device memory also needs an approved mapping
 and device contract. Atomics require a memory-order model, alignment and
 lifetime rules. Each of these remains a later stage. Freestanding support will
@@ -317,9 +331,9 @@ plausible but forged marker. [Diagnostic metadata](tcb.md#diagnostic-metadata)
 ### Systems compatibility
 
 Managed values, `Nat`, ordinary pure terms and the existing `Runtime` and `IO`
-contracts are retained. E1 uses test-local models. Introducing the fragment in
-the compiler requires a separate compatibility decision for new syntax or
-changed verdicts.
+contracts are retained. E1 uses test-local models. Extending compiler support
+to the general fragment requires a separate compatibility decision for new
+syntax or changed verdicts.
 
 Existing `ouro.raw.add.wrap` adds byte offsets modulo `2^64` on the current
 64-bit path. `ouro.raw.cast`, `ouro.raw.to_bits` and `ouro.raw.from_bits`

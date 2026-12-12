@@ -1,35 +1,42 @@
 # Releasing
 
-The release workflow builds toolchain archives in `.tar.zst` and `.zip`
-formats for these hosts.
+The [release workflow](../.github/workflows/ouro-release.yml) packages a
+C-hosted compiler for each host below. Choose the archive for the machine
+that will run the compiler. [Verify the download](#verify-a-downloaded-archive)
+before extraction.
 
-- `darwin` (macOS x86_64)
-- `darwin_aarch64` (macOS ARM)
-- `linux` (Linux x86_64)
-- `linux_aarch64` (Linux ARM)
-- `windows` (Windows x86_64)
+| Platform | Host | Workflow runner |
+| --- | --- | --- |
+| `darwin` | macOS x86-64 | `macos-15-intel` |
+| `darwin_aarch64` | macOS ARM64 | `macos-latest` |
+| `linux` | Linux x86-64 | `ubuntu-latest` |
+| `linux_aarch64` | Linux ARM64 | `ubuntu-24.04-arm` |
+| `windows` | Windows x86-64 | `windows-latest` |
 
 The archive names are `ouro-<version>-<platform>.tar.zst` and
 `ouro-<version>-<platform>.zip`.
 
-The x86-64 macOS job uses `macos-15-intel`. The ARM job uses `macos-latest`.
+Keep the extracted directory together. The `bin/ouro` wrapper sets
+`OURO_ROOT` to that directory and `OURO1_COMPILER` to its `bin/ouro1` or
+`bin/ouro1.exe`. It dispatches through the packaged `scripts/ouro1.sh`.
+Windows also includes `bin/ouro.cmd`. Without Bash on `PATH`, the command
+file invokes the compiler directly, so shell commands such as `eval` are
+unavailable. The wrapper can build additional tools on first use. Keep the
+[host build prerequisites](getting_started.md#requirements) available.
 
-Each archive is a relocatable prefix with repository sources plus the host
-`ouro1` built on that runner (`bin/ouro1` or `bin/ouro1.exe`) and a `bin/ouro`
-wrapper that sets `OURO_ROOT`. A missing compiler fails the platform job; the
-packer does not invent a stub image.
-
-These pre-1.0 releases distribute the C-hosted `ouro1` compiler for each OS.
-Program `build` targets Windows x86-64 PE. Platform code signing and formal
-verification are outside the release contract.
+The default [native program target](tooling.md#native-program-compile) is
+Windows x86-64 PE on every host. The experimental
+[WebAssembly library target](tooling.md#browser-library-build) needs its
+own tools. Platform code signing and formal verification are outside the
+release contract.
 
 ## Version
 
-Release tags use `v<version>`. The version is shared by:
+Release tags use `v<version>`. Keep the version in sync across these files.
 
-- `Ouro.seal` (`project.version`);
-- `editors/vscode/package.json`;
-- `editors/vscode/package-lock.json`.
+- [`Ouro.seal`](../Ouro.seal) (`project.version`)
+- [`editors/vscode/package.json`](../editors/vscode/package.json)
+- [`editors/vscode/package-lock.json`](../editors/vscode/package-lock.json)
 
 Bump the shared files before tagging. The packer checks that the versions
 are present and agree. The hosted tag build requires the matching tag name
@@ -44,15 +51,21 @@ below from the repository root with the
 and Python 3.12. See the [CI profiles](ci.md#local-profiles) for the validation
 commands and their coverage.
 
-The package check writes a manifest, report, and `SHA256SUMS` under
-`_build/release_check/` without creating archives. The PR profile writes its
-reports under `_build/ci/release-pr/`. Require `RELEASE_PACKAGE: PASS` and
-passing CI results before continuing.
+The package check validates the shared version and
+[generated artifact hashes](generated_artifact_hashes.sha256). It writes
+a manifest, report and `SHA256SUMS` under `_build/release_check/` without
+creating archives. Plain `--check` records a dirty checkout in the manifest
+and can still succeed. To check a planned tag against the version and
+require a clean checkout, add `--expect-tag` with that tag, for example
+`--expect-tag v0.1.0`.
 
 ```sh
 python3 scripts/release_package.py --check --out _build/release_check
 python3 scripts/ci_gate.py --profile pr --out _build/ci/release-pr
 ```
+
+Require `RELEASE_PACKAGE: PASS` and passing CI results before continuing.
+Review the PR profile reports under `_build/ci/release-pr/`.
 
 Add the `kernel` compatibility profile for compiler-checking changes.
 
@@ -73,8 +86,9 @@ Run these commands from the repository root with the release-candidate
 prerequisites. This example builds and packages the Linux x86-64 host
 compiler using the default build directories and
 [compact source materialization](canonical_source.md#materialization).
-For another host, use its platform name and compiler path. The default
-Windows x86-64 values are `--platform windows` and `_build/c/ouro1.exe`.
+For another host, substitute its platform name and compiler path. On Windows,
+`--platform windows --compiler _build/c/ouro1` also finds `ouro1.exe` if
+the suffixless path is absent.
 
 Use a dedicated package output directory. The packer replaces matching
 artifacts and writes `release-package-report.json` before computing
@@ -92,16 +106,31 @@ cat _build/release/SHA256SUMS
 ```
 
 On success, the packer reports `RELEASE_PACKAGE: PASS` and writes the
-toolchain archives, manifest, and checksums. Use `--source` to produce
-source-only `.tar.gz` and `.zip` archives for local inspection. The hosted
-release publishes toolchain archives.
+toolchain archives, manifest and checksums. It checks the compiler file's
+minimum size and the leading bytes of the executable format. These checks
+do not establish that the binary runs on the target CPU.
+
+To exercise the packaged compiler as the platform job does, run the
+following command on the same clean Linux x86-64 checkout,
+with the same build configuration and compiler. The probe needs `CC` or
+`cc` to link a C program.
+
+```sh
+python3 scripts/release_admission.py --verify-platform linux \
+  --source-sha "$(git rev-parse HEAD)" --compiler _build/c/ouro1 \
+  --out _build/release
+```
+
+The probe writes `platform-admission.json` after checking the package.
+For local source inspection, the packer's `--source` option produces
+`.tar.gz` and `.zip` archives. Keep these out of the hosted release set.
 
 A complete hosted set is the ten toolchain archives, a release manifest,
 and `SHA256SUMS`. Repository-local state such as
 `.git/`, `_build/`, `_cache/`, editor outputs, Python bytecode, and
 `node_modules/` is excluded from the source members.
-Tracked symlinks and selected paths that traverse a symlink or Windows reparse
-point are rejected; archive members are regular files only.
+The packer rejects tracked symlinks and selected paths that traverse a
+symlink or Windows reparse point. Archive members are regular files only.
 
 The packer normalizes archive timestamps and ownership metadata. For byte
 comparisons, use the same inputs and compression implementation. Hosted
@@ -111,22 +140,28 @@ compression implementations.
 
 ## GitHub release
 
+### Candidate validation
+
 Release resolves the tag or event ref to one commit. It passes that SHA to
 [Full](../.github/workflows/ouro-nightly-full.yml) and to all five toolchain
 jobs. Assembly requires Full to succeed with `complete=true`, the same
 `tested_sha` and a SHA-256 digest of its coverage manifest.
 
-Each toolchain job verifies its compact-source bootstrap receipt and the
+Each toolchain job [verifies](../scripts/release_admission.py) its
+compact-source bootstrap receipt and the
 contents of both archives against its checkout, compiler and wrappers. From
 the extracted ZIP prefix it runs the packaged compiler on positive and negative
 inputs, emits C through the packaged CLI, links against the packaged runtime
 and checks the executable's output. Its `platform-admission.json` records the
 source SHA, bootstrap key, compiler digest and both archive digests.
 
-Assembly checks all five platform reports and rehashes the ten archives before
-writing the release manifest and `SHA256SUMS`. The manifest's `validation`
-field identifies the Full result and its `toolchains` field records the
-platform results.
+Assembly checks all five platform reports and rehashes the ten archives.
+It writes `ouro-<version>-release-manifest.json` with the Full result in
+`validation` and platform results in `toolchains`. The packer's
+`--verify-dir --checksums-only` step checks the archive inventory and writes
+a **new** `SHA256SUMS`. Never use it to verify a downloaded checksum file.
+
+### Attestation and publication
 
 For version-tag pushes and snapshot publication on `main`, the attestation
 job verifies the digest of the assembled `SHA256SUMS`. It submits the names
@@ -137,40 +172,41 @@ It checks the downloaded `SHA256SUMS` against the assembly digest, then rehashes
 each listed file before creating a draft or snapshot. Only `Publish` can write
 repository contents.
 
-The [release workflow](../.github/workflows/ouro-release.yml) runs on release
-tags, a daily schedule, and manual dispatch. Scheduled runs check the date
-at 08:17 UTC and build a snapshot every three days, counting UTC days from
-1970-01-01. The workflow checks [scheduled Full health](ci.md#hosted-workflows)
-every day, including days when it skips snapshot packaging and publication.
-The cadence continues across month and year boundaries. A pushed `v<version>` tag triggers archive builds
-and a draft release with ten archives, the manifest, and checksums. Push an
-annotated tag after the candidate checks and package review. GitHub generates
-the draft's notes from merged pull requests using `.github/release.yml`, starting
-at the highest
-canonical `vX.Y.Z` ancestor other than the current tag. Snapshot and weekly
-tags do not select that starting point. Without a previous version tag,
-GitHub chooses the first draft's comparison automatically.
+### Version tags
+
+Push an annotated `v<version>` tag after the candidate checks and package
+review. A push matching `v*.*.*` starts the workflow. Before creating the
+draft, `Publish` checks that the remote tag still points to the validated
+commit. GitHub generates notes from merged pull requests using the
+[release categories](../.github/release.yml). The comparison starts at
+the highest reachable `vX.Y.Z` tag other than the current tag. Snapshot
+and weekly tags are excluded. Without a previous version tag, GitHub
+chooses the comparison automatically.
 
 A maintainer reviews the draft's notes, checksums, validation reports,
 security status, and generated-artifact hashes before publication.
 
-A scheduled snapshot on `main`, or a dispatch on `main` with
-`snapshot=true` and `package_only=false`, publishes a dated
-`snapshot-YYYYMMDD` GitHub Release when the checked-out commit has changes since
-the last snapshot (or in the last three days if none exists). Existing
-`weekly-*` releases remain valid comparison points during the transition.
-`package_only=true`, the dispatch default, prevents publication even when
-`snapshot` is selected. Manual dispatch is independent of the scheduled cycle.
-The snapshot tag points to the workflow's source
-commit, matching its built archives. The snapshot keeps the current project
-version and does not mark the release as latest. Its title is `Snapshot YYYY-MM-DD`;
-the notes contain one comparison link, or a commit-history link for the first snapshot.
-Intervals without new commits publish nothing. Manual dispatch accepts
-`package_only` and `snapshot`. Use the Full workflow for diagnostic profiles.
-An admitted snapshot candidate can have an attestation even when the publication
-step finds an existing release or no new commits.
+### Snapshots and manual runs
 
-Check whether a UTC date is scheduled without building or publishing:
+The daily schedule at 08:17 UTC checks [scheduled Full health](ci.md#hosted-workflows).
+It also builds a snapshot every third UTC day counted from 1970-01-01.
+Manual dispatch ignores this cadence. The default `package_only=true` prevents
+publication. To publish a snapshot manually, select `main`, set
+`snapshot=true` and clear `package_only`. Use Full for diagnostic profiles.
+
+On `main`, publication compares the candidate with the most recently created
+`snapshot-*` or `weekly-*` release among the 200 releases requested by the
+workflow. If none is found, it looks for commits in the last three days.
+An existing release for the day or an interval without new commits can skip
+publication after attestation. A tag pointing to a different commit fails
+the job.
+
+The `snapshot-YYYYMMDD` tag points to the validated commit. The release
+keeps the project version, uses the title `Snapshot YYYY-MM-DD` and leaves
+the latest release unchanged. Its notes link to the comparison or, for the
+first snapshot, the commit history.
+
+Check a UTC date without building or publishing.
 
 ```sh
 python3 scripts/release_package.py --snapshot-due --date 2026-09-25
@@ -198,10 +234,18 @@ commit SHA. To check the triggering ref, add `--source-ref refs/tags/v<version>`
 for a version tag or `--source-ref refs/heads/main` for a snapshot.
 See the [GitHub CLI verification options](https://cli.github.com/manual/gh_attestation_verify).
 
-The verified digest covers the entire archive, including the compiler and
-wrapper. This workflow issues attestations for hosted release candidates.
-For local builds, package-only runs and older releases, use the accompanying
-`SHA256SUMS` to check the archive bytes.
+The attestation covers each archive, including the compiler and wrapper.
+The manifest and checksum file are outside the set of attested subjects.
+For a complete downloaded bundle, run the same checksum comparison as
+`Publish` in the directory containing all listed files, using GNU Coreutils.
+
+```sh
+sha256sum --strict --check SHA256SUMS
+```
+
+For local builds, package-only runs and older releases, a checksum match
+establishes agreement with the supplied list. It cannot identify who
+produced the archive.
 
 A reproducible host package establishes a reviewable byte baseline for that
 runner. It does not prove type-system soundness, compiler correctness, runtime

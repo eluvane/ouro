@@ -50,6 +50,7 @@ class StockBuildTests(unittest.TestCase):
         })
 
     def compile_fixture(self, _cfg, *, sources, output, object_dir, report_path, **_options):
+        self.assertEqual(_options["link_libraries"], stock.native.LOOPBACK_LIBRARIES)
         rows = []
         for index, (label, source) in enumerate(sources):
             stamp = object_dir / f"{output.stem}-{index}.cmdhash"

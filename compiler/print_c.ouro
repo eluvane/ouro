@@ -21,28 +21,26 @@ def divmod10_go : Nat -> Nat -> Nat -> Pair Nat Nat :=
         end
     end;
 
--- Each level doubles the divisor and its quotient weight. Unwinding selects quotient bits.
-def divmod10_scaled : Nat -> Nat -> Nat -> Nat -> Pair Nat Nat :=
-  fix divmod10_scaled (fuel : Nat) (n : Nat) (divisor : Nat) (quanta : Nat) : Pair Nat Nat :=
+-- Each scale step has d <= n. The last permitted step still contributes
+-- its quotient bit even if the remaining fuel cannot reach the highest bit.
+def divmod10_scaled (fuel : Nat) (n : Nat) (divisor : Nat) (quanta : Nat) : Pair Nat Nat :=
     match fuel with
     | Z => MkPair Nat Nat Z n
     | S fuel' =>
-        match compiler_lt_nat n divisor with
-        | True => MkPair Nat Nat Z n
-        | False =>
-            let remaining : Nat := sub n divisor in
-            match compiler_lt_nat remaining divisor with
-            | True => MkPair Nat Nat quanta remaining
-            | False =>
-                match divmod10_scaled fuel' n (add divisor divisor) (add quanta quanta) with
-                | MkPair q r =>
-                    match compiler_lt_nat r divisor with
-                    | True => MkPair Nat Nat q r
-                    | False => MkPair Nat Nat (add q quanta) (sub r divisor)
-                    end
-                end
-            end
-        end
+        if compiler_lt_nat n divisor then MkPair Nat Nat Z n
+        else
+          (fix scale (remaining : Nat) (d : Nat) (weight : Nat) : Pair Nat Nat :=
+            match remaining with
+            | Z => MkPair Nat Nat weight (sub n d)
+            | S rest =>
+                let twice : Nat := add d d in
+                if compiler_lt_nat n twice then MkPair Nat Nat weight (sub n d)
+                else
+                  let higher : Pair Nat Nat := scale rest twice (add weight weight) in
+                  let (MkPair q r) := higher in
+                  if compiler_lt_nat r d then higher
+                  else MkPair Nat Nat (add q weight) (sub r d)
+            end) fuel' divisor quanta
     end;
 
 def divmod10 (n : Nat) : Pair Nat Nat := divmod10_scaled n n ten 1;
@@ -333,18 +331,23 @@ def c_divmod8 (value : Nat) : Pair Nat Nat :=
     | S _ => divmod10_scaled value value 8 1
     end;
 
-def c_escape_octet (byte : Nat) : List Nat :=
+def c_escape_octet_into (byte : Nat) (tail : List Nat) : List Nat :=
     match c_divmod8 byte with
     | MkPair quotient low => match c_divmod8 quotient with
-        | MkPair high middle => [92, add 48 high, add 48 middle, add 48 low]
+        | MkPair high middle =>
+            Cons Nat 92 (Cons Nat (add 48 high)
+              (Cons Nat (add 48 middle) (Cons Nat (add 48 low) tail)))
         end
     end;
+
+def c_escape_octet (byte : Nat) : List Nat :=
+    c_escape_octet_into byte (Nil Nat);
 
 def c_escape_bytes : List Nat -> List Nat :=
   fix escape (bytes : List Nat) : List Nat :=
     match bytes with
     | Nil => [34, 41]
-    | Cons byte rest => append(Nat, c_escape_octet byte, escape rest)
+    | Cons byte rest => c_escape_octet_into byte (escape rest)
     end;
 
 def emit_work (budget : Nat) (mode : EMode) : List Nat :=

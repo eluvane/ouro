@@ -1,18 +1,22 @@
 # Build and bootstrap
 
-Use the Python build driver to build the transitional C bootstrap and manage
-its content-addressed caches. The checker runs as an Ouro program.
-[Getting started](getting_started.md#build-the-bootstrap-toolchain) covers the
-first build. Active builds and validation no longer require OCaml, opam, or
-Dune.
+The Python driver builds the current compiler from the repository's pinned
+C seed and Ouro sources. The checker runs as an Ouro program. The
+bootstrap still requires a host C compiler. Active builds and validation
+run without OCaml, opam, or Dune.
+
+- For a first build, follow [Getting started](getting_started.md#build-the-bootstrap-toolchain).
+- To change [output paths](#entry-points) or limit [bootstrap workers](#bootstrap-workers-and-memory),
+  use the [build configuration](#configuration).
+- To investigate a build, check the [bootstrap reports](#bootstrap-reports)
+  and [cache model](#cache-model).
+- To verify or update generated files, follow [Generated artifacts and stage loop](#generated-artifacts-and-stage-loop).
 
 ## Entry points
 
-Run build and inspection commands from the repository root with the
-[source-build prerequisites](getting_started.md#requirements). The build
-installs the compiler in the configured C output directory and records
-bootstrap evidence in the configured build directory. The other commands
-report cache state and resolved configuration.
+Run these commands from the repository root with the
+[source-build prerequisites](getting_started.md#requirements).
+`sh scripts/bootstrap.sh` forwards its arguments to the same `build` command.
 
 ```sh
 python3 scripts/ouro_build.py build
@@ -20,26 +24,41 @@ python3 scripts/ouro_build.py cache status
 python3 scripts/ouro_build.py config show
 ```
 
-Before cleaning, run `config show` with the same configuration and path
-overrides as the intended command. Keep the cache outside both build output
-directories and keep both build output directories outside the cache. Keep
-files you need outside all cleanup targets.
+The output directories have independent settings. Relative paths start at
+the repository root. Changing `--build-dir` alone leaves the compiler output
+path unchanged.
+
+| Default directory | Command option | Environment variable | Contents |
+| --- | --- | --- | --- |
+| `_build/` | `--build-dir` | `OURO_BUILD_DIR` | Bootstrap evidence, local historical compiler cache and stage-loop results |
+| `_build/c/` | `--c-build-dir` | `OURO_C_BUILD_DIR` | Installed `ouro1` compiler and `ouro1.bootstrap.json` receipt |
+| `_cache/ouro/` | `--cache-dir` | `OURO_CACHE_DIR` | Shared build cache, including native tools and frontend generation |
+
+Keep `_build/` and `_cache/` local. Do not commit them.
+
+Before cleaning, run `config show` with the same path and configuration
+overrides. Use a shared cache directory that neither contains nor sits
+inside either build output directory. Keep files you need outside all
+cleanup targets.
 
 | Command after `python3 scripts/ouro_build.py` | Effect |
 | --- | --- |
-| `rebuild` | Removes the configured C build directory, then builds with the existing cache. |
-| `clean` | Removes the configured build directory and keeps the cache. |
-| `cache clean` | Removes the configured cache directory. Later builds must recreate its contents. |
+| `rebuild` | Removes the C output directory before building. With caching enabled, the historical stages can still be reused. |
+| `clean` | Removes the build directory, including bootstrap evidence and the local historical cache. This also removes the C output directory if it is inside the build directory, as it is by default. |
+| `cache clean` | Removes the shared cache directory. The installed compiler and local historical cache remain in their output directories. |
 
-For artifact updates, follow the [stage-loop procedure](#generated-artifacts-and-stage-loop).
+To run all five bootstrap stages without a cleanup step, use
+`python3 scripts/ouro_build.py build --no-cache`. A successful build
+replaces the installed compiler and its receipt.
 
-`scripts/ouro1.sh` remains the user-facing wrapper for language and tooling
-commands. `scripts/coil.sh` is the project-facing name for the same toolchain.
+For language and tooling commands, use [`scripts/ouro1.sh` or `scripts/coil.sh`](tooling.md).
+
+### Host paths and stack limits
 
 On Windows, the C bootstrap and C-hosted tools read arguments from the wide
 command line and convert them to UTF-8. Bootstrap file opens, checked file reads,
 and file/directory probes convert UTF-8 paths to Windows wide paths, including
-Unicode source filenames and imports. Invalid encoding is rejected; checked
+Unicode source filenames and imports. Invalid encoding is rejected. Checked
 path inputs also reject embedded NUL bytes. The compatibility wrapper forwards
 each collected path as one literal argument, preserving spaces and wildcard
 characters. POSIX retains byte paths and argv.
@@ -149,12 +168,15 @@ the complete distribution. A hash identifies the notice text that was read.
 
 ## Native transition baseline
 
-This historical record describes recovery revision
-`8ee4a175828f7eb803ca71f19bbd4c24de9b91b1` on 2026-09-06. Use a checkout of
-that revision to reproduce the baseline commands. They require the checker
-tools and build flags from that revision. The native release seed is a
-separate artifact. The revision records these C bootstrap input digests in
-`docs/generated_artifact_hashes.sha256`.
+The 2026-09-06 baseline identifies its source snapshot as recovery revision
+`8ee4a175828f7eb803ca71f19bbd4c24de9b91b1`. Reproduction requires that
+snapshot, including its checker tools and build flags. If Git cannot resolve
+the revision, obtain the archived source before running the commands in
+this section. The current tree lacks the Dune and kernel differential
+scripts used below.
+
+The native release seed is a separate artifact. The baseline records these
+C bootstrap input digests from `docs/generated_artifact_hashes.sha256`.
 
 | Bootstrap input | SHA-256 |
 | --- | --- |
@@ -169,7 +191,7 @@ shell and differential commands used Git Bash's executable search path.
 For the shell invocations, `PYTHON` selected that Python 3.11.14 executable.
 Compilation used two workers and frontend generation one worker.
 
-The cold C-bootstrap command uses fresh output directories and disables caches:
+The cold C bootstrap used fresh output directories and disabled caches.
 
 ```sh
 python scripts/ouro_build.py build --c-only --jobs 2 --no-cache \
@@ -201,11 +223,11 @@ driver's `BUILD: OK` log, not end-to-end process wall time:
 | Frozen compiler-source check | 51 roots: 36 accepted (exit 0), 15 rejected (exit 1). |
 | Frozen surface regression check | 32 cases: 23 expected outcomes; nine invalid inputs incorrectly accepted. |
 
-The source and surface counts above describe revision
-`8ee4a175828f7eb803ca71f19bbd4c24de9b91b1`. Each of its 51 top-level
-`compiler/*.ouro` roots received one `check` invocation with fuel `16000`, its
-ordered `--unit` import closure, and a 3 GiB process-tree limit. Every process
-completed with status `ok`; the 15 rejections were not skips or timeouts. The
+The source and surface counts above describe the recovery snapshot.
+Each of its 51 top-level `compiler/*.ouro` roots received one `check`
+invocation with fuel `16000`, its ordered `--unit` import closure, and a
+3 GiB process-tree limit. Every process completed with status `ok`.
+The 15 rejections were checker verdicts. The
 frozen revision therefore does not pass checking of its entire compiler source.
 The nine incorrect acceptances covered self-reference, effect declarations,
 and direct or transitive imports with invalid bodies, assumptions, or positivity.
@@ -301,7 +323,7 @@ preserve the trust boundary, and pass the same focused parity checks.
 Windows producer links reserve a 2 GiB PE stack (`-Wl,--stack,2147483648`) so
 the native-build import cone can be checked and emitted. Native PE images write
 the same 2 GiB `SizeOfStackReserve`; the previous 1 MiB default overflows on
-that cone. On POSIX, the [host stack adjustments](#entry-points) aim for
+that cone. On POSIX, the [host stack adjustments](#host-paths-and-stack-limits) aim for
 128 MiB while respecting the inherited limits.
 
 Native-build output publication stages the image in a private file beside its
@@ -331,8 +353,8 @@ checking may still be required by release validation.
 | --- | --- | --- |
 | Compiler checker and typed semantic suites | Program acceptance, retained laws, generated cases, scale and depth checks | OCaml/Dune/opam and independent Python Core replay are retired. Host supervision of these Ouro tests remains until the native control plane implements its required contracts. |
 | `compiler/backend.ouro`, `compiler/print_c.ouro`, `compiler/stage0/`; build/tool/stage drivers invoke a C compiler | Program builds, compiler bootstrap, and CI | Direct native code generation and executable writing for the retained slice, plus reproducible native successor stages, before C emission and generated C seed are removed in P9. |
-| `runtime/ouro_rt.c/.h`, `ouro_io.c/.h`, `bootstrap.c`, `frontend_link.c`; generated programs and split frontend | Values, closures, primitive fast paths, allocation, process entry, IO, and frontend result lifetimes | Ouro runtime, working GC, platform/startup APIs, primitive implementations, and lifecycle tests before P5–P9 retirement. |
-| `scripts/ouro_build.py`, frontend regeneration/packing, `stage_loop.py/.sh`, and build/CLI shell launchers | Daily build orchestration, cache handling, regeneration, bootstrap comparison | Native module/build driver and rebuild-and-compare command, with matching errors, determinism, and cache-independent behavior in P7–P9. C sharding need not survive when C output disappears. |
+| Generated programs and the split frontend use [runtime](../runtime/) files `ouro_rt.c`, `ouro_rt.h`, `ouro_io.c`, `ouro_io.h`, `bootstrap.c` and `frontend_link.c` | Values, closures, primitive fast paths, allocation, process entry, IO, and frontend result lifetimes | Ouro runtime, working GC, platform/startup APIs, primitive implementations, and lifecycle tests before P5–P9 retirement. |
+| `scripts/ouro_build.py`, frontend regeneration and packing, [stage loop driver](../scripts/stage_loop.py), [stage loop launcher](../scripts/stage_loop.sh) and build and CLI launchers | Daily build orchestration, cache handling, regeneration, bootstrap comparison | Native module/build driver and rebuild-and-compare command, with matching errors, determinism, and cache-independent behavior in P7–P9. C sharding need not survive when C output disappears. |
 | Python/shell CI, quality, memory, and release scripts; native gate launchers still use host build machinery | Required repository and release validation | Implement the useful checks in Ouro, migrate every active caller, and preserve strict failures before P8–P9 removal. Existing native policy subsets do not establish full parity. |
 | `ccache`; C build/cache driver | Optional compilation accelerator | Remove C-specific discovery, flags, and configuration after the native cache owns retained cache behavior and there are no C consumers. |
 | WinHTTP from `std/http.ouro` | Experimental native Windows HTTP POST; the C host has no HTTP transport | Retained response/error behavior and isolated native execution evidence before P8 acceptance; `curl` and shell-body staging are no longer request owners. |
@@ -341,8 +363,9 @@ checking may still be required by release validation.
 
 ## Configuration
 
-Project defaults live in [Ouro.seal](../Ouro.seal) under the `build` and `cache` blocks.
-See [Packages](pkg.md) for the seal syntax. Configuration precedence is:
+Project defaults live in [Ouro.seal](../Ouro.seal) under the `build` and `cache`
+blocks. See [Packages](pkg.md) for the seal syntax. The driver takes each
+setting from the first source that supplies it, in this order.
 
 ```text
 command line > environment > project configuration > built-in defaults
@@ -354,13 +377,19 @@ unrecognized keys in blocks with fixed fields. Remove the retired `build.dune`
 and `cache.dune` keys from older projects. Trust-key migration and the meaning
 of declared trust are covered by [TCB](tcb.md).
 
-The build driver configures the profile, parallelism, C compiler, optimization,
-build and cache directories, optional `ccache`, verbosity, and reproducibility
-mode. `--c-only`, `--frontend`, `--dune`, and the Dune cache flags are retired; plain `build`
-selects the current C producer without discovering OCaml tools. Run `config show` to see the effective values.
-The repository and build-driver default is `auto`. Override it with
-`--jobs` or `OURO_JOBS`. Hosted compiler builds resolve the available CPU
-and memory budget before computing bootstrap keys.
+`config show` lists each setting's value and source, including the profile,
+parallelism, C compiler, optimization, output paths, cache settings,
+verbosity and reproducibility mode. Pass options after the subcommand.
+For example, to preview a serial build and then run it, use the same
+options for both commands.
+
+```sh
+python3 scripts/ouro_build.py config show --jobs 1
+python3 scripts/ouro_build.py build --jobs 1
+```
+
+Plain `build` selects the C producer without looking for OCaml tools.
+`--c-only`, `--frontend`, `--dune`, and the Dune cache flags are retired.
 
 Compiler and native tool builds can use the same cache concurrently. For the
 Ouro build cache, `cache.size` sets the LRU limit in MiB. Use an integer or a
@@ -369,6 +398,12 @@ limit of 2 GiB. A zero or negative limit disables automatic LRU cleanup.
 Cleanup runs when that cache has no active build. If permissions prevent
 eviction of an entry, automatic cleanup reports it and tries other entries.
 `cache clean` waits for active builds to finish before removing the cache.
+
+### Bootstrap workers and memory
+
+The worker count defaults to `auto`. Override it with `--jobs` or
+`OURO_JOBS`. Hosted compiler builds resolve the available CPU and memory
+budget before computing bootstrap keys.
 
 The transitional compiler bootstrap runs C0, bridge, bridge2, P1, and P2
 in order. Inside each stage, C builds and split frontend generation use the
@@ -384,6 +419,8 @@ hard budget below 3072 MiB fails the bootstrap. The planner reserves
 Concurrent source checks use a shared Windows job budget. On POSIX each check
 reserves its full 3 GiB allowance. The frontend retains memory-aware pool
 throttling. `--jobs 1` retains serial execution.
+
+### Source checks and emission order
 
 Independent source checks run in parallel, with one CPU slot per check. P2
 combines compiler and acceptance source checks in one group. The coordinator
@@ -413,6 +450,8 @@ module with an unrecognized generated layout compiles whole and is listed in
 the shard report's `frontend_split_fallbacks`.
 Packing, linker inputs and report rows keep their original order.
 
+### Process limits and timing fields
+
 Every source check and serial command retains its 3 GiB memory limit and
 900-second timeout. The P2 ABI check, wait, emission and native build share
 one 900-second deadline from the start of the ABI check. On Windows, each
@@ -425,8 +464,9 @@ Command rows record `workers`, `memory_mib`, `started_s` and `finished_s`, with
 `shared_memory_mib` for parallel source checks. A frontend command with
 `wait_for_abi_slot` starts with its recorded worker count. Its phase records
 `frontend_slot_released_s` when the coordinator grants one more slot.
-The bootstrap report includes elapsed time, peak concurrent commands and peak
-allocated worker slots.
+The [bootstrap report](#bootstrap-reports) includes elapsed time, peak
+concurrent commands and peak allocated worker slots.
+
 POSIX retains the inherited 3 GiB address-space limit per process except on
 Darwin, which rejects finite `RLIMIT_AS`; it has no shared Windows Job budget.
 On Linux, parallel bootstrap reserves 8 MiB per Python worker thread stack.
@@ -444,15 +484,15 @@ The unreferenced `OURO1_OUT_DIR` and `OURO1_OUT` aliases
 are retired. `ouro_build.ensure_fe_link` owns frontend-linker emission;
 the standalone `gen_fe_link.py` copy is retired.
 
-The C path compiles each source to an object and links the resulting objects:
+The C path compiles each source to an object and links the resulting objects.
 
 ```text
 .c -> .o + dependency file + command hash -> executable
 ```
 
 Object identity includes the source, dependencies, compiler identity, flags,
-profile, and reproducibility mode. Missing or malformed dependency metadata is a
-cache miss, not a successful build.
+profile, and reproducibility mode. Missing or malformed dependency metadata
+forces recompilation.
 
 C build callers may append flags for an exact source label. Unknown labels fail
 before compiler invocation. These flags remain in the object's command and
@@ -460,42 +500,49 @@ content key; the source report links to that command stamp. The frontend host
 suite applies its required module-scope selftest define only to that main, so
 the six targets can reuse unchanged common objects within their fresh build.
 
+### Five bootstrap stages
+
 Use the [source-build prerequisites](getting_started.md#requirements) with
 `scripts/bootstrap.sh` or `ouro_build.py build`. The source tree includes the
 bootstrap inputs, so the build can run offline without Git history or an
-installed Ouro compiler. The driver performs five stages.
+installed Ouro compiler. A cold build runs five stages. P1 and P2 here
+identify successive C-hosted compilers. The [roadmap](roadmap.md#transition-stages)
+uses the same labels for separate project milestones.
 
-1. Compile the committed `compiler/stage0/` C with its matching pinned
-   runtime to obtain C0.
-2. Use C0 to build the first historical Ouro bridge and its matching runtime
+1. The host C compiler builds **C0** from the [committed stage0 C files](../compiler/stage0/README.md)
+   and their matching pinned runtime.
+2. C0 builds the first historical Ouro **bridge** with its matching runtime
    from `compiler/bootstrap/c-bootstrap-v1.tar.gz`.
-3. Use the first bridge to check all 15 roots from `bridge2-v1.tar.gz` and
-   report the results in the recorded root order. Build the second historical
-   bridge (bridge2) after those checks pass. It supports private declarations
-   and their module scopes.
-4. Copy the current compiler, stdlib, tool inputs, and runtime into a separate
-   private snapshot, without source transformations. The second bridge must
-   strictly check all 15 current compiler roots and their ordered import
-   closures before building current P1.
-5. P1 repeats those checks, checks `std/prelude.ouro`, `std/data.ouro`,
-   `tools/collect.ouro`, and `tests/compiler_abi_tests.ouro` with their closures,
-   builds and executes the ABI laws, and emits P2 from the same current
-   snapshot. P2 is not executed before those checks and laws pass.
+3. The first bridge checks all 15 roots from `bridge2-v1.tar.gz` and reports
+   results in the recorded root order. After those checks pass, it builds
+   **bridge2**, which supports private declarations and their module scopes.
+4. The driver takes a private snapshot of the current compiler, stdlib, tool
+   inputs and runtime without source transformations. The second bridge
+   strictly checks all 15 current compiler roots and their ordered import
+   closures before building **P1**.
+5. P1 repeats those checks and checks `std/prelude.ouro`, `std/data.ouro`,
+   `tools/collect.ouro`, and `tests/compiler_abi_tests.ouro` with their closures.
+   The driver builds and runs the ABI laws and uses P1 to emit **P2** from
+   the same snapshot. P2 runs only after those checks and laws pass.
    Full frontend and backend C must match between P1 and P2. P2 must
    also pass the positive and exact negative String-index checks before it is
    published as the current compiler.
 
-Release builds use `--compact-sources` to emit P2 from a separately checked
-compact copy while retaining P1's original inputs. The transformation, equality
-checks, and evidence are specified in [Canonical source](canonical_source.md#materialization).
+The release workflow explicitly passes `--compact-sources` to emit P2 from a
+separately checked compact copy while retaining P1's original inputs.
+Selecting `--profile release` alone keeps the original sources. See
+[Canonical source](canonical_source.md#materialization) for the transformation,
+equality checks and evidence.
 
 The String-index probes use the frozen, ordered import closure of
 `std/data.ouro`, including its transitive dependencies. They do not maintain a
 second handwritten stdlib unit list; missing units remain bootstrap failures.
 
-The [bootstrap input manifest](../compiler/bootstrap/c-bootstrap-v1.json) records
-68 input files: 58 historical Ouro sources and two five-file runtime sets. It
-pins every file's size and SHA-256, the archive, and the committed stage0 pair.
+### Pinned recovery inputs
+
+The [bootstrap input manifest](../compiler/bootstrap/c-bootstrap-v1.json) lists
+58 historical Ouro sources and two five-file runtime sets. It pins the
+size and SHA-256 of all 68 files, the archive and the committed stage0 pair.
 The C0 runtime matches that seed. The manifest's `syntax_refresh` records the
 reviewed parser backport that lets the bridge read current
 [ergonomic syntax](language/ergonomic_syntax.md), with its patch and member hashes.
@@ -506,13 +553,26 @@ The lineage also records earlier seed and compatibility changes. These pinned
 inputs stay separate from the current source snapshot and its acceptance checks
 until the native bootstrap can replace this C-hosted chain.
 
-The lowerer refresh copies six verbatim current-source slices into only
-`bridge/compiler/lower.ouro`: the compact Nat helpers and literal dispatch,
-and the checked expression-ascription obligation. The other 67 members,
-historical checker, runtime, stage0 pair, and import graph remain pinned.
+The lowerer refresh copies six slices of the pinned Ouro sources verbatim
+into `bridge/compiler/lower.ouro`. They implement compact Nat helpers,
+literal dispatch and the checked expression-ascription obligation. The other
+67 members, historical checker, runtime, stage0 pair and import graph remain
+pinned. To check the installed bundles in a current checkout, use the
+`bootstrap_inputs.py` verification commands below.
+
+To reproduce the historical update, use a separate copy of the repository.
+Both commands below require the six **complete files** named in
+[`SOURCE_BLOBS`](../scripts/refresh_lower_bridge.py) at their recorded Git
+blob IDs. The current lowerer has changed. In the separate copy, restore
+each file from the original source snapshot or export the raw bytes with
+`git cat-file blob <id>` if the object is available locally. Check each
+file with `git hash-object --no-filters <path>`. Keep the original LF line
+endings. A `product source blob changed` error means the source prerequisite
+failed before the archive comparison.
+
 The original independent `refresh_nat_bridge.py` and `refresh_ascription_bridge.py`
 retain their exact source and predecessor guards. Inspect the composed
-candidate and run its tests before installing it.
+candidate and run its tests in the prepared copy.
 
 ```sh
 python3 -B scripts/refresh_lower_bridge.py
@@ -541,12 +601,14 @@ the archive. The build compiles this archive from source and retains the second
 bridge checks and producer hashes in its bootstrap report. Both archives and
 their manifests enter the compiler and historical cache keys.
 
-To inspect a second-bridge candidate, replace `BOOTSTRAP_WORK` with the path
-to a fully checked bootstrap work directory. The generator verifies the
-recorded source and binary hashes and the complete P1/P2 C comparison.
+To reproduce the second bridge, set `BOOTSTRAP_WORK` to the archived work
+directory from the original four-stage build (`c0`, `bridge`, `p1`, `p2`).
+The generator requires the original source form and verifies the recorded
+source and binary hashes and the complete P1/P2 C comparison. It rejects a
+current five-stage report because that build already depends on bridge2.
 
 ```sh
-python3 scripts/refresh_bridge2.py --bootstrap-work "BOOTSTRAP_WORK"
+python3 scripts/refresh_bridge2.py --bootstrap-work "$BOOTSTRAP_WORK"
 ```
 
 For an approved install, add `--write` to write the archive and manifest
@@ -554,13 +616,21 @@ under `compiler/bootstrap/`. The generator refuses to replace a different
 second-bridge archive or manifest. Pass `--bridge2` before the
 `bootstrap_inputs.py` subcommand to verify, unpack, or reproduce that bundle.
 
+### Verify and reproduce the archives
+
 The consumer validates the entire archive inventory before extraction. It
 rejects links, traversal, duplicate, extra, or missing members and size/hash
-mismatches, and extracts only into a new private directory. To inspect the
-lineage and reproduce the archive, use new output paths:
+mismatches, and extracts only into a new private directory. Verify both
+archives and the committed stage0 pair without extracting any files.
 
 ```sh
 python3 scripts/bootstrap_inputs.py verify
+python3 scripts/bootstrap_inputs.py --bridge2 verify
+```
+
+To inspect the first archive's lineage and reproduce it, use new output paths.
+
+```sh
 python3 scripts/bootstrap_inputs.py lineage
 mkdir -p _build
 python3 scripts/bootstrap_inputs.py unpack --out _build/bootstrap-inputs-v1
@@ -568,11 +638,20 @@ python3 scripts/bootstrap_inputs.py repack --source _build/bootstrap-inputs-v1 \
   --out _build/c-bootstrap-v1.reproduced.tar.gz
 ```
 
-Each attempt keeps its input manifest, commands, diagnostics, output hashes,
-and complete C comparison under the configured build directory's `bootstrap/`
-tree. Failed checks or code generation preserve the installed compiler;
-`rebuild` explicitly removes the configured C output directory first. Neither command
-updates committed stage0 artifacts.
+### Bootstrap reports
+
+Each fresh build creates a work directory under `_build/bootstrap/` by
+default. The `work` field in the installed `ouro1.bootstrap.json` receipt
+points to the directory for that compiler. If a check or code generation
+fails, `build` preserves the previously installed compiler and its receipt.
+Look in the failed attempt's directory for diagnostics. `rebuild` removes
+the C output directory first. Both commands leave committed stage0 intact.
+
+| File in the work directory | What to inspect |
+| --- | --- |
+| `inputs.json` | Frozen inputs, ordered source dependencies, build configuration and worker request |
+| `report.json` | Stage commands, timing, hashes, failures and the complete generated C comparison when reached |
+| `out/p1/` and `out/p2/` | The two stages' `driver_u.c` and `backend_u.c` files used for comparison |
 
 Record cache decisions and timings for a build with `--bootstrap-report`.
 
@@ -588,50 +667,69 @@ has a zero current-stage span. An unobserved span is `null`.
 The bootstrap receipts and stage reports carry the acceptance evidence.
 See [CI timing reports](ci.md#performance-evidence) to inspect a saved run.
 
-The public compiler rejects a `--module` suffix unless it is empty or matches
-`_[A-Za-z0-9_]+`; the suffix is C symbol metadata, not arbitrary source text.
+### Compiler input checks
+
+The `--module` suffix supplies C symbol metadata. The public compiler
+accepts only an empty suffix or one matching `_[A-Za-z0-9_]+`.
 Lexing also keeps genuine EOF, malformed input, and exhausted fuel as distinct
 results. Malformed and over-budget source therefore fail before parsing or core
 artifact emission instead of being accepted as a valid prefix.
 
 ## Frontend regeneration
 
-`scripts/frontend_regen.py` regenerates frontend C from Ouro compiler sources.
-Its cache keys cover the seed compiler, source and import contents, generator
-and helper versions, fuel, and output packing inputs.
-Each cached translation unit and packed frontend also requires a matching
-input-key and output-hash receipt. Missing, malformed, or stale receipts cause
-regeneration; a cached translation unit must retain its module export table.
+**Always set an output path for a local experiment.** Without `--out` or
+`FRONTEND_OUT`, both `scripts/emit_frontend.sh` and its Python driver
+`scripts/frontend_regen.py` target the committed `compiler/stage0/driver_u.c`.
+After a default build, use a new work directory and output file under
+`_build/` to inspect a fresh frontend without changing the seed.
 
-A regeneration writes a JSON report under `_build/` with cache decisions,
-timings, and output hashes. The split frontend includes the declaration-checker
-translation unit; changing its semantics therefore requires a stage-loop
-fixpoint before promotion. An unchanged generated file is not rewritten merely
-because the generator ran. Regenerated frontend data is not canonical typed AST
-data and is not declaration-acceptance evidence.
+```sh
+sh scripts/emit_frontend.sh --ouro1 _build/c/ouro1 --no-cache \
+  --work _build/frontend-inspect --out _build/frontend-inspect/driver_u.c
+```
+
+The work directory's `frontend-regeneration.json` records cache decisions,
+timings and output hashes. Even with `--no-cache`, a matching work manifest
+and output can produce a `manifest-hit`. Choose a new directory for each
+fresh run. For a comparison with the installed compiler's generated C, use
+the [drift check](#check-for-generated-artifact-drift).
+
+Cache keys cover the seed compiler, source and import contents, generator
+and helper versions, fuel and packing inputs. Each cached translation unit
+and packed frontend needs a receipt with a matching input key and output
+hash. Missing, malformed or stale receipts cause a cache miss. A cached unit
+must retain its export table. The driver leaves unchanged output in place.
+
+The split frontend includes the declaration checker. Changes to its semantics
+require a stage-loop fixpoint before promotion. The generated C cannot serve
+as a canonical typed AST or establish declaration acceptance.
 
 ## Cache model
 
-The repository currently caches:
+### Compiler and build caches
+
+The driver and build tools can reuse the following outputs.
 
 - completed current compiler builds, their bootstrap evidence, and the
-  historical C0, bridge, and bridge2 stages;
-- C objects and links;
+  historical C0, bridge, and bridge2 stages
+- C objects and links
 - native tools built by `scripts/build_tool.sh`, including the shared native
-  test-suite runner and common runtime C objects;
-- self-hosted module work;
-- frontend regeneration units and packs;
-- generated-C shards;
-- stage-loop objects and links.
+  test-suite runner and common runtime C objects
+- self-hosted module work
+- frontend regeneration units and packs
+- generated-C shards
+- stage-loop objects and links
 
-Caches are accelerators. They do not make a core declaration trusted and do not
-replace artifact drift checks, cache-on/cache-off parity, or compiler checking.
-A cache is not trusted: a hit may reuse work only with current input and output
-identity. It cannot turn unchecked declarations into an accepted program.
+Treat cached data as untrusted. Reuse requires matching input and output
+identities. Keep caches content-addressed, deterministic, interruption-safe
+and observable through reports. Reject malformed metadata. Compiler checking,
+artifact drift checks and parity with cache-disabled runs remain required.
 
-A cache should be content-addressed, deterministic, interruption-safe,
-fail-closed on malformed metadata, observable through reports, and tested
-against a cache-disabled path.
+For ordinary local builds with caching enabled, the driver checks the
+installed compiler first. The historical stages have their own cache
+under the build directory, `_build/bootstrap-historical/` by default.
+`cache status` measures the configured shared cache directory. With default
+paths, it excludes the installed compiler and historical stages.
 
 Compiler reuse requires identical current source, runtime, helper, bootstrap
 bundle, stage0, C compiler, flags, platform, and include/library environment
@@ -644,15 +742,21 @@ in a fresh snapshot, including both strict checks of the compiler roots,
 the ABI laws, the full generated C comparison, and the positive and negative
 behavior checks. `--no-cache` builds all five stages.
 
-Hosted PR jobs share one Linux compiler build through a workflow artifact.
+### Compiler artifacts in CI
+
+Hosted jobs can share a compiler build through a workflow artifact on the
+same platform. See [CI caches](ci.md#caches) for the platform and provenance
+requirements.
 `scripts/ci_gate.py --compiler-artifact export` packages the installed binary,
 its receipt, input manifest, completion report, and both complete generated C
 comparisons. Consumers import the producer's archive with
 `--compiler-artifact import --compiler-sha256 HASH`; they require its exact
 SHA-256, file inventory, current source and host identity, and the existing
 bootstrap verifier. Missing or changed evidence fails the job. This transport
-retains the current C-hosted bootstrap contract and does not grant program
-acceptance authority to an artifact or cache. macOS builds its own compiler.
+retains the current C-hosted bootstrap contract. Program acceptance stays
+with the checker.
+
+### Native tool reuse
 
 `scripts/native_tool_build.py` keys a native tool by its transitive source
 contents, seed compiler and C compiler hashes, runtime sources/headers, build
@@ -705,19 +809,33 @@ require a successful rebuild and a second freshness check before execution.
 
 ## Generated artifacts and stage loop
 
-The stage loop checks whether successive stages produce identical frontend and
-backend C. Run it from the repository root with the source-build prerequisites.
-It writes `stage_loop/result.json` in the configured build directory. If a
-sibling `public/` directory exists, it writes the status file to
-`../public/bootstrap-status.json`. Otherwise, the status file is
-`stage_loop/bootstrap-status.json` in the configured build directory.
+The stage loop compares each stage's frontend and backend C with the
+previous stage's corresponding files. A **fixpoint** means both pairs match
+byte for byte. Compiler behavior and native executable equality require
+separate evidence.
+
+### Compare successive stages
+
+Run the loop from the repository root. It uses `ouro1` from the C output
+directory and invokes the bootstrap only if that seed is unavailable.
+Run `build` first to verify or refresh the seed after changing inputs.
+By default the loop generates up to three stages and stops at the first
+fixpoint.
+
+The loop writes `stage_loop/result.json` under the configured build directory.
+If the checkout has a sibling `public/` directory, the loop also writes
+`../public/bootstrap-status.json` **outside the checkout**. Otherwise it writes
+`stage_loop/bootstrap-status.json` in the build directory.
 
 ```sh
 sh scripts/stage_loop.sh
 ```
 
-Check the exit status and `result.json` for the recorded fixpoint and cache
-decision.
+Check the exit status first. On success, `result.json` records `pass`,
+`fixpoint`, `frontend_eq` and `backend_eq` as `true`. A true `fast_path` means
+the loop reused an earlier fixpoint. Otherwise, check each entry's `reused`
+field in `stage_reports`. A verified stage stamp can still supply an
+individual stage when the whole-loop shortcut is disabled.
 
 With caching enabled, a comparison without promotion can reuse static runtime
 objects built directly by the C compiler in the preceding stage of the same
@@ -725,37 +843,53 @@ run. Both generated C files must match byte for byte, and the compiler, command,
 source, dependency, and object checks must pass. Each stage has its own
 generated shards, link target, and build report.
 
-Promotion is the procedure for updating the committed generated C in
-`compiler/stage0/`. Use it only for an approved artifact change, with stage-loop
-evidence and a coordinated update to the pinned recovery inputs, matching runtime,
-and bundle metadata. On a fixpoint, `--promote` writes the two C files and
-`docs/generated_artifact_hashes.sha256` before it invokes the bootstrap in the
-same command. If the recovery manifest still pins different stage0 bytes, that
-bootstrap fails its input check after the files have been written. The recovery
-bundle is updated separately.
+### Check for generated artifact drift
 
-```sh
-sh scripts/stage_loop.sh --promote
-```
+Choose a mode for `python3 scripts/generated_artifact_drift_check.py`.
+Each mode includes the checks above it.
 
-The drift gate verifies the committed stage0 hash manifest and the historical
-bootstrap inputs. Its regeneration reference is the current P2 frontend and
-backend C, whose installed receipt must match the current source and host
-toolchain and retain the complete P1/P2 equality evidence. Fresh frontend
-regeneration and the stage-loop fixpoint must reproduce that verified pair.
-The frontend runs with its cache disabled in a new work directory for each
-invocation. The gate rejects manifest and other fast-path hits and checks the
-fresh output against its regeneration report.
-Missing, stale, or changed evidence fails the gate. The reference stays in the
-configured bootstrap directory; regeneration does not update committed stage0.
+| Mode | Checks |
+| --- | --- |
+| `--mode hashes` (default) | Checks the committed stage0 files against [the hash manifest](generated_artifact_hashes.sha256) and checks their generated C markers. |
+| `--mode frontend` | Verifies the pinned bootstrap inputs and installed compiler evidence. Regenerates the frontend in a new directory with caching disabled and compares it with P2's `driver_u.c`. |
+| `--mode stage-loop` | Runs the stage loop and compares both files from its fixpoint with P2's `driver_u.c` and `backend_u.c`. |
+
+For the two regeneration modes, first run a plain `build` with the same
+configuration. The installed receipt must match the current original
+sources and host toolchain. Keep the complete P1/P2 evidence in the
+configured bootstrap directory. The gate checks it before and after
+regeneration, rejects frontend manifest and other fast-path hits during
+the fresh regeneration, and verifies the output against its report.
+The default drift report is
+`_build/generated_artifact_drift/generated-artifact-drift.json`.
 
 Windows staging C may use CRLF. The promotion writer normalizes it to LF.
 Drift checks compare promotion-normalized bytes for the regenerated output and
 its P2 reference and record the raw staging hashes. Hand editing stage0 breaks
 this reproducibility check.
 
-[CI](ci.md#local-profiles) owns the heavier stage-loop profile for compiler,
-frontend, extraction, backend, or promotion changes.
+For compiler, frontend, extraction, backend or promotion changes, see
+the [full stage-loop profile](ci.md#local-profiles).
+
+### Promote a fixpoint
+
+Promote only an approved artifact change. Keep the source or generator
+change, regeneration command, matching hashes and stage-loop evidence
+together. Coordinate changes to the [pinned recovery inputs](#pinned-recovery-inputs),
+runtime and bundle metadata separately.
+
+**Promotion can leave tracked files changed even if the command fails.**
+After recording a fixpoint, `--promote` writes the two C files in
+`compiler/stage0/` and `docs/generated_artifact_hashes.sha256` before it
+invokes the bootstrap. If the recovery manifest still pins different
+stage0 bytes, the bootstrap fails its input check. A passing `result.json`
+alone cannot confirm that promotion succeeded.
+
+```sh
+sh scripts/stage_loop.sh --promote
+```
+
+### Regenerate the API reference
 
 After changing a standard-library API or its generator, regenerate the
 committed pages in `docs/api/`. This command builds the documentation tool,
@@ -767,7 +901,9 @@ sh scripts/doc_suite.sh --regen
 ```
 
 Review the generated diff and check it with `sh scripts/doc_suite.sh`.
-Keep changes to the API source or generator.
+If the launcher reports `SKIP` because no C compiler is available, the suite
+did not run, even if the shell returned zero. Keep the API source or
+generator changes with the generated diff.
 
 ## Compiler checking
 
@@ -777,15 +913,18 @@ required tools or failed probes block the profile.
 
 ## Memory behavior
 
+### C runtime and frontend lifetimes
+
 The C runtime uses a process-lifetime allocation model. Compiler and tool paths
 therefore control peak memory through bounded processes, phase-local heaps,
 smaller dependency cones, generated-C sharding, and explicit memory budgets.
-Each value is one 24-byte cell (constructors keep up to two fields inline and
-larger field lists directly after the cell), nullary constructors and small
-nats are interned, and `ouro_app`/`ouro_case` hand a single-use closure or
-thunk back to the phase allocator the moment it is consumed. Handwritten hosts
-that keep a closure across calls use `ouro_apply`, which never reclaims. These
-keep native check paths well under their former multi-GiB peaks.
+On 64-bit hosts each value occupies a 24-byte cell. Constructors keep up to
+two fields inline and store larger field lists directly after the cell.
+The runtime interns nullary constructors and small natural numbers.
+`ouro_app` and `ouro_case` return single-use closures or thunks to the phase
+allocator as soon as they consume them. Handwritten hosts that keep a closure
+across calls use `ouro_apply`, which leaves the closure allocated.
+
 Import lexing reclaims each token step's intern lookup. The retained token and
 intern delta stay; the comparison spine of earlier names does not. Token and
 span callbacks use nested allocation contexts and return into the caller's
@@ -793,7 +932,8 @@ allocator, so an enclosing phase reset cannot invalidate borrowed arguments.
 The native frontend preserves the checked result in permanent storage and
 releases compilation temporaries before scanning source for diagnostics. A
 large rejected module therefore does not retain both phases' temporary heaps.
-C-hosted `native-build` links the same `frontend_link` seams and routes
+
+C-hosted `native-build` links the same `frontend_link` functions and routes
 `compile_checked_units` through them, so a compiler-sized PE build does not
 keep every parse and elaboration temporary in one bump arena.
 The curried entry isolates compilation banks from the caller and copies its
@@ -803,37 +943,45 @@ their existing lifetimes across later compilations. The focused
 [`frontend_link_selftest.c`](../runtime/frontend_link_selftest.c) probes cover
 caller output arguments, retained results, typed failures, nested contexts,
 allocation-context restoration, and exact declaration replay under the shared
-memory limit; they do not replace the compiler or PR gates.
+memory limit. The compiler and PR gates remain required.
+
 `sh scripts/frontend_security_suite.sh` builds and runs these C producer
 probes and the MIR selftests against one fresh `tools/native_build.ouro` backend.
 To select a diagnostic producer directly, run
 `python scripts/frontend_host_suite.py --compiler PATH --out _build/frontend_host --jobs 1`.
-The report records producer, source, generated-code and executable hashes;
-this host evidence does not establish native N1/N2/N3 bootstrap.
+The report records producer, source, generated-code and executable hashes.
+Native N1/N2/N3 bootstrap requires separate evidence.
+
 Retained lexer suffixes share immutable byte storage that already belongs to
 their permanent bank. Crossing a bank boundary still copies the bytes before
 the source bank is released; parsing does not keep a full source copy per token.
-The same producer may wrap `mir_gc_infer`, `mir_gc_annotate`, `mir_gc_check`,
+
+### Native lowering and validation
+
+The C producer may wrap `mir_gc_infer`, `mir_gc_annotate`, `mir_gc_check`,
 `x64_encode`, `codegen_assemble`, `mir_live_facts`, `codegen_parts`,
 `codegen_live_instructions`, `codegen_instruction`, `codegen_block`, and
 `codegen_body` with equivalent host walks, including managed allocation and
-managed-context instructions;
-unknown shapes fall back to the generated closures. Those wraps are a
-lifetime and time seam, not a second acceptance checker.
-Per-global lowering clones only new phase cells onto the permanent bank;
-a deep clone of the whole checked program on every declaration is a host
-lifetime bug, not extra acceptance. Managed lowering also shares one canonical
-lookup environment across runtime helper resolution, raw lowering, and global
-checks. Each helper still checks its body and complete normalized signature.
+managed-context instructions. Unknown shapes fall back to the generated
+closures. The wrappers control memory use and execution time. Acceptance
+stays with the checker.
+
+Per-global lowering clones only new phase cells onto the permanent bank.
+This avoids copying the whole checked program for every declaration.
+Managed lowering shares one canonical lookup environment across runtime
+helper resolution, raw lowering and global checks. Each helper still checks
+its body and complete normalized signature.
 Native lowering's declaration replay uses the same per-declaration lifetime
 callback as initial checking. Each call isolates its work banks, then copies new
 result cells into the restored caller allocator while sharing caller-owned terms
 and the earlier signature. The public `lower_recheck_program` entry retains
 the exact checker, complete metadata/body comparison, and typed failures.
+
 The temporary N1 host releases prepare-phase storage and each raw contract's
 lowering temporaries while retaining ordered results and the first typed error.
 Phase checkpoints rebind the checked program, entry, and fuel used by scalar
 fallback. The managed finish phase retains its own per-global allocation marks.
+
 PE byte validation uses an Ouro callback that checks a chunk and returns its
 unvisited suffix. Its partial application captures only that chunk's size and
 remaining bytes. The C producer retains this capture before the allocation
@@ -841,9 +989,11 @@ mark, then retains each callback result and releases the chunk's checking and
 suffix-traversal temporaries. Packed suffixes share the retained immutable
 buffer; the original bytes, complete validation, and first typed error remain
 unchanged.
-MIR node and flow hard ceilings are
-`pe_byte3_place` so the compiler-scale `native_compiler_limits` budget is
-a legal request. Exhaustion of that budget is still `MirResourceExhausted`.
+
+The [MIR budget ceilings](tcb.md#mir-budgets-and-validation-order) for nodes,
+bytes and flow are all `pe_byte3_place`. They allow the compiler-scale
+`native_compiler_limits` request. Exhausting the budget returns
+`MirResourceExhausted`.
 Lowering each expression also preserves its result before releasing that
 call's temporary allocations; the surrounding declaration pipeline stays live.
 Preflight compilation and elaboration use the same result-preserving boundary,
@@ -851,6 +1001,9 @@ so completed attempts release their temporary graphs before the next pass.
 The preflight fallback tests whether a surface reaches its required depth,
 stopping at that threshold instead of computing every exact subtree depth.
 Its complete hole scan and declaration checks still run.
+
+### Analyzer limits
+
 Large analyzer profiles also run native file-local work in low-priority child
 processes with a short inter-file pause; structured families use the same
 bounded path instead of retaining every source unit in one runtime arena.
@@ -867,14 +1020,21 @@ That case requires an `ANALYZE_DRIVE` result.
 The bounded analyzer wrapper requires the repository Python runner; it fails
 closed when Python is unavailable unless that same override is explicit.
 
-Frontend regeneration emits its translation units in parallel, and each unit is
-a full native process holding its own arena, so a low-memory host running the
-default fan-out is the main remaining OOM risk. `scripts/frontend_regen.py`
-caps the pool to what free RAM can hold: a healthy machine keeps its full
-`OURO_FRONTEND_JOBS` count, and only a starved host is throttled toward one
-worker (never below). Tune it with `OURO_FRONTEND_WORKER_MB` (per-worker
-estimate) and `OURO_MEM_RESERVE_MB` (headroom to leave free), or set
-`OURO_MEM_AWARE_JOBS=0` to disable the cap.
+### Frontend worker limits
+
+Each frontend worker emits a translation unit in a separate process with
+its own allocation arena. On a low-memory host, use `--jobs 1` for serial frontend
+regeneration. Without `--jobs`, the standalone generator reads
+`OURO_FRONTEND_JOBS`, then `OURO_JOBS`, and otherwise requests ten workers.
+
+The generator limits the pool by available CPU slots, the parent or cgroup
+memory budget and a free-memory estimate. It keeps at least one worker.
+`OURO_FRONTEND_WORKER_MB` sets the estimate per worker and
+`OURO_MEM_RESERVE_MB` sets the headroom. Both default to 1024 MiB.
+`OURO_MEM_AWARE_JOBS=0` disables the free-memory adjustment. Parent and
+cgroup limits still apply.
+
+### Memory reports
 
 Memory regressions belong in measured reports with the exact command, input,
 host, and peak RSS. Declaration-aware root checking adds a bounded second
@@ -891,6 +1051,8 @@ only installed tools were imported. Selecting one of those install cases still
 prepares its actual destination; the report directory does not move that target.
 Disabling the cache still forces fresh compilation and retains the same limits.
 
+### Automatic source loading
+
 The import collector jumps between lexical candidates in ordinary source to
 avoid retaining per-byte traversal temporaries across an entire dependency
 tree. It keeps compiler string decoding and delegates alias/open handling to
@@ -904,7 +1066,7 @@ into a `CollectSnapshot`. Automatic checking and image generation accept
 that type and run without a reader. Explicit-unit and freshness checks use
 their own input paths.
 
-Relevant checks include:
+### Memory and cache checks
 
 ```sh
 python3 scripts/memory_budget_suite.py
@@ -925,10 +1087,11 @@ state when interpreting the timings.
 python3 scripts/bench_suite.py --out _build/bench
 ```
 
-The harness writes `report.json` and `report.md` to the output directory. A
-`PASS` result means the commands returned their expected exit codes. Use
-[comparable measurements](code_optimization.md#measure-the-effect) for claims
-about performance changes.
+The harness writes `report.json` and `report.md` to the output directory.
+Check the `status` field. `PASS` means the commands returned their expected
+exit codes. If `sh` is unavailable, the harness exits zero with `SKIP` and
+records no measurements. Base performance claims on
+[comparable measurements](code_optimization.md#measure-the-effect).
 
 ### Core conversion experiment
 
@@ -943,8 +1106,9 @@ python3 -B scripts/bench_suite.py --core-conversion _build/bench/conversion/prob
   --rounds 20 --samples 5
 ```
 
-With a Windows-host compiler, use the `.exe` filenames for both `ouro1` and
-the probe in these commands.
+On Windows, keep the default `--compiler _build/c/ouro1` path. The native
+tool builder adds `.exe` to the probe's output path, so pass
+`_build/bench/conversion/probe.exe` to `--core-conversion`.
 
 The probe checks `samples/bench/core_suite.ouro` and extracts the declared types
 of `id` and `comp`. It also constructs closed types that exercise dependent Pi

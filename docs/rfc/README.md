@@ -5,15 +5,22 @@ boundary, compatibility, packages, runtime, or repository architecture.
 Include the alternatives and migration consequences that reviewers need to
 evaluate the decision.
 
+Use the [RFC index](#index) to find a decision. This page also records
+[systems design decisions](#systems-design-decisions) and
+[RFC 0006 on browser extension libraries](#rfc-0006-browser-extension-libraries).
+
 ## Process
 
 1. Copy the [RFC template](0000-template.md) to the next available number.
+   The [index](#index) includes RFCs recorded on this page.
 2. Describe the problem, proposed behavior, compatibility impact, alternatives,
    tests, and documentation.
-3. Open a pull request for discussion.
+3. Open a [pull request](../../CONTRIBUTING.md#opening-a-pull-request)
+   for discussion with the RFC marked `proposed`.
 4. Mark the RFC `accepted`, `rejected`, `withdrawn`, or `superseded` when a
    decision is made.
-5. Link implementation pull requests that establish the RFC's status.
+5. Link the implementation pull requests and the reference pages for the
+   behavior they implement.
 
 Small bug fixes, internal refactors, documentation corrections, and behavior
 already fixed by an accepted contract do not need an RFC.
@@ -29,14 +36,19 @@ already fixed by an accepted contract do not need an RFC.
 | [0005](0005-performance-execution-contracts.md) | Accepted | Proof relevance, affine buffers, and specialized Win64 execution |
 | [0006](#rfc-0006-browser-extension-libraries) | Proposed | Experimental WebAssembly libraries for browser extensions |
 
-For implemented behavior, consult the corresponding source, tests, and
-[canonical reference](../README.md).
+Status records the design decision. A proposed RFC may already have an
+experimental implementation. An accepted RFC can describe a narrower or
+earlier implementation than the current one. Check the [canonical
+reference](../README.md), source, and tests for the behavior in this revision.
 
 ## Systems design decisions
 
-The E1 models use D01–D06 as working assumptions. The systems foundation
-remains a proposal. [Proposed systems foundation](../design.md#proposed-systems-foundation) ·
-[Systems contract support](../architecture.md#systems-contract-support)
+The [systems foundation](../design.md#proposed-systems-foundation) remains
+a proposal. The E1 [memory model](../../tests/compiler/systems/memory_model.ouro)
+and [resource model](../../tests/compiler/systems/resource_model.ouro)
+use D01–D06 as working assumptions. The remaining rows identify decisions
+for specific experiments and open questions. See [systems contract
+support](../architecture.md#systems-contract-support) for implemented limits.
 
 | ID | Proposal | E1 status | Decision needed for later work |
 | --- | --- | --- | --- |
@@ -53,29 +65,33 @@ remains a proposal. [Proposed systems foundation](../design.md#proposed-systems-
 | D11 | Choose a library and link mode before E6. | Pending | Choose between a narrow shared-image format and an external linker in a separately approved integration mode. |
 | D12 | Keep transfer, thread affinity, and effects explicit at the concurrency boundary. | Approved for the closed Win64 worker in RFC 0005 | A general memory model is required before exposing shared mutation, atomics or general thread APIs. |
 
-The immutable view slice uses a retained owner and its byte length. The
-experimental mutable buffer plan uses one private Win64 allocation. Plans
-check moves, lexical loans, initialization and structured cleanup before
-execution. RFC 0005 extends this model with structured affine buffer programs,
-explicit proof parameters, and closed Win64 workers. General resource values,
-layouts and shared memory still need design decisions.
-The current build and release requirements apply throughout.
-[Native toolchain contract](../design.md#native-toolchain-contract) ·
-[Checked buffer plans](../architecture.md#checked-buffer-plans) ·
-[Checked execution erasure](../syntax.md#checked-execution-erasure) ·
-[Performance execution contracts](0005-performance-execution-contracts.md) ·
-[Generated artifacts and stage loop](../build.md#generated-artifacts-and-stage-loop)
+An immutable view retains its owner and byte length. A [checked buffer
+plan](../architecture.md#checked-buffer-plans) uses one private Win64
+allocation and checks moves, lexical loans, initialization, and structured
+cleanup before execution. [RFC 0005](0005-performance-execution-contracts.md)
+extends this model with structured affine buffer programs, [explicit proof
+parameters](../syntax.md#checked-execution-erasure), and closed Win64
+workers. General resource values, layouts, and shared memory still need
+design decisions. The [native toolchain contract](../design.md#native-toolchain-contract)
+and [stage-loop requirements](../build.md#generated-artifacts-and-stage-loop)
+apply throughout.
 
 ## RFC 0006: Browser extension libraries
 
 - Status: proposed
 - Created: 2026-12-03
 
+To try the experiment, [build a library](../tooling.md#browser-library-build)
+and [package an extension](../tooling.md#package-a-browser-extension).
+For the proposal, review the [design](#proposal), [trust boundary](#trust-and-security),
+[baseline evidence](#baseline-and-browser-profiles), [development gate](#development-gate),
+[production gate](#production-gate), and [roadmap](#roadmap).
+
 ### Summary
 
-Provide a general-purpose platform for browser extensions that use Ouro for
-application logic. The first experiment compiles a checked Ouro library to C,
-then to WebAssembly using pinned LLVM tools. A versioned JavaScript boundary
+This proposal lets browser extensions call Ouro application logic. The first
+experiment compiles a checked Ouro library to C and then to WebAssembly
+using pinned LLVM tools. A versioned JavaScript boundary
 connects the library to WebExtensions and other Web APIs. The selected general
 extension profile handles public data and ordinary IndexedDB records. Secret
 key handles and encrypted storage require a separate profile. Each extension
@@ -91,20 +107,23 @@ checks needed for this execution model.
 
 ### Proposal
 
-The first experimental route is checked Ouro C emission followed by Clang and
-LLD 21.1.5 for `wasm32-unknown-emscripten`. It uses the Emscripten 6.0.8-git
-allocator and Binaryen 132 for Wasm validation. The build profile records
-input and output identities and defines layout, limits, and allowed module
-features. The scalar profiles
-use Wasm MVP with private, bounded linear memory and 32-bit pointers. Each
-module has explicit library exports, a versioned ABI, and no start function.
-Extension packaging consumes local artifacts. Compiler acceptance, engine
-validation, and extension installation are separate checks.
+The [builder](../../scripts/browser_wasm_build.py) takes checked Ouro C
+output and uses Clang and LLD 21.1.5 for `wasm32-unknown-emscripten`.
+It uses the Emscripten 6.0.8-git allocator and Binaryen 132 for Wasm
+validation. The [build receipt](../build.md#browser-build-inventory)
+identifies inputs and outputs. The [target profiles](../../scripts/browser_wasm_target.py)
+use Wasm MVP, 32-bit pointers, 256 KiB of initial linear memory, a 4 MiB
+maximum, and a 64 KiB stack. Each module has explicit library exports, a
+versioned ABI, and no start function. Extension packaging consumes local
+artifacts. Compiler acceptance, engine validation, and extension
+installation are separate checks.
 
-The separate `wasm32-browser-bytes-v1` profile gives its bundled adapter
-access to module-owned memory. The application exchanges owned byte
-snapshots up to 16 KiB through a single synchronous export.
-[Byte profile and trust boundary](../tcb.md#browser-runtime-lifetimes)
+The [scalar profiles](../../runtime/browser/abi.mjs) keep linear memory
+private. The `wasm32-browser-bytes-v1` profile gives its
+[bundled adapter](../../runtime/browser/bytes.mjs) access to module-owned
+memory. The application exchanges owned byte snapshots up to 16 KiB through
+a single synchronous export. See [browser runtime lifetimes](../tcb.md#browser-runtime-lifetimes)
+for the trust boundary.
 
 | Layer | Responsibility |
 | --- | --- |
@@ -168,12 +187,19 @@ APIs, with a separate installation and messaging trust boundary.
 
 ### Validation
 
+The two gates below are proposed acceptance criteria. The observations
+apply to the recorded revisions, hosts, and browser versions. Open gaps
+include Firefox shutdown failures on Windows, interruption of a pending
+Firefox task, and an independent offline rebuild.
+
 #### Baseline and browser profiles
 
-The upstream reference is `eluvane/ouro` `main` at
-`a0aca62f876ec20175c611503cacbef297d9d301`. The local comparison revision is
-`958f5c0976297cf0fabe13a5b792bfb7cd071fa5`. Each revision needs its own evidence.
-[Upstream commit](https://github.com/eluvane/ouro/commit/a0aca62f876ec20175c611503cacbef297d9d301)
+The original comparison used `eluvane/ouro` `main` at
+[`a0aca62f876ec20175c611503cacbef297d9d301`](https://github.com/eluvane/ouro/commit/a0aca62f876ec20175c611503cacbef297d9d301)
+and local revision `958f5c0976297cf0fabe13a5b792bfb7cd071fa5`.
+Each revision needs its own evidence.
+
+##### Compiler and library evidence
 
 | Check | Evidence |
 | --- | --- |
@@ -187,11 +213,18 @@ The upstream reference is `eluvane/ouro` `main` at
 | Checked asynchronous extension | Ouro accepts public inputs of 1–64 bytes for SHA-256 and validates the 32-byte result. It refines the context byte into a `BoundedNat` on submission and again when restoring pending state. Both browsers exercised submission and restoration for all 256 wire values. [Checked event handler](../../tests/browser/checked_wasm_async_app.ouro) · [Application checks](../../tests/browser/checked_wasm_async_app.mjs) |
 | Portable binary decoding | The checked ULEB128 decoder passed 172 Node.js cases, including one token followed by an intact suffix in a 16 KiB buffer. Chromium 153.0.8010.12 and Firefox 151.0 decoded the canonical U64 maximum and returned the expected suffix in the packaged extension. [Ouro fixture](../../tests/browser/checked_wasm_uleb128.ouro) · [BigInt oracle](../../tests/browser/checked_wasm_uleb128.mjs) |
 | Build diagnostics | A generated wrapper failure identifies the requested export and its Ouro signature alongside the checker diagnostic. A uniquely located declaration gets a line and byte column. The optional local debug map links that source span and its C entry to the function index in the built Wasm. [Build command](../tooling.md#browser-library-build) · [Browser build tests](../../scripts/browser_wasm_build_test.py) |
+
+##### Host and browser evidence
+
+| Check | Evidence |
+| --- | --- |
 | JS host checks | Node.js 24.21.0 passed the ABI, task, transport, public crypto, and extension packaging tests. Its built-in Fetch also decoded a UTF-8 response from a local HTTP server, refused a redirect before reaching the destination, enforced a streaming size limit, and cancelled an open response. [Transport tests](../../runtime/browser/network.test.mjs) · [Packager fixtures](../../tests/browser/webextension.test.mjs) |
 | Chrome MV3 service worker | Playwright Chromium `Chrome/153.0.8010.12` loaded the checked Bool, U64, and byte packages. The popup returned the expected Bool, the exact U64 maximum, and independent byte results before and after a worker restart. It rejected an unsupported message version. The checked multiply probe also returned its exact U64 result after each of 100 forced worker stops between completed requests. [Chromium runner](../../tests/browser/run_chromium_extension.py) |
 | Firefox MV3 event page | Firefox 155.0 installed the checked byte package. In a temporary test extension the shipped popup page exchanged messages with its event page and passed the byte checks. The Wasm conformance page also passed the closure, memory growth, public SHA-256, and IndexedDB checks. A test background module opened each page in a tab. [Firefox runner](../../tests/browser/run_firefox_extension.py) |
 | Browser transport | Chromium 153.0.8010.12 and Firefox 155.0 exercised bounded Fetch, including timeout, malformed data, truncation, redirect refusal, and correct delivery of overlapping requests. The WebSocket channel requires an opener supplied by the host to enforce the handshake policy. Its queue and cancellation tests use test sockets. [Loopback fixture](../../tests/browser/run_loopback_extension.py) · [Transport adapter tests](../../runtime/browser/network.test.mjs) |
 | Resource evidence | Both browsers produced local-read, compile, bind, and checked-call measurements. Chromium also reported launch to initial worker discovery, navigation to first checked form result, and sampled resident memory of the browser and its descendants during a byte workload. Diagnostic fixtures exercised closure release and repeated packed-byte calls. Package budgets cover raw Wasm and shipped JavaScript. [Measurement procedure](../ci.md#checked-browser-wasm-build) · [Closure fixture](../../tests/browser/checked_wasm_closure.mjs) · [Packed bytes](../../tests/browser/checked_wasm_packed_bytes.mjs) |
+
+##### Module size and behavior
 
 For the checked digest fixture, restricting the C dispatch table to its public
 wrapper reduced the Wasm from 96,559 to 54,713 bytes. The two builds used the
@@ -203,6 +236,8 @@ to 41,409 bytes and its gzip-9 size from 17,549 to 13,266 bytes. Both
 modules passed the same 172 checks. In the optimized module the exported
 function index changed from 168 to 176, as recorded in its debug map.
 [Build options](../tooling.md#browser-library-build)
+
+##### Application and lifecycle measurements
 
 An application with its own HTML, CSS and JavaScript used the same checked
 maximum function in Chromium 153.0.8010.12 and Firefox 151.0. In each
@@ -241,10 +276,15 @@ The page and browser process stayed open during the measurement.
 
 #### Development gate
 
-Acceptance of the experimental route requires four checked fixtures in both
-extension profiles. The scalar build tests cover source checking, linking, and
-export validation. The lifetime and memory-growth fixtures use diagnostic
-bridges for their specific ownership contracts.
+Development readiness (M-DEV) requires four checked fixtures in both
+extension profiles, rejection of invalid imports, exports, and target
+metadata, arithmetic and strict codec parity, bounded tasks,
+capability-scoped transport, and checked provider results. Retain exact
+browser and toolchain versions, revisions, artifact hashes, and results.
+
+The scalar build tests cover source checking, linking, and export validation.
+The lifetime and memory-growth fixtures use diagnostic bridges for their
+specific ownership contracts.
 
 | Fixture | Required result |
 | --- | --- |
@@ -252,6 +292,8 @@ bridges for their specific ownership contracts.
 | Closure and inductive value | Preserve behavior across the allowed host boundary without exposing managed object layout. Reject invalid tags and wrong ownership. |
 | Suspended computation | Keep a referenced Ouro value live until completion, deliver at most once, and release roots after completion or cancellation. |
 | Dense buffer and memory growth | Check live extents and endpoint arithmetic, preserve byte snapshots across growth, and reject stale views. |
+
+##### Source and byte limits
 
 `BoundedNat Domain limit` and `Bytes size` have checked constructors and
 rejection fixtures. The browser source collector reaches Win64 dependencies
@@ -299,6 +341,8 @@ calls against the original 8,192 bytes. The byte ABI still accepts inputs
 up to 16 KiB. [Hex fixture](../../tests/browser/checked_wasm_hex.mjs) ·
 [Codec contract](../practical_stdlib.md#checked-bytes)
 
+##### Public data and interruption
+
 The public-data fixture ran in Chromium 153.0.8010.12 and Firefox 155.0.
 Checked Ouro selects the bytes for a bounded loopback Fetch. The extension
 rejects a mismatched echo, hashes the correct reply with WebCrypto, and
@@ -318,18 +362,17 @@ checks for replay through that request's completion. Firefox background
 interruption during a pending task still needs its own lifecycle test.
 [Browser integration checks](../ci.md#checked-browser-wasm-build)
 
-Development readiness (M-DEV) also requires rejection of invalid imports,
-exports, and target metadata, arithmetic and strict codec parity, bounded
-tasks, capability-scoped transport, and checked provider results. Retain exact
-browser and toolchain versions, revisions, artifact hashes, and results.
-
 #### Production gate
 
 Platform production readiness (M-PLATFORM-PROD) requires M-DEV, bounded resource
 measurements, reproducible offline unsigned artifacts, dependency integrity and
 provenance, passing required checks on the release revision, and an independent
-audit of the affected trust boundaries. The Wasm receipt records SHA-256 for
-the build recipe inputs, checked source and C input closure, tool binaries,
+audit of the affected trust boundaries.
+
+##### Locked builds and recovery
+
+The Wasm receipt records SHA-256 for the build recipe inputs, checked
+source and C input closure, tool binaries,
 and outputs. With `--locked`, the builder requires a trusted version 2
 `Ouro.lock` and verifies each imported package tree. A native-installed package
 built successfully in this mode and the builder rejected a modified binary
@@ -343,6 +386,8 @@ marker. Automatic recovery after abrupt termination and an offline rebuild
 on an independent host remain open. [Package verification](../pkg.md#lockfile-and-verification) ·
 [Build inventory](../build.md#browser-build-inventory)
 
+##### Supply chain inventory
+
 The CycloneDX 1.6 inventory was checked against the unsigned maximum,
 public digest and locked-package extensions. They contained 12, 13 and 13
 files respectively. Their checked Ouro source closures contained four,
@@ -350,10 +395,12 @@ five and three files. Each inventory also identified 117 C sources and
 headers by hash. The locked example included the dependency version and
 its notice hash. [Packaging command](../tooling.md#package-a-browser-extension)
 
-For a profile that offers secret
-resources or encrypted storage, acceptance includes cleanup of known copies,
-authenticated transactional updates, and recovery under interruption and
-concurrent writers. Supported claims must state the measured scope of the
+##### Secret resources
+
+For a profile that offers secret resources or encrypted storage, acceptance
+includes cleanup of known copies, authenticated transactional updates, and
+recovery under interruption and concurrent writers. Supported claims must
+state the measured scope of the
 browser, lifecycle, side-channel, and recovery guarantees. Applications remain
 responsible for validating their own use of the platform.
 
@@ -385,6 +432,7 @@ boundaries it changes.
 
 The command reference owns the [browser build](../tooling.md#browser-library-build)
 and [extension packaging](../tooling.md#package-a-browser-extension) commands.
-[Browser runtime lifetimes](../tcb.md#browser-runtime-lifetimes) describes the runtime boundary
-and current byte and resource behavior. The [CI reference](../ci.md) defines
-existing native checks and the evidence expected for any later browser gate.
+[Browser runtime lifetimes](../tcb.md#browser-runtime-lifetimes) describes
+the runtime boundary and current byte and resource behavior. The
+[CI reference](../ci.md#checked-browser-wasm-build) covers local browser
+checks and measurement procedures.

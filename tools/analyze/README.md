@@ -14,15 +14,29 @@ The `ouro1 analyze` wrapper coordinates two Ouro programs.
   compiler frontend and runs the requested structured families. The shared
   frontend and `Ast` dependencies are linked into this binary.
 
-Run the wrapper from the repository root.
+After [building the bootstrap toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain),
+run the wrapper from the repository root in a POSIX-compatible shell.
+Start with one source or a pair of diagnostic fixtures.
 
 ```sh
-sh scripts/ouro1.sh analyze --strict --enable-strict
 sh scripts/ouro1.sh analyze --strict --enable-cfg --scope tools/analyze/cfg.ouro
+sh scripts/ouro1.sh analyze --strict --include-fixtures --enable-taint --scope tests/analyze/taint_good
 sh scripts/ouro1.sh analyze --strict --include-fixtures --enable-taint --scope tests/analyze/taint_bad
 ```
 
-`scripts/ouro1.sh analyze` runs the base runner on every call and the drive only when a structured flag is present. `ANALYZE_OK` is printed only when both binaries are clean; any `OURO-*` line or rejected source makes the command exit `1`.
+The [good fixture](../../tests/analyze/golden/taint_good.txt) should exit 0.
+The [bad fixture](../../tests/analyze/golden/taint_bad.txt) should exit 1 and
+end with the following line.
+
+```text
+ANALYZE_DRIVE files=3 findings=5 rejected=0 families=taint
+```
+
+The wrapper always runs the base checks. A [structured flag](#flags-and-family-sets)
+also selects the drive unless base preflight fails. The wrapper prints
+`ANALYZE_OK` only on success. A diagnostic, even one labeled `warning`, or a
+rejected source makes the command exit 1. Use [bounded execution](#bounded-execution)
+to choose a scope and the [fixture contract](#fixture-contract) to test a rule.
 
 ## Native bounded entry
 
@@ -93,13 +107,36 @@ checking, the native laws and actual worker probes remain required.
 
 ## Bounded execution
 
-Both binaries run through `scripts/analyze_bounded.py`, one low-priority native process per file, because the extracted runtime keeps a process-lifetime arena. Scope, batch, and keep policy live in `bounded_text.ouro` (`bounded_run`) and are typechecked by the precision suite; the process supervisor is still the Python runner. Limits on a local host:
+The shell wrapper uses [analyze_bounded.py](../../scripts/analyze_bounded.py)
+to supervise native processes. The extracted runtime retains an arena for
+the lifetime of each process. For scopes the supervisor enumerates, it runs
+the drive once per file. It can split large base runs into file-local checks,
+a separate strict format pass when requested, and one architecture pass over
+compact import data. Small scopes can run directly. Global checks and inputs
+with suppression directives require a combined base run.
+The [Ouro policy core](bounded_text.ouro) mirrors the fixture selection,
+scope limits and batch decision in `bounded_run`. The precision suite
+typechecks this core.
 
-- global base-runner modes (`--enable-deadcode`, `--enable-trust`, `--dump-facts`, `--enable-heavy`, `--enable-all`, `--architecture-only`) need a scope of at most 8 files and 64 KiB in total;
-- the drive rejects a single source larger than 40 KiB before starting; the limit covers every production source, and the memory suite selects the largest current source for the budget row `analyzer-drive-largest-file` in `quality/memory_budgets.json`;
+Use the two-argument form `--scope PATH` for this supervisor. The native
+base runner also accepts `--scope=PATH`, but the Python argument parser sends
+that form directly to the binary. The following limits apply to scopes the
+supervisor enumerates.
+
+- Global base-runner modes (`--enable-deadcode`, `--enable-trust`, `--dump-facts`,
+  `--enable-heavy`, `--enable-all`, `--architecture-only`) need a scope of
+  at most 8 files and 64 KiB in total.
+- A structured run rejects any source larger than 40 KiB before starting
+  the drive. The memory suite uses the largest current source for
+  `analyzer-drive-largest-file` in `quality/memory_budgets.json`.
 - `OURO_ANALYZE_ALLOW_UNBOUNDED=1` lifts both guards and is meant for a dedicated high-memory host only.
 
-The wrapper requires the repository Python runner and fails closed without it unless the same override is explicit. Dump the base runner's fact table with `sh scripts/ouro1.sh analyze --dump-facts --scope PATH`.
+The wrapper requires Python unless the same override is explicit. To inspect
+the base runner's facts for one file, use the following command.
+
+```sh
+sh scripts/ouro1.sh analyze --dump-facts --scope std/args.ouro
+```
 
 Both native runners use `tools/quality/source.ouro` for checked source discovery
 and reads. The base runner preserves repeated `--scope` and `--scope=PATH`
@@ -110,7 +147,7 @@ selectable. Fixture opt-in and the default `std`, `compiler`, `tools/analyze`,
 and `samples` scopes remain unchanged. These native checks do not replace the
 Python wrapper's inventory, skeleton, or budget responsibilities. See
 [quality input boundaries](../../docs/quality.md#native-input-boundary-and-host-adapter-retirement)
-for Unicode path checks and the Windows C-host UTF-8 process manifest.
+for the shared path and read checks.
 
 ## Structured drive
 
@@ -135,9 +172,13 @@ Every core returns issues that `drive.ouro` turns into `Finding` values (`findin
 ANALYZE_DRIVE files=N findings=N rejected=N families=effects,capability
 ```
 
-`rejected` counts sources the frontend could not build a unit for; each one is reported on stderr as `PATH: structured analyzer could not build the unit: WHY` and is never counted as clean. The drive exits `1` on any finding or rejection.
+`rejected` counts read failures and sources for which the frontend could
+not build a unit. The drive reports read errors on stderr. A frontend
+rejection uses `PATH: structured analyzer could not build the unit: WHY`.
+The drive exits 1 on any finding or rejection.
 
-`--print-families` prints `ANALYZE_FAMILIES families=...` for the selected flags
+The standalone drive's `--print-families` prints
+`ANALYZE_FAMILIES families=...` for the selected flags
 without reading sources. It is profile metadata, not an analysis completion
 report. The bounded runner queries this native owner once per sweep, then
 requires one processed file per worker and matching family lists, diagnostic
@@ -146,16 +187,32 @@ the run, including in the advisory production sweep.
 
 ### Flags and family sets
 
-One flag per family: `--enable-effects`, `--enable-capability`, `--enable-extract`, `--enable-match`, `--enable-cfg`, `--enable-dataflow`, `--enable-semantic`, `--enable-property`, `--enable-absint`, `--enable-symexec`, `--enable-taint`, `--enable-contracts`, `--enable-metrics` (complexity, bounds, minimal), `--enable-duplication`, `--enable-trust`, `--enable-simplify`, `--enable-perf`, `--enable-naming`, `--enable-errors`. The unions are:
+Prefix any family below with `--enable-` to select it individually. For
+example, `--enable-metrics` selects complexity, bounds and minimality checks.
+The drive combines repeated or overlapping selections in the canonical
+order in [drive.ouro](drive.ouro).
 
 | Flag | Families |
 | --- | --- |
 | `--enable-light` | effects, match, cfg, dataflow, semantic, property, metrics, simplify, perf, naming, errors |
 | `--enable-heavy` | capability, extract, taint, contracts, absint, symexec, duplication, trust |
-| `--enable-strict` | the promoted set below |
-| `--enable-all` | every family |
+| `--enable-style` | dataflow, metrics, simplify, perf, naming |
+| `--enable-strict` | The production set, currently all 19 structured families |
+| `--enable-all` | All 19 structured families |
 
-`--enable-trust`, `--enable-heavy`, and `--enable-all` also switch on the base runner's import-graph trust pass (`OURO-TRUST001`) over the same scope, and `--enable-all` its dead-code pass, which is why those flags are bounded like the other global modes.
+The **base runner** treats these flags differently. `--enable-light` adds
+format checks. `--enable-heavy` and `--enable-trust` add import-graph trust
+checks. `--enable-all` adds both passes and dead-code analysis, so it has a
+[global scope limit](#bounded-execution). `--enable-strict` selects only the
+structured set. Combine it with `--strict` to include strict base policy.
+
+```sh
+sh scripts/ouro1.sh analyze --strict --enable-strict
+```
+
+`--enable-redundant-work` selects `perf` with extra
+[audit checks](#redundant-work-audit). The banner still lists `perf`.
+Selecting all families alone leaves these extra checks off.
 
 ## Strict quality-gate status
 
@@ -167,11 +224,13 @@ The structured families are selected with `--enable-strict` and checked by the
 nightly production sweep. Intentionally bad fixtures require
 `--include-fixtures` and an explicit scope.
 
-The nightly sweep reads `quality/analyze_production.json`, rejects unlisted
-frontend failures and stale allowances, and counts the all-family sweep for
-triage. Default `analyze --strict` stays on the smaller base runner because
-the structured drive needs a larger memory budget. [CI](../../docs/ci.md#local-profiles)
-owns the current gate schedule and result.
+The [production suite](../../scripts/analyze_production_suite.py) uses the
+drive directly. Its [policy](../../quality/analyze_production.json) includes
+the full `tools` tree, beyond the wrapper's default `tools/analyze` scope.
+Any strict finding fails the gate. Both sweeps check frontend rejections by
+path and reason and reject stale allowances. The all-family report can
+reuse the strict result when the family selections, sources and binary match.
+See [CI](../../docs/ci.md#local-profiles) for the gate schedule.
 
 A clean base run prints `ANALYZE_OK` with coverage counts. Any finding, rejected
 source, missing worker result, or inconsistent count fails the bounded runner.
@@ -180,14 +239,14 @@ source, missing worker result, or inconsistent count fails the bounded runner.
 
 | Source | Entry | Diagnostics | Input |
 | --- | --- | --- | --- |
-| `ast.ouro` | `ast_children`, `ast_any`, `ast_exists`, `ast_arms`, `ast_core_body` | shared surface `Ast` | One 22-constructor inductive shared by every structured core, with the spine, binder, arm (`AstArm`), scrutinee, and declared-type helpers they need. |
+| `ast.ouro` | `ast_children`, `ast_any`, `ast_exists`, `ast_arms`, `ast_core_body` | shared surface `Ast` | Shared expression tree with application, binder, arm, scrutinee and declared-type helpers. |
 | `expr_adapt.ouro` | `adapt` | Expr → Ast | Total adapter from `compiler/ast.ouro`; the drive runs it per definition. |
 | `string_prims.ouro` | string host primitives | shared by analyzer cores | `String` and `prim_string_*` without `std/runtime.ouro`'s Windows platform cone. |
 | `unit.ouro` | `unit_of_source` | `AnalysisUnit` | Frontend pipeline into defs with name/line, `UnitTypes`, `CapIds`, layer marks. |
 | `finding.ouro` | `show_finding`, `rule_of_code`, `sort_findings`, `dedupe_findings` | `Finding` | Structured diagnostic plus the code → family/rule/message/hint table. |
-| `drive_env.ouro` | `DriveEnv`, `DefInfo`, `finding_at`, `fam_on` | shared by the drive modules | Family names, the per-unit environment, the per-definition record, and the finding constructor the wiring modules share. |
+| `drive_env.ouro` | `DriveEnv`, `DriveDefInfo`, `finding_at`, `fam_on` | shared by the drive modules | Family names, the per-unit environment, the per-definition record, and the finding constructor the wiring modules share. |
 | `drive_smells.ouro` | `simplify_findings`, `perf_findings`, `naming_findings`, `errors_findings`, `ctor_name_findings` | simplify, perf, naming, errors | Resolves the names those cores key on and maps their issues to codes. |
-| `drive.ouro` | `drive_findings`, `all_families` | structured families | Runs the enabled families over one unit and maps issues to codes. Light/heavy cores are wired through `drive_light.ouro` and `drive_heavy.ouro` so no single selected file keep-imports every family implementation. |
+| `drive.ouro` | `drive_findings`, `all_families` | structured families | Runs the enabled families over one unit. The `drive_light_run.ouro`, `drive_heavy_run.ouro` and `drive_smells_run.ouro` modules expose their respective runners. |
 | `effects.ouro` | `analyze_effects` | `OURO-EFF001`–`006` | Pure holes, constant rebinding, unhandled `perform`, handle missing an op, discarded continuation, effect under `@pure`. |
 | `capability.ouro` | `analyze_capability` | `OURO-CAP001`–`004` | Call-site policy for `prim_fs_*` (including rename), process capture, HTTP request, their retained legacy raw names, and host-fast Peano bodies. |
 | `extract_leak.ouro` | `analyze_extract_leak` | `OURO-XTR001`–`003` | Type-as-value, proof/Sort in IO, kernel names from std. |
@@ -204,9 +263,8 @@ source, missing worker result, or inconsistent count fails the bounded runner.
 | `duplication.ouro` | `analyze_duplication`, `alpha_eq`, `near_eq` | `OURO-DUP001`–`002` | Structural clone detection over all definitions of a unit with binder alpha-renaming and global-id preservation. |
 | `simplify.ouro` | `analyze_simplify` | `OURO-SIMP001`–`007` | Rewrite smells with the replacement in the finding: Bool match that returns or negates its scrutinee, arms sharing one body, eta-expanded lambda, `notb (notb e)`, `andb`/`orb` with a constant operand, arms that rebuild their own constructor. The definition of `notb` and lambdas that forward to the enclosing fix are exempt. |
 | `perf.ouro`, `perf_path.ouro`, `perf_tail.ouro`, `perf_work.ouro` | `analyze_perf`, `analyze_perf_for_audit` | `OURO-PERF001`–`007` | Cost smells include large literals or accumulator appends in recursion, `length` used for emptiness, repeated calls and conversions, strict Boolean operands containing control flow, and repeated measurement along recursion on a structural list tail. |
-| `naming.ouro` | `analyze_naming`, `nm_ctor_misspelt` | `OURO-NAME001`–`004` | Conventions the other cores depend on: a `_`-spelt binder that is read (shadowing-aware), one-character definition names, a capital initial on a value definition (type-level results are exempt), and lowercase or underscore constructors, anchored at the owning `inductive` line. |
+| `naming.ouro` | `analyze_naming`, `nm_ctor_misspelt` | `OURO-NAME001`, `003`, `004` | A read from a discard binder, an uppercase initial on a value definition (type-level results are exempt), or a lowercase or underscore constructor. Constructor findings point to the owning `inductive` line. |
 | `errors.ouro` | `analyze_errors` | `OURO-ERR001`–`003` | Declared `Either String` result (also under `IO`), a failure arm (`Left`, `Fail`) that drops its payload and returns the paired success constructor through lets, `do`, or `io_pure`, and `io_bind` over an `Either` whose result is bound to a discard. |
-
 | `format.ouro` | `analyze`, `format` | `OURO-FMT*` | Local text formatter/checker shared with `tools/fmt.ouro`. |
 | `policy_ids.ouro`, `host.ouro` | layer predicates, exit codes | — | Layer policy shared by the cores; profile and exit-code names for the base runner. |
 
@@ -226,8 +284,8 @@ and `OURO-DUP002` stay in this analyzer. The matching Shed proofs
 (`OURO-CLIPPY-REDUNDANT-004`, `OURO-CLIPPY-PERF-001`, `OURO-CLIPPY-ERROR-003`,
 `OURO-CLIPPY-CHECKED-006`, `OURO-CLIPPY-MAINT-007`) require registered
 contracts, closed enums, or token identity, and they leave the syntactic
-cases above to these warnings. The two IDs use different suppression syntax.
-See [Quality](../../docs/quality.md).
+cases above to these warnings. The analyzer and Shed use
+[different suppression directives](../../docs/quality.md#suppressions).
 
 ## Redundant-work audit
 
@@ -369,12 +427,13 @@ Every diagnostic emitted by either binary has:
 - witness/proof data;
 - deterministic ordering by file, line, column, code.
 
-Example:
+The [architecture fixture](../../tests/analyze/golden/architecture_bad.txt)
+contains this diagnostic.
 
 ```text
-path/to/file.ouro:3:8: error[OURO-ARCH002] architecture/forbidden-dependency-direction: import points from an inner layer to an outer layer
+tests/analyze/architecture_bad/inner.ouro:3:7: error[OURO-ARCH002] architecture/forbidden-dependency-direction: import points from an inner layer to an outer layer
   hint: Move the dependency behind an allowed lower-layer interface or add a versioned architecture-policy exception.
-  witness: edge path/to/file.ouro(layer=0) -> path/to/outer.ouro(layer=3)
+  witness: edge tests/analyze/architecture_bad/inner.ouro(layer=0) -> tests/analyze/architecture_bad/outer.ouro(layer=3)
 ```
 
 ## Current policy diagnostic families
@@ -424,7 +483,10 @@ The explicit production baseline is `quality/api_surface.tsv`. It is reproducibl
 - `OURO-TRUST004`: tainted value reaches proof/trusted path.
 - `OURO-TRUST005`: component violates declared TCB policy.
 
-`trust.ouro` consumes the effect and taint facts of the drive unit and the import facts of the base runner. It intentionally does not reimplement taint propagation.
+The base runner passes import edges to [trust.ouro](trust.ouro) for
+`OURO-TRUST001` and `OURO-TRUST005`. The drive passes per-definition
+effect and taint facts for `OURO-TRUST002` through `OURO-TRUST004`.
+Use `--enable-trust` on a bounded scope to run both checks.
 
 ### Suppressions
 
@@ -439,9 +501,20 @@ The native parser recognizes source suppressions in comments of the form `-- our
 
 ## Fixture contract
 
-`tests/analyze/` holds one directory per family with `bad` sources (one per code) and `good` sources that guard against false positives, each parsed by the real frontend. `tests/analyze/golden/` holds the expected output of every scope (`cfg_bad.txt`, `cfg_good.txt`, ...), and `tests/analyze/manifest.json` lists every scope with its codes and golden. `sh scripts/analyze_precision_suite.sh` typechecks every core, runs every scope, and compares the output with its golden line by line; `--regen` rewrites the goldens after a reviewed behavior change. `quality/diagnostics.json` points each structured code at its fixture, and `scripts/strict_quality_firewall.py` checks that those files exist.
+The [fixture manifest](../../tests/analyze/manifest.json) maps diagnostic
+scopes to codes and [golden output](../../tests/analyze/golden/).
+One source may emit several codes. Bad cases require the expected findings,
+and good cases guard against false positives. Structured cases use the
+compiler frontend. Base cases exercise the repository fact extractor.
+The [diagnostic registry](../../quality/diagnostics.json) also records
+fixture paths checked by the strict firewall.
 
-The production tree is an expectation, not a golden: `project_no_fp` requires `ANALYZE_OK` from `sh scripts/ouro1.sh analyze --strict`, and the nightly production suite requires zero findings from `--enable-strict`.
+The [precision suite](../../scripts/analyze_precision_suite.sh) compares
+registered goldens line by line and checks additional cases by exit status,
+diagnostic IDs or native assertions. Use `--regen` only after reviewing a
+behavior change. Inspect every changed golden. For the production tree,
+`project_no_fp` requires `ANALYZE_OK` from `sh scripts/ouro1.sh analyze --strict`.
+Coverage counts can change with the tree.
 
 ## Removed surfaces
 
@@ -453,5 +526,17 @@ is not evidence of a defect.
 
 ## Useful validation commands
 
-[CI](../../docs/ci.md#local-profiles) owns analyzer precision, production,
-resource-budget, and strict policy validation commands.
+To check a taint change, run the focused contracts first. The selector
+also includes the contracts and trust fixtures. The default extended
+suite adds core checks, launcher and report checks, native precision
+assertions and the production base run.
+
+```sh
+sh scripts/analyze_precision_suite.sh --profile=contracts --family=taint
+sh scripts/analyze_precision_suite.sh
+```
+
+By default, inspect the case output and errors in
+`_build/analyze_precision-contracts/` or `_build/analyze_precision/`.
+See [CI](../../docs/ci.md#local-profiles) for production, resource-budget
+and strict policy validation.

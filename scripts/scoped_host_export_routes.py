@@ -133,6 +133,7 @@ FLAT_HOST_EXPORT_ROUTES = (
     ("mir_check_declared_flow_with", "mir_check_declared_flow_with", ("compiler/native/mir_flow.ouro",)),
     ("mir_check_function", "mir_check_function", ("compiler/native/mir.ouro",)),
     ("mir_check_function_with", "mir_check_function_with", ("compiler/native/mir.ouro",)),
+    ("mir_check_indexed_flow_with", "mir_check_indexed_flow_with", ("compiler/native/mir_flow.ouro",)),
     ("mir_check_instruction_with", "mir_check_instruction_with", ("compiler/native/mir_types.ouro",)),
     ("mir_check_program", "mir_check_program", ("compiler/native/mir.ouro",)),
     ("mir_count_data", "mir_count_data", ("compiler/native/mir.ouro",)),
@@ -224,6 +225,7 @@ PACKED_ONLY_FRONTEND_EXPORT_ROUTES = (
     ("_lo", "env_indIds", "env_indIds", ("compiler/lower_env.ouro",)),
     ("_lo", "env_ctors", "env_ctors", ("compiler/lower_env.ouro",)),
     ("_lo", "env_declTypes", "env_declTypes", ("compiler/lower_env.ouro",)),
+    ("_lo", "env_defInfos", "env_defInfos", ("compiler/lower_env.ouro",)),
     ("_pl", "checked_program_c_emission_plan_indexed", "checked_program_c_emission_plan_indexed",
      ("compiler/checked_program_output.ouro",)),
 )

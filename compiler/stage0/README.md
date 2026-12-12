@@ -1,14 +1,18 @@
 # Stage0 bootstrap inputs
 
-`driver_u.c` and `backend_u.c` are generated C inputs. `driver_u.c` contains
-the lexer, parsers, desugaring, import resolution, lowering, and compiler from
-the split frontend.
+The [C bootstrap](../../docs/build.md#c-bootstrap) compiles these two generated
+files with their pinned historical runtime to build C0. `driver_u.c` packs
+the split frontend, including the lexer, parsers, desugaring, import
+resolution and lowering. `backend_u.c` supplies the C backend.
 
-Regenerate and promote these files through the
-[stage-loop procedure](../../docs/build.md#generated-artifacts-and-stage-loop).
-That procedure covers bootstrap-input changes, hashes, and required checks.
+The [first bootstrap manifest](../bootstrap/c-bootstrap-v1.json) and the
+[second bridge manifest](../bootstrap/bridge2-v1.json) pin the same pair.
+Do not hand-edit the generated C or regenerate either file in place. For
+an approved update, follow the [stage-loop and promotion procedure](../../docs/build.md#generated-artifacts-and-stage-loop).
+It covers the runtime, manifests, hashes and required checks.
 
-The stage loop uses `scripts/emit_frontend.sh` and `scripts/pack_frontend.py`.
-The legacy stripping step can remove leftover `Type` applications from old
-seeds. A backend with `normalize_ir` from `extract.ouro` must pass the packer
-with `--strict`.
+During the stage loop, [frontend regeneration](../../docs/build.md#frontend-regeneration)
+runs [the packer](../../scripts/pack_frontend.py) with `--strict`. It rejects
+leftover `Type` applications and constructor type fields. Their removal
+belongs to `normalize_ir` in [`extract.ouro`](../extract.ouro). The backend
+uses the packer's separate `--uniquify-only` mode.

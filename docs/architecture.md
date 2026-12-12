@@ -1,43 +1,62 @@
 # Architecture
 
-The declaration checker validates source compilation and evaluation before
-either can extract executable code. The bootstrap path emits C. The direct
-Windows backend and Ouro runtime implement parts of the
-[target native toolchain](design.md#native-toolchain-contract).
+Ouro checks a source module and its imports before it emits executable code.
+The [C path](#transitional-c-path) supports bootstrap and evaluation. The
+[Windows backend](#direct-windows-backend) emits PE32+ executables directly.
+The [Linux backend](#experimental-linux-backend) supports a smaller scalar
+subset. These paths share a checker and have different runtime requirements.
+
+Use the [systems inventory](#systems-contract-support) to trace a primitive
+from its checked signature to its machine representation. The
+[test map](#from-a-feature-to-its-tests) identifies fixtures for individual
+stages. [Design](design.md#native-toolchain-contract) defines the requirements
+for a standalone native toolchain.
 
 ## Main layers
 
 ```text
-Ouro source and complete import closure
-  -> canonical source, parsing, elaboration, and lowering
-  -> ordered Core declarations
-  -> compiler-owned declaration checking
-  -> CheckedProgram
-  -> extraction and C emission -> C compiler + repository runtime
-  -> or direct native lowering -> MIR -> x86-64 + PE32+
+Root module and source files for its imports
+  -> preprocessing, lexing and parsing -> Decl and Expr
+  -> module resolution and dependency ordering
+  -> desugaring and lowering -> Surface
+  -> elaboration -> CoreTerm and ordered FileItem plan
+  -> declaration and erasure checks -> CheckedProgram
+       ├─ extraction -> JsIR -> C -> host executable or browser library
+       ├─ native replay and lowering -> MIR -> Windows x86-64 PE32+
+       └─ native replay and scalar lowering -> MIR -> Linux x86-64 ELF64
 ```
 
-The C and Windows paths consume checked declarations. A successful parser,
-generated file, cache lookup, or tool wrapper cannot establish acceptance.
-Direct native lowering also validates supplied checked-program metadata before
-using it. Backend and runtime behavior require execution tests in addition to
-typechecking.
+An ordinary `check` can stop after building the checked program. It accepts
+library modules without an executable entry point. A build also needs a
+supported entry, operations and target ABI. To verify the resulting program's
+behavior, run the artifact on the target. A cache hit or matching generated
+files alone cannot establish that behavior.
 
 ## Source and frontend
 
-User programs, compiler modules, and tools are `.ouro` files. Source handling
-lives in `lexer.ouro`, `parser.ouro`, `source_text.ouro`, and
-`canonical_source.ouro`. Import collection and declaration ownership live in
-`import_resolve.ouro` and `module_registry.ouro`; `module_names.ouro` resolves
-references with lexical binder scope. Elaboration, lowering, and declaration
-checking live in `elab.ouro`, `lower.ouro`, and `file_elab.ouro`.
-`driver.ouro` and `pipeline.ouro` compose the stages.
+[`scripts/ouro1.sh`](../scripts/ouro1.sh) wraps the hosted compiler.
+[`scripts/coil.sh`](../scripts/coil.sh) exposes project commands and
+`Ouro.seal` records project defaults and package identity. Both launchers
+still use the transitional host build machinery.
 
-The frontend preprocesses import aliases, exposing clauses, and records
-before lexing and parsing. The module resolver binds internal qualification
-markers to directly imported units. The frontend rejects those markers in
-raw source. See [canonical source](canonical_source.md) for directive
-metadata, source mapping, and hash inputs.
+The [source driver](../compiler/driver.ouro) connects the
+[lexer](../compiler/lexer.ouro), parser, resolver and checker through the
+[pipeline](../compiler/pipeline.ouro). `compile_checked_units` takes the
+root path and a list of files, each represented by its path and source bytes.
+`compile_checked_source` takes a single byte stream and has no
+filesystem resolver. It rejects unresolved imports with code 92, even when
+the module uses none of the imported names.
+
+### Parsing and module scope
+
+The frontend preprocesses import aliases, selectors and records before
+lexing. The [import preprocessor](../compiler/preprocess_import.ouro) leaves
+expression-level opens in place so the parser can delimit their scope.
+The [record preprocessor](../compiler/preprocess_record.ouro) records the
+owner and member of generated qualified references. The resolver checks
+these references against the file's imports. Raw code cannot supply the
+internal qualification marker. See [canonical source](canonical_source.md)
+for token positions, directive metadata and hash inputs.
 
 The C-hosted multi-file frontend carries two spelling indexes across the units
 in one compilation. Identifiers, string literals, source paths, and resolved
@@ -46,76 +65,113 @@ Lexer callers that pass an `InternState` derive their indexes from its ordered
 tables on each call. Both interfaces preserve assigned IDs and the first entry
 for duplicate keys.
 
-The parser uses the same `parse_a.ouro` / `parse_b.ouro` mode helpers and
-`parser_min.ouro` ABI as split bootstrap compilation. Its dispatcher owns the
-recursive fuel boundary. The module resolver gives colliding declarations
-distinct identities, and isolates all imported declarations when a selective
-edge is reached. It computes visible names from each file's import edges;
-selective edges filter direct declarations while plain edges inherit the
-target's visible names. This scope does not shrink the ordered import closure.
-The checker still receives every reached imported declaration and body.
-Import resolution bounds graph traversal with `resolve_imports_fuel`; the
-default budget is 256. Ordinary declarations are collected structurally and do
-not consume this graph budget. Exhaustion reports the next unit path rather
-than returning a partial closure.
-`resolve_imports_with_sources` and `resolve_import_paths` share the graph walk.
-Source resolution records each declaration with its owning canonical unit ID.
-One final reversal puts dependencies before their importers and restores
-source order within each unit. `resolve_imports_fuel` projects the ordered
-declarations and propagates cycle, missing-unit and exhaustion results.
-[Compiler checking](kernel_design.md) defines the complete declaration plan
-and import-closure checks.
+The [parser](../compiler/parser.ouro) shares the `parse_a.ouro` and
+`parse_b.ouro` mode helpers and `parser_min.ouro` ABI with split bootstrap
+compilation. Its dispatcher bounds recursive calls. The resulting
+[syntax tree](../compiler/ast.ouro) uses `Decl` for declarations and `Expr`
+for expressions.
 
-The split frontend consumes the typed source failure envelope from
-`compile_checked_from_decls_with_origin`. The compiler records the actual
-failing resolved declaration, its occurrence and the preflight phase without
-compiling it again. The envelope retains the original `CompError`; successful
-depth fallback removes the preliminary failure before full declaration
-checking. A valid list earlier in the closure cannot classify an unrelated
-generic lowering refusal as `OURO-LIST-001`. That refusal keeps code 2 and its
-original detail. A producer-known root list refusal still renders
-`OURO-LIST-001`; a direct named hole retains `OURO-HOLE-001`.
+The [module registry](../compiler/module_registry.ouro) assigns distinct
+identities to colliding declarations and isolates imported declarations
+when a selective import is reached. [Name resolution](../compiler/module_names.ouro)
+respects lexical binders. A selective import filters the target's direct
+declarations. A plain import inherits the target's visible names. Private
+members remain local to the defining file, including generated record members.
 
-Root causes currently cover the four list-context refusals and direct named
-holes. Nested causes, inference results that are discarded, and failures from
-later declaration checking carry no invented lower cause. The compatibility
-failure producers leave their span `Nothing`; the renderer prints the known unit and declaration without a
-line/column guess. `driver.compile_checked_units_with_origin` returns the
-envelope beside its intern table. `driver.compile_checked_source_with_origin`
-serves the byte-only source caller; that caller has no file-path argument, so
-its ordinary unit is `Nothing` and the renderer labels it `<input>`.
-The legacy source drivers and ergonomic
-remap APIs retain their compatibility diagnostics; they do not provide this
-source-origin contract. Propagating nested lower traces remains separate work.
+Visibility controls which names a file can use. The
+[import traversal](../compiler/import_resolve.ouro) still includes every
+reached declaration and body. `resolve_imports_with_sources` records each
+declaration's canonical unit ID. The final reversal puts dependencies before
+their importers and restores source order within each unit.
+`resolve_import_paths` uses the same graph walk to return only paths.
+`resolve_imports_fuel` returns the ordered declarations without unit IDs.
+The default recursion budget is 256. Visiting a unit and traversing its
+imports spend fuel. Ordinary declarations do not. Cycles, missing units
+and exhaustion report the affected path and stop the traversal.
 
-The opt-in `driver.compile_checked_units_with_source_origins` uses the same
-record emission, visibility parsing, import resolution and complete checking
-loops, and returns the unchanged source result and intern table beside a typed
-origin sidecar. Sparse regions come from actual record and body-rewrite
-boundaries; parser occurrences cover whole declarations, including visibility
-prefixes. Record-generated accessors retain the original record envelope.
-An original-byte interval is exposed only for a unique existing unit/slot
-relation. Ambiguity stays `Nothing`; malformed metadata is a separate
-`SourceOriginError`, leaving the original compiler result available. Lexing,
-parsing and resolution failures without a declaration owner still have no
-invented span. This sidecar does not publish native function addresses or
-establish closure parentage, and current tool renderers retain their existing
-span behavior.
+### Lowering and elaboration
 
-`scripts/ouro1.sh` is the maintained command wrapper; `scripts/coil.sh` exposes
-the project-facing verbs. Project defaults and package identity live in
-`Ouro.seal`. These launchers still use the transitional host build machinery.
+The [declaration pipeline](../compiler/pipeline_support.ouro) desugars
+matches, collects a lowering environment and rewrites declarations. The
+[lowerer](../compiler/lower.ouro) uses the declared type as the expected
+type when lowering a definition body to `Surface`. The
+[elaborator](../compiler/surface_elaboration.ouro) converts local references
+to de Bruijn indices in `CoreTerm`. Both representations live in
+[`core.ouro`](../compiler/core.ouro).
+
+The [plan builder](../compiler/pipeline_check.ouro) pairs bodies with their
+signatures and adds the other declarations, including inductives, axioms,
+effect operations, intrinsics, externs and representation requests. The
+pipeline resolves literals in this ordered list of
+[`FileItem` values](../compiler/file_check_model.ouro) before calling
+`check_module`.
+
+### Diagnostics and source locations
+
+The [split frontend](../runtime/frontend_link.c) consumes the failure from
+`compile_checked_from_decls_with_origin`. During preflight the compiler
+tracks the failing declaration, its occurrence and the phase. It preserves
+the original `CompError` without recompiling the declaration for diagnosis.
+If preflight returns code 2 for a sufficiently deep set of bodies with no
+holes, the pipeline can elaborate them directly. This clears the preliminary
+failure and still requires full declaration checking.
+
+The [lowering diagnostics](../compiler/pipeline_abi.ouro) distinguish two
+causes at the root of a lowered expression.
+
+- `OURO-LIST-001` covers an empty list without an expected type, a first
+  element with no type hint or a placeholder in its hint, and an expected
+  type that cannot be resolved to a list.
+- `OURO-HOLE-001` identifies a direct named hole.
+
+The renderer cannot infer either cause from an earlier list, a nested
+failure, a discarded inference result or a later checker failure. A generic
+lowering failure retains code 2 and its original detail.
+
+`compile_checked_units_with_origin` returns the result and intern table.
+The renderer can print the known unit and declaration. The span is
+`Nothing`, so it omits line and column. The single-input
+`compile_checked_source_with_origin` takes no path and reports `<input>`.
+The older drivers and diagnostic remapping APIs retain their own messages.
+
+For original byte ranges, `compile_checked_units_with_source_origins`
+also records the boundaries of record expansion, body rewrites and parsed
+declarations, including visibility prefixes. A generated accessor inherits
+the range of the original record. The [source map](canonical_source.md#source-mapping)
+requires a unique match between a unit and a declaration slot. Ambiguity
+leaves the range unknown. Lexing, parsing or resolution failures without a
+declaration owner also lack a range. A separate `SourceOriginError` reports
+malformed metadata while preserving the original result and intern table.
+
+For Windows address lookup, the separate
+[native debug entry](../compiler/native/source_debug.ouro)
+`native_compile_units_auto_with_source_origins` joins those occurrences
+with function origins from lowering and address ranges from PE emission.
+It returns the image and the source map as separate results. Invalid map
+metadata can leave a successful image available. The
+[lookup functions](../compiler/native/source_debug_map.ouro) validate the
+full range table before looking up a relative virtual address or a program
+counter with its loaded image base. They distinguish a gap between functions,
+a function with no known source, and a function with a whole-declaration
+source range.
 
 ## Checking and checked data
 
-`compiler/file_elab.ouro` checks ordered declarations into an environment built
-from accepted predecessors. [Compiler checking](kernel_design.md) owns the rules
-and typed failures; [TCB](tcb.md#compiler-checking-boundary) owns its pure
-dependency boundary.
+The [declaration checker](../compiler/file_elab.ouro) checks each item in
+the environment of accepted predecessors. `check_module` uses
+`CheckSourceCore` and verifies that the plan includes all required names.
+The pipeline then checks [execution erasure](../compiler/execution_erasure.ouro)
+and looks up each requested body in the accepted definitions. A missing or
+bodyless definition stops emission. See [compiler checking](kernel_design.md)
+for the rules and typed failures and the [TCB](tcb.md#compiler-checking-boundary)
+for the checker's pure dependencies.
 
-`CheckedProgram` carries declarations and emission metadata to both backends.
-[Core artifacts](kernel_core_artifact.md) defines its diagnostic snapshot and
-the archived JSON replay format.
+[`CheckedProgram`](../compiler/checked_program.ouro) holds the intern tables,
+the accepted environment entries and an ordered list of named Core bodies.
+The [diagnostic snapshot](kernel_core_artifact.md) records checked content
+for comparison. The [emission view](tcb.md#checked-values) can normalize
+type arguments and erase checked witnesses while preserving the original
+logical declarations for checking and diagnostics.
 
 Prepared tool stages bind reusable data to the inputs that produced it. The
 source collector owns the [build snapshot](build.md#memory-behavior), the
@@ -128,24 +184,79 @@ have to use the producer before passing a value to a later stage.
 
 ### Transitional C path
 
-`extract.ouro`, `backend.ouro`, and `print_c.ouro` implement the transitional C
-path. `runtime/` contains its value, memory, IO, process-entry, and split
-frontend adapters. Its allocation banks and phase lifetimes do not establish
-a garbage-collected native heap.
+The [C host](../runtime/bootstrap.c) requests an
+[emission plan](../compiler/checked_program_output.ouro) for the checked
+program. It uses the checked primitive bindings for runtime adapters and
+the type globals for extraction. The [extractor](../compiler/extract.ouro)
+translates prepared bodies into [`JsIR`](../compiler/jsir.ouro), an
+intermediate representation with lambdas, applications, constructors,
+switches, fixpoints and strings. The [C printer](../compiler/print_c.ouro)
+emits definitions and export tables. The standalone
+[`pieces_to_c`](../compiler/backend.ouro) entry accepts only numbered
+Core bodies and emits an empty export table.
+
+For [`ouro1 eval`](tooling.md#check-and-evaluate), the shell wrapper copies
+the source to a temporary file beside the original and appends a typed
+`__ouro_eval` definition. It collects the wrapper's imports, compiles the
+module to C and links it with `ouro_rt.c`, `ouro_io.c` and
+[`ouro_eval_main.c`](../runtime/ouro_eval_main.c). That entry point reads
+the last export and prints its value. This execution is separate from the
+pure reduction used for type conversion. The C runtime manages allocations
+by [phase and process lifetime](build.md#memory-behavior).
+
+The experimental [browser library build](tooling.md#browser-library-build)
+also starts from checked C emission. The
+[build driver](../scripts/browser_wasm_build.py) compiles generated C,
+the export bridge and freestanding runtime inputs for Wasm using the
+[browser toolchain](build.md#browser-build-inventory). Browser calls have
+their own [runtime lifetimes](tcb.md#browser-runtime-lifetimes).
 
 ### Direct Windows backend
 
-`compiler/native/` implements checked lowering, MIR validation, x86-64
-encoding, and PE32+ writing. Ouro modules under `runtime/` and
-`runtime/platform/` provide the raw and managed runtime.
+The [native build tool](../tools/native_build.ouro) calls
+[`native_compile_units_auto`](../compiler/native/managed_stdio_compile.ouro).
+After source checking and entry lookup, the
+[native boundary](../compiler/native/lower_boundary.ouro) reconstructs the
+declaration plan in source order, rechecks it in `CheckExactCore` mode and
+compares the supplied metadata and bodies with the new results.
+[`native_prepare_rechecked_program`](../compiler/native/lower.ouro) also
+checks execution erasure and binds the result to the checking fuel.
+
+Automatic selection tries [managed lowering](../compiler/native/managed_source.ouro)
+first. Only `LowerUnsupportedType` and `LowerUnknownGlobal` trigger a scalar
+attempt with the same replayed program. Other failures, including resource
+exhaustion and unsupported primitives, propagate to the caller. The separate
+[`native_compile_units`](../compiler/native/lower_source.ouro) entry requests
+scalar lowering directly.
+
+### Machine IR and code generation
+
+[`MirProgram`](../compiler/native/mir_model.ouro) holds functions, data,
+import libraries and an entry symbol. Each function has typed arguments,
+locals and a designated entry block. Each block ends with a jump, branch,
+return or trap. Raw pointers and managed roots have distinct types.
+
+[`mir_validate`](../compiler/native/mir.ouro) checks resource bounds,
+symbols, the entry signature, instruction types and control flow. It checks
+that locals are initialized on every incoming path before use, then infers
+collection effects and checks call annotations. The
+[validation contract](tcb.md#mir-budgets-and-validation-order) defines the
+limits and failure order.
 
 After validation, the backend can reuse a dominating comparison when the
 same operands reach a repeated branch without modification. It can also
-replace a checked scalar self-tail call with a loop backedge. Changed MIR
-passes the same validation as its input. Register reuse is local to the
-block and materializes required values before leaving the sequence.
+replace a checked scalar self-tail call with a loop backedge. The
+[Windows code generator](../compiler/native/codegen.ouro) validates each
+changed program. If an optional rewrite or its validation exhausts the
+budget, it keeps the last validated version. Other errors stop emission.
+
+Register reuse stays within a block. The code generator stores required
+values before leaving the sequence.
 The dense U32 sum selector consumes complete SSE2 groups and retains the
 scalar loop for the tail and for unrecognized shapes.
+The [x86-64 encoder](../compiler/native/x64.ouro) and
+[PE writer](../compiler/native/pe.ouro) produce the executable with its
+imports, fixups and unwind information.
 [Execution contracts](rfc/0005-performance-execution-contracts.md)
 
 ### Windows heap and liveness
@@ -279,9 +390,18 @@ separators to `/`. The result remains a GC root through handle and raw-page
 cleanup. Missing paths and other OS unavailability return an empty String;
 failed raw contracts, text conversion and incomplete reads exit with 73.
 Argument and environment actions copy strictly converted Windows text into
-managed strings and containers, with explicit raw-storage cleanup. Remaining
-host operations require their own native bridge and report unsupported when
-that bridge is absent.
+managed strings and containers, with explicit raw-storage cleanup.
+
+The [managed primitive dispatcher](../compiler/native/managed_primitives.ouro)
+also selects adapters for [file operations](effects_design.md#file-reads-and-writes),
+[directory queries](effects_design.md#directory-queries-and-listing) and
+[child processes](effects_design.md#child-processes). The latter support
+inherited streams, capture and bounded capture. Support depends on the
+target. For example, [HTTP POST](effects_design.md#networking) uses WinHTTP
+on Windows and reports transport unavailability on the C host. The
+[inbound loopback service](effects_design.md#inbound-loopback-service)
+requires a C host built with `OURO_ENABLE_LOOPBACK`. Managed Windows lowering
+rejects it with `LowerUnsupportedPrimitive`.
 
 The raw Windows adapters provide page ownership, UTF-8/UTF-16 conversion,
 files, directory enumeration, command-line arguments, environment, current
@@ -308,14 +428,19 @@ evidence.
 
 ### Experimental Linux backend
 
-`compiler/native/elf.ouro` provides a bounded, freestanding Linux x86-64 ELF64
-text writer. `codegen_linux.ouro` accepts checked raw scalar MIR with concrete
-System V calls and image-local data through `elf_data.ouro`. Read-only and
-writable objects have separate non-executable segments. The backend rejects
-imports, managed operations, and frames of 4096 bytes or more. The dedicated
-`native_compile_linux_units` entry point compiles this subset. CLI target
-dispatch, the Linux runtime, and a native seed remain outside the slice.
-[Linux source lowering](../compiler/native/lower_linux_source.ouro)
+[`native_compile_linux_units`](../compiler/native/lower_linux_source.ouro)
+checks the source closure, lowers a scalar entry and returns the bytes of a
+freestanding x86-64 ELF64 image. The
+[Linux code generator](../compiler/native/codegen_linux.ouro) validates MIR
+before applying target restrictions. It supports concrete System V calls
+and requires a parameterless MIR entry returning `U32`. The backend rejects
+foreign library imports, managed operations and frames of 4,096 bytes or more.
+
+Source lowering emits MIR with an empty data list, which selects the
+[text writer](../compiler/native/elf.ouro). MIR callers can also provide
+image-local data. The [data writer](../compiler/native/elf_data.ouro) puts
+read-only and writable objects in separate non-executable segments. CLI
+target dispatch, a Linux runtime and a native seed remain outside this subset.
 
 ## Systems contract support
 
@@ -568,10 +693,10 @@ as follows.
 | Stage or target | Implemented slice | Required evidence |
 | --- | --- | --- |
 | Source checking on a C host or with native `coil` | The Ouro checker accepts or rejects the complete import closure and checks registry keys, signatures, and metadata. Check mode also serves modules without executable entries. | Preserve acceptance and rejection in the compiler-checking suites and kernel profile. Check results cover the declaration phase. [Checking entry points](kernel_design.md#entry-points-and-results) · [Local profiles](ci.md#local-profiles) |
-| C bootstrap and transitional C execution | The pinned generated C and handwritten runtime build the host producer. C execution implements `Runtime` pure, bind and loop, checked `Nat` construction of `U8`, `U32`, and `U64`, and `U8` wrapping subtraction in this inventory. The C host reports unwired raw operations, `RawFn` calls and Win64 externs on stderr and exits with status 70. | Record the producer, pinned inputs and artifact hashes. The stage loop compares generated frontend and backend C. The C runtime suite checks executable behavior separately. [Build and stage loop](build.md#generated-artifacts-and-stage-loop) · [Checked C binding keys](../compiler/checked_program_output.ouro) · [C bindings](../runtime/ouro_io.c) · [Runtime IO suite](../scripts/runtime_io_suite.sh) |
+| C bootstrap and transitional C execution | The pinned generated C and handwritten runtime build the host producer. The C host implements `Runtime` pure, bind and loop. Word bindings include checked conversion from `Nat` to `U8`, `U32`, `U64` and `USize`, conversion of `U32` bits to `Nat`, wrapping subtraction for `U8` and `U32`, and wrapping addition for `U32`. The C host reports unsupported raw operations, `RawFn` calls and Win64 externs on stderr and exits with status 70. | Record the producer, pinned inputs and artifact hashes. The stage loop compares generated frontend and backend C. The C runtime suite checks executable behavior separately. [Build and stage loop](build.md#generated-artifacts-and-stage-loop) · [Checked C binding keys](../compiler/checked_program_output.ouro) · [C bindings](../runtime/ouro_io.c) · [Runtime IO suite](../scripts/runtime_io_suite.sh) |
 | Windows x86-64 scalar PE | `native_compile_units` lowers directly to x64 and PE with Win64 imports. It supports raw scalar operations, concrete indirect calls, and the bounded scalar `Runtime` slice. The raw user entry returns a `U32` representation from `U32` or `Runtime U32`. | Require checker and MIR verification, instruction and PE assertions, and the observed exit status and effects of the emitted PE on Windows x86-64. [Scalar source entry](../compiler/native/lower_source.ouro) |
-| Windows x86-64 managed PE | The managed path supports closures, deferred actions, checked boxed word cases, native roots, and platform adapters. `coil build` and `ouro1 build FILE.ouro` use the Windows target. | Require isolated native tool acceptance and target behavior separately from compiler build and PE emission. Include GC stress, foreign outcomes, and retained checked IO behavior. [Managed lowering](../compiler/native/managed_source.ouro) · [Compile commands](tooling.md#native-program-compile) · [Native tool acceptance](ci.md#native-tool-acceptance) |
-| Experimental Linux x86-64 ELF | `native_compile_linux_units` lowers the checked scalar source slice to freestanding ELF with concrete System V calls. The MIR writer supports image-local data. Managed values, imports, and large frames are rejected. CLI target dispatch, a Linux runtime and a published seed are outside this slice. | Check the ELF and call bytes, then run a matching emitted image on Linux x86-64 for target behavior. `native_linux_source` can emit the byte vector for `--image exit42`. Record target execution separately from that vector. [Linux backend](#experimental-linux-backend) · [Linux source cases](../tests/native_linux_source_tests.ouro) |
+| Windows x86-64 managed PE | The managed path supports closures, deferred actions, checked boxed word cases, native roots and platform adapters. `coil build` and `ouro1 build FILE.ouro` use the Windows target by default. | Require isolated native tool acceptance and target behavior separately from compiler build and PE emission. Include GC stress, foreign outcomes and retained checked IO behavior. [Managed lowering](../compiler/native/managed_source.ouro) · [Compile commands](tooling.md#native-program-compile) · [Native tool acceptance](ci.md#native-tool-acceptance) |
+| Experimental Linux x86-64 ELF | `native_compile_linux_units` lowers checked scalar source to freestanding ELF with concrete System V calls. The MIR writer supports image-local data. The backend rejects managed values, foreign library imports and large frames. CLI target dispatch, a Linux runtime and a published seed are outside this subset. | Check the ELF and call bytes, then run a matching emitted image on Linux x86-64 for target behavior. `native_linux_source` can emit the byte vector for `--image exit42`. Record target execution separately from that vector. [Linux backend](#experimental-linux-backend) · [Linux source cases](../tests/native_linux_source_tests.ouro) |
 | Native seed and release transition | Seed provenance, successor builds, and compatibility with retained stages remain separate obligations. | Require isolated-host rebuilds, unsigned stage comparison, artifact inspection and behavior tests for every retained target. Matching stages or valid images alone leave execution obligations open. [Native toolchain contract](design.md#native-toolchain-contract) · [Release acceptance criteria](roadmap.md#acceptance-and-compatibility) |
 
 ## Bootstrap and generated artifacts
@@ -602,8 +727,8 @@ selftests remain beside the runtime they exercise.
 | Path | Purpose |
 | --- | --- |
 | `compiler/` | Ouro frontend, checking, and backends |
-| `compiler/native/` | MIR, x86-64 encoding, and PE writing |
-| `runtime/` | Transitional C host and Ouro runtime implementations |
+| `compiler/native/` | Native lowering, MIR, x86-64 encoding, PE32+ and ELF64 writers |
+| `runtime/` | Transitional C host, browser support and Ouro runtime implementations |
 | `compiler/stage0/` | Committed generated bootstrap artifacts |
 | `std/` | Standard library |
 | `tools/` | User and repository tools |
@@ -620,6 +745,18 @@ selftests remain beside the runtime they exercise.
 
 Run the checks from the repository root in a POSIX-compatible shell after
 setting up the [build requirements](getting_started.md#requirements).
+
+The [compiler-checking suite](ci.md#validation-matrix) registers the
+following fixtures in [`suites.ouro`](../tools/test/suites.ouro). Use the
+fixture names to find their results in a suite report.
+
+| Area | Fixture and expected behavior |
+| --- | --- |
+| Source locations | [`source_origin`](../tests/source_origin_tests.ouro) checks original declaration ranges, including imported definitions and generated accessors. See also [token and span checks](canonical_source.md#regression-checks). |
+| Native replay | [`native_lower`](../tests/native_lower_tests.ouro) accepts checked input and rejects altered bodies, primitive metadata and foreign signatures. |
+| MIR validation | [`native_mir`](../tests/native_mir_tests.ouro) checks that uninitialized locals fail even at the code generation entry point. |
+| PE address lookup | [`native_source_debug`](../tests/native_source_debug_tests.ouro) checks range boundaries, ambiguous ownership, malformed maps and preservation of unsigned image bytes. |
+| Linux emission | [`native_linux_source`](../tests/native_linux_source_tests.ouro) checks scalar source compilation. Running the emitted image on Linux is a separate target check. |
 
 - **Non-positive inductive declarations.** The declaration checker emits
   `CheckNonPositive` when the positivity check rejects a declaration. Run the

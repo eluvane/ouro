@@ -172,7 +172,8 @@ def build_pair(tools: Path, out: Path, change: str, cfg, config_path: Path) -> N
         result = trace.build.build_c_executable(
             cfg, name="conversion-resolver", sources=c_sources, output=out / "build" / "bin" / filename,
             object_dir=out / "build" / "objects", include_dirs=[ROOT / name for name in trace.INCLUDES],
-            extra_cflags=trace.native.EXTRA_CFLAGS, jobs=host["jobs"], report_path=c_report)
+            extra_cflags=trace.native.EXTRA_CFLAGS, link_libraries=trace.native.LOOPBACK_LIBRARIES,
+            jobs=host["jobs"], report_path=c_report)
         query.require(result["compiler_id"] == host["compiler_id"], "C compiler identity changed")
         trace.verify_compiled_shards(mode, result, plan)
         files.update(stock.compiled_inputs(mode, result, c_sources, {**receipt["inputs"]["sources"], **files}))

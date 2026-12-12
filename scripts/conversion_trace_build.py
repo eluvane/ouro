@@ -99,6 +99,7 @@ def snapshot(compiler, fuel, cfg, config_path, parse_bytes):
         units=units,
         compiler=build.rel(compiler),
         extra_cflags=list(native.EXTRA_CFLAGS),
+        link_libraries=list(native.LOOPBACK_LIBRARIES),
         object_cflags=[*build.object_profile_cflags(inputs["cflags"], json.loads(inputs["cc"])["version"]),
                        *native.EXTRA_CFLAGS],
         include_dirs=list(INCLUDES),
@@ -315,6 +316,7 @@ def build_trace(args, cfg, compiler, out, config_path):
         result = build.build_c_executable(
             cfg, name="conversion-trace", sources=c_sources, output=work / "bin" / file_name, object_dir=work / "objects",
             include_dirs=[ROOT / name for name in INCLUDES], extra_cflags=native.EXTRA_CFLAGS, jobs=inputs["jobs"],
+            link_libraries=native.LOOPBACK_LIBRARIES,
             report_path=work / f"{name}.c-build.json")
         verify_compiled_shards(name, result, plan)
         binaries[name] = {**evidence, "path": file_name, "sha256": result["link"]["output_sha256"]}

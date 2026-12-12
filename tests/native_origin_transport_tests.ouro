@@ -88,9 +88,41 @@ def native_origin_transport_fresh_boundary : Bool :=
           native_origin_transport_fresh_exhausted next)) end
     end;
 
+private def native_origin_local_result (start : Nat) (expected : Maybe Nat)
+    (result : Either NativeLowerError (Pair Nat LowerState)) : Bool :=
+    match expected, result with
+    | Nothing, Left err => if let LowerResourceExhausted := (err : NativeLowerError) then True else False
+    | Just next, Right pair => match pair with | MkPair id state =>
+        match state with | LowerStateOf counter locals _ _ =>
+          match locals with
+          | Nil => False
+          | Cons local rest =>
+              andb(eqNat id start, andb(eqNat counter next, andb(nullb MirLocal rest,
+                andb(eqNat (mir_local_id local) start, mir_type_equal (mir_local_type local) MirU32))))
+          end end end
+    | Nothing, Right _ => False
+    | Just _, Left _ => False
+    end;
+
+private def native_origin_local_allocators (start : Nat) (expected : Maybe Nat) : Bool :=
+    let flow : LowerState := lower_empty_state start in
+    let state : ManagedState := managed_with_flow (native_origin_transport_fresh_state 17) flow in
+    let managed : Either NativeLowerError (Pair Nat LowerState) :=
+      lower_map (Pair Nat ManagedState) (Pair Nat LowerState) (fun (pair : Pair Nat ManagedState) =>
+        match pair with | MkPair id after => MkPair Nat LowerState id (managed_flow after) end)
+        (managed_fresh_local MirU32 state) in
+    andb (native_origin_local_result start expected managed)
+      (native_origin_local_result start expected (lower_allocate (LowerTypeOf (CSort 0) (Just MirType MirU32) False) flow));
+
 def native_origin_transport_tests : List StartupTest :=
     [startup_test_assert "fresh symbol retains its old ID and all seven state fields"
        (native_origin_transport_fresh_result (S (S 2000))),
+     startup_test_assert "managed and scalar locals return the current ID and advance once"
+       (andb (native_origin_local_allocators Z (Just Nat 1))
+         (native_origin_local_allocators (S (S 2000)) (Just Nat 2003))),
+     startup_test_assert "managed and scalar locals reserve the last ID and reject the limit"
+       (andb (native_origin_local_allocators (sub pe_max_rva 1) (Just Nat pe_max_rva))
+         (native_origin_local_allocators pe_max_rva (Nothing Nat))),
      startup_test_assert "fresh symbol preserves zero and its next state"
        (native_origin_transport_fresh_result Z),
      startup_test_assert "fresh symbols remain sequential across repeated reservations"

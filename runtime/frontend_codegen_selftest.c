@@ -47,17 +47,17 @@ static int test_lower_lookup_concat(ouro_v *(*wrap)(ouro_v *), int fields)
 	ouro_v *rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){prefix, right});
 	ouro_v *result = ouro_apply(ouro_apply(lookup, first), rows);
 	unsigned int depth;
-	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? first_row : first))
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 2 ? first : first_row))
 		return test_fail("lower lookup first match in concatenation");
 	result = ouro_apply(ouro_apply(lookup, last), rows);
-	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? last_row : last))
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 2 ? last : last_row))
 		return test_fail("lower lookup right match in concatenation");
 	result = ouro_apply(ouro_apply(lookup, missing), rows);
 	if (result->tag != 0 || result->n != 0)
 		return test_fail("lower lookup miss in concatenation");
 	rows = ouro_ctor(OURO_TAG_CAT, 2, (ouro_v *[]){prefix, bad});
 	result = ouro_apply(ouro_apply(lookup, first), rows);
-	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 6 ? first_row : first))
+	if (result->tag != 1 || result->n != 1 || OURO_F(result, 0) != (fields == 2 ? first : first_row))
 		return test_fail("lower lookup read past first match");
 	result = ouro_apply(ouro_apply(lookup, missing), rows);
 	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != missing || OURO_F(result, 1) != rows)
@@ -72,6 +72,40 @@ static int test_lower_lookup_concat(ouro_v *(*wrap)(ouro_v *), int fields)
 	result = ouro_apply(ouro_apply(lookup, first), rows);
 	if (result->tag != 2 || result->n != 2 || OURO_F(result, 0) != first || OURO_F(result, 1) != rows)
 		return test_fail("lower lookup lost original input on deep concatenation");
+	return 0;
+}
+
+static int test_lower_def_index(void)
+{
+	struct lower_name_index indexes[LOWER_INDEX_COUNT] = {0};
+	struct lower_name_index *previous = lower_name_indexes;
+	struct lower_name_index *index = &indexes[LOWER_DEF_NAMES];
+	ouro_v *page[LOWER_INDEX_PAGE_SIZE] = {0};
+	ouro_v **pages[LOWER_INDEX_PAGE_COUNT] = {page};
+	ouro_v *lookup = ouro_wrap_lower_def_lookup(ouro_clos(test_lookup_fallback_name, 0));
+	ouro_v *key = ouro_nat(7), *missing = ouro_nat(9);
+	ouro_v *first = ouro_ctor(0, 3, (ouro_v *[]){key, ouro_nat(0), test_nil()});
+	ouro_v *second = ouro_ctor(0, 3, (ouro_v *[]){key, ouro_nat(1), test_nil()});
+	ouro_v *tail = test_cons(second, test_nil());
+	ouro_v *rows = test_cons(first, tail);
+	ouro_v *hit, *miss = 0, *other, *fallback;
+	int i;
+	index->source = index->rows.next = rows;
+	index->pages = pages;
+	lower_name_indexes = indexes;
+	for (i = 0; i < LOWER_INDEX_LOOKUPS; ++i)
+		miss = ouro_apply(ouro_apply(lookup, missing), rows);
+	hit = ouro_apply(ouro_apply(lookup, key), rows);
+	other = ouro_apply(ouro_apply(lookup, key), tail);
+	fallback = ouro_apply(ouro_apply(lookup, test_nil()), rows);
+	lower_name_indexes = previous;
+	if (miss->tag != 0 || miss->n != 0 || page[7] != first ||
+	    hit->tag != 1 || hit->n != 1 || OURO_F(hit, 0) != first)
+		return test_fail("lower definition index lost the first unmarked definition");
+	if (other->tag != 1 || other->n != 1 || OURO_F(other, 0) != second)
+		return test_fail("lower definition index escaped its source list");
+	if (fallback->tag != 2 || fallback->n != 2 || OURO_F(fallback, 1) != rows)
+		return test_fail("lower definition lookup lost the original list on fallback");
 	return 0;
 }
 
@@ -296,6 +330,15 @@ static int test_root_clear_context(void)
 	if (!test_bytes_equal(cgn_right(first), cgn_right(reference))
 	    || !test_bytes_equal(cgn_right(last), cgn_right(reference)))
 		return test_fail("root-clear retained bytes changed");
+	{
+		ouro_v *clear = ouro_apply(wrapped, slots);
+		ouro_v *left = ouro_apply(clear, test_cons(ouro_nat(0), test_nil()));
+		ouro_v *right = ouro_apply(clear, test_cons(ouro_nat(127), test_nil()));
+		if (!test_clear_prefix(cgn_right(left), 4096, 5112, 1)
+		    || !test_clear_prefix(cgn_right(right), 5112, 4096, 1)
+		    || !test_bytes_equal(cgn_right(ouro_apply(clear, live)), cgn_right(reference)))
+			return test_fail("prepared root stores changed across safepoints");
+	}
 	return 0;
 }
 
@@ -349,6 +392,35 @@ static ouro_v *test_contract_scoped(ouro_v *function, ouro_v **arguments, int co
 	ouro_heap_context *context = ouro_heap_context_enter();
 	ouro_v *result = test_apply(function, arguments, count);
 	return ouro_heap_context_leave(context, result);
+}
+
+static int test_live_annotation_context(void)
+{
+	ouro_v *wrapped = FIND(lo, "codegen_live_instructions");
+	ouro_v *nil = test_nil();
+	ouro_v *slots = test_cons(test_slot(1, 6, 8), test_cons(test_slot(2, 6, 16), nil));
+	ouro_v *fact = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(7), test_cons(ouro_nat(2), nil)});
+	ouro_v *facts = test_cons(fact, nil);
+	ouro_v *move = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(2), test_use(1)});
+	ouro_v *jump = ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(7)});
+	ouro_v *block = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0), test_cons(move, nil), jump});
+	ouro_v *other = test_replace_field(block, 2, ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(8)}));
+	ouro_v *annotate, *empty, *expected, *missing, *first;
+
+	if (g_raw_live_ins == 0)
+		return test_fail("live annotation lifetime hook missing");
+	annotate = test_contract_scoped(wrapped, (ouro_v *[]){slots, facts}, 2);
+	empty = test_contract_scoped(wrapped, (ouro_v *[]){slots, nil}, 2);
+	expected = test_apply(g_raw_live_ins, (ouro_v *[]){slots, facts, block}, 3);
+	missing = test_apply(g_raw_live_ins, (ouro_v *[]){slots, facts, other}, 3);
+	first = ouro_apply(annotate, block);
+	if (expected->tag != 1 || missing->tag != 0
+	    || !test_pe_value_equal(ouro_apply(annotate, other), missing)
+	    || ouro_apply(empty, block)->tag != 0
+	    || !test_pe_value_equal(ouro_apply(annotate, block), expected)
+	    || !test_pe_value_equal(first, expected))
+		return test_fail("retained live annotations lost block results or successor errors");
+	return 0;
 }
 
 static unsigned long long test_preflight_scope_start, test_preflight_scratch_bytes;
@@ -1128,16 +1200,12 @@ static int test_lower_contract_context(void)
 	return 0;
 }
 
-static int test_pe_operation(ouro_v *wrapped, ouro_v **arguments, int count)
+static int test_pe_operation_against(ouro_v *wrapped, ouro_v *raw, ouro_v **arguments, int count)
 {
-	ouro_v *raw, *reference, *first = 0, *last = 0;
+	ouro_v *reference, *first = 0, *last = 0;
 	ouro_heap_context *context;
 	unsigned long long before, retained, start;
 	int i;
-	if (wrapped == 0 || wrapped->tag != OURO_TAG_CLOS
-	    || wrapped->u.c.fn != pe_scoped_argument)
-		return test_fail("PE operation lifetime hook missing");
-	raw = ouro_get(wrapped->u.c.env, 1);
 	before = ouro_heap_live_bytes();
 	context = ouro_heap_context_enter();
 	reference = test_apply(raw, arguments, count);
@@ -1155,6 +1223,14 @@ static int test_pe_operation(ouro_v *wrapped, ouro_v **arguments, int count)
 	if (!test_pe_value_equal(first, reference) || !test_pe_value_equal(last, reference))
 		return test_fail("PE operation complete result changed");
 	return 0;
+}
+
+static int test_pe_operation(ouro_v *wrapped, ouro_v **arguments, int count)
+{
+	if (wrapped == 0 || wrapped->tag != OURO_TAG_CLOS
+	    || wrapped->u.c.fn != pe_scoped_argument)
+		return test_fail("PE operation lifetime hook missing");
+	return test_pe_operation_against(wrapped, ouro_get(wrapped->u.c.env, 1), arguments, count);
 }
 
 static int test_pe_patch_bytes(ouro_v *actual, const unsigned char *expected, unsigned long size)
@@ -1237,14 +1313,17 @@ static int test_pe_patch_prefixes(void)
 	ouro_v *step = FIND(lo, "pe_patch_prefix_step"), *source, *pair, *suffix;
 	ouro_v *first, *wide, *wide_source, *tail;
 	unsigned long i;
-	if (step == 0 || step->tag != OURO_TAG_CLOS || step->u.c.fn != pe_scoped_argument
-	    || as_nat(ouro_get(step->u.c.env, 0)) != 1UL)
+	if (step == 0 || step->tag != OURO_TAG_CLOS || step->u.c.fn != pe_patch_prefix_argument)
 		return test_fail("PE prefix step context hook missing");
 	for (i = 0; i < sizeof(chunk); i++)
-		chunk[i] = (unsigned char)(i % 251UL);
+		chunk[i] = (unsigned char)i;
 	source = ouro_packed(chunk, sizeof(chunk));
-	if (test_pe_operation(step, &source, 1))
+	if (test_pe_operation_against(step, ouro_get(step->u.c.env, 0), &source, 1))
 		return 1;
+	pair = ouro_apply(step, source);
+	if (pair == 0 || pair->tag != 0 || pair->n != 2 || OURO_F(pair, 0) == 0
+	    || OURO_F(pair, 0)->tag != OURO_TAG_BYTES || !test_pe_patch_bytes(OURO_F(pair, 0), chunk, 1024))
+		return test_fail("PE byte prefix was not retained as a complete packed block");
 	for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
 		pair = test_contract_scoped(FIND(lo, "pe_patch_prefix"),
 			(ouro_v *[]){ouro_nat(counts[i]), source}, 2);
@@ -1262,6 +1341,9 @@ static int test_pe_patch_prefixes(void)
 	wide = ouro_nat_u64(UINT64_C(4294967313));
 	tail = test_cons(wide, test_nil());
 	wide_source = test_cons(first, tail);
+	if (test_pe_operation_against(step, ouro_get(step->u.c.env, 0), &wide_source, 1)
+	    || test_pe_operation_against(step, ouro_get(step->u.c.env, 0), &tail, 1))
+		return 1;
 	pair = test_contract_scoped(FIND(lo, "pe_patch_prefix"),
 		(ouro_v *[]){ouro_nat(1), wide_source}, 2);
 	if (pair == 0 || pair->tag != 0 || pair->n != 2
@@ -1433,6 +1515,8 @@ static int test_pe_operations(void)
 	ouro_v *measured = ouro_ctor(0, 2, (ouro_v *[]){section, ouro_nat(sizeof(bytes))});
 	ouro_v *arguments[5];
 	ouro_v *fixup = FIND(lo, "pe_resolve_fixup_indexed_with");
+	ouro_v *scan = FIND(lo, "pe_function_scan");
+	ouro_v *prepared;
 	arguments[0] = ouro_nat(2147483647UL);
 	if (test_pe_operation(FIND(lo, "pe_word32"), arguments, 1))
 		return 1;
@@ -1454,11 +1538,15 @@ static int test_pe_operations(void)
 	arguments[2] = ouro_ctor(0, 4, (ouro_v *[]){ouro_nat(7), ouro_nat(1),
 		test_nil(), test_nil()});
 	arguments[3] = test_nil();
-	if (test_pe_operation(FIND(lo, "pe_function_scan"), arguments, 4))
+	if (test_pe_operation(scan, arguments, 4))
+		return 1;
+	prepared = ouro_apply(scan, sections);
+	if (test_pe_operation(prepared, arguments + 1, 3))
 		return 1;
 	arguments[2] = ouro_ctor(0, 4, (ouro_v *[]){ouro_nat(8), ouro_nat(1),
 		test_nil(), test_nil()});
-	if (test_pe_operation(FIND(lo, "pe_function_scan"), arguments, 4))
+	if (test_pe_operation(scan, arguments, 4)
+	    || test_pe_operation(prepared, arguments + 1, 3))
 		return 1;
 	arguments[0] = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(24576), ouro_nat(20480), sections});
 	arguments[1] = test_cons(ouro_ctor(0, 4, (ouro_v *[]){test_nil(),
@@ -1524,6 +1612,11 @@ static int test_assembly_labels(void)
 		ouro_ctor(3, 2, (ouro_v *[]){ cgn_unit(4), site }),
 		cgn_atom(ouro_ctor(24, 0, 0))
 	};
+	ouro_v *ordered[] = {
+		cgn_mark_block(4), cgn_jump_block(9),
+		cgn_mark_block(4), cgn_jump_block(4),
+		cgn_mark_block(9), cgn_jump_block(4)
+	};
 	ouro_v *args[] = {
 		cgasm_list(atoms, (int)(sizeof atoms / sizeof atoms[0])),
 		ouro_nat(700),
@@ -1540,6 +1633,11 @@ static int test_assembly_labels(void)
 	fast = cgasm_try(args[0], args[1], args[2]);
 	if (!test_assembly_output_equal(fast, test_apply(g_raw_codegen_assemble, args, 3)))
 		return test_fail("indexed labels changed bytes, fixups or call sites");
+
+	args[0] = cgasm_list(ordered, (int)(sizeof ordered / sizeof ordered[0]));
+	fast = cgasm_try(args[0], args[1], args[2]);
+	if (!test_assembly_output_equal(fast, test_apply(g_raw_codegen_assemble, args, 3)))
+		return test_fail("ordered labels changed the first matching block offset");
 
 	args[0] = test_cons(missing, test_nil());
 	fast = cgasm_try(args[0], args[1], args[2]);
@@ -2802,12 +2900,19 @@ int main(int argc, char **argv)
 		if (result == 0)
 			result = test_literal_shift_dispatch();
 	}
-	else if (strcmp(argv[1], "root-clear-context") == 0)
+	else if (strcmp(argv[1], "root-clear-context") == 0) {
 		result = test_root_clear_context();
+		if (result == 0)
+			result = test_live_annotation_context();
+	}
 	else if (strcmp(argv[1], "lower-contract-context") == 0)
 		result = test_lower_contract_context();
 	else if (strcmp(argv[1], "check-module-context") == 0) {
 		result = test_lower_lookup_concat(ouro_wrap_lower_ctor_lookup, 6);
+		if (result == 0)
+			result = test_lower_lookup_concat(ouro_wrap_lower_def_lookup, 3);
+		if (result == 0)
+			result = test_lower_def_index();
 		if (result == 0)
 			result = test_lower_lookup_concat(ouro_wrap_module_lookup, 2);
 		if (result == 0)

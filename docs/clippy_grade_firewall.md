@@ -9,21 +9,41 @@ clone analysis. The other lint families cover language and proven style rules.
 
 ## Run it
 
-Run these commands from the repository root in a POSIX-compatible shell with
-the bootstrap toolchain available. Use `ouro1 lint` to lint code. The Python
-adapter also provides rule, fixture, and inventory queries and JSON and SARIF
-reports. [Build the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain)
+After [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain),
+run these commands from the repository root in a POSIX-compatible shell.
+For a source check, select the semantic family. Any emitted finding makes
+lint exit nonzero, including a project warning.
 
 ```sh
-sh scripts/ouro1.sh lint --deny --family semantic --profile project std
-python3 scripts/shed.py --profile strict --scope std
-python3 scripts/shed.py --list-rules
-python3 scripts/clippy_import_gap.py
+sh scripts/ouro1.sh lint --deny --family semantic --profile project std/args.ouro
 ```
 
-The original Clippy command, `python3 scripts/clippy_grade_firewall.py`,
-remains available for existing scripts. Run the focused fixture suite with
-`sh scripts/lint_suite.sh --phase=shed`. The suite also accepts `--phase=clippy`.
+With only `--scope` and `--profile`, [shed.py](../scripts/shed.py) also
+invokes native lint with `--deny --family semantic`. To get a report with
+profile-specific severity, request JSON or SARIF explicitly. For example,
+check the same file with the strict profile and write both formats.
+
+```sh
+python3 scripts/shed.py --profile strict --scope std/args.ouro \
+  --report _build/quality/clippy-grade-firewall.json \
+  --sarif _build/quality/clippy-grade-firewall.sarif
+```
+
+In report mode, `strict` and `release` reject `--warn-only` and fail on
+unsuppressed `deny` and all `fatal` findings. With `--profile project`,
+`--warn-only` allows advisory reporting of ordinary debt. Fatal errors,
+malformed registries, missing rules and incomplete inventories still fail.
+See [levels and profiles](quality.md#levels-and-profiles).
+
+Use separate queries to list rules, validate the inventory, inspect file
+selection and check for gaps in the import model.
+
+```sh
+python3 scripts/shed.py --list-rules --profile strict
+python3 scripts/shed.py --validate-rules
+python3 scripts/shed.py --print-files --scope std
+python3 scripts/clippy_import_gap.py
+```
 
 `clippy_import_gap.py` reads the stub inventories, import graph, and match arms.
 It reports a harvested use of a declaration that the walker would not load, a
@@ -32,41 +52,43 @@ line that is missing or repeated, and a match that dropped one or two
 constructors of an inductive it otherwise covers. It does not run the compiler
 and does not decide whether a program is well typed.
 
-`strict` and `release` reject `--warn-only` and fail on deny/fatal findings.
-`project --warn-only` can report ordinary debt but cannot hide a fatal error,
-malformed registry, missing rule, or incomplete inventory. Use the
-[CI validation matrix](ci.md#validation-matrix) to select focused checks.
+The original Clippy command, `python3 scripts/clippy_grade_firewall.py`,
+delegates to the same adapter. See [regression coverage](#regression-coverage-and-current-limits)
+for focused suites.
 
 ## Semantic boundary
 
-`semantic_unit.ouro` follows transitive imports for each requested root and
-shares an intern table inside a worker. Only the selected root retains function
-bodies. Runtime platform sources, `std/process.ouro`, `std/collections.ouro`,
-`std/pathx.ouro`, and the listed analyzer and implementation cones are stubbed
-unless the selected root imports them directly or the root itself is under
-`runtime/`. Harvesting that platform cone in one process exceeds the lint
-address-space cap. Imported modules other than `std/` contribute declaration names and signature
-arity. A nullary constructor whose original signature returns its declared parent
-also keeps that parent as one `EVar`; the current family, module and visibility
-checks still govern its proof. Other result trees are dropped: keeping them for
-one heavy root exceeds the lint address-space cap. Those imports are parsed without token-span
-wrappers. The selected root still records spans. `std/` imports keep arity and
-the result spine, so checked Either and IO APIs still classify. Queue, file-inventory and
-graph-fuel limits remain mandatory; a missing import or exhausted limit returns
-an input error rather than an empty unit. Its existing harvest cache uses canonical
-relative path, source byte length and content hash; a hit avoids parsing and
-harvesting that dependency again. Imported harvests retain those facts, plus compact
-source origins bound to module/declaration identity and compiler-owned private
-names, never parameter domains, function bodies, or completed contracts. Each root resolves those
-origins against its current import
-graph and recomputes summaries within the existing inference limits. It builds
-`compiler/semantic_scope.ouro` identities. A multi-file worker invocation
-reuses the intern table and cache across bounded allocation epochs and
-emits `ouro.clippy-semantic.v3`. Hits never skip proofs. `semantic_registry.ouro` associates
-contracts with canonical module/declaration or intrinsic ABI identity. A local
-same-spelled function does not inherit a standard-library contract. Unknown
-calls are effect barriers, not assumed pure. This is not a full compiler type
-check of the analyzed program. Use `ouro1 check` for compiler acceptance.
+[The unit loader](../tools/clippy/semantic_unit.ouro) follows transitive
+imports for each requested root. To limit memory, it retains function bodies
+and expression spans only for the selected root. Direct imports are loaded.
+For indirect imports, `cm_skip_import_path` identifies platform sources,
+`std/process.ouro`, `std/collections.ouro`, `std/pathx.ouro` and selected
+analyzer and implementation modules to stub. A root under `runtime/` also
+keeps indirect `runtime/platform/` imports. Missing required imports and
+exhausted queue, file or graph budgets produce input errors.
+
+Imported declarations retain names and arities. Standard-library imports
+also retain the result spine so Shed can classify checked Either and IO
+APIs. Outside `std/`, a nullary constructor whose signature returns its
+declared parent keeps that parent as one `EVar`. The family, module and
+visibility checks still apply. The loader drops other result trees and
+parses those imports without token-span wrappers.
+
+A worker shares an intern table and an import cache across
+[allocation epochs](#session-lifetime-boundary). A cache hit requires a
+canonical relative path, byte length, exact source and content hash match.
+The worker can then reuse signatures and compact source origins bound to
+declaration identities and compiler-owned private names. The cache omits
+parameter domains, parsed function bodies and completed contracts.
+Each root resolves origins against its current import graph and recomputes
+summaries and proofs within the inference limits.
+
+[The registry](../tools/clippy/semantic_registry.ouro) binds contracts by
+canonical module and declaration identity from
+[semantic scope](../compiler/semantic_scope.ouro) or by intrinsic ABI
+identity. A local function with the same spelling cannot inherit a standard
+library contract. Unknown calls interrupt reasoning that requires purity.
+Use `ouro1 check` for compiler acceptance.
 
 The worker produces `ouro.clippy-semantic.v3`: exact byte-framed root source,
 complete proof count, then rule, owner, node ordinal, optional byte range, and
@@ -128,11 +150,16 @@ general near-clone or wrapper-removal proof, and no automatic public API deletio
 
 ## Active rules
 
-`quality/clippy_grade_rules.json` is authoritative. Retired rules and reasons
-are recorded in `quality/clippy_rule_audit.json`; retirement is not a severity
-downgrade. Name length, `_checked` spelling, function size, parameter counts,
+The [rule inventory](../quality/clippy_grade_rules.json) gives every active
+ID, profile level and suggested fix. The [rule audit](../quality/clippy_rule_audit.json)
+records retired rules and reasons. Name length, `_checked` spelling, function size, parameter counts,
 stdout text, basename/layer guesses and apparent overwrite intent no longer
 produce Shed diagnostics. Existing lint duplicate-import checks remain.
+
+The table covers frontend, suppression, checked API, logic and selected
+composition rules. For other IDs, see [Result and Maybe rules](#result-and-maybe-rules),
+[collection and string performance](clippy_collections_performance.md#rule-laws)
+and [collection composition](#collection-composition-laws).
 
 | Rule | Strict | Evidence |
 | --- | --- | --- |
@@ -149,7 +176,7 @@ produce Shed diagnostics. Existing lint duplicate-import checks remain.
 | `OURO-CLIPPY-ERROR-001` | `deny` | A known error branch exits or returns success status. |
 | `OURO-CLIPPY-ERROR-003` | `deny` | A failure arm of a registered must-observe checked result returns the resolved success constructor. |
 | `OURO-CLIPPY-ERROR-004` | `deny` | A fully applied registered pure parser result has no observation or escape through any alias. |
-| `OURO-CLIPPY-MAINT-007` | `deny` | Two nontrivial declarations have identical tokens apart from their own names and trivia, retaining signatures, binders, callees and literal values. |
+| `OURO-CLIPPY-MAINT-007` | `deny` | Eligible declarations have identical structural token streams after local binder normalization. Global identities, callees and literals must match. |
 | `OURO-CLIPPY-PERF-001` | `deny` | Repeated registered pure conversion, parse or normalization with identical value identities. |
 | `OURO-CLIPPY-PERF-002` | `deny` | Repeated identical registered pure traversal, including callback and all argument identities. |
 | `OURO-CLIPPY-PERF-024` | `warn` | Canonical `take` and `drop` scan the same list prefix with identical type, count, and list identities in one branch and effect epoch. |
@@ -196,8 +223,8 @@ normalization and reversal join producer identities with calls in the
 same branch and effect epoch, without another expression traversal.
 Those same-operation laws require the same resolved callee; composition
 laws instead require their explicitly registered compatible operation roles.
-These suggestions require review. The twenty scalar and composition rules use
-`warn` in baseline and project and `deny` in strict and release.
+These suggestions require review. Check the registry for each profile.
+For example, `OURO-CLIPPY-PERF-024` stays at `warn` even in strict and release.
 
 Composition proofs use the existing sorted producer/consumer join, not source
 spelling or ordinal ordering. Result/Maybe tests and defaults require known
@@ -207,13 +234,6 @@ to remove its eager evaluation. Count dominance and interval containment use
 ordered literal facts; unknown counts, inverted bounds and partial interval
 overlap do not establish those proofs.
 
-`OURO-CLIPPY-REDUNDANT-121` reports `maybe_bind` when `Nothing` rules out the
-continuation. `OURO-CLIPPY-REDUNDANT-122` reports `maybe_unwrap_or_else` on
-`Just` and `result_unwrap_or_else` on `Right`. The fallback is not invoked,
-but the expression that produces it is still evaluated. On `Nothing`, `mapMaybe`
-and `maybe` also skip their handler without requiring it to be pure. The default
-argument to `maybe` is eager on both constructors.
-
 Length-of-reversal/append findings require an unbound temporary producer.
 Existing binder facts conservatively exclude any locally bound producer,
 including aliases, because another consumer may need the collection. An append
@@ -222,6 +242,26 @@ Literal text bounds use the byte length reconstructed from a present intern
 entry, not a character count; valid UTF-8 continuation-byte indexes stay clean.
 The zero-count slice and empty-needle search rules take precedence at their
 intersections with out-of-bounds slicing and reflexive search.
+
+### Result and Maybe rules
+
+The `OURO-CLIPPY-REDUNDANT-` rules below depend on a known constructor,
+callback or selected match arm. Review the evaluation of every argument
+before removing an unreachable handler.
+
+| Suffix | Evidence |
+| --- | --- |
+| `101`–`107` | A Result or Maybe constructor rules out a map, continuation or recovery handler, or selects a fold branch. |
+| `108`–`115` | A conversion, default, two-input map, unit conversion or round trip has a known result or redundant step. |
+| `116`–`118` | A Result success map, error map or Maybe map uses an identity callback. |
+| `119`–`120` | A selected checked Result arm determines the outcome of a repeated test or rules out a fallback. |
+| `121` | `maybe_bind` receives `Nothing` and skips the continuation. |
+| `122` | `maybe_unwrap_or_else` on `Just` or `result_unwrap_or_else` on `Right` skips the fallback call. |
+
+Even when the fallback call cannot run, the expression producing the
+callback is evaluated. On `Nothing`, `mapMaybe` and `maybe` skip their handler
+without requiring it to be pure. The default argument to `maybe` is eager
+on both constructors.
 
 ## Fix publication and convergence
 
@@ -233,6 +273,17 @@ while review-required proposals remain. Whole-production fix/format convergence
 and post-fix cross-tool severity checks are not established.
 
 ## Regression coverage and current limits
+
+The [Shed phase](../scripts/lint_suite.sh) compiler-checks the four
+entry files listed under [fixtures and reports](quality.md#fixtures-and-reports)
+and runs the grade suite. It also accepts `--phase=clippy`.
+
+```sh
+sh scripts/lint_suite.sh --phase=shed
+```
+
+To isolate a failure, run the [native law or source fixture checks](clippy_collections_performance.md#validation-commands)
+separately.
 
 `tests/clippy_semantic/cases.json` contains positive and negative source
 fixtures for registered rules, including shadowed names, changed wrappers,
@@ -284,12 +335,13 @@ identities and harvested signatures/origins survive into the next epoch.
 A malformed oversized epoch fails explicitly. Allocation epochs are distinct
 from the heap watermark and process-recycling policy.
 
-The reuse budget is 1024 combined name and string entries in the intern table.
-It is checked after each completed root, including the first root in an epoch;
-an oversized table ends the session with a completed prefix rather than starting
-another root with accumulated identities. The existing root-count, cache-size,
-large-source and heap limits remain additional recycling conditions. These
-limits do not reject a source or skip any requested root.
+The [session policy](../tools/clippy/session_policy.ouro) checks for
+1,024 combined name and string entries after each completed root, including
+the first root in an epoch. Reaching that threshold ends reuse. At epoch
+boundaries, the worker also checks for 128 completed roots, 8 MiB of cached
+source, a root of at least 256 KiB or a 256 MiB heap watermark. The supervisor
+can send the remaining requests to a fresh worker. These thresholds limit
+reuse and do not exclude large sources.
 
 The native managed worker samples `ouro.managed.allocated_requested_bytes`, a
 readonly `Runtime (Maybe Nat)` action. `Just bytes` is the current native
@@ -380,13 +432,13 @@ establish native memory usage, throughput, or full diagnostic/analyzer/fix parit
 
 ## Collection composition laws
 
-`OURO-CLIPPY-COLLECTION-001` through `020` extend the same producer join.
-`semantic_quality_kinds.ouro` supplies closed cases of `CmQualityProof`;
-`semantic_quality.ouro` consumes only `ClippyCallFact` values through
-`cm_nested_laws_with_bindings`. There is no second AST traversal, source-text
-matcher, parallel registry or change to the existing repeated-work rules.
-The canonical policy remains `quality/clippy_grade_rules.json`: all twenty
-use baseline/project `warn` and strict/release `deny`.
+`OURO-CLIPPY-COLLECTION-001` through `020` use the same producer join as
+[list and string performance rules](clippy_collections_performance.md#rule-laws).
+[The proof kinds](../tools/clippy/semantic_quality_kinds.ouro) enumerate
+the cases of `CmQualityProof`. [The detector](../tools/clippy/semantic_quality.ouro)
+works on `ClippyCallFact` values at the join without traversing the AST
+again. The [registry](../quality/clippy_grade_rules.json) assigns all twenty
+`warn` in baseline and project and `deny` in strict and release.
 
 Every row below requires resolved registered contracts, exact arities, known
 non-IO arguments, pure calls, matching element-type identities, a List producer

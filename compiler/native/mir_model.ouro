@@ -206,14 +206,41 @@ def mir_each (A : Type) (check : A -> Either MirError Unit) : List A -> Either M
     | Cons item rest => match check item with
       | Left err => Left MirError Unit err | Right _ => mir_each rest end end;
 
--- Membership stops at the first match. Eager elem evaluates every equality
--- and retains needless comparison closures in the bootstrap runtime.
-def mir_has (id : Nat) (ids : List Nat) : Bool :=
-    match find Nat (eqNat id) ids with | Nothing => False | Just _ => True end;
+def mir_has (id : Nat) (ids : List Nat) : Bool := memNat id ids;
 def mir_add (id : Nat) (ids : List Nat) : List Nat :=
     match mir_has id ids with | True => ids | False => Cons Nat id ids end;
 def mir_union (a : List Nat) (b : List Nat) : List Nat := foldr Nat (List Nat) mir_add b a;
-def mir_intersection (a : List Nat) (b : List Nat) : List Nat :=
+
+private def mir_id_subsequence : List Nat -> List Nat -> Bool :=
+  fix search (available : List Nat) (needed : List Nat) : Bool :=
+    match needed with
+    | Nil => True
+    | Cons id more => match available with
+      | Nil => False
+      | Cons candidate rest => match eqNat id candidate with
+        | True => search rest more
+        | False => search rest needed
+        end
+      end
+    end;
+
+-- An initial fact can contain all locals numbered from zero. Later
+-- backedges often prepend destinations to the same incoming IDs.
+-- Either proof permits reusing the left list with its order and duplicates.
+private def mir_ids_covered (a : List Nat) (b : List Nat) : Bool :=
+    let limit : Nat :=
+      (fix dense (ids : List Nat) (next : Nat) : Nat :=
+        match ids with
+        | Nil => next
+        | Cons id rest => match eqNat next id with
+          | True => dense rest (add next 1) | False => next end
+        end) b 0 in
+    match limit with
+    | Z => mir_id_subsequence b a
+    | S _ => all Nat (fun (id : Nat) => ltb_nat id limit) a
+    end;
+
+private def mir_indexed_intersection (a : List Nat) (b : List Nat) : List Nat :=
     let index : EntryIndex :=
       (fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex :=
         match remaining with
@@ -222,6 +249,11 @@ def mir_intersection (a : List Nat) (b : List Nat) : List Nat :=
         end) b EntryIndexEmpty in
     filter Nat (fun (id : Nat) => match entry_index_lookup id index with
       | Nothing => False | Just _ => True end) a;
+
+def mir_intersection (a : List Nat) (b : List Nat) : List Nat :=
+    match mir_ids_covered a b with
+    | True => a | False => mir_indexed_intersection a b end;
+
 -- Fixed-point facts commonly have identical order. Check that linear case
 -- first; differently ordered sets retain the full membership comparison.
 def mir_set_equal (a : List Nat) (b : List Nat) : Bool :=

@@ -1,9 +1,11 @@
 # Parallel agent lanes for language work
 
-Use a rolling queue with one owner per path. Work in local `main` by default.
-The coordinator owns Git integration. Use issues, PRs, branches, and remote
-coordination only with maintainer authorization.
-[Repository automation policy](../AGENTS.md#collaboration-and-integration)
+Use this workflow for authorized parallel work. Each lane has one outcome,
+one owner and an exact set of files it can change. The coordinator manages
+reservations and Git integration on local `main` by default. Follow the
+[repository automation policy](../AGENTS.md#collaboration-and-integration)
+for worktrees, integration and publication. Issues, PRs, branches and
+remote coordination require maintainer authorization.
 
 Keep at most ten unfinished engineering tasks, including reserved, running,
 validating, under review, ready, and blocked tasks. Count each until integration
@@ -11,12 +13,24 @@ or explicit cancellation.
 
 ## 1. Start and replenish the queue
 
-A lane has one outcome, one owner, and an exact write set. For local work,
-keep one coordinator-owned task record in ignored build output. Check the
-current local `main` revision and active reservations before admitting a
-writer. Reserve the lane's files before work starts and include both paths
-of any rename. Recheck reservations before expanding a write set and before
-integration. Read-only review can continue while a writer waits.
+### Local reservations
+
+Before assigning a writer, inspect the agreed checkout from the repository
+root. Record the branch or detached state, base revision and existing changes.
+
+```sh
+git status --short --branch
+git rev-parse HEAD
+```
+
+Keep one coordinator-owned task record in ignored build output. Compare the
+checkout with the agreed local `main` revision and active reservations.
+Reserve each path in the [task brief](#3-task-briefs) before work starts.
+Include both paths of any rename. Recheck reservations before expanding a
+write set and before integration. Read-only review can continue while a
+writer waits.
+
+### GitHub reservations
 
 When the maintainer authorizes GitHub coordination, record reservations in
 the existing issue or PR discussion. An open PR's changed paths remain
@@ -30,6 +44,8 @@ and after the snapshot, and repeat collection if the PR set, heads, base, or
 files are known to be outside the affected reservations. Recheck the snapshot
 before expanding a write set and before integration.
 
+### When a lane is ready
+
 For each useful ready task, require a runnable acceptance plan, execution host,
 reviewer, and available files and interfaces. Give one writer each path. Separate
 tasks can still conflict through checker rules, ABI layouts, primitive identities,
@@ -42,12 +58,11 @@ when no useful task fits available review and host resources.
 
 ## 2. Lane catalog
 
-Use the current task record, reservations, and roadmap to choose lanes.
-Include current PR diffs when using the authorized GitHub workflow.
+Use the current task record, reservations and [roadmap](roadmap.md) to
+choose lanes. Include current PR diffs when using the authorized GitHub workflow.
 Prioritize compiler acceptance, data loss, and runtime safety before optional
 speed or convenience work. Keep a small ready backlog with exact file lists.
 Check shared contracts even when the file sets are disjoint.
-[Roadmap](roadmap.md)
 
 Use a detached worktree from the agreed `main` revision when local isolation
 is needed. Create a task branch only on explicit maintainer request. Give API
@@ -56,17 +71,19 @@ submit required metadata with the behavior that needs it.
 
 ## 3. Task briefs
 
-Record this compact card before dispatch. Use the local task record, or the
-existing issue or PR when that workflow is requested:
+Record this card before dispatch in the local task record or, when requested,
+in the existing issue or PR. If the maintainer requires
+[contract-first development](contract_first.md#record-requirements-and-contracts),
+link the relevant requirement and contract IDs.
 
 ```text
 Outcome, owner, state, reviewer, and next checkpoint:
 Repository, base SHA, worktree, and any requested branch or PR:
 Exact write set and read-only dependencies:
 Shared interface, RFC, and prerequisite decisions:
-Reproduction or warm baseline; focused success command and expected result:
-Adjacent and required validation; execution host and resource limits:
-Shared metadata; blocker and explicit unblock or cancellation condition:
+Reproduction or warm baseline, cache state, focused command and expected result:
+Adjacent and required validation, execution host and resource limits:
+Shared metadata, blocker and explicit unblock or cancellation condition:
 ```
 
 If a task lacks a runnable acceptance plan, start with a bounded read-only
@@ -78,6 +95,8 @@ files remain reserved until explicit handoff or cancellation.
 
 ## 4. Build and verify the affected code
 
+Isolate checks that write the same build outputs, fixtures or reports.
+Separate source paths alone do not prevent those writes from colliding.
 Build only the affected dependency closure while iterating. For performance
 comparisons, record the before and after source revisions. Compare successful
 runs with equivalent commands, inputs, environments, limits, cache state,
@@ -116,10 +135,13 @@ After local integration, inspect the actual result on local `main` and run
 focused checks for the affected paths. For an authorized GitHub merge, fetch
 `main` and inspect the merged revision before running those checks. Compare
 the merged result with the reviewed change because a squash or rebase can
-change commit ancestry. Refresh reservations and release only paths with no
-remaining owner. Start each successor from the integrated revision with a new
-baseline and reservation. Verify the successor even when it reuses build
-caches.
+change commit ancestry.
+
+Before removing a task-owned worktree, preserve any uncommitted changes
+and commits outside `main`. Remove the temporary worktree once its results
+are retained. Refresh reservations and release only paths with no remaining
+owner. Start each successor from the integrated revision with a new baseline
+and reservation. Verify the successor even when it reuses build caches.
 
 ## 6. Failure modes
 

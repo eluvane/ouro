@@ -20,7 +20,7 @@ import frontend_regen as REGEN
 import pack_frontend as PACKER
 import native_tool_build as NATIVE
 import scoped_host_exports as exports
-from frontend_regen import _ScopeBindingChecks, _source_scope_contracts, _tu_scope_bindings
+from frontend_regen import _ScopeBindingChecks, _lower_info_lookup_capability, _source_scope_contracts, _tu_scope_bindings
 from pack_frontend import _base_ver, _static_definition_family_counts, _static_symbol_starts
 from scoped_host_export_consumers import current_native_scoped_original
 from scoped_host_exports import _declarations, _read_export_tables
@@ -873,6 +873,54 @@ def lower_local_source(module="", *, units=LOCAL_LOOKUP_UNITS, qualified=True, f
 
 
 class LowerLocalLookupSourceControls(unittest.TestCase):
+    def test_packed_definition_lookup_checks_owner_layout_and_installed_getter(self):
+        abi = "compiler/pipeline_abi.ouro"
+        owner = PACKER.LOWER_LOCAL_LOOKUP_OWNER
+        entry = "compiler/lower.ouro"
+        units = (*LOCAL_LOOKUP_UNITS[:-1], abi, entry)
+        sources = {path: (REPO / path).read_text(encoding="utf-8") for path in units}
+        bindings = (("lookup_local", 31, owner), ("eqNat", 41, "compiler/base.ouro"),
+                    ("lookup_def_info", 51, owner))
+        rows = [(f"_ouro_m_{units.index(path)}_{name}", gid) for name, gid, path in bindings]
+        raw = export_source(rows, "_lo", arities={31: 2, 41: 2, 51: 2})
+
+        def hook(text, *, installed=False, inputs=sources, module="_lo"):
+            return PACKER.hook_lower_local_lookup(text, units, units, entry, inputs, module,
+                                                  installed=installed, def_info=True)
+
+        bound = hook(raw)
+        self.assertIn("ouro_c51=ouro_wrap_lower_def_lookup(ouro_clos(ouro_f51_,env));", bound)
+        self.assertEqual(hook(bound, installed=True), bound)
+        with self.assertRaises(RuntimeError):
+            hook(raw, module="_pl")
+        for path, old, new in ((owner, "match eqNat name current with", "match eqNat name name with"),
+                               (abi, "DefInfoOf : Nat -> Nat ->", "DefInfoOf : Nat ->")):
+            changed = {**sources, path: sources[path].replace(old, new)}
+            self.assertNotEqual(changed, sources)
+            for text, installed in ((raw, False), (bound, True)):
+                with self.assertRaisesRegex(RuntimeError, "lower definition lookup"):
+                    hook(text, installed=installed, inputs=changed)
+        for malformed in (bound.replace(rows[2][0], f"_ouro_m_{units.index(abi)}_lookup_def_info"),
+                          bound.replace("ouro_g51();", "ouro_g31();"),
+                          bound.replace("ouro_wrap_lower_def_lookup(ouro_clos", "ouro_wrap_module_lookup(ouro_clos"),
+                          bound.replace("ouro_v *ouro_wrap_lower_def_lookup(ouro_v *raw);\n", "")):
+            self.assertNotEqual(malformed, bound)
+            with self.assertRaises(RuntimeError):
+                hook(malformed, installed=True)
+
+    def test_definition_lookup_requires_an_unconditional_runtime_wrapper(self):
+        runtime = (REPO / "runtime/frontend_link.c").read_text(encoding="utf-8")
+        self.assertTrue(_lower_info_lookup_capability(runtime, "def"))
+        start = runtime.index("ouro_v *ouro_wrap_lower_def_lookup(")
+        end = runtime.index("\n}", start) + 2
+        definition = runtime[start:end]
+        historical = runtime[:start] + runtime[end:]
+        self.assertFalse(_lower_info_lookup_capability(historical, "def"))
+        for changed in (runtime + definition, historical + definition,
+                        runtime.replace("return ouro_clos(lower_def_lookup_name,", "return ouro_clos(lower_ctor_lookup_name,")):
+            with self.assertRaisesRegex(RuntimeError, "lower def lookup runtime capability"):
+                _lower_info_lookup_capability(changed, "def")
+
     def hook(self, text, module="", *, sources=None, units=LOCAL_LOOKUP_UNITS,
              canonical=None, installed=False):
         return PACKER.hook_lower_local_lookup(

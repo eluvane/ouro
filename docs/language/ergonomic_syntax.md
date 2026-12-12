@@ -1,17 +1,30 @@
 # Ergonomic syntax
 
-Use this reference to see how shorthand forms expand and where their
-compatibility limits apply. The [syntax reference](../syntax.md) lists the
-forms the toolchain accepts.
+Use this page to expand a shorthand expression or find the annotation it
+needs. The [syntax reference](../syntax.md) introduces the underlying
+forms. Fragments here assume the types and values shown are in scope.
+In expansion examples, `==` separates two ways of writing the same term.
+
+| Task | Shorthand | Fallback |
+| --- | --- | --- |
+| Call a function value | [Positional arguments](#positional-parenthesized-calls) and an optional [trailing lambda](#trailing-lambda-calls) | Annotate a callback parameter with `fun (x : T) => …` in the argument list. |
+| Reorder arguments | [Named calls](#named-calls-and-public-labels) | Use declaration order for a local function or a dependent parameter list. |
+| Omit leading type arguments | [Marked constructors](#marked-constructor-parameters) or [marked definitions](#marked-definition-parameters) | Supply the type arguments explicitly. |
+| Bind intermediate values | [Local helpers](#typed-local-helper-declarations), [`where`](#helpers-after-an-expression), or [`let { … }`](#pure-expression-blocks) | Annotate the helper result or the binding. |
+| Handle a fallible value | [`let?`](#typed-fallible-blocks) for propagation or [`??`](#maybe-fallback-operator) for a `Maybe` default | State the payload type or match the constructors directly. |
 
 ## Grouped imports
 
-These excerpts assume the importing file is at the repository root.
+These are alternative layouts for imports from a file at the repository
+root. The second group uses a final comma.
 
 ```ouro
-import "std/io.ouro", "std/string.ouro", "std/listx.ouro";
+import "std/io.ouro", "std/string.ouro";
+```
+
+```ouro
 import
-  "std/io.ouro", -- comments remain source text
+  "std/io.ouro", -- console
   "std/string.ouro",
 ;
 ```
@@ -43,7 +56,7 @@ import "a.ouro" as A;
 import "b.ouro", "c.ouro";
 ```
 
-These examples are deliberately invalid.
+Each of these lines is a separate invalid input.
 
 ```ouro
 import;
@@ -54,22 +67,19 @@ import "a.ouro" as A, "b.ouro";
 import "a.ouro" as A,;
 ```
 
-The alias boundary explicitly rejects a comma after an alias,
-including across comments, with the existing `OURO-IMP-001` diagnostic. Without
-that rejection, erasing `as A` could accidentally grant meaning to a mixed
-group. This guard is not the implementation of grouped imports: acceptance of
-plain groups belongs to the declaration parser. An alias selects direct
-declarations of its file; a transitive dependency needs its own direct import.
-When imported short names collide in a reached graph using aliases or
-selective imports, a bare use without a local binder, current-file declaration,
-or local open requires qualification. A plain-only graph still rejects
-duplicate declarations. [Module syntax](../syntax.md#modules-and-imports)
-defines exposing clauses, local names, and scoped opens.
+The alias preprocessor rejects a comma after `as A` with `OURO-IMP-001`,
+even across a comment. This prevents alias removal from turning a mixed
+declaration into a plain group. The declaration parser handles plain groups.
+An alias selects direct declarations of its file. Import a transitive
+dependency directly to qualify its names. See
+[module syntax](../syntax.md#modules-and-imports) for collisions, private
+declarations, exposing clauses, and scoped opens.
 
-Dependency-tail diagnostics distinguish missing paths from malformed quoted
-strings. The direct parser retains its existing positional `PErr` protocol;
-exact error-position laws cover malformed groups. Richer parser messages and
-LSP diagnostic-range verification remain outstanding.
+Dependency scanning distinguishes missing paths from malformed quoted
+strings. The direct parser reports a position through `PErr`. The
+[parser laws](../../tests/language_ergonomics/parser_laws.ouro) cover
+positions for malformed groups. Editor diagnostic ranges require separate
+verification.
 
 ## Positional parenthesized calls
 
@@ -94,9 +104,10 @@ x |> f(a,)  == (f a) x
 The callee can be any expression of function type, including a local or
 higher-order value. The call uses ordinary name resolution and
 dependent-function checking.
-Unmarked constructors and definitions take explicit type arguments, as in
-`map(Nat, String, f, xs)` for a function with that signature. The existing
-inference rules apply to [marked constructor parameters](#marked-constructor-parameters)
+Unmarked constructors and definitions take explicit type arguments. For
+example, [`map`](../../std/prelude.ouro) accepts
+`map(Nat, String, f, xs)` when `f : Nat -> String` and `xs : List Nat`.
+Inference applies to [marked constructor parameters](#marked-constructor-parameters)
 and [marked definition parameters](#marked-definition-parameters).
 
 Existing `f (a)` and `f (a : T)` retain their meanings. Whitespace before the
@@ -122,31 +133,42 @@ application.
 
 ## Trailing lambda calls
 
-After a nonempty positional call group, `{ name -> body }` supplies one final
-callback argument.
+After a nonempty positional call group, `{ name -> body }` supplies one
+callback argument. The expected function type supplies the parameter type,
+as for a short `fun` lambda.
 
-The callback parameter uses the
-expected function type, as for a short `fun` lambda. The body is one
-expression and may contain local bindings, record literals, and record
-updates; record literals retain their usual nominal type-context requirement.
-The callback is evaluated after the positional arguments in their source
-order. The braces and `->` are required: `f() { x -> x }`, `f { x -> x }`,
-`f(a) { x y -> body }`, and a trailing block after a named call are rejected.
+```ouro
+def with_value (value : Nat) (callback : Nat -> Nat) : Nat := callback value;
+def next : Nat := with_value(2) { value -> S value };
+```
+
+The call expands to `with_value 2 (fun value => S value)`. The callback
+body is a single expression and runs when the callee applies the callback.
+It can contain local bindings, record literals, and updates. A callback
+result type alone may leave a record update without a nominal context.
+Bind the update with a type, for example
+`let changed : Point := { point with x := value } in changed`.
+
+The braces and `->` are required. The parser rejects `f() { x -> x }`,
+`f { x -> x }`, `f(a) { x y -> body }`, and a trailing block after a
+named call. Use an ordinary lambda argument for a callback that needs
+multiple parameters or an explicit parameter type.
 
 ## Named calls and public labels
 
 A top-level definition can give a parameter a public call label distinct from
-its internal binder. The `=>` in a typed binder group is contextual; ordinary
-identifiers, including `as`, retain their existing meaning:
+its internal binder. In the definition below, callers use `front` and the
+body uses `first`. The `=>` in a typed binder group is contextual. Ordinary
+identifiers, including `as`, keep their meaning.
 
 ```ouro
 def choose (front => first : Nat) (back : Nat) : Nat := first;
 
-choose(back := 2, front := 1)
-let front : Nat := 1 in choose(front :=, back := 2)
+def reordered : Nat := choose(back := 2, front := 1);
+def shorthand : Nat := let front : Nat := 1 in choose(front :=, back := 2);
 ```
 
-`host :=` is shorthand for `host := host` in the caller's lexical scope.
+`front :=` is shorthand for `front := front` in the caller's lexical scope.
 Unlabeled parameters use their binder spelling as the public label. A named
 call may start with positional arguments, followed by labeled arguments in any
 order. It must supply every declared parameter exactly once. The compiler
@@ -155,16 +177,30 @@ arguments after a named argument. Ordinary positional full and partial calls
 retain their meaning, including for definitions with public labels or marked
 type parameters.
 
-This first form applies only to direct, resolved top-level definitions with no
-marked parameters and independent parameter domains. A local or higher-order
-callee, a parameter domain depending on an earlier parameter, or an ambiguous
-domain needs a positional call. Declaration-site defaults are not accepted.
-Argument values are lowered once in source order into fresh local lets; the
-final ordinary application uses declaration order. The existing checker proves
-every argument and the result. A call label has no binding effect on the value
-expression, and a local value shadowing the definition does not inherit its
-labels. Unqualified label spelling remains stable when the definition is
-referred to through a module alias.
+Named calls require a direct, resolved top-level definition with no marked
+parameters. The type of each declared parameter must be independent of
+earlier parameters. For `def id (A : Type) (x : A) : A := x;`, the type
+of `x` depends on `A`, so use `id(Nat, Z)`. A result type may still depend
+on a parameter. If the definition returns a function, call that function
+positionally after supplying the declared parameters.
+
+Use positional calls for local or higher-order callees and ambiguous
+parameter types. Declaration-site defaults are unsupported. A call label
+does not introduce a binding in the value expression. A local value
+shadowing a definition does not inherit its labels. Qualifying a definition
+through a module alias leaves the labels unchanged.
+
+The compiler binds the argument expressions once in source order, then
+applies the function in declaration order. For `reordered` above, the
+expansion has this shape, with fresh local names.
+
+```ouro
+let supplied_back : Nat := 2 in
+let supplied_front : Nat := 1 in
+choose supplied_front supplied_back
+```
+
+The checker verifies every argument and the result.
 
 Quality analysis reads only argument values as expressions. Shed retains
 known-callee effect and checked-result obligations for named calls while
@@ -215,9 +251,10 @@ let f (x : Nat) := fun y => y in f value
 let f (hidden : Nat) := hidden in hidden
 ```
 
-The first lacks a parameter annotation; the second has an unannotated nested
-lambda with no expected function type; the third uses an out-of-scope parameter.
-Existing unparameterized `let` syntax and its inference behavior are unchanged.
+The first lacks a parameter annotation. The second has a nested lambda
+with no expected function type. The third uses an out-of-scope parameter.
+For the second, `let f (x : Nat) : Nat -> Nat := fun y => y in f value`
+gives the nested lambda an expected type.
 
 ## Helpers after an expression
 
@@ -235,18 +272,23 @@ every initializer, including the last. Comments and line breaks are allowed.
 Typed parameters, grouped binders, and inferred helper results use the same
 rules as the local helper declarations above.
 
-The block lowers to ordinary sequential lets, in helper source order.
+The block lowers to sequential lets in source order. The body of
+`double_one` above expands to the following expression.
 
-Every helper is visible in `body`; an initializer sees only earlier helpers and
-outer bindings. Its own name is not in scope there, and parameters stay within
-that helper. There is no implicit or mutual recursion: use explicit `fix` with
-its existing checks. Local helpers still use positional calls; a `where` block
-does not create top-level named-call metadata.
+```ouro
+let one : Nat := 1 in
+let double (value : Nat) : Nat := add value value in
+double one
+```
 
-The postfix applies to the complete expression, including pipes and `??`:
-`value |> apply where
-let value := initial; let apply (input : T) := input; end` puts both names in
-scope over the pipe. An ordinary lambda still extends to the right.
+Every helper is visible in the main expression. An initializer sees only
+earlier helpers and outer bindings. The helper's parameters stay within
+that helper. Use explicit `fix` for recursion. The block provides no
+implicit or mutual recursion and creates no named-call metadata.
+
+The postfix applies to the complete expression, including pipes and `??`.
+For example, `one |> double where … end` puts both helper names in scope
+over the pipe. An ordinary lambda still extends to the right.
 
 Parentheses select the whole lambda, or one argument of a larger call.
 The final body of an ordinary `let`, scoped `open`, or `do` statement follows
@@ -313,19 +355,25 @@ parameters and constructor fields. For example, `MkBox Z` at expected
 `Box Nat` becomes the ordinary checked call `MkBox Nat Z`.
 
 Without an expected result, a saturated `MkBox Z` can also infer `A` from
-the type of `Z`, including in an unannotated local binding. This narrower
-rule requires **all** family parameters to be marked, at least one constructor
-field, a reliable `Type0` hint for the first value, and one usable
-value-type hint for each marked parameter. The first value cannot borrow a
-hint from a later field; annotate it or supply the constructor parameters
-when its type is unknown. A field contributes a hint only when its declared
-type is directly that parameter;
-`List A` does not trigger inference of `A`. Repeated direct fields must give
-the same finite structural hint. Bound type names must have a known `Type0`
+the type of `Z`, including in an unannotated local binding. The compiler
+uses this narrower rule under three conditions.
+
+1. All family parameters are marked and the constructor has at least one
+   field.
+2. The first value has a known type in `Type0`. It cannot borrow a hint
+   from a later field. Annotate the value or supply the constructor
+   parameters when its type is unknown.
+3. Each marked parameter occurs directly as the type of a field with a
+   usable value-type hint. A field of type `A` can supply `A`. A field of
+   type `List A` cannot. Repeated direct fields must give the same finite
+   structural hint.
+
+Bound type names must have a known `Type0`
 kind in scope; inductive applications and function types need a known `Type0`
 shape. Holes, escaped or shadowed names, incomplete hints, and exhausted
 scans provide no hint. A type-valued first argument is kept as an explicit
 partial call.
+
 A constructor with both marked and ordinary parameters, or with no fields,
 can omit its marked parameters only when an expected result type supplies
 them. Constructors of indexed families require explicit parameters.
@@ -357,7 +405,14 @@ arguments. A known, non-universe type for its first value is required even
 when an expected result exists; this keeps an explicit partial call such as
 `apply Nat Nat` explicit. A definition with no remaining source arguments may
 instead use a known expected result. Later argument types and the expected
-result can contribute constraints for the marked parameters.
+result can contribute constraints for the marked parameters. For example,
+the following definition has no ordinary parameters. The expected
+`List Nat` in `empty_numbers` supplies `Nat` for `A`.
+
+```ouro
+def empty_list {A : Type} : List A := Nil A;
+def empty_numbers : List Nat := empty_list;
+```
 
 The bounded matcher recognizes direct marked type variables, known inductive
 or constant heads, their applications, and nondependent function types.
@@ -413,6 +468,15 @@ between tokens. Record literals inside a block still need the same supported
 type context as record literals elsewhere.
 
 ## Checked destructuring lets
+
+```ouro
+def first_number (pair : Pair Nat Nat) : Nat :=
+  let (MkPair left _) := pair in left;
+```
+
+The equivalent match is `match pair with | MkPair left _ => left end`.
+The constructor application `MkPair Nat Nat Z Z` supplies the two type
+parameters explicitly. The pattern binds only the two fields.
 
 The pattern is one constructor with flat field names or `_` wildcards, enclosed
 in parentheses. It is accepted only when the existing checked `match` for that
@@ -481,6 +545,16 @@ and unknown fields remain errors.
 
 ## Record field destructuring
 
+```ouro
+record Point : Type where
+  x : Nat;
+  y : Nat;
+end;
+
+def horizontal (point : Point) : Nat :=
+  let { x } : Point := point in x;
+```
+
 This local expression form selects distinct fields of a directly named local
 nominal record. The annotated subject is evaluated once, then checked accessors
 read the selected fields before their names enter the body scope. The selected
@@ -509,15 +583,31 @@ literal ascription `({ city := next_city, zip := saved_zip } : Address)` supplie
 expected type for that value. It does not infer a type for arbitrary call
 arguments. Updates without nominal context and dependent record fields remain
 unsupported.
-Imported record updates have an [annotation provenance limit](../syntax.md#records).
+For an imported record, the [field's declaring module](../syntax.md#imported-field-types)
+determines the type annotation used during reconstruction.
 
 ## Typed fallible blocks
 
+Use a fallible block to stop at the first failure of a pure computation.
+This example uses the standard `Either` and `Nat` declarations.
+
 ```ouro
-let? (Left, Right) : Either Error Value do
-  let first : Item := loadFirst?;
-  let second : Item := loadSecond?;
-  combine first second
+import "std/types.ouro";
+
+def advance (input : Either Bool Nat) : Either Bool Nat :=
+  let? (Left, Right) : Either Bool Nat do
+    let value : Nat := input?;
+    S value
+  end;
+```
+
+The body expands to a match. The failure keeps its original payload.
+The success branch applies `S` before wrapping the result.
+
+```ouro
+match input with
+| Left error => Left Bool Nat error
+| Right value => Right Bool Nat (S value)
 end
 ```
 
@@ -534,15 +624,20 @@ choose the roles. The checker validates their complete types and every
 expanded branch. Standard-library `Either E A`
 and `Maybe A` have these shapes; a separate `Result` type is not required.
 
-Within the block, `let x : B := e?;` evaluates `e` as the same family with
-payload `B`. Failure immediately returns the header's failure constructor;
-success binds its payload to `x` for the rest of the block. The annotation
-may be omitted when the existing bounded surface hint can identify `B` from
-`e`. An ambiguous payload needs an explicit annotation. A standalone `e?;`
-discards its successful payload. Ordinary local `let` bindings are also
-allowed. The mandatory final expression is the success payload and is wrapped
-in the header's success constructor. A final `e?` returns the checked
-container directly. There is no automatic conversion between error types.
+| Form | On success | On failure |
+| --- | --- | --- |
+| `let x : B := e?;` | Bind the payload of type `B` to `x` in the rest of the block. | Propagate the failure. |
+| `e?;` | Discard the payload and continue. | Propagate the failure. |
+| Final `value` | Wrap the payload in the header's success constructor. | No propagation at this step. |
+| Final `e?` | Return the checked container directly. | Return the checked failure directly. |
+
+Ordinary local `let` bindings are also allowed. Each propagated expression
+uses the same family and, for `Either`, the same error type. Intermediate
+success payload types can differ. Omit the annotation on `x` only when
+the compiler can determine `B` from `e`. An `IO (Either E A)` action must
+first run to produce an `Either E A`. Use
+[`match!`](../syntax.md#io-and-do) to handle that action directly.
+
 The bounded lowering rejects a local binding that reuses an outer type name
 referenced by the block header, avoiding capture of that type in the result.
 
@@ -557,6 +652,10 @@ ordinary checked `case`, constructor applications, and local lets; it adds no
 new kernel form or effect handler.
 
 ## Maybe fallback operator
+
+```ouro
+def or_zero (count : Maybe Nat) : Nat := count ?? Z;
+```
 
 For the registered `ouro.maybe` family, `value` must have type `Maybe A` and
 the fallback must have type `A`. `Just payload` returns the payload;
@@ -577,21 +676,27 @@ does not propagate failure like the postfix `?` in a typed fallible block.
 
 ## Integration and fixtures
 
-Grouped imports, calls, local helpers, pure expression blocks, and list syntax
-reuse existing `DImport`, `EApp`, `EAscribe`, `ELam`, `EPi`, `ELet`, and `EList`
-nodes. [`match!`](../syntax.md#io-and-do) uses the existing `EDo`, `EDoBind`,
+The [parser](../../compiler/parser_parse.ouro) expands grouped imports,
+positional calls, typed local helpers, pure expression blocks, and ordinary
+list literals using `DImport`, `EApp`, `EAscribe`, `ELam`, `EPi`, `ELet`,
+and `EList`. [`match!`](../syntax.md#io-and-do) uses `EDo`, `EDoBind`,
 and match nodes. Its internal result binding has no source name.
-Typed fallible blocks retain a frontend node until lowering verifies
-their constructor roles. The formatter retains the source spelling of these
-forms. The fixture inventory is
-`tests/language_ergonomics/cases.json`; it includes desugaring pairs,
-rejected forms, import graph/diagnostic cases, and formatter round trips.
+
+Other forms need information available only after parsing.
+[`ENamedCall`](../../compiler/lower_named.ouro) needs the definition's
+parameter list. [`EListSpread`](../../compiler/lower_spread.ouro) needs
+the nominal list type. [`EFallible`](../../compiler/lower_fallible.ouro)
+needs the constructor roles. All three lower to ordinary checked terms.
+
+The [fixture inventory](../../tests/language_ergonomics/cases.json)
+includes desugaring pairs, rejected forms, import graph and diagnostic
+cases, and formatter round trips. The formatter retains source spelling.
 [CI](../ci.md#local-profiles) owns validation commands and gate status.
 
 ## Scope
 
-These forms add no private exports, re-exports, tuple allocation,
-declaration-site defaults, early return, or general effect handling. For language direction and
+These forms add no re-exports, tuple allocation, declaration-site defaults,
+function-level early return, or general effect handling. For language direction and
 compatibility, see [Design](../design.md#language-direction) and
 [Stability](../stability.md#experimental-areas).
 

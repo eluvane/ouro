@@ -11,48 +11,54 @@ the compiler-owned checking path.
 
 ## Summary
 
-Kernel replay consumes one versioned JSON format,
-`ouro.kernel-core-artifact.v1`. It is the explicit interchange boundary between
-an untrusted core producer and the replay path.
+The independent kernel replay tools consumed a single versioned JSON format,
+`ouro.kernel-core-artifact.v1`. It carried candidate declarations from an
+untrusted Core producer to the replay tools. The compiler now emits
+[`ouro.checked-program.v1`](../kernel_core_artifact.md#current-checked-snapshot)
+for comparison after checking succeeds.
 
-Generated C, compiler caches, frontend ASTs, and module artifacts are not this
-format and do not become trusted through reuse.
+Generated C, compiler caches, frontend ASTs, and module artifacts were outside
+the replay format. Reuse confers no checking authority.
 
 ## Motivation
 
-Without a published boundary, each producer could invent a related encoding or
-a cache entry could be mistaken for checked core. A versioned schema gives
-tests, compiler emitters, and replay one fail-closed contract.
+Without a published boundary, producers could choose incompatible encodings
+or mistake a cache entry for checked Core. A versioned schema gave tests,
+compiler emitters, and replay tools a common contract for rejecting
+malformed input.
 
 ## Decision
 
-- The machine schema is
-  `docs/spec/ouro.kernel-core-artifact.v1.schema.json`.
-- [Core artifacts](../kernel_core_artifact.md) now distinguishes this archived
-  format from the current checked snapshot.
-- The top-level `kind` is exactly `ouro.kernel-core-artifact.v1`.
-- Terms use tagged arrays for the current core constructors.
-- Declarations are definitions, explicit axioms, or inductive declarations.
-- A body-less constant must be marked as an admit.
-- Host encoding and validation lived in the archived
-  [Core codec](https://github.com/eluvane/ouro/blob/8ee4a175828f7eb803ca71f19bbd4c24de9b91b1/scripts/core_artifact.py).
-- The versioned conformance corpus lives under `quality/smith/corpus/kernel/`;
-  OuroSmith supplements it with typed generation and known rejection classes.
-- The packaged checker can emit an artifact for validation and replay.
+The [archived schema](../spec/ouro.kernel-core-artifact.v1.schema.json)
+defines the original encoding. The top-level `kind` is exactly
+`ouro.kernel-core-artifact.v1`. Terms use tagged arrays. Declarations are
+definitions (`def`), explicit axioms (`axiom`), or inductive declarations
+(`ind`). The replay contract required an explicit admit for a bodyless
+constant.
+
+The packaged checker could emit this artifact for validation and replay.
+The retired Python codec `core_artifact.py` handled host encoding and
+validation. OuroSmith supplemented the
+[conformance corpus](../../quality/smith/corpus/kernel/) with typed
+generation and known rejection classes. See the
+[archived JSON format](../kernel_core_artifact.md#archived-json-format)
+for an example of a negative fixture and the limits of schema validation.
 
 ## Compatibility
 
-A breaking encoding change requires a new `kind` and a new RFC. Version 1 is
-not silently reinterpreted. Unknown tags and declaration kinds are rejected.
+The decision required a new `kind` and RFC for a breaking encoding change.
+Version 1 kept its original meaning. Replay rejected unknown tags and
+declaration kinds.
 
 ## Trust
 
-The schema does not expand the logical trusted computing base. It transports
-candidate core declarations; acceptance still requires structural validation
+The schema added no logical trust. Acceptance required structural validation
 and kernel checking from a fresh environment.
 
 ## Validation and documentation
 
-The schema, host validator, emitted-artifact path, valid/bad corpus, kernel
-replay, [Kernel design](../kernel_design.md), and
-[Trusted computing base](../tcb.md) move together.
+The original validation plan covered the schema, host validator, artifact
+emission, positive and negative corpus, and kernel replay. Today the
+[retained laws](../../tests/compiler_retained_tests.ouro) exercise semantic
+contracts in Ouro. See [compiler checking](../kernel_design.md) and the
+[trusted computing base](../tcb.md) for current acceptance rules.

@@ -92,12 +92,15 @@ if mod == "_lo":
     definitions.append(("lookup_ctor", 2))
 if packer.LOWER_LOCAL_LOOKUP_OWNER in units:
     definitions.append(("lookup_local", 2))
+if mod == "_lo":
+    definitions.append(("lookup_def_info", 2))
 value_routes = (*packer.PRELUDE_ARITHMETIC_ROUTES, packer.PRELUDE_LIST_LENGTH_ROUTE[:2],
                 packer.PRELUDE_LIST_APPEND_ROUTE[:2],
                 ("elem", packer.ELEM_OWNER), ("orb", packer.ELEM_ORB_OWNER))
 value_owners = dict(value_routes)
 value_owners["source_name_compare"] = packer.SOURCE_NAME_COMPARE_OWNER
 value_owners["lookup_local"] = packer.LOWER_LOCAL_LOOKUP_OWNER
+value_owners["lookup_def_info"] = packer.LOWER_LOCAL_LOOKUP_OWNER
 for name, owner in value_routes:
     if owner in units and not any(existing == name for existing, _arity in definitions):
         definitions.append((name, packer.PRELUDE_LIST_LENGTH_ROUTE[2] if name == "length"
@@ -471,6 +474,8 @@ def test_frontend_final_and_tu_cache(tmp: Path) -> None:
             (repo / "runtime/frontend_link.c").read_text(encoding="utf-8")):
         local_lookup = f"ouro_wrap_module_lookup({local_lookup})"
     assert f"ouro_lo_c901={local_lookup};".encode() in expected, "split lower local lookup was not packed"
+    definition = b"ouro_lo_c902=ouro_wrap_lower_def_lookup(ouro_clos(ouro_lo_f902_,env));"
+    assert definition in expected, "split lower definition lookup was not packed"
     second = run(repo, common, env)
     assert "final cache-hit" in second.stdout, second.stdout
     assert output.read_bytes() == expected

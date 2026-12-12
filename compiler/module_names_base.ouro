@@ -89,6 +89,27 @@ def module_open_constructors (opened : List (Pair Nat Nat))
         | Nothing => True
         end) visible);
 
+-- This index stores each canonical key as both [key] and its value.
+-- Scalar comparison preserves the singleton ordering used by overlap checks.
+private def module_try_add_key (key : Nat) : SourceNameIndex -> Maybe SourceNameIndex :=
+  fix insert (tree : SourceNameIndex) : Maybe SourceNameIndex :=
+    match tree with
+    | SourceNameIndexEmpty => Just SourceNameIndex
+        (source_name_index_node [key] key SourceNameIndexEmpty SourceNameIndexEmpty)
+    | SourceNameIndexNode _ spelling current left right =>
+        match compareNat key current with
+        | EQ => Nothing SourceNameIndex
+        | LT => match insert left with
+          | Nothing => Nothing SourceNameIndex
+          | Just child => Just SourceNameIndex (source_name_index_balance spelling current child right)
+          end
+        | GT => match insert right with
+          | Nothing => Nothing SourceNameIndex
+          | Just child => Just SourceNameIndex (source_name_index_balance spelling current left child)
+          end
+        end
+    end;
+
 -- Scan the suffix first so an earlier repeated key replaces a later one.
 private def module_map_keys : List (Pair Nat Nat) -> Pair SourceNameIndex (Maybe Nat) :=
   fix collect (rows : List (Pair Nat Nat)) : Pair SourceNameIndex (Maybe Nat) :=
@@ -97,11 +118,9 @@ private def module_map_keys : List (Pair Nat Nat) -> Pair SourceNameIndex (Maybe
     | Cons row rest => match collect rest with
       | MkPair seen duplicate => match row with
         | MkPair key _ =>
-            let indexed_key : List Nat := [add key Z] in
-            match source_name_index_lookup indexed_key seen with
-            | Just _ => MkPair SourceNameIndex (Maybe Nat) seen (Just Nat key)
-            | Nothing => MkPair SourceNameIndex (Maybe Nat)
-                (source_name_index_insert indexed_key Z seen) duplicate
+            match module_try_add_key (add key Z) seen with
+            | Nothing => MkPair SourceNameIndex (Maybe Nat) seen (Just Nat key)
+            | Just updated => MkPair SourceNameIndex (Maybe Nat) updated duplicate
             end
         end
       end

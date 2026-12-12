@@ -6,45 +6,54 @@
 
 ## Summary
 
-The accepted standard-library slice covers word operations, SHA-256 and
-HMAC, HTTP/1.0 messages, and sequential sleep. It uses the existing kernel
-rules and limits the host additions to the interfaces described below.
+The original library change added word operations, SHA-256 and HMAC,
+HTTP/1.0 messages, and sequential sleep. The
+[current runtime](#current-runtime) uses a different HTTP transport.
 
 ## Motivation
 
-Pure Peano arithmetic is not a practical implementation base for SHA-256, while
-moving complete crypto and networking libraries into the host would make the
-language examples thinner and the runtime surface much larger.
-
-The selected boundary adds host-fast 32-bit word operations and leaves the
-higher-level algorithms and codecs in Ouro.
+Peano arithmetic made the 32-bit operations needed for SHA-256 expensive.
+Accelerating those operations in the runtime let Ouro implement the
+higher-level algorithms and codecs without moving entire crypto and
+networking libraries into the host.
 
 ## Decision
 
-| Module | Implemented role | Explicit limit |
+| Module | Role at acceptance | Limit at acceptance |
 | --- | --- | --- |
-| `std/word.ouro` | 32-bit bitwise, shift, rotate, and addition operations | Not a new kernel numeric type |
-| `std/crypto.ouro` | SHA-256 and HMAC-SHA256 over the current string/byte model | No signatures or TLS |
-| `std/http.ouro` | HTTP/1.0 request/response codec and host-command-backed POST | No native socket or TLS stack |
-| `std/async.ouro` | Sequential sleep and delay helper | No scheduler, race, or green threads |
+| [`std/word.ouro`](../../std/word.ouro) | 32-bit bitwise, shift, rotate, and addition operations | Existing kernel numeric types |
+| [`std/crypto.ouro`](../../std/crypto.ouro) | SHA-256 and HMAC-SHA256 over byte strings | No signatures or TLS |
+| [`std/http.ouro`](../../std/http.ouro) | HTTP/1.0 request and response codec, POST via a host command | No native socket or TLS stack |
+| [`std/async.ouro`](../../std/async.ouro) | Sequential sleep and delay helper | No scheduler, race, or green threads |
 
-At this decision's acceptance, `prim_http_post` was unwired and the request
-helper delegated to host `curl` through the process API. Word operations used
-runtime acceleration with ordinary Ouro definitions for checking. For current
-transport behavior, see [Effects and IO](../effects_design.md).
+At acceptance, `prim_http_post` had no runtime binding. The request helper
+called the host's `curl` command through the process API. Word operations
+used runtime acceleration with ordinary Ouro definitions for checking.
+
+### Current runtime
+
+`http_post` now calls `prim_http_request`. Native Windows uses WinHTTP.
+The C host returns status `0` and a transport error for outbound requests.
+See [networking](../effects_design.md#networking) for response fields and
+failure behavior. [Sequential sleep](../design.md#retained-slice-and-experimental-limits)
+uses Windows `Sleep` and blocks the caller.
 
 ## Compatibility
 
-The change is additive in the pre-1.0 standard library. Programs that do not
-import the modules are unaffected.
+The change added modules to the pre-1.0 standard library. Programs that did
+not import them were unaffected.
 
 ## Trust
 
-No kernel rule changes. Runtime word operations, host `curl`, clocks, and
-processes remain outside the logical trusted computing base.
+The decision changed no kernel rules. Runtime word operations, the original
+host `curl` command, clocks, and processes were outside the logical trusted
+computing base.
 
 ## Validation and documentation
 
-The crypto runtime fixture, example program, generated API pages,
-and [Effects and IO](../effects_design.md) cover the implemented
-slice.
+See the [crypto example](../../samples/examples/crypto_demo.ouro),
+[SHA-256 and HMAC reference](../practical_stdlib.md#one-shot-sha-256-and-hmac),
+and [API index](../api/README.md). Current fixtures cover
+[hash behavior](../../tests/native_crypto_hash_laws.ouro),
+[HTTP status handling](../../tests/native_managed/http_status.ouro), and
+[sequential delay](../../tests/native_async_sleep_probe.ouro).

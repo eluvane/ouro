@@ -897,6 +897,32 @@ def erg_iflet_parser_laws
 
 def erg_list_parser_laws
     (frontend : Nat -> List Token -> Nat -> ParseResult (List Decl)) : Bool :=
+    let ordered (items : List Expr) : Bool :=
+      (fix check (xs : List Expr) (expected : Nat) : Bool :=
+        match xs with
+        | Nil => eqNat expected 33
+        | Cons item rest =>
+            andb (maybe Nat Bool False (eqNat expected) (erg_var_name item))
+              (check rest (S expected))
+        end) items 30 in
+    let parses (ending : List Token) (spread : Bool) : Bool :=
+      let tokens : List Token := append Token
+        [TKeyword kwDef, TIdent 10, TColon, TIdent 20, TColonEq, TBracketL,
+         TIdent 30, TComma, TIdent 31, TComma, TIdent 32] ending in
+      match frontend erg_parser_fuel tokens Z with
+      | PErr _ => False
+      | POk decls rest _ =>
+          if let Cons decl tail := (decls : List Decl) then
+            if let DDef _ _ body _ _ := (decl : Decl) then
+              andb (andb (nullb Decl tail) (is_eof (peek rest)))
+                (if spread then
+                   if let EListSpread items suffix := (body : Expr) then
+                     andb (ordered items) (maybe Nat Bool False (eqNat 40) (erg_var_name suffix))
+                   else False
+                 else if let EList items := (body : Expr) then ordered items else False)
+            else False
+          else False
+      end in
     let single : Bool := erg_parse_one_declaration frontend
       [TKeyword kwDef, TIdent 10, TColon, TIdent 20, TColonEq,
        TBracketL, TIdent 30, TComma, TBracketR, TSemi, TEof] in
@@ -909,7 +935,10 @@ def erg_list_parser_laws
     let doubled : Bool := erg_parse_rejected frontend
       [TKeyword kwDef, TIdent 10, TColon, TIdent 20, TColonEq,
        TBracketL, TIdent 30, TComma, TComma, TIdent 31, TBracketR, TSemi, TEof] in
-    andb single (andb multiple (andb leading doubled));
+    andb (andb single (andb multiple (andb leading doubled)))
+      (andb (parses [TBracketR, TSemi, TEof] False)
+        (andb (parses [TComma, TBracketR, TSemi, TEof] False)
+          (parses [TComma, TDotDot, TIdent 40, TComma, TBracketR, TSemi, TEof] True)));
 
 def erg_fallible_shape (decls : List Decl) : Bool :=
     match decls with
@@ -1761,6 +1790,34 @@ def erg_match_bang_laws
        TIdent 13, TKeyword kwEnd, TSemi, TEof] 8 in
     andb expanded missing_with;
 
+private def erg_pi_from_app_laws
+    (frontend : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) : Bool :=
+    let parse_head (tokens : List Token) : ParseResult Value :=
+      frontend erg_parser_fuel MPiFromApp tokens Z (VNat Z) in
+    let variable (id : Nat) (term : Expr) : Bool :=
+      maybe Nat Bool False (eqNat id) (erg_var_name term) in
+    let complete (tokens : List Token) (position : Nat) (check : Expr -> Bool) : Bool :=
+      match parse_head tokens with
+      | PErr _ => False
+      | POk value rest pos =>
+          andb (andb (eqNat pos position) (andb (is_semi (peek rest)) (eqNat (length Token rest) 1)))
+            (maybe Expr Bool False check (asExpr value))
+      end in
+    let application : Bool := complete [TIdent 10, TIdent 11, TSemi] 2 (fun (term : Expr) =>
+      if let EApp head arg := term then andb (variable 10 head) (variable 11 arg) else False) in
+    let arrow : Bool := complete [TIdent 10, TArrow, TIdent 11, TArrow, TIdent 12, TSemi] 5
+      (fun (term : Expr) =>
+        if let EPi _ first rest := term then
+          if let EPi _ second last := rest then
+            andb (variable 10 first) (andb (variable 11 second) (variable 12 last))
+          else False
+        else False) in
+    let malformed : Bool := match parse_head [TIdent 10, TExclam, TSemi] with
+      | PErr pos => eqNat pos 2
+      | POk _ _ _ => False
+      end in
+    andb application (andb arrow malformed);
+
 def erg_call_argument_laws
     (frontend : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) : Bool :=
     let call (tokens : List Token) : ParseResult Value :=
@@ -1822,8 +1879,9 @@ def main : IO Unit :=
     let trailing : Bool := andb
       (erg_trailing_lambda_laws (parse_file parse))
       (erg_trailing_lambda_laws (closed_parse_file parse_a parse_b)) in
-    let call_arguments : Bool := andb (erg_call_argument_laws parse)
-      (erg_call_argument_laws (close_parse parse_a parse_b)) in
+    let call_arguments : Bool := andb
+      (andb (erg_call_argument_laws parse) (erg_call_argument_laws (close_parse parse_a parse_b)))
+      (andb (erg_pi_from_app_laws parse) (erg_pi_from_app_laws (close_parse parse_a parse_b))) in
     let coalesce : Bool := andb (erg_coalesce_laws (parse_file parse))
       (erg_coalesce_laws (closed_parse_file parse_a parse_b)) in
     let match_bang : Bool := andb (erg_match_bang_laws (parse_file parse))
