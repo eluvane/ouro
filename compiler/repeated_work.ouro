@@ -62,6 +62,7 @@ private def work_string_op (op : PrimitiveStringOp) : Bool :=
 private inductive WorkCall : Type :=
   | WorkCallOf : Nat -> List (List Nat) -> WorkCall;
 
+-- Tag zero names a binding. The byte count keeps concatenated argument keys unambiguous.
 private def work_argument (bindings : List (List Nat)) (term : CoreTerm) : Maybe (List Nat) :=
   match term with
   | CRel index => compiler_nth (List Nat) bindings index
@@ -93,6 +94,7 @@ private def work_call (bindings : List (List Nat)) (term : CoreTerm) : Maybe Wor
     | CStrBytes _ _ => Nothing WorkCall
     end) term [] False;
 
+-- Lambda parameters enter the scope in reverse argument order.
 private def work_forward (body : CoreTerm) (args : List (List Nat)) : Maybe WorkCall :=
   (fix apply (term : CoreTerm) (pending : List (List Nat)) (bound : List (List Nat)) : Maybe WorkCall :=
     match pending with
@@ -145,12 +147,14 @@ private def work_register (next : Nat) (calls : SourceNameIndex) (call : WorkCal
   if let Just _ := source_name_index_lookup key calls then WorkRepeated name
   else WorkSeen next (source_name_index_insert key name calls);
 
+private def work_local (next : Nat) : List Nat := [Z, next];
+
 private def work_binding (next : Nat) (bindings : List (List Nat)) (value : CoreTerm) : List Nat :=
   if let CRel index := value then
     match compiler_nth (List Nat) bindings index with
-    | Just key => key | Nothing => [Z, next]
+    | Just key => key | Nothing => work_local next
     end
-  else [Z, next];
+  else work_local next;
 
 private def work_branches (visit : CoreTerm -> WorkState) (inspected : WorkState)
     (arms : List CoreTerm) : WorkState :=
@@ -167,45 +171,56 @@ private def work_branches (visit : CoreTerm -> WorkState) (inspected : WorkState
         end) arms
   end;
 
+-- Calls inside a delayed body cannot be shared with the enclosing evaluation.
+private def work_deferred (outer : WorkState) (inner : WorkState) : WorkState :=
+  match inner with
+  | WorkRepeated _ => inner
+  | WorkSeen _ _ => outer
+  end;
+
+private def work_visit (env : CheckEnvironment)
+    : CoreTerm -> List (List Nat) -> WorkState -> Bool -> WorkState :=
+  fix go (term : CoreTerm) (bindings : List (List Nat)) (state : WorkState)
+      (complete : Bool) : WorkState :=
+    match state with
+    | WorkRepeated _ => state
+    | WorkSeen next calls =>
+        match term with
+        | CApp fn arg =>
+            let candidate : Maybe WorkCall :=
+              if complete then work_call bindings term else Nothing WorkCall in
+            match candidate with
+            | Just call => match work_target env 8 call with
+                | Just target => work_register next calls target
+                | Nothing => state
+                end
+            | Nothing => go arg bindings (go fn bindings state False) True
+            end
+        | CLetIn value _ inner =>
+            match go value bindings state True with
+            | WorkRepeated name => WorkRepeated name
+            | WorkSeen fresh known =>
+                let key : List Nat := work_binding fresh bindings value in
+                go inner (Cons (List Nat) key bindings) (WorkSeen (S fresh) known) complete
+            end
+        | CCase _ _ subject arms =>
+            work_branches
+              (fun (arm : CoreTerm) => go arm bindings (WorkSeen next SourceNameIndexEmpty) True)
+              (go subject bindings state True) arms
+        | CLam _ inner => work_deferred state
+            (go inner (Cons (List Nat) (work_local next) bindings) (WorkSeen (S next) SourceNameIndexEmpty) True)
+        | CFix _ _ _ _ inner => work_deferred state
+            (go inner (Cons (List Nat) (work_local next) bindings) (WorkSeen (S next) SourceNameIndexEmpty) True)
+        | CRel _ => state | CSort _ => state | CPi _ _ => state | CConst _ => state
+        | CInd _ => state | CConstruct _ _ _ => state | CStrLit _ _ => state | CStrBytes _ _ => state
+        end
+    end;
+
 private def work_in_body (env : CheckEnvironment) (body : CoreTerm) : Maybe Nat :=
-  let result : WorkState :=
-    (fix go (term : CoreTerm) (bindings : List (List Nat)) (state : WorkState)
-        (complete : Bool) : WorkState :=
-      match state with
-      | WorkRepeated _ => state
-      | WorkSeen next calls =>
-          let deferred (inner : CoreTerm) : WorkState :=
-            match go inner (Cons (List Nat) [Z, next] bindings)
-                (WorkSeen (S next) SourceNameIndexEmpty) True with
-            | WorkRepeated name => WorkRepeated name | WorkSeen _ _ => state
-            end in
-          match term with
-          | CApp fn arg =>
-              let candidate : Maybe WorkCall := if complete then work_call bindings term else Nothing WorkCall in
-              match candidate with
-              | Just call => match work_target env 8 call with
-                  | Just target => work_register next calls target
-                  | Nothing => state
-                  end
-              | Nothing => go arg bindings (go fn bindings state False) True
-              end
-          | CLetIn value _ inner =>
-              match go value bindings state True with
-              | WorkRepeated name => WorkRepeated name
-              | WorkSeen fresh known => go inner (Cons (List Nat) (work_binding fresh bindings value) bindings)
-                  (WorkSeen (S fresh) known) complete
-              end
-          | CCase _ _ subject arms =>
-              work_branches
-                (fun (arm : CoreTerm) => go arm bindings (WorkSeen next SourceNameIndexEmpty) True)
-                (go subject bindings state True) arms
-          | CLam _ inner => deferred inner
-          | CFix _ _ _ _ inner => deferred inner
-          | CRel _ => state | CSort _ => state | CPi _ _ => state | CConst _ => state
-          | CInd _ => state | CConstruct _ _ _ => state | CStrLit _ _ => state | CStrBytes _ _ => state
-          end
-      end) body [] (WorkSeen Z SourceNameIndexEmpty) True in
-  match result with | WorkRepeated name => Just Nat name | WorkSeen _ _ => Nothing Nat end;
+  match work_visit env body [] (WorkSeen Z SourceNameIndexEmpty) True with
+  | WorkRepeated name => Just Nat name
+  | WorkSeen _ _ => Nothing Nat
+  end;
 
 def first_repeated_work (env : CheckEnvironment) : List (Pair Nat CoreTerm) -> Maybe (Pair Nat Nat) :=
   fix scan (definitions : List (Pair Nat CoreTerm)) : Maybe (Pair Nat Nat) :=

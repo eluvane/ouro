@@ -74,6 +74,32 @@ jobs:
           ulimit -s unlimited
           python3 -B scripts/native_tool_build.py tests/native_cli_check_tests.ouro _build/cli-probe --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity quiet
           _build/cli-probe
+      - name: Isolate any type failure in the visitor
+        if: failure()
+        run: |
+          ulimit -s unlimited
+          python3 -u - <<'PY'
+          import sys, re, subprocess as sp
+          from pathlib import Path
+          sys.path.insert(0,'scripts')
+          import frontend_regen as fr
+          path=Path('compiler/repeated_work.ouro')
+          original=path.read_text()
+          units=fr.collect_units(str(path))
+          cmd=['_build/c/ouro1','check',str(path),'999999',*[arg for src in units for arg in ('--unit',src)]]
+          if not Path(cmd[0]).exists() or sp.run(cmd).returncode==0:
+              sys.exit()
+          before,visitor=original.split('private def work_visit',1)
+          first,visitor=visitor.split('        match term with\n',1)
+          body,end=visitor.split('        | CRel _ => state',1)
+          parts=re.split(r'(?=^        \| C[A-Z])',body,flags=re.M)[1:]
+          for keep in range(-1,len(parts)):
+              expr=''.join(p if i==keep else p.split('=>')[0]+'=> state\n' for i,p in enumerate(parts))
+              print('Checking branch',keep,'baseline' if keep<0 else parts[keep].split('=>')[0])
+              path.write_text(before+'private def work_visit'+first+'        match term with\n'+expr+'        | CRel _ => state'+end)
+              sp.run(cmd)
+          path.write_text(original)
+          PY
   verification:
     needs: compiler
     runs-on: ubuntu-latest
@@ -81,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sources, runtime, cli, native, library, codegen, frontend]
+        suite: [sources, runtime, cli, native, library, codegen, frontend, images, gates, scan-0, scan-1, scan-2, scan-3, scan-4, scan-5, scan-6, scan-7, scan-8, scan-9]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -109,7 +135,88 @@ jobs:
               'frontend':['compiler_module_names_tests','compiler_nat_literal_tests','native_analyze_request_tests'],
           }
           failures=[]
-          if suite in tests:
+          if suite.startswith('scan-'):
+              import concurrent.futures, functools, re
+              read=functools.lru_cache(None)(fr.import_targets)
+              files=set(sp.check_output(['git','ls-files','-z','--','*.ouro']).decode().strip('\0').split('\0'))
+              closures={}
+              missing=[]
+              for root in sorted(files):
+                  try:
+                      closures[root]=fr.SMC.collect_units(root,imports=read,normalize=lambda p:p.replace('\\','/'))
+                  except (SystemExit,ValueError,RuntimeError,UnicodeError) as err:
+                      missing.append(root)
+              shards=[[] for _ in range(10)]
+              loads=[0]*len(shards)
+              covered=set()
+              for root,units in sorted(closures.items(),key=lambda item:-len(item[1])):
+                  if root in covered:
+                      continue
+                  idx=loads.index(min(loads))
+                  shards[idx].append((root,set(units)-covered))
+                  loads[idx]+=len(units)+2
+                  covered.update(units)
+              shard=int(suite.split('-')[-1])
+              if not shard:
+                  print('Repository',len(files),'closures',len(closures),'collection errors',missing)
+              def check(job):
+                  entry,unseen=job
+                  passed=set()
+                  problems=[]
+                  total=0
+                  for root in reversed(closures[entry]):
+                      if root in passed or root not in unseen or root not in closures:
+                          continue
+                      units=closures[root]
+                      total+=1
+                      try:
+                          r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]],capture_output=True,timeout=240)
+                      except sp.TimeoutExpired:
+                          problems.append((root,'TIMEOUT'))
+                          continue
+                      if r.returncode==0 and b'CHECK_OK' in r.stdout+r.stderr:
+                          passed.update(unseen.intersection(units))
+                      else:
+                          msg=(r.stderr+r.stdout).decode(errors='replace')
+                          work=next((x for x in msg.splitlines() if 'OURO-WORK-001' in x or re.search(r'(?:code[= ]|source:)66\b',x)),None)
+                          problems.append((root,work or ' '.join(msg[-270:].splitlines()) or str(r.returncode)))
+                  return len(passed),total,problems
+              found=set()
+              files_ok=checks=errors=0
+              with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                  for count,total,issues in pool.map(check,shards[shard]):
+                      files_ok+=count
+                      checks+=total
+                      for root,msg in issues:
+                          errors+=1
+                          if 'OURO-WORK-001' in msg or re.search(r'(?:code[= ]|source:)66\b',msg):
+                              if msg not in found:
+                                  print('DUPLICATE',root,msg)
+                              found.add(msg)
+                          else:
+                              print('OTHER',root,msg)
+              print('SUMMARY',suite,'files_ok',files_ok,'checks',checks,'unverified',errors,'distinct_repeats',len(found))
+              sys.exit(int(bool(found)))
+          if suite=='images':
+              sp.run(['python3','-B','scripts/native_tool_build.py','tools/native_build.ouro','_build/driver','--compiler','_build/c/ouro1','--fuel','999999','--jobs','3','--verbosity','quiet'],check=True)
+              for entry,name in [('tests/native_managed/http_declared.ouro','http'),('tests/native_host/fs_errors.ouro','fs')]:
+                  out=Path('_build',name+'.exe')
+                  print('Emitting',entry)
+                  r=sp.run(['_build/driver',entry,str(out)])
+                  if r.returncode:
+                      failures.append(entry)
+                      continue
+                  data=out.read_bytes()
+                  pe=int.from_bytes(data[60:64],'little')
+                  if not (data.startswith(b'MZ') and data[pe:pe+6]==b'PE\x00\x00\x64\x86'):
+                      failures.append(entry)
+                  print('Image',name,len(data))
+          elif suite=='gates':
+              sp.run(['python3','-B','scripts/native_tool_build.py','tools/repo_gate/main.ouro','_build/repo-gate','--compiler','_build/c/ouro1','--fuel','999999','--jobs','3','--verbosity','quiet'],check=True)
+              for profile in ['compiler-boundary','docs-native']:
+                  if sp.run(['_build/repo-gate','--profile',profile,'--out','_build/checks/'+profile]).returncode:
+                      failures.append(profile)
+          elif suite in tests:
               for name in tests[suite]:
                   entry=f'tests/{name}.ouro'
                   exe=f'_build/{name}'

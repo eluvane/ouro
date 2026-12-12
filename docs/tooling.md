@@ -36,8 +36,10 @@ check budget, pass the fuel after the file name. The hosted default is
 `check` and `build` reject [repeated pure calls](architecture.md#checking-and-checked-data)
 with `OURO-WORK-001`. For example, if `work` computes a `Nat` from a local
 `n`, replace `plus (work n) (work n)` with
-`let value : Nat := work n in plus value value`. Run the same command again
-after the edit. The compiler leaves the source unchanged.
+`let value : Nat := work n in plus value value`. Check nested arguments and
+intervening `let` bindings too. A wrapper that forwards `n` to `work` can
+trigger the same diagnostic. Run the same command again after the edit.
+The compiler leaves the source unchanged.
 
 `eval` resolves relative paths from the checkout root. Choose one of
 `--print NAME` and `--eval EXPR`. The wrapper checks the term in the module's
