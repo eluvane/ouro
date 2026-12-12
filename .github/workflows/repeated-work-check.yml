@@ -15,120 +15,109 @@ defaults:
   run:
     shell: bash
 jobs:
-  early:
+  verification:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [driver, lower, reports, references, native, elf, paths, pe, rejection, scan-0, scan-1, scan-2, scan-3, scan-4, scan-5, scan-6, scan-7, scan-8, scan-9]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 16
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: compiler
           github-token: ${{ github.token }}
-          run-id: 48979080468
-      - name: Check the fixtures with the comparison compiler
+          run-id: 48986250180
+      - name: Verify the selected programs
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           ulimit -s unlimited
           tar xzf compiler.tar.gz
           python3 -u - <<'PY'
-          import sys, subprocess as sp
+          from pathlib import Path
+          import os, sys, subprocess as sp
           sys.path.insert(0,'scripts')
           import frontend_regen as fr
-          roots=['tests/native_host/fs_paths.ouro']
-          failed=[]
-          for root,units in fr.collect_units_many(roots).items():
-              print('Checking',root)
-              r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]])
-              if r.returncode:
-                  failed.append(root)
-          print('Failed',failed)
-          sys.exit(int(bool(failed)))
-          PY
-  images:
-    needs: early
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: compiler
-          github-token: ${{ github.token }}
-          run-id: 48979080468
-      - name: Run the updated native compiler and verify Windows executables
-        run: |
-          ulimit -s unlimited
-          tar xzf compiler.tar.gz
-          python3 -B scripts/native_tool_build.py tools/native_build.ouro _build/driver --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity normal
-          python3 -u - <<'PY'
-          from pathlib import Path
-          import subprocess as sp
-          paths=['native_managed/http_declared','native_host/fs_errors','native_host/fs_paths','native_managed/source_string_unequal','native_managed/http_roundtrip']
-          failed=[]
-          for name in paths:
-              src='tests/'+name+'.ouro'
-              out=Path('_build',Path(name).name+'.exe')
-              print('Emitting',src)
-              r=sp.run(['_build/driver',src,str(out)])
-              if r.returncode:
-                  failed.append(src)
-                  continue
-              data=out.read_bytes()
-              pe=int.from_bytes(data[60:64],'little')
-              if not (data.startswith(b'MZ') and data[pe:pe+6]==b'PE\x00\x00\x64\x86'):
-                  failed.append(src)
-              print('Image',name,len(data))
-          print('Failed',failed)
-          raise SystemExit(int(bool(failed)))
-          PY
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: test-images
-          path: _build/*.exe
-          retention-days: 1
-          if-no-files-found: error
-  windows:
-    needs: images
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: test-images
-      - name: Run isolated fixtures
-        run: |
-          python -u - <<'PY'
-          import subprocess as sp, tempfile, threading
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          from pathlib import Path
-          for name in ['http_declared','fs_errors','fs_paths','source_string_unequal']:
-              with tempfile.TemporaryDirectory() as work:
-                  result=sp.run([str(Path(name+'.exe').resolve())],cwd=work,timeout=60)
-                  print(name,result.returncode)
-                  if result.returncode!=42:
-                      raise SystemExit(1)
-          payload=bytes([65,0,255,128,10,13,90])*4096
-          requests=[]
-          class Echo(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  value=self.rfile.read(int(self.headers['Content-Length']))
-                  requests.append((self.headers.get('X-Ouro'),value))
-                  self.send_response(207)
-                  self.send_header('Content-Length',str(len(value)))
-                  self.end_headers()
-                  self.wfile.write(value)
-          with ThreadingHTTPServer(('127.0.0.1',0),Echo) as server, tempfile.TemporaryDirectory() as work:
-              thread=threading.Thread(target=server.serve_forever,daemon=True)
-              thread.start()
+          suite=os.environ['SUITE']
+          import hashlib, json
+          receipt=json.loads(Path('_build/c/ouro1.bootstrap.json').read_text())
+          inputs=receipt['selected']['sources']
+          diff=[p for p,d in inputs.items() if hashlib.sha256(Path(p).read_bytes()).hexdigest()!=d]
+          print('Compiler inputs',len(inputs),'changed',diff)
+          if diff or hashlib.sha256(Path('_build/c/ouro1').read_bytes()).hexdigest()!=receipt['binary_sha256']:
+              raise SystemExit(1)
+          tests={
+              'driver':['compiler_driver_tests'],
+              'lower':['native_lower_tests'],
+              'reports':['native_analyze_request_tests'],
+              'references':['compiler_future_reference_tests'],
+              'native':['native_codegen_phase_tests','native_mir_reachability_tests'],
+              'elf':['native_elf_data_tests','native_elf_tests'],
+              'paths':['repo_gate_recursion_tests','native_test_discovery_tests'],
+              'pe':['native_pe_inspect_writer_tests'],
+          }
+          failures=[]
+          if suite in tests:
+              for name in tests[suite]:
+                  entry=f'tests/{name}.ouro'
+                  exe=f'_build/{name}'
+                  print('Building', entry)
+                  build=sp.run(['python3','-B','scripts/native_tool_build.py',entry,exe,'--compiler','_build/c/ouro1','--fuel','999999','--jobs','3','--verbosity','quiet'])
+                  if build.returncode or sp.run([exe]).returncode:
+                      failures.append(entry)
+              print('Failed',failures)
+              sys.exit(int(bool(failures)))
+          if suite=='rejection':
+              negative=["tests/analyze/perf_bad/local_conversions.ouro","tests/clippy_semantic/fixtures/contract-intrinsic-duplicated-argument.ouro","tests/clippy_semantic/fixtures/contract-intrinsic-renamed-alias.ouro","tests/clippy_semantic/fixtures/contract-intrinsic-reordered-wrapper.ouro","tests/clippy_semantic/fixtures/contract-intrinsic-two-wrappers.ouro","tests/clippy_semantic/fixtures/contract-pure-normalization-wrapper.ouro","tests/clippy_semantic/fixtures/intrinsic-normalization-repeated.ouro","tests/clippy_semantic/fixtures/same-normalization.ouro"]
+              for root,units in fr.collect_units_many(negative).items():
+                  r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]],capture_output=True,timeout=420)
+                  if not r.returncode or b'OURO-WORK-001' not in r.stderr or b'code=66' not in r.stderr:
+                      failures.append(root)
+                  else:
+                      print('Rejected',root)
+              print('Failed',failures)
+              sys.exit(int(bool(failures)))
+          import concurrent.futures, functools
+          base='930dd155e1aafd1f70fd870bd07138780aabd27a'
+          changed=set(sp.check_output(['git','diff','--name-only','-z',base,'HEAD','--','*.ouro']).decode().strip('\0').split('\0'))
+          files=sp.check_output(['git','ls-files','-z','--','*.ouro']).decode().strip('\0').split('\0')
+          read=functools.lru_cache(None)(fr.import_targets)
+          closures={}
+          for root in files:
               try:
-                  result=sp.run([str(Path('http_roundtrip.exe').resolve()),f'http://127.0.0.1:{server.server_port}/'],cwd=work,timeout=60)
-              finally:
-                  server.shutdown()
-                  thread.join()
-              print('http_roundtrip',result.returncode,'requests',len(requests))
-              if result.returncode!=42 or requests!=[('native',payload)]*3:
-                  raise SystemExit(1)
-          PY
+                  units=fr.SMC.collect_units(root,imports=read,normalize=lambda p:p.replace('\\','/'))
+              except (SystemExit,ValueError,RuntimeError,UnicodeError):
+                  if root in changed:
+                      raise
+                  continue
+              if not changed.isdisjoint(units):
+                  closures[root]=units
+          if changed-set(closures):
+              raise SystemExit('Not collected '+str(changed-set(closures)))
+          shards=[[] for _ in range(10)]
+          loads=[0]*len(shards)
+          covered=set()
+          for root,units in sorted(closures.items(),key=lambda item:-len(item[1])):
+              if root in covered:
+                  continue
+              idx=loads.index(min(loads))
+              shards[idx].append(root)
+              loads[idx]+=len(units)+2
+              covered.update(units)
+          shard=int(suite.split('-')[-1])
+          print('Changed',len(changed),'affected',len(closures),'roots',sum(map(len,shards)))
+          def check(root):
+              result=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in closures[root] for arg in ('--unit',src)]],capture_output=True,timeout=1000)
+              if result.returncode or b'CHECK_OK' not in result.stdout+result.stderr:
+                  print('FAILED',root,(result.stderr+result.stdout).decode(errors='replace')[-600:])
+                  return root
+              print('Checked',root)
+          with concurrent.futures.ThreadPoolExecutor(3) as pool:
+              failures=[root for root in pool.map(check,shards[shard]) if root]
+          print('SUMMARY',suite,'checks',len(shards[shard]),'failures',failures)
+          sys.exit(int(bool(failures)))

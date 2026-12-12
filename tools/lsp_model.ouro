@@ -87,11 +87,10 @@ def lsp_max_open_bytes : Nat := mul 4 lsp_max_document_bytes;
 
 def lsp_put_checked (s : Lsp) (uri : String) (text : String) (version : Maybe LspVersion) : Maybe Lsp :=
     let old : String := lsp_text s uri in
-    let total : Nat :=
-      add(sub(lsp_docs_bytes s, str_len old), str_len text) in
-    if
-      andb (leb_nat(str_len text, lsp_max_document_bytes))
-      (leb_nat total lsp_max_open_bytes) then
+    let retained : Nat := sub(lsp_docs_bytes s, str_len old) in
+    let text_bytes : Nat := str_len text in
+    let total : Nat := add retained text_bytes in
+    if andb (leb_nat text_bytes lsp_max_document_bytes) (leb_nat total lsp_max_open_bytes) then
       Just Lsp
         (MkLsp (map_insert (Maybe String) uri (Just String text) (lsp_docs s)) total
           (lsp_root s) (lsp_down s) (lsp_navigation_cache s) (lsp_set_version s uri version))
@@ -244,17 +243,19 @@ private def lsp_reference_unshadowed (name : String) (line : Nat) (column : Nat)
             let imported : Bool := orb in_import (fx_has_code token fx_c_import) in
             let before : Nat := fx_tok_col token in
             let after : Nat := add before (sub (fx_tok_end token) (fx_tok_start token)) in
+            let token_line : Nat := fx_tok_line token in
             let on_word : Bool := andb spelling_matches
-              (andb (eq_nat (fx_tok_line token) line) (andb (leb_nat before column) (leb_nat column after))) in
+              (andb (eq_nat token_line line) (andb (leb_nat before column) (leb_nat column after))) in
             if on_word then notb (orb imported (orb shadowed is_binder))
-            else if ltb_nat line (fx_tok_line token) then False
+            else if ltb_nat line token_line then False
             else
+              let is_arrow : Bool := fx_is_word token "=>" in
               let pattern : Bool := if orb (fx_is_word token ":")
-                  (orb (fx_is_word token ":=") (orb (fx_is_word token "=>") (fx_is_word token "<-"))) then False
+                  (orb (fx_is_word token ":=") (orb is_arrow (fx_is_word token "<-"))) then False
                 else orb in_pattern (orb (fx_has_code token fx_c_bar)
                   (orb (fx_has_code token fx_c_let) (fx_has_code token fx_c_let_bang))) in
               let parameters : Bool := orb (orb (fx_is_word token "(") (fx_is_word token "{"))
-                (andb parameter_names (orb (fx_is_ident token) (fx_is_word token "=>"))) in
+                (andb parameter_names (orb (fx_is_ident token) is_arrow)) in
               scan rest token imported pattern parameters (orb shadowed is_binder)
       end) tokens fx_no_tok False False False False;
 

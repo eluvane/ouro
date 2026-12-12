@@ -23,8 +23,10 @@ def is_ouro_ext (path : String) : Bool :=
 def is_js_ext (path : String) : Bool :=
     str_eq(ext_of path, ".js");
 
-def is_ml_ext (path : String) : Bool :=
-    orb(str_eq(ext_of path, ".ml"), str_eq(ext_of path, ".mli"));
+private def ml_extension (ext : String) : Bool :=
+    orb(str_eq ext ".ml", str_eq ext ".mli");
+
+def is_ml_ext (path : String) : Bool := ml_extension (ext_of path);
 
 def is_sh_ext (path : String) : Bool :=
     str_eq(ext_of path, ".sh");
@@ -32,22 +34,26 @@ def is_sh_ext (path : String) : Bool :=
 def is_py_ext (path : String) : Bool :=
     str_eq(ext_of path, ".py");
 
+private def extension_bucket (ext : String) : CodeBucket :=
+    if str_eq ext ".ouro" then BkOuro
+    else if str_eq ext ".js" then BkJsHost
+    else if ml_extension ext then BkOcamlRest
+    else if orb(str_eq ext ".sh", str_eq ext ".py") then BkShellPy
+    else BkSkip;
+
 def is_code_ext (path : String) : Bool :=
-    orb (is_ouro_ext path)
-      (orb (is_js_ext path)
-        (orb (is_ml_ext path)
-          (orb(is_sh_ext path, is_py_ext path))));
+    if let BkSkip := extension_bucket (ext_of path) then False else True;
 
 def bucket_of (path : String) : CodeBucket :=
     if path_skip_build path then BkSkip
-    else if is_code_ext path then
-      if is_ouro_ext path then BkOuro
+    else
+      let bucket : CodeBucket := extension_bucket (ext_of path) in
+      if let BkSkip := bucket then BkSkip
+      else if let BkOuro := bucket then BkOuro
       else if path_under "compiler/stage0/" path then BkJsGenerated
-      else if is_js_ext path then BkJsHost
+      else if let BkJsHost := bucket then BkJsHost
       else if path_under "lib/kernel/" path then BkOcamlKernel
-      else if is_ml_ext path then BkOcamlRest
-      else BkShellPy
-    else BkSkip;
+      else bucket;
 
 def bucket_name (b : CodeBucket) : String :=
     match b with
