@@ -1,6 +1,7 @@
 import "managed_fast_nat.ouro",
   "managed_nat_small_shapes.ouro",
   "managed_nat.ouro",
+  "managed_word.ouro",
   "managed_closures.ouro",
   "managed_model.ouro",
   "lower_model.ouro",
@@ -14,14 +15,6 @@ private def managed_fast_nat_word_result (compiler : ManagedCompiler) (operation
     lower_bind ManagedResult ManagedResult (managed_binary MirU64 operation left right state)
       (fun (computed : ManagedResult) => match computed with | ManagedResultOf bits after =>
         managed_nat_from_word compiler PrimitiveWordU64 bits after end);
-
-private def managed_fast_nat_mul_bits (compiler : ManagedCompiler) (left : MirValue) (right : MirValue)
-    (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_convert MirU64 MirZeroExtend left state)
-      (fun (first : ManagedResult) => match first with | ManagedResultOf a after_left =>
-        lower_bind ManagedResult ManagedResult (managed_convert MirU64 MirZeroExtend right after_left)
-          (fun (second : ManagedResult) => match second with | ManagedResultOf b after_right =>
-            managed_fast_nat_word_result compiler MirMul a b after_right end) end);
 
 -- Lower the original body directly, so recursive calls retain its
 -- ordinary self closure rather than redispatching to the guarded global.
@@ -49,33 +42,57 @@ private def managed_fast_nat_small_choose (fits : MirValue)
                   (ordinary (managed_switch_block(no, MirJump finish, managed_emit(MirMove cell value, after)))) end) end) end);
 
 -- Positive divisors take at most n subtractions. The checked loop has n + 1 fuel.
-private def managed_fast_nat_small_guard (operation : ManagedNatSmallOperation) (left_fits : MirValue)
-    (right_fits : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    let both : Either NativeLowerError ManagedResult := managed_binary MirU8 MirAnd left_fits right_fits state in
-    if let ManagedNatSmallMultiply := (operation : ManagedNatSmallOperation) then both
-    else lower_bind ManagedResult ManagedResult both
-        (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits next =>
-          lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual right (managed_bits MirU64 0) next)
-            (fun (compared : ManagedResult) => match compared with | ManagedResultOf nonzero after =>
-              managed_binary MirU8 MirAnd fits nonzero after end) end);
+private def managed_fast_nat_small_guard (operation : ManagedNatSmallOperation)
+    (left_fits : MirValue) (right_fits : MirValue) (left : MirValue) (right : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let guard : ManagedState -> Either NativeLowerError ManagedResult :=
+      if let ManagedNatSmallMultiply := (operation : ManagedNatSmallOperation) then
+        managed_word_mul_wide_fits MirU64 left right
+      else managed_compare MirNotEqual right (managed_bits MirU64 0) in
+    lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd left_fits right_fits state)
+      (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits next =>
+        lower_bind ManagedResult ManagedResult (guard next)
+          (fun (checked : ManagedResult) => match checked with | ManagedResultOf valid after =>
+            managed_binary MirU8 MirAnd fits valid after end) end);
+
+-- The exact multiplication body recurses on its first argument. Both values
+-- are already evaluated. If only the right fits U32, use it as the counter.
+private def managed_fast_nat_wide_result (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
+    (operation : ManagedNatSmallOperation) (right_fits : MirValue) (right_bits : MirValue)
+    (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    if let ManagedNatSmallMultiply := (operation : ManagedNatSmallOperation) then
+      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr state)
+        (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair addend next =>
+          let ordered (counter : MirValue) (value : MirValue) (branch : ManagedState)
+              : Either NativeLowerError ManagedResult :=
+            Right NativeLowerError ManagedResult (ManagedResultOf counter (managed_emit (MirMove addend value) branch)) in
+          lower_bind ManagedResult ManagedResult
+            (managed_compare MirLessEqual right_bits (managed_nat_word_max PrimitiveWordU32) next)
+            (fun (tested : ManagedResult) => match tested with | ManagedResultOf narrow checked =>
+              lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirAnd right_fits narrow checked)
+                (fun (ordered_test : ManagedResult) => match ordered_test with | ManagedResultOf swap ready =>
+                  lower_bind ManagedResult ManagedResult
+                    (managed_fast_nat_small_choose swap (ordered right left) (ordered left right) ready)
+                    (fun (chosen : ManagedResult) => match chosen with | ManagedResultOf counter after =>
+                      managed_fast_nat_small_fallback compiler step body counter (MirUse addend) after end) end) end) end)
+    else managed_fast_nat_small_fallback compiler step body left right state;
 
 private def managed_fast_nat_small_result (compiler : ManagedCompiler) (step : ManagedStep) (body : CoreTerm)
     (operation : ManagedNatSmallOperation)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    let word : PrimitiveWord := if let ManagedNatSmallMultiply := (operation : ManagedNatSmallOperation)
-      then PrimitiveWordU32 else PrimitiveWordU64 in
     let calculate : ManagedNatBinaryStep := match operation with
-      | ManagedNatSmallMultiply => managed_fast_nat_mul_bits compiler
+      | ManagedNatSmallMultiply => managed_fast_nat_word_result compiler MirMul
       | ManagedNatSmallDivide => managed_fast_nat_word_result compiler MirDiv
       | ManagedNatSmallRemainder => managed_fast_nat_word_result compiler MirRem end in
-    lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler word left state)
+    lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordU64 left state)
       (fun (first : ManagedNatWordResult) => match first with | ManagedNatWordOf left_fits left_bits after_left =>
-        lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler word right after_left)
+        lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler PrimitiveWordU64 right after_left)
           (fun (second : ManagedNatWordResult) => match second with | ManagedNatWordOf right_fits right_bits after_right =>
-            lower_bind ManagedResult ManagedResult (managed_fast_nat_small_guard operation left_fits right_fits right_bits after_right)
+            lower_bind ManagedResult ManagedResult
+              (managed_fast_nat_small_guard operation left_fits right_fits left_bits right_bits after_right)
               (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits after =>
                 managed_fast_nat_small_choose fits (calculate left_bits right_bits)
-                  (managed_fast_nat_small_fallback compiler step body left right) after end) end) end);
+                  (managed_fast_nat_wide_result compiler step body operation right_fits right_bits left right) after end) end) end);
 
 def managed_fast_nat_mul_global (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat) (id : Nat)
     (annotation : CoreTerm) (body : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=

@@ -667,9 +667,13 @@ reads.
 
 Native Nat multiplication specialization requires a complete checked Core
 body that matches its template, an exact checked addition dependency, and the
-registered Nat shape. Machine conversions guard both operands. Wider values
-call the captured original body. This execution optimization preserves checker
-reduction and program acceptance.
+registered Nat shape. Both operands and their product must fit `U64` for
+machine multiplication. For a right operand above one, the upper bound on
+the left is `U64_MAX / right`. Otherwise the product always fits if both
+operands fit. On overflow the native backend calls the captured original
+body, which recurses on its first argument. When only the right operand fits
+`U32`, the backend passes it first. Both operands have already been evaluated
+in source order. The checker still reduces the original term.
 
 The native quotient and remainder specialization checks exact repeated-
 subtraction Core bodies, their subtraction and comparison dependencies, and
