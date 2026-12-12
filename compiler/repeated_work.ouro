@@ -1,5 +1,6 @@
 import "file_check_environment.ouro",
   "primitive_contracts.ouro",
+  "source_name_index.ouro",
   "../std/natx.ouro";
 
 private def work_scalar_type (env : CheckEnvironment) (name : Nat) : Bool :=
@@ -8,7 +9,8 @@ private def work_scalar_type (env : CheckEnvironment) (name : Nat) : Bool :=
       if let PrimitiveIntrinsicBinding primitive _ _ _ := binding then
         if primitive_id_equal primitive PrimitiveStringType then True
         else if primitive_id_equal primitive PrimitiveU32Type then True
-        else primitive_id_equal primitive PrimitiveU64Type
+        else if primitive_id_equal primitive PrimitiveU64Type then True
+        else primitive_id_equal primitive PrimitiveUSizeType
       else False
     else False
   else False;
@@ -57,102 +59,153 @@ private def work_string_op (op : PrimitiveStringOp) : Bool :=
   | PrimitiveStringConcat => False
   end;
 
-private def work_eligible (env : CheckEnvironment) (name : Nat) (argc : Nat) : Bool :=
-  match check_environment_lookup name env with
-  | Nothing => False
-  | Just entry => match entry with
-    | MkEntry _ ty value =>
-        if let Just body := (value : Maybe CoreTerm) then
-          if work_saturated env argc ty then work_computes body else False
-        else False
-    | MkBoundEntry _ ty binding =>
-        if let PrimitiveIntrinsicBinding primitive execution _ _ := (binding : PrimitiveBinding) then
-          if let PrimitivePureValue := execution then
-            if let PrimitiveStringOperation op := primitive then
-              if work_string_op op then work_saturated env argc ty else False
-            else False
-          else False
-        else False
-    | MkRoleEntry _ => False | MkIndEntry _ _ => False
-    end
+private inductive WorkCall : Type :=
+  | WorkCallOf : Nat -> List (List Nat) -> WorkCall;
+
+private def work_argument (bindings : List (List Nat)) (term : CoreTerm) : Maybe (List Nat) :=
+  match term with
+  | CRel index => compiler_nth (List Nat) bindings index
+  | CConst name => Just (List Nat) [1, name]
+  | CInd name => Just (List Nat) [2, name]
+  | CStrLit key ty => Just (List Nat) [3, ty, key]
+  | CStrBytes bytes ty => Just (List Nat) (append Nat [4, ty, length Nat bytes] bytes)
+  | CConstruct _ _ _ => Nothing (List Nat) | CSort _ => Nothing (List Nat)
+  | CPi _ _ => Nothing (List Nat) | CLam _ _ => Nothing (List Nat)
+  | CApp _ _ => Nothing (List Nat) | CLetIn _ _ _ => Nothing (List Nat)
+  | CCase _ _ _ _ => Nothing (List Nat) | CFix _ _ _ _ _ => Nothing (List Nat)
   end;
 
--- A let moves outer references up one index. Its own index zero is a new binding.
-private def work_same_arg (shift : Nat) (first : CoreTerm) (second : CoreTerm) : Bool :=
-  match first with
-  | CRel index => if let CRel actual := second then eqNat (add index shift) actual else False
-  | CInd name => if let CInd actual := second then eqNat name actual else False
-  | CConst name => if let CConst actual := second then eqNat name actual else False
-  | CStrBytes bytes ty => if let CStrBytes other actual := second then
-      if eqNat ty actual then eq_nat_list bytes other else False
-    else False
-  | CStrLit key ty => if let CStrLit other actual := second then andb (eqNat key other) (eqNat ty actual) else False
-  | CConstruct _ _ _ => False | CSort _ => False | CPi _ _ => False
-  | CLam _ _ => False | CApp _ _ => False | CLetIn _ _ _ => False
-  | CCase _ _ _ _ => False | CFix _ _ _ _ _ => False
-  end;
+private def work_call (bindings : List (List Nat)) (term : CoreTerm) : Maybe WorkCall :=
+  (fix collect (current : CoreTerm) (args : List (List Nat)) (dynamic : Bool) : Maybe WorkCall :=
+    match current with
+    | CApp fn arg => match work_argument bindings arg with
+        | Nothing => Nothing WorkCall
+        | Just key =>
+            let local : Bool := match key with
+              | Nil => False | Cons tag _ => eqNat tag Z end in
+            collect fn (Cons (List Nat) key args) (orb dynamic local)
+        end
+    | CConst name => if dynamic then Just WorkCall (WorkCallOf name args) else Nothing WorkCall
+    | CRel _ => Nothing WorkCall | CSort _ => Nothing WorkCall | CPi _ _ => Nothing WorkCall
+    | CLam _ _ => Nothing WorkCall | CLetIn _ _ _ => Nothing WorkCall | CInd _ => Nothing WorkCall
+    | CConstruct _ _ _ => Nothing WorkCall | CCase _ _ _ _ => Nothing WorkCall
+    | CFix _ _ _ _ _ => Nothing WorkCall | CStrLit _ _ => Nothing WorkCall
+    | CStrBytes _ _ => Nothing WorkCall
+    end) term [] False;
 
-private def work_pair (env : CheckEnvironment) (shift : Nat) (first second : CoreTerm) : Maybe Nat :=
-  (fix compare (left : CoreTerm) (right : CoreTerm) (argc : Nat) (dynamic : Bool) : Maybe Nat :=
-    match left with
-    | CApp fn arg =>
-        if let CApp other value := right then
-          if work_same_arg shift arg value then
-            compare fn other (S argc) (if let CRel _ := (arg : CoreTerm) then True else dynamic)
-          else Nothing Nat
-        else Nothing Nat
-    | CConst name =>
-        if dynamic then
-          if let CConst other := right then
-            if eqNat name other then
-              if work_eligible env name argc then Just Nat name else Nothing Nat
-            else Nothing Nat
-          else Nothing Nat
-        else Nothing Nat
-    | CRel _ => Nothing Nat | CSort _ => Nothing Nat | CPi _ _ => Nothing Nat
-    | CLam _ _ => Nothing Nat | CLetIn _ _ _ => Nothing Nat | CInd _ => Nothing Nat
-    | CConstruct _ _ _ => Nothing Nat | CCase _ _ _ _ => Nothing Nat
-    | CFix _ _ _ _ _ => Nothing Nat | CStrLit _ _ => Nothing Nat | CStrBytes _ _ => Nothing Nat
-    end) first second Z False;
+private def work_forward (body : CoreTerm) (args : List (List Nat)) : Maybe WorkCall :=
+  (fix apply (term : CoreTerm) (pending : List (List Nat)) (bound : List (List Nat)) : Maybe WorkCall :=
+    match pending with
+    | Nil => work_call bound term
+    | Cons arg rest => if let CLam _ inner := term then
+        apply inner rest (Cons (List Nat) arg bound)
+      else Nothing WorkCall
+    end) body args [];
 
--- Only strict arguments and the immediately enclosing let share a result.
--- A deferred body or an alternative starts a separate evaluation path.
-private def work_in_body (env : CheckEnvironment) : CoreTerm -> Maybe CoreTerm -> Maybe Nat :=
-  fix go (term : CoreTerm) (prior : Maybe CoreTerm) : Maybe Nat :=
-    match term with
-    | CApp fn arg =>
-        let bound : Maybe Nat := match prior with
-          | Nothing => Nothing Nat
-          | Just previous => work_pair env 1 previous term
-          end in
-        if let Just _ := bound then bound
-        else
-          let siblings : Maybe Nat := if let CApp _ left := (fn : CoreTerm) then work_pair env Z left arg
-            else Nothing Nat in
-          if let Just _ := siblings then siblings
-          else
-            let head : Maybe Nat := go fn prior in
-            if let Just _ := head then head else go arg prior
-    | CLetIn value _ body =>
-        let result : Maybe Nat := go value prior in
-        if let Just _ := result then result
-        else go body (if let CApp _ _ := (value : CoreTerm) then Just CoreTerm value else Nothing CoreTerm)
-    | CCase _ _ subject arms =>
-        let result : Maybe Nat := go subject prior in
-        if let Just _ := result then result
-        else (fix branches (rest : List CoreTerm) : Maybe Nat :=
-          match rest with
-          | Nil => Nothing Nat
-          | Cons arm tail =>
-              let found : Maybe Nat := go arm (Nothing CoreTerm) in
-              if let Just _ := found then found else branches tail
-          end) arms
-    | CLam _ body => go body (Nothing CoreTerm)
-    | CFix _ _ _ _ body => go body (Nothing CoreTerm)
-    | CRel _ => Nothing Nat | CSort _ => Nothing Nat | CPi _ _ => Nothing Nat
-    | CConst _ => Nothing Nat | CInd _ => Nothing Nat | CConstruct _ _ _ => Nothing Nat
-    | CStrLit _ _ => Nothing Nat | CStrBytes _ _ => Nothing Nat
+private def work_target (env : CheckEnvironment) : Nat -> WorkCall -> Maybe WorkCall :=
+  fix resolve (fuel : Nat) (call : WorkCall) : Maybe WorkCall :=
+    let (WorkCallOf name args) := call in
+    match check_environment_lookup name env with
+    | Nothing => Nothing WorkCall
+    | Just entry => match entry with
+      | MkEntry _ ty value =>
+          if let Just body := (value : Maybe CoreTerm) then
+            if andb (work_saturated env (length (List Nat) args) ty) (work_computes body) then
+              let target : Maybe WorkCall := match fuel with
+                | Z => Nothing WorkCall
+                | S remaining => match work_forward body args with
+                    | Nothing => Nothing WorkCall
+                    | Just forwarded => resolve remaining forwarded
+                    end
+                end in
+              if let Just _ := target then target else Just WorkCall call
+            else Nothing WorkCall
+          else Nothing WorkCall
+      | MkBoundEntry _ ty binding =>
+          if let PrimitiveIntrinsicBinding primitive execution _ _ := (binding : PrimitiveBinding) then
+            if let PrimitivePureValue := execution then
+              if let PrimitiveStringOperation op := primitive then
+                if andb (work_string_op op) (work_saturated env (length (List Nat) args) ty)
+                then Just WorkCall call else Nothing WorkCall
+              else Nothing WorkCall
+            else Nothing WorkCall
+          else Nothing WorkCall
+      | MkRoleEntry _ => Nothing WorkCall | MkIndEntry _ _ => Nothing WorkCall
+      end
     end;
+
+private inductive WorkState : Type :=
+  | WorkSeen : Nat -> SourceNameIndex -> WorkState
+  | WorkRepeated : Nat -> WorkState;
+
+private def work_register (next : Nat) (calls : SourceNameIndex) (call : WorkCall) : WorkState :=
+  let (WorkCallOf name args) := call in
+  let key : List Nat := Cons Nat name
+    (foldr (List Nat) (List Nat) (append Nat) [] args) in
+  if let Just _ := source_name_index_lookup key calls then WorkRepeated name
+  else WorkSeen next (source_name_index_insert key name calls);
+
+private def work_binding (next : Nat) (bindings : List (List Nat)) (value : CoreTerm) : List Nat :=
+  if let CRel index := value then
+    match compiler_nth (List Nat) bindings index with
+    | Just key => key | Nothing => [Z, next]
+    end
+  else [Z, next];
+
+private def work_branches (visit : CoreTerm -> WorkState) (inspected : WorkState)
+    (arms : List CoreTerm) : WorkState :=
+  match inspected with
+  | WorkRepeated _ => inspected
+  | WorkSeen _ _ =>
+      (fix branches (rest : List CoreTerm) : WorkState :=
+        match rest with
+        | Nil => inspected
+        | Cons arm tail => match visit arm with
+            | WorkRepeated name => WorkRepeated name
+            | WorkSeen _ _ => branches tail
+            end
+        end) arms
+  end;
+
+private def work_in_body (env : CheckEnvironment) (body : CoreTerm) : Maybe Nat :=
+  let result : WorkState :=
+    (fix go (term : CoreTerm) (bindings : List (List Nat)) (state : WorkState)
+        (complete : Bool) : WorkState :=
+      match state with
+      | WorkRepeated _ => state
+      | WorkSeen next calls =>
+          let deferred (inner : CoreTerm) : WorkState :=
+            match go inner (Cons (List Nat) [Z, next] bindings)
+                (WorkSeen (S next) SourceNameIndexEmpty) True with
+            | WorkRepeated name => WorkRepeated name | WorkSeen _ _ => state
+            end in
+          match term with
+          | CApp fn arg =>
+              let candidate : Maybe WorkCall := if complete then work_call bindings term else Nothing WorkCall in
+              match candidate with
+              | Just call => match work_target env 8 call with
+                  | Just target => work_register next calls target
+                  | Nothing => state
+                  end
+              | Nothing => go arg bindings (go fn bindings state False) True
+              end
+          | CLetIn value _ inner =>
+              match go value bindings state True with
+              | WorkRepeated name => WorkRepeated name
+              | WorkSeen fresh known => go inner (Cons (List Nat) (work_binding fresh bindings value) bindings)
+                  (WorkSeen (S fresh) known) complete
+              end
+          | CCase _ _ subject arms =>
+              work_branches
+                (fun (arm : CoreTerm) => go arm bindings (WorkSeen next SourceNameIndexEmpty) True)
+                (go subject bindings state True) arms
+          | CLam _ inner => deferred inner
+          | CFix _ _ _ _ inner => deferred inner
+          | CRel _ => state | CSort _ => state | CPi _ _ => state | CConst _ => state
+          | CInd _ => state | CConstruct _ _ _ => state | CStrLit _ _ => state | CStrBytes _ _ => state
+          end
+      end) body [] (WorkSeen Z SourceNameIndexEmpty) True in
+  match result with | WorkRepeated name => Just Nat name | WorkSeen _ _ => Nothing Nat end;
 
 def first_repeated_work (env : CheckEnvironment) : List (Pair Nat CoreTerm) -> Maybe (Pair Nat Nat) :=
   fix scan (definitions : List (Pair Nat CoreTerm)) : Maybe (Pair Nat Nat) :=
@@ -160,7 +213,7 @@ def first_repeated_work (env : CheckEnvironment) : List (Pair Nat CoreTerm) -> M
     | Nil => Nothing (Pair Nat Nat)
     | Cons definition rest =>
         let (MkPair owner body) := definition in
-        match work_in_body env body (Nothing CoreTerm) with
+        match work_in_body env body with
         | Nothing => scan rest
         | Just callee => Just (Pair Nat Nat) (MkPair Nat Nat owner callee)
         end

@@ -248,29 +248,44 @@ def sha256_bytes_checked (bs : List Nat) : Either Sha256Error (List Nat) :=
 def sha256 (s : String) : String :=
     str_of_codes (hex_encode (sha256_bytes (str_codes s)));
 
+private def hmac_pad_key (key : List Nat) (size : Nat) : List Nat :=
+    append Nat key (replicate Nat Z (sub n64 size));
+
+private def hmac_key_block (key : List Nat) (size : Nat) (checked_length : Maybe (List Nat)) : List Nat :=
+    if leb_nat size n64 then hmac_pad_key key size
+    else
+      let length_bytes : List Nat :=
+        if let Just bytes := checked_length then bytes else be64_len (mul 8 size) in
+      let digest : List Nat := sha256_padded_digest (sha256_pad_with_length key size length_bytes) in
+      hmac_pad_key digest (length Nat digest);
+
 def key_block (key : List Nat) : List Nat :=
-    let k : List Nat :=
-      match leb_nat(length Nat key, n64) with
-      | True => key
-      | False => sha256_bytes key
-      end in
-    append Nat k (replicate Nat Z (sub(n64, length Nat k)));
+    hmac_key_block key (length Nat key) (Nothing (List Nat));
+
+private def hmac_sha256_with_block (k : List Nat) (msg : List Nat)
+    (inner_size : Nat) (length_bytes : List Nat) : List Nat :=
+    let ipad : List Nat := zip_with Nat Nat Nat xor_byte k (replicate Nat b36 n64) in
+    let opad : List Nat := zip_with Nat Nat Nat xor_byte k (replicate Nat b5c n64) in
+    let inner : List Nat := sha256_pad_with_length (append Nat ipad msg) inner_size length_bytes in
+    sha256_bytes (append Nat opad (sha256_padded_digest inner));
 
 def hmac_sha256_bytes (key : List Nat) (msg : List Nat) : List Nat :=
     let k : List Nat := key_block key in
-    let ipad : List Nat := zip_with Nat Nat Nat xor_byte k (replicate Nat b36 n64) in
-    let opad : List Nat := zip_with Nat Nat Nat xor_byte k (replicate Nat b5c n64) in
-    sha256_bytes (append Nat opad (sha256_bytes (append Nat ipad msg)));
+    let inner_size : Nat := add n64 (length Nat msg) in
+    hmac_sha256_with_block k msg inner_size (be64_len (mul 8 inner_size));
 
 -- The inner hash length includes the 64-byte key block.
 def hmac_sha256_bytes_checked (key : List Nat) (msg : List Nat) : Either Sha256Error (List Nat) :=
-    match be64_len_checked (mul 8 (length Nat key)) with
+    let key_size : Nat := length Nat key in
+    match be64_len_checked (mul 8 key_size) with
     | Left cause => Left Sha256Error (List Nat) cause
-    | Right _ =>
-      let inner_bits : Nat := mul 8 (add n64 (length Nat msg)) in
-      match be64_len_checked inner_bits with
+    | Right key_length =>
+      let inner_size : Nat := add n64 (length Nat msg) in
+      match be64_len_checked (mul 8 inner_size) with
       | Left cause => Left Sha256Error (List Nat) cause
-      | Right _ => Right Sha256Error (List Nat) (hmac_sha256_bytes key msg)
+      | Right inner_length =>
+        let k : List Nat := hmac_key_block key key_size (Just (List Nat) key_length) in
+        Right Sha256Error (List Nat) (hmac_sha256_with_block k msg inner_size inner_length)
       end
     end;
 

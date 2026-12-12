@@ -181,7 +181,7 @@ def native_cli_check_origin_unclassified (error : CompError) (owner : Maybe Sour
 
 private def native_cli_check_work_source (body : String) : String :=
     str_cat4 native_cli_check_nat
-      "def plus (x : Nat) (y : Nat) : Nat := x; def work (n : Nat) : Nat := plus n n; "
+      "def plus (x : Nat) (y : Nat) : Nat := x; def work (n : Nat) : Nat := plus n n; def forward (x : Nat) : Nat := work x; def select (a : Nat) (b : Nat) : Nat := forward b; "
       "def demo (n : Nat) (m : Nat) : Nat := " body;
 
 private def native_cli_check_work_duplicate : String :=
@@ -230,6 +230,32 @@ private def native_cli_check_work_rejected (path : String) (legacy : CompResult 
                 andb(match cause with | Nothing => True | Just _ => False end, diagnostic))))
         else False
     end;
+
+private def native_cli_check_work_paths : List (Pair String Bool) :=
+    let check (body : String) : CompResult CheckedProgram :=
+      native_cli_check_single (native_cli_check_work_source body) in
+    [ MkPair String Bool "native-cli-check/nested-sibling-calls"
+        (native_cli_check_error 66 (check "plus (plus (work n) m) (plus m (work n));"))
+    , MkPair String Bool "native-cli-check/repeat-across-bindings"
+        (native_cli_check_error 66 (check
+          "let a : Nat := plus (work n) n in let b : Nat := plus m a in plus b (work n);"))
+    , MkPair String Bool "native-cli-check/forwarded-argument"
+        (let source : String := native_cli_check_work_source "plus (work n) (select m n);" in
+         native_cli_check_work_rejected "main.ouro" (native_cli_check_single source)
+           (native_cli_check_origin_single source))
+    , MkPair String Bool "native-cli-check/forwarded-distinct-argument"
+        (native_cli_check_ok (check "plus (work n) (select n m);"))
+    , MkPair String Bool "native-cli-check/alias-keeps-binding"
+        (native_cli_check_error 66 (check "let x : Nat := n in plus (work n) (work x);"))
+    , MkPair String Bool "native-cli-check/independent-sibling-bindings"
+        (native_cli_check_ok (check
+          "plus (let x : Nat := plus n m in work x) (let x : Nat := plus m n in work x);"))
+    , MkPair String Bool "native-cli-check/same-binding-in-alternatives"
+        (native_cli_check_ok (check "match m with | Z => forward n | S _ => work n end;"))
+    , MkPair String Bool "native-cli-check/deferred-call"
+        (native_cli_check_ok (check
+          "let a : Nat := work n in let f : Nat -> Nat := fun (x : Nat) => plus (work n) x in f a;"))
+    ];
 
 def native_cli_check_laws : List (Pair String Bool) :=
     [ MkPair String Bool "native-cli-check/module-without-main"
@@ -427,4 +453,5 @@ private def native_cli_check_snapshot : IO Bool :=
 def main : IO Unit :=
     do let! snapshot := native_cli_check_snapshot;
        precision_run "native-cli-check" (append (Pair String Bool) native_cli_check_laws
-         [MkPair String Bool "native-cli-check/captured-bytes-reach-checker" snapshot]);
+         (Cons (Pair String Bool) (MkPair String Bool "native-cli-check/captured-bytes-reach-checker" snapshot)
+           native_cli_check_work_paths));

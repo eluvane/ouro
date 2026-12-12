@@ -37,3 +37,96 @@ jobs:
         if: failure()
         run: |
           find _build/bootstrap -type f -name '*.stderr' -size +0 -print -exec tail -n 12 {} \;
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Wait for the comparison compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch 48979080468 --interval 45 --exit-status
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: compiler
+          github-token: ${{ github.token }}
+          run-id: 48979080468
+      - name: Check the updated modules with the previous compiler
+        run: |
+          ulimit -s unlimited
+          tar xzf compiler.tar.gz
+          python3 -u - <<'PY'
+          import sys, subprocess
+          sys.path.insert(0,'scripts')
+          import frontend_regen as fr
+          roots=['compiler/repeated_work.ouro','tests/native_cli_check_tests.ouro','std/crypto.ouro','std/jsonrpc.ouro','compiler/native/codegen_roots.ouro','tests/native_managed/source_string_unequal.ouro']
+          good=True
+          for root,units in fr.collect_units_many(roots).items():
+              print('Checking',root)
+              r=subprocess.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]])
+              good &= r.returncode==0
+          sys.exit(int(not good))
+          PY
+      - name: Execute the compiler regressions
+        run: |
+          ulimit -s unlimited
+          python3 -B scripts/native_tool_build.py tests/native_cli_check_tests.ouro _build/cli-probe --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity quiet
+          _build/cli-probe
+  verification:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [sources, runtime, cli, native, library, codegen, frontend]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: compiler
+      - name: Verify the selected programs
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          ulimit -s unlimited
+          tar xzf compiler.tar.gz
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import os, sys, subprocess as sp
+          sys.path.insert(0,'scripts')
+          import frontend_regen as fr
+          suite=os.environ['SUITE']
+          tests={
+              'cli':['native_cli_check_tests','compiler_checked_program_tests'],
+              'native':['native_source_debug_tests','native_small_nat_tests'],
+              'library':['quality_jsonrpc_regressions','quality_crypto_regressions'],
+              'codegen':['native_elf_tests','native_sysv_tests','native_pe_tests'],
+              'frontend':['compiler_module_names_tests','compiler_nat_literal_tests','native_analyze_request_tests'],
+          }
+          failures=[]
+          if suite in tests:
+              for name in tests[suite]:
+                  entry=f'tests/{name}.ouro'
+                  exe=f'_build/{name}'
+                  print('Building', entry)
+                  build=sp.run(['python3','-B','scripts/native_tool_build.py',entry,exe,'--compiler','_build/c/ouro1','--fuel','999999','--jobs','3','--verbosity','quiet'])
+                  if build.returncode or sp.run([exe]).returncode:
+                      failures.append(entry)
+          else:
+              groups={
+                  'sources':['compiler/driver.ouro','compiler/facts.ouro','tools/repo_gate/checks.ouro','tools/fix/check_main.ouro','tools/analyze/bounded_report.ouro','tools/analyze/native_request.ouro','samples/examples/practical_stdin_aggregate.ouro','samples/examples/file_kv_lookup.ouro','tools/native_build.ouro'],
+                  'runtime':['tests/native_managed/source_string_unequal.ouro','tests/native_host/fs_errors.ouro','tests/native_gc/policy_pressure.ouro','std/http_request.ouro','samples/examples/net_client.ouro','samples/examples/validate_http.ouro','tests/native_managed/http_declared.ouro','tests/http_request_tests.ouro','runtime/platform/windows_thread_worker.ouro','runtime/platform/windows_process_managed.ouro'],
+              }
+              for root,units in fr.collect_units_many(groups[suite]).items():
+                  print('Checking',root)
+                  r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]])
+                  if r.returncode:
+                      failures.append(root)
+          print('Failed',failures)
+          sys.exit(int(bool(failures)))
+          PY

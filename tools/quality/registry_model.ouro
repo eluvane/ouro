@@ -209,21 +209,23 @@ def qr_assoc_get (xs : List (Pair String String)) (k : String) : Maybe String :=
 def qr_assoc_or (xs : List (Pair String String)) (k : String) (fallback : String) : String :=
     qr_assoc_get xs k ?? fallback;
 
+private def qr_level_for_profile (levels : List (Pair String String)) (profile : String) : String :=
+    qr_assoc_get levels profile ?? qr_assoc_or levels "project" "warn";
+
+private def qr_diag_profile_level (item : QrDiag) (profile : String) : String :=
+    let raw : String := qr_level_for_profile (qr_diag_levels item) profile in
+    if qr_level_ok raw then raw else "deny";
+
 def qr_profile_level (mp : List (Pair String QrDiag)) (code : String) (profile : String) : String :=
     match qr_lookup_diag mp code with
     | Nothing => "deny"
-    | Just item =>
-        let levels : List (Pair String String) := qr_diag_levels item in
-        let raw : String := qr_assoc_get levels profile ?? qr_assoc_or levels "project" "warn" in
-        if qr_level_ok raw then raw else "deny"
+    | Just item => qr_diag_profile_level item profile
     end;
 
 def qr_clip_level (mp : List (Pair String QrClippy)) (code : String) (profile : String) : String :=
     match qr_lookup_clip mp code with
     | Nothing => "warn"
-    | Just item =>
-        let levels : List (Pair String String) := qr_clip_levels item in
-        qr_assoc_get levels profile ?? qr_assoc_or levels "project" "warn"
+    | Just item => qr_level_for_profile (qr_clip_levels item) profile
     end;
 
 def qr_strict_rank (level : String) : Nat :=
@@ -265,7 +267,7 @@ def qr_mk_finding (mp : List (Pair String QrDiag)) (profile : String) (code : St
     (place : QrPlace) (message : String) (witness : String) : QrFinding :=
     match qr_lookup_diag mp code with
     | Nothing =>
-        MkQrFinding code (qr_profile_level mp code profile) place message
+        MkQrFinding code "deny" place message
           "Apply the documented replacement." "quality" (qr_lower_code code)
           witness (Nothing String)
     | Just item =>
@@ -281,7 +283,7 @@ def qr_mk_finding (mp : List (Pair String QrDiag)) (profile : String) (code : St
           | Z => qr_lower_code code
           | S _ => qr_diag_rule item
           end in
-        MkQrFinding code (qr_profile_level mp code profile) place message
+        MkQrFinding code (qr_diag_profile_level item profile) place message
           replacement analyzer rule witness (Nothing String)
     end;
 
@@ -297,7 +299,7 @@ def qr_mk_clip (mp : List (Pair String QrClippy)) (profile : String) (code : Str
           | S _ => prim_string_concat (qr_clip_message item)
               (prim_string_concat " " suffix)
           end in
-        MkQrFinding code (qr_clip_level mp code profile) place message
+        MkQrFinding code (qr_level_for_profile (qr_clip_levels item) profile) place message
           (qr_clip_fix item) (qr_clip_family item) (qr_clip_title item)
           (qt_strip witness) (Nothing String)
     end;
