@@ -138,7 +138,7 @@ class PreparedToolTests(unittest.TestCase):
         self.assertNotIn("actions/cache/", action)
         steps = re.split(r"^    - name: [^\n]*\n", action, flags=re.MULTILINE)[1:]
         mode, download, verify, inputs, lookup, reuse, build, upload, stage, marker = steps
-        for step in (download, verify, upload):
+        for step in (download, verify):
             self.assertEqual(field(step, "if", 6), "${{ inputs.mode == 'producer' }}")
         self.assertIn('producer/test|producer/collector|producer/repo-gate|producer/smith|producer/production-lint|'
                       'producer/lint|producer/analyzer-drive)\n'
@@ -171,6 +171,9 @@ class PreparedToolTests(unittest.TestCase):
             'python3 scripts/ci_prepared_tools.py export --family "$FAMILY" --archive "_build/ci/prepared/$FAMILY.zip" '
             '--github-output "$GITHUB_OUTPUT"'])
         self.assertRegex(field(upload, "uses", 6), r"^actions/upload-artifact@[0-9a-f]{40}(?: # .+)?$")
+        self.assertEqual(field(upload, "if", 6),
+                         "${{ inputs.mode == 'producer' || (inputs.mode == 'suite-producer' && steps.bundle.outputs.sha256 != '') }}")
+        self.assertEqual(field(upload, "retention-days", 8), "${{ inputs.mode == 'producer' && 30 || 7 }}")
         self.assertEqual(field(upload, "name", 8), artifact)
         self.assertEqual(field(upload, "path", 8), "_build/ci/prepared/${{ inputs.family }}.zip")
         self.assertEqual(field(upload, "if-no-files-found", 8), "error")
