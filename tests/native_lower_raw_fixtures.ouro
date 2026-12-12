@@ -30,7 +30,7 @@ def lower_raw_common : String := lower_fixture_join
       "def one_size : Runtime Size := bind (Pointer W) Size self (fun (token : Pointer W) => bind Size Size (pointer_bits W token) (fun (bits : Size) => pure Size (size_sub (size_sub bits bits) bits))); ",
       "def one_word (one : Size) : W := narrow (as_wide one); def double_word (x : W) : W := add x x; ",
       "def shift32 (one : Size) : W := double_word (double_word (double_word (double_word (double_word (one_word one))))); ",
-      "def marker_word (one : Size) : W := mulw (shift32 one) (shift32 one); ",
+      "def marker_word (one : Size) : W := let step : W := shift32 one in mulw step step; ",
       "def four_bytes (one : Size) : Size := let two : Size := size_add one one in size_add two two; ",
       "def buffer_size (one : Size) : Size := let four : Size := four_bytes one in let eight : Size := size_add four four in let sixteen : Size := size_add eight eight in let thirtytwo : Size := size_add sixteen sixteen in size_add thirtytwo thirtytwo; ",
       "def nonzero (value : W) (one : Size) : W := bit_shr (bit_or value (sub (sub value value) value)) (sub (shift32 one) (one_word one)); ",
@@ -63,8 +63,8 @@ def lower_raw_u32_fixture : String := lower_fixture_join
 def lower_raw_offsets_fixture : String := lower_fixture_join
     ([lower_raw_common,
       "def exercise (p : Pointer Byte) (x : W) (one : Size) : Runtime W := bind (Pointer W) W (raw_cast Byte W p) (fun (base : Pointer W) => ",
-      "bind (Pointer Byte) W (raw_add Byte p (four_bytes one)) (fun (neighbor : Pointer Byte) => bind (Pointer W) W (raw_cast Byte W neighbor) (fun (next : Pointer W) => ",
-      "bind Empty W (write_word next (sub x x)) (fun (cleared : Empty) => bind (Pointer W) W (raw_add W base (four_bytes one)) (fun (offset : Pointer W) => ",
+      "let offset_bytes : Size := four_bytes one in bind (Pointer Byte) W (raw_add Byte p offset_bytes) (fun (neighbor : Pointer Byte) => bind (Pointer W) W (raw_cast Byte W neighbor) (fun (next : Pointer W) => ",
+      "bind Empty W (write_word next (sub x x)) (fun (cleared : Empty) => bind (Pointer W) W (raw_add W base offset_bytes) (fun (offset : Pointer W) => ",
       "bind Empty W (write_word offset (add x x)) (fun (second_write : Empty) => bind Empty W (write_word base x) (fun (first_write : Empty) => ",
       "bind W W (read_word next) (fun (second : W) => bind W W (read_word base) (fun (first : W) => pure W (sub second first)))))))))); ",
       lower_raw_heap_main] : List String);
@@ -73,9 +73,9 @@ def lower_raw_u64_fixture : String := lower_fixture_join
     ([lower_raw_common,
       "def exercise (p : Pointer Byte) (x : W) (one : Size) : Runtime W := bind (Pointer Wide) W (raw_cast Byte Wide p) (fun (wide : Pointer Wide) => ",
       "bind (Pointer Byte) W (raw_add Byte p (four_bytes one)) (fun (neighbor : Pointer Byte) => bind (Pointer W) W (raw_cast Byte W neighbor) (fun (high : Pointer W) => ",
-      "bind Empty W (write_word high (sub x x)) (fun (cleared : Empty) => let negative : Wide := wide_sub (widen (sub x x)) (widen x) in ",
+      "let zero : W := sub x x in bind Empty W (write_word high zero) (fun (cleared : Empty) => let negative : Wide := wide_sub (widen zero) (widen x) in ",
       "bind Empty W (write_wide wide negative) (fun (stored : Empty) => bind Wide W (read_wide wide) (fun (loaded : Wide) => bind W W (read_word high) (fun (upper : W) => ",
-      "pure W (add (sub (sub x x) (narrow loaded)) (add (add upper (one_word one)) (add (narrow (wide_shr loaded (shift32 one))) (one_word one))))))))))); ",
+      "let unit_word : W := one_word one in pure W (add (sub zero (narrow loaded)) (add (add upper unit_word) (add (narrow (wide_shr loaded (shift32 one))) unit_word)))))))))); ",
       lower_raw_heap_main] : List String);
 
 def lower_raw_u8_fixture : String := lower_fixture_join
@@ -89,8 +89,8 @@ def lower_raw_i32_fixture : String := lower_fixture_join
     ([lower_raw_common,
       "def exercise (p : Pointer Byte) (x : W) (one : Size) : Runtime W := bind (Pointer Signed) W (raw_cast Byte Signed p) (fun (word : Pointer Signed) => ",
       "bind (Pointer Byte) W (raw_add Byte p (four_bytes one)) (fun (neighbor : Pointer Byte) => bind (Pointer W) W (raw_cast Byte W neighbor) (fun (high : Pointer W) => ",
-      "bind Empty W (write_word high (marker_word one)) (fun (marked : Empty) => bind Empty W (write_signed word (as_signed (sub (sub x x) x))) (fun (stored : Empty) => ",
-      "bind Signed W (read_signed word) (fun (loaded : Signed) => bind W W (read_word high) (fun (upper : W) => pure W (add (sub (sub x x) (as_unsigned loaded)) (sub upper (marker_word one)))))))))); ",
+      "let marker : W := marker_word one in bind Empty W (write_word high marker) (fun (marked : Empty) => let zero : W := sub x x in bind Empty W (write_signed word (as_signed (sub zero x))) (fun (stored : Empty) => ",
+      "bind Signed W (read_signed word) (fun (loaded : Signed) => bind W W (read_word high) (fun (upper : W) => pure W (add (sub zero (as_unsigned loaded)) (sub upper marker))))))))); ",
       lower_raw_heap_main] : List String);
 
 def lower_raw_usize_fixture : String := lower_fixture_join
@@ -125,19 +125,54 @@ def lower_raw_fn_common : String := lower_fixture_join
 -- Names are ASCII with an explicit trailing NUL. The owned 64-byte buffer
 -- holds the module at 0, symbol at 16, and the eight-byte code cell at 48.
 def lower_raw_fn_names : String := lower_fixture_join
-    (["def fn_ascii_2 (one : W) : W := add one one; ",
-      "def fn_ascii_4 (one : W) : W := add (fn_ascii_2 one) (fn_ascii_2 one); ",
-      "def fn_ascii_8 (one : W) : W := add (fn_ascii_4 one) (fn_ascii_4 one); ",
-      "def fn_ascii_16 (one : W) : W := add (fn_ascii_8 one) (fn_ascii_8 one); ",
-      "def fn_ascii_32 (one : W) : W := add (fn_ascii_16 one) (fn_ascii_16 one); ",
-      "def fn_ascii_64 (one : W) : W := add (fn_ascii_32 one) (fn_ascii_32 one); ",
-      "def fn_put (at : Pointer Byte) (step : Size) (value : W) : Runtime (Pointer Byte) := bind Empty (Pointer Byte) (write_byte at (byte value)) (fun (ignored : Empty) => raw_add Byte at step); ",
-      "def fn_module_name (cursor : Pointer Byte) (step : Size) (one : W) : Runtime Empty := bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_4 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_32 one) (fn_ascii_16 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (fn_ascii_32 one) (fn_ascii_16 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_32 one) (fn_ascii_8 one)) (fn_ascii_4 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (sub one one)) (fun (cursor : Pointer Byte) => pure Empty EmptyValue))))))))))))); ",
-      "def fn_symbol_name (cursor : Pointer Byte) (step : Size) (one : W) : Runtime Empty := bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_4 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (fn_ascii_64 one) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_4 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_4 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (fn_ascii_64 one) (fn_ascii_16 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_2 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_8 one)) (fn_ascii_4 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_16 one)) (fn_ascii_2 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (fn_ascii_64 one) (fn_ascii_8 one)) one)) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (add (add (fn_ascii_64 one) (fn_ascii_32 one)) (fn_ascii_4 one))) (fun (cursor : Pointer Byte) => bind (Pointer Byte) Empty (fn_put cursor step (sub one one)) (fun (cursor : Pointer Byte) => pure Empty EmptyValue)))))))))))))))))))); "] : List String);
+    (["def fn_put (at : Pointer Byte) (step : Size) (value : W) : Runtime (Pointer Byte) := bind Empty (Pointer Byte) (write_byte at (byte value)) (fun (ignored : Empty) => raw_add Byte at step); ",
+      "def fn_write_names (module_bytes : Pointer Byte) (symbol_bytes : Pointer Byte) (step : Size) : Runtime Empty := ",
+      "let one : W := one_word step in let two : W := double_word one in let four : W := double_word two in ",
+      "let eight : W := double_word four in let sixteen : W := double_word eight in ",
+      "let thirty_two : W := double_word sixteen in let sixty_four : W := double_word thirty_two in ",
+      "let base96 : W := add sixty_four thirty_two in let base104 : W := add base96 eight in let base112 : W := add base96 sixteen in ",
+      "let d : W := add base96 four in let e : W := add d one in let l : W := add base104 four in let n : W := add l two in ",
+      "let r : W := add base112 two in let s : W := add r one in let t : W := add base112 four in ",
+      "let digit_two : W := add (add thirty_two sixteen) two in let terminator : W := sub one one in ",
+      "bind Empty Empty (bind (Pointer Byte) Empty (fn_put module_bytes step (add (add base104 two) one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step e) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step r) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step n) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step e) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step l) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add digit_two one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step digit_two) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add (add (add thirty_two eight) four) two)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step d) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step l) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step l) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step terminator) (fun (cursor : Pointer Byte) => ",
+      "pure Empty EmptyValue)))))))))))))) (fun (module_written : Empty) => ",
+      "bind (Pointer Byte) Empty (fn_put symbol_bytes step (add (add (add sixty_four four) two) one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step e) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step t) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add (add sixty_four two) one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add t one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step r) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step r) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step e) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step n) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step t) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add sixty_four sixteen)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step r) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add n one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add (add base96 two) one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step e) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step s) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step s) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step (add (add sixty_four eight) one)) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step d) (fun (cursor : Pointer Byte) => ",
+      "bind (Pointer Byte) Empty (fn_put cursor step terminator) (fun (cursor : Pointer Byte) => ",
+      "pure Empty EmptyValue))))))))))))))))))))); "] : List String);
 
 def lower_raw_fn_fixture : String := lower_fixture_join
     ([lower_raw_fn_common, lower_raw_fn_names,
-      "def exercise (p : Pointer Byte) (x : W) (one : Size) : Runtime W := let zero : W := sub x x in let eight : Size := size_add (four_bytes one) (four_bytes one) in let sixteen : Size := size_add eight eight in bind (Pointer Byte) W (raw_add Byte p sixteen) (fun (name : Pointer Byte) => bind (Pointer Byte) W (raw_add Byte name (size_add sixteen sixteen)) (fun (slot : Pointer Byte) => bind Empty W (fn_module_name p one (one_word one)) (fun (module_written : Empty) => bind Empty W (fn_symbol_name name one (one_word one)) (fun (symbol_written : Empty) => bind (Pointer Empty) W (module_handle p) (fun (module : Pointer Empty) => bind Size W (pointer_bits Empty module) (fun (module_bits : Size) => match same_word (fold_size module_bits one) zero with | Yes => pure W zero | No => bind Getter W (resolve_getter module name) (fun (code : Getter) => bind (Pointer Getter) W (raw_cast Byte Getter slot) (fun (cell : Pointer Getter) => bind Empty W (write_getter cell code) (fun (stored : Empty) => bind (Pointer (Pointer W)) W (raw_cast Getter (Pointer W) cell) (fun (address_cell : Pointer (Pointer W)) => bind (Pointer W) W (read_pointer address_cell) (fun (address : Pointer W) => bind Size W (pointer_bits W address) (fun (bits : Size) => match same_word (fold_size bits one) zero with | Yes => pure W zero | No => bind Getter W (read_getter cell) (fun (loaded : Getter) => call_getter loaded) end)))))) end)))))); ",
+      "def exercise (p : Pointer Byte) (x : W) (one : Size) : Runtime W := let zero : W := sub x x in let four : Size := four_bytes one in let eight : Size := size_add four four in let sixteen : Size := size_add eight eight in bind (Pointer Byte) W (raw_add Byte p sixteen) (fun (name : Pointer Byte) => bind (Pointer Byte) W (raw_add Byte name (size_add sixteen sixteen)) (fun (slot : Pointer Byte) => bind Empty W (fn_write_names p name one) (fun (symbol_written : Empty) => bind (Pointer Empty) W (module_handle p) (fun (module : Pointer Empty) => bind Size W (pointer_bits Empty module) (fun (module_bits : Size) => match same_word (fold_size module_bits one) zero with | Yes => pure W zero | No => bind Getter W (resolve_getter module name) (fun (code : Getter) => bind (Pointer Getter) W (raw_cast Byte Getter slot) (fun (cell : Pointer Getter) => bind Empty W (write_getter cell code) (fun (stored : Empty) => bind (Pointer (Pointer W)) W (raw_cast Getter (Pointer W) cell) (fun (address_cell : Pointer (Pointer W)) => bind (Pointer W) W (read_pointer address_cell) (fun (address : Pointer W) => bind Size W (pointer_bits W address) (fun (bits : Size) => match same_word (fold_size bits one) zero with | Yes => pure W zero | No => bind Getter W (read_getter cell) (fun (loaded : Getter) => call_getter loaded) end)))))) end))))); ",
       lower_raw_heap_main] : List String);
 
 def lower_raw_fixtures : List NativeLowerFixture :=
