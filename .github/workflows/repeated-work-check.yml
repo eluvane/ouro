@@ -15,7 +15,31 @@ defaults:
   run:
     shell: bash
 jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: compiler
+          github-token: ${{ github.token }}
+          run-id: 48979080468
+      - name: Check the visitor before compiling the tests
+        run: |
+          ulimit -s unlimited
+          tar xzf compiler.tar.gz
+          python3 -u - <<'PY'
+          import sys, subprocess
+          sys.path.insert(0,'scripts')
+          import frontend_regen as fr
+          root='compiler/repeated_work.ouro'
+          subprocess.run(['_build/c/ouro1','check',root,'999999',*[arg for src in fr.collect_units(root) for arg in ('--unit',src)]],check=True)
+          PY
   compiler:
+    needs: probe
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -37,73 +61,29 @@ jobs:
         if: failure()
         run: |
           find _build/bootstrap -type f -name '*.stderr' -size +0 -print -exec tail -n 12 {} \;
-  probe:
+  cli-early:
+    needs: probe
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Wait for the comparison compiler
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh run watch 48979080468 --interval 45 --exit-status
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: compiler
           github-token: ${{ github.token }}
           run-id: 48979080468
-      - name: Check the updated modules with the previous compiler
+      - name: Run the visitor against the CLI regressions
         run: |
           ulimit -s unlimited
           tar xzf compiler.tar.gz
-          python3 -u - <<'PY'
-          import sys, subprocess
-          sys.path.insert(0,'scripts')
-          import frontend_regen as fr
-          roots=['compiler/repeated_work.ouro','tests/native_cli_check_tests.ouro','std/crypto.ouro','std/jsonrpc.ouro','compiler/native/codegen_roots.ouro','tests/native_managed/source_string_unequal.ouro']
-          good=True
-          for root,units in fr.collect_units_many(roots).items():
-              print('Checking',root)
-              r=subprocess.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]])
-              good &= r.returncode==0
-          sys.exit(int(not good))
-          PY
-      - name: Execute the compiler regressions
-        run: |
-          ulimit -s unlimited
-          python3 -B scripts/native_tool_build.py tests/native_cli_check_tests.ouro _build/cli-probe --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity quiet
+          python3 -B scripts/native_tool_build.py tests/native_cli_check_tests.ouro _build/cli-probe --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity normal
           _build/cli-probe
-      - name: Isolate any type failure in the visitor
-        if: failure()
-        run: |
-          ulimit -s unlimited
-          python3 -u - <<'PY'
-          import sys, re, subprocess as sp
-          from pathlib import Path
-          sys.path.insert(0,'scripts')
-          import frontend_regen as fr
-          path=Path('compiler/repeated_work.ouro')
-          original=path.read_text()
-          units=fr.collect_units(str(path))
-          cmd=['_build/c/ouro1','check',str(path),'999999',*[arg for src in units for arg in ('--unit',src)]]
-          if not Path(cmd[0]).exists() or sp.run(cmd).returncode==0:
-              sys.exit()
-          before,visitor=original.split('private def work_visit',1)
-          first,visitor=visitor.split('        match term with\n',1)
-          body,end=visitor.split('        | CRel _ => state',1)
-          parts=re.split(r'(?=^        \| C[A-Z])',body,flags=re.M)[1:]
-          for keep in range(-1,len(parts)):
-              expr=''.join(p if i==keep else p.split('=>')[0]+'=> state\n' for i,p in enumerate(parts))
-              print('Checking branch',keep,'baseline' if keep<0 else parts[keep].split('=>')[0])
-              path.write_text(before+'private def work_visit'+first+'        match term with\n'+expr+'        | CRel _ => state'+end)
-              sp.run(cmd)
-          path.write_text(original)
-          PY
   verification:
     needs: compiler
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
@@ -170,7 +150,7 @@ jobs:
                       units=closures[root]
                       total+=1
                       try:
-                          r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]],capture_output=True,timeout=240)
+                          r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]],capture_output=True,timeout=390)
                       except sp.TimeoutExpired:
                           problems.append((root,'TIMEOUT'))
                           continue

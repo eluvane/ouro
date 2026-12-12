@@ -156,21 +156,6 @@ private def work_binding (next : Nat) (bindings : List (List Nat)) (value : Core
     end
   else work_local next;
 
-private def work_branches (visit : CoreTerm -> WorkState) (inspected : WorkState)
-    (arms : List CoreTerm) : WorkState :=
-  match inspected with
-  | WorkRepeated _ => inspected
-  | WorkSeen _ _ =>
-      (fix branches (rest : List CoreTerm) : WorkState :=
-        match rest with
-        | Nil => inspected
-        | Cons arm tail => match visit arm with
-            | WorkRepeated name => WorkRepeated name
-            | WorkSeen _ _ => branches tail
-            end
-        end) arms
-  end;
-
 -- Calls inside a delayed body cannot be shared with the enclosing evaluation.
 private def work_deferred (outer : WorkState) (inner : WorkState) : WorkState :=
   match inner with
@@ -204,9 +189,21 @@ private def work_visit (env : CheckEnvironment)
                 go inner (Cons (List Nat) key bindings) (WorkSeen (S fresh) known) complete
             end
         | CCase _ _ subject arms =>
-            work_branches
-              (fun (arm : CoreTerm) => go arm bindings (WorkSeen next SourceNameIndexEmpty) True)
-              (go subject bindings state True) arms
+            let inspected : WorkState := go subject bindings state True in
+            match inspected with
+            | WorkRepeated _ => inspected
+            | WorkSeen _ _ =>
+                (fix branches (rest : List CoreTerm) : WorkState :=
+                  match rest with
+                  | Nil => inspected
+                  | Cons arm tail =>
+                      let found : WorkState := go arm bindings (WorkSeen next SourceNameIndexEmpty) True in
+                      match found with
+                      | WorkRepeated _ => found
+                      | WorkSeen _ _ => branches tail
+                      end
+                  end) arms
+            end
         | CLam _ inner => work_deferred state
             (go inner (Cons (List Nat) (work_local next) bindings) (WorkSeen (S next) SourceNameIndexEmpty) True)
         | CFix _ _ _ _ inner => work_deferred state
