@@ -37,7 +37,7 @@ jobs:
         if: failure()
         run: |
           find _build/bootstrap -type f -name '*.stderr' -size +0 -print -exec tail -n 12 {} \;
-  candidates:
+  early:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -49,82 +49,119 @@ jobs:
           name: compiler
           github-token: ${{ github.token }}
           run-id: 48979080468
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 8c316de702c72c8ca0205d8d707ffcdce6d3b64d
-          path: comparison
-      - name: Report the first match for each accepted definition
-        run: |
-          ulimit -s unlimited
-          tar xzf compiler.tar.gz -C comparison
-          sed 's/^def first_repeated_work /def candidate_for_work /' compiler/repeated_work.ouro > comparison/compiler/candidates.ouro
-          cat > comparison/tools/work_report.ouro <<'OURO'
-          import "native_build_core.ouro", "../compiler/candidates.ouro";
-
-          private def report_work (st : InternState) (env : CheckEnvironment)
-              : List (Pair Nat CoreTerm) -> String :=
-            fix scan (defs : List (Pair Nat CoreTerm)) : String :=
-              match defs with
-              | Nil => ""
-              | Cons item rest =>
-                  match candidate_for_work env [item] with
-                  | Nothing => scan rest
-                  | Just pair =>
-                      let (MkPair owner callee) := pair in
-                      str_cat4 "MATCH " (str_of_codes (name_of_id st owner)) " "
-                        (str_cat3 (str_of_codes (name_of_id st callee)) "\n" (scan rest))
-                  end
-              end;
-
-          private def report_root (source : String) : IO Unit :=
-            match! native_build_check_source source 999999 with
-            | Left error => eprintln (native_build_error_message error)
-            | Right program =>
-              let (CheckedProgramOf st entries defs) := program in
-              print (report_work st (check_environment_from_entries entries) defs)
-            end
-
-          -- @entry main
-          def main : IO Unit :=
-            match! prim_argv with
-            | Cons _ rest => match rest with | Cons source _ => report_root source | Nil => exit 2 end
-            | Nil => exit 2
-            end
-          OURO
-          (cd comparison && python3 -B scripts/native_tool_build.py tools/work_report.ouro _build/report --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity normal)
-          python3 -u - <<'PY'
-          import concurrent.futures, subprocess as sp
-          roots=['tools/native_build.ouro','tests/native_host/fs_errors.ouro','tests/native_managed/http_declared.ouro',
-                 'tests/native_host/fs_paths.ouro','tests/native_managed/http_roundtrip.ouro','compiler/driver.ouro',
-                 'tests/native_source_debug_tests.ouro','tests/native_pe_tests.ouro','tests/native_sysv_tests.ouro']
-          def check(root):
-              result=sp.run(['comparison/_build/report',root],capture_output=True,timeout=1200)
-              print('REPORT',root,result.returncode,(result.stdout+result.stderr).decode(errors='replace') or 'clear')
-              return result.returncode or b'MATCH ' in result.stdout
-          with concurrent.futures.ThreadPoolExecutor(2) as pool:
-              failed=list(pool.map(check,roots))
-          if any(failed):
-              raise SystemExit(1)
-          PY
-  hash-vectors:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: compiler
-          github-token: ${{ github.token }}
-          run-id: 48979080468
-      - name: Execute the hash and HMAC vectors
+      - name: Check the fixtures with the comparison compiler
         run: |
           ulimit -s unlimited
           tar xzf compiler.tar.gz
-          python3 -B scripts/native_tool_build.py tests/quality_crypto_native_regressions.ouro _build/crypto --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity normal
-          _build/crypto
+          python3 -u - <<'PY'
+          import sys, subprocess as sp
+          sys.path.insert(0,'scripts')
+          import frontend_regen as fr
+          roots=['tests/native_host/fs_paths.ouro','tests/native_managed/http_roundtrip.ouro','tests/compiler_abi_tests.ouro']
+          failed=[]
+          for root,units in fr.collect_units_many(roots).items():
+              print('Checking',root)
+              r=sp.run(['_build/c/ouro1','check',root,'999999',*[arg for src in units for arg in ('--unit',src)]])
+              if r.returncode:
+                  failed.append(root)
+          print('Failed',failed)
+          sys.exit(int(bool(failed)))
+          PY
+  images:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: compiler
+      - name: Build and verify Windows executables
+        run: |
+          ulimit -s unlimited
+          tar xzf compiler.tar.gz
+          python3 - <<'PY'
+          import json,hashlib
+          from pathlib import Path
+          receipt=json.loads(Path('_build/c/ouro1.bootstrap.json').read_text())
+          inputs=receipt['selected']['sources']
+          changed=[p for p,d in inputs.items() if hashlib.sha256(Path(p).read_bytes()).hexdigest()!=d]
+          print('Compiler inputs',len(inputs),'changed',changed)
+          if changed or hashlib.sha256(Path('_build/c/ouro1').read_bytes()).hexdigest()!=receipt['binary_sha256']:
+              raise SystemExit(1)
+          PY
+          python3 -B scripts/native_tool_build.py tools/native_build.ouro _build/driver --compiler _build/c/ouro1 --fuel 999999 --jobs 3 --verbosity normal
+          python3 -u - <<'PY'
+          from pathlib import Path
+          import subprocess as sp
+          paths=['native_managed/http_declared','native_host/fs_errors','native_host/fs_paths','native_managed/source_string_unequal','native_managed/http_roundtrip']
+          failed=[]
+          for name in paths:
+              src='tests/'+name+'.ouro'
+              out=Path('_build',Path(name).name+'.exe')
+              print('Emitting',src)
+              r=sp.run(['_build/driver',src,str(out)])
+              if r.returncode:
+                  failed.append(src)
+                  continue
+              data=out.read_bytes()
+              pe=int.from_bytes(data[60:64],'little')
+              if not (data.startswith(b'MZ') and data[pe:pe+6]==b'PE\x00\x00\x64\x86'):
+                  failed.append(src)
+              print('Image',name,len(data))
+          print('Failed',failed)
+          raise SystemExit(int(bool(failed)))
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: test-images
+          path: _build/*.exe
+          retention-days: 1
+          if-no-files-found: error
+  windows:
+    needs: images
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: test-images
+      - name: Run isolated fixtures
+        run: |
+          python -u - <<'PY'
+          import subprocess as sp, tempfile, threading
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          for name in ['http_declared','fs_errors','fs_paths','source_string_unequal']:
+              with tempfile.TemporaryDirectory() as work:
+                  result=sp.run([str(Path(name+'.exe').resolve())],cwd=work,timeout=60)
+                  print(name,result.returncode)
+                  if result.returncode!=42:
+                      raise SystemExit(1)
+          payload=bytes([65,0,255,128,10,13,90])*4096
+          requests=[]
+          class Echo(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  value=self.rfile.read(int(self.headers['Content-Length']))
+                  requests.append((self.headers.get('X-Ouro'),value))
+                  self.send_response(207)
+                  self.send_header('Content-Length',str(len(value)))
+                  self.end_headers()
+                  self.wfile.write(value)
+          with ThreadingHTTPServer(('127.0.0.1',0),Echo) as server, tempfile.TemporaryDirectory() as work:
+              thread=threading.Thread(target=server.serve_forever,daemon=True)
+              thread.start()
+              try:
+                  result=sp.run([str(Path('http_roundtrip.exe').resolve()),f'http://127.0.0.1:{server.server_port}/'],cwd=work,timeout=60)
+              finally:
+                  server.shutdown()
+                  thread.join()
+              print('http_roundtrip',result.returncode,'requests',len(requests))
+              if result.returncode!=42 or requests!=[('native',payload)]*3:
+                  raise SystemExit(1)
+          PY
   verification:
     needs: compiler
     runs-on: ubuntu-latest
@@ -132,7 +169,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [sources, runtime, cli, native, library, codegen, frontend, images, gates, scan-0, scan-1, scan-2, scan-3, scan-4, scan-5, scan-6, scan-7, scan-8, scan-9]
+        suite: [sources, runtime, cli, native, library, codegen, frontend, gates, scan-0, scan-1, scan-2, scan-3, scan-4, scan-5, scan-6, scan-7, scan-8, scan-9]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -155,7 +192,7 @@ jobs:
           tests={
               'cli':['native_cli_check_tests','compiler_checked_program_tests'],
               'native':['native_source_debug_tests','native_small_nat_tests'],
-              'library':['quality_jsonrpc_regressions','quality_crypto_regressions'],
+              'library':['quality_jsonrpc_regressions','quality_crypto_regressions','quality_crypto_native_regressions'],
               'codegen':['native_elf_tests','native_sysv_tests','native_pe_tests'],
               'frontend':['compiler_module_names_tests','compiler_nat_literal_tests','native_analyze_request_tests'],
           }
@@ -222,21 +259,7 @@ jobs:
                               print('OTHER',root,msg)
               print('SUMMARY',suite,'files_ok',files_ok,'checks',checks,'unverified',errors,'distinct_repeats',len(found))
               sys.exit(int(bool(found)))
-          if suite=='images':
-              sp.run(['python3','-B','scripts/native_tool_build.py','tools/native_build.ouro','_build/driver','--compiler','_build/c/ouro1','--fuel','999999','--jobs','3','--verbosity','quiet'],check=True)
-              for entry,name in [('tests/native_managed/http_declared.ouro','http'),('tests/native_host/fs_errors.ouro','fs')]:
-                  out=Path('_build',name+'.exe')
-                  print('Emitting',entry)
-                  r=sp.run(['_build/driver',entry,str(out)])
-                  if r.returncode:
-                      failures.append(entry)
-                      continue
-                  data=out.read_bytes()
-                  pe=int.from_bytes(data[60:64],'little')
-                  if not (data.startswith(b'MZ') and data[pe:pe+6]==b'PE\x00\x00\x64\x86'):
-                      failures.append(entry)
-                  print('Image',name,len(data))
-          elif suite=='gates':
+          if suite=='gates':
               sp.run(['python3','-B','scripts/native_tool_build.py','tools/repo_gate/main.ouro','_build/repo-gate','--compiler','_build/c/ouro1','--fuel','999999','--jobs','3','--verbosity','quiet'],check=True)
               for profile in ['compiler-boundary','docs-native']:
                   if sp.run(['_build/repo-gate','--profile',profile,'--out','_build/checks/'+profile]).returncode:
@@ -252,7 +275,7 @@ jobs:
           else:
               groups={
                   'sources':['compiler/driver.ouro','compiler/facts.ouro','tools/repo_gate/checks.ouro','tools/fix/check_main.ouro','tools/analyze/bounded_report.ouro','tools/analyze/native_request.ouro','samples/examples/practical_stdin_aggregate.ouro','samples/examples/file_kv_lookup.ouro','tools/native_build.ouro'],
-                  'runtime':['tests/native_managed/source_string_unequal.ouro','tests/native_host/fs_errors.ouro','tests/native_gc/policy_pressure.ouro','std/http_request.ouro','samples/examples/net_client.ouro','samples/examples/validate_http.ouro','tests/native_managed/http_declared.ouro','tests/http_request_tests.ouro','runtime/platform/windows_thread_worker.ouro','runtime/platform/windows_process_managed.ouro'],
+                  'runtime':['tests/native_managed/source_string_unequal.ouro','tests/native_host/fs_errors.ouro','tests/native_host/fs_paths.ouro','tests/native_managed/http_roundtrip.ouro','tests/native_gc/policy_pressure.ouro','std/http_request.ouro','samples/examples/net_client.ouro','samples/examples/validate_http.ouro','tests/native_managed/http_declared.ouro','tests/http_request_tests.ouro','runtime/platform/windows_thread_worker.ouro','runtime/platform/windows_process_managed.ouro'],
               }
               for root,units in fr.collect_units_many(groups[suite]).items():
                   print('Checking',root)
