@@ -4825,19 +4825,16 @@ ouro_v *ouro_wrap_codegen_parts(ouro_v *raw)
 /* Only the canonical transfer may authorize removing managed roots. */
 static ouro_v *g_raw_live_ins;
 
-static ouro_v *cli_block(ouro_env *env, ouro_v *block)
+static ouro_v *codegen_scoped_apply(ouro_env *env, ouro_v *argument)
 {
-	ouro_v *facts = ouro_get(env, 0);
-	ouro_v *slots = ouro_get(env, 1);
-	ouro_heap_context *context = ouro_heap_context_enter();
-	ouro_v *result = ouro_apply(ouro_apply(ouro_apply(g_raw_live_ins,
-		slots), facts), block);
-	return ouro_heap_context_leave(context, result);
+	return context_call(ouro_get(env, 0), 1, &argument);
 }
 
 static ouro_v *cli_facts(ouro_env *env, ouro_v *facts)
 {
-	return ouro_clos(cli_block, ouro_cons(facts, env));
+	ouro_v *args[] = {ouro_get(env, 0), facts};
+	ouro_v *annotate = context_call(g_raw_live_ins, 2, args);
+	return ouro_clos(codegen_scoped_apply, ouro_cons(annotate, 0));
 }
 
 static ouro_v *cli_slots(ouro_env *env, ouro_v *slots)
@@ -4854,18 +4851,11 @@ ouro_v *ouro_wrap_codegen_live_instructions(ouro_v *raw)
 
 static ouro_v *g_raw_clear_roots;
 
-static ouro_v *cdroot_live(ouro_env *env, ouro_v *live)
-{
-	ouro_heap_context *context = ouro_heap_context_enter();
-	ouro_v *result = ouro_apply(ouro_apply(g_raw_clear_roots,
-		ouro_get(env, 0)), live);
-	return ouro_heap_context_leave(context, result);
-}
-
 static ouro_v *cdroot_slots(ouro_env *env, ouro_v *slots)
 {
+	ouro_v *clear = context_call(g_raw_clear_roots, 1, &slots);
 	(void)env;
-	return ouro_clos(cdroot_live, ouro_cons(slots, 0));
+	return ouro_clos(codegen_scoped_apply, ouro_cons(clear, 0));
 }
 
 ouro_v *ouro_wrap_codegen_clear_dead_roots(ouro_v *raw)
@@ -6278,10 +6268,9 @@ typedef struct {
 	int position_count;
 	size_t scanned;
 	int index_attempted;
-	/* The generated export getters retain these callbacks for the image lifetime. */
-	ouro_v *annotate;
 	ouro_v *clear_roots;
-	/* This closure captures read counts for this function body only. */
+	/* Both closures capture this body's slots and liveness facts. */
+	ouro_v *annotate;
 	ouro_v *select_block;
 } cgb_block_context;
 
@@ -6612,9 +6601,9 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		|| block->n != 3 || !cons_list;
 	if (needs_annotations) {
 		if (blocks->annotate == 0)
-			blocks->annotate = FIND(lo, "codegen_live_instructions");
-		part = ouro_apply(ouro_apply(ouro_apply(blocks->annotate, slots->source),
-					     facts), block);
+			blocks->annotate = ouro_apply(ouro_apply(FIND(lo, "codegen_live_instructions"),
+				slots->source), facts);
+		part = ouro_apply(blocks->annotate, block);
 		if (part != 0 && part->tag == 0 && part->n == 1) {
 			free(insns);
 			return part;
@@ -6674,9 +6663,9 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		    || (ins->tag == 10 && ins->n >= 1
 			&& OURO_F(ins, 0) != 0 && OURO_F(ins, 0)->tag == 1))) {
 			if (blocks->clear_roots == 0)
-				blocks->clear_roots = FIND(lo, "codegen_clear_dead_roots");
-			part = ouro_apply(ouro_apply(blocks->clear_roots,
-				slots->source), OURO_F(annotation, 1));
+				blocks->clear_roots = ouro_apply(FIND(lo, "codegen_clear_dead_roots"),
+					slots->source);
+			part = ouro_apply(blocks->clear_roots, OURO_F(annotation, 1));
 			atoms = cgn_cat(atoms, part);
 		}
 		part = cgb_ins_atoms(program, slots, id, site, ins, args_ready ? &call_args : 0);

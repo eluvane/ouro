@@ -627,19 +627,28 @@ canonical Ouro solver in a nested allocation context. The host retains its
 complete facts or typed error before releasing temporary storage. The same
 two-argument lifetime wrapper retains the result of each Jacobi round. Ouro
 resolves edges, schedules predecessors, reads frozen input facts and checks
-convergence and fuel. Accelerated
-function emission runs that same liveness check first for managed-root
+convergence and fuel. Accelerated function emission runs that same
+liveness check first for managed-root
 functions, preserving unknown-edge and convergence-budget failures.
-The wraps around `codegen_live_instructions` and `codegen_clear_dead_roots`
-retain each canonical operation's complete result in a nested allocation
-context and release its temporary work. Unrecognized instruction shapes
-fall back to the generated closures. Managed
-allocation and managed-context instructions are included in the
-`codegen_instruction` wrap. The wraps do not change which MIR errors
-are accepted; they are a host lifetime and time seam, not a second
-checker. Progress messages from these wraps are disabled for ordinary generated
-programs and explicitly enabled by the diagnostic N1 executable. Failure
-diagnostics and exit status are independent of that progress setting.
+
+The [block selector](../compiler/native/codegen_ops.ouro) and the C host
+each prepare `codegen_live_instructions` for one frame and its liveness
+facts. The resulting closure captures the managed root IDs. When roots
+exist, each block checks its successors and propagates the first missing
+fact. Scalar frames receive empty live sets.
+The host retains that closure across block calls within the function.
+It copies each complete annotation result or error back to the caller
+before releasing the block's temporary allocations.
+`codegen_clear_dead_roots` prepares one store per managed slot in frame
+order. Each safepoint filters these stores against its own live set in
+a nested context. If all roots are live it emits no clearing instructions.
+
+The `codegen_instruction` wrapper covers managed allocation and managed
+context instructions. Unrecognized instruction shapes fall back to the
+generated closures. The MIR checker retains authority over acceptance.
+The diagnostic N1 executable enables progress messages explicitly.
+Ordinary generated programs leave them disabled. Failure diagnostics
+and exit status are independent of that setting.
 
 ### Arithmetic and collection bindings
 

@@ -237,11 +237,11 @@ def codegen_terminator (program : MirProgram) (slots : List CodegenSlot) (alloca
     : Either NativeCodegenError (List CodegenAtom) :=
     codegen_terminator_with (codegen_load_value slots) program slots allocation block site term;
 
-def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockFact) (block : MirBlock)
-    : Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+def codegen_live_instructions (slots : List CodegenSlot) (facts : List MirBlockFact)
+    : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
     let roots : List Nat := map NativeRootSlot Nat
       (fun (root : NativeRootSlot) => match root with | NativeRootAt id _ => id end) (codegen_root_slots slots) in
-    match block with | MirBlockDef _ instructions _ => match roots with
+    fun (block : MirBlock) => match block with | MirBlockDef _ instructions _ => match roots with
       | Nil => Right NativeCodegenError (List (Pair(MirInstruction, List Nat)))
           (map MirInstruction (Pair(MirInstruction, List Nat)) (fun (instruction : MirInstruction) =>
             MkPair(MirInstruction, List Nat, instruction, [] : List Nat)) instructions)
@@ -435,10 +435,13 @@ private def codegen_register_stream (emit_instruction : CodegenInstructionEmitte
 
 private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitter) (lookup_slot : CodegenSlotLookup)
     (program : MirProgram) (slots : List CodegenSlot) (allocation : Nat)
-    (facts : List MirBlockFact) (blocks : List MirBlock) (read_once : Nat -> Bool) (block : MirBlock)
-    : Either NativeCodegenError (List CodegenAtom) :=
-    match block with | MirBlockDef id _ term =>
-      match codegen_live_instructions slots facts block with
+    (facts : List MirBlockFact) (blocks : List MirBlock) (read_once : Nat -> Bool)
+    : MirBlock -> Either NativeCodegenError (List CodegenAtom) :=
+    let annotate : MirBlock -> Either NativeCodegenError (List (Pair MirInstruction (List Nat))) :=
+      codegen_live_instructions slots facts in
+    let clear_roots : List Nat -> List CodegenAtom := codegen_clear_dead_roots slots in
+    fun (block : MirBlock) => match block with | MirBlockDef id _ term =>
+      match annotate block with
       | Left err => Left NativeCodegenError (List CodegenAtom) err
       | Right instructions =>
       -- One step consumes at least one instruction, including a selected span.
@@ -451,7 +454,7 @@ private def codegen_block_with_reads (emit_instruction : CodegenInstructionEmitt
           | S remaining => match item with | MkPair instruction live =>
             let ordinary (_ : Unit) : Either NativeCodegenError (List CodegenAtom) :=
               codegen_parts ([codegen_ready (match mir_live_safepoint instruction with
-                  | True => codegen_clear_dead_roots slots live | False => ([] : List CodegenAtom) end),
+                  | True => clear_roots live | False => ([] : List CodegenAtom) end),
                 emit_instruction id site instruction,
                 go(remaining, tail, S site)] : List (Either(NativeCodegenError, List CodegenAtom))) in
             let stack_selection (_ : Unit) : Either NativeCodegenError (List CodegenAtom) :=

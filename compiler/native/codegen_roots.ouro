@@ -8,18 +8,20 @@ import "codegen_model.ouro",
   "mir_managed.ouro",
   "pe_model.ouro";
 
-def codegen_dead_root_slots (slots : List CodegenSlot) (live : List Nat) : List NativeRootSlot :=
-    filter NativeRootSlot (fun (root : NativeRootSlot) => match root with
-      | NativeRootAt id _ => notb (mir_has id live) end) (codegen_root_slots slots);
-
 -- This runs before argument loading. Every managed operand of a MayGc call
 -- is in the live set, including an old destination value read by that call.
-def codegen_clear_dead_roots (slots : List CodegenSlot) (live : List Nat) : List CodegenAtom :=
-    let dead : List NativeRootSlot := codegen_dead_root_slots slots live in
-    match dead with | Nil => ([] : List CodegenAtom) | Cons _ _ =>
-      append CodegenAtom (codegen_raw ([X64MovImm32 X64Rax codegen_zero] : List X64Instruction))
-        (codegen_raw (map NativeRootSlot X64Instruction (fun (root : NativeRootSlot) => match root with
-          | NativeRootAt _ offset => X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) X64Rax end) dead)) end;
+def codegen_clear_dead_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
+    let stores : List (Pair Nat CodegenAtom) := map NativeRootSlot (Pair Nat CodegenAtom)
+      (fun (root : NativeRootSlot) => match root with | NativeRootAt id offset =>
+        MkPair Nat CodegenAtom id (CodegenInstruction
+          (X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) X64Rax)) end) (codegen_root_slots slots) in
+    fun (live : List Nat) =>
+      let dead : List CodegenAtom := foldr (Pair Nat CodegenAtom) (List CodegenAtom)
+        (fun (store : Pair Nat CodegenAtom) (rest : List CodegenAtom) => match store with
+          | MkPair id atom => match mir_has id live with
+            | True => rest | False => Cons CodegenAtom atom rest end end) ([] : List CodegenAtom) stores in
+      match dead with | Nil => dead | Cons _ _ =>
+        Cons CodegenAtom (CodegenInstruction (X64MovImm32 X64Rax codegen_zero)) dead end;
 
 def codegen_shadow_symbol (program : MirProgram) (id : Nat) : Either NativeCodegenError Nat :=
     match program with | MirProgramDef functions _ _ _ =>

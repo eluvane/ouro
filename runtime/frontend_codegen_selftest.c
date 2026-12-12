@@ -330,6 +330,15 @@ static int test_root_clear_context(void)
 	if (!test_bytes_equal(cgn_right(first), cgn_right(reference))
 	    || !test_bytes_equal(cgn_right(last), cgn_right(reference)))
 		return test_fail("root-clear retained bytes changed");
+	{
+		ouro_v *clear = ouro_apply(wrapped, slots);
+		ouro_v *left = ouro_apply(clear, test_cons(ouro_nat(0), test_nil()));
+		ouro_v *right = ouro_apply(clear, test_cons(ouro_nat(127), test_nil()));
+		if (!test_clear_prefix(cgn_right(left), 4096, 5112, 1)
+		    || !test_clear_prefix(cgn_right(right), 5112, 4096, 1)
+		    || !test_bytes_equal(cgn_right(ouro_apply(clear, live)), cgn_right(reference)))
+			return test_fail("prepared root stores changed across safepoints");
+	}
 	return 0;
 }
 
@@ -383,6 +392,35 @@ static ouro_v *test_contract_scoped(ouro_v *function, ouro_v **arguments, int co
 	ouro_heap_context *context = ouro_heap_context_enter();
 	ouro_v *result = test_apply(function, arguments, count);
 	return ouro_heap_context_leave(context, result);
+}
+
+static int test_live_annotation_context(void)
+{
+	ouro_v *wrapped = FIND(lo, "codegen_live_instructions");
+	ouro_v *nil = test_nil();
+	ouro_v *slots = test_cons(test_slot(1, 6, 8), test_cons(test_slot(2, 6, 16), nil));
+	ouro_v *fact = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(7), test_cons(ouro_nat(2), nil)});
+	ouro_v *facts = test_cons(fact, nil);
+	ouro_v *move = ouro_ctor(0, 2, (ouro_v *[]){ouro_nat(2), test_use(1)});
+	ouro_v *jump = ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(7)});
+	ouro_v *block = ouro_ctor(0, 3, (ouro_v *[]){ouro_nat(0), test_cons(move, nil), jump});
+	ouro_v *other = test_replace_field(block, 2, ouro_ctor(0, 1, (ouro_v *[]){ouro_nat(8)}));
+	ouro_v *annotate, *empty, *expected, *missing, *first;
+
+	if (g_raw_live_ins == 0)
+		return test_fail("live annotation lifetime hook missing");
+	annotate = test_contract_scoped(wrapped, (ouro_v *[]){slots, facts}, 2);
+	empty = test_contract_scoped(wrapped, (ouro_v *[]){slots, nil}, 2);
+	expected = test_apply(g_raw_live_ins, (ouro_v *[]){slots, facts, block}, 3);
+	missing = test_apply(g_raw_live_ins, (ouro_v *[]){slots, facts, other}, 3);
+	first = ouro_apply(annotate, block);
+	if (expected->tag != 1 || missing->tag != 0
+	    || !test_pe_value_equal(ouro_apply(annotate, other), missing)
+	    || ouro_apply(empty, block)->tag != 0
+	    || !test_pe_value_equal(ouro_apply(annotate, block), expected)
+	    || !test_pe_value_equal(first, expected))
+		return test_fail("retained live annotations lost block results or successor errors");
+	return 0;
 }
 
 static unsigned long long test_preflight_scope_start, test_preflight_scratch_bytes;
@@ -2852,8 +2890,11 @@ int main(int argc, char **argv)
 		if (result == 0)
 			result = test_literal_shift_dispatch();
 	}
-	else if (strcmp(argv[1], "root-clear-context") == 0)
+	else if (strcmp(argv[1], "root-clear-context") == 0) {
 		result = test_root_clear_context();
+		if (result == 0)
+			result = test_live_annotation_context();
+	}
 	else if (strcmp(argv[1], "lower-contract-context") == 0)
 		result = test_lower_contract_context();
 	else if (strcmp(argv[1], "check-module-context") == 0) {
