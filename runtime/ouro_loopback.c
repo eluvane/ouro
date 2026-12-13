@@ -181,7 +181,11 @@ ouro_loopback_status ouro_loopback_accept(ouro_loopback_listener *listener,
 		ouro_loopback_status status = loopback_wait(listener->socket, deadline, 0);
 		if (status != OURO_LOOPBACK_OK)
 			return status;
+#ifdef _WIN32
+		client = WSAAccept(listener->socket, NULL, NULL, NULL, 0);
+#else
 		client = accept(listener->socket, NULL, NULL);
+#endif
 		if (client != LOOPBACK_INVALID_SOCKET)
 			break;
 		if (!loopback_retry())

@@ -3,12 +3,8 @@
 
 -- @entry main
 
-import "../std/practical.ouro",
-  "../std/fs_walk.ouro",
-  "../std/process.ouro",
-  "../std/json_types.ouro",
-  "../std/json.ouro",
-  "app_surface_lib.ouro";
+import "../std/practical.ouro", "../std/fs_walk.ouro", "../std/process.ouro",
+  "../std/json_types.ouro", "../std/json.ouro", "app_surface_lib.ouro";
 
 def app_usage : String :=
     str_unlines
@@ -31,86 +27,66 @@ def app_exit_success : Nat := Z;
 def app_exit_failure : Nat := S Z;
 
 private def app_print_text_exit (code : Nat) (text : String) : IO Unit :=
-    do process_out_line text;
-       process_exit code
+    do process_out_line text; process_exit code
 
-def app_print_usage : IO Unit :=
-    app_print_text_exit app_exit_success app_usage;
+def app_print_usage : IO Unit := app_print_text_exit app_exit_success app_usage;
 
 def app_fail (msg : String) : IO Unit :=
-    do process_err_line (str_concat "error: " msg);
-       process_exit app_exit_failure
+    do process_err_line (str_concat "error: " msg); process_exit app_exit_failure
 
 def app_fail_usage (msg : String) : IO Unit :=
     do process_err_line (str_concat "error: " msg);
        process_err_line app_usage;
        process_exit app_exit_failure
 
-def app_print_json_exit (code : Nat) (j : Json) : IO Unit :=
-    app_print_text_exit code (app_report_text j);
+def app_print_json_exit (code : Nat) (j : Json) : IO Unit := app_print_text_exit code (app_report_text j);
 
-private def app_print_text_result (result : Either AppSurfaceError String) : IO Unit :=
-    match result with
+private def app_print_text_result (result : Either AppSurfaceError String) : IO Unit := match result with
     | Left e => app_fail (app_surface_error_message e)
     | Right text => app_print_text_exit app_exit_success text
     end;
 
 def app_read_text (path : String) (k : String -> IO Unit) : IO Unit :=
-    match! fsx_read_text path with
-    | Left e => app_fail (fs_error_message e)
-    | Right text => k text
-    end
+    match! fsx_read_text path with | Left e => app_fail (fs_error_message e) | Right text => k text end
 
-def app_need_pos (a : Args) (index : Nat) (name : String)
-    (k : String -> IO Unit) : IO Unit :=
+def app_need_pos (a : Args) (index : Nat) (name : String) (k : String -> IO Unit) : IO Unit :=
     match cli_required_pos a index name with
     | Left e => app_fail_usage (cli_error_message e)
     | Right value => k value
     end;
 
 def app_json_validate_file (path : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) =>
-        let parsed : Maybe Json := parse_json text in
-        let code : Nat := match parsed with
-          | Nothing => app_exit_failure
-          | Just _ => app_exit_success
-          end in
-        app_print_json_exit code (app_json_validation_report parsed));
+    app_read_text path (fun (text : String) =>
+      let parsed : Maybe Json := parse_json text in
+      let code : Nat :=
+        match parsed with | Nothing => app_exit_failure | Just _ => app_exit_success end in
+      app_print_json_exit code (app_json_validation_report parsed));
 
 def app_json_minify_file (path : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) => app_print_text_result (app_json_minify text));
+    app_read_text path (fun (text : String) => app_print_text_result (app_json_minify text));
 
 def app_csv_report_file (path : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) =>
-        app_print_json_exit app_exit_success
-          (app_csv_report_json(path, csv_parse text)));
+    app_read_text path (fun (text : String) =>
+      app_print_json_exit app_exit_success (app_csv_report_json(path, csv_parse text)));
 
 def app_csv_select_file (path : String) (column : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) =>
-        app_print_text_result (app_csv_select_column(csv_parse text, column)));
+    app_read_text path (fun (text : String) =>
+      app_print_text_result (app_csv_select_column(csv_parse text, column)));
 
 def app_csv_tsv_file (path : String) (columns : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) =>
-        match app_tsv_from_csv_columns(csv_parse text, str_split_str columns ",") with
-        | Left e => app_fail (str_cat3 path ": " (app_surface_error_message e))
-        | Right output => app_print_text_exit app_exit_success output
-        end);
+    app_read_text path (fun (text : String) =>
+      match app_tsv_from_csv_columns(csv_parse text, str_split_str columns ",") with
+      | Left e => app_fail (str_cat3 path ": " (app_surface_error_message e))
+      | Right output => app_print_text_exit app_exit_success output
+      end);
 
 def app_config_normalize_file (path : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) =>
-        app_print_text_exit app_exit_success (app_config_normalize text));
+    app_read_text path (fun (text : String) =>
+      app_print_text_exit app_exit_success (app_config_normalize text));
 
 def app_config_report_file (path : String) : IO Unit :=
-    app_read_text path
-      (fun (text : String) =>
-        app_print_json_exit app_exit_success
-          (app_config_report_json (config_parse text)));
+    app_read_text path (fun (text : String) =>
+      app_print_json_exit app_exit_success (app_config_report_json (config_parse text)));
 
 def app_fs_scan (root : String) : IO Unit :=
     do let! walked := fs_walk_checked root;
@@ -124,42 +100,22 @@ def app_run_echo (word : String) : IO Unit :=
        app_print_json_exit(proc_code result, app_proc_result_report cmd result)
 
 def app_dispatch_json_sub (a : Args) (sub : String) : IO Unit :=
-    if str_eq sub "validate" then
-      app_need_pos a 2 "path"
-        app_json_validate_file
-    else
-      if str_eq sub "minify" then
-        app_need_pos a 2 "path"
-          app_json_minify_file
-      else app_fail_usage (str_concat "unknown json command: " sub);
+    if str_eq sub "validate" then app_need_pos a 2 "path" app_json_validate_file
+    else if str_eq sub "minify" then app_need_pos a 2 "path" app_json_minify_file
+    else app_fail_usage (str_concat "unknown json command: " sub);
 
 def app_dispatch_csv_sub (a : Args) (sub : String) : IO Unit :=
-    if str_eq sub "report" then
-      app_need_pos a 2 "path"
-        app_csv_report_file
-    else
-      if str_eq sub "select" then
-        app_need_pos a 2 "path"
-          (fun (path : String) =>
-            app_need_pos a 3 "column"
-              (app_csv_select_file path))
-      else
-        if str_eq sub "tsv" then
-          app_need_pos a 2 "path"
-            (fun (path : String) =>
-              app_need_pos a 3 "columns"
-                (app_csv_tsv_file path))
-        else app_fail_usage (str_concat "unknown csv command: " sub);
+    if str_eq sub "report" then app_need_pos a 2 "path" app_csv_report_file
+    else if str_eq sub "select" then
+      app_need_pos a 2 "path" (fun (path : String) => app_need_pos a 3 "column" (app_csv_select_file path))
+    else if str_eq sub "tsv" then
+      app_need_pos a 2 "path" (fun (path : String) => app_need_pos a 3 "columns" (app_csv_tsv_file path))
+    else app_fail_usage (str_concat "unknown csv command: " sub);
 
 def app_dispatch_config_sub (a : Args) (sub : String) : IO Unit :=
-    if str_eq sub "normalize" then
-      app_need_pos a 2 "path"
-        app_config_normalize_file
-    else
-      if str_eq sub "report" then
-        app_need_pos a 2 "path"
-          app_config_report_file
-      else app_fail_usage (str_concat "unknown config command: " sub);
+    if str_eq sub "normalize" then app_need_pos a 2 "path" app_config_normalize_file
+    else if str_eq sub "report" then app_need_pos a 2 "path" app_config_report_file
+    else app_fail_usage (str_concat "unknown config command: " sub);
 
 def app_dispatch_fs_sub (a : Args) (sub : String) : IO Unit :=
     if str_eq sub "scan" then app_need_pos a 2 "path" app_fs_scan
@@ -171,30 +127,13 @@ def app_dispatch_run_sub (a : Args) (sub : String) : IO Unit :=
 
 def app_dispatch (a : Args) : IO Unit :=
     if args_flag a "help" then app_print_usage
-    else
-      app_need_pos a 0 "command"
-        (fun (cmd : String) =>
-          if str_eq cmd "json" then
-            app_need_pos a 1 "json command"
-              (app_dispatch_json_sub a)
-          else
-            if str_eq cmd "csv" then
-              app_need_pos a 1 "csv command"
-                (app_dispatch_csv_sub a)
-            else
-              if str_eq cmd "config" then
-                app_need_pos a 1 "config command"
-                  (app_dispatch_config_sub a)
-              else
-                if str_eq cmd "fs" then
-                  app_need_pos a 1 "fs command"
-                    (app_dispatch_fs_sub a)
-                else
-                  if str_eq cmd "run" then
-                    app_need_pos a 1 "run command"
-                      (app_dispatch_run_sub a)
-                  else app_fail_usage (str_concat "unknown command: " cmd));
+    else app_need_pos a 0 "command" (fun (cmd : String) =>
+        if str_eq cmd "json" then app_need_pos a 1 "json command" (app_dispatch_json_sub a)
+        else if str_eq cmd "csv" then app_need_pos a 1 "csv command" (app_dispatch_csv_sub a)
+        else if str_eq cmd "config" then app_need_pos a 1 "config command" (app_dispatch_config_sub a)
+        else if str_eq cmd "fs" then app_need_pos a 1 "fs command" (app_dispatch_fs_sub a)
+        else if str_eq cmd "run" then app_need_pos a 1 "run command" (app_dispatch_run_sub a)
+        else app_fail_usage (str_concat "unknown command: " cmd));
 
 def main : IO Unit :=
-    do let! av := process_argv;
-       app_dispatch (cli_from_argv(["help"] : List String, av))
+    do let! av := process_argv; app_dispatch (cli_from_argv(["help"] : List String, av))

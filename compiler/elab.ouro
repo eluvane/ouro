@@ -5,10 +5,7 @@
 -- @entry elaborate_goal
 
 -- The _e suffix avoids collisions with compiler.ouro in merged translation units.
-import "../std/data.ouro",
-  "base.ouro",
-  "core.ouro",
-  "surface_elaboration.ouro";
+import "../std/data.ouro", "base.ouro", "core.ouro", "surface_elaboration.ouro";
 
 def invalid_core_e : CoreTerm := surface_elaboration_failed_term;
 
@@ -16,159 +13,81 @@ def lookup_rel : Nat -> List Nat -> Nat := surface_lookup_index;
 
 def elaborate_fuel : Nat -> Surface -> List Nat -> CoreTerm := elaborate_surface_value;
 
-def elab (s : Surface) (ctx : List Nat) : CoreTerm :=
-    elaborate_fuel fuel1k s ctx;
+def elab (s : Surface) (ctx : List Nat) : CoreTerm := elaborate_fuel fuel1k s ctx;
 
-def elaborate (s : Surface) (ctx : List Nat) : CoreTerm :=
-    elab s ctx;
+def elaborate (s : Surface) (ctx : List Nat) : CoreTerm := elab s ctx;
 
 -- Shift free Rel >= c by d.
 def lift_rec : Nat -> Nat -> Nat -> CoreTerm -> CoreTerm :=
   fix lift_rec (fuel : Nat) (d : Nat) (c : Nat) (t : CoreTerm) : CoreTerm :=
-    match fuel with
-    | Z => t
-    | S fuel' =>
-        match t with
-        | CRel i =>
-            match compiler_le_nat c i with
-            | True => CRel (add i d)
-            | False => CRel i
-            end
-        | CSort u => CSort u
-        | CPi a b => CPi(lift_rec fuel' d c a, lift_rec fuel' d (S c) b)
-        | CLam a b => CLam(lift_rec fuel' d c a, lift_rec fuel' d (S c) b)
-        | CApp f a => CApp(lift_rec fuel' d c f, lift_rec fuel' d c a)
-        | CLetIn v ty b =>
-            CLetIn (lift_rec fuel' d c v) (lift_rec fuel' d c ty)
-              (lift_rec fuel' d (S c) b)
-        | CConst n => CConst n
-        | CInd n => CInd n
-        | CConstruct i j np => CConstruct i j np
-        | CStrBytes n ty => CStrBytes n ty
-        | CStrLit n ty => CStrLit n ty
-        | CCase ci p s bs =>
-            CCase ci (lift_rec fuel' d c p) (lift_rec fuel' d c s)
-              ((fix go (xs : List CoreTerm) : List CoreTerm :=
-                  match xs with
-                  | Nil => Nil CoreTerm
-                  | Cons b xs' =>
-                      Cons(CoreTerm, lift_rec fuel' d c b, go xs')
-                  end) bs)
-        | CFix n ra ar ty b =>
-            CFix n ra ar (lift_rec fuel' d c ty) (lift_rec fuel' d (S c) b)
-        end
-    end;
+    if let S fuel' := fuel then match t with
+      | CRel i => if compiler_le_nat c i then CRel (add i d) else CRel i
+      | CSort u => CSort u
+      | CPi a b => CPi(lift_rec fuel' d c a, lift_rec fuel' d (S c) b)
+      | CLam a b => CLam(lift_rec fuel' d c a, lift_rec fuel' d (S c) b)
+      | CApp f a => CApp(lift_rec fuel' d c f, lift_rec fuel' d c a)
+      | CLetIn v ty b => CLetIn (lift_rec fuel' d c v) (lift_rec fuel' d c ty) (lift_rec fuel' d (S c) b)
+      | CConst n => CConst n | CInd n => CInd n
+      | CConstruct i j np => CConstruct i j np
+      | CStrBytes n ty => CStrBytes n ty | CStrLit n ty => CStrLit n ty
+      | CCase ci p s bs => CCase ci (lift_rec fuel' d c p) (lift_rec fuel' d c s)
+            ((fix go (xs : List CoreTerm) : List CoreTerm :=
+                if let Cons b xs' := xs then Cons(CoreTerm, lift_rec fuel' d c b, go xs')
+                else Nil CoreTerm) bs)
+      | CFix n ra ar ty b => CFix n ra ar (lift_rec fuel' d c ty) (lift_rec fuel' d (S c) b) end
+    else t;
 
 def lift1 (t : CoreTerm) : CoreTerm := lift_rec 200 (S Z) Z t;
 
 -- Each stored type is lifted across its own binder.
-def cons_tctx (ann : CoreTerm) (tctx : List CoreTerm) : List CoreTerm :=
-    Cons CoreTerm (lift1 ann) tctx;
+def cons_tctx (ann : CoreTerm) (tctx : List CoreTerm) : List CoreTerm := Cons CoreTerm (lift1 ann) tctx;
 
 -- A goal can guide elaboration. Hole synthesis is unavailable in both modes.
-def synthesize (_fuel : Nat) (_ctx : List CoreTerm) (_goal : CoreTerm) : Option CoreTerm :=
-    None CoreTerm;
+def synthesize (_fuel : Nat) (_ctx : List CoreTerm) (_goal : CoreTerm) : Option CoreTerm := None CoreTerm;
 
 def fill_hole (fuel : Nat) (ctx : List CoreTerm) (goal : CoreTerm) : CoreTerm :=
-    match synthesize fuel ctx goal with
-    | Some t => t
-    | None => invalid_core_e
-    end;
+    if let Some t := synthesize fuel ctx goal then t else invalid_core_e;
 
 -- Goal-directed: holes/lam/let/case use goal; rest → elaborate_fuel.
 def elab_directed : Nat -> Surface -> List Nat -> List CoreTerm -> Option CoreTerm -> CoreTerm :=
   fix elab_directed (fuel : Nat) (s : Surface) (nctx : List Nat)
       (tctx : List CoreTerm) (goal : Option CoreTerm) : CoreTerm :=
-    match fuel with
-    | Z => invalid_core_e
-    | S fuel' =>
-        match s with
-        | SHole _ =>
-            match goal with
-            | None => invalid_core_e
-            | Some g => fill_hole fuel' tctx g
-            end
-        | SLam name ann body =>
-            let ann_c : CoreTerm := elaborate_fuel fuel' ann nctx in
-            let body_goal : Option CoreTerm :=
-              match goal with
-              | None => None CoreTerm
-              | Some g =>
-                  match g with
-                  | CPi _ b => Some CoreTerm b
-                  | CRel _ => None CoreTerm
-                  | CSort _ => None CoreTerm
-                  | CLam _ _ => None CoreTerm
-                  | CApp _ _ => None CoreTerm
-                  | CLetIn _ _ _ => None CoreTerm
-                  | CConst _ => None CoreTerm
-                  | CInd _ => None CoreTerm
-                  | CConstruct _ _ _ => None CoreTerm
-                  | CStrBytes _ _ => None CoreTerm
-                  | CStrLit _ _ => None CoreTerm
-                  | CCase _ _ _ _ => None CoreTerm
-                  | CFix _ _ _ _ _ => None CoreTerm
-                  end
-              end
-            in
-            CLam ann_c
-              (elab_directed fuel' body (Cons Nat name nctx)
-                (cons_tctx ann_c tctx) body_goal)
-        | SLet name v ty body =>
-            let ty_c : CoreTerm := elaborate_fuel fuel' ty nctx in
-            let v_c : CoreTerm :=
-              elab_directed fuel' v nctx tctx (Some CoreTerm ty_c) in
-            CLetIn v_c ty_c
-              (elab_directed fuel' body (Cons Nat name nctx)
-                (cons_tctx ty_c tctx) goal)
-        | SCase ci p scrut bs =>
-            let scrut_c : CoreTerm := elaborate_fuel fuel' scrut nctx in
-            let p_c : CoreTerm :=
-              match goal with
-              | None => elaborate_fuel fuel' p nctx
-              | Some g =>
-                  match ci with
-                  | MkCaseInfo ind nparams _ars =>
-                      match nparams with
-                      | Z => CLam(CInd ind, lift1 g)
-                      | S _ => elaborate_fuel fuel' p nctx
-                      end
-                  end
-              end
-            in
-            CCase ci p_c scrut_c
-              ((fix go (xs : List Surface) : List CoreTerm :=
-                  match xs with
-                  | Nil => Nil CoreTerm
-                  | Cons b xs' =>
-                      Cons CoreTerm
-                        (elab_directed fuel' b nctx tctx goal)
-                        (go xs')
-                  end) bs)
-        | SFix name ra ar ty body =>
-            let ty_c : CoreTerm := elaborate_fuel fuel' ty nctx in
-            CFix name ra ar ty_c
-              (elab_directed fuel' body (Cons Nat name nctx)
-                (cons_tctx ty_c tctx) (Some(CoreTerm, lift1 ty_c)))
-        | SVar _ => elaborate_fuel fuel' s nctx
-        | SSort _ => elaborate_fuel fuel' s nctx
-        | SPi _ _ _ => elaborate_fuel fuel' s nctx
-        | SApp _ _ => elaborate_fuel fuel' s nctx
-        | SConst _ => elaborate_fuel fuel' s nctx
-        | SInd _ => elaborate_fuel fuel' s nctx
-        | SConstruct _ _ _ => elaborate_fuel fuel' s nctx
-        | SStr _ _ => elaborate_fuel fuel' s nctx
-        | SEffectRow ty => elab_directed fuel' ty nctx tctx goal
-        | SPerform _ _ => elaborate_fuel fuel' s nctx
-        end
-    end;
+    if let S fuel' := fuel then match s with
+      | SHole _ => if let Some g := goal then fill_hole fuel' tctx g else invalid_core_e
+      | SLam name ann body => let ann_c : CoreTerm := elaborate_fuel fuel' ann nctx in
+          let body_goal : Option CoreTerm :=
+            if let Some g := goal then
+              if let CPi _ b := g then Some CoreTerm b else None CoreTerm
+            else None CoreTerm in
+          CLam ann_c (elab_directed fuel' body (Cons Nat name nctx) (cons_tctx ann_c tctx) body_goal)
+      | SLet name v ty body => let ty_c : CoreTerm := elaborate_fuel fuel' ty nctx in
+          let v_c : CoreTerm := elab_directed fuel' v nctx tctx (Some CoreTerm ty_c) in
+          CLetIn v_c ty_c (elab_directed fuel' body (Cons Nat name nctx) (cons_tctx ty_c tctx) goal)
+      | SCase ci p scrut bs => let scrut_c : CoreTerm := elaborate_fuel fuel' scrut nctx in
+          let p_c : CoreTerm :=
+            if let Some g := goal then
+              let (MkCaseInfo ind nparams _ars) := ci in
+              match nparams with | Z => CLam(CInd ind, lift1 g) | S _ => elaborate_fuel fuel' p nctx end
+            else elaborate_fuel fuel' p nctx in
+          CCase ci p_c scrut_c
+            ((fix go (xs : List Surface) : List CoreTerm :=
+                if let Cons b xs' := xs then Cons CoreTerm (elab_directed fuel' b nctx tctx goal) (go xs')
+                else Nil CoreTerm) bs)
+      | SFix name ra ar ty body => let ty_c : CoreTerm := elaborate_fuel fuel' ty nctx in
+          CFix name ra ar ty_c
+            (elab_directed fuel' body (Cons Nat name nctx) (cons_tctx ty_c tctx) (Some(CoreTerm, lift1 ty_c)))
+      | SVar _ => elaborate_fuel fuel' s nctx | SSort _ => elaborate_fuel fuel' s nctx
+      | SPi _ _ _ => elaborate_fuel fuel' s nctx | SApp _ _ => elaborate_fuel fuel' s nctx
+      | SConst _ => elaborate_fuel fuel' s nctx | SInd _ => elaborate_fuel fuel' s nctx
+      | SConstruct _ _ _ => elaborate_fuel fuel' s nctx | SStr _ _ => elaborate_fuel fuel' s nctx
+      | SEffectRow ty => elab_directed fuel' ty nctx tctx goal
+      | SPerform _ _ => elaborate_fuel fuel' s nctx end
+    else invalid_core_e;
 
-def synth (ctx : List CoreTerm) (goal : CoreTerm) : Option CoreTerm :=
-    synthesize 32 ctx goal;
+def synth (ctx : List CoreTerm) (goal : CoreTerm) : Option CoreTerm := synthesize 32 ctx goal;
 
 def elaborate_goal (s : Surface) (ctx : List Nat) (goal : CoreTerm) : CoreTerm :=
     elab_directed fuel1k s ctx (Nil CoreTerm) (Some CoreTerm goal);
 
-def elaborate_surfaces (fuel : Nat)
-    : List (Pair Nat Surface) -> List (Pair Nat CoreTerm) :=
+def elaborate_surfaces (fuel : Nat) : List (Pair Nat Surface) -> List (Pair Nat CoreTerm) :=
     elaborate_surface_values fuel;

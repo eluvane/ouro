@@ -1,5 +1,3 @@
-#include "ouro_rt.h"
-
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -111,8 +109,20 @@ static void map_free(void *pointer)
 #undef malloc
 #undef free
 
-static unsigned char map_keys[8192];
-static unsigned char map_values[8193];
+static ouro_v map_keys[8192];
+static ouro_v map_values[8192];
+
+static void *map_get(clone_tab *table, const void *key)
+{
+	return clone_tab_get(table, key, clone_hash(key));
+}
+
+static int map_insert(clone_tab *table, const void *key, void *value)
+{
+	unsigned long hash = clone_hash(key);
+	map_require(clone_tab_get(table, key, hash) == 0, "insert requires missing key");
+	return clone_tab_insert(table, key, value, hash);
+}
 
 static void map_prepare(unsigned long fail_at)
 {
@@ -142,27 +152,34 @@ static void check_collisions(void)
 	unsigned long selected[17];
 	unsigned long i;
 	unsigned long found = 0;
-	for (i = 0; i < sizeof map_keys; i++)
+	unsigned long calls;
+	unsigned long long allocated;
+	for (i = 0; i < sizeof map_keys / sizeof map_keys[0]; i++)
 		counts[clone_hash(&map_keys[i]) & 63UL]++;
 	for (i = 1; i < 64; i++)
 		if (counts[i] > counts[bucket])
 			bucket = i;
-	for (i = 0; i < sizeof map_keys && found < 17; i++)
+	for (i = 0; i < sizeof map_keys / sizeof map_keys[0] && found < 17; i++)
 		if ((clone_hash(&map_keys[i]) & 63UL) == bucket)
 			selected[found++] = i;
 	map_require(found == 17, "collision selection");
 	map_prepare(0);
 	map_require(clone_tab_init(&table, 64, ouro_perm_alloc), "collision init");
-	map_require(clone_tab_put(&table, 0, &map_values[0]), "null key");
+	map_require(map_insert(&table, 0, &map_values[0]), "null key");
 	for (i = 0; i < 16; i++)
-		map_require(clone_tab_put(&table, &map_keys[selected[i]], &map_values[i]), "collision insert");
+		map_require(map_insert(&table, &map_keys[selected[i]], &map_values[i]), "collision insert");
 	map_require(table.used == 16, "unique collision keys");
 	for (i = 0; i < 16; i++)
-		map_require(clone_tab_get(&table, &map_keys[selected[i]]) == &map_values[i], "collision identity");
-	map_require(clone_tab_get(&table, &map_keys[selected[16]]) == 0, "colliding missing key");
-	map_require(clone_tab_put(&table, &map_keys[selected[0]], &map_values[8192]), "collision update");
+		map_require(map_get(&table, &map_keys[selected[i]]) == &map_values[i], "collision identity");
+	map_require(map_get(&table, &map_keys[selected[16]]) == 0, "colliding missing key");
+	calls = map_calls;
+	allocated = ouro_heap_total_alloc_bytes();
+	map_require(clone_copy_value(&map_keys[selected[0]], &table, 0) == &map_values[0],
+		"collision reuse");
 	map_require(table.used == 16 &&
-		clone_tab_get(&table, &map_keys[selected[0]]) == &map_values[8192], "update identity");
+		map_get(&table, &map_keys[selected[0]]) == &map_values[0], "retained collision identity");
+	map_require(map_calls == calls && ouro_heap_total_alloc_bytes() == allocated,
+		"collision reuse without allocation");
 	clone_tab_free(&table);
 	map_finish();
 }
@@ -174,11 +191,11 @@ static void check_growth(void)
 	map_prepare(0);
 	map_require(clone_tab_init(&table, 64, ouro_perm_alloc), "growth init");
 	for (i = 0; i < 4096; i++)
-		map_require(clone_tab_put(&table, &map_keys[i], &map_values[i]), "growth insert");
+		map_require(map_insert(&table, &map_keys[i], &map_values[i]), "growth insert");
 	map_require(table.used == 4096, "growth unique keys");
 	for (i = 0; i < 4096; i++)
-		map_require(clone_tab_get(&table, &map_keys[i]) == &map_values[i], "growth identity");
-	map_require(clone_tab_get(&table, &map_keys[4096]) == 0, "growth missing key");
+		map_require(map_get(&table, &map_keys[i]) == &map_values[i], "growth identity");
+	map_require(map_get(&table, &map_keys[4096]) == 0, "growth missing key");
 	map_require(map_largest_request <= 4096U * sizeof(uint32_t), "bounded allocation request");
 	map_require(map_peak_bytes < 196608U, "bounded map metadata");
 	clone_tab_free(&table);
@@ -196,12 +213,12 @@ static unsigned long fault_work(unsigned long fail_at)
 	ready = clone_tab_init(&table, 64, ouro_perm_alloc);
 	if (ready) {
 		for (inserted = 0; inserted < 512; inserted++)
-			if (!clone_tab_put(&table, &map_keys[inserted], &map_values[inserted]))
+			if (!map_insert(&table, &map_keys[inserted], &map_values[inserted]))
 				break;
 		map_require(table.used == inserted, "failed insert count");
 		for (i = 0; i < inserted; i++)
-			map_require(clone_tab_get(&table, &map_keys[i]) == &map_values[i], "failure retained prefix");
-		map_require(clone_tab_get(&table, &map_keys[inserted]) == 0, "failed key not published");
+			map_require(map_get(&table, &map_keys[i]) == &map_values[i], "failure retained prefix");
+		map_require(map_get(&table, &map_keys[inserted]) == 0, "failed key not published");
 	}
 	if (fail_at == 0)
 		map_require(ready && inserted == 512, "fault-free control");
@@ -242,7 +259,7 @@ static void check_overflow(void)
 	}
 	map_require(map_calls == 0, "invalid capacity allocation");
 	map_require(clone_tab_init(&table, 64, ouro_perm_alloc), "overflow control init");
-	map_require(clone_tab_put(&table, &map_keys[0], &map_values[0]), "overflow control insert");
+	map_require(map_insert(&table, &map_keys[0], &map_values[0]), "overflow control insert");
 	cap = table.cap;
 	table.cap = ULONG_MAX / 2UL + 1UL;
 	map_require(!clone_tab_grow(&table), "capacity overflow rejection");
@@ -250,9 +267,9 @@ static void check_overflow(void)
 	table.cap = cap;
 	used = table.used;
 	table.used = UINT32_MAX;
-	map_require(!clone_tab_put(&table, &map_keys[1], &map_values[1]), "index exhaustion");
+	map_require(!map_insert(&table, &map_keys[1], &map_values[1]), "index exhaustion");
 	table.used = used;
-	map_require(clone_tab_get(&table, &map_keys[0]) == &map_values[0], "overflow retained identity");
+	map_require(map_get(&table, &map_keys[0]) == &map_values[0], "overflow retained identity");
 	clone_tab_free(&table);
 	map_finish();
 }
@@ -379,15 +396,15 @@ int main(int argc, char **argv)
 			clone_tab table;
 			map_prepare(0);
 			map_require(clone_tab_init(&table, 1, ouro_perm_alloc), "fatal cycle init");
-			map_require(clone_tab_put(&table, &map_keys[0], &map_values[0]), "fatal cycle insert");
+			map_require(map_insert(&table, &map_keys[0], &map_values[0]), "fatal cycle insert");
 			clone_tab_chunk(&table, 1)->next[0] = 1;
-			(void)clone_tab_get(&table, &map_keys[1]);
+			(void)map_get(&table, &map_keys[1]);
 		} else if (strcmp(argv[1], "fatal-index") == 0) {
 			clone_tab table;
 			map_prepare(0);
 			map_require(clone_tab_init(&table, 64, ouro_perm_alloc), "fatal index init");
 			table.heads[clone_hash(&map_keys[0]) & 63UL] = UINT32_MAX;
-			(void)clone_tab_get(&table, &map_keys[0]);
+			(void)map_get(&table, &map_keys[0]);
 		} else if (strcmp(argv[1], "fatal-init") == 0 || strcmp(argv[1], "fatal-entry") == 0) {
 			ouro_v *source = ouro_ctor(OURO_NULLARY_CACHE, 0, 0);
 			(void)ouro_perm_alloc(8);

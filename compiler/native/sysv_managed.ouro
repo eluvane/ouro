@@ -1,11 +1,9 @@
-import "sysv_call.ouro",
-  "codegen_ops.ouro";
+import "sysv_call.ouro", "codegen_ops.ouro";
 
 -- Slots and the trailing shadow header belong to the same checked frame.
 -- Root offsets retain the managed runtime's 32-byte minimum.
 def sysv_managed_frame (function : MirFunction) : Either SysvCallError CodegenFrame :=
-    match mir_function_has_roots function with
-    | False => sysv_frame function
+    match mir_function_has_roots function with | False => sysv_frame function
     | True => match function with | MirFunctionDef _ _ args locals _ _ blocks =>
       let count : Nat := foldr MirBlock Nat (fun (block : MirBlock) (other : Nat) =>
         match block with | MirBlockDef _ instructions _ =>
@@ -23,18 +21,15 @@ def sysv_managed_frame (function : MirFunction) : Either SysvCallError CodegenFr
 -- Descriptor IDs advance for rootless functions as well as rooted functions.
 def sysv_managed_shadow_data : List MirFunction -> Nat -> Either SysvCallError (List MirData) :=
   fix descriptors (functions : List MirFunction) (symbol : Nat) : Either SysvCallError (List MirData) :=
-    match functions with
-    | Nil => Right SysvCallError (List MirData) []
+    match functions with | Nil => Right SysvCallError (List MirData) []
     | Cons function rest => match leb_nat symbol pe_max_rva with
       | False => Left SysvCallError (List MirData) (SysvOffsetOutOfRange symbol)
       | True => let? (Left, Right) : Either SysvCallError (List MirData) do
           let frame : CodegenFrame := sysv_managed_frame function?;
           let tail : List MirData := descriptors rest (S symbol)?;
           match frame with | CodegenFrameOf _ slots =>
-            match codegen_root_slots slots with
-            | Nil => tail
-            | Cons root more =>
-              let roots : List NativeRootSlot := Cons NativeRootSlot root more in
+            match codegen_root_slots slots with | Nil => tail
+            | Cons root more => let roots : List NativeRootSlot := Cons NativeRootSlot root more in
               Cons MirData (MirDataDef symbol False
                 (append Nat (pe_le64_rva (length NativeRootSlot roots))
                   (concat_map NativeRootSlot Nat (fun (slot : NativeRootSlot) => match slot with
@@ -44,13 +39,11 @@ def sysv_managed_shadow_data : List MirFunction -> Nat -> Either SysvCallError (
 
 def sysv_managed_context_size (descriptors : Nat) : Either SysvCallError Nat :=
     let bytes : Nat := add 56 (mul 16 descriptors) in
-    match leb_nat bytes pe_max_rva with
-    | False => Left SysvCallError Nat (SysvOffsetOutOfRange bytes)
+    match leb_nat bytes pe_max_rva with | False => Left SysvCallError Nat (SysvOffsetOutOfRange bytes)
     | True => Right SysvCallError Nat bytes end;
 
 def sysv_managed_runtime_data (program : MirProgram) : Either SysvCallError (List MirData) :=
-    match mir_managed_enabled program with
-    | False => Right SysvCallError (List MirData) []
+    match mir_managed_enabled program with | False => Right SysvCallError (List MirData) []
     | True => match program with | MirProgramDef functions _ _ _ =>
       let symbol : Nat := codegen_runtime_id program in
       match leb_nat symbol pe_max_rva with
@@ -64,11 +57,9 @@ def sysv_managed_runtime_data (program : MirProgram) : Either SysvCallError (Lis
 def sysv_managed_alloc (program : MirProgram) (slots : List CodegenSlot) (block : Nat) (site : Nat)
     (id : Nat) (allocator : Nat) (collector : Nat) (descriptor : Nat) (bytes : MirValue)
     : Either SysvCallError (List CodegenAtom) :=
-    sysv_from_codegen (List CodegenAtom)
-      (codegen_managed_alloc_arguments X64Rdi X64Rsi X64Rdx
+    sysv_from_codegen (List CodegenAtom) (codegen_managed_alloc_arguments X64Rdi X64Rsi X64Rdx
         program slots block site id allocator collector descriptor bytes);
 
 def sysv_managed_context (program : MirProgram) (slots : List CodegenSlot) (id : Nat)
     : Either SysvCallError (List CodegenAtom) :=
-    sysv_from_codegen (List CodegenAtom)
-      (codegen_instruction program slots 0 0 (MirManagedContext id));
+    sysv_from_codegen (List CodegenAtom) (codegen_instruction program slots 0 0 (MirManagedContext id));

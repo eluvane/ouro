@@ -631,6 +631,81 @@ def static_symbol_matches(text: str, pattern: str, starts: dict[str, list[int]],
     return matches
 
 
+def _getter_envelope(getter: str, cache: str) -> tuple[str, str]:
+    header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
+              f"if({cache}==0){{ouro_static_begin();{cache}=")
+    tail = f";ouro_static_end();}}return {cache};}}"
+    return header, tail
+
+
+class _StaticChecks:
+    def __init__(self, index: StaticSymbolIndex, scope: str):
+        self.index = index
+        self.text = index.text
+        self.scope = scope
+
+    def unique(self, pattern: str, label: str, *, symbol: str | None = None,
+               prefix: str | None = None) -> re.Match[str]:
+        matches = (static_symbol_matches(self.text, pattern, self.index.starts, symbol) if prefix is None
+                   else _literal_prefix_matches(pattern, self.text, prefix))
+        if len(matches) != 1:
+            raise RuntimeError(f"missing, malformed or duplicate {self.scope} {label}")
+        return matches[0]
+
+    def check_cache(self, cache: str) -> None:
+        self.unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
+        self.unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
+
+    def wrap_getter(self, getter: str, cache: str, raw: str, wrapper: str, installed: bool) -> str:
+        value = f"{wrapper}({raw})" if installed else raw
+        header, tail = _getter_envelope(getter, cache)
+        match = self.unique(r"\b" + re.escape(header + value + tail), "getter", symbol=getter)
+        declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
+        include = self.unique(re.escape('#include "ouro_rt.h"\n'), "runtime include")
+        if installed:
+            if self.text.count(declaration) != 1 or self.text.count(wrapper) != 2:
+                raise RuntimeError(f"missing, duplicate or unexpected {self.scope} wrapper")
+            return self.text
+        if wrapper in self.text:
+            raise RuntimeError(f"{self.scope} source is already transformed")
+        return replace_spans(self.text, [(match.start(), match.end(), header + f"{wrapper}({raw})" + tail),
+                                         (include.end(), include.end(), declaration)])
+
+    def lookup_envelope(self, getter: str) -> tuple[str, str, str, str]:
+        gid = getter[len("ouro_g"):]
+        cache = "ouro_c" + gid
+        if self.index.definition_counts[getter] != 1:
+            raise RuntimeError(f"missing or duplicate {self.scope} getter family")
+        self.check_cache(cache)
+        header, tail = _getter_envelope(getter, cache)
+        return header, tail, cache, gid
+
+    def check_lookup(self, getter: str, name: str, arity: int, label: str, wrapper: str | None = None) -> None:
+        header, tail, cache, gid = self.lookup_envelope(getter)
+        fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
+                f'{cache}=ouro_fast("eqNat");return {cache};}}')
+        if name == "eqNat" and self.text.count(fast) == 1:
+            return
+        raw = rf"ouro_(?:clos|fix)\(ouro_f{gid}_,env\)"
+        value = rf"{wrapper}\({raw}\)" if wrapper is not None else raw
+        self.unique(re.escape(header) + value + re.escape(tail), label, symbol=getter)
+        for step in range(arity):
+            suffix = "0_" * step + gid + "_"
+            function = "ouro_f" + suffix
+            if self.index.definition_counts[function] != 1:
+                raise RuntimeError(f"missing or duplicate {self.scope} curry family")
+            capture = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
+                       "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
+            self.unique(re.escape(capture), name + " curry capture", symbol=function)
+            partial = re.escape(capture) + rf"ouro_(?:clos|fix)\(ouro_f0_{suffix},env\);\}}"
+            if step + 1 < arity:
+                self.unique(partial, name + " curry step", symbol=function)
+            elif re.search(re.escape(capture) +
+                           rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{suffix}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
+                           self.text) is not None:
+                raise RuntimeError(f"extra {self.scope} curry parameter")
+
+
 def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, installed=False,
                     static_index: StaticSymbolIndex | None = None):
     name, wrapper = "elem_scope", "ouro_wrap_elem_scope"
@@ -649,13 +724,8 @@ def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, 
     gid = getter[len("ouro_g"):]
     cache = "ouro_c" + gid
     definition_counts = static_index.definition_counts
-    static_starts = static_index.starts
-
-    def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate elem scope " + label)
-        return matches[0]
+    checks = _StaticChecks(static_index, "elem scope")
+    unique = checks.unique
 
     capture = "ouro_env *env=ouro_cons(arg,env0);(void)env;return "
     bodies = (
@@ -679,29 +749,14 @@ def hook_elem_scope(text, units, canonical_units, entry, sources, module="", *, 
     for symbol in (thunk, *(function for function, _body in bodies)):
         if len(re.findall(r"\b" + re.escape(symbol) + r"\b", text)) != 2:
             raise RuntimeError("unexpected elem scope helper reference")
-    unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
-    unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
+    checks.check_cache(cache)
     for function, body in bodies:
         header = f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
         unique(r"(?m)^" + re.escape(header + capture + body + ";}") + r"\r?\n", function + " body", symbol=function)
     unique(r"(?m)^" + re.escape(f"static ouro_v *{thunk}(ouro_env *env,ouro_v *arg){{"
            "(void)arg;(void)env;return ouro_ctor(1,0,0);}") + r"\r?\n", "Nil body", symbol=thunk)
     raw = f"ouro_clos(ouro_f{gid}_,env)"
-    value = f"{wrapper}({raw})" if installed else raw
-    header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-              f"if({cache}==0){{ouro_static_begin();{cache}=")
-    tail = f";ouro_static_end();}}return {cache};}}"
-    match = unique(r"\b" + re.escape(header + value + tail), "getter", symbol=getter)
-    declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
-    include = unique(re.escape('#include "ouro_rt.h"\n'), "runtime include")
-    if installed:
-        if text.count(declaration) != 1 or text.count(wrapper) != 2:
-            raise RuntimeError("missing, duplicate or unexpected elem scope wrapper")
-        return text
-    if wrapper in text:
-        raise RuntimeError("elem scope source is already transformed")
-    return replace_spans(text, [(match.start(), match.end(), header + f"{wrapper}({raw})" + tail),
-                                (include.end(), include.end(), declaration)])
+    return checks.wrap_getter(getter, cache, raw, wrapper, installed)
 
 
 def hook_source_name_compare_scope(text, units, canonical_units, entry, sources, module="", *, installed=False,
@@ -724,19 +779,13 @@ def hook_source_name_compare_scope(text, units, canonical_units, entry, sources,
     getter = getters[name]
     gid, cache = getter[len("ouro_g"):], "ouro_c" + getter[len("ouro_g"):]
     definition_counts = static_index.definition_counts
-    static_starts = static_index.starts
-
-    def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate source name compare scope " + label)
-        return matches[0]
+    checks = _StaticChecks(static_index, "source name compare scope")
+    unique = checks.unique
 
     for symbol in (getter, "ouro_f" + gid + "_", "ouro_f0_" + gid + "_"):
         if definition_counts[symbol] != 1:
             raise RuntimeError("missing or duplicate source name compare scope function family")
-    unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
-    unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
+    checks.check_cache(cache)
     capture = "ouro_env *env=ouro_cons(arg,env0);(void)env;return "
     for step in range(2):
         suffix = "0_" * step + gid + "_"
@@ -758,21 +807,7 @@ def hook_source_name_compare_scope(text, units, canonical_units, entry, sources,
         if pairs(values).get(opening) != len(values) - 1:
             raise RuntimeError("noncanonical source name compare scope curry body")
     raw = f"ouro_fix(ouro_f{gid}_,env)"
-    value = f"{wrapper}({raw})" if installed else raw
-    header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-              f"if({cache}==0){{ouro_static_begin();{cache}=")
-    tail = f";ouro_static_end();}}return {cache};}}"
-    match = unique(r"\b" + re.escape(header + value + tail), "getter", symbol=getter)
-    declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
-    include = unique(re.escape('#include "ouro_rt.h"\n'), "runtime include")
-    if installed:
-        if text.count(declaration) != 1 or text.count(wrapper) != 2:
-            raise RuntimeError("missing, duplicate or unexpected source name compare scope wrapper")
-        return text
-    if wrapper in text:
-        raise RuntimeError("source name compare scope source is already transformed")
-    return replace_spans(text, [(match.start(), match.end(), header + f"{wrapper}({raw})" + tail),
-                                (include.end(), include.end(), declaration)])
+    return checks.wrap_getter(getter, cache, raw, wrapper, installed)
 
 
 def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installed=False,
@@ -796,13 +831,8 @@ def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installe
     function = "ouro_f" + gid + "_"
     definitions = _SCOPED_STATIC_DEFINITION.findall(text)
 
-    static_starts = static_index.starts
-
-    def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate PE fixup step " + label)
-        return matches[0]
+    checks = _StaticChecks(static_index, "PE fixup step")
+    unique = checks.unique
 
     for symbol in (getter, function):
         if sum(_base_ver(value)[0] == symbol for value in definitions) != 1:
@@ -810,17 +840,14 @@ def hook_pe_fixup_step(text, units, canonical_units, entry, sources, *, installe
     if any(re.fullmatch(r"ouro_f(?:0_)+" + re.escape(gid) + r"_(?:_d[0-9]+)?", value)
            for value in definitions):
         raise RuntimeError("extra PE fixup step curry parameter")
-    unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
-    unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
+    checks.check_cache(cache)
     body = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
             "ouro_env *env=ouro_cons(arg,env0);(void)env;"
             "return ouro_app(ouro_get(env,0),ouro_ctor(0,0,0));}")
     unique(r"\b" + re.escape(body), "runner body", symbol=function)
     raw = f"ouro_clos({function},env)"
     value = f"{wrapper}({raw})" if installed else raw
-    header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-              f"if({cache}==0){{ouro_static_begin();{cache}=")
-    tail = f";ouro_static_end();}}return {cache};}}"
+    header, tail = _getter_envelope(getter, cache)
     match = unique(r"\b" + re.escape(header + value + tail), "getter", symbol=getter)
     declaration = f"ouro_v *{wrapper}(ouro_v *raw);\n"
     position = unique(re.escape('#include "ouro_rt.h"\n'), "runtime include").end()
@@ -942,13 +969,7 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             continue
         definition_counts[base] += 1
 
-    static_starts = static_index.starts
-
-    def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate canonical Nat/List fast value " + label)
-        return matches[0]
+    unique = _StaticChecks(static_index, "canonical Nat/List fast value").unique
 
     replacements = []
     removed_families = []
@@ -973,9 +994,7 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             continue
         if installed:
             raise RuntimeError("noncanonical installed canonical Nat/List fast value getter " + name)
-        header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-                  f"if({cache}==0){{ouro_static_begin();{cache}=")
-        tail = f";ouro_static_end();}}return {cache};}}"
+        header, tail = _getter_envelope(getter, cache)
         if not already_fast:
             initializer = (re.escape(f"ouro_fix(ouro_f{gid}_,env)") if name in ("append", "drop") else
                            rf"ouro_(?:clos|fix)\(ouro_f{re.escape(gid)}_,env\)")
@@ -1061,54 +1080,13 @@ def hook_module_lookup(text, units, canonical_units, entry, sources, module="", 
                                          export_index=static_index.exports)
     if set(getters) != {"module_lookup", "lookup", "eqNat"} or len(set(getters.values())) != 3:
         raise RuntimeError("missing or aliased module lookup dependency")
-    definition_counts = static_index.definition_counts
-    static_starts = static_index.starts
-
-    def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate module lookup " + label)
-        return matches[0]
-
-    def envelope(getter):
-        gid = getter[len("ouro_g"):]
-        cache = "ouro_c" + gid
-        if definition_counts[getter] != 1:
-            raise RuntimeError("missing or duplicate module lookup getter family")
-        unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
-        unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
-        header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-                  f"if({cache}==0){{ouro_static_begin();{cache}=")
-        tail = f";ouro_static_end();}}return {cache};}}"
-        return header, tail, cache, gid
-
+    checks = _StaticChecks(static_index, "module lookup")
+    unique = checks.unique
     for name, arity in (("lookup", 3), ("eqNat", 2)):
-        getter = getters[name]
-        header, tail, cache, gid = envelope(getter)
-        fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
-                f'{cache}=ouro_fast("eqNat");return {cache};}}')
-        if name == "eqNat" and text.count(fast) == 1:
-            continue
-        unique(re.escape(header) + rf"ouro_(?:clos|fix)\(ouro_f{gid}_,env\)" + re.escape(tail),
-               name + " dependency getter", symbol=getter)
-        for step in range(arity):
-            suffix = "0_" * step + gid + "_"
-            function = "ouro_f" + suffix
-            if definition_counts[function] != 1:
-                raise RuntimeError("missing or duplicate module lookup curry family")
-            capture = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-                       "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
-            unique(re.escape(capture), name + " curry capture", symbol=function)
-            partial = re.escape(capture) + rf"ouro_(?:clos|fix)\(ouro_f0_{suffix},env\);\}}"
-            if step + 1 < arity:
-                unique(partial, name + " curry step", symbol=function)
-            elif re.search(re.escape(capture) +
-                           rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{suffix}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
-                           text) is not None:
-                raise RuntimeError("extra module lookup curry parameter")
+        checks.check_lookup(getters[name], name, arity, name + " dependency getter")
     raw = f"ouro_app({getters['lookup']}(),{getters['eqNat']}())"
     value = f"ouro_wrap_module_lookup({raw})" if installed else raw
-    header, tail, _cache, _gid = envelope(getters["module_lookup"])
+    header, tail, _cache, _gid = checks.lookup_envelope(getters["module_lookup"])
     match = unique(re.escape(header + value + tail), "alias getter", symbol=getters["module_lookup"])
     include = unique(re.escape('#include "ouro_rt.h"\n'), "runtime include")
     if installed:
@@ -1162,52 +1140,11 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
                                          export_index=static_index.exports)
     if set(getters) != {*wrappers, "eqNat"} or len(set(getters.values())) != len(routes):
         raise RuntimeError("missing or aliased lower local lookup dependency")
-    definition_counts = static_index.definition_counts
-    static_starts = static_index.starts
-
-    def unique(pattern, label, *, symbol=None):
-        matches = static_symbol_matches(text, pattern, static_starts, symbol)
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate lower local lookup " + label)
-        return matches[0]
-
-    def envelope(getter):
-        gid = getter[len("ouro_g"):]
-        cache = "ouro_c" + gid
-        if definition_counts[getter] != 1:
-            raise RuntimeError("missing or duplicate lower local lookup getter family")
-        unique(rf"\bstatic\s+ouro_v\s*\*\s*{cache}(?:_d[0-9]+)?\b", "cache declaration", symbol=cache)
-        unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
-        header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-                  f"if({cache}==0){{ouro_static_begin();{cache}=")
-        tail = f";ouro_static_end();}}return {cache};}}"
-        return header, tail, cache, gid
-
+    checks = _StaticChecks(static_index, "lower local lookup")
+    unique = checks.unique
     for name in (*wrappers, "eqNat"):
-        getter = getters[name]
-        header, tail, cache, gid = envelope(getter)
-        fast = (f'static ouro_v *{getter}(void){{if({cache}==0)'
-                f'{cache}=ouro_fast("eqNat");return {cache};}}')
-        if name == "eqNat" and text.count(fast) == 1:
-            continue
-        raw_pattern = rf"ouro_(?:clos|fix)\(ouro_f{gid}_,env\)"
-        value = rf"{wrappers[name]}\({raw_pattern}\)" if installed and name in wrappers else raw_pattern
-        unique(re.escape(header) + value + re.escape(tail), name + " getter", symbol=getter)
-        for step in range(2):
-            suffix = "0_" * step + gid + "_"
-            function = "ouro_f" + suffix
-            if definition_counts[function] != 1:
-                raise RuntimeError("missing or duplicate lower local lookup curry family")
-            capture = (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
-                       "ouro_env *env=ouro_cons(arg,env0);(void)env;return ")
-            unique(re.escape(capture), name + " curry capture", symbol=function)
-            partial = re.escape(capture) + rf"ouro_(?:clos|fix)\(ouro_f0_{suffix},env\);\}}"
-            if step == 0:
-                unique(partial, name + " curry step", symbol=function)
-            elif re.search(re.escape(capture) +
-                           rf"ouro_(?:clos|fix)\s*\(\s*ouro_f0_{suffix}(?:_d[0-9]+)?\s*,\s*env\s*\)\s*;",
-                           text) is not None:
-                raise RuntimeError("extra lower local lookup curry parameter")
+        wrapper = wrappers.get(name) if installed else None
+        checks.check_lookup(getters[name], name, 2, name + " getter", wrapper)
     # Install module_lookup first. Both getters share one runtime declaration.
     other = 0
     if MODULE_LOOKUP_OWNER in units:
@@ -1218,7 +1155,7 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
             text, units, canonical_units, entry, sources, module_routes, module, export_index=static_index.exports)
         if set(module_getters) != {"module_lookup", "lookup", "eqNat"}:
             raise RuntimeError("missing lower local lookup module companion")
-        header, tail, _cache, _gid = envelope(module_getters["module_lookup"])
+        header, tail, _cache, _gid = checks.lookup_envelope(module_getters["module_lookup"])
         raw = f"ouro_app({module_getters['lookup']}(),{module_getters['eqNat']}())"
         unique(re.escape(header + f"ouro_wrap_module_lookup({raw})" + tail), "module companion getter",
                symbol=module_getters["module_lookup"])
@@ -1235,7 +1172,7 @@ def hook_lower_local_lookup(text, units, canonical_units, entry, sources, module
         return text
     replacements = []
     for name, wrapper in wrappers.items():
-        header, tail, _cache, gid = envelope(getters[name])
+        header, tail, _cache, gid = checks.lookup_envelope(getters[name])
         match = unique(re.escape(header) + rf"(?P<raw>ouro_(?:clos|fix)\(ouro_f{gid}_,env\))"
                        + re.escape(tail), "raw getter", symbol=getters[name])
         replacement = header + f"{wrapper}({match.group('raw')})" + tail
@@ -1304,15 +1241,8 @@ def hook_module_pure_scopes(
     if module and re.fullmatch(r"_[A-Za-z0-9_]+", module) is None:
         raise RuntimeError("invalid module pure scope export suffix")
 
-    static_starts = StaticSymbolIndex.for_text(text, static_index).starts
-
-    def unique(pattern: str, label: str, *, symbol: str | None = None,
-               prefix: str | None = None) -> re.Match[str]:
-        matches = (static_symbol_matches(text, pattern, static_starts, symbol) if prefix is None
-                   else _literal_prefix_matches(pattern, text, prefix))
-        if len(matches) != 1:
-            raise RuntimeError(f"missing, malformed or duplicate module pure scope {label}")
-        return matches[0]
+    static_index = StaticSymbolIndex.for_text(text, static_index)
+    unique = _StaticChecks(static_index, "module pure scope").unique
 
     def table(kind: str, result_type: str, item: str, zero: str) -> str:
         export_name = f"ouro_export_{kind}{module}"
@@ -1380,9 +1310,7 @@ def hook_module_pure_scopes(
         argument = f",{arity}" if wrapper == "ouro_wrap_module_pure_scope" else ""
         value_pattern = (rf"{re.escape(wrapper)}\({raw_pattern}{argument}\)"
                          if installed else raw_pattern)
-        header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-                  f"if({cache}==0){{ouro_static_begin();{cache}=")
-        tail = f";ouro_static_end();}}return {cache};}}"
+        header, tail = _getter_envelope(getter, cache)
         match = unique(re.escape(header) + value_pattern + re.escape(tail), f"{name} getter", symbol=getter)
         for step in range(arity):
             suffix = "0_" * step + f"{gid}_"
@@ -1425,12 +1353,7 @@ def hook_lower_ctor_lookup(text: str, units, canonical_units, entry, sources, mo
     if getter is None:
         raise RuntimeError("missing lower ctor lookup source owner")
 
-    def unique(pattern: str, label: str, *, symbol: str | None = None):
-        matches = (list(re.finditer(pattern, text)) if symbol is None
-                   else static_symbol_matches(text, pattern, static_index.starts, symbol))
-        if len(matches) != 1:
-            raise RuntimeError("missing, malformed or duplicate lower ctor lookup " + label)
-        return matches[0]
+    unique = _StaticChecks(static_index, "lower ctor lookup").unique
 
     definition_counts = static_index.definition_counts
     if definition_counts[getter] != 1:
@@ -1441,9 +1364,7 @@ def hook_lower_ctor_lookup(text: str, units, canonical_units, entry, sources, mo
     unique(re.escape(f"static ouro_v *{cache};"), "cache", symbol=cache)
     unique(rf"\bstatic\s+ouro_v\s*\*\s*{getter}\s*\([^;{{]*\)\s*\{{", "getter declaration", symbol=getter)
     raw_pattern = rf"(?P<raw>ouro_(?:clos|fix)\(ouro_f{gid}_,env\))"
-    header = (f"static ouro_v *{getter}(void){{ouro_env *env=0;(void)env;"
-              f"if({cache}==0){{ouro_static_begin();{cache}=")
-    tail = f";ouro_static_end();}}return {cache};}}"
+    header, tail = _getter_envelope(getter, cache)
     value_pattern = (rf"ouro_wrap_lower_ctor_lookup\({raw_pattern}\)"
                      if installed else raw_pattern)
     match = unique(re.escape(header) + value_pattern + re.escape(tail), "getter", symbol=getter)

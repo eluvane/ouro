@@ -2,8 +2,7 @@
 
 -- @entry canon_path
 
-import "../std/data.ouro",
-  "base.ouro";
+import "../std/data.ouro", "base.ouro";
 
 def slash : Nat := 47;
 def dot : Nat := 46;
@@ -11,110 +10,61 @@ def dot : Nat := 46;
 -- The recursive call splits the suffix first. A slash closes its first
 -- segment, while any other byte extends that segment to the left.
 def split_go : List Nat -> Pair (List Nat) (List (List Nat)) :=
-  fix split_go (cs : List Nat) : Pair (List Nat) (List (List Nat)) :=
-    match cs with
+  fix split_go (cs : List Nat) : Pair (List Nat) (List (List Nat)) := match cs with
     | Nil => MkPair(List Nat, List (List Nat), Nil Nat, Nil (List Nat))
-    | Cons c cs' =>
-        match split_go cs' with
-        | MkPair first_segment later_segments =>
-            match eqNat c slash with
-            | True =>
-                MkPair (List Nat) (List (List Nat)) (Nil Nat)
-                  (Cons (List Nat) first_segment later_segments)
-            | False => MkPair(List Nat, List (List Nat), Cons Nat c first_segment, later_segments)
-            end
-        end
+    | Cons c cs' => let (MkPair first_segment later_segments) := split_go cs' in
+        if eqNat c slash then
+          MkPair (List Nat) (List (List Nat)) (Nil Nat) (Cons (List Nat) first_segment later_segments)
+        else MkPair(List Nat, List (List Nat), Cons Nat c first_segment, later_segments)
     end;
 
 def split_segs (p : List Nat) : List (List Nat) :=
-  match split_go p with
-  | MkPair first_segment later_segments => Cons (List Nat) first_segment later_segments
-  end;
+  let (MkPair first_segment later_segments) := split_go p in Cons (List Nat) first_segment later_segments;
 
-def is_empty_seg (s : List Nat) : Bool :=
-  match s with
-  | Nil => True
-  | Cons _ _ => False
-  end;
+def is_empty_seg (s : List Nat) : Bool := if let Nil := s then True else False;
 
 def is_dot (s : List Nat) : Bool :=
-  match s with
-  | Nil => False
-  | Cons a t =>
-      match t with
-      | Nil => eqNat a dot
-      | Cons _ _ => False
-      end
-  end;
+  if let Cons a t := s then
+    if let Nil := t then eqNat a dot else False
+  else False;
 
 def is_dotdot (s : List Nat) : Bool :=
-  match s with
-  | Nil => False
-  | Cons a t =>
-      match t with
-      | Nil => False
-      | Cons b t2 =>
-          match t2 with
-          | Nil => andb(eqNat a dot, eqNat b dot)
-          | Cons _ _ => False
-          end
-      end
-  end;
+  if let Cons a t := s then
+    if let Cons b t2 := t then
+      if let Nil := t2 then andb(eqNat a dot, eqNat b dot) else False
+    else False
+  else False;
 
 -- Every segment but the last: the directory the importing file sits in.
 def drop_last : List (List Nat) -> List (List Nat) :=
-  fix drop_last (ss : List (List Nat)) : List (List Nat) :=
-    match ss with
+  fix drop_last (ss : List (List Nat)) : List (List Nat) := match ss with
     | Nil => Nil (List Nat)
-    | Cons s ss' =>
-        match ss' with
-        | Nil => Nil (List Nat)
-        | Cons _ _ => Cons(List Nat, s, drop_last ss')
-        end
+    | Cons s ss' => if let Nil := ss' then Nil (List Nat) else Cons(List Nat, s, drop_last ss')
     end;
 
 -- A reversed stack lets ".." remove the first segment directly.
 -- Parent segments at the root leave the stack empty.
 def apply_seg (stk : List (List Nat)) (s : List Nat) : List (List Nat) :=
-  match orb(is_empty_seg s, is_dot s) with
-  | True => stk
-  | False =>
-      match is_dotdot s with
-      | True =>
-          match stk with
-          | Nil => Nil (List Nat)
-          | Cons _ t => t
-          end
-      | False => Cons (List Nat) s stk
-      end
-  end;
+  if orb(is_empty_seg s, is_dot s) then stk
+  else if is_dotdot s then
+    if let Cons _ t := stk then t else Nil (List Nat)
+  else Cons (List Nat) s stk;
 
-def apply_segs (stk : List (List Nat)) (ss : List (List Nat))
-    : List (List Nat) :=
-  (fix go (remaining : List (List Nat)) (stack : List (List Nat))
-      : List (List Nat) :=
-    match remaining with
+def apply_segs (stk : List (List Nat)) (ss : List (List Nat)) : List (List Nat) :=
+  (fix go (remaining : List (List Nat)) (stack : List (List Nat)) : List (List Nat) := match remaining with
     | Nil => stack
     | Cons segment rest => go(rest, apply_seg stack segment)
     end) ss stk;
 
 def join_segs : List (List Nat) -> List Nat :=
-  fix join_segs (ss : List (List Nat)) : List Nat :=
-    match ss with
-    | Nil => Nil Nat
-    | Cons s ss' =>
-        match ss' with
-        | Nil => s
-        | Cons _ _ => append Nat s (Cons Nat slash (join_segs ss'))
-        end
+  fix join_segs (ss : List (List Nat)) : List Nat := match ss with | Nil => Nil Nat
+    | Cons s ss' => if let Nil := ss' then s else append Nat s (Cons Nat slash (join_segs ss'))
     end;
 
-private def join_path_stack (stack : List (List Nat)) : List Nat :=
-  match stack with
+private def join_path_stack (stack : List (List Nat)) : List Nat := match stack with
   | Nil => Nil Nat
   | Cons leaf parents =>
-      (fix prepend (remaining : List (List Nat)) (suffix : List Nat) : List Nat :=
-        match remaining with
+      (fix prepend (remaining : List (List Nat)) (suffix : List Nat) : List Nat := match remaining with
         | Nil => suffix
         | Cons segment rest => prepend rest (append Nat segment (Cons Nat slash suffix))
         end) parents leaf
@@ -122,5 +72,4 @@ private def join_path_stack (stack : List (List Nat)) : List Nat :=
 
 def canon_path (base : List Nat) : List Nat -> List Nat :=
   let directory : List (List Nat) := reverse(List Nat, drop_last (split_segs base)) in
-  fun (spelling : List Nat) =>
-    join_path_stack (apply_segs directory (split_segs spelling));
+  fun (spelling : List Nat) => join_path_stack (apply_segs directory (split_segs spelling));

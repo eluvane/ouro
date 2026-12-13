@@ -2,15 +2,9 @@
 
 -- @entry main
 
-import "paths.ouro",
-  "selftest_checks.ouro",
-  "policy_names.ouro",
-  "selftest_parity.ouro",
-  "hardening.ouro",
-  "report.ouro",
-  "../../std/args.ouro",
-  "../../std/fs.ouro",
-  "../../std/io.ouro";
+import "paths.ouro", "selftest_checks.ouro", "policy_names.ouro",
+  "selftest_parity.ouro", "hardening.ouro", "report.ouro",
+  "../../std/args.ouro", "../../std/fs.ouro", "../../std/io.ouro";
 
 
 def repo_gate_switches : List String := [ "list", "help" ];
@@ -36,58 +30,44 @@ def normalize_repo_gate_profile (profile : String) : String :=
   lookup String String str_eq profile repo_gate_profile_aliases ?? profile;
 
 
-def repo_gate_flag_known (name : String) : Bool :=
-    elem String str_eq name repo_gate_switches;
+def repo_gate_flag_known (name : String) : Bool := elem String str_eq name repo_gate_switches;
 
 
 def repo_gate_option_known (row : Pair String String) : Bool :=
-    match row with
-    | MkPair name _ => elem String str_eq name repo_gate_allowed_options
-    end;
+    match row with | MkPair name _ => elem String str_eq name repo_gate_allowed_options end;
 
 
 def repo_gate_cli_valid (raw : List String) (a : Args) : Bool :=
     andb (args_argv_options_complete repo_gate_switches raw)
-      (andb (nullb(String, args_positional a))
-        (andb (all String repo_gate_flag_known (args_flags a))
-          (all (Pair String String) repo_gate_option_known
-            (map_pairs(String, args_opts a)))));
+      (andb (nullb(String, args_positional a)) (andb (all String repo_gate_flag_known (args_flags a))
+        (all (Pair String String) repo_gate_option_known (map_pairs(String, args_opts a)))));
 
 
 def repo_gate_cli_error (a : Args) : IO Unit :=
     do eprintln "invalid repository gate arguments";
        eprint (args_show a);
-       eprintln repo_gate_usage;
-       exit 2
+       eprintln repo_gate_usage; exit 2
 
 
 def repo_gate_validate_cli (raw : List String) (a : Args) : IO Unit :=
-    match repo_gate_cli_valid raw a with
-    | True => io_unit
-    | False => repo_gate_cli_error a
-    end;
+    match repo_gate_cli_valid raw a with | True => io_unit | False => repo_gate_cli_error a end;
 
 
 def print_profile_names (names : List String) : IO Unit :=
-  io_foreach String
-    (fun (name : String) => println (str_concat "BLOCKING " name))
-    names;
+  io_foreach String (fun (name : String) => println (str_concat "BLOCKING " name)) names;
 
 
-def default_repo_gate_out (profile : String) : String :=
-    prim_string_concat "_build/ouro_repo_gate/" profile;
+def default_repo_gate_out (profile : String) : String := prim_string_concat "_build/ouro_repo_gate/" profile;
 
 
 def repo_gate_unknown_profile (profile : String) : IO Unit :=
     do eprintln (str_concat "unknown repository gate profile: " profile);
-       eprintln repo_gate_usage;
-       exit 2
+       eprintln repo_gate_usage; exit 2
 
 
 def repo_gate_no_checks (profile : String) : IO Unit :=
     do eprintln (str_concat "no repository gates selected: " profile);
-       eprintln repo_gate_usage;
-       exit 2
+       eprintln repo_gate_usage; exit 2
 
 
 def repo_gate_root_check (root : String) : IO Unit :=
@@ -95,8 +75,7 @@ def repo_gate_root_check (root : String) : IO Unit :=
 
 
 def repo_gate_check_names (profile : String) : List String :=
-    append String
-      (append(String, repo_profile_check_names profile, selftest_extra_names profile))
+    append String (append(String, repo_profile_check_names profile, selftest_extra_names profile))
       (hardening_extra_check_names profile);
 
 
@@ -107,31 +86,22 @@ def run_repo_gate_known_profile (a : Args) (requested_profile : String) : IO Uni
     let names : List String := repo_gate_check_names profile in
     match nullb String names with
     | True => repo_gate_no_checks requested_profile
-    | False =>
-        match args_flag a "list" with
-        | True =>
-            do print_profile_names names;
-               exit 0
-        | False =>
-            do repo_gate_root_check root;
-               repo_mkdir out;
-               let! base_checks := selftest_profile_checks profile root;
-               let! extra_checks := selftest_extra_checks profile root;
-               let! hardening_checks := run_hardening_extra_checks profile root;
-               let checks : List GateCheck :=
-                 append GateCheck base_checks
-                   (append GateCheck extra_checks hardening_checks) in
-               match nullb GateCheck checks with
-               | True => repo_gate_no_checks requested_profile
-               | False =>
-                   let report_path : String := fs_child out "repo-gate.json" in
-                   do repo_write(report_path, gate_report_string requested_profile checks);
-                      println (gate_summary_text requested_profile checks report_path);
-                      match checks_pass checks with
-                      | True => exit 0
-                      | False => exit 1
-                      end
-               end
+    | False => match args_flag a "list" with
+        | True => do print_profile_names names; exit 0
+        | False => do repo_gate_root_check root;
+             repo_mkdir out;
+             let! base_checks := selftest_profile_checks profile root;
+             let! extra_checks := selftest_extra_checks profile root;
+             let! hardening_checks := run_hardening_extra_checks profile root;
+             let checks : List GateCheck :=
+               append GateCheck base_checks (append GateCheck extra_checks hardening_checks) in
+             match nullb GateCheck checks with
+             | True => repo_gate_no_checks requested_profile
+             | False => let report_path : String := fs_child out "repo-gate.json" in
+               do repo_write(report_path, gate_report_string requested_profile checks);
+                  println (gate_summary_text requested_profile checks report_path);
+                  match checks_pass checks with | True => exit 0 | False => exit 1 end
+             end
         end
     end;
 

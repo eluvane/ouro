@@ -1,22 +1,16 @@
 -- Call and result transfer functions. Every call has a resolved declaration
 -- or a local value identity; unknown local functions form an effect barrier.
-import "semantic_model.ouro",
-  "semantic_result_identity.ouro",
-  "../../std/natx.ouro",
-  "../../compiler/semantic_scope.ouro";
+import "semantic_model.ouro", "semantic_result_identity.ouro",
+  "../../std/natx.ouro", "../../compiler/semantic_scope.ouro";
 
-def cm_is_self (ctx : CmContext) (callee : CmValue) : Bool :=
-    match cm_self ctx with
-    | Nothing => False
-    | Just id => andb(eq_nat(cm_value_kind callee, 1), eq_nat(id, cm_value_id callee))
-    end;
+def cm_is_self (ctx : CmContext) (callee : CmValue) : Bool := match cm_self ctx with
+    | Nothing => False | Just id => andb(eq_nat(cm_value_kind callee, 1), eq_nat(id, cm_value_id callee)) end;
 
 -- Role 15 is bound by the registry to canonical pure parser declarations,
 -- not inherited work summaries or same-spelled local functions.
 def cm_pure_parse_call (api : CmApi) (args : List CmValue) : Bool :=
     let contract : CmContract := cm_api_contract api in
-    andb (eq_nat(cm_contract_role contract, 15))
-      (andb(cm_contract_pure contract,
+    andb (eq_nat(cm_contract_role contract, 15)) (andb(cm_contract_pure contract,
         andb(eq_nat(length CmValue args, cm_api_arity api),
           orb(eq_nat(cm_api_result api, 1), eq_nat(cm_api_result api, 2)))));
 
@@ -30,19 +24,13 @@ def cm_maybe_call_kind (api : CmApi) : Nat :=
 def cm_call_result_base (node : Nat) (api : CmApi) (args : List CmValue) : CmValue :=
     let role : Nat := cm_contract_role (cm_api_contract api) in
     if eq_nat role 9 then cm_as_io (cm_last_value args)
-    else
-      CmValueOf
-        (if eq_nat role 10 then 7
-          else
-            if eq_nat role 11 then 8
-            else
-              if orb(cm_contract_observe (cm_api_contract api), cs_required (cm_api_summary api)) then
-                14
-              else
-                match cm_pure_parse_call api args with
-                | True => 15 | False => cm_maybe_call_kind api end)
-        node (mod_nat(cm_api_result api, 10)) (leb_nat(10, cm_api_result api))
-        (any CmValue cm_value_taint args) False;
+    else CmValueOf
+      (if eq_nat role 10 then 7
+       else if eq_nat role 11 then 8
+       else if orb(cm_contract_observe (cm_api_contract api), cs_required (cm_api_summary api)) then 14
+       else match cm_pure_parse_call api args with | True => 15 | False => cm_maybe_call_kind api end)
+      node (mod_nat(cm_api_result api, 10)) (leb_nat(10, cm_api_result api))
+      (any CmValue cm_value_taint args) False;
 
 -- Identity contracts transfer the SAME value lineage, not a newly guessed
 -- checked producer. Ignoring the returned alias remains an ignored-result bug.
@@ -52,15 +40,12 @@ def cm_call_result (node : Nat) (api : CmApi) (args : List CmValue) : CmValue :=
       else cm_call_result_base node api args
     else cm_call_result_base node api args;
 
-def cm_arg_at (index : Nat) (args : List CmValue) : CmValue :=
-    nth CmValue (cm_unknown 0) index args;
+def cm_arg_at (index : Nat) (args : List CmValue) : CmValue := nth CmValue (cm_unknown 0) index args;
 
 def cm_proven_callback (apis : CmApiIndex) (value : CmValue) : Bool :=
     if eq_nat(cm_value_kind value, 2) then
       match cm_api_lookup(cm_value_id value, apis) with
-      | Nothing => False
-      | Just api => cm_contract_pure (cm_api_contract api)
-      end
+      | Nothing => False | Just api => cm_contract_pure (cm_api_contract api) end
     else False;
 
 def cm_call_purity (apis : CmApiIndex) (api : CmApi) (args : List CmValue) : Bool :=
@@ -72,8 +57,7 @@ def cm_call_purity (apis : CmApiIndex) (api : CmApi) (args : List CmValue) : Boo
             (cm_proven_callback(apis, cm_arg_at(sub(length CmValue args, 2), args))))));
 
 def cm_law_same (a : CmValue) (b : CmValue) : Bool :=
-    if andb(cm_value_known a, cm_value_known b) then cm_value_identity_equal a b
-    else False;
+    if andb(cm_value_known a, cm_value_known b) then cm_value_identity_equal a b else False;
 
 -- Reflexivity is restricted to registered total Nat/String comparison APIs.
 -- Floating-point/custom predicates, same-spelled callees and distinct values
@@ -86,14 +70,12 @@ def cm_logic_call (ctx : CmContext) (call : ClippyCallFact) (logic_state : CmSta
       | Cons a rest => match rest with
         | Nil => logic_state
         | Cons b extra => if andb(nullb CmValue extra, cm_law_same a b) then
-            if eq_nat role 25 then
-              cm_finding (cm_proof_for CmReflexiveProof (cm_owner ctx)
+            if eq_nat role 25 then cm_finding (cm_proof_for CmReflexiveProof (cm_owner ctx)
                 (cm_call_node call) (cm_call_branch call) (cm_call_epoch call)
                 [cm_known_fact CmCalleeResolved True, cm_known_fact CmSameValue True,
                  cm_known_fact CmTotalComparison True, cm_known_fact CmKnownArguments True]
                 "registered total equality compares one known value with itself; replace the always-true condition") logic_state
-            else
-              cm_finding (cm_proof_for CmIrreflexiveProof (cm_owner ctx)
+            else cm_finding (cm_proof_for CmIrreflexiveProof (cm_owner ctx)
                 (cm_call_node call) (cm_call_branch call) (cm_call_epoch call)
                 [cm_known_fact CmCalleeResolved True, cm_known_fact CmSameValue True,
                  cm_known_fact CmTotalComparison True, cm_known_fact CmKnownArguments True]
@@ -123,14 +105,12 @@ def cm_law_bool (apis : CmApiIndex) (role : Nat) (value : CmValue) : Bool :=
       match cm_api_lookup(cm_value_id value, apis) with
       | Nothing => False
       | Just api => andb (eq_nat(sc_decl_kind (cm_api_decl api), 3))
-          (andb (eq_nat(cm_api_arity api, 0))
-            (eq_nat(cm_contract_role (cm_api_contract api), role)))
+          (andb (eq_nat(cm_api_arity api, 0)) (eq_nat(cm_contract_role (cm_api_contract api), role)))
       end
     else False;
 
-def cm_call_law (kind : CmProofKind) (premise : CmRequirement) (arity : Nat)
-    (established : Bool) (message : String) (ctx : CmContext)
-    (call : ClippyCallFact) (state : CmState) : CmState :=
+def cm_call_law (kind : CmProofKind) (premise : CmRequirement) (arity : Nat) (established : Bool)
+    (message : String) (ctx : CmContext) (call : ClippyCallFact) (state : CmState) : CmState :=
     if established then
       cm_finding (cm_proof_for kind (cm_owner ctx) (cm_call_node call)
         (cm_call_branch call) (cm_call_epoch call)
@@ -147,31 +127,24 @@ def cm_nat_operand_laws (ctx : CmContext) (call : ClippyCallFact) (state : CmSta
     let a : CmValue := cm_arg_at(0, cm_call_args call) in
     let b : CmValue := cm_arg_at(1, cm_call_args call) in
     let role : Nat := cm_call_role call in
-    let a_zero : Bool := cm_law_nat 0 a in
-    let b_zero : Bool := cm_law_nat 0 b in
-    let a_one : Bool := cm_law_nat 1 a in
-    let b_one : Bool := cm_law_nat 1 b in
+    let a_zero : Bool := cm_law_nat 0 a in let b_zero : Bool := cm_law_nat 0 b in
+    let a_one : Bool := cm_law_nat 1 a in let b_one : Bool := cm_law_nat 1 b in
     let zero_divisor : Bool := andb(elem Nat eq_nat role [30,31], b_zero) in
     let erased : Bool := orb (andb(eq_nat role 29, orb a_zero b_zero))
-        (orb (andb(eq_nat role 28, orb(a_zero, cm_law_same a b)))
-          (andb(eq_nat role 31, b_one))) in
+        (orb (andb(eq_nat role 28, orb(a_zero, cm_law_same a b))) (andb(eq_nat role 31, b_one))) in
     let neutral : Bool := orb (andb(eq_nat role 27, orb a_zero b_zero))
         (orb (andb(eq_nat role 28, b_zero))
-          (orb (andb(eq_nat role 29, orb a_one b_one))
-            (andb(eq_nat role 30, b_one)))) in
+          (orb (andb(eq_nat role 29, orb a_one b_one)) (andb(eq_nat role 30, b_one)))) in
     -- One diagnosis per arithmetic site; an erasing law takes precedence over
     -- a neutral law at intersections such as sub 0 0 and mul 0 1.
-    if zero_divisor then
-      cm_call_law CmZeroDivisorProof CmZeroDivisor 2 True
+    if zero_divisor then cm_call_law CmZeroDivisorProof CmZeroDivisor 2 True
         "the registered Nat division/remainder API has a proven zero divisor; division returns zero and remainder returns the dividend by definition, not a mathematical quotient/remainder; review the divisor or make the intended zero case explicit"
         ctx call state
     else
-      if erased then
-        cm_call_law CmErasingNatProof CmErasingOperand 2 True
+      if erased then cm_call_law CmErasingNatProof CmErasingOperand 2 True
           "the registered Nat operation is proven to return zero independently of the remaining value; review the operands and preserve their evaluation before simplifying"
           ctx call state
-      else
-        cm_call_law CmNeutralNatProof CmNeutralOperand 2 neutral
+      else cm_call_law CmNeutralNatProof CmNeutralOperand 2 neutral
           "a proven neutral operand makes the registered Nat operation return the other operand unchanged; review the surrounding evaluation before removing the operation"
           ctx call state;
 
@@ -202,14 +175,11 @@ def cm_bool_operand_laws (apis : CmApiIndex) (ctx : CmContext)
       let identity_role : Nat := match eq_nat role 35 with | True => 38 | False => 39 end in
       let absorber_role : Nat := match eq_nat role 35 with | True => 39 | False => 38 end in
       let absorbing : Bool := orb(cm_law_bool apis absorber_role a, cm_law_bool apis absorber_role b) in
-      if absorbing then
-        cm_call_law CmAbsorbingBoolProof CmBooleanAbsorber 2 True
+      if absorbing then cm_call_law CmAbsorbingBoolProof CmBooleanAbsorber 2 True
           "a resolved Boolean constructor makes the registered conjunction/disjunction constant; review the condition while retaining argument evaluation"
           ctx call state
-      else
-        cm_call_law CmIdentityBoolProof CmBooleanIdentity 2
-          (orb (cm_law_same a b)
-            (orb(cm_law_bool apis identity_role a, cm_law_bool apis identity_role b)))
+      else cm_call_law CmIdentityBoolProof CmBooleanIdentity 2
+          (orb (cm_law_same a b) (orb(cm_law_bool apis identity_role a, cm_law_bool apis identity_role b)))
           "the registered Boolean operation returns the same value by a proven identity or idempotence law; review the condition before simplifying"
           ctx call state
     else state;
@@ -219,8 +189,7 @@ def cm_collection_operand_laws (intern : InternState) (ctx : CmContext)
     let role : Nat := cm_call_role call in
     let args : List CmValue := cm_call_args call in
     let concatenation : Bool := andb (eq_nat role 21)
-        (orb (cm_law_empty_text(intern, cm_arg_at 0 args))
-          (cm_law_empty_text(intern, cm_arg_at 1 args))) in
+        (orb (cm_law_empty_text(intern, cm_arg_at 0 args)) (cm_law_empty_text(intern, cm_arg_at 1 args))) in
     let text_state : CmState := cm_call_law CmEmptyConcatProof CmEmptyText 2 concatenation
         "the registered string concatenation has a proven empty-string operand; the other string is unchanged; preserve evaluation when removing the concatenation"
         ctx call state in
@@ -233,8 +202,7 @@ def cm_collection_operand_laws (intern : InternState) (ctx : CmContext)
 -- A dynamic Nat, a missing fact or an IO-wrapped literal cannot establish it.
 def cm_law_nat_le (a : CmValue) (b : CmValue) : Bool :=
     andb (andb(eq_nat(cm_value_kind a, 3), eq_nat(cm_value_kind b, 3)))
-      (andb (andb(notb (cm_value_io a), notb (cm_value_io b)))
-        (leb_nat(cm_value_id a, cm_value_id b)));
+      (andb (andb(notb (cm_value_io a), notb (cm_value_io b))) (leb_nat(cm_value_id a, cm_value_id b)));
 
 -- The intern pool stores character codes. Byte-index contracts require the
 -- byte length of the reconstructed string, not the number of character codes.
@@ -242,8 +210,7 @@ def cm_law_nat_le (a : CmValue) (b : CmValue) : Bool :=
 def cm_law_text_size (intern : InternState) (value : CmValue) : Maybe Nat :=
     if andb(eq_nat(cm_value_kind value, 4), notb (cm_value_io value)) then
       let (MkIntern _ _ strings _) := intern in
-      (fix go (entries : List (Pair (List Nat) Nat)) : Maybe Nat :=
-        match entries with
+      (fix go (entries : List (Pair (List Nat) Nat)) : Maybe Nat := match entries with
         | Nil => Nothing Nat
         | Cons entry rest => let (MkPair codes id) := entry in
           if eq_nat(id, cm_value_id value) then
@@ -255,29 +222,23 @@ def cm_law_text_size (intern : InternState) (value : CmValue) : Maybe Nat :=
 def cm_law_text_outside (intern : InternState) (text : CmValue) (index : CmValue) : Bool :=
     if andb(eq_nat(cm_value_kind index, 3), notb (cm_value_io index)) then
       match cm_law_text_size intern text with
-      | Nothing => False
-      | Just size => leb_nat(size, cm_value_id index)
-      end
+      | Nothing => False | Just size => leb_nat(size, cm_value_id index) end
     else False;
 
 def cm_extremum_operand_laws (ctx : CmContext) (call : ClippyCallFact) (state : CmState) : CmState :=
     let role : Nat := cm_call_role call in
     let a : CmValue := cm_arg_at(0, cm_call_args call) in
     let b : CmValue := cm_arg_at(1, cm_call_args call) in
-    if eq_nat role 33 then
-      cm_call_law CmDegenerateClampProof CmEqualBounds 3 (cm_law_same a b)
+    if eq_nat role 33 then cm_call_law CmDegenerateClampProof CmEqualBounds 3 (cm_law_same a b)
         "the resolved Nat clamp has identical lower and upper value identities and returns that bound for every input; review the interval and preserve input evaluation"
         ctx call state
     else
-      if elem Nat eq_nat role [44,45] then
-        cm_call_law CmExtremumOperandProof CmExtremumIdentity 2
+      if elem Nat eq_nat role [44,45] then cm_call_law CmExtremumOperandProof CmExtremumIdentity 2
           (orb(cm_law_same a b, orb(cm_law_nat 0 a, cm_law_nat 0 b)))
           "the resolved Nat minimum/maximum has equal operands or a zero boundary: minimum with zero is zero, maximum with zero is the other value; review the operands before simplifying"
           ctx call state
-      else
-        cm_call_law CmTrivialPowerProof CmTrivialExponent 2
-          (andb (eq_nat role 46) (orb (cm_law_nat 1 a)
-            (orb(cm_law_nat 0 b, cm_law_nat 1 b))))
+      else cm_call_law CmTrivialPowerProof CmTrivialExponent 2
+          (andb (eq_nat role 46) (orb (cm_law_nat 1 a) (orb(cm_law_nat 0 b, cm_law_nat 1 b))))
           "the resolved Nat power has exponent zero or one, or base one; exponent zero returns one even when the base is zero; preserve argument evaluation when simplifying"
           ctx call state;
 
@@ -289,34 +250,28 @@ def cm_text_operand_laws (intern : InternState) (ctx : CmContext)
     let second : CmValue := cm_arg_at 1 args in
     let third : CmValue := cm_arg_at 2 args in
     if eq_nat role 47 then
-      cm_call_law CmUnchangedReplaceProof CmUnchangedReplacement 3
-        (cm_law_same second third)
+      cm_call_law CmUnchangedReplaceProof CmUnchangedReplacement 3 (cm_law_same second third)
         "the resolved text replacement uses the same known value for the needle and replacement and cannot change the text; retain original argument evaluation when removing the scan"
         ctx call state
     else
       if eq_nat role 48 then
-        if cm_law_empty_text intern second then
-          cm_call_law CmEmptySearchProof CmEmptyText 2 True
+        if cm_law_empty_text intern second then cm_call_law CmEmptySearchProof CmEmptyText 2 True
             "the resolved starts/ends/contains predicate searches for an explicitly present empty string and is always true; review the search term"
             ctx call state
-        else
-          cm_call_law CmReflexiveSearchProof CmSameValue 2 (cm_law_same text second)
+        else cm_call_law CmReflexiveSearchProof CmSameValue 2 (cm_law_same text second)
             "the resolved starts/ends/contains predicate searches a string for the same semantic value and is always true; review the operands"
             ctx call state
       else
         if eq_nat role 49 then
-          cm_call_law CmTextByteBoundsProof CmIndexOutsideText 2
-            (cm_law_text_outside intern text second)
+          cm_call_law CmTextByteBoundsProof CmIndexOutsideText 2 (cm_law_text_outside intern text second)
             "the resolved byte lookup has an index at or beyond the proven literal byte length and returns the out-of-range sentinel zero; review the index, not a guessed character count"
             ctx call state
         else
           if eq_nat role 50 then
-            if cm_law_nat 0 third then
-              cm_call_law CmEmptySliceProof CmZeroCount 3 True
+            if cm_law_nat 0 third then cm_call_law CmEmptySliceProof CmZeroCount 3 True
                 "the resolved string slice receives a zero byte count and always returns empty text; review the count while preserving evaluation"
                 ctx call state
-            else
-              cm_call_law CmTextSliceBoundsProof CmIndexOutsideText 3
+            else cm_call_law CmTextSliceBoundsProof CmIndexOutsideText 3
                 (andb (cm_law_text_outside intern text second)
                   (andb(eq_nat(cm_value_kind third, 3), notb (cm_value_io third))))
                 "the resolved string slice starts at or beyond the proven literal byte length with a positive count and returns empty text; the third argument is a count, not an end offset"
@@ -335,21 +290,17 @@ def cm_operand_laws (unit : ClippySemanticUnit) (apis : CmApiIndex)
 private def cm_raw_boundary_call (unit : ClippySemanticUnit) (ctx : CmContext)
     (call : ClippyCallFact) (state : CmState) (kind : CmProofKind) (message : String) : CmState :=
     if cm_boundary unit (cm_owner ctx) (cm_call_role call) then state
-    else cm_finding (cm_proof_for kind (cm_owner ctx) (cm_call_node call)
-      (cm_branch ctx) (cm_epoch state)
+    else cm_finding (cm_proof_for kind (cm_owner ctx) (cm_call_node call) (cm_branch ctx) (cm_epoch state)
       [cm_known_fact CmCalleeResolved True, cm_known_fact CmOutsideOwner True] message) state;
 
 def cm_boundary_call (unit : ClippySemanticUnit) (ctx : CmContext)
     (call : ClippyCallFact) (state : CmState) : CmState :=
     let role : Nat := cm_call_role call in
-    if eq_nat role 1 then
-      cm_raw_boundary_call unit ctx call state CmRawReadProof
+    if eq_nat role 1 then cm_raw_boundary_call unit ctx call state CmRawReadProof
         "raw filesystem read crosses its declared owner boundary; use the checked read API"
-    else if eq_nat role 2 then
-      cm_raw_boundary_call unit ctx call state CmRawWriteProof
+    else if eq_nat role 2 then cm_raw_boundary_call unit ctx call state CmRawWriteProof
         "raw filesystem write crosses its declared owner boundary; use the checked write API"
-    else if eq_nat role 3 then
-      cm_raw_boundary_call unit ctx call state CmRawProcessProof
+    else if eq_nat role 3 then cm_raw_boundary_call unit ctx call state CmRawProcessProof
         "raw process launch crosses its declared owner boundary; use the checked process API"
     else if eq_nat role 4 then
       if andb(notb (cm_policy ctx), cm_unrecovered_error ctx state) then
@@ -358,8 +309,7 @@ def cm_boundary_call (unit : ClippySemanticUnit) (ctx : CmContext)
           cm_finding (cm_proof_for CmFailureExitProof (cm_owner ctx) (cm_call_node call)
             (cm_branch ctx) (cm_epoch state)
             [cm_known_fact CmCalleeResolved True, cm_known_fact CmCheckedProducer True,
-             cm_known_fact CmFailurePath True, cm_known_fact CmNoRecovery True,
-             cm_known_fact CmZeroExit True]
+             cm_known_fact CmFailurePath True, cm_known_fact CmNoRecovery True, cm_known_fact CmZeroExit True]
             "the resolved exit API receives zero on a checked failure arm; preserve the failure exit status") state
         else state
       else state
@@ -370,29 +320,23 @@ def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
     let observe (next : CmState) (value : CmValue) : CmState := cm_observe 4 node value next in
     match eq_nat(cm_value_kind callee, 2) with
-    | False =>
-        let observed : CmState := foldl CmValue CmState observe state args in
+    | False => let observed : CmState := foldl CmValue CmState observe state args in
         let recursive : Bool := cm_is_self ctx callee in
         let call : ClippyCallFact := CmCall node (cm_value_id callee) (cm_branch ctx)
           (cm_epoch observed) 0 False 0 args recursive in
-        Right QualityInputError (Pair CmValue CmState)
-          (MkPair CmValue CmState
+        Right QualityInputError (Pair CmValue CmState) (MkPair CmValue CmState
             (CmValueOf (match recursive with | True => 10 | False => 6 end) node
               0 False (any CmValue cm_value_taint args) False)
             (cm_barrier (cm_event(CmCallEvent call, observed))))
     | True => match cm_api_lookup(cm_value_id callee, apis) with
       | Nothing => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "resolved call lost declaration metadata")
-      | Just api =>
-        let argc : Nat := length CmValue args in
+      | Just api => let argc : Nat := length CmValue args in
         let arity : Nat := cm_api_arity api in
         match eq_nat argc arity with
-        | False =>
-            let observed : CmState := foldl CmValue CmState observe state args in
-            Right QualityInputError (Pair CmValue CmState)
-              (MkPair CmValue CmState (cm_unknown node)
+        | False => let observed : CmState := foldl CmValue CmState observe state args in
+            Right QualityInputError (Pair CmValue CmState) (MkPair CmValue CmState (cm_unknown node)
                 (match ltb_nat argc arity with | True => observed | False => cm_barrier observed end))
-        | True =>
-            let contract : CmContract := cm_api_contract api in
+        | True => let contract : CmContract := cm_api_contract api in
             let direct_role : Nat := cm_contract_role contract in
             let role : Nat := match eq_nat direct_role 0 with
               | True => cs_work_role (cm_api_summary api) | False => direct_role end in
@@ -431,8 +375,7 @@ def cm_apply_call (unit : ClippySemanticUnit) (apis : CmApiIndex)
             let executed : CmState := cm_execute node value (cm_event (CmCallEvent call) updated) in
             let flowed : CmState := match cm_pure_parse value with
               | True => cm_observe 10 node value executed | False => executed end in
-            let rendered : CmState := if
-                andb (elem Nat eq_nat role [5,6])
+            let rendered : CmState := if andb (elem Nat eq_nat role [5,6])
                   (any CmValue cm_value_taint args) then
                 cm_event(CmFlowEvent (CmFlow node 6 (cm_value_id (cm_last_value args))), flowed)
               else flowed in
@@ -450,8 +393,7 @@ def cm_arm_outcome (ctx : CmContext) (node : Nat) (value : CmValue) (state : CmS
       else
         let converted : Bool := eq_nat(cm_value_kind value, 8) in
         if converted then
-          cm_finding (cm_proof_for CmFailureSuccessProof (cm_owner ctx) node
-            (cm_branch ctx) (cm_epoch state)
+          cm_finding (cm_proof_for CmFailureSuccessProof (cm_owner ctx) node (cm_branch ctx) (cm_epoch state)
             [cm_known_fact CmCheckedProducer True, cm_known_fact CmFailurePath True,
              cm_known_fact CmNoRecovery True, cm_known_fact CmSuccessConstructor True]
             "a checked failure arm returns success without recovery; propagate the failure or make the recovery contract explicit")

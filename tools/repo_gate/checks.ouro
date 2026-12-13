@@ -1,32 +1,19 @@
 -- Focused Ouro-native repository, documentation, project, and workflow checks.
 
-import "report.ouro",
-  "policy.ouro",
-  "workflow_surface.ouro",
-  "paths.ouro",
-  "../../std/fs.ouro",
-  "../../std/listx.ouro",
-  "../../std/pathx.ouro",
-  "../../std/stringx.ouro",
-  "../../std/text.ouro",
-  "../../std/natx.ouro",
-  "../../std/json_types.ouro",
-  "../quality/json_surface.ouro";
+import "report.ouro", "policy.ouro", "workflow_surface.ouro", "paths.ouro",
+  "../../std/fs.ouro", "../../std/listx.ouro", "../../std/pathx.ouro", "../../std/stringx.ouro",
+  "../../std/text.ouro", "../../std/natx.ouro", "../../std/json_types.ouro", "../quality/json_surface.ouro";
 
 
-def repo_path_issues (root : String) (probe : String -> IO Bool)
-    (reject : Bool -> Bool) (message : String)
+def repo_path_issues (root : String) (probe : String -> IO Bool) (reject : Bool -> Bool) (message : String)
     (paths : List String) (issues : List GateIssue) : IO (List GateIssue) :=
-    io_fold String (List GateIssue)
-      (fun (acc : List GateIssue) (relative : String) =>
+    io_fold String (List GateIssue) (fun (acc : List GateIssue) (relative : String) =>
         do let! present := probe (repo_join root relative);
-           io_pure (List GateIssue)
-             (if reject present then issue_add message relative acc else acc))
+           io_pure (List GateIssue) (if reject present then issue_add message relative acc else acc))
       issues paths;
 
 
-def require_files_go (root : String) (files : List String)
-    (issues : List GateIssue) : IO (List GateIssue) :=
+def require_files_go (root : String) (files : List String) (issues : List GateIssue) : IO (List GateIssue) :=
     repo_path_issues root fs_is_file notb "missing required file" files issues;
 
 
@@ -35,10 +22,8 @@ def required_file_check (name : String) (root : String) (files : List String) : 
        io_pure(GateCheck, gate_check name issues)
 
 
-def retired_paths_go (root : String) (paths : List String)
-    (issues : List GateIssue) : IO (List GateIssue) :=
-    repo_path_issues root fs_exists (fun (present : Bool) => present)
-      "retired path is present" paths issues;
+def retired_paths_go (root : String) (paths : List String) (issues : List GateIssue) : IO (List GateIssue) :=
+    repo_path_issues root fs_exists (fun (present : Bool) => present) "retired path is present" paths issues;
 
 
 def retired_path_check (name : String) (root : String) (paths : List String) : IO GateCheck :=
@@ -49,44 +34,33 @@ def retired_path_check (name : String) (root : String) (paths : List String) : I
 def with_file_text_io (root : String) (rel : String) (issues : List GateIssue)
     (k : String -> IO (List GateIssue)) : IO (List GateIssue) :=
     match! fs_read_checked (repo_join root rel) with
-    | Left e =>
-        io_pure (List GateIssue)
-          (issue_add (fs_error_message e) rel issues)
+    | Left e => io_pure (List GateIssue) (issue_add (fs_error_message e) rel issues)
     | Right text => k text
     end
 
-def gate_from_file (name : String) (root : String) (rel : String)
-    (k : String -> GateCheck) : IO GateCheck :=
+def gate_from_file (name : String) (root : String) (rel : String) (k : String -> GateCheck) : IO GateCheck :=
     match! fs_read_checked (repo_join root rel) with
-    | Left e =>
-        io_pure GateCheck
-          (gate_check name
-            ([ gate_issue(fs_error_message e, rel) ] : List GateIssue))
+    | Left e => io_pure GateCheck (gate_check name ([ gate_issue(fs_error_message e, rel) ] : List GateIssue))
     | Right text => io_pure(GateCheck, k text)
     end
 
 
-def link_marker (target : String) : String :=
-    str_cat3 "](" target ")";
+def link_marker (target : String) : String := str_cat3 "](" target ")";
 
 
-def index_link_issues (text : String) (targets : List String)
-    (issues : List GateIssue) : List GateIssue :=
-  foldl String (List GateIssue)
-    (fun (acc : List GateIssue) (target : String) =>
+def index_link_issues (text : String) (targets : List String) (issues : List GateIssue) : List GateIssue :=
+  foldl String (List GateIssue) (fun (acc : List GateIssue) (target : String) =>
       if str_contains(text, link_marker target) then acc
       else issue_add (str_concat "documentation index missing link: " target) "docs/README.md" acc)
     issues targets;
 
 
 def docs_index_check (root : String) (targets : List String) : IO GateCheck :=
-    gate_from_file "docs-index-links" root "docs/README.md"
-      (fun (text : String) =>
-        let issues : List GateIssue :=
-          if str_null text then
-            ([ gate_issue "missing documentation index" "docs/README.md" ] : List GateIssue)
-          else index_link_issues text targets (Nil GateIssue) in
-        gate_check "docs-index-links" issues)
+    gate_from_file "docs-index-links" root "docs/README.md" (fun (text : String) =>
+      let issues : List GateIssue := if str_null text then
+          ([ gate_issue "missing documentation index" "docs/README.md" ] : List GateIssue)
+        else index_link_issues text targets (Nil GateIssue) in
+      gate_check "docs-index-links" issues)
 
 
 private def markdown_inventory_from_paths (docs : List String) : GateCheck :=
@@ -101,69 +75,53 @@ private def markdown_inventory_from_paths (docs : List String) : GateCheck :=
 
 
 
-def link_path_part (raw : String) : String :=
-    str_before(str_before(str_before(str_trim raw, " "), "#"), "?");
+def link_path_part (raw : String) : String := str_before(str_before(str_before(str_trim raw, " "), "#"), "?");
 
 
 def link_external (target : String) : Bool :=
-    orb (str_starts target "#")
-      (orb (str_starts target "//")
-        (orb (str_starts target "mailto:")
-          (str_contains target "://")));
+    orb (str_starts target "#") (orb (str_starts target "//")
+      (orb (str_starts target "mailto:") (str_contains target "://")));
 
 
-def link_escapes_repo (rel : String) : Bool :=
-    repo_path_escapes_root rel;
+def link_escapes_repo (rel : String) : Bool := repo_path_escapes_root rel;
 
 
 def md_link_step (line : String) : Maybe (Pair String String) :=
     match str_split_first line "](" with
     | Nothing => Nothing (Pair String String)
-    | Just p =>
-        let (MkPair _ after_open) := p in
-        match str_split_first after_open ")" with
-        | Nothing => Nothing (Pair String String)
-        | Just q =>
-            let (MkPair target rest) := q in
-            Just(Pair String String, MkPair String String target rest)
-        end
+    | Just p => let (MkPair _ after_open) := p in
+      match str_split_first after_open ")" with
+      | Nothing => Nothing (Pair String String)
+      | Just q => let (MkPair target rest) := q in
+        Just(Pair String String, MkPair String String target rest)
+      end
     end;
 
 
 def markdown_line_link_issues (root : String) (doc : String)
     (initial_line : String) (initial_issues : List GateIssue) : IO (List GateIssue) :=
-  (fix scan (fuel : Nat) (line : String) (issues : List GateIssue)
-      : IO (List GateIssue) :=
+  (fix scan (fuel : Nat) (line : String) (issues : List GateIssue) : IO (List GateIssue) :=
     match fuel with
     | Z => io_pure (List GateIssue)
         (issue_add "Markdown link scan exhausted its input-length bound" doc issues)
-    | S next =>
-    match md_link_step line with
-    | Nothing => io_pure(List GateIssue, issues)
-    | Just pair =>
-        let (MkPair raw rest) := pair in
+    | S next => match md_link_step line with
+      | Nothing => io_pure(List GateIssue, issues)
+      | Just pair => let (MkPair raw rest) := pair in
         let target : String := link_path_part raw in
         match orb(str_null target, link_external target) with
         | True => scan next rest issues
-        | False =>
-            let candidate : String :=
-              if path_is_abs target then path_normalize target
+        | False => let candidate : String := if path_is_abs target then path_normalize target
               else path_join_normalized ([path_dirname doc, target] : List String) in
             match link_escapes_repo candidate with
-            | True =>
-                scan next rest
-                  (issue_add (str_concat "relative Markdown link escapes repository: " target)
-                    doc issues)
-            | False =>
-                match! fs_exists (repo_join root candidate) with
+            | True => scan next rest
+                (issue_add (str_concat "relative Markdown link escapes repository: " target) doc issues)
+            | False => match! fs_exists (repo_join root candidate) with
                 | True => scan next rest issues
-                | False =>
-                    scan next rest
-                      (issue_add (str_concat "broken Markdown link: " target) doc issues)
+                | False => scan next rest (issue_add (str_concat "broken Markdown link: " target) doc issues)
                 end
             end
         end
-    end
+      end
     -- Each link consumes input, so the line length bounds recursion fuel.
     end) (S (str_len initial_line)) initial_line initial_issues;
 
@@ -171,24 +129,18 @@ def markdown_line_link_issues (root : String) (doc : String)
 def markdown_lines_link_issues (root : String) (doc : String)
     (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (line : String) =>
-      markdown_line_link_issues root doc line acc)
-    issues lines;
+    (fun (acc : List GateIssue) (line : String) => markdown_line_link_issues root doc line acc) issues lines;
 
 
-def markdown_doc_link_issues (root : String) (doc : String) (issues : List GateIssue)
-    : IO (List GateIssue) :=
+def markdown_doc_link_issues (root : String) (doc : String) (issues : List GateIssue) : IO (List GateIssue) :=
     with_file_text_io root doc issues
-      (fun (text : String) =>
-        markdown_lines_link_issues root doc (str_lines text) issues)
+      (fun (text : String) => markdown_lines_link_issues root doc (str_lines text) issues)
 
 
 def markdown_docs_link_issues (root : String) (docs : List String)
     (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (doc : String) =>
-      markdown_doc_link_issues root doc acc)
-    issues docs;
+    (fun (acc : List GateIssue) (doc : String) => markdown_doc_link_issues root doc acc) issues docs;
 
 
 
@@ -207,10 +159,7 @@ def token_file_exts : List String :=
 
 
 def token_clean (token : String) : String :=
-    foldl String String
-      (fun (acc : String) (mark : String) => str_replace acc mark "")
-      token
-      token_punct;
+    foldl String String (fun (acc : String) (mark : String) => str_replace acc mark "") token token_punct;
 
 
 def token_has_repo_prefix (token : String) : Bool :=
@@ -221,8 +170,7 @@ def token_has_file_ext (token : String) : Bool :=
     any String (fun (ext : String) => repo_path_has_ext token ext) token_file_exts;
 
 
-def token_has_glob (token : String) : Bool :=
-    orb(str_contains token "*", str_contains token "?");
+def token_has_glob (token : String) : Bool := orb(str_contains token "*", str_contains token "?");
 
 
 def documented_token_issue (root : String) (doc : String) (raw : String)
@@ -231,12 +179,10 @@ def documented_token_issue (root : String) (doc : String) (raw : String)
     match andb (notb (token_has_glob token))
           (andb(token_has_repo_prefix token, token_has_file_ext token)) with
     | False => io_pure(List GateIssue, issues)
-    | True =>
-        match! fs_exists (repo_join root token) with
+    | True => match! fs_exists (repo_join root token) with
         | True => io_pure(List GateIssue, issues)
-        | False =>
-            io_pure (List GateIssue)
-              (issue_add (str_concat "documented path does not exist: " token) doc issues)
+        | False => io_pure (List GateIssue)
+            (issue_add (str_concat "documented path does not exist: " token) doc issues)
         end
     end;
 
@@ -244,15 +190,11 @@ def documented_token_issue (root : String) (doc : String) (raw : String)
 def documented_tokens_issues (root : String) (doc : String)
     (tokens : List String) (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (token : String) =>
-      documented_token_issue root doc token acc)
-    issues tokens;
+    (fun (acc : List GateIssue) (token : String) => documented_token_issue root doc token acc) issues tokens;
 
 
 def documented_line_may_have_path (line : String) : Bool :=
-    any String
-      (fun (prefix : String) => str_contains line prefix)
-      token_repo_prefixes;
+    any String (fun (prefix : String) => str_contains line prefix) token_repo_prefixes;
 
 
 -- The extracted runtime keeps its arena for the process lifetime. Tokenize one
@@ -260,50 +202,38 @@ def documented_line_may_have_path (line : String) : Bool :=
 -- that cannot satisfy the repository-prefix rule.
 def documented_lines_issues (root : String) (doc : String)
     (lines : List String) (issues : List GateIssue) : IO (List GateIssue) :=
-  io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (line : String) =>
-      if documented_line_may_have_path line then
-        documented_tokens_issues root doc (str_tokens line) acc
-      else io_pure(List GateIssue, acc))
-    issues lines;
+  io_fold String (List GateIssue) (fun (acc : List GateIssue) (line : String) =>
+    if documented_line_may_have_path line then documented_tokens_issues root doc (str_tokens line) acc
+    else io_pure(List GateIssue, acc)) issues lines;
 
 
-def documented_doc_issues (root : String) (doc : String) (issues : List GateIssue)
-    : IO (List GateIssue) :=
+def documented_doc_issues (root : String) (doc : String) (issues : List GateIssue) : IO (List GateIssue) :=
     with_file_text_io root doc issues
-      (fun (text : String) =>
-        documented_lines_issues root doc (str_lines text) issues)
+      (fun (text : String) => documented_lines_issues root doc (str_lines text) issues)
 
 
 def documented_docs_issues (root : String) (docs : List String)
     (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (doc : String) =>
-      documented_doc_issues root doc acc)
-    issues docs;
+    (fun (acc : List GateIssue) (doc : String) => documented_doc_issues root doc acc) issues docs;
 
 
 
-def markdown_path_checks (root : String) (docs : List String)
-    : IO (Pair GateCheck GateCheck) :=
-    do let! issues :=
-         io_fold String (Pair (List GateIssue) (List GateIssue))
+def markdown_path_checks (root : String) (docs : List String) : IO (Pair GateCheck GateCheck) :=
+    do let! issues := io_fold String (Pair (List GateIssue) (List GateIssue))
            (fun (acc : Pair (List GateIssue) (List GateIssue)) (doc : String) =>
              let (MkPair links paths) := acc in
              match! fs_read_checked (repo_join root doc) with
-             | Left error =>
-                 let reason : String := fs_error_message error in
-                 io_pure (Pair (List GateIssue) (List GateIssue))
-                   (MkPair (List GateIssue) (List GateIssue)
-                     (issue_add reason doc links) (issue_add reason doc paths))
-             | Right text =>
-                 let lines : List String := str_lines text in
-                 do let! next_links := markdown_lines_link_issues root doc lines links;
-                    let! next_paths := documented_lines_issues root doc lines paths;
-                    io_pure (Pair (List GateIssue) (List GateIssue))
-                      (MkPair (List GateIssue) (List GateIssue) next_links next_paths)
-             end)
-           (MkPair (List GateIssue) (List GateIssue) [] []) docs;
+             | Left error => let reason : String := fs_error_message error in
+               io_pure (Pair (List GateIssue) (List GateIssue))
+                 (MkPair (List GateIssue) (List GateIssue)
+                   (issue_add reason doc links) (issue_add reason doc paths))
+             | Right text => let lines : List String := str_lines text in
+               do let! next_links := markdown_lines_link_issues root doc lines links;
+                  let! next_paths := documented_lines_issues root doc lines paths;
+                  io_pure (Pair (List GateIssue) (List GateIssue))
+                    (MkPair (List GateIssue) (List GateIssue) next_links next_paths)
+             end) (MkPair (List GateIssue) (List GateIssue) [] []) docs;
        (let (MkPair links paths) := issues in
        io_pure (Pair GateCheck GateCheck)
          (MkPair GateCheck GateCheck (gate_check "markdown-relative-links" links)
@@ -313,55 +243,37 @@ def markdown_path_checks (root : String) (docs : List String)
 def readme_source_from_marker (text : String) : Maybe String :=
     match str_split_first text "readme-example:" with
     | Nothing => Nothing String
-    | Just after_marker =>
-        match after_marker with
-        | MkPair _ rest =>
-            match str_split_first rest "-->" with
+    | Just after_marker => match after_marker with
+        | MkPair _ rest => match str_split_first rest "-->" with
             | Nothing => Nothing String
-            | Just p =>
-                let (MkPair source _) := p in
-                Just(String, str_trim source)
+            | Just p => let (MkPair source _) := p in
+              Just(String, str_trim source)
             end
         end
     end;
 
 
-def readme_block (text : String) : Maybe String :=
-    str_between text "```ouro\n" "\n```";
+def readme_block (text : String) : Maybe String := str_between text "```ouro\n" "\n```";
 
 
 def readme_example_check (root : String) : IO GateCheck :=
     match! fs_read_checked (repo_join root "README.md") with
-    | Left e =>
-        io_pure GateCheck
-          (gate_check "readme-example-marker"
-            ([ gate_issue(fs_error_message e, "README.md") ] : List GateIssue))
+    | Left e => io_pure GateCheck (gate_check "readme-example-marker"
+          ([ gate_issue(fs_error_message e, "README.md") ] : List GateIssue))
     | Right text =>
     match readme_source_from_marker text with
-    | Nothing =>
-        io_pure GateCheck
-          (gate_check "readme-example-marker"
-            ([ gate_issue "README has no synchronized Ouro example marker" "README.md" ] : List GateIssue))
-    | Just source =>
-        match! fs_is_file (repo_join root source) with
-        | False =>
-            io_pure GateCheck
-              (gate_check "readme-example-marker"
+    | Nothing => io_pure GateCheck (gate_check "readme-example-marker"
+          ([ gate_issue "README has no synchronized Ouro example marker" "README.md" ] : List GateIssue))
+    | Just source => match! fs_is_file (repo_join root source) with
+        | False => io_pure GateCheck (gate_check "readme-example-marker"
                 ([ gate_issue(str_concat "README example source does not exist: " source, "README.md") ] : List GateIssue))
-        | True =>
-            match! fs_read_checked (repo_join root source) with
-            | Left e =>
-                io_pure GateCheck
-                  (gate_check "readme-example-marker"
-                    ([ gate_issue(fs_error_message e, source) ] : List GateIssue))
-            | Right source_text =>
-                let issues : List GateIssue :=
-                  match readme_block text with
-                  | Nothing =>
-                      [ gate_issue "README Ouro example block is missing" "README.md" ]
-                  | Just block =>
-                      if str_eq(str_trim block, str_trim source_text) then Nil GateIssue
-                      else [ gate_issue(str_concat "README example drifted from " source, "README.md") ]
+        | True => match! fs_read_checked (repo_join root source) with
+            | Left e => io_pure GateCheck (gate_check "readme-example-marker"
+                  ([ gate_issue(fs_error_message e, source) ] : List GateIssue))
+            | Right source_text => let issues : List GateIssue := match readme_block text with
+                  | Nothing => [ gate_issue "README Ouro example block is missing" "README.md" ]
+                  | Just block => if str_eq(str_trim block, str_trim source_text) then Nil GateIssue
+                    else [ gate_issue(str_concat "README example drifted from " source, "README.md") ]
                   end in
                 io_pure(GateCheck, gate_check "readme-example-marker" issues)
             end
@@ -373,37 +285,30 @@ def readme_example_check (root : String) : IO GateCheck :=
 def active_syntax_token_issues (text : String) (tokens : List String)
     (issues : List GateIssue) : List GateIssue :=
     let lower_text : String := str_lower text in
-    foldl String (List GateIssue)
-      (fun (acc : List GateIssue) (token : String) =>
+    foldl String (List GateIssue) (fun (acc : List GateIssue) (token : String) =>
         if str_contains(lower_text, str_lower token) then acc
-        else issue_add (str_concat "syntax documentation missing active form: " token)
-          "docs/syntax.md" acc)
+        else issue_add (str_concat "syntax documentation missing active form: " token) "docs/syntax.md" acc)
       issues tokens;
 
 
 def active_syntax_docs_check (root : String) : IO GateCheck :=
-    gate_from_file "active-syntax-docs" root "docs/syntax.md"
-      (fun (text : String) =>
-        let issues : List GateIssue :=
-          active_syntax_token_issues text syntax_tokens (Nil GateIssue) in
-        gate_check "active-syntax-docs" issues)
+    gate_from_file "active-syntax-docs" root "docs/syntax.md" (fun (text : String) =>
+      let issues : List GateIssue := active_syntax_token_issues text syntax_tokens (Nil GateIssue) in
+      gate_check "active-syntax-docs" issues)
 
 
 def smith_feature_issues (features : List Json) (required : List String)
     (issues : List GateIssue) : List GateIssue :=
-  foldl String (List GateIssue)
-    (fun (acc : List GateIssue) (feature : String) =>
-      match any Json (fun (value : Json) =>
-        match gate_jsonx_as_string value with
-        | Just name => str_eq name feature
-        | Nothing => False
-        end) features with
-      | True => acc
-      | False =>
-          issue_add (str_concat "Anvil registry missing active syntax strategy " feature)
-            "quality/smith/strategies.json" acc
-      end)
-    issues required;
+  foldl String (List GateIssue) (fun (acc : List GateIssue) (feature : String) =>
+    match any Json (fun (value : Json) =>
+      match gate_jsonx_as_string value with
+      | Just name => str_eq name feature
+      | Nothing => False
+      end) features with
+    | True => acc
+    | False => issue_add (str_concat "Anvil registry missing active syntax strategy " feature)
+        "quality/smith/strategies.json" acc
+    end) issues required;
 
 
 def smith_strategy_issues (text : String) : List GateIssue :=
@@ -414,8 +319,7 @@ def smith_strategy_issues (text : String) : List GateIssue :=
     | Just registry =>
         match gate_jsonx_path(registry, ["layers", "surface", "generator_features"] : List String) with
         | Nothing => invalid
-        | Just value =>
-            match gate_jsonx_as_array value with
+        | Just value => match gate_jsonx_as_array value with
             | Nothing => invalid
             | Just features => smith_feature_issues features smith_required_features (Nil GateIssue)
             end
@@ -436,64 +340,50 @@ def sample_pair_source (rel : String) : String :=
     str_concat(path_dirname rel, str_concat("/", str_concat(path_stem rel, ".ouro")));
 
 
-def sample_pair_path_issues (root : String) (rel : String) (issues : List GateIssue)
-    : IO (List GateIssue) :=
+def sample_pair_path_issues (root : String) (rel : String) (issues : List GateIssue) : IO (List GateIssue) :=
     let source : String := sample_pair_source rel in
     match! fs_is_file (repo_join root source) with
     | True => io_pure(List GateIssue, issues)
-    | False =>
-        io_pure (List GateIssue)
-          (issue_add (str_concat "sample companion has no matching .ouro source: " source)
-            rel issues)
+    | False => io_pure (List GateIssue)
+        (issue_add (str_concat "sample companion has no matching .ouro source: " source) rel issues)
     end
 
 
 def sample_pair_paths_issues (root : String) (rels : List String)
     (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (rel : String) =>
-      sample_pair_path_issues root rel acc)
-    issues rels;
+    (fun (acc : List GateIssue) (rel : String) => sample_pair_path_issues root rel acc) issues rels;
 
 
 def sample_root_paths (root : String) (sample_root : String) : IO (List String) :=
     match! fs_is_dir (repo_join root sample_root) with
     | False => io_pure(List String, Nil String)
-    | True =>
-        do let! files := fs_walk (repo_join root sample_root);
-           io_pure (List String)
-             (map String String (path_relative root) files)
+    | True => do let! files := fs_walk (repo_join root sample_root);
+         io_pure (List String) (map String String (path_relative root) files)
     end
 
 
-def sample_roots_paths (root : String) (roots : List String)
-    (acc : List String) : IO (List String) :=
-  (fix go (remaining : List String) (paths : List String)
-      : IO (List String) :=
+def sample_roots_paths (root : String) (roots : List String) (acc : List String) : IO (List String) :=
+  (fix go (remaining : List String) (paths : List String) : IO (List String) :=
     match remaining with
     | Nil => io_pure(List String, paths)
     | Cons sample_root rest =>
-      do let! more := sample_root_paths root sample_root;
-         go(rest, append String paths more)
+      do let! more := sample_root_paths root sample_root; go(rest, append String paths more)
     end) roots acc;
 
 
 def sample_pairs_check (root : String) : IO GateCheck :=
     do let! paths := sample_roots_paths root sample_roots (Nil String);
-       let companions : List String :=
-         filter String companion_path (str_sort paths) in
+       let companions : List String := filter String companion_path (str_sort paths) in
        do let! issues := sample_pair_paths_issues root companions (Nil GateIssue);
-          io_pure GateCheck
-            (gate_check_metrics "sample-companion-pairs"
-              ([ nat_metric("companions", length String companions) ] : List GateMetric) issues)
+          io_pure GateCheck (gate_check_metrics "sample-companion-pairs"
+            ([ nat_metric("companions", length String companions) ] : List GateMetric) issues)
 
 
-def api_std_page (rel : String) : Bool :=
-    andb(str_starts rel "docs/api/std_", path_ends_md rel);
+def api_std_page (rel : String) : Bool := andb(str_starts rel "docs/api/std_", path_ends_md rel);
 
 
-def std_module_path (rel : String) : Bool :=
-    andb(str_starts rel "std/", repo_path_has_ext rel ".ouro");
+def std_module_path (rel : String) : Bool := andb(str_starts rel "std/", repo_path_has_ext rel ".ouro");
 
 
 def generated_api_presence_check (root : String) : IO GateCheck :=
@@ -501,50 +391,39 @@ def generated_api_presence_check (root : String) : IO GateCheck :=
        let! rels := repo_paths root;
        let pages : Nat := count_if String api_std_page rels in
        let stds : Nat := count_if String std_module_path rels in
-       let base_issues : List GateIssue :=
-         if index then Nil GateIssue
+       let base_issues : List GateIssue := if index then Nil GateIssue
          else [ gate_issue "missing generated API index" "docs/api/README.md" ] in
-       let issues : List GateIssue :=
-         if ltb_nat pages 10 then
+       let issues : List GateIssue := if ltb_nat pages 10 then
            issue_add "generated API reference looks too small" "docs/api" base_issues
          else base_issues in
-       io_pure GateCheck
-         (gate_check_metrics "generated-api-presence"
-           ([ nat_metric "std_modules" stds, nat_metric "api_pages" pages ] : List GateMetric) issues)
+       io_pure GateCheck (gate_check_metrics "generated-api-presence"
+         ([ nat_metric "std_modules" stds, nat_metric "api_pages" pages ] : List GateMetric) issues)
 
 
 def direct_public_doc (rel : String) : Bool :=
-    orb (str_eq rel "README.md")
-      (orb (str_eq rel "CONTRIBUTING.md")
-        (orb (str_eq rel "SECURITY.md")
-          (andb (str_starts rel "docs/")
-            (notb (str_contains(path_relative "docs" rel, "/"))))));
+    orb (str_eq rel "README.md") (orb (str_eq rel "CONTRIBUTING.md")
+      (orb (str_eq rel "SECURITY.md") (andb (str_starts rel "docs/")
+        (notb (str_contains(path_relative "docs" rel, "/"))))));
 
 
 def wording_pattern_issues (doc : String) (text : String)
     (patterns : List String) (issues : List GateIssue) : List GateIssue :=
     let lower_text : String := str_lower text in
-    foldl String (List GateIssue)
-      (fun (acc : List GateIssue) (pattern : String) =>
-        if str_contains lower_text pattern then
-          issue_add (str_concat "public documentation contains internal wording: " pattern) doc acc
-        else acc)
-      issues patterns;
+    foldl String (List GateIssue) (fun (acc : List GateIssue) (pattern : String) =>
+      if str_contains lower_text pattern then
+        issue_add (str_concat "public documentation contains internal wording: " pattern) doc acc
+      else acc) issues patterns;
 
 
-def wording_doc_issues (root : String) (doc : String) (issues : List GateIssue)
-    : IO (List GateIssue) :=
+def wording_doc_issues (root : String) (doc : String) (issues : List GateIssue) : IO (List GateIssue) :=
     wf_with_file_text root doc issues
-      (fun (text : String) =>
-        wording_pattern_issues doc text public_patterns issues)
+      (fun (text : String) => wording_pattern_issues doc text public_patterns issues)
 
 
 def wording_docs_issues (root : String) (docs : List String)
     (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (doc : String) =>
-      wording_doc_issues root doc acc)
-    issues docs;
+    (fun (acc : List GateIssue) (doc : String) => wording_doc_issues root doc acc) issues docs;
 
 
 def public_wording_check (root : String) : IO GateCheck :=
@@ -556,11 +435,9 @@ def public_wording_check (root : String) : IO GateCheck :=
 
 def required_phrase_list_issues (doc : String) (text : String)
     (phrases : List String) (issues : List GateIssue) : List GateIssue :=
-  foldl String (List GateIssue)
-    (fun (acc : List GateIssue) (phrase : String) =>
-      if str_contains text phrase then acc
-      else issue_add (str_concat "missing public contract phrase: " phrase) doc acc)
-    issues phrases;
+  foldl String (List GateIssue) (fun (acc : List GateIssue) (phrase : String) =>
+    if str_contains text phrase then acc
+    else issue_add (str_concat "missing public contract phrase: " phrase) doc acc) issues phrases;
 
 
 def required_phrase_row_issues (root : String) (row : Pair String (List String))
@@ -569,25 +446,18 @@ def required_phrase_row_issues (root : String) (row : Pair String (List String))
     let path : String := repo_join root doc in
     match! fs_is_file path with
     | False => io_pure(List GateIssue, issues)
-    | True =>
-        match! fs_read_checked path with
-        | Left e =>
-            io_pure (List GateIssue)
-              (issue_add (fs_error_message e) doc issues)
-        | Right body =>
-            io_pure (List GateIssue)
-              (required_phrase_list_issues doc body phrases issues)
+    | True => match! fs_read_checked path with
+        | Left e => io_pure (List GateIssue) (issue_add (fs_error_message e) doc issues)
+        | Right body => io_pure (List GateIssue) (required_phrase_list_issues doc body phrases issues)
         end
     end;
 
 
 def required_phrase_rows_issues (root : String)
-    (rows : List (Pair String (List String))) (issues : List GateIssue)
-    : IO (List GateIssue) :=
+    (rows : List (Pair String (List String))) (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold (Pair(String, List String)) (List GateIssue)
     (fun (acc : List GateIssue) (row : Pair String (List String)) =>
-      required_phrase_row_issues root row acc)
-    issues rows;
+      required_phrase_row_issues root row acc) issues rows;
 
 
 def public_required_phrases_check (root : String) : IO GateCheck :=
@@ -597,27 +467,21 @@ def public_required_phrases_check (root : String) : IO GateCheck :=
 
 def readme_shape_check (root : String) : IO GateCheck :=
     match! fs_read_checked (repo_join root "README.md") with
-    | Left e =>
-        io_pure GateCheck
-          (gate_check "readme-shape"
-            ([ gate_issue(fs_error_message e, "README.md") ] : List GateIssue))
-    | Right text =>
-    let lines : List String := str_lines text in
-    let line_count : Nat := length String lines in
-    let heading_count : Nat := count_if String (fun (line : String) => str_starts line "#") lines in
-    let issues0 : List GateIssue := Nil GateIssue in
-    let issues1 : List GateIssue :=
-      if gtb_nat line_count 180 then
-        [ gate_issue
-            (str_concat("root README is too long for a landing page: ", prim_string_of_nat line_count))
-            "README.md" ]
-      else issues0 in
-    let issues2 : List GateIssue :=
-      if gtb_nat heading_count 14 then
-        issue_add "root README has too many headings" "README.md" issues1
-      else issues1 in
-    io_pure GateCheck
-      (gate_check_metrics "readme-shape"
+    | Left e => io_pure GateCheck
+          (gate_check "readme-shape" ([ gate_issue(fs_error_message e, "README.md") ] : List GateIssue))
+    | Right text => let lines : List String := str_lines text in
+      let line_count : Nat := length String lines in
+      let heading_count : Nat := count_if String (fun (line : String) => str_starts line "#") lines in
+      let issues0 : List GateIssue := Nil GateIssue in
+      let issues1 : List GateIssue := if gtb_nat line_count 180 then
+          [ gate_issue
+              (str_concat("root README is too long for a landing page: ", prim_string_of_nat line_count))
+              "README.md" ]
+        else issues0 in
+      let issues2 : List GateIssue := if gtb_nat heading_count 14 then
+          issue_add "root README has too many headings" "README.md" issues1
+        else issues1 in
+      io_pure GateCheck (gate_check_metrics "readme-shape"
         ([ nat_metric "lines" line_count, nat_metric "headings" heading_count ] : List GateMetric) issues2)
     end
 
@@ -628,62 +492,44 @@ def checkbox_count (lines : List String) : Nat :=
 
 def pull_request_template_check (root : String) : IO GateCheck :=
     match! fs_read_checked (repo_join root ".github/pull_request_template.md") with
-    | Left e =>
-        io_pure GateCheck
-          (gate_check "pull-request-template-shape"
-            ([ gate_issue (fs_error_message e)
-                ".github/pull_request_template.md" ] : List GateIssue))
-    | Right text =>
-        let lines : List String := str_lines text in
-        let boxes : Nat := checkbox_count lines in
-        let issues0 : List GateIssue :=
-          required_phrase_list_issues ".github/pull_request_template.md" text
-            ([ "## Summary" ] : List String)
-            (Nil GateIssue) in
-        let line_count : Nat := length String lines in
-        let issues1 : List GateIssue :=
-          if gtb_nat line_count 45 then
-            issue_add "pull request template is too long" ".github/pull_request_template.md" issues0
-          else issues0 in
-        let issues2 : List GateIssue :=
-          if gtb_nat boxes 5 then
-            issue_add "pull request template has too many mandatory checkboxes"
-              ".github/pull_request_template.md" issues1
-          else issues1 in
-        io_pure GateCheck
-          (gate_check_metrics "pull-request-template-shape"
-            ([ nat_metric "lines" line_count, nat_metric "checkboxes" boxes ] : List GateMetric) issues2)
+    | Left e => io_pure GateCheck (gate_check "pull-request-template-shape"
+          ([ gate_issue (fs_error_message e) ".github/pull_request_template.md" ] : List GateIssue))
+    | Right text => let lines : List String := str_lines text in
+      let boxes : Nat := checkbox_count lines in
+      let issues0 : List GateIssue := required_phrase_list_issues ".github/pull_request_template.md" text
+          ([ "## Summary" ] : List String) (Nil GateIssue) in
+      let line_count : Nat := length String lines in
+      let issues1 : List GateIssue := if gtb_nat line_count 45 then
+          issue_add "pull request template is too long" ".github/pull_request_template.md" issues0
+        else issues0 in
+      let issues2 : List GateIssue := if gtb_nat boxes 5 then
+          issue_add "pull request template has too many mandatory checkboxes"
+            ".github/pull_request_template.md" issues1
+        else issues1 in
+      io_pure GateCheck (gate_check_metrics "pull-request-template-shape"
+        ([ nat_metric "lines" line_count, nat_metric "checkboxes" boxes ] : List GateMetric) issues2)
     end
 
 
-def issue_form_issues (root : String) (form : String) (issues : List GateIssue)
-    : IO (List GateIssue) :=
-    wf_with_file_text root form issues
-      (fun (text : String) =>
-        if str_null text then
-          issue_add "missing issue form" form issues
-        else required_phrase_list_issues form text issue_form_required_tokens issues)
+def issue_form_issues (root : String) (form : String) (issues : List GateIssue) : IO (List GateIssue) :=
+    wf_with_file_text root form issues (fun (text : String) =>
+      if str_null text then issue_add "missing issue form" form issues
+      else required_phrase_list_issues form text issue_form_required_tokens issues)
 
 
 def issue_forms_issues (root : String) (forms : List String)
     (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (form : String) =>
-      issue_form_issues root form acc)
-    issues forms;
+    (fun (acc : List GateIssue) (form : String) => issue_form_issues root form acc) issues forms;
 
 
 def issue_forms_check (root : String) : IO GateCheck :=
     do let! form_issues := issue_forms_issues root issue_form_files (Nil GateIssue);
-       let! issues1 :=
-         wf_with_file_text root ".github/ISSUE_TEMPLATE/config.yml" form_issues
-           (fun (config : String) =>
-             required_phrase_list_issues ".github/ISSUE_TEMPLATE/config.yml" config
-               ([ "blank_issues_enabled: false", "/security/advisories/new" ] : List String)
-               form_issues);
-       io_pure GateCheck
-         (gate_check_metrics "issue-forms-shape"
-           ([ nat_metric("forms", length String issue_form_files) ] : List GateMetric) issues1)
+       let! issues1 := wf_with_file_text root ".github/ISSUE_TEMPLATE/config.yml" form_issues
+           (fun (config : String) => required_phrase_list_issues ".github/ISSUE_TEMPLATE/config.yml" config
+               ([ "blank_issues_enabled: false", "/security/advisories/new" ] : List String) form_issues);
+       io_pure GateCheck (gate_check_metrics "issue-forms-shape"
+         ([ nat_metric("forms", length String issue_form_files) ] : List GateMetric) issues1)
 
 
 def run_docs_profile (root : String) : IO (List GateCheck) :=
@@ -726,8 +572,7 @@ def run_fixture_profile (root : String) : IO (List GateCheck) :=
        let! docs := markdown_paths root;
        let! paths := markdown_path_checks root docs;
        let! retired := retired_path_check "fixture-retired-paths" root fixture_retired_paths;
-       let! phrases :=
-         required_phrase_rows_issues root fixture_required_phrase_rows (Nil GateIssue);
+       let! phrases := required_phrase_rows_issues root fixture_required_phrase_rows (Nil GateIssue);
        let! policy := wf_policy_checks root;
        (let (MkPair links docpaths) := paths in
        let (MkPair danger perms) := policy in

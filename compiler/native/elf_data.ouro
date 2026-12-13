@@ -1,7 +1,6 @@
 -- Fixed ELF images with page-separated RX/R/RW storage and no loader imports.
 -- This container does not admit managed MIR or provide a Linux runtime.
-import "elf.ouro",
-  "pe_fixups.ouro";
+import "elf.ouro", "pe_fixups.ouro";
 
 inductive ElfDataError : Type :=
   | ElfDataLayoutError : ElfError -> ElfDataError
@@ -21,8 +20,7 @@ def elf_data_segment_count (readonly_size : Nat) (writable_size : Nat) : Nat :=
       (match writable_size with | Z => 0 | S _ => 1 end));
 
 def elf_data_advance (offset : Nat) (size : Nat) : Either ElfDataError Nat :=
-    match andb (leb_nat offset elf_data_capacity)
-      (leb_nat size (sub elf_data_capacity offset)) with
+    match andb (leb_nat offset elf_data_capacity) (leb_nat size (sub elf_data_capacity offset)) with
     | False => Left ElfDataError Nat (ElfDataLayoutError ElfImageTooLarge)
     | True => Right ElfDataError Nat (add offset size) end;
 
@@ -47,8 +45,7 @@ def elf_data_file_header (layout : ElfDataLayout) (entry_offset : Nat) : List Na
     match layout with | ElfDataLayoutAt headers text_offset _ _ _ =>
       pe_join [([127,69,76,70,2,1,1,0,0,0,0,0,0,0,0,0] : List Nat),
         pe_le16 2, pe_le16 62, pe_le32 1,
-        pe_le64_rva (add (add elf_image_base text_offset) entry_offset),
-        pe_le64_rva 64, pe_zeros 12,
+        pe_le64_rva (add (add elf_image_base text_offset) entry_offset), pe_le64_rva 64, pe_zeros 12,
         pe_le16 64, pe_le16 56, pe_le16 headers, pe_zeros 6] end;
 
 def elf_data_load_header (flags : Nat) (offset : Nat) (size : Nat) : List Nat :=
@@ -81,8 +78,7 @@ def elf_data_check_fixups : List PeFixup -> Either ElfDataError Unit :=
     | Cons fixup rest => match fixup with
       | PeRel32 section offset _ target => match andb (pe_section_equal section PeText)
           (match target with | PeSymbolTarget _ => True | PeImportTarget _ => False end) with
-        | True => check rest
-        | False => Left ElfDataError Unit (ElfDataLinkError (PeInvalidFixup offset)) end
+        | True => check rest | False => Left ElfDataError Unit (ElfDataLinkError (PeInvalidFixup offset)) end
       | PeRva32 _ offset _ => Left ElfDataError Unit (ElfDataLinkError (PeInvalidFixup offset))
       | PeVa64 _ offset _ => Left ElfDataError Unit (ElfDataLinkError (PeInvalidFixup offset)) end end;
 
@@ -92,16 +88,14 @@ def elf_data_serialize (layout : ElfDataLayout) (entry_offset : Nat)
       let text_end : Nat := add text_offset (length Nat text) in
       let readonly_size : Nat := length Nat readonly_data in
       let readonly_end : Nat := add readonly_offset readonly_size in
-      pe_join [elf_data_file_header layout entry_offset,
-        elf_data_load_header 5 0 text_end,
+      pe_join [elf_data_file_header layout entry_offset, elf_data_load_header 5 0 text_end,
         elf_data_optional_header 4 readonly_offset readonly_size,
         elf_data_optional_header 6 writable_offset (length Nat writable_data),
         elf_stack_segment, text, pe_zeros (sub readonly_offset text_end), readonly_data,
         pe_zeros (sub writable_offset readonly_end), writable_data] end;
 
 def elf_write_data_image (text : List Nat) (readonly_data : List Nat) (writable_data : List Nat)
-    (symbols : List PeSymbol) (fixups : List PeFixup) (entry_offset : Nat)
-    : Either ElfDataError (List Nat) :=
+    (symbols : List PeSymbol) (fixups : List PeFixup) (entry_offset : Nat) : Either ElfDataError (List Nat) :=
     let? (Left, Right) : Either ElfDataError (List Nat) do
       let layout : ElfDataLayout := elf_data_check_layout (length Nat text)
         (length Nat readonly_data) (length Nat writable_data) entry_offset?;
@@ -112,7 +106,6 @@ def elf_write_data_image (text : List Nat) (readonly_data : List Nat) (writable_
       let _symbols : Unit := elf_data_from_pe Unit (pe_validate_symbols sections symbols)?;
       let _supported : Unit := elf_data_check_fixups fixups?;
       let patches : List PePatch := elf_data_from_pe (List PePatch) (pe_plan_fixups sections symbols [] fixups)?;
-      elf_data_from_pe (List Nat) (pe_check_bytes
-        (elf_data_serialize layout entry_offset
+      elf_data_from_pe (List Nat) (pe_check_bytes (elf_data_serialize layout entry_offset
           (pe_apply_section_patches PeText checked_text patches) checked_readonly checked_writable))?
     end;

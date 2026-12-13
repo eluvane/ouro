@@ -1,24 +1,13 @@
 -- Additive parity-closure checks layered on the existing repository gate.
 
-import "report.ouro",
-  "paths.ouro",
-  "policy_types.ouro",
-  "workflow_surface.ouro",
-  "workflow_fixtures.ouro",
-  "../ci_gate/host_bound.ouro",
-  "../native_build_args.ouro",
-  "../../std/fs.ouro",
-  "../../std/io.ouro",
-  "../../std/natx.ouro",
-  "../../std/pathx.ouro",
-  "../../std/stringx.ouro",
-  "../../std/text.ouro",
-  "../../std/processx.ouro";
+import "report.ouro", "paths.ouro", "policy_types.ouro", "workflow_surface.ouro",
+  "workflow_fixtures.ouro", "../ci_gate/host_bound.ouro", "../native_build_args.ouro",
+  "../../std/fs.ouro", "../../std/io.ouro", "../../std/natx.ouro", "../../std/pathx.ouro",
+  "../../std/stringx.ouro", "../../std/text.ouro", "../../std/processx.ouro";
 
 
 def parity_skip_markdown_path (rel : String) : Bool :=
-    orb (path_has_any_prefix rel skip_generated_prefixes)
-      (path_has_any_infix rel skip_vendor_infixes);
+    orb (path_has_any_prefix rel skip_generated_prefixes) (path_has_any_infix rel skip_vendor_infixes);
 
 
 def parity_markdown_path (rel : String) : Bool :=
@@ -38,8 +27,7 @@ def parity_filter_markdown_paths (paths : List String) : List String :=
 
 
 def parity_markdown_paths (root : String) : IO (List String) :=
-    do let! paths := repo_paths root;
-       io_pure(List String, parity_filter_markdown_paths paths)
+    do let! paths := repo_paths root; io_pure(List String, parity_filter_markdown_paths paths)
 
 
 def parity_count_markdown_lines (lines : List String) : Nat :=
@@ -59,47 +47,39 @@ def parity_git_markdown_count (root : String) (ref_name : String) : IO (Maybe Na
 
 
 def parity_env_trim (name : String) : IO String :=
-    do let! m := env_get name;
-       io_pure(String, str_trim (fromMaybe String "" m))
+    do let! m := env_get name; io_pure(String, str_trim (fromMaybe String "" m))
 
 
 def parity_try_base_candidates (root : String) (a : String) (b : String) : IO (Pair String (Maybe Nat)) :=
     do let! ca := parity_git_markdown_count root a;
        match ca with
        | Just _ => io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) a ca)
-       | Nothing =>
-           do let! cb := parity_git_markdown_count root b;
-              match cb with
-              | Just _ => io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) b cb)
-              | Nothing => io_pure(Pair(String, Maybe Nat), MkPair(String, Maybe Nat, "", Nothing Nat))
-              end
+       | Nothing => do let! cb := parity_git_markdown_count root b;
+            match cb with
+            | Just _ => io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) b cb)
+            | Nothing => io_pure(Pair(String, Maybe Nat), MkPair(String, Maybe Nat, "", Nothing Nat))
+            end
        end
 
 
 def parity_base_markdown_count (root : String) : IO (Pair String (Maybe Nat)) :=
     do let! explicit := parity_env_trim "OURO_REPO_GATE_BASE_REF";
        match str_null explicit with
-       | False =>
-           do let! c := parity_git_markdown_count root explicit;
-              io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) explicit c)
-       | True =>
-           do let! base := parity_env_trim "GITHUB_BASE_REF";
-              match str_null base with
-              | True => io_pure(Pair(String, Maybe Nat), MkPair(String, Maybe Nat, "", Nothing Nat))
-              | False => parity_try_base_candidates root (str_concat "origin/" base) base
-              end
+       | False => do let! c := parity_git_markdown_count root explicit;
+            io_pure(Pair(String, Maybe Nat), MkPair String (Maybe Nat) explicit c)
+       | True => do let! base := parity_env_trim "GITHUB_BASE_REF";
+            match str_null base with
+            | True => io_pure(Pair(String, Maybe Nat), MkPair(String, Maybe Nat, "", Nothing Nat))
+            | False => parity_try_base_candidates root (str_concat "origin/" base) base
+            end
        end
 
 
 def parity_maybe_nat_text (m : Maybe Nat) : String :=
-    match m with
-    | Nothing => "null"
-    | Just n => prim_string_of_nat n
-    end;
+    match m with | Nothing => "null" | Just n => prim_string_of_nat n end;
 
 
-def parity_markdown_inventory_result (docs : List String)
-    (base_pair : Pair String (Maybe Nat)) : GateCheck :=
+def parity_markdown_inventory_result (docs : List String) (base_pair : Pair String (Maybe Nat)) : GateCheck :=
     let maintained : Nat := count_if String parity_maintained_markdown docs in
     let generated : Nat := count_if String parity_generated_api_markdown docs in
     let current : Nat := length String docs in
@@ -114,10 +94,9 @@ def parity_markdown_inventory_result (docs : List String)
     let issues : List GateIssue :=
       match base_count with
       | Nothing => Nil GateIssue
-      | Just base =>
-          if gtb_nat current base then
-            [ gate_issue "Markdown inventory grew relative to base ref" "docs/README.md" ]
-          else Nil GateIssue
+      | Just base => if gtb_nat current base then
+          [ gate_issue "Markdown inventory grew relative to base ref" "docs/README.md" ]
+        else Nil GateIssue
       end in
     gate_check_metrics "markdown-inventory-parity" metrics issues;
 
@@ -135,50 +114,37 @@ def parity_seal_version (text : String) : String :=
 def parity_json_version_after_marker (text : String) : String :=
     match str_split_first text "\"version\"" with
     | Nothing => ""
-    | Just pair =>
-        let (MkPair _ rest) := pair in
-        fromMaybe String "" (str_between (str_after rest ":") "\"" "\"")
+    | Just pair => let (MkPair _ rest) := pair in
+      fromMaybe String "" (str_between (str_after rest ":") "\"" "\"")
     end;
 
 
 def parity_read_issue (rel : String) (loaded : Either FsError String)
     (issues : List GateIssue) : List GateIssue :=
-    match loaded with
-    | Left e => issue_add (fs_error_message e) rel issues
-    | Right _ => issues
-    end
+    match loaded with | Left e => issue_add (fs_error_message e) rel issues | Right _ => issues end
 
 def parity_read_text (loaded : Either FsError String) : String :=
-    match loaded with
-    | Left _ => ""
-    | Right text => text
-    end
+    match loaded with | Left _ => "" | Right text => text end
 
 def parity_version_result (seal : Either FsError String)
     (package : Either FsError String) (lock : Either FsError String) : GateCheck :=
-    let read_issues : List GateIssue :=
-      parity_read_issue "editors/vscode/package-lock.json" lock
+    let read_issues : List GateIssue := parity_read_issue "editors/vscode/package-lock.json" lock
         (parity_read_issue "editors/vscode/package.json" package
           (parity_read_issue "Ouro.seal" seal (Nil GateIssue))) in
     match read_issues with
     | Cons _ _ => gate_check "version-baseline-parity" read_issues
-    | Nil =>
-        let baseline : String := parity_seal_version (parity_read_text seal) in
-        let package_version : String :=
-          parity_json_version_after_marker (parity_read_text package) in
-        let lock_version : String :=
-          parity_json_version_after_marker (parity_read_text lock) in
-        let ok : Bool :=
-          andb (notb (str_null baseline))
-            (andb(str_eq baseline package_version, str_eq baseline lock_version)) in
-        let issues : List GateIssue :=
-          if ok then Nil GateIssue
-          else [ gate_issue "version baseline drift across seal/vscode files" "Ouro.seal" ] in
-        gate_check_metrics "version-baseline-parity"
-          [ gate_metric "ouro_seal" baseline
-          , gate_metric "vscode_package" package_version
-          , gate_metric "vscode_lock" lock_version
-          ] issues
+    | Nil => let baseline : String := parity_seal_version (parity_read_text seal) in
+      let package_version : String := parity_json_version_after_marker (parity_read_text package) in
+      let lock_version : String := parity_json_version_after_marker (parity_read_text lock) in
+      let ok : Bool := andb (notb (str_null baseline))
+          (andb(str_eq baseline package_version, str_eq baseline lock_version)) in
+      let issues : List GateIssue := if ok then Nil GateIssue
+        else [ gate_issue "version baseline drift across seal/vscode files" "Ouro.seal" ] in
+      gate_check_metrics "version-baseline-parity"
+        [ gate_metric "ouro_seal" baseline
+        , gate_metric "vscode_package" package_version
+        , gate_metric "vscode_lock" lock_version
+        ] issues
     end;
 
 
@@ -186,36 +152,29 @@ def parity_compiled_version_result (seal : Either FsError String)
     (compiled : String) (current : GateCheck) : GateCheck :=
     match check_pass current with
     | False => current
-    | True =>
-        let baseline : String := parity_seal_version (parity_read_text seal) in
-        let issues : List GateIssue :=
-          if str_eq baseline compiled then check_issues current
-          else issue_add "compiled tool source version differs from Ouro.seal"
-            "tools/native_build_args.ouro" (check_issues current) in
-        gate_check_metrics "version-baseline-parity"
-          (snoc GateMetric (check_metrics current)
-            (gate_metric "compiled_tool" compiled)) issues
+    | True => let baseline : String := parity_seal_version (parity_read_text seal) in
+      let issues : List GateIssue := if str_eq baseline compiled then check_issues current
+        else issue_add "compiled tool source version differs from Ouro.seal"
+          "tools/native_build_args.ouro" (check_issues current) in
+      gate_check_metrics "version-baseline-parity"
+        (snoc GateMetric (check_metrics current) (gate_metric "compiled_tool" compiled)) issues
     end;
 
 
 def parity_version_check (root : String) : IO GateCheck :=
     do let! seal := fs_read_checked (repo_join root "Ouro.seal");
-       let! package :=
-         fs_read_checked (repo_join root "editors/vscode/package.json");
-       let! lock :=
-         fs_read_checked (repo_join root "editors/vscode/package-lock.json");
+       let! package := fs_read_checked (repo_join root "editors/vscode/package.json");
+       let! lock := fs_read_checked (repo_join root "editors/vscode/package-lock.json");
        io_pure(GateCheck, parity_compiled_version_result seal
          native_build_compiled_version (parity_version_result seal package lock))
 
 
 def parity_hex_code (c : Nat) : Bool :=
     orb (andb(leb_nat 48 c, leb_nat c 57))
-      (orb (andb(leb_nat 97 c, leb_nat c 102))
-        (andb(leb_nat 65 c, leb_nat c 70)));
+      (orb (andb(leb_nat 97 c, leb_nat c 102)) (andb(leb_nat 65 c, leb_nat c 70)));
 
 
-def parity_hex40 (s : String) : Bool :=
-    andb(eq_nat(str_len s, 40), str_char_all parity_hex_code s);
+def parity_hex40 (s : String) : Bool := andb(eq_nat(str_len s, 40), str_char_all parity_hex_code s);
 
 
 def parity_action_line_issues (path : String) (line : String) (issues : List GateIssue) : List GateIssue :=
@@ -227,17 +186,14 @@ def parity_action_line_issues (path : String) (line : String) (issues : List Gat
         let comment : String := str_after raw "#" in
         match orb(str_starts spec "./", str_starts spec "docker://") with
         | True => issues
-        | False =>
-            match str_split_first spec "@" with
+        | False => match str_split_first spec "@" with
             | Nothing => issue_add "external action is not pinned to a full 40-character commit SHA" path issues
-            | Just refpair =>
-                let (MkPair _ ref) := refpair in
-                let issues1 : List GateIssue :=
-                  if parity_hex40 ref then issues
-                  else issue_add "external action is not pinned to a full 40-character commit SHA"
-                    path issues in
-                if str_contains comment "v" then issues1
-                else issue_add "pinned action lacks a readable version comment" path issues1
+            | Just refpair => let (MkPair _ ref) := refpair in
+              let issues1 : List GateIssue := if parity_hex40 ref then issues
+                else issue_add "external action is not pinned to a full 40-character commit SHA"
+                  path issues in
+              if str_contains comment "v" then issues1
+              else issue_add "pinned action lacks a readable version comment" path issues1
             end
         end
     end;
@@ -283,31 +239,26 @@ def control_bad_blocker (value : String) : Bool :=
       (elem String str_eq cleaned ([ "pending", "partial", "blocked", "todo", "tbd", "none" ] : List String));
 
 
-def control_path_before_anchor (value : String) : String :=
-    str_before value "#";
+def control_path_before_anchor (value : String) : String := str_before value "#";
 
 
 def control_replacement_issues (root : String) (h : HostPath) (issues : List GateIssue)
     : IO (List GateIssue) :=
     match host_replacement h with
-    | Nothing =>
-        match str_eq(host_parity h, "none") with
+    | Nothing => match str_eq(host_parity h, "none") with
         | True => io_pure(List GateIssue, issues)
-        | False =>
-            io_pure (List GateIssue)
+        | False => io_pure (List GateIssue)
               (issue_add "non-none parity row has no native replacement" (host_path h) issues)
         end
-    | Just replacement =>
-        let target : String := control_path_before_anchor replacement in
-        match str_null target with
-        | True => io_pure(List GateIssue, issue_add "native replacement path is empty" (host_path h) issues)
-        | False =>
-            match! fs_exists (repo_join root target) with
-            | True => io_pure(List GateIssue, issues)
-            | False => io_pure (List GateIssue)
-                (issue_add(str_concat "native replacement path is missing: " target, host_path h, issues))
-            end
-        end
+    | Just replacement => let target : String := control_path_before_anchor replacement in
+      match str_null target with
+      | True => io_pure(List GateIssue, issue_add "native replacement path is empty" (host_path h) issues)
+      | False => match! fs_exists (repo_join root target) with
+          | True => io_pure(List GateIssue, issues)
+          | False => io_pure (List GateIssue)
+              (issue_add(str_concat "native replacement path is missing: " target, host_path h, issues))
+          end
+      end
     end;
 
 
@@ -316,11 +267,9 @@ def control_evidence_path_issues (root : String) (owner : String) (evidence : St
     let target : String := control_path_before_anchor evidence in
     match str_null target with
     | True => io_pure(List GateIssue, issue_add "declared evidence is empty" owner issues)
-    | False =>
-        match repo_pathish target with
+    | False => match repo_pathish target with
         | False => io_pure(List GateIssue, issues)
-        | True =>
-            match! fs_exists (repo_join root target) with
+        | True => match! fs_exists (repo_join root target) with
             | True => io_pure(List GateIssue, issues)
             | False => io_pure (List GateIssue)
                 (issue_add (str_concat "declared evidence path is missing: " target) owner issues)
@@ -332,15 +281,12 @@ def control_evidence_path_issues (root : String) (owner : String) (evidence : St
 def control_evidence_list_issues (root : String) (owner : String)
     (evidence : List String) (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold String (List GateIssue)
-    (fun (acc : List GateIssue) (item : String) =>
-      control_evidence_path_issues root owner item acc)
+    (fun (acc : List GateIssue) (item : String) => control_evidence_path_issues root owner item acc)
     issues evidence;
 
 
 def control_has_independent_evidence (h : HostPath) : Bool :=
-    any String
-      (fun (item : String) =>
-        notb (str_eq(control_path_before_anchor item, host_path h)))
+    any String (fun (item : String) => notb (str_eq(control_path_before_anchor item, host_path h)))
       (host_evidence h);
 
 
@@ -358,23 +304,17 @@ def control_wrapper_forbidden_tokens : List String :=
 
 def control_wrapper_token_issues (owner : String) (text : String)
     (tokens : List String) (issues : List GateIssue) : List GateIssue :=
-  foldl String (List GateIssue)
-    (fun (acc : List GateIssue) (token : String) =>
+  foldl String (List GateIssue) (fun (acc : List GateIssue) (token : String) =>
       if str_contains text token then
         issue_add (str_concat "full-wrapper contains forbidden policy token: " token) owner acc
-      else acc)
-    issues tokens;
+      else acc) issues tokens;
 
 
-def control_wrapper_issues (root : String) (h : HostPath) (issues : List GateIssue)
-    : IO (List GateIssue) :=
+def control_wrapper_issues (root : String) (h : HostPath) (issues : List GateIssue) : IO (List GateIssue) :=
     match str_eq(host_parity h, "full-wrapper") with
     | False => io_pure(List GateIssue, issues)
-    | True =>
-        wf_with_file_text root (host_path h) issues
-          (fun (text : String) =>
-            control_wrapper_token_issues (host_path h) text
-              control_wrapper_forbidden_tokens issues)
+    | True => wf_with_file_text root (host_path h) issues (fun (text : String) =>
+          control_wrapper_token_issues (host_path h) text control_wrapper_forbidden_tokens issues)
     end;
 
 
@@ -382,13 +322,10 @@ def control_reference_native_use_issues (root : String) (h : HostPath) (issues :
     : IO (List GateIssue) :=
     match str_eq(host_removal h, "reference-only") with
     | False => io_pure(List GateIssue, issues)
-    | True =>
-        wf_with_file_text root "tools/ci_gate/gates.ouro" issues
-          (fun (native_gates : String) =>
-            if str_contains(native_gates, host_path h) then
-              issue_add "reference-only script is used by native CI profile definitions"
-                (host_path h) issues
-            else issues)
+    | True => wf_with_file_text root "tools/ci_gate/gates.ouro" issues (fun (native_gates : String) =>
+        if str_contains(native_gates, host_path h) then
+          issue_add "reference-only script is used by native CI profile definitions" (host_path h) issues
+        else issues)
     end;
 
 
@@ -396,8 +333,7 @@ def control_removable_present_issues (root : String) (h : HostPath) (issues : Li
     : IO (List GateIssue) :=
     match str_eq(host_removal h, "removable-now") with
     | False => io_pure(List GateIssue, issues)
-    | True =>
-        match! fs_exists (repo_join(root, host_path h)) with
+    | True => match! fs_exists (repo_join(root, host_path h)) with
         | False => io_pure(List GateIssue, issues)
         | True => io_pure (List GateIssue)
             (issue_add "script marked removable-now still exists" (host_path h) issues)
@@ -405,31 +341,23 @@ def control_removable_present_issues (root : String) (h : HostPath) (issues : Li
     end;
 
 
-def control_row_issues (root : String) (h : HostPath) (issues : List GateIssue)
-    : IO (List GateIssue) :=
-    let issues0 : List GateIssue :=
-      if control_allowed_migration (host_kind h) then issues
+def control_row_issues (root : String) (h : HostPath) (issues : List GateIssue) : IO (List GateIssue) :=
+    let issues0 : List GateIssue := if control_allowed_migration (host_kind h) then issues
       else issue_add "inventory row has invalid migration_status" (host_path h) issues in
-    let issues1 : List GateIssue :=
-      if str_null (host_path h) then
+    let issues1 : List GateIssue := if str_null (host_path h) then
         issue_add "inventory row has empty path" "tools/ci_gate/host_inventory.ouro" issues0
       else issues0 in
-    let issues2 : List GateIssue :=
-      if str_null (host_role h) then
+    let issues2 : List GateIssue := if str_null (host_role h) then
         issue_add "inventory row has empty role" (host_path h) issues1
       else issues1 in
-    let issues3 : List GateIssue :=
-      if control_allowed_parity (host_parity h) then issues2
+    let issues3 : List GateIssue := if control_allowed_parity (host_parity h) then issues2
       else issue_add "inventory row has invalid parity_status" (host_path h) issues2 in
-    let issues4 : List GateIssue :=
-      if control_allowed_removal (host_removal h) then issues3
+    let issues4 : List GateIssue := if control_allowed_removal (host_removal h) then issues3
       else issue_add "inventory row has invalid removal_eligibility" (host_path h) issues3 in
-    let issues5 : List GateIssue :=
-      if control_bad_blocker (host_blocker h) then
+    let issues5 : List GateIssue := if control_bad_blocker (host_blocker h) then
         issue_add "inventory row has broad or empty blocker" (host_path h) issues4
       else issues4 in
-    let issues6 : List GateIssue :=
-      if nullb(String, host_evidence h) then
+    let issues6 : List GateIssue := if nullb(String, host_evidence h) then
         issue_add "inventory row has no evidence" (host_path h) issues5
       else if control_has_independent_evidence h then issues5
       else issue_add "inventory row has no independent evidence" (host_path h) issues5 in
@@ -443,44 +371,34 @@ def control_row_issues (root : String) (h : HostPath) (issues : List GateIssue)
 def control_rows_issues (root : String) (rows : List HostPath)
     (issues : List GateIssue) : IO (List GateIssue) :=
   io_fold HostPath (List GateIssue)
-    (fun (acc : List GateIssue) (h : HostPath) =>
-      control_row_issues root h acc)
-    issues rows;
+    (fun (acc : List GateIssue) (h : HostPath) => control_row_issues root h acc) issues rows;
 
 
-def control_script_path (path : String) : Bool :=
-    orb(path_has_ext path ".py", path_has_ext path ".sh");
+def control_script_path (path : String) : Bool := orb(path_has_ext path ".py", path_has_ext path ".sh");
 
 
 def control_inventory_active_script_row (h : HostPath) : Bool :=
-    andb (control_script_path (host_path h))
-      (notb (str_eq(host_kind h, "remove")));
+    andb (control_script_path (host_path h)) (notb (str_eq(host_kind h, "remove")));
 
 
 def control_inventory_script_paths : List String :=
-    str_sort
-      (map HostPath String host_path
-        (filter HostPath control_inventory_active_script_row host_bound_paths));
+    str_sort (map HostPath String host_path
+      (filter HostPath control_inventory_active_script_row host_bound_paths));
 
 
 def control_inventory_all_script_paths : List String :=
-    str_sort
-      (map HostPath String host_path
-        (filter HostPath (fun (h : HostPath) => control_script_path (host_path h))
-          host_bound_paths));
+    str_sort (map HostPath String host_path
+      (filter HostPath (fun (h : HostPath) => control_script_path (host_path h)) host_bound_paths));
 
 
 def control_removed_script_paths : List String :=
     map HostPath String host_path
-      (filter HostPath
-        (fun (h : HostPath) =>
-          andb (control_script_path (host_path h))
-            (str_eq(host_kind h, "remove")))
+      (filter HostPath (fun (h : HostPath) =>
+        andb (control_script_path (host_path h)) (str_eq(host_kind h, "remove")))
         host_bound_paths);
 
 
-def control_keep_existing_path (root : String) (paths : List String)
-    (path : String) : IO (List String) :=
+def control_keep_existing_path (root : String) (paths : List String) (path : String) : IO (List String) :=
     match! fs_exists (repo_join root path) with
     | True => io_pure(List String, snoc String paths path)
     | False => io_pure(List String, paths)
@@ -491,22 +409,17 @@ def control_tracked_script_paths (root : String) : IO (Pair Bool (List String)) 
     do let! r := process_run_spec (command_spec "git"
          ([ "-C", root, "ls-files", "--cached", "--others", "--exclude-standard" ] : List String));
        match proc_ok r with
-       | False => io_pure (Pair(Bool, List String))
-           (MkPair(Bool, List String, False, Nil String))
+       | False => io_pure (Pair(Bool, List String)) (MkPair(Bool, List String, False, Nil String))
        | True =>
-           let candidates : List String :=
-             filter String control_script_path (str_lines (proc_stdout r)) in
+           let candidates : List String := filter String control_script_path (str_lines (proc_stdout r)) in
            do let! visible := io_fold String (List String)
                 (control_keep_existing_path root) (Nil String) candidates;
-              io_pure (Pair(Bool, List String))
-                (MkPair(Bool, List String, True, str_sort visible))
+              io_pure (Pair(Bool, List String)) (MkPair(Bool, List String, True, str_sort visible))
        end
 
 
 def control_paths_missing_from (expected : List String) (actual : List String) : List String :=
-    filter String
-      (fun (path : String) => notb (elem String str_eq path actual))
-      expected;
+    filter String (fun (path : String) => notb (elem String str_eq path actual)) expected;
 
 
 def control_duplicate_paths_go (initial_previous : Maybe String) (initial_paths : List String)
@@ -514,13 +427,11 @@ def control_duplicate_paths_go (initial_previous : Maybe String) (initial_paths 
   (fix scan (paths : List String) (previous : Maybe String) : List String :=
     match paths with
     | Nil => Nil String
-    | Cons path rest =>
-        let tail : List String := scan(rest, Just String path) in
-        match previous with
-        | Nothing => tail
-        | Just value =>
-            if str_eq value path then Cons String path tail else tail
-        end
+    | Cons path rest => let tail : List String := scan(rest, Just String path) in
+      match previous with
+      | Nothing => tail
+      | Just value => if str_eq value path then Cons String path tail else tail
+      end
     end) initial_paths initial_previous;
 
 
@@ -531,14 +442,12 @@ def control_duplicate_paths (paths : List String) : List String :=
 def control_path_list_issues (message : String) (paths : List String)
     (issues : List GateIssue) : List GateIssue :=
   foldl String (List GateIssue)
-    (fun (acc : List GateIssue) (path : String) => issue_add message path acc)
-    issues paths;
+    (fun (acc : List GateIssue) (path : String) => issue_add message path acc) issues paths;
 
 
 def control_inventory_coverage_issues (tracked_ok : Bool) (tracked : List String)
     (inventory : List String) (issues : List GateIssue) : List GateIssue :=
-    let issues0 : List GateIssue :=
-      if tracked_ok then issues
+    let issues0 : List GateIssue := if tracked_ok then issues
       else issue_add "unable to enumerate repository-visible scripts with git ls-files"
         "tools/ci_gate/host_inventory.ouro" issues in
     let missing : List String := control_paths_missing_from tracked inventory in
@@ -550,37 +459,26 @@ def control_inventory_coverage_issues (tracked_ok : Bool) (tracked : List String
 
 
 def control_inventory_coverage_selftests_check : IO GateCheck :=
-    let exact : List GateIssue :=
-      control_inventory_coverage_issues True
-        ([ "scripts/a.py", "scripts/b.sh" ] : List String)
-        ([ "scripts/a.py", "scripts/b.sh" ] : List String)
-        (Nil GateIssue) in
-    let missing : List GateIssue :=
-      control_inventory_coverage_issues True
-        ([ "scripts/a.py", "scripts/b.sh" ] : List String)
-        ([ "scripts/a.py" ] : List String)
-        (Nil GateIssue) in
-    let stale : List GateIssue :=
-      control_inventory_coverage_issues True
-        ([ "scripts/a.py" ] : List String)
-        ([ "scripts/a.py", "scripts/b.sh" ] : List String)
-        (Nil GateIssue) in
-    let duplicate : List GateIssue :=
-      control_inventory_coverage_issues True
-        ([ "scripts/a.py" ] : List String)
-        ([ "scripts/a.py", "scripts/a.py" ] : List String)
-        (Nil GateIssue) in
+    let exact : List GateIssue := control_inventory_coverage_issues True
+      ([ "scripts/a.py", "scripts/b.sh" ] : List String)
+      ([ "scripts/a.py", "scripts/b.sh" ] : List String) (Nil GateIssue) in
+    let missing : List GateIssue := control_inventory_coverage_issues True
+      ([ "scripts/a.py", "scripts/b.sh" ] : List String)
+      ([ "scripts/a.py" ] : List String) (Nil GateIssue) in
+    let stale : List GateIssue := control_inventory_coverage_issues True
+      ([ "scripts/a.py" ] : List String)
+      ([ "scripts/a.py", "scripts/b.sh" ] : List String) (Nil GateIssue) in
+    let duplicate : List GateIssue := control_inventory_coverage_issues True
+      ([ "scripts/a.py" ] : List String)
+      ([ "scripts/a.py", "scripts/a.py" ] : List String) (Nil GateIssue) in
     let unavailable : List GateIssue :=
-      control_inventory_coverage_issues False
-        (Nil String) (Nil String) (Nil GateIssue) in
-    let self_only_evidence : Bool :=
-      control_has_independent_evidence
-        (host_script "scripts/a.py" "selftest" "host capability"
-          ([ "scripts/a.py" ] : List String)) in
-    let independent_evidence : Bool :=
-      control_has_independent_evidence
-        (host_script "scripts/a.py" "selftest" "host capability"
-          ([ "scripts/a.py", "docs/a.md" ] : List String)) in
+      control_inventory_coverage_issues False (Nil String) (Nil String) (Nil GateIssue) in
+    let self_only_evidence : Bool := control_has_independent_evidence
+      (host_script "scripts/a.py" "selftest" "host capability"
+        ([ "scripts/a.py" ] : List String)) in
+    let independent_evidence : Bool := control_has_independent_evidence
+      (host_script "scripts/a.py" "selftest" "host capability"
+        ([ "scripts/a.py", "docs/a.md" ] : List String)) in
     let issues0 : List GateIssue :=
       if nullb GateIssue exact then Nil GateIssue
       else [ gate_issue "coverage self-test rejected exact inventory" "selftest" ] in
@@ -618,8 +516,7 @@ def control_plane_inventory_check (root : String) : IO GateCheck :=
            control_inventory_script_paths (Nil GateIssue) in
        let coverage_issues : List GateIssue :=
          control_path_list_issues "duplicate Python/shell inventory row"
-           (control_duplicate_paths control_inventory_all_script_paths)
-           coverage_issues0 in
+           (control_duplicate_paths control_inventory_all_script_paths) coverage_issues0 in
        do let! issues := control_rows_issues root host_bound_paths coverage_issues;
           io_pure GateCheck
             (gate_check_metrics "control-plane-inventory-consistency"
@@ -655,31 +552,25 @@ def run_control_plane_parity_checks (root : String) : IO (List GateCheck) :=
        io_pure (List GateCheck)
          (append GateCheck docs
            (append GateCheck project
-             (append GateCheck workflow
-               ([ coverage_selftests, inventory ] : List GateCheck))))
+             (append GateCheck workflow ([ coverage_selftests, inventory ] : List GateCheck))))
 
 
-def control_pending_migration_issues (rows : List HostPath)
-    (issues : List GateIssue) : List GateIssue :=
-  foldl HostPath (List GateIssue)
-    (fun (acc : List GateIssue) (h : HostPath) =>
+def control_pending_migration_issues (rows : List HostPath) (issues : List GateIssue) : List GateIssue :=
+  foldl HostPath (List GateIssue) (fun (acc : List GateIssue) (h : HostPath) =>
       if str_eq(host_kind h, "migrate") then
         issue_add "migration_status=migrate is not allowed in retirement" (host_path h) acc
-      else acc)
-    issues rows;
+      else acc) issues rows;
 
 
 def control_no_pending_migrations_check : IO GateCheck :=
-    io_pure GateCheck
-      (gate_check "control-plane-no-pending-migrations"
-        (control_pending_migration_issues(host_bound_paths, Nil GateIssue)));
+    io_pure GateCheck (gate_check "control-plane-no-pending-migrations"
+      (control_pending_migration_issues(host_bound_paths, Nil GateIssue)));
 
 
 def run_retirement_parity_checks (root : String) : IO (List GateCheck) :=
     do let! base := run_control_plane_parity_checks root;
        let! pending := control_no_pending_migrations_check;
-       io_pure (List GateCheck)
-         (append GateCheck base ([ pending ] : List GateCheck))
+       io_pure (List GateCheck) (append GateCheck base ([ pending ] : List GateCheck))
 
 
 def run_repo_parity_checks (root : String) : IO (List GateCheck) :=
@@ -691,8 +582,7 @@ def run_repo_parity_checks (root : String) : IO (List GateCheck) :=
 def run_profile_extra_checks (profile : String) (root : String) : IO (List GateCheck) :=
     match str_eq profile "retirement" with
     | True => run_retirement_parity_checks root
-    | False =>
-        match gate_profile profile with
+    | False => match gate_profile profile with
         | GpDocs => run_docs_parity_checks root
         | GpProject => run_project_parity_checks root
         | GpWorkflow => run_workflow_parity_checks root
@@ -734,8 +624,7 @@ def repo_parity_check_names : List String :=
 def profile_extra_check_names (profile : String) : List String :=
     match str_eq profile "retirement" with
     | True => retirement_parity_check_names
-    | False =>
-        match gate_profile profile with
+    | False => match gate_profile profile with
         | GpDocs => docs_parity_check_names
         | GpProject => project_parity_check_names
         | GpWorkflow => workflow_parity_check_names

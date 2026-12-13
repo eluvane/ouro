@@ -2,13 +2,8 @@
 -- The compilation hot path keeps tokens directly; these functions materialize
 -- compact bytes only for cache identity, tests, diagnostics evidence, or debug.
 
-import "source_text.ouro",
-  "../std/data.ouro",
-  "../std/natx.ouro",
-  "../std/word.ouro",
-  "canonical_model.ouro",
-  "canonical_hash.ouro",
-  "token.ouro";
+import "source_text.ouro", "../std/data.ouro", "../std/natx.ouro", "../std/word.ouro",
+  "canonical_model.ouro", "canonical_hash.ouro", "token.ouro";
 
 inductive CanonicalBytesResult : Type :=
   | CanonicalBytesOk : List Nat -> CanonicalBytesResult
@@ -23,151 +18,82 @@ def cs_err_string : Nat := 2;
 def cs_err_keyword : Nat := 3;
 def cs_err_byte : Nat := 4;
 
-def cs_lookup_id (entries : List (Pair (List Nat) Nat)) (id : Nat)
-    : Maybe (List Nat) :=
-  (fix go (rest : List (Pair (List Nat) Nat)) : Maybe (List Nat) :=
-    match rest with
+def cs_lookup_id (entries : List (Pair (List Nat) Nat)) (id : Nat) : Maybe (List Nat) :=
+  (fix go (rest : List (Pair (List Nat) Nat)) : Maybe (List Nat) := match rest with
     | Nil => Nothing (List Nat)
-    | Cons entry tail =>
-        match entry with
-        | MkPair text found =>
-            match eqNat found id with
-            | True => Just(List Nat, text)
-            | False => go tail
-            end
-        end
+    | Cons entry tail => let (MkPair text found) := entry in
+        if eqNat found id then Just(List Nat, text) else go tail
     end) entries;
 
 def cs_nat_codes (value : Nat) : List Nat :=
   map(Nat, Nat, fun (digit : Nat) => add 48 digit, to_digits value);
 
-def cs_nat_rev (value : Nat) : List Nat :=
-  reverse(Nat, cs_nat_codes value);
+def cs_nat_rev (value : Nat) : List Nat := reverse(Nat, cs_nat_codes value);
 
 def cs_escape_string (content : List Nat) : List Nat :=
   reverse Nat
     ((fix go (rest : List Nat) (acc : List Nat) : List Nat :=
-      match rest with
-      | Nil => Cons Nat 34 acc
+      match rest with | Nil => Cons Nat 34 acc
       | Cons byte tail =>
-          match eqNat byte 10 with
-          | True => go(tail, Cons Nat 110 (Cons Nat 92 acc))
-          | False =>
-              match eqNat byte 9 with
-              | True => go(tail, Cons Nat 116 (Cons Nat 92 acc))
-              | False =>
-                  match eqNat byte 13 with
-                  | True => go(tail, Cons Nat 114 (Cons Nat 92 acc))
-                  | False =>
-                      match eqNat byte 34 with
-                      | True => go(tail, Cons Nat 34 (Cons Nat 92 acc))
-                      | False =>
-                          match eqNat byte 92 with
-                          | True => go(tail, Cons Nat 92 (Cons Nat 92 acc))
-                          | False => go(tail, Cons Nat byte acc)
-                          end
-                      end
-                  end
-              end
-          end
+          if eqNat byte 10 then go(tail, Cons Nat 110 (Cons Nat 92 acc))
+          else if eqNat byte 9 then go(tail, Cons Nat 116 (Cons Nat 92 acc))
+          else if eqNat byte 13 then go(tail, Cons Nat 114 (Cons Nat 92 acc))
+          else if eqNat byte 34 then go(tail, Cons Nat 34 (Cons Nat 92 acc))
+          else if eqNat byte 92 then go(tail, Cons Nat 92 (Cons Nat 92 acc))
+          else go(tail, Cons Nat byte acc)
       end) content [34]);
 
-def cs_hex_digit (digit : Nat) : Nat :=
-  match ltb_nat digit 10 with
-  | True => add 48 digit
-  | False => add 55 digit
-  end;
+def cs_hex_digit (digit : Nat) : Nat := if ltb_nat digit 10 then add 48 digit else add 55 digit;
 
 def cs_byte_codes (content : List Nat) : CanonicalBytesResult :=
-  (fix go (rest : List Nat) (acc : List Nat) : CanonicalBytesResult :=
-    match rest with
+  (fix go (rest : List Nat) (acc : List Nat) : CanonicalBytesResult := match rest with
     | Nil => CanonicalBytesOk (reverse Nat (Cons Nat 34 acc))
     | Cons byte tail =>
-        match leb_nat byte 255 with
-        | False => CanonicalBytesErr cs_err_byte byte
-        | True =>
-            let emitted : List Nat :=
-              match andb(andb(leb_nat 32 byte, leb_nat byte 126),
-                  andb(notb(eqNat byte 34), notb(eqNat byte 92))) with
-              | True => [byte]
-              | False => match divmod_nat byte 16 with
-                | MkPair hi lo => [92, 120, cs_hex_digit hi, cs_hex_digit lo]
-                end
-              end in
-            go tail (source_emit_reversed acc emitted)
-        end
+        if leb_nat byte 255 then
+          let emitted : List Nat :=
+            if andb(andb(leb_nat 32 byte, leb_nat byte 126),
+                    andb(notb(eqNat byte 34), notb(eqNat byte 92))) then
+              [byte]
+            else let (MkPair hi lo) := divmod_nat byte 16 in
+              [92, 120, cs_hex_digit hi, cs_hex_digit lo] in
+          go tail (source_emit_reversed acc emitted)
+        else CanonicalBytesErr cs_err_byte byte
     end) content [34, 98];
 
-def cs_keyword_codes (keyword : Nat) : Maybe (List Nat) :=
-  cs_lookup_id token_keyword_table keyword;
+def cs_keyword_codes (keyword : Nat) : Maybe (List Nat) := cs_lookup_id token_keyword_table keyword;
 
-def cs_token_codes
-    (idents : List (Pair (List Nat) Nat))
-    (strings : List (Pair (List Nat) Nat))
-    (token : Token) : CanonicalBytesResult :=
-  match token with
-  | TIdent id =>
-      match cs_lookup_id idents id with
-      | Nothing => CanonicalBytesErr cs_err_ident id
-      | Just text => CanonicalBytesOk text
-      end
+def cs_token_codes (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (List Nat) Nat))
+    (token : Token) : CanonicalBytesResult := match token with
+  | TIdent id => match cs_lookup_id idents id with
+      | Nothing => CanonicalBytesErr cs_err_ident id | Just text => CanonicalBytesOk text end
   | TNat value => CanonicalBytesOk (cs_nat_codes value)
-  | TKeyword keyword =>
-      match cs_keyword_codes keyword with
-      | Nothing => CanonicalBytesErr cs_err_keyword keyword
-      | Just text => CanonicalBytesOk text
-      end
-  | TType level =>
-      match level with
-      | Z => CanonicalBytesOk [84, 121, 112, 101]
-      | S _ => CanonicalBytesOk (append Nat [84, 121, 112, 101] (cs_nat_codes level))
-      end
-  | TColon => CanonicalBytesOk [58]
-  | TColonEq => CanonicalBytesOk [58, 61]
-  | TArrow => CanonicalBytesOk [45, 62]
-  | TFatArrow => CanonicalBytesOk [61, 62]
-  | TBar => CanonicalBytesOk [124]
-  | TLparen => CanonicalBytesOk [40]
-  | TRparen => CanonicalBytesOk [41]
-  | TSemi => CanonicalBytesOk [59]
-  | THole hole =>
-      match hole with
-      | Nothing => CanonicalBytesOk [63]
-      | Just id =>
-          match id with
-          | Z => CanonicalBytesOk [63]
-          | S _ =>
-              match cs_lookup_id idents id with
-              | Nothing => CanonicalBytesErr cs_err_ident id
-              | Just text => CanonicalBytesOk (Cons Nat 63 text)
-              end
+  | TKeyword keyword => match cs_keyword_codes keyword with
+      | Nothing => CanonicalBytesErr cs_err_keyword keyword | Just text => CanonicalBytesOk text end
+  | TType level => match level with | Z => CanonicalBytesOk [84, 121, 112, 101]
+      | S _ => CanonicalBytesOk (append Nat [84, 121, 112, 101] (cs_nat_codes level)) end
+  | TColon => CanonicalBytesOk [58] | TColonEq => CanonicalBytesOk [58, 61]
+  | TArrow => CanonicalBytesOk [45, 62] | TFatArrow => CanonicalBytesOk [61, 62]
+  | TBar => CanonicalBytesOk [124] | TLparen => CanonicalBytesOk [40]
+  | TRparen => CanonicalBytesOk [41] | TSemi => CanonicalBytesOk [59]
+  | THole hole => match hole with | Nothing => CanonicalBytesOk [63]
+      | Just id => match id with | Z => CanonicalBytesOk [63]
+          | S _ => match cs_lookup_id idents id with | Nothing => CanonicalBytesErr cs_err_ident id
+              | Just text => CanonicalBytesOk (Cons Nat 63 text) end
           end
       end
-  | TString id =>
-      match cs_lookup_id strings id with
-      | Nothing => CanonicalBytesErr cs_err_string id
-      | Just text => CanonicalBytesOk (cs_escape_string text)
-      end
+  | TString id => match cs_lookup_id strings id with | Nothing => CanonicalBytesErr cs_err_string id
+      | Just text => CanonicalBytesOk (cs_escape_string text) end
   | TByteString bytes => cs_byte_codes bytes
-  | TComma => CanonicalBytesOk [44]
-  | TBraceL => CanonicalBytesOk [123]
-  | TBraceR => CanonicalBytesOk [125]
-  | TExclam => CanonicalBytesOk [33]
-  | TEof => CanonicalBytesOk (Nil Nat)
-  | TBind => CanonicalBytesOk [60, 45]
-  | TPipe => CanonicalBytesOk [124, 62]
-  | TBracketL => CanonicalBytesOk [91]
-  | TBracketR => CanonicalBytesOk [93]
-  | TDotDot => CanonicalBytesOk [46, 46]
+  | TComma => CanonicalBytesOk [44] | TBraceL => CanonicalBytesOk [123]
+  | TBraceR => CanonicalBytesOk [125] | TExclam => CanonicalBytesOk [33]
+  | TEof => CanonicalBytesOk (Nil Nat) | TBind => CanonicalBytesOk [60, 45]
+  | TPipe => CanonicalBytesOk [124, 62] | TBracketL => CanonicalBytesOk [91]
+  | TBracketR => CanonicalBytesOk [93] | TDotDot => CanonicalBytesOk [46, 46]
   | TDotDotEq => CanonicalBytesOk [46, 46, 61]
-  | TCoalesce => CanonicalBytesOk [63, 63]
-  end;
+  | TCoalesce => CanonicalBytesOk [63, 63] end;
 
 def cs_first (bytes : List Nat) : Maybe Nat :=
-  match bytes with
-  | Nil => Nothing Nat
-  | Cons byte _ => Just Nat byte
-  end;
+  match bytes with | Nil => Nothing Nat | Cons byte _ => Just Nat byte end;
 
 def cs_between (lower : Nat) (byte : Nat) (upper : Nat) : Bool :=
   andb
@@ -176,127 +102,72 @@ def cs_between (lower : Nat) (byte : Nat) (upper : Nat) : Bool :=
 
 def cs_is_digit (byte : Nat) : Bool := cs_between 48 byte 57;
 
-def cs_is_alpha (byte : Nat) : Bool :=
-  orb(cs_between 65 byte 90, cs_between 97 byte 122);
+def cs_is_alpha (byte : Nat) : Bool := orb(cs_between 65 byte 90, cs_between 97 byte 122);
 
-def cs_is_ident_start (byte : Nat) : Bool :=
-  orb(cs_is_alpha byte, eqNat byte 95);
+def cs_is_ident_start (byte : Nat) : Bool := orb(cs_is_alpha byte, eqNat byte 95);
 
-def cs_is_ident_char (byte : Nat) : Bool :=
-  orb(cs_is_ident_start byte, orb(cs_is_digit byte, eqNat byte 39));
+def cs_is_ident_char (byte : Nat) : Bool := orb(cs_is_ident_start byte, orb(cs_is_digit byte, eqNat byte 39));
 
 -- A following quote can turn b or "" into a literal opener.
 private def cs_needs_separator_after (previous : Token) (previous_bytes : List Nat)
-    (next_bytes : List Nat) : Bool :=
-  match cs_first next_bytes with
+    (next_bytes : List Nat) : Bool := match cs_first next_bytes with
   | Nothing => False
-  | Just first =>
-      match previous with
+  | Just first => match previous with
       | TIdent _ =>
-          match eqNat first source_ch_double_quote with
-          | True => source_bytes_equal previous_bytes [98]
-          | False => cs_is_ident_char first
-          end
-      | TKeyword _ => cs_is_ident_char first
-      | TType _ => cs_is_ident_char first
+          if eqNat first source_ch_double_quote then source_bytes_equal previous_bytes [98]
+          else cs_is_ident_char first
+      | TKeyword _ => cs_is_ident_char first | TType _ => cs_is_ident_char first
       | TNat _ => orb(cs_is_digit first, cs_is_ident_start first)
-      | THole hole =>
-          match hole with
-          | Nothing => orb(cs_is_ident_start first, eqNat first 63)
-          | Just id =>
-              match id with
-              | Z => orb(cs_is_ident_char first, eqNat first 63)
-              | S _ => cs_is_ident_char first
-              end
+      | THole hole => match hole with | Nothing => orb(cs_is_ident_start first, eqNat first 63)
+          | Just id => match id with | Z => orb(cs_is_ident_char first, eqNat first 63)
+              | S _ => cs_is_ident_char first end
           end
       | TColon => eqNat first 61
-      | TColonEq => False
-      | TArrow => False
-      | TFatArrow => False
-      | TBar => False
-      | TLparen => False
-      | TRparen => False
-      | TSemi => False
+      | TColonEq => False | TArrow => False | TFatArrow => False | TBar => False
+      | TLparen => False | TRparen => False | TSemi => False
       | TString _ =>
-          match eqNat first source_ch_double_quote with
-          | True => source_bytes_equal previous_bytes [source_ch_double_quote, source_ch_double_quote]
-          | False => False
-          end
-      | TByteString _ => False
-      | TComma => False
-      | TBraceL => False
-      | TBraceR => False
-      | TExclam => False
-      | TEof => False
-      | TBind => False
-      | TPipe => False
-      | TBracketL => False
-      | TBracketR => False
-      | TDotDot => False
-      | TDotDotEq => False
-      | TCoalesce => False
-      end
+          if eqNat first source_ch_double_quote then
+            source_bytes_equal previous_bytes [source_ch_double_quote, source_ch_double_quote]
+          else False
+      | TByteString _ => False | TComma => False | TBraceL => False | TBraceR => False
+      | TExclam => False | TEof => False | TBind => False | TPipe => False
+      | TBracketL => False | TBracketR => False
+      | TDotDot => False | TDotDotEq => False | TCoalesce => False end
   end;
 
 def cs_needs_separator (previous : Token) (next_bytes : List Nat) : Bool :=
   cs_needs_separator_after previous (Nil Nat) next_bytes;
 
-def cs_is_eof (token : Token) : Bool :=
-  if let TEof := (token : Token) then True else False;
+def cs_is_eof (token : Token) : Bool := if let TEof := (token : Token) then True else False;
 
-def canonical_bytes_from
-    (idents : List (Pair (List Nat) Nat))
-    (strings : List (Pair (List Nat) Nat))
+def canonical_bytes_from (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (List Nat) Nat))
     (unit : CanonicalSourceUnit) : CanonicalBytesResult :=
   (fix go (tokens : List Token) (previous : Maybe Token) (previous_bytes : List Nat)
       (acc : List Nat) : CanonicalBytesResult :=
-    match tokens with
-    | Nil => CanonicalBytesOk (reverse Nat acc)
+    match tokens with | Nil => CanonicalBytesOk (reverse Nat acc)
     | Cons token rest =>
-        match cs_is_eof token with
-        | True => CanonicalBytesOk (reverse Nat acc)
-        | False =>
-            match cs_token_codes idents strings token with
-            | CanonicalBytesErr code detail => CanonicalBytesErr code detail
-            | CanonicalBytesOk bytes =>
-                let acc1 : List Nat :=
-                  match previous with
-                  | Nothing => acc
-                  | Just prev =>
-                      match cs_needs_separator_after prev previous_bytes bytes with
-                      | True => Cons Nat 32 acc
-                      | False => acc
-                      end
-                  end in
-                go(rest, Just Token token, bytes, source_emit_reversed acc1 bytes)
-            end
+        if cs_is_eof token then CanonicalBytesOk (reverse Nat acc)
+        else match cs_token_codes idents strings token with
+        | CanonicalBytesErr code detail => CanonicalBytesErr code detail
+        | CanonicalBytesOk bytes => let acc1 : List Nat := match previous with | Nothing => acc
+              | Just prev =>
+                  if cs_needs_separator_after prev previous_bytes bytes then Cons Nat 32 acc else acc
+              end in
+            go(rest, Just Token token, bytes, source_emit_reversed acc1 bytes)
         end
     end) (canonical_tokens unit) (Nothing Token) (Nil Nat) (Nil Nat);
 
-def canonical_semantic_hash_from
-    (idents : List (Pair (List Nat) Nat))
-    (strings : List (Pair (List Nat) Nat))
-    (unit : CanonicalSourceUnit) : CanonicalHashResult :=
-  match canonical_bytes_from idents strings unit with
+def canonical_semantic_hash_from (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (List Nat) Nat))
+    (unit : CanonicalSourceUnit) : CanonicalHashResult := match canonical_bytes_from idents strings unit with
   | CanonicalBytesErr code detail => CanonicalHashErr code detail
-  | CanonicalBytesOk bytes => CanonicalHashOk (canonical_hash_codes bytes)
-  end;
+  | CanonicalBytesOk bytes => CanonicalHashOk (canonical_hash_codes bytes) end;
 
-def canonical_compact_bytes_from
-    (idents : List (Pair (List Nat) Nat))
-    (strings : List (Pair (List Nat) Nat))
+def canonical_compact_bytes_from (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (List Nat) Nat))
     (unit : CanonicalSourceUnit) : Maybe Nat :=
-  match canonical_bytes_from idents strings unit with
-  | CanonicalBytesErr _ _ => Nothing Nat
-  | CanonicalBytesOk bytes => Just(Nat, length Nat bytes)
-  end;
+  match canonical_bytes_from idents strings unit with | CanonicalBytesErr _ _ => Nothing Nat
+  | CanonicalBytesOk bytes => Just(Nat, length Nat bytes) end;
 
-def canonical_removed_bytes_from
-    (idents : List (Pair (List Nat) Nat))
-    (strings : List (Pair (List Nat) Nat))
+def canonical_removed_bytes_from (idents : List (Pair (List Nat) Nat)) (strings : List (Pair (List Nat) Nat))
     (unit : CanonicalSourceUnit) : Maybe Nat :=
-  match canonical_compact_bytes_from idents strings unit with
-  | Nothing => Nothing Nat
-  | Just compact_bytes =>
-      Just(Nat, sub(canonical_source_bytes unit, compact_bytes))
-  end;
+  match canonical_compact_bytes_from idents strings unit with | Nothing => Nothing Nat
+  | Just compact_bytes => Just(Nat, sub(canonical_source_bytes unit, compact_bytes)) end;

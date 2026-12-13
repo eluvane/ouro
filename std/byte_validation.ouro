@@ -6,44 +6,36 @@ inductive ByteValidationError : Type :=
   | ByteValidationInputLimit : Nat -> ByteValidationError;
 
 private def sub_seven (value : Nat) : Nat :=
-    match value with
-    | Z => Z
-    | S first => match first with
-      | Z => Z
-      | S second => match second with
-        | Z => Z
-        | S third => match third with
-          | Z => Z
-          | S fourth => match fourth with
-            | Z => Z
-            | S fifth => match fifth with
-              | Z => Z
-              | S sixth => match sixth with | Z => Z | S rest => rest end
-              end
-            end
-          end
-        end
-      end
-    end;
+    if let S first := value then
+      if let S second := first then
+        if let S third := second then
+          if let S fourth := third then
+            if let S fifth := fourth then
+              if let S sixth := fifth then
+                if let S rest := sixth then rest else Z
+              else Z
+            else Z
+          else Z
+        else Z
+      else Z
+    else Z;
 
 -- A block subtracts two shorter spans and one successor. Stop early at zero.
-private def sub_fifteen (value : Nat) : Nat :=
-    match sub_seven value with | Z => Z | S rest => sub_seven rest end;
+private def sub_fifteen (value : Nat) : Nat := if let S rest := sub_seven value then sub_seven rest else Z;
 
 private def sub_thirty_one (value : Nat) : Nat :=
-    match sub_fifteen value with | Z => Z | S rest => sub_fifteen rest end;
+    if let S rest := sub_fifteen value then sub_fifteen rest else Z;
 
 private def sub_sixty_three (value : Nat) : Nat :=
-    match sub_thirty_one value with | Z => Z | S rest => sub_thirty_one rest end;
+    if let S rest := sub_thirty_one value then sub_thirty_one rest else Z;
 
 private def sub_127 (value : Nat) : Nat :=
-    match sub_sixty_three value with | Z => Z | S rest => sub_sixty_three rest end;
+    if let S rest := sub_sixty_three value then sub_sixty_three rest else Z;
 
 private def octet_in_range (value : Nat) : Bool :=
-    match sub_127 value with
-    | Z => True
-    | S rest => match sub_127 rest with | Z => True | S _ => False end
-    end;
+    if let S rest := sub_127 value then
+      if let Z := sub_127 rest then True else False
+    else True;
 
 private inductive ScanStop : Type :=
   | ScanEnd : ScanStop
@@ -55,78 +47,55 @@ private inductive ScanResult : Type :=
   | ScanStopped : ScanStop -> List Nat -> ScanResult;
 
 private def scan_four (input : List Nat) : ScanResult :=
-    match input with
-    | Nil => ScanStopped ScanEnd (Nil Nat)
-    | Cons first after_first =>
+    if let Cons first after_first := input then
       if octet_in_range first then
-        match after_first with
-        | Nil => ScanStopped ScanEnd [0]
-        | Cons second after_second =>
+        if let Cons second after_second := after_first then
           if octet_in_range second then
-            match after_second with
-            | Nil => ScanStopped ScanEnd [1]
-            | Cons third after_third =>
+            if let Cons third after_third := after_second then
               if octet_in_range third then
-                match after_third with
-                | Nil => ScanStopped ScanEnd [1, 0]
-                | Cons fourth rest =>
+                if let Cons fourth rest := after_third then
                   if octet_in_range fourth then ScanFull rest else ScanStopped ScanInvalid [1, 0]
-                end
+                else ScanStopped ScanEnd [1, 0]
               else ScanStopped ScanInvalid [1]
-            end
+            else ScanStopped ScanEnd [1]
           else ScanStopped ScanInvalid [0]
-        end
+        else ScanStopped ScanEnd [0]
       else ScanStopped ScanInvalid (Nil Nat)
-    end;
+    else ScanStopped ScanEnd (Nil Nat);
 
 private def after_full_half (depth : Nat) (result : ScanResult) : ScanResult :=
-    match result with
-    | ScanFull _ => result
-    | ScanStopped stop powers => ScanStopped stop (Cons Nat (S (S depth)) powers)
-    end;
+    if let ScanStopped stop powers := result then ScanStopped stop (Cons Nat (S (S depth)) powers)
+    else result;
 
 private def scan_blocks : Nat -> List Nat -> ScanResult :=
     fix scan (depth : Nat) (input : List Nat) : ScanResult :=
-      match depth with
-      | Z => scan_four input
-      | S lower => match scan lower input with
+      if let S lower := depth then match scan lower input with
         | ScanFull rest => after_full_half lower (scan lower rest)
         | ScanStopped stop powers => ScanStopped stop powers
         end
-      end;
+      else scan_four input;
 
 private def advance_power : Nat -> Nat -> Nat :=
     fix advance (power : Nat) (start : Nat) : Nat :=
-      match power with
-      | Z => S start
-      | S lower => match lower with
-        | Z => S (S start)
-        | S next => match next with
-          | Z => S (S (S (S start)))
-          | S _ => advance lower (advance lower start)
-          end
-        end
-      end;
+      if let S lower := power then
+        if let S next := lower then
+          if let Z := next then S (S (S (S start))) else advance lower (advance lower start)
+        else S (S start)
+      else S start;
 
 -- Add the power of two for each exponent in the list to a starting offset.
 def byte_position_of_powers : List Nat -> Nat -> Nat :=
     fix position (powers : List Nat) (start : Nat) : Nat :=
-      match powers with
-      | Nil => start
-      | Cons power rest => position rest (advance_power power start)
-      end;
+      if let Cons power rest := powers then position rest (advance_power power start) else start;
 
 -- Check at most 2^12 groups of four octets. Report excess before checking the next item.
-def byte_validate_16k (input : List Nat) : Either ByteValidationError Nat :=
-    match scan_blocks 12 input with
-    | ScanFull rest =>
-      let limit : Nat := advance_power 14 Z in
+def byte_validate_16k (input : List Nat) : Either ByteValidationError Nat := match scan_blocks 12 input with
+    | ScanFull rest => let limit : Nat := advance_power 14 Z in
       match rest with
       | Nil => Right ByteValidationError Nat limit
       | Cons _ _ => Left ByteValidationError Nat (ByteValidationInputLimit limit)
       end
-    | ScanStopped stop powers =>
-      let position : Nat := byte_position_of_powers powers Z in
+    | ScanStopped stop powers => let position : Nat := byte_position_of_powers powers Z in
       match stop with
       | ScanEnd => Right ByteValidationError Nat position
       | ScanInvalid => Left ByteValidationError Nat (ByteValidationInvalidOctet position)

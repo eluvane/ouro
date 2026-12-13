@@ -5,41 +5,29 @@
 
 -- @entry analyze_match_ast
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/string_prims.ouro",
-  "ast.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/string_prims.ouro", "ast.ouro";
 
 inductive MatchIssue : Type :=
   | IPartialMatch : Nat -> MatchIssue
   | IDeadBranch : Nat -> MatchIssue;
 
 def inil : List MatchIssue := [];
-def appendI (xs : List MatchIssue) (ys : List MatchIssue) : List MatchIssue :=
-    append MatchIssue xs ys;
+def appendI (xs : List MatchIssue) (ys : List MatchIssue) : List MatchIssue := append MatchIssue xs ys;
 
-def ctor_owner (ctor : Nat) : List (Pair Nat Nat) -> Maybe Nat :=
-  lookup Nat Nat eq_nat ctor;
+def ctor_owner (ctor : Nat) : List (Pair Nat Nat) -> Maybe Nat := lookup Nat Nat eq_nat ctor;
 
-def pair_ctor (p : Pair Nat Nat) : Nat :=
-  let (MkPair c _) := p in c;
+def pair_ctor (p : Pair Nat Nat) : Nat := let (MkPair c _) := p in c;
 
-def pair_owner (p : Pair Nat Nat) : Nat :=
-  let (MkPair _ owner) := p in owner;
+def pair_owner (p : Pair Nat Nat) : Nat := let (MkPair _ owner) := p in owner;
 
-def ctors_of (ind : Nat) : List (Pair Nat Nat) -> List Nat :=
-  fun (fs : List (Pair Nat Nat)) =>
+def ctors_of (ind : Nat) : List (Pair Nat Nat) -> List Nat := fun (fs : List (Pair Nat Nat)) =>
     map (Pair Nat Nat) Nat pair_ctor
-      (filter (Pair Nat Nat)
-        (fun (p : Pair Nat Nat) => eq_nat(pair_owner p, ind)) fs);
+      (filter (Pair Nat Nat) (fun (p : Pair Nat Nat) => eq_nat(pair_owner p, ind)) fs);
 
-def dups : List Nat -> List Nat :=
-  fix dups (xs : List Nat) : List Nat :=
-    match xs with
-    | Nil => Nil Nat
-    | Cons c rest =>
-        if elem Nat eq_nat c rest then Cons Nat c (dups rest) else dups rest
-    end;
+def dups : List Nat -> List Nat := fix dups (xs : List Nat) : List Nat :=
+    if let Cons c rest := xs then
+      if elem Nat eq_nat c rest then Cons Nat c (dups rest) else dups rest
+    else Nil Nat;
 
 def missing (have : List Nat) : List Nat -> List Nat :=
   filter(Nat, fun (c : Nat) => notb (elem Nat eq_nat c have));
@@ -47,8 +35,7 @@ def missing (have : List Nat) : List Nat -> List Nat :=
 def issues_partial : List Nat -> List MatchIssue :=
   map Nat MatchIssue (fun (ctor : Nat) => IPartialMatch ctor);
 
-def issues_dead : List Nat -> List MatchIssue :=
-  map Nat MatchIssue (fun (ctor : Nat) => IDeadBranch ctor);
+def issues_dead : List Nat -> List MatchIssue := map Nat MatchIssue (fun (ctor : Nat) => IDeadBranch ctor);
 
 -- The parser keeps nested patterns as binder slots, so `MkTest n True _` is
 -- an arm for MkTest whose slot names a constructor. Such an arm is refined:
@@ -56,135 +43,89 @@ def issues_dead : List Nat -> List MatchIssue :=
 def arm_refined (ctor_like : List Nat) (binders : List Nat) : Bool :=
     any Nat (fun (b : Nat) => elem Nat eq_nat b ctor_like) binders;
 
-def arms_ast (ctor_like : List Nat) : Ast -> List (Pair Nat Bool) :=
-  fun (root : Ast) =>
-    (fix arms_ast (fuel : Nat) (a : Ast) : List (Pair Nat Bool) :=
-      match fuel with
+def arms_ast (ctor_like : List Nat) : Ast -> List (Pair Nat Bool) := fun (root : Ast) =>
+    (fix arms_ast (fuel : Nat) (a : Ast) : List (Pair Nat Bool) := match fuel with
       | Z => Nil (Pair Nat Bool)
-      | S remaining =>
-          let descend (child : Ast) : List (Pair Nat Bool) := arms_ast remaining child in
+      | S remaining => let descend (child : Ast) : List (Pair Nat Bool) := arms_ast remaining child in
           match a with
-          | ABranch ctor binders _ rest =>
-              Cons (Pair Nat Bool)
+          | ABranch ctor binders _ rest => Cons (Pair Nat Bool)
                 (MkPair Nat Bool ctor (arm_refined ctor_like binders)) (descend rest)
           | AMatch _ b => descend b
-          | AIf _ _ _ => Nil (Pair Nat Bool)
-          | AIfLet _ _ _ _ _ => Nil (Pair Nat Bool)
+          | AIf _ _ _ => Nil (Pair Nat Bool) | AIfLet _ _ _ _ _ => Nil (Pair Nat Bool)
           | ACoalesce _ _ => Nil (Pair Nat Bool)
           | ADo xs => concat_map Ast (Pair Nat Bool) descend xs
-          | ANoBranch => Nil (Pair Nat Bool)
-          | AVar _ => Nil (Pair Nat Bool)
-          | AHole _ => Nil (Pair Nat Bool)
-          | ASort _ => Nil (Pair Nat Bool)
-          | ANatLit _ => Nil (Pair Nat Bool)
-          | ARange _ _ _ => Nil (Pair Nat Bool)
-          | AApp _ _ => Nil (Pair Nat Bool)
-          | ALam _ _ _ => Nil (Pair Nat Bool)
-          | APi _ _ _ => Nil (Pair Nat Bool)
-          | ALet _ _ _ _ => Nil (Pair Nat Bool)
-          | AAscribe _ _ => Nil (Pair Nat Bool)
-          | ABinder _ _ _ => Nil (Pair Nat Bool)
-          | ANoBinder => Nil (Pair Nat Bool)
-          | AFix _ _ _ _ => Nil (Pair Nat Bool)
-          | AHandle _ _ => Nil (Pair Nat Bool)
-          | AClause _ _ _ _ => Nil (Pair Nat Bool)
-          | ANoClause => Nil (Pair Nat Bool)
-          | APerform _ _ => Nil (Pair Nat Bool)
-          | AList _ => Nil (Pair Nat Bool)
-          | AListSpread _ _ => Nil (Pair Nat Bool)
-          | ANamedCall _ _ => Nil (Pair Nat Bool)
-          | AStr _ => Nil (Pair Nat Bool)
+          | ANoBranch => Nil (Pair Nat Bool) | AVar _ => Nil (Pair Nat Bool)
+          | AHole _ => Nil (Pair Nat Bool) | ASort _ => Nil (Pair Nat Bool)
+          | ANatLit _ => Nil (Pair Nat Bool) | ARange _ _ _ => Nil (Pair Nat Bool)
+          | AApp _ _ => Nil (Pair Nat Bool) | ALam _ _ _ => Nil (Pair Nat Bool)
+          | APi _ _ _ => Nil (Pair Nat Bool) | ALet _ _ _ _ => Nil (Pair Nat Bool)
+          | AAscribe _ _ => Nil (Pair Nat Bool) | ABinder _ _ _ => Nil (Pair Nat Bool)
+          | ANoBinder => Nil (Pair Nat Bool) | AFix _ _ _ _ => Nil (Pair Nat Bool)
+          | AHandle _ _ => Nil (Pair Nat Bool) | AClause _ _ _ _ => Nil (Pair Nat Bool)
+          | ANoClause => Nil (Pair Nat Bool) | APerform _ _ => Nil (Pair Nat Bool)
+          | AList _ => Nil (Pair Nat Bool) | AListSpread _ _ => Nil (Pair Nat Bool)
+          | ANamedCall _ _ => Nil (Pair Nat Bool) | AStr _ => Nil (Pair Nat Bool)
           end
       end) (ast_size root) root;
 
-def arm_ctor (arm : Pair Nat Bool) : Nat :=
-    let (MkPair c _) := arm in c;
+def arm_ctor (arm : Pair Nat Bool) : Nat := let (MkPair c _) := arm in c;
 
 -- An arm is dead once an earlier irrefutable arm claimed its constructor.
 def dead_arms : List Nat -> List (Pair Nat Bool) -> List Nat :=
   fun (initial : List Nat) (input : List (Pair Nat Bool)) =>
   (fix dead_arms (arms : List (Pair Nat Bool)) (seen : List Nat) : List Nat :=
-    match arms with
-    | Nil => Nil Nat
-    | Cons arm rest =>
-        let (MkPair c refined) := arm in
-        if elem Nat eq_nat c seen then Cons Nat c (dead_arms rest seen)
-        else if refined then dead_arms rest seen else dead_arms(rest, Cons Nat c seen)
-    end) input initial;
+    if let Cons arm rest := arms then let (MkPair c refined) := arm in
+      if elem Nat eq_nat c seen then Cons Nat c (dead_arms rest seen)
+      else if refined then dead_arms rest seen else dead_arms(rest, Cons Nat c seen)
+    else Nil Nat) input initial;
 
-def cover_arms (fs : List (Pair Nat Nat)) (arms : List (Pair Nat Bool))
-    : List MatchIssue :=
+def cover_arms (fs : List (Pair Nat Nat)) (arms : List (Pair Nat Bool)) : List MatchIssue :=
     let have : List Nat := map (Pair Nat Bool) Nat arm_ctor arms in
-    match have with
-    | Nil => inil
-    | Cons c0 _ =>
-        match ctor_owner c0 fs with
-        | Nothing => inil
-        | Just ind =>
-            let need : List Nat := ctors_of ind fs in
-            appendI (issues_partial (missing have need))
-              (issues_dead (dead_arms(Nil Nat, arms)))
-        end
-    end;
+    if let Cons c0 _ := have then
+      if let Just ind := ctor_owner c0 fs then let need : List Nat := ctors_of ind fs in
+        appendI (issues_partial (missing have need)) (issues_dead (dead_arms(Nil Nat, arms)))
+      else inil
+    else inil;
 
 def match_walk_list (walk : Ast -> List MatchIssue) : List Ast -> List MatchIssue :=
   concat_map Ast MatchIssue walk;
 
 -- expr_adapt keeps multi-scrutinee rows under an AList scrutinee; their
 -- first-column constructors are not a coverage witness.
-def is_multi_scrutinee (s : Ast) : Bool :=
-    ast_is tag_list s;
+def is_multi_scrutinee (s : Ast) : Bool := ast_is tag_list s;
 
-def walk_ast (fs : List (Pair Nat Nat)) (ctor_like : List Nat)
-    : Ast -> List MatchIssue :=
-  fun (root : Ast) =>
-    (fix walk_ast (fuel : Nat) (a : Ast) : List MatchIssue :=
-      match fuel with
+def walk_ast (fs : List (Pair Nat Nat)) (ctor_like : List Nat) : Ast -> List MatchIssue := fun (root : Ast) =>
+    (fix walk_ast (fuel : Nat) (a : Ast) : List MatchIssue := match fuel with
       | Z => inil
-      | S remaining =>
-          let descend (child : Ast) : List MatchIssue := walk_ast remaining child in
+      | S remaining => let descend (child : Ast) : List MatchIssue := walk_ast remaining child in
           match a with
-          | AMatch s branches =>
-              let cover : List MatchIssue :=
+          | AMatch s branches => let cover : List MatchIssue :=
                 if is_multi_scrutinee s then inil else cover_arms(fs, arms_ast ctor_like branches) in
               appendI(cover, appendI(descend s, descend branches))
-          | AIf condition yes no =>
-              appendI(descend condition, appendI(descend yes, descend no))
-          | AIfLet _ _ subject yes no =>
-              appendI(descend subject, appendI(descend yes, descend no))
-          | ACoalesce operand fallback =>
-              appendI(descend operand, descend fallback)
+          | AIf condition yes no => appendI(descend condition, appendI(descend yes, descend no))
+          | AIfLet _ _ subject yes no => appendI(descend subject, appendI(descend yes, descend no))
+          | ACoalesce operand fallback => appendI(descend operand, descend fallback)
           | AApp f x => appendI(descend f, descend x)
           | ALam _ ann body => appendI(descend ann, descend body)
           | APi _ dom cod => appendI(descend dom, descend cod)
-          | ALet _ ann v body =>
-              appendI(descend ann, appendI(descend v, descend body))
+          | ALet _ ann v body => appendI(descend ann, appendI(descend v, descend body))
           | AAscribe e t => appendI(descend e, descend t)
           | ABinder _ ty rest => appendI(descend ty, descend rest)
-          | AFix _ binders ret body =>
-              appendI(descend binders, appendI(descend ret, descend body))
+          | AFix _ binders ret body => appendI(descend binders, appendI(descend ret, descend body))
           | ABranch _ _ body rest => appendI(descend body, descend rest)
           | AHandle inner cls => appendI(descend inner, descend cls)
           | AClause _ _ body rest => appendI(descend body, descend rest)
-          | ADo xs => match_walk_list descend xs
-          | APerform _ args => match_walk_list descend args
+          | ADo xs => match_walk_list descend xs | APerform _ args => match_walk_list descend args
           | AList xs => match_walk_list descend xs
           | AListSpread _ _ => match_walk_list descend (ast_children a)
           | ANamedCall _ _ => match_walk_list descend (ast_children a)
-          | AStr _ => inil
-          | AVar _ => inil
-          | AHole _ => inil
-          | ASort _ => inil
-          | ANatLit _ => inil
-          | ARange _ _ _ => inil
-          | ANoBinder => inil
-          | ANoBranch => inil
-          | ANoClause => inil
+          | AStr _ => inil | AVar _ => inil | AHole _ => inil
+          | ASort _ => inil | ANatLit _ => inil | ARange _ _ _ => inil
+          | ANoBinder => inil | ANoBranch => inil | ANoClause => inil
           end
       end) (ast_size root) root;
 
 -- ctor_like: ids that name constructors, including imported ones the unit
 -- cannot see as DInductive.
-def analyze_match_ast (fs : List (Pair Nat Nat)) (ctor_like : List Nat)
-    (a : Ast) : List MatchIssue :=
+def analyze_match_ast (fs : List (Pair Nat Nat)) (ctor_like : List Nat) (a : Ast) : List MatchIssue :=
     walk_ast fs ctor_like a;

@@ -1,89 +1,67 @@
 -- Registry, docs, debt, and fixture checks from strict_quality_firewall.py.
 
-import "scan_more.ouro",
-  "walk.ouro",
-  "../quality/registry.ouro";
+import "scan_more.ouro", "walk.ouro", "../quality/registry.ouro";
 
 def st_analyzer_prefix : String := "tests/analyze/";
 
-def st_issue (reason : String) (path : String) : QrIssue :=
-    MkQrIssue reason path (Nil String);
+def st_issue (reason : String) (path : String) : QrIssue := MkQrIssue reason path (Nil String);
 
-def st_issue_codes (reason : String) (path : String) (codes : List String)
-    : QrIssue :=
+def st_issue_codes (reason : String) (path : String) (codes : List String) : QrIssue :=
     MkQrIssue reason path codes;
 
-def st_add_issue (xs : List QrIssue) (i : QrIssue) : List QrIssue :=
-    Cons QrIssue i xs;
+def st_add_issue (xs : List QrIssue) (i : QrIssue) : List QrIssue := Cons QrIssue i xs;
 
-def st_cfg_path (root : String) : String :=
-    qr_child root "quality/diagnostics.json";
+def st_cfg_path (root : String) : String := qr_child root "quality/diagnostics.json";
 
-def st_debt_path (root : String) : String :=
-    qr_child root "quality/strict_debt_manifest.json";
+def st_debt_path (root : String) : String := qr_child root "quality/strict_debt_manifest.json";
 
-def st_manifest_path (root : String) : String :=
-    qr_child root "quality/fixtures/manifest.json";
+def st_manifest_path (root : String) : String := qr_child root "quality/fixtures/manifest.json";
 
-def st_model_path (root : String) : String :=
-    qr_child root "tools/analyze/model.ouro";
+def st_model_path (root : String) : String := qr_child root "tools/analyze/model.ouro";
 
-def st_doc_names : List String :=
-    ["quality.md", "clippy_grade_firewall.md", "stability.md", "syntax.md"];
+def st_doc_names : List String := ["quality.md", "clippy_grade_firewall.md", "stability.md", "syntax.md"];
 
 def st_required_tokens : List String :=
-    ["allow", "warn", "deny", "forbid", "baseline", "project", "strict",
-      "compiler", "release"];
+    ["allow", "warn", "deny", "forbid", "baseline", "project", "strict", "compiler", "release"];
 
-def st_take_az (s : String) (start : Nat) : Nat :=
-    qt_skip_while qr_is_az s start;
+def st_take_az (s : String) (start : Nat) : Nat := qt_skip_while qr_is_az s start;
 
 def st_digits3 (s : String) (i : Nat) : Bool :=
-    if leb_nat(add i 3, prim_string_length s) then
-      andb (qr_is_digit (prim_string_byte_at s i))
-        (andb (qr_is_digit (prim_string_byte_at(s, add i 1)))
-          (qr_is_digit (prim_string_byte_at(s, add i 2))))
+    if leb_nat(add i 3, prim_string_length s) then andb (qr_is_digit (prim_string_byte_at s i))
+        (andb (qr_is_digit (prim_string_byte_at(s, add i 1))) (qr_is_digit (prim_string_byte_at(s, add i 2))))
     else False;
 
 def st_findall_codes (text : String) : List String :=
-    reverse_lin String
-      ((fix go (fuel : Nat) (i : Nat) (acc : List String) : List String :=
-        match fuel with
-        | Z => acc
-        | S fuel2 =>
+    reverse_lin String ((fix go (fuel : Nat) (i : Nat) (acc : List String) : List String :=
+        match fuel with | Z => acc | S fuel2 =>
             if ltb_nat(add i 8, prim_string_length text) then
               if prim_string_eq(prim_string_slice text i 5, "OURO-") then
                 let letters : Nat := st_take_az(text, add i 5) in
                 if andb(ltb_nat(add i 5, letters), st_digits3 text letters) then
                   let stop : Nat := add letters 3 in
-                  go fuel2 stop (Cons String
-                    (prim_string_slice text i (sub stop i)) acc)
+                  go fuel2 stop (Cons String (prim_string_slice text i (sub stop i)) acc)
                 else go fuel2 (add i 1) acc
               else go fuel2 (add i 1) acc
             else acc
         end) (add(prim_string_length text, 1)) 0 []);
 
 def st_missing_sorted (have : List String) (need : List String) : List String :=
-    filter String (fun (c : String) =>
-      notb (elem String prim_string_eq c have)) need;
+    filter String (fun (c : String) => notb (elem String prim_string_eq c have)) need;
 
 def st_validate_item (root : String) (profiles : List String) (item : QrDiag)
     (seen : List String) : List QrIssue :=
     let code : String := qr_diag_code item in
     let cfg : String := st_cfg_path root in
     let acc0 : List QrIssue :=
-      if qr_code_ok code then []
-      else [st_issue(str_cat3 "invalid diagnostic code '" code "'", cfg)] in
+      if qr_code_ok code then [] else [st_issue(str_cat3 "invalid diagnostic code '" code "'", cfg)] in
     let acc1 : List QrIssue :=
       if elem String prim_string_eq code seen then
         st_add_issue acc0 (st_issue(prim_string_concat "duplicate diagnostic code " code, cfg))
       else acc0 in
     let acc2 : List QrIssue :=
-      (fix go (ps : List String) (out : List QrIssue) : List QrIssue :=
-        match ps with
+      (fix go (ps : List String) (out : List QrIssue) : List QrIssue := match ps with
         | Nil => out
-        | Cons profile rest =>
-            let lvl : String := qr_assoc_or (qr_diag_levels item) profile "" in
+        | Cons profile rest => let lvl : String := qr_assoc_or (qr_diag_levels item) profile "" in
             if qr_level_ok lvl then go rest out
             else go rest (st_add_issue out
               (st_issue(str_cat3 code " missing/invalid level for " profile, cfg)))
@@ -92,56 +70,45 @@ def st_validate_item (root : String) (profiles : List String) (item : QrDiag)
       if prim_string_eq(qr_assoc_or (qr_diag_levels item) "forbid" "", "allow") then
         st_add_issue acc2 (st_issue(prim_string_concat code " has malformed forbid level", cfg))
       else acc2 in
-    let has_forbid : Bool :=
-      any (Pair String String) (fun (p : Pair String String) =>
+    let has_forbid : Bool := any (Pair String String) (fun (p : Pair String String) =>
         prim_string_eq(snd String String p, "forbid")) (qr_diag_levels item) in
     let acc4 : List QrIssue :=
       if andb(has_forbid, qr_diag_suppressible item) then
         if orb (prim_string_starts code "OURO-SUP")
-            (orb (prim_string_starts code "OURO-TRUST")
-              (prim_string_eq code "OURO-ARCH005")) then
+            (orb (prim_string_starts code "OURO-TRUST") (prim_string_eq code "OURO-ARCH005")) then
           st_add_issue acc3 (st_issue (prim_string_concat code
             " is forbid-level but marked suppressible") cfg)
         else acc3
       else acc3 in
     let acc5 : List QrIssue :=
-      (fix go (fields : List (Pair String String)) (out : List QrIssue)
-          : List QrIssue :=
-        match fields with
+      (fix go (fields : List (Pair String String)) (out : List QrIssue) : List QrIssue := match fields with
         | Nil => out
-        | Cons pair rest => match pair with
-          | MkPair field value =>
-              if ltb_nat(0, prim_string_length (qt_strip value)) then go rest out
-              else go rest (st_add_issue out
-                (st_issue(str_cat3 code " missing diagnostic metadata " field, cfg)))
-          end
+        | Cons pair rest => let (MkPair field value) := pair in
+            if ltb_nat(0, prim_string_length (qt_strip value)) then go rest out
+            else go rest (st_add_issue out
+              (st_issue(str_cat3 code " missing diagnostic metadata " field, cfg)))
         end)
         [ MkPair String String "title" (qr_diag_title item)
         , MkPair String String "rationale" (qr_diag_rationale item)
         , MkPair String String "replacement" (qr_diag_replacement item)
         ] acc4 in
     match qr_diag_docs item with
-    | Nil => st_add_issue acc5
-        (st_issue(prim_string_concat code " missing canonical docs", cfg))
+    | Nil => st_add_issue acc5 (st_issue(prim_string_concat code " missing canonical docs", cfg))
     | Cons _ _ => acc5
     end;
 
-def st_validate_docs_exist (root : String) (item : QrDiag) (acc : List QrIssue)
-    : IO (List QrIssue) :=
+def st_validate_docs_exist (root : String) (item : QrDiag) (acc : List QrIssue) : IO (List QrIssue) :=
     let cfg : String := st_cfg_path root in
     let code : String := qr_diag_code item in
-    io_fold String (List QrIssue)
-      (fun (out : List QrIssue) (doc : String) =>
+    io_fold String (List QrIssue) (fun (out : List QrIssue) (doc : String) =>
         match! qr_is_file (qr_child root doc) with
         | True => io_pure(List QrIssue, out)
         | False => io_pure (List QrIssue)
-            (st_add_issue out (st_issue
-              (str_cat3 code " references missing doc " doc) cfg))
+            (st_add_issue out (st_issue (str_cat3 code " references missing doc " doc) cfg))
         end)
       acc (qr_diag_docs item);
 
-def st_validate_registry_rows (root : String) (cfg : QrConfig)
-    : IO (List QrIssue) :=
+def st_validate_registry_rows (root : String) (cfg : QrConfig) : IO (List QrIssue) :=
     let path : String := st_cfg_path root in
     let acc0 : List QrIssue :=
       if qr_list_eq(qr_cfg_profiles cfg, qr_expected_profiles) then []
@@ -150,17 +117,13 @@ def st_validate_registry_rows (root : String) (cfg : QrConfig)
       if qr_list_eq(qr_cfg_levels cfg, qr_expected_levels) then acc0
       else st_add_issue acc0 (st_issue "lint levels must be allow/warn/deny/forbid" path) in
     let acc2 : List QrIssue :=
-      (fix go (xs : List QrDiag) (seen : List String) (out : List QrIssue)
-          : List QrIssue :=
-        match xs with
+      (fix go (xs : List QrDiag) (seen : List String) (out : List QrIssue) : List QrIssue := match xs with
         | Nil => out
-        | Cons item rest =>
-            go rest (Cons String (qr_diag_code item) seen)
+        | Cons item rest => go rest (Cons String (qr_diag_code item) seen)
               (append QrIssue out (st_validate_item root (qr_cfg_profiles cfg) item seen))
         end) (qr_cfg_diags cfg) [] acc1 in
     io_fold QrDiag (List QrIssue)
-      (fun (out : List QrIssue) (item : QrDiag) =>
-        st_validate_docs_exist root item out)
+      (fun (out : List QrIssue) (item : QrDiag) => st_validate_docs_exist root item out)
       acc2 (qr_cfg_diags cfg);
 
 def st_validate_known_codes (root : String) (mp : List (Pair String QrDiag))
@@ -169,23 +132,16 @@ def st_validate_known_codes (root : String) (mp : List (Pair String QrDiag))
     let known : List String := st_findall_codes model_text in
     let reg : List String := map (Pair String QrDiag) String
       (fun (p : Pair String QrDiag) => fst String QrDiag p) mp in
-    let missing : List String :=
-      quality_sort String prim_string_le (st_missing_sorted reg known) in
-    let extra : List String :=
-      quality_sort String prim_string_le
-        (filter String (fun (c : String) =>
-          andb (prim_string_starts c "OURO-LINT0")
-            (notb (elem String prim_string_eq c known))) reg) in
+    let missing : List String := quality_sort String prim_string_le (st_missing_sorted reg known) in
+    let extra : List String := quality_sort String prim_string_le (filter String (fun (c : String) =>
+          andb (prim_string_starts c "OURO-LINT0") (notb (elem String prim_string_eq c known))) reg) in
     let acc0 : List QrIssue :=
-      (fix go (xs : List String) (out : List QrIssue) : List QrIssue :=
-        match xs with
+      (fix go (xs : List String) (out : List QrIssue) : List QrIssue := match xs with
         | Nil => out
         | Cons code rest => go rest (st_add_issue out (st_issue
-            (prim_string_concat
-              "known_codes entry lacks diagnostics registry row: " code) model))
+            (prim_string_concat "known_codes entry lacks diagnostics registry row: " code) model))
         end) missing [] in
-    (fix go (xs : List String) (out : List QrIssue) : List QrIssue :=
-      match xs with
+    (fix go (xs : List String) (out : List QrIssue) : List QrIssue := match xs with
       | Nil => out
       | Cons code rest => go rest (st_add_issue out (st_issue
           (prim_string_concat
@@ -202,33 +158,25 @@ def st_validate_docs_mentions (root : String) (mp : List (Pair String QrDiag))
     let quality_doc : String := "docs/quality.md" in
     let cfg : String := st_cfg_path root in
     let acc0 : List QrIssue :=
-      (fix go (xs : List String) (out : List QrIssue) : List QrIssue :=
-        match xs with
+      (fix go (xs : List String) (out : List QrIssue) : List QrIssue := match xs with
         | Nil => out
-        | Cons token rest =>
-            if qt_contains combined token then go rest out
-            else go rest (st_add_issue out
-              (st_issue (prim_string_concat "quality docs missing token " token) quality_doc))
+        | Cons token rest => if qt_contains combined token then go rest out
+          else go rest (st_add_issue out
+            (st_issue (prim_string_concat "quality docs missing token " token) quality_doc))
         end) st_required_tokens [] in
     let canon : List String := st_canonical_docs root in
-    (fix go (xs : List (Pair String QrDiag)) (out : List QrIssue)
-        : List QrIssue :=
-      match xs with
+    (fix go (xs : List (Pair String QrDiag)) (out : List QrIssue) : List QrIssue := match xs with
       | Nil => out
-      | Cons pair rest => match pair with
-        | MkPair code item =>
-            let strict_lvl : String :=
-              qr_assoc_or (qr_diag_levels item) "strict" "allow" in
-            if leb_nat(2, qr_strict_rank strict_lvl) then
-              let hit : Bool := any String (fun (doc : String) =>
-                elem String prim_string_eq doc (qr_diag_docs item)) canon in
-              if hit then go rest out
-              else go rest (st_add_issue out (st_issue
-                (prim_string_concat "strict diagnostic " (prim_string_concat
-                  code " lacks canonical quality documentation")) cfg))
-            else go rest out
-        end
+      | Cons pair rest => let (MkPair code item) := pair in
+          let strict_lvl : String := qr_assoc_or (qr_diag_levels item) "strict" "allow" in
+          if leb_nat(2, qr_strict_rank strict_lvl) then
+            let hit : Bool := any String (fun (doc : String) =>
+              elem String prim_string_eq doc (qr_diag_docs item)) canon in
+            if hit then go rest out
+            else go rest (st_add_issue out (st_issue
+              (prim_string_concat "strict diagnostic " (prim_string_concat
+                code " lacks canonical quality documentation")) cfg))
+          else go rest out
       end) mp acc0;
 
-def st_nth_usage (xs : List Nat) (idx : Nat) : Nat :=
-    nth Nat 0 idx xs;
+def st_nth_usage (xs : List Nat) (idx : Nat) : Nat := nth Nat 0 idx xs;

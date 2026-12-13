@@ -1,9 +1,5 @@
-import "native_request.ouro",
-  "native_base_report.ouro",
-  "native_workspace.ouro",
-  "native_policy.ouro",
-  "../../std/process.ouro",
-  "../../std/data.ouro";
+import "native_request.ouro", "native_base_report.ouro", "native_workspace.ouro", "native_policy.ouro",
+  "../../std/process.ouro", "../../std/data.ouro";
 
 inductive NativeAnalyzeExecutorError : Type :=
   | NativeAnalyzeProcessFailure : String -> NativeAnalyzeProcessError -> NativeAnalyzeExecutorError
@@ -21,8 +17,7 @@ inductive NativeAnalyzeExecutorError : Type :=
   | NativeAnalyzeSourceUnreadable : String -> FsBoundedReadError -> NativeAnalyzeExecutorError
   | NativeAnalyzeSourceMutated : String -> NativeAnalyzeExecutorError;
 
-def native_analyze_skeleton_message (problem : NativeSkeletonProblem) : String :=
-    match problem with
+def native_analyze_skeleton_message (problem : NativeSkeletonProblem) : String := match problem with
     | SkeletonInvalidPath => "invalid relative path"
     | SkeletonInvalidCompactPath => "invalid compact source path"
     | SkeletonInvalidUtf8 => "invalid UTF-8"
@@ -34,10 +29,8 @@ def native_analyze_skeleton_message (problem : NativeSkeletonProblem) : String :
     end;
 
 def native_analyze_executor_message : NativeAnalyzeExecutorError -> String :=
-  fix message (error : NativeAnalyzeExecutorError) : String :=
-    match error with
-    | NativeAnalyzeProcessFailure phase cause => str_cat3 phase ": "
-        (match cause with
+  fix message (error : NativeAnalyzeExecutorError) : String := match error with
+    | NativeAnalyzeProcessFailure phase cause => str_cat3 phase ": " (match cause with
         | NativeAnalyzeSiblingFailure inner => native_sibling_error_message inner
         | NativeAnalyzeDirectoryFailure inner => process_directory_error_message inner
         end)
@@ -46,11 +39,9 @@ def native_analyze_executor_message : NativeAnalyzeExecutorError -> String :=
     | NativeAnalyzeBaselineFailure path cause => let (MkNativeBaselineRefusal _ _ problem) := cause in
       str_cat4 "baseline shard refused: " path ": " (native_analyze_skeleton_message problem)
     | NativeAnalyzeWorkspaceFailure cause => native_analyze_workspace_error_message cause
-    | NativeAnalyzeCleanupFailure cause earlier _ => str_concat
-        (native_analyze_workspace_error_message cause)
+    | NativeAnalyzeCleanupFailure cause earlier _ => str_concat (native_analyze_workspace_error_message cause)
         (match earlier with
-        | Nothing => ""
-        | Just original => str_concat "; earlier failure: " (message original)
+        | Nothing => "" | Just original => str_concat "; earlier failure: " (message original)
         end)
     | NativeAnalyzeAggregateLimit => "aggregate analyzer output exceeds the bounded report limit"
     | NativeAnalyzeCountsFailure => "analyzer count aggregation failed"
@@ -93,30 +84,25 @@ def native_analyze_result_bounded (result : ProcResult) : Either NativeAnalyzeEx
     else Left NativeAnalyzeExecutorError ProcResult NativeAnalyzeAggregateLimit;
 
 def native_analyze_without_baseline : List String -> List String :=
-    fix strip (flags : List String) : List String :=
-      match flags with
+    fix strip (flags : List String) : List String := match flags with
       | Nil => []
       | Cons word rest => if str_eq word "--api-baseline" then
           match rest with | Nil => [] | Cons _ more => strip more end
         else Cons String word (strip rest)
       end;
 
-def native_analyze_shard_flags (flags : List String) (path : Maybe String) : List String :=
-    match path with
+def native_analyze_shard_flags (flags : List String) (path : Maybe String) : List String := match path with
     | Nothing => flags
     | Just file => append String (native_analyze_without_baseline flags) ["--api-baseline", file]
     end;
 
-private def native_analyze_stage_baseline (workspace : NativeAnalyzeWorkspace)
-    (mode : NativeSkeletonMode) (rel : String)
-    (planned : Either NativeBaselineRefusal NativeBaselinePlan) (flags : List String)
-    : IO (Either NativeAnalyzeExecutorError (List String)) :=
-    match planned with
+private def native_analyze_stage_baseline (workspace : NativeAnalyzeWorkspace) (mode : NativeSkeletonMode)
+    (rel : String) (planned : Either NativeBaselineRefusal NativeBaselinePlan) (flags : List String)
+    : IO (Either NativeAnalyzeExecutorError (List String)) := match planned with
     | Left error => io_pure (Either NativeAnalyzeExecutorError (List String))
         (Left NativeAnalyzeExecutorError (List String) (NativeAnalyzeBaselineFailure rel error))
     | Right plan => do let! staged := native_analyze_workspace_baseline workspace mode rel plan;
-        io_pure (Either NativeAnalyzeExecutorError (List String))
-          (match staged with
+        io_pure (Either NativeAnalyzeExecutorError (List String)) (match staged with
           | Left error => Left NativeAnalyzeExecutorError (List String) (NativeAnalyzeWorkspaceFailure error)
           | Right path => Right NativeAnalyzeExecutorError (List String) (native_analyze_shard_flags flags path)
           end)
@@ -149,8 +135,7 @@ def native_analyze_batch_record (phase : String) (profile : String) (files : Str
     : Either NativeAnalyzeExecutorError NativeAnalyzeBatchState :=
     let (MkNativeAnalyzeBatchState totals facts output errors failed) := state in
     match native_analyze_base_read profile files result with
-    | Left error =>
-        let diagnostic : String := if eq_nat (proc_code result) Z then
+    | Left error => let diagnostic : String := if eq_nat (proc_code result) Z then
           str_cat3 (str_cat3 "ANALYZE_FAIL: " phase ": ") (native_analyze_report_message error) "\n"
         else "" in
         let next_output : String := str_concat output (proc_stdout result) in
@@ -159,14 +144,12 @@ def native_analyze_batch_record (phase : String) (profile : String) (files : Str
           Right NativeAnalyzeExecutorError NativeAnalyzeBatchState
             (MkNativeAnalyzeBatchState totals facts next_output next_errors True)
         else Left NativeAnalyzeExecutorError NativeAnalyzeBatchState NativeAnalyzeAggregateLimit
-    | Right report =>
-        let next_errors : String := str_concat errors (proc_stderr result) in
+    | Right report => let next_errors : String := str_concat errors (proc_stderr result) in
         let (MkNativeAnalyzeBaseReport counts latest) := report in
         if notb(bounded_native_report_size_valid (str_len output) (str_len next_errors)) then
           Left NativeAnalyzeExecutorError NativeAnalyzeBatchState NativeAnalyzeAggregateLimit
         else
-        match (if counted then native_analyze_counts_add totals counts
-            else Just (List String) totals) with
+        match (if counted then native_analyze_counts_add totals counts else Just (List String) totals) with
         | Nothing => Left NativeAnalyzeExecutorError NativeAnalyzeBatchState NativeAnalyzeCountsFailure
         | Just sum => Right NativeAnalyzeExecutorError NativeAnalyzeBatchState
             (MkNativeAnalyzeBatchState sum
@@ -177,20 +160,17 @@ def native_analyze_batch_record (phase : String) (profile : String) (files : Str
 
 -- Use `--flag=value` so the base parser accepts values beginning with `-`.
 def native_analyze_base_words : List String -> List String :=
-  fix render (words : List String) : List String :=
-    match words with
+  fix render (words : List String) : List String := match words with
     | Nil => []
     | Cons word rest => if orb(str_eq word "--scope", str_eq word "--api-baseline") then
         match rest with
-        | Nil => [word]
-        | Cons value more => Cons String (str_cat3 word "=" value) (render more)
+        | Nil => [word] | Cons value more => Cons String (str_cat3 word "=" value) (render more)
         end
       else Cons String word (render rest)
     end;
 
 def native_analyze_base_call (capture : NativeAnalyzeCapture) (phase : String)
-    (directory : String) (flags : List String)
-    : IO (Either NativeAnalyzeExecutorError ProcResult) :=
+    (directory : String) (flags : List String) : IO (Either NativeAnalyzeExecutorError ProcResult) :=
     let action : IO (Either NativeAnalyzeProcessError ProcResult) :=
       capture directory NativeAnalyzeBaseWorker (native_analyze_base_words flags) in
     do let! result := action;
@@ -200,14 +180,10 @@ def native_analyze_base_call (capture : NativeAnalyzeCapture) (phase : String)
          end);
 
 def native_analyze_without_flag (wanted : String) : List String -> List String :=
-  fix strip (flags : List String) : List String :=
-    match flags with
+  fix strip (flags : List String) : List String := match flags with
     | Nil => []
     | Cons word rest => if str_eq word "--api-baseline" then
-        match rest with
-        | Nil => [word]
-        | Cons value more => [word, value, ..strip more]
-        end
+        match rest with | Nil => [word] | Cons value more => [word, value, ..strip more] end
       else if str_eq word wanted then strip rest else Cons String word (strip rest)
     end;
 
@@ -283,8 +259,7 @@ def native_analyze_prepare_sources (workspace : NativeAnalyzeWorkspace) (flags :
       else native_skeleton_baseline_planner format_baseline
     end in
   fix prepare (remaining : List NativeAnalyzeSource) (rev : List NativeAnalyzePrepared)
-      : IO (Either NativeAnalyzeExecutorError (List NativeAnalyzePrepared)) :=
-    match remaining with
+      : IO (Either NativeAnalyzeExecutorError (List NativeAnalyzePrepared)) := match remaining with
     | Nil => io_pure (Either NativeAnalyzeExecutorError (List NativeAnalyzePrepared))
         (Right NativeAnalyzeExecutorError (List NativeAnalyzePrepared) (reverse_lin NativeAnalyzePrepared rev))
     | Cons source rest => match!
@@ -297,8 +272,7 @@ def native_analyze_prepare_sources (workspace : NativeAnalyzeWorkspace) (flags :
 
 def native_analyze_guarded_base_call (capture : NativeAnalyzeCapture) (phase : String)
     (directory : String) (flags : List String) (source : NativeAnalyzeSource)
-    : IO (Either NativeAnalyzeExecutorError ProcResult) :=
-    match! native_analyze_source_guard source with
+    : IO (Either NativeAnalyzeExecutorError ProcResult) := match! native_analyze_source_guard source with
     | Left error => io_pure (Either NativeAnalyzeExecutorError ProcResult)
         (Left NativeAnalyzeExecutorError ProcResult error)
     | Right _ => match! native_analyze_base_call capture phase directory flags with
@@ -332,8 +306,7 @@ def native_analyze_batch_local (capture : NativeAnalyzeCapture) (workspace : Nat
     (root : String) : List NativeAnalyzePrepared -> NativeAnalyzeBatchState
       -> IO (Either NativeAnalyzeExecutorError NativeAnalyzeBatchState) :=
   fix run (remaining : List NativeAnalyzePrepared) (state : NativeAnalyzeBatchState)
-      : IO (Either NativeAnalyzeExecutorError NativeAnalyzeBatchState) :=
-    match remaining with
+      : IO (Either NativeAnalyzeExecutorError NativeAnalyzeBatchState) := match remaining with
     | Nil => io_pure (Either NativeAnalyzeExecutorError NativeAnalyzeBatchState)
         (Right NativeAnalyzeExecutorError NativeAnalyzeBatchState state)
     | Cons prepared rest => let (MkNativeAnalyzePrepared source flags format_flags) := prepared in
@@ -383,8 +356,7 @@ def native_analyze_architecture_pass (capture : NativeAnalyzeCapture) (workspace
       | Left cause => io_pure (Either NativeAnalyzeExecutorError ProcResult)
           (Left NativeAnalyzeExecutorError ProcResult (NativeAnalyzeArchitectureScopes cause))
       | Right scopes => native_analyze_base_call capture "architecture"
-          (native_analyze_workspace_mode_root workspace SkeletonArchitecture)
-          (append String (append String
+          (native_analyze_workspace_mode_root workspace SkeletonArchitecture) (append String (append String
               (if native_analyze_flag_present "--strict" flags then ["--architecture-only", "--strict"]
                else ["--architecture-only"])
               (if native_analyze_flag_present "--include-fixtures" flags then ["--include-fixtures"] else []))
@@ -406,8 +378,7 @@ def native_analyze_batch_finish (flags : List String) (state : NativeAnalyzeBatc
 
 def native_analyze_base_batch (capture : NativeAnalyzeCapture) (workspace : NativeAnalyzeWorkspace)
     (root : String) (flags : List String) (baseline : Maybe String) (format_baseline : Maybe String)
-    (sources : List NativeAnalyzeSource)
-    : IO (Either NativeAnalyzeExecutorError ProcResult) :=
+    (sources : List NativeAnalyzeSource) : IO (Either NativeAnalyzeExecutorError ProcResult) :=
     match! native_analyze_prepare_sources workspace flags baseline format_baseline sources [] with
     | Left error => io_pure (Either NativeAnalyzeExecutorError ProcResult)
         (Left NativeAnalyzeExecutorError ProcResult error)
@@ -446,8 +417,7 @@ def native_analyze_process_error_streams (error : NativeAnalyzeProcessError) : P
     end;
 
 def native_analyze_executor_streams : NativeAnalyzeExecutorError -> Pair String String :=
-    fix streams (error : NativeAnalyzeExecutorError) : Pair String String :=
-      match error with
+    fix streams (error : NativeAnalyzeExecutorError) : Pair String String := match error with
       | NativeAnalyzeProcessFailure _ cause => native_analyze_process_error_streams cause
       | NativeAnalyzeDriveQueryFailure _ process => MkPair String String (proc_stdout process) (proc_stderr process)
       | NativeAnalyzeDrivePolicyFailure _ _ process => MkPair String String (proc_stdout process) (proc_stderr process)

@@ -2,32 +2,27 @@ import "preprocess_record_text_base.ouro", "source_origin.ouro";
 
 def record_origin_result (reg : RecReg) (result : PrepResult) (capture : OriginalCapture)
     : Pair (Pair RecReg PrepResult) OriginalCapture :=
-  MkPair (Pair RecReg PrepResult) OriginalCapture
-    (MkPair RecReg PrepResult reg result) capture;
+  MkPair (Pair RecReg PrepResult) OriginalCapture (MkPair RecReg PrepResult reg result) capture;
 
-def record_origin_finish (input : List Nat)
-    (captured : Pair (Pair RecReg PrepResult) OriginalCapture)
+def record_origin_finish (input : List Nat) (captured : Pair (Pair RecReg PrepResult) OriginalCapture)
     : Pair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) :=
-  match captured with | MkPair original capture => match original with | MkPair _ result =>
-    MkPair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) original
-      (match result with
-       | PrepErr _ _ => Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap)
-       | PrepOk output => original_capture_finish capture input output
-       end)
-  end end;
+  let (MkPair original capture) := captured in
+  let (MkPair _ result) := original in
+  MkPair (Pair RecReg PrepResult) (Either SourceOriginError (Maybe OriginalSourceMap)) original
+    (match result with
+     | PrepErr _ _ => Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap)
+     | PrepOk output => original_capture_finish capture input output end);
 
 def record_origin_compose (before : Either SourceOriginError (Maybe OriginalSourceMap))
     (after : Either SourceOriginError (Maybe OriginalSourceMap))
-    : Either SourceOriginError (Maybe OriginalSourceMap) :=
-  match before with
+    : Either SourceOriginError (Maybe OriginalSourceMap) := match before with
   | Left error => Left SourceOriginError (Maybe OriginalSourceMap) error
   | Right first => match after with
     | Left error => Left SourceOriginError (Maybe OriginalSourceMap) error
     | Right second => match first with
       | Nothing => match second with
         | Nothing => Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap)
-        | Just _ => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCoverage
-        end
+        | Just _ => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCoverage end
       | Just prior => match second with
         | Nothing => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCoverage
         | Just later => match original_map_compose prior later with
@@ -41,223 +36,124 @@ def record_origin_compose (before : Either SourceOriginError (Maybe OriginalSour
   end;
 
 def record_generated_aliases (aliases : ImpReg)
-    (reg : RecReg) (bare_atoms : List (List Nat)) (rewritten : List Nat)
-    : ImpReg :=
-  match reg with
-  | MkRecReg _ recs _ _ => match recs with
-    | Nil => aliases
-    -- Both grant kinds require an '@' in the emitted atom.
-    | Cons _ _ => match memNat 64 rewritten with
-      | False => aliases
-      | True =>
-        (fix go (items : List RecInfo) (index : Nat) (result : ImpReg)
-            : ImpReg :=
-          match items with
-          | Nil => result
-          | Cons info rest =>
-              let result1 : ImpReg :=
-                match record_fresh_alias index bare_atoms aliases with
-                | Nothing => result
-                | Just alias => match info with
-                  | MkRecInfo owner _ _ _ _ => match result with
-                    | MkImpReg entries rules =>
-                        MkImpReg entries
-                          (append ImpRule
-                            (record_grants_for alias owner
-                              (record_grant_members info) rewritten)
-                            (append ImpRule
-                              (record_field_type_grants reg aliases bare_atoms
-                                index info rewritten) rules))
-                    end
-                  end
-                end in
-              go rest (S index) result1
-          end) recs Z aliases
-      end
+    (reg : RecReg) (bare_atoms : List (List Nat)) (rewritten : List Nat) : ImpReg :=
+  let (MkRecReg _ recs _ _) := reg in
+  match recs with
+  | Nil => aliases
+  -- Both grant kinds require an '@' in the emitted atom.
+  | Cons _ _ => match memNat 64 rewritten with | False => aliases
+    | True =>
+      (fix go (items : List RecInfo) (index : Nat) (result : ImpReg) : ImpReg := match items with
+        | Nil => result
+        | Cons info rest =>
+            let result1 : ImpReg := match record_fresh_alias index bare_atoms aliases with | Nothing => result
+              | Just alias => let (MkRecInfo owner _ _ _ _) := info in
+                  let (MkImpReg entries rules) := result in
+                  MkImpReg entries
+                    (append ImpRule (record_grants_for alias owner (record_grant_members info) rewritten)
+                      (append ImpRule
+                        (record_field_type_grants reg aliases bare_atoms index info rewritten) rules))
+              end in
+            go rest (S index) result1
+        end) recs Z aliases
     end
   end;
 
 def record_owner_qualifier (reg : RecReg) (current : List Nat)
     (aliases : ImpReg) (bare_atoms : List (List Nat))
     (index : Nat) (generated : List Nat) : Maybe (List Nat) :=
-  match record_owner_prefix reg current aliases index with
-  | Nothing => Nothing (List Nat)
-  | Just prefix => match prefix with
-    | Cons _ _ => Just (List Nat) prefix
-    | Nil => match name_in generated bare_atoms with
-      | True => match record_fresh_alias index bare_atoms aliases with
-        | Nothing => Nothing (List Nat)
-        | Just alias => Just (List Nat) (append Nat alias ([64] : List Nat))
-        end
-      | False => Just (List Nat) prefix
-      end
+  match record_owner_prefix reg current aliases index with | Nothing => Nothing (List Nat)
+  | Just prefix => match prefix with | Cons _ _ => Just (List Nat) prefix
+    | Nil => if name_in generated bare_atoms then
+        match record_fresh_alias index bare_atoms aliases with | Nothing => Nothing (List Nat)
+        | Just alias => Just (List Nat) (append Nat alias ([64] : List Nat)) end
+      else Just (List Nat) prefix
     end
   end;
 
 def record_generated_name (reg : RecReg) (current : List Nat)
-    (aliases : ImpReg) (bare_atoms : List (List Nat))
-    (index : Nat) (name : List Nat) : Maybe (List Nat) :=
-  match record_owner_qualifier reg current aliases bare_atoms index name with
-  | Nothing => Nothing (List Nat)
-  | Just prefix => Just (List Nat) (append Nat prefix name)
-  end;
+    (aliases : ImpReg) (bare_atoms : List (List Nat)) (index : Nat) (name : List Nat) : Maybe (List Nat) :=
+  match record_owner_qualifier reg current aliases bare_atoms index name with | Nothing => Nothing (List Nat)
+  | Just prefix => Just (List Nat) (append Nat prefix name) end;
 
 def record_owned_type (reg : RecReg) (current : List Nat)
-    (aliases : ImpReg) (bare_atoms : List (List Nat))
-    (index : Nat) : Maybe (List Nat) :=
-  match reg with
-  | MkRecReg _ recs _ _ => match nth_rec recs index with
-    | Nothing => Nothing (List Nat)
-    | Just info => match info with
-      | MkRecInfo _ name _ _ _ =>
-          record_generated_name reg current aliases bare_atoms index name
-      end
-    end
+    (aliases : ImpReg) (bare_atoms : List (List Nat)) (index : Nat) : Maybe (List Nat) :=
+  let (MkRecReg _ recs _ _) := reg in
+  match nth_rec recs index with | Nothing => Nothing (List Nat)
+  | Just info => let (MkRecInfo _ name _ _ _) := info in
+      record_generated_name reg current aliases bare_atoms index name
   end;
 
-def owned_rec_idx (owner : List Nat) (name : List Nat)
-    (recs : List RecInfo) : Maybe Nat :=
-  (fix find (rest : List RecInfo) (index : Nat) : Maybe Nat :=
-    match rest with
+def owned_rec_idx (owner : List Nat) (name : List Nat) (recs : List RecInfo) : Maybe Nat :=
+  (fix find (rest : List RecInfo) (index : Nat) : Maybe Nat := match rest with
     | Nil => Nothing Nat
-    | Cons info tail => match info with
-      | MkRecInfo path short _ _ _ =>
-          match andb(source_bytes_equal path owner,
-              source_bytes_equal short name) with
-          | True => Just Nat index
-          | False => find tail (S index)
-          end
-      end
+    | Cons info tail => let (MkRecInfo path short _ _ _) := info in
+        if andb(source_bytes_equal path owner, source_bytes_equal short name) then Just Nat index
+        else find tail (S index)
     end) recs Z;
 
-def owned_global_rec (reg : RecReg) (owner : List Nat)
-    (name : List Nat) : Maybe Nat :=
-  match reg with
-  | MkRecReg _ _ _ globals =>
-      (fix find (rest : List RecBind) : Maybe Nat :=
-        match rest with
-        | Nil => Nothing Nat
-        | Cons binding tail => match binding with
-          | MkRecBind short index path =>
-              match andb(source_bytes_equal short name,
-                  source_bytes_equal path owner) with
-              | True => Just Nat index
-              | False => find tail
-              end
-          end
-        end) globals
-  end;
+def owned_global_rec (reg : RecReg) (owner : List Nat) (name : List Nat) : Maybe Nat :=
+  let (MkRecReg _ _ _ globals) := reg in
+  (fix find (rest : List RecBind) : Maybe Nat := match rest with | Nil => Nothing Nat
+    | Cons binding tail => let (MkRecBind short index path) := binding in
+        if andb(source_bytes_equal short name, source_bytes_equal path owner) then Just Nat index
+        else find tail
+    end) globals;
 
 def bump_depth (c : Nat) (depth : Nat) : Nat :=
-  match orb (eqNat c ch_lparen_p)
-        (orb(eqNat c ch_lbrace_p, eqNat c ch_lbrack_p)) with
-  | True => S depth
-  | False =>
-      match orb (eqNat c ch_rparen_p)
-            (orb(eqNat c ch_rbrace_p, eqNat c ch_rbrack_p)) with
-      | True =>
-          match depth with
-          | Z => Z
-          | S d' => d'
-          end
-      | False => depth
-      end
-  end;
+  if orb (eqNat c ch_lparen_p) (orb(eqNat c ch_lbrace_p, eqNat c ch_lbrack_p)) then S depth
+  else if orb (eqNat c ch_rparen_p) (orb(eqNat c ch_rbrace_p, eqNat c ch_rbrack_p)) then
+    match depth with | Z => Z | S d' => d' end
+  else depth;
 
 def record_take_until (stop : Bool -> Nat -> List Nat -> Bool)
-    (fuel : Nat) (xs0 : List Nat)
-    : Pair (List Nat) (List Nat) :=
+    (fuel : Nat) (xs0 : List Nat) : Pair (List Nat) (List Nat) :=
   (fix go (remaining : Nat) (xs : List Nat) (acc : List Nat) (depth : Nat)
       (prior_ident : Bool) : Pair (List Nat) (List Nat) :=
-    match remaining with
-    | Z => MkPair(List Nat, List Nat, reverse Nat acc, Nil Nat)
-    | S fuel2 =>
-        match xs with
-        | Nil => MkPair(List Nat, List Nat, reverse Nat acc, Nil Nat)
-        | Cons c rest =>
-            match andb(eqNat depth Z, stop prior_ident c xs) with
-            | True => MkPair(List Nat, List Nat, reverse Nat acc, xs)
-            | False =>
-                match source_copy_comment_or_literal_at prior_ident acc xs with
-                | Just copied =>
-                    match copied with
-                    | MkPair acc2 tail => go fuel2 tail acc2 depth False
-                    end
-                | Nothing => go(fuel2, rest, Cons Nat c acc,
-                    bump_depth c depth, source_is_ident_char c)
-                end
-            end
-        end
+    match remaining with | Z => MkPair(List Nat, List Nat, reverse Nat acc, Nil Nat)
+    | S fuel2 => match xs with | Nil => MkPair(List Nat, List Nat, reverse Nat acc, Nil Nat)
+      | Cons c rest => if andb(eqNat depth Z, stop prior_ident c xs) then
+          MkPair(List Nat, List Nat, reverse Nat acc, xs)
+        else
+          match source_copy_comment_or_literal_at prior_ident acc xs with
+          | Just copied => let (MkPair acc2 tail) := copied in go fuel2 tail acc2 depth False
+          | Nothing => go(fuel2, rest, Cons Nat c acc, bump_depth c depth, source_is_ident_char c)
+          end
+      end
     end) fuel xs0 (Nil Nat) Z False;
 
-def take_until_word (w : List Nat) (xs0 : List Nat)
-    : Pair (List Nat) (List Nat) :=
+def take_until_word (w : List Nat) (xs0 : List Nat) : Pair (List Nat) (List Nat) :=
   record_take_until (fun (prior_ident : Bool) (_ : Nat) (xs : List Nat) =>
     andb(notb prior_ident, word_at w xs)) (length Nat xs0) xs0;
 
-def take_until_char (stop : Nat) (xs0 : List Nat)
-    : Pair (List Nat) (List Nat) :=
-  record_take_until (fun (_ : Bool) (c : Nat) (_ : List Nat) => eqNat c stop)
-    (length Nat xs0) xs0;
+def take_until_char (stop : Nat) (xs0 : List Nat) : Pair (List Nat) (List Nat) :=
+  record_take_until (fun (_ : Bool) (c : Nat) (_ : List Nat) => eqNat c stop) (length Nat xs0) xs0;
 
-def type_to_rec (reg : RecReg) (current : List Nat)
-    (aliases : ImpReg) (ty : List Nat) : Maybe Nat :=
-  (fix go (fuel : Nat) (xs : List Nat) : Maybe Nat :=
-    match fuel with
-    | Z => Nothing Nat
-    | S remaining =>
-        match skip_ws_p xs with
-        | Nil => Nothing Nat
-        | Cons c rest =>
-            match eqNat c ch_lparen_p with
-            | True =>
-                match take_until_char ch_rparen_p rest with
-                | MkPair inner closing =>
-                    match closing with
-                    | Nil => Nothing Nat
-                    | Cons closer after =>
-                        match eqNat closer ch_rparen_p with
-                        | False => Nothing Nat
-                        | True =>
-                            match skip_ws_p after with
-                            | Cons _ _ => Nothing Nat
-                            | Nil => go remaining inner
-                            end
-                        end
-                    end
-                end
-            | False =>
-                match record_take_atom (Cons Nat c rest) with
-                | MkPair name after =>
-                    match name with
-                    | Nil => Nothing Nat
-                    | Cons _ _ =>
-                        match skip_ws_p after with
-                        | Cons _ _ => Nothing Nat
-                        | Nil =>
-                            match record_marker_parts name with
-                            | Nothing => match reg with
-                              | MkRecReg _ recs _ _ =>
-                                  match owned_rec_idx current name recs with
-                                  | Just index => Just Nat index
-                                  | Nothing => find_rec_idx name recs
-                                  end
-                              end
-                            | Just parts => match parts with
-                              | MkPair alias member =>
-                                  match record_alias_target current aliases alias with
-                                  | Nothing => Nothing Nat
-                                  | Just owner => match reg with
-                                    | MkRecReg _ recs _ _ => owned_rec_idx owner member recs
-                                    end
-                                  end
-                              end
-                            end
-                        end
-                    end
-                end
+def type_to_rec (reg : RecReg) (current : List Nat) (aliases : ImpReg) (ty : List Nat) : Maybe Nat :=
+  (fix go (fuel : Nat) (xs : List Nat) : Maybe Nat := match fuel with | Z => Nothing Nat
+    | S remaining => match skip_ws_p xs with | Nil => Nothing Nat
+      | Cons c rest => if eqNat c ch_lparen_p then
+          let (MkPair inner closing) := take_until_char ch_rparen_p rest in
+          match closing with | Nil => Nothing Nat
+          | Cons closer after => match eqNat closer ch_rparen_p with | False => Nothing Nat
+            | True => match skip_ws_p after with | Cons _ _ => Nothing Nat | Nil => go remaining inner end
             end
-        end
+          end
+        else let (MkPair name after) := record_take_atom (Cons Nat c rest) in
+          match name with | Nil => Nothing Nat
+          | Cons _ _ => match skip_ws_p after with | Cons _ _ => Nothing Nat
+            | Nil => match record_marker_parts name with
+              | Nothing => let (MkRecReg _ recs _ _) := reg in
+                  match owned_rec_idx current name recs with
+                  | Just index => Just Nat index | Nothing => find_rec_idx name recs end
+              | Just parts => let (MkPair alias member) := parts in
+                  match record_alias_target current aliases alias with | Nothing => Nothing Nat
+                  | Just owner => let (MkRecReg _ recs _ _) := reg in owned_rec_idx owner member recs
+                  end
+              end
+            end
+          end
+      end
     end) (S (length Nat ty)) ty;
 
 inductive RecordTypeChoice : Type :=
@@ -265,291 +161,172 @@ inductive RecordTypeChoice : Type :=
   | RecordTypeFound : Nat -> RecordTypeChoice
   | RecordTypeAmbiguous : RecordTypeChoice;
 
-def record_merge_choice (left : RecordTypeChoice)
-    (right : RecordTypeChoice) : RecordTypeChoice :=
+def record_merge_choice (left : RecordTypeChoice) (right : RecordTypeChoice) : RecordTypeChoice :=
   match left with
-  | RecordTypeAbsent => right
-  | RecordTypeAmbiguous => RecordTypeAmbiguous
+  | RecordTypeAbsent => right | RecordTypeAmbiguous => RecordTypeAmbiguous
   | RecordTypeFound first => match right with
-    | RecordTypeAbsent => left
-    | RecordTypeAmbiguous => RecordTypeAmbiguous
-    | RecordTypeFound second => match eqNat first second with
-      | True => left
-      | False => RecordTypeAmbiguous
-      end
-    end
+    | RecordTypeAbsent => left | RecordTypeAmbiguous => RecordTypeAmbiguous
+    | RecordTypeFound second => if eqNat first second then left else RecordTypeAmbiguous end
   end;
 
 def record_selected_choice (reg : RecReg) (target : List Nat)
     (local : List Nat) : List ImportSelector -> RecordTypeChoice :=
-  fix go (selectors : List ImportSelector) : RecordTypeChoice :=
-    match selectors with
+  fix go (selectors : List ImportSelector) : RecordTypeChoice := match selectors with
     | Nil => RecordTypeAbsent
-    | Cons selector rest => match selector with
-      | MkImportSelector original renamed =>
-          let found : RecordTypeChoice :=
-            match source_bytes_equal renamed local with
-            | False => RecordTypeAbsent
-            | True => match reg with
-              | MkRecReg _ records _ _ =>
-                  match owned_rec_idx target original records with
-                  | Nothing => RecordTypeAbsent
-                  | Just index => RecordTypeFound index
-                  end
-              end
-            end in
-          record_merge_choice found (go rest)
-      end
+    | Cons selector rest => let (MkImportSelector original renamed) := selector in
+        let found : RecordTypeChoice := match source_bytes_equal renamed local with
+          | False => RecordTypeAbsent
+          | True => let (MkRecReg _ records _ _) := reg in
+              match owned_rec_idx target original records with
+              | Nothing => RecordTypeAbsent | Just index => RecordTypeFound index end
+          end in
+        record_merge_choice found (go rest)
     end;
 
 def record_imported_choice (reg : RecReg) (owner : List Nat)
     (imports : ImpReg) (local : List Nat) : RecordTypeChoice :=
-  match imports with
-  | MkImpReg _ rules =>
-      (fix go (remaining : List ImpRule) : RecordTypeChoice :=
-        match remaining with
-        | Nil => RecordTypeAbsent
-        | Cons rule rest =>
-            let found : RecordTypeChoice := match rule with
-              | ImpPlain spelling => match reg with
-                | MkRecReg _ records _ _ =>
-                    match owned_rec_idx (canon_path owner spelling) local records with
-                    | Nothing => RecordTypeAbsent
-                    | Just index => RecordTypeFound index
-                    end
-                end
-              | ImpSelected spelling selectors =>
-                  record_selected_choice reg (canon_path owner spelling)
-                    local selectors
-              | ImpRecordGrant _ _ _ => RecordTypeAbsent
-              | ImpFieldTypeGrant _ _ _ => RecordTypeAbsent
-              end in
-            record_merge_choice found (go rest)
-        end) rules
-  end;
+  let (MkImpReg _ rules) := imports in
+  (fix go (remaining : List ImpRule) : RecordTypeChoice := match remaining with
+    | Nil => RecordTypeAbsent
+    | Cons rule rest =>
+        let found : RecordTypeChoice := match rule with
+          | ImpPlain spelling => let (MkRecReg _ records _ _) := reg in
+              match owned_rec_idx (canon_path owner spelling) local records with
+              | Nothing => RecordTypeAbsent | Just index => RecordTypeFound index end
+          | ImpSelected spelling selectors =>
+              record_selected_choice reg (canon_path owner spelling) local selectors
+          | ImpRecordGrant _ _ _ => RecordTypeAbsent | ImpFieldTypeGrant _ _ _ => RecordTypeAbsent
+          end in
+        record_merge_choice found (go rest)
+    end) rules;
 
-def record_selector_has (member : List Nat)
-    : List ImportSelector -> Bool :=
-  fix go (selectors : List ImportSelector) : Bool :=
-    match selectors with
-    | Nil => False
-    | Cons selector rest => match selector with
-      | MkImportSelector original _ =>
-          orb(source_bytes_equal original member, go rest)
-      end
+def record_selector_has (member : List Nat) : List ImportSelector -> Bool :=
+  fix go (selectors : List ImportSelector) : Bool := match selectors with | Nil => False
+    | Cons selector rest => let (MkImportSelector original _) := selector in
+        orb(source_bytes_equal original member, go rest)
     end;
 
 def record_owner_edge_allows (owner : List Nat) (imports : ImpReg)
     (target : List Nat) (member : List Nat) : Bool :=
-  match imports with
-  | MkImpReg _ rules =>
-      (fix go (remaining : List ImpRule) : Bool :=
-        match remaining with
-        | Nil => False
-        | Cons rule rest => match rule with
-          | ImpPlain spelling =>
-              orb(source_bytes_equal (canon_path owner spelling) target,
-                go rest)
-          | ImpSelected spelling selectors =>
-              orb(andb(source_bytes_equal (canon_path owner spelling) target,
-                record_selector_has member selectors), go rest)
-          | ImpRecordGrant _ _ _ => go rest
-          | ImpFieldTypeGrant _ _ _ => go rest
-          end
-        end) rules
-  end;
+  let (MkImpReg _ rules) := imports in
+  (fix go (remaining : List ImpRule) : Bool := match remaining with | Nil => False
+    | Cons rule rest => match rule with
+      | ImpPlain spelling => orb(source_bytes_equal (canon_path owner spelling) target, go rest)
+      | ImpSelected spelling selectors => orb(andb(source_bytes_equal (canon_path owner spelling) target,
+          record_selector_has member selectors), go rest)
+      | ImpRecordGrant _ _ _ => go rest | ImpFieldTypeGrant _ _ _ => go rest end
+    end) rules;
 
 -- A field's nominal type is resolved in the declaring record's import scope.
-def record_field_type_to_rec (reg : RecReg) (parent : RecInfo)
-    (ty : List Nat) : Maybe Nat :=
-  match parent with
-  | MkRecInfo owner _ _ _ owner_scope => match owner_scope with
-    | MkRecOwnerScope owner_imports owner_names =>
-      match record_atomic_type ty with
-      | Nothing => match type_to_rec reg owner owner_imports ty with
-        | Nothing => Nothing Nat
-        | Just index => match reg with
-          | MkRecReg _ recs _ _ => match nth_rec recs index with
-            | Nothing => Nothing Nat
-            | Just info => match info with
-              | MkRecInfo actual_owner _ _ _ _ =>
-                  match source_bytes_equal owner actual_owner with
-                  | True => Just Nat index
-                  | False => Nothing Nat
-                  end
-              end
-            end
+def record_field_type_to_rec (reg : RecReg) (parent : RecInfo) (ty : List Nat) : Maybe Nat :=
+  let (MkRecInfo owner _ _ _ owner_scope) := parent in
+  let (MkRecOwnerScope owner_imports owner_names) := owner_scope in
+  match record_atomic_type ty with
+  | Nothing => match type_to_rec reg owner owner_imports ty with | Nothing => Nothing Nat
+    | Just index => let (MkRecReg _ recs _ _) := reg in
+        match nth_rec recs index with | Nothing => Nothing Nat
+        | Just info => let (MkRecInfo actual_owner _ _ _ _) := info in
+            if source_bytes_equal owner actual_owner then Just Nat index else Nothing Nat
+        end
+    end
+  | Just atom => match record_marker_parts atom with
+    | Just parts => let (MkPair alias member) := parts in
+        match record_alias_target owner owner_imports alias with | Nothing => Nothing Nat
+        | Just target => match record_owner_edge_allows owner owner_imports target member with
+          | False => Nothing Nat
+          | True => let (MkRecReg _ recs _ _) := reg in owned_rec_idx target member recs
           end
         end
-      | Just atom => match record_marker_parts atom with
-        | Just parts => match parts with
-          | MkPair alias member =>
-              match record_alias_target owner owner_imports alias with
-              | Nothing => Nothing Nat
-              | Just target =>
-                  match record_owner_edge_allows owner owner_imports
-                      target member with
-                  | False => Nothing Nat
-                  | True => match reg with
-                    | MkRecReg _ recs _ _ => owned_rec_idx target member recs
-                    end
-                  end
-              end
-          end
-        | Nothing => match reg with
-          | MkRecReg _ recs _ _ =>
-              match owned_rec_idx owner atom recs with
-              | Just index => Just Nat index
-              | Nothing => match name_in atom owner_names with
-                | True => Nothing Nat
-                | False => match record_imported_choice reg owner owner_imports atom with
-                  | RecordTypeFound index => Just Nat index
-                  | RecordTypeAbsent => Nothing Nat
-                  | RecordTypeAmbiguous => Nothing Nat
-                  end
-                end
-              end
-          end
+    | Nothing => let (MkRecReg _ recs _ _) := reg in
+        match owned_rec_idx owner atom recs with | Just index => Just Nat index
+        | Nothing => if name_in atom owner_names then Nothing Nat
+          else
+            match record_imported_choice reg owner owner_imports atom with
+            | RecordTypeFound index => Just Nat index
+            | RecordTypeAbsent => Nothing Nat | RecordTypeAmbiguous => Nothing Nat end
         end
-      end
     end
   end;
 
 def type_record_hint (reg : RecReg) (current : List Nat)
-    (aliases : ImpReg)
-    (ty : List Nat) : Maybe (Pair Nat (List Nat)) :=
-  match type_to_rec reg current aliases ty with
-  | Nothing => Nothing (Pair Nat (List Nat))
+    (aliases : ImpReg) (ty : List Nat) : Maybe (Pair Nat (List Nat)) :=
+  match type_to_rec reg current aliases ty with | Nothing => Nothing (Pair Nat (List Nat))
   | Just index => match record_marker_parts (trim_bytes ty) with
-    | Just _ => Just (Pair Nat (List Nat))
-        (MkPair Nat (List Nat) index (record_qualifier ty))
+    | Just _ => Just (Pair Nat (List Nat)) (MkPair Nat (List Nat) index (record_qualifier ty))
     | Nothing => match record_owner_prefix reg current aliases index with
       | Nothing => Nothing (Pair Nat (List Nat))
-      | Just qualifier => Just (Pair Nat (List Nat))
-          (MkPair Nat (List Nat) index qualifier)
-      end
+      | Just qualifier => Just (Pair Nat (List Nat)) (MkPair Nat (List Nat) index qualifier) end
     end
   end;
 
-def record_hint_index (hint : Maybe (Pair Nat (List Nat))) : Maybe Nat :=
-  match hint with
+def record_hint_index (hint : Maybe (Pair Nat (List Nat))) : Maybe Nat := match hint with
   | Nothing => Nothing Nat
-  | Just pair => match pair with
-    | MkPair index _ => Just Nat index
-    end
+  | Just pair => let (MkPair index _) := pair in Just Nat index
   end;
 
-def record_index_hint (index : Maybe Nat)
-    : Maybe (Pair Nat (List Nat)) :=
-  match index with
-  | Nothing => Nothing (Pair Nat (List Nat))
-  | Just value => Just (Pair Nat (List Nat))
-      (MkPair Nat (List Nat) value (Nil Nat))
-  end;
+def record_index_hint (index : Maybe Nat) : Maybe (Pair Nat (List Nat)) :=
+  match index with | Nothing => Nothing (Pair Nat (List Nat))
+  | Just value => Just (Pair Nat (List Nat)) (MkPair Nat (List Nat) value (Nil Nat)) end;
 
 def take_until_coloneq (xs0 : List Nat) : Pair (List Nat) (List Nat) :=
   record_take_until (fun (_ : Bool) (_ : Nat) (xs : List Nat) =>
     source_starts ([ch_colon_p, ch_eq_p] : List Nat) xs) (length Nat xs0) xs0;
 
-def matching_brace (xs0 : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def matching_brace (xs0 : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : List Nat) (depth : Nat)
-      : Maybe (Pair (List Nat) (List Nat)) :=
-    match fuel with
+      : Maybe (Pair (List Nat) (List Nat)) := match fuel with
     | Z => Nothing (Pair(List Nat, List Nat))
-    | S fuel2 =>
-        match xs with
-        | Nil => Nothing (Pair(List Nat, List Nat))
-        | Cons c rest =>
-            match eqNat c ch_lbrace_p with
-            | True => go(fuel2, rest, (source_is_ident_char c), Cons Nat c acc, S depth)
-            | False =>
-                match eqNat c ch_rbrace_p with
-                | True =>
-                    match depth with
-                    | Z => Nothing (Pair(List Nat, List Nat))
-                    | S d' =>
-                        match d' with
-                        | Z =>
-                            Just (Pair(List Nat, List Nat))
-                              (MkPair (List Nat) (List Nat)
-                                (reverse(Nat, Cons Nat c acc)) rest)
-                        | S _ => go fuel2 rest (source_is_ident_char c) (Cons Nat c acc) d'
-                        end
-                    end
-                | False =>
-                    match source_copy_comment_or_literal_at literal_prior acc xs with
-                    | Just copied =>
-                        match copied with
-                        | MkPair acc2 tail => go fuel2 tail False acc2 depth
-                        end
-                    | Nothing => go fuel2 rest (source_is_ident_char c) (Cons Nat c acc) depth
-                    end
-                end
-            end
-        end
+    | S fuel2 => match xs with | Nil => Nothing (Pair(List Nat, List Nat))
+      | Cons c rest => if eqNat c ch_lbrace_p then
+          go(fuel2, rest, (source_is_ident_char c), Cons Nat c acc, S depth)
+        else if eqNat c ch_rbrace_p then match depth with
+          | Z => Nothing (Pair(List Nat, List Nat))
+          | S d' => match d' with
+              | Z => Just (Pair(List Nat, List Nat))
+                  (MkPair (List Nat) (List Nat) (reverse(Nat, Cons Nat c acc)) rest)
+              | S _ => go fuel2 rest (source_is_ident_char c) (Cons Nat c acc) d' end
+          end
+        else
+          match source_copy_comment_or_literal_at literal_prior acc xs with
+          | Just copied => let (MkPair acc2 tail) := copied in go fuel2 tail False acc2 depth
+          | Nothing => go fuel2 rest (source_is_ident_char c) (Cons Nat c acc) depth end
+      end
     end) (length Nat xs0) xs0 False (Nil Nat) Z;
 
-def strip_braces (body : List Nat) : List Nat :=
-  match body with
-  | Cons _ restb =>
-      reverse Nat
-        (match reverse Nat restb with
-         | Cons _ mid => mid
-         | Nil => Nil Nat
-         end)
-  | Nil => Nil Nat
-  end;
+def strip_braces (body : List Nat) : List Nat := match body with
+  | Cons _ restb => reverse Nat (match reverse Nat restb with | Cons _ mid => mid | Nil => Nil Nat end)
+  | Nil => Nil Nat end;
 
-def record_trailing_lambda_parts (body : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
-  match source_take_ident (skip_ws_p body) with
-  | MkPair binder after_binder =>
-      match binder with
-      | Nil => Nothing (Pair (List Nat) (List Nat))
-      | Cons _ _ =>
-          let after_space : List Nat := skip_ws_p after_binder in
-          match source_starts (n2p 45 62) after_space with
-          | False => Nothing (Pair (List Nat) (List Nat))
-          | True => Just (Pair (List Nat) (List Nat))
-              (MkPair (List Nat) (List Nat) binder
-                (source_drop_prefix (n2p 45 62) after_space))
-          end
+def record_trailing_lambda_parts (body : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
+  let (MkPair binder after_binder) := source_take_ident (skip_ws_p body) in
+  match binder with | Nil => Nothing (Pair (List Nat) (List Nat))
+  | Cons _ _ => let after_space : List Nat := skip_ws_p after_binder in
+      match source_starts (n2p 45 62) after_space with | False => Nothing (Pair (List Nat) (List Nat))
+      | True => Just (Pair (List Nat) (List Nat))
+          (MkPair (List Nat) (List Nat) binder (source_drop_prefix (n2p 45 62) after_space))
       end
   end;
 
 def top_has_assign (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (depth : Nat) : Bool :=
-    match fuel with
+  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (depth : Nat) : Bool := match fuel with
     | Z => False
-    | S fuel2 =>
-        match xs with
-        | Nil => False
-        | Cons c rest =>
-            match rest with
-            | Cons c2 _ =>
-                if andb (eqNat depth Z) (andb(eqNat c ch_colon_p, eqNat c2 ch_eq_p)) then True
-                else if source_is_comment xs then go fuel2 (source_skip_line rest) False depth
-                else if source_is_literal_start literal_prior xs then
-                    go fuel2 (source_skip_literal xs) False depth
-                else go fuel2 rest (source_is_ident_char c) (bump_depth c depth)
-            | Nil => False
-            end
-        end
+    | S fuel2 => match xs with | Nil => False
+      | Cons c rest => match rest with
+        | Cons c2 _ => if andb (eqNat depth Z) (andb(eqNat c ch_colon_p, eqNat c2 ch_eq_p)) then True
+          else if source_is_comment xs then go fuel2 (source_skip_line rest) False depth
+          else if source_is_literal_start literal_prior xs then go fuel2 (source_skip_literal xs) False depth
+          else go fuel2 rest (source_is_ident_char c) (bump_depth c depth)
+        | Nil => False end
+      end
     end) (length Nat src) src False Z;
 
 private def top_starts_field (allow_assignment : Bool) (src : List Nat) : Bool :=
-  match source_take_ident (skip_ws_p src) with
-  | MkPair field rest =>
-      match field with
-      | Nil => False
-      | Cons _ _ =>
-          let after : List Nat := skip_ws_p rest in
-          match after with
-          | Nil => True
-          | Cons c _ => orb (eqNat c ch_comma_p)
-              (andb allow_assignment (source_starts (n2p ch_colon_p ch_eq_p) after))
-          end
+  let (MkPair field rest) := source_take_ident (skip_ws_p src) in
+  match field with | Nil => False
+  | Cons _ _ => let after : List Nat := skip_ws_p rest in
+      match after with | Nil => True
+      | Cons c _ => orb (eqNat c ch_comma_p)
+          (andb allow_assignment (source_starts (n2p ch_colon_p ch_eq_p) after))
       end
   end;
 
@@ -559,320 +336,206 @@ def top_starts_pun : List Nat -> Bool := top_starts_field False;
 def top_starts_record_field : List Nat -> Bool := top_starts_field True;
 
 def top_has_with (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (depth : Nat)
-      (prior_ident : Bool) : Bool :=
-    match fuel with
+  (fix go (fuel : Nat) (xs : List Nat) (depth : Nat) (prior_ident : Bool) : Bool := match fuel with
     | Z => False
-    | S fuel2 =>
-        match xs with
-        | Nil => False
-        | Cons c rest =>
-            if andb(eqNat depth Z, andb(notb prior_ident, word_at w_with xs)) then True
-            else if source_is_comment xs then go fuel2 (source_skip_line rest) depth False
-            else if source_is_literal_start prior_ident xs then
-                go fuel2 (source_skip_literal xs) depth False
-            else go fuel2 rest (bump_depth c depth) (source_is_ident_char c)
-        end
+    | S fuel2 => match xs with | Nil => False
+      | Cons c rest => if andb(eqNat depth Z, andb(notb prior_ident, word_at w_with xs)) then True
+        else if source_is_comment xs then go fuel2 (source_skip_line rest) depth False
+        else if source_is_literal_start prior_ident xs then go fuel2 (source_skip_literal xs) depth False
+        else go fuel2 rest (bump_depth c depth) (source_is_ident_char c)
+      end
     end) (length Nat src) src Z False;
 
 def rec_reg_has_recs (reg : RecReg) : Bool :=
-  match reg with
-  | MkRecReg _ recs _ _ =>
-      match recs with
-      | Nil => False
-      | Cons _ _ => True
-      end
-  end;
+  let (MkRecReg _ recs _ _) := reg in
+  match recs with | Nil => False | Cons _ _ => True end;
 
 -- Preserve matches after a digit to keep preprocessing and lexing error order.
 def src_has_record_keyword (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool :=
-    match fuel with
+  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool := match fuel with
     | Z => False
-    | S fuel2 =>
-        match xs with
-        | Nil => False
-        | Cons c rest =>
-            if source_is_comment xs then go(fuel2, source_skip_line rest, False)
-            else if source_is_literal_start literal_prior xs then
-                go(fuel2, source_skip_literal xs, False)
-            else if source_is_ident_start c then
-                if source_word_at w_record xs then True
-                else go fuel2 (source_skip_ident rest) True
-            else go fuel2 rest (source_is_ident_char c)
-        end
+    | S fuel2 => match xs with | Nil => False
+      | Cons c rest => if source_is_comment xs then go(fuel2, source_skip_line rest, False)
+        else if source_is_literal_start literal_prior xs then go(fuel2, source_skip_literal xs, False)
+        else if source_is_ident_start c then
+            if source_word_at w_record xs then True else go fuel2 (source_skip_ident rest) True
+        else go fuel2 rest (source_is_ident_char c)
+      end
     end) (length Nat src) src False;
 
-private def record_keyword_suffix : List Nat :=
-  source_drop_prefix (n1p source_ch_raw_r) w_record;
+private def record_keyword_suffix : List Nat := source_drop_prefix (n1p source_ch_raw_r) w_record;
 
 private def record_source_probe (include_keyword : Bool) (src : List Nat) : Bool :=
   (fix go (fuel : Nat) (xs : List Nat) (previous_ident : Bool) (check_keyword : Bool) : Bool :=
     match fuel with
     | Z => False
-    | S remaining => match xs with
-      | Nil => False
-      | Cons c rest => match eqNat c source_ch_space with
-        | True => go remaining rest False check_keyword
-        | False => match source_is_comment_after_head c rest with
-          | True => go remaining (source_skip_line rest) False check_keyword
-          | False => match source_is_literal_start_after_head previous_ident c rest with
-            | True => go remaining (source_skip_literal xs) False check_keyword
-            | False => match source_is_ident_start c with
-              | False => go remaining rest (source_is_ident_char c) check_keyword
-              | True =>
-                  let found : Bool := match check_keyword with
-                    | False => False
-                    | True => match previous_ident with
-                      | False => if eqNat c source_ch_raw_r
-                          then source_word_at record_keyword_suffix rest else False
-                      -- After a digit, keyword scanning consumes the whole identifier.
-                      -- Projection scanning can still see a raw string opener inside it.
-                      | True => src_has_record_keyword xs
+    | S remaining => match xs with | Nil => False
+      | Cons c rest =>
+          if eqNat c source_ch_space then go remaining rest False check_keyword
+          else if source_is_comment_after_head c rest then
+            go remaining (source_skip_line rest) False check_keyword
+          else if source_is_literal_start_after_head previous_ident c rest then
+            go remaining (source_skip_literal xs) False check_keyword
+          else
+            match source_is_ident_start c with
+            | False => go remaining rest (source_is_ident_char c) check_keyword
+            | True => let found : Bool := match check_keyword with | False => False
+                  | True => match previous_ident with
+                    | False => if eqNat c source_ch_raw_r
+                        then source_word_at record_keyword_suffix rest else False
+                    -- After a digit, keyword scanning consumes the whole identifier.
+                    -- Projection scanning can still see a raw string opener inside it.
+                    | True => src_has_record_keyword xs end
+                  end in
+                if found then True
+                else if previous_ident then go remaining rest True False
+                else
+                  let after : List Nat := source_skip_ident rest in
+                  match after with | Nil => False
+                  | Cons dot member => match eqNat dot ch_dot_p with
+                    | False => go remaining after True check_keyword
+                    | True => match member with | Nil => False
+                      | Cons first _ => if source_is_ident_start first then True
+                        else go remaining after True check_keyword
                       end
-                    end in
-                  match found with
-                  | True => True
-                  | False => match previous_ident with
-                    | True => go remaining rest True False
-                    | False =>
-                        let after : List Nat := source_skip_ident rest in
-                        match after with
-                        | Nil => False
-                        | Cons dot member => match eqNat dot ch_dot_p with
-                          | False => go remaining after True check_keyword
-                          | True => match member with
-                            | Nil => False
-                            | Cons first _ => match source_is_ident_start first with
-                              | True => True
-                              | False => go remaining after True check_keyword
-                              end
-                            end
-                          end
-                        end
                     end
                   end
-              end
             end
-          end
-        end
       end
     end) (length Nat src) src False include_keyword;
 
-def src_has_record_projection (src : List Nat) : Bool :=
-  record_source_probe False src;
+def src_has_record_projection (src : List Nat) : Bool := record_source_probe False src;
 
-def src_has_record_keyword_or_projection (src : List Nat) : Bool :=
-  record_source_probe True src;
+def src_has_record_keyword_or_projection (src : List Nat) : Bool := record_source_probe True src;
 
 -- @export records_maybe_needed; @doc docs/syntax.md
 def records_maybe_needed (src : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool :=
-    match fuel with
+  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) : Bool := match fuel with
     | Z => False
-    | S fuel2 =>
-        match xs with
-        | Nil => False
-        | Cons c rest =>
-            if source_is_comment xs then go(fuel2, source_skip_line rest, False)
-            else if source_is_literal_start literal_prior xs then
-                go(fuel2, source_skip_literal xs, False)
-            else if source_is_ident_start c then
-                match source_take_ident xs with
-                | MkPair id after =>
-                    if source_bytes_equal id w_record then True
-                    else if source_bytes_equal id w_let_p then
-                        match skip_ws_p after with
-                        | Cons brace brace_tail =>
-                            if eqNat brace ch_lbrace_p then
-                                match matching_brace (Cons Nat brace brace_tail) with
-                                | Nothing => go fuel2 after True
-                                | Just block =>
-                                    match block with
-                                    | MkPair body tail =>
-                                        orb(go fuel2 (strip_braces body) False, go fuel2 tail False)
-                                    end
-                                end
-                            else go fuel2 after True
-                        | Nil => go fuel2 after True
-                        end
-                    else go fuel2 after True
-                end
-            else if eqNat c ch_dot_p then True
-            else if eqNat c ch_lbrace_p then
-                match matching_brace xs with
-                | Nothing => go fuel2 rest (source_is_ident_char c)
-                | Just p =>
-                    match p with
-                    | MkPair body tail =>
-                        let inner : List Nat := strip_braces body in
-                        match record_trailing_lambda_parts inner with
-                        | Just parts =>
-                            orb(go fuel2 (snd (List Nat) (List Nat) parts) False,
-                              go fuel2 tail False)
-                        | Nothing =>
-                            if orb (top_has_assign inner)
-                                (orb(top_starts_pun inner, top_has_with inner)) then True
-                            else go fuel2 tail False
-                        end
+    | S fuel2 => match xs with | Nil => False
+      | Cons c rest => if source_is_comment xs then go(fuel2, source_skip_line rest, False)
+        else if source_is_literal_start literal_prior xs then go(fuel2, source_skip_literal xs, False)
+        else if source_is_ident_start c then
+            let (MkPair id after) := source_take_ident xs in
+            if source_bytes_equal id w_record then True
+            else if source_bytes_equal id w_let_p then match skip_ws_p after with
+                | Cons brace brace_tail => if eqNat brace ch_lbrace_p then
+                    match matching_brace (Cons Nat brace brace_tail) with | Nothing => go fuel2 after True
+                    | Just block => let (MkPair body tail) := block in
+                        orb(go fuel2 (strip_braces body) False, go fuel2 tail False)
                     end
+                  else go fuel2 after True
+                | Nil => go fuel2 after True end
+            else go fuel2 after True
+        else if eqNat c ch_dot_p then True
+        else if eqNat c ch_lbrace_p then match matching_brace xs with
+            | Nothing => go fuel2 rest (source_is_ident_char c)
+            | Just p => let (MkPair body tail) := p in
+                let inner : List Nat := strip_braces body in
+                match record_trailing_lambda_parts inner with
+                | Just parts => orb(go fuel2 (snd (List Nat) (List Nat) parts) False, go fuel2 tail False)
+                | Nothing => if orb (top_has_assign inner)
+                    (orb(top_starts_pun inner, top_has_with inner)) then True
+                  else go fuel2 tail False
                 end
-            else go fuel2 rest (source_is_ident_char c)
-        end
+            end
+        else go fuel2 rest (source_is_ident_char c)
+      end
     end) (length Nat src) src False;
 
 def collect_decl_names (src : List Nat) : List (List Nat) :=
   reverse (List Nat)
-    ((fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : List (List Nat)) : List (List Nat) :=
-      match fuel with
+    ((fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool)
+        (acc : List (List Nat)) : List (List Nat) := match fuel with
       | Z => acc
-      | S fuel2 =>
-          match xs with
-          | Nil => acc
-          | Cons c rest =>
-              match source_is_comment xs with
-              | True => go fuel2 (source_skip_line rest) False acc
-              | False =>
-                  match source_is_literal_start literal_prior xs with
-                  | True => go fuel2 (source_skip_literal xs) False acc
-                  | False =>
-                      match source_is_ident_start c with
-                      | True =>
-                          match source_take_ident xs with
-                          | MkPair id after =>
-                              match orb (source_bytes_equal id w_def)
-                                    (orb (source_bytes_equal id w_axiom)
-                                      (orb (source_bytes_equal id w_inductive)
-                                        (orb (source_bytes_equal id w_effect)
-                                          (orb (source_bytes_equal id w_record)
-                                            (orb (source_bytes_equal id w_intrinsic_p)
-                                              (source_bytes_equal id w_extern_p)))))) with
-                              | True =>
-                                  let after2 : List Nat := skip_ws_p after in
-                                  match source_take_ident after2 with
-                                  | MkPair nm rest3 =>
-                                      match nm with
-                                      | Nil => go fuel2 after2 False acc
-                                      | Cons _ _ =>
-                                          go fuel2 rest3 False (Cons (List Nat) nm acc)
-                                      end
-                                  end
-                              | False => go fuel2 after True acc
-                              end
-                          end
-                      | False => go fuel2 rest (source_is_ident_char c) acc
-                      end
-                  end
-              end
-          end
+      | S fuel2 => match xs with | Nil => acc
+        | Cons c rest => if source_is_comment xs then go fuel2 (source_skip_line rest) False acc
+          else if source_is_literal_start literal_prior xs then go fuel2 (source_skip_literal xs) False acc
+          else if source_is_ident_start c then
+            let (MkPair id after) := source_take_ident xs in
+            match orb (source_bytes_equal id w_def) (orb (source_bytes_equal id w_axiom)
+                    (orb (source_bytes_equal id w_inductive) (orb (source_bytes_equal id w_effect)
+                        (orb (source_bytes_equal id w_record)
+                          (orb (source_bytes_equal id w_intrinsic_p)
+                            (source_bytes_equal id w_extern_p)))))) with
+            | True => let after2 : List Nat := skip_ws_p after in
+                let (MkPair nm rest3) := source_take_ident after2 in
+                match nm with | Nil => go fuel2 after2 False acc
+                | Cons _ _ => go fuel2 rest3 False (Cons (List Nat) nm acc) end
+            | False => go fuel2 after True acc end
+          else go fuel2 rest (source_is_ident_char c) acc
+        end
       end) (length Nat src) src False (Nil (List Nat)));
 
-def acc_name (recN : List Nat) (fld : List Nat) : List Nat :=
-  append Nat recN (append Nat s_uscore fld);
+def acc_name (recN : List Nat) (fld : List Nat) : List Nat := append Nat recN (append Nat s_uscore fld);
 
 def field_type_has_top_arrow (input : List Nat) : Bool :=
-  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (depth : Nat) : Bool :=
-    match fuel with
+  (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (depth : Nat) : Bool := match fuel with
     | Z => False
-    | S remaining =>
-        match xs with
-        | Nil => False
-        | Cons c rest =>
-            if source_is_comment xs then go remaining (source_skip_line rest) False depth
-            else if source_is_literal_start literal_prior xs then
-                go remaining (source_skip_literal xs) False depth
-            else
-                match rest with
-                | Nil => False
-                | Cons next _ =>
-                    if andb(eqNat depth Z, andb(eqNat c 45, eqNat next 62)) then True
-                    else go remaining rest (source_is_ident_char c) (bump_depth c depth)
-                end
-        end
+    | S remaining => match xs with | Nil => False
+      | Cons c rest => if source_is_comment xs then go remaining (source_skip_line rest) False depth
+        else if source_is_literal_start literal_prior xs then
+            go remaining (source_skip_literal xs) False depth
+        else match rest with | Nil => False
+            | Cons next _ => if andb(eqNat depth Z, andb(eqNat c 45, eqNat next 62)) then True
+              else go remaining rest (source_is_ident_char c) (bump_depth c depth)
+            end
+      end
     end) (S (length Nat input)) input False Z;
 
 def emit_ctor_field_type (acc : List Nat) (ty : List Nat) : List Nat :=
-  match field_type_has_top_arrow ty with
-  | False => source_emit_reversed acc ty
-  | True => source_emit_reversed
-      (source_emit_reversed (Cons Nat ch_lparen_p acc) ty)
-      (n1p ch_rparen_p)
+  match field_type_has_top_arrow ty with | False => source_emit_reversed acc ty
+  | True => source_emit_reversed (source_emit_reversed (Cons Nat ch_lparen_p acc) ty) (n1p ch_rparen_p)
   end;
 
 def emit_fields_ty (initial : List Nat) (fields : List RecField) : List Nat :=
-  (fix go (fs : List RecField) (acc : List Nat) : List Nat :=
-    match fs with
-    | Nil => acc
-    | Cons f rest =>
-        match f with
-        | MkRecField _ ty =>
-            match rest with
-            | Nil => emit_ctor_field_type acc ty
-            | Cons _ _ => go(rest, source_emit_reversed(emit_ctor_field_type acc ty, s_arrow))
-            end
-        end
+  (fix go (fs : List RecField) (acc : List Nat) : List Nat := match fs with | Nil => acc
+    | Cons f rest => let (MkRecField _ ty) := f in
+        match rest with | Nil => emit_ctor_field_type acc ty
+        | Cons _ _ => go(rest, source_emit_reversed(emit_ctor_field_type acc ty, s_arrow)) end
     end) fields initial;
 
 def emit_pat_fields (initial : List Nat) (fields : List RecField) : List Nat :=
-  (fix go (fs : List RecField) (acc : List Nat) : List Nat :=
-    match fs with
-    | Nil => acc
-    | Cons f rest =>
-        match f with
-        | MkRecField n _ =>
-            go(rest, source_emit_reversed(Cons Nat ch_space_p acc, n))
-        end
+  (fix go (fs : List RecField) (acc : List Nat) : List Nat := match fs with | Nil => acc
+    | Cons f rest => let (MkRecField n _) := f in
+        go(rest, source_emit_reversed(Cons Nat ch_space_p acc, n))
     end) fields initial;
 
 def emit_accessors (recN : List Nat) (ctor : List Nat) (allfs : List RecField)
     (is_private : Bool) (initial : List Nat) (fields : List RecField) : List Nat :=
-  (fix go (fs : List RecField) (acc : List Nat) : List Nat :=
-    match fs with
-    | Nil => acc
-    | Cons f rest =>
-        match f with
-        | MkRecField n ty =>
-            let a0 : List Nat := match is_private with
-              | True => source_emit_reversed
-                  (source_emit_reversed acc w_private_p) [ch_space_p]
-              | False => acc
-              end in
-            let a1 : List Nat := source_emit_reversed a0 s_defsp in
-            let a2 : List Nat := source_emit_reversed(a1, acc_name recN n) in
-            let a3 : List Nat := source_emit_reversed a2 s_lp_p_colon in
-            let a4 : List Nat := source_emit_reversed a3 recN in
-            let a5 : List Nat := source_emit_reversed a4 s_rp_colon in
-            let a6 : List Nat := source_emit_reversed a5 ty in
-            let a7 : List Nat := source_emit_reversed a6 s_matchp in
-            let a8 : List Nat := source_emit_reversed a7 s_with_bar in
-            let a9 : List Nat := source_emit_reversed a8 s_bar_sp in
-            let a10 : List Nat := source_emit_reversed a9 ctor in
-            let a11 : List Nat := emit_pat_fields a10 allfs in
-            let a12 : List Nat := source_emit_reversed a11 s_arrow_end in
-            let a13 : List Nat := source_emit_reversed a12 n in
-            go(rest, source_emit_reversed a13 s_end_semi)
-        end
+  (fix go (fs : List RecField) (acc : List Nat) : List Nat := match fs with | Nil => acc
+    | Cons f rest => let (MkRecField n ty) := f in
+        let a0 : List Nat :=
+          if is_private then source_emit_reversed (source_emit_reversed acc w_private_p) [ch_space_p]
+          else acc in
+        let a1 : List Nat := source_emit_reversed a0 s_defsp in
+        let a2 : List Nat := source_emit_reversed(a1, acc_name recN n) in
+        let a3 : List Nat := source_emit_reversed a2 s_lp_p_colon in
+        let a4 : List Nat := source_emit_reversed a3 recN in
+        let a5 : List Nat := source_emit_reversed a4 s_rp_colon in
+        let a6 : List Nat := source_emit_reversed a5 ty in
+        let a7 : List Nat := source_emit_reversed a6 s_matchp in
+        let a8 : List Nat := source_emit_reversed a7 s_with_bar in
+        let a9 : List Nat := source_emit_reversed a8 s_bar_sp in
+        let a10 : List Nat := source_emit_reversed a9 ctor in
+        let a11 : List Nat := emit_pat_fields a10 allfs in
+        let a12 : List Nat := source_emit_reversed a11 s_arrow_end in
+        let a13 : List Nat := source_emit_reversed a12 n in
+        go(rest, source_emit_reversed a13 s_end_semi)
     end) fields initial;
 
-def emit (acc : List Nat) (chunk : List Nat) : List Nat :=
-    source_emit_reversed acc chunk;
+def emit (acc : List Nat) (chunk : List Nat) : List Nat := source_emit_reversed acc chunk;
 
-def emit_record (acc : List Nat) (ri : RecInfo) (sort : List Nat)
-    (is_private : Bool) : List Nat :=
-  match ri with
-  | MkRecInfo _ name ctor fs _ =>
-      let a1 : List Nat := Cons Nat ch_lf_p acc in
-      let a2 : List Nat := source_emit_reversed a1 s_inductive in
-      let a3 : List Nat := source_emit_reversed a2 name in
-      let a4 : List Nat := source_emit_reversed a3 s_colonsp in
-      let a5 : List Nat := source_emit_reversed a4 sort in
-      let a6 : List Nat := source_emit_reversed a5 s_coloneqbar in
-      let a7 : List Nat := source_emit_reversed(source_emit_reversed a6 s_sp_bar_sp, ctor) in
-      let a8 : List Nat := source_emit_reversed a7 s_colonsp in
-      let a9 : List Nat :=
-        match fs with
-        | Nil => source_emit_reversed a8 name
-        | Cons _ _ => source_emit_reversed(emit_fields_ty a8 fs, append Nat s_arrow name)
-        end in
-      emit_accessors name ctor fs is_private (source_emit_reversed a9 s_semi_nl) fs
-  end;
+def emit_record (acc : List Nat) (ri : RecInfo) (sort : List Nat) (is_private : Bool) : List Nat :=
+  let (MkRecInfo _ name ctor fs _) := ri in
+  let a1 : List Nat := Cons Nat ch_lf_p acc in
+  let a2 : List Nat := source_emit_reversed a1 s_inductive in
+  let a3 : List Nat := source_emit_reversed a2 name in
+  let a4 : List Nat := source_emit_reversed a3 s_colonsp in
+  let a5 : List Nat := source_emit_reversed a4 sort in
+  let a6 : List Nat := source_emit_reversed a5 s_coloneqbar in
+  let a7 : List Nat := source_emit_reversed(source_emit_reversed a6 s_sp_bar_sp, ctor) in
+  let a8 : List Nat := source_emit_reversed a7 s_colonsp in
+  let a9 : List Nat := match fs with | Nil => source_emit_reversed a8 name
+    | Cons _ _ => source_emit_reversed(emit_fields_ty a8 fs, append Nat s_arrow name) end in
+  emit_accessors name ctor fs is_private (source_emit_reversed a9 s_semi_nl) fs;

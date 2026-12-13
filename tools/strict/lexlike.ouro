@@ -5,25 +5,20 @@ import "../quality/registry_model.ouro";
 def st_reserved : List String :=
     ["Type", "Nat", "String", "List", "IO", "Unit", "Bool", "True", "False", "Nil", "Cons"];
 
-def st_skip_indent (s : String) : Nat :=
-    qt_skip_ws s 0;
+def st_skip_indent (s : String) : Nat := qt_skip_ws s 0;
 
-def st_at_top (line : String) (word : String) : Bool :=
-    qt_at_word line (st_skip_indent line) word;
+def st_at_top (line : String) (word : String) : Bool := qt_at_word line (st_skip_indent line) word;
 
 private def st_definition_at (line : String) (start : Nat) : Bool :=
     if qt_at_word line start "def" then True
-    else if qt_at_word line start "private" then
-        qt_at_word line (qt_skip_ws line (add start 7)) "def"
+    else if qt_at_word line start "private" then qt_at_word line (qt_skip_ws line (add start 7)) "def"
     else False;
 
-def st_top_definition (line : String) : Bool :=
-    st_definition_at line (st_skip_indent line);
+def st_top_definition (line : String) : Bool := st_definition_at line (st_skip_indent line);
 
 def st_is_top_form (line : String) : Bool :=
     let indent : Nat := st_skip_indent line in
-    orb (st_definition_at line indent)
-      (orb (qt_at_word line indent "inductive")
+    orb (st_definition_at line indent) (orb (qt_at_word line indent "inductive")
         (orb (qt_at_word line indent "record")
           (orb(qt_at_word line indent "axiom", qt_at_word line indent "import"))));
 
@@ -33,67 +28,53 @@ def st_is_export_line (line : String) : Bool :=
     let after_comment : Nat :=
       if qt_starts_at low i "--" then qt_skip_ws(low, add i 2) else i in
     orb (qt_starts_at low after_comment "@export")
-      (orb (qt_starts_at low after_comment "@api")
-        (qt_starts_at low after_comment "public-api"));
+      (orb (qt_starts_at low after_comment "@api") (qt_starts_at low after_comment "public-api"));
 
 def st_word_search (s : String) (word : String) : Maybe Nat :=
     let slen : Nat := prim_string_length s in
     let wlen : Nat := prim_string_length word in
-    (fix go (fuel : Nat) (i : Nat) : Maybe Nat :=
-      match fuel with
+    (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
       | Z => Nothing Nat
-      | S fuel2 =>
-          if leb_nat(add i wlen, slen) then
-            if qt_at_word s i word then Just Nat i else go(fuel2, add i 1)
-          else Nothing Nat
+      | S fuel2 => if leb_nat(add i wlen, slen) then
+          if qt_at_word s i word then Just Nat i else go(fuel2, add i 1)
+        else Nothing Nat
       end) (add slen 1) 0;
 
 def st_old_do_col (line : String) : Maybe Nat :=
-    match st_word_search line "do" with
-    | Nothing => Nothing Nat
-    | Just dpos =>
-        (fix go (fuel : Nat) (i : Nat) : Maybe Nat :=
-          match fuel with
+    match st_word_search line "do" with | Nothing => Nothing Nat | Just dpos =>
+        (fix go (fuel : Nat) (i : Nat) : Maybe Nat := match fuel with
           | Z => Nothing Nat
-          | S fuel2 =>
-              if ltb_nat(i, prim_string_length line) then
-                let c : Nat := prim_string_byte_at line i in
-                if eq_nat c 59 then Nothing Nat
-                else if qt_is_ident_start c then
-                  let stop : Nat := qt_ident_end(line, add i 1) in
-                  let j : Nat := qt_skip_ws line stop in
-                  if qt_starts_at line j "<-" then Just Nat dpos else go fuel2 stop
-                else go(fuel2, add i 1)
-              else Nothing Nat
+          | S fuel2 => if ltb_nat(i, prim_string_length line) then
+              let c : Nat := prim_string_byte_at line i in
+              if eq_nat c 59 then Nothing Nat
+              else if qt_is_ident_start c then
+                let stop : Nat := qt_ident_end(line, add i 1) in
+                let j : Nat := qt_skip_ws line stop in
+                if qt_starts_at line j "<-" then Just Nat dpos else go fuel2 stop
+              else go(fuel2, add i 1)
+            else Nothing Nat
           end) (add(prim_string_length line, 1)) (add dpos 2)
     end;
 
-def st_pascal_ident (name : String) : Bool :=
-    match prim_string_length name with
+def st_pascal_ident (name : String) : Bool := match prim_string_length name with
     | Z => False
-    | S _ =>
-        andb (qr_is_az (prim_string_byte_at name 0))
-          (qt_chars_all qt_is_ident_cont name)
+    | S _ => andb (qr_is_az (prim_string_byte_at name 0)) (qt_chars_all qt_is_ident_cont name)
     end;
 
 -- Binding-boundary ascription is the last `:` before `:=`, not the first
 -- telescope annotation (`def f (x : Nat) : List Nat`).
 def st_last_colon (s : String) : Maybe Nat :=
-    (fix go (fuel : Nat) (i : Nat) (found : Maybe Nat) : Maybe Nat :=
-      match fuel with
+    (fix go (fuel : Nat) (i : Nat) (found : Maybe Nat) : Maybe Nat := match fuel with
       | Z => found
-      | S fuel2 =>
-          if ltb_nat(i, prim_string_length s) then
-            if eq_nat(prim_string_byte_at s i, 58) then go(fuel2, add i 1, Just Nat i)
-            else go fuel2 (add i 1) found
-          else found
+      | S fuel2 => if ltb_nat(i, prim_string_length s) then
+          if eq_nat(prim_string_byte_at s i, 58) then go(fuel2, add i 1, Just Nat i)
+          else go fuel2 (add i 1) found
+        else found
       end) (add(prim_string_length s, 1)) 0 (Nothing Nat);
 
-def st_has_list_type (prefix : String) : Bool :=
-    match st_last_colon prefix with
+def st_has_list_type (prefix : String) : Bool := match st_last_colon prefix with
     | Nothing => False
-    | Just i =>
-        let j : Nat := qt_skip_ws(prefix, add i 1) in
+    | Just i => let j : Nat := qt_skip_ws(prefix, add i 1) in
         qt_at_word prefix j "List"
     end;
 
@@ -103,5 +84,4 @@ def st_open_alias (code : String) : Maybe String :=
       qt_ident_at(code, qt_skip_ws code i)
     else Nothing String;
 
-def st_place (path : String) (line : Nat) (col : Nat) : QrPlace :=
-    MkQrPlace(path, qt_min1 line, qt_min1 col);
+def st_place (path : String) (line : Nat) (col : Nat) : QrPlace := MkQrPlace(path, qt_min1 line, qt_min1 col);

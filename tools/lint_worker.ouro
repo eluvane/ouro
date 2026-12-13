@@ -1,16 +1,8 @@
 -- Ouro native lint CLI: shared checked inventory, compiler lint, and IO.
 
-import "../std/io.ouro",
-  "../std/fs.ouro",
-  "../std/processx.ouro",
-  "../std/collections.ouro",
-  "../std/natx.ouro",
-  "../compiler/source_text.ouro",
-  "../compiler/canonical_hash.ouro",
-  "lint_host.ouro",
-  "quality/source.ouro",
-  "quality/input_error.ouro",
-  "clippy/session_policy.ouro";
+import "../std/io.ouro", "../std/fs.ouro", "../std/processx.ouro", "../std/collections.ouro",
+  "../std/natx.ouro", "../compiler/source_text.ouro", "../compiler/canonical_hash.ouro", "lint_host.ouro",
+  "quality/source.ouro", "quality/input_error.ouro", "clippy/session_policy.ouro";
 
 def lint_path_basename (path : String) : String :=
     let codes : List Nat := ncodes path in
@@ -24,27 +16,23 @@ def lint_path_basename (path : String) : String :=
 
 def lint_path_stem (path : String) : String :=
     let base : String := lint_path_basename path in
-    if prim_string_ends base ".ouro" then
-      prim_string_slice base Z (sub(prim_string_length base, 5))
+    if prim_string_ends base ".ouro" then prim_string_slice base Z (sub(prim_string_length base, 5))
     else base;
 
 def lint_cat4 (a : String) (b : String) (c : String) (d : String) : String :=
     concat(a, concat(b, concat c d));
 
-def lint_fixture_dirs : List String :=
-    [ "test", "tests", "fixtures", "bench", "future" ];
+def lint_fixture_dirs : List String := [ "test", "tests", "fixtures", "bench", "future" ];
 
 def skip_dir (name : String) : Bool :=
     orb(quality_skip_dir name, elem String prim_string_eq name lint_fixture_dirs);
 
 -- Discovery skips these negative and tutorial fixtures. Users can pass their
 -- paths explicitly.
-def lint_fixture_names : List String :=
-    [ "bad_undeclared_perform.ouro", "04_holes.ouro" ];
+def lint_fixture_names : List String := [ "bad_undeclared_perform.ouro", "04_holes.ouro" ];
 
 def lint_keep_discovered (roots : List String) (path : String) : Bool :=
-    if mem_str (lint_path_basename path) lint_fixture_names then mem_str path roots
-    else True;
+    if mem_str (lint_path_basename path) lint_fixture_names then mem_str path roots else True;
 
 def gather (roots : List String) : IO (Either QualityInputError (List String)) :=
     let normalized : List String := map String String quality_normalize_path roots in
@@ -54,52 +42,39 @@ def gather (roots : List String) : IO (Either QualityInputError (List String)) :
 def defaults : List String := [ "std", "compiler", "samples", "tools" ];
 
 def emit_lines (xs : List String) : IO Nat :=
-    io_bind Unit Nat (io_foreach String println xs)
-      (fun (_ : Unit) => io_pure(Nat, length String xs));
+    io_bind Unit Nat (io_foreach String println xs) (fun (_ : Unit) => io_pure(Nat, length String xs));
 
 def lint_input_fail (e : QualityInputError) : IO Nat :=
-    do eprintln (quality_input_message e);
-       io_pure(Nat, S Z)
+    do eprintln (quality_input_message e); io_pure(Nat, S Z)
 
 -- Import discovery can encounter a broken root literal before lint_lines.
 -- Preserve its lexer diagnostic without lexing successful inputs twice.
-def lint_known_fail (path : String) (src : String) (codes : List Nat)
-    (e : QualityInputError) : IO Nat :=
-    if let QualityInvalidInput _ := e then
-      match lex_all(lint_fuel (prim_string_length src), codes) with
+def lint_known_fail (path : String) (src : String) (codes : List Nat) (e : QualityInputError) : IO Nat :=
+    if let QualityInvalidInput _ := e then match lex_all(lint_fuel (prim_string_length src), codes) with
       | LexMalformed _ => emit_lines (str1 (concat path ": lex-malformed"))
       | LexExhausted _ => emit_lines (str1 (concat path ": lex-exhausted"))
       | LexOk _ _ => lint_input_fail e
       end
     else lint_input_fail e;
 
-def lint_scan_failure (path : String) (src : String) (e : ImportScanError)
-    : QualityInputError :=
+def lint_scan_failure (path : String) (src : String) (e : ImportScanError) : QualityInputError :=
     let (ImportScanFailure at) := e in
     let (MkPair line column) := import_scan_place src at in
-    QualityInvalidInput
-      (concat(path, concat(":", concat(prim_string_of_nat line,
-        concat(":", concat(prim_string_of_nat column,
-          " (malformed import)"))))));
+    QualityInvalidInput (concat(path, concat(":", concat(prim_string_of_nat line,
+        concat(":", concat(prim_string_of_nat column, " (malformed import)"))))));
 
-def snoc_resolved (from : String) (xs : List String) (acc : List String)
-    : List String :=
-    (fix before_relative (paths : List String) (queued : List String) : List String :=
-      match paths with
+def snoc_resolved (from : String) (xs : List String) (acc : List String) : List String :=
+    (fix before_relative (paths : List String) (queued : List String) : List String := match paths with
       | Nil => queued
-      | Cons spell rest =>
-          if lint_import_is_relative spell then
-            let prefix : String := concat(dirname from, "/") in
-            foldl String (List String)
-              (fun (queue : List String) (target : String) =>
-                snoc_str queue
-                  (if lint_import_is_relative target then concat prefix target else target))
-              (snoc_str queued (concat prefix spell)) rest
-          else before_relative rest (snoc_str queued spell)
+      | Cons spell rest => if lint_import_is_relative spell then
+          let prefix : String := concat(dirname from, "/") in
+          foldl String (List String) (fun (queue : List String) (target : String) =>
+              snoc_str queue (if lint_import_is_relative target then concat prefix target else target))
+            (snoc_str queued (concat prefix spell)) rest
+        else before_relative rest (snoc_str queued spell)
       end) xs acc;
 
-def known_pair (names : List String) (ctors : List String)
-    : Pair (List String) (List String) :=
+def known_pair (names : List String) (ctors : List String) : Pair (List String) (List String) :=
     MkPair(List String, List String, names, ctors);
 
 def known_import_left (e : QualityInputError)
@@ -124,14 +99,12 @@ def lint_import_selections (from : String) (reg : ImpReg) : List LintSelectFact 
 -- whole module into the process-lifetime arena; retaining one cone of those
 -- rewrites exceeds the 8 GiB lint address-space cap. Leave copies only the
 -- selected-import rules.
-def lint_select_rules (from : String) (src : String)
-    : Either QualityInputError (List LintSelectFact) :=
+def lint_select_rules (from : String) (src : String) : Either QualityInputError (List LintSelectFact) :=
   let (MkPair reg prepared) := preprocess_imports_reg empty_imp_reg (ncodes src) in
   match prepared with
   | ImpErr _ _ => Left QualityInputError (List LintSelectFact)
       (QualityInvalidInput (concat from ": malformed import selection"))
-  | ImpOk _ => Right QualityInputError (List LintSelectFact)
-      (lint_import_selections from reg)
+  | ImpOk _ => Right QualityInputError (List LintSelectFact) (lint_import_selections from reg)
   end;
 
 inductive LintConeFacts : Type :=
@@ -140,31 +113,25 @@ inductive LintConeFacts : Type :=
 
 -- The native builder attaches ouro_wrap_quality_pure to free scan and rewrite
 -- storage after each file. The caller retains only the returned facts.
-def lint_cone_facts (path : String) (src : String)
-    : Either QualityInputError LintConeFacts :=
+def lint_cone_facts (path : String) (src : String) : Either QualityInputError LintConeFacts :=
   match harvest_imports src with
   | Left scan => Left QualityInputError LintConeFacts (lint_scan_failure path src scan)
   | Right imports => match lint_select_rules path src with
     | Left error => Left QualityInputError LintConeFacts error
     | Right rules => let (MkPair names ctors) := harvest_public_symbols src in
-      Right QualityInputError LintConeFacts
-        (MkLintConeFacts imports rules names ctors)
+      Right QualityInputError LintConeFacts (MkLintConeFacts imports rules names ctors)
     end
   end;
 
-def lint_select_for (path : String)
-    : List LintSelectFact -> Maybe (List ImportSelector) :=
-  fix find (facts : List LintSelectFact) : Maybe (List ImportSelector) :=
-    match facts with
+def lint_select_for (path : String) : List LintSelectFact -> Maybe (List ImportSelector) :=
+  fix find (facts : List LintSelectFact) : Maybe (List ImportSelector) := match facts with
     | Nil => Nothing (List ImportSelector)
     | Cons fact rest => let (MkLintSelectFact target selectors) := fact in
-      if prim_string_eq target path then Just (List ImportSelector) selectors
-      else find rest
+      if prim_string_eq target path then Just (List ImportSelector) selectors else find rest
     end;
 
-def lint_qualified_selected_for_path (path : String)
-    (aliases : List (Pair String String)) (root_rules : List LintSelectFact)
-    (names : List String) : List String :=
+def lint_qualified_selected_for_path (path : String) (aliases : List (Pair String String))
+    (root_rules : List LintSelectFact) (names : List String) : List String :=
   if orb(nullb String names, nullb (Pair String String) aliases) then Nil String
   else match lint_select_for path root_rules with
     | Nothing => lint_qualified_for_path path aliases names
@@ -176,35 +143,27 @@ def lint_qualified_selected_for_path (path : String)
           (filter String (fun (name : String) => mem_str name originals) names)
     end;
 
-def lint_name_fact_for (path : String)
-    : List LintNameFact -> Maybe (Pair (List String) (List String)) :=
-  fix find (facts : List LintNameFact)
-      : Maybe (Pair (List String) (List String)) :=
-    match facts with
+def lint_name_fact_for (path : String) : List LintNameFact -> Maybe (Pair (List String) (List String)) :=
+  fix find (facts : List LintNameFact) : Maybe (Pair (List String) (List String)) := match facts with
     | Nil => Nothing (Pair (List String) (List String))
     | Cons fact rest => let (MkLintNameFact target names ctors) := fact in
-      if prim_string_eq target path then
-        Just (Pair (List String) (List String)) (known_pair names ctors)
+      if prim_string_eq target path then Just (Pair (List String) (List String)) (known_pair names ctors)
       else find rest
     end;
 
 def lint_selected_inventory (selected : List LintSelectFact)
-    (facts : List LintNameFact)
-    : Pair (List String) (List String) :=
+    (facts : List LintNameFact) : Pair (List String) (List String) :=
   foldl LintSelectFact (Pair (List String) (List String))
-    (fun (acc : Pair (List String) (List String))
-        (selection : LintSelectFact) =>
+    (fun (acc : Pair (List String) (List String)) (selection : LintSelectFact) =>
       let (MkPair names ctors) := acc in
       let (MkLintSelectFact target selectors) := selection in
       match lint_name_fact_for target facts with
       | Nothing => acc
       | Just pair => let (MkPair source_names source_ctors) := pair in
         foldl ImportSelector (Pair (List String) (List String))
-          (fun (current : Pair (List String) (List String))
-              (selector : ImportSelector) =>
+          (fun (current : Pair (List String) (List String)) (selector : ImportSelector) =>
             let (MkPair ns cs) := current in
-            let (MkImportSelector original local) :=
-              selector in
+            let (MkImportSelector original local) := selector in
             let original_name : String := nstr original in
             let local_name : String := nstr local in
             known_pair
@@ -221,53 +180,43 @@ private def lint_walk_inventory (State : Type) (Inventory : Type)
     (harvest : String -> String -> State -> IO (Either QualityInputError (Pair LintConeFacts State)))
     (finish : List String -> List String -> State -> Inventory)
     (aliases : List (Pair String String)) (root_rules : List LintSelectFact)
-    : Nat -> List LintSelectFact -> List LintNameFact
-    -> List String -> List String -> List String -> List String -> State
-    -> IO (Either QualityInputError Inventory) :=
+    : Nat -> List LintSelectFact -> List LintNameFact -> List String -> List String
+    -> List String -> List String -> State -> IO (Either QualityInputError Inventory) :=
   let fail (error : QualityInputError) : IO (Either QualityInputError Inventory) :=
     io_pure (Either QualityInputError Inventory) (Left QualityInputError Inventory error) in
-  let include_names (path : String) (local_names : List String) (names : List String)
-      : List String :=
+  let include_names (path : String) (local_names : List String) (names : List String) : List String :=
     append String (lint_qualified_selected_for_path path aliases root_rules local_names)
       (append String local_names names) in
   fix walk (fuel : Nat) (selected : List LintSelectFact) (facts : List LintNameFact)
-      (pending : List String) (seen : List String)
-      (names : List String) (ctors : List String) (state : State)
-      : IO (Either QualityInputError Inventory) :=
-    match pending with
+      (pending : List String) (seen : List String) (names : List String) (ctors : List String) (state : State)
+      : IO (Either QualityInputError Inventory) := match pending with
     | Nil => let (MkPair picked picked_ctors) := lint_selected_inventory selected facts in
-      io_pure (Either QualityInputError Inventory)
-        (Right QualityInputError Inventory
+      io_pure (Either QualityInputError Inventory) (Right QualityInputError Inventory
           (finish (append String picked names) (append String picked_ctors ctors) state))
     | Cons path rest => match fuel with
       | Z => fail (QualityImportExhausted path)
-      | S remaining =>
-          if mem_str path seen then walk remaining selected facts rest seen names ctors state
-          else match! quality_read_file path with
+      | S remaining => if mem_str path seen then walk remaining selected facts rest seen names ctors state
+        else match! quality_read_file path with
+          | Left error => fail error
+          | Right src => match! harvest path src state with
             | Left error => fail error
-            | Right src => match! harvest path src state with
-              | Left error => fail error
-              | Right entry =>
-                  let (MkPair harvested next) := entry in
-                  let (MkLintConeFacts imports local_rules names2 ctors2) := harvested in
-                  walk remaining (append LintSelectFact local_rules selected)
-                    (Cons LintNameFact (MkLintNameFact path names2 ctors2) facts)
-                    (snoc_resolved path imports rest) (Cons String path seen)
-                    (include_names path names2 names) (include_names path ctors2 ctors) next
-              end
+            | Right entry => let (MkPair harvested next) := entry in
+                let (MkLintConeFacts imports local_rules names2 ctors2) := harvested in
+                walk remaining (append LintSelectFact local_rules selected)
+                  (Cons LintNameFact (MkLintNameFact path names2 ctors2) facts)
+                  (snoc_resolved path imports rest) (Cons String path seen)
+                  (include_names path names2 names) (include_names path ctors2 ctors) next
             end
+          end
       end
     end;
 
-def known_go (fuel : Nat) (aliases : List (Pair String String))
-    (root_rules : List LintSelectFact) (selected : List LintSelectFact)
-    (facts : List LintNameFact) (pending : List String) (seen : List String)
+def known_go (fuel : Nat) (aliases : List (Pair String String)) (root_rules : List LintSelectFact)
+    (selected : List LintSelectFact) (facts : List LintNameFact) (pending : List String) (seen : List String)
     (names : List String) (ctors : List String)
     : IO (Either QualityInputError (Pair (List String) (List String))) :=
-    lint_walk_inventory Unit (Pair (List String) (List String))
-      (fun (path src : String) (state : Unit) =>
-        io_pure (Either QualityInputError (Pair LintConeFacts Unit))
-          (match lint_cone_facts path src with
+    lint_walk_inventory Unit (Pair (List String) (List String)) (fun (path src : String) (state : Unit) =>
+        io_pure (Either QualityInputError (Pair LintConeFacts Unit)) (match lint_cone_facts path src with
            | Left error => Left QualityInputError (Pair LintConeFacts Unit) error
            | Right found => Right QualityInputError (Pair LintConeFacts Unit)
                (MkPair LintConeFacts Unit found state)
@@ -278,13 +227,10 @@ def known_go (fuel : Nat) (aliases : List (Pair String String))
 
 -- The registry and the root import scan use the same source bytes.
 def collect_known (path : String) (src : String) (reg : ImpReg)
-    : IO (Either QualityInputError (Pair (List String) (List String))) :=
-    match scan_source_imports src with
+    : IO (Either QualityInputError (Pair (List String) (List String))) := match scan_source_imports src with
     | Left e => known_import_left (lint_scan_failure path src e)
-    | Right rows =>
-        let root_rules : List LintSelectFact := lint_import_selections path reg in
-        known_go quality_walk_budget (lint_alias_targets path rows)
-          root_rules root_rules (Nil LintNameFact)
+    | Right rows => let root_rules : List LintSelectFact := lint_import_selections path reg in
+        known_go quality_walk_budget (lint_alias_targets path rows) root_rules root_rules (Nil LintNameFact)
           (snoc_resolved(path, harvest_import_paths rows, Nil String))
           (singleton String path) (Nil String) (Nil String)
     end;
@@ -310,61 +256,49 @@ inductive LintCacheLookup : Type :=
   | LintCacheMiss : LintCacheLookup
   | LintCacheStale : LintCacheLookup;
 
-def lint_facts_kind : String :=
-    "ouro.quality-facts.v1";
+def lint_facts_kind : String := "ouro.quality-facts.v1";
 
-def lint_cache0 : LintHarvestCache :=
-    MkLintHarvestCache (Nil (Pair String LintCachedFile));
+def lint_cache0 : LintHarvestCache := MkLintHarvestCache (Nil (Pair String LintCachedFile));
 
 def lint_cache_reset (cache : LintHarvestCache) : LintHarvestCache :=
-    let (MkLintHarvestCache _) := cache in
-    lint_cache0;
+    let (MkLintHarvestCache _) := cache in lint_cache0;
 
 def lint_content_hash (src : String) : List Nat :=
     canonical_hash_bytes (canonical_hash_codes (prim_string_to_char_codes src));
 
-def lint_hash_eq (left : List Nat) (right : List Nat) : Bool :=
-    eq_nat_list left right;
+def lint_hash_eq (left : List Nat) (right : List Nat) : Bool := eq_nat_list left right;
 
 def lint_cache_row_ok (cached : LintCachedFile) : Bool :=
     let (MkLintCachedFile canonical _ hash _ _ _) := cached in
-    andb (ltb_nat(0, prim_string_length canonical))
-      (eqNat(length Nat hash, 8));
+    andb (ltb_nat(0, prim_string_length canonical)) (eqNat(length Nat hash, 8));
 
-def lint_cache_get (cache : LintHarvestCache) (canonical : String)
-    : Maybe LintCachedFile :=
-    let (MkLintHarvestCache rows) := cache in
-    lookup String LintCachedFile prim_string_eq canonical rows;
+def lint_cache_get (cache : LintHarvestCache) (canonical : String) : Maybe LintCachedFile :=
+    let (MkLintHarvestCache rows) := cache in lookup String LintCachedFile prim_string_eq canonical rows;
 
-def lint_cache_lookup (cache : LintHarvestCache) (canonical : String)
-    (src : String) : LintCacheLookup :=
+def lint_cache_lookup (cache : LintHarvestCache) (canonical : String) (src : String) : LintCacheLookup :=
     match lint_cache_get cache canonical with
     | Nothing => LintCacheMiss
-    | Just cached =>
-        if lint_cache_row_ok cached then
-          let (MkLintCachedFile _ stored_len stored_hash _ _ _) := cached in
-          if andb (eqNat(stored_len, prim_string_length src))
-              (lint_hash_eq(stored_hash, lint_content_hash src)) then LintCacheHit cached
-          else LintCacheStale
+    | Just cached => if lint_cache_row_ok cached then
+        let (MkLintCachedFile _ stored_len stored_hash _ _ _) := cached in
+        if andb (eqNat(stored_len, prim_string_length src))
+            (lint_hash_eq(stored_hash, lint_content_hash src)) then LintCacheHit cached
         else LintCacheStale
+      else LintCacheStale
     end;
 
 def lint_cache_put (cache : LintHarvestCache) (canonical : String)
     (cached : LintCachedFile) : LintHarvestCache :=
     let (MkLintHarvestCache rows) := cache in
-    match compareNat (length(Pair String LintCachedFile, rows))
-        quality_walk_budget with
+    match compareNat (length(Pair String LintCachedFile, rows)) quality_walk_budget with
     | GT => cache
-    | LT =>
-        MkLintHarvestCache (Cons (Pair String LintCachedFile)
-          (MkPair String LintCachedFile canonical cached) rows)
+    | LT => MkLintHarvestCache (Cons (Pair String LintCachedFile)
+        (MkPair String LintCachedFile canonical cached) rows)
     | EQ => cache
     end;
 
 def lint_make_cached (canonical : String) (src : String) (imports : List String)
     (names : List String) (ctors : List String) : LintCachedFile :=
-    MkLintCachedFile canonical (prim_string_length src) (lint_content_hash src)
-      imports names ctors;
+    MkLintCachedFile canonical (prim_string_length src) (lint_content_hash src) imports names ctors;
 
 def lint_canonical_path (path : String) : IO (Either QualityInputError String) :=
     do let! canonical := prim_fs_realpath path;
@@ -376,38 +310,29 @@ def lint_canonical_path (path : String) : IO (Either QualityInputError String) :
        end
 
 def lint_cache_fresh_facts (canonical : String) (src : String)
-    (cache : LintHarvestCache) : Either QualityInputError LintFileFacts :=
-    match harvest_imports src with
-    | Left e => Left QualityInputError LintFileFacts
-        (lint_scan_failure canonical src e)
+    (cache : LintHarvestCache) : Either QualityInputError LintFileFacts := match harvest_imports src with
+    | Left e => Left QualityInputError LintFileFacts (lint_scan_failure canonical src e)
     | Right imports => let (MkPair names ctors) := harvest_public_symbols src in
-      Right QualityInputError LintFileFacts
-        (MkLintFileFacts imports names ctors
-          (lint_cache_put cache canonical
-            (lint_make_cached canonical src imports names ctors)))
+      Right QualityInputError LintFileFacts (MkLintFileFacts imports names ctors
+          (lint_cache_put cache canonical (lint_make_cached canonical src imports names ctors)))
     end;
 
 def lint_cache_facts (canonical : String) (src : String)
     (cache : LintHarvestCache) : Either QualityInputError LintFileFacts :=
     match lint_cache_lookup cache canonical src with
-    | LintCacheHit cached =>
-        if lint_cache_row_ok cached then
-          let (MkLintCachedFile _ _ _ imports harvested ctors2) := cached in
-          Right QualityInputError LintFileFacts
-            (MkLintFileFacts imports harvested ctors2 cache)
-        else Left QualityInputError LintFileFacts
-          (QualityInvalidInput (concat "truncated quality fact row: " canonical))
+    | LintCacheHit cached => if lint_cache_row_ok cached then
+        let (MkLintCachedFile _ _ _ imports harvested ctors2) := cached in
+        Right QualityInputError LintFileFacts (MkLintFileFacts imports harvested ctors2 cache)
+      else Left QualityInputError LintFileFacts
+        (QualityInvalidInput (concat "truncated quality fact row: " canonical))
     | LintCacheMiss => lint_cache_fresh_facts canonical src cache
     | LintCacheStale => lint_cache_fresh_facts canonical src cache
     end;
 
 def lint_known_left (e : QualityInputError)
-    : IO (Either QualityInputError
-        (Pair (Pair (List String) (List String)) LintHarvestCache)) :=
-    io_pure (Either QualityInputError
-      (Pair(Pair(List String, List String), LintHarvestCache)))
-      (Left QualityInputError
-        (Pair(Pair(List String, List String), LintHarvestCache)) e);
+    : IO (Either QualityInputError (Pair (Pair (List String) (List String)) LintHarvestCache)) :=
+    io_pure (Either QualityInputError (Pair(Pair(List String, List String), LintHarvestCache)))
+      (Left QualityInputError (Pair(Pair(List String, List String), LintHarvestCache)) e);
 
 private def lint_harvest_cached (path src : String) (cache : LintHarvestCache)
     : IO (Either QualityInputError (Pair LintConeFacts LintHarvestCache)) :=
@@ -425,37 +350,28 @@ private def lint_harvest_cached (path src : String) (cache : LintHarvestCache)
          end)
     end;
 
-def known_go_cached (fuel : Nat) (aliases : List (Pair String String))
-    (root_rules : List LintSelectFact) (selected : List LintSelectFact)
-    (facts : List LintNameFact) (pending : List String) (seen : List String)
+def known_go_cached (fuel : Nat) (aliases : List (Pair String String)) (root_rules : List LintSelectFact)
+    (selected : List LintSelectFact) (facts : List LintNameFact) (pending : List String) (seen : List String)
     (names : List String) (ctors : List String) (cache : LintHarvestCache)
-    : IO (Either QualityInputError
-        (Pair (Pair (List String) (List String)) LintHarvestCache)) :=
+    : IO (Either QualityInputError (Pair (Pair (List String) (List String)) LintHarvestCache)) :=
     lint_walk_inventory LintHarvestCache (Pair (Pair (List String) (List String)) LintHarvestCache)
-      lint_harvest_cached
-      (fun (harvested_names harvested_ctors : List String) (next : LintHarvestCache) =>
+      lint_harvest_cached (fun (harvested_names harvested_ctors : List String) (next : LintHarvestCache) =>
         MkPair (Pair (List String) (List String)) LintHarvestCache
           (known_pair harvested_names harvested_ctors) next)
       aliases root_rules fuel selected facts pending seen names ctors cache;
 
-def collect_known_into (path : String) (src : String) (reg : ImpReg)
-    (cache : LintHarvestCache)
-    : IO (Either QualityInputError
-        (Pair (Pair (List String) (List String)) LintHarvestCache)) :=
+def collect_known_into (path : String) (src : String) (reg : ImpReg) (cache : LintHarvestCache)
+    : IO (Either QualityInputError (Pair (Pair (List String) (List String)) LintHarvestCache)) :=
     match! lint_canonical_path path with
     | Left e => lint_known_left e
-    | Right canonical =>
-        match lint_cache_facts canonical src cache with
+    | Right canonical => match lint_cache_facts canonical src cache with
         | Left e => lint_known_left e
         | Right facts => let (MkLintFileFacts imports _ _ next) := facts in
           match scan_source_imports src with
           | Left e => lint_known_left (lint_scan_failure path src e)
-          | Right rows =>
-              let root_rules : List LintSelectFact := lint_import_selections path reg in
-              known_go_cached quality_walk_budget
-                (lint_alias_targets path rows)
-                root_rules root_rules (Nil LintNameFact)
-                (snoc_resolved path imports (Nil String))
+          | Right rows => let root_rules : List LintSelectFact := lint_import_selections path reg in
+              known_go_cached quality_walk_budget (lint_alias_targets path rows)
+                root_rules root_rules (Nil LintNameFact) (snoc_resolved path imports (Nil String))
                 (singleton String path) (Nil String) (Nil String) next
           end
         end
@@ -465,20 +381,14 @@ def lint_src (path : String) (src : String) : IO Nat :=
     let (MkPair reg prepared) := prep_codes_with_imports (ncodes src) in
     match prepared with
     | LintPrepErr kind => emit_lines (str1 (concat(path, concat ": " kind)))
-    | LintPrepOk codes =>
-        match! collect_known path src reg with
-        | Left e => lint_known_fail path src codes e
-        | Right known =>
-            let (MkPair names ctors) := known in
-            emit_lines (lint_lines path src names ctors codes)
-        end
+    | LintPrepOk codes => match! collect_known path src reg with
+      | Left e => lint_known_fail path src codes e
+      | Right known => let (MkPair names ctors) := known in emit_lines (lint_lines path src names ctors codes)
+      end
     end;
 
 def lint_path (path : String) : IO Nat :=
-    match! quality_read_file path with
-    | Left e => lint_input_fail e
-    | Right src => lint_src path src
-    end
+    match! quality_read_file path with | Left e => lint_input_fail e | Right src => lint_src path src end
 
 def lint_src_cached (path : String) (src : String) (cache : LintHarvestCache)
     : IO (Pair Nat LintHarvestCache) :=
@@ -486,67 +396,49 @@ def lint_src_cached (path : String) (src : String) (cache : LintHarvestCache)
     match prepared with
     | LintPrepErr kind =>
         do let! count := emit_lines (str1 (concat(path, concat ": " kind)));
-           io_pure (Pair Nat LintHarvestCache)
-             (MkPair Nat LintHarvestCache count cache)
-    | LintPrepOk codes =>
-        match! collect_known_into path src reg cache with
-        | Left e =>
-            do let! count := lint_known_fail path src codes e;
-               io_pure (Pair Nat LintHarvestCache)
-                 (MkPair Nat LintHarvestCache count cache)
-        | Right known => let (MkPair pair next) := known in
-          let (MkPair names ctors) := pair in
-          do let! count := emit_lines
-               (lint_lines path src names ctors codes);
-             io_pure (Pair Nat LintHarvestCache)
-               (MkPair Nat LintHarvestCache count next)
-        end
+           io_pure (Pair Nat LintHarvestCache) (MkPair Nat LintHarvestCache count cache)
+    | LintPrepOk codes => match! collect_known_into path src reg cache with
+      | Left e =>
+          do let! count := lint_known_fail path src codes e;
+             io_pure (Pair Nat LintHarvestCache) (MkPair Nat LintHarvestCache count cache)
+      | Right known => let (MkPair pair next) := known in
+        let (MkPair names ctors) := pair in
+        do let! count := emit_lines (lint_lines path src names ctors codes);
+           io_pure (Pair Nat LintHarvestCache) (MkPair Nat LintHarvestCache count next)
+      end
     end;
 
-def lint_path_cached (path : String) (cache : LintHarvestCache)
-    : IO (Pair Nat LintHarvestCache) :=
+def lint_path_cached (path : String) (cache : LintHarvestCache) : IO (Pair Nat LintHarvestCache) :=
     match! quality_read_file path with
     | Left e =>
         do let! count := lint_input_fail e;
-           io_pure (Pair Nat LintHarvestCache)
-             (MkPair Nat LintHarvestCache count cache)
+           io_pure (Pair Nat LintHarvestCache) (MkPair Nat LintHarvestCache count cache)
     | Right src => lint_src_cached path src cache
     end
 
 -- Preserve the first fatal child status even when an earlier file only had
 -- findings. Continue visiting the selected files without converting a crash
 -- into a clean or warn-only aggregate.
-def lint_join_status (previous : Nat) (next : Nat) : Nat :=
-    match compareNat(previous, S Z) with
-    | GT => previous
-    | LT => next
-    | EQ =>
-        match next with
-        | Z => previous
-        | S code => S code
-        end
+def lint_join_status (previous : Nat) (next : Nat) : Nat := match compareNat(previous, S Z) with
+    | GT => previous | LT => next
+    | EQ => match next with | Z => previous | S code => S code end
     end;
 
 def lint_batch_inprocess : List String -> LintHarvestCache -> Nat -> IO Nat :=
-  fix go (paths : List String) (cache : LintHarvestCache) (status : Nat)
-      : IO Nat :=
-    match paths with
+  fix go (paths : List String) (cache : LintHarvestCache) (status : Nat) : IO Nat := match paths with
     | Nil => io_pure Nat status
     | Cons path rest =>
         do let! got := lint_path_cached(quality_normalize_path path, cache);
            let (MkPair count next) := got in
-           go rest next (lint_join_status status
-             (match count with | Z => Z | S _ => S Z end))
+           go rest next (lint_join_status status (match count with | Z => Z | S _ => S Z end))
     end;
 
 -- A successful lint child is silent. Nonempty output with rc=0 is not proof
 -- of a clean analysis, even if an extracted exit thunk was lost by the host.
-def lint_child_status (result : ProcResult) : Nat :=
-    match proc_code result with
+def lint_child_status (result : ProcResult) : Nat := match proc_code result with
     | Z =>
         if andb (prim_string_eq(proc_stdout result, ""))
-            (prim_string_eq(proc_stderr result, "")) then Z
-        else S Z
+            (prim_string_eq(proc_stderr result, "")) then Z else S Z
     | S code => S code
     end;
 
@@ -567,20 +459,16 @@ def lint_process_file (exe : String) (path : String) : IO Nat :=
 -- path to a singleton chunk instead of harvesting std/collections.
 def lint_batch_size : Nat := 1;
 
-def lint_crash_status (status : Nat) : Bool :=
-    ltb_nat(S Z, status);
+def lint_crash_status (status : Nat) : Bool := ltb_nat(S Z, status);
 
 -- One-file children remain the crash-isolation fallback. The parent still
 -- owns inventory and protocol aggregation without shell discovery.
 def lint_paths_isolated (exe : String) (paths : List String) : IO Nat :=
-    io_fold String Nat
-      (fun (status : Nat) (path : String) =>
+    io_fold String Nat (fun (status : Nat) (path : String) =>
         io_bind Nat Nat (lint_process_file exe path)
-          (fun (next : Nat) => io_pure(Nat, lint_join_status status next)))
-      Z paths;
+          (fun (next : Nat) => io_pure(Nat, lint_join_status status next))) Z paths;
 
-def lint_process_batch (exe : String) (paths : List String) : IO Nat :=
-    match paths with
+def lint_process_batch (exe : String) (paths : List String) : IO Nat := match paths with
     | Nil => io_pure Nat Z
     | Cons path rest => match rest with
       | Nil => lint_process_file exe path
@@ -590,47 +478,35 @@ def lint_process_batch (exe : String) (paths : List String) : IO Nat :=
              print (proc_stdout result);
              eprint (proc_stderr result);
              let status : Nat := lint_child_status result in
-             if lint_crash_status status then lint_paths_isolated exe paths
-             else io_pure Nat status
+             if lint_crash_status status then lint_paths_isolated exe paths else io_pure Nat status
       end
     end;
 
 def lint_paths (exe : String) (paths : List String) : IO Nat :=
-    io_fold (List String) Nat
-      (fun (status : Nat) (chunk : List String) =>
+    io_fold (List String) Nat (fun (status : Nat) (chunk : List String) =>
         io_bind Nat Nat (lint_process_batch exe chunk)
           (fun (next : Nat) => io_pure(Nat, lint_join_status status next)))
       Z (match lint_batch_size with
          | Z => Nil (List String)
-         | S _ =>
-             map String (List String)
-               (fun (path : String) => ([path] : List String)) paths
+         | S _ => map String (List String) (fun (path : String) => ([path] : List String)) paths
          end);
 
-def lint_single_file (args : List String) : IO Unit :=
-    match args with
+def lint_single_file (args : List String) : IO Unit := match args with
     | Nil =>
         do eprintln "LINT_FAIL: --single-file requires exactly one path";
            exit 2
-    | Cons path rest =>
-        match rest with
+    | Cons path rest => match rest with
         | Cons _ _ =>
             do eprintln "LINT_FAIL: --single-file requires exactly one path";
                exit 2
-        | Nil =>
-            match! lint_path (quality_normalize_path path) with
-            | Z => exit Z
-            | S _ => exit (S Z)
-            end
+        | Nil => match! lint_path (quality_normalize_path path) with | Z => exit Z | S _ => exit (S Z) end
         end
     end;
 
-def lint_batch_files (args : List String) : IO Unit :=
-    match args with
+def lint_batch_files (args : List String) : IO Unit := match args with
     | Nil =>
         do eprintln "LINT_FAIL: --batch-files requires at least one path";
            exit 2
     | Cons _ _ =>
-        do let! status := lint_batch_inprocess args lint_cache0 Z;
-           exit status
+        do let! status := lint_batch_inprocess args lint_cache0 Z; exit status
     end;

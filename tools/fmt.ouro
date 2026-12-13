@@ -3,62 +3,36 @@
 
 -- @entry main
 
-import "fmt_pipeline.ouro",
-  "fmt_paths.ouro",
-  "quality/source_write.ouro",
-  "fix/candidate_check.ouro",
-  "selftest_fs.ouro",
-  "../std/io.ouro",
-  "../std/fs.ouro",
-  "../std/args.ouro",
-  "../std/format.ouro",
-  "../std/processx.ouro";
+import "fmt_pipeline.ouro", "fmt_paths.ouro", "quality/source_write.ouro", "fix/candidate_check.ouro",
+  "selftest_fs.ouro", "../std/io.ouro", "../std/fs.ouro", "../std/args.ouro",
+  "../std/format.ouro", "../std/processx.ouro";
 
-def fmt_show_bool (b : Bool) : String :=
-    show_bool b;
+def fmt_show_bool (b : Bool) : String := show_bool b;
 
 -- Exit status is the union over files, so one unformatted file fails the run
 -- but every file still gets reported.
 def fmt_write (path : String) (src : String) (out : String) : IO Bool :=
     (if str_eq src out then io_pure Bool True
-    else
-      match! fmt_check_candidate path src out with
-      | Left e =>
-          do eprintln (str_cat3 path ": " (fs_error_message e));
-             io_pure Bool False
-      | Right _ =>
-          match! quality_write_source_checked path src out with
-          | Left e =>
-              do eprintln (str_cat3 path ": " (fs_error_message e));
-                 io_pure Bool False
-          | Right _ =>
-              do println (concat "formatted " path);
-                 io_pure Bool True
-          end
+    else match! fmt_check_candidate path src out with
+      | Left e => do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
+      | Right _ => match! quality_write_source_checked path src out with
+        | Left e => do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
+        | Right _ => do println (concat "formatted " path); io_pure Bool True
+        end
       end)
 
 
-def fmt_loaded (a : Args) (path : String) (src : String) : IO Bool :=
-    match fmt_checked src with
-    | Left e =>
-        do eprintln (str_cat3 path ": " (fmt_error_message e));
-           io_pure Bool False
-    | Right out =>
-        if args_flag a "check" then
-          if str_eq src out then io_pure Bool True
-          else
-            do eprintln (concat path ": needs formatting");
-               io_pure Bool False
-        else
-          if args_flag a "write" then fmt_write path src out
-          else
-            do print out;
-               io_pure Bool True
+def fmt_loaded (a : Args) (path : String) (src : String) : IO Bool := match fmt_checked src with
+    | Left e => do eprintln (str_cat3 path ": " (fmt_error_message e)); io_pure Bool False
+    | Right out => if args_flag a "check" then
+        if str_eq src out then io_pure Bool True
+        else do eprintln (concat path ": needs formatting"); io_pure Bool False
+      else if args_flag a "write" then fmt_write path src out
+      else do print out; io_pure Bool True
     end
 
 
-def fmt_one (a : Args) (path : String) : IO Bool :=
-    tool_apply_to_file (fmt_loaded a) path;
+def fmt_one (a : Args) (path : String) : IO Bool := tool_apply_to_file (fmt_loaded a) path;
 
 def fmt_run (a : Args) : IO Unit :=
     tool_run_paths "usage: ouro-fmt [--check | --write] PATH..." (fmt_one a) a;
@@ -79,21 +53,17 @@ def fmt_selftest_result_issue (r : FmtSelftestResult) : String :=
     match r with | MkFmtSelftestResult _ _ issue => issue end;
 
 
-def fmt_selftest_lf (text : String) : String :=
-    str_replace text "\r" "";
+def fmt_selftest_lf (text : String) : String := str_replace text "\r" "";
 
 
-def fmt_selftest_read (path : String) : IO String :=
-    selftest_fs_read "FMT_SUITE: FAIL " path;
+def fmt_selftest_read (path : String) : IO String := selftest_fs_read "FMT_SUITE: FAIL " path;
 
 
 def fmt_selftest_write (path : String) (content : String) : IO Unit :=
     do selftest_fs_require "FMT_SUITE: FAIL " (fs_write_checked path content);
        let! actual := fmt_selftest_read path;
        (if prim_string_eq actual content then io_unit
-       else
-         do eprintln (str_concat "FMT_SUITE: FAIL write verification: " path);
-                     exit (S Z))
+       else do eprintln (str_concat "FMT_SUITE: FAIL write verification: " path); exit (S Z))
 
 
 def fmt_selftest_mkdir (path : String) : IO Unit :=
@@ -110,14 +80,11 @@ def fmt_selftest_failure (name : String) (issue : String) : IO FmtSelftestResult
 
 
 def fmt_selftest_success (name : String) : IO FmtSelftestResult :=
-    do println (str_concat "FMT_OK " name);
-       io_pure(FmtSelftestResult, MkFmtSelftestResult name True "")
+    do println (str_concat "FMT_OK " name); io_pure(FmtSelftestResult, MkFmtSelftestResult name True "")
 
 
-def fmt_selftest_expected (probe_failure : Bool) (name : String) (golden : String)
-    : String :=
-    if andb(probe_failure, str_eq name "messy") then
-      str_concat golden "deliberate selftest mismatch\n"
+def fmt_selftest_expected (probe_failure : Bool) (name : String) (golden : String) : String :=
+    if andb(probe_failure, str_eq name "messy") then str_concat golden "deliberate selftest mismatch\n"
     else golden;
 
 
@@ -149,8 +116,7 @@ def fmt_selftest_fixture (fixtures : String) (out : String) (probe_failure : Boo
             (if andb(str_eq name "messy", notb (str_eq source actual)) then
                 str_cat3 src ": needs formatting" "\n"
               else "");
-          let issue : String := fmt_selftest_fixture_issue name source actual
-            expected again_out in
+          let issue : String := fmt_selftest_fixture_issue name source actual expected again_out in
           (if str_null issue then fmt_selftest_success name else fmt_selftest_failure name issue)
 
 
@@ -158,12 +124,10 @@ def fmt_selftest_multiline_row (row : Pair String String) : Bool :=
     let (MkPair source expected) := row in
     match fmt_checked source with
     | Left _ => False
-    | Right actual =>
-        match fmt_checked actual with
-        | Left _ => False
-        | Right again =>
-            andb(str_eq actual expected, str_eq again actual)
-        end
+    | Right actual => match fmt_checked actual with
+      | Left _ => False
+      | Right again => andb(str_eq actual expected, str_eq again actual)
+      end
     end;
 
 
@@ -194,8 +158,7 @@ def fmt_selftest_multiline_calls : IO FmtSelftestResult :=
           "def incomplete(\n    first,\n      second,\n  ) : Nat := first;\n"
           "def incomplete(\n    first,\n      second,\n  ) : Nat := first;\n"
       ] in
-    if all (Pair String String) fmt_selftest_multiline_row cases then
-      fmt_selftest_success "multiline_calls"
+    if all (Pair String String) fmt_selftest_multiline_row cases then fmt_selftest_success "multiline_calls"
     else fmt_selftest_failure "multiline_calls" "layout-or-token-safety";
 
 
@@ -237,14 +200,12 @@ def fmt_selftest_tree_files : IO (List String) :=
     do let! std_files := fs_walk_ouro "std";
        let! sample_files := fs_walk_ouro "samples";
        let! tool_files := fs_walk_ouro "tools";
-       io_pure (List String)
-         (str_sort (append String std_files (append String sample_files tool_files)))
+       io_pure (List String) (str_sort (append String std_files (append String sample_files tool_files)))
 
 
 def run_fmt_selftest_tree_prepare (out : String) : IO Unit :=
     do let! files := fmt_selftest_tree_files;
-       fmt_selftest_write (fs_child out "tree.list")
-         (str_concat(str_unlines files, "\n"));
+       fmt_selftest_write (fs_child out "tree.list") (str_concat(str_unlines files, "\n"));
        exit Z
 
 
@@ -262,19 +223,16 @@ def fmt_selftest_result_row (r : FmtSelftestResult) : String :=
 
 
 def fmt_selftest_report (results : List FmtSelftestResult) : String :=
-    str_concat
-      (str_unlines
+    str_concat (str_unlines
         (Cons String "name\tpass\tissue"
           (map FmtSelftestResult String fmt_selftest_result_row results))) "\n";
 
 
 def fmt_selftest_failure_count (results : List FmtSelftestResult) : Nat :=
-    count_if FmtSelftestResult
-      (fun (r : FmtSelftestResult) => notb (fmt_selftest_result_pass r)) results;
+    count_if FmtSelftestResult (fun (r : FmtSelftestResult) => notb (fmt_selftest_result_pass r)) results;
 
 
-def fmt_selftest_finish (out : String) (display_out : String)
-    (results : List FmtSelftestResult) : IO Unit :=
+def fmt_selftest_finish (out : String) (display_out : String) (results : List FmtSelftestResult) : IO Unit :=
     do fmt_selftest_write (fs_child out "selftest-report.tsv") (fmt_selftest_report results);
        selftest_suite_exit "FMT_SUITE" display_out (length FmtSelftestResult results)
          (fmt_selftest_failure_count results)
@@ -284,30 +242,22 @@ def fmt_selftest_result_path (out : String) (name : String) : String :=
     fs_child(out, str_concat(".selftest-", str_concat name ".result"));
 
 
-def fmt_selftest_store_result (out : String) (result : FmtSelftestResult)
-    : IO Unit :=
-    fmt_selftest_write
-      (fmt_selftest_result_path(out, fmt_selftest_result_name result))
+def fmt_selftest_store_result (out : String) (result : FmtSelftestResult) : IO Unit :=
+    fmt_selftest_write (fmt_selftest_result_path(out, fmt_selftest_result_name result))
       (str_concat(fmt_selftest_result_row result, "\n"))
 
 
-def fmt_selftest_worker_finish (out : String) (result : FmtSelftestResult)
-    : IO Unit :=
-    do fmt_selftest_store_result out result;
-       exit
-         (if fmt_selftest_result_pass result then Z else S Z)
+def fmt_selftest_worker_finish (out : String) (result : FmtSelftestResult) : IO Unit :=
+    do fmt_selftest_store_result out result; exit (if fmt_selftest_result_pass result then Z else S Z)
 
 
 def run_fmt_selftest_tree_finalize (a : Args) : IO Unit :=
     let out : String := args_opt_or a "out" "_build/fmt_suite" in
     let passed : Bool := notb (args_flag a "tree-failed") in
     let result : FmtSelftestResult :=
-      MkFmtSelftestResult "tree" passed
-        (match passed with | True => "" | False => "unformatted" end) in
+      MkFmtSelftestResult "tree" passed (match passed with | True => "" | False => "unformatted" end) in
     do let! tree_rows := fmt_selftest_tree_row_count out;
-       if passed then
-         println
-           (str_cat3 "FMT_OK tree files=" (prim_string_of_nat tree_rows) "")
+       if passed then println (str_cat3 "FMT_OK tree files=" (prim_string_of_nat tree_rows) "")
        else eprintln "FMT_FAIL tree unformatted";
        fmt_selftest_worker_finish out result
 
@@ -317,28 +267,21 @@ def run_fmt_selftest_worker (a : Args) (name : String) : IO Unit :=
     let out : String := args_opt_or a "out" "_build/fmt_suite" in
     do fmt_selftest_mkdir out;
        (if str_eq name "write" then
-         do let! result := fmt_selftest_write_case fixtures out;
-                    fmt_selftest_worker_finish out result
+         do let! result := fmt_selftest_write_case fixtures out; fmt_selftest_worker_finish out result
+       else if str_eq name "multiline_calls" then
+         do let! result := fmt_selftest_multiline_calls; fmt_selftest_worker_finish out result
        else
-         if str_eq name "multiline_calls" then
-           do let! result := fmt_selftest_multiline_calls;
-                      fmt_selftest_worker_finish out result
-         else
-           do let! result := fmt_selftest_fixture fixtures out
-                (args_flag a "selftest-probe-failure") name;
-              fmt_selftest_worker_finish out result)
+         do let! result := fmt_selftest_fixture fixtures out (args_flag a "selftest-probe-failure") name;
+            fmt_selftest_worker_finish out result)
 
 
 def fmt_selftest_parse_result (text : String) : FmtSelftestResult :=
     let fields : List String := str_split(str_trim text, 9) in
-    MkFmtSelftestResult
-      (nth String "" Z fields)
-      (str_eq(nth String "" (S Z) fields, "true"))
+    MkFmtSelftestResult (nth String "" Z fields) (str_eq(nth String "" (S Z) fields, "true"))
       (nth String "" (S (S Z)) fields);
 
 
-def fmt_selftest_worker_names : List String :=
-    ["clean", "messy", "syntax_keep", "multiline_calls", "write"];
+def fmt_selftest_worker_names : List String := ["clean", "messy", "syntax_keep", "multiline_calls", "write"];
 
 def fmt_selftest_worker_arguments (out : String) (fixtures : String)
     (probe_failure : Bool) (name : String) : List String :=
@@ -348,43 +291,34 @@ def fmt_selftest_worker_arguments (out : String) (fixtures : String)
       (if probe_failure then ["--selftest-probe-failure"] else []);
 
 -- The compatibility read loop keeps literal paths and skips the final unterminated line.
-def fmt_selftest_tree_lines (listing : String) : List String :=
-    init String (str_lines listing);
+def fmt_selftest_tree_lines (listing : String) : List String := init String (str_lines listing);
 
 def fmt_selftest_worker_result_valid (name : String) (code : Nat) (text : String) : Bool :=
     let result : FmtSelftestResult := fmt_selftest_parse_result text in
     let issue : String := fmt_selftest_result_issue result in
     andb (str_eq name (fmt_selftest_result_name result))
       (andb (str_eq text (str_concat(fmt_selftest_result_row result, "\n")))
-        (andb (notb (str_contains issue "\n"))
-          (andb (notb (str_contains issue "\r"))
+        (andb (notb (str_contains issue "\n")) (andb (notb (str_contains issue "\r"))
             (eq_nat code (match fmt_selftest_result_pass result with
                           | True => Z | False => S Z end)))));
 
-def fmt_selftest_tree_pass (passed : Bool) (result : ProcResult) : Bool :=
-    andb passed (proc_ok result);
+def fmt_selftest_tree_pass (passed : Bool) (result : ProcResult) : Bool := andb passed (proc_ok result);
 
-def fmt_selftest_load_results (out : String)
-    : List String -> IO (List FmtSelftestResult) :=
-  fix fmt_selftest_load_results (names : List String)
-      : IO (List FmtSelftestResult) :=
-    match names with
+def fmt_selftest_load_results (out : String) : List String -> IO (List FmtSelftestResult) :=
+  fix fmt_selftest_load_results (names : List String) : IO (List FmtSelftestResult) := match names with
     | Nil => io_pure(List FmtSelftestResult, Nil FmtSelftestResult)
-    | Cons name rest =>
-        let path : String := fmt_selftest_result_path out name in
-        do let! text := fmt_selftest_read path;
-           fs_remove path;
-           let! results := fmt_selftest_load_results rest;
-           io_pure (List FmtSelftestResult)
-             (Cons FmtSelftestResult (fmt_selftest_parse_result text) results)
+    | Cons name rest => let path : String := fmt_selftest_result_path out name in
+      do let! text := fmt_selftest_read path;
+         fs_remove path;
+         let! results := fmt_selftest_load_results rest;
+         io_pure (List FmtSelftestResult) (Cons FmtSelftestResult (fmt_selftest_parse_result text) results)
     end;
 
 
 def run_fmt_selftest_finalize (a : Args) : IO Unit :=
     let out : String := args_opt_or a "out" "_build/fmt_suite" in
     let display_out : String := args_opt_or a "display-out" out in
-    do let! results := fmt_selftest_load_results out
-         (append String fmt_selftest_worker_names ["tree"]);
+    do let! results := fmt_selftest_load_results out (append String fmt_selftest_worker_names ["tree"]);
        fmt_selftest_finish out display_out results
 
 
@@ -410,14 +344,11 @@ def fmt_selftest_clear_result (out : String) (name : String) : IO Unit :=
     let path : String := fmt_selftest_result_path out name in
     do fs_remove path;
        let! remains := fs_exists path;
-       (if remains then
-         do eprintln (str_concat "FMT_SUITE: FAIL stale selftest result: " path);
-                    exit (S Z)
+       (if remains then do eprintln (str_concat "FMT_SUITE: FAIL stale selftest result: " path); exit (S Z)
        else io_unit);
 
 def fmt_selftest_child_streams (result : ProcResult) : IO Unit :=
-    do print (proc_stdout result);
-       eprint (proc_stderr result);
+    do print (proc_stdout result); eprint (proc_stderr result);
 
 def fmt_selftest_result_child (exe : String) (out : String) (name : String)
     (arguments : List String) : IO Unit :=
@@ -426,14 +357,11 @@ def fmt_selftest_result_child (exe : String) (out : String) (name : String)
        fmt_selftest_child_streams result;
        let! stored := fmt_selftest_read (fmt_selftest_result_path out name);
        (if fmt_selftest_worker_result_valid name (proc_code result) stored then io_unit
-       else
-         do eprintln (str_concat "FMT_SUITE: FAIL selftest result protocol: " name);
-                     exit (S Z));
+       else do eprintln (str_concat "FMT_SUITE: FAIL selftest result protocol: " name); exit (S Z));
 
 def fmt_selftest_run_workers (exe : String) (out : String) (fixtures : String)
     (probe_failure : Bool) : List String -> IO Unit :=
-  fix fmt_selftest_run_workers (names : List String) : IO Unit :=
-    match names with
+  fix fmt_selftest_run_workers (names : List String) : IO Unit := match names with
     | Nil => io_unit
     | Cons name rest =>
         do fmt_selftest_result_child exe out name
@@ -442,10 +370,8 @@ def fmt_selftest_run_workers (exe : String) (out : String) (fixtures : String)
     end;
 
 -- Check mode has no stdout. Separate captures retain the merged tree log order.
-def fmt_selftest_run_tree (exe : String) (out : String)
-    : List String -> Bool -> IO Bool :=
-  fix fmt_selftest_run_tree (paths : List String) (passed : Bool) : IO Bool :=
-    match paths with
+def fmt_selftest_run_tree (exe : String) (out : String) : List String -> Bool -> IO Bool :=
+  fix fmt_selftest_run_tree (paths : List String) (passed : Bool) : IO Bool := match paths with
     | Nil => io_pure Bool passed
     | Cons path rest =>
         do let! result := process_run_spec (command_spec exe ["--check", path]);
@@ -523,19 +449,13 @@ def fmt_args_valid (a : Args) : Bool :=
 def fmt_cli_dispatch (argv : List String) (a : Args) : IO Unit :=
     match args_opt a "selftest-worker" with
        | Just name => run_fmt_selftest_worker a name
-       | Nothing =>
-           if args_flag a "selftest-plan" then run_fmt_selftest_plan a
-           else
-             if args_flag a "selftest-tree-prepare" then
-               run_fmt_selftest_tree_prepare
-                 (args_opt_or a "out" "_build/fmt_suite")
-             else
-               if args_flag a "selftest-tree-finalize" then run_fmt_selftest_tree_finalize a
-               else
-                 if args_flag a "selftest-finalize" then run_fmt_selftest_finalize a
-                 else
-                   if args_flag a "selftest" then run_fmt_selftest(nth String "" Z argv, a)
-                   else fmt_run a
+       | Nothing => if args_flag a "selftest-plan" then run_fmt_selftest_plan a
+         else if args_flag a "selftest-tree-prepare" then
+           run_fmt_selftest_tree_prepare (args_opt_or a "out" "_build/fmt_suite")
+         else if args_flag a "selftest-tree-finalize" then run_fmt_selftest_tree_finalize a
+         else if args_flag a "selftest-finalize" then run_fmt_selftest_finalize a
+         else if args_flag a "selftest" then run_fmt_selftest(nth String "" Z argv, a)
+         else fmt_run a
        end
 
 def main : IO Unit :=

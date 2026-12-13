@@ -17,9 +17,7 @@ inductive IterCollectError (Error : Type) : Type :=
 
 def iter_from_list (Error : Type) (Item : Type) (xs : List Item)
     : Iterator (List Item) Error Item :=
-    MkIterator (List Item) Error Item xs
-      (fun (remaining : List Item) =>
-        match remaining with
+    MkIterator (List Item) Error Item xs (fun (remaining : List Item) => match remaining with
         | Nil => IterDone (List Item) Error Item
         | Cons value rest => IterYield (List Item) Error Item value rest
         end);
@@ -28,13 +26,10 @@ def iter_map (State : Type) (Error : Type) (Item : Type) (Mapped : Type)
     (convert : Item -> Mapped) (source : Iterator State Error Item)
     : Iterator State Error Mapped :=
     let (MkIterator initial pull) := source in
-    MkIterator State Error Mapped initial
-      (fun (current : State) =>
-        match pull current with
+    MkIterator State Error Mapped initial (fun (current : State) => match pull current with
         | IterDone => IterDone State Error Mapped
         | IterSkip next => IterSkip State Error Mapped next
-        | IterYield value next =>
-            IterYield State Error Mapped (convert value) next
+        | IterYield value next => IterYield State Error Mapped (convert value) next
         | IterFail failure => IterFail State Error Mapped failure
         end);
 
@@ -42,14 +37,11 @@ def iter_filter (State : Type) (Error : Type) (Item : Type)
     (accept : Item -> Bool) (source : Iterator State Error Item)
     : Iterator State Error Item :=
     let (MkIterator initial pull) := source in
-    MkIterator State Error Item initial
-      (fun (current : State) =>
-        match pull current with
+    MkIterator State Error Item initial (fun (current : State) => match pull current with
         | IterDone => IterDone State Error Item
         | IterSkip next => IterSkip State Error Item next
         | IterYield value next =>
-            if accept value then IterYield State Error Item value next
-            else IterSkip State Error Item next
+            if accept value then IterYield State Error Item value next else IterSkip State Error Item next
         | IterFail failure => IterFail State Error Item failure
         end);
 
@@ -57,44 +49,30 @@ def iter_take (State : Type) (Error : Type) (Item : Type)
     (count : Nat) (source : Iterator State Error Item)
     : Iterator (Pair Nat State) Error Item :=
     let (MkIterator initial pull) := source in
-    MkIterator (Pair Nat State) Error Item
-      (MkPair Nat State count initial)
-      (fun (current : Pair Nat State) =>
-        let (MkPair remaining upstream) := current in
+    MkIterator (Pair Nat State) Error Item (MkPair Nat State count initial)
+      (fun (current : Pair Nat State) => let (MkPair remaining upstream) := current in
         match remaining with
         | Z => IterDone (Pair Nat State) Error Item
-        | S left =>
-            match pull upstream with
+        | S left => match pull upstream with
             | IterDone => IterDone (Pair Nat State) Error Item
-            | IterSkip next =>
-                IterSkip (Pair Nat State) Error Item
-                  (MkPair Nat State remaining next)
-            | IterYield value next =>
-                IterYield (Pair Nat State) Error Item value
-                  (MkPair Nat State left next)
-            | IterFail failure =>
-                IterFail (Pair Nat State) Error Item failure
+            | IterSkip next => IterSkip (Pair Nat State) Error Item (MkPair Nat State remaining next)
+            | IterYield value next => IterYield (Pair Nat State) Error Item value (MkPair Nat State left next)
+            | IterFail failure => IterFail (Pair Nat State) Error Item failure
             end
         end);
 
 private def iter_fold_pulls (State : Type) (Error : Type) (Item : Type) (Acc : Type)
     (step : Acc -> Item -> Acc) (initial : Acc) (max_pulls : Nat)
-    (source : Iterator State Error Item)
-    : Either (IterCollectError Error) Acc :=
+    (source : Iterator State Error Item) : Either (IterCollectError Error) Acc :=
     let (MkIterator state pull) := source in
-    (fix go (fuel : Nat) (current : State) (acc : Acc)
-        : Either (IterCollectError Error) Acc :=
+    (fix go (fuel : Nat) (current : State) (acc : Acc) : Either (IterCollectError Error) Acc :=
       match fuel with
-      | Z =>
-          Left (IterCollectError Error) Acc (IterPullLimit Error)
-      | S rest =>
-          match pull current with
+      | Z => Left (IterCollectError Error) Acc (IterPullLimit Error)
+      | S rest => match pull current with
           | IterDone => Right (IterCollectError Error) Acc acc
           | IterSkip next => go rest next acc
           | IterYield value next => go rest next (step acc value)
-          | IterFail failure =>
-              Left (IterCollectError Error) Acc
-                (IterSourceFailure Error failure)
+          | IterFail failure => Left (IterCollectError Error) Acc (IterSourceFailure Error failure)
           end
       end) max_pulls state initial;
 def collect_list (State : Type) (Error : Type) (Item : Type)

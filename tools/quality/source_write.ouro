@@ -1,12 +1,9 @@
 -- Source publication owns private stage/recovery files and verifies every
 -- byte transition. Rewrite applicability and compiler acceptance are callers'
 -- responsibilities; successful filesystem IO does not establish either.
-import "source.ouro",
-  "../native_build_output.ouro",
-  "../../std/fs_replace.ouro";
+import "source.ouro", "../native_build_output.ouro", "../../std/fs_replace.ouro";
 
-def quality_source_read (path : String) : IO (Either FsError String) :=
-    match! quality_read_file path with
+def quality_source_read (path : String) : IO (Either FsError String) := match! quality_read_file path with
     | Left error => fs_err(String, FsOperationFailed(quality_input_message error, path))
     | Right text => fs_ok String text
     end
@@ -24,8 +21,7 @@ def quality_source_cleanup (stage : String) (backup : String) (result : Either F
        let! second := fsx_remove_if_exists backup;
        match first, second with
        | Right _, Right _ => io_pure(Either FsError Unit, result)
-       | Left error, Right _ => fs_err Unit error
-       | Right _, Left error => fs_err Unit error
+       | Left error, Right _ => fs_err Unit error | Right _, Left error => fs_err Unit error
        | Left first_error, Left second_error => fs_err Unit
            (FsOperationFailed (str_cat3 (fs_error_message first_error) "; cleanup: "
              (fs_error_message second_error)) backup)
@@ -37,17 +33,14 @@ def quality_source_recovery_error (source : String) (stage : String) (backup : S
       (str_cat4 reason "; recovery retained at " backup (str_concat "; stage=" stage)) source);
 
 def quality_source_restore (source : String) (stage : String) (backup : String)
-    (expected : String) (reason : String)
-    : IO (Either FsError Unit) :=
+    (expected : String) (reason : String) : IO (Either FsError Unit) :=
     match! quality_source_matches backup expected with
     | Left error => quality_source_recovery_error source stage backup
         (str_cat3 reason "; cannot verify recovery: " (fs_error_message error))
-    | Right _ =>
-        match! fs_rename_checked backup source with
+    | Right _ => match! fs_rename_checked backup source with
         | Left error => quality_source_recovery_error source stage backup
             (str_cat3 reason "; restore: " (fs_error_message error))
-        | Right _ =>
-            match! quality_source_matches source expected with
+        | Right _ => match! quality_source_matches source expected with
             | Left error => quality_source_recovery_error source stage backup
                 (str_cat3 reason "; restore verification: " (fs_error_message error))
             | Right _ => quality_source_cleanup stage backup
@@ -63,8 +56,7 @@ def quality_source_recover (source : String) (stage : String) (backup : String)
     (expected : String) (candidate : String) (status : Nat) (reason : String) : IO (Either FsError Unit) :=
     match! quality_source_matches source expected with
     | Right _ => quality_source_cleanup stage backup (Left FsError Unit (FsOperationFailed reason source))
-    | Left _ =>
-        if orb(eq_nat status 0, eq_nat(status, add(mul 11 100, 77))) then
+    | Left _ => if orb(eq_nat status 0, eq_nat(status, add(mul 11 100, 77))) then
           do let! exists := fs_exists source;
              if exists then
                match! quality_source_matches source candidate with
@@ -95,8 +87,7 @@ def quality_source_commit (source : String) (stage : String) (backup : String)
     (expected : String) (candidate : String) : IO (Either FsError Unit) :=
     match! quality_source_matches source expected with
     | Left error => quality_source_cleanup stage backup (Left FsError Unit error)
-    | Right _ =>
-        match! fs_replace_file source stage backup with
+    | Right _ => match! fs_replace_file source stage backup with
         | FsReplaced => quality_source_committed source stage backup expected candidate
         | FsReplaceFailed status => quality_source_recover source stage backup expected candidate status
             (str_concat("replace status=", prim_string_of_nat status))
@@ -113,11 +104,9 @@ def quality_source_stage (source : String) (stage : String) (backup : String)
        | Left error => quality_source_cleanup stage backup (Left FsError Unit error)
        | Right _ => match recovery with
          | Left error => quality_source_cleanup stage backup (Left FsError Unit error)
-         | Right _ =>
-           match! fs_write_checked stage candidate with
+         | Right _ => match! fs_write_checked stage candidate with
            | Left error => quality_source_cleanup stage backup (Left FsError Unit error)
-           | Right _ =>
-               match! quality_source_matches stage candidate with
+           | Right _ => match! quality_source_matches stage candidate with
                | Left error => quality_source_cleanup stage backup (Left FsError Unit error)
                | Right _ => quality_source_commit source stage backup expected candidate
                end
@@ -136,11 +125,9 @@ def quality_write_source_checked (source : String) (expected : String) (candidat
     : IO (Either FsError Unit) :=
     match! quality_source_matches source expected with
     | Left error => fs_err Unit error
-    | Right _ =>
-        if prim_string_eq expected candidate then fs_ok Unit MkUnit
+    | Right _ => if prim_string_eq expected candidate then fs_ok Unit MkUnit
         else
           do let! stage := prim_fs_temp_file_in (native_build_dirname source);
-             if prim_string_eq stage "" then
-               fs_err(Unit, FsOperationFailed "reserve source stage" source)
+             if prim_string_eq stage "" then fs_err(Unit, FsOperationFailed "reserve source stage" source)
              else quality_source_reserve_backup source stage expected candidate
     end

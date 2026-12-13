@@ -1,21 +1,9 @@
 -- Checked Native MIR -> x64 bytes -> PE32+. No host compiler, assembler,
 -- linker, shell, IO, or foreign code-generation API is called by this path.
-import "codegen_ops.ouro",
-  "codegen_assembly.ouro",
-  "image_types.ouro",
-  "codegen_model.ouro",
-  "codegen_roots.ouro",
-  "mir_model.ouro",
-  "x64.ouro",
-  "pe_model.ouro",
-  "mir_flow.ouro",
-  "mir_managed.ouro",
-  "mir_live.ouro",
-  "pe_unwind.ouro",
-  "mir.ouro",
-  "mir_dominating_guards.ouro",
-  "mir_tail_loop.ouro",
-  "pe.ouro";
+import "codegen_ops.ouro", "codegen_assembly.ouro", "image_types.ouro", "codegen_model.ouro",
+  "codegen_roots.ouro", "mir_model.ouro", "x64.ouro", "pe_model.ouro",
+  "mir_flow.ouro", "mir_managed.ouro", "mir_live.ouro", "pe_unwind.ouro",
+  "mir.ouro", "mir_dominating_guards.ouro", "mir_tail_loop.ouro", "pe.ouro";
 
 inductive CodegenFunctions : Type :=
   | CodegenFunctionsOf : List Nat -> List PeSymbol -> List PeFixup
@@ -51,8 +39,7 @@ def codegen_body (program : MirProgram) (function : MirFunction) (frame : Codege
           | False => Right(MirError, List MirBlockFact, [] : List MirBlockFact)
           | True => mir_live_facts(S (length MirBlock blocks), mir_live_roots function, blocks) end in
         match analyzed with | Left err => Left(NativeCodegenError, List CodegenAtom, NativeMirError err)
-        | Right facts =>
-          let lookup_slot : CodegenSlotLookup := codegen_index_slots slots in
+        | Right facts => let lookup_slot : CodegenSlotLookup := codegen_index_slots slots in
           codegen_parts ([codegen_ready (codegen_zero_roots slots), codegen_spill_args_with lookup_slot allocation args 0,
             codegen_ready (codegen_runtime_initialize program id), codegen_shadow_enter program id allocation slots,
             codegen_ready ([CodegenJump (CodegenBlockLabel entry)] : List CodegenAtom),
@@ -95,8 +82,7 @@ def codegen_functions (program : MirProgram) : List MirFunction -> Nat -> Either
 
 def codegen_data : List MirData -> Nat -> Nat -> CodegenData :=
   fix codegen_data (objects : List MirData) (readonly_offset : Nat) (writable_offset : Nat) : CodegenData :=
-    match objects with
-    | Nil => CodegenDataOf([] : List Nat, [] : List Nat, [] : List PeSymbol)
+    match objects with | Nil => CodegenDataOf([] : List Nat, [] : List Nat, [] : List PeSymbol)
     | Cons object rest => match object with | MirDataDef id writable bytes =>
       let byte_count : Nat := length Nat bytes in
       let size : Nat := pe_align 8 byte_count in
@@ -155,11 +141,9 @@ def codegen_prepare_begin (program : MirProgram) : Either NativeCodegenError Cod
           ([] : List CodegenFunctions)) end end end;
 
 def codegen_prepare_step (program : MirProgram) (state : CodegenBuild) : Either NativeCodegenError CodegenBuild :=
-    match state with
-    | CodegenFinished _ => Right NativeCodegenError CodegenBuild state
+    match state with | CodegenFinished _ => Right NativeCodegenError CodegenBuild state
     | CodegenPending probe pending base completed => match pending with
-      | Nil =>
-        let empty : CodegenFunctions := CodegenFunctionsOf ([] : List Nat) ([] : List PeSymbol)
+      | Nil => let empty : CodegenFunctions := CodegenFunctionsOf ([] : List Nat) ([] : List PeSymbol)
           ([] : List PeFixup) ([] : List PeFunction) ([] : List NativeFrameInfo) in
         let encoded : CodegenFunctions := foldl CodegenFunctions CodegenFunctions
           (fun (later : CodegenFunctions) (earlier : CodegenFunctions) => codegen_prepend_functions earlier later)
@@ -177,15 +161,12 @@ def codegen_prepare_run (program : MirProgram) : List MirFunction -> CodegenBuil
   fix codegen_prepare_run (remaining : List MirFunction) (state : CodegenBuild) : Either NativeCodegenError CodegenPrepared :=
     match codegen_prepare_step program state with
     | Left error => Left NativeCodegenError CodegenPrepared error
-    | Right next => match remaining with
-      | Cons _ rest => codegen_prepare_run rest next
-      | Nil => match next with
-        | CodegenFinished prepared => Right NativeCodegenError CodegenPrepared prepared
+    | Right next => match remaining with | Cons _ rest => codegen_prepare_run rest next
+      | Nil => match next with | CodegenFinished prepared => Right NativeCodegenError CodegenPrepared prepared
         | CodegenPending _ _ _ _ => Left NativeCodegenError CodegenPrepared NativeCodeTooLarge end end end;
 
 def codegen_prepare (program : MirProgram) : Either NativeCodegenError CodegenPrepared :=
-    match codegen_prepare_begin program with
-    | Left error => Left NativeCodegenError CodegenPrepared error
+    match codegen_prepare_begin program with | Left error => Left NativeCodegenError CodegenPrepared error
     | Right state => match program with | MirProgramDef functions _ _ _ => codegen_prepare_run program functions state end end;
 
 def codegen_write (prepared : CodegenPrepared) : Either NativeCodegenError NativeImage :=
@@ -194,21 +175,17 @@ def codegen_write (prepared : CodegenPrepared) : Either NativeCodegenError Nativ
         (mapRight PeError PeImage NativeImage (fun (image : PeImage) => NativeImageOf image frames) (pe_write_image pe)) end;
 
 def codegen_checked (program : MirProgram) : Either NativeCodegenError NativeImage :=
-    match codegen_prepare program with
-    | Left error => Left NativeCodegenError NativeImage error
+    match codegen_prepare program with | Left error => Left NativeCodegenError NativeImage error
     | Right prepared => codegen_write prepared end;
 
 private def codegen_apply_rewrite
     (rewrite : MirLimits -> MirCheckedProgram -> Either MirError (Maybe MirProgram))
     (limits : MirLimits) (checked : MirCheckedProgram) : Either MirError MirCheckedProgram :=
     let baseline : Either MirError MirCheckedProgram := Right MirError MirCheckedProgram checked in
-    match rewrite limits checked with
-    | Left MirResourceExhausted => baseline
+    match rewrite limits checked with | Left MirResourceExhausted => baseline
     | Left error => Left MirError MirCheckedProgram error
-    | Right candidate => match candidate with
-      | Nothing => baseline
-      | Just program => match mir_validate limits program with
-        | Left MirResourceExhausted => baseline
+    | Right candidate => match candidate with | Nothing => baseline
+      | Just program => match mir_validate limits program with | Left MirResourceExhausted => baseline
         | Left error => Left MirError MirCheckedProgram error
         | Right verified => Right MirError MirCheckedProgram verified end end end;
 

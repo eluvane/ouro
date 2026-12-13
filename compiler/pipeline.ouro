@@ -10,17 +10,9 @@
 -- @export pipeline_compile_checked_units; @doc docs/tcb.md
 -- @export pipeline_compile_checked_source; @doc docs/tcb.md
 
-import "source_text.ouro",
-  "erasure_checked.ouro",
-  "base.ouro",
-  "preprocess_import.ouro",
-  "pipeline_support.ouro",
-  "source_failure_excerpt.ouro",
-  "lexer_intern.ouro",
-  "module_registry.ouro",
-  "checked_program_output.ouro",
-  "token.ouro",
-  "file_check_model.ouro";
+import "source_text.ouro", "erasure_checked.ouro", "base.ouro", "preprocess_import.ouro",
+  "pipeline_support.ouro", "source_failure_excerpt.ouro", "lexer_intern.ouro", "module_registry.ouro",
+  "checked_program_output.ouro", "token.ouro", "file_check_model.ouro";
 
 inductive UnitParse : Type :=
   | UOk : SrcUnit -> InternState -> UnitParse
@@ -30,26 +22,19 @@ inductive IndexedUnitParse : Type :=
   | IndexedUnitOk : SrcUnit -> LexerIntern -> IndexedUnitParse
   | IndexedUnitErr : Nat -> Nat -> InternState -> IndexedUnitParse;
 
-def finish_parse_unit (State : Type) (A : Type)
-    (canonicalize : State -> List Decl -> Pair (List Decl) State)
+def finish_parse_unit (State : Type) (A : Type) (canonicalize : State -> List Decl -> Pair (List Decl) State)
     (success : SrcUnit -> State -> A) (failure : Nat -> State -> A)
-    (pid : Nat) (state : State) (parsed : ParseResult ParsedFile) : A :=
-  match parsed with
-  | POk file _toks _pos => match file with
-    | MkParsedFile decls private_names => match canonicalize state decls with
-      | MkPair resolved final => success (mk_src_unit pid resolved private_names) final
-      end
-    end
-  | PErr position => failure position state
-  end;
+    (pid : Nat) (state : State) (parsed : ParseResult ParsedFile) : A := match parsed with
+  | POk file _toks _pos => let (MkParsedFile decls private_names) := file in
+      let (MkPair resolved final) := canonicalize state decls in
+      success (mk_src_unit pid resolved private_names) final
+  | PErr position => failure position state end;
 
-def pipeline_lex_unobserved
-    (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def pipeline_lex_unobserved (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
     (fuel : Nat) (source : List Nat) (state : InternState) : Pair LexResult (Maybe TokenSpans) :=
   MkPair LexResult (Maybe TokenSpans) (lex_go fuel source state []) (Nothing TokenSpans);
 
-def pipeline_parse_unobserved
-    (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
+def pipeline_parse_unobserved (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
     (fuel : Nat) (tokens : List Token) (position : Nat)
     : ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))) :=
   match parse_file fuel tokens position with
@@ -65,37 +50,29 @@ def pipeline_unit_no_origins (original : UnitParse)
   MkPair UnitParse (Either SourceOriginError (List OwnedSourceOccurrence)) original
     (source_origin_empty_rows mapping);
 
-def parse_unit_observed
-  (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
+def parse_unit_observed (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
   (fuel : Nat) (st : InternState) (path : List Nat) (src : List Nat)
   (mapping : Either SourceOriginError (Maybe OriginalSourceMap))
   : Pair UnitParse (Either SourceOriginError (List OwnedSourceOccurrence)) :=
   let canonical : List Nat := canon_path (Nil Nat) path in
-  match intern_string st canonical with
-  | MkPair pid st1 =>
-       match lex_go fuel src st1 with | MkPair lexical spans => match lexical with
-       | LexMalformed st2 => pipeline_unit_no_origins (UErr lex_malformed_err_code Z st2) mapping
-       | LexExhausted st2 => pipeline_unit_no_origins (UErr lex_exhausted_err_code Z st2) mapping
-      | LexOk toks st2 =>
-          match parse_file fuel toks Z with
-           | POk captured _toks _pos => match captured with | MkPair parsed occurrences => match parsed with
-              | MkParsedFile ds private_names =>
-                match canon_imports canonical intern_string st2 ds with
-                | MkPair ds' st3 =>
-                     MkPair UnitParse (Either SourceOriginError (List OwnedSourceOccurrence))
-                       (UOk(mk_src_unit pid ds' private_names, st3))
-                       (source_origin_capture_rows pid ds ds' spans occurrences mapping)
-                end
-               end end
-           | PErr p => pipeline_unit_no_origins (UErr parse_err_code p st2) mapping
-          end
-       end end
+  let (MkPair pid st1) := intern_string st canonical in
+  let (MkPair lexical spans) := lex_go fuel src st1 in
+  match lexical with
+  | LexMalformed st2 => pipeline_unit_no_origins (UErr lex_malformed_err_code Z st2) mapping
+  | LexExhausted st2 => pipeline_unit_no_origins (UErr lex_exhausted_err_code Z st2) mapping
+  | LexOk toks st2 => match parse_file fuel toks Z with
+      | POk captured _toks _pos => let (MkPair parsed occurrences) := captured in
+          let (MkParsedFile ds private_names) := parsed in
+          let (MkPair ds' st3) := canon_imports canonical intern_string st2 ds in
+          MkPair UnitParse (Either SourceOriginError (List OwnedSourceOccurrence))
+            (UOk(mk_src_unit pid ds' private_names, st3))
+            (source_origin_capture_rows pid ds ds' spans occurrences mapping)
+      | PErr p => pipeline_unit_no_origins (UErr parse_err_code p st2) mapping end
   end;
 
-def parse_unit
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def parse_unit (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (fuel : Nat) (st : InternState) (path : List Nat) (src : List Nat) : UnitParse :=
@@ -104,23 +81,19 @@ def parse_unit
       (pipeline_parse_unobserved parse_file) fuel st path src
       (Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap)));
 
-def parse_unit_indexed
-  (lex_go : Nat -> List Nat -> LexerIntern -> List Token -> IndexedLexResult)
+def parse_unit_indexed (lex_go : Nat -> List Nat -> LexerIntern -> List Token -> IndexedLexResult)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (fuel : Nat) (state : LexerIntern) (path : List Nat) (src : List Nat) : IndexedUnitParse :=
   let canonical : List Nat := canon_path (Nil Nat) path in
-  match lexer_intern_string state canonical with
-  | MkPair pid initial =>
-      match lex_go fuel src initial (Nil Token) with
-      | IndexedLexMalformed final => IndexedUnitErr lex_malformed_err_code Z (lexer_intern_state final)
-      | IndexedLexExhausted final => IndexedUnitErr lex_exhausted_err_code Z (lexer_intern_state final)
-      | IndexedLexOk tokens final =>
-          finish_parse_unit LexerIntern IndexedUnitParse
-            (canon_imports_with LexerIntern canonical lexer_intern_string lexer_intern_state)
-            (fun (unit : SrcUnit) (indexed : LexerIntern) => IndexedUnitOk unit indexed)
-            (fun (pos : Nat) (indexed : LexerIntern) => IndexedUnitErr parse_err_code pos (lexer_intern_state indexed))
-            pid final (parse_file fuel tokens Z)
-      end
+  let (MkPair pid initial) := lexer_intern_string state canonical in
+  match lex_go fuel src initial (Nil Token) with
+  | IndexedLexMalformed final => IndexedUnitErr lex_malformed_err_code Z (lexer_intern_state final)
+  | IndexedLexExhausted final => IndexedUnitErr lex_exhausted_err_code Z (lexer_intern_state final)
+  | IndexedLexOk tokens final => finish_parse_unit LexerIntern IndexedUnitParse
+        (canon_imports_with LexerIntern canonical lexer_intern_string lexer_intern_state)
+        (fun (unit : SrcUnit) (indexed : LexerIntern) => IndexedUnitOk unit indexed)
+        (fun (pos : Nat) (indexed : LexerIntern) => IndexedUnitErr parse_err_code pos (lexer_intern_state indexed))
+        pid final (parse_file fuel tokens Z)
   end;
 
 inductive UnitsParse : Type :=
@@ -129,8 +102,7 @@ inductive UnitsParse : Type :=
 
 def empty_imp_reg_pl : ImpReg := empty_imp_reg;
 
-def empty_rec_reg_pl : RecReg :=
-  MkRecReg(Z, Nil RecInfo, Nil (List Nat), Nil RecBind);
+def empty_rec_reg_pl : RecReg := MkRecReg(Z, Nil RecInfo, Nil (List Nat), Nil RecBind);
 
 def seventy : Nat := mul(7, ten);
 def eighty : Nat := mul(8, ten);
@@ -175,46 +147,27 @@ def ident_start_e (c : Nat) : Bool :=
 
 def ident_char_e (c : Nat) : Bool :=
   orb (ident_start_e c)
-    (orb (eqNat c ch_squote_e)
-      (andb(compiler_le_nat ch_zero_e c, compiler_le_nat c ch_nine_e)));
+    (orb (eqNat c ch_squote_e) (andb(compiler_le_nat ch_zero_e c, compiler_le_nat c ch_nine_e)));
 
 def n1e (c : Nat) : List Nat := ([c] : List Nat);
 
 def not_ident_cont_e (xs : List Nat) : Bool :=
-  match xs with
-  | Nil => True
-  | Cons c _ =>
-      notb (ident_char_e c)
-  end;
+  match xs with | Nil => True | Cons c _ => notb (ident_char_e c) end;
 
 def word_e (prev_ident : Bool) (w : List Nat) (xs : List Nat) : Bool :=
-  match prev_ident with
-  | True => False
-  | False => andb(source_starts w xs, not_ident_cont_e (source_drop_prefix w xs))
-  end;
+  if prev_ident then False else andb(source_starts w xs, not_ident_cont_e (source_drop_prefix w xs));
 
 def w_do_e : List Nat := ([100, 111] : List Nat);
 def w_let_e : List Nat := ([108, 101, 116] : List Nat);
 
 def skip_ht_e : List Nat -> List Nat :=
-  fix go (xs : List Nat) : List Nat :=
-    match xs with
-    | Nil => Nil Nat
-    | Cons c rest =>
-        match orb(eqNat c ch_sp_e, eqNat c ch_tab_e) with
-        | True => go rest
-        | False => xs
-        end
-    end;
+  fix go (xs : List Nat) : List Nat := match xs with | Nil => Nil Nat
+    | Cons c rest => if orb(eqNat c ch_sp_e, eqNat c ch_tab_e) then go rest else xs end;
 
-def pipe_dangling_e (after_pipe : List Nat) : Bool :=
-  match skip_ht_e after_pipe with
+def pipe_dangling_e (after_pipe : List Nat) : Bool := match skip_ht_e after_pipe with
   | Nil => True
-  | Cons c _ =>
-      orb (eqNat c ch_semi_e)
-        (orb (eqNat c ch_rparen_e)
-          (orb (eqNat c ch_rbrack_e)
-            (orb(eqNat c ch_comma_e, eqNat c ch_lf_e))))
+  | Cons c _ => orb (eqNat c ch_semi_e) (orb (eqNat c ch_rparen_e)
+          (orb (eqNat c ch_rbrack_e) (orb(eqNat c ch_comma_e, eqNat c ch_lf_e))))
   end;
 
 inductive ListScanE : Type :=
@@ -224,200 +177,92 @@ inductive ListScanE : Type :=
 def scan_list_e (xs : List Nat) : ListScanE :=
   (fix go (fuel : Nat) (rest0 : List Nat) (literal_prior : Bool) (depth : Nat) (nested : Nat)
       (bad_separator : Bool) : ListScanE :=
-    match fuel with
-    | Z => LsBad
-    | S remaining =>
-        match depth with
-        | Z =>
-            match bad_separator with
-            | True => LsBad
-            | False => LsOk
-            end
-        | S d =>
-            match rest0 with
-            | Nil => LsBad
+    match fuel with | Z => LsBad
+    | S remaining => match depth with
+        | Z => if bad_separator then LsBad else LsOk
+        | S d => match rest0 with | Nil => LsBad
             | Cons c rest =>
-                match source_is_comment rest0 with
-                | True =>
-                    match source_skip_line_pos(rest, Z) with
-                    | MkPair xs2 _ => go remaining xs2 False depth nested bad_separator
-                    end
-                | False =>
-                    match orb(eqNat c ch_dq_e, source_char_boundary literal_prior rest0) with
-                    | True =>
-                        match source_skip_quote_pos(rest, c, Z) with
-                        | MkPair xs2 _ => go remaining xs2 False depth nested bad_separator
-                        end
-                    | False =>
-                        match eqNat c ch_lbrack_e with
-                        | True => go remaining rest (source_is_ident_char c) (S depth) nested bad_separator
-                        | False =>
-                            match eqNat c ch_rbrack_e with
-                            | True => go remaining rest (source_is_ident_char c) d nested bad_separator
-                            | False =>
-                                match orb(eqNat c ch_lparen_e, eqNat c ch_lbrace_e) with
-                                | True => go remaining rest (source_is_ident_char c) depth (S nested) bad_separator
-                                | False =>
-                                    match orb(eqNat c ch_rparen_e, eqNat c ch_rbrace_e) with
-                                    | True =>
-                                        match nested with
-                                        | Z => go remaining rest (source_is_ident_char c) depth nested bad_separator
-                                        | S n => go remaining rest (source_is_ident_char c) depth n bad_separator
-                                        end
-                                    | False =>
-                                        match andb(eqNat c ch_comma_e,
-                                            andb(eqNat(depth, S Z), eqNat(nested, Z))) with
-                                        | False => go remaining rest (source_is_ident_char c) depth nested bad_separator
-                                        | True =>
-                                            match source_skip_ws rest with
-                                            | Cons c2 _ =>
-                                                match eqNat c2 ch_comma_e with
-                                                | True => go remaining rest (source_is_ident_char c) depth nested True
-                                                | False => go remaining rest (source_is_ident_char c) depth nested bad_separator
-                                                end
-                                            | Nil => go remaining rest (source_is_ident_char c) depth nested bad_separator
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+                if source_is_comment rest0 then
+                  let (MkPair xs2 _) := source_skip_line_pos(rest, Z) in
+                  go remaining xs2 False depth nested bad_separator
+                else if orb(eqNat c ch_dq_e, source_char_boundary literal_prior rest0) then
+                  let (MkPair xs2 _) := source_skip_quote_pos(rest, c, Z) in
+                  go remaining xs2 False depth nested bad_separator
+                else if eqNat c ch_lbrack_e then
+                  go remaining rest (source_is_ident_char c) (S depth) nested bad_separator
+                else if eqNat c ch_rbrack_e then
+                  go remaining rest (source_is_ident_char c) d nested bad_separator
+                else if orb(eqNat c ch_lparen_e, eqNat c ch_lbrace_e) then
+                  go remaining rest (source_is_ident_char c) depth (S nested) bad_separator
+                else if orb(eqNat c ch_rparen_e, eqNat c ch_rbrace_e) then match nested with
+                  | Z => go remaining rest (source_is_ident_char c) depth nested bad_separator
+                  | S n => go remaining rest (source_is_ident_char c) depth n bad_separator end
+                else if andb(eqNat c ch_comma_e, andb(eqNat(depth, S Z), eqNat(nested, Z))) then
+                  match source_skip_ws rest with
+                  | Cons c2 _ =>
+                      if eqNat c2 ch_comma_e then go remaining rest (source_is_ident_char c) depth nested True
+                      else go remaining rest (source_is_ident_char c) depth nested bad_separator
+                  | Nil => go remaining rest (source_is_ident_char c) depth nested bad_separator end
+                else go remaining rest (source_is_ident_char c) depth nested bad_separator
             end
         end
     end) (S (length Nat xs)) xs False (S Z) Z False;
 
-def classify_ergo (parse_fail : Bool) (src : List Nat)
-    : Maybe (Pair Nat Nat) :=
+def classify_ergo (parse_fail : Bool) (src : List Nat) : Maybe (Pair Nat Nat) :=
   (fix go (scan_fuel : Nat) (xs : List Nat) (pos : Nat) (do_d : Nat) (prev_id : Bool)
-      : Maybe (Pair Nat Nat) :=
-    match scan_fuel with
+      : Maybe (Pair Nat Nat) := match scan_fuel with
     | Z => Nothing (Pair Nat Nat)
-    | S remaining =>
-        match xs with
-        | Nil => Nothing (Pair Nat Nat)
+    | S remaining => match xs with | Nil => Nothing (Pair Nat Nat)
         | Cons c rest =>
-            match andb(eqNat c ch_dash_e, source_starts(n1e ch_dash_e, rest)) with
-            | True =>
-                match source_skip_line_pos(rest, S pos) with
-                | MkPair xs2 p2 => go remaining xs2 p2 do_d False
-                end
-            | False =>
-                match orb(eqNat c ch_dq_e, source_char_boundary prev_id xs) with
-                | True =>
-                    match source_skip_quote_pos(rest, c, S pos) with
-                    | MkPair xs2 p2 => go remaining xs2 p2 do_d False
-                    end
-                | False =>
-                    match source_is_raw_start xs with
-                    | True =>
-                        match source_skip_raw_pos xs pos with
-                        | Nothing => Nothing (Pair Nat Nat)
-                        | Just skipped => match skipped with
-                          | MkPair xs2 p2 => go remaining xs2 p2 do_d False
-                          end
-                        end
-                    | False =>
-                    match word_e prev_id w_do_e xs with
-                    | True => go(remaining, source_drop_prefix w_do_e xs, S (S pos), S do_d, True)
-                    | False =>
-                        match andb (eqNat c ch_q_e) (ident_start_e
-                              (match rest with | Nil => Z | Cons c2 _ => c2 end)) with
-                        | True =>
-                            Just (Pair Nat Nat)
-                              (MkPair Nat Nat ergo_hole_code pos)
-                        | False =>
-                            match andb (word_e prev_id w_let_e xs)
-                                  (source_starts (n1e ch_bang_e)
-                                    (source_drop_prefix w_let_e xs)) with
-                            | True =>
-                                match do_d with
-                                | Z =>
-                                    Just (Pair Nat Nat)
-                                      (MkPair Nat Nat ergo_do_code pos)
-                                | S _ =>
-                                    go remaining (source_drop_prefix w_let_e xs) (S (S (S pos)))
-                                      do_d True
-                                end
-                            | False =>
-                                match andb (eqNat c ch_pipe_e)
-                                      (source_starts(n1e ch_gt_e, rest)) with
-                                | True =>
-                                    match pipe_dangling_e (source_drop_prefix
-                                          (n1e ch_gt_e) rest) with
-                                    | True =>
-                                        Just (Pair Nat Nat)
-                                          (MkPair Nat Nat ergo_pipe_code pos)
-                                    | False => go remaining rest (S pos) do_d False
-                                    end
-                                | False =>
-                                    match eqNat c ch_lbrack_e with
-                                    | True =>
-                                        match scan_list_e rest with
-                                        | LsBad =>
-                                            Just (Pair Nat Nat)
-                                              (MkPair Nat Nat ergo_list2_code pos)
-                                        | LsOk =>
-                                            match parse_fail with
-                                            | False =>
-                                                Just (Pair Nat Nat)
-                                                  (MkPair Nat Nat
-                                                    ergo_list1_code pos)
-                                            | True =>
-                                                go remaining rest (S pos) do_d False
-                                            end
-                                        end
-                                    | False =>
-                                        go remaining rest (S pos) do_d (ident_char_e c)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                    end
-                end
-            end
+            if andb(eqNat c ch_dash_e, source_starts(n1e ch_dash_e, rest)) then
+              let (MkPair xs2 p2) := source_skip_line_pos(rest, S pos) in go remaining xs2 p2 do_d False
+            else if orb(eqNat c ch_dq_e, source_char_boundary prev_id xs) then
+              let (MkPair xs2 p2) := source_skip_quote_pos(rest, c, S pos) in
+              go remaining xs2 p2 do_d False
+            else if source_is_raw_start xs then match source_skip_raw_pos xs pos with
+              | Nothing => Nothing (Pair Nat Nat)
+              | Just skipped => let (MkPair xs2 p2) := skipped in go remaining xs2 p2 do_d False
+              end
+            else if word_e prev_id w_do_e xs then
+              go(remaining, source_drop_prefix w_do_e xs, S (S pos), S do_d, True)
+            else if andb (eqNat c ch_q_e) (ident_start_e (match rest with | Nil => Z | Cons c2 _ => c2 end))
+            then Just (Pair Nat Nat) (MkPair Nat Nat ergo_hole_code pos)
+            else if andb (word_e prev_id w_let_e xs)
+                (source_starts (n1e ch_bang_e) (source_drop_prefix w_let_e xs)) then
+              match do_d with | Z => Just (Pair Nat Nat) (MkPair Nat Nat ergo_do_code pos)
+              | S _ => go remaining (source_drop_prefix w_let_e xs) (S (S (S pos))) do_d True end
+            else if andb (eqNat c ch_pipe_e) (source_starts(n1e ch_gt_e, rest)) then
+              if pipe_dangling_e (source_drop_prefix (n1e ch_gt_e) rest) then
+                Just (Pair Nat Nat) (MkPair Nat Nat ergo_pipe_code pos)
+              else go remaining rest (S pos) do_d False
+            else if eqNat c ch_lbrack_e then match scan_list_e rest with
+              | LsBad => Just (Pair Nat Nat) (MkPair Nat Nat ergo_list2_code pos)
+              | LsOk =>
+                  if parse_fail then go remaining rest (S pos) do_d False
+                  else Just (Pair Nat Nat) (MkPair Nat Nat ergo_list1_code pos)
+              end
+            else go remaining rest (S pos) do_d (ident_char_e c)
         end
     end) (S (length Nat src)) src Z Z False;
 
-def classify_files (parse_fail : Bool)
-    (files : List (Pair (List Nat) (List Nat))) : Maybe (Pair Nat Nat) :=
-  (fix go (xs : List (Pair (List Nat) (List Nat))) : Maybe (Pair Nat Nat) :=
-    match xs with
+def classify_files (parse_fail : Bool) (files : List (Pair (List Nat) (List Nat))) : Maybe (Pair Nat Nat) :=
+  (fix go (xs : List (Pair (List Nat) (List Nat))) : Maybe (Pair Nat Nat) := match xs with
     | Nil => Nothing (Pair Nat Nat)
-    | Cons f rest =>
-        match f with
-        | MkPair _ src =>
-            match classify_ergo parse_fail src with
-            | Just p => Just(Pair Nat Nat, p)
-            | Nothing => go rest
-            end
-        end
+    | Cons f rest => let (MkPair _ src) := f in
+        match classify_ergo parse_fail src with | Just p => Just(Pair Nat Nat, p) | Nothing => go rest end
     end) files;
 
-def apply_ergo (hit : Maybe (Pair Nat Nat)) (fallback : CompError)
-    : CompError :=
-  match hit with
-  | Nothing => fallback
-  | Just p =>
-      match p with
-      | MkPair c pos => ErrCode c pos
-      end
-  end;
+def apply_ergo (hit : Maybe (Pair Nat Nat)) (fallback : CompError) : CompError :=
+  match hit with | Nothing => fallback | Just p => let (MkPair c pos) := p in ErrCode c pos end;
 
-def frontend_parse_error (files : List (Pair (List Nat) (List Nat)))
-    (code : Nat) (pos : Nat) : CompError :=
-    match eqNat code parse_err_code with
-    | True => apply_ergo(classify_files True files, ErrCode code pos)
-    | False => ErrCode code pos
-    end;
+def frontend_parse_error (files : List (Pair (List Nat) (List Nat))) (code : Nat) (pos : Nat) : CompError :=
+  if eqNat code parse_err_code then apply_ergo(classify_files True files, ErrCode code pos)
+  else ErrCode code pos;
 
 def pipeline_origin_file (retain : Bool) (path : List Nat)
     (files : List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
     : Pair (Either SourceOriginError (Maybe OriginalSourceMap))
-        (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) :=
-  match retain with
+        (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) := match retain with
   | False => MkPair (Either SourceOriginError (Maybe OriginalSourceMap))
       (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
       (Right SourceOriginError (Maybe OriginalSourceMap) (Nothing OriginalSourceMap)) []
@@ -425,14 +270,12 @@ def pipeline_origin_file (retain : Bool) (path : List Nat)
     | Nil => MkPair (Either SourceOriginError (Maybe OriginalSourceMap))
         (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
         (Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginUnit) []
-    | Cons file rest => match file with | MkPair actual origin =>
-      MkPair (Either SourceOriginError (Maybe OriginalSourceMap))
-        (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
-        (match source_bytes_equal actual path with
-         | True => origin
-         | False => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginUnit
-         end) rest
-      end
+    | Cons file rest => let (MkPair actual origin) := file in
+        MkPair (Either SourceOriginError (Maybe OriginalSourceMap))
+          (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
+          (match source_bytes_equal actual path with | True => origin
+           | False => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginUnit
+           end) rest
     end
   end;
 
@@ -440,47 +283,34 @@ def parse_units_observed (retain : Bool)
   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
-  (fuel : Nat)
-  (initial : InternState) (input : List (Pair (List Nat) (List Nat)))
+  (fuel : Nat) (initial : InternState) (input : List (Pair (List Nat) (List Nat)))
   (origin_files : List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
   : Pair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence)) :=
   (fix go (files : List (Pair (List Nat) (List Nat)))
       (origins : List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) (st : InternState)
-    : Pair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence)) :=
-    match files with
+    : Pair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence)) := match files with
     | Nil => MkPair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))
         (UsOk(Nil SrcUnit, st))
-        (match origins with
-         | Nil => Right SourceOriginError (List OwnedSourceOccurrence) []
-         | Cons _ _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginUnit
-         end)
-    | Cons f files' =>
-        match f with
-        | MkPair path src =>
-            match pipeline_origin_file retain path origins with | MkPair mapping next_origins =>
-            match parse_unit_observed lex_go intern_string parse_file fuel st path src mapping with
-            | MkPair parsed captured => match parsed with
-            | UErr c p stE =>
-                match frontend_parse_error ([f] : List (Pair(List Nat, List Nat))) c p with
-                | ErrCode code position => MkPair UnitsParse
-                    (Either SourceOriginError (List OwnedSourceOccurrence))
-                    (UsErr code position stE) captured
-                end
-            | UOk u st1 =>
-                match go files' next_origins st1 with | MkPair tail later =>
-                MkPair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))
-                  (match tail with
-                   | UsErr c p stE => UsErr c p stE
-                   | UsOk us st2 => UsOk(Cons SrcUnit u us, st2)
-                   end)
-                  (source_origin_rows_append captured later)
-                end
-            end end end
+        (match origins with | Nil => Right SourceOriginError (List OwnedSourceOccurrence) []
+         | Cons _ _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginUnit end)
+    | Cons f files' => let (MkPair path src) := f in
+        let (MkPair mapping next_origins) := pipeline_origin_file retain path origins in
+        let (MkPair parsed captured) := parse_unit_observed lex_go intern_string parse_file
+          fuel st path src mapping in
+        match parsed with
+        | UErr c p stE =>
+            let (ErrCode code position) := frontend_parse_error ([f] : List (Pair(List Nat, List Nat))) c p in
+            MkPair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))
+              (UsErr code position stE) captured
+        | UOk u st1 => let (MkPair tail later) := go files' next_origins st1 in
+            MkPair UnitsParse (Either SourceOriginError (List OwnedSourceOccurrence))
+              (match tail with | UsErr c p stE => UsErr c p stE
+               | UsOk us st2 => UsOk(Cons SrcUnit u us, st2) end)
+              (source_origin_rows_append captured later)
         end
     end) input origin_files initial;
 
-def parse_units
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def parse_units (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (fuel : Nat) (initial : InternState) (input : List (Pair (List Nat) (List Nat))) : UnitsParse :=
@@ -492,41 +322,30 @@ def parse_units
 -- error already identifies its phase and declaration; scanning unrelated source
 -- can replace that error and allocate an entire second diagnostic traversal.
 def ergo_reclassifiable (parse_fail : Bool) (error : CompError) : Bool :=
-    match error with | ErrCode code _ =>
-      eqNat(code, match parse_fail with | True => parse_err_code | False => 2 end)
-    end;
+  let (ErrCode code _) := error in
+  eqNat(code, match parse_fail with | True => parse_err_code | False => 2 end);
 
-def remap_comp_src_for (A : Type) (parse_fail : Bool) (src : List Nat)
-    (r : CompResult A) : CompResult A :=
-  match r with
-  | COk x => COk A x
+def remap_comp_src_for (A : Type) (parse_fail : Bool) (src : List Nat) (r : CompResult A) : CompResult A :=
+  match r with | COk x => COk A x
   | CErr e =>
-      match ergo_reclassifiable parse_fail e with
-      | False => CErr A e
-      | True => CErr(A, apply_ergo(classify_ergo parse_fail src, e))
-      end
+      if ergo_reclassifiable parse_fail e then CErr(A, apply_ergo(classify_ergo parse_fail src, e))
+      else CErr A e
   end;
 
 def remap_comp_files_for (A : Type) (parse_fail : Bool)
-    (files : List (Pair (List Nat) (List Nat)))
-    (r : CompResult A) : CompResult A :=
-  match r with
-  | COk x => COk A x
-  | CErr e => match ergo_reclassifiable parse_fail e with
-      | False => CErr A e
-      | True => CErr(A, apply_ergo(classify_files parse_fail files, e))
-      end
+    (files : List (Pair (List Nat) (List Nat))) (r : CompResult A) : CompResult A :=
+  match r with | COk x => COk A x
+  | CErr e =>
+      if ergo_reclassifiable parse_fail e then CErr(A, apply_ergo(classify_files parse_fail files, e))
+      else CErr A e
   end;
 
 def remap_comp_src (parse_fail : Bool) (src : List Nat)
-    (result : CompResult (List (Pair Nat CoreTerm)))
-    : CompResult (List (Pair Nat CoreTerm)) :=
+    (result : CompResult (List (Pair Nat CoreTerm))) : CompResult (List (Pair Nat CoreTerm)) :=
     remap_comp_src_for (List (Pair Nat CoreTerm)) parse_fail src result;
 
-def remap_comp_files (parse_fail : Bool)
-    (files : List (Pair (List Nat) (List Nat)))
-    (result : CompResult (List (Pair Nat CoreTerm)))
-    : CompResult (List (Pair Nat CoreTerm)) :=
+def remap_comp_files (parse_fail : Bool) (files : List (Pair (List Nat) (List Nat)))
+    (result : CompResult (List (Pair Nat CoreTerm))) : CompResult (List (Pair Nat CoreTerm)) :=
     remap_comp_files_for (List (Pair Nat CoreTerm)) parse_fail files result;
 
 inductive SrcPrep : Type :=
@@ -535,8 +354,7 @@ inductive SrcPrep : Type :=
 
 inductive FilesPrep : Type :=
   | FilesPrepErr : Nat -> Nat -> FilesPrep
-  | FilesPrepOk : List (Pair (List Nat) (List Nat)) ->
-      List (Pair (List Nat) ImpReg) -> FilesPrep;
+  | FilesPrepOk : List (Pair (List Nat) (List Nat)) -> List (Pair (List Nat) ImpReg) -> FilesPrep;
 
 def pipeline_records_unobserved
     (records : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
@@ -557,37 +375,28 @@ def preprocess_src_observed (retain : Bool)
       Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
   (path : List Nat) (rec_reg : RecReg) (src : List Nat)
   : Pair SrcPrep (Either SourceOriginError (Maybe OriginalSourceMap)) :=
-  match preprocess_imports_reg empty_imp_reg_pl src with
-  | MkPair imp_reg imp =>
-      match imp with
-      | ImpErr c p =>
-          match eqNat c 5 with
-          | True => pipeline_src_origin_error lex_malformed_err_code p
-          | False => pipeline_src_origin_error (add eighty c) p
-          end
-      | ImpOk src1 =>
-          match preprocess_records_reg retain (canon_path (Nil Nat) path)
-              imp_reg rec_reg src1 with
-          | MkPair observed origin => match observed with | MkPair rec2 tagged => match tagged with
-              | MkPair aliases recp => match recp with
-                | PrepErr c p => pipeline_src_origin_error (add seventy c) p
-                | PrepOk src2 => MkPair SrcPrep (Either SourceOriginError (Maybe OriginalSourceMap))
-                    (SrcPrepOk rec2 aliases src2)
-                    (match retain with
-                     | False => origin
-                     | True => match eqNat (length Nat src) (length Nat src1) with
-                       | False => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCopyWidth
-                       | True => origin
-                       end
-                     end)
-                end
-              end
-          end end
+  let (MkPair imp_reg imp) := preprocess_imports_reg empty_imp_reg_pl src in
+  match imp with
+  | ImpErr c p =>
+      if eqNat c 5 then pipeline_src_origin_error lex_malformed_err_code p
+      else pipeline_src_origin_error (add eighty c) p
+  | ImpOk src1 =>
+      let (MkPair observed origin) := preprocess_records_reg retain (canon_path (Nil Nat) path)
+        imp_reg rec_reg src1 in
+      let (MkPair rec2 tagged) := observed in
+      let (MkPair aliases recp) := tagged in
+      match recp with | PrepErr c p => pipeline_src_origin_error (add seventy c) p
+      | PrepOk src2 => MkPair SrcPrep (Either SourceOriginError (Maybe OriginalSourceMap))
+          (SrcPrepOk rec2 aliases src2)
+          (match retain with | False => origin
+           | True => match eqNat (length Nat src) (length Nat src1) with
+               | False => Left SourceOriginError (Maybe OriginalSourceMap) SourceOriginCopyWidth
+               | True => origin end
+           end)
       end
   end;
 
-def preprocess_src
-  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+def preprocess_src (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
   (path : List Nat) (rec_reg : RecReg) (src : List Nat) : SrcPrep :=
   fst SrcPrep (Either SourceOriginError (Maybe OriginalSourceMap))
@@ -603,48 +412,38 @@ def preprocess_file_list_observed (retain : Bool)
   (files : List (Pair (List Nat) (List Nat)))
   : Pair FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) :=
   (fix go (xs : List (Pair (List Nat) (List Nat))) (reg : RecReg)
-      (acc : List (Pair (List Nat) (List Nat)))
-      (alias_acc : List (Pair (List Nat) ImpReg))
+      (acc : List (Pair (List Nat) (List Nat))) (alias_acc : List (Pair (List Nat) ImpReg))
       (origin_acc : List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
       : Pair FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))) :=
     match xs with
     | Nil => MkPair FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
         (FilesPrepOk acc alias_acc) origin_acc
-    | Cons f rest =>
-        match f with
-        | MkPair path src =>
-            match preprocess_src_observed retain preprocess_imports_reg
-                    preprocess_records_reg path reg src with
-            | MkPair prepared origin => match prepared with
-            | SrcPrepErr c p => MkPair FilesPrep
-                (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
-                (FilesPrepErr c p) []
-            | SrcPrepOk reg2 aliases src2 =>
-                go rest reg2
-                  (Cons (Pair(List Nat, List Nat))
-                    (MkPair(List Nat, List Nat, path, src2)) acc)
-                  (Cons (Pair(List Nat, ImpReg))
-                    (MkPair(List Nat, ImpReg, path, aliases)) alias_acc)
-                  (match retain with
-                   | False => origin_acc
-                   | True => Cons (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))
-                       (MkPair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)) path origin) origin_acc
-                   end)
-            end end
+    | Cons f rest => let (MkPair path src) := f in
+        let (MkPair prepared origin) := preprocess_src_observed retain preprocess_imports_reg
+          preprocess_records_reg path reg src in
+        match prepared with
+        | SrcPrepErr c p => MkPair FilesPrep
+            (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
+            (FilesPrepErr c p) []
+        | SrcPrepOk reg2 aliases src2 => go rest reg2
+              (Cons (Pair(List Nat, List Nat)) (MkPair(List Nat, List Nat, path, src2)) acc)
+              (Cons (Pair(List Nat, ImpReg)) (MkPair(List Nat, ImpReg, path, aliases)) alias_acc)
+              (match retain with | False => origin_acc
+               | True => Cons (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)))
+                   (MkPair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap)) path origin) origin_acc
+               end)
         end
     end) (reverse(Pair(List Nat, List Nat), files)) empty_rec_reg_pl
       (Nil (Pair(List Nat, List Nat))) (Nil (Pair(List Nat, ImpReg))) [];
 
-def preprocess_file_list
-  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+def preprocess_file_list (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
   (files : List (Pair (List Nat) (List Nat))) : FilesPrep :=
   fst FilesPrep (List (Pair (List Nat) (Either SourceOriginError (Maybe OriginalSourceMap))))
     (preprocess_file_list_observed False preprocess_imports_reg
       (pipeline_records_unobserved preprocess_records_reg) files);
 
-def import_err (A : Type) (c : Nat) (det : Nat) : CompResult A :=
-  module_import_error A c det;
+def import_err (A : Type) (c : Nat) (det : Nat) : CompResult A := module_import_error A c det;
 
 -- Packed multi-file stitcher. Returns the intern table beside the
 -- CompResult so the host can recover emit names (ouro_fe_last_intern).
@@ -661,56 +460,50 @@ def pipeline_origin_stitch (A : Type) (original : A) (state : InternState)
          (MkPair (List SourceModuleSlot) (List OwnedSourceOccurrence) slots rows)
      end);
 
-def stitch_units_observed (retain_origin : Bool)
-  (retain_slots : Bool) (A : Type)
-   (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
+def stitch_units_observed (retain_origin : Bool) (retain_slots : Bool) (A : Type)
+  (lex_go : Nat -> List Nat -> InternState -> Pair LexResult (Maybe TokenSpans))
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
-   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
+  (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
   (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> List SourceModuleSlot -> A)
-  (reject : CompError -> A)
-  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
-   (preprocess_records_reg : Bool -> List Nat -> ImpReg -> RecReg -> List Nat ->
-       Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
-  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat)))
-   : Pair (Pair A InternState)
-       (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
-   match preprocess_file_list_observed retain_origin preprocess_imports_reg preprocess_records_reg files with
-   | MkPair prepared origin_files => match prepared with
-   | FilesPrepErr code detail => pipeline_origin_stitch A (reject (ErrCode code detail)) empty_intern []
-       (Right SourceOriginError (List OwnedSourceOccurrence) [])
+  (reject : CompError -> A) (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (preprocess_records_reg : Bool -> List Nat -> ImpReg -> RecReg -> List Nat ->
+      Pair (Pair RecReg (Pair ImpReg PrepResult)) (Either SourceOriginError (Maybe OriginalSourceMap)))
+  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Pair (Pair A InternState)
+      (Either SourceOriginError (Pair (List SourceModuleSlot) (List OwnedSourceOccurrence))) :=
+  let (MkPair prepared origin_files) := preprocess_file_list_observed retain_origin
+    preprocess_imports_reg preprocess_records_reg files in
+  match prepared with
+  | FilesPrepErr code detail => pipeline_origin_stitch A (reject (ErrCode code detail)) empty_intern []
+      (Right SourceOriginError (List OwnedSourceOccurrence) [])
   | FilesPrepOk files1 alias_files =>
-       match parse_units_observed retain_origin lex_go intern_string parse_file fuel empty_intern files1 origin_files with
-       | MkPair parsed origins => match parsed with
-       | UsErr code detail state => pipeline_origin_stitch A (reject (ErrCode code detail)) state [] origins
-      | UsOk units state => match intern_string state (canon_path (Nil Nat) root) with
-        | MkPair root_id intern =>
-            match module_resolve_units_with_metadata retain_slots fuel units alias_files root_id intern with
-             | RErr code detail => pipeline_origin_stitch A (reject (ErrCode (add 90 code) detail)) intern [] origins
-            | ROk plan => match plan with | ModuleResolvedUnitsOf resolved slots =>
-              match resolved with | MkPair scoped resolved_state =>
-                match resolve_imports scoped root_id with
-                 | RErr code detail => pipeline_origin_stitch A
-                     (reject (ErrCode (add 90 code) detail)) resolved_state slots origins
-                 | ROk sources => pipeline_origin_stitch A
-                    (compile files1 (unit_decl_names scoped root_id) fuel resolved_state sources slots)
-                     resolved_state slots origins
-                end
-              end end
-            end
-        end
-       end end
-   end end;
+      let (MkPair parsed origins) := parse_units_observed retain_origin lex_go intern_string parse_file
+        fuel empty_intern files1 origin_files in
+      match parsed with
+      | UsErr code detail state => pipeline_origin_stitch A (reject (ErrCode code detail)) state [] origins
+      | UsOk units state => let (MkPair root_id intern) := intern_string state (canon_path (Nil Nat) root) in
+          match module_resolve_units_with_metadata retain_slots fuel units alias_files root_id intern with
+          | RErr code detail => pipeline_origin_stitch A (reject (ErrCode (add 90 code) detail)) intern [] origins
+          | ROk plan => let (ModuleResolvedUnitsOf resolved slots) := plan in
+              let (MkPair scoped resolved_state) := resolved in
+              match resolve_imports scoped root_id with
+              | RErr code detail => pipeline_origin_stitch A
+                  (reject (ErrCode (add 90 code) detail)) resolved_state slots origins
+              | ROk sources => pipeline_origin_stitch A
+                  (compile files1 (unit_decl_names scoped root_id) fuel resolved_state sources slots)
+                  resolved_state slots origins
+              end
+          end
+      end
+  end;
 
-def stitch_units_with_metadata
-  (retain_slots : Bool) (A : Type)
+def stitch_units_with_metadata (retain_slots : Bool) (A : Type)
   (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
   (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> List SourceModuleSlot -> A)
-  (reject : CompError -> A)
-  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (reject : CompError -> A) (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
   (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Pair A InternState :=
   fst (Pair A InternState)
@@ -719,31 +512,25 @@ def stitch_units_with_metadata
       (pipeline_parse_unobserved parse_file) resolve_imports compile reject
       preprocess_imports_reg (pipeline_records_unobserved preprocess_records_reg) fuel root files);
 
-def stitch_units_with_result
-  (A : Type)
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_units_with_result (A : Type) (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
   (compile : List (Pair (List Nat) (List Nat)) -> List Nat -> Nat -> InternState -> List SourceDecl -> A)
-  (reject : CompError -> A)
-  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (reject : CompError -> A) (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
-  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat)))
-  : Pair A InternState :=
+  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : Pair A InternState :=
   stitch_units_with_metadata False A lex_go intern_string parse_file resolve_imports
     (fun (prepared : List (Pair (List Nat) (List Nat))) (selected : List Nat)
         (budget : Nat) (state : InternState) (sources : List SourceDecl)
         (_slots : List SourceModuleSlot) => compile prepared selected budget state sources)
     reject preprocess_imports_reg preprocess_records_reg fuel root files;
 
-def stitch_checked_units
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_checked_units (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List Decl))
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -756,8 +543,7 @@ def stitch_checked_units
   stitch_units_with_result (CompResult CheckedProgram) lex_go intern_string parse_file
     (fun (units : List SrcUnit) (entry : Nat) => match resolve_imports units entry with
       | RErr code detail => RErr (List SourceDecl) code detail
-      | ROk decls => ROk (List SourceDecl) (source_decls_without_unit decls)
-      end)
+      | ROk decls => ROk (List SourceDecl) (source_decls_without_unit decls) end)
     (fun (prepared : List (Pair (List Nat) (List Nat))) (selected : List Nat)
         (budget : Nat) (state : InternState) (sources : List SourceDecl) =>
       remap_comp_files_for CheckedProgram False prepared
@@ -772,8 +558,7 @@ def stitch_checked_units_with_source_packet
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -786,8 +571,7 @@ def stitch_checked_units_with_source_packet
   stitch_units_with_metadata True (SourceResult CheckedSourcePacket)
     lex_go intern_string parse_file resolve_imports
     (fun (_prepared : List (Pair (List Nat) (List Nat))) (selected : List Nat)
-        (budget : Nat) (state : InternState) (sources : List SourceDecl)
-        (slots : List SourceModuleSlot) =>
+        (budget : Nat) (state : InternState) (sources : List SourceDecl) (slots : List SourceModuleSlot) =>
       compile_checked_from_decls_with_source_packet desugar_file rewrite_declarations lower_expr
         compile_program elaborate_surfaces elaborate check_module slots selected budget state sources)
     (fun (error : CompError) => SourceErr CheckedSourcePacket (source_failure_unknown error))
@@ -798,8 +582,7 @@ def stitch_checked_units_with_source_origins
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult (Pair ParsedFile (Maybe (List ParsedSourceOccurrence))))
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -813,21 +596,18 @@ def stitch_checked_units_with_source_origins
     (stitch_units_observed True True (SourceResult CheckedSourcePacket)
       lex_go intern_string parse_file resolve_imports
       (fun (_prepared : List (Pair (List Nat) (List Nat))) (selected : List Nat)
-          (budget : Nat) (state : InternState) (sources : List SourceDecl)
-          (slots : List SourceModuleSlot) =>
+          (budget : Nat) (state : InternState) (sources : List SourceDecl) (slots : List SourceModuleSlot) =>
         compile_checked_from_decls_with_source_packet desugar_file rewrite_declarations lower_expr
           compile_program elaborate_surfaces elaborate check_module slots selected budget state sources)
       (fun (error : CompError) => SourceErr CheckedSourcePacket (source_failure_unknown error))
       preprocess_imports_reg preprocess_records_reg fuel root files);
 
 -- @export stitch_checked_units_with_origin; @doc docs/tcb.md
-def stitch_checked_units_with_origin
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_checked_units_with_origin (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List SourceDecl))
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -845,13 +625,10 @@ def stitch_checked_units_with_origin
     (fun (error : CompError) => SourceErr CheckedProgram (source_failure_unknown error))
     preprocess_imports_reg preprocess_records_reg fuel root files;
 
-def stitch_source_with_result
-  (A : Type)
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_source_with_result (A : Type) (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (compile : List Nat -> List Nat -> Nat -> InternState -> List SourceDecl -> A)
-  (reject : CompError -> A)
-  (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
+  (reject : CompError -> A) (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
   (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
   (fuel : Nat) (src : List Nat) : Pair A InternState :=
   match preprocess_src preprocess_imports_reg preprocess_records_reg (Nil Nat) empty_rec_reg_pl src with
@@ -894,11 +671,9 @@ def stitch_source_with_result
           end
   end;
 
-def stitch_checked_source
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_checked_source (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -918,11 +693,9 @@ def stitch_checked_source
     preprocess_imports_reg preprocess_records_reg fuel src;
 
 -- @export stitch_checked_source_with_origin; @doc docs/tcb.md
-def stitch_checked_source_with_origin
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_checked_source_with_origin (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -939,74 +712,54 @@ def stitch_checked_source_with_origin
     (fun (error : CompError) => SourceErr CheckedProgram (source_failure_unknown error))
     preprocess_imports_reg preprocess_records_reg fuel src;
 
-def pipeline_compile_checked_units
-  (lex_go : Nat -> List Nat -> InternState -> List Token ->
-      LexResult)
+def pipeline_compile_checked_units (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (intern_string : InternState -> List Nat -> Pair Nat InternState)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
   (resolve_imports : List SrcUnit -> Nat -> ResolveResult (List Decl))
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
-  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat ->
-      Pair RecReg (Pair ImpReg PrepResult))
-  (fuel : Nat) (root : List Nat)
-  (files : List (Pair (List Nat) (List Nat)))
-  : CompResult CheckedProgram :=
-  match stitch_checked_units lex_go intern_string parse_file resolve_imports
-          desugar_file rewrite_declarations lower_expr_env2 compile_program elaborate_surfaces
-          elaborate check_module preprocess_imports_reg preprocess_records_reg
-          fuel root files with
-  | MkPair r _st => r
-  end;
+  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
+  (fuel : Nat) (root : List Nat) (files : List (Pair (List Nat) (List Nat))) : CompResult CheckedProgram :=
+  let (MkPair r _st) := stitch_checked_units lex_go intern_string parse_file resolve_imports
+    desugar_file rewrite_declarations lower_expr_env2 compile_program elaborate_surfaces
+    elaborate check_module preprocess_imports_reg preprocess_records_reg fuel root files in
+  r;
 
-def pipeline_compile_checked_source
-  (lex_go : Nat -> List Nat -> InternState -> List Token ->
-      LexResult)
+def pipeline_compile_checked_source (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
-  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat ->
-      Pair RecReg (Pair ImpReg PrepResult))
-  (fuel : Nat) (src : List Nat)
-  : CompResult CheckedProgram :=
-  match stitch_checked_source lex_go parse_file desugar_file rewrite_declarations lower_expr_env2
-          compile_program elaborate_surfaces elaborate check_module
-          preprocess_imports_reg preprocess_records_reg fuel src with
-  | MkPair r _st => r
-  end;
+  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
+  (fuel : Nat) (src : List Nat) : CompResult CheckedProgram :=
+  let (MkPair r _st) := stitch_checked_source lex_go parse_file desugar_file rewrite_declarations
+    lower_expr_env2 compile_program elaborate_surfaces elaborate check_module
+    preprocess_imports_reg preprocess_records_reg fuel src in
+  r;
 
 -- Legacy source callers consume the explicit compatibility projection.
 -- Source-native compilation uses pipeline_compile_checked_source above.
-def stitch_source
-  (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
+def stitch_source (lex_go : Nat -> List Nat -> InternState -> List Token -> LexResult)
   (parse_file : Nat -> List Token -> Nat -> ParseResult ParsedFile)
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (preprocess_imports_reg : ImpReg -> List Nat -> Pair ImpReg ImpPrep)
-  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat ->
-      Pair RecReg (Pair ImpReg PrepResult))
-  (fuel : Nat) (src : List Nat)
-  : Pair (CompResult (List (Pair Nat CoreTerm))) InternState :=
-    match stitch_checked_source lex_go parse_file desugar_file rewrite_declarations
-      lower_expr_env2 compile_program elaborate_surfaces elaborate check_module
-      preprocess_imports_reg preprocess_records_reg fuel src with
-    | MkPair result state => MkPair (CompResult (List (Pair Nat CoreTerm))) InternState
-        (checked_program_erase result) state
-    end;
+  (preprocess_records_reg : List Nat -> ImpReg -> RecReg -> List Nat -> Pair RecReg (Pair ImpReg PrepResult))
+  (fuel : Nat) (src : List Nat) : Pair (CompResult (List (Pair Nat CoreTerm))) InternState :=
+  let (MkPair result state) := stitch_checked_source lex_go parse_file desugar_file rewrite_declarations
+    lower_expr_env2 compile_program elaborate_surfaces elaborate check_module
+    preprocess_imports_reg preprocess_records_reg fuel src in
+  MkPair (CompResult (List (Pair Nat CoreTerm))) InternState (checked_program_erase result) state;

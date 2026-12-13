@@ -1,133 +1,102 @@
 -- Remaining strict scanners: suppressions and Cons/Nil literal spans.
 
-import "scan.ouro",
-  "literals.ouro";
+import "scan.ouro", "literals.ouro";
 
 def st_suppress_token : String := "ouro-lint:disable";
 
 private def st_trim_code_byte (s : String) (suffix : String) : String :=
-    if prim_string_ends s suffix then prim_string_slice s 0 (sub(prim_string_length s, 1))
-    else s;
+    if prim_string_ends s suffix then prim_string_slice s 0 (sub(prim_string_length s, 1)) else s;
 
 def st_code_trim (raw : String) : String :=
     let s : String := qt_strip raw in
     let s2 : String := st_trim_code_byte s "," in
-    let s3 : String := st_trim_code_byte s2 ")" in
-    st_trim_code_byte s3 ";";
+    let s3 : String := st_trim_code_byte s2 ")" in st_trim_code_byte s3 ";";
 
 def st_suppress_scope (mp : List (Pair String QrDiag)) (profile : String)
-    (place : QrPlace) (raw : String) (code : String)
-    (acc : List QrFinding) : List QrFinding :=
-    let wide : Bool := orb (qt_contains raw "scope=file")
-      (orb (qt_contains raw "scope=all")
-        (orb (qt_contains raw "scope=global")
-          (orb (qt_contains raw "scope = file")
-            (orb (qt_contains raw "scope = all")
-              (qt_contains raw "scope = global"))))) in
+    (place : QrPlace) (raw : String) (code : String) (acc : List QrFinding) : List QrFinding :=
+    let wide : Bool := orb (qt_contains raw "scope=file") (orb (qt_contains raw "scope=all")
+        (orb (qt_contains raw "scope=global") (orb (qt_contains raw "scope = file")
+            (orb (qt_contains raw "scope = all") (qt_contains raw "scope = global"))))) in
     let out : List QrFinding :=
-      if wide then st_add acc
-        (qr_mk_finding mp profile "OURO-SUP006" place
+      if wide then st_add acc (qr_mk_finding mp profile "OURO-SUP006" place
           (prim_string_concat("suppression for ", prim_string_concat code " uses too-wide scope"))
           (qt_strip raw))
       else acc in
-    let forbid : Bool := orb (prim_string_starts code "OURO-TRUST")
-      (prim_string_eq code "OURO-ARCH005") in
-    if forbid then st_add out
-      (qr_mk_finding mp profile "OURO-SUP005" place
-        (prim_string_concat code " is forbid-level and cannot be source-suppressed")
-        code)
+    let forbid : Bool := orb (prim_string_starts code "OURO-TRUST") (prim_string_eq code "OURO-ARCH005") in
+    if forbid then st_add out (qr_mk_finding mp profile "OURO-SUP005" place
+        (prim_string_concat code " is forbid-level and cannot be source-suppressed") code)
     else out;
 
 def st_suppress_named (mp : List (Pair String QrDiag)) (profile : String)
-    (place : QrPlace) (raw : String) (start : Nat)
-    (acc : List QrFinding) : List QrFinding :=
-    let tok : String :=
-      (fix take (tf : Nat) (i : Nat) : String :=
-        match tf with
+    (place : QrPlace) (raw : String) (start : Nat) (acc : List QrFinding) : List QrFinding :=
+    let tok : String := (fix take (tf : Nat) (i : Nat) : String := match tf with
         | Z => prim_string_slice raw start (sub i start)
-        | S t2 =>
-            if ltb_nat(i, prim_string_length raw) then
-              if byte_is_space (prim_string_byte_at raw i) then
-                prim_string_slice raw start (sub i start)
-              else take(t2, add i 1)
-            else prim_string_slice raw start (sub i start)
+        | S t2 => if ltb_nat(i, prim_string_length raw) then
+            if byte_is_space (prim_string_byte_at raw i) then prim_string_slice raw start (sub i start)
+            else take(t2, add i 1)
+          else prim_string_slice raw start (sub i start)
         end) (add(prim_string_length raw, 1)) start in
     let code : String := st_code_trim tok in
     let out3 : List QrFinding := match qr_lookup_diag mp code with
       | Just _ => acc
-      | Nothing => st_add acc
-          (qr_mk_finding mp profile "OURO-SUP003" place
-            (prim_string_concat "suppression references unknown diagnostic " code)
-            code)
+      | Nothing => st_add acc (qr_mk_finding mp profile "OURO-SUP003" place
+          (prim_string_concat "suppression references unknown diagnostic " code) code)
       end in
     let out4 : List QrFinding :=
       if qt_contains raw "reason=" then out3
-      else st_add out3
-        (qr_mk_finding mp profile "OURO-SUP002" place
-          (prim_string_concat("suppression for ", prim_string_concat code " has no reason"))
-          (qt_strip raw)) in
+      else st_add out3 (qr_mk_finding mp profile "OURO-SUP002" place
+        (prim_string_concat("suppression for ", prim_string_concat code " has no reason"))
+        (qt_strip raw)) in
     st_suppress_scope mp profile place raw code out4;
 
 def st_scan_suppress (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (lines : List String) (code_lines : List String)
     (acc : List QrFinding) : List QrFinding :=
-    (fix go (fuel : Nat) (xs : List String) (n : Nat) (out : List QrFinding)
-        : List QrFinding :=
+    (fix go (fuel : Nat) (xs : List String) (n : Nat) (out : List QrFinding) : List QrFinding :=
       match fuel with
       | Z => out
       | S fuel2 => match xs with
         | Nil => out
-        | Cons line rest =>
-            if prim_string_contains line st_suppress_token then
-              let offset : Nat := prim_string_length
-                (qt_code_before_comment (nth String "" (sub n 1) code_lines)) in
-              let raw : String := prim_string_slice line offset
-                (sub(prim_string_length line, offset)) in
-              if qt_contains raw st_suppress_token then
-                let col : Nat := match qt_find raw st_suppress_token with
-                  | Nothing => 1
-                  | Just i => add(offset, add i 1)
-                  end in
-                let place : QrPlace := st_place path n col in
-                let out2 : List QrFinding :=
-                  if orb (qt_contains raw "ouro-lint:disable-all")
-                      (qt_contains raw "ouro-lint:disable=*") then
-                    st_add out (qr_mk_finding mp profile "OURO-SUP001" place
-                      "blanket diagnostic suppression is forbidden" (qt_strip raw))
-                  else out in
-                let out3 : List QrFinding := match qt_find raw "ouro-lint:disable=" with
-                  | Nothing => out2
-                  | Just eqp => st_suppress_named mp profile place raw (add eqp 18) out2
-                  end in
-                go fuel2 rest (add n 1) out3
-              else go fuel2 rest (add n 1) out
+        | Cons line rest => if prim_string_contains line st_suppress_token then
+            let offset : Nat := prim_string_length
+              (qt_code_before_comment (nth String "" (sub n 1) code_lines)) in
+            let raw : String := prim_string_slice line offset (sub(prim_string_length line, offset)) in
+            if qt_contains raw st_suppress_token then
+              let col : Nat := match qt_find raw st_suppress_token with
+                | Nothing => 1 | Just i => add(offset, add i 1) end in
+              let place : QrPlace := st_place path n col in
+              let out2 : List QrFinding :=
+                if orb (qt_contains raw "ouro-lint:disable-all") (qt_contains raw "ouro-lint:disable=*") then
+                  st_add out (qr_mk_finding mp profile "OURO-SUP001" place
+                    "blanket diagnostic suppression is forbidden" (qt_strip raw))
+                else out in
+              let out3 : List QrFinding := match qt_find raw "ouro-lint:disable=" with
+                | Nothing => out2
+                | Just eqp => st_suppress_named mp profile place raw (add eqp 18) out2 end in
+              go fuel2 rest (add n 1) out3
             else go fuel2 rest (add n 1) out
+          else go fuel2 rest (add n 1) out
         end
       end) (add(length String lines, 1)) lines 1 acc;
 
 def st_scan_literals (mp : List (Pair String QrDiag)) (profile : String)
-    (path : String) (text : String) (lines : List String) (acc : List QrFinding)
-    : List QrFinding :=
+    (path : String) (text : String) (lines : List String) (acc : List QrFinding) : List QrFinding :=
     let spans : List (Pair Nat Nat) := st_closed_literal_spans text in
     let line_count : Nat := length String lines in
-    (fix go (fuel : Nat) (xs : List (Pair Nat Nat)) (out : List QrFinding)
-        : List QrFinding :=
+    (fix go (fuel : Nat) (xs : List (Pair Nat Nat)) (out : List QrFinding) : List QrFinding :=
       match fuel with
       | Z => out
       | S fuel2 => match xs with
         | Nil => out
         | Cons span rest => match span with
-          | MkPair byte_start _ =>
-              let loc : Pair Nat Nat := qt_line_col text byte_start in
-              match loc with
-              | MkPair line_no col =>
+          | MkPair byte_start _ => let loc : Pair Nat Nat := qt_line_col text byte_start in
+              match loc with | MkPair line_no col =>
                   let witness : String :=
                     if andb (ltb_nat 0 line_no) (leb_nat line_no line_count) then
                       qt_strip (nth String "" (sub line_no 1) lines)
                     else "" in
                   go fuel2 rest (st_add out
-                    (qr_mk_finding mp profile "OURO-LINT029"
-                      (st_place path line_no col)
+                    (qr_mk_finding mp profile "OURO-LINT029" (st_place path line_no col)
                       "verbose literal-style list construction is legacy where list literals are available"
                       witness))
               end
@@ -141,12 +110,10 @@ def st_scan_source (mp : List (Pair String QrDiag)) (profile : String)
     let code_lines : List String := qt_source_code_lines text in
     let acc0 : List QrFinding := st_scan_literals mp profile path text lines [] in
     let acc1 : List QrFinding :=
-      if prim_string_contains text "<-" then st_scan_lines mp profile path lines code_lines acc0
-      else acc0 in
+      if prim_string_contains text "<-" then st_scan_lines mp profile path lines code_lines acc0 else acc0 in
     match st_scan_imports mp profile path text lines code_lines acc1 with
     | Left error => Left ImportScanError (List QrFinding) error
-    | Right acc2 =>
-        let acc3 : List QrFinding := st_scan_defs mp profile path lines code_lines acc2 in
+    | Right acc2 => let acc3 : List QrFinding := st_scan_defs mp profile path lines code_lines acc2 in
         let acc4 : List QrFinding :=
           if prim_string_contains text st_suppress_token then
             st_scan_suppress mp profile path lines code_lines acc3

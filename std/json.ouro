@@ -1,10 +1,6 @@
 -- Parse and print JSON. Prefixed helper names reduce collisions in plain imports.
 
-import "char.ouro",
-  "listx.ouro",
-  "string_prims.ouro",
-  "json_types.ouro",
-  "utf8_scalar.ouro";
+import "char.ouro", "listx.ouro", "string_prims.ouro", "json_types.ouro", "utf8_scalar.ouro";
 
 inductive ParseR : Type :=
   | POk : Json -> Nat -> ParseR
@@ -16,16 +12,13 @@ inductive ParseHead : Type :=
   | PHObject : Nat -> ParseHead
   | PHError : Nat -> ParseHead;
 
-def eqNat (n : Nat) (m : Nat) : Bool :=
-    eq_nat n m;
+def eqNat (n : Nat) (m : Nat) : Bool := eq_nat n m;
 
-def lebNat (n : Nat) (m : Nat) : Bool :=
-    leb_nat n m;
+def lebNat (n : Nat) (m : Nat) : Bool := leb_nat n m;
 
 -- A present null value returns Just JNull.
 def json_lookup (value : Json) (key : String) : Maybe Json :=
-    if let JObj fields := value then lookup String Json prim_string_eq key fields
-    else Nothing Json;
+    if let JObj fields := value then lookup String Json prim_string_eq key fields else Nothing Json;
 
 -- Host byte lookup is constant time on a compact string.  parse_json compacts
 -- once before walking, instead of restarting from a linked-list head for every
@@ -34,35 +27,28 @@ def json_lookup (value : Json) (key : String) : Maybe Json :=
 def json_ch_at (s : String) (i : Nat) : Nat := prim_string_byte_at s i;
 
 private def json_scan_depth (fuel : Nat) : Nat :=
-    (fix grow (left : Nat) (span : Nat) (depth : Nat) : Nat :=
-      match left with
+    (fix grow (left : Nat) (span : Nat) (depth : Nat) : Nat := match left with
       | Z => depth
-      | S rest =>
-        if lebNat fuel span then depth else grow rest (add span span) (S depth)
+      | S rest => if lebNat fuel span then depth else grow rest (add span span) (S depth)
       end) fuel 1 Z;
 
-private def json_scan_tree (step : Nat -> Nat) (stop : Nat)
-    : Nat -> Nat -> Either Nat Nat :=
+private def json_scan_tree (step : Nat -> Nat) (stop : Nat) : Nat -> Nat -> Either Nat Nat :=
     fix scan (depth : Nat) (offset : Nat) : Either Nat Nat :=
       if lebNat stop offset then Left Nat Nat offset
       else match depth with
-      | Z =>
-        match step offset with
+      | Z => match step offset with
         | Z => Left Nat Nat offset
         | S width => Right Nat Nat (add offset (S width))
         end
-      | S rest =>
-        match scan rest offset with
+      | S rest => match scan rest offset with
         | Left blocked => Left Nat Nat blocked
         | Right next => scan rest next
         end
       end;
 
-private def json_scan_prefix (step : Nat -> Nat) (start : Nat) (fuel : Nat) : Nat :=
-    match fuel with
+private def json_scan_prefix (step : Nat -> Nat) (start : Nat) (fuel : Nat) : Nat := match fuel with
     | Z => start
-    | S _ =>
-      match step start with
+    | S _ => match step start with
       | Z => start
       | S width =>
         let stop : Nat := add start fuel in
@@ -76,24 +62,16 @@ private def json_scan_prefix (step : Nat -> Nat) (start : Nat) (fuel : Nat) : Na
 
 def skip_ws : Nat -> String -> Nat -> Nat :=
     fun (fuel : Nat) => fun (s : String) => fun (i : Nat) =>
-      json_scan_prefix
-        (fun (offset : Nat) => if is_ws (json_ch_at s offset) then 1 else Z)
-        i fuel;
+      json_scan_prefix (fun (offset : Nat) => if is_ws (json_ch_at s offset) then 1 else Z) i fuel;
 
 def starts_with_at (s : String) (i : Nat) (pat : List Nat) : Bool :=
-    (fix go (ps : List Nat) (j : Nat) : Bool :=
-        match ps with
+    (fix go (ps : List Nat) (j : Nat) : Bool := match ps with
         | Nil => True
-        | Cons p rest =>
-            match eqNat(json_ch_at(s, add i j), p) with
-            | False => False
-            | True => go(rest, S j)
-            end
+        | Cons p rest => if eqNat(json_ch_at(s, add i j), p) then go(rest, S j) else False
         end) pat Z;
 
 def esc_codes : List Nat -> List Nat :=
-  fix esc_codes (cs : List Nat) : List Nat :=
-    match cs with
+  fix esc_codes (cs : List Nat) : List Nat := match cs with
     | Nil => Nil Nat
     | Cons c rest =>
         if lebNat c 31 then
@@ -102,12 +80,9 @@ def esc_codes : List Nat -> List Nat :=
           else if eqNat c ch_tab then Cons Nat ch_bslash (Cons Nat 116 (esc_codes rest))
           else if eqNat c 8 then Cons Nat ch_bslash (Cons Nat 98 (esc_codes rest))
           else if eqNat c 12 then Cons Nat ch_bslash (Cons Nat 102 (esc_codes rest))
-          else match divmod_nat c 16 with
-            | MkPair high low =>
-                append Nat
-                  ([ch_bslash, 117, 48, 48, hex_digit high, hex_digit low] : List Nat)
-                  (esc_codes rest)
-            end
+          else
+            let (MkPair high low) := divmod_nat c 16 in
+            append Nat ([ch_bslash, 117, 48, 48, hex_digit high, hex_digit low] : List Nat) (esc_codes rest)
         else if eqNat c ch_quote then Cons Nat ch_bslash (Cons Nat c (esc_codes rest))
         else if eqNat c ch_bslash then Cons Nat ch_bslash (Cons Nat c (esc_codes rest))
         else Cons Nat c (esc_codes rest)
@@ -115,78 +90,56 @@ def esc_codes : List Nat -> List Nat :=
 
 def json_escape_str (s : String) : String :=
     prim_string_of_char_codes
-      (Cons Nat ch_quote
-        (append Nat (esc_codes (prim_string_to_char_codes s))
-          ([ch_quote] : List Nat)));
+      (Cons Nat ch_quote (append Nat (esc_codes (prim_string_to_char_codes s)) ([ch_quote] : List Nat)));
 
 -- Each slot holds twice as many fragments as the previous slot. Newer runs
 -- have lower slots, so each merge puts the older run first.
 private def JsonPrintParts : Type := List (Maybe String);
 
 private def json_print_push : JsonPrintParts -> String -> JsonPrintParts :=
-    fix push (parts : JsonPrintParts) (fragment : String) : JsonPrintParts :=
-      match parts with
+    fix push (parts : JsonPrintParts) (fragment : String) : JsonPrintParts := match parts with
       | Nil => Cons (Maybe String) (Just String fragment) (Nil (Maybe String))
-      | Cons part rest =>
-        match part with
+      | Cons part rest => match part with
         | Nothing => Cons (Maybe String) (Just String fragment) rest
-        | Just older =>
-            Cons (Maybe String) (Nothing String) (push rest (prim_string_concat older fragment))
+        | Just older => Cons (Maybe String) (Nothing String) (push rest (prim_string_concat older fragment))
         end
       end;
 
 private def json_print_finish : JsonPrintParts -> Maybe String -> String :=
-    fix finish (parts : JsonPrintParts) (suffix : Maybe String) : String :=
-      match parts with
+    fix finish (parts : JsonPrintParts) (suffix : Maybe String) : String := match parts with
       | Nil => fromMaybe String "" suffix
-      | Cons part rest =>
-        match part with
+      | Cons part rest => match part with
         | Nothing => finish rest suffix
         | Just older =>
-          match suffix with
-          | Nothing => finish rest part
-          | Just newer => finish rest (Just String (prim_string_concat older newer))
-          end
+          if let Just newer := suffix then finish rest (Just String (prim_string_concat older newer))
+          else finish rest part
         end
       end;
 
 def json_print_fuel : Nat -> Json -> String :=
-  fix json_print_fuel (fuel : Nat) (j : Json) : String :=
-    match fuel with
+  fix json_print_fuel (fuel : Nat) (j : Json) : String := match fuel with
     | Z => "null"
-    | S fuel' =>
-        match j with
-        | JNull => "null"
-        | JBool b => match b with | True => "true" | False => "false" end
-        | JNum s => s
-        | JStr s => json_escape_str s
+    | S fuel' => match j with
+        | JNull => "null" | JBool b => if b then "true" else "false"
+        | JNum s => s | JStr s => json_escape_str s
         | JArr xs =>
             let parts : JsonPrintParts :=
-              (fix go (ys : List Json) (acc : JsonPrintParts) : JsonPrintParts :=
-                match ys with
+              (fix go (ys : List Json) (acc : JsonPrintParts) : JsonPrintParts := match ys with
                 | Nil => acc
                 | Cons item rest =>
                     let next : JsonPrintParts := json_print_push acc (json_print_fuel fuel' item) in
-                    match rest with
-                    | Nil => next
-                    | Cons _ _ => go rest (json_print_push next ",")
-                    end
+                    if let Nil := rest then next else go rest (json_print_push next ",")
                 end) xs (json_print_push (Nil (Maybe String)) "[") in
             json_print_finish (json_print_push parts "]") (Nothing String)
         | JObj kvs =>
             let parts : JsonPrintParts :=
-              (fix go (ys : List (Pair String Json)) (acc : JsonPrintParts) : JsonPrintParts :=
-                match ys with
+              (fix go (ys : List (Pair String Json)) (acc : JsonPrintParts) : JsonPrintParts := match ys with
                 | Nil => acc
-                | Cons field rest =>
-                    let (MkPair key value) := field in
+                | Cons field rest => let (MkPair key value) := field in
                     let named : JsonPrintParts := json_print_push acc (json_escape_str key) in
                     let next : JsonPrintParts :=
                       json_print_push (json_print_push named ":") (json_print_fuel fuel' value) in
-                    match rest with
-                    | Nil => next
-                    | Cons _ _ => go rest (json_print_push next ",")
-                    end
+                    if let Nil := rest then next else go rest (json_print_push next ",")
                 end) kvs (json_print_push (Nil (Maybe String)) "{") in
             json_print_finish (json_print_push parts "}") (Nothing String)
         end
@@ -194,21 +147,13 @@ def json_print_fuel : Nat -> Json -> String :=
 
 def ten : Nat := 10;
 
-def json_print (j : Json) : String :=
-    json_print_fuel(mul(mul ten ten, ten), j);
+def json_print (j : Json) : String := json_print_fuel(mul(mul ten ten, ten), j);
 
 def json_unescape_char (c : Nat) : Maybe Nat :=
-    (fix go (xs : List (Pair Nat Nat)) : Maybe Nat :=
-      match xs with
+    (fix go (xs : List (Pair Nat Nat)) : Maybe Nat := match xs with
       | Nil => Nothing Nat
-      | Cons p rest =>
-        match p with
-        | MkPair code decoded =>
-          match eqNat c code with
-          | True => Just Nat decoded
-          | False => go rest
-          end
-        end
+      | Cons p rest => let (MkPair code decoded) := p in
+        if eqNat c code then Just Nat decoded else go rest
       end)
     ([ MkPair Nat Nat 110 10
      , MkPair Nat Nat 116 9
@@ -217,79 +162,54 @@ def json_unescape_char (c : Nat) : Maybe Nat :=
      , MkPair Nat Nat 92 92
      , MkPair Nat Nat 47 47
      , MkPair Nat Nat 98 8
-     , MkPair Nat Nat 102 12
-     ] : List (Pair Nat Nat));
+     , MkPair Nat Nat 102 12 ] : List (Pair Nat Nat));
 
 def decode_esc (s : String) (i : Nat) : Maybe (Pair Nat Nat) :=
-    match json_unescape_char (json_ch_at s i) with
-    | Nothing => Nothing (Pair Nat Nat)
-    | Just ch => Just(Pair Nat Nat, MkPair Nat Nat ch (S i))
-    end;
+    if let Just ch := json_unescape_char (json_ch_at s i) then Just(Pair Nat Nat, MkPair Nat Nat ch (S i))
+    else Nothing (Pair Nat Nat);
 
 -- Four hex digits, with the first malformed or missing byte as the error.
 def json_hex_quad (s : String) (start : Nat) : Pair (Maybe Nat) Nat :=
-    (fix go (left : Nat) (i : Nat) (value : Nat) : Pair (Maybe Nat) Nat :=
-      match left with
+    (fix go (left : Nat) (i : Nat) (value : Nat) : Pair (Maybe Nat) Nat := match left with
       | Z => MkPair(Maybe Nat, Nat, Just Nat value, i)
-      | S left2 =>
-        let c : Nat := json_ch_at s i in
-        match is_hex c with
-        | False => MkPair(Maybe Nat, Nat, Nothing Nat, i)
-        | True => go(left2, S i, add(mul 16 value, digit_val c))
-        end
+      | S left2 => let c : Nat := json_ch_at s i in
+        if is_hex c then go(left2, S i, add(mul 16 value, digit_val c))
+        else MkPair(Maybe Nat, Nat, Nothing Nat, i)
       end) 4 start Z;
 
 -- This encoder requires a validated Unicode scalar.
-def json_scalar_utf8 (value : Nat) : List Nat :=
-    utf8_scalar_bytes value;
+def json_scalar_utf8 (value : Nat) : List Nat := utf8_scalar_bytes value;
 
 -- Entry is the u after a backslash. A high surrogate requires an immediately
 -- adjacent low-surrogate escape; lone lows and non-low partners are errors.
 def json_unicode_escape (s : String) (i : Nat) : Pair (Maybe (List Nat)) Nat :=
-    match json_hex_quad(s, S i) with
-    | MkPair decoded next =>
-      match decoded with
-      | Nothing => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), next)
-      | Just value =>
+    let (MkPair decoded next) := json_hex_quad(s, S i) in
+    match decoded with
+    | Nothing => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), next)
+    | Just value =>
         let byte_base : Nat := mul 16 16 in
         let high_start : Nat := mul 216 byte_base in
         let low_start : Nat := mul 220 byte_base in
         let surrogate_end : Nat := mul 224 byte_base in
-        match andb(lebNat high_start value, ltb_nat value surrogate_end) with
-        | False =>
-          MkPair(Maybe (List Nat), Nat, Just(List Nat, json_scalar_utf8 value), next)
-        | True =>
-          match lebNat low_start value with
-          | True => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), i)
-          | False =>
-            match eqNat(json_ch_at s next, 92) with
-            | False => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), next)
-            | True =>
-              let low_u : Nat := S next in
-              match eqNat(json_ch_at s low_u, 117) with
-              | False => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), low_u)
-              | True =>
-                match json_hex_quad(s, S low_u) with
-                | MkPair low_decoded after_low =>
-                  match low_decoded with
-                  | Nothing => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), after_low)
-                  | Just low =>
-                    match andb(lebNat low_start low, ltb_nat low surrogate_end) with
-                    | False => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), low_u)
-                    | True =>
-                      let scalar : Nat :=
-                        add (mul byte_base byte_base)
-                          (add(mul(32, mul(32, sub value high_start)), sub low low_start)) in
-                      MkPair (Maybe (List Nat)) Nat
-                        (Just(List Nat, json_scalar_utf8 scalar)) after_low
-                    end
-                  end
-                end
+        if andb(lebNat high_start value, ltb_nat value surrogate_end) then
+          if lebNat low_start value then MkPair(Maybe (List Nat), Nat, Nothing (List Nat), i)
+          else if eqNat(json_ch_at s next, 92) then
+            let low_u : Nat := S next in
+            if eqNat(json_ch_at s low_u, 117) then
+              let (MkPair low_decoded after_low) := json_hex_quad(s, S low_u) in
+              match low_decoded with
+              | Nothing => MkPair(Maybe (List Nat), Nat, Nothing (List Nat), after_low)
+              | Just low =>
+                  if andb(lebNat low_start low, ltb_nat low surrogate_end) then
+                    let scalar : Nat :=
+                      add (mul byte_base byte_base)
+                        (add(mul(32, mul(32, sub value high_start)), sub low low_start)) in
+                    MkPair (Maybe (List Nat)) Nat (Just(List Nat, json_scalar_utf8 scalar)) after_low
+                  else MkPair(Maybe (List Nat), Nat, Nothing (List Nat), low_u)
               end
-            end
-          end
-        end
-      end
+            else MkPair(Maybe (List Nat), Nat, Nothing (List Nat), low_u)
+          else MkPair(Maybe (List Nat), Nat, Nothing (List Nat), next)
+        else MkPair(Maybe (List Nat), Nat, Just(List Nat, json_scalar_utf8 value), next)
     end;
 
 -- A balanced composition of byte builders keeps both scanning and final list
@@ -305,15 +225,12 @@ private def json_string_plain_run (s : String) (len : Nat) (fuel : Nat)
     -- Fuel already excludes the first byte. Leave the next special byte to the decoder.
     let limit : Nat := minNat 63 (minNat fuel (sub len next)) in
     let after : Nat :=
-      (fix scan (left : Nat) (cursor : Nat) : Nat :=
-        match left with
+      (fix scan (left : Nat) (cursor : Nat) : Nat := match left with
         | Z => cursor
-        | S rest =>
-            let byte : Nat := json_ch_at s cursor in
+        | S rest => let byte : Nat := json_ch_at s cursor in
             if lebNat byte 31 then cursor
             else if eqNat byte ch_quote then cursor
-            else if eqNat byte ch_bslash then cursor
-            else scan rest (add 1 cursor)
+            else if eqNat byte ch_bslash then cursor else scan rest (add 1 cursor)
         end) limit next in
     if eqNat after next then JsonStringMore(fuel, next, fun (rest : List Nat) => Cons Nat first rest)
     else
@@ -322,55 +239,33 @@ private def json_string_plain_run (s : String) (len : Nat) (fuel : Nat)
 
 private def json_string_step_using (batch_plain_bytes : Bool)
     (fuel : Nat) (input : Pair String Nat) (i : Nat) : JsonStringProgress :=
-      match input with
-      | MkPair s len =>
-        match fuel with
-        | Z => JsonStringError (pred i)
-        | S fuel2 =>
-          match lebNat len i with
-          | True => JsonStringError (pred i)
-          | False =>
-            let c : Nat := json_ch_at s i in
-            match eqNat c ch_quote with
-            | True =>
-              JsonStringEnd(add i 1, fun (rest : List Nat) => rest)
-            | False =>
-              match lebNat c (pred ch_space) with
-              | True => JsonStringError i
-              | False =>
-                match eqNat c ch_bslash with
-                | False => if batch_plain_bytes then json_string_plain_run s len fuel2 i c
-                  else JsonStringMore(fuel2, add i 1, fun (rest : List Nat) => Cons Nat c rest)
-                | True =>
-                  let escaped : Nat := add i 1 in
-                  match lebNat len escaped with
-                  | True => JsonStringError i
-                  | False =>
-                    let marker : Nat := json_ch_at s escaped in
-                    match eqNat marker 117 with
-                    | True =>
-                      match json_unicode_escape s escaped with
-                      | MkPair decoded next =>
-                        match decoded with
-                        | Nothing => JsonStringError next
-                        | Just bytes =>
-                          JsonStringMore fuel2 next (fun (rest : List Nat) => append Nat bytes rest)
-                        end
-                      end
-                    | False =>
-                      match json_unescape_char marker with
-                      | Nothing => JsonStringError escaped
-                      | Just byte =>
-                        JsonStringMore fuel2 (S escaped) (fun (rest : List Nat) => Cons Nat byte rest)
-                      end
-                    end
-                  end
+    let (MkPair s len) := input in
+    match fuel with
+    | Z => JsonStringError (pred i)
+    | S fuel2 =>
+        if lebNat len i then JsonStringError (pred i)
+        else
+          let c : Nat := json_ch_at s i in
+          if eqNat c ch_quote then JsonStringEnd(add i 1, fun (rest : List Nat) => rest)
+          else if lebNat c (pred ch_space) then JsonStringError i
+          else if eqNat c ch_bslash then
+            let escaped : Nat := add i 1 in
+            if lebNat len escaped then JsonStringError i
+            else
+              let marker : Nat := json_ch_at s escaped in
+              if eqNat marker 117 then
+                let (MkPair decoded next) := json_unicode_escape s escaped in
+                match decoded with
+                | Nothing => JsonStringError next
+                | Just bytes => JsonStringMore fuel2 next (fun (rest : List Nat) => append Nat bytes rest)
                 end
-              end
-            end
-          end
-        end
-      end;
+              else match json_unescape_char marker with
+                | Nothing => JsonStringError escaped
+                | Just byte => JsonStringMore fuel2 (S escaped) (fun (rest : List Nat) => Cons Nat byte rest)
+                end
+          else if batch_plain_bytes then json_string_plain_run s len fuel2 i c
+          else JsonStringMore(fuel2, add i 1, fun (rest : List Nat) => Cons Nat c rest)
+    end;
 
 def json_string_step (fuel : Nat) (input : Pair String Nat) (i : Nat) : JsonStringProgress :=
     json_string_step_using False fuel input i;
@@ -387,8 +282,7 @@ private def json_string_scan_tree_using (batch_plain_bytes : Bool)
     fix scan (depth : Nat) (input : Pair String Nat) (fuel : Nat) (i : Nat) : JsonStringProgress :=
       match depth with
       | Z => json_string_step_using batch_plain_bytes fuel input i
-      | S rest =>
-        match scan rest input fuel i with
+      | S rest => match scan rest input fuel i with
         | JsonStringError offset => JsonStringError offset
         | JsonStringEnd next bytes => JsonStringEnd next bytes
         | JsonStringMore remaining next prefix => json_string_join(prefix, scan rest input remaining next)
@@ -398,8 +292,7 @@ private def json_string_scan_tree_using (batch_plain_bytes : Bool)
 def json_string_scan_tree : Nat -> Pair String Nat -> Nat -> Nat -> JsonStringProgress :=
     json_string_scan_tree_using False;
 
-def json_string_scan_depth (fuel : Nat) : Nat :=
-    json_scan_depth fuel;
+def json_string_scan_depth (fuel : Nat) : Nat := json_scan_depth fuel;
 
 def json_string_scan : Nat -> Pair String Nat -> Nat -> List Nat -> Pair (Maybe String) Nat :=
     fun (fuel : Nat) => fun (input : Pair String Nat) => fun (i : Nat) => fun (acc : List Nat) =>
@@ -416,52 +309,38 @@ def json_string_scan : Nat -> Pair String Nat -> Nat -> List Nat -> Pair (Maybe 
 -- valid scalars and can produce NUL.
 def json_string_parse (s : String) (i : Nat) : Pair (Maybe String) Nat :=
     let len : Nat := prim_string_length s in
-    match andb(ltb_nat i len, eqNat(json_ch_at s i, ch_quote)) with
-    | False => MkPair(Maybe String, Nat, Nothing String, i)
-    | True => json_string_scan(sub len i, MkPair String Nat s len, S i, Nil Nat)
-    end;
+    if andb(ltb_nat i len, eqNat(json_ch_at s i, ch_quote)) then
+      json_string_scan(sub len i, MkPair String Nat s len, S i, Nil Nat)
+    else MkPair(Maybe String, Nat, Nothing String, i);
 
-def parse_string_lit (fuel : Nat) (s : String) (i0 : Nat) : ParseR :=
-    match fuel with
+def parse_string_lit (fuel : Nat) (s : String) (i0 : Nat) : ParseR := match fuel with
     | Z => PErr i0
-    | S _ =>
-        match json_string_parse s i0 with
-        | MkPair decoded next =>
-            match decoded with
-            | Nothing => PErr next
-            | Just text => POk(JStr text, next)
-            end
-        end
+    | S _ => let (MkPair decoded next) := json_string_parse s i0 in
+        match decoded with | Just text => POk(JStr text, next) | Nothing => PErr next end
     end;
 
-def json_is_digit (c : Nat) : Bool :=
-    andb(lebNat 48 c, lebNat c 57);
+def json_is_digit (c : Nat) : Bool := andb(lebNat 48 c, lebNat c 57);
 
 def json_consume_digits (s : String) (start : Nat) : Nat :=
-    json_scan_prefix
-      (fun (offset : Nat) => if json_is_digit (json_ch_at s offset) then 1 else Z)
+    json_scan_prefix (fun (offset : Nat) => if json_is_digit (json_ch_at s offset) then 1 else Z)
       start (sub (prim_string_length s) start);
 
-private def json_finish_number (s : String) (start : Nat) (after_mantissa : Nat)
-    (marker : Nat) : ParseR :=
+private def json_finish_number (s : String) (start : Nat) (after_mantissa : Nat) (marker : Nat) : ParseR :=
     if orb(eqNat marker 69, eqNat marker 101) then
       let exponent_start : Nat := add 1 after_mantissa in
       let sign : Nat := json_ch_at s exponent_start in
       let digits_start : Nat :=
-        if orb(eqNat sign ch_plus, eqNat sign ch_minus) then add 1 exponent_start
-        else exponent_start in
+        if orb(eqNat sign ch_plus, eqNat sign ch_minus) then add 1 exponent_start else exponent_start in
       let after_exponent : Nat := json_consume_digits s digits_start in
       if eqNat after_exponent digits_start then PErr digits_start
       else POk(JNum (prim_string_slice s start (sub after_exponent start)), after_exponent)
     else POk(JNum (prim_string_slice s start (sub after_mantissa start)), after_mantissa);
 
 def parse_num (s : String) (i : Nat) : ParseR :=
-    let after_sign : Nat :=
-      if eqNat(json_ch_at s i, 45) then S i else i in
+    let after_sign : Nat := if eqNat(json_ch_at s i, 45) then S i else i in
     let first : Nat := json_ch_at s after_sign in
     if json_is_digit first then
-      let after_int : Nat :=
-        if eqNat first 48 then S after_sign else json_consume_digits(s, S after_sign) in
+      let after_int : Nat := if eqNat first 48 then S after_sign else json_consume_digits(s, S after_sign) in
       let delimiter : Nat := json_ch_at s after_int in
       if andb(eqNat first 48, json_is_digit delimiter) then PErr after_int
       else if eqNat delimiter 46 then
@@ -476,10 +355,7 @@ def parse_num (s : String) (i : Nat) : ParseR :=
 def json_number_valid (lexeme : String) : Bool :=
     let len : Nat := prim_string_length lexeme in
     let input : String := prim_string_slice lexeme Z len in
-    match parse_num input Z with
-    | PErr _ => False
-    | POk _ next => eqNat len next
-    end;
+    if let POk _ next := parse_num input Z then eqNat len next else False;
 
 -- Accept an unsigned integer lexeme within the inclusive maximum.
 def json_number_to_nat (maximum : Nat) (lexeme : String) : Maybe Nat :=
@@ -489,8 +365,7 @@ def json_number_to_nat (maximum : Nat) (lexeme : String) : Maybe Nat :=
     else if andb (ltb_nat 1 len) (eqNat (json_ch_at input Z) 48) then Nothing Nat
     else
       let (MkPair quotient remainder) := divmod_nat maximum 10 in
-      (fix convert (left : Nat) (offset : Nat) (value : Nat) : Maybe Nat :=
-        match left with
+      (fix convert (left : Nat) (offset : Nat) (value : Nat) : Maybe Nat := match left with
         | Z => Just Nat value
         | S rest =>
           let byte : Nat := json_ch_at input offset in
@@ -520,96 +395,52 @@ def parse_head (fuel : Nat) (s : String) (i0 : Nat) : ParseHead :=
     else PHError i;
 
 def parse_val : Nat -> Nat -> String -> Nat -> ParseR :=
-  fix parse_val (depth : Nat) (fuel : Nat) (s : String) (i0 : Nat) : ParseR :=
-    match depth with
+  fix parse_val (depth : Nat) (fuel : Nat) (s : String) (i0 : Nat) : ParseR := match depth with
     | Z => PErr i0
-    | S depth' =>
-      match fuel with
+    | S depth' => match fuel with
       | Z => PErr i0
-      | S fuel' =>
-        match parse_head fuel s i0 with
+      | S fuel' => match parse_head fuel s i0 with
         | PHReady r => r
         | PHArray i =>
-            (fix go (f2 : Nat) (j0 : Nat) (acc : List Json) : ParseR :=
-                match f2 with
+            (fix go (f2 : Nat) (j0 : Nat) (acc : List Json) : ParseR := match f2 with
                 | Z => PErr j0
-                | S f2' =>
-                    let j : Nat := skip_ws fuel s j0 in
-                    match eqNat(json_ch_at s j, 93) with
-                    | True =>
-                        match acc with
-                        | Nil => POk(JArr (Nil Json), S j)
-                        | Cons _ _ => PErr j
-                        end
-                    | False =>
-                        match parse_val depth' fuel' s j with
-                        | PErr e => PErr e
-                        | POk v j2 =>
-                            let j3 : Nat := skip_ws fuel s j2 in
-                            match eqNat(json_ch_at s j3, 44) with
-                            | True => go(f2', add 1 j3, Cons Json v acc)
-                            | False =>
-                                match eqNat(json_ch_at s j3, 93) with
-                                | True =>
-                                    POk(JArr (reverse(Json, Cons Json v acc)), S j3)
-                                | False => PErr j3
-                                end
-                            end
-                        end
-                    end
+                | S f2' => let j : Nat := skip_ws fuel s j0 in
+                    if eqNat(json_ch_at s j, 93) then
+                      if let Nil := acc then POk(JArr (Nil Json), S j) else PErr j
+                    else match parse_val depth' fuel' s j with
+                      | PErr e => PErr e
+                      | POk v j2 => let j3 : Nat := skip_ws fuel s j2 in
+                          if eqNat(json_ch_at s j3, 44) then go(f2', add 1 j3, Cons Json v acc)
+                          else if eqNat(json_ch_at s j3, 93) then POk(JArr (reverse(Json, Cons Json v acc)), S j3)
+                          else PErr j3
+                      end
                 end) fuel (S i) (Nil Json)
         | PHObject i =>
-            (fix go (f2 : Nat) (j0 : Nat)
-                (acc : List (Pair String Json)) : ParseR :=
-                match f2 with
+            (fix go (f2 : Nat) (j0 : Nat) (acc : List (Pair String Json)) : ParseR := match f2 with
                 | Z => PErr j0
-                | S f2' =>
-                    let j : Nat := skip_ws fuel s j0 in
-                    match eqNat(json_ch_at s j, 125) with
-                    | True =>
-                        match acc with
-                        | Nil => POk(JObj (Nil (Pair String Json)), S j)
-                        | Cons _ _ => PErr j
-                        end
-                    | False =>
-                        match parse_string_lit fuel s j with
-                        | PErr e => PErr e
-                        | POk ks j1 =>
-                            match ks with
-                            | JStr k =>
-                                let j2 : Nat := skip_ws fuel s j1 in
-                                match eqNat(json_ch_at s j2, 58) with
-                                | False => PErr j2
-                                | True =>
-                                    match parse_val depth' fuel' s (S j2) with
-                                    | PErr e => PErr e
-                                    | POk v j3 =>
-                                        let j4 : Nat := skip_ws fuel s j3 in
-                                        let acc' : List (Pair String Json) :=
-                                          Cons (Pair String Json)
-                                            (MkPair String Json k v) acc in
-                                        match eqNat(json_ch_at s j4, 44) with
-                                        | True => go f2' (S j4) acc'
-                                        | False =>
-                                            match eqNat(json_ch_at s j4, 125) with
-                                            | True =>
-                                                POk
-                                                  (JObj
-                                                    (reverse(Pair String Json, acc')))
-                                                  (S j4)
-                                            | False => PErr j4
-                                            end
-                                        end
-                                    end
-                                end
-                            | JNull => PErr j
-                            | JBool _ => PErr j
-                            | JNum _ => PErr j
-                            | JArr _ => PErr j
-                            | JObj _ => PErr j
-                            end
-                        end
-                    end
+                | S f2' => let j : Nat := skip_ws fuel s j0 in
+                    if eqNat(json_ch_at s j, 125) then
+                      if let Nil := acc then POk(JObj (Nil (Pair String Json)), S j) else PErr j
+                    else match parse_string_lit fuel s j with
+                      | PErr e => PErr e
+                      | POk ks j1 => match ks with
+                          | JStr k => let j2 : Nat := skip_ws fuel s j1 in
+                            if eqNat(json_ch_at s j2, 58) then
+                              match parse_val depth' fuel' s (S j2) with
+                              | PErr e => PErr e
+                              | POk v j3 => let j4 : Nat := skip_ws fuel s j3 in
+                                  let acc' : List (Pair String Json) :=
+                                    Cons (Pair String Json) (MkPair String Json k v) acc in
+                                  if eqNat(json_ch_at s j4, 44) then go f2' (S j4) acc'
+                                  else if eqNat(json_ch_at s j4, 125) then
+                                    POk (JObj (reverse(Pair String Json, acc'))) (S j4)
+                                  else PErr j4
+                              end
+                            else PErr j2
+                          | JNull => PErr j | JBool _ => PErr j | JNum _ => PErr j
+                          | JArr _ => PErr j | JObj _ => PErr j
+                          end
+                      end
                 end) fuel (S i) (Nil (Pair String Json))
         | PHError e => PErr e
         end
@@ -626,18 +457,11 @@ def parse_json (s : String) : Maybe Json :=
     match parse_val json_max_depth fuel input Z with
     | PErr _ => Nothing Json
     | POk v i =>
-        let i2 : Nat := skip_ws fuel input i in
-        match lebNat len i2 with
-        | True => Just Json v
-        | False => Nothing Json
-        end
+        let i2 : Nat := skip_ws fuel input i in if lebNat len i2 then Just Json v else Nothing Json
     end;
 
 def json_roundtrip_ok (s : String) : Bool :=
-    match parse_json s with
-    | Nothing => False
-    | Just j => prim_string_eq(json_print j, s)
-    end;
+    if let Just j := parse_json s then prim_string_eq(json_print j, s) else False;
 
 -- Limits in order: wire bytes, depth, total values, decoded bytes per string
 -- or key, bytes per number lexeme, fields per object, and work.
@@ -676,8 +500,7 @@ private def json_utf8_width (s : String) (index : Nat) : Nat :=
         let low : Nat := if eqNat first 224 then 160 else 128 in
         let high : Nat := if eqNat first 237 then 159 else 191 in
         let third : Nat := json_ch_at s (add index 2) in
-        if andb (json_between low second high) (json_between 128 third 191) then 3
-        else Z
+        if andb (json_between low second high) (json_between 128 third 191) then 3 else Z
       else if json_between 240 first 244 then
         let low : Nat := if eqNat first 240 then 144 else 128 in
         let high : Nat := if eqNat first 244 then 143 else 191 in
@@ -695,31 +518,24 @@ private def json_invalid_utf8 (s : String) (len : Nat) : Maybe Nat :=
 private def json_check_unique_key (key : String) (offset : Nat)
     : List String -> Nat -> Either JsonCodecError Nat :=
     let len : Nat := prim_string_length key in
-    fix check (seen : List String) (work_left : Nat) : Either JsonCodecError Nat :=
-      match seen with
+    fix check (seen : List String) (work_left : Nat) : Either JsonCodecError Nat := match seen with
       | Nil => Right JsonCodecError Nat work_left
-      | Cons previous rest =>
-        let cost : Nat := S (minNat len (prim_string_length previous)) in
+      | Cons previous rest => let cost : Nat := S (minNat len (prim_string_length previous)) in
         if ltb_nat work_left cost then Left JsonCodecError Nat (JsonWorkLimit offset)
         else if prim_string_eq key previous then Left JsonCodecError Nat (JsonDuplicateKey offset)
         else check rest (sub work_left cost)
       end;
 
 private def json_check_token_size (string_bytes : Nat) (number_bytes : Nat)
-    (value : Json) (offset : Nat) : Maybe JsonCodecError :=
-    match value with
+    (value : Json) (offset : Nat) : Maybe JsonCodecError := match value with
     | JStr text =>
-      if ltb_nat string_bytes (prim_string_length text) then
-        Just JsonCodecError (JsonStringLimit offset)
+      if ltb_nat string_bytes (prim_string_length text) then Just JsonCodecError (JsonStringLimit offset)
       else Nothing JsonCodecError
     | JNum lexeme =>
-      if ltb_nat number_bytes (prim_string_length lexeme) then
-        Just JsonCodecError (JsonNumberLimit offset)
+      if ltb_nat number_bytes (prim_string_length lexeme) then Just JsonCodecError (JsonNumberLimit offset)
       else Nothing JsonCodecError
-    | JNull => Nothing JsonCodecError
-    | JBool _ => Nothing JsonCodecError
-    | JArr _ => Nothing JsonCodecError
-    | JObj _ => Nothing JsonCodecError
+    | JNull => Nothing JsonCodecError | JBool _ => Nothing JsonCodecError
+    | JArr _ => Nothing JsonCodecError | JObj _ => Nothing JsonCodecError
     end;
 
 private inductive JsonDecoded : Type :=
@@ -728,8 +544,7 @@ private inductive JsonDecoded : Type :=
 private def JsonParsed : Type := Either JsonCodecError JsonDecoded;
 
 private def json_codec_parsed (value : Json) (offset : Nat) (nodes_left : Nat) (work_left : Nat)
-    : JsonParsed :=
-    Right JsonCodecError JsonDecoded (MkJsonDecoded value offset nodes_left work_left);
+    : JsonParsed := Right JsonCodecError JsonDecoded (MkJsonDecoded value offset nodes_left work_left);
 
 private def json_codec_parse_error (error : JsonCodecError) : JsonParsed :=
     Left JsonCodecError JsonDecoded error;
@@ -746,14 +561,12 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
           | PHError error => json_codec_parse_error (JsonSyntax error)
           | PHReady result => match result with
             | PErr error => json_codec_parse_error (JsonSyntax error)
-            | POk value next =>
-              match json_check_token_size string_bytes number_bytes value offset with
+            | POk value next => match json_check_token_size string_bytes number_bytes value offset with
               | Nothing => json_codec_parsed value next child_nodes work
               | Just error => json_codec_parse_error error
               end
             end
-          | PHArray opening =>
-            let first : Nat := skip_ws len input (add opening 1) in
+          | PHArray opening => let first : Nat := skip_ws len input (add opening 1) in
             if eqNat (json_ch_at input first) ch_rbrack then
               json_codec_parsed (JArr (Nil Json)) (add first 1) child_nodes work
             else
@@ -761,11 +574,9 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
                   (acc : List Json) : JsonParsed :=
                 match fuel with
                 | Z => json_codec_parse_error (JsonSyntax item_start)
-                | S rest =>
-                  match parse child_depth item_start available_nodes available_work with
+                | S rest => match parse child_depth item_start available_nodes available_work with
                   | Left error => json_codec_parse_error error
-                  | Right parsed =>
-                    let (MkJsonDecoded value next nodes_left work_left) := parsed in
+                  | Right parsed => let (MkJsonDecoded value next nodes_left work_left) := parsed in
                     let delimiter : Nat := skip_ws len input next in
                     let new_acc : List Json := Cons Json value acc in
                     let marker : Nat := json_ch_at input delimiter in
@@ -776,8 +587,7 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
                     else json_codec_parse_error (JsonSyntax delimiter)
                   end
                 end) (sub len first) first child_nodes work (Nil Json)
-          | PHObject opening =>
-            let first : Nat := skip_ws len input (add opening 1) in
+          | PHObject opening => let first : Nat := skip_ws len input (add opening 1) in
             if eqNat (json_ch_at input first) ch_rbrace then
               json_codec_parsed (JObj (Nil (Pair String Json))) (add first 1) child_nodes work
             else
@@ -786,12 +596,10 @@ private def json_parse_bounded (input : String) (len : Nat) (string_bytes : Nat)
                 let key_start : Nat := skip_ws len input field_start in
                 match remaining_fields with
                 | Z => json_codec_parse_error (JsonFieldLimit key_start)
-                | S rest =>
-                  let (MkPair decoded next) := json_string_parse input key_start in
+                | S rest => let (MkPair decoded next) := json_string_parse input key_start in
                   match decoded with
                   | Nothing => json_codec_parse_error (JsonSyntax next)
-                  | Just key =>
-                    let colon : Nat := skip_ws len input next in
+                  | Just key => let colon : Nat := skip_ws len input next in
                     if ltb_nat string_bytes (prim_string_length key) then
                       json_codec_parse_error (JsonStringLimit key_start)
                     else if notb (eqNat (json_ch_at input colon) ch_colon) then
@@ -836,8 +644,7 @@ def parse_json_checked (limits : JsonCodecLimits) (source : String) : Either Jso
         match json_parse_bounded input len string_bytes number_bytes fields
             (minNat depth json_max_depth) Z nodes (sub work len) with
         | Left error => Left JsonCodecError Json error
-        | Right parsed =>
-          let (MkJsonDecoded value offset _ _) := parsed in
+        | Right parsed => let (MkJsonDecoded value offset _ _) := parsed in
           let next : Nat := skip_ws len input offset in
           if eqNat next len then Right JsonCodecError Json value
           else Left JsonCodecError Json (JsonTrailingData next)
@@ -866,21 +673,17 @@ private def json_emit (max_bytes : Nat) (cursor : JsonPrintCursor) (fragment : S
     else json_codec_printed end_offset nodes_left (sub work_left fragment_bytes) (json_print_push parts fragment);
 
 private def json_escape_slice (input : String) (start : Nat) (size : Nat) : String :=
-    prim_string_of_char_codes
-      (esc_codes (prim_string_to_char_codes (prim_string_slice input start size)));
+    prim_string_of_char_codes (esc_codes (prim_string_to_char_codes (prim_string_slice input start size)));
 
 private def json_escape_checked_string (input : String) (len : Nat) : String :=
     let escaped : String :=
-      (fix escape (depth : Nat) (start : Nat) (size : Nat) : String :=
-        match depth with
+      (fix escape (depth : Nat) (start : Nat) (size : Nat) : String := match depth with
         | Z => json_escape_slice input start size
         | S rest =>
           if lebNat size 32 then json_escape_slice input start size
           else
             let half : Nat := div_nat size 2 in
-            prim_string_concat
-              (escape rest start half)
-              (escape rest (add start half) (sub size half))
+            prim_string_concat (escape rest start half) (escape rest (add start half) (sub size half))
         end) (json_scan_depth len) Z len in
     prim_string_concat "\"" (prim_string_concat escaped "\"");
 
@@ -919,16 +722,14 @@ private def json_print_bounded (bytes : Nat) (string_bytes : Nat) (number_bytes 
           | JBool bit => json_emit bytes next (if bit then "true" else "false")
           | JNum lexeme => json_emit_token bytes string_bytes number_bytes next value lexeme False
           | JStr text => json_emit_token bytes string_bytes number_bytes next value text True
-          | JArr items =>
-            match json_emit bytes next "[" with
+          | JArr items => match json_emit bytes next "[" with
             | Left error => json_codec_print_error error
             | Right opened =>
               (fix loop (remaining : List Json) (current : JsonPrintCursor)
                   (separator : String) : JsonPrinted :=
                 match remaining with
                 | Nil => json_emit bytes current "]"
-                | Cons item rest =>
-                  match json_emit bytes current separator with
+                | Cons item rest => match json_emit bytes current separator with
                   | Left error => json_codec_print_error error
                   | Right ready => match render child_depth ready item with
                     | Left error => json_codec_print_error error
@@ -937,28 +738,23 @@ private def json_print_bounded (bytes : Nat) (string_bytes : Nat) (number_bytes 
                   end
                 end) items opened ""
             end
-          | JObj members =>
-            match json_emit bytes next "{" with
+          | JObj members => match json_emit bytes next "{" with
             | Left error => json_codec_print_error error
             | Right opened =>
               (fix loop (remaining : List (Pair String Json)) (current : JsonPrintCursor)
                   (remaining_fields : Nat) (seen : List String) (separator : String) : JsonPrinted :=
                 match remaining with
                 | Nil => json_emit bytes current "}"
-                | Cons member rest =>
-                  match remaining_fields with
-                  | Z =>
-                    let (MkJsonPrintCursor at _ _ _) := current in
+                | Cons member rest => match remaining_fields with
+                  | Z => let (MkJsonPrintCursor at _ _ _) := current in
                     json_codec_print_error (JsonFieldLimit at)
-                  | S fields_left =>
-                    let (MkPair key item) := member in
+                  | S fields_left => let (MkPair key item) := member in
                     match json_emit bytes current separator with
                     | Left error => json_codec_print_error error
                     | Right ready =>
                       match json_emit_token bytes string_bytes number_bytes ready (JStr key) key True with
                       | Left error => json_codec_print_error error
-                      | Right named =>
-                        let (MkJsonPrintCursor start _ _ _) := ready in
+                      | Right named => let (MkJsonPrintCursor start _ _ _) := ready in
                         let (MkJsonPrintCursor at nodes_left work_left output) := named in
                         match json_check_unique_key key start seen work_left with
                         | Left error => json_codec_print_error error
@@ -968,8 +764,7 @@ private def json_print_bounded (bytes : Nat) (string_bytes : Nat) (number_bytes 
                           | Left error => json_codec_print_error error
                           | Right value_start => match render child_depth value_start item with
                             | Left error => json_codec_print_error error
-                            | Right after_item =>
-                              loop rest after_item fields_left (Cons String key seen) ","
+                            | Right after_item => loop rest after_item fields_left (Cons String key seen) ","
                             end
                           end
                         end
@@ -990,8 +785,6 @@ def json_print_checked (limits : JsonCodecLimits) (value : Json)
     match json_print_bounded bytes string_bytes number_bytes fields
         (minNat depth json_max_depth) initial value with
     | Left error => Left JsonCodecError (List Nat) error
-    | Right cursor =>
-      let (MkJsonPrintCursor _ _ _ parts) := cursor in
-      Right JsonCodecError (List Nat)
-        (prim_string_to_char_codes (json_print_finish parts (Nothing String)))
+    | Right cursor => let (MkJsonPrintCursor _ _ _ parts) := cursor in
+      Right JsonCodecError (List Nat) (prim_string_to_char_codes (json_print_finish parts (Nothing String)))
     end;

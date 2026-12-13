@@ -1,67 +1,52 @@
 -- Verify staged bytes before replacement. An interrupted run can leave the
 -- staging file behind.
-import "native_path.ouro",
-  "../std/fsx.ouro";
+import "native_path.ouro", "../std/fsx.ouro";
 
 def native_build_slash : Nat := 47;
 def native_build_backslash : Nat := 92;
 
-def native_build_dirname (path : String) : String :=
-    native_path_dirname path;
+def native_build_dirname (path : String) : String := native_path_dirname path;
 
-def native_build_output_cleanup (scratch : String) (error : FsError)
-    : IO (Either FsError Unit) :=
+def native_build_output_cleanup (scratch : String) (error : FsError) : IO (Either FsError Unit) :=
     match! fsx_remove_if_exists scratch with
-    | Left cleanup => fs_err Unit
-        (FsOperationFailed
-          (str_cat3(fs_error_message error, "; cleanup: ", fs_error_message cleanup))
-          scratch)
+    | Left cleanup => fs_err Unit (FsOperationFailed
+        (str_cat3(fs_error_message error, "; cleanup: ", fs_error_message cleanup)) scratch)
     | Right _ => fs_err Unit error
     end
 
 def native_build_commit_checked (output : String) (scratch : String) (content : String)
-    : IO (Either FsError Unit) :=
-    match! fs_read_checked scratch with
+    : IO (Either FsError Unit) := match! fs_read_checked scratch with
     | Left e => native_build_output_cleanup scratch e
-    | Right written =>
-        if prim_string_eq written content then
-          match! fs_rename_checked scratch output with
-          | Left e => native_build_output_cleanup scratch e
-          | Right _ => fs_ok Unit MkUnit
-          end
-        else
-          native_build_output_cleanup scratch
-            (FsOperationFailed "verify staged output" output)
+    | Right written => if prim_string_eq written content then match! fs_rename_checked scratch output with
+        | Left e => native_build_output_cleanup scratch e
+        | Right _ => fs_ok Unit MkUnit
+        end
+      else native_build_output_cleanup scratch (FsOperationFailed "verify staged output" output)
     end
 
 -- The caller reserves scratch beside output so publication uses a
 -- same-directory rename.
 def native_build_stage_checked (output : String) (scratch : String) (content : String)
-    : IO (Either FsError Unit) :=
-    match! fs_check_file scratch with
+    : IO (Either FsError Unit) := match! fs_check_file scratch with
     | Left e => native_build_output_cleanup scratch e
-    | Right _ =>
-        match! fs_write_checked scratch content with
-        | Left e => native_build_output_cleanup scratch e
-        | Right _ => native_build_commit_checked output scratch content
-        end
+    | Right _ => match! fs_write_checked scratch content with
+      | Left e => native_build_output_cleanup scratch e
+      | Right _ => native_build_commit_checked output scratch content
+      end
     end
 
-def native_build_publish_checked (output : String) (content : String)
-    : IO (Either FsError Unit) :=
+def native_build_publish_checked (output : String) (content : String) : IO (Either FsError Unit) :=
     match fs_nonempty_path output with
     | Left e => fs_err Unit e
     | Right _ =>
         do let! isdir := fs_is_dir output;
            if isdir then fs_err(Unit, FsExpectedFile output)
-           else
-             let directory : String := native_build_dirname output in
+           else let directory : String := native_build_dirname output in
              match! fs_mkdir_p_checked directory with
              | Left e => fs_err Unit e
              | Right _ =>
                  do let! scratch := prim_fs_temp_file_in directory;
-                    if prim_string_eq scratch "" then
-                      fs_err(Unit, FsOperationFailed "temp_file" directory)
+                    if prim_string_eq scratch "" then fs_err(Unit, FsOperationFailed "temp_file" directory)
                     else native_build_stage_checked output scratch content
              end
     end;

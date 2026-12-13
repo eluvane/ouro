@@ -1,9 +1,5 @@
-import "../../std/json_types.ouro",
-  "../quality/json_surface.ouro",
-  "../../std/jsonrpc.ouro",
-  "../../std/semver.ouro",
-  "../../std/fs.ouro",
-  "seal.ouro";
+import "../../std/json_types.ouro", "../quality/json_surface.ouro", "../../std/jsonrpc.ouro",
+  "../../std/semver.ouro", "../../std/fs.ouro", "seal.ouro";
 
 def pkg_manifest_name : String := "Ouro.seal";
 
@@ -13,48 +9,31 @@ def pkg_lock_name : String := "Ouro.lock";
 inductive Pkg : Type :=
   | MkPkg : String -> String -> List (Pair String String) -> String -> Pkg;
 
-def pkg_name (p : Pkg) : String :=
-    let (MkPkg n _ _ _) := p in
-    n;
+def pkg_name (p : Pkg) : String := let (MkPkg n _ _ _) := p in n;
 
-def pkg_version (p : Pkg) : String :=
-    let (MkPkg _ v _ _) := p in
-    v;
+def pkg_version (p : Pkg) : String := let (MkPkg _ v _ _) := p in v;
 
-def pkg_deps (p : Pkg) : List (Pair String String) :=
-    let (MkPkg _ _ d _) := p in
-    d;
+def pkg_deps (p : Pkg) : List (Pair String String) := let (MkPkg _ _ d _) := p in d;
 
-def pkg_registry (p : Pkg) : String :=
-    let (MkPkg _ _ _ r) := p in
-    r;
+def pkg_registry (p : Pkg) : String := let (MkPkg _ _ _ r) := p in r;
 
-def pkg_ident_ok (name : String) : Bool :=
-    seal_package_name_ok name;
+def pkg_ident_ok (name : String) : Bool := seal_package_name_ok name;
 
-def pkg_dep_name_ok (d : Pair String String) : Bool :=
-    let (MkPair name _) := d in
-    pkg_ident_ok name;
+def pkg_dep_name_ok (d : Pair String String) : Bool := let (MkPair name _) := d in pkg_ident_ok name;
 
 def seal_dep_pair (p : Pair String SealVal) : Pair String String :=
-    let (MkPair k v) := p in
-    MkPair String String k (seal_val_text v);
+    let (MkPair k v) := p in MkPair String String k (seal_val_text v);
 
 def seal_to_pkg (d : SealDoc) : Pkg :=
     let project : List (Pair String SealVal) := seal_block_named d "project" in
     let deps : List (Pair String SealVal) := seal_block_named d "deps" in
-    let registry : List (Pair String SealVal) :=
-      seal_block_named d "registry" in
-    MkPkg (seal_field_text project "name" "")
-      (seal_field_text project "version" "0.0.0")
+    let registry : List (Pair String SealVal) := seal_block_named d "registry" in
+    MkPkg (seal_field_text project "name" "") (seal_field_text project "version" "0.0.0")
       (map(Pair String SealVal, Pair String String, seal_dep_pair, deps))
       (seal_field_text registry "source" "");
 
 def pkg_parse (text : String) : Maybe Pkg :=
-    match seal_parse text with
-    | Nothing => Nothing Pkg
-    | Just d => Just(Pkg, seal_to_pkg d)
-    end;
+    match seal_parse text with | Nothing => Nothing Pkg | Just d => Just(Pkg, seal_to_pkg d) end;
 
 def seal_from_pkg (p : Pkg) : SealDoc :=
     seal_put_identity (MkSealDoc(seal_format_version, Nil SealBlock))
@@ -63,43 +42,35 @@ def seal_from_pkg (p : Pkg) : SealDoc :=
 def pkg_manifest_ok (p : Pkg) : Bool :=
     andb (pkg_ident_ok (pkg_name p))
       (andb (all(Pair String String, pkg_dep_name_ok, pkg_deps p))
-        (maybe Semver Bool False (fun (_v : Semver) => True)
-          (sv_parse (pkg_version p))));
+        (maybe Semver Bool False (fun (_v : Semver) => True) (sv_parse (pkg_version p))));
 
-def pkg_render (p : Pkg) : String :=
-    seal_render (seal_from_pkg p);
+def pkg_render (p : Pkg) : String := seal_render (seal_from_pkg p);
 
 def pkg_new (name : String) (registry : String) : Pkg :=
     MkPkg name "0.1.0" (Nil (Pair String String)) registry;
 
 -- Adding a dependency twice replaces the range instead of duplicating it.
 def pkg_with_dep (p : Pkg) (name : String) (range : String) : Pkg :=
-    let (MkPkg n v ds r) := p in
-    MkPkg n v (assoc_insert String String str_eq name range ds) r;
+    let (MkPkg n v ds r) := p in MkPkg n v (assoc_insert String String str_eq name range ds) r;
 
 def pkg_without_dep (p : Pkg) (name : String) : Pkg :=
-    let (MkPkg n v ds r) := p in
-    MkPkg n v (assoc_delete String String str_eq name ds) r;
+    let (MkPkg n v ds r) := p in MkPkg n v (assoc_delete String String str_eq name ds) r;
 
-def pkg_has_dep (p : Pkg) (name : String) : Bool :=
-    assoc_mem String String str_eq name (pkg_deps p);
+def pkg_has_dep (p : Pkg) (name : String) : Bool := assoc_mem String String str_eq name (pkg_deps p);
 
-def pkg_range_known (r : SvRange) : Bool :=
-    if let SvBad := r then False else True;
+def pkg_range_known (r : SvRange) : Bool := if let SvBad := r then False else True;
 
 -- "*" is a wildcard. An empty or unreadable range is not rewritten as one.
 def pkg_range_ok (range : String) : Bool :=
-    andb (notb (str_null (str_trim range)))
-      (pkg_range_known (sv_range_parse range));
+    andb (notb (str_null (str_trim range))) (pkg_range_known (sv_range_parse range));
 
 inductive PkgVersionError : Type :=
   | PkgVersionMismatch : String -> String -> String -> PkgVersionError;
 
 def pkg_version_error_message (error : PkgVersionError) : String :=
     match error with
-    | PkgVersionMismatch name range version =>
-        str_cat3 (str_concat "version mismatch for " name)
-          (str_concat ": want " range) (str_concat ", found " version)
+    | PkgVersionMismatch name range version => str_cat3 (str_concat "version mismatch for " name)
+        (str_concat ": want " range) (str_concat ", found " version)
     end;
 
 def pkg_version_range_checked (name : String) (range : String) (version : String)
@@ -117,8 +88,7 @@ def digest_mix_codes : List Nat -> Nat -> Nat :=
   fix digest_mix_codes (cs : List Nat) (acc : Nat) : Nat :=
     match cs with
     | Nil => acc
-    | Cons c rest =>
-        digest_mix_codes(rest, mod_nat(add(mul acc 31, S c), digest_mod))
+    | Cons c rest => digest_mix_codes(rest, mod_nat(add(mul acc 31, S c), digest_mod))
     end;
 
 inductive Digest : Type :=
@@ -129,35 +99,26 @@ def digest_empty : Digest := MkDigest Z Z (S Z);
 def digest_step (d : Digest) (path : String) (body : String) : Digest :=
     let (MkDigest file_count body_bytes mix) := d in
     MkDigest (S file_count) (add(body_bytes, str_len body))
-      (digest_mix_codes (str_codes body)
-        (digest_mix_codes(str_codes path, mix)));
+      (digest_mix_codes (str_codes body) (digest_mix_codes(str_codes path, mix)));
 
 def digest_show (d : Digest) : String :=
     let (MkDigest file_count body_bytes mix) := d in
     str_cat3 (str_concat("files=", prim_string_of_nat file_count))
-      (str_concat(",bytes=", prim_string_of_nat body_bytes))
-      (str_concat(",mix=", prim_string_of_nat mix));
+      (str_concat(",bytes=", prim_string_of_nat body_bytes)) (str_concat(",mix=", prim_string_of_nat mix));
 
 inductive Locked : Type :=
   | MkLocked : String -> String -> String -> String -> Locked;
 
-def locked_name (l : Locked) : String :=
-    let (MkLocked n _ _ _) := l in
-    n;
+def locked_name (l : Locked) : String := let (MkLocked n _ _ _) := l in n;
 
-def locked_version (l : Locked) : String :=
-    let (MkLocked _ v _ _) := l in
-    v;
+def locked_version (l : Locked) : String := let (MkLocked _ v _ _) := l in v;
 
-def locked_digest (l : Locked) : String :=
-    let (MkLocked _ _ _ d) := l in
-    d;
+def locked_digest (l : Locked) : String := let (MkLocked _ _ _ d) := l in d;
 
 def pkg_locked_digest_is_sha256 (l : Locked) : Bool :=
     let text : String := locked_digest l in
     if andb (eq_nat (str_len text) 71) (str_starts text "sha256:") then
-      all Nat (fun (c : Nat) => orb (is_digit c) (between 97 102 c))
-        (str_codes (str_slice text 7 64))
+      all Nat (fun (c : Nat) => orb (is_digit c) (between 97 102 c)) (str_codes (str_slice text 7 64))
     else False;
 
 def locked_to_json (l : Locked) : Json :=
@@ -176,8 +137,7 @@ private def lock_unique_strings : List String -> Bool :=
     fix unique (names : List String) : Bool :=
       match names with
       | Nil => True
-      | Cons name rest =>
-          if any String (str_eq name) rest then False else unique rest
+      | Cons name rest => if any String (str_eq name) rest then False else unique rest
       end;
 
 private def lock_unique_names (ls : List Locked) : Bool :=
@@ -214,45 +174,34 @@ def pkg_lock_error_message (error : PkgLockError) : String :=
 def pkg_lock_render_sha256 (ls : List Locked) : Either PkgLockError String :=
     match find Locked (fun (entry : Locked) => notb (lock_v2_name_ok (locked_name entry))) ls with
     | Just invalid => Left PkgLockError String (PkgLockInvalidName (locked_name invalid))
-    | Nothing =>
-        if lock_unique_names ls then
-          match find Locked (fun (entry : Locked) => notb (pkg_locked_digest_is_sha256 entry)) ls with
-          | Just invalid => Left PkgLockError String (PkgLockInvalidDigest (locked_name invalid))
-          | Nothing =>
-              let fields : List (Pair String Json) :=
-                [ MkPair String Json "lockVersion" (JNum "2")
-                , lock_packages_field ls ] in
-              Right PkgLockError String (str_concat (gate_json_print (JObj fields)) "\n")
-          end
-        else Left PkgLockError String PkgLockDuplicateNames
+    | Nothing => if lock_unique_names ls then
+        match find Locked (fun (entry : Locked) => notb (pkg_locked_digest_is_sha256 entry)) ls with
+        | Just invalid => Left PkgLockError String (PkgLockInvalidDigest (locked_name invalid))
+        | Nothing =>
+            let fields : List (Pair String Json) :=
+              [ MkPair String Json "lockVersion" (JNum "2")
+              , lock_packages_field ls ] in
+            Right PkgLockError String (str_concat (gate_json_print (JObj fields)) "\n")
+        end
+      else Left PkgLockError String PkgLockDuplicateNames
     end;
 
 def locked_of_json (j : Json) : Locked :=
-    MkLocked (json_field_str j "name" "")
-      (json_field_str j "version" "0.0.0")
-      (json_field_str j "source" "")
-      (json_field_str j "digest" "");
+    MkLocked (json_field_str j "name" "") (json_field_str j "version" "0.0.0")
+      (json_field_str j "source" "") (json_field_str j "digest" "");
 
 private def locked_json_fields_ok (j : Json) : Bool :=
-    all String
-      (fun (key : String) =>
-        match gate_jsonx_get_string j key with
-        | Nothing => False
-        | Just _ => True
-        end)
+    all String (fun (key : String) =>
+      match gate_jsonx_get_string j key with | Nothing => False | Just _ => True end)
       ["name", "version", "source", "digest"];
 
 private def lock_v2 (j : Json) : Maybe Bool :=
     match json_obj_get j "lockVersion" with
     | Nothing => Just Bool False
-    | Just value =>
-        match value with
+    | Just value => match value with
         | JNum version => if str_eq version "2" then Just Bool True else Nothing Bool
-        | JNull => Nothing Bool
-        | JBool _ => Nothing Bool
-        | JStr _ => Nothing Bool
-        | JArr _ => Nothing Bool
-        | JObj _ => Nothing Bool
+        | JNull => Nothing Bool | JBool _ => Nothing Bool | JStr _ => Nothing Bool
+        | JArr _ => Nothing Bool | JObj _ => Nothing Bool
         end
     end;
 
@@ -260,17 +209,14 @@ private def lock_unique_json : Nat -> Json -> Bool :=
     fix unique (fuel : Nat) (value : Json) : Bool :=
       match fuel with
       | Z => False
-      | S rest =>
-          match value with
+      | S rest => match value with
           | JArr entries => all Json (fun (entry : Json) => unique rest entry) entries
           | JObj fields =>
               if lock_unique_strings (map (Pair String Json) String (fst String Json) fields) then
                 all (Pair String Json) (fun (field : Pair String Json) => unique rest (snd String Json field)) fields
               else False
-          | JNull => True
-          | JBool _ => True
-          | JNum _ => True
-          | JStr _ => True
+          | JNull => True | JBool _ => True
+          | JNum _ => True | JStr _ => True
           end
       end;
 
@@ -296,9 +242,7 @@ def lock_parse_versioned (text : String) : Maybe (Pair Bool (List Locked)) :=
 def lock_parse (text : String) : Maybe (List Locked) :=
     match lock_parse_versioned text with
     | Nothing => Nothing (List Locked)
-    | Just parsed =>
-        let (MkPair _ locked) := parsed in
-        Just (List Locked) locked
+    | Just parsed => let (MkPair _ locked) := parsed in Just (List Locked) locked
     end;
 
 def lock_find (ls : List Locked) (name : String) : Maybe Locked :=
@@ -308,22 +252,18 @@ def lock_request_checked (ls : List Locked) (name : String) (range : String)
     : Either PkgVersionError (Maybe Locked) :=
     match lock_find ls name with
     | Nothing => Right PkgVersionError (Maybe Locked) (Nothing Locked)
-    | Just selected =>
-        match pkg_version_range_checked name range (locked_version selected) with
+    | Just selected => match pkg_version_range_checked name range (locked_version selected) with
         | Left error => Left PkgVersionError (Maybe Locked) error
         | Right _ => Right PkgVersionError (Maybe Locked) (Just Locked selected)
         end
     end;
 
 -- Relative registry paths resolve from the project directory.
-def pkg_src_dir (registry : String) (name : String) : String :=
-    fs_child registry name;
+def pkg_src_dir (registry : String) (name : String) : String := fs_child registry name;
 
-def pkg_manifest_path (dir : String) : String :=
-    fs_child dir pkg_manifest_name;
+def pkg_manifest_path (dir : String) : String := fs_child dir pkg_manifest_name;
 
-def pkg_vendor_path (name : String) : String :=
-    fs_child "_ouro_pkgs" name;
+def pkg_vendor_path (name : String) : String := fs_child "_ouro_pkgs" name;
 
 -- The CLI collects dependency failures across the resolution queue.
 inductive Resolved : Type :=
@@ -332,14 +272,11 @@ inductive Resolved : Type :=
 
 def resolve_version (name : String) (range : String) (p : Pkg) : Resolved :=
     if andb(pkg_ident_ok name, pkg_manifest_ok p) then
-      if str_eq(name, pkg_name p) then
-        match pkg_version_range_checked name range (pkg_version p) with
+      if str_eq(name, pkg_name p) then match pkg_version_range_checked name range (pkg_version p) with
         | Right _ => ROk p
         | Left error => RErr (pkg_version_error_message error)
         end
-      else
-        RErr (str_cat3 "manifest name mismatch: requested " name
-                (str_concat(", found ", pkg_name p)))
+      else RErr (str_cat3 "manifest name mismatch: requested " name (str_concat(", found ", pkg_name p)))
     else RErr (str_concat "bad manifest for package " name);
 
 def resolve_body (name : String) (range : String) (body : String) : Resolved :=

@@ -3,10 +3,7 @@
 -- using ordinary conversion. The normalizer callback is bounded/pure and must
 -- not execute machine or Runtime operations. Pure String normalization is
 -- compiler-owned and operates on checked byte literals. Errors propagate.
-import "primitive_contracts.ouro",
-  "../std/types.ouro",
-  "primitive_model.ouro",
-  "file_check_environment.ouro";
+import "primitive_contracts.ouro", "../std/types.ouro", "primitive_model.ouro", "file_check_environment.ouro";
 
 
 def primitive_fuel (fuel : Nat) : Either PrimitiveError Unit :=
@@ -26,15 +23,13 @@ def primitive_decode (fuel : Nat) (key : List Nat) : Either PrimitiveError Primi
             | S next => match entry with | MkPair id bytes => match primitive_bytes_equal bytes key with
               | True => Right PrimitiveError PrimitiveId id | False => find next tail end end end end) fuel primitive_key_table end);
 
-def primitive_normal_shape (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_normal_shape (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (actual : CoreTerm) (expected : CoreTerm) (failure : PrimitiveError) : Either PrimitiveError Unit :=
     primitive_bind CoreTerm Unit (normalize fuel actual) (fun (normal : CoreTerm) =>
       primitive_bind Bool Unit (primitive_shape_equal fuel normal expected)
         (fun (same : Bool) => primitive_require same failure));
 
-def primitive_validate_bindings (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_validate_bindings (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) : Either PrimitiveError Unit :=
     (fix go (remaining : Nat) (rest : List PrimitiveResolved) (names : EntryIndex) (types : List PrimitiveId)
         : Either PrimitiveError Unit :=
@@ -70,29 +65,21 @@ def primitive_role_ref (role : PrimitiveRole) : List PrimitiveRoleBinding -> Eit
       | False => primitive_role_ref tail end end;
 
 def primitive_expected_role_shape (role : PrimitiveRole) (id : Nat)
-    (roles : List PrimitiveRoleBinding)
-    : Either PrimitiveError PrimitiveInductiveShape :=
+    (roles : List PrimitiveRoleBinding) : Either PrimitiveError PrimitiveInductiveShape :=
     match primitive_role_equal role PrimitiveRangeRole with
-    | False => Right PrimitiveError PrimitiveInductiveShape
-        (primitive_role_shape role id (CInd Z) (CInd Z))
-    | True =>
-        primitive_bind CoreTerm PrimitiveInductiveShape
+    | False => Right PrimitiveError PrimitiveInductiveShape (primitive_role_shape role id (CInd Z) (CInd Z))
+    | True => primitive_bind CoreTerm PrimitiveInductiveShape
           (primitive_role_ref PrimitiveNatRole roles)
-          (fun (nat_type : CoreTerm) =>
-            primitive_map CoreTerm PrimitiveInductiveShape
-              (fun (bound_type : CoreTerm) =>
-                primitive_role_shape role id nat_type bound_type)
+          (fun (nat_type : CoreTerm) => primitive_map CoreTerm PrimitiveInductiveShape
+              (fun (bound_type : CoreTerm) => primitive_role_shape role id nat_type bound_type)
               (primitive_role_ref PrimitiveRangeBoundRole roles))
     end;
 
-def primitive_validate_role (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
-    (roles : List PrimitiveRoleBinding)
-    (binding : PrimitiveRoleBinding) : Either PrimitiveError Unit :=
+def primitive_validate_role (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+    (roles : List PrimitiveRoleBinding) (binding : PrimitiveRoleBinding) : Either PrimitiveError Unit :=
     match binding with | PrimitiveRoleOf role shape => match shape with
     | PrimitiveInductiveOf id params indices family ctors =>
-      primitive_bind PrimitiveInductiveShape Unit
-        (primitive_expected_role_shape role id roles)
+      primitive_bind PrimitiveInductiveShape Unit (primitive_expected_role_shape role id roles)
         (fun (expected : PrimitiveInductiveShape) => match expected with
       | PrimitiveInductiveOf _ want_params want_indices want_family want_ctors =>
         let failure : PrimitiveError := PrimitiveInvalidRole role in
@@ -107,8 +94,7 @@ def primitive_validate_role (fuel : Nat)
                   | S next => primitive_bind Unit Unit (primitive_normal_shape fuel normalize a b failure)
                       (fun (_ : Unit) => constructors next more rest) end end) fuel ctors want_ctors)) end) end end;
 
-def primitive_validate_roles (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_validate_roles (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (roles : List PrimitiveRoleBinding) : Either PrimitiveError Unit :=
     (fix go (remaining : Nat) (rest : List PrimitiveRoleBinding) (names : List Nat) (kinds : List PrimitiveRole)
         : Either PrimitiveError Unit :=
@@ -121,8 +107,7 @@ def primitive_validate_roles (fuel : Nat)
               (fun (_ : Unit) => go(next, tail, Cons Nat (primitive_role_id binding) names, Cons PrimitiveRole role kinds)) end end end)
       fuel roles (Nil Nat) (Nil PrimitiveRole);
 
-def primitive_validate_context (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_validate_context (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding) : Either PrimitiveError Unit :=
     primitive_bind Unit Unit (primitive_fuel fuel) (fun (_ : Unit) =>
       primitive_bind Unit Unit (primitive_validate_bindings fuel normalize bindings)
@@ -135,14 +120,12 @@ def primitive_arrow (args : List CoreTerm) (result : CoreTerm) : CoreTerm :=
 def primitive_word_expected (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (word : PrimitiveWord) (op : PrimitiveWordOp) : Either PrimitiveError CoreTerm :=
     primitive_bind CoreTerm CoreTerm (primitive_type_ref(primitive_word_type word, bindings))
-      (fun (ty : CoreTerm) =>
-        primitive_bind CoreTerm CoreTerm
+      (fun (ty : CoreTerm) => primitive_bind CoreTerm CoreTerm
           (match primitive_word_shift op with | True => primitive_type_ref PrimitiveU32Type bindings
            | False => Right PrimitiveError CoreTerm ty end)
           (fun (right_type : CoreTerm) =>
             primitive_map CoreTerm CoreTerm (fun (result : CoreTerm) => CPi(ty, CPi right_type result))
-              (match primitive_word_comparison op with
-               | True => primitive_role_ref PrimitiveBoolRole roles
+              (match primitive_word_comparison op with | True => primitive_role_ref PrimitiveBoolRole roles
                | False => match primitive_word_checked op with
                  | True => primitive_map CoreTerm CoreTerm (fun (maybe_type : CoreTerm) => CApp maybe_type ty)
                      (primitive_role_ref PrimitiveMaybeRole roles)

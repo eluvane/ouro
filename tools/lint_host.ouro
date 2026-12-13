@@ -1,16 +1,9 @@
 -- Host for lint.ouro: lex/parse/spans/filter. Keep this cone off std/char
 -- and tools/analyze so lexer.ch_* and parser RSS stay out of ouro-analyze.
 
-import "../std/io.ouro",
-  "../std/listx.ouro",
-  "../compiler/lint.ouro",
-  "../compiler/lexer.ouro",
-  "../compiler/parser.ouro",
-  "../compiler/semantic_scope.ouro",
-  "../compiler/preprocess_import.ouro",
-  "../compiler/preprocess_record.ouro",
-  "lint_names.ouro",
-  "quality/diagnostic.ouro";
+import "../std/io.ouro", "../std/listx.ouro", "../compiler/lint.ouro", "../compiler/lexer.ouro",
+  "../compiler/parser.ouro", "../compiler/semantic_scope.ouro", "../compiler/preprocess_import.ouro",
+  "../compiler/preprocess_record.ouro", "lint_names.ouro", "quality/diagnostic.ouro";
 
 -- Extra parse steps only. A 100k Peano addend is copied through parser
 -- closures and turns a 10k-byte file into multi-gigabyte RSS.
@@ -21,169 +14,104 @@ def lint_nat1 (c : Nat) : List Nat := singleton Nat c;
 def str1 (s : String) : List String := singleton String s;
 
 def adapt_pats (pats : List Nat) (body : Ast) (rest : Ast) : Ast :=
-    match pats with
-    | Nil => rest
-    | Cons ctor binders => ABranch ctor binders body rest
-    end;
+    match pats with | Nil => rest | Cons ctor binders => ABranch ctor binders body rest end;
 
 -- Binders as untyped lambdas around a body.
 def lams : List Nat -> Ast -> Ast :=
   fix lams (ids : List Nat) (body : Ast) : Ast :=
-    match ids with
-    | Nil => body
-    | Cons id rest => ALam(id, ASort Z, lams rest body)
-    end;
+    match ids with | Nil => body | Cons id rest => ALam(id, ASort Z, lams rest body) end;
 
-def lint_fallible_postfix_ast (term : Expr) (converted : Ast) : Ast :=
-  match fallible_postfix term with
+def lint_fallible_postfix_ast (term : Expr) (converted : Ast) : Ast := match fallible_postfix term with
   | Nothing => converted
-  | Just _ =>
-      if let AApp operand _ := converted then operand
-      else AHole Z
+  | Just _ => if let AApp operand _ := converted then operand else AHole Z
   end;
 
 -- Match fallible_analysis_body's bounded top-level walk without asking adapt
 -- to recurse on a rebuilt Expr. A shape mismatch keeps a visible lint hole.
 def lint_fallible_body_ast (fuel : Nat) (term : Expr) (converted : Ast) : Ast :=
-  (fix go (remaining : Nat) (source : Expr) (node : Ast) : Ast :=
-    match remaining with
+  (fix go (remaining : Nat) (source : Expr) (node : Ast) : Ast := match remaining with
     | Z => node
-    | S next =>
-        match source with
+    | S next => match source with
         | ESpan _ _ inner => go next inner node
-        | ELet _ _ value rest =>
-            if let ALet name ann rhs body := node then
-              ALet(name, ann, lint_fallible_postfix_ast value rhs,
-                go next rest body)
-            else AHole Z
+        | ELet _ _ value rest => if let ALet name ann rhs body := node then
+            ALet(name, ann, lint_fallible_postfix_ast value rhs, go next rest body)
+          else AHole Z
         | EApp _ _ => lint_fallible_postfix_ast source node
-        | EVar _ => node
-        | EHole _ => node
-        | ESort _ => node
-        | ENat _ => node
-        | ELam _ _ _ => node
-        | EPi _ _ _ => node
-        | EAscribe _ _ => node
-        | EMatch _ _ => node
-        | EIf _ _ _ => node
-        | EIfLet _ _ _ _ => node
-        | ECoalesce _ _ => node
-        | EFix _ _ _ _ => node
-        | EEffectRow _ _ => node
-        | EPerform _ _ => node
-        | EDo _ => node
-        | EHandle _ _ => node
-        | EBranch _ _ _ => node
-        | ENoBranch => node
-        | EBinder _ _ _ => node
-        | ENoBinder => node
-        | EMultiMatch _ _ => node
-        | EStr _ => node
-        | EDoBind _ _ => node
-        | EList _ => node
-        | EFallible _ _ _ _ => node
-        | EOpen _ _ => node
-        | EListSpread _ _ => node
-        | ENamedCall _ _ => node
-        | ERange _ _ _ => node
+        | EVar _ => node | EHole _ => node | ESort _ => node
+        | ENat _ => node | ELam _ _ _ => node | EPi _ _ _ => node
+        | EAscribe _ _ => node | EMatch _ _ => node | EIf _ _ _ => node
+        | EIfLet _ _ _ _ => node | ECoalesce _ _ => node | EFix _ _ _ _ => node
+        | EEffectRow _ _ => node | EPerform _ _ => node | EDo _ => node
+        | EHandle _ _ => node | EBranch _ _ _ => node | ENoBranch => node
+        | EBinder _ _ _ => node | ENoBinder => node | EMultiMatch _ _ => node
+        | EStr _ => node | EDoBind _ _ => node | EList _ => node
+        | EFallible _ _ _ _ => node | EOpen _ _ => node | EListSpread _ _ => node
+        | ENamedCall _ _ => node | ERange _ _ _ => node
         end
     end) fuel term converted;
 
 def adapt : Expr -> Ast :=
-  fix adapt (e : Expr) : Ast :=
-    match e with
+  fix adapt (e : Expr) : Ast := match e with
     | EVar n => AVar n
-    | EHole m =>
-        match m with
-        | Nothing => AHole Z
-        | Just n => AHole n
-        end
-    | ESort n => ASort n
-    | ENat n => ANatLit n
+    | EHole m => match m with | Nothing => AHole Z | Just n => AHole n end
+    | ESort n => ASort n | ENat n => ANatLit n
     | ERange start stop inclusive => ARange start stop inclusive
     | EApp f x => AApp(adapt f, adapt x)
-    | ELam n ann body =>
-        match ann with
+    | ELam n ann body => match ann with
         | Nothing => ALam(n, ASort Z, adapt body)
         | Just t => ALam(n, adapt t, adapt body)
         end
     | EPi n dom cod => APi(n, adapt dom, adapt cod)
-    | ELet n ann v body =>
-        match ann with
+    | ELet n ann v body => match ann with
         | Nothing => ALet(n, ASort Z, adapt v, adapt body)
         | Just t => ALet(n, adapt t, adapt v, adapt body)
         end
     | EAscribe t ty => AAscribe(adapt t, adapt ty)
     | EMatch scrut branches => AMatch(adapt scrut, adapt branches)
     | EIf condition yes no => AIf(adapt condition, adapt yes, adapt no)
-    | EIfLet pattern subject yes no =>
-        match pattern with
-        | Nil => AIfLet Z (Nil Nat)
-            (adapt subject) (adapt yes) (adapt no)
-        | Cons ctor binders => AIfLet ctor binders
-            (adapt subject) (adapt yes) (adapt no)
+    | EIfLet pattern subject yes no => match pattern with
+        | Nil => AIfLet Z (Nil Nat) (adapt subject) (adapt yes) (adapt no)
+        | Cons ctor binders => AIfLet ctor binders (adapt subject) (adapt yes) (adapt no)
         end
     | ECoalesce operand fallback => ACoalesce(adapt operand, adapt fallback)
-    | EFix n binders ret body =>
-        AFix(n, adapt binders, adapt ret, adapt body)
+    | EFix n binders ret body => AFix(n, adapt binders, adapt ret, adapt body)
     | EEffectRow inner _row => adapt inner
-    | EPerform n args =>
-        (fix go (xs : List Expr) (h : Ast) : Ast :=
-          match xs with
-          | Nil => h
-          | Cons a rest => go(rest, AApp(h, adapt a))
-          end) args (AVar n)
+    | EPerform n args => (fix go (xs : List Expr) (h : Ast) : Ast :=
+        match xs with | Nil => h | Cons a rest => go(rest, AApp(h, adapt a)) end) args (AVar n)
     | EDo xs =>
-        (fix go (ys : List Expr) : Ast :=
-          match ys with
+        (fix go (ys : List Expr) : Ast := match ys with
           | Nil => ASort Z
           | Cons a rest =>
               let sequence (statement : Ast) : Ast :=
-                match rest with
-                | Nil => statement
-                | Cons _ _ => ALet(Z, ASort Z, statement, go rest)
-                end in
+                match rest with | Nil => statement | Cons _ _ => ALet(Z, ASort Z, statement, go rest) end in
               -- Match the child directly: the recursive call on rhs must
               -- retain its structural relationship to the enclosing EDo.
-              if let EDoBind n rhs := a then ALet(n, ASort Z, adapt rhs, go rest)
-              else sequence (adapt a)
+              if let EDoBind n rhs := a then ALet(n, ASort Z, adapt rhs, go rest) else sequence (adapt a)
           end) xs
     -- A clause binds its operation arguments and continuation over its own
     -- body; clauses are sequenced like `do` statements under a discard let.
     | EHandle inner cls =>
         ALet Z (ASort Z) (adapt inner)
-          ((fix go (cs : List (Pair Nat (Pair (List Nat) Expr))) : Ast :=
-            match cs with
+          ((fix go (cs : List (Pair Nat (Pair (List Nat) Expr))) : Ast := match cs with
             | Nil => ASort Z
-            | Cons c rest =>
-                let (MkPair _ payload) := c in
-                let (MkPair binders body) := payload in
-                ALet(Z, ASort Z, lams(binders, adapt body), go rest)
+            | Cons c rest => let (MkPair _ payload) := c in
+                let (MkPair binders body) := payload in ALet(Z, ASort Z, lams(binders, adapt body), go rest)
             end) cls)
-    | EBranch pats body rest =>
-        adapt_pats(pats, adapt body, adapt rest)
+    | EBranch pats body rest => adapt_pats(pats, adapt body, adapt rest)
     | ENoBranch => ANoBranch
     | EBinder n ty rest => ABinder(n, adapt ty, adapt rest)
     | ENoBinder => ANoBinder
-    | EMultiMatch scruts rows =>
-        match scruts with
+    | EMultiMatch scruts rows => match scruts with
         | Nil => ASort Z
-        | Cons scrutinee rest0 =>
-            match rest0 with
+        | Cons scrutinee rest0 => match rest0 with
             | Nil =>
                 AMatch (adapt scrutinee)
-                  ((fix go (rs : List (Pair (List (Pair Nat (List Nat))) Expr))
-                      : Ast :=
-                    match rs with
+                  ((fix go (rs : List (Pair (List (Pair Nat (List Nat))) Expr)) : Ast := match rs with
                     | Nil => ANoBranch
-                    | Cons row tl =>
-                        let (MkPair pats body) := row in
+                    | Cons row tl => let (MkPair pats body) := row in
                         match pats with
-                        | Nil =>
-                            ALet(Z, ASort Z, adapt body, go tl)
-                        | Cons p _ =>
-                            let (MkPair ctor ids) := p in
-                            ABranch(ctor, ids, adapt body, go tl)
+                        | Nil => ALet(Z, ASort Z, adapt body, go tl)
+                        | Cons p _ => let (MkPair ctor ids) := p in ABranch(ctor, ids, adapt body, go tl)
                         end
                     end) rows)
             | Cons _ _ =>
@@ -191,156 +119,96 @@ def adapt : Expr -> Ast :=
                 -- constructor looks over-applied; rows stay ARow siblings.
                 AMatch
                   ((fix gs (ys : List Expr) (h : Ast) : Ast :=
-                    match ys with
-                    | Nil => h
-                    | Cons a tl => gs(tl, AApp(h, adapt a))
-                    end) scruts (ASort Z))
-                  ((fix gr (rs : List (Pair (List (Pair Nat (List Nat))) Expr))
-                      : Ast :=
-                    match rs with
+                    match ys with | Nil => h | Cons a tl => gs(tl, AApp(h, adapt a)) end) scruts (ASort Z))
+                  ((fix gr (rs : List (Pair (List (Pair Nat (List Nat))) Expr)) : Ast := match rs with
                     | Nil => ANoBranch
-                    | Cons row tl =>
-                        let (MkPair pats body) := row in
-                        ARow(pats, adapt body, gr tl)
+                    | Cons row tl => let (MkPair pats body) := row in ARow(pats, adapt body, gr tl)
                     end) rows)
             end
         end
     | EStr n => ANatLit n
     | EDoBind n rhs => ALet(n, ASort Z, adapt rhs, ASort Z)
-    | EList xs =>
-        (fix go (ys : List Expr) : Ast :=
-          match ys with
-          | Nil => ASort Z
-          | Cons a rest =>
-              ALet(Z, ASort Z, adapt a, go rest)
-          end) xs
-    | EListSpread xs tail =>
-        (fix go (ys : List Expr) : Ast :=
-          match ys with
-          | Nil => adapt tail
-          | Cons a rest =>
-              ALet(Z, ASort Z, adapt a, go rest)
-          end) xs
+    | EList xs => (fix go (ys : List Expr) : Ast :=
+        match ys with | Nil => ASort Z | Cons a rest => ALet(Z, ASort Z, adapt a, go rest) end) xs
+    | EListSpread xs tail => (fix go (ys : List Expr) : Ast :=
+        match ys with | Nil => adapt tail | Cons a rest => ALet(Z, ASort Z, adapt a, go rest) end) xs
     | ESpan _ _ inner => adapt inner
     | EFallible container failure success body =>
         AApp(AApp(AAscribe(lint_fallible_body_ast fuel1k body (adapt body),
-          adapt container), AVar failure),
-          AVar success)
+          adapt container), AVar failure), AVar success)
     | EOpen _ inner => adapt inner
     | ENamedCall head rows =>
-        (fix go (items : List (Pair Nat Expr)) (term : Ast) : Ast :=
-          match items with
+        (fix go (items : List (Pair Nat Expr)) (term : Ast) : Ast := match items with
           | Nil => term
-          | Cons row rest =>
-              let (MkPair _ value) := row in
-              go rest (AApp(term, adapt value))
+          | Cons row rest => let (MkPair _ value) := row in go rest (AApp(term, adapt value))
           end) rows (adapt head)
     end;
 
-def pi_arity : Expr -> Nat :=
-    sc_pi_arity;
+def pi_arity : Expr -> Nat := sc_pi_arity;
 
-def ctor_sigs (ind : Nat) (nparams : Nat) (cs : List (Pair Nat Expr))
-    : List Sig :=
-  map (Pair Nat Expr) Sig
-    (fun (p : Pair Nat Expr) =>
-      let (MkPair ctor ty) := p in
-      MkSig ind ctor (pi_arity ty) nparams) cs;
+def ctor_sigs (ind : Nat) (nparams : Nat) (cs : List (Pair Nat Expr)) : List Sig :=
+  map (Pair Nat Expr) Sig (fun (p : Pair Nat Expr) => let (MkPair ctor ty) := p in
+    MkSig ind ctor (pi_arity ty) nparams) cs;
 
 def param_ids (ps : List (Pair Nat Expr)) : List Nat :=
-  map (Pair Nat Expr) Nat
-    (fun (p : Pair Nat Expr) =>
-      let (MkPair n _) := p in
-      n) ps;
+  map (Pair Nat Expr) Nat (fun (p : Pair Nat Expr) => let (MkPair n _) := p in n) ps;
 
 def file_has_import (ds : List Decl) : Bool :=
-  any Decl
-    (fun (d : Decl) =>
-      if let DImport _ := d then True
-      else False) ds;
+  any Decl (fun (d : Decl) => if let DImport _ := d then True else False) ds;
 
 def collect_sigs (ds : List Decl) : List Sig :=
-  concat_map Decl Sig
-    (fun (d : Decl) =>
-      if let DInductive ind ps _ cs _ := d then ctor_sigs ind (length(Pair Nat Expr, ps)) cs
-      else Nil Sig) ds;
+  concat_map Decl Sig (fun (d : Decl) =>
+      if let DInductive ind ps _ cs _ := d then ctor_sigs ind (length(Pair Nat Expr, ps)) cs else Nil Sig) ds;
 
 -- Direct walk of the intern alist: this runs several times per warning, and
 -- a generic find pays a closure call per entry.
 def name_codes_go : List (Pair (List Nat) Nat) -> Nat -> List Nat :=
-  fix go (xs : List (Pair (List Nat) Nat)) (id : Nat) : List Nat :=
-    match xs with
+  fix go (xs : List (Pair (List Nat) Nat)) (id : Nat) : List Nat := match xs with
     | Nil => Nil Nat
-    | Cons p rest =>
-        let (MkPair cs n) := p in
-        if eqNat n id then cs else go rest id
+    | Cons p rest => let (MkPair cs n) := p in if eqNat n id then cs else go rest id
     end;
 
 def name_codes_of (st : InternState) (id : Nat) : List Nat :=
     if eqNat id Z then lint_nat1 ch_under else name_codes_go(unit_intern_ids st, id);
 
 def lint_display_name (st : InternState) (id : Nat) : String :=
-    nstr (map Nat Nat
-      (fun (c : Nat) => if eqNat c 64 then 46 else c) (name_codes_of st id));
+    nstr (map Nat Nat (fun (c : Nat) => if eqNat c 64 then 46 else c) (name_codes_of st id));
 
-def starts_uscore (cs : List Nat) : Bool :=
-    match cs with
-    | Nil => False
-    | Cons c _ => eqNat c ch_under
-    end;
+def starts_uscore (cs : List Nat) : Bool := match cs with | Nil => False | Cons c _ => eqNat c ch_under end;
 
-def is_discard (st : InternState) (id : Nat) : Bool :=
-    orb(eqNat id Z, starts_uscore (name_codes_of st id));
+def is_discard (st : InternState) (id : Nat) : Bool := orb(eqNat id Z, starts_uscore (name_codes_of st id));
 
 -- An unbound name is imported when the cone knows it and this file does not
 -- declare it. Both lists are consulted per warning instead of materialising
 -- their difference, which re-harvested the file once per known name.
 def keep_warn (st : InternState) (fields : List String)
-    (known : List String) (local_names : List String) (w : Warning) : Bool :=
-    match w with
-    | WUnbound n =>
-        let cs : List Nat := name_codes_of st n in
+    (known : List String) (local_names : List String) (w : Warning) : Bool := match w with
+    | WUnbound n => let cs : List Nat := name_codes_of st n in
         if orb(eqNat n Z, starts_uscore cs) then False
         else
-          let name : String := nstr cs in
-          if mem_str name known then mem_str name local_names else True
-    | WUnused n =>
-        let cs : List Nat := name_codes_of st n in
+          let name : String := nstr cs in if mem_str name known then mem_str name local_names else True
+    | WUnused n => let cs : List Nat := name_codes_of st n in
         if orb(eqNat n Z, starts_uscore cs) then False else notb (mem_str(nstr cs, fields))
-    | WShadow n => notb (is_discard st n)
-    | WDupBinder n => notb (is_discard st n)
+    | WShadow n => notb (is_discard st n) | WDupBinder n => notb (is_discard st n)
     | WShadowCtor n => notb (is_discard st n)
-    | WHole _ => True
-    | WCtorArity _ => True
-    | WRedundantBranch _ => True
-    | WPartialMatch _ => True
-    | WUnreachableArm _ => True
-    | WNonRecFix _ => True
-    | WUnknownCtor _ => True
-    | WMixedCtors _ => True
-    | WEmptyMatch _ => True
-    | WCtorAppArity _ => True
-    | WMatchOnHole _ => True
-    | WMatchOnLit _ => True
-    | WMatchOnSort _ => True
-    | WEmptyTelescope _ => True
-    | WUnusedDef _ => True
-    | WUnusedCtor _ => True
-    | WUnusedInd _ => True
+    | WHole _ => True | WCtorArity _ => True | WRedundantBranch _ => True
+    | WPartialMatch _ => True | WUnreachableArm _ => True | WNonRecFix _ => True
+    | WUnknownCtor _ => True | WMixedCtors _ => True | WEmptyMatch _ => True
+    | WCtorAppArity _ => True | WMatchOnHole _ => True | WMatchOnLit _ => True
+    | WMatchOnSort _ => True | WEmptyTelescope _ => True | WUnusedDef _ => True
+    | WUnusedCtor _ => True | WUnusedInd _ => True
     end;
 
 inductive WarnText : Type :=
   | MkWarnText : String -> String -> String -> WarnText;
 
-def warn_text (w : Warning) : WarnText :=
-    match w with
+def warn_text (w : Warning) : WarnText := match w with
     | WHole _ =>
         MkWarnText "OURO-LINT001" "hole"
           "term hole `_` or `?` remains in a definition body"
     | WUnbound _ => MkWarnText "OURO-LINT002" "unbound" "unbound name"
     | WUnused _ => MkWarnText "OURO-LINT003" "unused" "unused local binder"
-    | WShadow _ =>
-        MkWarnText "OURO-LINT004" "shadow" "binder shadows an outer name"
+    | WShadow _ => MkWarnText "OURO-LINT004" "shadow" "binder shadows an outer name"
     | WCtorArity _ =>
         MkWarnText "OURO-LINT005" "ctor-arity"
           "constructor pattern has the wrong arity"
@@ -365,29 +233,22 @@ def warn_text (w : Warning) : WarnText :=
     | WMixedCtors _ =>
         MkWarnText "OURO-LINT018" "mixed-ctors"
           "match mixes constructors from different inductives"
-    | WEmptyMatch _ =>
-        MkWarnText "OURO-LINT020" "empty-match" "match has no branches"
+    | WEmptyMatch _ => MkWarnText "OURO-LINT020" "empty-match" "match has no branches"
     | WShadowCtor _ =>
         MkWarnText "OURO-LINT020" "shadow-ctor"
           "binder shadows a constructor name"
     | WCtorAppArity _ =>
         MkWarnText "OURO-LINT021" "ctor-app-arity"
           "constructor is applied to too many arguments"
-    | WMatchOnHole _ =>
-        MkWarnText "OURO-LINT023" "match-on-hole" "match scrutinee is a hole"
-    | WMatchOnLit _ =>
-        MkWarnText "OURO-LINT024" "match-on-lit" "match scrutinee is a literal"
-    | WMatchOnSort _ =>
-        MkWarnText "OURO-LINT025" "match-on-sort" "match scrutinee is a sort"
+    | WMatchOnHole _ => MkWarnText "OURO-LINT023" "match-on-hole" "match scrutinee is a hole"
+    | WMatchOnLit _ => MkWarnText "OURO-LINT024" "match-on-lit" "match scrutinee is a literal"
+    | WMatchOnSort _ => MkWarnText "OURO-LINT025" "match-on-sort" "match scrutinee is a sort"
     | WEmptyTelescope _ =>
         MkWarnText "OURO-LINT026" "empty-telescope"
           "recursive fixpoint has an empty telescope"
-    | WUnusedDef _ =>
-        MkWarnText "OURO-LINT027" "unused-def" "top-level definition is unused"
-    | WUnusedCtor _ =>
-        MkWarnText "OURO-LINT027" "unused-ctor" "constructor is unused"
-    | WUnusedInd _ =>
-        MkWarnText "OURO-LINT027" "unused-ind" "inductive is unused"
+    | WUnusedDef _ => MkWarnText "OURO-LINT027" "unused-def" "top-level definition is unused"
+    | WUnusedCtor _ => MkWarnText "OURO-LINT027" "unused-ctor" "constructor is unused"
+    | WUnusedInd _ => MkWarnText "OURO-LINT027" "unused-ind" "inductive is unused"
     end;
 
 def of_nat (n : Nat) : String := prim_string_of_nat n;
@@ -397,28 +258,21 @@ def boundary_at (src : String) (idx : Nat) : Bool :=
     notb (source_is_ident_char (prim_string_byte_at src idx));
 
 def word_start (src : String) (idx : Nat) : Bool :=
-    match idx with
-    | Z => True
-    | S prev => boundary_at src prev
-    end;
+    match idx with | Z => True | S prev => boundary_at src prev end;
 
 -- Find the first whole-word match at or after the starting byte offset.
 -- Scan source bytes directly to avoid allocating a temporary list at each
 -- candidate position.
 def find_word : Nat -> String -> String -> Nat -> Maybe Nat :=
-  fix go (fuel : Nat) (src : String) (needle : String) (off : Nat) : Maybe Nat :=
-    match fuel with
+  fix go (fuel : Nat) (src : String) (needle : String) (off : Nat) : Maybe Nat := match fuel with
     | Z => Nothing Nat
     | S fuel2 =>
-        let rest : String :=
-          match off with
+        let rest : String := match off with
           | Z => src
-          | S _ => prim_string_slice src off (sub(prim_string_length src, off))
-          end in
+          | S _ => prim_string_slice src off (sub(prim_string_length src, off)) end in
         match prim_string_index rest needle with
         | Nothing => Nothing Nat
-        | Just k =>
-            let i : Nat := add off k in
+        | Just k => let i : Nat := add off k in
             if word_start src i then
               if boundary_at(src, add(i, prim_string_length needle)) then Just Nat i
               else go fuel2 src needle (S i)
@@ -428,44 +282,28 @@ def find_word : Nat -> String -> String -> Nat -> Maybe Nat :=
 
 -- One-based line and column of byte idx, from a host split of the prefix.
 def line_col_of (src : String) (idx : Nat) : Pair Nat Nat :=
-    let before : List String :=
-      prim_string_split(prim_string_slice src Z idx, ch_lf) in
-    MkPair Nat Nat (length String before)
-      (S (prim_string_length (last String "" before)));
+    let before : List String := prim_string_split(prim_string_slice src Z idx, ch_lf) in
+    MkPair Nat Nat (length String before) (S (prim_string_length (last String "" before)));
 
-def warn_needle (st : InternState) (w : Warning) : String :=
-    match w with
-    | WHole n =>
-        if eqNat n Z then "_" else concat("?", lint_display_name st n)
-    | WMatchOnHole n =>
-        if eqNat n Z then "_" else lint_display_name st n
+def warn_needle (st : InternState) (w : Warning) : String := match w with
+    | WHole n => if eqNat n Z then "_" else concat("?", lint_display_name st n)
+    | WMatchOnHole n => if eqNat n Z then "_" else lint_display_name st n
     | WMatchOnLit _ => "match"
     | WMatchOnSort _ => "match"
-    | WUnbound n => lint_display_name st n
-    | WUnused n => lint_display_name st n
-    | WShadow n => lint_display_name st n
-    | WCtorArity n => lint_display_name st n
-    | WRedundantBranch n => lint_display_name st n
-    | WPartialMatch n => lint_display_name st n
-    | WUnreachableArm n => lint_display_name st n
-    | WDupBinder n => lint_display_name st n
-    | WNonRecFix n => lint_display_name st n
-    | WUnknownCtor n => lint_display_name st n
-    | WMixedCtors n => lint_display_name st n
-    | WEmptyMatch n => lint_display_name st n
-    | WShadowCtor n => lint_display_name st n
-    | WCtorAppArity n => lint_display_name st n
-    | WEmptyTelescope n => lint_display_name st n
-    | WUnusedDef n => lint_display_name st n
-    | WUnusedCtor n => lint_display_name st n
-    | WUnusedInd n => lint_display_name st n
+    | WUnbound n => lint_display_name st n | WUnused n => lint_display_name st n
+    | WShadow n => lint_display_name st n | WCtorArity n => lint_display_name st n
+    | WRedundantBranch n => lint_display_name st n | WPartialMatch n => lint_display_name st n
+    | WUnreachableArm n => lint_display_name st n | WDupBinder n => lint_display_name st n
+    | WNonRecFix n => lint_display_name st n | WUnknownCtor n => lint_display_name st n
+    | WMixedCtors n => lint_display_name st n | WEmptyMatch n => lint_display_name st n
+    | WShadowCtor n => lint_display_name st n | WCtorAppArity n => lint_display_name st n
+    | WEmptyTelescope n => lint_display_name st n | WUnusedDef n => lint_display_name st n
+    | WUnusedCtor n => lint_display_name st n | WUnusedInd n => lint_display_name st n
     end;
 
-def span_of (src : String) (needle : String) : Pair Nat Nat :=
-    match prim_string_length needle with
+def span_of (src : String) (needle : String) : Pair Nat Nat := match prim_string_length needle with
     | Z => MkPair(Nat, Nat, S Z, S Z)
-    | S _ =>
-        match find_word (prim_string_length src) src needle Z with
+    | S _ => match find_word (prim_string_length src) src needle Z with
         | Nothing => MkPair(Nat, Nat, S Z, S Z)
         | Just i => line_col_of src i
         end
@@ -475,78 +313,49 @@ private def warn_diagnostic_with_needle (path : String) (src : String) (needle :
     (w : Warning) : QualityDiagnostic :=
     let (MkPair line col) := span_of(src, needle) in
     let (MkWarnText code rule message) := warn_text w in
-    MkQualityDiagnostic (MkQualityRule(code, "lint", rule))
-      QualityWarn (MkQualityLocation path line col)
-      (MkQualityAdvice message needle "See docs/quality.md."
-        QualityNoEdit []) False;
+    MkQualityDiagnostic (MkQualityRule(code, "lint", rule)) QualityWarn (MkQualityLocation path line col)
+      (MkQualityAdvice message needle "See docs/quality.md." QualityNoEdit []) False;
 
-def warn_diagnostic (path : String) (src : String) (st : InternState)
-    (w : Warning) : QualityDiagnostic :=
+def warn_diagnostic (path : String) (src : String) (st : InternState) (w : Warning) : QualityDiagnostic :=
     warn_diagnostic_with_needle path src (warn_needle st w) w;
 
-def show_warn (path : String) (src : String) (st : InternState)
-    (w : Warning) : String :=
+def show_warn (path : String) (src : String) (st : InternState) (w : Warning) : String :=
     let needle : String := warn_needle st w in
-    let rendered : String :=
-      quality_text_head("warning", warn_diagnostic_with_needle path src needle w) in
-    if let WUnbound _ := w then
-      concat(rendered, concat(": ", needle))
-    else rendered;
+    let rendered : String := quality_text_head("warning", warn_diagnostic_with_needle path src needle w) in
+    if let WUnbound _ := w then concat(rendered, concat(": ", needle)) else rendered;
 
-def lint_one (scope : Scope) (ctx : List Nat) (e : Expr) : List Warning :=
-    lintCtx (adapt e) scope ctx False;
+def lint_one (scope : Scope) (ctx : List Nat) (e : Expr) : List Warning := lintCtx (adapt e) scope ctx False;
 
 -- Interned ids of the constructor names harvested from the import cone.
 -- A name the file never mentions has no id and cannot matter.
 def imported_ctor_ids (st : InternState) (ctor_names : List String) : List Nat :=
-    concat_map (Pair(List Nat, Nat)) Nat
-      (fun (p : Pair (List Nat) Nat) =>
-        let (MkPair cs id) := p in
-        if mem_str(nstr cs, ctor_names) then lint_nat1 id else Nil Nat)
-      (unit_intern_ids st);
+    concat_map (Pair(List Nat, Nat)) Nat (fun (p : Pair (List Nat) Nat) => let (MkPair cs id) := p in
+        if mem_str(nstr cs, ctor_names) then lint_nat1 id else Nil Nat) (unit_intern_ids st);
 
-def file_scope (st : InternState) (ds : List Decl) (ctor_names : List String)
-    : Scope :=
+def file_scope (st : InternState) (ds : List Decl) (ctor_names : List String) : Scope :=
     let sigs : List Sig := collect_sigs ds in
     MkScope sigs
-      (append(Nat, collectCtorIds sigs, imported_ctor_ids st ctor_names))
-      (notb (file_has_import ds));
+      (append(Nat, collectCtorIds sigs, imported_ctor_ids st ctor_names)) (notb (file_has_import ds));
 
-def keep_type_warn (st : InternState) (w : Warning) : Bool :=
-    match w with
+def keep_type_warn (st : InternState) (w : Warning) : Bool := match w with
     | WHole _ => True
     | WUnbound n => notb (is_discard st n)
-    | WMatchOnHole _ => True
-    | WMatchOnLit _ => True
-    | WMatchOnSort _ => True
+    | WMatchOnHole _ => True | WMatchOnLit _ => True | WMatchOnSort _ => True
     | WCtorAppArity _ => True
-    | WUnused _ => False
-    | WShadow _ => False
-    | WCtorArity _ => False
-    | WRedundantBranch _ => False
-    | WPartialMatch _ => False
-    | WUnreachableArm _ => False
-    | WDupBinder _ => False
-    | WNonRecFix _ => False
-    | WUnknownCtor _ => False
-    | WMixedCtors _ => False
-    | WEmptyMatch _ => False
-    | WShadowCtor _ => False
-    | WEmptyTelescope _ => False
-    | WUnusedDef _ => False
-    | WUnusedCtor _ => False
+    | WUnused _ => False | WShadow _ => False | WCtorArity _ => False
+    | WRedundantBranch _ => False | WPartialMatch _ => False | WUnreachableArm _ => False
+    | WDupBinder _ => False | WNonRecFix _ => False | WUnknownCtor _ => False
+    | WMixedCtors _ => False | WEmptyMatch _ => False | WShadowCtor _ => False
+    | WEmptyTelescope _ => False | WUnusedDef _ => False | WUnusedCtor _ => False
     | WUnusedInd _ => False
     end;
 
-def decl_bind_ids (d : Decl) : List Nat :=
-    match d with
-    | DDef n _ _ _ _ => lint_nat1 n
-    | DAxiom n _ => lint_nat1 n
+def decl_bind_ids (d : Decl) : List Nat := match d with
+    | DDef n _ _ _ _ => lint_nat1 n | DAxiom n _ => lint_nat1 n
     | DInductive n _ _ cs _ => Cons Nat n (param_ids cs)
     | DEffect n _ ops => Cons Nat n (param_ids ops)
     | DImport _ => Nil Nat
-    | DIntrinsic n _ _ _ => lint_nat1 n
-    | DExtern n _ _ => lint_nat1 n
+    | DIntrinsic n _ _ _ => lint_nat1 n | DExtern n _ _ => lint_nat1 n
     | DRepresentation _ _ => Nil Nat
     end;
 
@@ -561,62 +370,40 @@ def used_pi_ids : Ast -> List Nat :=
     else Nil Nat;
 
 def keep_body_warn (ty_used : List Nat) (w : Warning) : Bool :=
-    if let WUnused n := w then notb (elem Nat eqNat n ty_used)
-    else True;
+    if let WUnused n := w then notb (elem Nat eqNat n ty_used) else True;
 
 private def lint_filter_body_warnings (type_ast : Ast) : List Warning -> List Warning :=
-  fix walk (warnings : List Warning) : List Warning :=
-    match warnings with
+  fix walk (warnings : List Warning) : List Warning := match warnings with
     | Nil => wnil
     | Cons warning rest =>
-        if let WUnused _ := warning then
-          filter Warning (keep_body_warn (used_pi_ids type_ast)) warnings
+        if let WUnused _ := warning then filter Warning (keep_body_warn (used_pi_ids type_ast)) warnings
         else wcons warning (walk rest)
     end;
 
-def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat)
-    (d : Decl) : List Warning :=
-    match d with
-    | DDef _ ty body _ _ =>
-        let type_ast : Ast := adapt ty in
-        append Warning
-          (filter(Warning, keep_type_warn st, lintCtx type_ast scope ctx False))
+def lint_decl (st : InternState) (scope : Scope) (ctx : List Nat) (d : Decl) : List Warning := match d with
+    | DDef _ ty body _ _ => let type_ast : Ast := adapt ty in
+        append Warning (filter(Warning, keep_type_warn st, lintCtx type_ast scope ctx False))
           (lint_filter_body_warnings type_ast (lint_one scope ctx body))
     | DAxiom _ ty => lint_one scope ctx ty
-    | DInductive n ps ty cs _ =>
-        let pctx : List Nat :=
-          Cons Nat n (append Nat (param_ids ps) ctx) in
+    | DInductive n ps ty cs _ => let pctx : List Nat := Cons Nat n (append Nat (param_ids ps) ctx) in
         append Warning (lint_one scope pctx ty)
-          (concat_map (Pair Nat Expr) Warning
-            (fun (p : Pair Nat Expr) =>
-              let (MkPair _ cty) := p in
-              lint_one scope pctx cty) cs)
-    | DEffect _ ps ops =>
-        concat_map (Pair Nat Expr) Warning
-          (fun (p : Pair Nat Expr) =>
-            let (MkPair _ ty) := p in
-            lint_one scope ctx ty)
-          (append (Pair Nat Expr) ps ops)
+          (concat_map (Pair Nat Expr) Warning (fun (p : Pair Nat Expr) =>
+              let (MkPair _ cty) := p in lint_one scope pctx cty) cs)
+    | DEffect _ ps ops => concat_map (Pair Nat Expr) Warning
+          (fun (p : Pair Nat Expr) => let (MkPair _ ty) := p in
+            lint_one scope ctx ty) (append (Pair Nat Expr) ps ops)
     | DImport _ => wnil
-    | DIntrinsic _ ty _ specialization =>
-        append Warning (lint_one scope ctx ty)
-          (match specialization with
-           | Nothing => wnil
-           | Just value => lint_one scope ctx value
-           end)
+    | DIntrinsic _ ty _ specialization => append Warning (lint_one scope ctx ty)
+          (match specialization with | Nothing => wnil | Just value => lint_one scope ctx value end)
     | DExtern _ ty _ => lint_one scope ctx ty
     | DRepresentation target _ => lint_one scope ctx (EVar target)
     end;
 
-def lint_decls (st : InternState) (scope : Scope) (ctx0 : List Nat)
-    (ds : List Decl) : List Warning :=
-  (fix go (xs : List Decl) (ctx : List Nat) : List Warning :=
-    match xs with
+def lint_decls (st : InternState) (scope : Scope) (ctx0 : List Nat) (ds : List Decl) : List Warning :=
+  (fix go (xs : List Decl) (ctx : List Nat) : List Warning := match xs with
     | Nil => wnil
-    | Cons d rest =>
-        let ws : List Warning := lint_decl st scope ctx d in
-        let ctx2 : List Nat := append Nat (decl_bind_ids d) ctx in
-        append Warning ws (go rest ctx2)
+    | Cons d rest => let ws : List Warning := lint_decl st scope ctx d in
+        let ctx2 : List Nat := append Nat (decl_bind_ids d) ctx in append Warning ws (go rest ctx2)
     end) ds ctx0;
 
 inductive LintPrep : Type :=
@@ -625,20 +412,16 @@ inductive LintPrep : Type :=
 
 def lint_import_error (code : Nat) : String :=
     if eqNat code imp_code_malformed then "OURO-IMP-001: malformed import alias or local open"
-    else
-      if eqNat code imp_code_dup then "OURO-IMP-002: duplicate import alias"
-      else
-        if eqNat code imp_code_unknown then "OURO-IMP-003: unknown import alias in local open"
-        else
-          if eqNat code imp_code_badname then "OURO-IMP-004: invalid import alias name"
+    else if eqNat code imp_code_dup then "OURO-IMP-002: duplicate import alias"
+      else if eqNat code imp_code_unknown then "OURO-IMP-003: unknown import alias in local open"
+        else if eqNat code imp_code_badname then "OURO-IMP-004: invalid import alias name"
           else "preprocess-import: unknown import error code";
 
 def prep_codes_with_imports (src : List Nat) : Pair ImpReg LintPrep :=
     let (MkPair aliases imported) := preprocess_imports_reg empty_imp_reg src in
     MkPair ImpReg LintPrep aliases (match imported with
-    | ImpErr code _ =>
-        if eqNat code imp_code_raw_marker then LintPrepErr "lex-malformed"
-        else LintPrepErr (lint_import_error code)
+    | ImpErr code _ => if eqNat code imp_code_raw_marker then LintPrepErr "lex-malformed"
+      else LintPrepErr (lint_import_error code)
     | ImpOk prepared =>
         let (MkPair _ tagged) := preprocess_records_reg (Nil Nat) aliases empty_rec_reg prepared in
         let (MkPair _ result) := tagged in
@@ -648,8 +431,7 @@ def prep_codes_with_imports (src : List Nat) : Pair ImpReg LintPrep :=
         end
     end);
 
-def prep_codes (src : List Nat) : LintPrep :=
-    snd ImpReg LintPrep (prep_codes_with_imports src);
+def prep_codes (src : List Nat) : LintPrep := snd ImpReg LintPrep (prep_codes_with_imports src);
 
 -- known: bare names from the import cone and exact qualified names from each
 -- direct alias target. ctor_names follows the same identity distinction.
@@ -661,13 +443,11 @@ def lint_lines (path : String) (src : String) (known : List String)
     match lex_all_import fuel codes with
     | LexMalformed _ => str1 (concat path ": lex-malformed")
     | LexExhausted _ => str1 (concat path ": lex-exhausted")
-    | LexOk toks st =>
-        match parse_file parse fuel toks Z with
+    | LexOk toks st => match parse_file parse fuel toks Z with
         | PErr _ => str1 (concat path ": parse-fail")
         | POk ds _ _ =>
             let (MkLintLocalSymbols local_names rec_fields local_ctors) := harvest_local_symbols src in
-            let imported : List String :=
-              append String known (append String ctor_names local_ctors) in
+            let imported : List String := append String known (append String ctor_names local_ctors) in
             map Warning String (show_warn path src st)
               (filter Warning (keep_warn st rec_fields imported local_names)
                 (lint_decls(st, file_scope st ds ctor_names, Nil Nat, ds)))

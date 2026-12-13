@@ -7,30 +7,22 @@ import "map.ouro";
 inductive Args : Type :=
   | MkArgs : List String -> Map String -> List String -> Args;
 
-def args_positional (a : Args) : List String :=
-    let (MkArgs ps _ _) := a in ps;
+def args_positional (a : Args) : List String := let (MkArgs ps _ _) := a in ps;
 
-def args_opts (a : Args) : Map String :=
-    let (MkArgs _ os _) := a in os;
+def args_opts (a : Args) : Map String := let (MkArgs _ os _) := a in os;
 
-def args_flags (a : Args) : List String :=
-    let (MkArgs _ _ fs) := a in fs;
+def args_flags (a : Args) : List String := let (MkArgs _ _ fs) := a in fs;
 
-def args_empty : Args :=
-    MkArgs(Nil String, map_empty String, Nil String);
+def args_empty : Args := MkArgs(Nil String, map_empty String, Nil String);
 
-def args_flag (a : Args) (name : String) : Bool :=
-    str_set_mem(name, args_flags a);
+def args_flag (a : Args) (name : String) : Bool := str_set_mem(name, args_flags a);
 
-def args_opt (a : Args) (name : String) : Maybe String :=
-    map_get String name (args_opts a);
+def args_opt (a : Args) (name : String) : Maybe String := map_get String name (args_opts a);
 
-def args_opt_or (a : Args) (name : String) (d : String) : String :=
-    map_get_or String d name (args_opts a);
+def args_opt_or (a : Args) (name : String) (d : String) : String := map_get_or String d name (args_opts a);
 
 -- Positional word i, "" when absent. args_cmd is the usual subcommand slot.
-def args_at (a : Args) (i : Nat) : String :=
-    nth String "" i (args_positional a);
+def args_at (a : Args) (i : Nat) : String := nth String "" i (args_positional a);
 
 def args_cmd (a : Args) : String := args_at a Z;
 
@@ -38,96 +30,70 @@ def args_add_pos (a : Args) (w : String) : Args :=
     MkArgs(snoc String (args_positional a) w, args_opts a, args_flags a);
 
 def args_add_flag (a : Args) (name : String) : Args :=
-    MkArgs (args_positional a) (args_opts a)
-      (snoc String (args_flags a) name);
+    MkArgs (args_positional a) (args_opts a) (snoc String (args_flags a) name);
 
 def args_add_opt (a : Args) (name : String) (v : String) : Args :=
-    MkArgs (args_positional a)
-      (map_insert String name v (args_opts a)) (args_flags a);
+    MkArgs (args_positional a) (map_insert String name v (args_opts a)) (args_flags a);
 
 def is_dashed (w : String) : Bool := str_starts w "-";
 
 -- A long option name without its leading dashes, Nothing for other words.
-def long_name (w : String) : Maybe String :=
-    str_strip_prefix w "--";
+def long_name (w : String) : Maybe String := str_strip_prefix w "--";
 
 def short_name (w : String) : Maybe String :=
-    match long_name w with
-    | Just _ => Nothing String
-    | Nothing => str_strip_prefix w "-"
-    end;
+    match long_name w with | Just _ => Nothing String | Nothing => str_strip_prefix w "-" end;
 
 def args_parse_go : Nat -> List String -> Args -> Bool -> List String -> Args :=
-  fun (fuel : Nat) (bools : List String) (acc : Args)
-      (only_pos : Bool) (ws : List String) =>
+  fun (fuel : Nat) (bools : List String) (acc : Args) (only_pos : Bool) (ws : List String) =>
     let reverse_lists (state : Args) : Args :=
         MkArgs (reverse_lin String (args_positional state)) (args_opts state)
-          (reverse_lin String (args_flags state))
-    in
+          (reverse_lin String (args_flags state)) in
     let prepend_pos (state : Args) (word : String) : Args :=
-        MkArgs (Cons String word (args_positional state)) (args_opts state)
-          (args_flags state)
-    in
+        MkArgs (Cons String word (args_positional state)) (args_opts state) (args_flags state) in
     let prepend_flag (state : Args) (name : String) : Args :=
-        MkArgs (args_positional state) (args_opts state)
-          (Cons String name (args_flags state))
-    in
+        MkArgs (args_positional state) (args_opts state) (Cons String name (args_flags state)) in
     -- The loop stores positional words and flags in reverse order.
     let go : Nat -> Args -> Bool -> List String -> Args :=
       fix go (remaining_fuel : Nat) (state : Args) (positional_only : Bool)
           (remaining : List String) : Args :=
         match remaining_fuel with
         | Z => reverse_lists state
-        | S fuel2 =>
-          match remaining with
+        | S fuel2 => match remaining with
           | Nil => reverse_lists state
           | Cons w rest =>
             if positional_only then go fuel2 (prepend_pos state w) True rest
             else if str_eq w "--" then go fuel2 state True rest
-            else
-              match long_name w with
-              | Just name =>
-                match str_split_first name "=" with
-                | Just kv =>
-                  let (MkPair k v) := kv in
-                  go fuel2 (args_add_opt state k v) False rest
+            else match long_name w with
+              | Just name => match str_split_first name "=" with
+                | Just kv => let (MkPair k v) := kv in go fuel2 (args_add_opt state k v) False rest
                 | Nothing =>
                   if str_set_mem name bools then go fuel2 (prepend_flag state name) False rest
-                  else
-                    match rest with
+                  else match rest with
                     | Cons nxt rest2 =>
                       if is_dashed nxt then go fuel2 (prepend_flag state name) False rest
                       else go fuel2 (args_add_opt state name nxt) False rest2
                     | Nil => reverse_lists state
                     end
                 end
-              | Nothing =>
-                match short_name w with
+              | Nothing => match short_name w with
                 | Just name => go fuel2 (prepend_flag state name) False rest
                 | Nothing => go fuel2 (prepend_pos state w) False rest
                 end
               end
           end
-        end
-    in
+        end in
     match fuel with
     | Z => acc
-    | S _ =>
-      match ws with
-      | Nil => acc
-      | Cons _ _ => go fuel (reverse_lists acc) only_pos ws
-      end
+    | S _ => match ws with | Nil => acc | Cons _ _ => go fuel (reverse_lists acc) only_pos ws end
     end;
 
 def args_parse_bools (bools : List String) (ws : List String) : Args :=
     args_parse_go (S (length String ws)) bools args_empty False ws;
 
-def args_parse (ws : List String) : Args :=
-    args_parse_bools(Nil String, ws);
+def args_parse (ws : List String) : Args := args_parse_bools(Nil String, ws);
 
 -- Skip argument zero, which contains the program path.
-def args_of_argv (argv : List String) : Args :=
-    args_parse (tail String argv);
+def args_of_argv (argv : List String) : Args := args_parse (tail String argv);
 
 def args_of_argv_bools (bools : List String) (argv : List String) : Args :=
     args_parse_bools(bools, tail String argv);
@@ -137,46 +103,33 @@ def args_of_argv_bools (bools : List String) (argv : List String) : Args :=
 def args_argv_options_complete (bools : List String) (argv : List String) : Bool :=
     let complete_long (next : List String -> Bool) (name : String) (rest : List String) : Bool :=
         if str_set_mem name bools then next rest
-        else
-          match rest with
+        else match rest with
           | Nil => False
           | Cons nxt rest2 => if is_dashed nxt then False else next rest2
-          end
-    in
+          end in
     let complete_step (next : List String -> Bool) (w : String) (rest : List String) : Bool :=
         if str_eq w "--" then True
         else if str_starts w "--" then
           -- Check the separator before slicing to avoid copying inline values.
-          if str_contains w "=" then next rest
-          else complete_long next (str_drop w 2) rest
-        else next rest
-    in
+          if str_contains w "=" then next rest else complete_long next (str_drop w 2) rest
+        else next rest in
     let go : Nat -> List String -> Bool :=
-      fix go (fuel : Nat) (ws : List String) : Bool :=
-        match fuel with
+      fix go (fuel : Nat) (ws : List String) : Bool := match fuel with
         | Z => True
-        | S fuel2 =>
-          match ws with
+        | S fuel2 => match ws with
           | Nil => True
-          | Cons w rest =>
-              complete_step (fun (remaining : List String) => go fuel2 remaining)
-                w rest
+          | Cons w rest => complete_step (fun (remaining : List String) => go fuel2 remaining) w rest
           end
-        end
-    in
-    let ws : List String := tail String argv in
-    go(S (length String ws), ws);
+        end in
+    let ws : List String := tail String argv in go(S (length String ws), ws);
 
-def opt_show (p : Pair String String) : String :=
-    let (MkPair k v) := p in str_cat3 k "=" v;
+def opt_show (p : Pair String String) : String := let (MkPair k v) := p in str_cat3 k "=" v;
 
 def args_show (a : Args) : String :=
     let rows : List String :=
       ([ str_concat("positional=", str_join(",", args_positional a))
       , str_concat("flags=", str_join(",", args_flags a))
-      , str_concat "opts="
-          (str_join ","
-            (map (Pair String String) String opt_show
-              (map_pairs(String, args_opts a))))
+      , str_concat "opts=" (str_join ","
+          (map (Pair String String) String opt_show (map_pairs(String, args_opts a))))
       ] : List String) in
     str_unlines rows;

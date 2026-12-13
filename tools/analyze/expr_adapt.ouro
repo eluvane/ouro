@@ -8,171 +8,108 @@
 -- @entry adapt
 -- @entry last_expr
 
-import "../../std/data.ouro",
-  "../../compiler/ast.ouro",
-  "ast.ouro";
+import "../../std/data.ouro", "../../compiler/ast.ouro", "ast.ouro";
 
-def last_expr : List Expr -> Expr :=
-  fix last_expr (xs : List Expr) : Expr :=
-    match xs with
-    | Nil => EHole (Nothing Nat)
-    | Cons e rest => if let Nil := rest then e else last_expr rest
-    end;
+def last_expr : List Expr -> Expr := fix last_expr (xs : List Expr) : Expr :=
+    if let Cons e rest := xs then if let Nil := rest then e else last_expr rest
+    else EHole (Nothing Nat);
 
 def adapt_pats (pats : List Nat) (body : Ast) (rest : Ast) : Ast :=
     if let Cons ctor binders := pats then ABranch ctor binders body rest else rest;
 
-def adapt_ann (ad : Expr -> Ast) (ann : Maybe Expr) : Ast :=
-    if let Just t := ann then ad t else ANoBinder;
+def adapt_ann (ad : Expr -> Ast) (ann : Maybe Expr) : Ast := if let Just t := ann then ad t else ANoBinder;
 
-def adapt_list (ad : Expr -> Ast) : List Expr -> List Ast :=
-  fix adapt_list (xs : List Expr) : List Ast :=
-    match xs with
-    | Nil => Nil Ast
-    | Cons e rest => Cons(Ast, ad e, adapt_list rest)
-    end;
+def adapt_list (ad : Expr -> Ast) : List Expr -> List Ast := fix adapt_list (xs : List Expr) : List Ast :=
+    if let Cons e rest := xs then Cons(Ast, ad e, adapt_list rest) else Nil Ast;
 
 -- `let! x := rhs; rest` binds x over the remaining statements.
-def adapt_do (ad : Expr -> Ast) : List Expr -> List Ast :=
-  fix adapt_do (xs : List Expr) : List Ast :=
-    match xs with
-    | Nil => Nil Ast
-    | Cons e rest =>
-        match do_bind_of e with
-        | Just p =>
-            let (MkPair n rhs) := p in
-            ([ALet(n, ANoBinder, ad rhs, ADo (adapt_do rest))] : List Ast)
-        | Nothing => Cons(Ast, ad e, adapt_do rest)
-        end
-    end;
+def adapt_do (ad : Expr -> Ast) : List Expr -> List Ast := fix adapt_do (xs : List Expr) : List Ast :=
+    if let Cons e rest := xs then
+      if let Just p := do_bind_of e then let (MkPair n rhs) := p in
+        ([ALet(n, ANoBinder, ad rhs, ADo (adapt_do rest))] : List Ast)
+      else Cons(Ast, ad e, adapt_do rest)
+    else Nil Ast;
 
-def adapt_clauses (ad : Expr -> Ast) : List (Pair Nat (Pair (List Nat) Expr))
-    -> Ast :=
+def adapt_clauses (ad : Expr -> Ast) : List (Pair Nat (Pair (List Nat) Expr)) -> Ast :=
   fix adapt_clauses (xs : List (Pair Nat (Pair (List Nat) Expr))) : Ast :=
-    match xs with
-    | Nil => ANoClause
-    | Cons p rest =>
-        let (MkPair op inner) := p in
-        let (MkPair binders body) := inner in
-        AClause(op, binders, ad body, adapt_clauses rest)
-    end;
+    if let Cons p rest := xs then let (MkPair op inner) := p in
+      let (MkPair binders body) := inner in AClause(op, binders, ad body, adapt_clauses rest)
+    else ANoClause;
 
 def row_binders : List (Pair Nat (List Nat)) -> List Nat :=
   fix row_binders (ps : List (Pair Nat (List Nat))) : List Nat :=
-    match ps with
-    | Nil => Nil Nat
-    | Cons p more =>
-        let (MkPair _ ids) := p in
-        append Nat ids (row_binders more)
-    end;
+    if let Cons p more := ps then let (MkPair _ ids) := p in append Nat ids (row_binders more)
+    else Nil Nat;
 
 -- Rows keep the first column's constructor and every binder of the row.
-def adapt_rows (ad : Expr -> Ast) : List (Pair (List (Pair Nat (List Nat))) Expr)
-    -> Ast :=
+def adapt_rows (ad : Expr -> Ast) : List (Pair (List (Pair Nat (List Nat))) Expr) -> Ast :=
   fix adapt_rows (rs : List (Pair (List (Pair Nat (List Nat))) Expr)) : Ast :=
-    match rs with
-    | Nil => ANoBranch
-    | Cons row tl =>
-        let (MkPair pats body) := row in
-        match pats with
-        | Nil => ALet(Z, ANoBinder, ad body, adapt_rows tl)
-        | Cons p _ =>
-            let (MkPair ctor _) := p in
-            ABranch(ctor, row_binders pats, ad body, adapt_rows tl)
-        end
-    end;
+    if let Cons row tl := rs then let (MkPair pats body) := row in
+      match pats with
+      | Nil => ALet(Z, ANoBinder, ad body, adapt_rows tl)
+      | Cons p _ => let (MkPair ctor _) := p in ABranch(ctor, row_binders pats, ad body, adapt_rows tl)
+      end
+    else ANoBranch;
 
 -- Exact source-node count bounds adapter callbacks through lists, options,
 -- handler clauses and multi-match rows; names and effect rows contain no Expr.
 def adapt_size : Expr -> Nat :=
-  fix adapt_size (e : Expr) : Nat :=
-    match e with
-    | EVar _ => S Z
-    | EHole _ => S Z
-    | ESort _ => S Z
-    | ENat _ => S Z
-    | ERange _ _ _ => S Z
-    | EStr _ => S Z
-    | ENoBranch => S Z
-    | ENoBinder => S Z
+  fix adapt_size (e : Expr) : Nat := match e with
+    | EVar _ => S Z | EHole _ => S Z | ESort _ => S Z
+    | ENat _ => S Z | ERange _ _ _ => S Z | EStr _ => S Z
+    | ENoBranch => S Z | ENoBinder => S Z
     | EApp f x => S (add(adapt_size f, adapt_size x))
-    | ELam _ ann body =>
-        S (add (adapt_size body)
-          (match ann with | Nothing => Z | Just ty => adapt_size ty end))
+    | ELam _ ann body => S (add (adapt_size body)
+        (match ann with | Nothing => Z | Just ty => adapt_size ty end))
     | EPi _ dom cod => S (add(adapt_size dom, adapt_size cod))
-    | ELet _ ann v body =>
-        S (add (add(adapt_size v, adapt_size body))
-          (match ann with | Nothing => Z | Just ty => adapt_size ty end))
+    | ELet _ ann v body => S (add (add(adapt_size v, adapt_size body))
+        (match ann with | Nothing => Z | Just ty => adapt_size ty end))
     | EAscribe t ty => S (add(adapt_size t, adapt_size ty))
     | EMatch s b => S (add(adapt_size s, adapt_size b))
-    | EIf condition yes no =>
-        S (add(adapt_size condition, add(adapt_size yes, adapt_size no)))
-    | EIfLet _ subject yes no =>
-        S (add(adapt_size subject, add(adapt_size yes, adapt_size no)))
+    | EIf condition yes no => S (add(adapt_size condition, add(adapt_size yes, adapt_size no)))
+    | EIfLet _ subject yes no => S (add(adapt_size subject, add(adapt_size yes, adapt_size no)))
     | ECoalesce operand fallback => S (add(adapt_size operand, adapt_size fallback))
     | EFix _ binders ret body => S (add(adapt_size binders, add(adapt_size ret, adapt_size body)))
     | EEffectRow inner _ => S (adapt_size inner)
     | EPerform _ args => S ((fix sum (xs : List Expr) : Nat :=
-        match xs with | Nil => Z | Cons child rest => add(adapt_size child, sum rest) end) args)
+        if let Cons child rest := xs then add(adapt_size child, sum rest) else Z) args)
     | EDo items => S ((fix sum (xs : List Expr) : Nat :=
-        match xs with | Nil => Z | Cons child rest => add(adapt_size child, sum rest) end) items)
+        if let Cons child rest := xs then add(adapt_size child, sum rest) else Z) items)
     | EList items => S ((fix sum (xs : List Expr) : Nat :=
-        match xs with | Nil => Z | Cons child rest => add(adapt_size child, sum rest) end) items)
+        if let Cons child rest := xs then add(adapt_size child, sum rest) else Z) items)
     | EListSpread items tail => S (add (adapt_size tail)
         ((fix sum (xs : List Expr) : Nat :=
-          match xs with | Nil => Z | Cons child rest => add(adapt_size child, sum rest) end) items))
+          if let Cons child rest := xs then add(adapt_size child, sum rest) else Z) items))
     | EHandle inner clauses => S (add (adapt_size inner)
         ((fix sum (xs : List (Pair Nat (Pair (List Nat) Expr))) : Nat :=
-          match xs with
-          | Nil => Z
-          | Cons clause rest =>
-              let (MkPair _ binders_and_body) := clause in
-              let (MkPair _ body) := binders_and_body in
-              add(adapt_size body, sum rest)
-          end) clauses))
+          if let Cons clause rest := xs then let (MkPair _ binders_and_body) := clause in
+            let (MkPair _ body) := binders_and_body in add(adapt_size body, sum rest)
+          else Z) clauses))
     | EBranch _ body rest => S (add(adapt_size body, adapt_size rest))
     | EBinder _ ty rest => S (add(adapt_size ty, adapt_size rest))
     | EMultiMatch scruts rows => S (add
         ((fix sum (xs : List Expr) : Nat :=
-          match xs with | Nil => Z | Cons child rest => add(adapt_size child, sum rest) end) scruts)
+          if let Cons child rest := xs then add(adapt_size child, sum rest) else Z) scruts)
         ((fix sum (xs : List (Pair (List (Pair Nat (List Nat))) Expr)) : Nat :=
-          match xs with
-          | Nil => Z
-          | Cons row rest =>
-              match row with | MkPair _ body => add(adapt_size body, sum rest) end
-          end) rows))
-    | EDoBind _ rhs => S (adapt_size rhs)
-    | ESpan _ _ inner => S (adapt_size inner)
-    | EFallible container _ _ body =>
-        S (add(adapt_size container, adapt_size body))
+          if let Cons row rest := xs then let (MkPair _ body) := row in add(adapt_size body, sum rest)
+          else Z) rows))
+    | EDoBind _ rhs => S (adapt_size rhs) | ESpan _ _ inner => S (adapt_size inner)
+    | EFallible container _ _ body => S (add(adapt_size container, adapt_size body))
     | EOpen _ inner => S (adapt_size inner)
-    | ENamedCall head rows =>
-        S (add(adapt_size head,
-          (fix sum (items : List (Pair Nat Expr)) : Nat :=
-            match items with
-            | Nil => Z
-            | Cons row rest =>
-                let (MkPair _ value) := row in
-                add(adapt_size value, sum rest)
-            end) rows))
+    | ENamedCall head rows => S (add(adapt_size head,
+        (fix sum (items : List (Pair Nat Expr)) : Nat :=
+          if let Cons row rest := items then let (MkPair _ value) := row in add(adapt_size value, sum rest)
+          else Z) rows))
     end;
 
-def adapt : Expr -> Ast :=
-  fun (initial_e : Expr) =>
-    (fix adapt (fuel : Nat) (e : Expr) : Ast :=
-      match fuel with
+def adapt : Expr -> Ast := fun (initial_e : Expr) =>
+    (fix adapt (fuel : Nat) (e : Expr) : Ast := match fuel with
       | Z => ANoBinder
-      | S remaining =>
-          let descend (next_e : Expr) : Ast := adapt remaining next_e in
+      | S remaining => let descend (next_e : Expr) : Ast := adapt remaining next_e in
           match e with
           | EVar n => AVar n
-          | EHole m =>
-              match m with
-              | Nothing => AHole Z
-              | Just n => AHole n
-              end
-          | ESort n => ASort n
-          | ENat n => ANatLit n
+          | EHole m => match m with | Nothing => AHole Z | Just n => AHole n end
+          | ESort n => ASort n | ENat n => ANatLit n
           | ERange start stop inclusive => ARange start stop inclusive
           | EApp f x => AApp(descend f, descend x)
           | ELam n ann body => ALam(n, adapt_ann descend ann, descend body)
@@ -180,29 +117,22 @@ def adapt : Expr -> Ast :=
           | ELet n ann v body => ALet(n, adapt_ann descend ann, descend v, descend body)
           | EAscribe t ty => AAscribe(descend t, descend ty)
           | EMatch scrut branches => AMatch(descend scrut, descend branches)
-          | EIf condition yes no =>
-              AIf(descend condition, descend yes, descend no)
-          | EIfLet pattern subject yes no =>
-              match pattern with
-              | Nil => AIfLet Z (Nil Nat)
-                  (descend subject) (descend yes) (descend no)
-              | Cons ctor binders => AIfLet ctor binders
-                  (descend subject) (descend yes) (descend no)
+          | EIf condition yes no => AIf(descend condition, descend yes, descend no)
+          | EIfLet pattern subject yes no => match pattern with
+              | Nil => AIfLet Z (Nil Nat) (descend subject) (descend yes) (descend no)
+              | Cons ctor binders => AIfLet ctor binders (descend subject) (descend yes) (descend no)
               end
           | ECoalesce operand fallback => ACoalesce(descend operand, descend fallback)
-          | EFix n binders ret body =>
-              AFix(n, descend binders, descend ret, descend body)
+          | EFix n binders ret body => AFix(n, descend binders, descend ret, descend body)
           | EEffectRow inner _row => descend inner
           | EPerform n args => APerform(n, adapt_list descend args)
           | EDo xs => ADo (adapt_do descend xs)
           | EHandle inner cls => AHandle(descend inner, adapt_clauses descend cls)
-          | EBranch pats body rest =>
-              adapt_pats(pats, descend body, descend rest)
+          | EBranch pats body rest => adapt_pats(pats, descend body, descend rest)
           | ENoBranch => ANoBranch
           | EBinder n ty rest => ABinder(n, descend ty, descend rest)
           | ENoBinder => ANoBinder
-          | EMultiMatch scruts rows =>
-              AMatch (match scruts with
+          | EMultiMatch scruts rows => AMatch (match scruts with
                 | Nil => AList (Nil Ast)
                 | Cons s rest0 => match rest0 with
                   | Nil => descend s
@@ -212,19 +142,14 @@ def adapt : Expr -> Ast :=
           | EStr n => AStr n
           | EDoBind n rhs => ALet(n, ANoBinder, descend rhs, ADo (Nil Ast))
           | EList xs => AList (adapt_list descend xs)
-          | EListSpread xs tail =>
-              AListSpread (adapt_list descend xs) (descend tail)
+          | EListSpread xs tail => AListSpread (adapt_list descend xs) (descend tail)
           | ESpan _ _ inner => descend inner
           | EFallible container failure success body =>
-              AApp(AApp(AAscribe(descend (fallible_analysis_body fuel1k body),
-                descend container),
+              AApp(AApp(AAscribe(descend (fallible_analysis_body fuel1k body), descend container),
                 AVar failure), AVar success)
           | EOpen _ inner => descend inner
           | ENamedCall head rows =>
-              ANamedCall (descend head)
-                (map (Pair Nat Expr) (Pair Nat Ast)
-                  (fun (row : Pair Nat Expr) =>
-                    let (MkPair label value) := row in
-                    MkPair Nat Ast label (descend value)) rows)
+              ANamedCall (descend head) (map (Pair Nat Expr) (Pair Nat Ast) (fun (row : Pair Nat Expr) =>
+                  let (MkPair label value) := row in MkPair Nat Ast label (descend value)) rows)
           end
       end) (adapt_size initial_e) initial_e;

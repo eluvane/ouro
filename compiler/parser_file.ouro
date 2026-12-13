@@ -13,57 +13,37 @@ import "parser_min.ouro",
 
 def parse_expr (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Expr :=
-    match parse fuel MExpr toks pos (VNat Z) with
-    | PErr p => PErr Expr p
+    match parse fuel MExpr toks pos (VNat Z) with | PErr p => PErr Expr p
     | POk v toks2 pos2 =>
-        match asExpr v with
-        | Nothing => PErr Expr pos2
-        | Just e => POk Expr e toks2 pos2
-        end
+        match asExpr v with | Nothing => PErr Expr pos2 | Just e => POk Expr e toks2 pos2 end
     end;
 
 def skip_optional_semi (toks : List Token) (pos : Nat) : ParseResult Unit :=
-    match is_semi (peek toks) with
-    | True =>
-        match bump toks pos with
-        | MkPair toks2 pos2 => POk Unit MkUnit toks2 pos2
-        end
-    | False => POk Unit MkUnit toks pos
-    end;
+    if is_semi (peek toks) then let (MkPair toks2 pos2) := bump toks pos in POk Unit MkUnit toks2 pos2
+    else POk Unit MkUnit toks pos;
 
 def parse_params (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (List (Pair Nat Expr)) :=
-    match parse fuel MTypedBinders toks pos (VNat Z) with
-    | PErr p => PErr(List (Pair Nat Expr), p)
-    | POk v toks2 pos2 =>
-        match asListPairNatExpr v with
-        | Nothing => PErr(List (Pair Nat Expr), pos2)
-        | Just ps => POk (List (Pair Nat Expr)) ps toks2 pos2
-        end
+    match parse fuel MTypedBinders toks pos (VNat Z) with | PErr p => PErr(List (Pair Nat Expr), p)
+    | POk v toks2 pos2 => match asListPairNatExpr v with | Nothing => PErr(List (Pair Nat Expr), pos2)
+        | Just ps => POk (List (Pair Nat Expr)) ps toks2 pos2 end
     end;
 
 def def_params_of_pairs : List (Pair Nat Expr) -> List DefParam :=
-  fix go (items : List (Pair Nat Expr)) : List DefParam :=
-    match items with
+  fix go (items : List (Pair Nat Expr)) : List DefParam := match items with
     | Nil => Nil DefParam
     | Cons pair rest =>
-        match pair with
-        | MkPair name _ =>
-            Cons DefParam (DefParamOf name name (Nothing Expr)) (go rest)
-        end
+        let (MkPair name _) := pair in Cons DefParam (DefParamOf name name (Nothing Expr)) (go rest)
     end;
 
 -- `=>` is contextual inside a definition's typed binder group. Other
 -- binder groups retain the shared parser and their existing spelling.
-def parse_def_labeled_group
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_def_labeled_group (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat)
     : ParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) :=
-  bindParseResult Unit (Pair (List (Pair Nat Expr)) (List DefParam))
-    (expect_lparen toks pos)
+  bindParseResult Unit (Pair (List (Pair Nat Expr)) (List DefParam)) (expect_lparen toks pos)
     (fun (_open : Unit) (after_open : List Token) (label_pos : Nat) =>
-      bindParseResult Nat (Pair (List (Pair Nat Expr)) (List DefParam))
-        (expect_ident after_open label_pos)
+      bindParseResult Nat (Pair (List (Pair Nat Expr)) (List DefParam)) (expect_ident after_open label_pos)
         (fun (label : Nat) (after_label : List Token) (arrow_pos : Nat) =>
           bindParseResult Unit (Pair (List (Pair Nat Expr)) (List DefParam))
             (expect_fat_arrow after_label arrow_pos)
@@ -86,214 +66,155 @@ def parse_def_labeled_group
                                   [DefParamOf label binder (Nothing Expr)])
                                 rest end_pos)))))));
 
-def def_labeled_group_ahead (toks : List Token) : Bool :=
-  match toks with
-  | Nil => False
+def def_labeled_group_ahead (toks : List Token) : Bool := match toks with | Nil => False
   | Cons lparen_token tail =>
-      match is_lparen lparen_token with
-      | False => False
-      | True =>
-          match tail with
-          | Nil => False
-          | Cons label rest =>
-              match tokenIsIdent label with
-              | Nothing => False
-              | Just _ =>
-                  match rest with
-                  | Nil => False
-                  | Cons arrow _ => eqNat (token_tag arrow) tagFatArrow
-                  end
-              end
-          end
-      end
+      if is_lparen lparen_token then match tail with
+        | Nil => False
+        | Cons label rest => match tokenIsIdent label with | Nothing => False
+            | Just _ => match rest with | Nil => False
+                | Cons arrow _ => eqNat (token_tag arrow) tagFatArrow end
+            end
+        end
+      else False
   end;
 
 def parse_def_params
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
-    : Nat -> List Token -> Nat
+    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) : Nat -> List Token -> Nat
       -> ParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) :=
   fix go (fuel : Nat) (toks : List Token) (pos : Nat)
-      : ParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) :=
-    match fuel with
+      : ParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) := match fuel with
     | Z => PErr (Pair (List (Pair Nat Expr)) (List DefParam)) pos
-    | S next =>
-        let labeled : Bool := def_labeled_group_ahead toks in
-        match orb labeled (is_binder_ahead toks) with
-        | False =>
-            POk (Pair (List (Pair Nat Expr)) (List DefParam))
-              (MkPair (List (Pair Nat Expr)) (List DefParam)
-                (Nil (Pair Nat Expr)) (Nil DefParam)) toks pos
-        | True =>
-            let parsed : ParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) :=
-              match labeled with
-              | True => parse_def_labeled_group parse next toks pos
-              | False =>
-                  match parse next MTypedBinderGroup toks pos (VNat Z) with
-                  | PErr error_pos =>
-                      PErr (Pair (List (Pair Nat Expr)) (List DefParam)) error_pos
-                  | POk value rest end_pos =>
-                      match asListPairNatExpr value with
-                      | Nothing =>
-                          PErr (Pair (List (Pair Nat Expr)) (List DefParam)) end_pos
-                      | Just group =>
-                          POk (Pair (List (Pair Nat Expr)) (List DefParam))
-                            (MkPair (List (Pair Nat Expr)) (List DefParam)
-                              group (def_params_of_pairs group)) rest end_pos
-                      end
-                  end
-              end in
-            bindParseResult (Pair (List (Pair Nat Expr)) (List DefParam))
-              (Pair (List (Pair Nat Expr)) (List DefParam)) parsed
-              (fun (group : Pair (List (Pair Nat Expr)) (List DefParam))
-                  (rest : List Token) (end_pos : Nat) =>
-                bindParseResult (Pair (List (Pair Nat Expr)) (List DefParam))
-                  (Pair (List (Pair Nat Expr)) (List DefParam))
-                  (go next rest end_pos)
-                  (fun (more : Pair (List (Pair Nat Expr)) (List DefParam))
-                      (tail : List Token) (tail_pos : Nat) =>
-                    match group with
-                    | MkPair group_pairs group_meta =>
-                        match more with
-                        | MkPair more_pairs more_meta =>
-                            POk (Pair (List (Pair Nat Expr)) (List DefParam))
-                              (MkPair (List (Pair Nat Expr)) (List DefParam)
-                                (append (Pair Nat Expr) group_pairs more_pairs)
-                                (append DefParam group_meta more_meta))
-                              tail tail_pos
-                        end
-                    end))
-        end
+    | S next => let labeled : Bool := def_labeled_group_ahead toks in
+        if orb labeled (is_binder_ahead toks) then
+          let parsed : ParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) :=
+            if labeled then parse_def_labeled_group parse next toks pos
+            else match parse next MTypedBinderGroup toks pos (VNat Z) with
+            | PErr error_pos => PErr (Pair (List (Pair Nat Expr)) (List DefParam)) error_pos
+            | POk value rest end_pos => match asListPairNatExpr value with
+                | Nothing => PErr (Pair (List (Pair Nat Expr)) (List DefParam)) end_pos
+                | Just group => POk (Pair (List (Pair Nat Expr)) (List DefParam))
+                      (MkPair (List (Pair Nat Expr)) (List DefParam)
+                        group (def_params_of_pairs group)) rest end_pos
+                end
+            end in
+          bindParseResult (Pair (List (Pair Nat Expr)) (List DefParam))
+            (Pair (List (Pair Nat Expr)) (List DefParam)) parsed
+            (fun (group : Pair (List (Pair Nat Expr)) (List DefParam)) (rest : List Token) (end_pos : Nat) =>
+              bindParseResult (Pair (List (Pair Nat Expr)) (List DefParam))
+                (Pair (List (Pair Nat Expr)) (List DefParam)) (go next rest end_pos)
+                (fun (more : Pair (List (Pair Nat Expr)) (List DefParam))
+                    (tail : List Token) (tail_pos : Nat) =>
+                  let (MkPair group_pairs group_meta) := group in
+                  let (MkPair more_pairs more_meta) := more in
+                  POk (Pair (List (Pair Nat Expr)) (List DefParam))
+                    (MkPair (List (Pair Nat Expr)) (List DefParam)
+                      (append (Pair Nat Expr) group_pairs more_pairs) (append DefParam group_meta more_meta))
+                    tail tail_pos))
+        else POk (Pair (List (Pair Nat Expr)) (List DefParam))
+            (MkPair (List (Pair Nat Expr)) (List DefParam) (Nil (Pair Nat Expr)) (Nil DefParam)) toks pos
     end;
 
 -- Only leading level-zero Type groups opt in to parameter inference.
 def parse_implicit_params
-    (fuel : Nat) (toks : List Token) (pos : Nat)
-    : ParseResult (Pair Nat (List (Pair Nat Expr))) :=
+    (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (Pair Nat (List (Pair Nat Expr))) :=
   (fix go (remaining : Nat) (items : List Token) (position : Nat)
-      : ParseResult (Pair Nat (List (Pair Nat Expr))) :=
-    match remaining with
+      : ParseResult (Pair Nat (List (Pair Nat Expr))) := match remaining with
     | Z => PErr (Pair Nat (List (Pair Nat Expr))) position
     | S next =>
-        match eqNat(token_tag(peek items), tagBraceL) with
-        | False => POk (Pair Nat (List (Pair Nat Expr)))
+        if eqNat(token_tag(peek items), tagBraceL) then
+          bindParseResult Unit (Pair Nat (List (Pair Nat Expr))) (expect_brace_l items position)
+            (fun (_open : Unit) (after_open : List Token) (name_pos : Nat) =>
+              bindParseResult Nat (Pair Nat (List (Pair Nat Expr))) (expect_ident after_open name_pos)
+                (fun (name : Nat) (after_name : List Token) (colon_pos : Nat) =>
+                  bindParseResult Unit (Pair Nat (List (Pair Nat Expr))) (expect_colon after_name colon_pos)
+                    (fun (_colon : Unit) (after_colon : List Token) (type_pos : Nat) =>
+                      match tokenIsType(peek after_colon) with
+                      | Nothing => PErr (Pair Nat (List (Pair Nat Expr))) type_pos
+                      | Just level =>
+                          if eqNat level Z then
+                            let (MkPair after_type close_pos) := bump after_colon type_pos in
+                            bindParseResult Unit (Pair Nat (List (Pair Nat Expr)))
+                              (expect_brace_r after_type close_pos)
+                              (fun (_close : Unit) (tail : List Token) (tail_pos : Nat) =>
+                                bindParseResult (Pair Nat (List (Pair Nat Expr)))
+                                  (Pair Nat (List (Pair Nat Expr))) (go next tail tail_pos)
+                                  (fun (more : Pair Nat (List (Pair Nat Expr)))
+                                      (rest : List Token) (end_pos : Nat) =>
+                                    let (MkPair count params) := more in
+                                    POk (Pair Nat (List (Pair Nat Expr)))
+                                      (MkPair Nat (List (Pair Nat Expr)) (S count)
+                                        (Cons (Pair Nat Expr) (MkPair Nat Expr name (ESort Z)) params))
+                                      rest end_pos))
+                          else PErr (Pair Nat (List (Pair Nat Expr))) type_pos
+                      end)))
+        else POk (Pair Nat (List (Pair Nat Expr)))
             (MkPair Nat (List (Pair Nat Expr)) Z (Nil (Pair Nat Expr))) items position
-        | True =>
-            bindParseResult Unit (Pair Nat (List (Pair Nat Expr)))
-              (expect_brace_l items position)
-              (fun (_open : Unit) (after_open : List Token) (name_pos : Nat) =>
-                bindParseResult Nat (Pair Nat (List (Pair Nat Expr)))
-                  (expect_ident after_open name_pos)
-                  (fun (name : Nat) (after_name : List Token) (colon_pos : Nat) =>
-                    bindParseResult Unit (Pair Nat (List (Pair Nat Expr)))
-                      (expect_colon after_name colon_pos)
-                      (fun (_colon : Unit) (after_colon : List Token) (type_pos : Nat) =>
-                        match tokenIsType(peek after_colon) with
-                        | Nothing => PErr (Pair Nat (List (Pair Nat Expr))) type_pos
-                        | Just level =>
-                            match eqNat level Z with
-                            | False => PErr (Pair Nat (List (Pair Nat Expr))) type_pos
-                            | True =>
-                                match bump after_colon type_pos with
-                                | MkPair after_type close_pos =>
-                                    bindParseResult Unit (Pair Nat (List (Pair Nat Expr)))
-                                      (expect_brace_r after_type close_pos)
-                                      (fun (_close : Unit) (tail : List Token) (tail_pos : Nat) =>
-                                        bindParseResult (Pair Nat (List (Pair Nat Expr)))
-                                          (Pair Nat (List (Pair Nat Expr)))
-                                          (go next tail tail_pos)
-                                          (fun (more : Pair Nat (List (Pair Nat Expr)))
-                                              (rest : List Token) (end_pos : Nat) =>
-                                            match more with
-                                            | MkPair count params =>
-                                                POk (Pair Nat (List (Pair Nat Expr)))
-                                                  (MkPair Nat (List (Pair Nat Expr)) (S count)
-                                                    (Cons (Pair Nat Expr)
-                                                      (MkPair Nat Expr name (ESort Z)) params))
-                                                  rest end_pos
-                                            end))
-                                end
-                            end
-                        end)))
-        end
     end) fuel toks pos;
 
 def parse_ctors (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     : Nat -> List Token -> Nat -> Bool -> ParseResult (List (Pair Nat Expr)) :=
   fix parse_ctors (fuel : Nat) (toks : List Token) (pos : Nat) (seen : Bool) : ParseResult (List (Pair Nat Expr)) :=
-    match fuel with
-    | Z => PErr(List (Pair Nat Expr), pos)
+    match fuel with | Z => PErr(List (Pair Nat Expr), pos)
     | S fuel' =>
-        match is_bar (peek toks) with
-        | False =>
-            match is_eof (peek toks) with
-            | True =>
-                match seen with
-                | False => PErr(List (Pair Nat Expr), pos)
-                | True => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
-                end
-            | False => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
-            end
-        | True =>
-            bindParseResult Unit (List (Pair Nat Expr)) (expect_bar toks pos)
-              (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                bindParseResult Nat (List (Pair Nat Expr)) (expect_ident toks2 pos2)
-                  (fun (c : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                    bindParseResult Unit (List (Pair Nat Expr)) (expect_colon toks3 pos3)
-                      (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                        bindParseResult Expr (List (Pair Nat Expr)) (parse_expr parse fuel' toks4 pos4)
-                          (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                            bindParseResult (List (Pair Nat Expr)) (List (Pair Nat Expr)) (parse_ctors fuel' toks5 pos5 True)
-                              (fun (cs : List (Pair Nat Expr)) (toks6 : List Token) (pos6 : Nat) =>
-                                POk(List (Pair Nat Expr), Cons(Pair Nat Expr, MkPair Nat Expr c ty, cs), toks6, pos6))))))
-            end
+        if is_bar (peek toks) then bindParseResult Unit (List (Pair Nat Expr)) (expect_bar toks pos)
+            (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+              bindParseResult Nat (List (Pair Nat Expr)) (expect_ident toks2 pos2)
+                (fun (c : Nat) (toks3 : List Token) (pos3 : Nat) =>
+                  bindParseResult Unit (List (Pair Nat Expr)) (expect_colon toks3 pos3)
+                    (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                      bindParseResult Expr (List (Pair Nat Expr)) (parse_expr parse fuel' toks4 pos4)
+                        (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                          bindParseResult (List (Pair Nat Expr)) (List (Pair Nat Expr))
+                            (parse_ctors fuel' toks5 pos5 True)
+                            (fun (cs : List (Pair Nat Expr)) (toks6 : List Token) (pos6 : Nat) =>
+                              POk(List (Pair Nat Expr),
+                                Cons(Pair Nat Expr, MkPair Nat Expr c ty, cs), toks6, pos6))))))
+        else if is_eof (peek toks) then
+          if seen then POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
+          else PErr(List (Pair Nat Expr), pos)
+        else POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
     end;
 
 def parse_ops (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     : Nat -> List Token -> Nat -> ParseResult (List (Pair Nat Expr)) :=
   fix parse_ops (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (List (Pair Nat Expr)) :=
-    match fuel with
-    | Z => PErr(List (Pair Nat Expr), pos)
-    | S fuel' =>
-        match toks with
+    match fuel with | Z => PErr(List (Pair Nat Expr), pos)
+    | S fuel' => match toks with
         | Nil => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
         | Cons t rest =>
-            match is_bar t with
-            | True =>
-                match rest with
-                | Nil => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
-                | Cons t2 rest2 =>
-                    match tokenIsIdent t2 with
-                    | Nothing => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
-                    | Just op =>
-                        bindParseResult Unit (List (Pair Nat Expr)) (expect_colon(rest2, S (S pos)))
-                          (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                            bindParseResult Expr (List (Pair Nat Expr)) (parse_expr parse fuel' toks2 pos2)
-                              (fun (ty : Expr) (toks3 : List Token) (pos3 : Nat) =>
-                                bindParseResult (List (Pair Nat Expr)) (List (Pair Nat Expr)) (parse_ops fuel' toks3 pos3)
-                                  (fun (ops : List (Pair Nat Expr)) (toks4 : List Token) (pos4 : Nat) =>
-                                    POk(List (Pair Nat Expr), Cons(Pair Nat Expr, MkPair Nat Expr op ty, ops), toks4, pos4))))
-                    end
-                end
-            | False =>
-                match tokenIsIdent t with
-                | Nothing => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
-                | Just op =>
-                    bindParseResult Unit (List (Pair Nat Expr)) (expect_colon(rest, S pos))
-                      (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                        bindParseResult Expr (List (Pair Nat Expr)) (parse_expr parse fuel' toks2 pos2)
-                          (fun (ty : Expr) (toks3 : List Token) (pos3 : Nat) =>
-                            bindParseResult (List (Pair Nat Expr)) (List (Pair Nat Expr)) (parse_ops fuel' toks3 pos3)
-                              (fun (ops : List (Pair Nat Expr)) (toks4 : List Token) (pos4 : Nat) =>
-                                POk(List (Pair Nat Expr), Cons(Pair Nat Expr, MkPair Nat Expr op ty, ops), toks4, pos4))))
-                end
+            if is_bar t then match rest with
+              | Nil => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
+              | Cons t2 rest2 => match tokenIsIdent t2 with
+                  | Nothing => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
+                  | Just op => bindParseResult Unit (List (Pair Nat Expr)) (expect_colon(rest2, S (S pos)))
+                        (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+                          bindParseResult Expr (List (Pair Nat Expr)) (parse_expr parse fuel' toks2 pos2)
+                            (fun (ty : Expr) (toks3 : List Token) (pos3 : Nat) =>
+                              bindParseResult (List (Pair Nat Expr)) (List (Pair Nat Expr))
+                                (parse_ops fuel' toks3 pos3)
+                                (fun (ops : List (Pair Nat Expr)) (toks4 : List Token) (pos4 : Nat) =>
+                                  POk(List (Pair Nat Expr),
+                                    Cons(Pair Nat Expr, MkPair Nat Expr op ty, ops), toks4, pos4))))
+                  end
+              end
+            else match tokenIsIdent t with
+            | Nothing => POk(List (Pair Nat Expr), Nil (Pair Nat Expr), toks, pos)
+            | Just op => bindParseResult Unit (List (Pair Nat Expr)) (expect_colon(rest, S pos))
+                  (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+                    bindParseResult Expr (List (Pair Nat Expr)) (parse_expr parse fuel' toks2 pos2)
+                      (fun (ty : Expr) (toks3 : List Token) (pos3 : Nat) =>
+                        bindParseResult (List (Pair Nat Expr)) (List (Pair Nat Expr))
+                          (parse_ops fuel' toks3 pos3)
+                          (fun (ops : List (Pair Nat Expr)) (toks4 : List Token) (pos4 : Nat) =>
+                            POk(List (Pair Nat Expr),
+                              Cons(Pair Nat Expr, MkPair Nat Expr op ty, ops), toks4, pos4))))
             end
         end
     end;
 
 def parse_representation_decl (toks : List Token) (pos : Nat) : ParseResult Decl :=
     bindParseResult Unit Decl (expect_keyword kwRepresentation toks pos)
-      (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-        bindParseResult Nat Decl (expect_ident toks2 pos2)
+      (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) => bindParseResult Nat Decl (expect_ident toks2 pos2)
           (fun (target : Nat) (toks3 : List Token) (pos3 : Nat) =>
             bindParseResult Unit Decl (expect_colon_eq toks3 pos3)
               (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
@@ -304,107 +225,78 @@ def parse_representation_decl (toks : List Token) (pos : Nat) : ParseResult Decl
                         POk Decl (DRepresentation target key) toks6 pos6)))));
 
 def parse_extern_strings : Nat -> List Token -> Nat -> ParseResult (List Nat) :=
-  fix parse_extern_strings (count : Nat) (toks : List Token) (pos : Nat)
-      : ParseResult (List Nat) :=
-    match count with
-    | Z => POk(List Nat, Nil Nat, toks, pos)
-    | S remaining =>
-        bindParseResult Nat (List Nat) (expect_string toks pos)
+  fix parse_extern_strings (count : Nat) (toks : List Token) (pos : Nat) : ParseResult (List Nat) :=
+    match count with | Z => POk(List Nat, Nil Nat, toks, pos)
+    | S remaining => bindParseResult Nat (List Nat) (expect_string toks pos)
           (fun (value : Nat) (toks2 : List Token) (pos2 : Nat) =>
-            bindParseResult (List Nat) (List Nat)
-              (parse_extern_strings remaining toks2 pos2)
+            bindParseResult (List Nat) (List Nat) (parse_extern_strings remaining toks2 pos2)
               (fun (values : List Nat) (toks3 : List Token) (pos3 : Nat) =>
                 POk(List Nat, Cons Nat value values, toks3, pos3)))
     end;
 
-def parse_intrinsic_value
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
-    (fuel : Nat) (name : Nat) (ty : Expr) (toks : List Token) (pos : Nat)
-    : ParseResult Decl :=
-    bindParseResult Nat Decl (expect_string toks pos)
-      (fun (key : Nat) (toks2 : List Token) (pos2 : Nat) =>
-        match is_semi (peek toks2) with
-        | True =>
-            bindParseResult Unit Decl (expect_tag tagSemi toks2 pos2)
-              (fun (_u : Unit) (toks3 : List Token) (pos3 : Nat) =>
-                POk Decl (DIntrinsic name ty key (Nothing Expr)) toks3 pos3)
-        | False =>
-            bindParseResult Expr Decl (parse_expr parse fuel toks2 pos2)
-              (fun (specialization : Expr) (toks3 : List Token) (pos3 : Nat) =>
-                bindParseResult Unit Decl (expect_tag tagSemi toks3 pos3)
-                  (fun (_u : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                    POk Decl (DIntrinsic name ty key (Just Expr specialization)) toks4 pos4))
-        end);
+def parse_intrinsic_value (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+    (fuel : Nat) (name : Nat) (ty : Expr) (toks : List Token) (pos : Nat) : ParseResult Decl :=
+    bindParseResult Nat Decl (expect_string toks pos) (fun (key : Nat) (toks2 : List Token) (pos2 : Nat) =>
+        if is_semi (peek toks2) then bindParseResult Unit Decl (expect_tag tagSemi toks2 pos2)
+            (fun (_u : Unit) (toks3 : List Token) (pos3 : Nat) =>
+              POk Decl (DIntrinsic name ty key (Nothing Expr)) toks3 pos3)
+        else bindParseResult Expr Decl (parse_expr parse fuel toks2 pos2)
+            (fun (specialization : Expr) (toks3 : List Token) (pos3 : Nat) =>
+              bindParseResult Unit Decl (expect_tag tagSemi toks3 pos3)
+                (fun (_u : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                  POk Decl (DIntrinsic name ty key (Just Expr specialization)) toks4 pos4)));
 
-def parse_native_decl
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_native_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (kw : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
-    match orb(eqNat kw kwIntrinsic, eqNat kw kwExtern) with
-    | False => PErr Decl pos
-    | True =>
-        bindParseResult Unit Decl (expect_keyword kw toks pos)
-          (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-            bindParseResult Nat Decl (expect_ident toks2 pos2)
-              (fun (name : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                bindParseResult Unit Decl (expect_colon toks3 pos3)
-                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                    bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
-                      (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                        bindParseResult Unit Decl (expect_colon_eq toks5 pos5)
-                          (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
-                            match eqNat kw kwIntrinsic with
-                            | True => parse_intrinsic_value parse fuel name ty toks6 pos6
-                            | False =>
-                                bindParseResult (List Nat) Decl (parse_extern_strings 5 toks6 pos6)
-                                  (fun (metadata : List Nat) (toks7 : List Token) (pos7 : Nat) =>
-                                    bindParseResult Unit Decl (expect_tag tagSemi toks7 pos7)
-                                      (fun (_u4 : Unit) (toks8 : List Token) (pos8 : Nat) =>
-                                        POk Decl (DExtern name ty metadata) toks8 pos8))
-                            end)))))
-    end;
+    if orb(eqNat kw kwIntrinsic, eqNat kw kwExtern) then
+      bindParseResult Unit Decl (expect_keyword kw toks pos)
+        (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+          bindParseResult Nat Decl (expect_ident toks2 pos2)
+            (fun (name : Nat) (toks3 : List Token) (pos3 : Nat) =>
+              bindParseResult Unit Decl (expect_colon toks3 pos3)
+                (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                  bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
+                    (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                      bindParseResult Unit Decl (expect_colon_eq toks5 pos5)
+                        (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
+                          if eqNat kw kwIntrinsic then parse_intrinsic_value parse fuel name ty toks6 pos6
+                          else bindParseResult (List Nat) Decl (parse_extern_strings 5 toks6 pos6)
+                              (fun (metadata : List Nat) (toks7 : List Token) (pos7 : Nat) =>
+                                bindParseResult Unit Decl (expect_tag tagSemi toks7 pos7)
+                                  (fun (_u4 : Unit) (toks8 : List Token) (pos8 : Nat) =>
+                                    POk Decl (DExtern name ty metadata) toks8 pos8)))))))
+    else PErr Decl pos;
 
-def parse_inductive_decl
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_inductive_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
     bindParseResult Unit Decl (expect_keyword kwInductive toks pos)
       (fun (_kw : Unit) (toks2 : List Token) (pos2 : Nat) =>
         bindParseResult Nat Decl (expect_ident toks2 pos2)
           (fun (name : Nat) (toks3 : List Token) (pos3 : Nat) =>
-            bindParseResult (Pair Nat (List (Pair Nat Expr))) Decl
-              (parse_implicit_params fuel toks3 pos3)
-              (fun (marked : Pair Nat (List (Pair Nat Expr)))
-                  (toks4 : List Token) (pos4 : Nat) =>
-                match marked with
-                | MkPair count prefix =>
-                    bindParseResult (List (Pair Nat Expr)) Decl
-                      (parse_params parse fuel toks4 pos4)
-                      (fun (explicit : List (Pair Nat Expr))
-                          (toks5 : List Token) (pos5 : Nat) =>
-                        bindParseResult Unit Decl (expect_colon toks5 pos5)
-                          (fun (_colon : Unit) (toks6 : List Token) (pos6 : Nat) =>
-                            bindParseResult Expr Decl (parse_expr parse fuel toks6 pos6)
-                              (fun (family : Expr) (toks7 : List Token) (pos7 : Nat) =>
-                                bindParseResult Unit Decl (expect_colon_eq toks7 pos7)
-                                  (fun (_assign : Unit) (toks8 : List Token) (pos8 : Nat) =>
-                                    bindParseResult (List (Pair Nat Expr)) Decl
-                                      (parse_ctors parse fuel toks8 pos8 False)
-                                      (fun (ctors : List (Pair Nat Expr))
-                                          (toks9 : List Token) (pos9 : Nat) =>
-                                        bindParseResult Unit Decl
-                                          (skip_optional_semi toks9 pos9)
-                                          (fun (_semi : Unit) (rest : List Token) (end_pos : Nat) =>
-                                            POk Decl
-                                              (DInductive name
-                                                (append (Pair Nat Expr) prefix explicit)
-                                                family ctors count)
-                                              rest end_pos))))))
-                end)));
+            bindParseResult (Pair Nat (List (Pair Nat Expr))) Decl (parse_implicit_params fuel toks3 pos3)
+              (fun (marked : Pair Nat (List (Pair Nat Expr))) (toks4 : List Token) (pos4 : Nat) =>
+                let (MkPair count prefix) := marked in
+                bindParseResult (List (Pair Nat Expr)) Decl (parse_params parse fuel toks4 pos4)
+                  (fun (explicit : List (Pair Nat Expr)) (toks5 : List Token) (pos5 : Nat) =>
+                    bindParseResult Unit Decl (expect_colon toks5 pos5)
+                      (fun (_colon : Unit) (toks6 : List Token) (pos6 : Nat) =>
+                        bindParseResult Expr Decl (parse_expr parse fuel toks6 pos6)
+                          (fun (family : Expr) (toks7 : List Token) (pos7 : Nat) =>
+                            bindParseResult Unit Decl (expect_colon_eq toks7 pos7)
+                              (fun (_assign : Unit) (toks8 : List Token) (pos8 : Nat) =>
+                                bindParseResult (List (Pair Nat Expr)) Decl
+                                  (parse_ctors parse fuel toks8 pos8 False)
+                                  (fun (ctors : List (Pair Nat Expr)) (toks9 : List Token) (pos9 : Nat) =>
+                                    bindParseResult Unit Decl (skip_optional_semi toks9 pos9)
+                                      (fun (_semi : Unit) (rest : List Token) (end_pos : Nat) => POk Decl
+                                          (DInductive name
+                                            (append (Pair Nat Expr) prefix explicit)
+                                            family ctors count)
+                                          rest end_pos)))))))));
 
-def parse_def_after_params
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_def_after_params (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (name : Nat) (marked : Nat)
-    (params : List (Pair Nat Expr)) (metadata : List DefParam)
-    (toks : List Token) (pos : Nat)
+    (params : List (Pair Nat Expr)) (metadata : List DefParam) (toks : List Token) (pos : Nat)
     : ParseResult Decl :=
   bindParseResult Unit Decl (expect_colon toks pos)
     (fun (_colon : Unit) (after_colon : List Token) (type_pos : Nat) =>
@@ -416,14 +308,10 @@ def parse_def_after_params
                 (fun (body : Expr) (after_body : List Token) (semi_pos : Nat) =>
                   bindParseResult Unit Decl (skip_optional_semi after_body semi_pos)
                     (fun (_semi : Unit) (rest : List Token) (end_pos : Nat) =>
-                      POk Decl
-                        (DDef name (mk_pi_chain params result)
-                          (mk_typed_lam_chain params body)
-                          marked metadata)
-                        rest end_pos)))));
+                      POk Decl (DDef name (mk_pi_chain params result)
+                        (mk_typed_lam_chain params body) marked metadata) rest end_pos)))));
 
-def parse_def_decl
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_def_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
   bindParseResult Unit Decl (expect_keyword kwDef toks pos)
     (fun (_def : Unit) (after_def : List Token) (name_pos : Nat) =>
@@ -431,195 +319,122 @@ def parse_def_decl
         (fun (name : Nat) (after_name : List Token) (prefix_pos : Nat) =>
           bindParseResult (Pair Nat (List (Pair Nat Expr))) Decl
             (parse_implicit_params fuel after_name prefix_pos)
-            (fun (prefix : Pair Nat (List (Pair Nat Expr)))
-                (after_prefix : List Token) (params_pos : Nat) =>
-              match prefix with
-              | MkPair marked marked_params =>
-                  bindParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) Decl
-                    (parse_def_params parse fuel after_prefix params_pos)
-                    (fun (explicit : Pair (List (Pair Nat Expr)) (List DefParam))
-                        (after_params : List Token) (colon_pos : Nat) =>
-                      match explicit with
-                      | MkPair pairs metadata =>
-                          parse_def_after_params parse fuel name marked
-                            (append (Pair Nat Expr) marked_params pairs)
-                            (append DefParam
-                              (def_params_of_pairs marked_params) metadata)
-                            after_params colon_pos
-                      end)
-              end)));
+            (fun (prefix : Pair Nat (List (Pair Nat Expr))) (after_prefix : List Token) (params_pos : Nat) =>
+              let (MkPair marked marked_params) := prefix in
+              bindParseResult (Pair (List (Pair Nat Expr)) (List DefParam)) Decl
+                (parse_def_params parse fuel after_prefix params_pos)
+                (fun (explicit : Pair (List (Pair Nat Expr)) (List DefParam))
+                    (after_params : List Token) (colon_pos : Nat) =>
+                  let (MkPair pairs metadata) := explicit in
+                  parse_def_after_params parse fuel name marked (append (Pair Nat Expr) marked_params pairs)
+                    (append DefParam (def_params_of_pairs marked_params) metadata)
+                    after_params colon_pos))));
 
 -- @bound(cyclo <= 40)
 private def parse_decl_keyword (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (kw : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
-    match eqNat kw kwDef with
-    | True => parse_def_decl parse fuel toks pos
-    | False =>
-        match eqNat kw kwAxiom with
-        | True =>
-            bindParseResult Unit Decl (expect_keyword kwAxiom toks pos)
-              (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                bindParseResult Nat Decl (expect_ident toks2 pos2)
-                  (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                    bindParseResult Unit Decl (expect_colon toks3 pos3)
-                      (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                        bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
-                          (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                            bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
-                              (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
-                                POk Decl (DAxiom n ty) toks6 pos6)))))
-        | False =>
-            match eqNat kw kwInductive with
-            | True => parse_inductive_decl parse fuel toks pos
-            | False =>
-                match eqNat kw kwEffect with
-                | True =>
-                    bindParseResult Unit Decl (expect_keyword kwEffect toks pos)
-                      (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                        bindParseResult Nat Decl (expect_ident toks2 pos2)
-                          (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                            match is_colon (peek toks3) with
-                            | True =>
-                                -- Colon sugar: effect Ask : String
-                                -- ≡ effect Ask where | Ask : String
-                                bindParseResult Unit Decl (expect_colon toks3 pos3)
-                                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                                    bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
-                                      (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
-                                        bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
-                                          (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
-                                            POk Decl
-                                              (DEffect n (Nil (Pair Nat Expr))
-                                                (Cons (Pair Nat Expr)
-                                                  (MkPair Nat Expr n ty)
-                                                  (Nil (Pair Nat Expr))))
-                                              toks6 pos6)))
-                            | False =>
-                                bindParseResult Unit Decl (expect_keyword kwWhere toks3 pos3)
-                                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                                    bindParseResult (List (Pair Nat Expr)) Decl (parse_params parse fuel toks4 pos4)
-                                      (fun (ps : List (Pair Nat Expr)) (toks5 : List Token) (pos5 : Nat) =>
-                                        bindParseResult (List (Pair Nat Expr)) Decl (parse_ops parse fuel toks5 pos5)
-                                          (fun (ops : List (Pair Nat Expr)) (toks6 : List Token) (pos6 : Nat) =>
-                                            bindParseResult Unit Decl (skip_optional_semi toks6 pos6)
-                                              (fun (_u3 : Unit) (toks7 : List Token) (pos7 : Nat) =>
-                                                POk Decl (DEffect n ps ops) toks7 pos7))))
-                            end))
-                | False =>
-                    match eqNat kw kwImport with
-                    | True =>
-                        bindParseResult Unit Decl (expect_keyword kwImport toks pos)
-                          (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                            bindParseResult Nat Decl (expect_string toks2 pos2)
-                              (fun (s : Nat) (toks3 : List Token) (pos3 : Nat) =>
-                                bindParseResult Unit Decl (skip_optional_semi toks3 pos3)
-                                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
-                                    POk Decl (DImport s) toks4 pos4)))
-                    | False =>
-                        match eqNat kw kwRepresentation with
-                        | True => parse_representation_decl toks pos
-                        | False => parse_native_decl parse fuel kw toks pos
-                        end
-                    end
-                end
-            end
-        end
-    end;
+    if eqNat kw kwDef then parse_def_decl parse fuel toks pos
+    else if eqNat kw kwAxiom then bindParseResult Unit Decl (expect_keyword kwAxiom toks pos)
+        (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+          bindParseResult Nat Decl (expect_ident toks2 pos2)
+            (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
+              bindParseResult Unit Decl (expect_colon toks3 pos3)
+                (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                  bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
+                    (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                      bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
+                        (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
+                          POk Decl (DAxiom n ty) toks6 pos6)))))
+    else if eqNat kw kwInductive then parse_inductive_decl parse fuel toks pos
+    else if eqNat kw kwEffect then bindParseResult Unit Decl (expect_keyword kwEffect toks pos)
+        (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+          bindParseResult Nat Decl (expect_ident toks2 pos2)
+            (fun (n : Nat) (toks3 : List Token) (pos3 : Nat) =>
+              if is_colon (peek toks3) then
+                -- Colon sugar: effect Ask : String
+                -- ≡ effect Ask where | Ask : String
+                bindParseResult Unit Decl (expect_colon toks3 pos3)
+                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                    bindParseResult Expr Decl (parse_expr parse fuel toks4 pos4)
+                      (fun (ty : Expr) (toks5 : List Token) (pos5 : Nat) =>
+                        bindParseResult Unit Decl (skip_optional_semi toks5 pos5)
+                          (fun (_u3 : Unit) (toks6 : List Token) (pos6 : Nat) =>
+                            POk Decl (DEffect n (Nil (Pair Nat Expr))
+                              (Cons (Pair Nat Expr) (MkPair Nat Expr n ty) (Nil (Pair Nat Expr))))
+                              toks6 pos6)))
+              else bindParseResult Unit Decl (expect_keyword kwWhere toks3 pos3)
+                  (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) =>
+                    bindParseResult (List (Pair Nat Expr)) Decl (parse_params parse fuel toks4 pos4)
+                      (fun (ps : List (Pair Nat Expr)) (toks5 : List Token) (pos5 : Nat) =>
+                        bindParseResult (List (Pair Nat Expr)) Decl (parse_ops parse fuel toks5 pos5)
+                          (fun (ops : List (Pair Nat Expr)) (toks6 : List Token) (pos6 : Nat) =>
+                            bindParseResult Unit Decl (skip_optional_semi toks6 pos6)
+                              (fun (_u3 : Unit) (toks7 : List Token) (pos7 : Nat) =>
+                                POk Decl (DEffect n ps ops) toks7 pos7))))))
+    else if eqNat kw kwImport then bindParseResult Unit Decl (expect_keyword kwImport toks pos)
+        (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
+          bindParseResult Nat Decl (expect_string toks2 pos2)
+            (fun (s : Nat) (toks3 : List Token) (pos3 : Nat) =>
+              bindParseResult Unit Decl (skip_optional_semi toks3 pos3)
+                (fun (_u2 : Unit) (toks4 : List Token) (pos4 : Nat) => POk Decl (DImport s) toks4 pos4)))
+    else if eqNat kw kwRepresentation then parse_representation_decl toks pos
+    else parse_native_decl parse fuel kw toks pos;
 
 def parse_decl (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult Decl :=
-    match tokenIsKeyword (peek toks) with
-    | Nothing => PErr Decl pos
-    | Just kw => parse_decl_keyword parse fuel kw toks pos
-    end;
+    match tokenIsKeyword (peek toks) with | Nothing => PErr Decl pos
+    | Just kw => parse_decl_keyword parse fuel kw toks pos end;
 
 -- One source declaration may yield several ordinary imports. Path IDs, order,
 -- canonicalization and cycle checking remain owned by the existing pipeline.
 def parse_import_paths : Nat -> List Token -> Nat -> ParseResult (List Decl) :=
-  fix paths (fuel : Nat) (toks : List Token) (pos : Nat)
-      : ParseResult (List Decl) :=
-    match fuel with
+  fix paths (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (List Decl) := match fuel with
     | Z => PErr(List Decl, pos)
-    | S remaining =>
-        bindParseResult Nat (List Decl) (expect_string toks pos)
+    | S remaining => bindParseResult Nat (List Decl) (expect_string toks pos)
           (fun (path : Nat) (tail : List Token) (position : Nat) =>
-            match is_comma (peek tail) with
-            | False =>
-                bindParseResult Unit (List Decl) (skip_optional_semi tail position)
-                  (fun (_u : Unit) (after : List Token) (next : Nat) =>
-                    POk (List Decl) [DImport path] after next)
-            | True =>
-                match bump tail position with
-                | MkPair after_comma next =>
-                    match is_semi (peek after_comma) with
-                    | True =>
-                        bindParseResult Unit (List Decl)
-                          (expect_tag tagSemi after_comma next)
-                          (fun (_u : Unit) (after : List Token) (end_pos : Nat) =>
-                            POk (List Decl)
-                              [DImport path] after end_pos)
-                    | False =>
-                        bindParseResult (List Decl) (List Decl)
-                          (paths remaining after_comma next)
-                          (fun (imports : List Decl) (after : List Token) (end_pos : Nat) =>
-                            POk(List Decl, Cons Decl (DImport path) imports, after, end_pos))
-                    end
-                end
-            end)
+            if is_comma (peek tail) then
+              let (MkPair after_comma next) := bump tail position in
+              if is_semi (peek after_comma) then
+                bindParseResult Unit (List Decl) (expect_tag tagSemi after_comma next)
+                  (fun (_u : Unit) (after : List Token) (end_pos : Nat) =>
+                    POk (List Decl) [DImport path] after end_pos)
+              else bindParseResult (List Decl) (List Decl) (paths remaining after_comma next)
+                  (fun (imports : List Decl) (after : List Token) (end_pos : Nat) =>
+                    POk(List Decl, Cons Decl (DImport path) imports, after, end_pos))
+            else bindParseResult Unit (List Decl) (skip_optional_semi tail position)
+                (fun (_u : Unit) (after : List Token) (next : Nat) =>
+                  POk (List Decl) [DImport path] after next))
     end;
 
-def parse_declaration_group
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_declaration_group (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (List Decl) :=
-    match tokenIsKeyword (peek toks) with
-    | Nothing => PErr (List Decl) pos
-    | Just keyword => match eqNat keyword kwImport with
-      | True =>
-          bindParseResult Unit (List Decl) (expect_keyword kwImport toks pos)
-            (fun (_u : Unit) (tail : List Token) (position : Nat) =>
-              parse_import_paths fuel tail position)
-      | False =>
-          bindParseResult Decl (List Decl) (parse_decl_keyword parse fuel keyword toks pos)
-            (fun (decl : Decl) (tail : List Token) (position : Nat) =>
-              POk (List Decl) [decl] tail position)
-      end
+    match tokenIsKeyword (peek toks) with | Nothing => PErr (List Decl) pos
+    | Just keyword =>
+        if eqNat keyword kwImport then bindParseResult Unit (List Decl) (expect_keyword kwImport toks pos)
+            (fun (_u : Unit) (tail : List Token) (position : Nat) => parse_import_paths fuel tail position)
+        else bindParseResult Decl (List Decl) (parse_decl_keyword parse fuel keyword toks pos)
+            (fun (decl : Decl) (tail : List Token) (position : Nat) => POk (List Decl) [decl] tail position)
     end;
 
-def private_decl_names (decl : Decl) : Maybe (List Nat) :=
-  match decl with
-  | DDef name _ _ _ _ => Just (List Nat) [name]
-  | DAxiom name _ => Just (List Nat) [name]
-  | DInductive name _ _ constructors _ =>
-      Just (List Nat) (Cons Nat name (rec_field_names constructors))
-  | DEffect name _ operations =>
-      Just (List Nat) (Cons Nat name (rec_field_names operations))
-  | DIntrinsic name _ _ _ => Just (List Nat) [name]
-  | DExtern name _ _ => Just (List Nat) [name]
-  | DImport _ => Nothing (List Nat)
-  | DRepresentation _ _ => Nothing (List Nat)
-  end;
+def private_decl_names (decl : Decl) : Maybe (List Nat) := match decl with
+  | DDef name _ _ _ _ => Just (List Nat) [name] | DAxiom name _ => Just (List Nat) [name]
+  | DInductive name _ _ constructors _ => Just (List Nat) (Cons Nat name (rec_field_names constructors))
+  | DEffect name _ operations => Just (List Nat) (Cons Nat name (rec_field_names operations))
+  | DIntrinsic name _ _ _ => Just (List Nat) [name] | DExtern name _ _ => Just (List Nat) [name]
+  | DImport _ => Nothing (List Nat) | DRepresentation _ _ => Nothing (List Nat) end;
 
-def parse_visibility_group
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_visibility_group (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult ParsedFile :=
   if let TKeyword keyword := (peek toks : Token) then
-    match eqNat keyword kwPrivate with
-    | True =>
-        bindParseResult Unit ParsedFile (expect_keyword kwPrivate toks pos)
-          (fun (_ : Unit) (after : List Token) (next : Nat) =>
-            bindParseResult Decl ParsedFile (parse_decl parse fuel after next)
-              (fun (decl : Decl) (tail : List Token) (end_pos : Nat) =>
-                match private_decl_names decl with
-                | Nothing => PErr ParsedFile pos
-                | Just names => POk ParsedFile
-                    (MkParsedFile [decl] names) tail end_pos
-                end))
-    | False =>
-        bindParseResult (List Decl) ParsedFile
-          (parse_declaration_group parse fuel toks pos)
-          (fun (decls : List Decl) (tail : List Token) (end_pos : Nat) =>
-            POk ParsedFile (MkParsedFile decls (Nil Nat)) tail end_pos)
-    end
+    if eqNat keyword kwPrivate then bindParseResult Unit ParsedFile (expect_keyword kwPrivate toks pos)
+        (fun (_ : Unit) (after : List Token) (next : Nat) =>
+          bindParseResult Decl ParsedFile (parse_decl parse fuel after next)
+            (fun (decl : Decl) (tail : List Token) (end_pos : Nat) => match private_decl_names decl with
+              | Nothing => PErr ParsedFile pos
+              | Just names => POk ParsedFile (MkParsedFile [decl] names) tail end_pos end))
+    else bindParseResult (List Decl) ParsedFile (parse_declaration_group parse fuel toks pos)
+        (fun (decls : List Decl) (tail : List Token) (end_pos : Nat) =>
+          POk ParsedFile (MkParsedFile decls (Nil Nat)) tail end_pos)
   else PErr ParsedFile pos;
 
 def parse_file_visibility_with_occurrences (retain : Bool)
@@ -627,105 +442,63 @@ def parse_file_visibility_with_occurrences (retain : Bool)
     (fuel : Nat) (toks : List Token) (pos : Nat)
     : ParseResult (Pair ParsedFile (List ParsedSourceOccurrence)) :=
   (fix go (remaining : Nat) (tokens : List Token) (position : Nat) (ordinal : Nat)
-      : ParseResult (Pair ParsedFile (List ParsedSourceOccurrence)) :=
-    match remaining with
+      : ParseResult (Pair ParsedFile (List ParsedSourceOccurrence)) := match remaining with
     | Z => PErr (Pair ParsedFile (List ParsedSourceOccurrence)) position
     | S fuel' =>
-        match is_eof (peek tokens) with
-        | True => POk (Pair ParsedFile (List ParsedSourceOccurrence))
+        if is_eof (peek tokens) then POk (Pair ParsedFile (List ParsedSourceOccurrence))
             (MkPair ParsedFile (List ParsedSourceOccurrence) (MkParsedFile [] []) []) tokens position
-        | False =>
-            bindParseResult ParsedFile (Pair ParsedFile (List ParsedSourceOccurrence))
-              (parse_visibility_group parse fuel' tokens position)
-              (fun (group : ParsedFile) (toks2 : List Token) (pos2 : Nat) =>
-                match group with | MkParsedFile heads private_heads =>
-                bindParseResult (Pair ParsedFile (List ParsedSourceOccurrence))
-                  (Pair ParsedFile (List ParsedSourceOccurrence))
-                  (go fuel' toks2 pos2
-                    (match retain with | False => ordinal | True => add ordinal (length Decl heads) end))
-                  (fun (captured : Pair ParsedFile (List ParsedSourceOccurrence))
-                      (toks3 : List Token) (pos3 : Nat) =>
-                    match captured with | MkPair rest occurrences => match rest with
-                      | MkParsedFile tails private_tails =>
-                          POk (Pair ParsedFile (List ParsedSourceOccurrence))
-                            (MkPair ParsedFile (List ParsedSourceOccurrence)
-                              (MkParsedFile (append Decl heads tails)
-                                (append Nat private_heads private_tails))
-                              (match retain with
-                               | False => []
-                               | True => append ParsedSourceOccurrence
-                                   (parsed_source_group ordinal position pos2 heads) occurrences
-                               end))
-                            toks3 pos3
-                      end
-                    end) end)
-        end
+        else bindParseResult ParsedFile (Pair ParsedFile (List ParsedSourceOccurrence))
+            (parse_visibility_group parse fuel' tokens position)
+            (fun (group : ParsedFile) (toks2 : List Token) (pos2 : Nat) =>
+              let (MkParsedFile heads private_heads) := group in
+              bindParseResult (Pair ParsedFile (List ParsedSourceOccurrence))
+                (Pair ParsedFile (List ParsedSourceOccurrence)) (go fuel' toks2 pos2
+                  (match retain with | False => ordinal | True => add ordinal (length Decl heads) end))
+                (fun (captured : Pair ParsedFile (List ParsedSourceOccurrence))
+                    (toks3 : List Token) (pos3 : Nat) =>
+                  let (MkPair rest occurrences) := captured in
+                  let (MkParsedFile tails private_tails) := rest in
+                  POk (Pair ParsedFile (List ParsedSourceOccurrence))
+                    (MkPair ParsedFile (List ParsedSourceOccurrence)
+                      (MkParsedFile (append Decl heads tails) (append Nat private_heads private_tails))
+                      (match retain with | False => []
+                       | True => append ParsedSourceOccurrence
+                           (parsed_source_group ordinal position pos2 heads) occurrences
+                       end))
+                    toks3 pos3))
     end) fuel toks pos 0;
 
-def parse_file_visibility
-    (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
+def parse_file_visibility (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     : Nat -> List Token -> Nat -> ParseResult ParsedFile :=
   fun (fuel : Nat) (toks : List Token) (pos : Nat) =>
   match parse_file_visibility_with_occurrences False parse fuel toks pos with
   | PErr position => PErr ParsedFile position
-  | POk captured rest position => match captured with | MkPair original _ =>
-    POk ParsedFile original rest position
-    end
+  | POk captured rest position => let (MkPair original _) := captured in POk ParsedFile original rest position
   end;
 
 -- AST-only projection for syntax tools. Checked source paths retain
 -- ParsedFile visibility through parse_file_visibility.
 def parse_file (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel : Nat) (toks : List Token) (pos : Nat) : ParseResult (List Decl) :=
-  match parse_file_visibility parse fuel toks pos with
-  | PErr position => PErr (List Decl) position
-  | POk parsed rest next => match parsed with
-    | MkParsedFile decls _ => POk (List Decl) decls rest next
-    end
+  match parse_file_visibility parse fuel toks pos with | PErr position => PErr (List Decl) position
+  | POk parsed rest next => let (MkParsedFile decls _) := parsed in POk (List Decl) decls rest next
   end;
 
 -- Core modes dispatch to parse_a. Other modes dispatch to parse_b.
-def is_core_mode (m : Mode) : Bool :=
-  match m with
-  | MExpr => True
-  | MCoalesce => True
-  | MPipe => True
-  | MPipeTail => True
-  | MPi => True
-  | MApp => True
-  | MAppTail => True
-  | MAtom => True
-  | MParen => True
-  | MFun => False
-  | MLet => False
-  | MMatch => False
-  | MIf => False
-  | MFix => False
-  | MTypedBinder => True
-  | MTypedBinderGroup => True
-  | MTypedBinders => True
+def is_core_mode (m : Mode) : Bool := match m with
+  | MExpr => True | MCoalesce => True | MPipe => True
+  | MPipeTail => True | MPi => True | MApp => True
+  | MAppTail => True | MAtom => True | MParen => True
+  | MFun => False | MLet => False | MMatch => False | MIf => False | MFix => False
+  | MTypedBinder => True | MTypedBinderGroup => True | MTypedBinders => True
   | MFunBinders => True
-  | MPattern => False
-  | MPatternVars => False
-  | MPatterns => False
-  | MMultiBranches => False
-  | MScrutList => False
-  | MKeywordAtom => True
-  | MEffectAnnotation => True
-  | MEffectRow => True
-  | MCommaList => True
-  | MListElems => True
-  | MListTail => True
-  | MIdentCommaList => True
-  | MDoExprs => False
-  | MPerform => False
-  | MDo => False
-  | MHandle => False
-  | MHandleClauses => False
-  | MPiFromApp => True
-  | MDoStmt => False
-  | MTrailingLambda => True
-  end;
+  | MPattern => False | MPatternVars => False | MPatterns => False
+  | MMultiBranches => False | MScrutList => False
+  | MKeywordAtom => True | MEffectAnnotation => True | MEffectRow => True
+  | MCommaList => True | MListElems => True | MListTail => True | MIdentCommaList => True
+  | MDoExprs => False | MPerform => False | MDo => False
+  | MHandle => False | MHandleClauses => False
+  | MPiFromApp => True | MDoStmt => False | MTrailingLambda => True end;
 
 def close_parse
   (parse_a : (Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) ->
@@ -733,18 +506,14 @@ def close_parse
   (parse_b : (Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value) ->
       Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
   : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value :=
-  fix parse (fuel : Nat) (mode : Mode) (toks : List Token) (pos : Nat)
-      (extra : Value) : ParseResult Value :=
-    match fuel with
-    | Z => PErr Value pos
+  fix parse (fuel : Nat) (mode : Mode) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
+    match fuel with | Z => PErr Value pos
     | S remaining =>
         let recur (_requested : Nat) (next_mode : Mode) (next_toks : List Token)
               (next_pos : Nat) (next_extra : Value) : ParseResult Value :=
             parse remaining next_mode next_toks next_pos next_extra in
-        match is_core_mode mode with
-        | True => parse_a recur remaining mode toks pos extra
-        | False => parse_b recur remaining mode toks pos extra
-        end
+        if is_core_mode mode then parse_a recur remaining mode toks pos extra
+        else parse_b recur remaining mode toks pos extra
     end;
 
 def closed_parse_file

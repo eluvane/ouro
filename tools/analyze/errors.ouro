@@ -5,11 +5,7 @@
 
 -- @entry analyze_errors
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro",
-  "ast.ouro",
-  "dataflow.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro", "dataflow.ouro";
 
 -- Either, String, IO, io_bind, io_pure, and the failure/success constructor
 -- pairs (Left/Right, Fail/Ok); a missing name is Z and matches nothing.
@@ -17,26 +13,19 @@ inductive ErrIds : Type :=
   | MkErrIds : Nat -> Nat -> Nat -> Nat -> Nat -> List (Pair Nat Nat)
       -> List Nat -> ErrIds;
 
-def errh_either (i : ErrIds) : Nat :=
-    match i with | MkErrIds e _ _ _ _ _ _ => e end;
+def errh_either (i : ErrIds) : Nat := let (MkErrIds e _ _ _ _ _ _) := i in e;
 
-def errh_string (i : ErrIds) : Nat :=
-    match i with | MkErrIds _ s _ _ _ _ _ => s end;
+def errh_string (i : ErrIds) : Nat := let (MkErrIds _ s _ _ _ _ _) := i in s;
 
-def errh_io (i : ErrIds) : Nat :=
-    match i with | MkErrIds _ _ io _ _ _ _ => io end;
+def errh_io (i : ErrIds) : Nat := let (MkErrIds _ _ io _ _ _ _) := i in io;
 
-def errh_bind (i : ErrIds) : Nat :=
-    match i with | MkErrIds _ _ _ b _ _ _ => b end;
+def errh_bind (i : ErrIds) : Nat := let (MkErrIds _ _ _ b _ _ _) := i in b;
 
-def errh_pure (i : ErrIds) : Nat :=
-    match i with | MkErrIds _ _ _ _ p _ _ => p end;
+def errh_pure (i : ErrIds) : Nat := let (MkErrIds _ _ _ _ p _ _) := i in p;
 
-def errh_pairs (i : ErrIds) : List (Pair Nat Nat) :=
-    match i with | MkErrIds _ _ _ _ _ ps _ => ps end;
+def errh_pairs (i : ErrIds) : List (Pair Nat Nat) := let (MkErrIds _ _ _ _ _ ps _) := i in ps;
 
-def errh_bind_labels (i : ErrIds) : List Nat :=
-    match i with | MkErrIds _ _ _ _ _ _ labels => labels end;
+def errh_bind_labels (i : ErrIds) : List Nat := let (MkErrIds _ _ _ _ _ _ labels) := i in labels;
 
 -- result type is Either String (Z); failure arm drops its payload and
 -- returns the success constructor (failure, success); io_bind over an Either
@@ -50,35 +39,25 @@ def errh_inil : List ErrIssue := [];
 
 def errh_one (i : ErrIssue) : List ErrIssue := Cons ErrIssue i errh_inil;
 
-def errh_append (xs : List ErrIssue) (ys : List ErrIssue) : List ErrIssue :=
-    append ErrIssue xs ys;
+def errh_append (xs : List ErrIssue) (ys : List ErrIssue) : List ErrIssue := append ErrIssue xs ys;
 
 def errh_four : Nat := 4;
 
-def errh_head_of (a : Ast) : Nat :=
-    fromMaybe Nat Z (ast_app_head a);
+def errh_head_of (a : Ast) : Nat := fromMaybe Nat Z (ast_app_head a);
 
 def errh_is_call_of (h : Nat) (a : Ast) : Bool :=
-    match h with
-    | Z => False
-    | S _ => andb(ast_is(tag_app, ast_peel_ascribe a), eq_nat(errh_head_of a, h))
-    end;
+    if let Z := h then False else andb(ast_is(tag_app, ast_peel_ascribe a), eq_nat(errh_head_of a, h));
 
 def errh_either_string (ids : ErrIds) (t : Ast) : Bool :=
     if eq_nat(errh_string ids, Z) then False
-    else
-      if errh_is_call_of(errh_either ids, t) then
-        match ast_args t with
-        | Nil => False
-        | Cons e _ => eq_nat(ast_var_or_zero e, errh_string ids)
-        end
-      else False;
+    else if errh_is_call_of(errh_either ids, t) then
+      if let Cons e _ := ast_args t then eq_nat(ast_var_or_zero e, errh_string ids) else False
+    else False;
 
 -- `IO (Either String A)` is the host error channel. Only a bare
 -- `Either String` result is the untyped-error smell.
 def errh_type_issues (ids : ErrIds) (a : Ast) : List ErrIssue :=
-    if let Just t := ast_declared_type a then
-      let result : Ast := ast_result_type t in
+    if let Just t := ast_declared_type a then let result : Ast := ast_result_type t in
       if errh_is_call_of(errh_io ids, result) then errh_inil
       else if errh_either_string ids result then errh_one (IStringError Z) else errh_inil
     else errh_inil;
@@ -86,280 +65,165 @@ def errh_type_issues (ids : ErrIds) (a : Ast) : List ErrIssue :=
 -- Every payload binder is a wildcard, a discard, or never read.
 def errh_drops_payload (discards : List Nat) (m : AstArm) : Bool :=
     all Nat (fun (id : Nat) =>
-      match id with
-      | Z => True
-      | S _ =>
-          orb (mem Nat eq_nat id discards)
-            (eq_nat(df_count_uses(id, ast_arm_body m), Z))
-      end) (ast_arm_binders m);
+      if let Z := id then True
+      else orb (mem Nat eq_nat id discards) (eq_nat(df_count_uses(id, ast_arm_body m), Z)))
+      (ast_arm_binders m);
 
 -- Head of the value an arm evaluates to, through lets, do-blocks, and
 -- io_pure; Z when the arm branches again or performs.
-def errh_result_head (ids : ErrIds) : Ast -> Nat :=
-  fun (root : Ast) =>
-    (fix errh_result_head (fuel : Nat) (a : Ast) : Nat :=
-      match fuel with
+def errh_result_head (ids : ErrIds) : Ast -> Nat := fun (root : Ast) =>
+    (fix errh_result_head (fuel : Nat) (a : Ast) : Nat := match fuel with
       | Z => Z
-      | S remaining =>
-          let descend (child : Ast) : Nat := errh_result_head remaining child in
+      | S remaining => let descend (child : Ast) : Nat := errh_result_head remaining child in
           match a with
-          | AAscribe e _ => descend e
-          | ALet _ _ _ body => descend body
-          | ADo xs =>
-              match xs with
+          | AAscribe e _ => descend e | ALet _ _ _ body => descend body
+          | ADo xs => match xs with
               | Nil => Z
-              | Cons x rest =>
-                  match rest with
-                  | Nil => descend x
-                  | Cons _ _ => descend (ADo rest)
-                  end
+              | Cons x rest => match rest with | Nil => descend x | Cons _ _ => descend (ADo rest) end
               end
-          | AApp _ _ =>
-              if errh_is_call_of(errh_pure ids, a) then
-                match reverse(Ast, ast_args a) with
-                | Nil => Z
-                | Cons last _ => descend last
-                end
+          | AApp _ _ => if errh_is_call_of(errh_pure ids, a) then
+                if let Cons last _ := reverse(Ast, ast_args a) then descend last else Z
               else errh_head_of a
           | AVar v => v
-          | AHole _ => Z
-          | ASort _ => Z
-          | ANatLit _ => Z
-          | ARange _ _ _ => Z
-          | AStr _ => Z
-          | ALam _ _ _ => Z
-          | APi _ _ _ => Z
-          | ABinder _ _ _ => Z
-          | ANoBinder => Z
-          | AFix _ _ _ _ => Z
-          | ABranch _ _ _ _ => Z
-          | ANoBranch => Z
-          | AMatch _ _ => Z
-          | AIf _ _ _ => Z
-          | AIfLet _ _ _ _ _ => Z
-          | ACoalesce _ _ => Z
-          | APerform _ _ => Z
-          | AHandle _ _ => Z
-          | AClause _ _ _ _ => Z
-          | ANoClause => Z
-          | AList _ => Z
-          | AListSpread _ _ => Z
-          | ANamedCall _ _ => Z
+          | AHole _ => Z | ASort _ => Z | ANatLit _ => Z
+          | ARange _ _ _ => Z | AStr _ => Z | ALam _ _ _ => Z
+          | APi _ _ _ => Z | ABinder _ _ _ => Z | ANoBinder => Z
+          | AFix _ _ _ _ => Z | ABranch _ _ _ _ => Z | ANoBranch => Z
+          | AMatch _ _ => Z | AIf _ _ _ => Z | AIfLet _ _ _ _ _ => Z
+          | ACoalesce _ _ => Z | APerform _ _ => Z | AHandle _ _ => Z
+          | AClause _ _ _ _ => Z | ANoClause => Z | AList _ => Z
+          | AListSpread _ _ => Z | ANamedCall _ _ => Z
           end
       end) (ast_size root) root;
 
 def errh_success_of (pairs : List (Pair Nat Nat)) (failure : Nat) : Nat :=
-    match failure with
-    | Z => Z
-    | S _ =>
-        (lookup Nat Nat eq_nat failure pairs ?? Z)
-    end;
+    if let Z := failure then Z else (lookup Nat Nat eq_nat failure pairs ?? Z);
 
 -- `| Left _ => Right T x`: the failure is not propagated, logged, or
 -- inspected; the caller sees a success it cannot tell from a real one.
 def errh_arm_issue (ids : ErrIds) (discards : List Nat) (m : AstArm) : List ErrIssue :=
     let s : Nat := errh_success_of(errh_pairs ids, ast_arm_ctor m) in
-    match s with
-    | Z => errh_inil
-    | S _ =>
-        if
-          andb (errh_drops_payload discards m)
-          (eq_nat(errh_result_head(ids, ast_arm_body m), s)) then
-          errh_one (IErrorToSuccess(ast_arm_ctor m, s))
-        else errh_inil
-    end;
+    if let Z := s then errh_inil
+    else if andb (errh_drops_payload discards m)
+        (eq_nat(errh_result_head(ids, ast_arm_body m), s)) then errh_one (IErrorToSuccess(ast_arm_ctor m, s))
+    else errh_inil;
 
 def errh_match_issues (ids : ErrIds) (discards : List Nat) (branches : Ast) : List ErrIssue :=
     if let Just arms := ast_arms branches then concat_map AstArm ErrIssue (errh_arm_issue ids discards) arms
     else errh_inil;
 
 def errh_discarded (discards : List Nat) (x : Nat) (body : Ast) : Bool :=
-    match x with
-    | Z => True
-    | S _ =>
-        orb (mem Nat eq_nat x discards)
-          (match df_count_uses x body with
-           | Z => True
-           | S _ => False
-           end)
-    end;
+    if let Z := x then True
+    else orb (mem Nat eq_nat x discards) (if let Z := df_count_uses x body then True else False);
 
 -- `io_bind (Either E A) B act (fun (_ : Either E A) => k)`: the checked result
 -- is bound and never looked at, so the failure is silently dropped.
 def errh_bind_issue (ids : ErrIds) (discards : List Nat) (a : Ast) : List ErrIssue :=
-    if errh_is_call_of(errh_bind ids, a) then
-      let args : List Ast := ast_args a in
+    if errh_is_call_of(errh_bind ids, a) then let args : List Ast := ast_args a in
       if eq_nat(length Ast args, errh_four) then
-        match args with
-        | Nil => errh_inil
-        | Cons ty rest =>
-            if errh_is_call_of(errh_either ids, ty) then
-              match reverse Ast rest with
-              | Nil => errh_inil
-              | Cons k _ =>
-                  if let ALam x _ body := ast_peel_ascribe k then
-                    if errh_discarded discards x body then errh_one (IIgnoredResult x)
-                    else errh_inil
-                  else errh_inil
-              end
+        if let Cons ty rest := args then
+          if errh_is_call_of(errh_either ids, ty) then
+            if let Cons k _ := reverse Ast rest then
+              if let ALam x _ body := ast_peel_ascribe k then
+                if errh_discarded discards x body then errh_one (IIgnoredResult x) else errh_inil
+              else errh_inil
             else errh_inil
-        end
+          else errh_inil
+        else errh_inil
       else errh_inil
     else errh_inil;
 
 def errh_ordered_rows : List Nat -> List (Pair Nat Ast) -> Maybe (List Ast) :=
-  fix errh_ordered_rows (labels : List Nat) (seen : List (Pair Nat Ast))
-      : Maybe (List Ast) :=
-    match labels with
-    | Nil => Just(List Ast, Nil Ast)
-    | Cons label rest =>
-        match lookup Nat Ast eq_nat label seen with
-        | Nothing => Nothing (List Ast)
-        | Just value =>
-            match errh_ordered_rows rest seen with
-            | Nothing => Nothing (List Ast)
-            | Just tail => Just(List Ast, Cons Ast value tail)
-            end
-        end
-    end;
+  fix errh_ordered_rows (labels : List Nat) (seen : List (Pair Nat Ast)) : Maybe (List Ast) :=
+    if let Cons label rest := labels then
+      if let Just value := lookup Nat Ast eq_nat label seen then
+        if let Just tail := errh_ordered_rows rest seen then Just(List Ast, Cons Ast value tail)
+        else Nothing (List Ast)
+      else Nothing (List Ast)
+    else Just(List Ast, Nil Ast);
 
 -- This rule knows io_bind's four public labels. The analyzer never treats an
 -- arbitrary named-call source order as a positional argument order.
-def errh_named_rows (labels : List Nat) : List (Pair Nat Ast)
-    -> Maybe (List Ast) :=
+def errh_named_rows (labels : List Nat) : List (Pair Nat Ast) -> Maybe (List Ast) :=
   fun (initial_rows : List (Pair Nat Ast)) =>
   (fix go (rows : List (Pair Nat Ast)) (position : Nat) (named : Bool)
       (seen : List (Pair Nat Ast)) : Maybe (List Ast) :=
-    match rows with
-    | Nil => errh_ordered_rows labels seen
-    | Cons row rest =>
-        let (MkPair label value) := row in
-        let target : Nat :=
-          match label with
-          | Z => if andb (notb named) (ltb_nat position errh_four) then nth Nat Z position labels else Z
-          | S _ => if mem Nat eq_nat label labels then label else Z
-          end in
-        match target with
-        | Z => Nothing (List Ast)
-        | S _ =>
-            match lookup Nat Ast eq_nat target seen with
-            | Just _ => Nothing (List Ast)
-            | Nothing => go rest
-                (match label with | Z => S position | S _ => position end)
-                (orb named (notb(eq_nat label Z)))
-                (Cons(Pair Nat Ast, MkPair Nat Ast target value, seen))
-            end
-        end
-    end) initial_rows Z False (Nil (Pair Nat Ast));
+    if let Cons row rest := rows then let (MkPair label value) := row in
+      let target : Nat := match label with
+        | Z => if andb (notb named) (ltb_nat position errh_four) then nth Nat Z position labels else Z
+        | S _ => if mem Nat eq_nat label labels then label else Z
+        end in
+      if let Z := target then Nothing (List Ast)
+      else if let Just _ := lookup Nat Ast eq_nat target seen then Nothing (List Ast)
+      else go rest (match label with | Z => S position | S _ => position end)
+        (orb named (notb(eq_nat label Z))) (Cons(Pair Nat Ast, MkPair Nat Ast target value, seen))
+    else errh_ordered_rows labels seen) initial_rows Z False (Nil (Pair Nat Ast));
 
 def errh_named_bind_issue (ids : ErrIds) (discards : List Nat)
-    (bound : List Nat) (head : Ast) (rows : List (Pair Nat Ast))
-    : List ErrIssue :=
+    (bound : List Nat) (head : Ast) (rows : List (Pair Nat Ast)) : List ErrIssue :=
     let labels : List Nat := errh_bind_labels ids in
     let valid : Bool := andb (eq_nat(length Nat labels, errh_four))
       (andb (all Nat (fun (id : Nat) => notb(eq_nat id Z)) labels)
         (eq_nat(length Nat (nub Nat eq_nat labels), errh_four))) in
     if andb valid (notb(mem Nat eq_nat (errh_bind ids) bound)) then
-      match ast_app_head head with
-      | Nothing => errh_inil
-      | Just callee =>
+      if let Just callee := ast_app_head head then
         if andb(notb(eq_nat callee Z), eq_nat callee (errh_bind ids)) then
-          match errh_named_rows labels rows with
-          | Nothing => errh_inil
-          | Just ordered =>
-              errh_bind_issue ids discards
-                (foldl Ast Ast (fun (f : Ast) (arg : Ast) => AApp f arg)
-                  head ordered)
-          end
+          if let Just ordered := errh_named_rows labels rows then
+            errh_bind_issue ids discards
+              (foldl Ast Ast (fun (f : Ast) (arg : Ast) => AApp f arg) head ordered)
+          else errh_inil
         else errh_inil
-      end
+      else errh_inil
     else errh_inil;
 
-def errh_node_issues (ids : ErrIds) (discards : List Nat)
-    (bound : List Nat) (a : Ast) : List ErrIssue :=
+def errh_node_issues (ids : ErrIds) (discards : List Nat) (bound : List Nat) (a : Ast) : List ErrIssue :=
     match a with
     | AMatch _ branches => errh_match_issues ids discards branches
-    | AIf _ _ _ => errh_inil
-    | AIfLet _ _ _ _ _ => errh_inil
-    | ACoalesce _ _ => errh_inil
-    | AApp _ _ =>
-        if mem Nat eq_nat (errh_bind ids) bound then errh_inil else errh_bind_issue ids discards a
-    | AVar _ => errh_inil
-    | AHole _ => errh_inil
-    | ASort _ => errh_inil
-    | ANatLit _ => errh_inil
-    | ARange _ _ _ => errh_inil
-    | AStr _ => errh_inil
-    | ALam _ _ _ => errh_inil
-    | APi _ _ _ => errh_inil
-    | ALet _ _ _ _ => errh_inil
-    | AAscribe _ _ => errh_inil
-    | ABinder _ _ _ => errh_inil
-    | ANoBinder => errh_inil
-    | AFix _ _ _ _ => errh_inil
-    | ABranch _ _ _ _ => errh_inil
-    | ANoBranch => errh_inil
-    | APerform _ _ => errh_inil
-    | AHandle _ _ => errh_inil
-    | AClause _ _ _ _ => errh_inil
-    | ANoClause => errh_inil
-    | ADo _ => errh_inil
-    | AList _ => errh_inil
+    | AIf _ _ _ => errh_inil | AIfLet _ _ _ _ _ => errh_inil | ACoalesce _ _ => errh_inil
+    | AApp _ _ => if mem Nat eq_nat (errh_bind ids) bound then errh_inil else errh_bind_issue ids discards a
+    | AVar _ => errh_inil | AHole _ => errh_inil | ASort _ => errh_inil
+    | ANatLit _ => errh_inil | ARange _ _ _ => errh_inil | AStr _ => errh_inil
+    | ALam _ _ _ => errh_inil | APi _ _ _ => errh_inil | ALet _ _ _ _ => errh_inil
+    | AAscribe _ _ => errh_inil | ABinder _ _ _ => errh_inil | ANoBinder => errh_inil
+    | AFix _ _ _ _ => errh_inil | ABranch _ _ _ _ => errh_inil | ANoBranch => errh_inil
+    | APerform _ _ => errh_inil | AHandle _ _ => errh_inil | AClause _ _ _ _ => errh_inil
+    | ANoClause => errh_inil | ADo _ => errh_inil | AList _ => errh_inil
     | AListSpread _ _ => errh_inil
     | ANamedCall head rows => errh_named_bind_issue ids discards bound head rows
     end;
 
-def errh_walk (ids : ErrIds) (discards : List Nat) : Ast -> List ErrIssue :=
-  fun (root : Ast) =>
+def errh_walk (ids : ErrIds) (discards : List Nat) : Ast -> List ErrIssue := fun (root : Ast) =>
     let initial_bound : List Nat :=
-      match ast_root_fix root with
-      | Z => ast_params root
-      | S recursive => Cons Nat (S recursive) (ast_params root)
-      end in
-    (fix errh_walk (fuel : Nat) (a : Ast) (bound : List Nat) : List ErrIssue :=
-      match fuel with
+      if let S recursive := ast_root_fix root then Cons Nat (S recursive) (ast_params root)
+      else ast_params root in
+    (fix errh_walk (fuel : Nat) (a : Ast) (bound : List Nat) : List ErrIssue := match fuel with
       | Z => errh_inil
       | S remaining =>
-          let descend (names : List Nat) (child : Ast) : List ErrIssue :=
-            errh_walk remaining child names in
-          let children : List ErrIssue :=
-            match a with
-            | ALam id ann body =>
-                errh_append(descend bound ann, descend (Cons Nat id bound) body)
-            | APi id dom cod =>
-                errh_append(descend bound dom, descend (Cons Nat id bound) cod)
-            | ALet id ann value body =>
-                errh_append(descend bound ann,
+          let descend (names : List Nat) (child : Ast) : List ErrIssue := errh_walk remaining child names in
+          let children : List ErrIssue := match a with
+            | ALam id ann body => errh_append(descend bound ann, descend (Cons Nat id bound) body)
+            | APi id dom cod => errh_append(descend bound dom, descend (Cons Nat id bound) cod)
+            | ALet id ann value body => errh_append(descend bound ann,
                   errh_append(descend bound value, descend (Cons Nat id bound) body))
-            | ABinder id ty rest =>
-                errh_append(descend bound ty, descend (Cons Nat id bound) rest)
+            | ABinder id ty rest => errh_append(descend bound ty, descend (Cons Nat id bound) rest)
             | AFix id binders ret body =>
-                let scoped : List Nat :=
-                  append Nat (ast_binder_ids binders) (Cons Nat id bound) in
+                let scoped : List Nat := append Nat (ast_binder_ids binders) (Cons Nat id bound) in
                 errh_append(descend (Cons Nat id bound) binders,
                   errh_append(descend scoped ret, descend scoped body))
             | ABranch _ names body rest =>
                 errh_append(descend (append Nat names bound) body, descend bound rest)
             | AClause _ names body rest =>
                 errh_append(descend (append Nat names bound) body, descend bound rest)
-            | AVar _ => errh_inil
-            | AHole _ => errh_inil
-            | ASort _ => errh_inil
-            | ANatLit _ => errh_inil
-            | ARange _ _ _ => errh_inil
-            | AStr _ => errh_inil
-            | ANoBinder => errh_inil
-            | ANoBranch => errh_inil
-            | ANoClause => errh_inil
+            | AVar _ => errh_inil | AHole _ => errh_inil | ASort _ => errh_inil
+            | ANatLit _ => errh_inil | ARange _ _ _ => errh_inil | AStr _ => errh_inil
+            | ANoBinder => errh_inil | ANoBranch => errh_inil | ANoClause => errh_inil
             | AApp _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | AAscribe _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | AMatch _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | ACoalesce _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | AIf _ _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
-            | AIfLet _ names subject yes no =>
-                errh_append (descend bound subject)
-                  (errh_append (descend (append Nat names bound) yes)
-                    (descend bound no))
+            | AIfLet _ names subject yes no => errh_append (descend bound subject)
+                  (errh_append (descend (append Nat names bound) yes) (descend bound no))
             | APerform _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | AHandle _ _ => concat_map Ast ErrIssue (descend bound) (ast_children a)
             | ADo _ => concat_map Ast ErrIssue (descend bound) (ast_children a)

@@ -1,17 +1,9 @@
 -- @entry main
 
-import "../repo_gate/paths.ouro",
-  "gates.ouro",
-  "host_bound.ouro",
-  "report.ouro",
-  "../../std/args.ouro",
-  "../../std/fs.ouro",
-  "../../std/fsx.ouro",
-  "../../std/io.ouro",
-  "../../std/json_types.ouro",
-  "../../std/processx.ouro",
-  "../../std/text.ouro",
-  "../quality/json_surface.ouro";
+import "../repo_gate/paths.ouro", "gates.ouro", "host_bound.ouro", "report.ouro",
+  "../../std/args.ouro", "../../std/fs.ouro", "../../std/fsx.ouro", "../../std/io.ouro",
+  "../../std/json_types.ouro", "../../std/processx.ouro",
+  "../../std/text.ouro", "../quality/json_surface.ouro";
 
 
 def ci_gate_switches : List String :=
@@ -26,29 +18,24 @@ def ci_gate_usage : String :=
     "usage: ouro-ci-gate [--profile smoke|docs|docs-native|project|project-native|workflow|workflow-native|repo|repo-native|pr-native|control-plane-native|retirement|suite-native|quickstart-native|host-bound|selftest-pass|selftest-unavailable] [--root DIR] [--out DIR] [--gate NAME] [--list] [--fail-fast] [--quiet] [--echo-output]";
 
 
-def ci_gate_flag_known (name : String) : Bool :=
-    elem String str_eq name ci_gate_switches;
+def ci_gate_flag_known (name : String) : Bool := elem String str_eq name ci_gate_switches;
 
 
 def ci_gate_option_known (row : Pair String String) : Bool :=
-    match row with
-    | MkPair name _ => elem String str_eq name ci_gate_allowed_options
-    end;
+    match row with | MkPair name _ => elem String str_eq name ci_gate_allowed_options end;
 
 
 def ci_gate_cli_valid (raw : List String) (a : Args) : Bool :=
     andb (args_argv_options_complete ci_gate_switches raw)
       (andb (nullb(String, args_positional a))
         (andb (all String ci_gate_flag_known (args_flags a))
-          (all (Pair String String) ci_gate_option_known
-            (map_pairs(String, args_opts a)))));
+          (all (Pair String String) ci_gate_option_known (map_pairs(String, args_opts a)))));
 
 
 def ci_gate_cli_error (a : Args) : IO Unit :=
     do eprintln "invalid CI gate arguments";
        eprint (args_show a);
-       eprintln ci_gate_usage;
-       exit 2
+       eprintln ci_gate_usage; exit 2
 
 
 def ci_gate_validate_cli (raw : List String) (a : Args) : IO Unit :=
@@ -57,17 +44,14 @@ def ci_gate_validate_cli (raw : List String) (a : Args) : IO Unit :=
 
 def ci_gate_host_bound_gate_error : IO Unit :=
     do eprintln "--gate is not supported for the host-bound inventory profile";
-       eprintln ci_gate_usage;
-       exit 2
+       eprintln ci_gate_usage; exit 2
 
 
 def time_now_nat_or_zero : IO Nat :=
-    do let! stamp := now;
-       io_pure(Nat, fromMaybe Nat Z (str_parse_nat stamp))
+    do let! stamp := now; io_pure(Nat, fromMaybe Nat Z (str_parse_nat stamp))
 
 
-def default_ci_out (profile : String) : String :=
-    prim_string_concat "_build/ouro_ci/" profile;
+def default_ci_out (profile : String) : String := prim_string_concat "_build/ouro_ci/" profile;
 
 
 def gate_log_path (out : String) (gate : CiGate) : String :=
@@ -78,8 +62,7 @@ def gate_json_path (out : String) (gate : CiGate) : String :=
     fs_child(out, str_concat(ci_gate_name gate, ".json"));
 
 
-def ci_print_unless_quiet (quiet : Bool) (line : String) : IO Unit :=
-    if quiet then io_unit else println line;
+def ci_print_unless_quiet (quiet : Bool) (line : String) : IO Unit := if quiet then io_unit else println line;
 
 
 def ci_echo_process_output (enabled : Bool) (r : ProcResult) : IO Unit :=
@@ -94,14 +77,11 @@ def unavailable_result (profile : String) (root : String) (out : String) (gate :
     let log : String := gate_log_path out gate in
     let report : String := gate_json_path out gate in
     do repo_write(log, str_concat reason "\n");
-       ci_print_unless_quiet quiet
-         (str_cat4 "CI_GATE_UNAVAILABLE " (ci_gate_name gate) " " reason);
-       let result : CiResult :=
-         MkCiResult (ci_gate_name gate) "unavailable" (ci_gate_argv root out gate)
+       ci_print_unless_quiet quiet (str_cat4 "CI_GATE_UNAVAILABLE " (ci_gate_name gate) " " reason);
+       let result : CiResult := MkCiResult (ci_gate_name gate) "unavailable" (ci_gate_argv root out gate)
            (ci_gate_required gate) (ci_gate_blocking gate) Z (Nothing Nat)
            log report ([ reason ] : List String) in
-       do write_ci_result_report profile result;
-          io_pure CiResult result
+       do write_ci_result_report profile result; io_pure CiResult result
 
 
 def process_log (root : String) (out : String) (gate : CiGate) (r : ProcResult) : String :=
@@ -129,21 +109,18 @@ def run_process_gate (profile : String) (root : String) (out : String) (gate : C
     let args : List String := ci_gate_resolved_args root out gate in
     do let! start := time_now_nat_or_zero;
        ci_print_unless_quiet quiet
-         (str_cat4 "CI_GATE_START " (ci_gate_name gate) " cmd="
-           (ci_gate_command_text root out gate));
+         (str_cat4 "CI_GATE_START " (ci_gate_name gate) " cmd=" (ci_gate_command_text root out gate));
        let! r := process_run_spec (command_spec(ci_gate_program gate, args));
        let! finish := time_now_nat_or_zero;
        let elapsed : Nat := sub finish start in
        let status : String := match proc_ok r with | True => "pass" | False => "fail" end in
-       let result : CiResult :=
-         MkCiResult (ci_gate_name gate) status (ci_gate_argv root out gate)
+       let result : CiResult := MkCiResult (ci_gate_name gate) status (ci_gate_argv root out gate)
            (ci_gate_required gate) (ci_gate_blocking gate) elapsed (Just(Nat, proc_code r))
            log report (process_failure_issues r) in
        do repo_write(log, process_log root out gate r);
           write_ci_result_report profile result;
           ci_echo_process_output echo_output r;
-          ci_print_unless_quiet quiet
-            (str_cat4 "CI_GATE_DONE " (ci_gate_name gate) " status="
+          ci_print_unless_quiet quiet (str_cat4 "CI_GATE_DONE " (ci_gate_name gate) " status="
               (str_concat(status, str_concat " log=" log)));
           io_pure CiResult result
 
@@ -161,13 +138,12 @@ def run_ci_gates_go (profile : String) (root : String) (out : String) (fail_fast
   fix run_ci_gates_go (gates : List CiGate) (acc : List CiResult) : IO (List CiResult) :=
     match gates with
     | Nil => io_pure(List CiResult, acc)
-    | Cons gate rest =>
-        do let! result := run_one_gate profile root out gate quiet echo_output;
-           let next : List CiResult := snoc CiResult acc result in
-           match andb(fail_fast, ci_result_nonpass_blocking result) with
-           | True => io_pure(List CiResult, next)
-           | False => run_ci_gates_go rest next
-           end
+    | Cons gate rest => do let! result := run_one_gate profile root out gate quiet echo_output;
+         let next : List CiResult := snoc CiResult acc result in
+         match andb(fail_fast, ci_result_nonpass_blocking result) with
+         | True => io_pure(List CiResult, next)
+         | False => run_ci_gates_go rest next
+         end
     end;
 
 
@@ -176,30 +152,22 @@ def run_ci_gates (profile : String) (root : String) (out : String) (fail_fast : 
     run_ci_gates_go profile root out fail_fast quiet echo_output gates (Nil CiResult);
 
 
-def list_prefix (gate : CiGate) : String :=
-    if ci_gate_blocking gate then "BLOCKING " else "INFO ";
+def list_prefix (gate : CiGate) : String := if ci_gate_blocking gate then "BLOCKING " else "INFO ";
 
 
-def print_ci_gate_list (root : String) (out : String) (gates : List CiGate)
-    : IO Unit :=
-  io_foreach CiGate
-    (fun (gate : CiGate) =>
-      println (str_cat4 (list_prefix gate) (ci_gate_name gate) " "
-        (ci_gate_command_text root out gate)))
-    gates;
+def print_ci_gate_list (root : String) (out : String) (gates : List CiGate) : IO Unit :=
+  io_foreach CiGate (fun (gate : CiGate) =>
+    println (str_cat4 (list_prefix gate) (ci_gate_name gate) " " (ci_gate_command_text root out gate))) gates;
 
 
-def host_bound_validation_argv (root : String) (validation_out : String)
-    : List String :=
+def host_bound_validation_argv (root : String) (validation_out : String) : List String :=
     [ "scripts/ouro_repo_gate.sh", "--profile", "control-plane-native",
       "--root", root, "--out", validation_out ];
 
 
 def run_host_bound_profile (profile : String) (root : String) (out : String) : IO Unit :=
-    run_host_bound_profile_with profile root out
-      (fun (validation_root : String) (validation_out : String) =>
-        process_run_spec (command_spec("sh",
-          host_bound_validation_argv validation_root validation_out)))
+    run_host_bound_profile_with profile root out (fun (validation_root : String) (validation_out : String) =>
+        process_run_spec (command_spec("sh", host_bound_validation_argv validation_root validation_out)))
 
 
 def run_ci_gate_cli (a : Args) : IO Unit :=
@@ -207,38 +175,29 @@ def run_ci_gate_cli (a : Args) : IO Unit :=
     let root : String := args_opt_or a "root" "." in
     let out : String := args_opt_or a "out" (default_ci_out profile) in
     match str_eq profile "host-bound" with
-    | True =>
-        match args_opt a "gate" with
-        | Just _ => ci_gate_host_bound_gate_error
-        | Nothing =>
-            if args_flag a "list" then list_host_bound_profile
-            else run_host_bound_profile profile root out
+    | True => match args_opt a "gate" with
+      | Just _ => ci_gate_host_bound_gate_error
+      | Nothing =>
+          if args_flag a "list" then list_host_bound_profile else run_host_bound_profile profile root out
+      end
+    | False => let selected : List CiGate := select_ci_gates(profile, args_opt a "gate") in
+      match nullb CiGate selected with
+      | True => do eprintln (str_concat "no gates selected: " profile);
+                   eprintln ci_gate_usage; exit 2
+      | False => match args_flag a "list" with
+        | True => do print_ci_gate_list root out selected; exit 0
+        | False => do ci_root_check root;
+             repo_mkdir out;
+             ci_forget_report (fs_child out "ci-summary.json");
+             io_foreach CiGate (fun (gate : CiGate) => ci_forget_report (gate_json_path out gate)) selected;
+             let! results := run_ci_gates profile root out
+               (args_flag a "fail-fast") (args_flag a "quiet") (args_flag a "echo-output") selected;
+             let report_path : String := fs_child out "ci-summary.json" in
+             do repo_write(report_path, ci_report_string profile results);
+                ci_print_unless_quiet (args_flag a "quiet") (ci_summary_text profile results report_path);
+                if ci_results_pass results then exit 0 else exit 1
         end
-    | False =>
-        let selected : List CiGate := select_ci_gates(profile, args_opt a "gate") in
-        match nullb CiGate selected with
-        | True => do eprintln (str_concat "no gates selected: " profile);
-                     eprintln ci_gate_usage;
-                     exit 2
-        | False =>
-            match args_flag a "list" with
-            | True => do print_ci_gate_list root out selected; exit 0
-            | False =>
-                do ci_root_check root;
-                   repo_mkdir out;
-                   ci_forget_report (fs_child out "ci-summary.json");
-                   io_foreach CiGate
-                     (fun (gate : CiGate) => ci_forget_report (gate_json_path out gate)) selected;
-                   let! results := run_ci_gates profile root out
-                     (args_flag a "fail-fast") (args_flag a "quiet")
-                     (args_flag a "echo-output") selected;
-                   let report_path : String := fs_child out "ci-summary.json" in
-                   do repo_write(report_path, ci_report_string profile results);
-                      ci_print_unless_quiet (args_flag a "quiet")
-                        (ci_summary_text profile results report_path);
-                      if ci_results_pass results then exit 0 else exit 1
-            end
-        end
+      end
     end;
 
 

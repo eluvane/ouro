@@ -1,8 +1,6 @@
 -- Pure formatter pipeline; IO wrappers must not affect byte output.
 
-import "../std/string.ouro",
-  "analyze/format.ouro",
-  "fix/lex.ouro";
+import "../std/string.ouro", "analyze/format.ouro", "fix/lex.ouro";
 
 -- Rounding leading indentation would shift continuation lines aligned with
 -- their opening token.
@@ -13,24 +11,19 @@ def fmt_line (line : List Nat) : List Nat :=
 
 private def fmt_format_lines (source_lines : List (List Nat)) : List Nat :=
     -- Nothing means the suffix has no nonempty formatted lines.
-    let output : Maybe (List Nat) :=
-      (fix format_lines (lines : List (List Nat)) : Maybe (List Nat) :=
+    let output : Maybe (List Nat) := (fix format_lines (lines : List (List Nat)) : Maybe (List Nat) :=
         match lines with
         | Nil => Nothing (List Nat)
-        | Cons line rest =>
-            let formatted : List Nat := fmt_line line in
-            match format_lines rest with
-            | Just suffix => Just (List Nat) (appendN formatted (Cons Nat chLF suffix))
-            | Nothing => match formatted with
-              | Nil => Nothing (List Nat)
-              | Cons _ _ => Just (List Nat) (appendN formatted [chLF])
-              end
+        | Cons line rest => let formatted : List Nat := fmt_line line in
+          match format_lines rest with
+          | Just suffix => Just (List Nat) (appendN formatted (Cons Nat chLF suffix))
+          | Nothing => match formatted with
+            | Nil => Nothing (List Nat)
+            | Cons _ _ => Just (List Nat) (appendN formatted [chLF])
             end
+          end
         end) source_lines in
-    match output with
-    | Nothing => [chLF]
-    | Just bytes => bytes
-    end;
+    match output with | Nothing => [chLF] | Just bytes => bytes end;
 
 -- Only flat comma calls whose arguments and closing paren already occupy
 -- separate lines own their leading indentation. In particular, declaration
@@ -38,19 +31,16 @@ private def fmt_format_lines (source_lines : List (List Nat)) : List Nat :=
 inductive FmtCall : Type :=
   | MkFmtCall : List Nat -> Nat -> List FxTok -> FmtCall;
 
-def fmt_line_for (lines : List String) (t : FxTok) : String :=
-    nth String "" (sub(fx_tok_line t, S Z)) lines;
+def fmt_line_for (lines : List String) (t : FxTok) : String := nth String "" (sub(fx_tok_line t, S Z)) lines;
 
 private def FmtLineCursor : Type := Pair Nat (List String);
 
 -- Lexer tokens advance by line. Explicit token lists may seek backwards.
-private def fmt_seek_line (lines : List String) (cursor : FmtLineCursor) (t : FxTok)
-    : FmtLineCursor :=
+private def fmt_seek_line (lines : List String) (cursor : FmtLineCursor) (t : FxTok) : FmtLineCursor :=
     let (MkPair index remaining) := cursor in
     let target : Nat := sub(fx_tok_line t, S Z) in
     MkPair Nat (List String) target
-      (if ltb_nat target index then drop String target lines
-       else drop String (sub target index) remaining);
+      (if ltb_nat target index then drop String target lines else drop String (sub target index) remaining);
 
 private def fmt_cursor_line (cursor : FmtLineCursor) : String :=
     let (MkPair _ remaining) := cursor in head String "" remaining;
@@ -65,132 +55,87 @@ def fmt_call_line_start (lines : List String) (t : FxTok) : Bool :=
     fmt_call_starts_line (fmt_line_for lines t) t;
 
 private def fmt_call_open_at_end (line : String) (t : FxTok) : Bool :=
-    str_eq(str_slice line (fx_tok_col t)
-      (sub(str_len line, fx_tok_col t)), "(");
+    str_eq(str_slice line (fx_tok_col t) (sub(str_len line, fx_tok_col t)), "(");
 
 private def fmt_call_close_at_end (line : String) (t : FxTok) : Bool :=
-    let after : String := str_slice line (S (fx_tok_col t))
-      (sub(str_len line, S (fx_tok_col t))) in
+    let after : String := str_slice line (S (fx_tok_col t)) (sub(str_len line, S (fx_tok_col t))) in
     orb(str_null after, str_eq after ";");
 
 def fmt_call_decl_head (t : FxTok) : Bool :=
     mem String str_eq (fx_tok_text t)
       (["def", "fix", "fun", "let", "axiom", "intrinsic", "extern",
         "effect", "record", "inductive", "representation", "import",
-        "open", "match", "do", "handle", "end", "if", "then", "else",
-        "where"] : List String);
+        "open", "match", "do", "handle", "end", "if", "then", "else", "where"] : List String);
 
 private def fmt_call_can_open (before : FxTok) (name : FxTok) (opening : FxTok) : Bool :=
-    if fx_is_word opening "(" then
-      andb (fx_is_ident name) (notb (fmt_call_decl_head before))
-    else False;
+    if fx_is_word opening "(" then andb (fx_is_ident name) (notb (fmt_call_decl_head before)) else False;
 
 def fmt_call_other_group (t : FxTok) : Bool :=
     orb(fx_is_word t "(", orb(fx_is_word t "[",
-      orb(fx_is_word t "{", orb(fx_is_word t "]",
-        fx_is_word t "}"))));
+      orb(fx_is_word t "{", orb(fx_is_word t "]", fx_is_word t "}"))));
 
 -- The lexer omits comments but retains token lines. Every argument must fit
 -- on one line; comment-only lines between arguments are left untouched.
 private def fmt_call_rows_from (lines : List String) (after : List FxTok)
     (open_line : Nat) (opening : FmtLineCursor) : Maybe FmtCall :=
   (fix go (tokens : List FxTok) (boundary : Nat) (current : Maybe Nat)
-      (rows : List Nat) (comma_seen : Bool) (cursor : FmtLineCursor) : Maybe FmtCall :=
-    match tokens with
+      (rows : List Nat) (comma_seen : Bool) (cursor : FmtLineCursor) : Maybe FmtCall := match tokens with
     | Nil => Nothing FmtCall
-    | Cons t rest =>
-        if fx_is_word t ")" then
-          let closing_text : String := fmt_cursor_line (fmt_seek_line lines cursor t) in
-          let last_line : Nat :=
-            (current ?? boundary) in
-          let all_rows : List Nat :=
-            match current with
-            | Nothing => rows
-            | Just line => Cons Nat line rows
-            end in
-          if
-            andb comma_seen
-              (andb (ltb_nat(last_line, fx_tok_line t))
-                (andb (fmt_call_starts_line closing_text t)
-                  (fmt_call_close_at_end closing_text t))) then
-            Just(FmtCall,
-              MkFmtCall (reverse Nat all_rows) (fx_tok_line t) rest)
+    | Cons t rest => if fx_is_word t ")" then
+        let closing_text : String := fmt_cursor_line (fmt_seek_line lines cursor t) in
+        let last_line : Nat := (current ?? boundary) in
+        let all_rows : List Nat :=
+          match current with | Nothing => rows | Just line => Cons Nat line rows end in
+        if andb comma_seen (andb (ltb_nat(last_line, fx_tok_line t))
+            (andb (fmt_call_starts_line closing_text t) (fmt_call_close_at_end closing_text t))) then
+          Just(FmtCall, MkFmtCall (reverse Nat all_rows) (fx_tok_line t) rest)
+        else Nothing FmtCall
+      else if fmt_call_other_group t then Nothing FmtCall
+      else if fx_is_word t "," then match current with
+        | Nothing => Nothing FmtCall
+        | Just line => if eq_nat(fx_tok_line t, line) then
+            go rest line (Nothing Nat) (Cons Nat line rows) True cursor
           else Nothing FmtCall
-        else
-          if fmt_call_other_group t then Nothing FmtCall
-          else
-            if fx_is_word t "," then
-              match current with
-              | Nothing => Nothing FmtCall
-              | Just line =>
-                  if eq_nat(fx_tok_line t, line) then
-                    go rest line (Nothing Nat)
-                      (Cons Nat line rows) True cursor
-                  else Nothing FmtCall
-              end
-            else
-              if str_contains(fx_tok_text t, "\n") then Nothing FmtCall
-              else
-                match current with
-                | Nothing =>
-                    let next : FmtLineCursor := fmt_seek_line lines cursor t in
-                    if
-                      andb (ltb_nat(boundary, fx_tok_line t))
-                        (andb (notb (fmt_call_decl_head t))
-                          (fmt_call_starts_line (fmt_cursor_line next) t)) then
-                      go rest boundary (Just Nat (fx_tok_line t))
-                        rows comma_seen next
-                    else Nothing FmtCall
-                | Just line =>
-                    if eq_nat(fx_tok_line t, line) then
-                      go rest boundary current rows comma_seen cursor
-                    else Nothing FmtCall
-                end
+        end
+      else if str_contains(fx_tok_text t, "\n") then Nothing FmtCall
+      else match current with
+        | Nothing => let next : FmtLineCursor := fmt_seek_line lines cursor t in
+          if andb (ltb_nat(boundary, fx_tok_line t)) (andb (notb (fmt_call_decl_head t))
+              (fmt_call_starts_line (fmt_cursor_line next) t)) then
+            go rest boundary (Just Nat (fx_tok_line t)) rows comma_seen next
+          else Nothing FmtCall
+        | Just line => if eq_nat(fx_tok_line t, line) then go rest boundary current rows comma_seen cursor
+          else Nothing FmtCall
+        end
     end) after open_line (Nothing Nat) (Nil Nat) False opening;
 
 def fmt_call_closer (t : FxTok) : Maybe String :=
     if fx_is_word t "(" then Just(String, ")")
-    else
-      if fx_is_word t "[" then Just(String, "]")
-      else if fx_is_word t "{" then Just(String, "}") else Nothing String;
+    else if fx_is_word t "[" then Just(String, "]")
+    else if fx_is_word t "{" then Just(String, "}") else Nothing String;
 
-def fmt_call_is_close (t : FxTok) : Bool :=
-    orb(fx_is_word t ")", orb(fx_is_word t "]", fx_is_word t "}"));
+def fmt_call_is_close (t : FxTok) : Bool := orb(fx_is_word t ")", orb(fx_is_word t "]", fx_is_word t "}"));
 
-def fmt_call_stack (t : FxTok) (stack : List String)
-    : Maybe (List String) :=
-    match fmt_call_closer t with
+def fmt_call_stack (t : FxTok) (stack : List String) : Maybe (List String) := match fmt_call_closer t with
     | Just close => Just(List String, Cons String close stack)
-    | Nothing =>
-        if fmt_call_is_close t then
-          match stack with
-          | Nil => Nothing (List String)
-          | Cons close rest =>
-              if fx_is_word t close then Just(List String, rest) else Nothing (List String)
-          end
-        else Just(List String, stack)
+    | Nothing => if fmt_call_is_close t then match stack with
+        | Nil => Nothing (List String)
+        | Cons close rest => if fx_is_word t close then Just(List String, rest) else Nothing (List String)
+        end
+      else Just(List String, stack)
     end;
 
-def fmt_call_row_edits (rows : List Nat) (indent : Nat)
-    : List (Pair Nat Nat) :=
-    map Nat (Pair Nat Nat)
-      (fun (line : Nat) => MkPair Nat Nat line indent) rows;
+def fmt_call_row_edits (rows : List Nat) (indent : Nat) : List (Pair Nat Nat) :=
+    map Nat (Pair Nat Nat) (fun (line : Nat) => MkPair Nat Nat line indent) rows;
 
-def fmt_call_edits (lines : List String) (tokens : List FxTok)
-    : List (Pair Nat Nat) :=
+def fmt_call_edits (lines : List String) (tokens : List FxTok) : List (Pair Nat Nat) :=
   (fix scan (fuel : Nat) (rest : List FxTok) (before : FxTok) (previous : FxTok)
-      (stack : List String) (cursor : FmtLineCursor) : List (Pair Nat Nat) :=
-    match fuel with
+      (stack : List String) (cursor : FmtLineCursor) : List (Pair Nat Nat) := match fuel with
     | Z => Nil (Pair Nat Nat)
-    | S fuel2 =>
-      match rest with
+    | S fuel2 => match rest with
       | Nil => Nil (Pair Nat Nat)
-      | Cons t tail =>
-        let can_open : Bool :=
-          match stack with
-          | Nil => fmt_call_can_open before previous t
-          | Cons _ _ => False
-          end in
+      | Cons t tail => let can_open : Bool :=
+          match stack with | Nil => fmt_call_can_open before previous t | Cons _ _ => False end in
         let next_lines : FmtLineCursor := if can_open then fmt_seek_line lines cursor t else cursor in
         let call : Maybe FmtCall := if can_open then
             if fmt_call_open_at_end (fmt_cursor_line next_lines) t then
@@ -198,21 +143,15 @@ def fmt_call_edits (lines : List String) (tokens : List FxTok)
             else Nothing FmtCall
           else Nothing FmtCall in
         match call with
-        | Just found =>
-            let (MkFmtCall rows closing remaining) := found in
-            let indent : Nat :=
-              leadSpaces (str_codes (fmt_cursor_line next_lines)) in
-            append (Pair Nat Nat)
-              (append (Pair Nat Nat)
-                (fmt_call_row_edits rows (add indent 2))
-                [MkPair Nat Nat closing indent])
-              (scan fuel2 remaining fx_no_tok fx_no_tok (Nil String) next_lines)
-        | Nothing =>
-            match fmt_call_stack t stack with
-            | Nothing => Nil (Pair Nat Nat)
-            | Just next =>
-                scan fuel2 tail previous t next next_lines
-            end
+        | Just found => let (MkFmtCall rows closing remaining) := found in
+          let indent : Nat := leadSpaces (str_codes (fmt_cursor_line next_lines)) in
+          append (Pair Nat Nat)
+            (append (Pair Nat Nat) (fmt_call_row_edits rows (add indent 2)) [MkPair Nat Nat closing indent])
+            (scan fuel2 remaining fx_no_tok fx_no_tok (Nil String) next_lines)
+        | Nothing => match fmt_call_stack t stack with
+          | Nothing => Nil (Pair Nat Nat)
+          | Just next => scan fuel2 tail previous t next next_lines
+          end
         end
       end
     end) (S (length FxTok tokens)) tokens fx_no_tok fx_no_tok (Nil String)
@@ -221,39 +160,28 @@ def fmt_call_edits (lines : List String) (tokens : List FxTok)
 private def fmt_indent_line (desired : Nat) (line : String) : String :=
     let old : Nat := leadSpaces (str_codes line) in
     if eq_nat old desired then line
-    else str_concat (str_pad_left "" desired chSpace)
-      (str_slice line old (sub(str_len line, old)));
+    else str_concat (str_pad_left "" desired chSpace) (str_slice line old (sub(str_len line, old)));
 
-def fmt_call_indent_line (edits : List (Pair Nat Nat))
-    (line_no : Nat) (line : String) : String :=
+def fmt_call_indent_line (edits : List (Pair Nat Nat)) (line_no : Nat) (line : String) : String :=
     match lookup Nat Nat eq_nat line_no edits with
-    | Nothing => line
-    | Just desired => fmt_indent_line desired line
+    | Nothing => line | Just desired => fmt_indent_line desired line
     end;
 
-def fmt_call_indent_lines (edits : List (Pair Nat Nat))
-    : List String -> Nat -> List String :=
-  fix go (lines : List String) (line_no : Nat) : List String :=
-    match lines with
+def fmt_call_indent_lines (edits : List (Pair Nat Nat)) : List String -> Nat -> List String :=
+  fix go (lines : List String) (line_no : Nat) : List String := match lines with
     | Nil => Nil String
-    | Cons line rest =>
-        Cons String (fmt_call_indent_line edits line_no line)
-          (go rest (S line_no))
+    | Cons line rest => Cons String (fmt_call_indent_line edits line_no line) (go rest (S line_no))
     end;
 
 -- The call scanner emits each edited line once, in source order.
 private def fmt_apply_call_edits : List String -> Nat -> List (Pair Nat Nat) -> List String :=
-  fix go (lines : List String) (line_no : Nat) (edits : List (Pair Nat Nat))
-      : List String :=
-    match edits with
+  fix go (lines : List String) (line_no : Nat) (edits : List (Pair Nat Nat)) : List String := match edits with
     | Nil => lines
     | Cons edit pending => match lines with
       | Nil => Nil String
-      | Cons line rest =>
-          let (MkPair target desired) := edit in
-          if eq_nat target line_no then
-            Cons String (fmt_indent_line desired line) (go rest (S line_no) pending)
-          else Cons String line (go rest (S line_no) edits)
+      | Cons line rest => let (MkPair target desired) := edit in
+        if eq_nat target line_no then Cons String (fmt_indent_line desired line) (go rest (S line_no) pending)
+        else Cons String line (go rest (S line_no) edits)
       end
     end;
 
@@ -268,13 +196,11 @@ private def fmt_lex_for (text : String) (previous : Maybe FxLexedSource) : FxLex
 private def fmt_candidate_with_snapshot (s : String) (snapshot : Maybe FxLexedSource)
     : Pair String (Maybe FxLexedSource) :=
     -- Initial normalization keeps the bytes that the C host's split would drop at NUL.
-    let source_lines : List (List Nat) :=
-      if str_contains s "\r" then splitOnLF (normalizeEOL (str_codes s))
+    let source_lines : List (List Nat) := if str_contains s "\r" then splitOnLF (normalizeEOL (str_codes s))
       else if str_contains s fmt_nul then splitOnLF (str_codes s)
       else map String (List Nat) str_codes (str_lines s) in
     let base : String := str_of_codes (fmt_format_lines source_lines) in
-    if str_contains base "(\n" then
-      let lines : List String := str_lines base in
+    if str_contains base "(\n" then let lines : List String := str_lines base in
       let scanned : FxLexedSource := fmt_lex_for base snapshot in
       let edits : List (Pair Nat Nat) := fmt_call_edits lines (fx_lexed_tokens scanned) in
       let candidate : String := match edits with
@@ -291,15 +217,13 @@ private def fmt_string_with_snapshot (s : String) (snapshot : Maybe FxLexedSourc
 
 -- Candidate generation is kept pure for golden tests. Production writers
 -- must use fmt_checked, including the final normalization in ouro-fix.
-def fmt_string (s : String) : String :=
-    fmt_string_with_snapshot s (Nothing FxLexedSource);
+def fmt_string (s : String) : String := fmt_string_with_snapshot s (Nothing FxLexedSource);
 
 inductive FmtError : Type :=
   | FmtTokenChange : FmtError
   | FmtUnstable : FmtError;
 
-def fmt_error_message (e : FmtError) : String :=
-    match e with
+def fmt_error_message (e : FmtError) : String := match e with
     | FmtTokenChange => "formatting refused: normalization would change a source token"
     | FmtUnstable => "formatting refused: normalization is not idempotent"
     end;
@@ -307,19 +231,15 @@ def fmt_error_message (e : FmtError) : String :=
 -- The positional lexer retains quotes, escapes and whitespace inside
 -- literals. Comparing token kinds and text also catches split operators.
 def fmt_same_tokens : List FxTok -> List FxTok -> Bool :=
-  fix fmt_same_tokens (left : List FxTok) (right : List FxTok) : Bool :=
-    match left with
+  fix fmt_same_tokens (left : List FxTok) (right : List FxTok) : Bool := match left with
     | Nil => match right with | Nil => True | Cons _ _ => False end
-    | Cons a rest =>
-        match right with
-        | Nil => False
-        | Cons b tail =>
-            if
-              andb (eq_nat(fx_tok_kind a, fx_tok_kind b))
-                (str_eq(fx_tok_text a, fx_tok_text b)) then
-              fmt_same_tokens rest tail
-            else False
-        end
+    | Cons a rest => match right with
+      | Nil => False
+      | Cons b tail =>
+          if andb (eq_nat(fx_tok_kind a, fx_tok_kind b)) (str_eq(fx_tok_text a, fx_tok_text b)) then
+            fmt_same_tokens rest tail
+          else False
+      end
     end;
 
 inductive FmtCheckedChange : Type :=
@@ -329,8 +249,7 @@ inductive FmtCheckedChange : Type :=
 private def fmt_checked_using (src : String) (input : Maybe FxLexedSource) : Either FmtError FmtCheckedChange :=
     let (MkPair candidate base_snapshot) := fmt_candidate_with_snapshot src input in
     if str_eq src candidate then Right FmtError FmtCheckedChange FmtUnchanged
-    else
-      let candidate_snapshot : FxLexedSource := fmt_lex_for candidate base_snapshot in
+    else let candidate_snapshot : FxLexedSource := fmt_lex_for candidate base_snapshot in
       let input_tokens : List FxTok := match input with
         | Just source => fx_lexed_tokens source
         | Nothing => match base_snapshot with
@@ -350,8 +269,7 @@ def fmt_checked_change (src : String) : Either FmtError FmtCheckedChange :=
 def fmt_checked_lexed (source : FxLexedSource) : Either FmtError FmtCheckedChange :=
     fmt_checked_using (fx_lexed_text source) (Just FxLexedSource source);
 
-def fmt_checked (src : String) : Either FmtError String :=
-    match fmt_checked_change src with
+def fmt_checked (src : String) : Either FmtError String := match fmt_checked_change src with
     | Left error => Left FmtError String error
     | Right checked => match checked with
       | FmtUnchanged => Right FmtError String src

@@ -24,7 +24,10 @@ from browser_wasm_build import BOOL_TYPES, ROOT, U64_TYPES, _read_browser_source
 
 def load_tests(loader, tests, _pattern):
     browser_tests = str(ROOT / "tests/browser")
-    tests.addTests(loader.discover(browser_tests, pattern="*_test.py", top_level_dir=browser_tests))
+    # Older unittest versions keep the nested discovery root on the loader.
+    browser_loader = unittest.TestLoader()
+    browser_loader.testNamePatterns = loader.testNamePatterns
+    tests.addTests(browser_loader.discover(browser_tests, pattern="*_test.py", top_level_dir=browser_tests))
     return tests
 
 

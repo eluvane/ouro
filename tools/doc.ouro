@@ -2,38 +2,23 @@
 
 -- @entry main
 
-import "doc/model.ouro",
-  "../std/fs.ouro",
-  "../std/args.ouro",
-  "doc/selftest.ouro";
+import "doc/model.ouro", "../std/fs.ouro", "../std/args.ouro", "doc/selftest.ouro";
 
 def doc_load (path : String) : IO (Maybe ModDoc) :=
     do let! present := fs_exists path;
-       (if present then
-         match! fs_read_checked path with
+       (if present then match! fs_read_checked path with
          | Left e =>
-             do eprintln (str_cat3 path ": " (fs_error_message e));
-                io_pure(Maybe ModDoc, Nothing ModDoc)
-         | Right text =>
-             io_pure (Maybe ModDoc)
-               (Just(ModDoc, doc_module path text))
+             do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure(Maybe ModDoc, Nothing ModDoc)
+         | Right text => io_pure (Maybe ModDoc) (Just(ModDoc, doc_module path text))
          end
-       else
-         do eprintln (str_concat path ": no such file");
-            io_pure(Maybe ModDoc, Nothing ModDoc))
+       else do eprintln (str_concat path ": no such file"); io_pure(Maybe ModDoc, Nothing ModDoc))
 
-def doc_cons (acc : Maybe (List ModDoc)) (path : String)
-    : IO (Maybe (List ModDoc)) :=
-    match acc with
+def doc_cons (acc : Maybe (List ModDoc)) (path : String) : IO (Maybe (List ModDoc)) := match acc with
     | Nothing => io_pure(Maybe (List ModDoc), Nothing (List ModDoc))
-    | Just ms =>
-        match! doc_load path with
-        | Nothing =>
-            io_pure(Maybe (List ModDoc), Nothing (List ModDoc))
-        | Just doc =>
-            io_pure (Maybe (List ModDoc))
-              (Just(List ModDoc, snoc ModDoc ms doc))
-        end
+    | Just ms => match! doc_load path with
+      | Nothing => io_pure(Maybe (List ModDoc), Nothing (List ModDoc))
+      | Just doc => io_pure (Maybe (List ModDoc)) (Just(List ModDoc, snoc ModDoc ms doc))
+      end
     end
 
 -- Check mode compares the same paths and contents that write mode produces.
@@ -41,104 +26,67 @@ def doc_apply_one (check : Bool) (f : Pair String String) : IO Bool :=
     let (MkPair path body) := f in
     (if check then
       do let! present := fs_exists path;
-         if present then
-           match! fs_read_checked path with
-           | Left e =>
-               do eprintln (str_cat3 path ": " (fs_error_message e));
-                  io_pure Bool False
-           | Right text =>
-               if str_eq text body then io_pure Bool True
-               else
-                 do eprintln (str_concat path ": stale, rerun ouro doc");
-                    io_pure Bool False
+         if present then match! fs_read_checked path with
+           | Left e => do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
+           | Right text => if str_eq text body then io_pure Bool True
+             else do eprintln (str_concat path ": stale, rerun ouro doc"); io_pure Bool False
            end
-         else
-           do eprintln (str_concat path ": missing, rerun ouro doc");
-              io_pure Bool False
-    else
-      match! fs_write_checked path body with
-      | Left e =>
-          do eprintln (str_cat3 path ": " (fs_error_message e));
-             io_pure Bool False
-      | Right _ =>
-          do println (str_concat "wrote " path);
-             io_pure Bool True
+         else do eprintln (str_concat path ": missing, rerun ouro doc"); io_pure Bool False
+    else match! fs_write_checked path body with
+      | Left e => do eprintln (str_cat3 path ": " (fs_error_message e)); io_pure Bool False
+      | Right _ => do println (str_concat "wrote " path); io_pure Bool True
       end);
 
 def doc_and (check : Bool) (ok : Bool) (f : Pair String String) : IO Bool :=
-    do let! one := doc_apply_one check f;
-       io_pure(Bool, andb ok one)
+    do let! one := doc_apply_one check f; io_pure(Bool, andb ok one)
 
 def doc_files (out : String) (ms : List ModDoc) : List (Pair String String) :=
     snoc (Pair String String)
-      (map ModDoc (Pair String String)
-        (fun (m : ModDoc) =>
-          MkPair String String (fs_child(out, doc_out_name (mod_path m)))
-            (doc_render m))
-        ms)
+      (map ModDoc (Pair String String) (fun (m : ModDoc) =>
+          MkPair String String (fs_child(out, doc_out_name (mod_path m))) (doc_render m)) ms)
       (MkPair(String, String, fs_child out doc_index_name, doc_index ms));
 
-def load_file_list (path : String) : IO (Maybe (List String)) :=
-    match! fs_read_checked path with
+def load_file_list (path : String) : IO (Maybe (List String)) := match! fs_read_checked path with
     | Left e =>
-        do eprintln (str_cat3 path ": could not read file list: "
-              (fs_error_message e));
+        do eprintln (str_cat3 path ": could not read file list: " (fs_error_message e));
            io_pure(Maybe (List String), Nothing (List String))
-    | Right text =>
-        io_pure (Maybe (List String))
-          (Just (List String)
-            (filter String (fun (s : String) => notb (str_null s))
-              (str_lines (str_replace text "\r" ""))))
+    | Right text => io_pure (Maybe (List String)) (Just (List String)
+        (filter String (fun (s : String) => notb (str_null s)) (str_lines (str_replace text "\r" ""))))
     end
 
-def doc_inputs (a : Args) : IO (Maybe (List String)) :=
-    match args_opt a "files-from" with
-    | Nothing =>
-        io_pure (Maybe (List String))
-          (Just(List String, args_positional a))
-    | Just p =>
-        match! load_file_list p with
-        | Nothing =>
-            io_pure(Maybe (List String), Nothing (List String))
-        | Just more =>
-            io_pure (Maybe (List String))
-              (Just (List String)
-                (append String (args_positional a) more))
-        end
+def doc_inputs (a : Args) : IO (Maybe (List String)) := match args_opt a "files-from" with
+    | Nothing => io_pure (Maybe (List String)) (Just(List String, args_positional a))
+    | Just p => match! load_file_list p with
+      | Nothing => io_pure(Maybe (List String), Nothing (List String))
+      | Just more => io_pure (Maybe (List String))
+            (Just (List String) (append String (args_positional a) more))
+      end
     end;
 
 private def doc_usage_error : IO Unit :=
     do eprintln "usage: ouro-doc [--check] [--out DIR] [--files-from LIST] FILE...";
        exit 2
 
-def doc_run (a : Args) : IO Unit :=
-    match! doc_inputs a with
+def doc_run (a : Args) : IO Unit := match! doc_inputs a with
     | Nothing => exit (S Z)
-    | Just files =>
-        match files with
-        | Nil => doc_usage_error
-        | Cons _ _ =>
-            match! io_fold String (Maybe (List ModDoc))
-              doc_cons (Just(List ModDoc, Nil ModDoc)) files with
-            | Nothing => exit (S Z)
-            | Just ms =>
-                do let! ok :=
-                     io_fold (Pair String String) Bool
-                       (doc_and (args_flag a "check")) True
-                       (doc_files(args_opt_or a "out" "docs/api", ms));
-                   exit (match ok with | True => Z | False => S Z end)
-            end
-        end
+    | Just files => match files with
+      | Nil => doc_usage_error
+      | Cons _ _ =>
+          match! io_fold String (Maybe (List ModDoc)) doc_cons (Just(List ModDoc, Nil ModDoc)) files with
+          | Nothing => exit (S Z)
+          | Just ms =>
+              do let! ok := io_fold (Pair String String) Bool
+                     (doc_and (args_flag a "check")) True (doc_files(args_opt_or a "out" "docs/api", ms));
+                 exit (match ok with | True => Z | False => S Z end)
+          end
+      end
  end
 
-def doc_switches : List String :=
-    [ "check", "selftest", "regen", "selftest-probe-failure" ];
+def doc_switches : List String := [ "check", "selftest", "regen", "selftest-probe-failure" ];
 
 def main : IO Unit :=
     do let! argv := prim_argv;
        if args_argv_options_complete doc_switches argv then
          let a : Args := args_of_argv_bools doc_switches argv in
          if args_flag a "selftest" then run_doc_selftest(nth String "" Z argv, a) else doc_run a
-       else
-         do eprintln "doc: missing long option value";
-            doc_usage_error
+       else do eprintln "doc: missing long option value"; doc_usage_error

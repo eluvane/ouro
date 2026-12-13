@@ -1,40 +1,21 @@
 -- Lookup, lifting, substitution, spines and surface elaboration.
 -- Kept off file_elab_core.ouro so reduction and conversion stay under the size cap.
 
-import "base.ouro",
-  "file_check_model.ouro",
-  "surface_elaboration.ouro";
+import "base.ouro", "file_check_model.ouro", "surface_elaboration.ouro";
 
 def ltNat (n : Nat) (m : Nat) : Bool := compiler_lt_nat n m;
 
 def core_pred (n : Nat) : Nat := match n with | Z => Z | S n' => n' end;
 
-def lookup_entry (A : Type) (name : Nat)
-    (on_const : CoreTerm -> Maybe CoreTerm -> Maybe A)
+def lookup_entry (A : Type) (name : Nat) (on_const : CoreTerm -> Maybe CoreTerm -> Maybe A)
     (on_ind : IndDecl -> Maybe A) : List Entry -> Maybe A :=
     fix lookup_entry (sig : List Entry) : Maybe A :=
-      match sig with
-      | Nil => Nothing A
-      | Cons e sig' =>
-          match e with
-          | MkEntry n ty body =>
-              match eqNat n name with
-              | True => on_const ty body
-              | False => lookup_entry sig'
-              end
-          | MkIndEntry n decl =>
-              match eqNat n name with
-              | True => on_ind decl
-              | False => lookup_entry sig'
-              end
-          | MkBoundEntry n ty _ =>
-              match eqNat n name with
-              | True => on_const(ty, Nothing CoreTerm)
-              | False => lookup_entry sig'
-              end
-          | MkRoleEntry _ => lookup_entry sig'
-          end
-      end;
+      if let Cons e sig' := sig then match e with
+        | MkEntry n ty body => if eqNat n name then on_const ty body else lookup_entry sig'
+        | MkIndEntry n decl => if eqNat n name then on_ind decl else lookup_entry sig'
+        | MkBoundEntry n ty _ => if eqNat n name then on_const(ty, Nothing CoreTerm) else lookup_entry sig'
+        | MkRoleEntry _ => lookup_entry sig' end
+      else Nothing A;
 
 def lookup_const (name : Nat) : List Entry -> Maybe CoreTerm :=
     lookup_entry CoreTerm name
@@ -58,112 +39,64 @@ def lookup_ind (name : Nat) : List Entry -> Maybe IndDecl :=
 -- this temporary view is never returned as the ordered checked environment.
 def declaration_lookup_environment (sig : List Entry) : List Entry :=
     (fix collect (remaining : List Entry) (families : List Entry) : List Entry :=
-      match remaining with
-      | Nil => append Entry families sig
-      | Cons entry rest =>
-          match entry with
-          | MkIndEntry name _ =>
-              match lookup_ind name sig with
-              | Nothing => collect rest families
-              | Just declaration => collect(rest, Cons Entry (MkIndEntry name declaration) families)
-              end
-          | MkEntry _ _ _ => collect rest families
-          | MkBoundEntry _ _ _ => collect rest families
-          | MkRoleEntry _ => collect rest families
-          end
-      end) sig (Nil Entry);
+      if let Cons entry rest := remaining then
+        if let MkIndEntry name _ := entry then
+          if let Just declaration := lookup_ind name sig then
+            collect(rest, Cons Entry (MkIndEntry name declaration) families)
+          else collect rest families
+        else collect rest families
+      else append Entry families sig) sig (Nil Entry);
 
 -- Structural traversal cannot silently stop before reaching a free variable.
 -- Case branches already contain their lambdas; metadata introduces no binders.
 def lift_rec : CoreTerm -> Nat -> Nat -> CoreTerm :=
-  fix lift_rec (t : CoreTerm) (d : Nat) (c : Nat) : CoreTerm :=
-    match t with
-    | CRel i =>
-        match compiler_le_nat c i with
-        | True => CRel (add i d)
-        | False => t
-        end
+  fix lift_rec (t : CoreTerm) (d : Nat) (c : Nat) : CoreTerm := match t with
+    | CRel i => if compiler_le_nat c i then CRel (add i d) else t
     | CSort _ => t
     | CPi a b => CPi(lift_rec a d c, lift_rec b d (S c))
     | CLam ann body => CLam(lift_rec ann d c, lift_rec body d (S c))
     | CApp f a => CApp(lift_rec f d c, lift_rec a d c)
-    | CLetIn v ty body =>
-        CLetIn(lift_rec v d c, lift_rec ty d c, lift_rec body d (S c))
-    | CConst _ => t
-    | CInd _ => t
-    | CConstruct _ _ _ => t
-    | CStrBytes _ _ => t
-    | CStrLit _ _ => t
-    | CCase ci p s bs =>
-        CCase ci (lift_rec p d c) (lift_rec s d c)
+    | CLetIn v ty body => CLetIn(lift_rec v d c, lift_rec ty d c, lift_rec body d (S c))
+    | CConst _ => t | CInd _ => t | CConstruct _ _ _ => t
+    | CStrBytes _ _ => t | CStrLit _ _ => t
+    | CCase ci p s bs => CCase ci (lift_rec p d c) (lift_rec s d c)
           ((fix branches (xs : List CoreTerm) : List CoreTerm :=
-              match xs with
-              | Nil => Nil CoreTerm
-              | Cons branch rest =>
-                  Cons(CoreTerm, lift_rec branch d c, branches rest)
-              end) bs)
-    | CFix name ra ar ty body =>
-        CFix name ra ar (lift_rec ty d c) (lift_rec body d (S c))
-    end;
+              if let Cons branch rest := xs then Cons(CoreTerm, lift_rec branch d c, branches rest)
+              else Nil CoreTerm) bs)
+    | CFix name ra ar ty body => CFix name ra ar (lift_rec ty d c) (lift_rec body d (S c)) end;
 
-def lift (d : Nat) (t : CoreTerm) : CoreTerm :=
-    match d with | Z => t | S _ => lift_rec t d Z end;
+def lift (d : Nat) (t : CoreTerm) : CoreTerm := match d with | Z => t | S _ => lift_rec t d Z end;
 
 def subst_rec : CoreTerm -> Nat -> CoreTerm -> CoreTerm :=
-  fix subst_rec (t : CoreTerm) (n : Nat) (v : CoreTerm) : CoreTerm :=
-    match t with
-    | CRel i =>
-        match eqNat i n with
-        | True => lift n v
-        | False =>
-            match ltNat n i with
-            | True => CRel (core_pred i)
-            | False => t
-            end
-        end
+  fix subst_rec (t : CoreTerm) (n : Nat) (v : CoreTerm) : CoreTerm := match t with
+    | CRel i => if eqNat i n then lift n v else if ltNat n i then CRel (core_pred i) else t
     | CSort _ => t
     | CPi a b => CPi(subst_rec a n v, subst_rec b (S n) v)
     | CLam ann body => CLam(subst_rec ann n v, subst_rec body (S n) v)
     | CApp f a => CApp(subst_rec f n v, subst_rec a n v)
-    | CLetIn x ty body =>
-        CLetIn(subst_rec x n v, subst_rec ty n v, subst_rec body (S n) v)
-    | CConst _ => t
-    | CInd _ => t
-    | CConstruct _ _ _ => t
-    | CStrBytes _ _ => t
-    | CStrLit _ _ => t
-    | CCase ci p s bs =>
-        CCase ci (subst_rec p n v) (subst_rec s n v)
+    | CLetIn x ty body => CLetIn(subst_rec x n v, subst_rec ty n v, subst_rec body (S n) v)
+    | CConst _ => t | CInd _ => t | CConstruct _ _ _ => t
+    | CStrBytes _ _ => t | CStrLit _ _ => t
+    | CCase ci p s bs => CCase ci (subst_rec p n v) (subst_rec s n v)
           ((fix branches (xs : List CoreTerm) : List CoreTerm :=
-              match xs with
-              | Nil => Nil CoreTerm
-              | Cons branch rest =>
-                  Cons(CoreTerm, subst_rec branch n v, branches rest)
-              end) bs)
-    | CFix name ra ar ty body =>
-        CFix name ra ar (subst_rec ty n v) (subst_rec body (S n) v)
+              if let Cons branch rest := xs then Cons(CoreTerm, subst_rec branch n v, branches rest)
+              else Nil CoreTerm) bs)
+    | CFix name ra ar ty body => CFix name ra ar (subst_rec ty n v) (subst_rec body (S n) v)
     end;
 
-def subst (v : CoreTerm) (t : CoreTerm) : CoreTerm :=
-    subst_rec t Z v;
+def subst (v : CoreTerm) (t : CoreTerm) : CoreTerm := subst_rec t Z v;
 
 -- Replacements are newest first and already expressed in the outer context.
 -- Materialize each demanded domain/value once, then substitute the remaining
 -- body once. Metadata adds no binders; case branches contain their lambdas.
-def subst_many_rec (count : Nat) (values : List CoreTerm)
-    : CoreTerm -> Nat -> CoreTerm :=
-  fix instantiate (term : CoreTerm) (cutoff : Nat) : CoreTerm :=
-    match term with
+def subst_many_rec (count : Nat) (values : List CoreTerm) : CoreTerm -> Nat -> CoreTerm :=
+  fix instantiate (term : CoreTerm) (cutoff : Nat) : CoreTerm := match term with
     | CRel index =>
-        match ltNat index cutoff with
-        | True => term
-        | False =>
-            let free : Nat := sub index cutoff in
-            match compiler_nth CoreTerm values free with
-            | Just value => lift cutoff value
-            | Nothing => CRel (sub index count)
-            end
-        end
+        if ltNat index cutoff then term
+        else
+          let free : Nat := sub index cutoff in
+          if let Just value := compiler_nth CoreTerm values free then lift cutoff value
+          else CRel (sub index count)
     | CPi domain codomain => CPi(instantiate domain cutoff, instantiate(codomain, S cutoff))
     | CLam annotation body => CLam(instantiate annotation cutoff, instantiate(body, S cutoff))
     | CApp function argument => CApp(instantiate function cutoff, instantiate argument cutoff)
@@ -172,19 +105,12 @@ def subst_many_rec (count : Nat) (values : List CoreTerm)
     | CCase info predicate scrutinee branches =>
         CCase info (instantiate predicate cutoff) (instantiate scrutinee cutoff)
           ((fix visit (remaining : List CoreTerm) : List CoreTerm :=
-              match remaining with
-              | Nil => Nil CoreTerm
-              | Cons branch rest => Cons(CoreTerm, instantiate branch cutoff, visit rest)
-              end) branches)
+              if let Cons branch rest := remaining then Cons(CoreTerm, instantiate branch cutoff, visit rest)
+              else Nil CoreTerm) branches)
     | CFix name rec_arg arity annotation body =>
         CFix name rec_arg arity (instantiate annotation cutoff) (instantiate(body, S cutoff))
-    | CSort _ => term
-    | CConst _ => term
-    | CInd _ => term
-    | CConstruct _ _ _ => term
-    | CStrBytes _ _ => term
-    | CStrLit _ _ => term
-    end;
+    | CSort _ => term | CConst _ => term | CInd _ => term
+    | CConstruct _ _ _ => term | CStrBytes _ _ => term | CStrLit _ _ => term end;
 
 def subst_many (count : Nat) (values : List CoreTerm) (term : CoreTerm) : CoreTerm :=
     match count with | Z => term | S _ => subst_many_rec count values term Z end;
@@ -193,118 +119,58 @@ def subst_many (count : Nat) (values : List CoreTerm) (term : CoreTerm) : CoreTe
 inductive Spine : Type := | MkSpine : CoreTerm -> List CoreTerm -> Spine;
 
 def app_spine (fuel : Nat) (t : CoreTerm) : Spine :=
-    (fix go (fuel2 : Nat) (cur : CoreTerm) (args : List CoreTerm)
-        : Spine :=
-      match fuel2 with
-      | Z => MkSpine cur args
-      | S fuel2' =>
-          match cur with
-          | CApp f a => go fuel2' f (Cons CoreTerm a args)
-          | CRel _ => MkSpine cur args
-          | CSort _ => MkSpine cur args
-          | CPi _ _ => MkSpine cur args
-          | CLam _ _ => MkSpine cur args
-          | CLetIn _ _ _ => MkSpine cur args
-          | CConst _ => MkSpine cur args
-          | CInd _ => MkSpine cur args
-          | CConstruct _ _ _ => MkSpine cur args
-          | CStrBytes _ _ => MkSpine cur args
-          | CStrLit _ _ => MkSpine cur args
-          | CCase _ _ _ _ => MkSpine cur args
-          | CFix _ _ _ _ _ => MkSpine cur args
-          end
-      end) fuel t (Nil CoreTerm);
+    (fix go (fuel2 : Nat) (cur : CoreTerm) (args : List CoreTerm) : Spine :=
+      if let S fuel2' := fuel2 then
+        if let CApp f a := cur then go fuel2' f (Cons CoreTerm a args) else MkSpine cur args
+      else MkSpine cur args) fuel t (Nil CoreTerm);
 
 def app_spine_checked (fuel : Nat) (term : CoreTerm) : NormalizeResult Spine :=
-    (fix collect (remaining : Nat) (current : CoreTerm) (arguments : List CoreTerm)
-        : NormalizeResult Spine :=
-      match remaining with
-      | Z => NormalizeExhausted Spine
-      | S remaining' =>
-          match current with
-          | CApp function argument =>
-              collect remaining' function (Cons CoreTerm argument arguments)
-          | CRel _ => Normalized(Spine, MkSpine current arguments)
-          | CSort _ => Normalized(Spine, MkSpine current arguments)
-          | CPi _ _ => Normalized(Spine, MkSpine current arguments)
-          | CLam _ _ => Normalized(Spine, MkSpine current arguments)
-          | CLetIn _ _ _ => Normalized(Spine, MkSpine current arguments)
-          | CConst _ => Normalized(Spine, MkSpine current arguments)
-          | CInd _ => Normalized(Spine, MkSpine current arguments)
-          | CConstruct _ _ _ => Normalized(Spine, MkSpine current arguments)
-          | CStrBytes _ _ => Normalized(Spine, MkSpine current arguments)
-          | CStrLit _ _ => Normalized(Spine, MkSpine current arguments)
-          | CCase _ _ _ _ => Normalized(Spine, MkSpine current arguments)
-          | CFix _ _ _ _ _ => Normalized(Spine, MkSpine current arguments)
-          end
-      end) fuel term (Nil CoreTerm);
+    (fix collect (remaining : Nat) (current : CoreTerm) (arguments : List CoreTerm) : NormalizeResult Spine :=
+      if let S remaining' := remaining then
+        if let CApp function argument := current then
+          collect remaining' function (Cons CoreTerm argument arguments)
+        else Normalized(Spine, MkSpine current arguments)
+      else NormalizeExhausted Spine) fuel term (Nil CoreTerm);
 
 inductive ArgsLen : Type :=
   | MkArgsLen : List CoreTerm -> Nat -> ArgsLen;
 
 def snoc_with_len (xs : List CoreTerm) (x : CoreTerm) : ArgsLen :=
     (fix go (ys : List CoreTerm) : ArgsLen :=
-        match ys with
-        | Nil => MkArgsLen([x] : List CoreTerm, S Z)
-        | Cons y ys' =>
-            match go ys' with
-            | MkArgsLen zs n => MkArgsLen(Cons CoreTerm y zs, S n)
-            end
-        end) xs;
+        if let Cons y ys' := ys then
+          let (MkArgsLen zs n) := go ys' in MkArgsLen(Cons CoreTerm y zs, S n)
+        else MkArgsLen([x] : List CoreTerm, S Z)) xs;
 
 def mk_app (f : CoreTerm) (args : List CoreTerm) : CoreTerm :=
     (fix mk_app (xs : List CoreTerm) (acc : CoreTerm) : CoreTerm :=
-        match xs with
-        | Nil => acc
-        | Cons a xs' => mk_app(xs', CApp acc a)
-        end) args f;
+        if let Cons a xs' := xs then mk_app(xs', CApp acc a) else acc) args f;
 
 def core_lookup : Nat -> List Nat -> Nat := surface_lookup_index;
 
 -- Preflight: surface fits fuel (public API fails closed on exhaustion).
 def surface_fits : Nat -> Surface -> Bool :=
-  fix surface_fits (fuel : Nat) (s : Surface) : Bool :=
-    match fuel with
-    | Z => False
+  fix surface_fits (fuel : Nat) (s : Surface) : Bool := match fuel with | Z => False
     | S fuel' =>
         let children_fit : List Surface -> Bool :=
           fix children_fit (xs : List Surface) : Bool :=
-            match xs with
-            | Nil => True
-            | Cons child rest =>
-                match surface_fits fuel' child with
-                | False => False
-                | True => children_fit rest
-                end
-            end in
+            if let Cons child rest := xs then
+              if surface_fits fuel' child then children_fit rest else False
+            else True in
         match s with
-        | SVar _ => True
-        | SSort _ => True
+        | SVar _ => True | SSort _ => True
         | SPi _ dom cod => andb(surface_fits fuel' dom, surface_fits fuel' cod)
         | SLam _ ann body => andb(surface_fits fuel' ann, surface_fits fuel' body)
         | SApp f a => andb(surface_fits fuel' f, surface_fits fuel' a)
-        | SLet _ v ty body =>
-            andb (surface_fits fuel' v)
+        | SLet _ v ty body => andb (surface_fits fuel' v)
               (andb(surface_fits fuel' ty, surface_fits fuel' body))
-        | SConst _ => True
-        | SInd _ => True
-        | SConstruct _ _ _ => True
+        | SConst _ => True | SInd _ => True | SConstruct _ _ _ => True
         | SCase _ p scrut bs =>
-            match surface_fits fuel' p with
-            | False => False
-            | True =>
-                match surface_fits fuel' scrut with
-                | False => False
-                | True => children_fit bs
-                end
-            end
-        | SFix _ _ _ ty body =>
-            andb(surface_fits fuel' ty, surface_fits fuel' body)
-        | SHole _ => True
-        | SEffectRow ty => surface_fits fuel' ty
-        | SPerform _ args => children_fit args
-        | SStr _ _ => True
-        end
+            if surface_fits fuel' p then
+              if surface_fits fuel' scrut then children_fit bs else False
+            else False
+        | SFix _ _ _ ty body => andb(surface_fits fuel' ty, surface_fits fuel' body)
+        | SHole _ => True | SEffectRow ty => surface_fits fuel' ty
+        | SPerform _ args => children_fit args | SStr _ _ => True end
     end;
 
 def elab_exhausted : CoreTerm := surface_elaboration_failed_term;

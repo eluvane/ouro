@@ -1,24 +1,17 @@
 -- One bounded body walk. Types are inspected when bindings are introduced,
 -- never reinterpreted as executable expressions by the Shed rule layer.
 
-import "structural_match.ouro",
-  "../../compiler/source_spans.ouro",
-  "../../std/listx.ouro";
+import "structural_match.ouro", "../../compiler/source_spans.ouro", "../../std/listx.ouro";
 
-def cg_s_visit_list
-    (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
+def cg_s_visit_list (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
     (env : List CgSBinding) : List Expr -> CgSState -> Either QualityInputError CgSState :=
-  fix go (xs : List Expr) (s : CgSState) : Either QualityInputError CgSState :=
-    match xs with
+  fix go (xs : List Expr) (s : CgSState) : Either QualityInputError CgSState := match xs with
     | Nil => Right QualityInputError CgSState s
     | Cons x rest => match visit env x s with
-      | Left error => Left QualityInputError CgSState error
-      | Right s2 => go rest s2
-      end
+      | Left error => Left QualityInputError CgSState error | Right s2 => go rest s2 end
     end;
 
-def cg_s_visit_rows
-    (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
+def cg_s_visit_rows (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
     (env : List CgSBinding)
     : List (Pair (List (Pair Nat (List Nat))) Expr) -> CgSState -> Either QualityInputError CgSState :=
   fix go (rows : List (Pair (List (Pair Nat (List Nat))) Expr)) (s : CgSState)
@@ -26,17 +19,13 @@ def cg_s_visit_rows
     match rows with
     | Nil => Right QualityInputError CgSState s
     | Cons row rest => let (MkPair pats body) := row in
-      let names : List Nat := concat_map (Pair(Nat, List Nat)) Nat
-        (snd(Nat, List Nat)) pats in
+      let names : List Nat := concat_map (Pair(Nat, List Nat)) Nat (snd(Nat, List Nat)) pats in
       let (MkPair env2 s2) := cg_s_bind_names names env s in
       match visit env2 body s2 with
-      | Left error => Left QualityInputError CgSState error
-      | Right s3 => go rest s3
-      end
+      | Left error => Left QualityInputError CgSState error | Right s3 => go rest s3 end
     end;
 
-def cg_s_visit_clauses
-    (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
+def cg_s_visit_clauses (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
     (env : List CgSBinding)
     : List (Pair Nat (Pair (List Nat) Expr)) -> CgSState -> Either QualityInputError CgSState :=
   fix go (clauses : List (Pair Nat (Pair (List Nat) Expr))) (s : CgSState)
@@ -47,19 +36,15 @@ def cg_s_visit_clauses
       let (MkPair names body) := payload in
       let (MkPair env2 s2) := cg_s_bind_names names env s in
       match visit env2 body s2 with
-      | Left error => Left QualityInputError CgSState error
-      | Right s3 => go rest s3
-      end
+      | Left error => Left QualityInputError CgSState error | Right s3 => go rest s3 end
     end;
 
 -- A do binding enters scope only after its RHS. Sibling handler clauses and
 -- match arms instead start from the original outer scope.
-def cg_s_do_name : Expr -> Maybe Nat :=
-    fun (term : Expr) =>
+def cg_s_do_name : Expr -> Maybe Nat := fun (term : Expr) =>
       if let EDoBind name _ := (cg_s_peel_span_open term : Expr) then Just Nat name else Nothing Nat;
 
-def cg_s_visit_do
-    (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
+def cg_s_visit_do (visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState)
     : List Expr -> List CgSBinding -> CgSState -> Either QualityInputError CgSState :=
   fix go (xs : List Expr) (env : List CgSBinding) (s : CgSState) : Either QualityInputError CgSState :=
     match xs with
@@ -74,8 +59,7 @@ def cg_s_visit_do
       end
     end;
 
-def cg_s_telescope (c : CgSCatalog)
-    : Nat -> Expr -> List CgSBinding -> CgSState
+def cg_s_telescope (c : CgSCatalog) : Nat -> Expr -> List CgSBinding -> CgSState
       -> Either QualityInputError (Pair (List CgSBinding) CgSState) :=
   fix go (fuel : Nat) (binders : Expr) (env : List CgSBinding) (s : CgSState)
       : Either QualityInputError (Pair (List CgSBinding) CgSState) :=
@@ -121,8 +105,7 @@ def cg_s_telescope (c : CgSCatalog)
 
 -- A signature annotation is a type boundary. Do not erase it to manufacture
 -- an identity-let recommendation, even when its text looks redundant.
-def cg_s_annotated (ann : Maybe Expr) : Bool :=
-    match ann with | Nothing => False | Just _ => True end;
+def cg_s_annotated (ann : Maybe Expr) : Bool := match ann with | Nothing => False | Just _ => True end;
 
 def cg_s_visit (c : CgSCatalog) (owner : Nat)
     : Nat -> List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState :=
@@ -130,31 +113,23 @@ def cg_s_visit (c : CgSCatalog) (owner : Nat)
       : Either QualityInputError CgSState :=
     match fuel with
     | Z => Left QualityInputError CgSState (QualityInvalidInput "expression fact traversal exhausted")
-    | S fuel2 =>
-        let s : CgSState := cg_s_tick state in
+    | S fuel2 => let s : CgSState := cg_s_tick state in
         let node : Nat := cg_s_nodes s in
         let visit : List CgSBinding -> Expr -> CgSState -> Either QualityInputError CgSState :=
-          fun (env2 : List CgSBinding) => fun (e2 : Expr) => fun (s2 : CgSState) =>
-            walk fuel2 env2 e2 s2 in
+          fun (env2 : List CgSBinding) => fun (e2 : Expr) => fun (s2 : CgSState) => walk fuel2 env2 e2 s2 in
         match e with
-        | EVar _ => Right QualityInputError CgSState s
-        | EHole _ => Right QualityInputError CgSState s
-        | ESort _ => Right QualityInputError CgSState s
-        | ENat _ => Right QualityInputError CgSState s
-        | ERange _ _ _ => Right QualityInputError CgSState s
-        | EStr _ => Right QualityInputError CgSState s
+        | EVar _ => Right QualityInputError CgSState s | EHole _ => Right QualityInputError CgSState s
+        | ESort _ => Right QualityInputError CgSState s | ENat _ => Right QualityInputError CgSState s
+        | ERange _ _ _ => Right QualityInputError CgSState s | EStr _ => Right QualityInputError CgSState s
         | EApp f x => cg_s_visit_list visit env ([f, x] : List Expr) s
         | ELam name ann body => let (MkPair env2 s2) := cg_s_bind name (cg_s_annotation c env ann) env s in
           visit env2 body s2
         | EPi _ _ _ => Right QualityInputError CgSState s
         | ELet name ann value body => match visit env value s with
           | Left error => Left QualityInputError CgSState error
-          | Right s2 =>
-              let identity : Nat := cg_s_fresh s2 in
+          | Right s2 => let identity : Nat := cg_s_fresh s2 in
               let kind : Maybe Nat := match ann with
-                | Nothing => cg_s_value_enum c env value
-                | Just ty => cg_s_type_enum c env ty
-                end in
+                | Nothing => cg_s_value_enum c env value | Just ty => cg_s_type_enum c env ty end in
               let (MkPair env2 s3) := cg_s_bind name kind env s2 in
               visit env2 body
                 (cg_s_record s3 (CgSLet owner node name identity
@@ -177,26 +152,19 @@ def cg_s_visit (c : CgSCatalog) (owner : Nat)
         | EIf condition yes no => match visit env condition s with
           | Left error => Left QualityInputError CgSState error
           | Right s2 => match visit env yes s2 with
-            | Left error => Left QualityInputError CgSState error
-            | Right s3 => visit env no s3
-            end
+            | Left error => Left QualityInputError CgSState error | Right s3 => visit env no s3 end
           end
         | EIfLet pattern subject yes no => match visit env subject s with
           | Left error => Left QualityInputError CgSState error
           | Right s2 => match pattern with
-            | Nil => Left QualityInputError CgSState
-                (QualityInvalidInput "empty compiler if-let pattern")
+            | Nil => Left QualityInputError CgSState (QualityInvalidInput "empty compiler if-let pattern")
             | Cons _ names => let (MkPair bound s3) := cg_s_bind_names names env s2 in
               match visit bound yes s3 with
-              | Left error => Left QualityInputError CgSState error
-              | Right s4 => visit env no s4
-              end
+              | Left error => Left QualityInputError CgSState error | Right s4 => visit env no s4 end
             end
           end
         | ECoalesce operand fallback => match visit env operand s with
-          | Left error => Left QualityInputError CgSState error
-          | Right s2 => visit env fallback s2
-          end
+          | Left error => Left QualityInputError CgSState error | Right s2 => visit env fallback s2 end
         | EFix name binders _ body => let (MkPair recursive_env s2) := cg_s_bind name (Nothing Nat) env s in
           match cg_s_telescope c fuel2 binders recursive_env s2 with
           | Left error => Left QualityInputError CgSState error
@@ -214,27 +182,22 @@ def cg_s_visit (c : CgSCatalog) (owner : Nat)
           | Nil => Left QualityInputError CgSState (QualityInvalidInput "empty compiler branch pattern")
           | Cons _ names => let (MkPair env2 s2) := cg_s_bind_names names env s in
             match visit env2 body s2 with
-            | Left error => Left QualityInputError CgSState error
-            | Right s3 => visit env rest s3
-            end
+            | Left error => Left QualityInputError CgSState error | Right s3 => visit env rest s3 end
           end
         | ENoBranch => Right QualityInputError CgSState s
         | EBinder _ _ _ => Left QualityInputError CgSState (QualityInvalidInput "telescope outside a fixpoint")
         | ENoBinder => Right QualityInputError CgSState s
         | EMultiMatch scruts rows => match cg_s_visit_list visit env scruts s with
           | Left error => Left QualityInputError CgSState error
-          | Right s2 =>
-              let summarized : CgSState := match scruts with
+          | Right s2 => let summarized : CgSState := match scruts with
                 | Nil => s2
                 | Cons scrut rest => match rest with
                   | Cons _ _ => s2
                   | Nil => match cg_s_match_inventory c env scrut with
                     | Nothing => s2
                     | Just inventory => let (MkPair enum_id ctors) := inventory in
-                      cg_s_record s2
-                        (cg_s_match_fact owner node enum_id ctors
-                          (cg_s_row_summary c env ctors rows
-                            (MkCgSArms(0, Nil Nat, Nothing CgSAtom, True))))
+                      cg_s_record s2 (cg_s_match_fact owner node enum_id ctors
+                          (cg_s_row_summary c env ctors rows (MkCgSArms(0, Nil Nat, Nothing CgSAtom, True))))
                     end
                   end
                 end in
@@ -242,20 +205,16 @@ def cg_s_visit (c : CgSCatalog) (owner : Nat)
           end
         | EDoBind _ rhs => visit env rhs s
         | EList values => cg_s_visit_list visit env values s
-        | EListSpread values tail =>
-            cg_s_visit_list visit env (append Expr values [tail]) s
+        | EListSpread values tail => cg_s_visit_list visit env (append Expr values [tail]) s
         -- A span wrapper is not a node: keep the unwrapped tree's ordinals.
         | ESpan first past inner =>
-            let (MkPair span core) :=
-              span_peel fuel2 (Just(Pair Nat Nat, MkPair Nat Nat first past)) inner in
-            match walk fuel2 env core
-              (cg_s_with_span span state) with
+            let (MkPair span core) := span_peel fuel2 (Just(Pair Nat Nat, MkPair Nat Nat first past)) inner in
+            match walk fuel2 env core (cg_s_with_span span state) with
             | Left error => Left QualityInputError CgSState error
             | Right after => Right QualityInputError CgSState (cg_s_with_span(cg_s_span state, after))
             end
         | EFallible container _ _ body =>
-            cg_s_visit_list visit env
-              [container, fallible_analysis_body fuel2 body] s
+            cg_s_visit_list visit env [container, fallible_analysis_body fuel2 body] s
         | EOpen _ inner => walk fuel2 env inner state
         | ENamedCall head rows =>
             cg_s_visit_list visit env (Cons Expr head (map (Pair Nat Expr) Expr (snd Nat Expr) rows)) s
@@ -264,13 +223,10 @@ def cg_s_visit (c : CgSCatalog) (owner : Nat)
 
 def cg_s_build (fuel : Nat) (ds : List Decl) : Either QualityInputError CgSState :=
     let catalog : CgSCatalog := cg_s_catalog ds in
-    (fix go (decls : List Decl) (s : CgSState) : Either QualityInputError CgSState :=
-      match decls with
+    (fix go (decls : List Decl) (s : CgSState) : Either QualityInputError CgSState := match decls with
       | Nil => Right QualityInputError CgSState s
       | Cons d rest => if let DDef name _ body _ _ := (d : Decl) then
           match cg_s_visit catalog name fuel (Nil CgSBinding) body s with
-          | Left error => Left QualityInputError CgSState error
-          | Right s2 => go rest s2
-          end
+          | Left error => Left QualityInputError CgSState error | Right s2 => go rest s2 end
         else go rest s
       end) ds cg_s_walk0;

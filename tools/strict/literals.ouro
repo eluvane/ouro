@@ -3,60 +3,44 @@
 
 import "../fix/lex.ouro";
 
-def st_opens (t : FxTok) : Bool :=
-    fx_has_code t fx_c_open;
+def st_opens (t : FxTok) : Bool := fx_has_code t fx_c_open;
 
-def st_closes (t : FxTok) : Bool :=
-    fx_has_code t fx_c_close;
+def st_closes (t : FxTok) : Bool := fx_has_code t fx_c_close;
 
-def st_group_go : List FxTok -> Nat -> List FxTok
-    -> Maybe (Pair (List FxTok) (List FxTok)) :=
-  fix go (ts : List FxTok) (depth : Nat) (acc : List FxTok)
-      : Maybe (Pair (List FxTok) (List FxTok)) :=
-    match ts with
-    | Nil => Nothing (Pair(List FxTok, List FxTok))
-    | Cons t rest =>
+def st_group_go : List FxTok -> Nat -> List FxTok -> Maybe (Pair (List FxTok) (List FxTok)) :=
+  fix go (ts : List FxTok) (depth : Nat) (acc : List FxTok) : Maybe (Pair (List FxTok) (List FxTok)) :=
+    match ts with | Nil => Nothing (Pair(List FxTok, List FxTok)) | Cons t rest =>
         if st_opens t then go(rest, S depth, Cons FxTok t acc)
         else if st_closes t then
           match depth with
           | Z => Just (Pair(List FxTok, List FxTok))
-              (MkPair (List FxTok) (List FxTok)
-                (reverse_lin(FxTok, Cons FxTok t acc)) rest)
+              (MkPair (List FxTok) (List FxTok) (reverse_lin(FxTok, Cons FxTok t acc)) rest)
           | S d2 => go rest d2 (Cons FxTok t acc)
           end
         else go rest depth (Cons FxTok t acc)
     end;
 
-def st_atom (ts : List FxTok) : Maybe (Pair (List FxTok) (List FxTok)) :=
-    match ts with
+def st_atom (ts : List FxTok) : Maybe (Pair (List FxTok) (List FxTok)) := match ts with
     | Nil => Nothing (Pair(List FxTok, List FxTok))
-    | Cons t rest =>
-        if st_opens t then st_group_go rest Z ([t] : List FxTok)
-        else if fx_is_kind t fx_k_sym then Nothing (Pair(List FxTok, List FxTok))
-        else Just (Pair(List FxTok, List FxTok))
-          (MkPair(List FxTok, List FxTok, [t] : List FxTok, rest))
+    | Cons t rest => if st_opens t then st_group_go rest Z ([t] : List FxTok)
+      else if fx_is_kind t fx_k_sym then Nothing (Pair(List FxTok, List FxTok))
+      else Just (Pair(List FxTok, List FxTok)) (MkPair(List FxTok, List FxTok, [t] : List FxTok, rest))
     end;
 
-def st_first_tok (ts : List FxTok) : FxTok :=
-    head FxTok fx_no_tok ts;
+def st_first_tok (ts : List FxTok) : FxTok := head FxTok fx_no_tok ts;
 
-def st_last_tok (ts : List FxTok) : FxTok :=
-    last FxTok fx_no_tok ts;
+def st_last_tok (ts : List FxTok) : FxTok := last FxTok fx_no_tok ts;
 
-def st_toks_end (ts : List FxTok) : Nat :=
-    fx_tok_end (st_last_tok ts);
+def st_toks_end (ts : List FxTok) : Nat := fx_tok_end (st_last_tok ts);
 
 def st_toks_text (src : String) (ts : List FxTok) : String :=
-    let from : Nat := fx_tok_start (st_first_tok ts) in
-    str_slice src from (sub(st_toks_end ts, from));
+    let from : Nat := fx_tok_start (st_first_tok ts) in str_slice src from (sub(st_toks_end ts, from));
 
-def st_unparen (ts : List FxTok) : List FxTok :=
-    match ts with
+def st_unparen (ts : List FxTok) : List FxTok := match ts with
     | Nil => ts
-    | Cons t rest =>
-        if fx_is_word t "(" then
-          if fx_is_word(st_last_tok ts, ")") then init FxTok rest else ts
-        else ts
+    | Cons t rest => if fx_is_word t "(" then
+        if fx_is_word(st_last_tok ts, ")") then init FxTok rest else ts
+      else ts
     end;
 
 inductive StChain : Type :=
@@ -67,113 +51,81 @@ inductive StChainParts : Type :=
 
 def st_chain_parts (keep_elements : Bool) (bare_tail : Bool) (src : String) (ty : String)
     : Nat -> List FxTok -> Maybe StChainParts :=
-  fix go (fuel : Nat) (ts : List FxTok) : Maybe StChainParts :=
-    match fuel with
+  fix go (fuel : Nat) (ts : List FxTok) : Maybe StChainParts := match fuel with
     | Z => Nothing StChainParts
-    | S fuel2 =>
-        match ts with
-        | Nil => Nothing StChainParts
-        | Cons h rest =>
-            match st_atom rest with
-            | Nothing => Nothing StChainParts
-            | Just ty_at =>
-                let (MkPair ty_atom rest2) := ty_at in
-                match str_eq(st_toks_text src ty_atom, ty) with
+    | S fuel2 => match ts with
+      | Nil => Nothing StChainParts
+      | Cons h rest => match st_atom rest with
+        | Nothing => Nothing StChainParts
+        | Just ty_at => let (MkPair ty_atom rest2) := ty_at in
+            match str_eq(st_toks_text src ty_atom, ty) with
+            | False => Nothing StChainParts
+            | True => match fx_is_word h "Nil" with
+              | True => Just StChainParts (MkStChainParts (Nil (List FxTok)) (st_toks_end ty_atom) rest2)
+              | False => match fx_is_word h "Cons" with
                 | False => Nothing StChainParts
-                | True =>
-                    match fx_is_word h "Nil" with
-                    | True => Just StChainParts
-                        (MkStChainParts (Nil (List FxTok)) (st_toks_end ty_atom) rest2)
-                    | False =>
-                        match fx_is_word h "Cons" with
+                | True => match st_atom rest2 with
+                  | Nothing => Nothing StChainParts
+                  | Just el_at => let (MkPair element rest3) := el_at in
+                      match fx_is_word(st_first_tok rest3, "(") with
+                      | False => match bare_tail with
                         | False => Nothing StChainParts
-                        | True =>
-                            match st_atom rest2 with
+                        | True => match keep_elements with
+                          | False => go fuel2 rest3
+                          | True => match go fuel2 rest3 with
                             | Nothing => Nothing StChainParts
-                            | Just el_at =>
-                                let (MkPair element rest3) := el_at in
-                                match fx_is_word(st_first_tok rest3, "(") with
-                                | False =>
-                                    match bare_tail with
-                                    | False => Nothing StChainParts
-                                    | True =>
-                                        match keep_elements with
-                                        | False => go fuel2 rest3
-                                        | True =>
-                                            match go fuel2 rest3 with
-                                            | Nothing => Nothing StChainParts
-                                            | Just parsed => let (MkStChainParts elements stop after) :=
-                                                parsed in
-                                              Just StChainParts
-                                                (MkStChainParts (Cons (List FxTok) element elements) stop after)
-                                            end
-                                        end
-                                    end
-                                | True =>
-                                    match st_atom rest3 with
-                                    | Nothing => Nothing StChainParts
-                                    | Just tl_at =>
-                                        let (MkPair tl_atom rest4) := tl_at in
-                                        match go(fuel2, st_unparen tl_atom) with
-                                        | Nothing => Nothing StChainParts
-                                        | Just tail =>
-                                            let (MkStChainParts elements _ after) := tail in
-                                            match after with
-                                            | Cons _ _ => Nothing StChainParts
-                                            | Nil =>
-                                                let items : List (List FxTok) :=
-                                                  if keep_elements then Cons (List FxTok) element elements
-                                                  else elements in
-                                                Just StChainParts
-                                                  (MkStChainParts items (st_toks_end tl_atom) rest4)
-                                            end
-                                        end
-                                    end
+                            | Just parsed => let (MkStChainParts elements stop after) := parsed in
+                              Just StChainParts
+                                (MkStChainParts (Cons (List FxTok) element elements) stop after)
+                            end
+                          end
+                        end
+                      | True => match st_atom rest3 with
+                        | Nothing => Nothing StChainParts
+                        | Just tl_at => let (MkPair tl_atom rest4) := tl_at in
+                            match go(fuel2, st_unparen tl_atom) with
+                            | Nothing => Nothing StChainParts
+                            | Just tail => let (MkStChainParts elements _ after) := tail in
+                                match after with | Cons _ _ => Nothing StChainParts | Nil =>
+                                    let items : List (List FxTok) :=
+                                      if keep_elements then Cons (List FxTok) element elements
+                                      else elements in
+                                    Just StChainParts (MkStChainParts items (st_toks_end tl_atom) rest4)
                                 end
                             end
                         end
-                    end
+                      end
+                  end
                 end
+              end
             end
         end
+      end
     end;
 
-def st_chain_parse (bare_tail : Bool) (src : String) (ty : String)
-    : Nat -> List FxTok -> Maybe StChain :=
-    fun (fuel : Nat) (tokens : List FxTok) =>
-      match st_chain_parts False bare_tail src ty fuel tokens with
+def st_chain_parse (bare_tail : Bool) (src : String) (ty : String) : Nat -> List FxTok -> Maybe StChain :=
+    fun (fuel : Nat) (tokens : List FxTok) => match st_chain_parts False bare_tail src ty fuel tokens with
       | Nothing => Nothing StChain
-      | Just parts => let (MkStChainParts _ stop after) := parts in
-        Just StChain (MkStChain stop after)
+      | Just parts => let (MkStChainParts _ stop after) := parts in Just StChain (MkStChain stop after)
       end;
 
-def st_plain_type (tokens : List FxTok) : Bool :=
-    match tokens with
+def st_plain_type (tokens : List FxTok) : Bool := match tokens with
     | Nil => False
-    | Cons token _ =>
-        andb (fx_is_ident token)
-          (notb (str_contains(fx_tok_text token, ".")))
+    | Cons token _ => andb (fx_is_ident token) (notb (str_contains(fx_tok_text token, ".")))
     end;
 
 def st_literal_spans_go (src : String) (fuel : Nat) : List FxTok -> Nat
     -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
-  fix go (tokens : List FxTok) (limit : Nat) (acc : List (Pair Nat Nat))
-      : List (Pair Nat Nat) :=
-    match tokens with
-    | Nil => reverse_lin(Pair Nat Nat, acc)
-    | Cons token rest =>
+  fix go (tokens : List FxTok) (limit : Nat) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
+    match tokens with | Nil => reverse_lin(Pair Nat Nat, acc) | Cons token rest =>
         match andb (leb_nat(limit, fx_tok_start token))
             (andb(eq_nat(fx_tok_code token, fx_c_cons), st_plain_type rest)) with
         | False => go rest limit acc
-        | True =>
-            match st_chain_parse True src (fx_tok_text (st_first_tok rest)) fuel tokens with
-            | Nothing => go rest limit acc
-            | Just chain =>
-                let (MkStChain stop _) := chain in
-                go rest stop
-                  (Cons (Pair Nat Nat)
-                    (MkPair Nat Nat (fx_tok_start token) stop) acc)
-            end
+        | True => match st_chain_parse True src (fx_tok_text (st_first_tok rest)) fuel tokens with
+          | Nothing => go rest limit acc
+          | Just chain => let (MkStChain stop _) := chain in
+              go rest stop (Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) stop) acc)
+          end
         end
     end;
 
@@ -182,32 +134,22 @@ def st_literal_spans_from_tokens (src : String) (tokens : List FxTok) : List (Pa
 
 def st_literal_spans (src : String) : List (Pair Nat Nat) :=
     if str_contains src "Cons" then
-      if str_contains src "Nil" then st_literal_spans_from_tokens src (fx_lex src)
-      else Nil (Pair Nat Nat)
+      if str_contains src "Nil" then st_literal_spans_from_tokens src (fx_lex src) else Nil (Pair Nat Nat)
     else Nil (Pair Nat Nat);
 
 def st_literal_lines : List String -> Nat -> List Nat -> List Nat :=
-  fix go (lines : List String) (line : Nat) (acc : List Nat) : List Nat :=
-    match lines with
+  fix go (lines : List String) (line : Nat) (acc : List Nat) : List Nat := match lines with
     | Nil => reverse_lin Nat acc
-    | Cons text rest =>
-        match st_literal_spans text with
-        | Nil => go rest (S line) acc
-        | Cons _ _ => go(rest, S line, Cons Nat line acc)
-        end
+    | Cons text rest => match st_literal_spans text with
+      | Nil => go rest (S line) acc | Cons _ _ => go(rest, S line, Cons Nat line acc) end
     end;
 
 def st_empty_end (line : Nat) (last : FxTok) (tokens : List FxTok) : Maybe Nat :=
-    match tokens with
-    | Nil => Just(Nat, fx_tok_end last)
-    | Cons token rest =>
+    match tokens with | Nil => Just(Nat, fx_tok_end last) | Cons token rest =>
         if ltb_nat(line, fx_tok_line token) then Just(Nat, fx_tok_end last)
         else if fx_has_code token fx_c_semi then
-          match rest with
-          | Nil => Just(Nat, fx_tok_end token)
-          | Cons after _ =>
-              if ltb_nat(line, fx_tok_line after) then Just(Nat, fx_tok_end token)
-              else Nothing Nat
+          match rest with | Nil => Just(Nat, fx_tok_end token) | Cons after _ =>
+              if ltb_nat(line, fx_tok_line after) then Just(Nat, fx_tok_end token) else Nothing Nat
           end
         else Nothing Nat
     end;
@@ -215,61 +157,38 @@ def st_empty_end (line : Nat) (last : FxTok) (tokens : List FxTok) : Maybe Nat :
 def st_empty_at (assignment : FxTok) (tokens : List FxTok) : Maybe Nat :=
     match fx_is_word assignment ":=" with
     | False => Nothing Nat
-    | True =>
-        match tokens with
+    | True => match tokens with
+      | Nil => Nothing Nat
+      | Cons constructor rest => match rest with
         | Nil => Nothing Nat
-        | Cons constructor rest =>
-            match rest with
-            | Nil => Nothing Nat
-            | Cons type_name after =>
-                let line : Nat := fx_tok_line assignment in
-                match andb (fx_has_code constructor fx_c_nil)
-                    (andb (st_plain_type ([type_name] : List FxTok))
-                      (andb (eq_nat(line, fx_tok_line constructor))
-                        (eq_nat(line, fx_tok_line type_name)))) with
-                | False => Nothing Nat
-                | True => st_empty_end line type_name after
-                end
-            end
+        | Cons type_name after => let line : Nat := fx_tok_line assignment in
+            match andb (fx_has_code constructor fx_c_nil) (andb (st_plain_type ([type_name] : List FxTok))
+                  (andb (eq_nat(line, fx_tok_line constructor)) (eq_nat(line, fx_tok_line type_name)))) with
+            | False => Nothing Nat | True => st_empty_end line type_name after end
         end
+      end
     end;
 
-def st_empty_literal_spans_from_tokens (input : List FxTok) (closed_lines : List Nat)
-    : List (Pair Nat Nat) :=
-    (fix go (tokens : List FxTok) (acc : List (Pair Nat Nat))
-        : List (Pair Nat Nat) :=
-      match tokens with
+def st_empty_literal_spans_from_tokens (input : List FxTok) (closed_lines : List Nat) : List (Pair Nat Nat) :=
+    (fix go (tokens : List FxTok) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) := match tokens with
       | Nil => reverse_lin(Pair Nat Nat, acc)
-      | Cons token rest =>
-          match st_empty_at token rest with
-          | Nothing => go rest acc
-          | Just finish =>
-              if mem Nat eq_nat (fx_tok_line token) closed_lines then go rest acc
-              else go rest (Cons (Pair Nat Nat)
-                (MkPair Nat Nat (fx_tok_start token) finish) acc)
-          end
+      | Cons token rest => match st_empty_at token rest with
+        | Nothing => go rest acc
+        | Just finish => if mem Nat eq_nat (fx_tok_line token) closed_lines then go rest acc
+          else go rest (Cons (Pair Nat Nat) (MkPair Nat Nat (fx_tok_start token) finish) acc)
+        end
       end) input (Nil (Pair Nat Nat));
 
-def st_literal_merge : List (Pair Nat Nat) -> List (Pair Nat Nat)
-    -> List (Pair Nat Nat) :=
-  fix merge (chains : List (Pair Nat Nat)) (empty : List (Pair Nat Nat))
-      : List (Pair Nat Nat) :=
-    match chains with
-    | Nil => empty
-    | Cons chain rest =>
-        (fix before (remaining : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
-          match remaining with
+def st_literal_merge : List (Pair Nat Nat) -> List (Pair Nat Nat) -> List (Pair Nat Nat) :=
+  fix merge (chains : List (Pair Nat Nat)) (empty : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
+    match chains with | Nil => empty | Cons chain rest =>
+        (fix before (remaining : List (Pair Nat Nat)) : List (Pair Nat Nat) := match remaining with
           | Nil => chains
-          | Cons small more =>
-              match leb_nat(fst Nat Nat chain, fst Nat Nat small) with
-              | True =>
-                  Cons (Pair Nat Nat) chain
-                    (merge rest (drop_while (Pair Nat Nat)
-                      (fun (span : Pair Nat Nat) =>
-                        ltb_nat(fst Nat Nat span, snd Nat Nat chain))
-                      remaining))
-              | False => Cons(Pair Nat Nat, small, before more)
-              end
+          | Cons small more => match leb_nat(fst Nat Nat chain, fst Nat Nat small) with
+            | True => Cons (Pair Nat Nat) chain (merge rest (drop_while (Pair Nat Nat)
+                    (fun (span : Pair Nat Nat) => ltb_nat(fst Nat Nat span, snd Nat Nat chain)) remaining))
+            | False => Cons(Pair Nat Nat, small, before more)
+            end
           end) empty
     end;
 
@@ -283,8 +202,7 @@ def st_closed_literal_facts (src : String) : Pair (List (Pair Nat Nat)) (List Na
           -- Line queries start with fresh lexer state, even inside a multiline literal.
           let closed : List Nat := st_literal_lines(str_lines src, S Z, Nil Nat) in
           let tokens : List FxTok := fx_lex src in
-          let spans : List (Pair Nat Nat) :=
-            st_literal_merge(st_literal_spans_from_tokens src tokens,
+          let spans : List (Pair Nat Nat) := st_literal_merge(st_literal_spans_from_tokens src tokens,
               st_empty_literal_spans_from_tokens tokens closed) in
           MkPair (List (Pair Nat Nat)) (List Nat) spans closed
       end

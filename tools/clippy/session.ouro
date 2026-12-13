@@ -1,21 +1,13 @@
 -- Root-local evaluation with reusable, bounded multi-epoch dependency state.
-import "semantic_rules.ouro",
-  "structural_frontend.ouro",
-  "structural_rules.ouro",
-  "session_policy.ouro",
-  "../../std/io.ouro",
-  "../../runtime/managed_heap_observer.ouro",
-  "../../std/listx.ouro",
-  "../quality/source.ouro",
-  "../quality/input_error.ouro";
+import "semantic_rules.ouro", "structural_frontend.ouro", "structural_rules.ouro", "session_policy.ouro",
+  "../../std/io.ouro", "../../runtime/managed_heap_observer.ouro", "../../std/listx.ouro",
+  "../quality/source.ouro", "../quality/input_error.ouro";
 
 def cg_s_protocol : String := "ouro.clippy-semantic.v3";
 
-def cg_s_one_line (s : String) : String :=
-    prim_string_replace (prim_string_replace s "\r" " ") "\n" " ";
+def cg_s_one_line (s : String) : String := prim_string_replace (prim_string_replace s "\r" " ") "\n" " ";
 
-def cg_s_print_range (range : Maybe (Pair Nat Nat)) : IO Unit :=
-    match range with
+def cg_s_print_range (range : Maybe (Pair Nat Nat)) : IO Unit := match range with
     | Nothing =>
         do let! _s := println "-";
            println "-"
@@ -25,8 +17,7 @@ def cg_s_print_range (range : Maybe (Pair Nat Nat)) : IO Unit :=
     end;
 
 def cg_s_print_proofs : List CgSProof -> IO Unit :=
-  fix go (xs : List CgSProof) : IO Unit :=
-    match xs with
+  fix go (xs : List CgSProof) : IO Unit := match xs with
     | Nil => io_pure Unit MkUnit
     | Cons proof rest => let (MkCgSProof code owner node range evidence) := proof in
       do let! _c := println code;
@@ -51,8 +42,7 @@ def cg_s_emit_ok (source : String) (proofs : List CgSProof) : IO Unit :=
        let! _n := println (prim_string_of_nat (length CgSProof proofs));
        cg_s_print_proofs proofs
 
-def cg_s_unit_snapshot (root : CmIndexedRoot)
-    : Either QualityInputError (Pair String (List CgSProof)) :=
+def cg_s_unit_snapshot (root : CmIndexedRoot) : Either QualityInputError (Pair String (List CgSProof)) :=
     let (CmIndexedRootOf unit _ _) := root in
     match cm_indexed_semantic_proofs root with
     | Left error => Left QualityInputError (Pair(String, List CgSProof)) error
@@ -63,23 +53,19 @@ def cg_s_unit_snapshot (root : CmIndexedRoot)
           (fun (_ : Unit) => cg_s_root_span_map (cm_source unit) span_cache) with
         | Left error => Left QualityInputError (Pair(String, List CgSProof)) error
         | Right structural => Right QualityInputError (Pair(String, List CgSProof))
-            (MkPair String (List CgSProof) (cm_source unit)
-              (append CgSProof structural semantic))
+            (MkPair String (List CgSProof) (cm_source unit) (append CgSProof structural semantic))
         end
       end
     end;
 
-def cg_s_run_unit (root : CmIndexedRoot) : IO Unit :=
-    match cg_s_unit_snapshot root with
+def cg_s_run_unit (root : CmIndexedRoot) : IO Unit := match cg_s_unit_snapshot root with
     | Left error => cg_s_emit_error (quality_input_message error)
-    | Right snapshot => let (MkPair source proofs) := snapshot in
-      cg_s_emit_ok source proofs
+    | Right snapshot => let (MkPair source proofs) := snapshot in cg_s_emit_ok source proofs
     end;
 
 -- Retained only for the established two-file batch wire API.
 def cg_s_emit_ok_frames : List (Pair String (List CgSProof)) -> IO Unit :=
-  fix go (rows : List (Pair String (List CgSProof))) : IO Unit :=
-    match rows with
+  fix go (rows : List (Pair String (List CgSProof))) : IO Unit := match rows with
     | Nil => io_pure Unit MkUnit
     | Cons row rest => let (MkPair source proofs) := row in
       do let! _ok := cg_s_emit_ok source proofs;
@@ -89,20 +75,15 @@ def cg_s_emit_ok_frames : List (Pair String (List CgSProof)) -> IO Unit :=
 def cg_s_emit_batch (rows : List (Pair String (List CgSProof))) : IO Unit :=
     do let! _h := println cg_s_protocol;
        let! _s := println "batch";
-       let! _n := println (prim_string_of_nat
-         (length(Pair(String, List CgSProof), rows)));
+       let! _n := println (prim_string_of_nat (length(Pair(String, List CgSProof), rows)));
        cg_s_emit_ok_frames rows
 
 -- Shared analysis action. Its callers provide the appropriate lifetime seam.
-def cg_s_snapshot_raw (request : Pair String String)
-    (state : Pair InternState CmParseCache)
-    : IO (Either QualityInputError
-        (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
-    let (MkPair root path) := request in
-    let (MkPair intern cache) := state in
+def cg_s_snapshot_raw (request : Pair String String) (state : Pair InternState CmParseCache)
+    : IO (Either QualityInputError (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
+    let (MkPair root path) := request in let (MkPair intern cache) := state in
     do let! loaded := cm_load_indexed_root True root path intern cache;
-       io_pure (Either QualityInputError
-         (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)))
+       io_pure (Either QualityInputError (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)))
          (match loaded with
           | Left error => Left QualityInputError
               (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)) error
@@ -112,8 +93,7 @@ def cg_s_snapshot_raw (request : Pair String String)
                 (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache)) error
             | Right snapshot => Right QualityInputError
                 (Pair(Pair(String, List CgSProof), Pair InternState CmParseCache))
-                (MkPair (Pair(String, List CgSProof))
-                  (Pair InternState CmParseCache) snapshot
+                (MkPair (Pair(String, List CgSProof)) (Pair InternState CmParseCache) snapshot
                   (MkPair InternState CmParseCache (lexer_intern_state indexed) next_cache))
             end
           end);
@@ -121,14 +101,11 @@ def cg_s_snapshot_raw (request : Pair String String)
 -- Compatibility callers retain one bounded snapshot; production emits inside
 -- cg_s_emit_request and returns no source/proof data to the epoch.
 -- ouro-structural: {"rule":"STRUCT_PASS_THROUGH_WRAPPER","category":"performance-specialization","related":["tools/clippy/session.ouro#cg_s_snapshot_raw"],"reason":"native_tool_build attaches ouro_wrap_quality_io only to this entry; internal epoch calls to the raw worker must remain in their existing arena to avoid recopying the shared intern state."}
-def cg_s_snapshot_request (request : Pair String String)
-    (state : Pair InternState CmParseCache)
-    : IO (Either QualityInputError
-        (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
+def cg_s_snapshot_request (request : Pair String String) (state : Pair InternState CmParseCache)
+    : IO (Either QualityInputError (Pair (Pair String (List CgSProof)) (Pair InternState CmParseCache))) :=
     cg_s_snapshot_raw request state;
 
-def cg_s_emit_request (request : Pair String String)
-    (state : Pair InternState CmParseCache)
+def cg_s_emit_request (request : Pair String String) (state : Pair InternState CmParseCache)
     : IO (Either QualityInputError (Pair (Pair InternState CmParseCache) Nat)) :=
     match! cg_s_snapshot_raw request state with
     | Left error => io_pure (Either(QualityInputError, Pair(Pair InternState CmParseCache, Nat)))
@@ -144,17 +121,12 @@ def cg_s_emit_request (request : Pair String String)
 
 def cg_s_batch_limit : Nat := cg_session_epoch_roots;
 
-def cg_s_epoch_budget : Nat :=
-    match cg_s_batch_limit with | Z => 0 | S remaining => remaining end;
+def cg_s_epoch_budget : Nat := match cg_s_batch_limit with | Z => 0 | S remaining => remaining end;
 
 def cg_s_epoch_fits : Nat -> List (Pair Nat String) -> Bool :=
-  fix go (remaining : Nat) (requests : List (Pair Nat String)) : Bool :=
-    match requests with
+  fix go (remaining : Nat) (requests : List (Pair Nat String)) : Bool := match requests with
     | Nil => True
-    | Cons _ rest => match remaining with
-      | Z => False
-      | S count => go count rest
-      end
+    | Cons _ rest => match remaining with | Z => False | S count => go count rest end
     end;
 
 def cg_s_session_protocol : String := cg_session_version;
@@ -162,8 +134,7 @@ def cg_s_session_protocol : String := cg_session_version;
 inductive CgSessionState : Type :=
   | MkCgSessionState : InternState -> CmParseCache -> Nat -> Bool -> Bool -> CgSessionState;
 
-def cg_s_state0 : CgSessionState :=
-    MkCgSessionState empty_intern cm_cache0 0 True False;
+def cg_s_state0 : CgSessionState := MkCgSessionState empty_intern cm_cache0 0 True False;
 
 def cg_s_completed (state : CgSessionState) : Nat :=
     match state with | MkCgSessionState _ _ count _ _ => count end;
@@ -192,10 +163,8 @@ def cg_s_request_header (request : Pair Nat String) : IO Unit :=
        let! _p := print path;
        println "";
 
-def cg_s_epoch_roots (root : String)
-    : List (Pair Nat String) -> CgSessionState -> IO CgSessionState :=
-  fix go (requests : List (Pair Nat String)) (state : CgSessionState)
-      : IO CgSessionState :=
+def cg_s_epoch_roots (root : String) : List (Pair Nat String) -> CgSessionState -> IO CgSessionState :=
+  fix go (requests : List (Pair Nat String)) (state : CgSessionState) : IO CgSessionState :=
     match requests with
     | Nil => io_pure CgSessionState state
     | Cons request rest => let (MkPair _ path) := request in
@@ -211,8 +180,7 @@ def cg_s_epoch_roots (root : String)
            let (MkPair next_intern next_cache) := next in
            let next_state : CgSessionState := MkCgSessionState next_intern next_cache (S count)
              passed (orb(large, notb (ltb_nat source_bytes cg_session_large_root_bytes))) in
-           if cg_s_intern_full next_intern then io_pure CgSessionState next_state
-           else go rest next_state
+           if cg_s_intern_full next_intern then io_pure CgSessionState next_state else go rest next_state
          end
     end;
 
@@ -229,11 +197,9 @@ def cg_s_epoch_request (request : Pair String (List (Pair Nat String)))
            MkCgSessionState intern cache count False large));
 
 def cg_s_number_requests : List String -> Nat -> List (Pair Nat String) :=
-  fix go (paths : List String) (next : Nat) : List (Pair Nat String) :=
-    match paths with
+  fix go (paths : List String) (next : Nat) : List (Pair Nat String) := match paths with
     | Nil => Nil (Pair Nat String)
-    | Cons path rest => Cons (Pair Nat String) (MkPair Nat String next path)
-        (go(rest, S next))
+    | Cons path rest => Cons (Pair Nat String) (MkPair Nat String next path) (go(rest, S next))
     end;
 
 def cg_s_epoch_groups : List (Pair Nat String) -> Nat -> List (Pair Nat String)
@@ -242,11 +208,8 @@ def cg_s_epoch_groups : List (Pair Nat String) -> Nat -> List (Pair Nat String)
       (acc : List (Pair Nat String)) : List (List (Pair Nat String)) :=
     match requests with
     | Nil => match acc with
-      | Nil => Nil (List (Pair Nat String))
-      | Cons _ _ => [reverse_lin(Pair Nat String, acc)]
-      end
-    | Cons request rest =>
-        let next : List (Pair Nat String) := Cons (Pair Nat String) request acc in
+      | Nil => Nil (List (Pair Nat String)) | Cons _ _ => [reverse_lin(Pair Nat String, acc)] end
+    | Cons request rest => let next : List (Pair Nat String) := Cons (Pair Nat String) request acc in
         match remaining with
         | Z => Cons (List (Pair Nat String)) (reverse_lin(Pair Nat String, next))
             (go rest cg_s_epoch_budget (Nil (Pair Nat String)))
@@ -256,18 +219,14 @@ def cg_s_epoch_groups : List (Pair Nat String) -> Nat -> List (Pair Nat String)
 
 def cg_s_session_epochs (root : String)
     : List (List (Pair Nat String)) -> CgSessionState -> IO CgSessionState :=
-  fix go (epochs : List (List (Pair Nat String))) (state : CgSessionState)
-      : IO CgSessionState :=
+  fix go (epochs : List (List (Pair Nat String))) (state : CgSessionState) : IO CgSessionState :=
     match epochs with
     | Nil => io_pure CgSessionState state
     | Cons epoch rest =>
-        do let! next := cg_s_epoch_request
-             (MkPair String (List (Pair Nat String)) root epoch) state;
+        do let! next := cg_s_epoch_request (MkPair String (List (Pair Nat String)) root epoch) state;
            let! heap := cg_s_sample_heap MkUnit MkUnit;
            let (MkCgSessionState intern cache count _ large) := next in
-           if
-             orb (cg_s_intern_full intern)
-               (cg_session_recycle count (cm_cache_bytes cache) large heap) then
+           if orb (cg_s_intern_full intern) (cg_session_recycle count (cm_cache_bytes cache) large heap) then
              io_pure CgSessionState next
            else go rest next
     end;

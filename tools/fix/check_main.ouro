@@ -1,13 +1,8 @@
 -- Isolated compiler check for a proposed source. The original root identity
 -- is retained when candidate bytes arrive over a bounded stdin frame. Import
 -- discovery uses the existing collector; acceptance belongs to the compiler.
-import "../../std/text.ouro",
-  "../../std/io.ouro",
-  "../../std/fs.ouro",
-  "../collect_core.ouro",
-  "../../compiler/driver.ouro",
-  "../../compiler/pipeline_abi.ouro",
-  "../quality/source.ouro";
+import "../../std/text.ouro", "../../std/io.ouro", "../../std/fs.ouro", "../collect_core.ouro",
+  "../../compiler/driver.ouro", "../../compiler/pipeline_abi.ouro", "../quality/source.ouro";
 
 def fx_check_fuel_seconds : Nat := 60;
 def fx_check_fuel_ms_scale : Nat := 1000;
@@ -31,16 +26,13 @@ private def FxCaptureResult : Type := Pair (Either String FxCapturedUnits) Nat;
 private def fx_capture_result (units : Either String FxCapturedUnits) (budget : Nat) : IO FxCaptureResult :=
     io_pure FxCaptureResult (MkPair (Either String FxCapturedUnits) Nat units budget);
 
-private def fx_capture_after
-    (walk : FxCapturedUnits -> List String -> String -> Nat -> IO FxCaptureResult)
+private def fx_capture_after (walk : FxCapturedUnits -> List String -> String -> Nat -> IO FxCaptureResult)
     (seen : FxCapturedUnits) (vis : List String) (path : String) (src : String)
     (regular : Bool) (budget : Nat) : IO FxCaptureResult :=
   match import_paths src with
   | ColErr error => fx_capture_result (Left String FxCapturedUnits (str_cat3 error " in " path)) budget
   | ColOk imports =>
-    do let! acc :=
-         io_fold String FxCaptureResult
-           (fun (state : FxCaptureResult) (dependency : String) =>
+    do let! acc := io_fold String FxCaptureResult (fun (state : FxCaptureResult) (dependency : String) =>
              let (MkPair units remaining) := state in
              match units with
              | Left _ => io_pure FxCaptureResult state
@@ -59,10 +51,8 @@ private def fx_source_is_regular (path : String) : IO Bool :=
     do let! kind := prim_fs_kind path;
        io_pure Bool (eq_nat kind (S Z));
 
-private def fx_capture_file
-    (walk : FxCapturedUnits -> List String -> String -> Nat -> IO FxCaptureResult)
-    (seen : FxCapturedUnits) (vis : List String) (path : String)
-    (budget : Nat) : IO FxCaptureResult :=
+private def fx_capture_file (walk : FxCapturedUnits -> List String -> String -> Nat -> IO FxCaptureResult)
+    (seen : FxCapturedUnits) (vis : List String) (path : String) (budget : Nat) : IO FxCaptureResult :=
   do let! ex := fs_exists path;
      (if ex then
        do let! regular := fx_source_is_regular path;
@@ -71,8 +61,7 @@ private def fx_capture_file
               (str_concat "collect_units: could not read " (str_cat3 path ": " (fs_error_message e)))) budget
           | Right src => fx_capture_after walk seen vis path src regular budget
           end
-     else
-       fx_capture_result (Left String FxCapturedUnits (str_concat "collect_units: missing " path)) budget);
+     else fx_capture_result (Left String FxCapturedUnits (str_concat "collect_units: missing " path)) budget);
 
 private def fx_check_capture (root : String) (source : String)
     : Nat -> Nat -> FxCapturedUnits -> List String -> String -> IO FxCaptureResult :=
@@ -80,16 +69,13 @@ private def fx_check_capture (root : String) (source : String)
       (spelling : String) : IO FxCaptureResult :=
     match fuel with
     | Z => fx_capture_result (Left String FxCapturedUnits "fix check import budget exhausted") budget
-    | S remaining =>
-        let path : String := collect_path_normalize spelling in
+    | S remaining => let path : String := collect_path_normalize spelling in
         if any FxCapturedUnit (fun (unit : FxCapturedUnit) =>
             match unit with | FxCapturedSource name _ _ => str_eq path name end) seen then
           fx_capture_result (Right String FxCapturedUnits seen) budget
-        else
-          if elem String str_eq path visiting then
+        else if elem String str_eq path visiting then
             fx_capture_result (Left String FxCapturedUnits (str_concat "fix check import cycle: " path)) budget
-          else
-            match budget with
+          else match budget with
             | Z => fx_capture_result (Left String FxCapturedUnits "fix check unit budget exhausted") Z
             | S budget2 =>
                 let next (known : FxCapturedUnits) (active : List String) (target : String)
@@ -105,8 +91,7 @@ def FxCheckFiles : Type := List (Pair(List Nat, List Nat));
 -- Report discovery failures first, then validate file kinds in dependency order.
 private def fx_check_captured_files (root : String)
     : FxCapturedUnits -> IO (Either QualityInputError FxCheckFiles) :=
-  fix prepare (units : FxCapturedUnits) : IO (Either QualityInputError FxCheckFiles) :=
-    match units with
+  fix prepare (units : FxCapturedUnits) : IO (Either QualityInputError FxCheckFiles) := match units with
     | Nil => io_pure (Either QualityInputError FxCheckFiles)
         (Right QualityInputError FxCheckFiles (Nil (Pair (List Nat) (List Nat))))
     | Cons unit rest => let (FxCapturedSource path text regular) := unit in
@@ -143,8 +128,7 @@ def fx_check_loaded (root : String) (source : String) : IO Unit :=
        | Left message => fx_check_fail message
        | Right units => match units with
          | Nil => fx_check_fail "empty import inventory"
-         | Cons _ _ =>
-             match! fx_check_captured_files root (reverse_lin FxCapturedUnit units) with
+         | Cons _ _ => match! fx_check_captured_files root (reverse_lin FxCapturedUnit units) with
              | Left error => fx_check_fail (quality_input_message error)
              | Right files => match compile_checked_units fx_check_fuel (prim_string_to_char_codes root) files with
                | CErr error => let (ErrCode code detail) := error in
@@ -162,16 +146,12 @@ def fx_check_source_text (root : String) (source : String) : IO Unit :=
     (if fx_check_byte_budget (str_len source) then fx_check_loaded root source
     else fx_check_fail "source byte budget exhausted")
 
-def fx_check_root (root : String) : IO (Either QualityInputError Unit) :=
-    match! quality_read_file root with
-    | Left error => io_pure (Either QualityInputError Unit)
-        (Left QualityInputError Unit error)
-    | Right _ => io_pure (Either QualityInputError Unit)
-        (Right QualityInputError Unit MkUnit)
+def fx_check_root (root : String) : IO (Either QualityInputError Unit) := match! quality_read_file root with
+    | Left error => io_pure (Either QualityInputError Unit) (Left QualityInputError Unit error)
+    | Right _ => io_pure (Either QualityInputError Unit) (Right QualityInputError Unit MkUnit)
     end
 
-def fx_check_stdin (root : String) (count : String) : IO Unit :=
-    match! fx_check_root root with
+def fx_check_stdin (root : String) (count : String) : IO Unit := match! fx_check_root root with
     | Left error => fx_check_fail (quality_input_message error)
     | Right _ => match str_parse_nat count with
       | Nothing => fx_check_fail "invalid stdin byte count"
@@ -183,26 +163,20 @@ def fx_check_stdin (root : String) (count : String) : IO Unit :=
       end
     end
 
-def fx_check_file (root : String) (candidate : String) : IO Unit :=
-    match! fx_check_root root with
+def fx_check_file (root : String) (candidate : String) : IO Unit := match! fx_check_root root with
     | Left error => fx_check_fail (quality_input_message error)
-    | Right _ =>
-        match! quality_read_file candidate with
-        | Left error => fx_check_fail (quality_input_message error)
-        | Right text => fx_check_source_text root text
-        end
+    | Right _ => match! quality_read_file candidate with
+      | Left error => fx_check_fail (quality_input_message error)
+      | Right text => fx_check_source_text root text
+      end
     end
 
 def main : IO Unit :=
     do let! argv := prim_argv;
        let argc : Nat := length String argv in
        if eq_nat argc 3 then
-         fx_check_stdin (collect_path_normalize (nth String "" 1 argv))
-           (nth String "" 2 argv)
-       else
-         if
-           andb (eq_nat argc 4)
-             (str_eq(nth String "" 2 argv, "file")) then
-           fx_check_file (collect_path_normalize (nth String "" 1 argv))
-             (collect_path_normalize (nth String "" 3 argv))
-         else fx_check_usage
+         fx_check_stdin (collect_path_normalize (nth String "" 1 argv)) (nth String "" 2 argv)
+       else if andb (eq_nat argc 4) (str_eq(nth String "" 2 argv, "file")) then
+         fx_check_file (collect_path_normalize (nth String "" 1 argv))
+           (collect_path_normalize (nth String "" 3 argv))
+       else fx_check_usage

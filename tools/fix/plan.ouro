@@ -1,9 +1,6 @@
 -- Publication policy and deterministic edit transactions. Raw rule proposals
 -- are retained for review/goldens; only this planner authorizes automatic work.
-import "scan.ouro",
-  "../quality/order.ouro",
-  "../quality/diagnostic.ouro",
-  "../../std/collections.ouro";
+import "scan.ouro", "../quality/order.ouro", "../quality/diagnostic.ouro", "../../std/collections.ouro";
 
 -- Applicability is a proof boundary, not a severity or a promise that merely
 -- compiling the candidate establishes equivalence. Constructor/provider and
@@ -31,12 +28,10 @@ def fx_same_edit (a : FxEdit) (b : FxEdit) : Bool :=
 -- INSIDE a complete string token are data. Removing comments/directives/docs
 -- is never authorized, including in otherwise safe compound identity-let edits.
 def fx_plain_fragment (text : String) : Bool :=
-    (fix go (tokens : List FxTok) (previous : Nat) : Bool :=
-      match tokens with
+    (fix go (tokens : List FxTok) (previous : Nat) : Bool := match tokens with
       | Nil => str_null (str_trim (fx_slice text previous (str_len text)))
       | Cons token rest => andb
-          (str_null (str_trim (fx_slice text previous (fx_tok_start token))))
-          (go(rest, fx_tok_end token))
+          (str_null (str_trim (fx_slice text previous (fx_tok_start token)))) (go(rest, fx_tok_end token))
       end) (fx_lex text) 0;
 
 def fx_edit_preserves_trivia (src : String) (edit : FxEdit) : Bool :=
@@ -52,8 +47,7 @@ def fx_machine_edit (edit : FxEdit) : Bool :=
 private def fx_trivia_blocked_for (include : FxEdit -> Bool) (src : String)
     (proposals : List FxEdit) : List String :=
     dedup_adjacent String str_eq (quality_sort String prim_string_le
-      (map FxEdit String fx_edit_rule
-        (filter FxEdit (fun (edit : FxEdit) =>
+      (map FxEdit String fx_edit_rule (filter FxEdit (fun (edit : FxEdit) =>
           if include edit then notb (fx_edit_preserves_trivia src edit) else False) proposals)));
 
 -- Applicability is fixed per rule. A suggested edit cannot block a mechanical peer.
@@ -68,11 +62,9 @@ def fx_review_proposals (src : String) (proposals : List FxEdit) : List FxEdit :
       (elem String str_eq (fx_edit_rule edit) blocked)) proposals;
 
 def fx_valid_edit (src : String) (edit : FxEdit) : Bool :=
-    andb (leb_nat(fx_edit_start edit, fx_edit_end edit))
-      (andb (leb_nat(fx_edit_end edit, str_len src))
+    andb (leb_nat(fx_edit_start edit, fx_edit_end edit)) (andb (leb_nat(fx_edit_end edit, str_len src))
         (match fx_applicability edit with
-         | QualityNoEdit => False
-         | QualitySuggestedEdit => True
+         | QualityNoEdit => False | QualitySuggestedEdit => True
          | QualityMechanicalEdit => True end));
 
 inductive FxPlanError : Type :=
@@ -85,10 +77,8 @@ inductive FxPlanError : Type :=
   | FxPlanProofNotDecreasing : FxPlanError
   | FxPlanDuplicateEdits : FxPlanError;
 
-def fx_plan_error_message (error : FxPlanError) : String :=
-    match error with
-    | FxPlanConflict left right =>
-        str_cat4 "conflicting automatic edits: " left " / " right
+def fx_plan_error_message (error : FxPlanError) : String := match error with
+    | FxPlanConflict left right => str_cat4 "conflicting automatic edits: " left " / " right
     | FxPlanInvalidEdit => "unknown rule or invalid automatic edit byte range"
     | FxPlanNoImprove => "automatic edit does not improve or change the source"
     | FxPlanNoSyntaxProof => "automatic edit has no syntax preservation proof"
@@ -101,8 +91,7 @@ def fx_plan_error_message (error : FxPlanError) : String :=
 -- Start order is used only inside a chosen priority class. Adjacent duplicate
 -- proposals coalesce. Unequal same-point insertions and overlaps are errors,
 -- not silent loser-dropping or guessed application order.
-def fx_disjoint_checked : List FxEdit -> Maybe FxEdit -> List FxEdit
-    -> Either FxPlanError (List FxEdit) :=
+def fx_disjoint_checked : List FxEdit -> Maybe FxEdit -> List FxEdit -> Either FxPlanError (List FxEdit) :=
   fix go (remaining : List FxEdit) (previous : Maybe FxEdit) (rev : List FxEdit)
       : Either FxPlanError (List FxEdit) :=
     match remaining with
@@ -111,11 +100,9 @@ def fx_disjoint_checked : List FxEdit -> Maybe FxEdit -> List FxEdit
       | Nothing => go rest (Just FxEdit edit) [edit]
       | Just last => if fx_same_edit last edit then go rest previous rev
         else
-          if
-            orb (eq_nat(fx_edit_start last, fx_edit_start edit))
+          if orb (eq_nat(fx_edit_start last, fx_edit_start edit))
               (ltb_nat(fx_edit_start edit, fx_edit_end last)) then
-            Left FxPlanError (List FxEdit)
-              (FxPlanConflict(fx_edit_rule last, fx_edit_rule edit))
+            Left FxPlanError (List FxEdit) (FxPlanConflict(fx_edit_rule last, fx_edit_rule edit))
           else go(rest, Just FxEdit edit, Cons FxEdit edit rev)
       end
     end;
@@ -123,12 +110,10 @@ def fx_disjoint_checked : List FxEdit -> Maybe FxEdit -> List FxEdit
 def fx_checked_plan (src : String) (proposals : List FxEdit) : Either FxPlanError (List FxEdit) :=
     if all FxEdit (fx_valid_edit src) proposals then
       let automatic : List FxEdit := fx_automatic_proposals src proposals in
-      if
-        any FxEdit (fun (edit : FxEdit) =>
+      if any FxEdit (fun (edit : FxEdit) =>
           str_eq(fx_slice(src, fx_edit_start edit, fx_edit_end edit), fx_edit_rep edit)) automatic then
         Left FxPlanError (List FxEdit) FxPlanNoImprove
-      else
-        match automatic with
+      else match automatic with
         | Nil => Right FxPlanError (List FxEdit) []
         | Cons first rest =>
             let priority : Nat := foldl FxEdit Nat (fun (best : Nat) (edit : FxEdit) =>

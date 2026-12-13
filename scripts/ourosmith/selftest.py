@@ -466,6 +466,7 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(report["wrapper_launches"], 12)
                 self.assertTrue(all(call.kwargs["memory_mb"] == memory for call in execute.call_args_list))
 
+    @scheduler_host(2)
     def test_analyzer_core_pool_orders_results_and_preserves_failures(self):
         import threading
         import analyze_core_checks as checks
@@ -522,6 +523,7 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(report["wrapper_launches"], 1)
             pool.assert_not_called()
 
+    @scheduler_host(2)
     def test_analyzer_core_pool_isolates_windows_driver_and_preserves_failures(self):
         import threading
         import analyze_core_checks as checks
@@ -2142,11 +2144,21 @@ class LimitTests(unittest.TestCase):
         return run_limited([sys.executable, "-c", source], timeout_s=limits.get("timeout", 10), memory_mb=limits.get("memory", 256))
 
     def assert_posix_process_exited(self, pid):
-        try:
-            state = Path(f"/proc/{pid}/status").read_text()
-        except (FileNotFoundError, ProcessLookupError):
-            return
-        self.assertIn("State:\tZ", state)
+        import time
+
+        status = Path(f"/proc/{pid}/status")
+        # The pipe can close before the kernel marks the descendant as a zombie.
+        deadline = time.monotonic() + 0.5
+        while True:
+            try:
+                state = status.read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if "State:\tZ" in state:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"Process {pid} is still alive: {state}")
+            time.sleep(0.01)
 
     def test_posix_process_observation_handles_reaping(self):
         for error in (FileNotFoundError(), ProcessLookupError()):
@@ -2156,6 +2168,9 @@ class LimitTests(unittest.TestCase):
         with patch.object(Path, "read_text", autospec=True, return_value="State:\tZ (zombie)\n") as read:
             self.assert_posix_process_exited(123)
             read.assert_called_once_with(Path("/proc/123/status"))
+        with patch.object(Path, "read_text", autospec=True, side_effect=["State:\tR (running)\n", ProcessLookupError()]) as read:
+            self.assert_posix_process_exited(123)
+            self.assertEqual(read.call_count, 2)
         with patch.object(Path, "read_text", autospec=True, return_value="State:\tS (sleeping)\n"), self.assertRaises(AssertionError):
             self.assert_posix_process_exited(123)
         with patch.object(Path, "read_text", autospec=True, side_effect=PermissionError()), self.assertRaises(PermissionError):

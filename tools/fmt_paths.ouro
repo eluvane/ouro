@@ -1,19 +1,15 @@
 -- Shared path expansion for fmt/fix: directories select .ouro files, explicit
 -- files stay literal, and a failed inventory is never a silent empty success.
 
-import "quality/source.ouro",
-  "quality/input_error.ouro",
-  "../std/io.ouro",
-  "../std/fs.ouro",
-  "../std/args.ouro";
+import "quality/source.ouro", "quality/input_error.ouro",
+  "../std/io.ouro", "../std/fs.ouro", "../std/args.ouro";
 
 def tool_path_keep (_path : String) : Bool := True;
 
 inductive ToolPathSet : Type :=
   | MkToolPathSet : Bool -> List String -> ToolPathSet;
 
-def tool_path_set_ok (selected : ToolPathSet) : Bool :=
-    let (MkToolPathSet ok _) := selected in ok;
+def tool_path_set_ok (selected : ToolPathSet) : Bool := let (MkToolPathSet ok _) := selected in ok;
 
 def tool_path_set_files (selected : ToolPathSet) : List String :=
     let (MkToolPathSet _ files) := selected in files;
@@ -30,37 +26,22 @@ def tool_expand_one (path : String) : IO (Either String (List String)) :=
        (if present then
          do let! directory := fs_is_dir path;
             if directory then
-              match! quality_inventory quality_skip_dir
-                tool_path_keep ([path] : List String) with
+              match! quality_inventory quality_skip_dir tool_path_keep ([path] : List String) with
               | Left e =>
-                  io_pure (Either(String, List String))
-                    (Left(String, List String, tool_dir_error path e))
-              | Right files =>
-                  io_pure (Either(String, List String))
-                    (Right String (List String) files)
+                  io_pure (Either(String, List String)) (Left(String, List String, tool_dir_error path e))
+              | Right files => io_pure (Either(String, List String)) (Right String (List String) files)
               end
-            else
-              io_pure (Either(String, List String))
-                (Right(String, List String, [path] : List String))
-       else
-         io_pure (Either(String, List String))
-           (Left(String, List String, concat path ": no such file")))
+            else io_pure (Either(String, List String)) (Right(String, List String, [path] : List String))
+       else io_pure (Either(String, List String)) (Left(String, List String, concat path ": no such file")))
 
-def tool_collect_acc (acc : ToolPathSet) (path : String) : IO ToolPathSet :=
-    match! tool_expand_one path with
-    | Left err =>
-        do eprintln err;
-           io_pure ToolPathSet
-             (MkToolPathSet(False, tool_path_set_files acc))
-    | Right files =>
-        io_pure ToolPathSet
-          (MkToolPathSet (tool_path_set_ok acc)
-            (append String (tool_path_set_files acc) files))
+def tool_collect_acc (acc : ToolPathSet) (path : String) : IO ToolPathSet := match! tool_expand_one path with
+    | Left err => do eprintln err; io_pure ToolPathSet (MkToolPathSet(False, tool_path_set_files acc))
+    | Right files => io_pure ToolPathSet
+        (MkToolPathSet (tool_path_set_ok acc) (append String (tool_path_set_files acc) files))
     end
 
 def tool_collect_paths (paths : List String) : IO ToolPathSet :=
-    io_fold String ToolPathSet tool_collect_acc
-      (MkToolPathSet(True, Nil String)) paths;
+    io_fold String ToolPathSet tool_collect_acc (MkToolPathSet(True, Nil String)) paths;
 
 -- Dedup after every root has been expanded. A canonicalization failure refuses
 -- the whole list instead of publishing a partial path set.
@@ -68,31 +49,23 @@ def tool_resolve_paths (paths : List String) : IO ToolPathSet :=
     do let! collected := tool_collect_paths paths;
        match tool_path_set_files collected with
        | Nil => io_pure ToolPathSet collected
-       | Cons _ _ =>
-           match! quality_unique_files (tool_path_set_files collected) with
-           | Left e =>
-               do eprintln (quality_input_message e);
-                  io_pure ToolPathSet
-                    (MkToolPathSet(False, Nil String))
-           | Right files =>
-               io_pure ToolPathSet
-                 (MkToolPathSet(tool_path_set_ok collected, files))
-           end
+       | Cons _ _ => match! quality_unique_files (tool_path_set_files collected) with
+         | Left e =>
+             do eprintln (quality_input_message e); io_pure ToolPathSet (MkToolPathSet(False, Nil String))
+         | Right files => io_pure ToolPathSet (MkToolPathSet(tool_path_set_ok collected, files))
+         end
        end
 
 def tool_apply_to_file (apply : String -> String -> IO Bool) (path : String) : IO Bool :=
     do let! present := fs_exists path;
-       (if present then
-         match! fs_read_checked path with
-         | Left error => do eprintln (str_cat3 path ": " (fs_error_message error));
-                            io_pure Bool False
+       (if present then match! fs_read_checked path with
+         | Left error => do eprintln (str_cat3 path ": " (fs_error_message error)); io_pure Bool False
          | Right source => apply path source
          end
        else do eprintln (concat path ": no such file"); io_pure Bool False);
 
 def tool_apply_step (apply : String -> IO Bool) (ok : Bool) (path : String) : IO Bool :=
-    do let! one := apply path;
-       io_pure(Bool, andb ok one);
+    do let! one := apply path; io_pure(Bool, andb ok one);
 
 def tool_run_paths (usage : String) (apply : String -> IO Bool) (args : Args) : IO Unit :=
     match args_positional args with

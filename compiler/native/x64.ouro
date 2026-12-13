@@ -187,28 +187,21 @@ private def x64_xmm_register_code (reg : X64XmmRegister) : Nat :=
     | X64Xmm3 => 3 | X64Xmm4 => 4 | X64Xmm5 => 5
     end;
 
-def x64_width_bit (width : X64Width) : Nat :=
-    match width with | X64Bits32 => 0 | X64Bits64 => 8 end;
+def x64_width_bit (width : X64Width) : Nat := match width with | X64Bits32 => 0 | X64Bits64 => 8 end;
 
 def x64_rex (width : X64Width) (reg : Nat) (index : Nat) (base : Nat) : List Nat :=
     let index_bits : Nat := add(mul 2 index, base) in
     let reg_bits : Nat := add(mul 4 reg, index_bits) in
     let bits : Nat := add(x64_width_bit width, reg_bits) in
-    match bits with
-    | Z => ([] : List Nat)
-    | S _ => ([add 64 bits] : List Nat)
-    end;
+    match bits with | Z => ([] : List Nat) | S _ => ([add 64 bits] : List Nat) end;
 
 def x64_validate_bytes : List Nat -> Either X64EncodeError (List Nat) :=
   fix x64_validate_bytes (bytes : List Nat) : Either X64EncodeError (List Nat) :=
-    match bytes with
-    | Nil => Right(X64EncodeError, List Nat, [] : List Nat)
-    | Cons byte rest =>
-      if ltb_nat byte native_byte_base then
+    match bytes with | Nil => Right(X64EncodeError, List Nat, [] : List Nat)
+    | Cons byte rest => if ltb_nat byte native_byte_base then
         mapRight X64EncodeError (List Nat) (List Nat)
           (fun (tail : List Nat) => Cons Nat byte tail) (x64_validate_bytes rest)
-      else Left(X64EncodeError, List Nat, X64ByteOutOfRange byte)
-    end;
+      else Left(X64EncodeError, List Nat, X64ByteOutOfRange byte) end;
 
 def x64_word32_bytes (word : X64Word32) : Either X64EncodeError (List Nat) :=
     let (X64Bytes32 byte0 byte1 byte2 byte3) := word in
@@ -216,44 +209,33 @@ def x64_word32_bytes (word : X64Word32) : Either X64EncodeError (List Nat) :=
 
 def x64_word64_bytes (word : X64Word64) : Either X64EncodeError (List Nat) :=
     let (X64Words64 low high) := word in
-    match x64_word32_bytes low with
-    | Left err => Left X64EncodeError (List Nat) err
+    match x64_word32_bytes low with | Left err => Left X64EncodeError (List Nat) err
     | Right low_bytes => mapRight X64EncodeError (List Nat) (List Nat)
-        (append Nat low_bytes) (x64_word32_bytes high)
-    end;
+        (append Nat low_bytes) (x64_word32_bytes high) end;
 
 def x64_negate_bytes (bytes : List Nat) : List Nat :=
     (fix go (rest : List Nat) (carry : Nat) : List Nat :=
-      match rest with
-      | Nil => ([] : List Nat)
-      | Cons byte tail =>
-        let value : Nat := add(sub 255 byte, carry) in
+      match rest with | Nil => ([] : List Nat)
+      | Cons byte tail => let value : Nat := add(sub 255 byte, carry) in
         if ltb_nat value native_byte_base then Cons Nat value (go tail 0)
-        else Cons Nat 0 (go tail 1)
-      end) bytes 1;
+        else Cons Nat 0 (go tail 1) end) bytes 1;
 
 def x64_displacement_word (disp : X64Displacement) : X64Word32 :=
     match disp with | X64Forward word => word | X64Backward word => word end;
 
 def x64_displacement_fits (disp : X64Displacement) : Bool :=
     match disp with
-    | X64Forward word =>
-      let (X64Bytes32 _ _ _ high) := word in ltb_nat high 128
-    | X64Backward word =>
-      let (X64Bytes32 low byte1 byte2 high) := word in
+    | X64Forward word => let (X64Bytes32 _ _ _ high) := word in ltb_nat high 128
+    | X64Backward word => let (X64Bytes32 low byte1 byte2 high) := word in
       orb (ltb_nat high 128)
-        (andb(eq_nat high 128, andb(eq_nat low 0, andb(eq_nat byte1 0, eq_nat byte2 0))))
-    end;
+        (andb(eq_nat high 128, andb(eq_nat low 0, andb(eq_nat byte1 0, eq_nat byte2 0)))) end;
 
 def x64_displacement_bytes (disp : X64Displacement) : Either X64EncodeError (List Nat) :=
-    match x64_word32_bytes (x64_displacement_word disp) with
-    | Left err => Left X64EncodeError (List Nat) err
-    | Right bytes =>
-      if x64_displacement_fits disp then
+    match x64_word32_bytes (x64_displacement_word disp) with | Left err => Left X64EncodeError (List Nat) err
+    | Right bytes => if x64_displacement_fits disp then
         Right X64EncodeError (List Nat)
           (match disp with | X64Forward _ => bytes | X64Backward _ => x64_negate_bytes bytes end)
-      else Left X64EncodeError (List Nat) X64DisplacementOutOfRange
-    end;
+      else Left X64EncodeError (List Nat) X64DisplacementOutOfRange end;
 
 def x64_displacement_zero (disp : X64Displacement) : Bool :=
     let (X64Bytes32 low byte1 byte2 high) := x64_displacement_word disp in
@@ -273,10 +255,8 @@ inductive X64AddressEncoding : Type :=
 
 def x64_base_address (reg_field : Nat) (base : X64Register) (index_high : Nat)
     (sib : List Nat) (disp : X64Displacement) : Either X64EncodeError X64AddressEncoding :=
-    match x64_displacement_bytes disp with
-    | Left err => Left X64EncodeError X64AddressEncoding err
-    | Right bytes =>
-      let base_low : Nat := x64_register_low base in
+    match x64_displacement_bytes disp with | Left err => Left X64EncodeError X64AddressEncoding err
+    | Right bytes => let base_low : Nat := x64_register_low base in
       let mode : Nat :=
         if andb(x64_displacement_zero disp, notb (eq_nat base_low 5)) then 0
         else if x64_displacement_small disp then 64 else 128 in
@@ -284,10 +264,8 @@ def x64_base_address (reg_field : Nat) (base : X64Register) (index_high : Nat)
       let displacement : List Nat :=
         if eq_nat mode 0 then ([] : List Nat)
         else if eq_nat mode 64 then take Nat 1 bytes else bytes in
-      Right X64EncodeError X64AddressEncoding
-        (X64EncodedAddress index_high (x64_register_high base)
-          (Cons(Nat, add(mode, add(mul 8 reg_field, rm)), append Nat sib displacement)))
-    end;
+      Right X64EncodeError X64AddressEncoding (X64EncodedAddress index_high (x64_register_high base)
+          (Cons(Nat, add(mode, add(mul 8 reg_field, rm)), append Nat sib displacement))) end;
 
 def x64_address_bytes (reg_field : Nat) (address : X64Address) : Either X64EncodeError X64AddressEncoding :=
     match address with
@@ -300,8 +278,7 @@ def x64_address_bytes (reg_field : Nat) (address : X64Address) : Either X64Encod
         ([add(x64_scale_bits scale, add(mul(8, x64_register_low index), x64_register_low base))] : List Nat) disp
     | X64Rip disp => mapRight X64EncodeError (List Nat) X64AddressEncoding
         (fun (bytes : List Nat) => X64EncodedAddress 0 0 (Cons Nat (add(mul 8 reg_field, 5)) bytes))
-        (x64_displacement_bytes disp)
-    end;
+        (x64_displacement_bytes disp) end;
 
 private def x64_register_modrm (reg_field : Nat) (base_field : Nat) : Nat :=
     add(192, add(mul 8 reg_field, base_field));
@@ -310,18 +287,14 @@ def x64_operand_bytes (reg_field : Nat) (operand : X64Operand) : Either X64Encod
     match operand with
     | X64RegisterOperand reg => Right X64EncodeError X64AddressEncoding
         (X64EncodedAddress(0, x64_register_high reg, [x64_register_modrm reg_field (x64_register_low reg)] : List Nat))
-    | X64MemoryOperand address => x64_address_bytes reg_field address
-    end;
+    | X64MemoryOperand address => x64_address_bytes reg_field address end;
 
 def x64_modrm_instruction (width : X64Width) (opcodes : List Nat)
     (reg_field : Nat) (reg_high : Nat) (operand : X64Operand) : Either X64EncodeError (List Nat) :=
-    match x64_operand_bytes reg_field operand with
-    | Left err => Left X64EncodeError (List Nat) err
-    | Right encoded =>
-      let (X64EncodedAddress index_high base_high bytes) := encoded in
+    match x64_operand_bytes reg_field operand with | Left err => Left X64EncodeError (List Nat) err
+    | Right encoded => let (X64EncodedAddress index_high base_high bytes) := encoded in
       Right X64EncodeError (List Nat)
-        (append(Nat, x64_rex width reg_high index_high base_high, append Nat opcodes bytes))
-    end;
+        (append(Nat, x64_rex width reg_high index_high base_high, append Nat opcodes bytes)) end;
 
 def x64_register_instruction (width : X64Width) (opcodes : List Nat)
     (reg : X64Register) (operand : X64Operand) : Either X64EncodeError (List Nat) :=
@@ -357,10 +330,8 @@ def x64_condition_code (condition : X64Condition) : Nat :=
 
 def x64_with_immediate (prefix : Either X64EncodeError (List Nat))
     (immediate : Either X64EncodeError (List Nat)) : Either X64EncodeError (List Nat) :=
-    match prefix with
-    | Left err => Left X64EncodeError (List Nat) err
-    | Right bytes => mapRight(X64EncodeError, List Nat, List Nat, append Nat bytes, immediate)
-    end;
+    match prefix with | Left err => Left X64EncodeError (List Nat) err
+    | Right bytes => mapRight(X64EncodeError, List Nat, List Nat, append Nat bytes, immediate) end;
 
 def x64_immediate_move (width : X64Width) (reg : X64Register)
     (immediate : Either X64EncodeError (List Nat)) : Either X64EncodeError (List Nat) :=
@@ -370,15 +341,12 @@ def x64_immediate_move (width : X64Width) (reg : X64Register)
 def x64_shift_immediate (width : X64Width) (operation : X64Shift)
     (reg : X64Register) (count : Nat) : Either X64EncodeError (List Nat) :=
     let limit : Nat := match width with | X64Bits32 => 32 | X64Bits64 => 64 end in
-    match ltb_nat count limit with
-    | False => Left(X64EncodeError, List Nat, X64ShiftOutOfRange width count)
-    | True =>
-      match eq_nat count 1 with
+    match ltb_nat count limit with | False => Left(X64EncodeError, List Nat, X64ShiftOutOfRange width count)
+    | True => match eq_nat count 1 with
       | True => x64_modrm_instruction(width, [209] : List Nat, x64_shift_group operation, 0, X64RegisterOperand reg)
       | False => x64_with_immediate
           (x64_modrm_instruction(width, [193] : List Nat, x64_shift_group operation, 0, X64RegisterOperand reg))
-          (Right(X64EncodeError, List Nat, [count] : List Nat))
-      end
+          (Right(X64EncodeError, List Nat, [count] : List Nat)) end
     end;
 
 def x64_relative_instruction (opcodes : List Nat) (disp : X64Displacement) : Either X64EncodeError (List Nat) :=
@@ -411,13 +379,11 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
     | X64Lea dest address => x64_register_instruction(X64Bits64, [141] : List Nat, dest, X64MemoryOperand address)
     | X64ArithmeticReg width operation dest source =>
         x64_register_instruction(width, [add(1, mul(8, x64_arithmetic_group operation))] : List Nat, source, X64RegisterOperand dest)
-    | X64ArithmeticImm32 width operation dest immediate =>
-        x64_with_immediate
+    | X64ArithmeticImm32 width operation dest immediate => x64_with_immediate
           (x64_modrm_instruction(width, [129] : List Nat, x64_arithmetic_group operation, 0, X64RegisterOperand dest))
           (x64_word32_bytes immediate)
     | X64Multiply width dest source => x64_register_instruction width ([15, 175] : List Nat) dest source
-    | X64Divide width signedness divisor =>
-        x64_modrm_instruction width ([247] : List Nat)
+    | X64Divide width signedness divisor => x64_modrm_instruction width ([247] : List Nat)
           (match signedness with | X64Unsigned => 6 | X64Signed => 7 end) 0 divisor
     | X64SignExtendDividend width => Right(X64EncodeError, List Nat, append(Nat, x64_rex width 0 0 0, [153] : List Nat))
     | X64ShiftImm width operation reg count => x64_shift_immediate width operation reg count
@@ -454,11 +420,8 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
 -- when a later instruction contains an unrepresentable operand.
 def x64_encode_block : List X64Instruction -> Either X64EncodeError (List Nat) :=
   fix x64_encode_block (instructions : List X64Instruction) : Either X64EncodeError (List Nat) :=
-    match instructions with
-    | Nil => Right(X64EncodeError, List Nat, [] : List Nat)
-    | Cons instruction rest =>
-      match x64_encode instruction with
+    match instructions with | Nil => Right(X64EncodeError, List Nat, [] : List Nat)
+    | Cons instruction rest => match x64_encode instruction with
       | Left err => Left X64EncodeError (List Nat) err
       | Right bytes => mapRight(X64EncodeError, List Nat, List Nat, append Nat bytes, x64_encode_block rest)
-      end
-    end;
+    end end;
