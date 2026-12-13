@@ -1,37 +1,27 @@
 -- Raw candidates support rewrite goldens. The CLI uses certified syntax edits,
 -- checks convergence, and refuses formatting that reopens a rewrite.
 
-import "rules.ouro",
-  "basic_rules.ouro",
-  "proof.ouro",
-  "../fmt_pipeline.ouro",
-  "../quality/diagnostic.ouro",
-  "../../std/collections.ouro";
+import "rules.ouro", "basic_rules.ouro", "proof.ouro", "../fmt_pipeline.ouro",
+  "../quality/diagnostic.ouro", "../../std/collections.ouro";
 
 -- final text, applied edits in application order
 inductive FxOutcome : Type :=
   | MkFxOutcome : String -> List FxEdit -> FxOutcome;
 
-def fx_outcome_text (o : FxOutcome) : String :=
-    match o with | MkFxOutcome s _ => s end;
+def fx_outcome_text (o : FxOutcome) : String := match o with | MkFxOutcome s _ => s end;
 
-def fx_outcome_edits (o : FxOutcome) : List FxEdit :=
-    match o with | MkFxOutcome _ es => es end;
+def fx_outcome_edits (o : FxOutcome) : List FxEdit := match o with | MkFxOutcome _ es => es end;
 
 def fx_round (ctors : List String) (src : String) : Pair String (List FxEdit) :=
     let edits : List FxEdit := fx_plan_edits (fx_all_rules src ctors (fx_lex src)) in
     MkPair(String, List FxEdit, fx_apply src edits, edits);
 
 def fx_fixpoint_with (round : String -> Pair String (List FxEdit)) : Nat -> String -> List FxEdit -> FxOutcome :=
-  fix go (fuel : Nat) (src : String) (applied : List FxEdit) : FxOutcome :=
-    match fuel with
+  fix go (fuel : Nat) (src : String) (applied : List FxEdit) : FxOutcome := match fuel with
     | Z => MkFxOutcome src applied
-    | S fuel2 =>
-        let (MkPair out edits) := round src in
+    | S fuel2 => let (MkPair out edits) := round src in
         match edits with
-        | Nil => MkFxOutcome src applied
-        | Cons _ _ => go fuel2 out (append FxEdit applied edits)
-        end
+        | Nil => MkFxOutcome src applied | Cons _ _ => go fuel2 out (append FxEdit applied edits) end
     end;
 
 def fx_fixpoint (ctors : List String) : Nat -> String -> List FxEdit -> FxOutcome :=
@@ -65,16 +55,14 @@ def fx_check_source_lexed (source : FxLexedSource) : String :=
     fx_outcome_text (fx_fixpoint_with round fx_rounds original []);
 
 -- Constructors visible without the import cone: the file's own declarations.
-def fx_local_ctors (src : String) : List String :=
-    fx_harvest_ctors src;
+def fx_local_ctors (src : String) : List String := fx_harvest_ctors src;
 
 -- Rewrite goldens use the raw candidate. The CLI requires checked convergence,
 -- formatting, and compiler acceptance.
 def fx_fix (ctors : List String) (src : String) : FxOutcome :=
     fx_fixpoint(append String (fx_local_ctors src) ctors, fx_rounds, src, Nil FxEdit);
 
-def fx_fix_string (ctors : List String) (src : String) : String :=
-    fx_outcome_text (fx_fix ctors src);
+def fx_fix_string (ctors : List String) (src : String) : String := fx_outcome_text (fx_fix ctors src);
 
 inductive FxPrepareError : Type :=
   | FxNotConverged : FxPrepareError
@@ -84,8 +72,7 @@ inductive FxPrepareError : Type :=
   | FxInvalidPlan : String -> FxPrepareError
   | FxCycle : FxPrepareError;
 
-def fx_prepare_error_message (e : FxPrepareError) : String :=
-    match e with
+def fx_prepare_error_message (e : FxPrepareError) : String := match e with
     | FxNotConverged => "fix refused: rewrite budget exhausted before reaching a fixpoint"
     | FxFormatError cause => fmt_error_message cause
     | FxFormatReopensFix => "fix refused: formatting would reopen a rewrite"
@@ -97,10 +84,7 @@ def fx_prepare_error_message (e : FxPrepareError) : String :=
 -- Use the same rule intents as fx_round; do not maintain a second list of
 -- checks or declare a fuel-exhausted result clean.
 private def fx_has_automatic_proposals (src : String) (proposals : List FxEdit) : Bool :=
-    match fx_automatic_proposals src proposals with
-    | Nil => False
-    | Cons _ _ => True
-    end;
+    match fx_automatic_proposals src proposals with | Nil => False | Cons _ _ => True end;
 
 def FxRoundTransitions : Type := List (Pair String String);
 
@@ -129,8 +113,7 @@ private def fx_format_converged_result (converged : FxConverged) : Either FxPrep
     | Right checked => match checked with
       | FmtUnchanged => Right FxPrepareError FxFormatted
           (MkFxFormatted (MkFxOutcome (fx_lexed_text terminal) edits) (Nothing FxLexedSource) proposals)
-      | FmtChanged source =>
-          let formatted : String := fx_lexed_text source in
+      | FmtChanged source => let formatted : String := fx_lexed_text source in
           let refreshed : List FxEdit := fx_all_rules formatted ctors (fx_lexed_tokens source) in
           if fx_has_automatic_proposals formatted refreshed then
             Left FxPrepareError FxFormatted FxFormatReopensFix
@@ -156,9 +139,7 @@ def fx_format_converged_with_review (converged : FxConverged) (imported : List S
     | Right result => let (MkFxFormatted outcome snapshot proposals) := result in
         let (MkFxConverged initial_ctors terminal _ rounds _) := converged in
         let original : String := match rounds with
-          | Nil => fx_lexed_text terminal
-          | Cons first _ => fst String String first
-          end in
+          | Nil => fx_lexed_text terminal | Cons first _ => fst String String first end in
         let final : String := fx_outcome_text outcome in
         let review_inputs : List FxEdit := if str_eq original final then proposals else
           let visible : List String := append String (fx_local_ctors final) imported in
@@ -223,8 +204,7 @@ private def fx_checked_fixpoint_trace (Source : Type) (source_text : Source -> S
       (trace : FxRoundTransitions) : Either FxPrepareError (FxFixpointTrace Source) :=
     let src : String := source_text source in
     if elem String str_eq src seen then Left FxPrepareError (FxFixpointTrace Source) FxCycle
-    else
-      match round source with
+    else match round source with
       | Left cause => Left FxPrepareError (FxFixpointTrace Source) cause
       | Right result => let (MkFxCheckedRound out edits proposals) := result in
         match edits with
@@ -238,12 +218,10 @@ private def fx_checked_fixpoint_trace (Source : Type) (source_text : Source -> S
         end
       end;
 
-def fx_checked_fixpoint_with
-    (round : String -> Either FxPrepareError (Pair String (List FxEdit)))
+def fx_checked_fixpoint_with (round : String -> Either FxPrepareError (Pair String (List FxEdit)))
     (fuel : Nat) (src : String) (seen : List String) (applied : List FxEdit)
     : Either FxPrepareError FxOutcome :=
-    let checked (text : String) : Either FxPrepareError (FxCheckedRound String) :=
-      match round text with
+    let checked (text : String) : Either FxPrepareError (FxCheckedRound String) := match round text with
       | Left cause => Left FxPrepareError (FxCheckedRound String) cause
       | Right result => let (MkPair out edits) := result in
           Right FxPrepareError (FxCheckedRound String) (MkFxCheckedRound String out edits (Nil FxEdit))
@@ -285,8 +263,7 @@ def fx_diagnostic (path : String) (edit : FxEdit) : QualityDiagnostic :=
       (MkQualityAdvice (fx_edit_msg edit)
         (str_cat4("bytes ", prim_string_of_nat (fx_edit_start edit), ":", prim_string_of_nat (fx_edit_end edit)))
         "Review-required unless the native planner proves applicability, trivia safety, convergence and candidate validation."
-        QualitySuggestedEdit
-        [MkQualityEdit(fx_edit_start edit, fx_edit_end edit, fx_edit_rep edit)])
+        QualitySuggestedEdit [MkQualityEdit(fx_edit_start edit, fx_edit_end edit, fx_edit_rep edit)])
       False;
 
 def fx_report_line (path : String) (e : FxEdit) : String :=

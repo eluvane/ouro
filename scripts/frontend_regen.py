@@ -101,6 +101,7 @@ FRONTEND_TUS: Tuple[Tuple[str, str, str, str], ...] = (
 
 
 LOWER_CTOR_LOOKUP_TU = ("lo", "_lo", "compiler/lower.ouro")
+_SCOPE_HELPERS = ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py")
 PACKED_ALIAS_TOOLS = ("scripts/scoped_host_exports.py", "scripts/scoped_host_export_routes.py",
                       "scripts/scoped_host_export_consumers.py", "scripts/structural_quality_legacy.py")
 LOWER_CTOR_LOOKUP_SOURCE_SHAPES = (
@@ -129,28 +130,36 @@ inductive CtorInfo : Type :=
 )
 
 
-def _lower_info_lookup_capability(text: str, kind: str) -> bool:
-    name = f"ouro_wrap_lower_{kind}_lookup"
+def _runtime_capability(text: str, name: str, expression: str, label: str) -> bool:
     if name not in text:
         return False
-    definition = (f"ouro_v *{name}(ouro_v *raw)\n{{\n"
-                  f"\treturn ouro_clos(lower_{kind}_lookup_name, ouro_cons(raw, 0));\n}}")
+    definition = f"ouro_v *{name}(ouro_v *raw)\n{{\n\treturn {expression};\n}}"
     boundary = text.find("#ifndef OURO_FE_FLAT_EXPORTS")
     if text.count(name) != 1 or text.count(definition) != 1 or (
             boundary < 0 or text.index(definition) >= boundary):
-        raise RuntimeError(f"malformed, duplicate or conditional lower {kind} lookup runtime capability")
+        raise RuntimeError(f"malformed, duplicate or conditional {label} runtime capability")
     return True
+
+
+def _lower_info_lookup_capability(text: str, kind: str) -> bool:
+    return _runtime_capability(text, f"ouro_wrap_lower_{kind}_lookup",
+                               f"ouro_clos(lower_{kind}_lookup_name, ouro_cons(raw, 0))", f"lower {kind} lookup")
 
 
 def lower_ctor_lookup_capability(text: str) -> bool:
     return _lower_info_lookup_capability(text, "ctor")
 
 
-def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
-    runtime = ROOT / "runtime/frontend_link.c"
+def _frontend_runtime(digests: Mapping[str, FileDigest], label: str) -> tuple[FileDigest, str]:
     current = digests.get("frontend_runtime")
-    runtime_text = _read_bound_text(runtime, current, "selected lower ctor lookup runtime input changed or is missing",
-                                    "frontend runtime")
+    changed = f"selected {label} runtime input changed or is missing"
+    if current is None:
+        raise RuntimeError(changed)
+    return current, _read_bound_text(ROOT / "runtime/frontend_link.c", current, changed, "frontend runtime")
+
+
+def lower_ctor_lookup_contract(digests: Mapping[str, "FileDigest"]) -> dict:
+    current, runtime_text = _frontend_runtime(digests, "lower ctor lookup")
     available = lower_ctor_lookup_capability(runtime_text)
     def_info = _lower_info_lookup_capability(runtime_text, "def")
     if def_info and not available:
@@ -188,39 +197,35 @@ def lower_ctor_lookup_binding(tag: str, mod: str, root: str, units: Sequence[str
 
 
 def module_lookup_capability(text: str) -> bool:
-    name = "ouro_wrap_module_lookup"
-    if name not in text:
-        return False
-    definition = ("ouro_v *ouro_wrap_module_lookup(ouro_v *raw)\n{\n"
-                  "\treturn ouro_clos(module_lookup_name, ouro_cons(raw, 0));\n}")
-    boundary = text.find("#ifndef OURO_FE_FLAT_EXPORTS")
-    if text.count(name) != 1 or text.count(definition) != 1 or (
-            boundary < 0 or text.index(definition) >= boundary):
-        raise RuntimeError("malformed, duplicate or conditional module lookup runtime capability")
-    return True
+    return _runtime_capability(text, "ouro_wrap_module_lookup",
+                               "ouro_clos(module_lookup_name, ouro_cons(raw, 0))", "module lookup")
+
+
+def _scope_inputs(digests: Mapping[str, FileDigest], label: str, available: bool,
+                  source_paths: Sequence[str], check_sources: Callable, token_cache) -> dict:
+    if not available:
+        return {"helpers": [], "sources": []}
+    helpers = []
+    for path in _SCOPE_HELPERS:
+        helper = digests.get(path)
+        if helper is None or helper != digest(ROOT / path):
+            raise RuntimeError(f"{label} installer input changed or is missing: {path}")
+        helpers.append(asdict(helper))
+    sources = {}
+    for path in source_paths:
+        sources[path] = _read_bound_text(ROOT / path, digests.get(path),
+                                         f"{label} source input changed or is missing: {path}", f"{label} source")
+    check_sources(sources, token_cache=token_cache)
+    return {"helpers": helpers, "sources": [asdict(digests[path]) for path in sources]}
 
 
 def module_lookup_contract(digests: Mapping[str, "FileDigest"], *, token_cache=None) -> dict:
-    runtime = ROOT / "runtime/frontend_link.c"
-    current = digests.get("frontend_runtime")
-    runtime_text = _read_bound_text(runtime, current, "selected module lookup runtime input changed or is missing",
-                                    "frontend runtime")
-    available = module_lookup_capability(runtime_text)
-    sources = {}
-    helpers = []
-    if available:
-        for path in ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
-            helper = digests.get(path)
-            if helper is None or helper != digest(ROOT / path):
-                raise RuntimeError("module lookup installer input changed or is missing: " + path)
-            helpers.append(asdict(helper))
-        for path in packer.MODULE_LOOKUP_SOURCE_PATHS:
-            sources[path] = _read_bound_text(ROOT / path, digests.get(path),
-                                             "module lookup source input changed or is missing: " + path,
-                                             "module lookup source")
-        packer.module_lookup_source_contract(sources, token_cache=token_cache)
-    return {"capability": available, "runtime": asdict(current), "helpers": helpers,
-            "sources": [asdict(digests[path]) for path in sources]}
+    label = "module lookup"
+    current, text = _frontend_runtime(digests, label)
+    available = module_lookup_capability(text)
+    inputs = _scope_inputs(digests, label, available, packer.MODULE_LOOKUP_SOURCE_PATHS,
+                           packer.module_lookup_source_contract, token_cache)
+    return {"capability": available, "runtime": asdict(current), **inputs}
 
 
 def module_lookup_binding(root: str, units: Sequence[str], digests: Mapping[str, "FileDigest"], *,
@@ -229,25 +234,12 @@ def module_lookup_binding(root: str, units: Sequence[str], digests: Mapping[str,
 
 
 def lower_local_lookup_contract(digests: Mapping[str, "FileDigest"], *, token_cache=None) -> dict:
-    runtime = ROOT / "runtime/frontend_link.c"
-    current = digests.get("frontend_runtime")
-    runtime_text = _read_bound_text(runtime, current, "selected lower local lookup runtime input changed or is missing",
-                                    "frontend runtime")
-    available = module_lookup_capability(runtime_text)
-    sources, helpers = {}, []
-    if available:
-        for path in ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
-            helper = digests.get(path)
-            if helper is None or helper != digest(ROOT / path):
-                raise RuntimeError("lower local lookup installer input changed or is missing: " + path)
-            helpers.append(asdict(helper))
-        for path in packer.LOWER_LOCAL_LOOKUP_SOURCE_PATHS:
-            sources[path] = _read_bound_text(ROOT / path, digests.get(path),
-                                             "lower local lookup source input changed or is missing: " + path,
-                                             "lower local lookup source")
-        packer.lower_local_lookup_source_contract(sources, token_cache=token_cache)
-    return {"capability": available, "runtime": asdict(current), "helpers": helpers,
-            "sources": [asdict(digests[path]) for path in sources]}
+    label = "lower local lookup"
+    current, text = _frontend_runtime(digests, label)
+    available = module_lookup_capability(text)
+    inputs = _scope_inputs(digests, label, available, packer.LOWER_LOCAL_LOOKUP_SOURCE_PATHS,
+                           packer.lower_local_lookup_source_contract, token_cache)
+    return {"capability": available, "runtime": asdict(current), **inputs}
 
 
 def lower_local_lookup_binding(root: str, units: Sequence[str], digests: Mapping[str, "FileDigest"], *,
@@ -256,38 +248,16 @@ def lower_local_lookup_binding(root: str, units: Sequence[str], digests: Mapping
 
 
 def elem_scope_capability(text: str) -> bool:
-    name = "ouro_wrap_elem_scope"
-    if name not in text:
-        return False
-    definition = ("ouro_v *ouro_wrap_elem_scope(ouro_v *raw)\n{\n"
-                  "\treturn ouro_wrap_module_pure_scope(raw, 3);\n}")
-    boundary = text.find("#ifndef OURO_FE_FLAT_EXPORTS")
-    if text.count(name) != 1 or text.count(definition) != 1 or (
-            boundary < 0 or text.index(definition) >= boundary):
-        raise RuntimeError("malformed, duplicate or conditional elem scope runtime capability")
-    return True
+    return _runtime_capability(text, "ouro_wrap_elem_scope", "ouro_wrap_module_pure_scope(raw, 3)", "elem scope")
 
 
 def elem_scope_contract(digests: Mapping[str, "FileDigest"], *, token_cache=None) -> dict:
-    runtime = ROOT / "runtime/frontend_link.c"
-    current = digests.get("frontend_runtime")
-    runtime_text = _read_bound_text(runtime, current, "selected elem scope runtime input changed or is missing",
-                                    "frontend runtime")
-    available = elem_scope_capability(runtime_text)
-    sources, helpers = {}, []
-    if available:
-        for path in ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
-            helper = digests.get(path)
-            if helper is None or helper != digest(ROOT / path):
-                raise RuntimeError("elem scope installer input changed or is missing: " + path)
-            helpers.append(asdict(helper))
-        for path in packer.ELEM_SOURCE_PATHS:
-            sources[path] = _read_bound_text(ROOT / path, digests.get(path),
-                                             "elem scope source input changed or is missing: " + path,
-                                             "elem scope source")
-        packer.elem_source_contract(sources, token_cache=token_cache)
-    return {"capability": available, "runtime": asdict(current), "helpers": helpers,
-            "sources": [asdict(digests[path]) for path in sources], "value_arity": packer.ELEM_VALUE_ARITY}
+    label = "elem scope"
+    current, text = _frontend_runtime(digests, label)
+    available = elem_scope_capability(text)
+    inputs = _scope_inputs(digests, label, available, packer.ELEM_SOURCE_PATHS,
+                           packer.elem_source_contract, token_cache)
+    return {"capability": available, "runtime": asdict(current), **inputs, "value_arity": packer.ELEM_VALUE_ARITY}
 
 
 def elem_scope_binding(root: str, units: Sequence[str], digests: Mapping[str, "FileDigest"], *,
@@ -323,26 +293,13 @@ def source_name_compare_capability(text: str) -> bool:
 
 
 def source_name_compare_contract(digests: Mapping[str, "FileDigest"], *, token_cache=None) -> dict:
-    runtime = ROOT / "runtime/frontend_link.c"
-    current = digests.get("frontend_runtime")
-    runtime_text = _read_bound_text(runtime, current,
-                                    "selected source name compare scope runtime input changed or is missing",
-                                    "frontend runtime")
-    wrapper = source_name_compare_wrapper(runtime_text)
-    sources, helpers = {}, []
-    if wrapper is not None:
-        for path in ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
-            helper = digests.get(path)
-            if helper is None or helper != digest(ROOT / path):
-                raise RuntimeError("source name compare scope installer input changed or is missing: " + path)
-            helpers.append(asdict(helper))
-        for path in packer.SOURCE_NAME_COMPARE_SOURCE_PATHS:
-            sources[path] = _read_bound_text(ROOT / path, digests.get(path),
-                                             "source name compare scope source input changed or is missing: " + path,
-                                             "source name compare scope source")
-        packer.source_name_compare_source_contract(sources, token_cache=token_cache)
-    return {"capability": wrapper is not None, "wrapper": wrapper, "runtime": asdict(current), "helpers": helpers,
-            "sources": [asdict(digests[path]) for path in sources], "value_arity": 2}
+    label = "source name compare scope"
+    current, text = _frontend_runtime(digests, label)
+    wrapper = source_name_compare_wrapper(text)
+    inputs = _scope_inputs(digests, label, wrapper is not None, packer.SOURCE_NAME_COMPARE_SOURCE_PATHS,
+                           packer.source_name_compare_source_contract, token_cache)
+    return {"capability": wrapper is not None, "wrapper": wrapper, "runtime": asdict(current),
+            **inputs, "value_arity": 2}
 
 
 def source_name_compare_binding(root: str, units: Sequence[str], digests: Mapping[str, "FileDigest"], *,
@@ -551,23 +508,20 @@ def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = Fal
         for source, _pattern, _expected in LOWER_CTOR_LOOKUP_SOURCE_SHAPES:
             paths[source] = ROOT / source
     if module_lookup_capability(runtime_text):
-        for source in (*packer.MODULE_LOOKUP_SOURCE_PATHS, *packer.LOWER_LOCAL_LOOKUP_SOURCE_PATHS,
-                       "scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
+        for source in (*packer.MODULE_LOOKUP_SOURCE_PATHS, *packer.LOWER_LOCAL_LOOKUP_SOURCE_PATHS, *_SCOPE_HELPERS):
             paths[source] = ROOT / source
     if elem_scope_capability(runtime_text):
-        for name in (*packer.ELEM_SOURCE_PATHS,
-                     "scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
+        for name in (*packer.ELEM_SOURCE_PATHS, *_SCOPE_HELPERS):
             paths[name] = ROOT / name
     if source_name_compare_capability(runtime_text):
-        for source in (*packer.SOURCE_NAME_COMPARE_SOURCE_PATHS,
-                       "scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
+        for source in (*packer.SOURCE_NAME_COMPARE_SOURCE_PATHS, *_SCOPE_HELPERS):
             paths[source] = ROOT / source
     for _tag, _mod, root, _file in FRONTEND_TUS:
         for u in unit_graph[root]:
             paths.setdefault(u, ROOT / u)
     if any(owner in units for units in unit_graph.values()
            for _name, owner in packer.PRELUDE_ARITHMETIC_ROUTES):
-        for name in ("scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py"):
+        for name in _SCOPE_HELPERS:
             paths[name] = ROOT / name
     digests = {name: captured[name] if name in captured else digest(path)
                for name, path in sorted(paths.items())}
@@ -665,8 +619,7 @@ class _ScopeBindingChecks:
         source_paths = packer.prelude_arithmetic_source_paths(self._units)
         self._require_units(source_paths, "prelude arithmetic")
         digests = self._digests
-        names = (*source_paths,
-                 "scripts/scoped_host_exports.py", "scripts/structural_quality_legacy.py")
+        names = (*source_paths, *_SCOPE_HELPERS)
         source_bytes = {}
         for name in names:
             path = ROOT / name

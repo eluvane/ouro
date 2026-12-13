@@ -10,9 +10,7 @@
 -- @entry analyze_deadcode
 -- @entry dead_live
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro";
 
 -- id, kind, public/API root, exported, entry root, span.
 inductive DeadDecl : Type :=
@@ -29,35 +27,25 @@ inductive DeadIssue : Type :=
   | IDeadModule : Nat -> DeadIssue
   | IDeadBranch : Nat -> DeadIssue;
 
-def dead_decl_id (d : DeadDecl) : Nat :=
-    match d with | MkDeadDecl id _ _ _ _ _ => id end;
+def dead_decl_id (d : DeadDecl) : Nat := match d with | MkDeadDecl id _ _ _ _ _ => id end;
 
-def dead_decl_kind (d : DeadDecl) : Nat :=
-    match d with | MkDeadDecl _ kind _ _ _ _ => kind end;
+def dead_decl_kind (d : DeadDecl) : Nat := match d with | MkDeadDecl _ kind _ _ _ _ => kind end;
 
-def dead_decl_public (d : DeadDecl) : Bool :=
-    match d with | MkDeadDecl _ _ public _ _ _ => public end;
+def dead_decl_public (d : DeadDecl) : Bool := match d with | MkDeadDecl _ _ public _ _ _ => public end;
 
-def dead_decl_exported (d : DeadDecl) : Bool :=
-    match d with | MkDeadDecl _ _ _ exported _ _ => exported end;
+def dead_decl_exported (d : DeadDecl) : Bool := match d with | MkDeadDecl _ _ _ exported _ _ => exported end;
 
-def dead_decl_entry (d : DeadDecl) : Bool :=
-    match d with | MkDeadDecl _ _ _ _ entry _ => entry end;
+def dead_decl_entry (d : DeadDecl) : Bool := match d with | MkDeadDecl _ _ _ _ entry _ => entry end;
 
-def dead_decl_span (d : DeadDecl) : Nat :=
-    match d with | MkDeadDecl _ _ _ _ _ span => span end;
+def dead_decl_span (d : DeadDecl) : Nat := match d with | MkDeadDecl _ _ _ _ _ span => span end;
 
 def dead_ref_src (e : DeadRef) : Nat := match e with | MkDeadRef src _ => src end;
 
 def dead_ref_dst (e : DeadRef) : Nat := match e with | MkDeadRef _ dst => dst end;
 
-def dead_issue_span (i : DeadIssue) : Nat :=
-    match i with
-    | IDeadDef span => span
-    | IDeadExport span => span
-    | IDeadCtor span => span
-    | IDeadModule span => span
-    | IDeadBranch span => span
+def dead_issue_span (i : DeadIssue) : Nat := match i with
+    | IDeadDef span => span | IDeadExport span => span | IDeadCtor span => span
+    | IDeadModule span => span | IDeadBranch span => span
     end;
 
 def dead_kind_def : Nat := Z;
@@ -67,44 +55,33 @@ def dead_kind_branch : Nat := S dead_kind_module;
 
 def dead_roots (decls : List DeadDecl) : List Nat :=
     map DeadDecl Nat dead_decl_id
-      (filter DeadDecl
-        (fun (d : DeadDecl) => orb(dead_decl_entry d, dead_decl_public d)) decls);
+      (filter DeadDecl (fun (d : DeadDecl) => orb(dead_decl_entry d, dead_decl_public d)) decls);
 
 -- Targets of the references leaving `src`, in edge order.
 def dead_targets (src : Nat) (edges : List DeadRef) : List Nat :=
-    map DeadRef Nat dead_ref_dst
-      (filter DeadRef (fun (e : DeadRef) => eq_nat(dead_ref_src e, src)) edges);
+    map DeadRef Nat dead_ref_dst (filter DeadRef (fun (e : DeadRef) => eq_nat(dead_ref_src e, src)) edges);
 
 -- Each root starts in the worklist, and each visited declaration enqueues its
 -- outgoing references once. Their counts bound the number of worklist pops.
 def dead_live (fuel : Nat) (edges : List DeadRef) (roots : List Nat) : List Nat :=
-  (fix go (left : Nat) (work : List Nat) (seen : List Nat) : List Nat :=
-    match left with
+  (fix go (left : Nat) (work : List Nat) (seen : List Nat) : List Nat := match left with
     | Z => seen
-    | S left' =>
-        match work with
+    | S left' => match work with
         | Nil => seen
-        | Cons id rest =>
-            if mem Nat eq_nat id seen then go left' rest seen
+        | Cons id rest => if mem Nat eq_nat id seen then go left' rest seen
             else go(left', append Nat (dead_targets id edges) rest, Cons Nat id seen)
         end
     end) fuel roots (Nil Nat);
 
 def dead_issue_for (d : DeadDecl) : DeadIssue :=
     if eq_nat(dead_decl_kind d, dead_kind_branch) then IDeadBranch (dead_decl_span d)
-    else
-      if eq_nat(dead_decl_kind d, dead_kind_module) then IDeadModule (dead_decl_span d)
-      else
-        if eq_nat(dead_decl_kind d, dead_kind_ctor) then IDeadCtor (dead_decl_span d)
-        else
-          if dead_decl_exported d then IDeadExport (dead_decl_span d)
-          else IDeadDef (dead_decl_span d);
+    else if eq_nat(dead_decl_kind d, dead_kind_module) then IDeadModule (dead_decl_span d)
+    else if eq_nat(dead_decl_kind d, dead_kind_ctor) then IDeadCtor (dead_decl_span d)
+    else if dead_decl_exported d then IDeadExport (dead_decl_span d)
+    else IDeadDef (dead_decl_span d);
 
-def analyze_deadcode (fuel : Nat) (decls : List DeadDecl) (edges : List DeadRef)
-    : List DeadIssue :=
+def analyze_deadcode (fuel : Nat) (decls : List DeadDecl) (edges : List DeadRef) : List DeadIssue :=
     let live : List Nat := dead_live fuel edges (dead_roots decls) in
-    concat_map DeadDecl DeadIssue
-      (fun (d : DeadDecl) =>
+    concat_map DeadDecl DeadIssue (fun (d : DeadDecl) =>
         if mem Nat eq_nat (dead_decl_id d) live then Nil DeadIssue
-        else ([dead_issue_for d] : List DeadIssue))
-      decls;
+        else ([dead_issue_for d] : List DeadIssue)) decls;

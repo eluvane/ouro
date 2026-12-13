@@ -1,45 +1,28 @@
 -- Shared source loading, canonical checking and native output publication.
 -- Command entry points own messages and exit status; this module returns errors.
-import "../compiler/native/diagnostics.ouro",
-  "../compiler/native/mir_model.ouro",
-  "../compiler/native/image_types.ouro",
-  "../compiler/driver.ouro",
-  "../compiler/pipeline_abi.ouro",
-  "../compiler/core.ouro",
-  "../compiler/file_check_model.ouro",
-  "../compiler/checked_program.ouro",
-  "../compiler/checked_program_output.ouro",
-  "../compiler/source_failure_excerpt.ouro",
-  "../std/io.ouro",
-  "native_build_args.ouro",
-  "native_build_output.ouro",
-  "collect_core.ouro",
-  "../std/collections.ouro";
+import "../compiler/native/diagnostics.ouro", "../compiler/native/mir_model.ouro",
+  "../compiler/native/image_types.ouro", "../compiler/driver.ouro", "../compiler/pipeline_abi.ouro",
+  "../compiler/core.ouro", "../compiler/file_check_model.ouro", "../compiler/checked_program.ouro",
+  "../compiler/checked_program_output.ouro", "../compiler/source_failure_excerpt.ouro", "../std/io.ouro",
+  "native_build_args.ouro", "native_build_output.ouro", "collect_core.ouro", "../std/collections.ouro";
 
-def native_build_codes_eq : List Nat -> List Nat -> Bool :=
-    list_eq Nat eq_nat;
+def native_build_codes_eq : List Nat -> List Nat -> Bool := list_eq Nat eq_nat;
 
 def native_build_str_eq (left : String) (right : String) : Bool :=
-    native_build_codes_eq (prim_string_to_char_codes left)
-      (prim_string_to_char_codes right);
+    native_build_codes_eq (prim_string_to_char_codes left) (prim_string_to_char_codes right);
 
 def native_build_limits : MirLimits := native_compiler_limits;
 
 def native_build_fuel : Nat := native_build_default_fuel;
 
 def native_build_normalize_codes : List Nat -> List Nat :=
-  fix go (cs : List Nat) : List Nat :=
-    match cs with
+  fix go (cs : List Nat) : List Nat := match cs with
     | Nil => ([] : List Nat)
-    | Cons c rest =>
-      Cons Nat
-        (if eq_nat c native_build_backslash then native_build_slash else c)
-        (go rest)
+    | Cons c rest => Cons Nat (if eq_nat c native_build_backslash then native_build_slash else c) (go rest)
     end;
 
 def native_build_normalize (path : String) : String :=
-    prim_string_of_char_codes
-      (native_build_normalize_codes (prim_string_to_char_codes path));
+    prim_string_of_char_codes (native_build_normalize_codes (prim_string_to_char_codes path));
 
 def NativeBuildFiles : Type := List (Pair(List Nat, List Nat));
 
@@ -50,8 +33,7 @@ inductive NativeBuildFailure : Type :=
   | NativeBuildSource : NativeSourceError -> NativeBuildFailure
   | NativeBuildCheck : SourceFailure -> InternState -> String -> NativeBuildFailure;
 
-def native_build_check_phase (phase : CompileProgramPhase) : String :=
-    match phase with
+def native_build_check_phase (phase : CompileProgramPhase) : String := match phase with
     | CompileFutureSlotPhase => "future-slot"
     | CompileDuplicatePhase => "duplicate"
     | CompileFutureGlobalPhase => "future-global"
@@ -60,26 +42,18 @@ def native_build_check_phase (phase : CompileProgramPhase) : String :=
     end;
 
 private def native_build_check_text (codes : List Nat) : String :=
-    match codes with
-    | Nil => "unknown"
-    | Cons _ _ => prim_string_of_char_codes codes
-    end;
+    match codes with | Nil => "unknown" | Cons _ _ => prim_string_of_char_codes codes end;
 
 def native_build_check_unit (state : InternState) (unit : Maybe Nat) : String :=
-    match unit with
-    | Nothing => "unknown"
-    | Just path => native_build_check_text (str_of_id state path)
-    end;
+    match unit with | Nothing => "unknown" | Just path => native_build_check_text (str_of_id state path) end;
 
-def native_build_check_span (span : Maybe (Pair Nat Nat)) : String :=
-    match span with
+def native_build_check_span (span : Maybe (Pair Nat Nat)) : String := match span with
     | Nothing => "unknown"
     | Just interval => let (MkPair start finish) := interval in
       managed_driver_join(":", [prim_string_of_nat start, prim_string_of_nat finish] : List String)
     end;
 
-def native_build_check_cause (cause : Maybe LowerRootCause) : String :=
-    match cause with
+def native_build_check_cause (cause : Maybe LowerRootCause) : String := match cause with
     | Nothing => "none"
     | Just root => match root with
       | LowerRootList refusal => prim_string_concat "list:" (match refusal with
@@ -95,17 +69,14 @@ def native_build_check_cause (cause : Maybe LowerRootCause) : String :=
 def native_build_check_diagnostic_code (failure : SourceFailure) : Maybe Nat :=
     let (SourceFailureOf error metadata) := failure in
     let (ErrCode code detail) := error in
-    if andb(eq_nat code 2, eq_nat detail 0) then
-      let (MkPair owner cause) := metadata in
+    if andb(eq_nat code 2, eq_nat detail 0) then let (MkPair owner cause) := metadata in
       match owner with
       | Nothing => Nothing Nat
       | Just selected => let (SourceFailureOwnerOf declaration _) := selected in
         let (MkPair _ phase) := declaration in
         match phase with
-        | CompileFutureSlotPhase => Nothing Nat
-        | CompileDuplicatePhase => Nothing Nat
-        | CompileFutureGlobalPhase => Nothing Nat
-        | CompileCorePhase => Nothing Nat
+        | CompileFutureSlotPhase => Nothing Nat | CompileDuplicatePhase => Nothing Nat
+        | CompileFutureGlobalPhase => Nothing Nat | CompileCorePhase => Nothing Nat
         | CompileSurfacePhase => match cause with
           | Nothing => Nothing Nat
           | Just root => match root with
@@ -122,8 +93,7 @@ def native_build_check_prefix (failure : SourceFailure) : String :=
     let original : String := managed_driver_source_error (NativeSourceCheckError error) in
     match native_build_check_diagnostic_code failure with
     | Nothing => original
-    | Just code => managed_driver_join("",
-        [original, " diagnostic=", prim_string_of_nat code] : List String)
+    | Just code => managed_driver_join("", [original, " diagnostic=", prim_string_of_nat code] : List String)
     end;
 
 def native_build_check_message (failure : SourceFailure) (state : InternState) : String :=
@@ -147,18 +117,15 @@ def native_build_check_message (failure : SourceFailure) (state : InternState) :
       let caller : String := match owner with
         | Nothing => "unknown"
         | Just selected => let (SourceFailureOwnerOf declaration _) := selected in
-          let (MkPair name _) := declaration in
-          native_build_check_text (name_of_id state name)
+          let (MkPair name _) := declaration in native_build_check_text (name_of_id state name)
         end in
       managed_driver_join("", [message, " callee=", native_build_check_text (name_of_id state detail),
         " owner_name=", caller] : List String)
     else message;
 
-def native_build_error_message (error : NativeBuildFailure) : String :=
-    match error with
+def native_build_error_message (error : NativeBuildFailure) : String := match error with
     | NativeBuildFilesystem failure => fs_error_message failure
-    | NativeBuildCollection message => message
-    | NativeBuildConfiguration message => message
+    | NativeBuildCollection message => message | NativeBuildConfiguration message => message
     | NativeBuildSource failure => managed_driver_source_error failure
     | NativeBuildCheck failure state excerpt =>
         prim_string_concat (native_build_check_message failure state) excerpt
@@ -181,31 +148,24 @@ def native_build_validate_request (request : NativeBuildRequest) : Either Native
     end;
 
 private def native_build_file_input (path : String) (text : String) : Pair (List Nat) (List Nat) :=
-    MkPair (List Nat) (List Nat)
-      (prim_string_to_char_codes (native_build_normalize path))
+    MkPair (List Nat) (List Nat) (prim_string_to_char_codes (native_build_normalize path))
       (prim_string_to_char_codes text);
 
 def native_build_read_files : List String -> IO (Either FsError (List (Pair (List Nat) (List Nat)))) :=
   fix read_files (paths : List String) : IO (Either FsError (List (Pair (List Nat) (List Nat)))) :=
     match paths with
-    | Nil =>
-        fs_ok (List (Pair(List Nat, List Nat)))
-          (Nil (Pair(List Nat, List Nat)))
-    | Cons path rest =>
-        match! fs_read_checked path with
+    | Nil => fs_ok (List (Pair(List Nat, List Nat))) (Nil (Pair(List Nat, List Nat)))
+    | Cons path rest => match! fs_read_checked path with
+      | Left e => fs_err(List (Pair(List Nat, List Nat)), e)
+      | Right text => match! read_files rest with
         | Left e => fs_err(List (Pair(List Nat, List Nat)), e)
-        | Right text =>
-            match! read_files rest with
-            | Left e => fs_err(List (Pair(List Nat, List Nat)), e)
-            | Right tail =>
-                fs_ok (List (Pair(List Nat, List Nat)))
-                    (Cons (Pair(List Nat, List Nat)) (native_build_file_input path text) tail)
-            end
+        | Right tail => fs_ok (List (Pair(List Nat, List Nat)))
+                (Cons (Pair(List Nat, List Nat)) (native_build_file_input path text) tail)
         end
+      end
     end;
 
-def native_build_capture_source
-    (reader : String -> IO (Either CollectReadError String)) (source : String)
+def native_build_capture_source (reader : String -> IO (Either CollectReadError String)) (source : String)
     : IO (Either NativeBuildFailure CollectSnapshot) :=
     match! collect_snapshot_with_reader reader collect_fuel source with
     | Left error => io_pure (Either NativeBuildFailure CollectSnapshot)
@@ -215,14 +175,12 @@ def native_build_capture_source
     end;
 
 def native_build_snapshot_files (snapshot : CollectSnapshot) : NativeBuildFiles :=
-    map (Pair String String) (Pair (List Nat) (List Nat))
-      (fun (file : Pair String String) =>
-        let (MkPair path text) := file in native_build_file_input path text)
+    map (Pair String String) (Pair (List Nat) (List Nat)) (fun (file : Pair String String) =>
+      let (MkPair path text) := file in native_build_file_input path text)
       (collect_snapshot_files snapshot);
 
-def native_build_load_source_with_reader
-    (reader : String -> IO (Either CollectReadError String)) (source : String)
-    : IO (Either NativeBuildFailure (Pair String NativeBuildFiles)) :=
+def native_build_load_source_with_reader (reader : String -> IO (Either CollectReadError String))
+    (source : String) : IO (Either NativeBuildFailure (Pair String NativeBuildFiles)) :=
     match! native_build_capture_source reader source with
     | Left error => io_pure (Either NativeBuildFailure (Pair String NativeBuildFiles))
         (Left NativeBuildFailure (Pair String NativeBuildFiles) error)
@@ -242,9 +200,8 @@ def native_build_check_files (fuel : Nat) (root : String) (files : NativeBuildFi
 
 def native_build_check_files_with_origin (fuel : Nat) (root : String) (files : NativeBuildFiles)
     : Either NativeBuildFailure CheckedProgram :=
-    let (MkPair result state) :=
-      compile_checked_units_with_origin fuel
-        (prim_string_to_char_codes (native_build_normalize root)) files in
+    let (MkPair result state) := compile_checked_units_with_origin fuel
+      (prim_string_to_char_codes (native_build_normalize root)) files in
     match result with
     | SourceErr failure => Left NativeBuildFailure CheckedProgram
         (NativeBuildCheck failure state (native_build_check_excerpt fuel files failure state))
@@ -276,14 +233,12 @@ def native_build_publish_image (output : String) (image : NativeImage)
     end;
 
 def native_build_dump_checked (fuel : Nat) (output : String) (checked : CheckedProgram)
-    : IO (Either NativeBuildFailure Unit) :=
-    match checked_program_dump fuel checked with
+    : IO (Either NativeBuildFailure Unit) := match checked_program_dump fuel checked with
     | CErr error => io_pure (Either NativeBuildFailure Unit)
         (Left NativeBuildFailure Unit (NativeBuildSource (NativeSourceCheckError error)))
-    | COk bytes =>
-        match! native_build_publish_checked(output, prim_string_of_char_codes bytes) with
-        | Left error => io_pure (Either NativeBuildFailure Unit)
-            (Left NativeBuildFailure Unit (NativeBuildFilesystem error))
-        | Right _ => io_pure(Either NativeBuildFailure Unit, Right NativeBuildFailure Unit MkUnit)
-        end
+    | COk bytes => match! native_build_publish_checked(output, prim_string_of_char_codes bytes) with
+      | Left error => io_pure (Either NativeBuildFailure Unit)
+          (Left NativeBuildFailure Unit (NativeBuildFilesystem error))
+      | Right _ => io_pure(Either NativeBuildFailure Unit, Right NativeBuildFailure Unit MkUnit)
+      end
     end;

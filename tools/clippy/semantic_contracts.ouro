@@ -2,13 +2,10 @@
 -- One immutable balanced cache per semantic unit; never a process-global cache.
 -- A source edit creates a fresh unit/cache. Unsupported bodies do not get a
 -- weaker name/text-based contract. These facts do not prove wrapper removability.
-import "semantic_registry.ouro",
-  "semantic_origins.ouro",
-  "../../compiler/semantic_scope.ouro";
+import "semantic_registry.ouro", "semantic_origins.ouro", "../../compiler/semantic_scope.ouro";
 
 def cs_parameter_facts (arity : Nat) (returned : Maybe Nat) : List CsArgument :=
-    (fix go (remaining : Nat) (position : Nat) : List CsArgument :=
-      match remaining with
+    (fix go (remaining : Nat) (position : Nat) : List CsArgument := match remaining with
       | Z => []
       | S less => Cons CsArgument (match returned with
           | Nothing => CsIgnoredArgument
@@ -39,19 +36,15 @@ def cs_global_value_contract (units : List SrcUnit) (api : CmApi) (name : Nat) (
     match cm_api_lookup name index with
     | Nothing => cs_unknown owner CsUnsupported
     | Just target => let (ScDeclOf _ module_id kind parent signature _ _) := cm_api_decl target in
-      if
-        andb (cm_decl_visible (sc_decl_module owner) (cm_api_decl target) units)
-          (andb (eq_nat kind 3) (andb (eq_nat(cm_api_arity target, 0))
-            (cg_s_returns parent signature))) then
+      if andb (cm_decl_visible (sc_decl_module owner) (cm_api_decl target) units)
+          (andb (eq_nat kind 3) (andb (eq_nat(cm_api_arity target, 0)) (cg_s_returns parent signature))) then
         match cm_api_lookup parent index with
         | Nothing => cs_unknown owner CsUnsupported
-        | Just family => if
-            andb (eq_nat(sc_decl_kind (cm_api_decl family), 2))
+        | Just family => if andb (eq_nat(sc_decl_kind (cm_api_decl family), 2))
               (eq_nat(module_id, sc_decl_module (cm_api_decl family))) then
             CsContract (sc_decl_module owner) (sc_decl_name owner)
               CsComplete CsPure CsUnknownResult (CsGlobalValueOrigin name)
-              (cs_parameter_facts(cm_api_arity api, Nothing Nat))
-              (Just Nat 0) (Just Bool False) 0
+              (cs_parameter_facts(cm_api_arity api, Nothing Nat)) (Just Nat 0) (Just Bool False) 0
           else cs_unknown owner CsUnsupported
         end
       else cs_unknown owner CsUnsupported
@@ -59,13 +52,11 @@ def cs_global_value_contract (units : List SrcUnit) (api : CmApi) (name : Nat) (
 
 -- Functional update copies only the search path, never all declarations/ASTs.
 def cs_cache_put (name : Nat) (summary : CsFunctionContract) : CmApiIndex -> CmApiIndex :=
-  fix go (index : CmApiIndex) : CmApiIndex :=
-    match index with
+  fix go (index : CmApiIndex) : CmApiIndex := match index with
     | CmApiEmpty => CmApiEmpty
     | CmApiNode api left right => match compareNat(name, sc_decl_name (cm_api_decl api)) with
       | EQ => CmApiNode (cm_api_with_summary api summary) left right
-      | LT => CmApiNode api (go left) right
-      | GT => CmApiNode api left (go right) end
+      | LT => CmApiNode api (go left) right | GT => CmApiNode api left (go right) end
     end;
 
 -- cache, remaining expansion budget, computed, hits, edges, unavailable.
@@ -73,14 +64,10 @@ inductive CsAnalysis : Type :=
   | CsAnalysisOf : CmApiIndex -> Nat -> Nat -> Nat -> Nat -> Nat -> CsAnalysis;
 def cs_cache (state : CsAnalysis) : CmApiIndex :=
     match state with | CsAnalysisOf value _ _ _ _ _ => value end;
-def cs_computed (state : CsAnalysis) : Nat :=
-    match state with | CsAnalysisOf _ _ value _ _ _ => value end;
-def cs_hits (state : CsAnalysis) : Nat :=
-    match state with | CsAnalysisOf _ _ _ value _ _ => value end;
-def cs_expansions (state : CsAnalysis) : Nat :=
-    match state with | CsAnalysisOf _ _ _ _ value _ => value end;
-def cs_unavailable (state : CsAnalysis) : Nat :=
-    match state with | CsAnalysisOf _ _ _ _ _ value => value end;
+def cs_computed (state : CsAnalysis) : Nat := match state with | CsAnalysisOf _ _ value _ _ _ => value end;
+def cs_hits (state : CsAnalysis) : Nat := match state with | CsAnalysisOf _ _ _ value _ _ => value end;
+def cs_expansions (state : CsAnalysis) : Nat := match state with | CsAnalysisOf _ _ _ _ value _ => value end;
+def cs_unavailable (state : CsAnalysis) : Nat := match state with | CsAnalysisOf _ _ _ _ _ value => value end;
 def cs_save (name : Nat) (contract : CsFunctionContract) (state : CsAnalysis) : CsAnalysis :=
     let (CsAnalysisOf cache budget computed hits edges unavailable) := state in
     CsAnalysisOf (cs_cache_put name contract cache) budget computed hits edges unavailable;
@@ -117,8 +104,7 @@ def cs_infer (units : List SrcUnit) : Nat -> Nat -> CsAnalysis -> CsAnalysis :=
         | S less => let (CsAnalysisOf cache budget computed hits edges unavailable) := state in
           match budget with
           | Z => cs_fail api CsBudget state
-          | S remaining =>
-              let next : CsAnalysis := cs_save name (cs_unknown(cm_api_decl api, CsActive))
+          | S remaining => let next : CsAnalysis := cs_save name (cs_unknown(cm_api_decl api, CsActive))
                 (CsAnalysisOf cache remaining (add computed 1) hits edges unavailable) in
               if eq_nat(sc_decl_kind (cm_api_decl api), 0) then
                 let origin : CsOrigin := match sc_decl_body (cm_api_decl api) with
@@ -133,14 +119,12 @@ def cs_infer (units : List SrcUnit) : Nat -> Nat -> CsAnalysis -> CsAnalysis :=
                     if cs_complete contract then cs_save name contract next
                     else cs_fail api CsUnsupported next
                 | CsDelegateOrigin target arguments =>
-                    if
-                      andb (eq_nat(length Nat arguments, cm_api_arity api))
+                    if andb (eq_nat(length Nat arguments, cm_api_arity api))
                         (cs_ordered_arguments arguments 0) then
                       match cm_api_lookup(target, cs_cache next) with
                       | Nothing => cs_fail api CsUnsupported next
                       | Just callee => if
-                          andb
-                            (cm_decl_visible (sc_decl_module (cm_api_decl api)) (cm_api_decl callee) units)
+                          andb (cm_decl_visible (sc_decl_module (cm_api_decl api)) (cm_api_decl callee) units)
                             (eq_nat(cm_api_arity callee, length Nat arguments)) then
                           let expanded : CsAnalysis := let (CsAnalysisOf table fuel count cached steps missing) :=
                               next in

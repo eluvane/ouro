@@ -3,11 +3,7 @@
 -- retain their actual status and binary response body; response headers are
 -- not collected by this transport. TLS certificate verification is OS-owned.
 
-import "runtime.ouro",
-  "format.ouro",
-  "stringx.ouro",
-  "parse.ouro",
-  "../runtime/platform/windows_http.ouro";
+import "runtime.ouro", "format.ouro", "stringx.ouro", "parse.ouro", "../runtime/platform/windows_http.ouro";
 
 -- The checked native action returns the HTTP status, exact response bytes,
 -- and transport failure reason. Status zero denotes a transport failure.
@@ -24,39 +20,28 @@ inductive HttpReq : Type :=
 inductive HttpResp : Type :=
   | MkHttpResp : Nat -> String -> List (Pair String String) -> String -> HttpResp;
 
-def http_method (r : HttpReq) : String :=
-    let (MkHttpReq m _ _ _) := r in m;
+def http_method (r : HttpReq) : String := let (MkHttpReq m _ _ _) := r in m;
 
-def http_target (r : HttpReq) : String :=
-    let (MkHttpReq _ t _ _) := r in t;
+def http_target (r : HttpReq) : String := let (MkHttpReq _ t _ _) := r in t;
 
-def http_req_headers (r : HttpReq) : List (Pair String String) :=
-    let (MkHttpReq _ _ hs _) := r in hs;
+def http_req_headers (r : HttpReq) : List (Pair String String) := let (MkHttpReq _ _ hs _) := r in hs;
 
-def http_req_body (r : HttpReq) : String :=
-    let (MkHttpReq _ _ _ b) := r in b;
+def http_req_body (r : HttpReq) : String := let (MkHttpReq _ _ _ b) := r in b;
 
-def http_status (r : HttpResp) : Nat :=
-    let (MkHttpResp c _ _ _) := r in c;
+def http_status (r : HttpResp) : Nat := let (MkHttpResp c _ _ _) := r in c;
 
-def http_reason (r : HttpResp) : String :=
-    let (MkHttpResp _ s _ _) := r in s;
+def http_reason (r : HttpResp) : String := let (MkHttpResp _ s _ _) := r in s;
 
-def http_resp_headers (r : HttpResp) : List (Pair String String) :=
-    let (MkHttpResp _ _ hs _) := r in hs;
+def http_resp_headers (r : HttpResp) : List (Pair String String) := let (MkHttpResp _ _ hs _) := r in hs;
 
-def http_body (r : HttpResp) : String :=
-    let (MkHttpResp _ _ _ b) := r in b;
+def http_body (r : HttpResp) : String := let (MkHttpResp _ _ _ b) := r in b;
 
-def http_ok (r : HttpResp) : Bool :=
-    andb(leb_nat(n200, http_status r), ltb_nat(http_status r, n300));
+def http_ok (r : HttpResp) : Bool := andb(leb_nat(n200, http_status r), ltb_nat(http_status r, n300));
 
-def header_ok (s : String) : Bool :=
-    andb(notb (str_contains s "\n"), notb (str_contains s "\r"));
+def header_ok (s : String) : Bool := andb(notb (str_contains s "\n"), notb (str_contains s "\r"));
 
 def header_line (p : Pair String String) : String :=
-    let (MkPair k v) := p in
-    if andb(header_ok k, header_ok v) then str_cat4 k ": " v crlf else "";
+    let (MkPair k v) := p in if andb(header_ok k, header_ok v) then str_cat4 k ": " v crlf else "";
 
 def render_headers (hs : List (Pair String String)) : String :=
     str_join("", map (Pair String String) String header_line hs);
@@ -64,62 +49,43 @@ def render_headers (hs : List (Pair String String)) : String :=
 def render_request (r : HttpReq) : String :=
     let (MkHttpReq method target headers body) := r in
     if andb(header_ok method, header_ok target) then
-      str_concat
-        (str_cat4 method " " target " HTTP/1.0")
-        (str_concat crlf
-          (str_concat (render_headers headers)
-            (str_concat
-              (str_cat3 "Content-Length: " (str_of_nat (str_len body)) crlf)
+      str_concat (str_cat4 method " " target " HTTP/1.0")
+        (str_concat crlf (str_concat (render_headers headers)
+            (str_concat (str_cat3 "Content-Length: " (str_of_nat (str_len body)) crlf)
               (str_concat crlf body))))
     else "";
 
-def parse_header (line : String) : Maybe (Pair String String) :=
-    match str_split_first line ":" with
+def parse_header (line : String) : Maybe (Pair String String) := match str_split_first line ":" with
     | Nothing => Nothing (Pair String String)
-    | Just p =>
-      Just (Pair String String)
-        (MkPair String String (str_trim (fst String String p))
-          (str_trim (snd String String p)))
+    | Just p => Just (Pair String String)
+        (MkPair String String (str_trim (fst String String p)) (str_trim (snd String String p)))
     end;
 
 def parse_headers : List String -> Maybe (List (Pair String String)) :=
-  fix parse_headers (ls : List String) : Maybe (List (Pair String String)) :=
-    match ls with
+  fix parse_headers (ls : List String) : Maybe (List (Pair String String)) := match ls with
     | Nil => Just(List (Pair String String), Nil (Pair String String))
-    | Cons line rest =>
-      match str_null (str_trim line) with
+    | Cons line rest => match str_null (str_trim line) with
       | True => parse_headers rest
-      | False =>
-        match parse_header line with
+      | False => match parse_header line with
         | Nothing => Nothing (List (Pair String String))
-        | Just header =>
-          match parse_headers rest with
+        | Just header => match parse_headers rest with
           | Nothing => Nothing (List (Pair String String))
-          | Just headers =>
-            Just (List (Pair String String))
-              (Cons (Pair String String) header headers)
+          | Just headers => Just (List (Pair String String)) (Cons (Pair String String) header headers)
           end
         end
       end
     end;
 
-def parse_status_line (line : String) : Maybe (Pair Nat String) :=
-    match str_split_first line " " with
+def parse_status_line (line : String) : Maybe (Pair Nat String) := match str_split_first line " " with
     | Nothing => Nothing (Pair Nat String)
-    | Just p1 =>
-      match str_split_first(snd String String p1, " ") with
-      | Nothing =>
-        match parse_nat (str_trim (snd String String p1)) with
+    | Just p1 => match str_split_first(snd String String p1, " ") with
+      | Nothing => match parse_nat (str_trim (snd String String p1)) with
         | Nothing => Nothing (Pair Nat String)
-        | Just code =>
-          Just(Pair Nat String, MkPair Nat String code "")
+        | Just code => Just(Pair Nat String, MkPair Nat String code "")
         end
-      | Just p2 =>
-        match parse_nat (str_trim (fst String String p2)) with
+      | Just p2 => match parse_nat (str_trim (fst String String p2)) with
         | Nothing => Nothing (Pair Nat String)
-        | Just code =>
-          Just (Pair Nat String)
-            (MkPair Nat String code (str_trim (snd String String p2)))
+        | Just code => Just (Pair Nat String) (MkPair Nat String code (str_trim (snd String String p2)))
         end
       end
     end;
@@ -131,40 +97,29 @@ def parse_response_parts (head : String) (body : String) : HttpResp :=
     let lines : List String := split_http_lines head in
     match lines with
     | Nil => MkHttpResp Z "empty" (Nil (Pair String String)) body
-    | Cons line rest =>
-      match parse_headers rest with
+    | Cons line rest => match parse_headers rest with
       | Nothing => MkHttpResp Z "unparsed" (Nil (Pair String String)) body
-      | Just headers =>
-        match parse_status_line line with
+      | Just headers => match parse_status_line line with
         | Nothing => MkHttpResp Z "unparsed" (Nil (Pair String String)) body
-        | Just parsed =>
-          let (MkPair code reason) := parsed in
-          MkHttpResp code reason headers body
+        | Just parsed => let (MkPair code reason) := parsed in MkHttpResp code reason headers body
         end
       end
     end;
 
-def parse_response (raw : String) : HttpResp :=
-    match str_split_first(raw, str_concat crlf crlf) with
-    | Just parts =>
-      parse_response_parts(fst String String parts, snd String String parts)
-    | Nothing =>
-      match str_split_first raw "\n\n" with
-      | Just parts =>
-        parse_response_parts(fst String String parts, snd String String parts)
+def parse_response (raw : String) : HttpResp := match str_split_first(raw, str_concat crlf crlf) with
+    | Just parts => parse_response_parts(fst String String parts, snd String String parts)
+    | Nothing => match str_split_first raw "\n\n" with
+      | Just parts => parse_response_parts(fst String String parts, snd String String parts)
       | Nothing => MkHttpResp Z "unparsed" (Nil (Pair String String)) raw
       end
     end;
 
-def http_fail (msg : String) : HttpResp :=
-    MkHttpResp Z msg (Nil (Pair String String)) "";
+def http_fail (msg : String) : HttpResp := MkHttpResp Z msg (Nil (Pair String String)) "";
 
 def http_post (url : String) (headers : List (Pair String String))
     (body : String) : IO HttpResp :=
-    io_bind (Pair(Nat, Pair String String)) HttpResp
-      (prim_http_request url headers body)
-      (fun (result : Pair Nat (Pair String String)) =>
-        match result with | MkPair code payload =>
+    io_bind (Pair(Nat, Pair String String)) HttpResp (prim_http_request url headers body)
+      (fun (result : Pair Nat (Pair String String)) => match result with | MkPair code payload =>
           match payload with | MkPair bytes reason =>
             io_pure(HttpResp, MkHttpResp code reason (Nil (Pair String String)) bytes)
           end

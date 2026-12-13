@@ -2,9 +2,7 @@
 -- and explicit source directives remain available for diagnostics and tooling.
 -- Ordinary comments and formatting trivia are never stored in this artifact.
 
-import "source_text.ouro",
-  "../std/data.ouro",
-  "token.ouro";
+import "source_text.ouro", "../std/data.ouro", "token.ouro";
 
 inductive SourceSpan : Type :=
   | MkSourceSpan : Nat -> Nat -> SourceSpan;
@@ -17,31 +15,16 @@ inductive CanonicalSourceUnit : Type :=
       List Token -> List SourceSpan -> List SourceDirective -> Nat ->
       CanonicalSourceUnit;
 
-def source_span_start (span : SourceSpan) : Nat :=
-  match span with
-  | MkSourceSpan start _end => start
-  end;
-
-
-
-
-
-
+def source_span_start (span : SourceSpan) : Nat := let (MkSourceSpan start _end) := span in start;
 
 def canonical_tokens (unit : CanonicalSourceUnit) : List Token :=
-  match unit with
-  | MkCanonicalSourceUnit tokens _spans _directives _source_bytes => tokens
-  end;
+  let (MkCanonicalSourceUnit tokens _spans _directives _source_bytes) := unit in tokens;
 
 def canonical_directives (unit : CanonicalSourceUnit) : List SourceDirective :=
-  match unit with
-  | MkCanonicalSourceUnit _tokens _spans directives _source_bytes => directives
-  end;
+  let (MkCanonicalSourceUnit _tokens _spans directives _source_bytes) := unit in directives;
 
 def canonical_source_bytes (unit : CanonicalSourceUnit) : Nat :=
-  match unit with
-  | MkCanonicalSourceUnit _tokens _spans _directives source_bytes => source_bytes
-  end;
+  let (MkCanonicalSourceUnit _tokens _spans _directives source_bytes) := unit in source_bytes;
 
 def canonical_directive_count (unit : CanonicalSourceUnit) : Nat :=
   length(SourceDirective, canonical_directives unit);
@@ -50,14 +33,9 @@ def canonical_directive_count (unit : CanonicalSourceUnit) : Nat :=
 -- a caller materializes compact text. Byte ranges come from source_spans.ouro.
 def canonical_spans_from_tokens (tokens : List Token) : List SourceSpan :=
   reverse SourceSpan
-    ((fix go (rest : List Token) (index : Nat) (acc : List SourceSpan)
-        : List SourceSpan :=
-      match rest with
-      | Nil => acc
-      | Cons _ tail =>
-          go tail (S index)
-            (Cons SourceSpan (MkSourceSpan(index, S index)) acc)
-      end) tokens Z (Nil SourceSpan));
+    ((fix go (rest : List Token) (index : Nat) (acc : List SourceSpan) : List SourceSpan :=
+      if let Cons _ tail := rest then go tail (S index) (Cons SourceSpan (MkSourceSpan(index, S index)) acc)
+      else acc) tokens Z (Nil SourceSpan));
 
 def csm_ch_tab : Nat := 9;
 def csm_ch_lf : Nat := 10;
@@ -65,49 +43,29 @@ def csm_ch_cr : Nat := 13;
 def csm_ch_dq : Nat := 34;
 def csm_ch_dash : Nat := 45;
 def csm_ch_at : Nat := 64;
-def csm_is_hspace (byte : Nat) : Bool :=
-  orb(eqNat byte 32, eqNat byte csm_ch_tab);
+def csm_is_hspace (byte : Nat) : Bool := orb(eqNat byte 32, eqNat byte csm_ch_tab);
 
 def csm_trim_hspace : List Nat -> List Nat :=
   fix go (xs : List Nat) : List Nat :=
-    match xs with
-    | Nil => Nil Nat
-    | Cons byte rest =>
-        match csm_is_hspace byte with
-        | True => go rest
-        | False => xs
-        end
-    end;
+    if let Cons byte rest := xs then
+      if csm_is_hspace byte then go rest else xs
+    else Nil Nat;
 
 def csm_take_line (xs : List Nat) : List Nat :=
   reverse Nat
     ((fix go (rest : List Nat) (acc : List Nat) : List Nat :=
-      match rest with
-      | Nil => acc
-      | Cons byte tail =>
-          match orb(eqNat byte csm_ch_lf, eqNat byte csm_ch_cr) with
-          | True => acc
-          | False => go(tail, Cons Nat byte acc)
-          end
-      end) xs (Nil Nat));
+      if let Cons byte tail := rest then
+        if orb(eqNat byte csm_ch_lf, eqNat byte csm_ch_cr) then acc else go(tail, Cons Nat byte acc)
+      else acc) xs (Nil Nat));
 
-def csm_line_directive_text (comment_body : List Nat)
-    : Maybe (List Nat) :=
+def csm_line_directive_text (comment_body : List Nat) : Maybe (List Nat) :=
   let trimmed_body : List Nat := csm_trim_hspace comment_body in
-  match trimmed_body with
-  | Nil => Nothing (List Nat)
-  | Cons byte _ =>
-      match eqNat byte csm_ch_at with
-      | True => Just(List Nat, csm_take_line trimmed_body)
-      | False => Nothing (List Nat)
-      end
-  end;
+  if let Cons byte _ := trimmed_body then
+    if eqNat byte csm_ch_at then Just(List Nat, csm_take_line trimmed_body) else Nothing (List Nat)
+  else Nothing (List Nat);
 
 def csm_starts_line_comment (rest : List Nat) : Bool :=
-  match rest with
-  | Nil => False
-  | Cons byte _ => eqNat byte csm_ch_dash
-  end;
+  if let Cons byte _ := rest then eqNat byte csm_ch_dash else False;
 
 def canonical_directives_from_source (src : List Nat) : List SourceDirective :=
   let source_length : Nat := length Nat src in
@@ -115,72 +73,37 @@ def canonical_directives_from_source (src : List Nat) : List SourceDirective :=
     -- Each step consumes at least one byte, including skipped comments/strings.
     ((fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (pos : Nat) (acc : List SourceDirective)
         : List SourceDirective :=
-      match fuel with
-      | Z => acc
-      | S fuel' =>
-          match xs with
-          | Nil => acc
-          | Cons byte rest =>
-              match andb(eqNat byte csm_ch_dash, csm_starts_line_comment rest) with
-              | True =>
-                  match rest with
-                  | Nil => acc
-                  | Cons _ comment_body =>
-                      match source_skip_line_pos(comment_body, S (S pos)) with
-                      | MkPair after_comment end_pos =>
-                          match csm_line_directive_text comment_body with
-                          | Nothing => go fuel' after_comment False end_pos acc
-                          | Just text =>
-                              go fuel' after_comment False end_pos
-                                (Cons SourceDirective
-                                  (MkSourceDirective pos end_pos text) acc)
-                          end
-                      end
-                  end
-              | False =>
-                  match orb(eqNat byte csm_ch_dq, source_char_boundary literal_prior xs) with
-                  | True =>
-                      match source_skip_quote_pos(rest, byte, S pos) with
-                      | MkPair after_string end_pos =>
-                          go fuel' after_string False end_pos acc
-                      end
-                  | False =>
-                      match source_is_raw_start xs with
-                      | False => go fuel' rest (source_is_ident_char byte) (S pos) acc
-                      | True => match source_skip_raw_pos xs pos with
-                        | Nothing => go fuel' (Nil Nat) False source_length acc
-                        | Just skipped => match skipped with
-                          | MkPair after_string end_pos =>
-                              go fuel' after_string False end_pos acc
-                          end
-                        end
-                      end
-                  end
-              end
-          end
-      end) source_length src False Z (Nil SourceDirective));
+      if let S fuel' := fuel then
+        if let Cons byte rest := xs then
+          if andb(eqNat byte csm_ch_dash, csm_starts_line_comment rest) then
+            match rest with | Nil => acc
+            | Cons _ comment_body =>
+                let (MkPair after_comment end_pos) := source_skip_line_pos(comment_body, S (S pos)) in
+                if let Just text := csm_line_directive_text comment_body then
+                  go fuel' after_comment False end_pos
+                    (Cons SourceDirective (MkSourceDirective pos end_pos text) acc)
+                else go fuel' after_comment False end_pos acc
+            end
+          else if orb(eqNat byte csm_ch_dq, source_char_boundary literal_prior xs) then
+            let (MkPair after_string end_pos) := source_skip_quote_pos(rest, byte, S pos) in
+            go fuel' after_string False end_pos acc
+          else if source_is_raw_start xs then
+            if let Just skipped := source_skip_raw_pos xs pos then
+              let (MkPair after_string end_pos) := skipped in go fuel' after_string False end_pos acc
+            else go fuel' (Nil Nat) False source_length acc
+          else go fuel' rest (source_is_ident_char byte) (S pos) acc
+        else acc
+      else acc) source_length src False Z (Nil SourceDirective));
 
-def canonical_from_lexed (src : List Nat) (tokens : List Token)
-    : CanonicalSourceUnit :=
+def canonical_from_lexed (src : List Nat) (tokens : List Token) : CanonicalSourceUnit :=
   MkCanonicalSourceUnit tokens (canonical_spans_from_tokens tokens)
     (canonical_directives_from_source src) (length Nat src);
 
 -- Return the mapped token ordinal, including EOF. Past the token map, return
 -- the lexical input's byte length.
 def canonical_original_position (unit : CanonicalSourceUnit) (index : Nat) : Nat :=
-  match unit with
-  | MkCanonicalSourceUnit _tokens spans _directives source_bytes =>
-      (fix go (left : Nat) (rest : List SourceSpan) : Nat :=
-        match left with
-        | Z =>
-            match rest with
-            | Nil => source_bytes
-            | Cons span _ => source_span_start span
-            end
-        | S left' =>
-            match rest with
-            | Nil => source_bytes
-            | Cons _ tail => go left' tail
-            end
-        end) index spans
-  end;
+  let (MkCanonicalSourceUnit _tokens spans _directives source_bytes) := unit in
+  (fix go (left : Nat) (rest : List SourceSpan) : Nat :=
+    if let S left' := left then
+      if let Cons _ tail := rest then go left' tail else source_bytes
+    else if let Cons span _ := rest then source_span_start span else source_bytes) index spans;

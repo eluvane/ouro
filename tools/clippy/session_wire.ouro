@@ -1,8 +1,6 @@
 -- Production decoder. Cursor offsets, never magic-string searches, delimit
 -- snapshots. Only findings survive the root-local decode/report seam.
-import "scan.ouro",
-  "session_policy.ouro",
-  "../quality/text.ouro";
+import "scan.ouro", "session_policy.ouro", "../quality/text.ouro";
 
 inductive CgWireCursor : Type :=
   | CgWireAt : String -> Nat -> CgWireCursor;
@@ -28,16 +26,13 @@ def cg_wire_left (cursor : CgWireCursor) : Nat :=
 
 private def cg_wire_lf (cursor : CgWireCursor) : Either QualityInputError Nat :=
     let (CgWireAt text start) := cursor in
-    (fix go (fuel : Nat) (offset : Nat) : Either QualityInputError Nat :=
-      match fuel with
+    (fix go (fuel : Nat) (offset : Nat) : Either QualityInputError Nat := match fuel with
       | Z => Left QualityInputError Nat cg_wire_error
-      | S remaining => if eq_nat(prim_string_byte_at text offset, 10) then
-          Right QualityInputError Nat offset
+      | S remaining => if eq_nat(prim_string_byte_at text offset, 10) then Right QualityInputError Nat offset
         else go(remaining, S offset)
       end) (cg_wire_left cursor) start;
 
-def cg_wire_line (cursor : CgWireCursor)
-    : Either QualityInputError (Pair String CgWireCursor) :=
+def cg_wire_line (cursor : CgWireCursor) : Either QualityInputError (Pair String CgWireCursor) :=
     let (CgWireAt text start) := cursor in
     match cg_wire_lf cursor with
     | Left error => Left QualityInputError (Pair String CgWireCursor) error
@@ -46,8 +41,7 @@ def cg_wire_line (cursor : CgWireCursor)
           (CgWireAt(text, S line_end)))
     end;
 
-def cg_wire_expect (expected : String) (cursor : CgWireCursor)
-    : Either QualityInputError CgWireCursor :=
+def cg_wire_expect (expected : String) (cursor : CgWireCursor) : Either QualityInputError CgWireCursor :=
     match cg_wire_line cursor with
     | Left error => Left QualityInputError CgWireCursor error
     | Right row => let (MkPair value next) := row in
@@ -55,62 +49,49 @@ def cg_wire_expect (expected : String) (cursor : CgWireCursor)
       else Left QualityInputError CgWireCursor cg_wire_error
     end;
 
-def cg_wire_number (limit : Nat) (cursor : CgWireCursor)
-    : Either QualityInputError (Pair Nat CgWireCursor) :=
+def cg_wire_number (limit : Nat) (cursor : CgWireCursor) : Either QualityInputError (Pair Nat CgWireCursor) :=
     match cg_wire_line cursor with
     | Left error => Left QualityInputError (Pair Nat CgWireCursor) error
     | Right row => let (MkPair text next) := row in
-      if
-        leb_nat (prim_string_length text)
-        (prim_string_length (prim_string_of_nat limit)) then
+      if leb_nat (prim_string_length text) (prim_string_length (prim_string_of_nat limit)) then
         match cg_s_nat text with
         | Nothing => Left QualityInputError (Pair Nat CgWireCursor) cg_wire_error
         | Just count => if leb_nat count limit then
-            Right QualityInputError (Pair Nat CgWireCursor)
-              (MkPair Nat CgWireCursor count next)
+            Right QualityInputError (Pair Nat CgWireCursor) (MkPair Nat CgWireCursor count next)
           else Left QualityInputError (Pair Nat CgWireCursor) cg_wire_error
         end
       else Left QualityInputError (Pair Nat CgWireCursor) cg_wire_error
     end;
 
-def cg_wire_blob (cursor : CgWireCursor)
-    : Either QualityInputError (Pair String CgWireCursor) :=
+def cg_wire_blob (cursor : CgWireCursor) : Either QualityInputError (Pair String CgWireCursor) :=
     match cg_wire_number(cg_wire_left cursor, cursor) with
     | Left error => Left QualityInputError (Pair String CgWireCursor) error
     | Right row => let (MkPair size next) := row in
       let (CgWireAt text offset) := next in
       let finish : Nat := add offset size in
-      if
-        andb (ltb_nat(finish, prim_string_length text))
-          (eq_nat(prim_string_byte_at text finish, 10)) then
+      if andb (ltb_nat(finish, prim_string_length text)) (eq_nat(prim_string_byte_at text finish, 10)) then
         Right QualityInputError (Pair String CgWireCursor)
-          (MkPair String CgWireCursor (prim_string_slice text offset size)
-            (CgWireAt(text, S finish)))
+          (MkPair String CgWireCursor (prim_string_slice text offset size) (CgWireAt(text, S finish)))
       else Left QualityInputError (Pair String CgWireCursor) cg_wire_error
     end;
 
 def cg_wire_skip_lines : Nat -> CgWireCursor -> Either QualityInputError CgWireCursor :=
-  fix go (count : Nat) (cursor : CgWireCursor) : Either QualityInputError CgWireCursor :=
-    match count with
+  fix go (count : Nat) (cursor : CgWireCursor) : Either QualityInputError CgWireCursor := match count with
     | Z => Right QualityInputError CgWireCursor cursor
     | S remaining => match cg_wire_lf cursor with
       | Left error => Left QualityInputError CgWireCursor error
-      | Right line_end => let (CgWireAt text _) := cursor in
-        go remaining (CgWireAt(text, S line_end))
+      | Right line_end => let (CgWireAt text _) := cursor in go remaining (CgWireAt(text, S line_end))
       end
     end;
 
 -- Framing uses LF. Proof rows use the same decoding as standalone replies.
 private def cg_wire_read_proofs (source_size : Nat) (count : Nat)
-    (records : CgWireCursor) (next : CgWireCursor)
-    : Either QualityInputError (List CgSProof) :=
-    let (CgWireAt text start) := records in
-    let (CgWireAt _ finish) := next in
+    (records : CgWireCursor) (next : CgWireCursor) : Either QualityInputError (List CgSProof) :=
+    let (CgWireAt text start) := records in let (CgWireAt _ finish) := next in
     let rows : String := prim_string_slice text start (sub finish start) in
     cg_s_take_proofs source_size count (qt_split_lines rows) (Nil CgSProof);
 
-def cg_wire_snapshot_end (cursor : CgWireCursor)
-    : Either QualityInputError CgWireSnapshot :=
+def cg_wire_snapshot_end (cursor : CgWireCursor) : Either QualityInputError CgWireSnapshot :=
     let? (Left, Right) : Either QualityInputError CgWireSnapshot do
       let status : CgWireCursor := (cg_wire_expect cg_s_protocol cursor)?;
       let row : Pair String CgWireCursor := (cg_wire_line status)?;
@@ -131,8 +112,7 @@ def cg_wire_snapshot_end (cursor : CgWireCursor)
            let counted : Pair Nat CgWireCursor := (cg_wire_number cg_s_proof_budget after_source)?;
            (let (MkPair count records) := counted in
             match count with
-            | Z => Right QualityInputError CgWireSnapshot
-                (CgWireReport source (Nil CgSProof) records)
+            | Z => Right QualityInputError CgWireSnapshot (CgWireReport source (Nil CgSProof) records)
             | S _ => let? (Left, Right) : Either QualityInputError CgWireSnapshot do
                 let next : CgWireCursor := (cg_wire_skip_lines(mul count 6, records))?;
                 let proofs : List CgSProof :=
@@ -161,8 +141,7 @@ def cg_wire_scan_request (request : Pair String CgWireCursor) (config : CgWireCo
             (Right QualityInputError (List CgSProof) proofs)) True)
       | CgWireRejected next => let (CgWireAt text start) := cursor in
         let (CgWireAt _ finish) := next in
-        match cg_s_parse_reply
-          (prim_string_slice text start (sub finish start)) with
+        match cg_s_parse_reply (prim_string_slice text start (sub finish start)) with
         | Left error => Right QualityInputError CgWireRootResult
             (MkCgWireRootResult next (cg_wire_findings config path ""
               (Left QualityInputError (List CgSProof) error)) False)
@@ -190,8 +169,7 @@ def cg_wire_trailer (cursor : CgWireCursor) (completed : Nat)
       end
     else Left QualityInputError Unit cg_wire_error;
 
-def cg_wire_roots (config : CgWireConfig)
-    : List String -> Nat -> CgWireCursor -> List QrFinding -> Bool
+def cg_wire_roots (config : CgWireConfig) : List String -> Nat -> CgWireCursor -> List QrFinding -> Bool
     -> Either QualityInputError CgWireResult :=
   fix go (paths : List String) (completed : Nat) (cursor : CgWireCursor)
       (acc : List QrFinding) (passed : Bool) : Either QualityInputError CgWireResult :=
@@ -201,33 +179,30 @@ def cg_wire_roots (config : CgWireConfig)
       if prim_string_eq marker "done" then
         match cg_wire_trailer next completed paths passed with
         | Left error => Left QualityInputError CgWireResult error
-        | Right _ => Right QualityInputError CgWireResult
-            (MkCgWireResult acc completed passed)
+        | Right _ => Right QualityInputError CgWireResult (MkCgWireResult acc completed passed)
         end
-      else
-        if prim_string_eq marker "root" then
-          match paths with
-          | Nil => Left QualityInputError CgWireResult cg_wire_error
-          | Cons path rest => match cg_wire_number completed next with
-            | Left error => Left QualityInputError CgWireResult error
-            | Right numbered => let (MkPair id named) := numbered in
-              if eq_nat id completed then
-                match cg_wire_blob named with
-                | Left error => Left QualityInputError CgWireResult error
-                | Right identified => let (MkPair actual body) := identified in
-                  if prim_string_eq actual path then
-                    match cg_wire_scan_request(MkPair String CgWireCursor path body, config) with
-                    | Left error => Left QualityInputError CgWireResult error
-                    | Right scanned => let (MkCgWireRootResult after found valid) := scanned in
-                      go rest (S completed) after
-                        (append QrFinding found acc) (andb passed valid)
-                    end
-                  else Left QualityInputError CgWireResult cg_wire_error
-                end
-              else Left QualityInputError CgWireResult cg_wire_error
-            end
+      else if prim_string_eq marker "root" then
+        match paths with
+        | Nil => Left QualityInputError CgWireResult cg_wire_error
+        | Cons path rest => match cg_wire_number completed next with
+          | Left error => Left QualityInputError CgWireResult error
+          | Right numbered => let (MkPair id named) := numbered in
+            if eq_nat id completed then
+              match cg_wire_blob named with
+              | Left error => Left QualityInputError CgWireResult error
+              | Right identified => let (MkPair actual body) := identified in
+                if prim_string_eq actual path then
+                  match cg_wire_scan_request(MkPair String CgWireCursor path body, config) with
+                  | Left error => Left QualityInputError CgWireResult error
+                  | Right scanned => let (MkCgWireRootResult after found valid) := scanned in
+                    go rest (S completed) after (append QrFinding found acc) (andb passed valid)
+                  end
+                else Left QualityInputError CgWireResult cg_wire_error
+              end
+            else Left QualityInputError CgWireResult cg_wire_error
           end
-        else Left QualityInputError CgWireResult cg_wire_error
+        end
+      else Left QualityInputError CgWireResult cg_wire_error
     end;
 
 def cg_wire_session (config : CgWireConfig) (paths : List String) (text : String)

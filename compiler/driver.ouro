@@ -14,26 +14,13 @@
 -- @entry compile_checked_units_with_source_packet
 -- @entry compile_checked_units_with_source_origins
 
-import "lexer.ouro",
-  "parser.ouro",
-  "desugar_match.ouro",
-  "lower_rewrite.ouro",
-  "lower.ouro",
-  "compile_file.ouro",
-  "import_resolve.ouro",
-  "file_elab.ouro",
-  "file_elab_lookup.ouro",
-  "surface_elaboration.ouro",
-  "preprocess_import.ouro",
-  "preprocess_record.ouro",
-  "pipeline.ouro",
-  "canonical_model.ouro",
-  "token.ouro",
-  "checked_program.ouro",
+import "lexer.ouro", "parser.ouro", "desugar_match.ouro", "lower_rewrite.ouro",
+  "lower.ouro", "compile_file.ouro", "import_resolve.ouro", "file_elab.ouro",
+  "file_elab_lookup.ouro", "surface_elaboration.ouro", "preprocess_import.ouro", "preprocess_record.ouro",
+  "pipeline.ouro", "canonical_model.ouro", "token.ouro", "checked_program.ouro",
   "compiler.ouro";
 
-def driver_parse_file (fuel : Nat) (tokens : List Token) (position : Nat)
-    : ParseResult (List Decl) :=
+def driver_parse_file (fuel : Nat) (tokens : List Token) (position : Nat) : ParseResult (List Decl) :=
     parse_file parse fuel tokens position;
 
 def driver_parse_file_visibility (fuel : Nat) (tokens : List Token)
@@ -52,66 +39,51 @@ def driver_parse_file_occurrences (fuel : Nat) (tokens : List Token) (position :
   end;
 
 -- Syntax-only projection; checked compilation uses visibility metadata.
-def lex_then_parse (fuel : Nat) (src : List Nat) : ParseResult (List Decl) :=
-    match lex_all fuel src with
-    | LexMalformed _ => PErr(List Decl, S Z)
-    | LexExhausted _ => PErr(List Decl, S (S Z))
-    | LexOk tokens _ =>
-        let unit : CanonicalSourceUnit := canonical_from_lexed src tokens in
+def lex_then_parse (fuel : Nat) (src : List Nat) : ParseResult (List Decl) := match lex_all fuel src with
+    | LexMalformed _ => PErr(List Decl, S Z) | LexExhausted _ => PErr(List Decl, S (S Z))
+    | LexOk tokens _ => let unit : CanonicalSourceUnit := canonical_from_lexed src tokens in
         match driver_parse_file fuel (canonical_tokens unit) Z with
         | POk decls rest position => POk (List Decl) decls rest position
-        | PErr position =>
-            PErr(List Decl, canonical_original_position unit position)
-        end
+        | PErr position => PErr(List Decl, canonical_original_position unit position) end
     end;
 
-def lex_parse_desugar (fuel : Nat) (src : List Nat)
-    : ParseResult (List Decl) :=
+def lex_parse_desugar (fuel : Nat) (src : List Nat) : ParseResult (List Decl) :=
     match lex_then_parse fuel src with
-    | POk decls rest position =>
-        POk(List Decl, desugar_file decls, rest, position)
-    | PErr position => PErr(List Decl, position)
-    end;
+    | POk decls rest position => POk(List Decl, desugar_file decls, rest, position)
+    | PErr position => PErr(List Decl, position) end;
 
 -- This adapter only maps the canonical elaborator over lowered bodies. The
 -- shared pipeline checks the complete ordered declaration plan afterwards.
-def driver_elaborate_surfaces (fuel : Nat)
-    : List (Pair Nat Surface) -> List (Pair Nat CoreTerm) :=
+def driver_elaborate_surfaces (fuel : Nat) : List (Pair Nat Surface) -> List (Pair Nat CoreTerm) :=
     elaborate_surface_values fuel;
 
-def compile_checked_source (fuel : Nat) (src : List Nat)
-    : CompResult CheckedProgram :=
+def compile_checked_source (fuel : Nat) (src : List Nat) : CompResult CheckedProgram :=
     pipeline_compile_checked_source lex_go_import driver_parse_file_visibility desugar_file rewrite_declarations
       lower_expr_env2 compile_program driver_elaborate_surfaces elaborate
-      check_module preprocess_imports_reg preprocess_records_reg
-      fuel src;
+      check_module preprocess_imports_reg preprocess_records_reg fuel src;
 
 def compile_checked_source_with_origin (fuel : Nat) (src : List Nat)
     : Pair (SourceResult CheckedProgram) InternState :=
   stitch_checked_source_with_origin lex_go_import driver_parse_file_visibility desugar_file
     rewrite_declarations lower_expr_env2_with_cause compile_program_with_location
-    driver_elaborate_surfaces elaborate check_module preprocess_imports_reg preprocess_records_reg
-    fuel src;
+    driver_elaborate_surfaces elaborate check_module preprocess_imports_reg preprocess_records_reg fuel src;
 
 def compile_checked_units (fuel : Nat) (root : List Nat)
-    (files : List (Pair (List Nat) (List Nat)))
-    : CompResult CheckedProgram :=
+    (files : List (Pair (List Nat) (List Nat))) : CompResult CheckedProgram :=
     pipeline_compile_checked_units lex_go_import intern_string driver_parse_file_visibility
       resolve_imports desugar_file rewrite_declarations lower_expr_env2 compile_program
       driver_elaborate_surfaces elaborate check_module
       preprocess_imports_reg preprocess_records_reg fuel root files;
 
 def compile_checked_units_with_origin (fuel : Nat) (root : List Nat)
-    (files : List (Pair (List Nat) (List Nat)))
-    : Pair (SourceResult CheckedProgram) InternState :=
+    (files : List (Pair (List Nat) (List Nat))) : Pair (SourceResult CheckedProgram) InternState :=
   stitch_checked_units_with_origin lex_go_import intern_string driver_parse_file_visibility
     resolve_imports_with_sources desugar_file rewrite_declarations lower_expr_env2_with_cause
     compile_program_with_location driver_elaborate_surfaces elaborate check_module
     preprocess_imports_reg preprocess_records_reg fuel root files;
 
 def compile_checked_units_with_source_packet (fuel : Nat) (root : List Nat)
-    (files : List (Pair (List Nat) (List Nat)))
-    : Pair (SourceResult CheckedSourcePacket) InternState :=
+    (files : List (Pair (List Nat) (List Nat))) : Pair (SourceResult CheckedSourcePacket) InternState :=
   stitch_checked_units_with_source_packet lex_go_import intern_string driver_parse_file_visibility
     resolve_imports_with_sources desugar_file rewrite_declarations lower_expr_env2_with_cause
     compile_program_with_location driver_elaborate_surfaces elaborate check_module
@@ -124,20 +96,14 @@ def compile_checked_units_with_source_origins (fuel : Nat) (root : List Nat)
     compile_program_with_location driver_elaborate_surfaces elaborate check_module
     preprocess_imports_reg preprocess_records_reg_with_origin fuel root files;
 
-def compile_to_cores (fuel : Nat) (src : List Nat)
-    : CompResult (List (Pair Nat CoreTerm)) :=
+def compile_to_cores (fuel : Nat) (src : List Nat) : CompResult (List (Pair Nat CoreTerm)) :=
     checked_program_erase (compile_checked_source fuel src);
 
 def compile_units (fuel : Nat) (root : List Nat)
-    (files : List (Pair (List Nat) (List Nat)))
-    : CompResult (List (Pair Nat CoreTerm)) :=
+    (files : List (Pair (List Nat) (List Nat))) : CompResult (List (Pair Nat CoreTerm)) :=
     checked_program_erase (compile_checked_units fuel root files);
 
-def compile_source (fuel : Nat) (src : List Nat)
-    : CompResult CompilationSummary :=
-    match compile_to_cores fuel src with
-    | CErr error => CErr CompilationSummary error
-    | COk checked =>
-        COk CompilationSummary
-          (MkCompilationSummary(pipeline_all_ok, named_infos checked))
+def compile_source (fuel : Nat) (src : List Nat) : CompResult CompilationSummary :=
+    match compile_to_cores fuel src with | CErr error => CErr CompilationSummary error
+    | COk checked => COk CompilationSummary (MkCompilationSummary(pipeline_all_ok, named_infos checked))
     end;

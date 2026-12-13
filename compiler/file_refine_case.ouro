@@ -1,36 +1,22 @@
 -- Elaboration helpers for source matches. Their result is checked as ordinary
 -- Core; the declaration checker does not give synthetic annotations authority.
 
-import "file_refine_scope.ouro",
-  "file_elab_lookup.ouro",
-  "core.ouro",
-  "file_check_model.ouro",
-  "file_check_result.ouro",
-  "file_elab_core.ouro",
-  "file_check_environment.ouro",
-  "file_elab_term.ouro",
+import "file_refine_scope.ouro", "file_elab_lookup.ouro", "core.ouro", "file_check_model.ouro",
+  "file_check_result.ouro", "file_elab_core.ouro", "file_check_environment.ouro", "file_elab_term.ouro",
   "file_elab_infer.ouro";
 
 def refine_mk_lams (domains : List CoreTerm) (body : CoreTerm) : CoreTerm :=
     (fix wrap (remaining : List CoreTerm) : CoreTerm :=
-      match remaining with
-      | Nil => body
-      | Cons domain rest => CLam(domain, wrap rest)
-      end) domains;
+      match remaining with | Nil => body | Cons domain rest => CLam(domain, wrap rest) end) domains;
 
 def refine_pattern_index (fuel : Nat) (depth : Nat) (term : CoreTerm)
     : List CoreTerm -> Nat -> CheckResult (Maybe Nat) :=
-  fix find (patterns : List CoreTerm) (index : Nat) : CheckResult (Maybe Nat) :=
-    match patterns with
+  fix find (patterns : List CoreTerm) (index : Nat) : CheckResult (Maybe Nat) := match patterns with
     | Nil => CheckOk(Maybe Nat, Nothing Nat)
-    | Cons pattern rest =>
-        check_bind Bool (Maybe Nat)
-          (check_from_normalize(Bool, eqTerm_checked fuel term (lift depth pattern)))
-          (fun (equal : Bool) =>
-            match equal with
-            | True => CheckOk(Maybe Nat, Just Nat index)
-            | False => find(rest, S index)
-            end)
+    | Cons pattern rest => check_bind Bool (Maybe Nat)
+        (check_from_normalize(Bool, eqTerm_checked fuel term (lift depth pattern)))
+        (fun (equal : Bool) =>
+          if equal then CheckOk(Maybe Nat, Just Nat index) else find(rest, S index))
     end;
 
 -- Abstract actual indices and the scrutinee, preserving binders inside the
@@ -39,138 +25,94 @@ def refine_abstract (fuel : Nat) (patterns : List CoreTerm) (count : Nat)
     : CoreTerm -> Nat -> CheckResult CoreTerm :=
   fix walk (term : CoreTerm) (depth : Nat) : CheckResult CoreTerm :=
     check_bind (Maybe Nat) CoreTerm (refine_pattern_index fuel depth term patterns Z)
-      (fun (found : Maybe Nat) =>
-        match found with
+      (fun (found : Maybe Nat) => match found with
         | Just index => CheckOk(CoreTerm, CRel (add(depth, sub(count, S index))))
-        | Nothing =>
-            match term with
+        | Nothing => match term with
             | CRel index =>
-                CheckOk CoreTerm
-                  (match compiler_le_nat depth index with
-                  | True => CRel (add count index)
-                  | False => term
-                  end)
-            | CSort _ => CheckOk CoreTerm term
-            | CConst _ => CheckOk CoreTerm term
-            | CInd _ => CheckOk CoreTerm term
-            | CConstruct _ _ _ => CheckOk CoreTerm term
-            | CStrBytes _ _ => CheckOk CoreTerm term
-            | CStrLit _ _ => CheckOk CoreTerm term
-            | CPi domain codomain =>
-                check_bind CoreTerm CoreTerm (walk domain depth)
-                  (fun (dom : CoreTerm) =>
-                    check_map CoreTerm CoreTerm (fun (cod : CoreTerm) => CPi dom cod)
-                      (walk(codomain, S depth)))
-            | CLam annotation body =>
-                check_bind CoreTerm CoreTerm (walk annotation depth)
+                CheckOk CoreTerm (if compiler_le_nat depth index then CRel (add count index) else term)
+            | CSort _ => CheckOk CoreTerm term | CConst _ => CheckOk CoreTerm term
+            | CInd _ => CheckOk CoreTerm term | CConstruct _ _ _ => CheckOk CoreTerm term
+            | CStrBytes _ _ => CheckOk CoreTerm term | CStrLit _ _ => CheckOk CoreTerm term
+            | CPi domain codomain => check_bind CoreTerm CoreTerm (walk domain depth)
+                (fun (dom : CoreTerm) =>
+                  check_map CoreTerm CoreTerm (fun (cod : CoreTerm) => CPi dom cod)
+                    (walk(codomain, S depth)))
+            | CLam annotation body => check_bind CoreTerm CoreTerm (walk annotation depth)
+                (fun (ann : CoreTerm) =>
+                  check_map CoreTerm CoreTerm (fun (rest : CoreTerm) => CLam ann rest)
+                    (walk(body, S depth)))
+            | CApp function argument => check_bind CoreTerm CoreTerm (walk function depth)
+                (fun (fn : CoreTerm) =>
+                  check_map CoreTerm CoreTerm (fun (arg : CoreTerm) => CApp fn arg)
+                    (walk argument depth))
+            | CLetIn value annotation body => check_bind CoreTerm CoreTerm (walk value depth)
+                (fun (val : CoreTerm) => check_bind CoreTerm CoreTerm (walk annotation depth)
                   (fun (ann : CoreTerm) =>
-                    check_map CoreTerm CoreTerm (fun (rest : CoreTerm) => CLam ann rest)
-                      (walk(body, S depth)))
-            | CApp function argument =>
-                check_bind CoreTerm CoreTerm (walk function depth)
-                  (fun (fn : CoreTerm) =>
-                    check_map CoreTerm CoreTerm (fun (arg : CoreTerm) => CApp fn arg)
-                      (walk argument depth))
-            | CLetIn value annotation body =>
-                check_bind CoreTerm CoreTerm (walk value depth)
-                  (fun (val : CoreTerm) =>
-                    check_bind CoreTerm CoreTerm (walk annotation depth)
-                      (fun (ann : CoreTerm) =>
-                        check_map CoreTerm CoreTerm
-                          (fun (rest : CoreTerm) => CLetIn val ann rest)
-                          (walk(body, S depth))))
-            | CFix name rec_arg arity annotation body =>
-                check_bind CoreTerm CoreTerm (walk annotation depth)
-                  (fun (ann : CoreTerm) =>
-                    check_map CoreTerm CoreTerm
-                      (fun (rest : CoreTerm) => CFix name rec_arg arity ann rest)
-                      (walk(body, S depth)))
+                    check_map CoreTerm CoreTerm (fun (rest : CoreTerm) => CLetIn val ann rest)
+                      (walk(body, S depth))))
+            | CFix name rec_arg arity annotation body => check_bind CoreTerm CoreTerm (walk annotation depth)
+                  (fun (ann : CoreTerm) => check_map CoreTerm CoreTerm
+                    (fun (rest : CoreTerm) => CFix name rec_arg arity ann rest)
+                    (walk(body, S depth)))
             | CCase info predicate scrutinee branches =>
-                check_bind CoreTerm CoreTerm (walk predicate depth)
-                  (fun (motive : CoreTerm) =>
-                    check_bind CoreTerm CoreTerm (walk scrutinee depth)
-                      (fun (scrut : CoreTerm) =>
-                        check_map (List CoreTerm) CoreTerm
-                          (fun (bodies : List CoreTerm) => CCase info motive scrut bodies)
-                          ((fix visit (remaining : List CoreTerm) : CheckResult (List CoreTerm) :=
-                            match remaining with
-                            | Nil => CheckOk(List CoreTerm, Nil CoreTerm)
-                            | Cons branch rest =>
-                                check_bind CoreTerm (List CoreTerm) (walk branch depth)
-                                  (fun (body : CoreTerm) =>
-                                    check_map (List CoreTerm) (List CoreTerm)
-                                      (fun (tail : List CoreTerm) => Cons CoreTerm body tail)
-                                      (visit rest))
-                            end) branches)))
+                check_bind CoreTerm CoreTerm (walk predicate depth) (fun (motive : CoreTerm) =>
+                  check_bind CoreTerm CoreTerm (walk scrutinee depth) (fun (scrut : CoreTerm) =>
+                    check_map (List CoreTerm) CoreTerm
+                      (fun (bodies : List CoreTerm) => CCase info motive scrut bodies)
+                      ((fix visit (remaining : List CoreTerm) : CheckResult (List CoreTerm) :=
+                        match remaining with | Nil => CheckOk(List CoreTerm, Nil CoreTerm)
+                        | Cons branch rest => check_bind CoreTerm (List CoreTerm) (walk branch depth)
+                              (fun (body : CoreTerm) => check_map (List CoreTerm) (List CoreTerm)
+                                (fun (tail : List CoreTerm) => Cons CoreTerm body tail)
+                                (visit rest))
+                        end) branches)))
             end
         end);
 
 def refine_case_motive (fuel : Nat) (sig : CheckEnvironment) (decl : IndDecl)
     (args : List CoreTerm) (scrutinee : CoreTerm) (result : CoreTerm) : CheckResult CoreTerm :=
-    match decl with
-    | MkIndDecl ind parameters indices sort _ =>
-        let nparams : Nat := length Param parameters in
-        let nindices : Nat := length CoreTerm indices in
-        -- Inspect the index arguments only after the telescope passes its check.
-        let finish (index_arguments : List CoreTerm) (family : CoreTerm)
-            (index_telescope : CoreTerm) : CheckResult CoreTerm :=
-            check_bind PiList CoreTerm (peel_pis_checked_indexed sig fuel index_telescope)
-              (fun (telescope : PiList) =>
-                match telescope with
-                | MkPiList domains _ =>
-                    let patterns : List CoreTerm :=
-                      append(CoreTerm, index_arguments, [scrutinee] : List CoreTerm) in
-                    check_map CoreTerm CoreTerm
-                      (fun (body : CoreTerm) =>
-                        refine_mk_lams domains (CLam (apply_case_rels nindices family) body))
-                      (refine_abstract fuel patterns (S nindices) result Z)
-                end) in
-        (fix instantiate (count : Nat) (pending : List CoreTerm) (telescope : CoreTerm)
-            (family : CoreTerm) : CheckResult CoreTerm :=
-          match count with
-          | Z => finish pending family telescope
-          | S remaining =>
-              match pending with
-              | Nil => finish (Nil CoreTerm) family telescope
-              | Cons argument rest =>
-                  check_bind PiParts CoreTerm (pi_view_checked_indexed fuel sig telescope)
-                    (fun (parts : PiParts) =>
-                      match parts with
-                      | MkPi _ codomain => instantiate remaining rest (subst argument codomain)
-                          (CApp family (lift nindices argument))
-                      end)
-              end
-          end) nparams args (mk_pis(params_types parameters, mk_pis(indices, CSort sort))) (CInd ind)
-    end;
+    let (MkIndDecl ind parameters indices sort _) := decl in
+    let nparams : Nat := length Param parameters in
+    let nindices : Nat := length CoreTerm indices in
+    -- Inspect the index arguments only after the telescope passes its check.
+    let finish (index_arguments : List CoreTerm) (family : CoreTerm)
+        (index_telescope : CoreTerm) : CheckResult CoreTerm :=
+        check_bind PiList CoreTerm (peel_pis_checked_indexed sig fuel index_telescope)
+          (fun (telescope : PiList) =>
+            let (MkPiList domains _) := telescope in
+            let patterns : List CoreTerm := append(CoreTerm, index_arguments, [scrutinee] : List CoreTerm) in
+            check_map CoreTerm CoreTerm (fun (body : CoreTerm) =>
+                refine_mk_lams domains (CLam (apply_case_rels nindices family) body))
+              (refine_abstract fuel patterns (S nindices) result Z)) in
+    (fix instantiate (count : Nat) (pending : List CoreTerm) (telescope : CoreTerm)
+        (family : CoreTerm) : CheckResult CoreTerm :=
+      match count with | Z => finish pending family telescope
+      | S remaining => match pending with | Nil => finish (Nil CoreTerm) family telescope
+          | Cons argument rest => check_bind PiParts CoreTerm (pi_view_checked_indexed fuel sig telescope)
+                (fun (parts : PiParts) =>
+                  let (MkPi _ codomain) := parts in
+                  instantiate remaining rest (subst argument codomain) (CApp family (lift nindices argument)))
+          end
+      end) nparams args (mk_pis(params_types parameters, mk_pis(indices, CSort sort))) (CInd ind);
 
 -- Removing a constructor scope is possible only if its result does not depend
 -- on any constructor field. A round trip proves that no variable was captured.
 def refine_outer_type (fuel : Nat) : Nat -> CoreTerm -> CheckResult CoreTerm :=
-  fix outside (binders : Nat) (typ : CoreTerm) : CheckResult CoreTerm :=
-    match binders with
+  fix outside (binders : Nat) (typ : CoreTerm) : CheckResult CoreTerm := match binders with
     | Z => CheckOk CoreTerm typ
-    | S remaining =>
-        let candidate : CoreTerm := subst(CSort Z, typ) in
-        check_bind Bool CoreTerm
-          (check_from_normalize(Bool, eqTerm_checked fuel (lift 1 candidate) typ))
+    | S remaining => let candidate : CoreTerm := subst(CSort Z, typ) in
+        check_bind Bool CoreTerm (check_from_normalize(Bool, eqTerm_checked fuel (lift 1 candidate) typ))
           (fun (equal : Bool) =>
-            match equal with
-            | False => CheckErr(CoreTerm, CheckTypeFailure CheckCaseMotive)
-            | True => outside remaining candidate
-            end)
+            if equal then outside remaining candidate
+            else CheckErr(CoreTerm, CheckTypeFailure CheckCaseMotive))
     end;
 
-def refine_telescope_tail (fuel : Nat) (sig : CheckEnvironment)
-    : Nat -> CoreTerm -> CheckResult CoreTerm :=
-  fix tail (binders : Nat) (typ : CoreTerm) : CheckResult CoreTerm :=
-    match binders with
+def refine_telescope_tail (fuel : Nat) (sig : CheckEnvironment) : Nat -> CoreTerm -> CheckResult CoreTerm :=
+  fix tail (binders : Nat) (typ : CoreTerm) : CheckResult CoreTerm := match binders with
     | Z => CheckOk CoreTerm typ
-    | S remaining =>
-        check_bind PiParts CoreTerm (pi_view_checked_indexed fuel sig typ)
-          (fun (parts : PiParts) =>
-            match parts with
-            | MkPi _ codomain => tail remaining codomain
-            end)
+    | S remaining => check_bind PiParts CoreTerm (pi_view_checked_indexed fuel sig typ)
+        (fun (parts : PiParts) =>
+          let (MkPi _ codomain) := parts in tail remaining codomain)
     end;
 
 private inductive RefineBranchExpectation : Type :=
@@ -183,160 +125,117 @@ private def refine_branch_with_expectation
     (fuel : Nat) (sig : CheckEnvironment)
     : Nat -> RefineScope -> RefineBranchExpectation -> CoreTerm -> CoreTerm -> CheckResult CoreTerm :=
   fix branch (arity : Nat) (ctx : RefineScope) (expectation : RefineBranchExpectation)
-      (telescope : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm :=
-    match arity with
-    | Z =>
-        match expectation with
-        | RefineBranchInfer => refine ctx (Nothing CoreTerm) body
+      (telescope : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm := match arity with
+    | Z => match expectation with | RefineBranchInfer => refine ctx (Nothing CoreTerm) body
         | RefineBranchUseTelescope => refine ctx (Just CoreTerm telescope) body
-        | RefineBranchExpected expected => refine ctx (Just CoreTerm expected) body
-        end
-    | S remaining =>
-        check_bind PiParts CoreTerm (refine_scope_pi_indexed fuel sig ctx telescope)
-          (fun (parts : PiParts) =>
-            check_bind CoreTerm CoreTerm
-              (check_from_maybe(CoreTerm, CheckMalformedCore CheckCaseMetadata, lamBody body))
-              (fun (inner : CoreTerm) =>
-                match parts with
-                | MkPi domain codomain =>
-                    let inner_expectation : CheckResult RefineBranchExpectation :=
-                      match expectation with
-                      | RefineBranchInfer => CheckOk RefineBranchExpectation expectation
-                      | RefineBranchUseTelescope => CheckOk RefineBranchExpectation expectation
-                      | RefineBranchExpected expected =>
-                          check_map PiParts RefineBranchExpectation
-                            (fun (expected_parts : PiParts) =>
-                              match expected_parts with
-                              | MkPi _ cod => RefineBranchExpected cod
-                              end) (refine_scope_pi_indexed fuel sig ctx expected)
-                      end in
-                    check_bind RefineBranchExpectation CoreTerm inner_expectation
-                      (fun (expected_body : RefineBranchExpectation) =>
-                        check_map CoreTerm CoreTerm (fun (refined : CoreTerm) => CLam domain refined)
-                          (branch remaining (refine_scope_assume ctx domain) expected_body codomain inner))
-                end))
+        | RefineBranchExpected expected => refine ctx (Just CoreTerm expected) body end
+    | S remaining => check_bind PiParts CoreTerm (refine_scope_pi_indexed fuel sig ctx telescope)
+        (fun (parts : PiParts) => check_bind CoreTerm CoreTerm
+            (check_from_maybe(CoreTerm, CheckMalformedCore CheckCaseMetadata, lamBody body))
+            (fun (inner : CoreTerm) =>
+              let (MkPi domain codomain) := parts in
+              let inner_expectation : CheckResult RefineBranchExpectation := match expectation with
+                | RefineBranchInfer => CheckOk RefineBranchExpectation expectation
+                | RefineBranchUseTelescope => CheckOk RefineBranchExpectation expectation
+                | RefineBranchExpected expected => check_map PiParts RefineBranchExpectation
+                    (fun (expected_parts : PiParts) =>
+                      let (MkPi _ cod) := expected_parts in
+                      RefineBranchExpected cod) (refine_scope_pi_indexed fuel sig ctx expected)
+                end in
+              check_bind RefineBranchExpectation CoreTerm inner_expectation
+                (fun (expected_body : RefineBranchExpectation) =>
+                  check_map CoreTerm CoreTerm (fun (refined : CoreTerm) => CLam domain refined)
+                    (branch remaining (refine_scope_assume ctx domain) expected_body codomain inner))))
     end;
 
-def refine_branch
-    (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+def refine_branch (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (arity : Nat) (ctx : RefineScope)
     (result : Maybe CoreTerm) (telescope : CoreTerm) (body : CoreTerm) : CheckResult CoreTerm :=
-    let expectation : RefineBranchExpectation :=
-      match result with
-      | Nothing => RefineBranchInfer
-      | Just expected => RefineBranchExpected expected
+    let expectation : RefineBranchExpectation := match result with
+      | Nothing => RefineBranchInfer | Just expected => RefineBranchExpected expected
       end in
     refine_branch_with_expectation refine fuel sig arity ctx expectation telescope body;
 
-def refine_case_result
-    (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+def refine_case_result (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (ctx : RefineScope) (params : List CoreTerm)
-    (ctors : List Ctor) (bodies : List CoreTerm) : CheckResult CoreTerm :=
-    match ctors, bodies with
+    (ctors : List Ctor) (bodies : List CoreTerm) : CheckResult CoreTerm := match ctors, bodies with
     | Nil, Nil => CheckErr(CoreTerm, CheckTypeFailure CheckCaseMotive)
     | Nil, Cons _ _ => CheckErr(CoreTerm, CheckMalformedCore CheckCaseMetadata)
     | Cons _ _, Nil => CheckErr(CoreTerm, CheckMalformedCore CheckCaseMetadata)
-    | Cons ctor _, Cons body _ =>
-        match ctor with
-        | MkCtor _ ctor_type =>
-            check_bind CoreTerm CoreTerm (instantiate_params_checked_indexed fuel sig params ctor_type)
-              (fun (telescope : CoreTerm) =>
-                check_bind PiList CoreTerm (peel_pis_checked_indexed sig fuel telescope)
-                  (fun (parts : PiList) =>
-                    match parts with
-                    | MkPiList domains _ =>
-                        let arity : Nat := length CoreTerm domains in
-                        check_bind CoreTerm CoreTerm
-                          (refine_branch refine fuel sig arity ctx (Nothing CoreTerm) telescope body)
-                          (fun (refined : CoreTerm) =>
-                            check_bind CoreTerm CoreTerm (refine_scope_infer_indexed fuel sig ctx refined)
-                              (fun (typ : CoreTerm) =>
-                                check_bind CoreTerm CoreTerm (refine_telescope_tail fuel sig arity typ)
-                                  (fun (result : CoreTerm) => refine_outer_type fuel arity result)))
-                    end))
-        end
+    | Cons ctor _, Cons body _ => let (MkCtor _ ctor_type) := ctor in
+        check_bind CoreTerm CoreTerm (instantiate_params_checked_indexed fuel sig params ctor_type)
+          (fun (telescope : CoreTerm) =>
+            check_bind PiList CoreTerm (peel_pis_checked_indexed sig fuel telescope) (fun (parts : PiList) =>
+                let (MkPiList domains _) := parts in
+                let arity : Nat := length CoreTerm domains in
+                check_bind CoreTerm CoreTerm
+                  (refine_branch refine fuel sig arity ctx (Nothing CoreTerm) telescope body)
+                  (fun (refined : CoreTerm) =>
+                    check_bind CoreTerm CoreTerm (refine_scope_infer_indexed fuel sig ctx refined)
+                      (fun (typ : CoreTerm) =>
+                        check_bind CoreTerm CoreTerm (refine_telescope_tail fuel sig arity typ)
+                          (fun (result : CoreTerm) => refine_outer_type fuel arity result)))))
     end;
 
-def refine_case_branches
-    (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+def refine_case_branches (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (ctx : RefineScope)
     (ind : Nat) (nparams : Nat) (nindices : Nat) (args : List CoreTerm) (predicate : CoreTerm)
     : List Ctor -> List Nat -> List CoreTerm -> Nat -> CheckResult (List CoreTerm) :=
   fix visit (ctors : List Ctor) (arities : List Nat) (bodies : List CoreTerm) (index : Nat)
-      : CheckResult (List CoreTerm) :=
-    match ctors with
-    | Nil =>
-        match arities, bodies with
-        | Nil, Nil => CheckOk(List CoreTerm, Nil CoreTerm)
+      : CheckResult (List CoreTerm) := match ctors with
+    | Nil => match arities, bodies with | Nil, Nil => CheckOk(List CoreTerm, Nil CoreTerm)
         | Nil, Cons _ _ => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata)
         | Cons _ _, Nil => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata)
-        | Cons _ _, Cons _ _ => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata)
-        end
-    | Cons ctor rest =>
-        match arities, bodies with
+        | Cons _ _, Cons _ _ => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata) end
+    | Cons ctor rest => match arities, bodies with
         | Nil, Nil => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata)
         | Nil, Cons _ _ => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata)
         | Cons _ _, Nil => CheckErr(List CoreTerm, CheckMalformedCore CheckCaseMetadata)
-        | Cons arity arities', Cons body bodies' =>
-            check_bind CoreTerm (List CoreTerm)
+        | Cons arity arities', Cons body bodies' => check_bind CoreTerm (List CoreTerm)
               (infer_branch_expected_checked fuel sig ind nparams nindices args predicate index arity ctor)
-              (fun (expected : CoreTerm) =>
-                check_bind CoreTerm (List CoreTerm)
-                  (refine_branch_with_expectation refine fuel sig arity ctx RefineBranchUseTelescope expected body)
-                  (fun (refined : CoreTerm) =>
-                    check_map (List CoreTerm) (List CoreTerm)
-                      (fun (tail : List CoreTerm) => Cons CoreTerm refined tail)
-                      (visit rest arities' bodies' (S index))))
+              (fun (expected : CoreTerm) => check_bind CoreTerm (List CoreTerm)
+                (refine_branch_with_expectation refine fuel sig arity ctx RefineBranchUseTelescope expected body)
+                (fun (refined : CoreTerm) => check_map (List CoreTerm) (List CoreTerm)
+                  (fun (tail : List CoreTerm) => Cons CoreTerm refined tail)
+                  (visit rest arities' bodies' (S index))))
         end
     end;
 
-def refine_case
-    (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
+def refine_case (refine : RefineScope -> Maybe CoreTerm -> CoreTerm -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (ctx : RefineScope)
     (expected : Maybe CoreTerm) (info : CaseInfo) (scrutinee : CoreTerm)
     (bodies : List CoreTerm) : CheckResult CoreTerm :=
-    check_bind CoreTerm CoreTerm (refine ctx (Nothing CoreTerm) scrutinee)
-      (fun (scrut : CoreTerm) =>
+    check_bind CoreTerm CoreTerm (refine ctx (Nothing CoreTerm) scrutinee) (fun (scrut : CoreTerm) =>
         let expanded_scrutinee : CoreTerm := refine_scope_expand ctx scrut in
         check_bind CoreTerm CoreTerm
           (infer_checked_worker fuel sig (refine_scope_context ctx) (IGTerm expanded_scrutinee))
-          (fun (scrut_type : CoreTerm) =>
-            check_bind CoreTerm CoreTerm
+          (fun (scrut_type : CoreTerm) => check_bind CoreTerm CoreTerm
               (check_from_normalize(CoreTerm, normalize_checked_worker fuel sig scrut_type))
               (fun (normal_type : CoreTerm) =>
                 check_bind Spine CoreTerm (check_from_normalize(Spine, app_spine_checked fuel normal_type))
-                  (fun (spine : Spine) =>
-                    match info, spine with
-                    | MkCaseInfo ind nparams arities, MkSpine head args =>
-                        check_bind IndDecl CoreTerm
+                  (fun (spine : Spine) => match info, spine with
+                    | MkCaseInfo ind nparams arities, MkSpine head args => check_bind IndDecl CoreTerm
                           (check_from_maybe(IndDecl, CheckMalformedCore (CheckUnknownInductive ind), check_environment_ind ind sig))
-                          (fun (decl : IndDecl) =>
-                            check_bind Nat CoreTerm
+                          (fun (decl : IndDecl) => check_bind Nat CoreTerm
                               (check_from_maybe(Nat, CheckTypeFailure CheckCaseMotive, asInd head))
                               (fun (actual_ind : Nat) =>
-                                match decl with
-                                | MkIndDecl _ parameters indices _ ctors =>
-                                    check_bind Unit CoreTerm
-                                      (check_require
-                                        (andb (eqNat actual_ind ind)
-                                          (andb (eqNat(nparams, length Param parameters))
-                                            (eqNat(length CoreTerm args, add(nparams, length CoreTerm indices)))))
-                                        (CheckMalformedCore CheckCaseMetadata))
-                                      (fun (_metadata : Unit) =>
-                                        let result : CheckResult CoreTerm :=
-                                          match expected with
-                                          | Just typ => CheckOk(CoreTerm, refine_scope_expand ctx typ)
-                                          | Nothing => refine_case_result refine fuel sig ctx
-                                              (take CoreTerm nparams args) ctors bodies
-                                          end in
-                                        check_bind CoreTerm CoreTerm result
-                                          (fun (result_type : CoreTerm) =>
-                                            check_bind CoreTerm CoreTerm
-                                              (refine_case_motive fuel sig decl args expanded_scrutinee result_type)
-                                              (fun (predicate : CoreTerm) =>
-                                                check_map (List CoreTerm) CoreTerm
-                                                  (fun (branches : List CoreTerm) => CCase info predicate scrut branches)
-                                                  (refine_case_branches refine fuel sig ctx ind nparams
-                                                    (length CoreTerm indices) args predicate ctors arities bodies Z))))
-                                end))
+                                let (MkIndDecl _ parameters indices _ ctors) := decl in
+                                check_bind Unit CoreTerm
+                                  (check_require (andb (eqNat actual_ind ind)
+                                      (andb (eqNat(nparams, length Param parameters))
+                                        (eqNat(length CoreTerm args, add(nparams, length CoreTerm indices)))))
+                                    (CheckMalformedCore CheckCaseMetadata))
+                                  (fun (_metadata : Unit) =>
+                                    let result : CheckResult CoreTerm := match expected with
+                                      | Just typ => CheckOk(CoreTerm, refine_scope_expand ctx typ)
+                                      | Nothing => refine_case_result refine fuel sig ctx
+                                          (take CoreTerm nparams args) ctors bodies
+                                      end in
+                                    check_bind CoreTerm CoreTerm result
+                                      (fun (result_type : CoreTerm) => check_bind CoreTerm CoreTerm
+                                          (refine_case_motive fuel sig decl args expanded_scrutinee result_type)
+                                          (fun (predicate : CoreTerm) => check_map (List CoreTerm) CoreTerm
+                                              (fun (branches : List CoreTerm) => CCase info predicate scrut branches)
+                                              (refine_case_branches refine fuel sig ctx ind nparams
+                                                (length CoreTerm indices) args predicate ctors arities bodies Z))))))
                     end))));

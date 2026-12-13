@@ -21,8 +21,7 @@ def check_input_case (info : CaseInfo) (pending : List CheckInputWork) : List Ch
 
 def check_input_term_children (term : CoreTerm) (pending : List CheckInputWork) : List CheckInputWork :=
     match term with
-    | CRel _ => pending
-    | CSort _ => pending
+    | CRel _ => pending | CSort _ => pending
     | CPi domain codomain => Cons CheckInputWork (CheckInputTerm domain)
         (Cons CheckInputWork (CheckInputTerm codomain) pending)
     | CLam annotation body => Cons CheckInputWork (CheckInputTerm annotation)
@@ -31,9 +30,7 @@ def check_input_term_children (term : CoreTerm) (pending : List CheckInputWork) 
         (Cons CheckInputWork (CheckInputTerm argument) pending)
     | CLetIn value annotation body => Cons CheckInputWork (CheckInputTerm value)
         (Cons(CheckInputWork, CheckInputTerm annotation, Cons CheckInputWork (CheckInputTerm body) pending))
-    | CConst _ => pending
-    | CInd _ => pending
-    | CConstruct _ _ _ => pending
+    | CConst _ => pending | CInd _ => pending | CConstruct _ _ _ => pending
     | CStrLit _ _ => pending
     | CStrBytes bytes _ => Cons CheckInputWork (CheckInputNaturals bytes) pending
     | CCase info predicate scrutinee branches =>
@@ -48,20 +45,16 @@ def check_input_item_children (item : FileItem) (pending : List CheckInputWork) 
     | FDef _ typ body => Cons(CheckInputWork, CheckInputTerm typ, Cons CheckInputWork (CheckInputTerm body) pending)
     | FAxiom _ typ => Cons CheckInputWork (CheckInputTerm typ) pending
     | FInd decl => Cons CheckInputWork (CheckInputInd decl) pending
-    | FIntrinsic _ typ key specialization =>
-        Cons CheckInputWork (CheckInputTerm typ)
+    | FIntrinsic _ typ key specialization => Cons CheckInputWork (CheckInputTerm typ)
           (Cons CheckInputWork (CheckInputNaturals key)
             (match specialization with
              | Nothing => pending | Just term => Cons CheckInputWork (CheckInputTerm term) pending end))
     | FExtern _ typ _ => Cons CheckInputWork (CheckInputTerm typ) pending
-    | FRepresentation _ key => Cons CheckInputWork (CheckInputNaturals key) pending
-    end;
+    | FRepresentation _ key => Cons CheckInputWork (CheckInputNaturals key) pending end;
 
 def check_input_children (work : CheckInputWork) (pending : List CheckInputWork) : List CheckInputWork :=
-    match work with
-    | CheckInputTerm term => check_input_term_children term pending
-    | CheckInputTerms terms => match terms with
-        | Nil => pending
+    match work with | CheckInputTerm term => check_input_term_children term pending
+    | CheckInputTerms terms => match terms with | Nil => pending
         | Cons term rest => Cons(CheckInputWork, CheckInputTerm term, Cons CheckInputWork (CheckInputTerms rest) pending)
         end
     | CheckInputNaturals values => match values with
@@ -80,8 +73,7 @@ def check_input_children (work : CheckInputWork) (pending : List CheckInputWork)
         | MkIndDecl _ params indices _ ctors => Cons CheckInputWork (CheckInputParams params)
             (Cons(CheckInputWork, CheckInputTerms indices, Cons CheckInputWork (CheckInputCtors ctors) pending))
         end
-    | CheckInputItem item => check_input_item_children item pending
-    end;
+    | CheckInputItem item => check_input_item_children item pending end;
 
 -- Checking emptiness first admits an input costing exactly the stated budget.
 -- A batch returns its unvisited work and remaining budget. This bounds the C
@@ -93,40 +85,30 @@ inductive CheckInputProgress : Type :=
 
 def check_input_work_batch : Nat -> Nat -> List CheckInputWork -> CheckInputProgress :=
   fix visit (batch : Nat) (fuel : Nat) (pending : List CheckInputWork) : CheckInputProgress :=
-    match pending with
-    | Nil => CheckInputDone fuel
-    | Cons work rest => match fuel with
-        | Z => CheckInputExhausted
-        | S remaining => match batch with
-            | Z => CheckInputPending fuel pending
-            | S next => visit next remaining (check_input_children work rest)
-            end
-        end
-    end;
+    if let Cons work rest := pending then
+      if let S remaining := fuel then
+        if let S next := batch then visit next remaining (check_input_children work rest)
+        else CheckInputPending fuel pending
+      else CheckInputExhausted
+    else CheckInputDone fuel;
 
 def check_input_work_remaining (fuel : Nat) (pending : List CheckInputWork) : Maybe Nat :=
     (fix batches (guard : Nat) (remaining : Nat) (work : List CheckInputWork) : Maybe Nat :=
       match check_input_work_batch fuel1k remaining work with
-      | CheckInputDone left => Just Nat left
-      | CheckInputExhausted => Nothing Nat
-      | CheckInputPending left rest => match guard with
-          | Z => Nothing Nat | S next => batches next left rest
-          end
+      | CheckInputDone left => Just Nat left | CheckInputExhausted => Nothing Nat
+      | CheckInputPending left rest => if let S next := guard then batches next left rest else Nothing Nat
       end) fuel fuel pending;
 
 def check_input_within_limit (pending : List CheckInputWork) : Bool :=
-    match check_input_work_remaining checker_input_work_limit pending with
-    | Nothing => False | Just _ => True end;
+    if let Just _ := check_input_work_remaining checker_input_work_limit pending then True else False;
 
 def check_input_guard (A : Type) (pending : List CheckInputWork)
     (run : Unit -> CheckResult A) : CheckResult A :=
-    match check_input_within_limit pending with
-    | False => CheckErr A CheckResourceLimit | True => run MkUnit end;
+    if check_input_within_limit pending then run MkUnit else CheckErr A CheckResourceLimit;
 
 def check_input_normalize_guard (A : Type) (pending : List CheckInputWork)
     (run : Unit -> NormalizeResult A) : NormalizeResult A :=
-    match check_input_within_limit pending with
-    | False => NormalizeExhausted A | True => run MkUnit end;
+    if check_input_within_limit pending then run MkUnit else NormalizeExhausted A;
 
 def NormalizeWork (A : Type) : Type := NormalizeResult (Pair Nat A);
 
@@ -135,8 +117,7 @@ def normalize_work_pure (A : Type) (remaining : Nat) (value : A) : NormalizeWork
 
 def normalize_work_bind (A : Type) (B : Type) (result : NormalizeWork A)
     (next : Nat -> A -> NormalizeWork B) : NormalizeWork B :=
-    normalize_bind (Pair Nat A) (Pair Nat B) result
-      (fun (progress : Pair Nat A) =>
+    normalize_bind (Pair Nat A) (Pair Nat B) result (fun (progress : Pair Nat A) =>
         match progress with | MkPair remaining value => next remaining value end);
 
 def normalize_work_keep (A : Type) (remaining : Nat) (result : NormalizeResult A) : NormalizeWork A :=
@@ -146,8 +127,7 @@ def normalize_work_finish (A : Type) (result : NormalizeWork A) : NormalizeResul
     normalize_bind (Pair Nat A) A result
       (fun (progress : Pair Nat A) => match progress with | MkPair _ value => Normalized A value end);
 
-def normalize_pair_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
-    (remaining : Nat)
+def normalize_pair_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm) (remaining : Nat)
     (build : CoreTerm -> CoreTerm -> CoreTerm) (first : CoreTerm) (second : CoreTerm)
     : NormalizeWork CoreTerm :=
     normalize_work_bind CoreTerm CoreTerm (reduce remaining first)
@@ -160,56 +140,42 @@ def normalize_terms_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
     : Nat -> Nat -> List CoreTerm -> NormalizeWork (List CoreTerm) :=
     fix normalize_terms (fuel : Nat) (remaining : Nat) (terms : List CoreTerm)
         : NormalizeWork (List CoreTerm) :=
-      match fuel with
-      | Z => NormalizeExhausted (Pair Nat (List CoreTerm))
-      | S fuel' =>
-          match terms with
-          | Nil => normalize_work_pure(List CoreTerm, remaining, Nil CoreTerm)
-          | Cons branch rest =>
-              normalize_work_bind CoreTerm (List CoreTerm) (reduce remaining branch)
-                (fun (after_head : Nat) (head : CoreTerm) =>
-                  normalize_work_bind (List CoreTerm) (List CoreTerm)
-                    (normalize_terms fuel' after_head rest)
-                    (fun (after_tail : Nat) (tail : List CoreTerm) =>
-                      normalize_work_pure(List CoreTerm, after_tail, Cons CoreTerm head tail)))
-          end
-      end;
+      if let S fuel' := fuel then
+        if let Cons branch rest := terms then
+          normalize_work_bind CoreTerm (List CoreTerm) (reduce remaining branch)
+            (fun (after_head : Nat) (head : CoreTerm) =>
+              normalize_work_bind (List CoreTerm) (List CoreTerm) (normalize_terms fuel' after_head rest)
+                (fun (after_tail : Nat) (tail : List CoreTerm) =>
+                  normalize_work_pure(List CoreTerm, after_tail, Cons CoreTerm head tail)))
+        else normalize_work_pure(List CoreTerm, remaining, Nil CoreTerm)
+      else NormalizeExhausted (Pair Nat (List CoreTerm));
 
 -- Normalize a neutral application spine once, rather than normalizing each
 -- growing function prefix again. The head was already exposed by WHNF.
 def normalize_spine_form_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
     (fuel : Nat) (remaining : Nat) (term : CoreTerm) : NormalizeWork CoreTerm :=
-    normalize_bind Spine (Pair Nat CoreTerm) (app_spine_checked fuel term)
-      (fun (spine : Spine) =>
-        match spine with
-        | MkSpine head arguments =>
-            normalize_work_bind CoreTerm CoreTerm (reduce remaining head)
-              (fun (after_head : Nat) (function : CoreTerm) =>
-                normalize_work_bind (List CoreTerm) CoreTerm (normalize_terms_work reduce fuel after_head arguments)
-                  (fun (after_arguments : Nat) (normalized : List CoreTerm) =>
-                    normalize_work_pure(CoreTerm, after_arguments, mk_app function normalized)))
-        end);
+    normalize_bind Spine (Pair Nat CoreTerm) (app_spine_checked fuel term) (fun (spine : Spine) =>
+        let (MkSpine head arguments) := spine in
+        normalize_work_bind CoreTerm CoreTerm (reduce remaining head)
+          (fun (after_head : Nat) (function : CoreTerm) => normalize_work_bind (List CoreTerm) CoreTerm
+              (normalize_terms_work reduce fuel after_head arguments)
+              (fun (after_arguments : Nat) (normalized : List CoreTerm) =>
+                normalize_work_pure(CoreTerm, after_arguments, mk_app function normalized))));
 
 def normalize_form_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
-    (fuel : Nat) (remaining : Nat) (term : CoreTerm) : NormalizeWork CoreTerm :=
-    match term with
-    | CPi domain codomain =>
-        normalize_pair_work reduce remaining
+    (fuel : Nat) (remaining : Nat) (term : CoreTerm) : NormalizeWork CoreTerm := match term with
+    | CPi domain codomain => normalize_pair_work reduce remaining
           (fun (left : CoreTerm) (right : CoreTerm) => CPi left right) domain codomain
-    | CLam annotation body =>
-        normalize_pair_work reduce remaining
+    | CLam annotation body => normalize_pair_work reduce remaining
           (fun (left : CoreTerm) (right : CoreTerm) => CLam left right) annotation body
     | CApp _ _ => normalize_spine_form_work reduce fuel remaining term
-    | CFix name rec_arg arity annotation body =>
-        normalize_pair_work reduce remaining
+    | CFix name rec_arg arity annotation body => normalize_pair_work reduce remaining
           (fun (left : CoreTerm) (right : CoreTerm) => CFix name rec_arg arity left right)
           annotation body
-    | CCase info motive scrutinee branches =>
-        normalize_work_bind CoreTerm CoreTerm (reduce remaining motive)
+    | CCase info motive scrutinee branches => normalize_work_bind CoreTerm CoreTerm (reduce remaining motive)
           (fun (after_motive : Nat) (predicate : CoreTerm) =>
             normalize_work_bind CoreTerm CoreTerm (reduce after_motive scrutinee)
-              (fun (after_scrutinee : Nat) (value : CoreTerm) =>
-                normalize_work_bind (List CoreTerm) CoreTerm
+              (fun (after_scrutinee : Nat) (value : CoreTerm) => normalize_work_bind (List CoreTerm) CoreTerm
                   (normalize_terms_work reduce fuel after_scrutinee branches)
                   (fun (after_branches : Nat) (normalized : List CoreTerm) =>
                     normalize_work_pure(CoreTerm, after_branches, CCase info predicate value normalized))))
@@ -220,8 +186,7 @@ def normalize_form_work (reduce : Nat -> CoreTerm -> NormalizeWork CoreTerm)
     | CInd _ => normalize_work_pure CoreTerm remaining term
     | CConstruct _ _ _ => normalize_work_pure CoreTerm remaining term
     | CStrBytes _ _ => normalize_work_pure CoreTerm remaining term
-    | CStrLit _ _ => NormalizeMalformed (Pair Nat CoreTerm) NormalizeUnresolvedLiteral
-    end;
+    | CStrLit _ _ => NormalizeMalformed (Pair Nat CoreTerm) NormalizeUnresolvedLiteral end;
 
 -- Local definitions are expanded by inference. Charge their demanded graph
 -- before substitution can turn a small let chain into an exponential tree.
@@ -234,31 +199,22 @@ inductive CheckExpansionWork : Type :=
 -- linear chain does not repeatedly walk all earlier aliases; open terms keep
 -- their original scope and expansion accounting.
 def check_expansion_local_value (definitions : List (Maybe CoreTerm)) (value : CoreTerm) : CoreTerm :=
-    match value with
-    | CRel index => match index with
-      | S _ => value
-      | Z => match definitions with
-        | Cons saved _ => match saved with
-          | Nothing => value
-          | Just prior => match prior with
+    if let CRel index := value then
+      if let Z := index then
+        if let Cons saved _ := definitions then
+          if let Just prior := saved then match prior with
             | CSort _ => prior | CConst _ => prior | CInd _ => prior
             | CConstruct _ _ _ => prior | CStrLit _ _ => prior | CStrBytes _ _ => prior
             | CRel _ => value | CPi _ _ => value | CLam _ _ => value
             | CApp _ _ => value | CLetIn _ _ _ => value | CCase _ _ _ _ => value
-            | CFix _ _ _ _ _ => value
-            end
-          end
-        | Nil => value
-        end
-      end
-    | CSort _ => value | CConst _ => value | CInd _ => value | CConstruct _ _ _ => value
-    | CStrLit _ _ => value | CStrBytes _ _ => value | CPi _ _ => value | CLam _ _ => value
-    | CApp _ _ => value | CLetIn _ _ _ => value | CCase _ _ _ _ => value | CFix _ _ _ _ _ => value
-    end;
+            | CFix _ _ _ _ _ => value end
+          else value
+        else value
+      else value
+    else value;
 
 def check_expansion_children (work : CheckExpansionWork)
-    (pending : List CheckExpansionWork) : List CheckExpansionWork :=
-    match work with
+    (pending : List CheckExpansionWork) : List CheckExpansionWork := match work with
     | CheckExpansionTerm definitions depth copies term =>
         let child (value : CoreTerm) (rest : List CheckExpansionWork) : List CheckExpansionWork :=
           Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies value) rest in
@@ -266,15 +222,15 @@ def check_expansion_children (work : CheckExpansionWork)
           Cons CheckExpansionWork
             (CheckExpansionTerm (Cons (Maybe CoreTerm) (Nothing CoreTerm) definitions) depth copies value) rest in
         match term with
-        | CRel index => match compiler_le_nat depth index with
-            | False => pending
-            | True => Cons CheckExpansionWork
-                (CheckExpansionLookup definitions (sub index depth) copies) pending end
+        | CRel index =>
+            if compiler_le_nat depth index then
+              Cons CheckExpansionWork (CheckExpansionLookup definitions (sub index depth) copies)
+                pending
+            else pending
         | CPi domain body => child domain (bound body pending)
         | CLam annotation body => child annotation (bound body pending)
         | CApp function argument => child function (child argument pending)
-        | CLetIn value annotation body =>
-            child value (child annotation
+        | CLetIn value annotation body => child value (child annotation
               (Cons CheckExpansionWork
                 (CheckExpansionTerm (Cons (Maybe CoreTerm)
                   (Just CoreTerm (check_expansion_local_value definitions value)) definitions) depth copies body)
@@ -283,61 +239,46 @@ def check_expansion_children (work : CheckExpansionWork)
         | CCase _ predicate scrutinee branches => child predicate (child scrutinee
             (Cons CheckExpansionWork (CheckExpansionTerms definitions depth copies branches) pending))
         | CSort _ => pending | CConst _ => pending | CInd _ => pending
-        | CConstruct _ _ _ => pending | CStrLit _ _ => pending | CStrBytes _ _ => pending
-        end
-    | CheckExpansionTerms definitions depth copies terms => match terms with
-        | Nil => pending
+        | CConstruct _ _ _ => pending | CStrLit _ _ => pending | CStrBytes _ _ => pending end
+    | CheckExpansionTerms definitions depth copies terms => match terms with | Nil => pending
         | Cons term rest => Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies term)
             (Cons CheckExpansionWork (CheckExpansionTerms definitions depth copies rest) pending)
         end
-    | CheckExpansionLookup definitions index copies => match definitions with
-        | Nil => pending
+    | CheckExpansionLookup definitions index copies => match definitions with | Nil => pending
         | Cons value rest => match index with
             | S next => Cons CheckExpansionWork
                 (CheckExpansionLookup rest next
                   (match value with | Nothing => S copies | Just _ => copies end)) pending
-            | Z => match value with
-                | Nothing => pending
-                | Just term => Cons CheckExpansionWork (CheckExpansionTerm rest 0 copies term) pending
-                end
+            | Z => match value with | Nothing => pending
+                | Just term => Cons CheckExpansionWork (CheckExpansionTerm rest 0 copies term) pending end
             end
         end
     end;
 
-private def check_expansion_extra_cost (work : CheckExpansionWork) : Nat :=
-    match work with
-    | CheckExpansionTerm _ _ copies _ => copies
-    | CheckExpansionTerms _ _ copies _ => copies
-    | CheckExpansionLookup _ _ _ => Z
-    end;
+private def check_expansion_extra_cost (work : CheckExpansionWork) : Nat := match work with
+    | CheckExpansionTerm _ _ copies _ => copies | CheckExpansionTerms _ _ copies _ => copies
+    | CheckExpansionLookup _ _ _ => Z end;
 
 def check_expansion_batch : Nat -> Nat -> List CheckExpansionWork
     -> Maybe (Pair Nat (List CheckExpansionWork)) :=
   fix visit (batch : Nat) (fuel : Nat) (pending : List CheckExpansionWork)
       : Maybe (Pair Nat (List CheckExpansionWork)) :=
-    match pending with
-    | Nil => Just (Pair Nat (List CheckExpansionWork)) (MkPair Nat (List CheckExpansionWork) fuel pending)
-    | Cons work rest => match batch with
-        | Z => Just (Pair Nat (List CheckExpansionWork)) (MkPair Nat (List CheckExpansionWork) fuel pending)
-        | S next => let extra : Nat := check_expansion_extra_cost work in
-            match extra with
-            | Z => match fuel with
-                | Z => Nothing (Pair Nat (List CheckExpansionWork))
-                | S remaining => visit next remaining (check_expansion_children work rest)
-                end
-            | S _ => let cost : Nat := S extra in
-                match compiler_le_nat cost fuel with
-                | False => Nothing (Pair Nat (List CheckExpansionWork))
-                | True => visit next (sub fuel cost) (check_expansion_children work rest)
-                end
-            end
-        end
-    end;
+    if let Cons work rest := pending then
+      if let S next := batch then
+        let extra : Nat := check_expansion_extra_cost work in
+        if let Z := extra then
+          if let S remaining := fuel then visit next remaining (check_expansion_children work rest)
+          else Nothing (Pair Nat (List CheckExpansionWork))
+        else
+          let cost : Nat := S extra in
+          if compiler_le_nat cost fuel then visit next (sub fuel cost) (check_expansion_children work rest)
+          else Nothing (Pair Nat (List CheckExpansionWork))
+      else Just (Pair Nat (List CheckExpansionWork)) (MkPair Nat (List CheckExpansionWork) fuel pending)
+    else Just (Pair Nat (List CheckExpansionWork)) (MkPair Nat (List CheckExpansionWork) fuel pending);
 
 def check_expansion_within (term : CoreTerm) : Bool :=
     (fix batches (guard : Nat) (remaining : Nat) (work : List CheckExpansionWork) : Bool :=
-      match check_expansion_batch fuel1k remaining work with
-      | Nothing => False
+      match check_expansion_batch fuel1k remaining work with | Nothing => False
       | Just progress => match progress with | MkPair left rest => match rest with
           | Nil => True | Cons _ _ => match guard with
               | Z => False | S next => batches next left rest end
@@ -345,7 +286,5 @@ def check_expansion_within (term : CoreTerm) : Bool :=
       end) checker_input_work_limit checker_input_work_limit
         [CheckExpansionTerm (Nil (Maybe CoreTerm)) 0 0 term];
 
-def check_expansion_guard (A : Type) (term : CoreTerm)
-    (run : Unit -> CheckResult A) : CheckResult A :=
-    match check_expansion_within term with
-    | False => CheckErr A CheckResourceLimit | True => run MkUnit end;
+def check_expansion_guard (A : Type) (term : CoreTerm) (run : Unit -> CheckResult A) : CheckResult A :=
+    if check_expansion_within term then run MkUnit else CheckErr A CheckResourceLimit;

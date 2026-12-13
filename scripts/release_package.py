@@ -703,7 +703,7 @@ def write_sha256sums(out: Path) -> list[tuple[str, str]]:
         if path.is_file() and path.name != "SHA256SUMS":
             sums.append((sha256_file(path), path.name))
     (out / "SHA256SUMS").write_text(
-        "".join(f"{h}  {name}\n" for h, name in sums), encoding="utf-8"
+        "".join(f"{h}  {name}\n" for h, name in sums), encoding="utf-8", newline="\n"
     )
     return sums
 
@@ -886,7 +886,7 @@ def run_self_tests() -> None:
             if any(digest != sha256_file(out / name) for digest, name in sums):
                 raise SystemExit("release package self-test: stale checksum after report publication")
             expected = "".join(f"{digest}  {name}\n" for digest, name in sums)
-            if (out / "SHA256SUMS").read_text(encoding="utf-8") != expected:
+            if (out / "SHA256SUMS").read_bytes() != expected.encode("utf-8"):
                 raise SystemExit("release package self-test: checksum file differs from final artifacts")
     with tempfile.TemporaryDirectory(
         prefix="ouro-release-file-selftest-", dir=self_test_root

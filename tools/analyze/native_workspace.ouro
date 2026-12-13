@@ -1,9 +1,5 @@
-import "native_skeleton.ouro",
-  "../quality/order.ouro",
-  "../../std/fs_create.ouro",
-  "../../std/fs_bounded.ouro",
-  "../../std/fs.ouro",
-  "../../std/pathx.ouro";
+import "native_skeleton.ouro", "../quality/order.ouro", "../../std/fs_create.ouro",
+  "../../std/fs_bounded.ouro", "../../std/fs.ouro", "../../std/pathx.ouro";
 
 -- Keep this token through staging, worker execution and cleanup. It records a
 -- creation claim; path checks do not provide an enduring directory handle.
@@ -17,16 +13,14 @@ inductive NativeAnalyzeWorkspaceError : Type :=
   | AnalyzeWorkspaceIncomplete : NativeAnalyzeWorkspace -> String -> NativeAnalyzeWorkspaceError
   | AnalyzeWorkspaceRejected : String -> String -> NativeAnalyzeWorkspaceError;
 
-def native_analyze_workspace_error_message (error : NativeAnalyzeWorkspaceError) : String :=
-    match error with
+def native_analyze_workspace_error_message (error : NativeAnalyzeWorkspaceError) : String := match error with
     | AnalyzeWorkspaceFilesystem phase cause => str_cat3 phase ": " (fs_error_message cause)
     | AnalyzeWorkspaceRead path cause => str_cat3 path ": " (fs_bounded_read_error_message cause)
     | AnalyzeWorkspaceCreate path anchor cause => str_cat3
         (str_cat3 path ": " (fs_create_dir_error_message cause)) "; retained anchor: " anchor
     | AnalyzeWorkspaceIncomplete workspace cause => let (MkNativeAnalyzeWorkspace _ anchor root) :=
         workspace in
-      str_cat3 cause
-        "; retained created workspace and anchor: " (str_cat3 root "; " anchor)
+      str_cat3 cause "; retained created workspace and anchor: " (str_cat3 root "; " anchor)
     | AnalyzeWorkspaceRejected phase path => str_cat3 phase ": " path
     end;
 
@@ -53,8 +47,7 @@ def native_analyze_workspace_owner_text (workspace : NativeAnalyzeWorkspace) : S
 
 def native_analyze_workspace_mode_root (workspace : NativeAnalyzeWorkspace)
     (mode : NativeSkeletonMode) : String :=
-    fs_child (native_analyze_workspace_path workspace)
-      (match mode with
+    fs_child (native_analyze_workspace_path workspace) (match mode with
        | SkeletonLocal => "mode-local"
        | SkeletonFormat => "format"
        | SkeletonArchitecture => "architecture"
@@ -63,37 +56,30 @@ def native_analyze_workspace_mode_root (workspace : NativeAnalyzeWorkspace)
 def native_analyze_workspace_same_path (left : String) (right : String) : Bool :=
     str_eq (path_from_host left) (path_from_host right);
 
-def native_analyze_workspace_kind_is (directory : Bool) (kind : FsPathKind) : Bool :=
-    match kind with
-    | FsDirectory => directory
-    | FsRegularFile => notb directory
-    | FsUnsafeEntry => False
-    | FsPathUnavailable => False
+def native_analyze_workspace_kind_is (directory : Bool) (kind : FsPathKind) : Bool := match kind with
+    | FsDirectory => directory | FsRegularFile => notb directory
+    | FsUnsafeEntry => False | FsPathUnavailable => False
     end;
 
 def native_analyze_workspace_exact (path : String) (directory : Bool)
-    : IO (Either NativeAnalyzeWorkspaceError Unit) :=
-    match! fs_kind_checked path with
+    : IO (Either NativeAnalyzeWorkspaceError Unit) := match! fs_kind_checked path with
     | Left cause => io_pure(Either NativeAnalyzeWorkspaceError Unit,
         Left NativeAnalyzeWorkspaceError Unit (AnalyzeWorkspaceFilesystem "classify" cause))
     | Right kind => if native_analyze_workspace_kind_is directory kind then
         do let! actual := prim_fs_realpath path;
-                   if
-                     andb(notb(str_null actual), native_analyze_workspace_same_path actual path) then
-                     native_analyze_workspace_ok Unit MkUnit
-                   else native_analyze_workspace_fail Unit "canonical identity changed" path
+           if andb(notb(str_null actual), native_analyze_workspace_same_path actual path) then
+             native_analyze_workspace_ok Unit MkUnit
+           else native_analyze_workspace_fail Unit "canonical identity changed" path
       else native_analyze_workspace_fail Unit "unsafe or unavailable path" path
     end;
 
 def native_analyze_workspace_bytes (path : String) (expected : String)
-    : IO (Either NativeAnalyzeWorkspaceError Unit) :=
-    match! native_analyze_workspace_exact path False with
+    : IO (Either NativeAnalyzeWorkspaceError Unit) := match! native_analyze_workspace_exact path False with
     | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
     | Right _ => match! fs_read_bounded_checked (str_len expected) path with
       | Left cause => io_pure(Either NativeAnalyzeWorkspaceError Unit,
           Left NativeAnalyzeWorkspaceError Unit (AnalyzeWorkspaceRead path cause))
-      | Right text => if str_eq text expected then
-          native_analyze_workspace_exact path False
+      | Right text => if str_eq text expected then native_analyze_workspace_exact path False
         else native_analyze_workspace_fail Unit "file bytes changed" path
       end
     end;
@@ -101,8 +87,7 @@ def native_analyze_workspace_bytes (path : String) (expected : String)
 def native_analyze_workspace_check (workspace : NativeAnalyzeWorkspace)
     : IO (Either NativeAnalyzeWorkspaceError Unit) :=
     let (MkNativeAnalyzeWorkspace parent anchor root) := workspace in
-    (if
-      andb(native_analyze_workspace_same_path (path_dirname anchor) parent,
+    (if andb(native_analyze_workspace_same_path (path_dirname anchor) parent,
         native_analyze_workspace_same_path root (str_concat anchor ".dir")) then
       match! native_analyze_workspace_exact parent True with
       | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
@@ -110,8 +95,7 @@ def native_analyze_workspace_check (workspace : NativeAnalyzeWorkspace)
         | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
         | Right _ => match! native_analyze_workspace_exact root True with
           | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
-          | Right _ => native_analyze_workspace_bytes
-              (native_analyze_workspace_owner_path workspace)
+          | Right _ => native_analyze_workspace_bytes (native_analyze_workspace_owner_path workspace)
               (native_analyze_workspace_owner_text workspace)
           end
         end
@@ -125,13 +109,11 @@ def native_analyze_workspace_finish_creation (workspace : NativeAnalyzeWorkspace
     | Left error => io_pure(Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace,
         Left NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace error)
     | Right _ => do let! readable := prim_fs_listable root;
-                    if readable then
-                      match! fs_list_checked root with
+                    if readable then match! fs_list_checked root with
                       | Left cause => io_pure(Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace,
                           Left NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace (AnalyzeWorkspaceFilesystem "created root list" cause))
                       | Right names => if nullb String names then
-                          match! fs_write_checked
-                            (native_analyze_workspace_owner_path workspace)
+                          match! fs_write_checked (native_analyze_workspace_owner_path workspace)
                             (native_analyze_workspace_owner_text workspace) with
                           | Left cause => io_pure(Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace,
                               Left NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace (AnalyzeWorkspaceFilesystem "write owner marker" cause))
@@ -145,15 +127,13 @@ def native_analyze_workspace_finish_creation (workspace : NativeAnalyzeWorkspace
                         else
                           native_analyze_workspace_fail NativeAnalyzeWorkspace "created root is not empty" root
                       end
-                    else
-                      native_analyze_workspace_fail NativeAnalyzeWorkspace "created root unreadable" root
+                    else native_analyze_workspace_fail NativeAnalyzeWorkspace "created root unreadable" root
     end;
 
 -- The exclusive temp file remains present while its distinct sibling directory
 -- is owned. No file is deleted to reserve a directory name.
 def native_analyze_workspace_create (parent : String)
-    : IO (Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace) :=
-    match! fs_kind_checked parent with
+    : IO (Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace) := match! fs_kind_checked parent with
     | Left cause => io_pure(Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace,
         Left NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace (AnalyzeWorkspaceFilesystem "parent" cause))
     | Right classified => if native_analyze_workspace_kind_is True classified then
@@ -164,8 +144,7 @@ def native_analyze_workspace_create (parent : String)
                      do let! anchor := prim_fs_temp_file_in canonical;
                                  if str_null anchor then
                                    native_analyze_workspace_fail NativeAnalyzeWorkspace "create private anchor" canonical
-                                 else
-                                   let root : String := str_concat anchor ".dir" in
+                                 else let root : String := str_concat anchor ".dir" in
                                    let workspace : NativeAnalyzeWorkspace := MkNativeAnalyzeWorkspace canonical anchor root in
                                    match! native_analyze_workspace_bytes anchor "" with
                                    | Left error => io_pure(Either NativeAnalyzeWorkspaceError NativeAnalyzeWorkspace,
@@ -207,8 +186,7 @@ def native_analyze_workspace_component (name : String) : Bool :=
     native_analyze_workspace_component_with_key name (str_lower name);
 
 private def native_analyze_workspace_relative_parts (rel : String) : Maybe (List String) :=
-    if native_skeleton_relative rel then
-      let parts : List String := str_split rel 47 in
+    if native_skeleton_relative rel then let parts : List String := str_split rel 47 in
       if leb_nat (length String parts) 128 then
         if all String native_analyze_workspace_component parts then Just (List String) parts
         else Nothing (List String)
@@ -223,8 +201,7 @@ def native_analyze_workspace_list_any (path : String)
     match! native_analyze_workspace_exact path True with
     | Left error => io_pure(Either NativeAnalyzeWorkspaceError (List String), Left NativeAnalyzeWorkspaceError (List String) error)
     | Right _ => do let! readable := prim_fs_listable path;
-                    if readable then
-                      match! fs_list_checked path with
+                    if readable then match! fs_list_checked path with
                       | Left cause => io_pure(Either NativeAnalyzeWorkspaceError (List String),
                           Left NativeAnalyzeWorkspaceError (List String) (AnalyzeWorkspaceFilesystem "list" cause))
                       | Right names => do let! after := native_analyze_workspace_exact path True;
@@ -240,41 +217,31 @@ def native_analyze_workspace_list_any (path : String)
 
 def native_analyze_workspace_names_safe (names : List String) : Bool :=
     let keys : Maybe (List String) :=
-      (fix collect (remaining : List String) : Maybe (List String) :=
-        match remaining with
+      (fix collect (remaining : List String) : Maybe (List String) := match remaining with
         | Nil => Just (List String) []
-        | Cons name rest =>
-            let lower : String := str_lower name in
-            if native_analyze_workspace_component_with_key name lower then
-              match collect rest with
-              | Nothing => Nothing (List String)
-              | Just tail => Just (List String) (Cons String lower tail)
+        | Cons name rest => let lower : String := str_lower name in
+            if native_analyze_workspace_component_with_key name lower then match collect rest with
+              | Nothing => Nothing (List String) | Just tail => Just (List String) (Cons String lower tail)
               end
             else Nothing (List String)
         end) names in
     match keys with
     | Nothing => False
-    | Just values =>
-        (fix unique (sorted : List String) : Bool :=
-          match sorted with
+    | Just values => (fix unique (sorted : List String) : Bool := match sorted with
           | Nil => True
           | Cons name rest => match rest with
-            | Nil => True
-            | Cons next _ => if str_eq name next then False else unique rest
+            | Nil => True | Cons next _ => if str_eq name next then False else unique rest
             end
           end) (quality_sort String prim_string_le values)
     end;
 
-def native_analyze_workspace_list (path : String)
-    : IO (Either NativeAnalyzeWorkspaceError (List String)) :=
+def native_analyze_workspace_list (path : String) : IO (Either NativeAnalyzeWorkspaceError (List String)) :=
     do let! listed := native_analyze_workspace_list_any path;
-       io_pure(Either NativeAnalyzeWorkspaceError (List String),
-         match listed with
+       io_pure(Either NativeAnalyzeWorkspaceError (List String), match listed with
          | Left error => Left NativeAnalyzeWorkspaceError (List String) error
          | Right names =>
              if native_analyze_workspace_names_safe names then Right NativeAnalyzeWorkspaceError (List String) names
-             else
-               Left NativeAnalyzeWorkspaceError (List String)
+             else Left NativeAnalyzeWorkspaceError (List String)
                  (AnalyzeWorkspaceRejected "unsafe or aliased directory names" path)
          end);
 
@@ -285,8 +252,7 @@ def native_analyze_workspace_contains_name (name : String) (names : List String)
 -- The caller has listed the checked parent and refused every existing spelling.
 -- FsPathUnavailable alone does not establish absence.
 def native_analyze_workspace_new_file (path : String) (contents : String)
-    : IO (Either NativeAnalyzeWorkspaceError Unit) :=
-    match! fs_kind_checked path with
+    : IO (Either NativeAnalyzeWorkspaceError Unit) := match! fs_kind_checked path with
     | Left cause => io_pure(Either NativeAnalyzeWorkspaceError Unit,
         Left NativeAnalyzeWorkspaceError Unit (AnalyzeWorkspaceFilesystem "classify new staging target" cause))
     | Right kind => match kind with
@@ -294,8 +260,7 @@ def native_analyze_workspace_new_file (path : String) (contents : String)
       | FsDirectory => native_analyze_workspace_fail Unit "staging target is an existing directory" path
       | FsUnsafeEntry => native_analyze_workspace_fail Unit "staging target is unsafe" path
       | FsPathUnavailable => do let! wrote := fs_write_checked path contents;
-                               io_pure(Either NativeAnalyzeWorkspaceError Unit,
-                                 match wrote with
+                               io_pure(Either NativeAnalyzeWorkspaceError Unit, match wrote with
                                  | Left cause => Left NativeAnalyzeWorkspaceError Unit (AnalyzeWorkspaceFilesystem "stage" cause)
                                  | Right _ => Right NativeAnalyzeWorkspaceError Unit MkUnit
                                  end)
@@ -305,18 +270,15 @@ def native_analyze_workspace_new_file (path : String) (contents : String)
 def native_analyze_workspace_directories (workspace : NativeAnalyzeWorkspace)
     (start : String) (components : List String) : IO (Either NativeAnalyzeWorkspaceError String) :=
   (fix directories (parts : List String) (current : String)
-      : IO (Either NativeAnalyzeWorkspaceError String) :=
-    match parts with
+      : IO (Either NativeAnalyzeWorkspaceError String) := match parts with
     | Nil => native_analyze_workspace_ok String current
     | Cons name rest => match! native_analyze_workspace_list current with
       | Left error => io_pure(Either NativeAnalyzeWorkspaceError String, Left NativeAnalyzeWorkspaceError String error)
-      | Right children =>
-          let next : String := fs_child current name in
+      | Right children => let next : String := fs_child current name in
           do let! ready :=
                (if native_analyze_workspace_contains_name name children then
                  native_analyze_workspace_exact next True
-               else
-                 match! fs_create_dir_exclusive_checked next with
+               else match! fs_create_dir_exclusive_checked next with
                  | Left cause => io_pure(Either NativeAnalyzeWorkspaceError Unit,
                      Left NativeAnalyzeWorkspaceError Unit
                        (AnalyzeWorkspaceCreate next (native_analyze_workspace_anchor workspace) cause))
@@ -333,29 +295,24 @@ def native_analyze_workspace_write (workspace : NativeAnalyzeWorkspace) (relativ
     : IO (Either NativeAnalyzeWorkspaceError String) :=
     match native_analyze_workspace_relative_parts relative with
     | Nothing => native_analyze_workspace_fail String "invalid staging path" relative
-    | Just parts =>
-      match! native_analyze_workspace_check workspace with
+    | Just parts => match! native_analyze_workspace_check workspace with
       | Left error => io_pure(Either NativeAnalyzeWorkspaceError String, Left NativeAnalyzeWorkspaceError String error)
       | Right _ => match! native_analyze_workspace_directories workspace
           (native_analyze_workspace_path workspace) (init String parts) with
         | Left error => io_pure(Either NativeAnalyzeWorkspaceError String, Left NativeAnalyzeWorkspaceError String error)
         | Right parent => match! native_analyze_workspace_list parent with
           | Left error => io_pure(Either NativeAnalyzeWorkspaceError String, Left NativeAnalyzeWorkspaceError String error)
-          | Right names =>
-              let name : String := last String "" parts in
+          | Right names => let name : String := last String "" parts in
               let path : String := fs_child parent name in
               if native_analyze_workspace_contains_name name names then
                 native_analyze_workspace_fail String "staging target already exists" path
-              else
-                match! native_analyze_workspace_new_file path contents with
+              else match! native_analyze_workspace_new_file path contents with
                 | Left error => io_pure(Either NativeAnalyzeWorkspaceError String,
                     Left NativeAnalyzeWorkspaceError String error)
-                | Right _ => match!
-                    native_analyze_workspace_bytes path contents with
+                | Right _ => match! native_analyze_workspace_bytes path contents with
                   | Left error => io_pure(Either NativeAnalyzeWorkspaceError String, Left NativeAnalyzeWorkspaceError String error)
                   | Right _ => do let! after := native_analyze_workspace_check workspace;
-                                  io_pure(Either NativeAnalyzeWorkspaceError String,
-                                    match after with
+                                  io_pure(Either NativeAnalyzeWorkspaceError String, match after with
                                     | Left error => Left NativeAnalyzeWorkspaceError String error
                                     | Right _ => Right NativeAnalyzeWorkspaceError String path
                                     end)
@@ -368,12 +325,10 @@ def native_analyze_workspace_write (workspace : NativeAnalyzeWorkspace) (relativ
 
 def native_analyze_workspace_stage_contents (workspace : NativeAnalyzeWorkspace)
     (mode : NativeSkeletonMode) (rel : String) (original : String) (contents : String)
-    : IO (Either NativeAnalyzeWorkspaceError String) :=
-    match native_skeleton_project mode rel original with
+    : IO (Either NativeAnalyzeWorkspaceError String) := match native_skeleton_project mode rel original with
     | Left _ => native_analyze_workspace_fail String "invalid skeleton plan" rel
     | Right checked => let (MkPair expected _) := checked in
-      if str_eq contents expected then
-        native_analyze_workspace_write workspace
+      if str_eq contents expected then native_analyze_workspace_write workspace
           (str_cat3 (path_basename (native_analyze_workspace_mode_root workspace mode)) "/" rel) contents
       else native_analyze_workspace_fail String "skeleton contents differ from canonical plan" rel
     end;
@@ -385,14 +340,11 @@ def native_analyze_workspace_baseline_relative (workspace : NativeAnalyzeWorkspa
 
 -- Local and strict-format passes can use different baselines for the same file.
 def native_analyze_workspace_baseline (workspace : NativeAnalyzeWorkspace) (mode : NativeSkeletonMode)
-    (rel : String) (plan : NativeBaselinePlan)
-    : IO (Either NativeAnalyzeWorkspaceError (Maybe String)) :=
+    (rel : String) (plan : NativeBaselinePlan) : IO (Either NativeAnalyzeWorkspaceError (Maybe String)) :=
     match plan with
-    | NativeBaselineUnchanged actual =>
-        if andb(str_eq actual rel, native_analyze_workspace_relative rel) then
+    | NativeBaselineUnchanged actual => if andb(str_eq actual rel, native_analyze_workspace_relative rel) then
           do let! checked := native_analyze_workspace_check workspace;
-                     io_pure(Either NativeAnalyzeWorkspaceError (Maybe String),
-                       match checked with
+                     io_pure(Either NativeAnalyzeWorkspaceError (Maybe String), match checked with
                        | Left error => Left NativeAnalyzeWorkspaceError (Maybe String) error
                        | Right _ => Right NativeAnalyzeWorkspaceError (Maybe String) (Nothing String)
                        end)
@@ -408,8 +360,7 @@ def native_analyze_workspace_baseline (workspace : NativeAnalyzeWorkspace) (mode
               | False => native_analyze_workspace_fail (Maybe String) "baseline contents differ from canonical plan" rel
               | True => do let! written := native_analyze_workspace_write workspace
                    (native_analyze_workspace_baseline_relative workspace mode rel) contents;
-                  io_pure(Either NativeAnalyzeWorkspaceError (Maybe String),
-                    match written with
+                  io_pure(Either NativeAnalyzeWorkspaceError (Maybe String), match written with
                     | Left error => Left NativeAnalyzeWorkspaceError (Maybe String) error
                     | Right path => Right NativeAnalyzeWorkspaceError (Maybe String) (Just String path)
                     end)
@@ -422,13 +373,11 @@ def native_analyze_workspace_inventory : Nat -> NativeAnalyzeWorkspace -> List S
     -> List (Pair String Bool) -> IO (Either NativeAnalyzeWorkspaceError (List (Pair String Bool))) :=
   fix inventory (left : Nat) (workspace : NativeAnalyzeWorkspace) (todo : List String)
       (reverse_entries : List (Pair String Bool))
-      : IO (Either NativeAnalyzeWorkspaceError (List (Pair String Bool))) :=
-    match todo with
+      : IO (Either NativeAnalyzeWorkspaceError (List (Pair String Bool))) := match todo with
     | Nil => native_analyze_workspace_ok (List (Pair String Bool)) reverse_entries
     | Cons path rest => match left with
       | Z => native_analyze_workspace_fail (List (Pair String Bool)) "cleanup entry limit" path
-      | S remaining =>
-          if path_under (native_analyze_workspace_path workspace) path then
+      | S remaining => if path_under (native_analyze_workspace_path workspace) path then
             match! fs_kind_checked path with
             | Left cause => io_pure(Either NativeAnalyzeWorkspaceError (List (Pair String Bool)),
                 Left NativeAnalyzeWorkspaceError (List (Pair String Bool)) (AnalyzeWorkspaceFilesystem "cleanup classify" cause))
@@ -452,8 +401,7 @@ def native_analyze_workspace_inventory : Nat -> NativeAnalyzeWorkspace -> List S
                 end
               end
             end
-          else
-            native_analyze_workspace_fail (List (Pair String Bool)) "cleanup path escaped root" path
+          else native_analyze_workspace_fail (List (Pair String Bool)) "cleanup path escaped root" path
       end
     end;
 
@@ -464,8 +412,7 @@ def native_analyze_workspace_remove (path : String) (directory : Bool)
     | Right _ => do fs_remove path;
                     match! native_analyze_workspace_list_any (path_dirname path) with
                     | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
-                    | Right names => if
-                        native_analyze_workspace_contains_name (path_basename path) names then
+                    | Right names => if native_analyze_workspace_contains_name (path_basename path) names then
                         native_analyze_workspace_fail Unit "removal did not remove entry" path
                       else native_analyze_workspace_ok Unit MkUnit
                     end
@@ -473,8 +420,7 @@ def native_analyze_workspace_remove (path : String) (directory : Bool)
 
 def native_analyze_workspace_remove_entry (workspace : NativeAnalyzeWorkspace)
     (state : Either NativeAnalyzeWorkspaceError Unit) (entry : Pair String Bool)
-    : IO (Either NativeAnalyzeWorkspaceError Unit) :=
-    match state with
+    : IO (Either NativeAnalyzeWorkspaceError Unit) := match state with
     | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
     | Right _ => match! native_analyze_workspace_check workspace with
       | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
@@ -485,8 +431,7 @@ def native_analyze_workspace_remove_entry (workspace : NativeAnalyzeWorkspace)
 -- Preflight counts all entries before deletion. Reverse preorder removes each
 -- child before its parent. The marker and anchor remain until children are gone.
 def native_analyze_workspace_cleanup (workspace : NativeAnalyzeWorkspace)
-    : IO (Either NativeAnalyzeWorkspaceError Unit) :=
-    match! native_analyze_workspace_check workspace with
+    : IO (Either NativeAnalyzeWorkspaceError Unit) := match! native_analyze_workspace_check workspace with
     | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
     | Right _ => match! native_analyze_workspace_inventory fs_walk_fuel workspace
         [native_analyze_workspace_path workspace] (Nil (Pair String Bool)) with
@@ -496,11 +441,9 @@ def native_analyze_workspace_cleanup (workspace : NativeAnalyzeWorkspace)
         | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
         | Right _ => match! native_analyze_workspace_check workspace with
           | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
-          | Right _ => match!
-              native_analyze_workspace_list (native_analyze_workspace_path workspace) with
+          | Right _ => match! native_analyze_workspace_list (native_analyze_workspace_path workspace) with
             | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)
-            | Right names => if
-                str_eq (str_join "\n" names) ".native-analyze-owner" then
+            | Right names => if str_eq (str_join "\n" names) ".native-analyze-owner" then
                 match!
                   native_analyze_workspace_remove (native_analyze_workspace_owner_path workspace) False with
                 | Left error => io_pure(Either NativeAnalyzeWorkspaceError Unit, Left NativeAnalyzeWorkspaceError Unit error)

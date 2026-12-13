@@ -6,36 +6,24 @@
 
 -- @entry main
 
-import "../std/io.ouro",
-  "strict/scan_more.ouro",
-  "quality/registry.ouro",
-  "quality/input_error.ouro";
+import "../std/io.ouro", "strict/scan_more.ouro", "quality/registry.ouro", "quality/input_error.ouro";
 
-def ls_profiles : List String :=
-    [ "project", "strict", "release" ];
+def ls_profiles : List String := [ "project", "strict", "release" ];
 
-def ls_cfg_path (root : String) : String :=
-    qr_child root "quality/diagnostics.json";
+def ls_cfg_path (root : String) : String := qr_child root "quality/diagnostics.json";
 
-def ls_fail (msg : String) : IO Unit :=
-    do eprintln (prim_string_concat "LINT_FAIL: " msg);
-       exit 1
+def ls_fail (msg : String) : IO Unit := do eprintln (prim_string_concat "LINT_FAIL: " msg); exit 1
 
-def ls_usage (msg : String) : IO Unit :=
-    do eprintln (prim_string_concat "LINT_FAIL: " msg);
-       exit 2
+def ls_usage (msg : String) : IO Unit := do eprintln (prim_string_concat "LINT_FAIL: " msg); exit 2
 
-def ls_known_profile (name : String) : Bool :=
-    elem String prim_string_eq name ls_profiles;
+def ls_known_profile (name : String) : Bool := elem String prim_string_eq name ls_profiles;
 
-def ls_emit_ok (f : QrFinding) : Bool :=
-    match qr_find_mark f with
+def ls_emit_ok (f : QrFinding) : Bool := match qr_find_mark f with
     | Just _ => False
     | Nothing => notb (prim_string_eq(qr_find_level f, "allow"))
     end;
 
-def ls_print_findings : List QrFinding -> IO Unit :=
-    qr_print_selected_findings "replacement" ls_emit_ok;
+def ls_print_findings : List QrFinding -> IO Unit := qr_print_selected_findings "replacement" ls_emit_ok;
 
 def ls_scan_proven (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) (text : String) : Either ImportScanError (List QrFinding) :=
@@ -49,8 +37,7 @@ def ls_scan_proven (mp : List (Pair String QrDiag)) (profile : String)
       else prim_string_contains text "open" in
     let code_lines : List String := if needs_code_lines then qt_source_code_lines text else [] in
     let acc0 : List QrFinding := st_scan_literals mp profile path text lines [] in
-    let acc1 : List QrFinding := if has_legacy_bind then
-        st_scan_lines mp profile path lines code_lines acc0
+    let acc1 : List QrFinding := if has_legacy_bind then st_scan_lines mp profile path lines code_lines acc0
       else acc0 in
     match st_scan_imports mp profile path text lines code_lines acc1 with
     | Left error => Left ImportScanError (List QrFinding) error
@@ -65,8 +52,7 @@ inductive LsScanError : Type :=
   | LsInputFailure : QualityInputError -> LsScanError
   | LsImportFailure : String -> Nat -> Nat -> LsScanError;
 
-def ls_scan_error_message (error : LsScanError) : String :=
-    match error with
+def ls_scan_error_message (error : LsScanError) : String := match error with
     | LsInputFailure failure => quality_input_message failure
     | LsImportFailure path line col => st_import_failure path line col
     end;
@@ -74,31 +60,26 @@ def ls_scan_error_message (error : LsScanError) : String :=
 def ls_scan_file (mp : List (Pair String QrDiag)) (profile : String)
     (path : String) : IO (Either LsScanError (List QrFinding)) :=
     do let! loaded := quality_read_file path;
-       io_pure (Either(LsScanError, List QrFinding))
-         (match loaded with
+       io_pure (Either(LsScanError, List QrFinding)) (match loaded with
           | Left e => Left(LsScanError, List QrFinding, LsInputFailure e)
           | Right text => match ls_scan_proven mp profile (quality_normalize_path path) text with
             | Left error => let (ImportScanFailure offset) := error in
               let (MkPair line col) := import_scan_place text offset in
-              Left LsScanError (List QrFinding)
-                (LsImportFailure (quality_normalize_path path) line col)
+              Left LsScanError (List QrFinding) (LsImportFailure (quality_normalize_path path) line col)
             | Right findings => Right LsScanError (List QrFinding) findings
             end
           end)
 
 def ls_scan_files (mp : List (Pair String QrDiag)) (profile : String)
     : List String -> List QrFinding -> IO (Either LsScanError (List QrFinding)) :=
-  fix go (paths : List String) (acc : List QrFinding)
-      : IO (Either LsScanError (List QrFinding)) :=
+  fix go (paths : List String) (acc : List QrFinding) : IO (Either LsScanError (List QrFinding)) :=
     match paths with
     | Nil => io_pure (Either(LsScanError, List QrFinding))
         (Right(LsScanError, List QrFinding, qr_sort_findings acc))
-    | Cons path rest =>
-        match! ls_scan_file mp profile path with
-        | Left e => io_pure (Either(LsScanError, List QrFinding))
-            (Left LsScanError (List QrFinding) e)
-        | Right found => go(rest, append QrFinding found acc)
-        end
+    | Cons path rest => match! ls_scan_file mp profile path with
+      | Left e => io_pure (Either(LsScanError, List QrFinding)) (Left LsScanError (List QrFinding) e)
+      | Right found => go(rest, append QrFinding found acc)
+      end
     end;
 
 inductive LsArgError : Type :=
@@ -108,8 +89,7 @@ inductive LsArgError : Type :=
   | LsSingleFile : LsArgError
   | LsBatchFiles : LsArgError;
 
-def ls_arg_message (e : LsArgError) : String :=
-    match e with
+def ls_arg_message (e : LsArgError) : String := match e with
     | LsUnknownOption option => prim_string_concat "unknown lint option: " option
     | LsMissingValue option => prim_string_concat "missing value for " option
     | LsUnknownProfile name => prim_string_concat "unknown lint profile: " name
@@ -120,89 +100,68 @@ def ls_arg_message (e : LsArgError) : String :=
 inductive LsRequest : Type :=
   | MkLsRequest : String -> List String -> LsRequest;
 
-def ls_req_profile (r : LsRequest) : String :=
-    match r with | MkLsRequest p _ => p end;
+def ls_req_profile (r : LsRequest) : String := match r with | MkLsRequest p _ => p end;
 
-def ls_req_paths (r : LsRequest) : List String :=
-    match r with | MkLsRequest _ xs => xs end;
+def ls_req_paths (r : LsRequest) : List String := match r with | MkLsRequest _ xs => xs end;
 
-def ls_parse : List String -> String -> List String
-    -> Either LsArgError LsRequest :=
-  fix go (args : List String) (profile : String) (rev : List String)
-      : Either LsArgError LsRequest :=
+def ls_parse : List String -> String -> List String -> Either LsArgError LsRequest :=
+  fix go (args : List String) (profile : String) (rev : List String) : Either LsArgError LsRequest :=
     match args with
-    | Nil => Right LsArgError LsRequest
-        (MkLsRequest(profile, reverse_lin String rev))
-    | Cons arg rest =>
-        if prim_string_eq arg "--" then
-          Right LsArgError LsRequest
-            (MkLsRequest(profile, append String (reverse_lin String rev) rest))
-        else
-          if prim_string_eq arg "--deny" then go rest profile rev
-          else
-            if prim_string_eq arg "--profile" then
-              match rest with
-              | Nil => Left LsArgError LsRequest (LsMissingValue arg)
-              | Cons value more =>
-                  match prim_string_length value with
-                  | Z => Left LsArgError LsRequest (LsMissingValue arg)
-                  | S _ => if ls_known_profile value then go more value rev
-                    else Left LsArgError LsRequest (LsUnknownProfile value)
-                  end
-              end
-            else
-              if prim_string_eq arg "--single-file" then
-                match rest with
-                | Cons path tail => match tail with
-                  | Nil => Right LsArgError LsRequest (MkLsRequest profile [path])
-                  | Cons _ _ => Left LsArgError LsRequest LsSingleFile
-                  end
-                | Nil => Left LsArgError LsRequest LsSingleFile
-                end
-              else
-                if prim_string_eq arg "--batch-files" then
-                  match rest with
-                  | Nil => Left LsArgError LsRequest LsBatchFiles
-                  | Cons _ _ => Right LsArgError LsRequest
-                      (MkLsRequest profile rest)
-                  end
-                else
-                  if prim_string_starts arg "--" then
-                    Left LsArgError LsRequest (LsUnknownOption arg)
-                  else go rest profile (Cons String arg rev)
+    | Nil => Right LsArgError LsRequest (MkLsRequest(profile, reverse_lin String rev))
+    | Cons arg rest => if prim_string_eq arg "--" then
+        Right LsArgError LsRequest (MkLsRequest(profile, append String (reverse_lin String rev) rest))
+      else if prim_string_eq arg "--deny" then go rest profile rev
+      else if prim_string_eq arg "--profile" then
+        match rest with
+        | Nil => Left LsArgError LsRequest (LsMissingValue arg)
+        | Cons value more => match prim_string_length value with
+          | Z => Left LsArgError LsRequest (LsMissingValue arg)
+          | S _ => if ls_known_profile value then go more value rev
+            else Left LsArgError LsRequest (LsUnknownProfile value)
+          end
+        end
+      else if prim_string_eq arg "--single-file" then
+        match rest with
+        | Cons path tail => match tail with
+          | Nil => Right LsArgError LsRequest (MkLsRequest profile [path])
+          | Cons _ _ => Left LsArgError LsRequest LsSingleFile
+          end
+        | Nil => Left LsArgError LsRequest LsSingleFile
+        end
+      else if prim_string_eq arg "--batch-files" then
+        match rest with
+        | Nil => Left LsArgError LsRequest LsBatchFiles
+        | Cons _ _ => Right LsArgError LsRequest (MkLsRequest profile rest)
+        end
+      else if prim_string_starts arg "--" then Left LsArgError LsRequest (LsUnknownOption arg)
+      else go rest profile (Cons String arg rev)
     end;
 
 def ls_load_map (root : String) : IO (Either String (List (Pair String QrDiag))) :=
     do let! loaded := qr_read_object (ls_cfg_path root);
-       io_pure (Either(String, List (Pair String QrDiag)))
-         (match loaded with
+       io_pure (Either(String, List (Pair String QrDiag))) (match loaded with
           | Left err => Left String (List (Pair String QrDiag)) err
-          | Right obj => Right String (List (Pair String QrDiag))
-              (qr_cfg_map (qr_load_config obj))
+          | Right obj => Right String (List (Pair String QrDiag)) (qr_cfg_map (qr_load_config obj))
           end)
 
-def ls_run (profile : String) (paths : List String) : IO Unit :=
-    match paths with
+def ls_run (profile : String) (paths : List String) : IO Unit := match paths with
     | Nil => ls_usage "style companion requires at least one path"
-    | Cons path rest =>
-        match! quality_repo_root with
-        | Left e => ls_fail (quality_input_message e)
-        | Right canonical =>
-            match! ls_load_map canonical with
-            | Left err => ls_fail (prim_string_concat "unreadable diagnostics inventory: " err)
-            | Right mp =>
-                let scan : IO (Either LsScanError (List QrFinding)) := match rest with
-                  | Nil => ls_scan_file mp profile path
-                  | Cons _ _ => ls_scan_files mp profile paths []
-                  end in
-                match! scan with
-                | Left e => ls_fail (ls_scan_error_message e)
-                | Right findings =>
-                    do ls_print_findings findings;
-                       if any QrFinding ls_emit_ok findings then exit (S Z) else exit Z
-                end
+    | Cons path rest => match! quality_repo_root with
+      | Left e => ls_fail (quality_input_message e)
+      | Right canonical => match! ls_load_map canonical with
+        | Left err => ls_fail (prim_string_concat "unreadable diagnostics inventory: " err)
+        | Right mp =>
+            let scan : IO (Either LsScanError (List QrFinding)) := match rest with
+              | Nil => ls_scan_file mp profile path
+              | Cons _ _ => ls_scan_files mp profile paths [] end in
+            match! scan with
+            | Left e => ls_fail (ls_scan_error_message e)
+            | Right findings =>
+                do ls_print_findings findings;
+                   if any QrFinding ls_emit_ok findings then exit (S Z) else exit Z
             end
         end
+      end
     end;
 
 def main : IO Unit :=

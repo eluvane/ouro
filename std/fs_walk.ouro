@@ -1,9 +1,6 @@
 -- Detailed checked-walk status for security-sensitive inventory callers.
 
-import "fs.ouro",
-  "natx.ouro",
-  "pathx.ouro",
-  "string_prims.ouro";
+import "fs.ouro", "natx.ouro", "pathx.ouro", "string_prims.ouro";
 
 
 inductive FsWalkResult : Type :=
@@ -14,8 +11,7 @@ inductive FsWalkResult : Type :=
 
 
 def fs_walk_map (f : List String -> List String) (r : FsWalkResult)
-    : FsWalkResult :=
-    match r with
+    : FsWalkResult := match r with
     | FsWalkComplete files => FsWalkComplete (f files)
     | FsWalkTruncated path => FsWalkTruncated path
     | FsWalkUnreadable path => FsWalkUnreadable path
@@ -23,8 +19,7 @@ def fs_walk_map (f : List String -> List String) (r : FsWalkResult)
     end;
 
 
-def fs_walk_message (r : FsWalkResult) : String :=
-    match r with
+def fs_walk_message (r : FsWalkResult) : String := match r with
     | FsWalkComplete _ => ""
     | FsWalkTruncated path => prim_string_concat "filesystem walk limit reached at: " path
     | FsWalkUnreadable path => prim_string_concat "filesystem walk could not read: " path
@@ -34,8 +29,7 @@ def fs_walk_message (r : FsWalkResult) : String :=
 
 def fs_walk_path_safe (root_real : String) (path : String) : IO Bool :=
     do let! resolved := prim_fs_realpath path;
-       io_pure Bool
-         (andb(notb (eq_nat(prim_string_length resolved, 0)), path_under root_real resolved))
+       io_pure Bool (andb(notb (eq_nat(prim_string_length resolved, 0)), path_under root_real resolved))
 
 
 -- The budget counts every visited entry. Children are sorted; links, reparse
@@ -46,8 +40,7 @@ def fs_walk_checked_go : Nat -> String -> List String -> List String
       (todo : List String) (rev : List String) : IO FsWalkResult :=
     match todo with
     | Nil => io_pure(FsWalkResult, FsWalkComplete (reverse String rev))
-    | Cons path rest =>
-        match left with
+    | Cons path rest => match left with
         | Z => io_pure(FsWalkResult, FsWalkTruncated path)
         | S left2 =>
             do let! kind := prim_fs_kind path;
@@ -55,14 +48,11 @@ def fs_walk_checked_go : Nat -> String -> List String -> List String
                | True =>
                    do let! safe := fs_walk_path_safe root_real path;
                       match safe with
-                      | True => fs_walk_checked_go left2 root_real rest
-                          (Cons String path rev)
+                      | True => fs_walk_checked_go left2 root_real rest (Cons String path rev)
                       | False => io_pure(FsWalkResult, FsWalkUnsafe path)
                       end
-               | False =>
-                   match eq_nat(kind, S (S Z)) with
-                   | False =>
-                       match eq_nat kind Z with
+               | False => match eq_nat(kind, S (S Z)) with
+                   | False => match eq_nat kind Z with
                        | True => io_pure(FsWalkResult, FsWalkUnreadable path)
                        | False => io_pure(FsWalkResult, FsWalkUnsafe path)
                        end
@@ -73,15 +63,11 @@ def fs_walk_checked_go : Nat -> String -> List String -> List String
                           | True =>
                               do let! readable := prim_fs_listable path;
                                  match readable with
-                                 | False => io_pure FsWalkResult
-                                     (FsWalkUnreadable path)
+                                 | False => io_pure FsWalkResult (FsWalkUnreadable path)
                                  | True =>
                                      do let! kids := fs_list_paths path;
                                         fs_walk_checked_go left2 root_real
-                                          (append String
-                                            (sort_insert String prim_string_le kids)
-                                            rest)
-                                          rev
+                                          (append String (sort_insert String prim_string_le kids) rest) rev
                                  end
                           end
                    end
@@ -94,13 +80,10 @@ def fs_walk_checked (root : String) : IO FsWalkResult :=
     do let! resolved := prim_fs_realpath root;
        match eq_nat(prim_string_length resolved, 0) with
        | True => io_pure(FsWalkResult, FsWalkUnreadable root)
-       | False => fs_walk_checked_go fs_walk_fuel resolved
-           ([root] : List String) (Nil String)
+       | False => fs_walk_checked_go fs_walk_fuel resolved ([root] : List String) (Nil String)
        end
 
 
 def fs_walk_ouro_checked (root : String) : IO FsWalkResult :=
-    io_bind FsWalkResult FsWalkResult (fs_walk_checked root)
-      (fun (walked : FsWalkResult) =>
-        io_pure FsWalkResult
-          (fs_walk_map(filter String path_ends_ouro, walked)));
+    io_bind FsWalkResult FsWalkResult (fs_walk_checked root) (fun (walked : FsWalkResult) =>
+        io_pure FsWalkResult (fs_walk_map(filter String path_ends_ouro, walked)));

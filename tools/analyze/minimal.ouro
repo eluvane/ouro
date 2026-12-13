@@ -8,17 +8,13 @@
 -- @entry minimal_score
 -- @entry minimal_fingerprint
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro",
-  "ast.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro";
 
 -- nodes, nodes without ascription types, holes.
 inductive MinScore : Type :=
   | MkMinScore : Nat -> Nat -> Nat -> MinScore;
 
-def min_score_nodes (s : MinScore) : Nat :=
-    match s with | MkMinScore n _ _ => n end;
+def min_score_nodes (s : MinScore) : Nat := match s with | MkMinScore n _ _ => n end;
 
 -- hole (id); let aliasing a variable or literal (bound name); one-arm match
 -- binding nothing (arm ctor); match on a literal or constructor application
@@ -31,39 +27,26 @@ inductive MinIssue : Type :=
 
 def min_inil : List MinIssue := [];
 
-def min_icons (i : MinIssue) (is : List MinIssue) : List MinIssue :=
-    Cons MinIssue i is;
+def min_icons (i : MinIssue) (is : List MinIssue) : List MinIssue := Cons MinIssue i is;
 
-def min_append (xs : List MinIssue) (ys : List MinIssue) : List MinIssue :=
-    append MinIssue xs ys;
+def min_append (xs : List MinIssue) (ys : List MinIssue) : List MinIssue := append MinIssue xs ys;
 
 def min_add (a : MinScore) (b : MinScore) : MinScore :=
     let (MkMinScore n1 s1 h1) := a in
-    let (MkMinScore n2 s2 h2) := b in
-    MkMinScore(add n1 n2, add s1 s2, add h1 h2);
+    let (MkMinScore n2 s2 h2) := b in MkMinScore(add n1 n2, add s1 s2, add h1 h2);
 
-def min_sum : List MinScore -> MinScore :=
-  fix min_sum (xs : List MinScore) : MinScore :=
-    match xs with
-    | Nil => MkMinScore Z Z Z
-    | Cons s rest => min_add(s, min_sum rest)
-    end;
+def min_sum : List MinScore -> MinScore := fix min_sum (xs : List MinScore) : MinScore :=
+    match xs with | Nil => MkMinScore Z Z Z | Cons s rest => min_add(s, min_sum rest) end;
 
-def min_node (s : MinScore) : MinScore :=
-    let (MkMinScore n st h) := s in
-    MkMinScore(S n, S st, h);
+def min_node (s : MinScore) : MinScore := let (MkMinScore n st h) := s in MkMinScore(S n, S st, h);
 
 -- Ascription types count as nodes but not as stripped nodes.
-def minimal_score : Ast -> MinScore :=
-  fun (root : Ast) =>
-    (fix minimal_score (fuel : Nat) (a : Ast) : MinScore :=
-      match fuel with
+def minimal_score : Ast -> MinScore := fun (root : Ast) =>
+    (fix minimal_score (fuel : Nat) (a : Ast) : MinScore := match fuel with
       | Z => MkMinScore Z Z Z
-      | S remaining =>
-          let descend (child : Ast) : MinScore := minimal_score remaining child in
+      | S remaining => let descend (child : Ast) : MinScore := minimal_score remaining child in
           if ast_is tag_hole a then MkMinScore(S Z, S Z, S Z)
-          else if let AAscribe e t := a then
-            let (MkMinScore ne se he) := descend e in
+          else if let AAscribe e t := a then let (MkMinScore ne se he) := descend e in
             let (MkMinScore nt _ ht) := descend t in
             MkMinScore(S (add ne nt), se, add he ht)
           else min_node (min_sum (map Ast MinScore descend (ast_children a)))
@@ -74,18 +57,14 @@ def min_sep : Nat := add(ast_tag_count, S Z);
 
 -- Shape fingerprint: constructor tags in preorder with sibling separators;
 -- names, literals, and ascription types do not contribute.
-def minimal_fingerprint : Ast -> List Nat :=
-  fun (root : Ast) =>
-    (fix minimal_fingerprint (fuel : Nat) (a : Ast) : List Nat :=
-      match fuel with
+def minimal_fingerprint : Ast -> List Nat := fun (root : Ast) =>
+    (fix minimal_fingerprint (fuel : Nat) (a : Ast) : List Nat := match fuel with
       | Z => Nil Nat
-      | S remaining =>
-          let descend (child : Ast) : List Nat := minimal_fingerprint remaining child in
+      | S remaining => let descend (child : Ast) : List Nat := minimal_fingerprint remaining child in
           if let AAscribe e _ := a then descend e
           else if ast_is tag_range a then [tag_range]
           else Cons Nat (ast_tag a)
-            (concat_map Ast Nat (fun (child : Ast) => Cons Nat min_sep (descend child))
-              (ast_children a))
+            (concat_map Ast Nat (fun (child : Ast) => Cons Nat min_sep (descend child)) (ast_children a))
       end) (ast_size root) root;
 
 def min_is_alias (v : Ast) : Bool :=
@@ -97,73 +76,44 @@ def min_is_alias (v : Ast) : Bool :=
 def min_constant_scrut (ctor_like : List Nat) (s : Ast) : Maybe Nat :=
     let core : Ast := ast_peel_ascribe s in
     if orb(ast_is tag_nat core, orb(ast_is tag_str core, ast_is tag_list core)) then Just Nat Z
-    else
-      match ast_app_head core with
+    else match ast_app_head core with
       | Nothing => Nothing Nat
-      | Just h =>
-          if mem Nat eq_nat h ctor_like then Just Nat h else Nothing Nat
+      | Just h => if mem Nat eq_nat h ctor_like then Just Nat h else Nothing Nat
       end;
 
-def min_trivial_arm (branches : Ast) : Maybe Nat :=
-    ast_single_binderless_arm branches;
+def min_trivial_arm (branches : Ast) : Maybe Nat := ast_single_binderless_arm branches;
 
 def min_maybe_issue (m : Maybe Nat) (mk : Nat -> MinIssue) : List MinIssue :=
-    match m with
-    | Nothing => min_inil
-    | Just n => min_icons(mk n, min_inil)
-    end;
+    match m with | Nothing => min_inil | Just n => min_icons(mk n, min_inil) end;
 
-def min_node_issues (ctor_like : List Nat) (a : Ast) : List MinIssue :=
-    match a with
+def min_node_issues (ctor_like : List Nat) (a : Ast) : List MinIssue := match a with
     | AHole id => min_icons(IMinHole id, min_inil)
     | ALet id _ v _ =>
         if andb(min_is_alias v, notb (eq_nat id Z)) then min_icons(IMinAlias id, min_inil) else min_inil
-    | AMatch scrut branches =>
-        min_append
+    | AMatch scrut branches => min_append
           (min_maybe_issue(min_trivial_arm branches, fun (c : Nat) => IMinTrivialMatch c))
-          (min_maybe_issue (min_constant_scrut ctor_like scrut)
-            (fun (c : Nat) => IMinConstantScrutinee c))
-    | AIf _ _ _ => min_inil
-    | AIfLet _ _ _ _ _ => min_inil
-    | ACoalesce _ _ => min_inil
-    | AVar _ => min_inil
-    | ASort _ => min_inil
-    | ANatLit _ => min_inil
-    | ARange _ _ _ => min_inil
-    | AStr _ => min_inil
-    | AApp _ _ => min_inil
-    | ALam _ _ _ => min_inil
-    | APi _ _ _ => min_inil
-    | AAscribe _ _ => min_inil
-    | ABinder _ _ _ => min_inil
-    | ANoBinder => min_inil
-    | AFix _ _ _ _ => min_inil
-    | ABranch _ _ _ _ => min_inil
-    | ANoBranch => min_inil
-    | APerform _ _ => min_inil
-    | AHandle _ _ => min_inil
-    | AClause _ _ _ _ => min_inil
-    | ANoClause => min_inil
-    | ADo _ => min_inil
-    | AList _ => min_inil
-    | AListSpread _ _ => min_inil
+          (min_maybe_issue (min_constant_scrut ctor_like scrut) (fun (c : Nat) => IMinConstantScrutinee c))
+    | AIf _ _ _ => min_inil | AIfLet _ _ _ _ _ => min_inil | ACoalesce _ _ => min_inil
+    | AVar _ => min_inil | ASort _ => min_inil | ANatLit _ => min_inil
+    | ARange _ _ _ => min_inil | AStr _ => min_inil | AApp _ _ => min_inil
+    | ALam _ _ _ => min_inil | APi _ _ _ => min_inil | AAscribe _ _ => min_inil
+    | ABinder _ _ _ => min_inil | ANoBinder => min_inil | AFix _ _ _ _ => min_inil
+    | ABranch _ _ _ _ => min_inil | ANoBranch => min_inil | APerform _ _ => min_inil
+    | AHandle _ _ => min_inil | AClause _ _ _ _ => min_inil | ANoClause => min_inil
+    | ADo _ => min_inil | AList _ => min_inil | AListSpread _ _ => min_inil
     | ANamedCall _ _ => min_inil
     end;
 
 -- ctor_like: ids the unit recognises as constructors.
 def minimal_issues_with_fuel (ctor_like : List Nat) (initial_fuel : Nat) : Ast -> List MinIssue :=
   fun (root : Ast) =>
-    (fix min_walk (fuel : Nat) (a : Ast) : List MinIssue :=
-      match fuel with
+    (fix min_walk (fuel : Nat) (a : Ast) : List MinIssue := match fuel with
       | Z => min_inil
-      | S remaining =>
-          let descend (child : Ast) : List MinIssue := min_walk remaining child in
-          min_append (min_node_issues ctor_like a)
-            (concat_map Ast MinIssue descend (ast_children a))
+      | S remaining => let descend (child : Ast) : List MinIssue := min_walk remaining child in
+          min_append (min_node_issues ctor_like a) (concat_map Ast MinIssue descend (ast_children a))
       end) initial_fuel root;
 
 def min_walk (ctor_like : List Nat) : Ast -> List MinIssue :=
     fun (root : Ast) => minimal_issues_with_fuel ctor_like (ast_size root) root;
 
-def minimal_issues (ctor_like : List Nat) (a : Ast) : List MinIssue :=
-    min_walk ctor_like a;
+def minimal_issues (ctor_like : List Nat) (a : Ast) : List MinIssue := min_walk ctor_like a;

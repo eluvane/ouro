@@ -1,11 +1,7 @@
 -- Declaration-aware checker plan over exact emitted bodies.
 
-import "pipeline_abi.ouro",
-  "pipeline_surface.ouro",
-  "file_check_model.ouro",
-  "file_check_environment.ouro",
-  "source_text.ouro",
-  "primitive_model.ouro";
+import "pipeline_abi.ouro", "pipeline_surface.ouro", "file_check_model.ouro", "file_check_environment.ouro",
+  "source_text.ouro", "primitive_model.ouro";
 
 inductive PlanPiView : Type :=
   | PlanNotPi : PlanPiView
@@ -29,157 +25,90 @@ inductive IndBuild : Type :=
 
 inductive DefinitionBuild : Type :=
   | DefinitionBuildErr : Nat -> DefinitionBuild
-  | DefinitionBuildOk : List FileItem -> List (Pair Nat CoreTerm)
-      -> DefinitionBuild;
+  | DefinitionBuildOk : List FileItem -> List (Pair Nat CoreTerm) -> DefinitionBuild;
 
 inductive CheckPlan : Type :=
   | CheckPlanErr : Nat -> CheckPlan
   | CheckPlanOk : List FileItem -> CheckPlan;
 
-def plan_pi_view (t : CoreTerm) : PlanPiView :=
-    match t with
+def plan_pi_view (t : CoreTerm) : PlanPiView := match t with
     | CPi dom cod => PlanPi dom cod
-    | CRel _ => PlanNotPi
-    | CSort _ => PlanNotPi
-    | CLam _ _ => PlanNotPi
-    | CApp _ _ => PlanNotPi
-    | CLetIn _ _ _ => PlanNotPi
-    | CConst _ => PlanNotPi
-    | CInd _ => PlanNotPi
-    | CConstruct _ _ _ => PlanNotPi
-    | CCase _ _ _ _ => PlanNotPi
-    | CFix _ _ _ _ _ => PlanNotPi
-    | CStrBytes _ _ => PlanNotPi
-    | CStrLit _ _ => PlanNotPi
-    end;
+    | CRel _ => PlanNotPi | CSort _ => PlanNotPi | CLam _ _ => PlanNotPi
+    | CApp _ _ => PlanNotPi | CLetIn _ _ _ => PlanNotPi | CConst _ => PlanNotPi
+    | CInd _ => PlanNotPi | CConstruct _ _ _ => PlanNotPi | CCase _ _ _ _ => PlanNotPi
+    | CFix _ _ _ _ _ => PlanNotPi | CStrBytes _ _ => PlanNotPi | CStrLit _ _ => PlanNotPi end;
 
-def plan_sort_view (t : CoreTerm) : PlanSortView :=
-    match t with
+def plan_sort_view (t : CoreTerm) : PlanSortView := match t with
     | CSort u => PlanSort u
-    | CRel _ => PlanNotSort
-    | CPi _ _ => PlanNotSort
-    | CLam _ _ => PlanNotSort
-    | CApp _ _ => PlanNotSort
-    | CLetIn _ _ _ => PlanNotSort
-    | CConst _ => PlanNotSort
-    | CInd _ => PlanNotSort
-    | CConstruct _ _ _ => PlanNotSort
-    | CCase _ _ _ _ => PlanNotSort
-    | CFix _ _ _ _ _ => PlanNotSort
-    | CStrBytes _ _ => PlanNotSort
-    | CStrLit _ _ => PlanNotSort
-    end;
+    | CRel _ => PlanNotSort | CPi _ _ => PlanNotSort | CLam _ _ => PlanNotSort
+    | CApp _ _ => PlanNotSort | CLetIn _ _ _ => PlanNotSort | CConst _ => PlanNotSort
+    | CInd _ => PlanNotSort | CConstruct _ _ _ => PlanNotSort | CCase _ _ _ _ => PlanNotSort
+    | CFix _ _ _ _ _ => PlanNotSort | CStrBytes _ _ => PlanNotSort | CStrLit _ _ => PlanNotSort end;
 
 private def plan_elaborate_surface (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
     (fuel : Nat) (annotation : Surface) : CoreTerm :=
   elaborate fuel (rewrite_dummy_anns annotation) (Nil Nat);
 
-def plan_elaborate
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def plan_elaborate (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (fuel : Nat) (env : LowerEnv) (expr : Expr) : CoreTerm :=
     plan_elaborate_surface elaborate fuel (lower_expr_env2 env (Nothing Surface) expr);
 
 def build_params : List (Pair Nat Expr) -> CoreTerm -> ParamBuild :=
-  fix build_params (params : List (Pair Nat Expr)) (family : CoreTerm)
-      : ParamBuild :=
-    match params with
+  fix build_params (params : List (Pair Nat Expr)) (family : CoreTerm) : ParamBuild := match params with
     | Nil => ParamBuildOk(Nil Param, family)
-    | Cons p rest =>
-        match p with
-        | MkPair name _ =>
-            match plan_pi_view family with
-            | PlanNotPi => ParamBuildErr
-            | PlanPi dom cod =>
-                match build_params rest cod with
-                | ParamBuildErr => ParamBuildErr
-                | ParamBuildOk built tail =>
-                    ParamBuildOk(Cons Param (MkParam name dom) built, tail)
-                end
+    | Cons p rest => match p with
+        | MkPair name _ => match plan_pi_view family with | PlanNotPi => ParamBuildErr
+            | PlanPi dom cod => match build_params rest cod with | ParamBuildErr => ParamBuildErr
+                | ParamBuildOk built tail => ParamBuildOk(Cons Param (MkParam name dom) built, tail) end
             end
         end
     end;
 
 def build_indices : CoreTerm -> IndexBuild :=
-  fix build_indices (family : CoreTerm) : IndexBuild :=
-    match family with
-    | CPi dom cod =>
-        match build_indices cod with
-        | IndexBuildErr => IndexBuildErr
-        | IndexBuildOk indices sort =>
-            IndexBuildOk(Cons CoreTerm dom indices, sort)
-        end
+  fix build_indices (family : CoreTerm) : IndexBuild := match family with
+    | CPi dom cod => match build_indices cod with | IndexBuildErr => IndexBuildErr
+        | IndexBuildOk indices sort => IndexBuildOk(Cons CoreTerm dom indices, sort) end
     | CSort sort => IndexBuildOk(Nil CoreTerm, sort)
-    | CRel _ => IndexBuildErr
-    | CLam _ _ => IndexBuildErr
-    | CApp _ _ => IndexBuildErr
-    | CLetIn _ _ _ => IndexBuildErr
-    | CConst _ => IndexBuildErr
-    | CInd _ => IndexBuildErr
-    | CConstruct _ _ _ => IndexBuildErr
-    | CCase _ _ _ _ => IndexBuildErr
-    | CFix _ _ _ _ _ => IndexBuildErr
-    | CStrBytes _ _ => IndexBuildErr
-    | CStrLit _ _ => IndexBuildErr
+    | CRel _ => IndexBuildErr | CLam _ _ => IndexBuildErr | CApp _ _ => IndexBuildErr
+    | CLetIn _ _ _ => IndexBuildErr | CConst _ => IndexBuildErr | CInd _ => IndexBuildErr
+    | CConstruct _ _ _ => IndexBuildErr | CCase _ _ _ _ => IndexBuildErr
+    | CFix _ _ _ _ _ => IndexBuildErr | CStrBytes _ _ => IndexBuildErr | CStrLit _ _ => IndexBuildErr
     end;
 
-def build_ctors
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def build_ctors (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
-  (fuel : Nat) (env : LowerEnv) (params : List (Pair Nat Expr))
-  : List (Pair Nat Expr) -> List Ctor :=
-  fix build_ctors (ctors : List (Pair Nat Expr)) : List Ctor :=
-    match ctors with
+  (fuel : Nat) (env : LowerEnv) (params : List (Pair Nat Expr)) : List (Pair Nat Expr) -> List Ctor :=
+  fix build_ctors (ctors : List (Pair Nat Expr)) : List Ctor := match ctors with
     | Nil => Nil Ctor
-    | Cons c rest =>
-        match c with
-        | MkPair name ty =>
-            Cons Ctor
-              (MkCtor name
-                (plan_elaborate lower_expr_env2 elaborate fuel env
-                  (mk_pi_chain params ty)))
+    | Cons c rest => match c with
+        | MkPair name ty => Cons Ctor
+              (MkCtor name (plan_elaborate lower_expr_env2 elaborate fuel env (mk_pi_chain params ty)))
               (build_ctors rest)
         end
     end;
 
 def checked_implicit_prefix : Nat -> List Param -> Bool :=
-  fix checked_implicit_prefix (remaining : Nat) (params : List Param) : Bool :=
-    match remaining with
+  fix checked_implicit_prefix (remaining : Nat) (params : List Param) : Bool := match remaining with
     | Z => True
-    | S next =>
-        match params with
-        | Nil => False
-        | Cons param rest =>
-            match param with
-            | MkParam _ domain =>
-                match plan_sort_view domain with
-                | PlanSort level =>
-                    andb(eqNat level Z, checked_implicit_prefix next rest)
-                | PlanNotSort => False
-                end
+    | S next => match params with | Nil => False
+        | Cons param rest => match param with
+            | MkParam _ domain => match plan_sort_view domain with
+                | PlanSort level => andb(eqNat level Z, checked_implicit_prefix next rest)
+                | PlanNotSort => False end
             end
         end
     end;
 
 -- A function's return type may itself be a Pi; only source-declared
 -- binders count toward omitted arguments.
-def checked_def_prefix (marked : Nat) (declared : Nat)
-    (signature : CoreTerm) : Bool :=
-  (fix go (remaining : Nat) (marked_left : Nat) (part : CoreTerm) : Bool :=
-    match remaining with
+def checked_def_prefix (marked : Nat) (declared : Nat) (signature : CoreTerm) : Bool :=
+  (fix go (remaining : Nat) (marked_left : Nat) (part : CoreTerm) : Bool := match remaining with
     | Z => eqNat marked_left Z
-    | S next =>
-        match plan_pi_view part with
-        | PlanNotPi => False
-        | PlanPi domain codomain =>
-            match marked_left with
-            | Z => go next Z codomain
-            | S marked_next =>
-                match plan_sort_view domain with
-                | PlanNotSort => False
-                | PlanSort level =>
-                    andb(eqNat level Z, go next marked_next codomain)
-                end
+    | S next => match plan_pi_view part with | PlanNotPi => False
+        | PlanPi domain codomain => match marked_left with | Z => go next Z codomain
+            | S marked_next => match plan_sort_view domain with | PlanNotSort => False
+                | PlanSort level => andb(eqNat level Z, go next marked_next codomain) end
             end
         end
     end) declared marked signature;
@@ -187,201 +116,107 @@ def checked_def_prefix (marked : Nat) (declared : Nat)
 -- Metadata must agree with both source telescopes. Defaults remain rejected
 -- until their declaration-site checking and call elaboration are implemented.
 def def_unspan : Expr -> Expr :=
-  fix go (part : Expr) : Expr :=
-    match part with
+  fix go (part : Expr) : Expr := match part with
     | ESpan _ _ inner => go inner
     | EVar _ => part | EHole _ => part | ESort _ => part
     | ENat _ => part | ERange _ _ _ => part | EApp _ _ => part | ELam _ _ _ => part
     | EPi _ _ _ => part | ELet _ _ _ _ => part | EAscribe _ _ => part
     | EMatch _ _ => part | EIf _ _ _ => part | EIfLet _ _ _ _ => part
-    | ECoalesce _ _ => part
-    | EFix _ _ _ _ => part | EEffectRow _ _ => part
+    | ECoalesce _ _ => part | EFix _ _ _ _ => part | EEffectRow _ _ => part
     | EPerform _ _ => part | EDo _ => part | EHandle _ _ => part
     | EBranch _ _ _ => part | ENoBranch => part | EBinder _ _ _ => part
     | ENoBinder => part | EMultiMatch _ _ => part | EStr _ => part
     | EDoBind _ _ => part | EList _ => part | EFallible _ _ _ _ => part
-    | EOpen _ _ => part | EListSpread _ _ => part
-    | ENamedCall _ _ => part
-    end;
+    | EOpen _ _ => part | EListSpread _ _ => part | ENamedCall _ _ => part end;
 
-def checked_def_metadata (params : List DefParam)
-    (signature : Expr) (body : Expr) : Bool :=
-  (fix go (items : List DefParam)
-      (type_part : Expr) (value_part : Expr) : Bool :=
-    match items with
+def checked_def_metadata (params : List DefParam) (signature : Expr) (body : Expr) : Bool :=
+  (fix go (items : List DefParam) (type_part : Expr) (value_part : Expr) : Bool := match items with
     | Nil => True
-    | Cons param rest =>
-        match param with
-        | DefParamOf label binder default =>
-            match default with
-            | Just _ => False
-            | Nothing =>
-                match def_unspan type_part with
-                | EPi type_binder _ codomain =>
-                    match def_unspan value_part with
+    | Cons param rest => match param with
+        | DefParamOf label binder default => match default with | Just _ => False
+            | Nothing => match def_unspan type_part with
+                | EPi type_binder _ codomain => match def_unspan value_part with
                     | ELam value_binder _ value_body =>
                         andb(orb(notb(eqNat label Z), eqNat binder Z),
                           andb(eqNat(type_binder, binder),
-                            andb(eqNat(value_binder, binder),
-                              go rest
-                                codomain value_body)))
-                    | EVar _ => False
-                    | EHole _ => False
-                    | ESort _ => False
-                    | ENat _ => False
-                    | ERange _ _ _ => False
-                    | EApp _ _ => False
-                    | EPi _ _ _ => False
-                    | ELet _ _ _ _ => False
-                    | EAscribe _ _ => False
-                    | EMatch _ _ => False
-                    | EIf _ _ _ => False
-                    | EIfLet _ _ _ _ => False
-                    | ECoalesce _ _ => False
-                    | EFix _ _ _ _ => False
-                    | EEffectRow _ _ => False
-                    | EPerform _ _ => False
-                    | EDo _ => False
-                    | EHandle _ _ => False
-                    | EBranch _ _ _ => False
-                    | ENoBranch => False
-                    | EBinder _ _ _ => False
-                    | ENoBinder => False
-                    | EMultiMatch _ _ => False
-                    | EStr _ => False
-                    | EDoBind _ _ => False
-                    | EList _ => False
-                    | EListSpread _ _ => False
-                    | ESpan _ _ _ => False
-                    | EFallible _ _ _ _ => False
-                    | EOpen _ _ => False
-                    | ENamedCall _ _ => False
-                    end
-                | EVar _ => False
-                | EHole _ => False
-                | ESort _ => False
-                | ENat _ => False
-                | ERange _ _ _ => False
-                | EApp _ _ => False
-                | ELam _ _ _ => False
-                | ELet _ _ _ _ => False
-                | EAscribe _ _ => False
-                | EMatch _ _ => False
-                | EIf _ _ _ => False
-                | EIfLet _ _ _ _ => False
-                | ECoalesce _ _ => False
-                | EFix _ _ _ _ => False
-                | EEffectRow _ _ => False
-                | EPerform _ _ => False
-                | EDo _ => False
-                | EHandle _ _ => False
-                | EBranch _ _ _ => False
-                | ENoBranch => False
-                | EBinder _ _ _ => False
-                | ENoBinder => False
-                | EMultiMatch _ _ => False
-                | EStr _ => False
-                | EDoBind _ _ => False
-                | EList _ => False
-                | EListSpread _ _ => False
-                | ESpan _ _ _ => False
-                | EFallible _ _ _ _ => False
-                | EOpen _ _ => False
-                | ENamedCall _ _ => False
-                end
+                            andb(eqNat(value_binder, binder), go rest codomain value_body)))
+                    | EVar _ => False | EHole _ => False | ESort _ => False
+                    | ENat _ => False | ERange _ _ _ => False | EApp _ _ => False
+                    | EPi _ _ _ => False | ELet _ _ _ _ => False | EAscribe _ _ => False
+                    | EMatch _ _ => False | EIf _ _ _ => False | EIfLet _ _ _ _ => False
+                    | ECoalesce _ _ => False | EFix _ _ _ _ => False | EEffectRow _ _ => False
+                    | EPerform _ _ => False | EDo _ => False | EHandle _ _ => False
+                    | EBranch _ _ _ => False | ENoBranch => False | EBinder _ _ _ => False
+                    | ENoBinder => False | EMultiMatch _ _ => False | EStr _ => False
+                    | EDoBind _ _ => False | EList _ => False | EListSpread _ _ => False
+                    | ESpan _ _ _ => False | EFallible _ _ _ _ => False | EOpen _ _ => False
+                    | ENamedCall _ _ => False end
+                | EVar _ => False | EHole _ => False | ESort _ => False
+                | ENat _ => False | ERange _ _ _ => False | EApp _ _ => False
+                | ELam _ _ _ => False | ELet _ _ _ _ => False | EAscribe _ _ => False
+                | EMatch _ _ => False | EIf _ _ _ => False | EIfLet _ _ _ _ => False
+                | ECoalesce _ _ => False | EFix _ _ _ _ => False | EEffectRow _ _ => False
+                | EPerform _ _ => False | EDo _ => False | EHandle _ _ => False
+                | EBranch _ _ _ => False | ENoBranch => False | EBinder _ _ _ => False
+                | ENoBinder => False | EMultiMatch _ _ => False | EStr _ => False
+                | EDoBind _ _ => False | EList _ => False | EListSpread _ _ => False
+                | ESpan _ _ _ => False | EFallible _ _ _ _ => False | EOpen _ _ => False
+                | ENamedCall _ _ => False end
             end
         end
     end) params signature body;
 
-def build_ind_decl
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
-  (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
-  (fuel : Nat) (env : LowerEnv) (name : Nat)
-  (params : List (Pair Nat Expr)) (family : Expr)
-  (ctors : List (Pair Nat Expr)) (marked : Nat) : IndBuild :=
+def build_ind_decl (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+  (elaborate : Nat -> Surface -> List Nat -> CoreTerm) (fuel : Nat) (env : LowerEnv) (name : Nat)
+  (params : List (Pair Nat Expr)) (family : Expr) (ctors : List (Pair Nat Expr)) (marked : Nat) : IndBuild :=
     let full_family : CoreTerm :=
-      plan_elaborate lower_expr_env2 elaborate fuel env
-        (mk_pi_chain params family) in
-    match build_params params full_family with
-    | ParamBuildErr => IndBuildErr name
-    | ParamBuildOk built_params index_family =>
-        match build_indices index_family with
+      plan_elaborate lower_expr_env2 elaborate fuel env (mk_pi_chain params family) in
+    match build_params params full_family with | ParamBuildErr => IndBuildErr name
+    | ParamBuildOk built_params index_family => match build_indices index_family with
         | IndexBuildErr => IndBuildErr name
         | IndexBuildOk indices sort =>
             match andb (checked_implicit_prefix marked built_params)
-                ((match indices with
-                  | Nil => True
-                  | Cons _ _ => eqNat marked Z
-                  end)) with
+                ((match indices with | Nil => True | Cons _ _ => eqNat marked Z end)) with
             | False => IndBuildErr name
-            | True =>
-                IndBuildOk
-                  (MkIndDecl name built_params indices sort
+            | True => IndBuildOk (MkIndDecl name built_params indices sort
                     (build_ctors lower_expr_env2 elaborate fuel env params ctors))
             end
         end
     end;
 
-def effect_axioms
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def effect_axioms (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
-  (fuel : Nat) (env : LowerEnv) (params : List (Pair Nat Expr))
-  : List (Pair Nat Expr) -> List FileItem :=
-  fix effect_axioms (ops : List (Pair Nat Expr)) : List FileItem :=
-    match ops with
+  (fuel : Nat) (env : LowerEnv) (params : List (Pair Nat Expr)) : List (Pair Nat Expr) -> List FileItem :=
+  fix effect_axioms (ops : List (Pair Nat Expr)) : List FileItem := match ops with
     | Nil => Nil FileItem
-    | Cons op rest =>
-        match op with
-        | MkPair name ty =>
-            Cons FileItem
-              (FAxiom name
-                (plan_elaborate lower_expr_env2 elaborate fuel env
-                  (mk_pi_chain params ty)))
+    | Cons op rest => match op with
+        | MkPair name ty => Cons FileItem
+              (FAxiom name (plan_elaborate lower_expr_env2 elaborate fuel env (mk_pi_chain params ty)))
               (effect_axioms rest)
         end
     end;
 
 def effect_name_member (name : Nat) : List (Pair Nat Expr) -> Bool :=
-  fix effect_name_member (ops : List (Pair Nat Expr)) : Bool :=
-    match ops with
-    | Nil => False
-    | Cons op rest =>
-        match op with
-        | MkPair op_name _ =>
-            orb(eqNat name op_name, effect_name_member rest)
-        end
+  fix effect_name_member (ops : List (Pair Nat Expr)) : Bool := match ops with | Nil => False
+    | Cons op rest => match op with | MkPair op_name _ => orb(eqNat name op_name, effect_name_member rest) end
     end;
 
-def drop_effect_cores (ops : List (Pair Nat Expr))
-    : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) :=
-  fix drop_effect_cores (cores : List (Pair Nat CoreTerm))
-      : List (Pair Nat CoreTerm) :=
-    match cores with
+def drop_effect_cores (ops : List (Pair Nat Expr)) : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) :=
+  fix drop_effect_cores (cores : List (Pair Nat CoreTerm)) : List (Pair Nat CoreTerm) := match cores with
     | Nil => Nil (Pair Nat CoreTerm)
-    | Cons core rest =>
-        match core with
-        | MkPair name _ =>
-            match effect_name_member name ops with
-            | True => drop_effect_cores rest
-            | False =>
-                Cons(Pair Nat CoreTerm, core, drop_effect_cores rest)
-            end
+    | Cons core rest => match core with
+        | MkPair name _ => match effect_name_member name ops with | True => drop_effect_cores rest
+            | False => Cons(Pair Nat CoreTerm, core, drop_effect_cores rest) end
         end
     end;
 
-def plan_string (st : InternState) (id : Nat) : Maybe (List Nat) :=
-    match st with
+def plan_string (st : InternState) (id : Nat) : Maybe (List Nat) := match st with
     | MkIntern _ _ strings _ =>
-        (fix find (remaining : List (Pair (List Nat) Nat)) : Maybe (List Nat) :=
-          match remaining with
+        (fix find (remaining : List (Pair (List Nat) Nat)) : Maybe (List Nat) := match remaining with
           | Nil => Nothing (List Nat)
-          | Cons item rest =>
-              match item with
-              | MkPair bytes current =>
-                  match eqNat current id with
-                  | True => Just(List Nat, bytes)
-                  | False => find rest
-                  end
+          | Cons item rest => match item with
+              | MkPair bytes current => match eqNat current id with
+                  | True => Just(List Nat, bytes) | False => find rest end
               end
           end) strings
     end;
@@ -389,34 +224,22 @@ def plan_string (st : InternState) (id : Nat) : Maybe (List Nat) :=
 def plan_extern_gc (bytes : List Nat) : Maybe PrimitiveGc :=
     match source_bytes_equal(bytes, [109, 97, 121, 103, 99] : List Nat) with
     | True => Just PrimitiveGc PrimitiveMayGc
-    | False =>
-        match source_bytes_equal(bytes, [110, 111, 103, 99] : List Nat) with
-        | True => Just PrimitiveGc PrimitiveNoGc
-        | False => Nothing PrimitiveGc
-        end
+    | False => match source_bytes_equal(bytes, [110, 111, 103, 99] : List Nat) with
+        | True => Just PrimitiveGc PrimitiveNoGc | False => Nothing PrimitiveGc end
     end;
 
 def plan_extern_request (st : InternState) (metadata : List Nat) : Maybe ExternRequest :=
-    match eqNat(length Nat metadata, 5) with
-    | False => Nothing ExternRequest
-    | True =>
-        match plan_string(st, compiler_nth_nat 0 metadata) with
-        | Nothing => Nothing ExternRequest
-        | Just target =>
-            match plan_string(st, compiler_nth_nat 1 metadata) with
+    match eqNat(length Nat metadata, 5) with | False => Nothing ExternRequest
+    | True => match plan_string(st, compiler_nth_nat 0 metadata) with | Nothing => Nothing ExternRequest
+        | Just target => match plan_string(st, compiler_nth_nat 1 metadata) with
             | Nothing => Nothing ExternRequest
-            | Just abi =>
-                match plan_string(st, compiler_nth_nat 2 metadata) with
+            | Just abi => match plan_string(st, compiler_nth_nat 2 metadata) with
                 | Nothing => Nothing ExternRequest
-                | Just library =>
-                    match plan_string(st, compiler_nth_nat 3 metadata) with
+                | Just library => match plan_string(st, compiler_nth_nat 3 metadata) with
                     | Nothing => Nothing ExternRequest
-                    | Just symbol =>
-                        match plan_string(st, compiler_nth_nat 4 metadata) with
+                    | Just symbol => match plan_string(st, compiler_nth_nat 4 metadata) with
                         | Nothing => Nothing ExternRequest
-                        | Just policy =>
-                            match plan_extern_gc policy with
-                            | Nothing => Nothing ExternRequest
+                        | Just policy => match plan_extern_gc policy with | Nothing => Nothing ExternRequest
                             | Just gc => Just ExternRequest
                                 (ExternRequestOf target abi library symbol False gc)
                             end
@@ -429,23 +252,16 @@ def plan_extern_request (st : InternState) (metadata : List Nat) : Maybe ExternR
 
 private def build_definitions_with_annotations
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
-  (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
-  (fuel : Nat) (env : LowerEnv) (st : InternState)
+  (elaborate : Nat -> Surface -> List Nat -> CoreTerm) (fuel : Nat) (env : LowerEnv) (st : InternState)
   : List Decl -> List (Pair Nat CoreTerm) -> Maybe (List (Pair Nat Surface)) -> DefinitionBuild :=
   fix build (decls : List Decl) (cores : List (Pair Nat CoreTerm))
-      (annotations : Maybe (List (Pair Nat Surface))) : DefinitionBuild :=
-    match decls with
-    | Nil =>
-        match annotations with
-        | Just prepared =>
-            match prepared with
+      (annotations : Maybe (List (Pair Nat Surface))) : DefinitionBuild := match decls with
+    | Nil => match annotations with
+        | Just prepared => match prepared with
             | Cons extra _ => let (MkPair name _) := extra in DefinitionBuildErr name
-            | Nil => DefinitionBuildOk(Nil FileItem, cores)
-            end
-        | Nothing => DefinitionBuildOk(Nil FileItem, cores)
-        end
-    | Cons decl rest =>
-        match decl with
+            | Nil => DefinitionBuildOk(Nil FileItem, cores) end
+        | Nothing => DefinitionBuildOk(Nil FileItem, cores) end
+    | Cons decl rest => match decl with
         | DDef name ty source_body marked params =>
             let add_definition (annotation : Surface) (next : Maybe (List (Pair Nat Surface)))
                 : DefinitionBuild :=
@@ -453,220 +269,144 @@ private def build_definitions_with_annotations
               match andb (checked_def_metadata params ty source_body)
                   (checked_def_prefix marked (length DefParam params) signature) with
               | False => DefinitionBuildErr name
-              | True =>
-                  match cores with
-                  | Nil => DefinitionBuildErr name
-                  | Cons pair core_rest =>
-                      match pair with
-                      | MkPair core_name body =>
-                          match eqNat name core_name with
+              | True => match cores with | Nil => DefinitionBuildErr name
+                  | Cons pair core_rest => match pair with
+                      | MkPair core_name body => match eqNat name core_name with
                           | False => DefinitionBuildErr name
-                          | True =>
-                              match build rest core_rest next with
+                          | True => match build rest core_rest next with
                               | DefinitionBuildErr detail => DefinitionBuildErr detail
-                              | DefinitionBuildOk built remaining =>
-                                  DefinitionBuildOk
-                                    (Cons FileItem (FDef name signature body) built)
-                                    remaining
+                              | DefinitionBuildOk built remaining => DefinitionBuildOk
+                                    (Cons FileItem (FDef name signature body) built) remaining
                               end
                           end
                       end
                   end
               end in
             match annotations with
-            | Nothing =>
-                add_definition (lower_expr_env2 env (Nothing Surface) ty) annotations
-            | Just prepared =>
-                match prepared with
-                | Nil => DefinitionBuildErr name
-                | Cons annotated following =>
-                    match annotated with
-                    | MkPair annotation_name annotation =>
-                        match eqNat annotation_name name with
+            | Nothing => add_definition (lower_expr_env2 env (Nothing Surface) ty) annotations
+            | Just prepared => match prepared with | Nil => DefinitionBuildErr name
+                | Cons annotated following => match annotated with
+                    | MkPair annotation_name annotation => match eqNat annotation_name name with
                         | False => DefinitionBuildErr name
-                        | True => add_definition annotation (Just (List (Pair Nat Surface)) following)
-                        end
+                        | True => add_definition annotation (Just (List (Pair Nat Surface)) following) end
                     end
                 end
             end
-        | DAxiom name ty =>
-            match build rest cores annotations with
+        | DAxiom name ty => match build rest cores annotations with
             | DefinitionBuildErr detail => DefinitionBuildErr detail
-            | DefinitionBuildOk built remaining =>
-                DefinitionBuildOk
-                  (Cons FileItem
-                    (FAxiom name
-                      (plan_elaborate lower_expr_env2 elaborate fuel env ty))
-                    built)
-                  remaining
+            | DefinitionBuildOk built remaining => DefinitionBuildOk (Cons FileItem
+                    (FAxiom name (plan_elaborate lower_expr_env2 elaborate fuel env ty))
+                    built) remaining
             end
         | DInductive name params family ctors marked =>
-            match build_ind_decl lower_expr_env2 elaborate fuel env name
-              params family ctors marked with
+            match build_ind_decl lower_expr_env2 elaborate fuel env name params family ctors marked with
             | IndBuildErr detail => DefinitionBuildErr detail
-            | IndBuildOk ind =>
-                match build rest cores annotations with
+            | IndBuildOk ind => match build rest cores annotations with
                 | DefinitionBuildErr detail => DefinitionBuildErr detail
                 | DefinitionBuildOk built remaining =>
                     DefinitionBuildOk(Cons FileItem (FInd ind) built, remaining)
                 end
             end
-        | DEffect _ params ops =>
-            match build rest (drop_effect_cores ops cores) annotations with
+        | DEffect _ params ops => match build rest (drop_effect_cores ops cores) annotations with
             | DefinitionBuildErr detail => DefinitionBuildErr detail
-            | DefinitionBuildOk built remaining =>
-                DefinitionBuildOk
-                  (append FileItem
+            | DefinitionBuildOk built remaining => DefinitionBuildOk (append FileItem
                     (effect_axioms lower_expr_env2 elaborate fuel env params ops)
-                    built)
-                  remaining
+                    built) remaining
             end
         | DImport _ => build rest cores annotations
-        | DIntrinsic name ty key specialization =>
-            match plan_string st key with
+        | DIntrinsic name ty key specialization => match plan_string st key with
             | Nothing => DefinitionBuildErr name
-            | Just bytes =>
-                match build rest cores annotations with
+            | Just bytes => match build rest cores annotations with
                 | DefinitionBuildErr detail => DefinitionBuildErr detail
-                | DefinitionBuildOk built remaining =>
-                    DefinitionBuildOk
-                      (Cons FileItem
-                        (FIntrinsic name
-                          (plan_elaborate lower_expr_env2 elaborate fuel env ty) bytes
+                | DefinitionBuildOk built remaining => DefinitionBuildOk (Cons FileItem
+                        (FIntrinsic name (plan_elaborate lower_expr_env2 elaborate fuel env ty) bytes
                           (mapMaybe Expr CoreTerm
                             (plan_elaborate lower_expr_env2 elaborate fuel env) specialization))
                         built) remaining
                 end
             end
-        | DExtern name ty metadata =>
-            match plan_extern_request st metadata with
+        | DExtern name ty metadata => match plan_extern_request st metadata with
             | Nothing => DefinitionBuildErr name
-            | Just request =>
-                match build rest cores annotations with
+            | Just request => match build rest cores annotations with
                 | DefinitionBuildErr detail => DefinitionBuildErr detail
-                | DefinitionBuildOk built remaining =>
-                    DefinitionBuildOk
-                      (Cons FileItem
+                | DefinitionBuildOk built remaining => DefinitionBuildOk (Cons FileItem
                         (FExtern name (plan_elaborate lower_expr_env2 elaborate fuel env ty) request)
                         built) remaining
                 end
             end
-        | DRepresentation name key =>
-            match plan_string st key with
-            | Nothing => DefinitionBuildErr name
-            | Just bytes =>
-                match build rest cores annotations with
+        | DRepresentation name key => match plan_string st key with | Nothing => DefinitionBuildErr name
+            | Just bytes => match build rest cores annotations with
                 | DefinitionBuildErr detail => DefinitionBuildErr detail
                 | DefinitionBuildOk built remaining =>
-                    DefinitionBuildOk
-                      (Cons FileItem (FRepresentation name bytes) built) remaining
+                    DefinitionBuildOk (Cons FileItem (FRepresentation name bytes) built) remaining
                 end
             end
         end
     end;
 
-def build_definitions
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
-  (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
-  (fuel : Nat) (env : LowerEnv) (st : InternState)
+def build_definitions (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+  (elaborate : Nat -> Surface -> List Nat -> CoreTerm) (fuel : Nat) (env : LowerEnv) (st : InternState)
   : List Decl -> List (Pair Nat CoreTerm) -> DefinitionBuild :=
     fun (decls : List Decl) (cores : List (Pair Nat CoreTerm)) =>
       build_definitions_with_annotations lower_expr_env2 elaborate fuel env st decls cores
         (Nothing (List (Pair Nat Surface)));
 
 def definition_names : List Decl -> List Nat :=
-  fix definition_names (decls : List Decl) : List Nat :=
-    match decls with
-    | Nil => Nil Nat
-    | Cons decl rest =>
-        match decl with
-        | DDef name _ _ _ _ => Cons Nat name (definition_names rest)
-        | DAxiom _ _ => definition_names rest
-        | DInductive _ _ _ _ _ => definition_names rest
-        | DEffect _ _ _ => definition_names rest
-        | DImport _ => definition_names rest
-        | DIntrinsic _ _ _ _ => definition_names rest
-        | DExtern _ _ _ => definition_names rest
-        | DRepresentation _ _ => definition_names rest
-        end
+  fix definition_names (decls : List Decl) : List Nat := match decls with | Nil => Nil Nat
+    | Cons decl rest => match decl with | DDef name _ _ _ _ => Cons Nat name (definition_names rest)
+        | DAxiom _ _ => definition_names rest | DInductive _ _ _ _ _ => definition_names rest
+        | DEffect _ _ _ => definition_names rest | DImport _ => definition_names rest
+        | DIntrinsic _ _ _ _ => definition_names rest | DExtern _ _ _ => definition_names rest
+        | DRepresentation _ _ => definition_names rest end
     end;
 
-def filter_definition_cores (names : List Nat)
-    : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) :=
+def filter_definition_cores (names : List Nat) : List (Pair Nat CoreTerm) -> List (Pair Nat CoreTerm) :=
     -- Index membership to avoid repeated scans while preserving Core order.
     let index : EntryIndex :=
-      (fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex :=
-        match remaining with
+      (fix collect (remaining : List Nat) (tree : EntryIndex) : EntryIndex := match remaining with
         | Nil => tree
         | Cons name rest => collect(rest, entry_index_insert name EntryIndexReserved tree)
         end) names EntryIndexEmpty in
-  fix filter_definition_cores (cores : List (Pair Nat CoreTerm))
-      : List (Pair Nat CoreTerm) :=
-    match cores with
-    | Nil => Nil (Pair Nat CoreTerm)
-    | Cons core rest =>
-        match core with
-        | MkPair name _ =>
-            match entry_index_lookup name index with
-            | Just _ => Cons (Pair Nat CoreTerm) core
-                (filter_definition_cores rest)
-            | Nothing => filter_definition_cores rest
-            end
+  fix filter_definition_cores (cores : List (Pair Nat CoreTerm)) : List (Pair Nat CoreTerm) :=
+    match cores with | Nil => Nil (Pair Nat CoreTerm)
+    | Cons core rest => match core with
+        | MkPair name _ => match entry_index_lookup name index with
+            | Just _ => Cons (Pair Nat CoreTerm) core (filter_definition_cores rest)
+            | Nothing => filter_definition_cores rest end
         end
     end;
 
 private def definition_core_names_match : List Decl -> List (Pair Nat CoreTerm) -> Bool :=
-  fix matches (decls : List Decl) (cores : List (Pair Nat CoreTerm)) : Bool :=
-    match decls with
+  fix matches (decls : List Decl) (cores : List (Pair Nat CoreTerm)) : Bool := match decls with
     | Nil => match cores with | Nil => True | Cons _ _ => False end
-    | Cons decl rest =>
-        match decl with
-        | DDef name _ _ _ _ =>
-            match cores with
-            | Nil => False
-            | Cons core tail =>
-                let (MkPair actual _) := core in
-                match eqNat name actual with
-                | True => matches rest tail
-                | False => False
-                end
+    | Cons decl rest => match decl with
+        | DDef name _ _ _ _ => match cores with | Nil => False
+            | Cons core tail => let (MkPair actual _) := core in
+                match eqNat name actual with | True => matches rest tail | False => False end
             end
-        | DAxiom _ _ => matches rest cores
-        | DInductive _ _ _ _ _ => matches rest cores
-        | DEffect _ _ _ => matches rest cores
-        | DImport _ => matches rest cores
-        | DIntrinsic _ _ _ _ => matches rest cores
-        | DExtern _ _ _ => matches rest cores
-        | DRepresentation _ _ => matches rest cores
-        end
+        | DAxiom _ _ => matches rest cores | DInductive _ _ _ _ _ => matches rest cores
+        | DEffect _ _ _ => matches rest cores | DImport _ => matches rest cores
+        | DIntrinsic _ _ _ _ => matches rest cores | DExtern _ _ _ => matches rest cores
+        | DRepresentation _ _ => matches rest cores end
     end;
 
-def build_check_plan_with_annotations
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def build_check_plan_with_annotations (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (fuel : Nat) (env : LowerEnv) (st : InternState) (decls : List Decl)
   (cores : List (Pair Nat CoreTerm)) (annotations : Maybe (List (Pair Nat Surface))) : CheckPlan :=
     -- Alignment proves that the membership filter would keep every body in order.
-    let definition_cores : List (Pair Nat CoreTerm) :=
-      match definition_core_names_match decls cores with
+    let definition_cores : List (Pair Nat CoreTerm) := match definition_core_names_match decls cores with
       | True => cores
-      | False => filter_definition_cores (definition_names decls) cores
-      end in
+      | False => filter_definition_cores (definition_names decls) cores end in
     match build_definitions_with_annotations lower_expr_env2 elaborate fuel env st decls
       definition_cores annotations with
     | DefinitionBuildErr detail => CheckPlanErr detail
-    | DefinitionBuildOk items remaining =>
-        match remaining with
-        | Nil => CheckPlanOk items
-        | Cons pair _ =>
-            match pair with
-            | MkPair name _ => CheckPlanErr name
-            end
+    | DefinitionBuildOk items remaining => match remaining with | Nil => CheckPlanOk items
+        | Cons pair _ => match pair with | MkPair name _ => CheckPlanErr name end
         end
     end;
 
-def build_check_plan
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def build_check_plan (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (fuel : Nat) (env : LowerEnv) (st : InternState) (decls : List Decl)
   (cores : List (Pair Nat CoreTerm)) : CheckPlan :=

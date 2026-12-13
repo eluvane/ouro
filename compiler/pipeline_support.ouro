@@ -7,74 +7,38 @@
 -- @export compile_from_decls; @doc docs/tcb.md
 -- @export compile_checked_from_decls; @doc docs/tcb.md
 
-import "source_text.ouro",
-  "lexer_intern.ouro",
-  "../std/data.ouro",
-  "../std/listx.ouro",
-  "ast.ouro",
-  "source_origin.ouro",
-  "source_spans.ouro",
-  "source_name_index.ouro",
-  "token.ouro",
-  "core.ouro",
-  "pipeline_abi.ouro",
-  "pipeline_surface.ouro",
-  "pipeline_check.ouro",
-  "file_check_model.ouro",
-  "file_check_environment.ouro",
-  "path.ouro",
-  "import_paths.ouro",
-  "lower_env.ouro",
-  "lower_decl_types.ouro",
-  "checked_program.ouro",
-  "execution_erasure.ouro",
-  "repeated_work.ouro",
-  "core_literals.ouro";
+import "source_text.ouro", "lexer_intern.ouro", "../std/data.ouro", "../std/listx.ouro",
+  "ast.ouro", "source_origin.ouro", "source_spans.ouro", "source_name_index.ouro",
+  "token.ouro", "core.ouro", "pipeline_abi.ouro", "pipeline_surface.ouro",
+  "pipeline_check.ouro", "file_check_model.ouro", "file_check_environment.ouro", "path.ouro",
+  "import_paths.ouro", "lower_env.ouro", "lower_decl_types.ouro", "checked_program.ouro",
+  "execution_erasure.ouro", "repeated_work.ouro", "core_literals.ouro";
 
 def pipeline_thousand : Nat := fuel1k;
 
-def depth_gate : Nat :=
-  add(ten, add(ten, add(ten, S (S Z))));
+def depth_gate : Nat := add(ten, add(ten, add(ten, S (S Z))));
 
 def parse_err_code : Nat := ten;
 def lex_malformed_err_code : Nat := S ten;
 def lex_exhausted_err_code : Nat := S (S ten);
 
 def gebNat (n : Nat) (m : Nat) : Bool :=
-  match compareNat n m with
-  | LT => False
-  | EQ => True
-  | GT => True
-  end;
+  match compareNat n m with | LT => False | EQ => True | GT => True end;
 
-def maxNat2 (a : Nat) (b : Nat) : Nat :=
-  match gebNat a b with
-  | True => a
-  | False => b
-  end;
+def maxNat2 (a : Nat) (b : Nat) : Nat := if gebNat a b then a else b;
 
 def ctor_infos_of (indId : Nat) (nparams : Nat) (marked : Nat) (idx : Nat)
     (cs : List (Pair Nat Expr)) : List CtorInfo :=
-    (fix go (rest : List (Pair Nat Expr)) (index : Nat) : List CtorInfo :=
-      match rest with
+    (fix go (rest : List (Pair Nat Expr)) (index : Nat) : List CtorInfo := match rest with
       | Nil => Nil CtorInfo
-      | Cons ctor tail =>
-          match ctor with
-          | MkPair nameId ty =>
-              Cons CtorInfo
-                (MkCtorInfo nameId indId index nparams (expr_pi_arity pipeline_thousand ty) marked)
-                (go(tail, S index))
-          end
+      | Cons ctor tail => let (MkPair nameId ty) := ctor in
+          Cons CtorInfo (MkCtorInfo nameId indId index nparams (expr_pi_arity pipeline_thousand ty) marked)
+            (go(tail, S index))
       end) cs idx;
 
 def id_of_name (st : InternState) (name : List Nat) : Nat :=
-  match st with
-  | MkIntern ids _nextId _strs _nextStr =>
-      match source_lookup_id ids name with
-      | Nothing => Z
-      | Just n => n
-      end
-  end;
+  let (MkIntern ids _nextId _strs _nextStr) := st in
+  match source_lookup_id ids name with | Nothing => Z | Just n => n end;
 
 def name_String : List Nat := ([83, 116, 114, 105, 110, 103] : List Nat);
 def name_Unit : List Nat := ([85, 110, 105, 116] : List Nat);
@@ -90,72 +54,46 @@ inductive PipelineRoleChoice : Type :=
   | PipelineOneRole : Nat -> PipelineRoleChoice
   | PipelineDuplicateRole : PipelineRoleChoice;
 
-def pipeline_literal_id (st : InternState) (bytes : List Nat) : Maybe Nat :=
-  lexer_intern_literal_id st bytes;
+def pipeline_literal_id (st : InternState) (bytes : List Nat) : Maybe Nat := lexer_intern_literal_id st bytes;
 
-def pipeline_add_role (choice : PipelineRoleChoice) (name : Nat)
-    : PipelineRoleChoice :=
-  match choice with
-  | PipelineNoRole => PipelineOneRole name
-  | PipelineOneRole _ => PipelineDuplicateRole
-  | PipelineDuplicateRole => PipelineDuplicateRole
-  end;
+def pipeline_add_role (choice : PipelineRoleChoice) (name : Nat) : PipelineRoleChoice :=
+  match choice with | PipelineNoRole => PipelineOneRole name
+  | PipelineOneRole _ => PipelineDuplicateRole | PipelineDuplicateRole => PipelineDuplicateRole end;
 
 -- These are only lowering hints. Every intrinsic and representation is still
 -- validated by the declaration checker after lowering.
 def pipeline_role_choice (st : InternState) (key : List Nat)
     (is_intrinsic : Bool) (decls : List Decl) : PipelineRoleChoice :=
-  match pipeline_literal_id st key with
-  | Nothing => PipelineNoRole
-  | Just label =>
-      foldl Decl PipelineRoleChoice
-        (fun (choice : PipelineRoleChoice) (decl : Decl) =>
-          match decl with
+  match pipeline_literal_id st key with | Nothing => PipelineNoRole
+  | Just label => foldl Decl PipelineRoleChoice
+        (fun (choice : PipelineRoleChoice) (decl : Decl) => match decl with
           | DIntrinsic name _ current _ =>
-              if andb(is_intrinsic, eqNat current label) then pipeline_add_role choice name
-              else choice
+              if andb(is_intrinsic, eqNat current label) then pipeline_add_role choice name else choice
           | DRepresentation name current =>
-              if andb(notb is_intrinsic, eqNat current label) then pipeline_add_role choice name
-              else choice
-          | DDef _ _ _ _ _ => choice
-          | DAxiom _ _ => choice
-          | DInductive _ _ _ _ _ => choice
-          | DEffect _ _ _ => choice
-          | DExtern _ _ _ => choice
-          | DImport _ => choice
+              if andb(notb is_intrinsic, eqNat current label) then pipeline_add_role choice name else choice
+          | DDef _ _ _ _ _ => choice | DAxiom _ _ => choice | DInductive _ _ _ _ _ => choice
+          | DEffect _ _ _ => choice | DExtern _ _ _ => choice | DImport _ => choice
           end) PipelineNoRole decls
   end;
 
-def pipeline_role_or_name (st : InternState) (name : List Nat)
-    (choice : PipelineRoleChoice) : Nat :=
+def pipeline_role_or_name (st : InternState) (name : List Nat) (choice : PipelineRoleChoice) : Nat :=
   match choice with
-  | PipelineNoRole => id_of_name st name
-  | PipelineOneRole selected => selected
-  | PipelineDuplicateRole => Z
-  end;
+  | PipelineNoRole => id_of_name st name | PipelineOneRole selected => selected
+  | PipelineDuplicateRole => Z end;
 
-def pipeline_role_id (choice : PipelineRoleChoice) : Nat :=
-  match choice with
+def pipeline_role_id (choice : PipelineRoleChoice) : Nat := match choice with
   | PipelineOneRole selected => selected
-  | PipelineNoRole => Z
-  | PipelineDuplicateRole => Z
-  end;
+  | PipelineNoRole => Z | PipelineDuplicateRole => Z end;
 
 def pipeline_declares_const (name : Nat) : List Decl -> Bool :=
-  fix find (decls : List Decl) : Bool :=
-    match decls with
-    | Nil => False
-    | Cons decl rest =>
-        match decl with
+  fix find (decls : List Decl) : Bool := match decls with | Nil => False
+    | Cons decl rest => match decl with
         | DDef current _ _ _ _ => if eqNat current name then True else find rest
         | DAxiom current _ => if eqNat current name then True else find rest
         | DIntrinsic current _ _ _ => if eqNat current name then True else find rest
         | DExtern current _ _ => if eqNat current name then True else find rest
-        | DInductive _ _ _ _ _ => find rest
-        | DEffect _ _ _ => find rest
-        | DRepresentation _ _ => find rest
-        | DImport _ => find rest
-        end
+        | DInductive _ _ _ _ _ => find rest | DEffect _ _ _ => find rest
+        | DRepresentation _ _ => find rest | DImport _ => find rest end
     end;
 
 -- Keep a checked local wrapper for legacy `do` syntax when it exists. If an
@@ -164,142 +102,93 @@ def pipeline_runtime_hint (st : InternState) (name : List Nat)
     (choice : PipelineRoleChoice) (decls : List Decl) : Nat :=
   let ordinary : Nat := id_of_name st name in
   match choice with
-  | PipelineNoRole => ordinary
-  | PipelineDuplicateRole => Z
-  | PipelineOneRole role_name =>
-      if pipeline_declares_const ordinary decls then ordinary else role_name
+  | PipelineNoRole => ordinary | PipelineDuplicateRole => Z
+  | PipelineOneRole role_name => if pipeline_declares_const ordinary decls then ordinary else role_name
   end;
 
-def pipeline_declared_lower_env (specials : List Nat)
-    (decls : List Decl) : LowerEnv :=
-  (fix go (ds : List Decl) : LowerEnv :=
-    match ds with
-    | Nil =>
-        MkLowerEnv (Nil Nat) (Nil Nat) (Nil CtorInfo)
-          specials
-          (Nil (Pair Nat Surface)) (Nil (Pair Nat Surface))
-          (Nil DefInfo)
-    | Cons d ds' =>
-        match go ds' with
-        | MkLowerEnv cids iids ctors accumulated_specials pays types defs =>
-            match d with
-            | DDef n _ _ marked params =>
-                MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types
-                  (match params with
-                   | Nil => defs
-                   | Cons _ _ => Cons DefInfo (DefInfoOf n marked params) defs
-                   end)
-            | DAxiom n _ =>
-                MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types defs
-            | DIntrinsic n _ _ _ =>
-                MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types defs
-            | DExtern n _ _ =>
-                MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types defs
-            | DRepresentation _ _ =>
-                MkLowerEnv cids iids ctors accumulated_specials pays types defs
-            | DInductive n ps _fam cs marked =>
-                MkLowerEnv cids (Cons Nat n iids)
-                  (append CtorInfo
-                    (ctor_infos_of n (length(Pair Nat Expr, ps)) marked Z cs) ctors)
-                  accumulated_specials pays types defs
-            | DEffect _ _ _ =>
-                MkLowerEnv cids iids ctors accumulated_specials pays types defs
-            | DImport _ =>
-                MkLowerEnv cids iids ctors accumulated_specials pays types defs
-            end
-        end
+def pipeline_declared_lower_env (specials : List Nat) (decls : List Decl) : LowerEnv :=
+  (fix go (ds : List Decl) : LowerEnv := match ds with
+    | Nil => MkLowerEnv (Nil Nat) (Nil Nat) (Nil CtorInfo) specials
+        (Nil (Pair Nat Surface)) (Nil (Pair Nat Surface)) (Nil DefInfo)
+    | Cons d ds' => let (MkLowerEnv cids iids ctors accumulated_specials pays types defs) := go ds' in
+        match d with
+        | DDef n _ _ marked params => MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types
+              (match params with | Nil => defs
+               | Cons _ _ => Cons DefInfo (DefInfoOf n marked params) defs end)
+        | DAxiom n _ => MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types defs
+        | DIntrinsic n _ _ _ => MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types defs
+        | DExtern n _ _ => MkLowerEnv (Cons Nat n cids) iids ctors accumulated_specials pays types defs
+        | DRepresentation _ _ => MkLowerEnv cids iids ctors accumulated_specials pays types defs
+        | DInductive n ps _fam cs marked => MkLowerEnv cids (Cons Nat n iids)
+              (append CtorInfo (ctor_infos_of n (length(Pair Nat Expr, ps)) marked Z cs) ctors)
+              accumulated_specials pays types defs
+        | DEffect _ _ _ => MkLowerEnv cids iids ctors accumulated_specials pays types defs
+        | DImport _ => MkLowerEnv cids iids ctors accumulated_specials pays types defs end
     end) decls;
 
 -- A role choice depends on the match count, so these lists can be reversed.
-private def pipeline_role_declarations (decls : List Decl)
-    : Pair (List Decl) (List Decl) :=
+private def pipeline_role_declarations (decls : List Decl) : Pair (List Decl) (List Decl) :=
   foldl Decl (Pair (List Decl) (List Decl))
-    (fun (roles : Pair (List Decl) (List Decl)) (decl : Decl) =>
-      match decl with
-      | DIntrinsic _ _ _ _ => match roles with
-        | MkPair intrinsics representations =>
-            MkPair (List Decl) (List Decl) (Cons Decl decl intrinsics) representations
-        end
-      | DRepresentation _ _ => match roles with
-        | MkPair intrinsics representations =>
-            MkPair (List Decl) (List Decl) intrinsics (Cons Decl decl representations)
-        end
-      | DDef _ _ _ _ _ => roles
-      | DAxiom _ _ => roles
-      | DInductive _ _ _ _ _ => roles
-      | DEffect _ _ _ => roles
-      | DExtern _ _ _ => roles
-      | DImport _ => roles
+    (fun (roles : Pair (List Decl) (List Decl)) (decl : Decl) => match decl with
+      | DIntrinsic _ _ _ _ => let (MkPair intrinsics representations) := roles in
+          MkPair (List Decl) (List Decl) (Cons Decl decl intrinsics) representations
+      | DRepresentation _ _ => let (MkPair intrinsics representations) := roles in
+          MkPair (List Decl) (List Decl) intrinsics (Cons Decl decl representations)
+      | DDef _ _ _ _ _ => roles | DAxiom _ _ => roles | DInductive _ _ _ _ _ => roles
+      | DEffect _ _ _ => roles | DExtern _ _ _ => roles | DImport _ => roles
       end) (MkPair (List Decl) (List Decl) (Nil Decl) (Nil Decl)) decls;
 
 private def pipeline_standard_special_ids_with_roles (st : InternState)
     (intrinsics : List Decl) (representations : List Decl) (decls : List Decl) : List Nat :=
     let string_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 115, 116, 114, 105, 110, 103] : List Nat)
-      True intrinsics in
+      ([111, 117, 114, 111, 46, 115, 116, 114, 105, 110, 103] : List Nat) True intrinsics in
     let unit_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 117, 110, 105, 116] : List Nat)
-      False representations in
+      ([111, 117, 114, 111, 46, 117, 110, 105, 116] : List Nat) False representations in
     let list_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 108, 105, 115, 116] : List Nat)
-      False representations in
+      ([111, 117, 114, 111, 46, 108, 105, 115, 116] : List Nat) False representations in
     let runtime_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101] : List Nat)
-      True intrinsics in
+      ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101] : List Nat) True intrinsics in
     let runtime_bind_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 114, 117, 110, 116, 105, 109, 101,
         46, 98, 105, 110, 100] : List Nat) True intrinsics in
     let list_name : Nat := pipeline_role_or_name st name_List list_role in
     let list_ctors : Pair Nat Nat := match list_role with
-      | PipelineNoRole => MkPair Nat Nat
-          (id_of_name st name_Nil) (id_of_name st name_Cons)
+      | PipelineNoRole => MkPair Nat Nat (id_of_name st name_Nil) (id_of_name st name_Cons)
       | PipelineOneRole selected => pipeline_role_ctors selected decls
-      | PipelineDuplicateRole => MkPair Nat Nat Z Z
-      end in
-    match list_ctors with
-    | MkPair nil_id cons_id =>
-        ([pipeline_role_or_name st name_String string_role,
-          pipeline_role_or_name st name_Unit unit_role,
-          pipeline_runtime_hint st name_IO runtime_role decls,
-          pipeline_runtime_hint st name_io_bind runtime_bind_role decls,
-          id_of_name st name_pure, list_name, nil_id, cons_id] : List Nat)
-    end;
+      | PipelineDuplicateRole => MkPair Nat Nat Z Z end in
+    let (MkPair nil_id cons_id) := list_ctors in
+    ([pipeline_role_or_name st name_String string_role,
+      pipeline_role_or_name st name_Unit unit_role,
+      pipeline_runtime_hint st name_IO runtime_role decls,
+      pipeline_runtime_hint st name_io_bind runtime_bind_role decls,
+      id_of_name st name_pure, list_name, nil_id, cons_id] : List Nat);
 
-def pipeline_standard_special_ids (st : InternState) (decls : List Decl)
-    : List Nat :=
+def pipeline_standard_special_ids (st : InternState) (decls : List Decl) : List Nat :=
     pipeline_standard_special_ids_with_roles st decls decls decls;
 
 private def pipeline_nominal_special_ids_with_roles (st : InternState)
     (representations : List Decl) (decls : List Decl) : List Nat :=
     let maybe_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 109, 97, 121, 98, 101] : List Nat)
-      False representations in
+      ([111, 117, 114, 111, 46, 109, 97, 121, 98, 101] : List Nat) False representations in
     let nat_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 110, 97, 116] : List Nat)
-      False representations in
+      ([111, 117, 114, 111, 46, 110, 97, 116] : List Nat) False representations in
     let range_bound_role : PipelineRoleChoice := pipeline_role_choice st
       ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101, 45, 98, 111, 117, 110, 100] : List Nat)
       False representations in
     let range_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101] : List Nat)
-      False representations in
+      ([111, 117, 114, 111, 46, 114, 97, 110, 103, 101] : List Nat) False representations in
     let bool_role : PipelineRoleChoice := pipeline_role_choice st
-      ([111, 117, 114, 111, 46, 98, 111, 111, 108] : List Nat)
-      False representations in
+      ([111, 117, 114, 111, 46, 98, 111, 111, 108] : List Nat) False representations in
     let maybe_ctors : Pair Nat Nat := match maybe_role with
       | PipelineOneRole selected => pipeline_role_ctors selected decls
-      | PipelineNoRole => MkPair Nat Nat Z Z
-      | PipelineDuplicateRole => MkPair Nat Nat Z Z
+      | PipelineNoRole => MkPair Nat Nat Z Z | PipelineDuplicateRole => MkPair Nat Nat Z Z
       end in
-    match maybe_ctors with
-    | MkPair nothing_id just_id =>
-        ([pipeline_role_id nat_role, pipeline_role_id range_bound_role,
-          pipeline_role_id range_role, pipeline_role_id bool_role,
-          pipeline_role_id maybe_role, nothing_id, just_id] : List Nat)
-    end;
+    let (MkPair nothing_id just_id) := maybe_ctors in
+    ([pipeline_role_id nat_role, pipeline_role_id range_bound_role,
+      pipeline_role_id range_role, pipeline_role_id bool_role,
+      pipeline_role_id maybe_role, nothing_id, just_id] : List Nat);
 
-def pipeline_nominal_special_ids (st : InternState) (decls : List Decl)
-    : List Nat :=
+def pipeline_nominal_special_ids (st : InternState) (decls : List Decl) : List Nat :=
     pipeline_nominal_special_ids_with_roles st decls decls;
 
 def collect_lower_env_from (st : InternState) (decls : List Decl) : LowerEnv :=
@@ -311,23 +200,17 @@ def collect_lower_env_from (st : InternState) (decls : List Decl) : LowerEnv :=
 inductive LoweredDecl : Type :=
   | LoweredDeclOf : Nat -> Pair (Maybe Nat) LoweredSurface -> LoweredDecl;
 
-def source_decl_slot (decl : Decl) : Pair Nat Nat :=
-  match decl with
-  | DDef name _ _ _ _ => MkPair Nat Nat 0 name
-  | DAxiom name _ => MkPair Nat Nat 1 name
-  | DInductive name _ _ _ _ => MkPair Nat Nat 2 name
-  | DEffect name _ _ => MkPair Nat Nat 3 name
-  | DImport path => MkPair Nat Nat 4 path
-  | DIntrinsic name _ _ _ => MkPair Nat Nat 5 name
+def source_decl_slot (decl : Decl) : Pair Nat Nat := match decl with
+  | DDef name _ _ _ _ => MkPair Nat Nat 0 name | DAxiom name _ => MkPair Nat Nat 1 name
+  | DInductive name _ _ _ _ => MkPair Nat Nat 2 name | DEffect name _ _ => MkPair Nat Nat 3 name
+  | DImport path => MkPair Nat Nat 4 path | DIntrinsic name _ _ _ => MkPair Nat Nat 5 name
   | DExtern name _ _ => MkPair Nat Nat 6 name
-  | DRepresentation target _ => MkPair Nat Nat 7 target
-  end;
+  | DRepresentation target _ => MkPair Nat Nat 7 target end;
 
 def source_decl_same_slot (before : Decl) (after : Decl) : Bool :=
-  match source_decl_slot before with | MkPair before_kind before_name =>
-    match source_decl_slot after with | MkPair after_kind after_name =>
-      andb(eqNat before_kind after_kind, eqNat before_name after_name)
-    end end;
+  let (MkPair before_kind before_name) := source_decl_slot before in
+  let (MkPair after_kind after_name) := source_decl_slot after in
+  andb(eqNat before_kind after_kind, eqNat before_name after_name);
 
 -- Provenance rows do not authorize checking or runtime binding.
 inductive SourceModuleSlot : Type :=
@@ -341,15 +224,12 @@ inductive CheckedSourcePacket : Type :=
       Pair (List SourceModuleSlot) (List SourceCheckedOwner) -> CheckedSourcePacket;
 
 def source_slot_equal (left : Pair Nat Nat) (right : Pair Nat Nat) : Bool :=
-  match left with | MkPair left_kind left_name =>
-    match right with | MkPair right_kind right_name =>
-      andb(eqNat left_kind right_kind, eqNat left_name right_name)
-    end end;
+  let (MkPair left_kind left_name) := left in
+  let (MkPair right_kind right_name) := right in andb(eqNat left_kind right_kind, eqNat left_name right_name);
 
 def source_origin_rows_append (first : Either SourceOriginError (List OwnedSourceOccurrence))
     (second : Either SourceOriginError (List OwnedSourceOccurrence))
-    : Either SourceOriginError (List OwnedSourceOccurrence) :=
-  match first with
+    : Either SourceOriginError (List OwnedSourceOccurrence) := match first with
   | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
   | Right heads => match second with
     | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
@@ -359,36 +239,30 @@ def source_origin_rows_append (first : Either SourceOriginError (List OwnedSourc
   end;
 
 def source_origin_empty_rows (mapping : Either SourceOriginError (Maybe OriginalSourceMap))
-    : Either SourceOriginError (List OwnedSourceOccurrence) :=
-  match mapping with
+    : Either SourceOriginError (List OwnedSourceOccurrence) := match mapping with
   | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
   | Right optional => match optional with
     | Nothing => Right SourceOriginError (List OwnedSourceOccurrence) []
     | Just origin => match original_map_validate origin with
       | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
-      | Right _ => Right SourceOriginError (List OwnedSourceOccurrence) []
-      end
+      | Right _ => Right SourceOriginError (List OwnedSourceOccurrence) [] end
     end
   end;
 
 def source_origin_occurrence_follows (previous : Maybe (Pair Nat (Pair Nat Nat)))
     (kind : Nat) (current : Pair Nat Nat) : Bool :=
-  match current with | MkPair first past =>
-    andb(ltb_nat first past,
-      (match previous with
-       | Nothing => True
-       | Just prior => match prior with | MkPair prior_kind interval =>
-         match interval with | MkPair start finish =>
-           orb(leb_nat finish first,
-             andb(eqNat kind 4, andb(eqNat prior_kind 4, andb(eqNat start first, eqNat finish past))))
-         end end
-       end))
-  end;
+  let (MkPair first past) := current in
+  andb(ltb_nat first past,
+    (match previous with | Nothing => True
+     | Just prior => let (MkPair prior_kind interval) := prior in
+         let (MkPair start finish) := interval in
+         orb(leb_nat finish first,
+           andb(eqNat kind 4, andb(eqNat prior_kind 4, andb(eqNat start first, eqNat finish past))))
+     end));
 
 def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after : List Decl)
     (occurrences : List ParsedSourceOccurrence) (spans : TokenSpans) (mapping : OriginalSourceMap)
-    : Either SourceOriginError (List OwnedSourceOccurrence) :=
-  match original_map_validate mapping with
+    : Either SourceOriginError (List OwnedSourceOccurrence) := match original_map_validate mapping with
   | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
   | Right checked => match checked with | OriginalSourceMapOf totals _ => match totals with
     | MkPair _ prepared_total => match spans with | MkTokenSpans actual_total _ =>
@@ -397,14 +271,12 @@ def source_origin_capture_occurrences (unit : Nat) (before : List Decl) (after :
       | True =>
           (fix go (originals : List Decl) (canonical : List Decl)
               (rows : List ParsedSourceOccurrence) (ordinal : Nat) (previous : Maybe (Pair Nat (Pair Nat Nat)))
-              : Either SourceOriginError (List OwnedSourceOccurrence) :=
-            match originals with
+              : Either SourceOriginError (List OwnedSourceOccurrence) := match originals with
             | Nil => match canonical with
               | Cons _ _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
               | Nil => match rows with
                 | Cons _ _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
-                | Nil => Right SourceOriginError (List OwnedSourceOccurrence) []
-                end
+                | Nil => Right SourceOriginError (List OwnedSourceOccurrence) [] end
               end
             | Cons original rest => match canonical with
               | Nil => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginOccurrence
@@ -462,10 +334,8 @@ def source_origin_occurrence (unit : Nat) (slot : Pair Nat Nat)
       match captured with | MkPair occurrence _ => match occurrence with | ParsedSourceOccurrenceOf decl _ =>
         andb(eqNat unit owner, source_slot_equal slot (source_decl_slot decl))
       end end end) occurrences in
-  match candidates with
-  | Nil => Nothing OriginalEnvelope
-  | Cons row rest => match rest with
-    | Cons _ _ => Nothing OriginalEnvelope
+  match candidates with | Nil => Nothing OriginalEnvelope
+  | Cons row rest => match rest with | Cons _ _ => Nothing OriginalEnvelope
     | Nil => match row with | OwnedSourceOccurrenceOf _ captured =>
       match captured with | MkPair _ envelope => envelope end end
     end
@@ -474,23 +344,20 @@ def source_origin_occurrence (unit : Nat) (slot : Pair Nat Nat)
 def source_origin_capture_rows (unit : Nat) (before : List Decl) (after : List Decl)
     (spans : Maybe TokenSpans) (occurrences : Maybe (List ParsedSourceOccurrence))
     (mapping : Either SourceOriginError (Maybe OriginalSourceMap))
-    : Either SourceOriginError (List OwnedSourceOccurrence) :=
-  match mapping with
+    : Either SourceOriginError (List OwnedSourceOccurrence) := match mapping with
   | Left error => Left SourceOriginError (List OwnedSourceOccurrence) error
   | Right origin => match spans with
     | Nothing => match occurrences with
       | Just _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginCoverage
       | Nothing => match origin with
         | Just _ => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginCoverage
-        | Nothing => Right SourceOriginError (List OwnedSourceOccurrence) []
-        end
+        | Nothing => Right SourceOriginError (List OwnedSourceOccurrence) [] end
       end
     | Just marks => match occurrences with
       | Nothing => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginCoverage
       | Just rows => match origin with
         | Nothing => Left SourceOriginError (List OwnedSourceOccurrence) SourceOriginCoverage
-        | Just owned => source_origin_capture_occurrences unit before after rows marks owned
-        end
+        | Just owned => source_origin_capture_occurrences unit before after rows marks owned end
       end
     end
   end;
@@ -498,38 +365,28 @@ def source_origin_capture_rows (unit : Nat) (before : List Decl) (after : List D
 def source_module_slot_relation (owner : Nat) (before : List Decl)
     (after : List Decl) : List SourceModuleSlot :=
   let complete : Bool := eqNat (length Decl before) (length Decl after) in
-  (fix go (remaining : List Decl) (originals : List Decl) : List SourceModuleSlot :=
-    match remaining with
+  (fix go (remaining : List Decl) (originals : List Decl) : List SourceModuleSlot := match remaining with
     | Nil => []
-    | Cons decl rest =>
-        let current : Pair Nat Nat := source_decl_slot decl in
-        let original : Pair (Maybe (Pair Nat Nat)) (List Decl) :=
-          match originals with
-          | Nil => MkPair (Maybe (Pair Nat Nat)) (List Decl)
-              (Nothing (Pair Nat Nat)) []
-          | Cons prior tail =>
-              let previous : Pair Nat Nat := source_decl_slot prior in
+    | Cons decl rest => let current : Pair Nat Nat := source_decl_slot decl in
+        let original : Pair (Maybe (Pair Nat Nat)) (List Decl) := match originals with
+          | Nil => MkPair (Maybe (Pair Nat Nat)) (List Decl) (Nothing (Pair Nat Nat)) []
+          | Cons prior tail => let previous : Pair Nat Nat := source_decl_slot prior in
               MkPair (Maybe (Pair Nat Nat)) (List Decl)
-                (match current with | MkPair current_kind _ =>
-                  match previous with | MkPair prior_kind _ =>
-                    match andb(complete, eqNat current_kind prior_kind) with
-                    | True => Just (Pair Nat Nat) previous
-                    | False => Nothing (Pair Nat Nat)
-                    end
-                  end end) tail
+                (let (MkPair current_kind _) := current in
+                 let (MkPair prior_kind _) := previous in
+                 match andb(complete, eqNat current_kind prior_kind) with
+                 | True => Just (Pair Nat Nat) previous
+                 | False => Nothing (Pair Nat Nat)
+                 end) tail
           end in
-        match original with | MkPair prior tail =>
-          Cons SourceModuleSlot
-            (SourceModuleSlotOf owner
-              (MkPair (Pair Nat Nat) (Maybe (Pair Nat Nat)) current prior))
-            (go rest tail)
-        end
+        let (MkPair prior tail) := original in
+        Cons SourceModuleSlot
+          (SourceModuleSlotOf owner (MkPair (Pair Nat Nat) (Maybe (Pair Nat Nat)) current prior))
+          (go rest tail)
     end) after before;
 
 def source_module_unit_slots : List SrcUnit -> List SourceModuleSlot :=
-  fix go (units : List SrcUnit) : List SourceModuleSlot :=
-    match units with
-    | Nil => []
+  fix go (units : List SrcUnit) : List SourceModuleSlot := match units with | Nil => []
     | Cons unit rest => match unit with | MkSrcUnit owner _ =>
         let decls : List Decl := src_unit_decls unit in
         append SourceModuleSlot (source_module_slot_relation owner decls decls) (go rest)
@@ -539,40 +396,29 @@ def source_module_unit_slots : List SrcUnit -> List SourceModuleSlot :=
 def source_module_original_slot (owner : Nat) (scoped : Pair Nat Nat)
     (slots : List SourceModuleSlot) : Maybe (Pair Nat Nat) :=
   let candidates : List SourceModuleSlot := filter SourceModuleSlot
-    (fun (row : SourceModuleSlot) => match row with | SourceModuleSlotOf unit relation =>
-      match relation with | MkPair current _ =>
-        andb(eqNat owner unit, source_slot_equal scoped current)
-      end end) slots in
-  match candidates with
-  | Nil => Nothing (Pair Nat Nat)
-  | Cons row rest => match rest with
-      | Cons _ _ => Nothing (Pair Nat Nat)
-      | Nil => match row with | SourceModuleSlotOf _ relation =>
-          match relation with | MkPair current original => match original with
-          | Nothing => Nothing (Pair Nat Nat)
-          | Just prior => match current with | MkPair current_kind _ =>
-              match prior with | MkPair prior_kind _ =>
-                match eqNat current_kind prior_kind with
-                | True => original
-                | False => Nothing (Pair Nat Nat)
-                end
-              end end
-          end end
-        end
+    (fun (row : SourceModuleSlot) =>
+      let (SourceModuleSlotOf unit relation) := row in
+      let (MkPair current _) := relation in
+      andb(eqNat owner unit, source_slot_equal scoped current)) slots in
+  match candidates with | Nil => Nothing (Pair Nat Nat)
+  | Cons row rest => match rest with | Cons _ _ => Nothing (Pair Nat Nat)
+      | Nil => let (SourceModuleSlotOf _ relation) := row in
+          let (MkPair current original) := relation in
+          match original with | Nothing => Nothing (Pair Nat Nat)
+          | Just prior => let (MkPair current_kind _) := current in
+              let (MkPair prior_kind _) := prior in
+              if eqNat current_kind prior_kind then original else Nothing (Pair Nat Nat)
+          end
       end
   end;
 
-def source_checked_entry_slot (entry : Entry) : Pair Nat Nat :=
-  match entry with
-  | MkEntry name _ body => match body with
-      | Just _ => MkPair Nat Nat 0 name
-      | Nothing => MkPair Nat Nat 1 name
-      end
+def source_checked_entry_slot (entry : Entry) : Pair Nat Nat := match entry with
+  | MkEntry name _ body => match body with | Just _ => MkPair Nat Nat 0 name
+      | Nothing => MkPair Nat Nat 1 name end
   | MkIndEntry name _ => MkPair Nat Nat 2 name
   | MkBoundEntry name _ binding => match binding with
       | PrimitiveIntrinsicBinding _ _ _ _ => MkPair Nat Nat 5 name
-      | PrimitiveExternBinding _ => MkPair Nat Nat 6 name
-      end
+      | PrimitiveExternBinding _ => MkPair Nat Nat 6 name end
   | MkRoleEntry binding => match binding with | PrimitiveRoleOf _ shape =>
       match shape with | PrimitiveInductiveOf name _ _ _ _ => MkPair Nat Nat 7 name end
     end
@@ -580,45 +426,35 @@ def source_checked_entry_slot (entry : Entry) : Pair Nat Nat :=
 
 def source_checked_unaligned_candidates (slot : Pair Nat Nat)
     : List SourceDecl -> List (Maybe (Pair Nat (Pair Nat Nat))) :=
-  fix go (sources : List SourceDecl) : List (Maybe (Pair Nat (Pair Nat Nat))) :=
-    match sources with
+  fix go (sources : List SourceDecl) : List (Maybe (Pair Nat (Pair Nat Nat))) := match sources with
     | Nil => []
     | Cons source rest => match source with | SourceDeclOf _ decl =>
         let tail : List (Maybe (Pair Nat (Pair Nat Nat))) := go rest in
         match source_slot_equal slot (source_decl_slot decl) with
-        | True => Cons (Maybe (Pair Nat (Pair Nat Nat)))
-            (Nothing (Pair Nat (Pair Nat Nat))) tail
-        | False => tail
-        end
+        | True => Cons (Maybe (Pair Nat (Pair Nat Nat))) (Nothing (Pair Nat (Pair Nat Nat))) tail
+        | False => tail end
       end
     end;
 
 -- Exhausted/misaligned origins still contribute unknown matching candidates.
 def source_checked_owner_candidates (slot : Pair Nat Nat) (slots : List SourceModuleSlot)
-    (sources : List SourceDecl) (decls : List Decl)
-    : List (Maybe (Pair Nat (Pair Nat Nat))) :=
-  (fix go (remaining : List Decl) (origins : List SourceDecl)
-      : List (Maybe (Pair Nat (Pair Nat Nat))) :=
-    match remaining with
-    | Nil => source_checked_unaligned_candidates slot origins
+    (sources : List SourceDecl) (decls : List Decl) : List (Maybe (Pair Nat (Pair Nat Nat))) :=
+  (fix go (remaining : List Decl) (origins : List SourceDecl) : List (Maybe (Pair Nat (Pair Nat Nat))) :=
+    match remaining with | Nil => source_checked_unaligned_candidates slot origins
     | Cons decl rest =>
         let position : Pair (Maybe Nat) (List SourceDecl) := match origins with
           | Nil => MkPair (Maybe Nat) (List SourceDecl) (Nothing Nat) []
           | Cons source tail => match source with | SourceDeclOf unit prior =>
               MkPair (Maybe Nat) (List SourceDecl)
-                (match source_decl_same_slot prior decl with
-                 | False => Nothing Nat | True => unit end) tail
+                (match source_decl_same_slot prior decl with | False => Nothing Nat | True => unit end) tail
             end
           end in
         match position with | MkPair unit tail =>
           let others : List (Maybe (Pair Nat (Pair Nat Nat))) := go rest tail in
-          match source_slot_equal slot (source_decl_slot decl) with
-          | False => others
+          match source_slot_equal slot (source_decl_slot decl) with | False => others
           | True => Cons (Maybe (Pair Nat (Pair Nat Nat)))
-              (match unit with
-               | Nothing => Nothing (Pair Nat (Pair Nat Nat))
-               | Just owner => match source_module_original_slot owner
-                   (source_decl_slot decl) slots with
+              (match unit with | Nothing => Nothing (Pair Nat (Pair Nat Nat))
+               | Just owner => match source_module_original_slot owner (source_decl_slot decl) slots with
                    | Nothing => Nothing (Pair Nat (Pair Nat Nat))
                    | Just original => Just (Pair Nat (Pair Nat Nat))
                        (MkPair Nat (Pair Nat Nat) owner original)
@@ -629,21 +465,17 @@ def source_checked_owner_candidates (slot : Pair Nat Nat) (slots : List SourceMo
     end) decls sources;
 
 def source_checked_owners (slots : List SourceModuleSlot)
-    (sources : List SourceDecl) (decls : List Decl) (entries : List Entry)
-    : List SourceCheckedOwner :=
+    (sources : List SourceDecl) (decls : List Decl) (entries : List Entry) : List SourceCheckedOwner :=
   let slot_key (slot : Pair Nat Nat) : List Nat :=
     let (MkPair kind name) := slot in [add kind Z, add name Z] in
   let duplicates : SourceNameIndex :=
     (fix collect (remaining : List Entry) (seen : SourceNameIndex)
         (repeated : SourceNameIndex) : SourceNameIndex :=
-      match remaining with
-      | Nil => repeated
-      | Cons entry rest =>
-          let key : List Nat := slot_key (source_checked_entry_slot entry) in
+      match remaining with | Nil => repeated
+      | Cons entry rest => let key : List Nat := slot_key (source_checked_entry_slot entry) in
           match source_name_index_lookup key seen with
           | Nothing => collect rest (source_name_index_insert key Z seen) repeated
-          | Just _ => collect rest seen (source_name_index_insert key Z repeated)
-          end
+          | Just _ => collect rest seen (source_name_index_insert key Z repeated) end
       end) entries SourceNameIndexEmpty SourceNameIndexEmpty in
   map Entry SourceCheckedOwner (fun (entry : Entry) =>
     let slot : Pair Nat Nat := source_checked_entry_slot entry in
@@ -652,10 +484,8 @@ def source_checked_owners (slots : List SourceModuleSlot)
        | Just _ => Nothing (Pair Nat (Pair Nat Nat))
        | Nothing => match source_checked_owner_candidates slot slots sources decls with
            | Nil => Nothing (Pair Nat (Pair Nat Nat))
-           | Cons owner rest => match rest with
-               | Nil => owner
-               | Cons _ _ => Nothing (Pair Nat (Pair Nat Nat))
-               end
+           | Cons owner rest => match rest with | Nil => owner
+               | Cons _ _ => Nothing (Pair Nat (Pair Nat Nat)) end
            end
        end)) entries;
 
@@ -663,21 +493,16 @@ def checked_source_packet_program (packet : CheckedSourcePacket) : CheckedProgra
   match packet with | CheckedSourcePacketOf checked _ => checked end;
 
 def checked_source_packet_slots (packet : CheckedSourcePacket) : List SourceModuleSlot :=
-  match packet with | CheckedSourcePacketOf _ metadata =>
-    match metadata with | MkPair slots _ => slots end
-  end;
+  let (CheckedSourcePacketOf _ metadata) := packet in
+  let (MkPair slots _) := metadata in slots;
 
 def checked_source_packet_owners (packet : CheckedSourcePacket) : List SourceCheckedOwner :=
-  match packet with | CheckedSourcePacketOf _ metadata =>
-    match metadata with | MkPair _ owners => owners end
-  end;
+  let (CheckedSourcePacketOf _ metadata) := packet in
+  let (MkPair _ owners) := metadata in owners;
 
-def checked_source_packet_project (result : SourceResult CheckedSourcePacket)
-    : SourceResult CheckedProgram :=
-  match result with
-  | SourceErr failure => SourceErr CheckedProgram failure
-  | SourceOk packet => SourceOk CheckedProgram (checked_source_packet_program packet)
-  end;
+def checked_source_packet_project (result : SourceResult CheckedSourcePacket) : SourceResult CheckedProgram :=
+  match result with | SourceErr failure => SourceErr CheckedProgram failure
+  | SourceOk packet => SourceOk CheckedProgram (checked_source_packet_program packet) end;
 
 -- @export checked_source_packet_snapshot; @doc docs/tcb.md
 def checked_source_packet_snapshot (result : SourceResult CheckedSourcePacket) (state : InternState)
@@ -697,8 +522,7 @@ def source_origin_entry_rows (packet : CheckedSourcePacket) (occurrences : List 
   map SourceCheckedOwner (Pair Entry (Maybe OriginalEnvelope))
     (fun (row : SourceCheckedOwner) => match row with | SourceCheckedOwnerOf entry owner =>
       MkPair Entry (Maybe OriginalEnvelope) entry
-        (match owner with
-         | Nothing => Nothing OriginalEnvelope
+        (match owner with | Nothing => Nothing OriginalEnvelope
          | Just location => match location with | MkPair unit slot =>
            source_origin_occurrence unit slot occurrences
            end
@@ -717,10 +541,8 @@ def source_origin_compilation_finish
          match locations with | MkPair _ occurrences =>
            Right SourceOriginError SourceOriginMetadata
              (SourceOriginMetadataOf locations
-               (match result with
-                | SourceErr _ => []
-                | SourceOk packet => source_origin_entry_rows packet occurrences
-                end))
+               (match result with | SourceErr _ => []
+                | SourceOk packet => source_origin_entry_rows packet occurrences end))
          end end
        end)
   end;
@@ -737,8 +559,7 @@ def source_origin_failure_span (owner : SourceFailureOwner) (metadata : SourceOr
     : Maybe (Pair Nat Nat) :=
   match owner with | SourceFailureOwnerOf declaration location =>
     match declaration with | MkPair name _ => match location with | MkPair unit _ =>
-      match unit with
-      | Nothing => Nothing (Pair Nat Nat)
+      match unit with | Nothing => Nothing (Pair Nat Nat)
       | Just actual_unit => match metadata with | SourceOriginMetadataOf locations _ =>
         match locations with | MkPair slots occurrences =>
           let candidates : List SourceModuleSlot := filter SourceModuleSlot
@@ -746,17 +567,14 @@ def source_origin_failure_span (owner : SourceFailureOwner) (metadata : SourceOr
               match relation with | MkPair current _ => match current with | MkPair _ current_name =>
                 andb(eqNat actual_unit candidate, eqNat name current_name)
               end end end) slots in
-          match candidates with
-          | Nil => Nothing (Pair Nat Nat)
-          | Cons row rest => match rest with
-            | Cons _ _ => Nothing (Pair Nat Nat)
+          match candidates with | Nil => Nothing (Pair Nat Nat)
+          | Cons row rest => match rest with | Cons _ _ => Nothing (Pair Nat Nat)
             | Nil => match row with | SourceModuleSlotOf _ relation => match relation with
               | MkPair current _ => match source_module_original_slot actual_unit current slots with
                 | Nothing => Nothing (Pair Nat Nat)
                 | Just original => match source_origin_occurrence actual_unit original occurrences with
                   | Nothing => Nothing (Pair Nat Nat)
-                  | Just envelope => Just (Pair Nat Nat) (original_envelope_span envelope)
-                  end
+                  | Just envelope => Just (Pair Nat Nat) (original_envelope_span envelope) end
                 end
               end end
             end
@@ -768,14 +586,11 @@ def source_origin_failure_span (owner : SourceFailureOwner) (metadata : SourceOr
 
 def source_origin_failure_with_span (failure : SourceFailure) (metadata : SourceOriginMetadata) : SourceFailure :=
   match failure with | SourceFailureOf error tagged => match tagged with | MkPair owner cause =>
-    SourceFailureOf error
-      (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
-        (match owner with
-         | Nothing => Nothing SourceFailureOwner
+    SourceFailureOf error (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
+        (match owner with | Nothing => Nothing SourceFailureOwner
          | Just actual => match actual with | SourceFailureOwnerOf declaration location =>
            match location with | MkPair unit _ =>
-             Just SourceFailureOwner
-               (SourceFailureOwnerOf declaration
+             Just SourceFailureOwner (SourceFailureOwnerOf declaration
                  (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) unit (source_origin_failure_span actual metadata)))
            end end
          end) cause)
@@ -802,12 +617,10 @@ def checked_source_packet_reject (error : CompError) : SourceResult CheckedSourc
   SourceErr CheckedSourcePacket (source_failure_unknown error);
 
 private def lower_definitions
-  (A : Type)
-  (make_definition : Nat -> Maybe Nat -> Surface -> LoweredSurface -> A)
+  (A : Type) (make_definition : Nat -> Maybe Nat -> Surface -> LoweredSurface -> A)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (env : LowerEnv) (sources : List SourceDecl) (decls : List Decl) : List A :=
-  (fix go (rest : List Decl) (origins : List SourceDecl) : List A :=
-    match rest with
+  (fix go (rest : List Decl) (origins : List SourceDecl) : List A := match rest with
     | Nil => Nil A
     | Cons decl tail =>
         let slot : Pair (Maybe Nat) (List SourceDecl) := match origins with
@@ -818,27 +631,19 @@ private def lower_definitions
                  | True => unit | False => Nothing Nat end) next
               end
           end in
-        match slot with | MkPair unit next =>
-          match decl with
-          | DDef name typ body _ _ =>
-              let annotation : Surface := lowered_surface_value
-                (lower_expr env (Nothing Surface) typ) in
-              Cons A
-                (make_definition name unit annotation (lower_expr env (Just Surface annotation) body))
-                (go tail next)
-          | DAxiom _ _ => go tail next
-          | DIntrinsic _ _ _ _ => go tail next
-          | DExtern _ _ _ => go tail next
-          | DRepresentation _ _ => go tail next
-          | DInductive _ _ _ _ _ => go tail next
-          | DEffect _ _ _ => go tail next
-          | DImport _ => go tail next
-          end
+        let (MkPair unit next) := slot in
+        match decl with
+        | DDef name typ body _ _ =>
+            let annotation : Surface := lowered_surface_value (lower_expr env (Nothing Surface) typ) in
+            Cons A (make_definition name unit annotation (lower_expr env (Just Surface annotation) body))
+              (go tail next)
+        | DAxiom _ _ => go tail next | DIntrinsic _ _ _ _ => go tail next
+        | DExtern _ _ _ => go tail next | DRepresentation _ _ => go tail next
+        | DInductive _ _ _ _ _ => go tail next | DEffect _ _ _ => go tail next | DImport _ => go tail next
         end
     end) decls sources;
 
-def lower_decls_env_with_cause
-  (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
+def lower_decls_env_with_cause (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (env : LowerEnv) (sources : List SourceDecl) (decls : List Decl) : List LoweredDecl :=
   lower_definitions LoweredDecl
     (fun (name : Nat) (unit : Maybe Nat) (_annotation : Surface) (body : LoweredSurface) =>
@@ -846,9 +651,8 @@ def lower_decls_env_with_cause
     lower_expr env sources decls;
 
 private def lowered_decl_surface (decl : LoweredDecl) : Pair Nat Surface :=
-  match decl with | LoweredDeclOf name payload => match payload with
-    | MkPair _ lowered => MkPair Nat Surface name (lowered_surface_value lowered)
-  end end;
+  let (LoweredDeclOf name payload) := decl in
+  let (MkPair _ lowered) := payload in MkPair Nat Surface name (lowered_surface_value lowered);
 
 private def prepared_definition_body (row : Pair LoweredDecl Surface) : LoweredDecl :=
   let (MkPair body _) := row in body;
@@ -857,15 +661,11 @@ def lowered_decl_surfaces (decls : List LoweredDecl) : List (Pair Nat Surface) :
   map LoweredDecl (Pair Nat Surface) lowered_decl_surface decls;
 
 private def rewrite_lowered_surface (lowered : LoweredSurface) : LoweredSurface :=
-  match lowered with | LoweredSurfaceOf surface cause =>
-    LoweredSurfaceOf (rewrite_dummy_anns surface) cause
-  end;
+  let (LoweredSurfaceOf surface cause) := lowered in LoweredSurfaceOf (rewrite_dummy_anns surface) cause;
 
-def lower_decls_env
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def lower_decls_env (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (env : LowerEnv) (decls : List Decl) : List (Pair Nat Surface) :=
-  lowered_decl_surfaces
-    (lower_decls_env_with_cause
+  lowered_decl_surfaces (lower_decls_env_with_cause
       (fun (environment : LowerEnv) (expected : Maybe Surface) (expr : Expr) =>
         LoweredSurfaceOf (lower_expr_env2 environment expected expr) (Nothing LowerRootCause))
       env (source_decls_without_unit decls) decls);
@@ -874,285 +674,164 @@ def lower_decls_env
 -- established runtime binder shape; expected-directed declaration checking
 -- ignores this frontend-only annotation instead of granting it global meaning.
 def rewrite_surface_pairs : List (Pair Nat Surface) -> List (Pair Nat Surface) :=
-  fix go (xs : List (Pair Nat Surface)) : List (Pair Nat Surface) :=
-    match xs with
+  fix go (xs : List (Pair Nat Surface)) : List (Pair Nat Surface) := match xs with
     | Nil => Nil (Pair Nat Surface)
-    | Cons p xs' =>
-        match p with
-        | MkPair n s =>
-            Cons (Pair Nat Surface)
-              (MkPair Nat Surface n (rewrite_dummy_anns s))
-              (go xs')
-        end
+    | Cons p xs' => let (MkPair n s) := p in
+        Cons (Pair Nat Surface) (MkPair Nat Surface n (rewrite_dummy_anns s)) (go xs')
     end;
 
-def pipeline_env_io_id (env : LowerEnv) : Nat :=
-    env_ioId env;
+def pipeline_env_io_id (env : LowerEnv) : Nat := env_ioId env;
 
 def pipeline_surface_result : Surface -> Surface :=
-  fix pipeline_surface_result (surface : Surface) : Surface :=
-    match surface with
+  fix pipeline_surface_result (surface : Surface) : Surface := match surface with
     | SPi _ _ cod => pipeline_surface_result cod
-    | SVar _ => surface
-    | SSort _ => surface
-    | SLam _ _ _ => surface
-    | SApp _ _ => surface
-    | SLet _ _ _ _ => surface
-    | SConst _ => surface
-    | SInd _ => surface
-    | SConstruct _ _ _ => surface
-    | SCase _ _ _ _ => surface
-    | SFix _ _ _ _ _ => surface
-    | SHole _ => surface
-    | SEffectRow _ => surface
-    | SPerform _ _ => surface
-    | SStr _ _ => surface
-    end;
+    | SVar _ => surface | SSort _ => surface | SLam _ _ _ => surface
+    | SApp _ _ => surface | SLet _ _ _ _ => surface | SConst _ => surface
+    | SInd _ => surface | SConstruct _ _ _ => surface | SCase _ _ _ _ => surface
+    | SFix _ _ _ _ _ => surface | SHole _ => surface | SEffectRow _ => surface
+    | SPerform _ _ => surface | SStr _ _ => surface end;
 
 def pipeline_io_payload (env : LowerEnv) (surface : Surface) : Maybe Surface :=
     match peel_io_payload env (pipeline_surface_result surface) with
-    | Just _ => Just Surface surface
-    | Nothing => Nothing Surface
-    end;
+    | Just _ => Just Surface surface | Nothing => Nothing Surface end;
 
-def collect_io_payloads
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def collect_io_payloads (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (env : LowerEnv) : List Decl -> List (Pair Nat Surface) :=
-  fix collect_io_payloads (decls : List Decl) : List (Pair Nat Surface) :=
-    match decls with
+  fix collect_io_payloads (decls : List Decl) : List (Pair Nat Surface) := match decls with
     | Nil => Nil (Pair Nat Surface)
-    | Cons decl rest =>
-        let tail : List (Pair Nat Surface) := collect_io_payloads rest in
+    | Cons decl rest => let tail : List (Pair Nat Surface) := collect_io_payloads rest in
         match decl with
-        | DDef name ty _ _ _ =>
-            match pipeline_io_payload env
-              (rewrite_dummy_anns
-                (lower_expr_env2 env (Nothing Surface) ty)) with
+        | DDef name ty _ _ _ => match pipeline_io_payload env
+              (rewrite_dummy_anns (lower_expr_env2 env (Nothing Surface) ty)) with
             | Nothing => tail
-            | Just payload =>
-                Cons(Pair Nat Surface, MkPair Nat Surface name payload, tail)
-            end
-        | DAxiom name ty =>
-            match pipeline_io_payload env
-              (rewrite_dummy_anns
-                (lower_expr_env2 env (Nothing Surface) ty)) with
+            | Just payload => Cons(Pair Nat Surface, MkPair Nat Surface name payload, tail) end
+        | DAxiom name ty => match pipeline_io_payload env
+              (rewrite_dummy_anns (lower_expr_env2 env (Nothing Surface) ty)) with
             | Nothing => tail
-            | Just payload =>
-                Cons(Pair Nat Surface, MkPair Nat Surface name payload, tail)
-            end
-        | DInductive _ _ _ _ _ => tail
-        | DEffect _ _ _ => tail
-        | DImport _ => tail
-        | DIntrinsic _ _ _ _ => tail
-        | DExtern _ _ _ => tail
-        | DRepresentation _ _ => tail
-        end
+            | Just payload => Cons(Pair Nat Surface, MkPair Nat Surface name payload, tail) end
+        | DInductive _ _ _ _ _ => tail | DEffect _ _ _ => tail | DImport _ => tail
+        | DIntrinsic _ _ _ _ => tail | DExtern _ _ _ => tail | DRepresentation _ _ => tail end
     end;
 
-def populate_decl_types
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def populate_decl_types (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (env : LowerEnv) (decls : List Decl) : LowerEnv :=
-    match env with
-    | MkLowerEnv constants inductives ctors specials payloads _ defs =>
-        MkLowerEnv constants inductives ctors specials payloads
-          (collect_decl_types
-            (fun (known : List (Pair Nat Surface)) (ty : Expr) =>
-              rewrite_dummy_anns
-                (lower_expr_env2
-                  (MkLowerEnv constants inductives ctors specials payloads known defs)
-                  (Nothing Surface) ty))
-            decls) defs
-    end;
+  let (MkLowerEnv constants inductives ctors specials payloads _ defs) := env in
+  MkLowerEnv constants inductives ctors specials payloads
+    (collect_decl_types (fun (known : List (Pair Nat Surface)) (ty : Expr) =>
+        rewrite_dummy_anns
+          (lower_expr_env2 (MkLowerEnv constants inductives ctors specials payloads known defs)
+            (Nothing Surface) ty))
+      decls) defs;
 
-def populate_io_payloads
-  (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
+def populate_io_payloads (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (env : LowerEnv) (decls : List Decl) : LowerEnv :=
-    let typed_env : LowerEnv := populate_decl_types lower_expr_env2 env decls in
-    match typed_env with
-    | MkLowerEnv constants inductives ctors specials _ types defs =>
-        MkLowerEnv constants inductives ctors specials
-          (collect_io_payloads lower_expr_env2 typed_env decls) types defs
-    end;
+  let typed_env : LowerEnv := populate_decl_types lower_expr_env2 env decls in
+  let (MkLowerEnv constants inductives ctors specials _ types defs) := typed_env in
+  MkLowerEnv constants inductives ctors specials
+    (collect_io_payloads lower_expr_env2 typed_env decls) types defs;
 
 def surface_depth : Surface -> Nat :=
-  fix go (s : Surface) : Nat :=
-    match s with
-    | SVar _ => S Z
-    | SSort _ => S Z
-    | SPi _ a b => S (maxNat2(go a, go b))
-    | SLam _ a b => S (maxNat2(go a, go b))
+  fix go (s : Surface) : Nat := match s with
+    | SVar _ => S Z | SSort _ => S Z
+    | SPi _ a b => S (maxNat2(go a, go b)) | SLam _ a b => S (maxNat2(go a, go b))
     | SApp f a => S (maxNat2(go f, go a))
     | SLet _ v t b => S (maxNat2(go v, maxNat2(go t, go b)))
-    | SConst _ => S Z
-    | SInd _ => S Z
-    | SConstruct _ _ _ => S Z
-    | SCase _ p sc bs =>
-        S (maxNat2 (go p)
-            (maxNat2 (go sc)
+    | SConst _ => S Z | SInd _ => S Z | SConstruct _ _ _ => S Z
+    | SCase _ p sc bs => S (maxNat2 (go p) (maxNat2 (go sc)
               ((fix max_list (xs : List Surface) : Nat :=
-                  match xs with
-                  | Nil => Z
-                  | Cons x xs' => maxNat2(go x, max_list xs')
-                  end) bs)))
-    | SFix _ _ _ t b => S (maxNat2(go t, go b))
-    | SHole _ => S Z
+                  match xs with | Nil => Z | Cons x xs' => maxNat2(go x, max_list xs') end) bs)))
+    | SFix _ _ _ t b => S (maxNat2(go t, go b)) | SHole _ => S Z
     | SEffectRow t => S (go t)
     | SPerform _ args =>
         S ((fix max_list (xs : List Surface) : Nat :=
-              match xs with
-              | Nil => Z
-              | Cons x xs' => maxNat2(go x, max_list xs')
-              end) args)
-    | SStr _ _ => S Z
-    end;
+              match xs with | Nil => Z | Cons x xs' => maxNat2(go x, max_list xs') end) args)
+    | SStr _ _ => S Z end;
 
 def surfaces_max_depth : List (Pair Nat Surface) -> Nat :=
-  fix go (xs : List (Pair Nat Surface)) : Nat :=
-    match xs with
-    | Nil => Z
-    | Cons p xs' =>
-        match p with
-        | MkPair _ s => maxNat2(surface_depth s, go xs')
-        end
+  fix go (xs : List (Pair Nat Surface)) : Nat := match xs with | Nil => Z
+    | Cons p xs' => let (MkPair _ s) := p in maxNat2(surface_depth s, go xs')
     end;
 
 -- The fallback needs only a threshold, not every subtree's exact maximum.
 -- Explicit matches stop once one child reaches it, including shared subtrees.
 def surface_depth_at_least : Nat -> Surface -> Bool :=
-  fix reaches (minimum : Nat) (surface : Surface) : Bool :=
-    match minimum with
-    | Z => True
-    | S remaining =>
-        match remaining with
-        | Z => True
+  fix reaches (minimum : Nat) (surface : Surface) : Bool := match minimum with | Z => True
+    | S remaining => match remaining with | Z => True
         | S _ =>
             let any_child : List Surface -> Bool :=
-              fix visit (children : List Surface) : Bool :=
-                match children with
+              fix visit (children : List Surface) : Bool := match children with
                 | Nil => False
                 | Cons child rest =>
-                    match reaches remaining child with
-                    | True => True
-                    | False => visit rest
-                    end
+                    match reaches remaining child with | True => True | False => visit rest end
                 end in
             match surface with
-            | SVar _ => False
-            | SSort _ => False
+            | SVar _ => False | SSort _ => False
             | SPi _ domain codomain => any_child ([domain, codomain] : List Surface)
             | SLam _ annotation body => any_child ([annotation, body] : List Surface)
             | SApp function argument => any_child ([function, argument] : List Surface)
             | SLet _ value typ body => any_child ([value, typ, body] : List Surface)
-            | SConst _ => False
-            | SInd _ => False
-            | SConstruct _ _ _ => False
+            | SConst _ => False | SInd _ => False | SConstruct _ _ _ => False
             | SCase _ predicate scrutinee branches =>
                 any_child (Cons Surface predicate (Cons Surface scrutinee branches))
             | SFix _ _ _ typ body => any_child ([typ, body] : List Surface)
-            | SHole _ => False
-            | SEffectRow payload => reaches remaining payload
-            | SPerform _ arguments => any_child arguments
-            | SStr _ _ => False
-            end
+            | SHole _ => False | SEffectRow payload => reaches remaining payload
+            | SPerform _ arguments => any_child arguments | SStr _ _ => False end
         end
     end;
 
-def surfaces_depth_at_least (minimum : Nat)
-    (surfaces : List (Pair Nat Surface)) : Bool :=
-    match minimum with
-    | Z => True
+def surfaces_depth_at_least (minimum : Nat) (surfaces : List (Pair Nat Surface)) : Bool :=
+    match minimum with | Z => True
     | S _ =>
-        (fix visit (remaining : List (Pair Nat Surface)) : Bool :=
-          match remaining with
+        (fix visit (remaining : List (Pair Nat Surface)) : Bool := match remaining with
           | Nil => False
-          | Cons pair rest =>
-              match pair with
-              | MkPair _ surface =>
-                  match surface_depth_at_least minimum surface with
-                  | True => True
-                  | False => visit rest
-                  end
-              end
+          | Cons pair rest => let (MkPair _ surface) := pair in
+              if surface_depth_at_least minimum surface then True else visit rest
           end) surfaces
     end;
 
 def surface_has_hole : Surface -> Bool :=
-  fix go (s : Surface) : Bool :=
-    match s with
-    | SVar _ => False
-    | SSort _ => False
-    | SPi _ a b => orb(go a, go b)
-    | SLam _ a b => orb(go a, go b)
-    | SApp f a => orb(go f, go a)
-    | SLet _ v t b => orb(go v, orb(go t, go b))
-    | SConst _ => False
-    | SInd _ => False
-    | SConstruct _ _ _ => False
-    | SCase _ p sc bs =>
-        orb (go p)
-          (orb (go sc)
+  fix go (s : Surface) : Bool := match s with
+    | SVar _ => False | SSort _ => False
+    | SPi _ a b => orb(go a, go b) | SLam _ a b => orb(go a, go b)
+    | SApp f a => orb(go f, go a) | SLet _ v t b => orb(go v, orb(go t, go b))
+    | SConst _ => False | SInd _ => False | SConstruct _ _ _ => False
+    | SCase _ p sc bs => orb (go p) (orb (go sc)
             ((fix any_list (xs : List Surface) : Bool :=
-                match xs with
-                | Nil => False
-                | Cons x xs' =>
-                    match go x with
-                    | True => True
-                    | False => any_list xs'
-                    end
-                end) bs))
+                match xs with | Nil => False | Cons x xs' => if go x then True else any_list xs' end) bs))
     | SFix _ _ _ t b => orb(go t, go b)
-    | SHole _ => True
-    | SEffectRow t => go t
+    | SHole _ => True | SEffectRow t => go t
     | SPerform _ args =>
         (fix any_list (xs : List Surface) : Bool :=
-            match xs with
-            | Nil => False
-            | Cons x xs' =>
-                match go x with
-                | True => True
-                | False => any_list xs'
-                end
-            end) args
-    | SStr _ _ => False
-    end;
+            match xs with | Nil => False | Cons x xs' => if go x then True else any_list xs' end) args
+    | SStr _ _ => False end;
 
 private def first_surface_hole (surfaces : List (Pair Nat Surface)) : Maybe CompileProgramLocation :=
-  (fix go (xs : List (Pair Nat Surface)) (ordinal : Nat) : Maybe CompileProgramLocation :=
-    match xs with
+  (fix go (xs : List (Pair Nat Surface)) (ordinal : Nat) : Maybe CompileProgramLocation := match xs with
     | Nil => Nothing CompileProgramLocation
-    | Cons row rest => match row with | MkPair name surface =>
-        match surface_has_hole surface with
-        | True => Just CompileProgramLocation
-            (CompileProgramLocationOf (MkPair Nat CompileProgramPhase name CompileSurfacePhase) ordinal)
-        | False => go rest (S ordinal)
-        end
-      end
+    | Cons row rest => let (MkPair name surface) := row in
+        if surface_has_hole surface then
+          Just CompileProgramLocation (CompileProgramLocationOf
+            (MkPair Nat CompileProgramPhase name CompileSurfacePhase) ordinal)
+        else go rest (S ordinal)
     end) surfaces Z;
 
 -- A deep, hole-free preflight failure can hide a later lowering error.
 private def surface_failure_location (surfaces : List (Pair Nat Surface))
     (original : Maybe CompileProgramLocation) (hole : CompileProgramLocation)
-    : Maybe CompileProgramLocation :=
-  match original with
+    : Maybe CompileProgramLocation := match original with
   | Nothing => original
-  | Just location => match location with | CompileProgramLocationOf owner ordinal =>
-      match owner with | MkPair name phase =>
-        match phase with
-        | CompileSurfacePhase =>
-            let row : Pair Nat Surface :=
-              nth (Pair Nat Surface) (MkPair Nat Surface Z (SSort Z)) ordinal surfaces in
-            match row with | MkPair actual surface =>
-              if andb (eqNat name actual)
-                  (andb (surface_depth_at_least depth_gate surface) (notb (surface_has_hole surface)))
-              then Just CompileProgramLocation hole else original
-            end
-        | CompileFutureSlotPhase => original
-        | CompileDuplicatePhase => original
-        | CompileFutureGlobalPhase => original
-        | CompileCorePhase => original
-        end
-      end
-    end
+  | Just location => let (CompileProgramLocationOf owner ordinal) := location in
+      let (MkPair name phase) := owner in
+      match phase with
+      | CompileSurfacePhase =>
+          let row : Pair Nat Surface :=
+            nth (Pair Nat Surface) (MkPair Nat Surface Z (SSort Z)) ordinal surfaces in
+          let (MkPair actual surface) := row in
+          if andb (eqNat name actual)
+              (andb (surface_depth_at_least depth_gate surface) (notb (surface_has_hole surface)))
+          then Just CompileProgramLocation hole else original
+      | CompileFutureSlotPhase => original | CompileDuplicatePhase => original
+      | CompileFutureGlobalPhase => original | CompileCorePhase => original end
   end;
 
 -- Retry generic preflight failures only for deep inputs without holes. The
@@ -1187,101 +866,62 @@ def compile_surfaces_with_location
     end
   end;
 
-def compile_surfaces
-  (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
+def compile_surfaces (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
-  (fuel : Nat) (surfaces : List (Pair Nat Surface))
-  : CompResult (List (Pair Nat CoreTerm)) :=
-  match compile_surfaces_with_location
-      (fun (items : List (Pair Nat Surface)) =>
-        MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
-          (compile_program items) (Nothing CompileProgramLocation))
-      elaborate_surfaces fuel surfaces with
-  | MkPair result _ => result
-  end;
+  (fuel : Nat) (surfaces : List (Pair Nat Surface)) : CompResult (List (Pair Nat CoreTerm)) :=
+  let (MkPair result _) := compile_surfaces_with_location
+    (fun (items : List (Pair Nat Surface)) =>
+      MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
+        (compile_program items) (Nothing CompileProgramLocation))
+    elaborate_surfaces fuel surfaces in
+  result;
 
 def decl_check_names : List Decl -> List Nat :=
-  fix decl_check_names (decls : List Decl) : List Nat :=
-    match decls with
-    | Nil => Nil Nat
-    | Cons decl rest =>
-        let tail : List Nat := decl_check_names rest in
+  fix decl_check_names (decls : List Decl) : List Nat := match decls with | Nil => Nil Nat
+    | Cons decl rest => let tail : List Nat := decl_check_names rest in
         match decl with
-        | DDef name _ _ _ _ => Cons Nat name tail
-        | DAxiom name _ => Cons Nat name tail
-        | DIntrinsic name _ _ _ => Cons Nat name tail
-        | DExtern name _ _ => Cons Nat name tail
+        | DDef name _ _ _ _ => Cons Nat name tail | DAxiom name _ => Cons Nat name tail
+        | DIntrinsic name _ _ _ => Cons Nat name tail | DExtern name _ _ => Cons Nat name tail
         | DRepresentation _ _ => tail
         | DInductive name _ _ _ _ => Cons Nat name tail
         | DEffect _ _ ops => append Nat (rec_field_names ops) tail
-        | DImport _ => tail
-        end
+        | DImport _ => tail end
     end;
 
 def decls_have_effect : List Decl -> Bool :=
-  fix decls_have_effect (decls : List Decl) : Bool :=
-    match decls with
-    | Nil => False
-    | Cons decl rest =>
-        match decl with
-        | DEffect _ _ _ => True
-        | DDef _ _ _ _ _ => decls_have_effect rest
-        | DAxiom _ _ => decls_have_effect rest
-        | DIntrinsic _ _ _ _ => decls_have_effect rest
-        | DExtern _ _ _ => decls_have_effect rest
+  fix decls_have_effect (decls : List Decl) : Bool := match decls with | Nil => False
+    | Cons decl rest => match decl with | DEffect _ _ _ => True
+        | DDef _ _ _ _ _ => decls_have_effect rest | DAxiom _ _ => decls_have_effect rest
+        | DIntrinsic _ _ _ _ => decls_have_effect rest | DExtern _ _ _ => decls_have_effect rest
         | DRepresentation _ _ => decls_have_effect rest
-        | DInductive _ _ _ _ _ => decls_have_effect rest
-        | DImport _ => decls_have_effect rest
-        end
+        | DInductive _ _ _ _ _ => decls_have_effect rest | DImport _ => decls_have_effect rest end
     end;
 
 def unit_decl_names : List SrcUnit -> Nat -> List Nat :=
-  fix unit_decl_names (units : List SrcUnit) (root_id : Nat) : List Nat :=
-  match units with
-  | Nil => Nil Nat
-  | Cons unit rest =>
-      match unit with
-      | MkSrcUnit path_id _ =>
-          match eqNat path_id root_id with
-          | True => decl_check_names (src_unit_decls unit)
-          | False => unit_decl_names rest root_id
-          end
-      end
-  end;
+  fix unit_decl_names (units : List SrcUnit) (root_id : Nat) : List Nat := match units with
+    | Nil => Nil Nat
+    | Cons unit rest => let (MkSrcUnit path_id _) := unit in
+        if eqNat path_id root_id then decl_check_names (src_unit_decls unit) else unit_decl_names rest root_id
+    end;
 
 def checked_emitted_body (name : Nat) : List Entry -> Maybe CoreTerm :=
-  fix find (entries : List Entry) : Maybe CoreTerm :=
-    match entries with
+  fix find (entries : List Entry) : Maybe CoreTerm := match entries with
     | Nil => Nothing CoreTerm
-    | Cons entry rest =>
-        match entry with
-        | MkEntry current _ body =>
-            match eqNat name current with
-            | True => body
-            | False => find rest
-            end
-        | MkIndEntry _ _ => find rest
-        | MkBoundEntry _ _ _ => find rest
-        | MkRoleEntry _ => find rest
-        end
+    | Cons entry rest => match entry with
+        | MkEntry current _ body => if eqNat name current then body else find rest
+        | MkIndEntry _ _ => find rest | MkBoundEntry _ _ _ => find rest | MkRoleEntry _ => find rest end
     end;
 
 private def checked_emitted_cores_in (environment : CheckEnvironment)
     : List (Pair Nat CoreTerm) -> CompResult (List (Pair Nat CoreTerm)) :=
-  fix emit (cores : List (Pair Nat CoreTerm)) : CompResult (List (Pair Nat CoreTerm)) :=
-    match cores with
+  fix emit (cores : List (Pair Nat CoreTerm)) : CompResult (List (Pair Nat CoreTerm)) := match cores with
     | Nil => COk(List (Pair Nat CoreTerm), Nil (Pair Nat CoreTerm))
-    | Cons pair rest =>
-        match pair with
-        | MkPair name _ =>
-            match check_environment_const name environment with
-            | Nothing => CErr(List (Pair Nat CoreTerm), ErrCode 46 name)
-            | Just body =>
-                match emit rest with
-                | CErr error => CErr(List (Pair Nat CoreTerm), error)
-                | COk tail => COk (List (Pair Nat CoreTerm))
-                    (Cons(Pair Nat CoreTerm, MkPair Nat CoreTerm name body, tail))
-                end
+    | Cons pair rest => let (MkPair name _) := pair in
+        match check_environment_const name environment with
+        | Nothing => CErr(List (Pair Nat CoreTerm), ErrCode 46 name)
+        | Just body => match emit rest with | CErr error => CErr(List (Pair Nat CoreTerm), error)
+            | COk tail => COk (List (Pair Nat CoreTerm))
+                (Cons(Pair Nat CoreTerm, MkPair Nat CoreTerm name body, tail))
             end
         end
     end;
@@ -1305,74 +945,56 @@ def checked_emitted_declaration_error (name : Nat) (phase : CheckPhase)
   ErrCode (add 40 (declaration_failure_code CheckSourceCore phase failure)) name;
 
 def checked_emitted_comp_result (result : CheckedEmittedResult) : CompResult CheckedProgram :=
-  match result with
-  | CheckedEmittedError error => CErr CheckedProgram error
+  match result with | CheckedEmittedError error => CErr CheckedProgram error
   | CheckedEmittedDeclarationError _ name phase failure =>
       CErr CheckedProgram (checked_emitted_declaration_error name phase failure)
   | CheckedEmittedOk checked => COk CheckedProgram checked
   | CheckedRepeatedWork _ callee => CErr CheckedProgram (ErrCode repeated_work_code callee)
   end;
 
-private def check_emitted_plan_result
-  (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
+private def check_emitted_plan_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (selected : List Nat) (fuel : Nat) (st : InternState)
-  (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan)
-  : CheckedEmittedResult :=
-    match plan with
-    | CheckPlanErr detail =>
-        CheckedEmittedError (ErrCode 46 detail)
-    | CheckPlanOk items =>
-        match resolve_literal_plan fuel st items with
+  (cores : List (Pair Nat CoreTerm)) (plan : CheckPlan) : CheckedEmittedResult :=
+    match plan with | CheckPlanErr detail => CheckedEmittedError (ErrCode 46 detail)
+    | CheckPlanOk items => match resolve_literal_plan fuel st items with
         | CErr error => CheckedEmittedError error
         | COk resolved => match check_module fuel selected resolved with
-        | DeclarationsOk checked =>
-            match execution_erasure_check_entries fuel checked with
+        | DeclarationsOk checked => match execution_erasure_check_entries fuel checked with
             | Just failure => let (MkPair name error) := failure in
                 CheckedEmittedDeclarationError resolved name CheckDeclarationBody error
-            | Nothing =>
-                let env : CheckEnvironment := check_environment_from_entries checked in
-                match checked_emitted_cores_in env cores with
-                | CErr failure => CheckedEmittedError failure
-                | COk emitted =>
-                    match first_repeated_work env emitted with
+            | Nothing => let env : CheckEnvironment := check_environment_from_entries checked in
+                match checked_emitted_cores_in env cores with | CErr failure => CheckedEmittedError failure
+                | COk emitted => match first_repeated_work env emitted with
                     | Nothing => CheckedEmittedOk (CheckedProgramOf st checked emitted)
-                    | Just repeated =>
-                        let (MkPair owner callee) := repeated in
+                    | Just repeated => let (MkPair owner callee) := repeated in
                         CheckedRepeatedWork owner callee
                     end
                 end
             end
-        | DeclarationsErr name phase failure =>
-            CheckedEmittedDeclarationError resolved name phase failure
+        | DeclarationsErr name phase failure => CheckedEmittedDeclarationError resolved name phase failure
         end
         end
     end;
 
-def check_emitted_decls_result
-  (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
+def check_emitted_decls_result (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (selected : List Nat) (fuel : Nat) (st : InternState) (env : LowerEnv) (decls : List Decl)
-  (cores : List (Pair Nat CoreTerm))
-  : CheckedEmittedResult :=
+  (cores : List (Pair Nat CoreTerm)) : CheckedEmittedResult :=
     check_emitted_plan_result check_module selected fuel st cores
       (build_check_plan lower_expr_env2 elaborate fuel env st decls cores);
 
-def check_emitted_decls
-  (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
+def check_emitted_decls (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (selected : List Nat) (fuel : Nat) (st : InternState) (env : LowerEnv) (decls : List Decl)
-  (cores : List (Pair Nat CoreTerm))
-  : CompResult CheckedProgram :=
+  (cores : List (Pair Nat CoreTerm)) : CompResult CheckedProgram :=
   checked_emitted_comp_result
-    (check_emitted_decls_result check_module lower_expr_env2 elaborate
-      selected fuel st env decls cores);
+    (check_emitted_decls_result check_module lower_expr_env2 elaborate selected fuel st env decls cores);
 
 def source_checked_definition_units (name : Nat) (sources : List SourceDecl)
     (decls : List Decl) : List (Maybe Nat) :=
-  (fix collect (rest : List Decl) (origins : List SourceDecl) : List (Maybe Nat) :=
-    match rest with
+  (fix collect (rest : List Decl) (origins : List SourceDecl) : List (Maybe Nat) := match rest with
     | Nil => []
     | Cons decl tail =>
         let slot : Pair (Maybe Nat) (List SourceDecl) := match origins with
@@ -1383,41 +1005,31 @@ def source_checked_definition_units (name : Nat) (sources : List SourceDecl)
                  | True => unit | False => Nothing Nat end) next
               end
           end in
-        match slot with | MkPair unit next =>
-          let remaining : List (Maybe Nat) := collect tail next in
-          match decl with
-          | DDef current _ _ _ _ => match eqNat current name with
-              | False => remaining
-              | True => Cons (Maybe Nat) unit remaining
-              end
-          | DAxiom _ _ => remaining | DInductive _ _ _ _ _ => remaining
-          | DEffect _ _ _ => remaining | DImport _ => remaining
-          | DIntrinsic _ _ _ _ => remaining | DExtern _ _ _ => remaining
-          | DRepresentation _ _ => remaining
-          end
+        let (MkPair unit next) := slot in
+        let remaining : List (Maybe Nat) := collect tail next in
+        match decl with
+        | DDef current _ _ _ _ => if eqNat current name then Cons (Maybe Nat) unit remaining else remaining
+        | DAxiom _ _ => remaining | DInductive _ _ _ _ _ => remaining
+        | DEffect _ _ _ => remaining | DImport _ => remaining
+        | DIntrinsic _ _ _ _ => remaining | DExtern _ _ _ => remaining | DRepresentation _ _ => remaining
         end
     end) decls sources;
 
 def source_checked_definition_owner (items : List FileItem) (name : Nat)
     (sources : List SourceDecl) (decls : List Decl) : Maybe SourceFailureOwner :=
   match filter FileItem (fun (item : FileItem) => match item with
-    | FDef current _ _ => eqNat current name
-    | FAxiom current _ => eqNat current name
+    | FDef current _ _ => eqNat current name | FAxiom current _ => eqNat current name
     | FInd declaration => match declaration with | MkIndDecl current _ _ _ _ => eqNat current name end
-    | FIntrinsic current _ _ _ => eqNat current name
-    | FExtern current _ _ => eqNat current name
+    | FIntrinsic current _ _ _ => eqNat current name | FExtern current _ _ => eqNat current name
     | FRepresentation current _ => eqNat current name
     end) items with
   | Nil => Nothing SourceFailureOwner
-  | Cons item rest => match rest with
-      | Cons _ _ => Nothing SourceFailureOwner
+  | Cons item rest => match rest with | Cons _ _ => Nothing SourceFailureOwner
       | Nil => match item with
           | FDef _ _ _ => match source_checked_definition_units name sources decls with
               | Nil => Nothing SourceFailureOwner
-              | Cons unit remaining => match remaining with
-                  | Cons _ _ => Nothing SourceFailureOwner
-                  | Nil => match unit with
-                      | Nothing => Nothing SourceFailureOwner
+              | Cons unit remaining => match remaining with | Cons _ _ => Nothing SourceFailureOwner
+                  | Nil => match unit with | Nothing => Nothing SourceFailureOwner
                       | Just path => Just SourceFailureOwner
                           (SourceFailureOwnerOf (MkPair Nat CompileProgramPhase name CompileCorePhase)
                             (MkPair (Maybe Nat) (Maybe (Pair Nat Nat))
@@ -1425,18 +1037,14 @@ def source_checked_definition_owner (items : List FileItem) (name : Nat)
                       end
                   end
               end
-          | FAxiom _ _ => Nothing SourceFailureOwner
-          | FInd _ => Nothing SourceFailureOwner
-          | FIntrinsic _ _ _ _ => Nothing SourceFailureOwner
-          | FExtern _ _ _ => Nothing SourceFailureOwner
-          | FRepresentation _ _ => Nothing SourceFailureOwner
-          end
+          | FAxiom _ _ => Nothing SourceFailureOwner | FInd _ => Nothing SourceFailureOwner
+          | FIntrinsic _ _ _ _ => Nothing SourceFailureOwner | FExtern _ _ _ => Nothing SourceFailureOwner
+          | FRepresentation _ _ => Nothing SourceFailureOwner end
       end
   end;
 
 def checked_emitted_source_result (sources : List SourceDecl) (decls : List Decl)
-    (result : CheckedEmittedResult) : SourceResult CheckedProgram :=
-  match result with
+    (result : CheckedEmittedResult) : SourceResult CheckedProgram := match result with
   | CheckedEmittedError error => SourceErr CheckedProgram (source_failure_unknown error)
   | CheckedEmittedOk checked => SourceOk CheckedProgram checked
   | CheckedRepeatedWork name callee =>
@@ -1447,8 +1055,7 @@ def checked_emitted_source_result (sources : List SourceDecl) (decls : List Decl
       let owner : SourceFailureOwner :=
         SourceFailureOwnerOf (MkPair Nat CompileProgramPhase name CompileCorePhase)
           (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) unit (Nothing (Pair Nat Nat))) in
-      SourceErr CheckedProgram
-        (SourceFailureOf (ErrCode repeated_work_code callee)
+      SourceErr CheckedProgram (SourceFailureOf (ErrCode repeated_work_code callee)
           (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
             (Just SourceFailureOwner owner) (Nothing LowerRootCause)))
   | CheckedEmittedDeclarationError items name phase failure =>
@@ -1456,12 +1063,9 @@ def checked_emitted_source_result (sources : List SourceDecl) (decls : List Decl
         | CheckDeclarationType => source_checked_definition_owner items name sources decls
         | CheckDeclarationBody => source_checked_definition_owner items name sources decls
         | CheckDeclarationPlan => Nothing SourceFailureOwner
-        | CheckInductiveDeclaration => Nothing SourceFailureOwner
-        end in
-      SourceErr CheckedProgram
-        (SourceFailureOf (checked_emitted_declaration_error name phase failure)
-          (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
-            owner (Nothing LowerRootCause)))
+        | CheckInductiveDeclaration => Nothing SourceFailureOwner end in
+      SourceErr CheckedProgram (SourceFailureOf (checked_emitted_declaration_error name phase failure)
+          (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause) owner (Nothing LowerRootCause)))
   end;
 
 
@@ -1470,186 +1074,112 @@ def checked_emitted_packet_result (slots : List SourceModuleSlot) (sources : Lis
   match checked_emitted_source_result sources decls result with
   | SourceErr failure => SourceErr CheckedSourcePacket failure
   | SourceOk checked => SourceOk CheckedSourcePacket
-      (CheckedSourcePacketOf checked
-        (MkPair (List SourceModuleSlot) (List SourceCheckedOwner) slots
+      (CheckedSourcePacketOf checked (MkPair (List SourceModuleSlot) (List SourceCheckedOwner) slots
           (source_checked_owners slots sources decls (checked_program_entries checked))))
   end;
 
 -- Declaration compilation receives a closed import graph. A remaining import
 -- has no supplied unit and must not disappear during lowering or plan building.
 def first_unresolved_import : List Decl -> Maybe Nat :=
-  fix scan (decls : List Decl) : Maybe Nat :=
-    match decls with
-    | Nil => Nothing Nat
-    | Cons decl rest => match decl with
-      | DImport path => Just Nat path
+  fix scan (decls : List Decl) : Maybe Nat := match decls with | Nil => Nothing Nat
+    | Cons decl rest => match decl with | DImport path => Just Nat path
       | DDef _ _ _ _ _ => scan rest | DAxiom _ _ => scan rest
       | DInductive _ _ _ _ _ => scan rest | DEffect _ _ _ => scan rest
       | DIntrinsic _ _ _ _ => scan rest | DExtern _ _ _ => scan rest
       | DRepresentation _ _ => scan rest end end;
 
-def first_residual_open (left : Maybe Nat) (right : Maybe Nat)
-    : Maybe Nat :=
-  match left with
-  | Just alias => Just Nat alias
-  | Nothing => right
-  end;
+def first_residual_open (left : Maybe Nat) (right : Maybe Nat) : Maybe Nat :=
+  match left with | Just alias => Just Nat alias | Nothing => right end;
 
 def first_residual_open_expr : Expr -> Maybe Nat :=
-  fix go (expr : Expr) : Maybe Nat :=
-    match expr with
+  fix go (expr : Expr) : Maybe Nat := match expr with
     | EOpen alias _ => Just Nat alias
-    | EVar _ => Nothing Nat
-    | EHole _ => Nothing Nat
-    | ESort _ => Nothing Nat
-    | ENat _ => Nothing Nat
-    | ERange _ _ _ => Nothing Nat
-    | EStr _ => Nothing Nat
-    | ENoBranch => Nothing Nat
-    | ENoBinder => Nothing Nat
-    | EApp function argument =>
-        first_residual_open (go function) (go argument)
-    | ENamedCall function rows =>
-        first_residual_open (go function)
+    | EVar _ => Nothing Nat | EHole _ => Nothing Nat | ESort _ => Nothing Nat
+    | ENat _ => Nothing Nat | ERange _ _ _ => Nothing Nat | EStr _ => Nothing Nat
+    | ENoBranch => Nothing Nat | ENoBinder => Nothing Nat
+    | EApp function argument => first_residual_open (go function) (go argument)
+    | ENamedCall function rows => first_residual_open (go function)
           ((fix scan (items : List (Pair Nat Expr)) : Maybe Nat :=
-            match items with
-            | Nil => Nothing Nat
-            | Cons row rest =>
-                match row with
-                | MkPair _ value =>
-                    first_residual_open (go value) (scan rest)
-                end
+            match items with | Nil => Nothing Nat
+            | Cons row rest => let (MkPair _ value) := row in first_residual_open (go value) (scan rest)
             end) rows)
-    | ELam _ annotation body =>
-        first_residual_open
-          (match annotation with
-           | Nothing => Nothing Nat
-           | Just typ => go typ
-           end) (go body)
-    | EPi _ domain codomain =>
-        first_residual_open (go domain) (go codomain)
-    | ELet _ annotation value body =>
-        first_residual_open
-          (match annotation with
-           | Nothing => Nothing Nat
-           | Just typ => go typ
-           end)
+    | ELam _ annotation body => first_residual_open
+          (match annotation with | Nothing => Nothing Nat | Just typ => go typ end) (go body)
+    | EPi _ domain codomain => first_residual_open (go domain) (go codomain)
+    | ELet _ annotation value body => first_residual_open
+          (match annotation with | Nothing => Nothing Nat | Just typ => go typ end)
           (first_residual_open (go value) (go body))
-    | EAscribe value typ =>
-        first_residual_open (go value) (go typ)
-    | EMatch scrutinee branches =>
-        first_residual_open (go scrutinee) (go branches)
-    | EIf condition yes no =>
-        first_residual_open (go condition)
-          (first_residual_open (go yes) (go no))
-    | EIfLet _ subject yes no =>
-        first_residual_open (go subject)
-          (first_residual_open (go yes) (go no))
-    | ECoalesce operand fallback =>
-        first_residual_open (go operand) (go fallback)
+    | EAscribe value typ => first_residual_open (go value) (go typ)
+    | EMatch scrutinee branches => first_residual_open (go scrutinee) (go branches)
+    | EIf condition yes no => first_residual_open (go condition) (first_residual_open (go yes) (go no))
+    | EIfLet _ subject yes no => first_residual_open (go subject) (first_residual_open (go yes) (go no))
+    | ECoalesce operand fallback => first_residual_open (go operand) (go fallback)
     | EFix _ binders result body =>
-        first_residual_open (go binders)
-          (first_residual_open (go result) (go body))
+        first_residual_open (go binders) (first_residual_open (go result) (go body))
     | EEffectRow typ _ => go typ
-    | EPerform _ arguments =>
-        (fix scan (items : List Expr) : Maybe Nat :=
-          match items with
-          | Nil => Nothing Nat
+    | EPerform _ arguments => (fix scan (items : List Expr) : Maybe Nat :=
+          match items with | Nil => Nothing Nat
           | Cons item rest => first_residual_open (go item) (scan rest)
           end) arguments
-    | EDo items =>
-        (fix scan (pending : List Expr) : Maybe Nat :=
-          match pending with
-          | Nil => Nothing Nat
+    | EDo items => (fix scan (pending : List Expr) : Maybe Nat :=
+          match pending with | Nil => Nothing Nat
           | Cons item rest => first_residual_open (go item) (scan rest)
           end) items
-    | EList items =>
-        (fix scan (pending : List Expr) : Maybe Nat :=
-          match pending with
-          | Nil => Nothing Nat
+    | EList items => (fix scan (pending : List Expr) : Maybe Nat :=
+          match pending with | Nil => Nothing Nat
           | Cons item rest => first_residual_open (go item) (scan rest)
           end) items
-    | EListSpread items tail =>
-        first_residual_open
+    | EListSpread items tail => first_residual_open
           ((fix scan (pending : List Expr) : Maybe Nat :=
-            match pending with
-            | Nil => Nothing Nat
+            match pending with | Nil => Nothing Nat
             | Cons item rest => first_residual_open (go item) (scan rest)
             end) items)
           (go tail)
-    | EHandle computation clauses =>
-        first_residual_open (go computation)
-          ((fix scan (pending : List (Pair Nat (Pair (List Nat) Expr)))
-              : Maybe Nat :=
-            match pending with
-            | Nil => Nothing Nat
-            | Cons clause rest => match clause with
-              | MkPair _ payload => match payload with
-                | MkPair _ body => first_residual_open (go body) (scan rest)
-                end
-              end
+    | EHandle computation clauses => first_residual_open (go computation)
+          ((fix scan (pending : List (Pair Nat (Pair (List Nat) Expr))) : Maybe Nat :=
+            match pending with | Nil => Nothing Nat
+            | Cons clause rest => let (MkPair _ payload) := clause in
+                let (MkPair _ body) := payload in first_residual_open (go body) (scan rest)
             end) clauses)
-    | EBranch _ body rest =>
-        first_residual_open (go body) (go rest)
-    | EBinder _ typ rest =>
-        first_residual_open (go typ) (go rest)
-    | EMultiMatch scrutinees rows =>
-        first_residual_open
+    | EBranch _ body rest => first_residual_open (go body) (go rest)
+    | EBinder _ typ rest => first_residual_open (go typ) (go rest)
+    | EMultiMatch scrutinees rows => first_residual_open
           ((fix scan (pending : List Expr) : Maybe Nat :=
-            match pending with
-            | Nil => Nothing Nat
+            match pending with | Nil => Nothing Nat
             | Cons item rest => first_residual_open (go item) (scan rest)
             end) scrutinees)
-          ((fix scan (pending : List (Pair (List (Pair Nat (List Nat))) Expr))
-              : Maybe Nat :=
-            match pending with
-            | Nil => Nothing Nat
-            | Cons row rest => match row with
-              | MkPair _ body => first_residual_open (go body) (scan rest)
-              end
+          ((fix scan (pending : List (Pair (List (Pair Nat (List Nat))) Expr)) : Maybe Nat :=
+            match pending with | Nil => Nothing Nat
+            | Cons row rest => let (MkPair _ body) := row in first_residual_open (go body) (scan rest)
             end) rows)
-    | EDoBind _ action => go action
-    | ESpan _ _ inner => go inner
-    | EFallible container _ _ body =>
-        first_residual_open (go container) (go body)
-    end;
+    | EDoBind _ action => go action | ESpan _ _ inner => go inner
+    | EFallible container _ _ body => first_residual_open (go container) (go body) end;
 
 def first_residual_open_fields : List (Pair Nat Expr) -> Maybe Nat :=
-  fix scan (fields : List (Pair Nat Expr)) : Maybe Nat :=
-    match fields with
+  fix scan (fields : List (Pair Nat Expr)) : Maybe Nat := match fields with
     | Nil => Nothing Nat
-    | Cons field rest => match field with
-      | MkPair _ typ =>
-          first_residual_open (first_residual_open_expr typ) (scan rest)
-      end
+    | Cons field rest =>
+        let (MkPair _ typ) := field in first_residual_open (first_residual_open_expr typ) (scan rest)
     end;
 
 def first_residual_open_decls : List Decl -> Maybe Nat :=
-  fix scan (decls : List Decl) : Maybe Nat :=
-    match decls with
-    | Nil => Nothing Nat
+  fix scan (decls : List Decl) : Maybe Nat := match decls with | Nil => Nothing Nat
     | Cons decl rest =>
         let here : Maybe Nat := match decl with
           | DDef _ typ body _ _ =>
-              first_residual_open (first_residual_open_expr typ)
-                (first_residual_open_expr body)
+              first_residual_open (first_residual_open_expr typ) (first_residual_open_expr body)
           | DAxiom _ typ => first_residual_open_expr typ
           | DInductive _ params family constructors _ =>
               first_residual_open (first_residual_open_fields params)
                 (first_residual_open (first_residual_open_expr family)
                   (first_residual_open_fields constructors))
-          | DEffect _ params operations =>
-              first_residual_open (first_residual_open_fields params)
+          | DEffect _ params operations => first_residual_open (first_residual_open_fields params)
                 (first_residual_open_fields operations)
-          | DIntrinsic _ typ _ implementation =>
-              first_residual_open (first_residual_open_expr typ)
+          | DIntrinsic _ typ _ implementation => first_residual_open (first_residual_open_expr typ)
                 (match implementation with
-                 | Nothing => Nothing Nat
-                 | Just body => first_residual_open_expr body
-                 end)
+                 | Nothing => Nothing Nat | Just body => first_residual_open_expr body end)
           | DExtern _ typ _ => first_residual_open_expr typ
-          | DImport _ => Nothing Nat
-          | DRepresentation _ _ => Nothing Nat
+          | DImport _ => Nothing Nat | DRepresentation _ _ => Nothing Nat
           end in
         first_residual_open here (scan rest)
     end;
@@ -1657,51 +1187,36 @@ def first_residual_open_decls : List Decl -> Maybe Nat :=
 -- A lowering cause applies only while the matching hole is the root surface.
 def lowered_root_cause (lowered : LoweredSurface) : Maybe LowerRootCause :=
   match lowered with | LoweredSurfaceOf surface cause => match surface with
-    | SHole name => match cause with
-        | Nothing => Nothing LowerRootCause
+    | SHole name => match cause with | Nothing => Nothing LowerRootCause
         | Just root => match root with
-          | LowerRootList _ => match eqNat name Z with
-              | True => cause | False => Nothing LowerRootCause end
-          | LowerRootNamedHole expected => match andb(eqNat name expected, notb(eqNat name Z)) with
-              | True => cause | False => Nothing LowerRootCause end
+          | LowerRootList _ => if eqNat name Z then cause else Nothing LowerRootCause
+          | LowerRootNamedHole expected =>
+              if andb(eqNat name expected, notb(eqNat name Z)) then cause else Nothing LowerRootCause
           end
         end
-    | SVar _ => Nothing LowerRootCause
-    | SSort _ => Nothing LowerRootCause
-    | SPi _ _ _ => Nothing LowerRootCause
-    | SLam _ _ _ => Nothing LowerRootCause
-    | SApp _ _ => Nothing LowerRootCause
-    | SLet _ _ _ _ => Nothing LowerRootCause
-    | SConst _ => Nothing LowerRootCause
-    | SInd _ => Nothing LowerRootCause
-    | SConstruct _ _ _ => Nothing LowerRootCause
-    | SCase _ _ _ _ => Nothing LowerRootCause
-    | SFix _ _ _ _ _ => Nothing LowerRootCause
-    | SEffectRow _ => Nothing LowerRootCause
-    | SPerform _ _ => Nothing LowerRootCause
-    | SStr _ _ => Nothing LowerRootCause
+    | SVar _ => Nothing LowerRootCause | SSort _ => Nothing LowerRootCause
+    | SPi _ _ _ => Nothing LowerRootCause | SLam _ _ _ => Nothing LowerRootCause
+    | SApp _ _ => Nothing LowerRootCause | SLet _ _ _ _ => Nothing LowerRootCause
+    | SConst _ => Nothing LowerRootCause | SInd _ => Nothing LowerRootCause
+    | SConstruct _ _ _ => Nothing LowerRootCause | SCase _ _ _ _ => Nothing LowerRootCause
+    | SFix _ _ _ _ _ => Nothing LowerRootCause | SEffectRow _ => Nothing LowerRootCause
+    | SPerform _ _ => Nothing LowerRootCause | SStr _ _ => Nothing LowerRootCause
     end end;
 
-private def source_program_failure_from
-    (A : Type) (select_decl : A -> LoweredDecl) (decls : List A)
+private def source_program_failure_from (A : Type) (select_decl : A -> LoweredDecl) (decls : List A)
     (location : CompileProgramLocation) (error : CompError) : SourceFailure :=
   match location with | CompileProgramLocationOf owner ordinal =>
     let selected : Maybe LoweredDecl :=
-      (fix at (rest : List A) (index : Nat) : Maybe LoweredDecl :=
-        match rest with
+      (fix at (rest : List A) (index : Nat) : Maybe LoweredDecl := match rest with
         | Nil => Nothing LoweredDecl
-        | Cons decl tail => match index with
-          | Z => Just LoweredDecl (select_decl decl)
-          | S previous => at tail previous
-          end
+        | Cons decl tail => match index with | Z => Just LoweredDecl (select_decl decl)
+          | S previous => at tail previous end
         end) decls ordinal in
     let info : Pair (Maybe Nat) (Maybe LowerRootCause) := match selected with
-      | Nothing => MkPair (Maybe Nat) (Maybe LowerRootCause)
-          (Nothing Nat) (Nothing LowerRootCause)
+      | Nothing => MkPair (Maybe Nat) (Maybe LowerRootCause) (Nothing Nat) (Nothing LowerRootCause)
       | Just decl => match decl with | LoweredDeclOf actual payload => match owner with
           | MkPair expected phase => match eqNat actual expected with
-            | False => MkPair (Maybe Nat) (Maybe LowerRootCause)
-                (Nothing Nat) (Nothing LowerRootCause)
+            | False => MkPair (Maybe Nat) (Maybe LowerRootCause) (Nothing Nat) (Nothing LowerRootCause)
             | True => match payload with | MkPair unit lowered =>
                 MkPair (Maybe Nat) (Maybe LowerRootCause) unit
                   (match phase with
@@ -1712,23 +1227,20 @@ private def source_program_failure_from
                    | CompileFutureSlotPhase => Nothing LowerRootCause
                    | CompileDuplicatePhase => Nothing LowerRootCause
                    | CompileFutureGlobalPhase => Nothing LowerRootCause
-                   | CompileCorePhase => Nothing LowerRootCause
-                   end)
+                   | CompileCorePhase => Nothing LowerRootCause end)
                 end
             end
           end end
       end in
     match info with | MkPair unit cause =>
-      SourceFailureOf error
-        (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
+      SourceFailureOf error (MkPair (Maybe SourceFailureOwner) (Maybe LowerRootCause)
           (Just SourceFailureOwner (SourceFailureOwnerOf owner
             (MkPair (Maybe Nat) (Maybe (Pair Nat Nat)) unit (Nothing (Pair Nat Nat))))) cause)
     end
   end;
 
 def program_result_with_location (result : CompileProgramLocatedResult)
-    : Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation) :=
-  match result with
+    : Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation) := match result with
   | CompileProgramLocatedErr location error =>
       MkPair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation)
         (CErr (List (Pair Nat CoreTerm)) error) (Just CompileProgramLocation location)
@@ -1744,8 +1256,7 @@ inductive SourceDiagnostic : Type :=
 -- @export source_failure_diagnostic; @doc docs/tcb.md
 def source_failure_diagnostic (failure : SourceFailure) : Maybe SourceDiagnostic :=
   match failure with | SourceFailureOf _error metadata => match metadata with
-    | MkPair owner cause => match owner with
-      | Nothing => Nothing SourceDiagnostic
+    | MkPair owner cause => match owner with | Nothing => Nothing SourceDiagnostic
       | Just located => match located with | SourceFailureOwnerOf declaration origin =>
           match origin with | MkPair unit _span =>
             Just SourceDiagnostic (SourceDiagnosticOf declaration
@@ -1756,19 +1267,16 @@ def source_failure_diagnostic (failure : SourceFailure) : Maybe SourceDiagnostic
 
 -- This is the common acceptance path; compatibility adapters erase metadata.
 private def compile_checked_decls_with_result_using
-  (A : Type)
-  (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)
+  (A : Type) (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)
   (prepare_env : (LowerEnv -> Maybe Surface -> Expr -> Surface) -> LowerEnv -> List Decl -> LowerEnv)
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) ->
     Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
-  (selected : List Nat) (fuel : Nat) (st : InternState) (sources : List SourceDecl)
-  : SourceResult A :=
+  (selected : List Nat) (fuel : Nat) (st : InternState) (sources : List SourceDecl) : SourceResult A :=
   let ds : List Decl := source_decl_values sources in
   let lower_value (env : LowerEnv) (expected : Maybe Surface) (expr : Expr) : Surface :=
     lowered_surface_value (lower_expr env expected expr) in
@@ -1776,36 +1284,30 @@ private def compile_checked_decls_with_result_using
   | Just path => SourceErr A (source_failure_unknown (ErrCode 92 path))
   | Nothing => match first_residual_open_decls ds with
     | Just alias => SourceErr A (source_failure_unknown (ErrCode 98 alias))
-    | Nothing =>
-        let ds1 : List Decl := desugar_file ds in
+    | Nothing => let ds1 : List Decl := desugar_file ds in
         let base_env : LowerEnv := collect_lower_env_from st ds1 in
         let ds2 : List Decl := rewrite_declarations fuel base_env ds1 in
         let env : LowerEnv := prepare_env lower_value base_env ds2 in
         -- The body needs the raw annotation. The plan rewrites it before elaboration.
-        let prepared : List (Pair LoweredDecl Surface) :=
-          lower_definitions (Pair LoweredDecl Surface)
+        let prepared : List (Pair LoweredDecl Surface) := lower_definitions (Pair LoweredDecl Surface)
             (fun (name : Nat) (unit : Maybe Nat) (annotation : Surface) (body : LoweredSurface) =>
               MkPair LoweredDecl Surface
                 (LoweredDeclOf name (MkPair (Maybe Nat) LoweredSurface unit (rewrite_lowered_surface body)))
                 annotation)
             lower_expr env sources ds2 in
-        let surfaces : List (Pair Nat Surface) :=
-          map (Pair LoweredDecl Surface) (Pair Nat Surface)
-            (fun (row : Pair LoweredDecl Surface) =>
-              lowered_decl_surface (prepared_definition_body row))
+        let surfaces : List (Pair Nat Surface) := map (Pair LoweredDecl Surface) (Pair Nat Surface)
+            (fun (row : Pair LoweredDecl Surface) => lowered_decl_surface (prepared_definition_body row))
             prepared in
         match compile_surfaces_with_location compile_program elaborate_surfaces fuel surfaces with
         | MkPair result owner => match result with
           | CErr error => SourceErr A
-              (match owner with
-               | Nothing => source_failure_unknown error
+              (match owner with | Nothing => source_failure_unknown error
                | Just location =>
                    source_program_failure_from (Pair LoweredDecl Surface) prepared_definition_body
                      prepared location error
                end)
           | COk cores =>
-              let annotations : List (Pair Nat Surface) :=
-                map (Pair LoweredDecl Surface) (Pair Nat Surface)
+              let annotations : List (Pair Nat Surface) := map (Pair LoweredDecl Surface) (Pair Nat Surface)
                   (fun (row : Pair LoweredDecl Surface) =>
                     let (MkPair lowered annotation) := row in
                     let (LoweredDeclOf name _payload) := lowered in
@@ -1821,25 +1323,21 @@ private def compile_checked_decls_with_result_using
   end;
 
 def compile_checked_decls_with_result
-  (A : Type)
-  (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (A : Type) (finish : List SourceDecl -> List Decl -> CheckedEmittedResult -> SourceResult A)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) ->
     Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
-  (selected : List Nat) (fuel : Nat) (st : InternState) (sources : List SourceDecl)
-  : SourceResult A :=
+  (selected : List Nat) (fuel : Nat) (st : InternState) (sources : List SourceDecl) : SourceResult A :=
   compile_checked_decls_with_result_using A finish populate_io_payloads
     desugar_file rewrite_declarations lower_expr compile_program elaborate_surfaces elaborate
     check_module selected fuel st sources;
 
 def compile_checked_decls_with_source_packet
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) ->
     Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
@@ -1853,8 +1351,7 @@ def compile_checked_decls_with_source_packet
     check_module selected fuel st sources;
 
 def compile_checked_decls_with_metadata
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) ->
     Pair (CompResult (List (Pair Nat CoreTerm))) (Maybe CompileProgramLocation))
@@ -1868,8 +1365,7 @@ def compile_checked_decls_with_metadata
     check_module selected fuel st sources;
 
 def compile_checked_from_decls_with_source_packet
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -1883,8 +1379,7 @@ def compile_checked_from_decls_with_source_packet
 
 -- @export compile_checked_from_decls_with_origin; @doc docs/tcb.md
 def compile_checked_from_decls_with_origin
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -1897,8 +1392,7 @@ def compile_checked_from_decls_with_origin
     elaborate_surfaces elaborate check_module selected fuel st sources;
 
 def compile_checked_from_decls_with_origin_using_decl_types
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -1912,8 +1406,7 @@ def compile_checked_from_decls_with_origin_using_decl_types
     elaborate_surfaces elaborate check_module selected fuel st sources;
 
 def compile_checked_from_decls_with_source_packet_using_decl_types
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr : LowerEnv -> Maybe Surface -> Expr -> LoweredSurface)
   (compile_program : List (Pair Nat Surface) -> CompileProgramLocatedResult)
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -1927,15 +1420,13 @@ def compile_checked_from_decls_with_source_packet_using_decl_types
     elaborate_surfaces elaborate check_module selected fuel st sources;
 
 def compile_checked_from_decls
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
   (elaborate : Nat -> Surface -> List Nat -> CoreTerm)
   (check_module : Nat -> List Nat -> List FileItem -> DeclarationResult)
-  (selected : List Nat) (fuel : Nat) (st : InternState) (ds : List Decl)
-  : CompResult CheckedProgram :=
+  (selected : List Nat) (fuel : Nat) (st : InternState) (ds : List Decl) : CompResult CheckedProgram :=
   source_result_comp CheckedProgram
     (compile_checked_decls_with_metadata desugar_file rewrite_declarations
       (fun (env : LowerEnv) (expected : Maybe Surface) (expr : Expr) =>
@@ -1946,8 +1437,7 @@ def compile_checked_from_decls
       elaborate_surfaces elaborate check_module selected fuel st (source_decls_without_unit ds));
 
 def compile_from_decls
-  (desugar_file : List Decl -> List Decl)
-  (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
+  (desugar_file : List Decl -> List Decl) (rewrite_declarations : Nat -> LowerEnv -> List Decl -> List Decl)
   (lower_expr_env2 : LowerEnv -> Maybe Surface -> Expr -> Surface)
   (compile_program : List (Pair Nat Surface) -> CompResult (List (Pair Nat CoreTerm)))
   (elaborate_surfaces : Nat -> List (Pair Nat Surface) -> List (Pair Nat CoreTerm))
@@ -1960,34 +1450,21 @@ def compile_from_decls
         compile_program elaborate_surfaces elaborate check_module selected fuel st ds);
 
 -- The packed frontend binds this export to the pipeline support module.
-def name_of_id (st : InternState) (id : Nat) : List Nat :=
-  lexer_intern_name_bytes st id;
+def name_of_id (st : InternState) (id : Nat) : List Nat := lexer_intern_name_bytes st id;
 
 def str_of_id (st : InternState) (id : Nat) : List Nat :=
-  match st with
-  | MkIntern _ids _next strs _nextStr =>
-      (fix go (xs : List (Pair (List Nat) Nat)) : List Nat :=
-          match xs with
-          | Nil => Nil Nat
-          | Cons p xs' =>
-              match p with
-              | MkPair s i =>
-                  match eqNat i id with
-                  | True => s
-                  | False => go xs'
-                  end
-              end
-          end) strs
-  end;
+  let (MkIntern _ids _next strs _nextStr) := st in
+  (fix go (xs : List (Pair (List Nat) Nat)) : List Nat := match xs with | Nil => Nil Nat
+    | Cons p xs' => let (MkPair s i) := p in
+        if eqNat i id then s else go xs'
+    end) strs;
 
 def canon_imports_with (State : Type) (base : List Nat)
     (intern_string : State -> List Nat -> Pair Nat State) (intern_state : State -> InternState)
     (initial : State) (decls : List Decl) : Pair (List Decl) State :=
   canonicalize_import_declarations State base intern_string
-    (fun (state : State) (id : Nat) => str_of_id (intern_state state) id)
-    initial decls;
+    (fun (state : State) (id : Nat) => str_of_id (intern_state state) id) initial decls;
 
-def canon_imports (base : List Nat)
-    (intern_string : InternState -> List Nat -> Pair Nat InternState)
+def canon_imports (base : List Nat) (intern_string : InternState -> List Nat -> Pair Nat InternState)
     (initial : InternState) (decls : List Decl) : Pair (List Decl) InternState :=
   canon_imports_with InternState base intern_string (fun (st : InternState) => st) initial decls;

@@ -204,6 +204,7 @@ class NativeHarnessTests(unittest.TestCase):
             self.assertIsNotNone(inspect_result(result, 1, self.config())[1])
 
     def test_core_seed_pool_preserves_ordered_findings_and_shrink_evidence(self):
+        from local_scheduler_test import scheduler_host
         from ourosmith.native import save_result
         from ourosmith.report import Report
 
@@ -235,7 +236,8 @@ class NativeHarnessTests(unittest.TestCase):
 
                 program = SimpleNamespace(work=work, memory_mb=64, run=run)
                 report = Report(profile="pr", generator_hash="frozen", seeds=seeds, command="selftest")
-                with patch("ourosmith.core.run.ROOT", work), patch("ourosmith.core.run.job_count", return_value=jobs), \
+                with scheduler_host(jobs), patch("ourosmith.core.run.ROOT", work), \
+                     patch("ourosmith.core.run.job_count", return_value=jobs), \
                      patch.dict(os.environ, {"OURO_SCHEDULER_MEMORY_MIB": "128"}):
                     CoreRunner(config, report, program, log=lambda _: None).run()
 

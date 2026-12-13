@@ -3,8 +3,7 @@
 -- Batch checking starts empty and extends both views after a declaration passes.
 -- Raw-list compatibility APIs derive the index themselves. Artifact inputs and
 -- host callbacks never supply an independent index as evidence of acceptance.
-import "base.ouro",
-  "file_check_model.ouro";
+import "base.ouro", "file_check_model.ouro";
 
 inductive EntryIndexValue : Type :=
   | EntryIndexReserved : EntryIndexValue
@@ -23,123 +22,85 @@ def entry_index_node (key : Nat) (value : EntryIndexValue) (left : EntryIndex) (
 
 def entry_index_left_heavy (key : Nat) (value : EntryIndexValue)
     (left : EntryIndex) (right : EntryIndex) : EntryIndex :=
-    match left with
-    | EntryIndexEmpty => entry_index_node key value left right
-    | EntryIndexNode _ first first_value outer inner =>
-        match compiler_le_nat(entry_index_height inner, entry_index_height outer) with
-        | True => entry_index_node first first_value outer (entry_index_node key value inner right)
-        | False => match inner with
-            | EntryIndexEmpty => entry_index_node first first_value outer (entry_index_node key value inner right)
-            | EntryIndexNode _ middle middle_value inner_left inner_right =>
-                entry_index_node middle middle_value
-                  (entry_index_node first first_value outer inner_left)
-                  (entry_index_node key value inner_right right)
-            end
-        end
-    end;
+    if let EntryIndexNode _ first first_value outer inner := left then
+      if compiler_le_nat(entry_index_height inner, entry_index_height outer) then
+        entry_index_node first first_value outer (entry_index_node key value inner right)
+      else if let EntryIndexNode _ middle middle_value inner_left inner_right := inner then
+        entry_index_node middle middle_value (entry_index_node first first_value outer inner_left)
+          (entry_index_node key value inner_right right)
+      else entry_index_node first first_value outer (entry_index_node key value inner right)
+    else entry_index_node key value left right;
 
 def entry_index_right_heavy (key : Nat) (value : EntryIndexValue)
     (left : EntryIndex) (right : EntryIndex) : EntryIndex :=
-    match right with
-    | EntryIndexEmpty => entry_index_node key value left right
-    | EntryIndexNode _ last last_value inner outer =>
-        match compiler_le_nat(entry_index_height inner, entry_index_height outer) with
-        | True => entry_index_node last last_value (entry_index_node key value left inner) outer
-        | False => match inner with
-            | EntryIndexEmpty => entry_index_node last last_value (entry_index_node key value left inner) outer
-            | EntryIndexNode _ middle middle_value inner_left inner_right =>
-                entry_index_node middle middle_value
-                  (entry_index_node key value left inner_left)
-                  (entry_index_node last last_value inner_right outer)
-            end
-        end
-    end;
+    if let EntryIndexNode _ last last_value inner outer := right then
+      if compiler_le_nat(entry_index_height inner, entry_index_height outer) then
+        entry_index_node last last_value (entry_index_node key value left inner) outer
+      else if let EntryIndexNode _ middle middle_value inner_left inner_right := inner then
+        entry_index_node middle middle_value (entry_index_node key value left inner_left)
+          (entry_index_node last last_value inner_right outer)
+      else entry_index_node last last_value (entry_index_node key value left inner) outer
+    else entry_index_node key value left right;
 
 def entry_index_balance (key : Nat) (value : EntryIndexValue)
     (left : EntryIndex) (right : EntryIndex) : EntryIndex :=
-    match compiler_lt_nat(S (entry_index_height right), entry_index_height left) with
-    | True => entry_index_left_heavy key value left right
-    | False => match compiler_lt_nat(S (entry_index_height left), entry_index_height right) with
-        | True => entry_index_right_heavy key value left right
-        | False => entry_index_node key value left right
-        end
-    end;
+    if compiler_lt_nat(S (entry_index_height right), entry_index_height left) then
+      entry_index_left_heavy key value left right
+    else if compiler_lt_nat(S (entry_index_height left), entry_index_height right) then
+      entry_index_right_heavy key value left right
+    else entry_index_node key value left right;
 
 -- Normalize a possibly Peano-built ID once, so comparisons inside the tree
 -- do not repeatedly decode its unary prefix in the extracted runtime.
 def entry_index_insert (key : Nat) (value : EntryIndexValue) : EntryIndex -> EntryIndex :=
     let canonical_key : Nat := add key Z in
   fix insert (tree : EntryIndex) : EntryIndex :=
-    match tree with
-    | EntryIndexEmpty => entry_index_node canonical_key value EntryIndexEmpty EntryIndexEmpty
-    | EntryIndexNode height current stored left right =>
-        match compareNat canonical_key current with
-        | EQ => EntryIndexNode height canonical_key value left right
-        | LT => entry_index_balance current stored (insert left) right
-        | GT => entry_index_balance current stored left (insert right)
-        end
-    end;
+    if let EntryIndexNode height current stored left right := tree then
+      match compareNat canonical_key current with | EQ => EntryIndexNode height canonical_key value left right
+      | LT => entry_index_balance current stored (insert left) right
+      | GT => entry_index_balance current stored left (insert right) end
+    else entry_index_node canonical_key value EntryIndexEmpty EntryIndexEmpty;
 
 def entry_index_lookup (key : Nat) : EntryIndex -> Maybe EntryIndexValue :=
     let canonical_key : Nat := add key Z in
   fix lookup (tree : EntryIndex) : Maybe EntryIndexValue :=
-    match tree with
-    | EntryIndexEmpty => Nothing EntryIndexValue
-    | EntryIndexNode _ current value left right =>
-        match compareNat canonical_key current with
-        | EQ => Just EntryIndexValue value
-        | LT => lookup left
-        | GT => lookup right
-        end
-    end;
+    if let EntryIndexNode _ current value left right := tree then match compareNat canonical_key current with
+      | EQ => Just EntryIndexValue value | LT => lookup left | GT => lookup right end
+    else Nothing EntryIndexValue;
 
 def entry_index_try_reserve (key : Nat) : EntryIndex -> Maybe EntryIndex :=
     let canonical_key : Nat := add key Z in
   fix reserve (tree : EntryIndex) : Maybe EntryIndex :=
-    match tree with
-    | EntryIndexEmpty => Just EntryIndex
-        (entry_index_node canonical_key EntryIndexReserved EntryIndexEmpty EntryIndexEmpty)
-    | EntryIndexNode _ current value left right =>
-        match compareNat canonical_key current with
-        | EQ => Nothing EntryIndex
-        | LT => match reserve left with
-            | Nothing => Nothing EntryIndex
-            | Just reserved => Just EntryIndex (entry_index_balance current value reserved right)
-            end
-        | GT => match reserve right with
-            | Nothing => Nothing EntryIndex
-            | Just reserved => Just EntryIndex (entry_index_balance current value left reserved)
-            end
-        end
-    end;
+    if let EntryIndexNode _ current value left right := tree then match compareNat canonical_key current with
+      | EQ => Nothing EntryIndex
+      | LT =>
+          if let Just reserved := reserve left then
+            Just EntryIndex (entry_index_balance current value reserved right)
+          else Nothing EntryIndex
+      | GT =>
+          if let Just reserved := reserve right then
+            Just EntryIndex (entry_index_balance current value left reserved)
+          else Nothing EntryIndex
+      end
+    else Just EntryIndex (entry_index_node canonical_key EntryIndexReserved EntryIndexEmpty EntryIndexEmpty);
 
 -- Constructor names participate in freshness but are not standalone globals.
 -- Reserving one must not shadow an actual entry, even in a raw invalid list.
 def entry_index_reserve (name : Nat) (tree : EntryIndex) : EntryIndex :=
-    match entry_index_try_reserve name tree with
-    | Nothing => tree
-    | Just reserved => reserved
-    end;
+    if let Just reserved := entry_index_try_reserve name tree then reserved else tree;
 
 def entry_index_constructors : List Ctor -> EntryIndex -> EntryIndex :=
   fix reserve (constructors : List Ctor) (tree : EntryIndex) : EntryIndex :=
-    match constructors with
-    | Nil => tree
-    | Cons ctor rest => match ctor with
-        | MkCtor name _ => reserve(rest, entry_index_reserve name tree)
-        end
-    end;
+    if let Cons ctor rest := constructors then
+      let (MkCtor name _) := ctor in reserve(rest, entry_index_reserve name tree)
+    else tree;
 
-def entry_index_add (entry : Entry) (tree : EntryIndex) : EntryIndex :=
-    match entry with
+def entry_index_add (entry : Entry) (tree : EntryIndex) : EntryIndex := match entry with
     | MkEntry name _ _ => entry_index_insert name (EntryIndexActual entry) tree
     | MkBoundEntry name _ _ => entry_index_insert name (EntryIndexActual entry) tree
-    | MkIndEntry name declaration => match declaration with
-        | MkIndDecl _ _ _ _ ctors =>
-            entry_index_constructors(ctors, entry_index_insert name (EntryIndexActual entry) tree)
-        end
-    | MkRoleEntry _ => tree
-    end;
+    | MkIndEntry name declaration => let (MkIndDecl _ _ _ _ ctors) := declaration in
+        entry_index_constructors(ctors, entry_index_insert name (EntryIndexActual entry) tree)
+    | MkRoleEntry _ => tree end;
 
 inductive CheckEnvironment : Type :=
   | MkCheckEnvironment : List Entry -> EntryIndex -> CheckEnvironment;
@@ -150,10 +111,8 @@ def check_environment_entries (environment : CheckEnvironment) : List Entry :=
     match environment with | MkCheckEnvironment entries _ => entries end;
 
 def check_environment_cons (entry : Entry) (environment : CheckEnvironment) : CheckEnvironment :=
-    match environment with
-    | MkCheckEnvironment entries tree =>
-        MkCheckEnvironment(Cons Entry entry entries, entry_index_add entry tree)
-    end;
+    let (MkCheckEnvironment entries tree) := environment in
+    MkCheckEnvironment(Cons Entry entry entries, entry_index_add entry tree);
 
 -- Constructor types can refer to their family. The declaration checker retains
 -- this provisional environment only if the whole declaration passes.
@@ -164,15 +123,11 @@ def check_environment_extend_inductive (environment : CheckEnvironment)
     let entry : Entry := MkIndEntry name declaration in
     let family : EntryIndex := entry_index_insert name (EntryIndexActual entry) tree in
     (fix reserve (constructors : List Ctor) (current : EntryIndex) : Maybe CheckEnvironment :=
-      match constructors with
-      | Nil => Just CheckEnvironment (MkCheckEnvironment (Cons Entry entry entries) current)
-      | Cons ctor rest => match ctor with
-          | MkCtor ctor_name _ => match entry_index_try_reserve ctor_name current with
-              | Nothing => Nothing CheckEnvironment
-              | Just reserved => reserve rest reserved
-              end
-          end
-      end) ctors family;
+      if let Cons ctor rest := constructors then
+        let (MkCtor ctor_name _) := ctor in
+        if let Just reserved := entry_index_try_reserve ctor_name current then reserve rest reserved
+        else Nothing CheckEnvironment
+      else Just CheckEnvironment (MkCheckEnvironment (Cons Entry entry entries) current)) ctors family;
 
 -- Build oldest first so the raw signature's first matching global still wins.
 -- Occupancy includes constructor IDs from every entry, as the list API did.
@@ -180,80 +135,46 @@ def check_environment_from_entries (entries : List Entry) : CheckEnvironment :=
     MkCheckEnvironment entries (foldr Entry EntryIndex entry_index_add EntryIndexEmpty entries);
 
 def check_environment_name_exists (name : Nat) (environment : CheckEnvironment) : Bool :=
-    match environment with
-    | MkCheckEnvironment _ tree => match entry_index_lookup name tree with
-        | Nothing => False | Just _ => True end
-    end;
+    let (MkCheckEnvironment _ tree) := environment in
+    if let Just _ := entry_index_lookup name tree then True else False;
 
 def check_environment_lookup (name : Nat) (environment : CheckEnvironment) : Maybe Entry :=
-    match environment with
-    | MkCheckEnvironment _ tree => match entry_index_lookup name tree with
-        | Nothing => Nothing Entry
-        | Just value => match value with
-            | EntryIndexReserved => Nothing Entry
-            | EntryIndexActual entry => Just Entry entry
-            end
-        end
-    end;
+    let (MkCheckEnvironment _ tree) := environment in
+    if let Just value := entry_index_lookup name tree then
+      if let EntryIndexActual entry := value then Just Entry entry else Nothing Entry
+    else Nothing Entry;
 
 def check_environment_type (name : Nat) (environment : CheckEnvironment) : Maybe CoreTerm :=
-    match environment with
-    | MkCheckEnvironment _ tree =>
-        let canonical_name : Nat := add name Z in
-        (fix lookup (index : EntryIndex) : Maybe CoreTerm :=
-          match index with
-          | EntryIndexEmpty => Nothing CoreTerm
-          | EntryIndexNode _ current value left right =>
-              match compareNat canonical_name current with
-              | EQ => match value with
-                  | EntryIndexReserved => Nothing CoreTerm
-                  | EntryIndexActual entry => match entry with
-                      | MkEntry _ typ _ => Just CoreTerm typ
-                      | MkBoundEntry _ typ _ => Just CoreTerm typ
-                      | MkIndEntry _ _ => Nothing CoreTerm
-                      | MkRoleEntry _ => Nothing CoreTerm
-                      end
-                  end
-              | LT => lookup left
-              | GT => lookup right
-              end
-          end) tree
-    end;
+    let (MkCheckEnvironment _ tree) := environment in
+    let canonical_name : Nat := add name Z in
+    (fix lookup (index : EntryIndex) : Maybe CoreTerm :=
+      if let EntryIndexNode _ current value left right := index then
+        match compareNat canonical_name current with
+        | EQ =>
+            if let EntryIndexActual entry := value then match entry with
+              | MkEntry _ typ _ => Just CoreTerm typ | MkBoundEntry _ typ _ => Just CoreTerm typ
+              | MkIndEntry _ _ => Nothing CoreTerm | MkRoleEntry _ => Nothing CoreTerm end
+            else Nothing CoreTerm
+        | LT => lookup left | GT => lookup right end
+      else Nothing CoreTerm) tree;
 
 def check_environment_const (name : Nat) (environment : CheckEnvironment) : Maybe CoreTerm :=
-    match environment with
-    | MkCheckEnvironment _ tree =>
-        let canonical_name : Nat := add name Z in
-        (fix lookup (index : EntryIndex) : Maybe CoreTerm :=
-          match index with
-          | EntryIndexEmpty => Nothing CoreTerm
-          | EntryIndexNode _ current value left right =>
-              match compareNat canonical_name current with
-              | EQ => match value with
-                  | EntryIndexReserved => Nothing CoreTerm
-                  | EntryIndexActual entry => match entry with
-                      | MkEntry _ _ body => body
-                      | MkBoundEntry _ _ _ => Nothing CoreTerm
-                      | MkIndEntry _ _ => Nothing CoreTerm
-                      | MkRoleEntry _ => Nothing CoreTerm
-                      end
-                  end
-              | LT => lookup left
-              | GT => lookup right
-              end
-          end) tree
-    end;
+    let (MkCheckEnvironment _ tree) := environment in
+    let canonical_name : Nat := add name Z in
+    (fix lookup (index : EntryIndex) : Maybe CoreTerm :=
+      if let EntryIndexNode _ current value left right := index then
+        match compareNat canonical_name current with
+        | EQ =>
+            if let EntryIndexActual entry := value then
+              if let MkEntry _ _ body := entry then body else Nothing CoreTerm
+            else Nothing CoreTerm
+        | LT => lookup left | GT => lookup right end
+      else Nothing CoreTerm) tree;
 
 def check_environment_ind (name : Nat) (environment : CheckEnvironment) : Maybe IndDecl :=
-    match check_environment_lookup name environment with
-    | Nothing => Nothing IndDecl
-    | Just entry => match entry with
-        | MkIndEntry _ declaration => Just IndDecl declaration
-        | MkEntry _ _ _ => Nothing IndDecl
-        | MkBoundEntry _ _ _ => Nothing IndDecl
-        | MkRoleEntry _ => Nothing IndDecl
-        end
-    end;
+    if let Just entry := check_environment_lookup name environment then
+      if let MkIndEntry _ declaration := entry then Just IndDecl declaration else Nothing IndDecl
+    else Nothing IndDecl;
 
 inductive IndexedDeclarationResult : Type :=
   | IndexedDeclarationsOk : CheckEnvironment -> IndexedDeclarationResult

@@ -5,10 +5,7 @@
 -- @entry analyze_absint
 -- @entry abs_eval
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro",
-  "ast.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro";
 
 -- division-like call whose divisor is definitely zero (callee); arm on a
 -- positive constructor for a scrutinee that is definitely zero (arm ctor);
@@ -23,22 +20,17 @@ inductive AbsIssue : Type :=
 inductive AbsIds : Type :=
   | MkAbsIds : List Nat -> List Nat -> List Nat -> AbsIds;
 
-def abs_zeroish (ids : AbsIds) : List Nat :=
-    match ids with | MkAbsIds z _ _ => z end;
+def abs_zeroish (ids : AbsIds) : List Nat := let (MkAbsIds z _ _) := ids in z;
 
-def abs_posish (ids : AbsIds) : List Nat :=
-    match ids with | MkAbsIds _ p _ => p end;
+def abs_posish (ids : AbsIds) : List Nat := let (MkAbsIds _ p _) := ids in p;
 
-def abs_div_like (ids : AbsIds) : List Nat :=
-    match ids with | MkAbsIds _ _ d => d end;
+def abs_div_like (ids : AbsIds) : List Nat := let (MkAbsIds _ _ d) := ids in d;
 
 def abs_inil : List AbsIssue := [];
 
-def abs_icons (i : AbsIssue) (is : List AbsIssue) : List AbsIssue :=
-    Cons AbsIssue i is;
+def abs_icons (i : AbsIssue) (is : List AbsIssue) : List AbsIssue := Cons AbsIssue i is;
 
-def abs_append (xs : List AbsIssue) (ys : List AbsIssue) : List AbsIssue :=
-    append AbsIssue xs ys;
+def abs_append (xs : List AbsIssue) (ys : List AbsIssue) : List AbsIssue := append AbsIssue xs ys;
 
 def abs_zero : Nat := S Z;
 def abs_pos : Nat := 2;
@@ -51,88 +43,52 @@ def abs_is_pos (v : Nat) : Bool := eq_nat v abs_pos;
 -- Keep an explicit top entry: deleting a shadowed name would expose both an
 -- older let fact and the constructor defaults in abs_class_var.
 def abs_mask (names : List Nat) (env : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
-    append (Pair Nat Nat)
-      (map(Nat, Pair Nat Nat, fun (id : Nat) => MkPair Nat Nat id abs_top, names))
-      env;
+    append (Pair Nat Nat) (map(Nat, Pair Nat Nat, fun (id : Nat) => MkPair Nat Nat id abs_top, names)) env;
 
 def abs_global (env : List (Pair Nat Nat)) (id : Nat) : Bool :=
-    match lookup Nat Nat eq_nat id env with
-    | Nothing => True
-    | Just _ => False
-    end;
+    if let Nothing := lookup Nat Nat eq_nat id env then True else False;
 
-def abs_join (left : Nat) (right : Nat) : Nat :=
-    if eq_nat left right then left else abs_top;
+def abs_join (left : Nat) (right : Nat) : Nat := if eq_nat left right then left else abs_top;
 
 def abs_class_var (ids : AbsIds) (env : List (Pair Nat Nat)) (id : Nat) : Nat :=
     lookup Nat Nat eq_nat id env ??
       if mem Nat eq_nat id (abs_zeroish ids) then abs_zero
       else if mem Nat eq_nat id (abs_posish ids) then abs_pos else abs_top;
 
-def abs_lit (n : Nat) : Nat :=
-    match n with
-    | Z => abs_zero
-    | S _ => abs_pos
-    end;
+def abs_lit (n : Nat) : Nat := if let Z := n then abs_zero else abs_pos;
 
-def abs_list (xs : List Ast) : Nat :=
-    match xs with
-    | Nil => abs_zero
-    | Cons _ _ => abs_pos
-    end;
+def abs_list (xs : List Ast) : Nat := if let Nil := xs then abs_zero else abs_pos;
 
 -- Applying a positive constructor yields a positive value; any other head is
 -- top.
 def abs_app (ids : AbsIds) (env : List (Pair Nat Nat)) (f : Ast) : Nat :=
-    match ast_app_head f with
-    | Nothing => abs_top
-    | Just h =>
-        if abs_is_pos (abs_class_var ids env h) then abs_pos else abs_top
-    end;
+    if let Just h := ast_app_head f then
+      if abs_is_pos (abs_class_var ids env h) then abs_pos else abs_top
+    else abs_top;
 
 def abs_eval_in (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> Nat :=
-  fix abs_eval_in (a : Ast) (env : List (Pair Nat Nat)) : Nat :=
-    match a with
-    | ANatLit n => abs_lit n
-    | ARange _ _ _ => abs_pos
-    | AList xs => abs_list xs
-    | AListSpread xs tail =>
-        match xs with
-        | Nil => abs_eval_in tail env
-        | Cons _ _ => abs_pos
-        end
+  fix abs_eval_in (a : Ast) (env : List (Pair Nat Nat)) : Nat := match a with
+    | ANatLit n => abs_lit n | ARange _ _ _ => abs_pos | AList xs => abs_list xs
+    | AListSpread xs tail => match xs with | Nil => abs_eval_in tail env | Cons _ _ => abs_pos end
     | ANamedCall _ _ => abs_top
     | AVar id => abs_class_var ids env id
     | AAscribe e _ => abs_eval_in e env
     | AApp f _ => abs_app ids env f
-    | ALet id _ v body =>
-        abs_eval_in(body, Cons(Pair Nat Nat, MkPair Nat Nat id (abs_eval_in v env), env))
+    | ALet id _ v body => abs_eval_in(body, Cons(Pair Nat Nat, MkPair Nat Nat id (abs_eval_in v env), env))
     | AMatch _ branches => abs_eval_in branches env
     | AIf _ yes no => abs_join(abs_eval_in yes env, abs_eval_in no env)
-    | AIfLet _ names _ yes no =>
-        abs_join(abs_eval_in yes (abs_mask names env), abs_eval_in no env)
+    | AIfLet _ names _ yes no => abs_join(abs_eval_in yes (abs_mask names env), abs_eval_in no env)
     | ACoalesce _ _ => abs_top
-    | ABranch _ names body rest =>
-        let value : Nat := abs_eval_in(body, abs_mask names env) in
+    | ABranch _ names body rest => let value : Nat := abs_eval_in(body, abs_mask names env) in
         if ast_is tag_no_branch rest then value else abs_join(value, abs_eval_in rest env)
-    | AHole _ => abs_top
-    | ASort _ => abs_top
-    | AStr _ => abs_top
-    | ALam _ _ _ => abs_top
-    | APi _ _ _ => abs_top
-    | ABinder _ _ _ => abs_top
-    | ANoBinder => abs_top
-    | AFix _ _ _ _ => abs_top
-    | ANoBranch => abs_top
-    | APerform _ _ => abs_top
-    | AHandle _ _ => abs_top
-    | AClause _ _ _ _ => abs_top
-    | ANoClause => abs_top
-    | ADo _ => abs_top
+    | AHole _ => abs_top | ASort _ => abs_top | AStr _ => abs_top
+    | ALam _ _ _ => abs_top | APi _ _ _ => abs_top | ABinder _ _ _ => abs_top
+    | ANoBinder => abs_top | AFix _ _ _ _ => abs_top | ANoBranch => abs_top
+    | APerform _ _ => abs_top | AHandle _ _ => abs_top | AClause _ _ _ _ => abs_top
+    | ANoClause => abs_top | ADo _ => abs_top
     end;
 
-def abs_eval (ids : AbsIds) (a : Ast) : Nat :=
-    abs_eval_in ids a (Nil (Pair Nat Nat));
+def abs_eval (ids : AbsIds) (a : Ast) : Nat := abs_eval_in ids a (Nil (Pair Nat Nat));
 
 -- f must be exactly a one-argument application of a bare callee. Looking
 -- through ascriptions is safe; accepting an arbitrary application spine
@@ -140,95 +96,62 @@ def abs_eval (ids : AbsIds) (a : Ast) : Nat :=
 def abs_binary_head (f : Ast) : Maybe Nat :=
     let plain : Ast := ast_peel_ascribe f in
     if ast_is tag_app plain then
-      match ast_children plain with
-      | Nil => Nothing Nat
-      | Cons callee _ => ast_var_id (ast_peel_ascribe callee)
-      end
+      if let Cons callee _ := ast_children plain then ast_var_id (ast_peel_ascribe callee) else Nothing Nat
     else Nothing Nat;
 
 -- `div n d` with d definitely zero. A local binding named like a division
 -- primitive is not evidence that it implements division.
-def abs_div_issue (ids : AbsIds) (env : List (Pair Nat Nat)) (f : Ast) (x : Ast)
-    : List AbsIssue :=
-    match abs_binary_head f with
-    | Nothing => abs_inil
-    | Just h =>
-        if andb(abs_global env h, mem Nat eq_nat h (abs_div_like ids)) then
-          if abs_is_zero (abs_eval_in ids x env) then abs_icons(IDivZero h, abs_inil) else abs_inil
-        else abs_inil
-    end;
+def abs_div_issue (ids : AbsIds) (env : List (Pair Nat Nat)) (f : Ast) (x : Ast) : List AbsIssue :=
+    if let Just h := abs_binary_head f then
+      if andb(abs_global env h, mem Nat eq_nat h (abs_div_like ids)) then
+        if abs_is_zero (abs_eval_in ids x env) then abs_icons(IDivZero h, abs_inil) else abs_inil
+      else abs_inil
+    else abs_inil;
 
 -- Arms on positive constructors can never fire for a zero-like scrutinee.
-def abs_dead_arms (ids : AbsIds) (env : List (Pair Nat Nat)) (scrut : Ast)
-    (branches : Ast) : List AbsIssue :=
+def abs_dead_arms (ids : AbsIds) (env : List (Pair Nat Nat)) (scrut : Ast) (branches : Ast) : List AbsIssue :=
     if abs_is_zero (abs_eval_in ids scrut env) then
       map Nat AbsIssue (fun (c : Nat) => IEmptyList c)
-        (filter Nat (fun (c : Nat) => mem Nat eq_nat c (abs_posish ids))
-          (ast_arm_ctors branches))
+        (filter Nat (fun (c : Nat) => mem Nat eq_nat c (abs_posish ids)) (ast_arm_ctors branches))
     else abs_inil;
 
 def abs_walk (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> List AbsIssue :=
   fun (root : Ast) (initial_env : List (Pair Nat Nat)) =>
-    (fix abs_walk (fuel : Nat) (a : Ast) (env : List (Pair Nat Nat)) : List AbsIssue :=
-      match fuel with
+    (fix abs_walk (fuel : Nat) (a : Ast) (env : List (Pair Nat Nat)) : List AbsIssue := match fuel with
       | Z => abs_inil
-      | S remaining =>
-          let descend (child : Ast) (next_env : List (Pair Nat Nat)) : List AbsIssue :=
+      | S remaining => let descend (child : Ast) (next_env : List (Pair Nat Nat)) : List AbsIssue :=
             abs_walk remaining child next_env in
           match a with
-          | AApp f x =>
-              abs_append (abs_div_issue ids env f x)
-                (abs_append(descend f env, descend x env))
-          | ALet id ann v body =>
-              abs_append (descend ann env)
-                (abs_append (descend v env)
-                  (descend body
-                    (Cons(Pair Nat Nat, MkPair Nat Nat id (abs_eval_in ids v env), env))))
-          | AMatch scrut branches =>
-              abs_append (abs_dead_arms ids env scrut branches)
+          | AApp f x => abs_append (abs_div_issue ids env f x) (abs_append(descend f env, descend x env))
+          | ALet id ann v body => abs_append (descend ann env) (abs_append (descend v env)
+                (descend body (Cons(Pair Nat Nat, MkPair Nat Nat id (abs_eval_in ids v env), env))))
+          | AMatch scrut branches => abs_append (abs_dead_arms ids env scrut branches)
                 (abs_append(descend scrut env, descend branches env))
           | AIf condition yes no =>
-              abs_append (descend condition env)
-                (abs_append (descend yes env) (descend no env))
-          | AIfLet _ names subject yes no =>
-              abs_append (descend subject env)
-                (abs_append (descend yes (abs_mask names env))
-                  (descend no env))
-          | ACoalesce operand fallback =>
-              abs_append(descend operand env, descend fallback env)
-          | AVar _ => abs_inil
-          | AHole _ => abs_inil
-          | ASort _ => abs_inil
-          | ANatLit _ => abs_inil
-          | ARange _ _ _ => abs_inil
-          | AStr _ => abs_inil
-          | ALam id ann body =>
-              abs_append(descend ann env, descend(body, abs_mask(singleton Nat id, env)))
-          | APi id dom cod =>
-              abs_append(descend dom env, descend(cod, abs_mask(singleton Nat id, env)))
+              abs_append (descend condition env) (abs_append (descend yes env) (descend no env))
+          | AIfLet _ names subject yes no => abs_append (descend subject env)
+                (abs_append (descend yes (abs_mask names env)) (descend no env))
+          | ACoalesce operand fallback => abs_append(descend operand env, descend fallback env)
+          | AVar _ => abs_inil | AHole _ => abs_inil | ASort _ => abs_inil
+          | ANatLit _ => abs_inil | ARange _ _ _ => abs_inil | AStr _ => abs_inil
+          | ALam id ann body => abs_append(descend ann env, descend(body, abs_mask(singleton Nat id, env)))
+          | APi id dom cod => abs_append(descend dom env, descend(cod, abs_mask(singleton Nat id, env)))
           | AAscribe e t => abs_append(descend e env, descend t env)
-          | ABinder id ty rest =>
-              abs_append(descend ty env, descend(rest, abs_mask(singleton Nat id, env)))
+          | ABinder id ty rest => abs_append(descend ty env, descend(rest, abs_mask(singleton Nat id, env)))
           | ANoBinder => abs_inil
           | AFix name binders ret body =>
               let rec_env : List (Pair Nat Nat) := abs_mask(singleton Nat name, env) in
               let body_env : List (Pair Nat Nat) := abs_mask(ast_binder_ids binders, rec_env) in
-              abs_append (descend binders rec_env)
-                (abs_append(descend ret body_env, descend body body_env))
-          | ABranch _ names body rest =>
-              abs_append(descend(body, abs_mask names env), descend rest env)
+              abs_append (descend binders rec_env) (abs_append(descend ret body_env, descend body body_env))
+          | ABranch _ names body rest => abs_append(descend(body, abs_mask names env), descend rest env)
           | ANoBranch => abs_inil
-          | APerform _ args =>
-              concat_map Ast AbsIssue (fun (arg : Ast) => descend arg env) args
+          | APerform _ args => concat_map Ast AbsIssue (fun (arg : Ast) => descend arg env) args
           | AHandle inner cls => abs_append(descend inner env, descend cls env)
-          | AClause _ names body rest =>
-              abs_append(descend(body, abs_mask names env), descend rest env)
+          | AClause _ names body rest => abs_append(descend(body, abs_mask names env), descend rest env)
           | ANoClause => abs_inil
           | ADo xs => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) xs
           | AList xs => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) xs
-          | AListSpread _ _ =>
-              concat_map Ast AbsIssue (fun (x : Ast) => descend x env)
-                (ast_children a)
+          | AListSpread _ _ => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) (ast_children a)
           | ANamedCall _ _ => concat_map Ast AbsIssue (fun (x : Ast) => descend x env) (ast_children a)
           end
       end) (ast_size root) root initial_env;
@@ -236,43 +159,25 @@ def abs_walk (ids : AbsIds) : Ast -> List (Pair Nat Nat) -> List AbsIssue :=
 -- Inspect the result of leading lambdas, not the function value, while
 -- retaining their lexical scope. Fix results remain unknown.
 def abs_body_value (ids : AbsIds) (root : Ast) : Nat :=
-    (fix result_value (a : Ast) (env : List (Pair Nat Nat)) : Nat :=
-      match a with
+    (fix result_value (a : Ast) (env : List (Pair Nat Nat)) : Nat := match a with
       | AAscribe e _ => result_value e env
       | ALam id _ body => result_value(body, abs_mask(singleton Nat id, env))
-      | AVar _ => abs_eval_in ids a env
-      | ANatLit _ => abs_eval_in ids a env
-      | ARange _ _ _ => abs_eval_in ids a env
-      | AList _ => abs_eval_in ids a env
-      | AListSpread _ _ => abs_eval_in ids a env
-      | ANamedCall _ _ => abs_eval_in ids a env
-      | AApp _ _ => abs_eval_in ids a env
-      | ALet _ _ _ _ => abs_eval_in ids a env
-      | AMatch _ _ => abs_eval_in ids a env
-      | AIf _ _ _ => abs_eval_in ids a env
-      | AIfLet _ _ _ _ _ => abs_eval_in ids a env
-      | ACoalesce _ _ => abs_eval_in ids a env
-      | AHole _ => abs_top
-      | ASort _ => abs_top
-      | AStr _ => abs_top
-      | APi _ _ _ => abs_top
-      | ABinder _ _ _ => abs_top
-      | ANoBinder => abs_top
-      | AFix _ _ _ _ => abs_top
-      | ABranch _ _ _ _ => abs_top
-      | ANoBranch => abs_top
-      | APerform _ _ => abs_top
-      | AHandle _ _ => abs_top
-      | AClause _ _ _ _ => abs_top
-      | ANoClause => abs_top
-      | ADo _ => abs_top
+      | AVar _ => abs_eval_in ids a env | ANatLit _ => abs_eval_in ids a env
+      | ARange _ _ _ => abs_eval_in ids a env | AList _ => abs_eval_in ids a env
+      | AListSpread _ _ => abs_eval_in ids a env | ANamedCall _ _ => abs_eval_in ids a env
+      | AApp _ _ => abs_eval_in ids a env | ALet _ _ _ _ => abs_eval_in ids a env
+      | AMatch _ _ => abs_eval_in ids a env | AIf _ _ _ => abs_eval_in ids a env
+      | AIfLet _ _ _ _ _ => abs_eval_in ids a env | ACoalesce _ _ => abs_eval_in ids a env
+      | AHole _ => abs_top | ASort _ => abs_top | AStr _ => abs_top
+      | APi _ _ _ => abs_top | ABinder _ _ _ => abs_top | ANoBinder => abs_top
+      | AFix _ _ _ _ => abs_top | ABranch _ _ _ _ => abs_top | ANoBranch => abs_top
+      | APerform _ _ => abs_top | AHandle _ _ => abs_top | AClause _ _ _ _ => abs_top
+      | ANoClause => abs_top | ADo _ => abs_top
       end) root (Nil (Pair Nat Nat));
 
 -- assert_pos: the definition carries a contract asserting a positive or
 -- non-empty result; name: its id for the witness.
-def analyze_absint (ids : AbsIds) (assert_pos : Bool) (name : Nat) (a : Ast)
-    : List AbsIssue :=
+def analyze_absint (ids : AbsIds) (assert_pos : Bool) (name : Nat) (a : Ast) : List AbsIssue :=
     abs_append (abs_walk ids a (Nil (Pair Nat Nat)))
-      (if andb(assert_pos, abs_is_zero (abs_body_value ids a)) then
-          abs_icons(IAssertPos name, abs_inil)
+      (if andb(assert_pos, abs_is_zero (abs_body_value ids a)) then abs_icons(IAssertPos name, abs_inil)
         else abs_inil);

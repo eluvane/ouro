@@ -1,63 +1,38 @@
 -- Practical collection helpers layered over the small prelude/listx core.
 
-import "listx.ouro",
-  "result.ouro";
+import "listx.ouro", "result.ouro";
 
 def nth_maybe (A : Type) : Nat -> List A -> Maybe A :=
-    fix nth_maybe (n : Nat) (xs : List A) : Maybe A :=
-      match n with
-      | Z =>
-        match xs with
-        | Nil => Nothing A
-        | Cons x _ => Just A x
-        end
-      | S n2 =>
-        match xs with
-        | Nil => Nothing A
-        | Cons _ rest => nth_maybe n2 rest
-        end
+    fix nth_maybe (n : Nat) (xs : List A) : Maybe A := match n with
+      | Z => if let Cons x _ := xs then Just A x else Nothing A
+      | S n2 => if let Cons _ rest := xs then nth_maybe n2 rest else Nothing A
       end;
 
-def list_get_or (A : Type) (fallback : A) (i : Nat) (xs : List A) : A :=
-    nth A fallback i xs;
+def list_get_or (A : Type) (fallback : A) (i : Nat) (xs : List A) : A := nth A fallback i xs;
 
 def filter_map (A : Type) (B : Type) (f : A -> Maybe B) : List A -> List B :=
-    fix filter_map (xs : List A) : List B :=
-      match xs with
+    fix filter_map (xs : List A) : List B := match xs with
       | Nil => Nil B
-      | Cons x rest =>
-        match f x with
-        | Nothing => filter_map rest
-        | Just y => Cons B y (filter_map rest)
-        end
+      | Cons x rest => if let Just y := f x then Cons B y (filter_map rest) else filter_map rest
       end;
 
 def find_map (A : Type) (B : Type) (f : A -> Maybe B) : List A -> Maybe B :=
-    fix find_map (xs : List A) : Maybe B :=
-      match xs with
+    fix find_map (xs : List A) : Maybe B := match xs with
       | Nil => Nothing B
       | Cons x rest =>
-        let result : Maybe B := f x in
-        match result with
-        | Nothing => find_map rest
-        | Just _ => result
-        end
+        let result : Maybe B := f x in if let Just _ := result then result else find_map rest
       end;
 
 def map_indexed (A : Type) (B : Type) (f : Nat -> A -> B)
     (xs : List A) : List B :=
   (fix go (ys : List A) (index : Nat) : List B :=
-    match ys with
-    | Nil => Nil B
-    | Cons x rest => Cons(B, f index x, go(rest, S index))
-    end) xs Z;
+    match ys with | Nil => Nil B | Cons x rest => Cons(B, f index x, go(rest, S index)) end) xs Z;
 
 def indexed (A : Type) (xs : List A) : List (Pair Nat A) :=
     map_indexed(A, Pair Nat A, fun (i : Nat) (x : A) => MkPair Nat A i x, xs);
 
 def find_index (A : Type) (p : A -> Bool) (xs : List A) : Maybe Nat :=
-  (fix go (ys : List A) (index : Nat) : Maybe Nat :=
-    match ys with
+  (fix go (ys : List A) (index : Nat) : Maybe Nat := match ys with
     | Nil => Nothing Nat
     | Cons x rest => if p x then Just Nat index else go(rest, S index)
     end) xs Z;
@@ -70,14 +45,12 @@ private def split_prefix (A : Type) : Nat -> List A -> Pair (List A) (List A) :=
     fix go (count : Nat) (items : List A) : Pair (List A) (List A) :=
       match count with
       | Z => MkPair (List A) (List A) (Nil A) items
-      | S remaining =>
-        match items with
+      | S remaining => match items with
         | Nil => MkPair (List A) (List A) (Nil A) (Nil A)
         | Cons first rest =>
           let split : Pair (List A) (List A) := go remaining rest in
           MkPair (List A) (List A)
-            (Cons A first (fst (List A) (List A) split))
-            (snd (List A) (List A) split)
+            (Cons A first (fst (List A) (List A) split)) (snd (List A) (List A) split)
         end
       end;
 
@@ -87,15 +60,11 @@ private inductive SplitAtEqual (A : Type) (left : A) : A -> Type :=
 private def split_at_congruence (A : Type) (transform : A -> A)
     (left : A) (right : A) (equal : SplitAtEqual A left right)
     : SplitAtEqual A (transform left) (transform right) :=
-    match equal with
-    | SplitAtRefl => SplitAtRefl A (transform left)
-    end;
+    match equal with | SplitAtRefl => SplitAtRefl A (transform left) end;
 
 private def split_at_transport (A : Type) (P : A -> Type)
     (left : A) (right : A) (equal : SplitAtEqual A left right) : P left -> P right :=
-    match equal with
-    | SplitAtRefl => fun (proof : P left) => proof
-    end;
+    match equal with | SplitAtRefl => fun (proof : P left) => proof end;
 
 private def split_at_pair_equal (A : Type) : (n : Nat) -> (xs : List A) ->
     SplitAtEqual (Pair (List A) (List A)) (split_at_reference A n xs) (split_prefix A n xs) :=
@@ -138,15 +107,12 @@ private def split_at_choose
 def split_at (A : Type) (n : Nat) (xs : List A) : Pair (List A) (List A) :=
     split_at_choose split_at_reference split_prefix split_at_agreement A n xs;
 
-def chunks_of (A : Type) (n : Nat) (xs : List A) : List (List A) :=
-    match n with
+def chunks_of (A : Type) (n : Nat) (xs : List A) : List (List A) := match n with
     | Z => Nil (List A)
     | S width =>
-      (fix chunks_of_go (fuel : Nat) (ys : List A) : List (List A) :=
-        match fuel with
+      (fix chunks_of_go (fuel : Nat) (ys : List A) : List (List A) := match fuel with
         | Z => Nil (List A)
-        | S fuel2 =>
-          match ys with
+        | S fuel2 => match ys with
           | Nil => Nil (List A)
           | Cons first rest =>
             -- Keep both list heads visible before the split reduces.
@@ -158,36 +124,28 @@ def chunks_of (A : Type) (n : Nat) (xs : List A) : List (List A) :=
     end;
 
 -- Complete overlapping windows; width zero has no windows.
-def list_windows (A : Type) (width : Nat) (xs : List A) : List (List A) :=
-    match width with
+def list_windows (A : Type) (width : Nat) (xs : List A) : List (List A) := match width with
     | Z => Nil (List A)
     | S _ =>
-      (fix go (remaining : List A) : List (List A) :=
-        match remaining with
+      (fix go (remaining : List A) : List (List A) := match remaining with
         | Nil => Nil (List A)
-        | Cons _ rest =>
-            let window : List A := take A width remaining in
-            if eq_nat (length A window) width then Cons (List A) window (go rest)
-            else Nil (List A)
+        | Cons _ rest => let window : List A := take A width remaining in
+            if eq_nat (length A window) width then Cons (List A) window (go rest) else Nil (List A)
         end) xs
     end;
 
 -- The initial state is the first result, even for an empty input.
 def list_scan (A : Type) (S => State : Type) (step : State -> A -> State)
     (initial : State) (xs : List A) : List State :=
-  (fix go (remaining : List A) (state : State) : List State :=
-    match remaining with
+  (fix go (remaining : List A) (state : State) : List State := match remaining with
     | Nil => ([state] : List State)
-    | Cons x rest =>
-        let next : State := step state x in
-        Cons State state (go rest next)
+    | Cons x rest => let next : State := step state x in Cons State state (go rest next)
     end) xs initial;
 
 def list_map_accum (A : Type) (S => State : Type) (B : Type)
     (step : State -> A -> Pair State B) (initial : State) (xs : List A)
     : Pair State (List B) :=
-  (fix go (remaining : List A) (state : State) : Pair State (List B) :=
-    match remaining with
+  (fix go (remaining : List A) (state : State) : Pair State (List B) := match remaining with
     | Nil => MkPair State (List B) state (Nil B)
     | Cons x rest =>
         let (MkPair next value) := step state x in
@@ -196,18 +154,9 @@ def list_map_accum (A : Type) (S => State : Type) (B : Type)
     end) xs initial;
 
 def list_eq (A : Type) (eq : A -> A -> Bool) : List A -> List A -> Bool :=
-    fix list_eq (xs : List A) (ys : List A) : Bool :=
-      match xs with
-      | Nil =>
-        match ys with
-        | Nil => True
-        | Cons _ _ => False
-        end
-      | Cons x rest_x =>
-        match ys with
-        | Nil => False
-        | Cons y rest_y => andb(eq x y, list_eq rest_x rest_y)
-        end
+    fix list_eq (xs : List A) (ys : List A) : Bool := match xs with
+      | Nil => if let Nil := ys then True else False
+      | Cons x rest_x => if let Cons y rest_y := ys then andb(eq x y, list_eq rest_x rest_y) else False
       end;
 
 def list_count (A : Type) (eq : A -> A -> Bool) (x : A) (xs : List A) : Nat :=
@@ -216,38 +165,28 @@ def list_count (A : Type) (eq : A -> A -> Bool) (x : A) (xs : List A) : Nat :=
 def list_remove (A : Type) (eq : A -> A -> Bool) (x : A) : List A -> List A :=
     filter(A, fun (y : A) => notb (eq x y));
 
-def list_take_last (A : Type) (n : Nat) (xs : List A) : List A :=
-    drop A (sub(length A xs, n)) xs;
+def list_take_last (A : Type) (n : Nat) (xs : List A) : List A := drop A (sub(length A xs, n)) xs;
 
-def list_drop_last (A : Type) (n : Nat) (xs : List A) : List A :=
-    take A (sub(length A xs, n)) xs;
+def list_drop_last (A : Type) (n : Nat) (xs : List A) : List A := take A (sub(length A xs, n)) xs;
 
 def adjacent_pairs (A : Type) : List A -> List (Pair A A) :=
-    fun (xs : List A) =>
-      match xs with
+    fun (xs : List A) => match xs with
       | Nil => Nil (Pair A A)
       | Cons x rest =>
-        (fix adjacent_pairs_go (ys : List A) (previous : A) : List (Pair A A) :=
-          match ys with
+        (fix adjacent_pairs_go (ys : List A) (previous : A) : List (Pair A A) := match ys with
           | Nil => Nil (Pair A A)
-          | Cons y rest2 =>
-              Cons(Pair A A, MkPair A A previous y,
-                adjacent_pairs_go rest2 y)
+          | Cons y rest2 => Cons(Pair A A, MkPair A A previous y, adjacent_pairs_go rest2 y)
           end) rest x
       end;
 
 def dedup_adjacent (A : Type) (eq : A -> A -> Bool) : List A -> List A :=
-    fun (xs : List A) =>
-      match xs with
+    fun (xs : List A) => match xs with
       | Nil => Nil A
       | Cons x rest =>
         Cons A x
-          ((fix go (ys : List A) (previous : A) : List A :=
-            match ys with
+          ((fix go (ys : List A) (previous : A) : List A := match ys with
             | Nil => Nil A
-            | Cons y rest2 =>
-              if eq previous y then go rest2 previous
-              else Cons A y (go rest2 y)
+            | Cons y rest2 => if eq previous y then go rest2 previous else Cons A y (go rest2 y)
             end) rest x)
       end;
 
@@ -255,35 +194,25 @@ def dedup_adjacent (A : Type) (eq : A -> A -> Bool) : List A -> List A :=
 def list_group_by (A : Type) (K : Type) (eq : K -> K -> Bool)
     (key : A -> K) (xs : List A) : List (Pair K (List A)) :=
     let groups : List (Pair K (List A)) :=
-      foldl A (List (Pair K (List A)))
-        (fun (groups : List (Pair K (List A))) (x : A) =>
+      foldl A (List (Pair K (List A))) (fun (groups : List (Pair K (List A))) (x : A) =>
           let group_key : K := key x in
-          (fix insert (remaining : List (Pair K (List A)))
-              : List (Pair K (List A)) :=
-            match remaining with
-            | Nil =>
-                ([MkPair K (List A) group_key ([x] : List A)]
-                  : List (Pair K (List A)))
-            | Cons group rest =>
-                let (MkPair prior members) := group in
+          (fix insert (remaining : List (Pair K (List A))) : List (Pair K (List A)) := match remaining with
+            | Nil => ([MkPair K (List A) group_key ([x] : List A)] : List (Pair K (List A)))
+            | Cons group rest => let (MkPair prior members) := group in
                 if eq prior group_key then
-                  Cons (Pair K (List A))
-                    (MkPair K (List A) prior (Cons A x members)) rest
+                  Cons (Pair K (List A)) (MkPair K (List A) prior (Cons A x members)) rest
                 else Cons (Pair K (List A)) group (insert rest)
             end) groups)
         (Nil (Pair K (List A))) xs in
-    map (Pair K (List A)) (Pair K (List A))
-      (fun (group : Pair K (List A)) =>
+    map (Pair K (List A)) (Pair K (List A)) (fun (group : Pair K (List A)) =>
         let (MkPair group_key members) := group in
         MkPair K (List A) group_key (reverse_lin A members)) groups;
 
 def partition_map (A : Type) (L : Type) (R : Type) (f : A -> Either L R)
     : List A -> Pair (List L) (List R) :=
-    fix partition_map (xs : List A) : Pair (List L) (List R) :=
-      match xs with
+    fix partition_map (xs : List A) : Pair (List L) (List R) := match xs with
       | Nil => MkPair(List L, List R, Nil L, Nil R)
-      | Cons x rest =>
-        let out : Pair (List L) (List R) := partition_map rest in
+      | Cons x rest => let out : Pair (List L) (List R) := partition_map rest in
         match f x with
         | Left l => MkPair(List L, List R, Cons L l (fst(List L, List R, out)), snd(List L, List R, out))
         | Right r => MkPair(List L, List R, fst(List L, List R, out), Cons R r (snd(List L, List R, out)))
@@ -292,14 +221,11 @@ def partition_map (A : Type) (L : Type) (R : Type) (f : A -> Either L R)
 
 def list_collect_results (E : Type) (A : Type)
     : List (Either E A) -> Either E (List A) :=
-    fix list_collect_results (xs : List (Either E A)) : Either E (List A) :=
-      match xs with
+    fix list_collect_results (xs : List (Either E A)) : Either E (List A) := match xs with
       | Nil => Right(E, List A, Nil A)
-      | Cons r rest =>
-        match r with
+      | Cons r rest => match r with
         | Left e => Left E (List A) e
-        | Right x =>
-          match list_collect_results rest with
+        | Right x => match list_collect_results rest with
           | Left e => Left E (List A) e
           | Right ys => Right(E, List A, Cons A x ys)
           end
@@ -308,17 +234,13 @@ def list_collect_results (E : Type) (A : Type)
 
 def list_traverse_result (E : Type) (A : Type) (B : Type)
     (f : A -> Either E B) (xs : List A) : Either E (List B) :=
-    (fix go (remaining : List A) : Either E (List B) :=
-      match remaining with
+    (fix go (remaining : List A) : Either E (List B) := match remaining with
       | Nil => Right E (List B) (Nil B)
-      | Cons x rest =>
-          match f x with
+      | Cons x rest => match f x with
           | Left error => Left E (List B) error
-          | Right value =>
-              match go rest with
+          | Right value => match go rest with
               | Left error => Left E (List B) error
-              | Right values =>
-                  Right E (List B) (Cons B value values)
+              | Right values => Right E (List B) (Cons B value values)
               end
           end
       end) xs;
@@ -326,39 +248,24 @@ def list_traverse_result (E : Type) (A : Type) (B : Type)
 def list_try_fold_result (E : Type) (A : Type) (S => State : Type)
     (step : State -> A -> Either E State) (initial : State) (xs : List A)
     : Either E State :=
-  (fix go (remaining : List A) (state : State) : Either E State :=
-    match remaining with
+  (fix go (remaining : List A) (state : State) : Either E State := match remaining with
     | Nil => Right E State state
     | Cons x rest =>
-        match step state x with
-        | Left error => Left E State error
-        | Right next => go rest next
-        end
+        match step state x with | Left error => Left E State error | Right next => go rest next end
     end) xs initial;
 
 def list_try_fold_maybe (A : Type) (S => State : Type)
     (step : State -> A -> Maybe State) (initial : State) (xs : List A) : Maybe State :=
-  (fix go (remaining : List A) (state : State) : Maybe State :=
-    match remaining with
+  (fix go (remaining : List A) (state : State) : Maybe State := match remaining with
     | Nil => Just State state
-    | Cons x rest =>
-        match step state x with
-        | Nothing => Nothing State
-        | Just next => go rest next
-        end
+    | Cons x rest => if let Just next := step state x then go rest next else Nothing State
     end) xs initial;
 
 def list_traverse_maybe (A : Type) (B : Type) (f : A -> Maybe B) : List A -> Maybe (List B) :=
-    fix list_traverse_maybe (xs : List A) : Maybe (List B) :=
-      match xs with
+    fix list_traverse_maybe (xs : List A) : Maybe (List B) := match xs with
       | Nil => Just (List B) (Nil B)
       | Cons x rest =>
-        match f x with
-        | Nothing => Nothing (List B)
-        | Just y =>
-          match list_traverse_maybe rest with
-          | Nothing => Nothing (List B)
-          | Just ys => Just (List B) (Cons B y ys)
-          end
-        end
+        if let Just y := f x then
+          if let Just ys := list_traverse_maybe rest then Just (List B) (Cons B y ys) else Nothing (List B)
+        else Nothing (List B)
       end;

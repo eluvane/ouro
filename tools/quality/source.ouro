@@ -3,26 +3,19 @@
 -- Error constructors live in input_error.ouro so frontend units can name
 -- them without importing this IO inventory.
 
-import "../../std/io.ouro",
-  "../../std/collections.ouro",
-  "order.ouro",
-  "input_error.ouro";
+import "../../std/io.ouro", "../../std/collections.ouro", "order.ouro", "input_error.ouro";
 
-def quality_normalize_path (path : String) : String :=
-    prim_string_replace path "\\" "/";
+def quality_normalize_path (path : String) : String := prim_string_replace path "\\" "/";
 
-def quality_child (dir : String) (name : String) : String :=
-    match prim_string_length dir with
+def quality_child (dir : String) (name : String) : String := match prim_string_length dir with
     | Z => name
-    | S _ =>
-        if prim_string_eq dir "." then name else concat(dir, concat "/" name)
+    | S _ => if prim_string_eq dir "." then name else concat(dir, concat "/" name)
     end;
 
 def quality_skip_names : List String :=
     [ ".", "..", "_build", "_cache", "_opam", "_tools", ".git", "node_modules" ];
 
-def quality_skip_dir (name : String) : Bool :=
-    elem String prim_string_eq name quality_skip_names;
+def quality_skip_dir (name : String) : Bool := elem String prim_string_eq name quality_skip_names;
 
 def quality_walk_budget : Nat := mul 128 128;
 
@@ -30,45 +23,34 @@ def quality_walk_budget : Nat := mul 128 128;
 -- inventory is valid; an exhausted inventory with any pending path is not.
 -- No error constructor carries a partial file list.
 def quality_walk_go (skip : String -> Bool) (keep : String -> Bool)
-    : Nat -> List String -> List String
-    -> IO (Either QualityInputError (List String)) :=
+    : Nat -> List String -> List String -> IO (Either QualityInputError (List String)) :=
   fix go (fuel : Nat) (pending : List String) (rev : List String)
       : IO (Either QualityInputError (List String)) :=
     match pending with
     | Nil => io_pure (Either(QualityInputError, List String))
         (Right(QualityInputError, List String, reverse_lin String rev))
-    | Cons path rest =>
-        match fuel with
+    | Cons path rest => match fuel with
         | Z => io_pure (Either(QualityInputError, List String))
             (Left(QualityInputError, List String, QualityWalkExhausted path))
         | S fuel2 =>
             do let! kind := prim_fs_kind path;
                if eq_nat(kind, S Z) then
-                 let selected : Bool :=
-                   if prim_string_ends path ".ouro" then keep path else False in
-                 if selected then
-                   go fuel2 rest (Cons String path rev)
-                 else go fuel2 rest rev
-               else
-                 if eq_nat(kind, S (S Z)) then
-                   do let! listable := prim_fs_listable path;
-                      if listable then
-                        do let! names := prim_fs_list_dir path;
-                           let next_paths : List String :=
-                             foldr String (List String)
-                               (fun (name : String) (tail : List String) =>
-                                 Cons String (quality_child path name) tail)
-                               rest (quality_sort String prim_string_le
-                                 (filter String
-                                   (fun (name : String) => notb (skip name)) names)) in
-                           go fuel2 next_paths rev
-                      else
-                        io_pure (Either(QualityInputError, List String))
-                          (Left QualityInputError (List String)
-                            (QualityUnreadableDirectory path))
-                 else
-                   io_pure (Either(QualityInputError, List String))
-                     (Left(QualityInputError, List String, QualityInvalidInput path))
+                 let selected : Bool := if prim_string_ends path ".ouro" then keep path else False in
+                 if selected then go fuel2 rest (Cons String path rev) else go fuel2 rest rev
+               else if eq_nat(kind, S (S Z)) then
+                 do let! listable := prim_fs_listable path;
+                    if listable then
+                      do let! names := prim_fs_list_dir path;
+                         let next_paths : List String := foldr String (List String)
+                             (fun (name : String) (tail : List String) =>
+                               Cons String (quality_child path name) tail)
+                             rest (quality_sort String prim_string_le (filter String
+                                 (fun (name : String) => notb (skip name)) names)) in
+                         go fuel2 next_paths rev
+                    else io_pure (Either(QualityInputError, List String))
+                        (Left QualityInputError (List String) (QualityUnreadableDirectory path))
+               else io_pure (Either(QualityInputError, List String))
+                   (Left(QualityInputError, List String, QualityInvalidInput path))
         end
     end;
 
@@ -112,38 +94,28 @@ def quality_unique_identities (values : List QualitySourceIdentity) : List Strin
       (fun (a : QualitySourceIdentity) (b : QualitySourceIdentity) =>
         prim_string_eq(quality_identity_key a, quality_identity_key b)) grouped in
     map QualitySourceIdentity String quality_identity_path
-      (quality_sort QualitySourceIdentity
-        (fun (a : QualitySourceIdentity) (b : QualitySourceIdentity) =>
+      (quality_sort QualitySourceIdentity (fun (a : QualitySourceIdentity) (b : QualitySourceIdentity) =>
           leb_nat(quality_identity_index a, quality_identity_index b)) unique);
 
 def quality_paths_increasing (A : Type) (key : A -> String) (values : List A) : Bool :=
-    match values with
-    | Nil => True
-    | Cons first rest =>
+    match values with | Nil => True | Cons first rest =>
         (fix go (remaining : List A) (previous : String) : Bool :=
           match remaining with
           | Nil => True
-          | Cons item more =>
-              let current : String := key item in
-              if
-                andb (prim_string_le previous current)
-                  (notb (prim_string_eq previous current)) then
-                go more current
-              else False
+          | Cons item more => let current : String := key item in
+              if andb (prim_string_le previous current)
+                  (notb (prim_string_eq previous current)) then go more current else False
           end) rest (key first)
     end;
 
 -- Sorted spellings can resolve out of order or to the same file. Check every
 -- canonical path before reusing the original order or grouping aliases.
-def quality_unique_files (files : List String)
-    : IO (Either QualityInputError (List String)) :=
+def quality_unique_files (files : List String) : IO (Either QualityInputError (List String)) :=
     match! quality_source_identities files with
     | Left error => io_pure (Either(QualityInputError, List String))
         (Left QualityInputError (List String) error)
-    | Right values => io_pure (Either(QualityInputError, List String))
-        (Right QualityInputError (List String)
-          (if quality_paths_increasing QualitySourceIdentity quality_identity_key values then
-              files
+    | Right values => io_pure (Either(QualityInputError, List String)) (Right QualityInputError (List String)
+          (if quality_paths_increasing QualitySourceIdentity quality_identity_key values then files
             else quality_unique_identities values))
     end
 
@@ -153,17 +125,13 @@ def quality_inventory (skip : String -> Bool) (keep : String -> Bool)
     (roots : List String) : IO (Either QualityInputError (List String)) :=
     match! quality_walk_go skip keep quality_walk_budget
       (map String String quality_normalize_path roots) (Nil String) with
-    | Left e => io_pure (Either(QualityInputError, List String))
-        (Left QualityInputError (List String) e)
-    | Right files =>
-        match files with
+    | Left e => io_pure (Either(QualityInputError, List String)) (Left QualityInputError (List String) e)
+    | Right files => match files with
         | Nil => io_pure (Either(QualityInputError, List String))
             (Left QualityInputError (List String) QualityNoSources)
         | Cons _ _ => quality_unique_files
             (if quality_paths_increasing String (fun (path : String) => path) files then files
-              else
-                dedup_adjacent String prim_string_eq
-                  (quality_sort String prim_string_le files))
+              else dedup_adjacent String prim_string_eq (quality_sort String prim_string_le files))
         end
     end
 
@@ -174,11 +142,9 @@ def quality_read_file (path : String) : IO (Either QualityInputError String) :=
     do let! kind := prim_fs_kind path;
        (if eq_nat(kind, S Z) then
          do let! text := prim_fs_read_file path;
-            io_pure (Either QualityInputError String)
-              (Right QualityInputError String text)
+            io_pure (Either QualityInputError String) (Right QualityInputError String text)
        else
-         io_pure (Either QualityInputError String)
-           (Left QualityInputError String (QualityExpectedFile path)))
+         io_pure (Either QualityInputError String) (Left QualityInputError String (QualityExpectedFile path)))
 
 def quality_repo_root : IO (Either QualityInputError String) :=
     do let! env := prim_env_get "OURO_ROOT";
@@ -190,9 +156,7 @@ def quality_repo_root : IO (Either QualityInputError String) :=
                  | Z => Left QualityInputError String (QualityInvalidInput (prim_string_concat "cannot resolve repository root: " path))
                  | S _ => Right QualityInputError String (quality_normalize_path resolved)
                  end)
-          else
-            io_pure (Either QualityInputError String)
+          else io_pure (Either QualityInputError String)
               (Left QualityInputError String (QualityInvalidInput (prim_string_concat "repository root is not a directory: " path))))
 
-def quality_print_lines : List String -> IO Unit :=
-    io_foreach String println;
+def quality_print_lines : List String -> IO Unit := io_foreach String println;

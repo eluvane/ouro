@@ -1,35 +1,29 @@
 -- One bounded semantic traversal per declaration. Pure/type expressions are
 -- kept separate from execution effects. Tokens preserve literals, globals,
 -- constructors, argument order, annotations and alpha-renamable local IDs.
-import "semantic_walk_helpers.ouro",
-  "structural_model.ouro",
-  "../../std/natx.ouro",
-  "../../compiler/semantic_scope.ouro",
-  "../../compiler/source_spans.ouro";
+import "semantic_walk_helpers.ouro", "structural_model.ouro", "../../std/natx.ouro",
+  "../../compiler/semantic_scope.ouro", "../../compiler/source_spans.ouro";
 
 def cm_parameter (unit : ClippySemanticUnit) (ctx : CmContext) (name : Nat)
     (ann : Maybe Expr) (state : CmState) : Either QualityInputError (Pair CmContext CmState) :=
     match cm_type_annotation unit ctx ann with
     | Left error => Left QualityInputError (Pair CmContext CmState) error
-    | Right result =>
-        let callable : Bool := match ann with
+    | Right result => let callable : Bool := match ann with
           | Nothing => False | Just ty => ltb_nat(0, sc_pi_arity ty) end in
         let value : CmValue := CmValueOf (match callable with | True => 12 | False => 1 end)
           (cm_fresh state) (mod_nat result 10) (leb_nat 10 result) False False in
         Right(QualityInputError, Pair CmContext CmState, cm_bind name value ctx state)
     end;
 
-def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex)
-    : Nat -> CmContext -> Bool -> Bool -> Expr -> CmState
-    -> Either QualityInputError (Pair CmValue CmState) :=
+def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex) : Nat -> CmContext -> Bool
+    -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
   fix walk (fuel : Nat) (ctx : CmContext) (type_only : Bool) (terminal : Bool)
       (term : Expr) (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
     match fuel with
     | Z => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "semantic expression traversal exhausted")
     | S remaining => match notb (leb_nat(cm_fresh state, cm_node_inventory_limit)) with
       | True => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "semantic node inventory exhausted")
-      | False =>
-        let node : Nat := cm_fresh state in
+      | False => let node : Nat := cm_fresh state in
         let s : CmState := cm_next state in
         let visit : CmContext -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
           fun (scope : CmContext) => fun (tail : Bool) => fun (child : Expr) => fun (next : CmState) =>
@@ -56,24 +50,19 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex)
             end
           end
         | ENamedCall head rows =>
-            match visit ctx False head
-                (cm_tag(length (Pair Nat Expr) rows, cm_tag 121 s)) with
+            match visit ctx False head (cm_tag(length (Pair Nat Expr) rows, cm_tag 121 s)) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
-            | Right head_step =>
-                let (MkPair callee next) := head_step in
+            | Right head_step => let (MkPair callee next) := head_step in
                 let values : List Expr := map (Pair Nat Expr) Expr (snd Nat Expr) rows in
                 match cm_visit_args visit ctx values next [] with
-                | Left error =>
-                    Left QualityInputError (Pair CmValue CmState) error
-                | Right arg_step =>
-                    let (MkPair actual after) := arg_step in
+                | Left error => Left QualityInputError (Pair CmValue CmState) error
+                | Right arg_step => let (MkPair actual after) := arg_step in
                     let observed : CmState := foldl CmValue CmState
                       (fun (observed_state : CmState) (value : CmValue) =>
                         cm_observe 4 node value observed_state) after actual in
                     let tainted : Bool := any CmValue cm_value_taint actual in
                     let unknowns : List CmValue := map CmValue CmValue
-                      (fun (_value : CmValue) =>
-                        CmValueOf 0 node 0 False tainted False) actual in
+                      (fun (_value : CmValue) => CmValueOf 0 node 0 False tainted False) actual in
                     if type_only then cm_return(cm_unknown node, observed)
                     else cm_apply_call unit apis ctx node callee unknowns observed
                 end
@@ -128,69 +117,55 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex)
               | True => cm_context_arm ctx node False | False => ctx end in
             let flowed : CmState := cm_observe 3 node value (cm_barrier s2) in
             visit (cm_context_subject match_ctx value) terminal branches
-              (if checked then cm_event(CmFlowEvent (CmFlow node 20 (cm_value_id value)), flowed)
-                else flowed)
+              (if checked then cm_event(CmFlowEvent (CmFlow node 20 (cm_value_id value)), flowed) else flowed)
           end
-        | EIf condition yes no =>
-            match visit ctx False condition (cm_tag 122 s) with
+        | EIf condition yes no => match visit ctx False condition (cm_tag 122 s) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right condition_step => let (MkPair value s2) := condition_step in
               let arm_ctx : CmContext := cm_context_subject ctx value in
-              match visit arm_ctx terminal yes
-                  (cm_barrier (cm_observe 3 node value s2)) with
+              match visit arm_ctx terminal yes (cm_barrier (cm_observe 3 node value s2)) with
               | Left error => Left QualityInputError (Pair CmValue CmState) error
               | Right yes_step => let (MkPair yes_value s3) := yes_step in
-                match visit arm_ctx terminal no
-                    (cm_barrier (cm_observe 4 node yes_value s3)) with
+                match visit arm_ctx terminal no (cm_barrier (cm_observe 4 node yes_value s3)) with
                 | Left error => Left QualityInputError (Pair CmValue CmState) error
                 | Right no_step => let (MkPair no_value s4) := no_step in
-                  cm_return (cm_unknown node)
-                    (cm_barrier (cm_observe 4 node no_value s4))
+                  cm_return (cm_unknown node) (cm_barrier (cm_observe 4 node no_value s4))
                 end
               end
             end
-        | ECoalesce operand fallback =>
-            match visit ctx False operand (cm_tag 124 s) with
+        | ECoalesce operand fallback => match visit ctx False operand (cm_tag 124 s) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right operand_step => let (MkPair operand_value s2) := operand_step in
-              match visit ctx terminal fallback
-                  (cm_barrier (cm_observe 3 node operand_value s2)) with
+              match visit ctx terminal fallback (cm_barrier (cm_observe 3 node operand_value s2)) with
               | Left error => Left QualityInputError (Pair CmValue CmState) error
               | Right fallback_step => let (MkPair fallback_value s3) := fallback_step in
-                cm_return (cm_unknown node)
-                  (cm_barrier (cm_observe 4 node fallback_value s3))
+                cm_return (cm_unknown node) (cm_barrier (cm_observe 4 node fallback_value s3))
               end
             end
-        | EIfLet pattern subject yes no =>
-            match pattern with
+        | EIfLet pattern subject yes no => match pattern with
             | Nil => Left(QualityInputError, Pair CmValue CmState,
                 QualityInvalidInput "empty semantic if-let pattern")
-            | Cons ctor names =>
-                match visit ctx False subject (cm_tag 123 s) with
+            | Cons ctor names => match visit ctx False subject (cm_tag 123 s) with
                 | Left error => Left QualityInputError (Pair CmValue CmState) error
                 | Right subject_step => let (MkPair value s2) := subject_step in
                   let arm_ctx : CmContext := cm_context_subject ctx value in
-                  match cm_pattern unit apis
-                      (cm_context_arm arm_ctx node False) ctor names
+                  match cm_pattern unit apis (cm_context_arm arm_ctx node False) ctor names
                       (cm_barrier (cm_observe 3 node value s2)) with
                   | Left error => Left QualityInputError (Pair CmValue CmState) error
                   | Right scoped => let (MkPair bound s3) := scoped in
                     match visit bound terminal yes s3 with
                     | Left error => Left QualityInputError (Pair CmValue CmState) error
                     | Right yes_step => let (MkPair yes_value s4) := yes_step in
-                      match visit arm_ctx terminal no
-                          (cm_barrier (cm_observe 4 node yes_value s4)) with
+                      match visit arm_ctx terminal no (cm_barrier (cm_observe 4 node yes_value s4)) with
                       | Left error => Left QualityInputError (Pair CmValue CmState) error
                       | Right no_step => let (MkPair no_value s5) := no_step in
-                        cm_return (cm_unknown node)
-                          (cm_barrier (cm_observe 4 node no_value s5))
+                        cm_return (cm_unknown node) (cm_barrier (cm_observe 4 node no_value s5))
                       end
                     end
                   end
                 end
             end
-        | EFix name binders result body =>
-            let identity : Nat := cm_fresh s in
+        | EFix name binders result body => let identity : Nat := cm_fresh s in
             let (MkPair recursive s2) := cm_bind(name, cm_local_value identity 0, ctx, cm_tag 112 s) in
             let self_ctx : CmContext := cm_context_self recursive identity in
             (fix telescope (budget : Nat) (bs : Expr) (scope : CmContext) (next : CmState)
@@ -283,8 +258,7 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex)
           end
         | EBranch pattern body rest => match pattern with
           | Nil => Left(QualityInputError, Pair CmValue CmState, QualityInvalidInput "empty semantic pattern")
-          | Cons ctor names =>
-              let entered : CmState := cm_barrier (cm_tag 117 s) in
+          | Cons ctor names => let entered : CmState := cm_barrier (cm_tag 117 s) in
               let linked : CmState := if andb(notb type_only, cm_subject_checked ctx) then
                   cm_event(CmFlowEvent (CmFlow node 21 (cm_branch ctx)), entered)
                 else entered in
@@ -324,12 +298,10 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex)
               (andb(leb_nat(length CmValue values, 8), all CmValue cm_value_constant values)))
               (foldl CmValue CmState (fun (next : CmState) (value : CmValue) => cm_observe 4 node value next) s2 values)
           end
-        | EFallible container _ _ body =>
-            match types ctx container s with
+        | EFallible container _ _ body => match types ctx container s with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right typed => let (MkPair _ after_type) := typed in
-              match visit ctx terminal (fallible_analysis_body remaining body)
-                  after_type with
+              match visit ctx terminal (fallible_analysis_body remaining body) after_type with
               | Left error => Left QualityInputError (Pair CmValue CmState) error
               | Right walked => let (MkPair _ after_body) := walked in
                 cm_return(cm_unknown node, after_body)
@@ -337,11 +309,9 @@ def cm_visit (unit : ClippySemanticUnit) (apis : CmApiIndex)
             end
         -- A span wrapper is not a node: keep the unwrapped tree's ordinals.
         -- Nested wrappers share one visit so fuel stays the unwrapped tree's.
-        | ESpan first past inner =>
-            let (MkPair span core) :=
+        | ESpan first past inner => let (MkPair span core) :=
               span_peel remaining (Just(Pair Nat Nat, MkPair Nat Nat first past)) inner in
-            match walk remaining ctx type_only terminal core
-              (cm_with_span span state) with
+            match walk remaining ctx type_only terminal core (cm_with_span span state) with
             | Left error => Left QualityInputError (Pair CmValue CmState) error
             | Right stepped => let (MkPair value next) := stepped in
               Right QualityInputError (Pair CmValue CmState)

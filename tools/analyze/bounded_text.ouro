@@ -2,14 +2,8 @@
 -- batch/direct choice. Decisions mirror scripts/analyze_bounded.py; that
 -- runner retains process IO, banners, skeletons, and drive-record text.
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/collections.ouro",
-  "../../std/string.ouro",
-  "../../std/stringx.ouro",
-  "model.ouro",
-  "fixture_paths.ouro",
-  "cli_flags.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/collections.ouro",
+  "../../std/string.ouro", "../../std/stringx.ouro", "model.ouro", "fixture_paths.ouro", "cli_flags.ouro";
 
 -- Scope safety limits shared with scripts/analyze_bounded.py.
 def bounded_byte_unit : Nat := 256;
@@ -20,13 +14,11 @@ def bounded_max_drive_file_bytes : Nat := mul bounded_drive_file_units bounded_b
 
 -- Families of ouro-analyze-drive; one flag per family plus the unions.
 -- --enable-style is expanded by the shell wrapper before the runner sees it.
-def bounded_drive_flags : List String :=
-  analyze_drive_option_words;
+def bounded_drive_flags : List String := analyze_drive_option_words;
 
 -- Base-runner flags that hold every file in one process and need the
 -- global-scope guard.
-def bounded_global_flags : List String :=
-  analyze_global_option_words;
+def bounded_global_flags : List String := analyze_global_option_words;
 
 -- True when any forwarded flag is in the given table.
 def bounded_has_flag (table : List String) : List String -> Bool :=
@@ -34,8 +26,7 @@ def bounded_has_flag (table : List String) : List String -> Bool :=
 
 -- Sorted unique table members of the forwarded flags, for guard messages.
 def bounded_flags_of (table : List String) (flags : List String) : List String :=
-  dedup_adjacent String str_eq
-    (sort_insert String prim_string_le
+  dedup_adjacent String str_eq (sort_insert String prim_string_le
       (filter String (fun (f : String) => elem String str_eq f table) flags));
 
 -- One in-scope source: repo-relative spelling, canonical absolute path,
@@ -43,52 +34,30 @@ def bounded_flags_of (table : List String) (flags : List String) : List String :
 inductive BoundedFile : Type :=
   | MkBoundedFile : String -> String -> Nat -> Bool -> Bool -> BoundedFile;
 
-def bounded_file_rel (f : BoundedFile) : String :=
-  match f with | MkBoundedFile rel _ _ _ _ => rel end;
+def bounded_file_rel (f : BoundedFile) : String := match f with | MkBoundedFile rel _ _ _ _ => rel end;
 
-def bounded_file_size (f : BoundedFile) : Nat :=
-  match f with | MkBoundedFile _ _ size _ _ => size end;
+def bounded_file_size (f : BoundedFile) : Nat := match f with | MkBoundedFile _ _ size _ _ => size end;
 
-def bounded_file_valid (f : BoundedFile) : Bool :=
-  match f with | MkBoundedFile _ _ _ valid _ => valid end;
+def bounded_file_valid (f : BoundedFile) : Bool := match f with | MkBoundedFile _ _ _ valid _ => valid end;
 
-def bounded_file_suppressed (f : BoundedFile) : Bool :=
-  match f with | MkBoundedFile _ _ _ _ supp => supp end;
+def bounded_file_suppressed (f : BoundedFile) : Bool := match f with | MkBoundedFile _ _ _ _ supp => supp end;
 
-def bounded_files_bytes : List BoundedFile -> Nat :=
-  fix go (files : List BoundedFile) : Nat :=
-    match files with
-    | Nil => Z
-    | Cons f rest => add(bounded_file_size f, go rest)
-    end;
+def bounded_files_bytes : List BoundedFile -> Nat := fix go (files : List BoundedFile) : Nat :=
+    match files with | Nil => Z | Cons f rest => add(bounded_file_size f, go rest) end;
 
 -- Global flags, invalid UTF-8, and suppressions require one invocation.
 -- Files under std/ also use per-file execution for small scopes when possible.
-def bounded_should_batch (flags : List String)
-    (files : List BoundedFile) : Bool :=
+def bounded_should_batch (flags : List String) (files : List BoundedFile) : Bool :=
   if bounded_has_flag bounded_global_flags flags then False
-  else
-    let has_std_file : Bool :=
-      any BoundedFile
-        (fun (f : BoundedFile) => str_starts(bounded_file_rel f, "std/"))
-        files in
+  else let has_std_file : Bool :=
+      any BoundedFile (fun (f : BoundedFile) => str_starts(bounded_file_rel f, "std/")) files in
     let file_count : Nat := length BoundedFile files in
     if andb(ltb_nat file_count 2, notb has_std_file) then False
-    else
-      if
-        andb (andb (leb_nat file_count bounded_max_global_files)
-          (leb_nat(bounded_files_bytes files, bounded_max_global_bytes)))
-          (notb has_std_file) then
-        False
-      else
-        if
-          any BoundedFile
-            (fun (f : BoundedFile) => notb (bounded_file_valid f))
-            files then
-          False
-        else
-          notb
-            (any BoundedFile bounded_file_suppressed files);
+    else if andb (andb (leb_nat file_count bounded_max_global_files)
+        (leb_nat(bounded_files_bytes files, bounded_max_global_bytes)))
+      (notb has_std_file) then False
+    else if any BoundedFile (fun (f : BoundedFile) => notb (bounded_file_valid f)) files then False
+    else notb (any BoundedFile bounded_file_suppressed files);
 
 -- Guard messages are byte-exact with the Python runner.
 def bounded_global_scope_error (flags : List String) (allow_unbounded : Bool)
@@ -96,44 +65,29 @@ def bounded_global_scope_error (flags : List String) (allow_unbounded : Bool)
   let triggering : List String := bounded_flags_of bounded_global_flags flags in
   match triggering with
   | Nil => Nothing String
-  | Cons _ _ =>
-      if allow_unbounded then Nothing String
-      else
-        if
-          andb (leb_nat nfiles bounded_max_global_files)
-            (leb_nat nbytes bounded_max_global_bytes) then
-          Nothing String
-        else
-          Just String
+  | Cons _ _ => if allow_unbounded then Nothing String
+      else if andb (leb_nat nfiles bounded_max_global_files)
+        (leb_nat nbytes bounded_max_global_bytes) then Nothing String
+      else Just String
             (str_concat "ANALYZE_FAIL: global analyzer flags require a bounded scope (files="
               (str_concat (str_of_nat nfiles)
                 (str_concat " bytes=" (str_concat (str_of_nat nbytes)
-                  (str_concat " limit-files="
-                    (str_concat (str_of_nat bounded_max_global_files)
-                      (str_concat " limit-bytes="
-                        (str_concat (str_of_nat bounded_max_global_bytes)
-                          (str_concat " flags="
-                            (str_concat (str_join "," triggering)
+                  (str_concat " limit-files=" (str_concat (str_of_nat bounded_max_global_files)
+                      (str_concat " limit-bytes=" (str_concat (str_of_nat bounded_max_global_bytes)
+                          (str_concat " flags=" (str_concat (str_join "," triggering)
                               "); narrow --scope or set OURO_ANALYZE_ALLOW_UNBOUNDED=1 on a dedicated host"))))))))))
   end;
 
-def bounded_drive_scope_error_go : List BoundedFile -> List String
-    -> Maybe String :=
-  fix go (files : List BoundedFile) (triggering : List String)
-      : Maybe String :=
-    match files with
+def bounded_drive_scope_error_go : List BoundedFile -> List String -> Maybe String :=
+  fix go (files : List BoundedFile) (triggering : List String) : Maybe String := match files with
     | Nil => Nothing String
-    | Cons f rest =>
-        if ltb_nat(bounded_max_drive_file_bytes, bounded_file_size f) then
+    | Cons f rest => if ltb_nat(bounded_max_drive_file_bytes, bounded_file_size f) then
           Just String
             (str_concat "ANALYZE_FAIL: structured analyzer file exceeds the local safety limit (file="
               (str_concat (bounded_file_rel f)
-                (str_concat " bytes="
-                  (str_concat (str_of_nat (bounded_file_size f))
-                    (str_concat " limit-bytes="
-                      (str_concat (str_of_nat bounded_max_drive_file_bytes)
-                        (str_concat " flags="
-                          (str_concat (str_join "," triggering)
+                (str_concat " bytes=" (str_concat (str_of_nat (bounded_file_size f))
+                    (str_concat " limit-bytes=" (str_concat (str_of_nat bounded_max_drive_file_bytes)
+                        (str_concat " flags=" (str_concat (str_join "," triggering)
                             "); split the source or set OURO_ANALYZE_ALLOW_UNBOUNDED=1 on a dedicated host"))))))))
         else go rest triggering
     end;
@@ -143,8 +97,7 @@ def bounded_drive_scope_error (flags : List String) (allow_unbounded : Bool)
   let triggering : List String := bounded_flags_of bounded_drive_flags flags in
   match triggering with
   | Nil => Nothing String
-  | Cons _ _ =>
-      if allow_unbounded then Nothing String else bounded_drive_scope_error_go files triggering
+  | Cons _ _ => if allow_unbounded then Nothing String else bounded_drive_scope_error_go files triggering
   end;
 
 def bounded_empty_input_message : String :=
@@ -153,18 +106,14 @@ def bounded_empty_input_message : String :=
 -- Apply fixture selection and both scope guards before choosing direct or
 -- batch execution.
 def bounded_run (include_fixtures : Bool) (flags : List String)
-    (files : List BoundedFile) (allow_unbounded : Bool)
-    (rel : String) : Pair (Maybe String) Bool :=
+    (files : List BoundedFile) (allow_unbounded : Bool) (rel : String) : Pair (Maybe String) Bool :=
   if analyze_keep_path include_fixtures rel then
     match bounded_global_scope_error flags allow_unbounded
         (length BoundedFile files) (bounded_files_bytes files) with
     | Just err => MkPair(Maybe String, Bool, Just String err, False)
-    | Nothing =>
-        match bounded_drive_scope_error flags allow_unbounded files with
+    | Nothing => match bounded_drive_scope_error flags allow_unbounded files with
         | Just err => MkPair(Maybe String, Bool, Just String err, False)
-        | Nothing =>
-            MkPair (Maybe String) Bool (Nothing String)
-              (bounded_should_batch flags files)
+        | Nothing => MkPair (Maybe String) Bool (Nothing String) (bounded_should_batch flags files)
         end
     end
   else MkPair(Maybe String, Bool, Just String bounded_empty_input_message, False);

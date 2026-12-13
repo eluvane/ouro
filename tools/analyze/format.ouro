@@ -3,9 +3,7 @@
 -- @entry analyze
 -- @entry format
 
-import "../../compiler/base.ouro",
-  "../../compiler/source_text.ouro",
-  "../../std/data.ouro";
+import "../../compiler/base.ouro", "../../compiler/source_text.ouro", "../../std/data.ouro";
 
 -- Issue tag order (fixture codes): 0 crlf … 10 pipe-space.
 inductive Issue : Type :=
@@ -22,14 +20,9 @@ inductive Issue : Type :=
   | IPipeSpace : Nat -> Issue;
 
 def even : Nat -> Bool :=
-  fix even (n : Nat) : Bool :=
-    match n with
+  fix even (n : Nat) : Bool := match n with
     | Z => True
-    | S n' =>
-        match n' with
-        | Z => False
-        | S n'' => even n''
-        end
+    | S n' => if let S n'' := n' then even n'' else False
     end;
 
 def lengthN (xs : List Nat) : Nat := length Nat xs;
@@ -79,100 +72,71 @@ def isWS (c : Nat) : Bool := orb(eqNat c chSpace, eqNat c chTab);
 def isQuote (c : Nat) : Bool := eqNat c chDQuote;
 
 def format_quote_at (previous_ident : Bool) (xs : List Nat) : Bool :=
-  match xs with
-  | Nil => False
-  | Cons byte _ => orb(isQuote byte, source_char_boundary previous_ident xs)
-  end;
+  if let Cons byte _ := xs then orb(isQuote byte, source_char_boundary previous_ident xs) else False;
 
 -- A forward pipe is one token, including at the start of a continuation
 -- line. The diagnostic and rewrite share this distinction from an arm bar.
-def pipeHasSeparator (next : Nat) : Bool :=
-    orb(eqNat next chSpace, eqNat next chGt);
+def pipeHasSeparator (next : Nat) : Bool := orb(eqNat next chSpace, eqNat next chGt);
 
 -- CR LF and bare CR → LF.
 def normalizeEOL : List Nat -> List Nat :=
-  fix normalizeEOL (xs : List Nat) : List Nat :=
-    match xs with
+  fix normalizeEOL (xs : List Nat) : List Nat := match xs with
     | Nil => Nil Nat
-    | Cons c rest =>
-        if eqNat c chCR then
-          match rest with
+    | Cons c rest => if eqNat c chCR then match rest with
           | Nil => [chLF]
-          | Cons c2 rest2 =>
-              if eqNat c2 chLF then Cons Nat chLF (normalizeEOL rest2)
+          | Cons c2 rest2 => if eqNat c2 chLF then Cons Nat chLF (normalizeEOL rest2)
               else Cons Nat chLF (normalizeEOL rest)
           end
         else Cons Nat c (normalizeEOL rest)
     end;
 
 def lastIsLF : List Nat -> Bool :=
-  fix lastIsLF (xs : List Nat) : Bool :=
-    match xs with
+  fix lastIsLF (xs : List Nat) : Bool := match xs with
     | Nil => False
-    | Cons c rest =>
-        match rest with
-        | Nil => eqNat c chLF
-        | Cons _ _ => lastIsLF rest
-        end
+    | Cons c rest => if let Nil := rest then eqNat c chLF else lastIsLF rest
     end;
 
 def dropFinalLF (xs : List Nat) : List Nat :=
     reverseN (
       match reverseN xs with
       | Nil => Nil Nat
-      | Cons c rest =>
-          if eqNat c chLF then rest else Cons Nat c rest
+      | Cons c rest => if eqNat c chLF then rest else Cons Nat c rest
       end
     );
 
 -- Split on LF and omit the delimiters. Empty input yields one empty line.
 def splitOnLF (body : List Nat) : List (List Nat) :=
-    (fix go (xs : List Nat) (cur : List Nat) (acc : List (List Nat)) : List (List Nat) :=
-      match xs with
+    (fix go (xs : List Nat) (cur : List Nat) (acc : List (List Nat)) : List (List Nat) := match xs with
       | Nil => reverseL (Cons(List Nat, reverseN cur, acc))
-      | Cons c rest =>
-          if eqNat c chLF then go(rest, Nil Nat, Cons(List Nat, reverseN cur, acc))
+      | Cons c rest => if eqNat c chLF then go(rest, Nil Nat, Cons(List Nat, reverseN cur, acc))
           else go rest (Cons Nat c cur) acc
       end) body (Nil Nat) (Nil (List Nat));
 
 def countTrailEmptyGo : List (List Nat) -> Nat :=
-  fix countTrailEmptyGo (xs : List (List Nat)) : Nat :=
-    match xs with
+  fix countTrailEmptyGo (xs : List (List Nat)) : Nat := match xs with
     | Nil => Z
-    | Cons line rest =>
-        match line with
-        | Nil => S (countTrailEmptyGo rest)
-        | Cons _ _ => Z
-        end
+    | Cons line rest => if let Nil := line then S (countTrailEmptyGo rest) else Z
     end;
 
 def countTrailEmpty (lines : List (List Nat)) : Nat := countTrailEmptyGo (reverseL lines);
 
-def containsChar (target : Nat) : List Nat -> Bool :=
-    elem Nat eqNat target;
+def containsChar (target : Nat) : List Nat -> Bool := elem Nat eqNat target;
 
 def hasTrailingWS (line : List Nat) : Bool :=
     isWS ((fix go (bytes : List Nat) (previous : Nat) : Nat :=
-      match bytes with
-      | Nil => previous
-      | Cons c rest => go rest c
-      end) line Z);
+      match bytes with | Nil => previous | Cons c rest => go rest c end) line Z);
 
 -- Leading spaces only (not tabs).
 def leadSpaces : List Nat -> Nat :=
-  fix leadSpaces (xs : List Nat) : Nat :=
-    match xs with
+  fix leadSpaces (xs : List Nat) : Nat := match xs with
     | Nil => Z
-    | Cons c rest =>
-        if eqNat c chSpace then S (leadSpaces rest) else Z
+    | Cons c rest => if eqNat c chSpace then S (leadSpaces rest) else Z
     end;
 
 def hasContent : List Nat -> Bool :=
-  fix hasContent (xs : List Nat) : Bool :=
-    match xs with
+  fix hasContent (xs : List Nat) : Bool := match xs with
     | Nil => False
-    | Cons c rest =>
-        if isWS c then hasContent rest else True
+    | Cons c rest => if isWS c then hasContent rest else True
     end;
 
 inductive StripMode : Type :=
@@ -185,96 +149,66 @@ def stripAsciiLiteralsGo : List Nat -> StripMode -> Bool -> List Nat :=
   fix stripAsciiLiteralsGo (xs : List Nat) (mode : StripMode) (previous_ident : Bool) : List Nat :=
     match xs with
     | Nil => Nil Nat
-    | Cons c rest =>
-        match mode with
-        | SmNormal =>
-            if format_quote_at previous_ident xs then
+    | Cons c rest => match mode with
+        | SmNormal => if format_quote_at previous_ident xs then
               Cons Nat chSpace (stripAsciiLiteralsGo(rest, SmInStr c, False))
             else Cons Nat c (stripAsciiLiteralsGo rest SmNormal (source_is_ident_char c))
-        | SmInStr q =>
-            if eqNat c chBSlash then stripAsciiLiteralsGo(rest, SmEsc q, False)
-            else
-              if eqNat c q then Cons Nat chSpace (stripAsciiLiteralsGo rest SmNormal False)
+        | SmInStr q => if eqNat c chBSlash then stripAsciiLiteralsGo(rest, SmEsc q, False)
+            else if eqNat c q then Cons Nat chSpace (stripAsciiLiteralsGo rest SmNormal False)
               else stripAsciiLiteralsGo(rest, SmInStr q, False)
         | SmEsc q => stripAsciiLiteralsGo(rest, SmInStr q, False)
         end
     end;
 
-def stripAsciiStringsGo (xs : List Nat) (mode : StripMode) : List Nat :=
-  stripAsciiLiteralsGo xs mode False;
+def stripAsciiStringsGo (xs : List Nat) (mode : StripMode) : List Nat := stripAsciiLiteralsGo xs mode False;
 
 def stripAsciiStrings (xs : List Nat) : List Nat := stripAsciiStringsGo xs SmNormal;
 
 -- Code prefix before first `--`.
 def codeBeforeComment : List Nat -> List Nat :=
-  fix codeBeforeComment (xs : List Nat) : List Nat :=
-    match xs with
+  fix codeBeforeComment (xs : List Nat) : List Nat := match xs with
     | Nil => Nil Nat
-    | Cons c rest =>
-        if eqNat c chDash then
-          match rest with
+    | Cons c rest => if eqNat c chDash then match rest with
           | Nil => [c]
-          | Cons c2 _ =>
-              if eqNat c2 chDash then Nil Nat else Cons Nat c (codeBeforeComment rest)
+          | Cons c2 _ => if eqNat c2 chDash then Nil Nat else Cons Nat c (codeBeforeComment rest)
           end
         else Cons Nat c (codeBeforeComment rest)
     end;
 
 def afterCommentStart : List Nat -> Maybe (List Nat) :=
-  fix afterCommentStart (xs : List Nat) : Maybe (List Nat) :=
-    match xs with
+  fix afterCommentStart (xs : List Nat) : Maybe (List Nat) := match xs with
     | Nil => Nothing (List Nat)
-    | Cons c rest =>
-        if eqNat c chDash then
-          match rest with
+    | Cons c rest => if eqNat c chDash then match rest with
           | Nil => Nothing (List Nat)
-          | Cons c2 rest2 =>
-              if eqNat c2 chDash then Just(List Nat, rest2) else afterCommentStart rest
+          | Cons c2 rest2 => if eqNat c2 chDash then Just(List Nat, rest2) else afterCommentStart rest
           end
         else afterCommentStart rest
     end;
 
-def badCommentSpace (noStr : List Nat) : Bool :=
-    match afterCommentStart noStr with
+def badCommentSpace (noStr : List Nat) : Bool := match afterCommentStart noStr with
     | Nothing => False
-    | Just after =>
-        match after with
+    | Just after => match after with
         | Nil => False
-        | Cons c _ =>
-            if eqNat c chSpace then False else notb (eqNat c chDash)
+        | Cons c _ => if eqNat c chSpace then False else notb (eqNat c chDash)
         end
     end;
 
-def startsWith2 (o1 : Nat) (o2 : Nat) (xs : List Nat) : Bool :=
-    match xs with
+def startsWith2 (o1 : Nat) (o2 : Nat) (xs : List Nat) : Bool := match xs with
     | Nil => False
-    | Cons c rest =>
-        if eqNat c o1 then
-          match rest with
-          | Nil => False
-          | Cons c2 _ => eqNat c2 o2
-          end
+    | Cons c rest => if eqNat c o1 then
+          if let Cons c2 _ := rest then eqNat c2 o2 else False
         else False
     end;
 
 -- `:=` / `=>` spacing (kind Z = colon-eq else fat-arrow). Recurse on 2nd op char.
 def scanOpSpacing : List Nat -> Bool -> Nat -> Nat -> Nat -> Nat -> List Issue :=
   fix scanOpSpacing (xs : List Nat) (prevWS : Bool) (o1 : Nat) (o2 : Nat)
-      (lineNo : Nat) (kind : Nat) : List Issue :=
-    match xs with
+      (lineNo : Nat) (kind : Nat) : List Issue := match xs with
     | Nil => inil
-    | Cons c rest =>
-        if startsWith2 o1 o2 xs then
-          let afterWS : Bool :=
-            match rest with
-            | Nil => True
-            | Cons _ rest2 =>
-                match rest2 with
-                | Nil => True
-                | Cons a _ => isWS a
-                end
-            end
-          in
+    | Cons c rest => if startsWith2 o1 o2 xs then
+          let afterWS : Bool := if let Cons _ rest2 := rest then
+              if let Cons a _ := rest2 then isWS a else True
+            else True in
           let bad : Bool := orb(notb prevWS, notb afterWS) in
           let restIss : List Issue := scanOpSpacing rest True o1 o2 lineNo kind in
           if bad then
@@ -291,18 +225,12 @@ def checkFatArrow (lineNo : Nat) (code : List Nat) : List Issue :=
     scanOpSpacing code True chEq chGt lineNo format_one;
 
 def badPipeSpace : List Nat -> Bool :=
-  fix badPipeSpace (xs : List Nat) : Bool :=
-    match xs with
+  fix badPipeSpace (xs : List Nat) : Bool := match xs with
     | Nil => False
-    | Cons c rest =>
-        if isWS c then badPipeSpace rest
-        else
-          if eqNat c chPipe then
-            match rest with
-            | Nil => True
-            | Cons a _ => notb (pipeHasSeparator a)
-            end
-          else False
+    | Cons c rest => if isWS c then badPipeSpace rest
+        else if eqNat c chPipe then
+          if let Cons a _ := rest then notb (pipeHasSeparator a) else True
+        else False
     end;
 
 def note (b : Bool) (i : Issue) (acc : List Issue) : List Issue :=
@@ -312,79 +240,57 @@ def note (b : Bool) (i : Issue) (acc : List Issue) : List Issue :=
 def analyzeLine (lineNo : Nat) (line : List Nat) : List Issue :=
     let noStr : List Nat := stripAsciiStrings line in
     let code : List Nat := codeBeforeComment noStr in
-    let iss0 : List Issue :=
-      note (compiler_lt_nat(n100, lengthN line)) (ILineLength lineNo)
+    let iss0 : List Issue := note (compiler_lt_nat(n100, lengthN line)) (ILineLength lineNo)
         (note (andb(hasContent line, notb (even (leadSpaces line))))
-          (IIndent lineNo)
-          (note (hasTrailingWS line) (ITrailingWs lineNo)
+          (IIndent lineNo) (note (hasTrailingWS line) (ITrailingWs lineNo)
             (note(containsChar chTab noStr, ITabs lineNo, inil)))) in
     let iss1 : List Issue :=
-      appendI (note(badCommentSpace noStr, ICommentSpace lineNo, iss0))
-        (checkColonEq lineNo code) in
-    note (badPipeSpace line) (IPipeSpace lineNo)
-      (appendI(iss1, checkFatArrow lineNo code));
+      appendI (note(badCommentSpace noStr, ICommentSpace lineNo, iss0)) (checkColonEq lineNo code) in
+    note (badPipeSpace line) (IPipeSpace lineNo) (appendI(iss1, checkFatArrow lineNo code));
 
 def analyzeLinesGo : List (List Nat) -> Nat -> List Issue :=
   fix analyzeLinesGo (xs : List (List Nat)) (ln : Nat) : List Issue :=
-    match xs with
-    | Nil => inil
-    | Cons line rest => appendI(analyzeLine ln line, analyzeLinesGo(rest, S ln))
-    end;
+    if let Cons line rest := xs then appendI(analyzeLine ln line, analyzeLinesGo(rest, S ln)) else inil;
 
 def analyzeLines (lines : List (List Nat)) : List Issue := analyzeLinesGo lines format_one;
 
 def analyze (src : List Nat) : List Issue :=
-    let crIss : List Issue :=
-      if containsChar chCR src then icons(ICrlf format_one, inil) else inil
-    in
+    let crIss : List Issue := if containsChar chCR src then icons(ICrlf format_one, inil) else inil in
     let norm : List Nat := normalizeEOL src in
     let hasFinal : Bool := lastIsLF norm in
-    let body : List Nat :=
-      if hasFinal then dropFinalLF norm else norm
-    in
+    let body : List Nat := if hasFinal then dropFinalLF norm else norm in
     let lines : List (List Nat) := splitOnLF body in
     let nLines : Nat := lengthL lines in
-    let eofIss : List Issue :=
-      if hasFinal then
-        if compiler_lt_nat(format_one, countTrailEmpty lines) then icons(IEofBlanks nLines, inil)
-        else inil
-      else icons(IFinalNewline nLines, inil)
-    in
+    let eofIss : List Issue := if hasFinal then
+        if compiler_lt_nat(format_one, countTrailEmpty lines) then icons(IEofBlanks nLines, inil) else inil
+      else icons(IFinalNewline nLines, inil) in
     appendI(crIss, appendI(eofIss, analyzeLines lines));
 
 -- Tabs inside strings are data. This also preserves escaped quotes rather
 -- than accidentally returning to code mode in the middle of a literal.
 def expandLiteralTabs : List Nat -> StripMode -> Bool -> List Nat :=
-  fix expandLiteralTabs (xs : List Nat) (mode : StripMode) (previous_ident : Bool) : List Nat :=
-    match xs with
+  fix expandLiteralTabs (xs : List Nat) (mode : StripMode) (previous_ident : Bool) : List Nat := match xs with
     | Nil => Nil Nat
-    | Cons c rest =>
-        match mode with
+    | Cons c rest => match mode with
         | SmNormal =>
-            if format_quote_at previous_ident xs then
-              Cons Nat c (expandLiteralTabs(rest, SmInStr c, False))
-            else
-              if eqNat c chTab then
+            if format_quote_at previous_ident xs then Cons Nat c (expandLiteralTabs(rest, SmInStr c, False))
+            else if eqNat c chTab then
                 Cons Nat chSpace (Cons Nat chSpace (expandLiteralTabs rest SmNormal False))
               else Cons Nat c (expandLiteralTabs rest SmNormal (source_is_ident_char c))
-        | SmInStr q =>
-            if eqNat c chBSlash then Cons Nat c (expandLiteralTabs(rest, SmEsc q, False))
-            else
-              if eqNat c q then Cons Nat c (expandLiteralTabs rest SmNormal False)
+        | SmInStr q => if eqNat c chBSlash then Cons Nat c (expandLiteralTabs(rest, SmEsc q, False))
+            else if eqNat c q then Cons Nat c (expandLiteralTabs rest SmNormal False)
               else Cons Nat c (expandLiteralTabs(rest, SmInStr q, False))
         | SmEsc q => Cons Nat c (expandLiteralTabs(rest, SmInStr q, False))
         end
     end;
 
-def expandCodeTabs (xs : List Nat) (mode : StripMode) : List Nat :=
-  expandLiteralTabs xs mode False;
+def expandCodeTabs (xs : List Nat) (mode : StripMode) : List Nat := expandLiteralTabs xs mode False;
 
 -- @bound(nodes <= 58) @bound(depth <= 12) @bound(allocs <= 21) @bound(stack <= 5) @bound(steps <= 22) @bound(cyclo <= 7) @minimal
 def expandTabs (xs : List Nat) : List Nat := expandCodeTabs xs SmNormal;
 
 private def format_drop_leading_ws : List Nat -> List Nat :=
-  fix drop_ws (bytes : List Nat) : List Nat :=
-    match bytes with
+  fix drop_ws (bytes : List Nat) : List Nat := match bytes with
     | Nil => bytes
     | Cons c rest => if isWS c then drop_ws rest else bytes
     end;
@@ -399,8 +305,7 @@ def fixLeadIndent (line : List Nat) : List Nat :=
 
 -- @bound(nodes <= 98) @bound(depth <= 17) @bound(allocs <= 39) @bound(stack <= 6) @bound(steps <= 40) @bound(cyclo <= 8)
 def takeLeadingWS (xs : List Nat) : Pair (List Nat) (List Nat) :=
-    (fix go (ys : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) :=
-      match ys with
+    (fix go (ys : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) := match ys with
       | Nil => MkPair(List Nat, List Nat, reverseN acc, Nil Nat)
       | Cons c rest =>
           if isWS c then go(rest, Cons Nat c acc) else MkPair(List Nat, List Nat, reverseN acc, ys)
@@ -408,8 +313,7 @@ def takeLeadingWS (xs : List Nat) : Pair (List Nat) (List Nat) :=
 
 -- @bound(nodes <= 67) @bound(depth <= 22) @bound(allocs <= 22) @bound(stack <= 7) @bound(steps <= 25) @bound(cyclo <= 15)
 def fixPipeSpace (line : List Nat) : List Nat :=
-    if badPipeSpace line then
-      let (MkPair pre rest) := takeLeadingWS line in
+    if badPipeSpace line then let (MkPair pre rest) := takeLeadingWS line in
       match rest with
       | Nil => line
       | Cons _ rest2 => match rest2 with
@@ -419,11 +323,9 @@ def fixPipeSpace (line : List Nat) : List Nat :=
       end
     else line;
 
-private def format_spacing_operator (first : Nat) (rest : List Nat) : Bool :=
-    match rest with
+private def format_spacing_operator (first : Nat) (rest : List Nat) : Bool := match rest with
     | Nil => False
-    | Cons second _ =>
-        if eqNat second chGt then orb(eqNat first chEq, eqNat first chPipe)
+    | Cons second _ => if eqNat second chGt then orb(eqNat first chEq, eqNat first chPipe)
         else if eqNat second chEq then eqNat first chColon else False
     end;
 
@@ -431,65 +333,40 @@ private def format_spacing_operator (first : Nat) (rest : List Nat) : Bool :=
 -- @bound(nodes <= 474) @bound(depth <= 31) @bound(allocs <= 186) @bound(stack <= 9) @bound(steps <= 201) @bound(cyclo <= 59)
 def fixLiteralContentGo : List Nat -> StripMode -> Bool -> Bool -> List Nat -> List Nat :=
   fix fixLiteralContentGo (xs : List Nat) (mode : StripMode) (prevWS : Bool)
-      (previous_ident : Bool) (acc : List Nat) : List Nat :=
-    match xs with
+      (previous_ident : Bool) (acc : List Nat) : List Nat := match xs with
     | Nil => reverseN acc
-    | Cons c rest =>
-        match mode with
-        | SmNormal =>
-            if startsWith2 chDash chDash xs then
-              match rest with
+    | Cons c rest => match mode with
+        | SmNormal => if startsWith2 chDash chDash xs then match rest with
               | Nil => reverseN (Cons Nat c acc)
-              | Cons c2 rest2 =>
-                  match rest2 with
-                  | Nil =>
-                      reverseN (Cons Nat c2 (Cons Nat c acc))
-                  | Cons a _ =>
-                      if orb(eqNat a chSpace, eqNat a chDash) then
+              | Cons c2 rest2 => match rest2 with
+                  | Nil => reverseN (Cons Nat c2 (Cons Nat c acc))
+                  | Cons a _ => if orb(eqNat a chSpace, eqNat a chDash) then
                         appendN(reverseN (Cons Nat c2 (Cons Nat c acc)), rest2)
-                      else
-                        appendN
-                          (reverseN
-                            (Cons Nat chSpace
-                              (Cons Nat c2 (Cons Nat c acc))))
-                          rest2
+                      else appendN (reverseN (Cons Nat chSpace (Cons Nat c2 (Cons Nat c acc)))) rest2
                   end
               end
-            else
-              if format_spacing_operator c rest then
-                match rest with
+            else if format_spacing_operator c rest then match rest with
                 | Nil => reverseN (Cons Nat c acc)
-                | Cons c2 rest2 =>
-                    let accB : List Nat :=
-                      if prevWS then acc else Cons Nat chSpace acc
-                    in
+                | Cons c2 rest2 => let accB : List Nat := if prevWS then acc else Cons Nat chSpace acc in
                     let accOp : List Nat := Cons Nat c2 (Cons Nat c accB) in
                     match rest2 with
                     | Nil => reverseN accOp
-                    | Cons a _ =>
-                        if isWS a then fixLiteralContentGo rest2 SmNormal True False accOp
-                        else
-                          fixLiteralContentGo rest2 SmNormal True False (Cons Nat chSpace accOp)
+                    | Cons a _ => if isWS a then fixLiteralContentGo rest2 SmNormal True False accOp
+                        else fixLiteralContentGo rest2 SmNormal True False (Cons Nat chSpace accOp)
                     end
                 end
-              else
-                if format_quote_at previous_ident xs then
-                  fixLiteralContentGo(rest, SmInStr c, False, False, Cons Nat c acc)
-                else
-                  fixLiteralContentGo(rest, SmNormal, isWS c, source_is_ident_char c, Cons Nat c acc)
+            else if format_quote_at previous_ident xs then
+              fixLiteralContentGo(rest, SmInStr c, False, False, Cons Nat c acc)
+            else fixLiteralContentGo(rest, SmNormal, isWS c, source_is_ident_char c, Cons Nat c acc)
         | SmInStr q =>
-            if eqNat c chBSlash then
-              fixLiteralContentGo(rest, SmEsc q, False, False, Cons Nat c acc)
-            else
-              if eqNat c q then fixLiteralContentGo rest SmNormal False False (Cons Nat c acc)
+            if eqNat c chBSlash then fixLiteralContentGo(rest, SmEsc q, False, False, Cons Nat c acc)
+            else if eqNat c q then fixLiteralContentGo rest SmNormal False False (Cons Nat c acc)
               else fixLiteralContentGo(rest, SmInStr q, False, False, Cons Nat c acc)
-        | SmEsc q =>
-            fixLiteralContentGo(rest, SmInStr q, False, False, Cons Nat c acc)
+        | SmEsc q => fixLiteralContentGo(rest, SmInStr q, False, False, Cons Nat c acc)
         end
     end;
 
-def fixContentGo (xs : List Nat) (mode : StripMode) (prevWS : Bool)
-    (acc : List Nat) : List Nat :=
+def fixContentGo (xs : List Nat) (mode : StripMode) (prevWS : Bool) (acc : List Nat) : List Nat :=
   fixLiteralContentGo xs mode prevWS False acc;
 
 def fixContent (line : List Nat) : List Nat := fixContentGo line SmNormal True (Nil Nat);
@@ -503,11 +380,9 @@ def fixLine (line : List Nat) : List Nat :=
 -- @bound(nodes <= 64) @bound(depth <= 16) @bound(allocs <= 23) @bound(stack <= 6) @bound(steps <= 24) @bound(cyclo <= 8)
 def dropTrailEmpty (lines : List (List Nat)) : List (List Nat) :=
     reverseL (
-      (fix drop_empty_prefix (xs : List (List Nat)) : List (List Nat) :=
-        match xs with
+      (fix drop_empty_prefix (xs : List (List Nat)) : List (List Nat) := match xs with
         | Nil => Nil (List Nat)
-        | Cons line rest =>
-            match line with
+        | Cons line rest => match line with
             | Nil => drop_empty_prefix rest
             | Cons _ _ => Cons (List Nat) line rest
             end
@@ -516,11 +391,9 @@ def dropTrailEmpty (lines : List (List Nat)) : List (List Nat) :=
 
 -- @bound(nodes <= 50) @bound(depth <= 14) @bound(allocs <= 20) @bound(stack <= 6) @bound(steps <= 20) @bound(cyclo <= 8)
 def joinWithLF : List (List Nat) -> List Nat :=
-  fix joinWithLF (xs : List (List Nat)) : List Nat :=
-    match xs with
+  fix joinWithLF (xs : List (List Nat)) : List Nat := match xs with
     | Nil => Nil Nat
-    | Cons line rest =>
-        match rest with
+    | Cons line rest => match rest with
         | Nil => line
         | Cons _ _ => appendN(line, Cons Nat chLF (joinWithLF rest))
         end
@@ -530,17 +403,12 @@ def joinWithLF : List (List Nat) -> List Nat :=
 -- @bound(nodes <= 109) @bound(depth <= 16) @bound(allocs <= 42) @bound(stack <= 7) @bound(steps <= 37) @bound(cyclo <= 10)
 def format (src : List Nat) : List Nat :=
     let norm : List Nat := normalizeEOL src in
-    let body : List Nat :=
-      if lastIsLF norm then dropFinalLF norm else norm
-    in
+    let body : List Nat := if lastIsLF norm then dropFinalLF norm else norm in
     let lines0 : List (List Nat) := splitOnLF body in
     let lines1 : List (List Nat) :=
-      (fix mapFix (xs : List (List Nat)) : List (List Nat) :=
-        match xs with
+      (fix mapFix (xs : List (List Nat)) : List (List Nat) := match xs with
         | Nil => Nil (List Nat)
         | Cons line rest => Cons(List Nat, fixLine line, mapFix rest)
-        end) lines0
-    in
+        end) lines0 in
     let lines2 : List (List Nat) := dropTrailEmpty lines1 in
-    let joined : List Nat := joinWithLF lines2 in
-    appendN(joined, [chLF]);
+    let joined : List Nat := joinWithLF lines2 in appendN(joined, [chLF]);

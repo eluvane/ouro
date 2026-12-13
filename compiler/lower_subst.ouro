@@ -4,157 +4,95 @@
 import "lower_env.ouro";
 
 def subst_expr : Nat -> Nat -> Expr -> Expr -> Expr :=
-  fix subst_expr (fuel : Nat) (name : Nat) (replacement : Expr) (e : Expr) : Expr :=
-    match fuel with
+  fix subst_expr (fuel : Nat) (name : Nat) (replacement : Expr) (e : Expr) : Expr := match fuel with
     | Z => e
-    | S fuel' =>
-        match e with
-        | EVar n =>
-            if eqNat n name then replacement else EVar n
-        | EHole h => EHole h
-        | ESort u => ESort u
-        | ENat n => ENat n
+    | S fuel' => match e with
+        | EVar n => if eqNat n name then replacement else EVar n
+        | EHole h => EHole h | ESort u => ESort u | ENat n => ENat n
         | ERange start stop inclusive => ERange start stop inclusive
         | EStr s => EStr s
-        | EApp f a =>
-            EApp (subst_expr fuel' name replacement f)
-              (subst_expr fuel' name replacement a)
+        | EApp f a => EApp (subst_expr fuel' name replacement f) (subst_expr fuel' name replacement a)
         | ELam n ann body =>
-            ELam n
-              (mapMaybe Expr Expr
-                (fun (ty : Expr) => subst_expr fuel' name replacement ty) ann)
+            ELam n (mapMaybe Expr Expr (fun (ty : Expr) => subst_expr fuel' name replacement ty) ann)
               (if eqNat n name then body else subst_expr fuel' name replacement body)
-        | EPi n dom cod =>
-            EPi n (subst_expr fuel' name replacement dom)
+        | EPi n dom cod => EPi n (subst_expr fuel' name replacement dom)
               (if eqNat n name then cod else subst_expr fuel' name replacement cod)
         | ELet n ann value body =>
-            ELet n
-              (mapMaybe Expr Expr
-                (fun (ty : Expr) => subst_expr fuel' name replacement ty) ann)
+            ELet n (mapMaybe Expr Expr (fun (ty : Expr) => subst_expr fuel' name replacement ty) ann)
               (subst_expr fuel' name replacement value)
               (if eqNat n name then body else subst_expr fuel' name replacement body)
         | EAscribe e0 ty =>
-            EAscribe (subst_expr fuel' name replacement e0)
-              (subst_expr fuel' name replacement ty)
-        | EMatch scrut branches =>
-            EMatch(subst_expr fuel' name replacement scrut, branches)
-        | EIf condition yes no =>
-            EIf (subst_expr fuel' name replacement condition)
-              (subst_expr fuel' name replacement yes)
-              (subst_expr fuel' name replacement no)
+            EAscribe (subst_expr fuel' name replacement e0) (subst_expr fuel' name replacement ty)
+        | EMatch scrut branches => EMatch(subst_expr fuel' name replacement scrut, branches)
+        | EIf condition yes no => EIf (subst_expr fuel' name replacement condition)
+              (subst_expr fuel' name replacement yes) (subst_expr fuel' name replacement no)
         | EIfLet pattern subject yes no =>
-            let yes_result : Expr :=
-              match pattern with
-              | Nil => subst_expr fuel' name replacement yes
-              | Cons _ binders =>
-                  if memNat(name, binders) then yes
-                  else subst_expr fuel' name replacement yes
+            let yes_result : Expr := match pattern with | Nil => subst_expr fuel' name replacement yes
+              | Cons _ binders => if memNat(name, binders) then yes else subst_expr fuel' name replacement yes
               end in
             EIfLet pattern (subst_expr fuel' name replacement subject)
               yes_result (subst_expr fuel' name replacement no)
-        | ECoalesce operand fallback =>
-            ECoalesce (subst_expr fuel' name replacement operand)
+        | ECoalesce operand fallback => ECoalesce (subst_expr fuel' name replacement operand)
               (subst_expr fuel' name replacement fallback)
-        | EFix fn binders ret body =>
-            let shadows : Bool := eqNat fn name in
+        | EFix fn binders ret body => let shadows : Bool := eqNat fn name in
             EFix fn (subst_expr fuel' name replacement binders)
               (if shadows then ret else subst_expr fuel' name replacement ret)
               (if shadows then body else subst_expr fuel' name replacement body)
-        | EEffectRow ty ops =>
-            EEffectRow(subst_expr fuel' name replacement ty, ops)
+        | EEffectRow ty ops => EEffectRow(subst_expr fuel' name replacement ty, ops)
         | EPerform op args =>
-            EPerform op
-              (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) args)
-        | EDo es =>
-            EDo
-              (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) es)
-        | EDoBind n action =>
-            EDoBind(n, subst_expr fuel' name replacement action)
-        | EList elems =>
-            EList
-              (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) elems)
+            EPerform op (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) args)
+        | EDo es => EDo (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) es)
+        | EDoBind n action => EDoBind(n, subst_expr fuel' name replacement action)
+        | EList elems => EList (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) elems)
         | EListSpread elems tail =>
-            EListSpread
-              (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) elems)
+            EListSpread (map Expr Expr (fun (x : Expr) => subst_expr fuel' name replacement x) elems)
               (subst_expr fuel' name replacement tail)
-        | EHandle comp clauses =>
-            EHandle (subst_expr fuel' name replacement comp)
+        | EHandle comp clauses => EHandle (subst_expr fuel' name replacement comp)
               ((fix go (cs : List (Pair Nat (Pair (List Nat) Expr)))
-                  : List (Pair Nat (Pair (List Nat) Expr)) :=
-                match cs with
+                  : List (Pair Nat (Pair (List Nat) Expr)) := match cs with
                 | Nil => Nil (Pair(Nat, Pair(List Nat, Expr)))
-                | Cons c cs' =>
-                    match c with
-                    | MkPair op payload =>
-                        match payload with
-                        | MkPair binders body =>
-                            let shadowed : Bool :=
-                              (fix has (xs : List Nat) : Bool :=
-                                match xs with
-                                | Nil => False
-                                | Cons x xs' => orb(eqNat x name, has xs')
-                                end) binders in
-                            Cons (Pair(Nat, Pair(List Nat, Expr)))
-                              (MkPair Nat (Pair(List Nat, Expr)) op
-                                (MkPair (List Nat) Expr binders
-                                  (if shadowed then body
-                                   else subst_expr fuel' name replacement body)))
-                              (go cs')
-                        end
-                    end
+                | Cons c cs' => let (MkPair op payload) := c in
+                    let (MkPair binders body) := payload in
+                    let shadowed : Bool :=
+                      (fix has (xs : List Nat) : Bool := match xs with | Nil => False
+                        | Cons x xs' => orb(eqNat x name, has xs')
+                        end) binders in
+                    Cons (Pair(Nat, Pair(List Nat, Expr)))
+                      (MkPair Nat (Pair(List Nat, Expr)) op
+                        (MkPair (List Nat) Expr binders
+                          (if shadowed then body else subst_expr fuel' name replacement body)))
+                      (go cs')
                 end) clauses)
-        | EBranch packed body rest =>
-            EBranch packed (subst_expr fuel' name replacement body)
+        | EBranch packed body rest => EBranch packed (subst_expr fuel' name replacement body)
               (subst_expr fuel' name replacement rest)
         | ENoBranch => ENoBranch
-        | EBinder n ty rest =>
-            EBinder n (subst_expr fuel' name replacement ty)
+        | EBinder n ty rest => EBinder n (subst_expr fuel' name replacement ty)
               (if eqNat n name then rest else subst_expr fuel' name replacement rest)
-        | ENoBinder => ENoBinder
-        | EMultiMatch scruts rows => EMultiMatch scruts rows
+        | ENoBinder => ENoBinder | EMultiMatch scruts rows => EMultiMatch scruts rows
         | ESpan first past inner => ESpan first past (subst_expr fuel' name replacement inner)
         | EFallible container failure success body =>
             EFallible (subst_expr fuel' name replacement container)
               failure success (subst_expr fuel' name replacement body)
         | EOpen alias inner => EOpen alias (subst_expr fuel' name replacement inner)
-        | ENamedCall head rows =>
-            ENamedCall (subst_expr fuel' name replacement head)
-              ((fix go (items : List (Pair Nat Expr))
-                  : List (Pair Nat Expr) :=
-                match items with
-                | Nil => Nil (Pair Nat Expr)
-                | Cons row rest =>
-                    match row with
-                    | MkPair label value =>
-                        Cons (Pair Nat Expr)
-                          (MkPair Nat Expr label
-                            (subst_expr fuel' name replacement value))
-                          (go rest)
-                    end
+        | ENamedCall head rows => ENamedCall (subst_expr fuel' name replacement head)
+              ((fix go (items : List (Pair Nat Expr)) : List (Pair Nat Expr) :=
+                match items with | Nil => Nil (Pair Nat Expr)
+                | Cons row rest => let (MkPair label value) := row in
+                    Cons (Pair Nat Expr)
+                      (MkPair Nat Expr label (subst_expr fuel' name replacement value)) (go rest)
                 end) rows)
         end
     end;
 
-def subst_expr_list (fuel : Nat) (name : Nat) (replacement : Expr)
-    : List Expr -> List Expr :=
-  fix subst_expr_list (xs : List Expr) : List Expr :=
-    match xs with
-    | Nil => Nil Expr
-    | Cons x xs' =>
-        Cons Expr (subst_expr fuel name replacement x)
-          (subst_expr_list xs')
-    end;
+def subst_expr_list (fuel : Nat) (name : Nat) (replacement : Expr) : List Expr -> List Expr :=
+  fix subst_expr_list (xs : List Expr) : List Expr := match xs with | Nil => Nil Expr
+    | Cons x xs' => Cons Expr (subst_expr fuel name replacement x) (subst_expr_list xs') end;
 
-def same_nat_expr_length (xs : List Nat) (ys : List Expr) : Bool :=
-    eqNat(length Nat xs, length Expr ys);
+def same_nat_expr_length (xs : List Nat) (ys : List Expr) : Bool := eqNat(length Nat xs, length Expr ys);
 
-def subst_handler_args (fuel : Nat) (names : List Nat) (args : List Expr)
-    (body : Expr) : Expr :=
-  (fix go (ns : List Nat) (as : List Expr) (b : Expr) : Expr :=
-    match ns, as with
+def subst_handler_args (fuel : Nat) (names : List Nat) (args : List Expr) (body : Expr) : Expr :=
+  (fix go (ns : List Nat) (as : List Expr) (b : Expr) : Expr := match ns, as with
     | Nil, Nil => b
-    | Cons n ns', Cons a as' =>
-        go ns' as' (subst_expr fuel n a b)
-    | Nil, Cons _ _ => b
-    | Cons _ _, Nil => b
+    | Cons n ns', Cons a as' => go ns' as' (subst_expr fuel n a b)
+    | Nil, Cons _ _ => b | Cons _ _, Nil => b
     end) names args body;

@@ -1,11 +1,7 @@
 -- Static ownership policy for the compiler's pure declaration checker.
 -- Semantic acceptance is exercised separately by compiler checking suites.
-import "report.ouro",
-  "paths.ouro",
-  "../fix/lex.ouro",
-  "../../std/fs_walk.ouro",
-  "../../std/pathx.ouro",
-  "../../std/natx.ouro";
+import "report.ouro", "paths.ouro", "../fix/lex.ouro",
+  "../../std/fs_walk.ouro", "../../std/pathx.ouro", "../../std/natx.ouro";
 
 def compiler_boundary_modules : List String :=
     [ "std/types.ouro"
@@ -57,8 +53,7 @@ def compiler_boundary_result_owners : List String :=
     , "compiler/native/lower_boundary.ouro"
     ];
 
-def compiler_boundary_issue (owner : String) (reason : String)
-    (issues : List GateIssue) : List GateIssue :=
+def compiler_boundary_issue (owner : String) (reason : String) (issues : List GateIssue) : List GateIssue :=
     snoc GateIssue issues (gate_issue reason owner);
 
 -- The fixer lexer keeps quoted tails opaque, including malformed tails.
@@ -96,77 +91,71 @@ def compiler_boundary_token_issues (owner : String) (token : FxTok)
     (issues : List GateIssue) : List GateIssue :=
     match orb(fx_is_kind token fx_k_str, fx_is_kind token fx_k_byte) with
     | False => issues
-    | True =>
-        let valid : Bool := match fx_is_kind token fx_k_byte with
-          | True => compiler_boundary_byte_quote_valid (fx_tok_text token)
-          | False => compiler_boundary_quote_valid (fx_tok_text token)
-          end in
-        match valid with
-        | True => issues
-        | False => compiler_boundary_issue owner
-            (str_concat("unterminated checker source string at line ", str_of_nat (fx_tok_line token))) issues
-        end
+    | True => let valid : Bool := match fx_is_kind token fx_k_byte with
+        | True => compiler_boundary_byte_quote_valid (fx_tok_text token)
+        | False => compiler_boundary_quote_valid (fx_tok_text token)
+        end in
+      match valid with
+      | True => issues
+      | False => compiler_boundary_issue owner
+          (str_concat("unterminated checker source string at line ", str_of_nat (fx_tok_line token))) issues
+      end
     end;
 
 def compiler_boundary_forbidden_words : List String :=
     [ "axiom", "intrinsic", "extern", "effect", "perform", "handle" ];
 
-def compiler_boundary_import_issues (owner : String)
-    : List FxTok -> List GateIssue -> List GateIssue :=
+def compiler_boundary_import_issues (owner : String) : List FxTok -> List GateIssue -> List GateIssue :=
   fix imports (tokens : List FxTok) (issues : List GateIssue) : List GateIssue :=
     match tokens with
     | Nil => compiler_boundary_issue owner "checker import has no quoted path" issues
-    | Cons token rest =>
-        let text : String := fx_tok_text token in
-        match andb(fx_is_kind token fx_k_str, compiler_boundary_quote_valid text) with
-        | False => compiler_boundary_issue owner "checker import has no valid quoted path" issues
-        | True =>
-            let path : String := str_slice text 1 (sub(str_len text, 2)) in
-            let target : String := path_join_normalized [path_dirname owner, path] in
-            let checked : List GateIssue :=
-              match andb (notb (orb(path_is_abs path, str_contains path "\\")))
-                    (elem String str_eq target compiler_boundary_modules) with
-              | True => issues
-              | False => compiler_boundary_issue owner
-                  (str_concat "checker import is outside the documented module allowlist: " path) issues
-              end in
-            match rest with
-            | Nil => checked
-            | Cons separator after => match fx_is_word separator "," with
-                | False => checked
-                | True => match after with
-                    | Nil => imports after checked
-                    | Cons next _ => match fx_is_word next ";" with
-                        | True => checked
-                        | False => imports after checked
-                        end
+    | Cons token rest => let text : String := fx_tok_text token in
+      match andb(fx_is_kind token fx_k_str, compiler_boundary_quote_valid text) with
+      | False => compiler_boundary_issue owner "checker import has no valid quoted path" issues
+      | True => let path : String := str_slice text 1 (sub(str_len text, 2)) in
+        let target : String := path_join_normalized [path_dirname owner, path] in
+        let checked : List GateIssue :=
+          match andb (notb (orb(path_is_abs path, str_contains path "\\")))
+                (elem String str_eq target compiler_boundary_modules) with
+          | True => issues
+          | False => compiler_boundary_issue owner
+              (str_concat "checker import is outside the documented module allowlist: " path) issues
+          end in
+        match rest with
+        | Nil => checked
+        | Cons separator after => match fx_is_word separator "," with
+            | False => checked
+            | True => match after with
+                | Nil => imports after checked
+                | Cons next _ => match fx_is_word next ";" with
+                    | True => checked
+                    | False => imports after checked
                     end
                 end
             end
         end
+      end
     end;
 
-def compiler_boundary_source_tokens (owner : String)
-    : List FxTok -> List GateIssue -> List GateIssue :=
+def compiler_boundary_source_tokens (owner : String) : List FxTok -> List GateIssue -> List GateIssue :=
   fix scan (tokens : List FxTok) (issues : List GateIssue) : List GateIssue :=
     match tokens with
     | Nil => issues
-    | Cons token rest =>
-        let quoted : List GateIssue := compiler_boundary_token_issues owner token issues in
-        let declaration : List GateIssue :=
-          match andb (fx_is_ident token)
-              (elem String str_eq (fx_tok_text token) compiler_boundary_forbidden_words) with
-          | False => quoted
-          | True => compiler_boundary_issue owner
-              (str_cat3 "checker contains a host or assumed declaration: " (fx_tok_text token)
-                (str_concat(" at line ", str_of_nat (fx_tok_line token)))) quoted
-          end in
-        let imports : List GateIssue :=
-          match fx_is_word token "import" with
-          | False => declaration
-          | True => compiler_boundary_import_issues owner rest declaration
-          end in
-        scan rest imports
+    | Cons token rest => let quoted : List GateIssue := compiler_boundary_token_issues owner token issues in
+      let declaration : List GateIssue :=
+        match andb (fx_is_ident token)
+            (elem String str_eq (fx_tok_text token) compiler_boundary_forbidden_words) with
+        | False => quoted
+        | True => compiler_boundary_issue owner
+            (str_cat3 "checker contains a host or assumed declaration: " (fx_tok_text token)
+              (str_concat(" at line ", str_of_nat (fx_tok_line token)))) quoted
+        end in
+      let imports : List GateIssue :=
+        match fx_is_word token "import" with
+        | False => declaration
+        | True => compiler_boundary_import_issues owner rest declaration
+        end in
+      scan rest imports
     end;
 
 def compiler_boundary_source_issues (owner : String) (source : String) : List GateIssue :=
@@ -177,8 +166,7 @@ def compiler_boundary_source_issues (owner : String) (source : String) : List Ga
     end;
 
 def compiler_boundary_named (name : String) (token : FxTok) : Bool :=
-    andb (fx_is_ident token)
-      (orb(fx_is_word token name, str_ends(fx_tok_text token, str_concat "." name)));
+    andb (fx_is_ident token) (orb(fx_is_word token name, str_ends(fx_tok_text token, str_concat "." name)));
 
 def compiler_boundary_owner_issues (owner : String) (name : String) (allowed : List String)
     (tokens : List FxTok) (issues : List GateIssue) : List GateIssue :=
@@ -195,8 +183,7 @@ def compiler_boundary_factory_issues (owner : String) (source : String) : List G
     -- and literal text subject to the same positional lexer when they match.
     match orb(str_contains source "CheckedProgramOf", str_contains source "DeclarationsOk") with
     | False => []
-    | True =>
-        let tokens : List FxTok := fx_lex source in
+    | True => let tokens : List FxTok := fx_lex source in
         let quoted : List GateIssue := foldl FxTok (List GateIssue)
           (fun (issues : List GateIssue) (token : FxTok) => compiler_boundary_token_issues owner token issues) [] tokens in
         compiler_boundary_owner_issues owner "DeclarationsOk" compiler_boundary_result_owners tokens
@@ -219,15 +206,13 @@ def compiler_boundary_walk_issues (owner : String) (walked : FsWalkResult) : Lis
     end;
 
 def compiler_boundary_modules_check (root : String) : IO GateCheck :=
-    (do let! inventory := io_fold String (List GateIssue)
-         (fun (previous : List GateIssue) (owner : String) =>
+    (do let! inventory := io_fold String (List GateIssue) (fun (previous : List GateIssue) (owner : String) =>
            do let! walked := fs_walk_checked (repo_join root owner);
               io_pure (List GateIssue)
                 (append GateIssue previous (compiler_boundary_walk_issues owner walked))) [] ["compiler", "std"];
        let! issues := match inventory with
        | Cons _ _ => io_pure(List GateIssue, inventory)
-       | Nil => io_fold String (List GateIssue)
-         (fun (previous : List GateIssue) (owner : String) =>
+       | Nil => io_fold String (List GateIssue) (fun (previous : List GateIssue) (owner : String) =>
            do let! current := compiler_boundary_read root owner (compiler_boundary_source_issues owner);
               io_pure(List GateIssue, append GateIssue previous current)) [] compiler_boundary_modules
        end;
@@ -237,8 +222,7 @@ def compiler_boundary_modules_check (root : String) : IO GateCheck :=
 def compiler_boundary_factory_files (root : String) (files : List String) : IO GateCheck :=
     let owners : List String := filter String (fun (path : String) => path_has_ext path ".ouro")
       (map String String (path_relative root) files) in
-    (do let! issues := io_fold String (List GateIssue)
-         (fun (previous : List GateIssue) (owner : String) =>
+    (do let! issues := io_fold String (List GateIssue) (fun (previous : List GateIssue) (owner : String) =>
            do let! current := compiler_boundary_read root owner (compiler_boundary_factory_issues owner);
               io_pure(List GateIssue, append GateIssue previous current)) [] owners;
        io_pure GateCheck (MkGateCheck "compiler-checked-value-owners" True
@@ -257,8 +241,7 @@ def compiler_boundary_factories_check (root : String) : IO GateCheck :=
        end);
 
 def compiler_boundary_doc_issues (source : String) : List GateIssue :=
-    foldl String (List GateIssue)
-      (fun (issues : List GateIssue) (required : String) =>
+    foldl String (List GateIssue) (fun (issues : List GateIssue) (required : String) =>
         match str_contains source required with
         | True => issues
         | False => compiler_boundary_issue "docs/tcb.md"

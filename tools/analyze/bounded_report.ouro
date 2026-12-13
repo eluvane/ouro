@@ -1,7 +1,5 @@
 -- Completion policy shared by native process captures and the host adapter.
-import "../../std/jsonx.ouro",
-  "../../std/json_types.ouro",
-  "../../std/process.ouro";
+import "../../std/jsonx.ouro", "../../std/json_types.ouro", "../../std/process.ouro";
 
 inductive BoundedDriveBanner : Type :=
   | MkBoundedDriveBanner : String -> String -> String -> String -> BoundedDriveBanner;
@@ -24,8 +22,7 @@ inductive BoundedDriveReportError : Type :=
   | BoundedDriveUnreportedOutput : BoundedDriveReportError
   | BoundedDriveExitCode : BoundedDriveReportError;
 
-def bounded_drive_error_message (error : BoundedDriveReportError) : String :=
-    match error with
+def bounded_drive_error_message (error : BoundedDriveReportError) : String := match error with
     | BoundedDriveMalformedReport => "missing, malformed or repeated structured completion report"
     | BoundedDriveRequestedFiles => "structured report omitted or duplicated requested files"
     | BoundedDriveRequestedFamilies => "structured report did not run the requested families"
@@ -50,21 +47,17 @@ def bounded_drive_families_valid (families : String) : Bool :=
 
 -- Canonical decimal text avoids giant Nat construction and JSON number fuel.
 def bounded_drive_count_valid (count : String) : Bool :=
-    andb(str_is_digits count,
-      orb(str_eq count "0", notb (eq_nat(str_head count, 48))));
+    andb(str_is_digits count, orb(str_eq count "0", notb (eq_nat(str_head count, 48))));
 
 def bounded_drive_count_le (left : String) (right : String) : Bool :=
     let left_size : Nat := str_len left in
     let right_size : Nat := str_len right in
-    orb(ltb_nat(left_size, right_size),
-      andb(eq_nat(left_size, right_size), str_le left right));
+    orb(ltb_nat(left_size, right_size), andb(eq_nat(left_size, right_size), str_le left right));
 
 def bounded_drive_banner (banners : List BoundedDriveBanner)
-    : Either BoundedDriveReportError BoundedDriveBanner :=
-    match banners with
+    : Either BoundedDriveReportError BoundedDriveBanner := match banners with
     | Nil => Left BoundedDriveReportError BoundedDriveBanner BoundedDriveMalformedReport
-    | Cons banner rest =>
-        let (MkBoundedDriveBanner files found rejected families) := banner in
+    | Cons banner rest => let (MkBoundedDriveBanner files found rejected families) := banner in
         if andb(nullb BoundedDriveBanner rest,
           andb(all String bounded_drive_count_valid [files, found, rejected],
             bounded_drive_families_valid families))
@@ -74,19 +67,16 @@ def bounded_drive_banner (banners : List BoundedDriveBanner)
 
 def bounded_drive_require (condition : Bool) (error : BoundedDriveReportError)
     : Either BoundedDriveReportError Unit :=
-    if condition then Right BoundedDriveReportError Unit MkUnit
-    else Left BoundedDriveReportError Unit error;
+    if condition then Right BoundedDriveReportError Unit MkUnit else Left BoundedDriveReportError Unit error;
 
 -- Check priority matches the public host API even when several faults coexist.
 def bounded_drive_verify_banner (expected : BoundedDriveExpected) (observed : BoundedDriveObserved)
-    (banner : BoundedDriveBanner)
-    : Either BoundedDriveReportError BoundedDriveBanner :=
+    (banner : BoundedDriveBanner) : Either BoundedDriveReportError BoundedDriveBanner :=
     let (MkBoundedDriveExpected want_files want_families want_path) := expected in
     let (MkBoundedDriveObserved _ findings rejections extra_stdout extra_stderr code) := observed in
     let (MkBoundedDriveBanner files found rejected families) := banner in
     let? (Left, Right) : Either BoundedDriveReportError BoundedDriveBanner do
-      (bounded_drive_require
-        (andb(notb (str_eq files "0"), match want_files with
+      (bounded_drive_require (andb(notb (str_eq files "0"), match want_files with
           | Nothing => True | Just count => str_eq files count end)) BoundedDriveRequestedFiles)?;
       (bounded_drive_require (match want_families with
         | Nothing => True | Just names => str_eq families names end) BoundedDriveRequestedFamilies)?;
@@ -96,8 +86,7 @@ def bounded_drive_verify_banner (expected : BoundedDriveExpected) (observed : Bo
          if andb findings_match (str_eq (str_of_nat count) rejected) then
            Right BoundedDriveReportError Nat count
          else Left BoundedDriveReportError Nat BoundedDriveDiagnosticCounts)?;
-      (bounded_drive_require
-        (andb(bounded_drive_count_le rejected files,
+      (bounded_drive_require (andb(bounded_drive_count_le rejected files,
           eq_nat(rejection_count, length String (nub String str_eq rejections))))
         BoundedDriveRejectedFiles)?;
       (bounded_drive_require (match want_path with
@@ -106,8 +95,7 @@ def bounded_drive_verify_banner (expected : BoundedDriveExpected) (observed : Bo
         end) BoundedDriveRequestedPath)?;
       (bounded_drive_require (notb extra_stderr) BoundedDriveUnexpectedError)?;
       (bounded_drive_require (notb extra_stdout) BoundedDriveUnreportedOutput)?;
-      (bounded_drive_require
-        (str_eq code (if andb(str_eq found "0", str_eq rejected "0") then "0" else "1"))
+      (bounded_drive_require (str_eq code (if andb(str_eq found "0", str_eq rejected "0") then "0" else "1"))
         BoundedDriveExitCode)?;
       banner
     end;
@@ -122,8 +110,7 @@ def bounded_drive_verify (expected : BoundedDriveExpected) (observed : BoundedDr
     end;
 
 def bounded_drive_selected_families (metadata : Maybe String) (code : String) (stderr_present : Bool)
-    : Maybe String :=
-    match metadata with
+    : Maybe String := match metadata with
     | Nothing => Nothing String
     | Just families =>
         if andb(andb(str_eq code "0", notb stderr_present), bounded_drive_families_valid families)
@@ -134,8 +121,7 @@ inductive BoundedReportRequest : Type :=
   | MkBoundedReportRequest : String -> BoundedDriveExpected -> BoundedDriveObserved
       -> Maybe String -> BoundedReportRequest;
 
-def bounded_report_guard (ok : Bool) : Maybe Unit :=
-    if ok then Just Unit MkUnit else Nothing Unit;
+def bounded_report_guard (ok : Bool) : Maybe Unit := if ok then Just Unit MkUnit else Nothing Unit;
 
 def bounded_report_keys (value : Json) (expected : List String) : Bool :=
     let keys : List String := jsonx_object_keys value in
@@ -144,10 +130,8 @@ def bounded_report_keys (value : Json) (expected : List String) : Bool :=
       andb(eq_nat(key_count, length String (nub String str_eq keys)),
         all String (fun (key : String) => elem String str_eq key expected) keys));
 
-def bounded_report_decode_list (A : Type) (decode : Json -> Maybe A)
-    : List Json -> Maybe (List A) :=
-  fix go (values : List Json) : Maybe (List A) :=
-    match values with
+def bounded_report_decode_list (A : Type) (decode : Json -> Maybe A) : List Json -> Maybe (List A) :=
+  fix go (values : List Json) : Maybe (List A) := match values with
     | Nil => Just (List A) (Nil A)
     | Cons value rest => let? (Nothing, Just) : Maybe (List A) do
         let item : A := (decode value)?;
@@ -156,8 +140,7 @@ def bounded_report_decode_list (A : Type) (decode : Json -> Maybe A)
       end
     end;
 
-def bounded_report_optional_string (value : Json) : Maybe (Maybe String) :=
-    match value with
+def bounded_report_optional_string (value : Json) : Maybe (Maybe String) := match value with
     | JNull => Just (Maybe String) (Nothing String)
     | JStr text => Just (Maybe String) (Just String text)
     | JNum _ => Nothing (Maybe String) | JBool _ => Nothing (Maybe String)
@@ -173,8 +156,7 @@ def bounded_report_decode_count (value : Json) (key : String) : Maybe String :=
 
 def bounded_report_decode_banner (value : Json) : Maybe BoundedDriveBanner :=
     let? (Nothing, Just) : Maybe BoundedDriveBanner do
-      (bounded_report_guard
-        (bounded_report_keys value ["files", "findings", "rejected", "families"]))?;
+      (bounded_report_guard (bounded_report_keys value ["files", "findings", "rejected", "families"]))?;
       let files : String := (bounded_report_decode_count value "files")?;
       let findings : String := (bounded_report_decode_count value "findings")?;
       let rejected : String := (bounded_report_decode_count value "rejected")?;
@@ -184,8 +166,7 @@ def bounded_report_decode_banner (value : Json) : Maybe BoundedDriveBanner :=
 
 def bounded_report_decode_expected (value : Json) : Maybe BoundedDriveExpected :=
     let? (Nothing, Just) : Maybe BoundedDriveExpected do
-      (bounded_report_guard
-        (bounded_report_keys value ["files", "families", "path"]))?;
+      (bounded_report_guard (bounded_report_keys value ["files", "families", "path"]))?;
       let files_json : Json := (jsonx_get value "files")?;
       let files : Maybe String := (bounded_report_optional_string files_json)?;
       let families_json : Json := (jsonx_get value "families")?;
@@ -202,11 +183,9 @@ def bounded_report_decode (value : Json) : Maybe BoundedReportRequest :=
         ["kind", "mode", "expected", "banners", "finding_paths", "rejection_paths",
          "stdout_unreported", "stderr_unexpected", "exit", "family_metadata"]))?;
       let kind : String := (jsonx_get_string value "kind")?;
-      (bounded_report_guard
-        (str_eq kind "ouro.analyze-bounded-report-request.v1"))?;
+      (bounded_report_guard (str_eq kind "ouro.analyze-bounded-report-request.v1"))?;
       let mode : String := (jsonx_get_string value "mode")?;
-      (bounded_report_guard
-        (elem String str_eq mode ["banner", "verify", "families"]))?;
+      (bounded_report_guard (elem String str_eq mode ["banner", "verify", "families"]))?;
       let expected_json : Json := (jsonx_get value "expected")?;
       let expected : BoundedDriveExpected := (bounded_report_decode_expected expected_json)?;
       let banners_json : List Json := (jsonx_get_array value "banners")?;
@@ -244,19 +223,15 @@ def bounded_report_response (banner : Maybe BoundedDriveBanner) (families : Mayb
 def bounded_report_result (request : BoundedReportRequest) : Pair Json Nat :=
     let (MkBoundedReportRequest mode expected observed metadata) := request in
     let (MkBoundedDriveObserved banners _ _ _ extra_stderr code) := observed in
-    if str_eq mode "families" then
-      match bounded_drive_selected_families metadata code extra_stderr with
-      | Nothing => MkPair Json Nat
-          (bounded_report_response (Nothing BoundedDriveBanner) (Nothing String)
+    if str_eq mode "families" then match bounded_drive_selected_families metadata code extra_stderr with
+      | Nothing => MkPair Json Nat (bounded_report_response (Nothing BoundedDriveBanner) (Nothing String)
             "unavailable native family selection") 1
       | Just families => MkPair Json Nat
           (bounded_report_response (Nothing BoundedDriveBanner) (Just String families) "") 0
       end
-    else
-      match (if str_eq mode "banner" then bounded_drive_banner banners
-             else bounded_drive_verify expected observed) with
-      | Left error => MkPair Json Nat
-          (bounded_report_response (Nothing BoundedDriveBanner) (Nothing String)
+    else match (if str_eq mode "banner" then bounded_drive_banner banners
+                else bounded_drive_verify expected observed) with
+      | Left error => MkPair Json Nat (bounded_report_response (Nothing BoundedDriveBanner) (Nothing String)
             (bounded_drive_error_message error)) 1
       | Right banner => MkPair Json Nat
           (bounded_report_response (Just BoundedDriveBanner banner) (Nothing String) "") 0
@@ -269,8 +244,7 @@ inductive BoundedNativeReportError : Type :=
   | BoundedNativeReportStatus : Nat -> BoundedNativeReportError
   | BoundedNativeReportPolicy : BoundedDriveReportError -> BoundedNativeReportError;
 
-def bounded_native_report_stream_limit : Nat :=
-    mul(16, mul(mul 32 32, mul 32 32));
+def bounded_native_report_stream_limit : Nat := mul(16, mul(mul 32 32, mul 32 32));
 
 def bounded_native_report_byte_limit : Nat :=
     add bounded_native_report_stream_limit bounded_native_report_stream_limit;
@@ -283,12 +257,9 @@ def bounded_native_report_size_valid (output_bytes : Nat) (error_bytes : Nat) : 
 def bounded_native_report_chars_from (accept : Nat -> Bool) (text : String) (start : Nat) : Bool :=
     let bytes : Nat := str_len text in
     (fix go (fuel : Nat) (offset : Nat) : Bool :=
-      if eq_nat offset bytes then True
-      else match fuel with
+      if eq_nat offset bytes then True else match fuel with
       | Z => False
-      | S remaining =>
-          if accept (prim_string_byte_at text offset) then go remaining (S offset)
-          else False
+      | S remaining => if accept (prim_string_byte_at text offset) then go remaining (S offset) else False
       end) (sub bytes start) start;
 
 def bounded_native_report_chars (accept : Nat -> Bool) (text : String) : Bool :=
@@ -304,16 +275,13 @@ def bounded_native_report_count (text : String) : Bool :=
 def bounded_native_report_line (stream : ProcessCaptureStream) (text : String) (start : Nat)
     : Either BoundedNativeReportError (Pair String Nat) :=
     let bytes : Nat := str_len text in
-    (fix go (fuel : Nat) (offset : Nat)
-        : Either BoundedNativeReportError (Pair String Nat) :=
+    (fix go (fuel : Nat) (offset : Nat) : Either BoundedNativeReportError (Pair String Nat) :=
       if eq_nat offset bytes then
         Left BoundedNativeReportError (Pair String Nat) (BoundedNativeReportNewline stream)
       else match fuel with
       | Z => Left BoundedNativeReportError (Pair String Nat) (BoundedNativeReportNewline stream)
-      | S remaining =>
-          let byte : Nat := prim_string_byte_at text offset in
-          if eq_nat byte 10 then
-            Right BoundedNativeReportError (Pair String Nat)
+      | S remaining => let byte : Nat := prim_string_byte_at text offset in
+          if eq_nat byte 10 then Right BoundedNativeReportError (Pair String Nat)
               (MkPair String Nat (str_slice text start (sub offset start)) (S offset))
           else if eq_nat byte 13 then
             if andb(ltb_nat (S offset) bytes, eq_nat(prim_string_byte_at text (S offset), 10)) then
@@ -336,9 +304,7 @@ def bounded_native_report_literal_at (text : String) (offset : Nat) (literal : S
     let width : Nat := str_len literal in
     if notb (leb_nat offset bytes) then False
     else if notb (leb_nat width (sub bytes offset)) then False
-    else
-      (fix go (fuel : Nat) (index : Nat) : Bool :=
-        match fuel with
+    else (fix go (fuel : Nat) (index : Nat) : Bool := match fuel with
         | Z => True
         | S remaining =>
             if eq_nat(prim_string_byte_at text (add offset index), prim_string_byte_at literal index)
@@ -347,46 +313,36 @@ def bounded_native_report_literal_at (text : String) (offset : Nat) (literal : S
 
 def bounded_native_report_span_after (accept : Nat -> Bool) (text : String) (bytes : Nat)
     (start : Nat) : Nat :=
-    (fix go (fuel : Nat) (offset : Nat) : Nat :=
-      match fuel with
+    (fix go (fuel : Nat) (offset : Nat) : Nat := match fuel with
       | Z => offset
-      | S remaining =>
-          if notb (ltb_nat offset bytes) then offset
-          else if accept (prim_string_byte_at text offset) then go remaining (S offset)
-          else offset
+      | S remaining => if notb (ltb_nat offset bytes) then offset
+          else if accept (prim_string_byte_at text offset) then go remaining (S offset) else offset
       end) (sub bytes start) start;
 
 def bounded_native_report_span_before (accept : Nat -> Bool) (text : String) (bytes : Nat)
     (stop : Nat) : Nat :=
-    (fix go (offset : Nat) : Nat :=
-      match offset with
+    (fix go (offset : Nat) : Nat := match offset with
       | Z => Z
-      | S before =>
-          if notb (ltb_nat before bytes) then offset
-          else if accept (prim_string_byte_at text before) then go before
-          else offset
+      | S before => if notb (ltb_nat before bytes) then offset
+          else if accept (prim_string_byte_at text before) then go before else offset
       end) stop;
 
 def bounded_native_report_location (text : String) (bytes : Nat) (stop : Nat) : Maybe Nat :=
     if notb (leb_nat stop bytes) then Nothing Nat
-    else
-      let column : Nat := bounded_native_report_span_before is_digit text bytes stop in
+    else let column : Nat := bounded_native_report_span_before is_digit text bytes stop in
       if notb (ltb_nat column stop) then Nothing Nat
       else if andb(eq_nat(prim_string_byte_at text column, 48), notb (eq_nat (S column) stop))
         then Nothing Nat
       else match column with
       | Z => Nothing Nat
-      | S before_column =>
-          if notb (eq_nat(prim_string_byte_at text before_column, 58)) then Nothing Nat
-          else
-            let line : Nat := bounded_native_report_span_before is_digit text bytes before_column in
+      | S before_column => if notb (eq_nat(prim_string_byte_at text before_column, 58)) then Nothing Nat
+          else let line : Nat := bounded_native_report_span_before is_digit text bytes before_column in
             if notb (ltb_nat line before_column) then Nothing Nat
             else if andb(eq_nat(prim_string_byte_at text line, 48),
               notb (eq_nat (S line) before_column)) then Nothing Nat
             else match line with
             | Z => Nothing Nat
-            | S path_end =>
-                if andb(notb (eq_nat path_end Z), eq_nat(prim_string_byte_at text path_end, 58))
+            | S path_end => if andb(notb (eq_nat path_end Z), eq_nat(prim_string_byte_at text path_end, 58))
                 then Just Nat path_end else Nothing Nat
             end
       end;
@@ -396,22 +352,18 @@ def bounded_native_report_rule_char (byte : Nat) : Bool :=
 
 def bounded_native_report_header_fields (text : String) (bytes : Nat) (start : Nat) : Bool :=
     if notb (bounded_native_report_literal_at text start "OURO-") then False
-    else
-      let letters : Nat := add start 5 in
+    else let letters : Nat := add start 5 in
       let digits : Nat := bounded_native_report_span_after is_upper text bytes letters in
       if notb (ltb_nat letters digits) then False
-      else
-        let code_end : Nat := bounded_native_report_span_after is_digit text bytes digits in
+      else let code_end : Nat := bounded_native_report_span_after is_digit text bytes digits in
         if notb (ltb_nat digits code_end) then False
         else if notb (bounded_native_report_literal_at text code_end "] ") then False
-        else
-          let owner : Nat := add code_end 2 in
+        else let owner : Nat := add code_end 2 in
           let owner_end : Nat := bounded_native_report_span_after bounded_drive_family_char
             text bytes owner in
           if notb (ltb_nat owner owner_end) then False
           else if notb (bounded_native_report_literal_at text owner_end "/") then False
-          else
-            let rule : Nat := S owner_end in
+          else let rule : Nat := S owner_end in
             let rule_end : Nat := bounded_native_report_span_after bounded_native_report_rule_char
               text bytes rule in
             andb(ltb_nat rule rule_end, bounded_native_report_literal_at text rule_end ": ");
@@ -421,11 +373,9 @@ def bounded_native_report_finding (line : String) : Maybe String :=
     let bytes : Nat := str_len line in
     let warning : String := ": warning[" in
     let error : String := ": error[" in
-    (fix go (fuel : Nat) (offset : Nat) : Maybe String :=
-      match fuel with
+    (fix go (fuel : Nat) (offset : Nat) : Maybe String := match fuel with
       | Z => Nothing String
-      | S remaining =>
-          let start : Maybe Nat :=
+      | S remaining => let start : Maybe Nat :=
             if bounded_native_report_literal_at line offset warning then Just Nat (add offset 10)
             else if bounded_native_report_literal_at line offset error then Just Nat (add offset 8)
             else Nothing Nat in
@@ -433,8 +383,7 @@ def bounded_native_report_finding (line : String) : Maybe String :=
             | Nothing => Nothing Nat
             | Just fields => match bounded_native_report_location line bytes offset with
               | Nothing => Nothing Nat
-              | Just path_end =>
-                  if bounded_native_report_header_fields line bytes fields
+              | Just path_end => if bounded_native_report_header_fields line bytes fields
                   then Just Nat path_end else Nothing Nat
               end
             end in
@@ -489,13 +438,11 @@ def bounded_native_report_output_step (line : String) (state : BoundedNativeRepo
     let (MkBoundedNativeReportOutput banners paths extra phase completed) := state in
     match phase with
     | BoundedNativeReportHead => bounded_native_report_output_head line state
-    | BoundedNativeReportHint =>
-        if str_starts line "  hint: " then
+    | BoundedNativeReportHint => if str_starts line "  hint: " then
           MkBoundedNativeReportOutput banners paths extra BoundedNativeReportWitness completed
         else bounded_native_report_output_head line
           (MkBoundedNativeReportOutput banners paths True BoundedNativeReportHead completed)
-    | BoundedNativeReportWitness =>
-        if str_starts line "  witness: " then
+    | BoundedNativeReportWitness => if str_starts line "  witness: " then
           MkBoundedNativeReportOutput banners paths extra BoundedNativeReportHead completed
         else bounded_native_report_output_head line
           (MkBoundedNativeReportOutput banners paths True BoundedNativeReportHead completed)
@@ -506,15 +453,13 @@ def bounded_native_report_fold_lines (State : Type) (Report : Type)
     (step : String -> State -> State) (finish : State -> Report) (text : String)
     : Nat -> Nat -> State -> Either BoundedNativeReportError Report :=
     let bytes : Nat := str_len text in
-    fix scan (fuel : Nat) (offset : Nat) (state : State)
-        : Either BoundedNativeReportError Report :=
+    fix scan (fuel : Nat) (offset : Nat) (state : State) : Either BoundedNativeReportError Report :=
       if eq_nat offset bytes then Right BoundedNativeReportError Report (finish state)
       else match fuel with
       | Z => Left BoundedNativeReportError Report exhausted
       | S remaining => match bounded_native_report_line stream text offset with
         | Left error => Left BoundedNativeReportError Report error
-        | Right row => let (MkPair line next) := row in
-            scan remaining next (step line state)
+        | Right row => let (MkPair line next) := row in scan remaining next (step line state)
         end
       end;
 
@@ -538,14 +483,12 @@ def bounded_native_report_errors (text : String)
     : Either BoundedNativeReportError (Pair (List String) Bool) :=
     bounded_native_report_fold_lines (Pair (List String) Bool) (Pair (List String) Bool)
       CaptureStderr (BoundedNativeReportNewline CaptureStderr)
-      (fun (line : String) (state : Pair (List String) Bool) =>
-        let (MkPair paths extra) := state in
+      (fun (line : String) (state : Pair (List String) Bool) => let (MkPair paths extra) := state in
         match bounded_native_report_rejection line with
         | Nothing => if extra then state else MkPair (List String) Bool paths True
         | Just path => MkPair (List String) Bool (Cons String path paths) extra
         end)
-      (fun (state : Pair (List String) Bool) =>
-        let (MkPair paths extra) := state in
+      (fun (state : Pair (List String) Bool) => let (MkPair paths extra) := state in
         MkPair (List String) Bool (reverse_lin String paths) extra)
       text (str_len text) Z (MkPair (List String) Bool [] False);
 
@@ -564,8 +507,7 @@ def bounded_native_report_observe (result : ProcResult)
         (let (MkBoundedNativeReportOutput banners paths extra phase _) := output_state in
         let pending : Bool := match phase with
           | BoundedNativeReportHead => False
-          | BoundedNativeReportHint => True
-          | BoundedNativeReportWitness => True
+          | BoundedNativeReportHint => True | BoundedNativeReportWitness => True
           end in
         MkBoundedDriveObserved (reverse_lin BoundedDriveBanner banners) (reverse_lin String paths)
           (fst (List String) Bool error_state) (orb extra pending)
@@ -573,8 +515,7 @@ def bounded_native_report_observe (result : ProcResult)
       end;
 
 def bounded_native_report_verify (expected : BoundedDriveExpected) (result : ProcResult)
-    : Either BoundedNativeReportError BoundedDriveBanner :=
-    match bounded_native_report_observe result with
+    : Either BoundedNativeReportError BoundedDriveBanner := match bounded_native_report_observe result with
     | Left error => Left BoundedNativeReportError BoundedDriveBanner error
     | Right observed => match bounded_drive_verify expected observed with
       | Left error => Left BoundedNativeReportError BoundedDriveBanner (BoundedNativeReportPolicy error)

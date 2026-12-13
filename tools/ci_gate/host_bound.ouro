@@ -1,35 +1,24 @@
 -- Stable report over the complete Python/shell migration inventory.
 
-import "host_inventory.ouro",
-  "report.ouro",
-  "../repo_gate/paths.ouro",
-  "../quality/json_surface.ouro",
-  "../../std/fsx.ouro",
-  "../../std/json.ouro",
-  "../../std/stringx.ouro",
-  "../../std/format.ouro";
+import "host_inventory.ouro", "report.ouro", "../repo_gate/paths.ouro",
+  "../quality/json_surface.ouro", "../../std/fsx.ouro", "../../std/json.ouro",
+  "../../std/stringx.ouro", "../../std/format.ouro";
 
 
-def host_json_kv (key : String) (value : Json) : Pair String Json :=
-    MkPair String Json key value;
+def host_json_kv (key : String) (value : Json) : Pair String Json := MkPair String Json key value;
 
 
 def host_string_json (s : String) : Json := JStr s;
 
 
-def host_strings_json (xs : List String) : Json :=
-    JArr (map String Json host_string_json xs);
+def host_strings_json (xs : List String) : Json := JArr (map String Json host_string_json xs);
 
 
 def host_maybe_string_json (m : Maybe String) : Json :=
-    match m with
-    | Nothing => JNull
-    | Just s => JStr s
-    end;
+    match m with | Nothing => JNull | Just s => JStr s end;
 
 
-def host_replacement_text (h : HostPath) : String :=
-    host_replacement h ?? "null";
+def host_replacement_text (h : HostPath) : String := host_replacement h ?? "null";
 
 
 def host_path_json (h : HostPath) : Json :=
@@ -80,8 +69,7 @@ def host_line (h : HostPath) : String :=
 
 def host_bound_summary_text (report_path : String) : String :=
     str_unlines
-      (Cons String
-        (str_cat4 "HOST_BOUND_SUMMARY paths="
+      (Cons String (str_cat4 "HOST_BOUND_SUMMARY paths="
           (show_nat (length HostPath host_bound_paths)) " report=" report_path)
         (map HostPath String host_line host_bound_paths));
 
@@ -99,11 +87,10 @@ def write_ci_result_report (profile : String) (result : CiResult) : IO Unit :=
 def ci_forget_report (path : String) : IO Unit :=
     match! fs_is_dir path with
     | True => do eprintln (str_concat "CI report is a directory: " path); exit 1
-    | False =>
-        match! fsx_remove_if_exists path with
-        | Left error => do eprintln (fs_error_message error); exit 1
-        | Right _ => io_unit
-        end
+    | False => match! fsx_remove_if_exists path with
+      | Left error => do eprintln (fs_error_message error); exit 1
+      | Right _ => io_unit
+      end
     end
 
 
@@ -118,44 +105,34 @@ def host_bound_bool_issue (ok : Bool) (reason : String) : List String :=
 def host_bound_validation_issues (command_ok : Bool) (report_ok : Bool)
     (validation_report : String) : List String :=
     append String
-      (host_bound_bool_issue command_ok
-        "inventory consistency validation command failed")
+      (host_bound_bool_issue command_ok "inventory consistency validation command failed")
       (host_bound_bool_issue report_ok
         (str_concat "required native validation report missing, malformed, or non-passing: "
           validation_report));
 
 
-def host_bound_status (passed : Bool) : String :=
-    if passed then "pass" else "fail";
+def host_bound_status (passed : Bool) : String := if passed then "pass" else "fail";
 
 
 def host_bound_result (passed : Bool) (code : Nat) (log_path : String)
-    (gate_report : String) (validation_report : String)
-    (command_ok : Bool) (report_ok : Bool) : CiResult :=
+    (gate_report : String) (validation_report : String) (command_ok : Bool) (report_ok : Bool) : CiResult :=
     MkCiResult "host-bound-report" (host_bound_status passed)
       internal_host_bound_argv True True Z (Just Nat code) log_path gate_report
       (host_bound_validation_issues command_ok report_ok validation_report);
 
 
 def json_string_field_eq (doc : Json) (key : String) (want : String) : Bool :=
-    match gate_jsonx_get_string doc key with
-    | Nothing => False
-    | Just got => str_eq got want
-    end;
+    match gate_jsonx_get_string doc key with | Nothing => False | Just got => str_eq got want end;
 
 -- JSON getters select the first matching key. Later duplicates can hide failure.
 def host_bound_json_unique_object (doc : Json) : Bool :=
     if let JObj fields := doc then
-      let keys : List String :=
-        map (Pair String Json) String (fst String Json) fields in
+      let keys : List String := map (Pair String Json) String (fst String Json) fields in
       eq_nat(length String keys, length(String, nub String str_eq keys))
     else False;
 
 def host_bound_json_empty_array (doc : Json) (key : String) : Bool :=
-    match gate_jsonx_get_array doc key with
-    | Nothing => False
-    | Just values => nullb Json values
-    end;
+    match gate_jsonx_get_array doc key with | Nothing => False | Just values => nullb Json values end;
 
 def host_bound_validation_metric_ok (metric : Json) : Bool :=
     match gate_jsonx_get_string metric "name" with
@@ -173,11 +150,10 @@ def host_bound_validation_gate_ok (gate : Json) : Bool :=
       | Nothing => False
       | Just _ => match gate_jsonx_get_array gate "metrics" with
         | Nothing => False
-        | Just metrics =>
-            andb (host_bound_json_unique_object gate)
-              (andb (json_string_field_eq gate "status" "pass")
-                (andb (host_bound_json_empty_array gate "issues")
-                  (all Json host_bound_validation_metric_ok metrics)))
+        | Just metrics => andb (host_bound_json_unique_object gate)
+            (andb (json_string_field_eq gate "status" "pass")
+              (andb (host_bound_json_empty_array gate "issues")
+                (all Json host_bound_validation_metric_ok metrics)))
         end
       end
     end;
@@ -185,25 +161,18 @@ def host_bound_validation_gate_ok (gate : Json) : Bool :=
 def host_bound_validation_report_text_ok (text : String) : Bool :=
     match gate_parse_json text with
     | Nothing => False
-    | Just doc =>
-      match gate_jsonx_get_bool doc "pass" with
+    | Just doc => match gate_jsonx_get_bool doc "pass" with
       | Nothing => False
-      | Just passed =>
-        match gate_jsonx_get_array doc "gates" with
+      | Just passed => match gate_jsonx_get_array doc "gates" with
         | Nothing => False
-        | Just gates =>
-          andb passed
-            (andb (notb (nullb Json gates))
+        | Just gates => andb passed (andb (notb (nullb Json gates))
               (andb (host_bound_json_unique_object doc)
                 (andb (all Json host_bound_validation_gate_ok gates)
                   (andb (host_bound_json_empty_array doc "issues")
-                    (andb (json_string_field_eq doc "kind"
-                        "ouro.repo-gate-report.v1")
+                    (andb (json_string_field_eq doc "kind" "ouro.repo-gate-report.v1")
                       (andb (json_string_field_eq doc "version" "1")
-                        (andb (json_string_field_eq doc "profile"
-                            "control-plane-native")
-                          (andb (json_string_field_eq doc "execution_backend"
-                              "ouro-native-repo-gate")
+                        (andb (json_string_field_eq doc "profile" "control-plane-native")
+                          (andb (json_string_field_eq doc "execution_backend" "ouro-native-repo-gate")
                             (json_string_field_eq doc "execution_mode" "native")))))))))
         end
       end
@@ -217,24 +186,19 @@ def host_bound_validation_report_ok (validation_report : String) : IO Bool :=
     end
 
 
-def host_bound_effective_code (command_ok : Bool) (report_ok : Bool)
-    (code : Nat) : Nat :=
+def host_bound_effective_code (command_ok : Bool) (report_ok : Bool) (code : Nat) : Nat :=
     if andb command_ok report_ok then code
-    else if eq_nat code Z then S Z
-    else code;
+    else if eq_nat code Z then S Z else code;
 
 
-def finish_host_bound_profile (profile : String) (out : String)
-    (report_path : String) (validation_report : String)
-    (command_ok : Bool) (report_ok : Bool) (code : Nat) : IO Unit :=
+def finish_host_bound_profile (profile : String) (out : String) (report_path : String)
+    (validation_report : String) (command_ok : Bool) (report_ok : Bool) (code : Nat) : IO Unit :=
     let passed : Bool := andb command_ok report_ok in
-    let effective_code : Nat :=
-      host_bound_effective_code command_ok report_ok code in
+    let effective_code : Nat := host_bound_effective_code command_ok report_ok code in
     let log_path : String := fs_child out "host-bound.log" in
     let gate_report : String := fs_child out "host-bound-report.json" in
     let result : CiResult :=
-      host_bound_result passed effective_code log_path gate_report validation_report
-        command_ok report_ok in
+      host_bound_result passed effective_code log_path gate_report validation_report command_ok report_ok in
     let summary_path : String := fs_child out "ci-summary.json" in
     do repo_write(report_path, host_bound_report_string passed validation_report);
        repo_write(log_path, str_concat(host_bound_summary_text report_path, "\n"));
@@ -262,5 +226,4 @@ def run_host_bound_profile_with (profile : String) (root : String) (out : String
 
 
 def list_host_bound_profile : IO Unit :=
-    do println "INFO host-bound-report internal host-bound control-plane inventory";
-       exit 0
+    do println "INFO host-bound-report internal host-bound control-plane inventory"; exit 0

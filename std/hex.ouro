@@ -5,66 +5,46 @@ inductive HexDecodeError : Type :=
   | HexOddLength : Nat -> HexDecodeError
   | HexInputLimit : Nat -> HexDecodeError;
 
-private def hex_drop_one (value : Nat) : Nat :=
-    match value with | Z => Z | S rest => rest end;
+private def hex_drop_one (value : Nat) : Nat := if let S rest := value then rest else Z;
 
 private def hex_drop_three (value : Nat) : Nat :=
-    match value with
-    | Z => Z
-    | S first => match first with
-      | Z => Z
-      | S second => hex_drop_one second
-      end
-    end;
+    if let S first := value then
+      if let S second := first then hex_drop_one second else Z
+    else Z;
 
-private def hex_drop_four (value : Nat) : Nat :=
-    hex_drop_one (hex_drop_three value);
+private def hex_drop_four (value : Nat) : Nat := hex_drop_one (hex_drop_three value);
 
-private def hex_drop_eight (value : Nat) : Nat :=
-    hex_drop_four (hex_drop_four value);
+private def hex_drop_eight (value : Nat) : Nat := hex_drop_four (hex_drop_four value);
 
-private def hex_drop_sixteen (value : Nat) : Nat :=
-    hex_drop_eight (hex_drop_eight value);
+private def hex_drop_sixteen (value : Nat) : Nat := hex_drop_eight (hex_drop_eight value);
 
-private def hex_add_four (value : Nat) : Nat :=
-    S (S (S (S value)));
+private def hex_add_four (value : Nat) : Nat := S (S (S (S value)));
 
 -- Use constructor zero so packed small naturals can share the successor cache.
 private def hex_small_chain : Nat -> Nat :=
-    fix build (value : Nat) : Nat :=
-      match value with | Z => Z | S rest => S (build rest) end;
+    fix build (value : Nat) : Nat := if let S rest := value then S (build rest) else Z;
 
 private def hex_letter_value (letter : Nat) : Maybe Nat :=
-    match hex_drop_one (hex_drop_four letter) with
-    | Z => Just Nat (S (S (hex_add_four (hex_add_four (hex_small_chain letter)))))
-    | S _ => Nothing Nat
-    end;
+    if let Z := hex_drop_one (hex_drop_four letter) then
+      Just Nat (S (S (hex_add_four (hex_add_four (hex_small_chain letter)))))
+    else Nothing Nat;
 
 -- Return 0..15 for an ASCII hexadecimal digit in either case.
 def hex_digit_value (code : Nat) : Maybe Nat :=
-    match hex_drop_three (hex_drop_four (hex_drop_eight (hex_drop_sixteen (hex_drop_sixteen code)))) with
-    | Z => Nothing Nat
-    | S digit => match hex_drop_one (hex_drop_eight digit) with
-      | Z => Just Nat digit
-      | S _ => match hex_drop_sixteen digit with
-        | Z => Nothing Nat
-        | S upper => match hex_letter_value upper with
-          | Just value => Just Nat value
-          | Nothing => match hex_drop_three (hex_drop_four (hex_drop_eight (hex_drop_sixteen upper))) with
-            | Z => Nothing Nat
-            | S lower => hex_letter_value lower
-            end
-          end
-        end
-      end
-    end;
+    if let S digit := hex_drop_three (hex_drop_four (hex_drop_eight (hex_drop_sixteen (hex_drop_sixteen code)))) then
+      if let Z := hex_drop_one (hex_drop_eight digit) then Just Nat digit
+      else if let S upper := hex_drop_sixteen digit then
+        if let Just value := hex_letter_value upper then Just Nat value
+        else if let S lower := hex_drop_three (hex_drop_four (hex_drop_eight (hex_drop_sixteen upper))) then
+          hex_letter_value lower
+        else Nothing Nat
+      else Nothing Nat
+    else Nothing Nat;
 
 private def hex_octet (high : Nat) (low : Nat) : Nat :=
     (fix pack (left : Nat) (value : Nat) : Nat :=
-      match left with
-      | Z => value
-      | S rest => pack rest (hex_add_four (hex_add_four (hex_add_four (hex_add_four value))))
-      end) high (hex_small_chain low);
+      if let S rest := left then pack rest (hex_add_four (hex_add_four (hex_add_four (hex_add_four value))))
+      else value) high (hex_small_chain low);
 
 private inductive HexOutput : Type :=
   | HexEmpty : HexOutput
@@ -82,22 +62,16 @@ private inductive HexScan : Type :=
   | HexFault : HexPairFault -> List Nat -> HexScan;
 
 private def hex_scan_pair (input : List Nat) : HexScan :=
-    match input with
-    | Nil => HexEnd [] HexEmpty
-    | Cons first after_first => match hex_digit_value first with
-      | Nothing => HexFault HexFirstInvalid []
-      | Just high => match after_first with
-        | Nil => HexFault HexUnmatched []
-        | Cons second rest => match hex_digit_value second with
-          | Nothing => HexFault HexSecondInvalid []
-          | Just low => HexFull rest (HexOctet (hex_octet high low))
-          end
-        end
-      end
-    end;
+    if let Cons first after_first := input then
+      if let Just high := hex_digit_value first then
+        if let Cons second rest := after_first then
+          if let Just low := hex_digit_value second then HexFull rest (HexOctet (hex_octet high low))
+          else HexFault HexSecondInvalid []
+        else HexFault HexUnmatched []
+      else HexFault HexFirstInvalid []
+    else HexEnd [] HexEmpty;
 
-private def hex_join (depth : Nat) (left : HexOutput) (right : HexScan) : HexScan :=
-    match right with
+private def hex_join (depth : Nat) (left : HexOutput) (right : HexScan) : HexScan := match right with
     | HexFull rest output => HexFull rest (HexJoined left output)
     | HexEnd powers output => HexEnd (Cons Nat depth powers) (HexJoined left output)
     | HexFault kind powers => HexFault kind (Cons Nat depth powers)
@@ -105,42 +79,28 @@ private def hex_join (depth : Nat) (left : HexOutput) (right : HexScan) : HexSca
 
 private def hex_scan_blocks : Nat -> List Nat -> HexScan :=
     fix scan (depth : Nat) (input : List Nat) : HexScan :=
-      match depth with
-      | Z => hex_scan_pair input
-      | S smaller =>
-          let left : HexScan := scan smaller input in
-          match left with
-          | HexFull rest output => hex_join smaller output (scan smaller rest)
-          | HexEnd _ _ => left
-          | HexFault _ _ => left
-        end
-      end;
+      if let S smaller := depth then
+        let left : HexScan := scan smaller input in
+        if let HexFull rest output := left then hex_join smaller output (scan smaller rest) else left
+      else hex_scan_pair input;
 
 private def hex_advance_power : Nat -> Nat -> Nat :=
     fix advance (power : Nat) (start : Nat) : Nat :=
-      match power with
-      | Z => S start
-      | S lower => match lower with
-        | Z => S (S start)
-        | S next => match next with
-          | Z => hex_add_four start
-          | S _ => advance lower (advance lower start)
-          end
-        end
-      end;
+      if let S lower := power then
+        if let S next := lower then
+          if let Z := next then hex_add_four start else advance lower (advance lower start)
+        else S (S start)
+      else S start;
 
 private def hex_position (count_encoded_bytes : Bool) (powers : List Nat) : Nat :=
     (fix position (pending : List Nat) (count : Nat) : Nat :=
-      match pending with
-      | Nil => count
-      | Cons power rest =>
-          let exponent : Nat := if count_encoded_bytes then S power else power in
-          position rest (hex_advance_power exponent count)
-      end) powers Z;
+      if let Cons power rest := pending then
+        let exponent : Nat := if count_encoded_bytes then S power else power in
+        position rest (hex_advance_power exponent count)
+      else count) powers Z;
 
 private def hex_collect : HexOutput -> List Nat -> List Nat :=
-    fix collect (tree : HexOutput) (suffix : List Nat) : List Nat :=
-      match tree with
+    fix collect (tree : HexOutput) (suffix : List Nat) : List Nat := match tree with
       | HexEmpty => suffix
       | HexOctet byte => Cons Nat byte suffix
       | HexJoined left right => collect left (collect right suffix)
@@ -148,8 +108,7 @@ private def hex_collect : HexOutput -> List Nat -> List Nat :=
 
 private def hex_decode_blocks (depth : Nat) (input : List Nat) : Either HexDecodeError (Pair Nat (List Nat)) :=
     match hex_scan_blocks depth input with
-    | HexFault kind powers =>
-        let offset : Nat := hex_position True powers in
+    | HexFault kind powers => let offset : Nat := hex_position True powers in
         let error : HexDecodeError := match kind with
           | HexFirstInvalid => HexInvalidDigit offset
           | HexSecondInvalid => HexInvalidDigit (S offset)

@@ -5,10 +5,7 @@
 -- @entry analyze_cfg
 -- @entry cfg_cyclomatic
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro",
-  "ast.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro";
 
 -- empty match; one-arm match binding nothing (constructor); fix whose body
 -- never matches on one of its parameters (name); arm repeating an earlier
@@ -21,40 +18,24 @@ inductive CfgIssue : Type :=
 
 def cfg_inil : List CfgIssue := [];
 
-def cfg_icons (i : CfgIssue) (is : List CfgIssue) : List CfgIssue :=
-    Cons CfgIssue i is;
+def cfg_icons (i : CfgIssue) (is : List CfgIssue) : List CfgIssue := Cons CfgIssue i is;
 
-def cfg_append (xs : List CfgIssue) (ys : List CfgIssue) : List CfgIssue :=
-    append CfgIssue xs ys;
+def cfg_append (xs : List CfgIssue) (ys : List CfgIssue) : List CfgIssue := append CfgIssue xs ys;
 
-def cfg_max1 (n : Nat) : Nat :=
-    match n with
-    | Z => S Z
-    | S _ => n
-    end;
+def cfg_max1 (n : Nat) : Nat := if let Z := n then S Z else n;
 
 -- Cyclomatic complexity: 1 + sum over matches of max(arms, 1).
-def cfg_cyclo_go : Ast -> Nat :=
-  fun (root : Ast) =>
+def cfg_cyclo_go : Ast -> Nat := fun (root : Ast) =>
     (fix cfg_cyclo_go (fuel : Nat) (a : Ast) : Nat :=
-      match fuel with
-      | Z => Z
-      | S remaining =>
-          let descend (child : Ast) : Nat := cfg_cyclo_go remaining child in
-          let children : List Ast := ast_children a in
-          let own : Nat :=
-            if ast_is tag_match a then
-              match children with
-              | Nil => Z
-              | Cons _ rest =>
-                  match rest with
-                  | Nil => Z
-                  | Cons branches _ => cfg_max1 (ast_arm_count branches)
-                  end
-              end
-            else Z in
-          add(own, ast_sum (map Ast Nat descend children))
-      end) (ast_size root) root;
+      if let S remaining := fuel then let descend (child : Ast) : Nat := cfg_cyclo_go remaining child in
+        let children : List Ast := ast_children a in
+        let own : Nat := if ast_is tag_match a then
+            if let Cons _ rest := children then
+              if let Cons branches _ := rest then cfg_max1 (ast_arm_count branches) else Z
+            else Z
+          else Z in
+        add(own, ast_sum (map Ast Nat descend children))
+      else Z) (ast_size root) root;
 
 def cfg_cyclomatic (a : Ast) : Nat := S (cfg_cyclo_go a);
 
@@ -68,9 +49,8 @@ def cfg_dup_arms (ctor_like : List Nat) : Ast -> List Nat -> List CfgIssue :=
   fix cfg_dup_arms (b : Ast) (seen : List Nat) : List CfgIssue :=
     if let ABranch ctor binders _ rest := b then
       if mem Nat eq_nat ctor seen then cfg_icons(IUnreachableBranch ctor, cfg_dup_arms rest seen)
-      else
-        if cfg_refined ctor_like binders then cfg_dup_arms rest seen
-        else cfg_dup_arms(rest, Cons Nat ctor seen)
+      else if cfg_refined ctor_like binders then cfg_dup_arms rest seen
+      else cfg_dup_arms(rest, Cons Nat ctor seen)
     else cfg_inil;
 
 -- A one-arm match that binds nothing is the arm's body; destructuring a
@@ -78,111 +58,67 @@ def cfg_dup_arms (ctor_like : List Nat) : Ast -> List Nat -> List CfgIssue :=
 -- constructor of an indexed family (`refl`) refines the indices, so matching
 -- on it is the elimination itself.
 def cfg_trivial (dependent : List Nat) (branches : Ast) : List CfgIssue :=
-    match ast_single_binderless_arm branches with
-    | Nothing => cfg_inil
-    | Just ctor =>
-        if mem Nat eq_nat ctor dependent then cfg_inil
-        else cfg_icons(ITrivialMatch ctor, cfg_inil)
-    end;
+    if let Just ctor := ast_single_binderless_arm branches then
+      if mem Nat eq_nat ctor dependent then cfg_inil else cfg_icons(ITrivialMatch ctor, cfg_inil)
+    else cfg_inil;
 
 -- The scrutinee is a name bound with an uninhabited type in scope: a
 -- branchless match on it is ex falso, the kernel's coverage case.
-def cfg_absurd (empty_vars : List Nat) (scrut : Ast) : Bool :=
-    match ast_var_id (ast_peel_ascribe scrut) with
-    | Nothing => False
-    | Just id => mem Nat eq_nat id empty_vars
-    end;
+def cfg_absurd (empty_vars : List Nat) (scrut : Ast) : Bool := ast_var_in empty_vars scrut;
 
 -- Empty, trivial, and unreachable arms of one match; no nested bodies. The
 -- rows of a multi-scrutinee match (`AList` scrutinee) keep only their first
 -- column's constructor, so repeated or single arms say nothing there.
 def cfg_match_issues (ctor_like : List Nat) (dependent : List Nat)
     (empty_vars : List Nat) (scrut : Ast) (branches : Ast) : List CfgIssue :=
-    match ast_arm_count branches with
-    | Z =>
-        if cfg_absurd empty_vars scrut then cfg_inil else cfg_icons(IEmptyMatch Z, cfg_inil)
-    | S _ =>
-        if ast_is tag_list scrut then cfg_inil
-        else
-          cfg_append (cfg_trivial dependent branches)
-            (cfg_dup_arms ctor_like branches (Nil Nat))
-    end;
+    if let Z := ast_arm_count branches then
+      if cfg_absurd empty_vars scrut then cfg_inil else cfg_icons(IEmptyMatch Z, cfg_inil)
+    else if ast_is tag_list scrut then cfg_inil
+    else cfg_append (cfg_trivial dependent branches) (cfg_dup_arms ctor_like branches (Nil Nat));
 
 -- A fix with parameters whose body calls itself but never scrutinises one of
 -- them recurses without a structural check.
 def cfg_fix_issue (r : Nat) (binders : Ast) (body : Ast) : List CfgIssue :=
-    if ast_recursion_unguarded r binders body then cfg_icons(IUncheckedRecursion r, cfg_inil)
-    else cfg_inil;
+    if ast_recursion_unguarded r binders body then cfg_icons(IUncheckedRecursion r, cfg_inil) else cfg_inil;
 
 def cfg_node_issues (ctor_like : List Nat) (dependent : List Nat)
-    (empty_vars : List Nat) (a : Ast) : List CfgIssue :=
-    match a with
-    | AMatch scrut branches =>
-        cfg_match_issues ctor_like dependent empty_vars scrut branches
-    | AIf _ _ _ => cfg_inil
-    | AIfLet _ _ _ _ _ => cfg_inil
-    | ACoalesce _ _ => cfg_inil
+    (empty_vars : List Nat) (a : Ast) : List CfgIssue := match a with
+    | AMatch scrut branches => cfg_match_issues ctor_like dependent empty_vars scrut branches
+    | AIf _ _ _ => cfg_inil | AIfLet _ _ _ _ _ => cfg_inil | ACoalesce _ _ => cfg_inil
     | AFix r binders _ body => cfg_fix_issue r binders body
-    | AVar _ => cfg_inil
-    | AHole _ => cfg_inil
-    | ASort _ => cfg_inil
-    | ANatLit _ => cfg_inil
-    | ARange _ _ _ => cfg_inil
-    | AApp _ _ => cfg_inil
-    | ALam _ _ _ => cfg_inil
-    | APi _ _ _ => cfg_inil
-    | ALet _ _ _ _ => cfg_inil
-    | AAscribe _ _ => cfg_inil
-    | ABinder _ _ _ => cfg_inil
-    | ANoBinder => cfg_inil
-    | ABranch _ _ _ _ => cfg_inil
-    | ANoBranch => cfg_inil
-    | APerform _ _ => cfg_inil
-    | AHandle _ _ => cfg_inil
-    | AClause _ _ _ _ => cfg_inil
-    | ANoClause => cfg_inil
-    | ADo _ => cfg_inil
-    | AList _ => cfg_inil
-    | AListSpread _ _ => cfg_inil
-    | ANamedCall _ _ => cfg_inil
-    | AStr _ => cfg_inil
+    | AVar _ => cfg_inil | AHole _ => cfg_inil | ASort _ => cfg_inil
+    | ANatLit _ => cfg_inil | ARange _ _ _ => cfg_inil | AApp _ _ => cfg_inil
+    | ALam _ _ _ => cfg_inil | APi _ _ _ => cfg_inil | ALet _ _ _ _ => cfg_inil
+    | AAscribe _ _ => cfg_inil | ABinder _ _ _ => cfg_inil | ANoBinder => cfg_inil
+    | ABranch _ _ _ _ => cfg_inil | ANoBranch => cfg_inil | APerform _ _ => cfg_inil
+    | AHandle _ _ => cfg_inil | AClause _ _ _ _ => cfg_inil | ANoClause => cfg_inil
+    | ADo _ => cfg_inil | AList _ => cfg_inil | AListSpread _ _ => cfg_inil
+    | ANamedCall _ _ => cfg_inil | AStr _ => cfg_inil
     end;
 
 -- A binder annotated with an uninhabited inductive (`(e : Empty)`) joins the
 -- names a branchless match may eliminate.
-def cfg_bind (uninhabited : List Nat) (empty_vars : List Nat) (id : Nat) (ann : Ast)
-    : List Nat :=
-    match ast_app_head ann with
-    | Nothing => empty_vars
-    | Just h =>
-        if mem Nat eq_nat h uninhabited then Cons Nat id empty_vars else empty_vars
-    end;
+def cfg_bind (uninhabited : List Nat) (empty_vars : List Nat) (id : Nat) (ann : Ast) : List Nat :=
+    if let Just h := ast_app_head ann then
+      if mem Nat eq_nat h uninhabited then Cons Nat id empty_vars else empty_vars
+    else empty_vars;
 
 def cfg_walk (ctor_like : List Nat) (dependent : List Nat) (uninhabited : List Nat)
-    : List Nat -> Ast -> List CfgIssue :=
-  fun (initial_empty : List Nat) (root : Ast) =>
-    (fix cfg_walk (fuel : Nat) (empty_vars : List Nat) (a : Ast) : List CfgIssue :=
-      match fuel with
+    : List Nat -> Ast -> List CfgIssue := fun (initial_empty : List Nat) (root : Ast) =>
+    (fix cfg_walk (fuel : Nat) (empty_vars : List Nat) (a : Ast) : List CfgIssue := match fuel with
       | Z => cfg_inil
-      | S remaining =>
-          let descend (next_empty_vars : List Nat) (child : Ast) : List CfgIssue :=
+      | S remaining => let descend (next_empty_vars : List Nat) (child : Ast) : List CfgIssue :=
             cfg_walk remaining next_empty_vars child in
-          let here : List CfgIssue :=
-            cfg_node_issues ctor_like dependent empty_vars a in
+          let here : List CfgIssue := cfg_node_issues ctor_like dependent empty_vars a in
           let tag : Nat := ast_tag a in
-          let rest : List CfgIssue :=
-            if eq_nat tag tag_range then cfg_inil
-            else
-              let children : List Ast := ast_children a in
+          let rest : List CfgIssue := if eq_nat tag tag_range then cfg_inil
+            else let children : List Ast := ast_children a in
               if orb(eq_nat tag tag_lam, orb(eq_nat tag tag_pi, eq_nat tag tag_binder)) then
                 -- Only the body sees the new binding. The annotation comes first.
-                match children with
-                | Nil => cfg_inil
-                | Cons ann body =>
-                    let bound : List Nat := cfg_bind uninhabited empty_vars (ast_payload a) ann in
-                    cfg_append (descend empty_vars ann)
-                      (concat_map Ast CfgIssue (descend bound) body)
-                end
+                if let Cons ann body := children then
+                  let bound : List Nat := cfg_bind uninhabited empty_vars (ast_payload a) ann in
+                  cfg_append (descend empty_vars ann) (concat_map Ast CfgIssue (descend bound) body)
+                else cfg_inil
               else concat_map Ast CfgIssue (descend empty_vars) children in
           cfg_append here rest
       end) (ast_size root) initial_empty root;

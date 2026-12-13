@@ -1,8 +1,7 @@
 -- Whole-file syntax rewrite rules for imports, aliases, binds, separators,
 -- lists, and Peano towers. Each rule proposes byte-span edits.
 
-import "scan.ouro",
-  "../../std/format.ouro";
+import "scan.ouro", "../../std/format.ouro";
 
 def fx_rule_dup_import : String := "dup-import";
 def fx_rule_do_bind : String := "do-bind";
@@ -17,59 +16,44 @@ def fx_rule_list_type : String := "list-type";
 def fx_rule_nonrec_fix : String := "nonrec-fix";
 def fx_byte_mod : Nat := 256;
 
-def fx_edit1 (e : FxEdit) : List FxEdit :=
-    [e];
+def fx_edit1 (e : FxEdit) : List FxEdit := [e];
 
-def fx_quote (s : String) : String :=
-    str_cat3 "`" s "`";
+def fx_quote (s : String) : String := str_cat3 "`" s "`";
 
 -- Skip through an optional "as Alias" to the terminating semicolon.
 def fx_import_tail : Nat -> List FxTok -> String -> Maybe (Pair (Pair String FxTok) (List FxTok)) :=
-  fix go (fuel : Nat) (ts : List FxTok) (alias : String)
-      : Maybe (Pair (Pair String FxTok) (List FxTok)) :=
+  fix go (fuel : Nat) (ts : List FxTok) (alias : String) : Maybe (Pair (Pair String FxTok) (List FxTok)) :=
     match fuel with
     | Z => Nothing (Pair(Pair String FxTok, List FxTok))
-    | S fuel2 =>
-        match ts with
-        | Nil => Nothing (Pair(Pair String FxTok, List FxTok))
-        | Cons t rest =>
-            if fx_is_word t ";" then
-              Just (Pair(Pair String FxTok, List FxTok))
-                        (MkPair (Pair String FxTok) (List FxTok)
-                          (MkPair String FxTok alias t) rest)
-            else
-              if fx_is_word t "as" then go fuel2 rest alias
-              else
-                if andb(fx_is_ident t, notb (fx_is_decl_start t)) then
-                  go fuel2 rest (fx_tok_text t)
-                else Nothing (Pair(Pair String FxTok, List FxTok))
-        end
+    | S fuel2 => match ts with
+      | Nil => Nothing (Pair(Pair String FxTok, List FxTok))
+      | Cons t rest => if fx_is_word t ";" then
+          Just (Pair(Pair String FxTok, List FxTok))
+            (MkPair (Pair String FxTok) (List FxTok) (MkPair String FxTok alias t) rest)
+        else if fx_is_word t "as" then go fuel2 rest alias
+        else if andb(fx_is_ident t, notb (fx_is_decl_start t)) then go fuel2 rest (fx_tok_text t)
+        else Nothing (Pair(Pair String FxTok, List FxTok))
+      end
     end;
 
 -- Edits proposed at one token plus the updated set of seen import keys.
 inductive FxHit : Type :=
   | MkFxHit : List FxEdit -> List String -> FxHit;
 
-def fx_no_hit (seen : List String) : FxHit :=
-    MkFxHit(Nil FxEdit, seen);
+def fx_no_hit (seen : List String) : FxHit := MkFxHit(Nil FxEdit, seen);
 
 -- import "path" [as Alias]; repeated with the same spelling and alias is dropped.
 def fx_import_hit (src : String) (t : FxTok) (rest : List FxTok) (seen : List String) : FxHit :=
-    match rest with
-    | Nil => fx_no_hit seen
-    | Cons p rest2 =>
+    match rest with | Nil => fx_no_hit seen | Cons p rest2 =>
         if fx_is_kind p fx_k_str then
           match fx_import_tail (S fx_let_len) rest2 "" with
           | Nothing => fx_no_hit seen
-          | Just found =>
-              let (MkPair alias_semi after) := found in
+          | Just found => let (MkPair alias_semi after) := found in
               let (MkPair alias semi) := alias_semi in
               let key : String := str_cat3 (fx_tok_text p) " " alias in
-              if elem String str_eq key seen then
-                MkFxHit
+              if elem String str_eq key seen then MkFxHit
                   (fx_edit1 (fx_delete_edit src fx_rule_dup_import
-                    (str_concat("duplicate import ", fx_tok_text p))
-                    t semi (fx_maybe_head after)))
+                    (str_concat("duplicate import ", fx_tok_text p)) t semi (fx_maybe_head after)))
                   seen
               else MkFxHit(Nil FxEdit, Cons String key seen)
           end
@@ -77,33 +61,25 @@ def fx_import_hit (src : String) (t : FxTok) (rest : List FxTok) (seen : List St
     end;
 
 -- Rewrite the retired bind spelling to the maintained let! form.
-def fx_do_bind_hit (t : FxTok) (prev : List FxTok) : List FxEdit :=
-    match prev with
+def fx_do_bind_hit (t : FxTok) (prev : List FxTok) : List FxEdit := match prev with
     | Nil => Nil FxEdit
-    | Cons name prev2 =>
-        match prev2 with
-        | Nil => Nil FxEdit
-        | Cons before _ =>
-            if
-              andb (fx_is_ident name)
-                  (orb(fx_is_word before "do", fx_is_word before ";")) then
-              fx_edit1 (MkFxEdit (fx_tok_start name) (fx_tok_end t)
-                (str_cat3 "let! " (fx_tok_text name) " :=")
-                fx_rule_do_bind (fx_tok_line t)
-                (str_cat3 "legacy bind " (fx_quote (str_concat(fx_tok_text name, " <-")))
-                  " rewritten to let!"))
-            else Nil FxEdit
-        end
+    | Cons name prev2 => match prev2 with
+      | Nil => Nil FxEdit
+      | Cons before _ =>
+          if andb (fx_is_ident name) (orb(fx_is_word before "do", fx_is_word before ";")) then
+            fx_edit1 (MkFxEdit (fx_tok_start name) (fx_tok_end t) (str_cat3 "let! " (fx_tok_text name) " :=")
+              fx_rule_do_bind (fx_tok_line t)
+              (str_cat3 "legacy bind " (fx_quote (str_concat(fx_tok_text name, " <-"))) " rewritten to let!"))
+          else Nil FxEdit
+      end
     end;
 
-def fx_semi_hit (t : FxTok) (prev : List FxTok) : List FxEdit :=
-    match prev with
+def fx_semi_hit (t : FxTok) (prev : List FxTok) : List FxEdit := match prev with
     | Nil => Nil FxEdit
-    | Cons before _ =>
-        if fx_is_word before ";" then
-          fx_edit1 (MkFxEdit (fx_tok_end before) (fx_tok_end t) ""
-            fx_rule_semi (fx_tok_line t) "redundant `;` removed")
-        else Nil FxEdit
+    | Cons before _ => if fx_is_word before ";" then
+        fx_edit1 (MkFxEdit (fx_tok_end before) (fx_tok_end t) ""
+          fx_rule_semi (fx_tok_line t) "redundant `;` removed")
+      else Nil FxEdit
     end;
 
 -- "[...] : List T" as a whole atom: the literal group alone.
@@ -111,10 +87,8 @@ def fx_ascribed_literal (src : String) (h : FxTok) (args : List FxTok) : Maybe S
     if fx_is_word h "[" then
       match st_group_go args Z ([h] : List FxTok) with
       | Nothing => Nothing String
-      | Just grp_at =>
-          let (MkPair grp after) := grp_at in
-          if fx_is_word(fx_first_tok after, ":") then Just(String, fx_toks_text src grp)
-          else Nothing String
+      | Just grp_at => let (MkPair grp after) := grp_at in
+          if fx_is_word(fx_first_tok after, ":") then Just(String, fx_toks_text src grp) else Nothing String
       end
     else Nothing String;
 
@@ -123,19 +97,13 @@ def fx_ascribed_literal (src : String) (h : FxTok) (args : List FxTok) : Maybe S
 -- carries its own ascription loses it.
 def fx_elem_text (src : String) (atom : List FxTok) : String :=
     let inner : List FxTok := st_unparen atom in
-    match inner with
-    | Nil => fx_atom_text src atom
-    | Cons h args =>
+    match inner with | Nil => fx_atom_text src atom | Cons h args =>
         (fx_ascribed_literal src h args ??
           if fx_is_word h "Nil" then
             match st_atom args with
             | Nothing => fx_atom_text src atom
-            | Just ty_at =>
-                let (MkPair _ after) := ty_at in
-                match after with
-                | Nil => "[]"
-                | Cons _ _ => fx_atom_text src atom
-                end
+            | Just ty_at => let (MkPair _ after) := ty_at in
+                match after with | Nil => "[]" | Cons _ _ => fx_atom_text src atom end
             end
           else fx_atom_text src atom)
     end;
@@ -147,10 +115,8 @@ inductive FxChain : Type :=
 
 -- One Cons/Nil recognizer serves edits and diagnostic spans. The mode changes
 -- applicability, never the meaning or shape of an automatically applied edit.
-def fx_chain_parse (bare_tail : Bool) (src : String) (ty : String)
-    : Nat -> List FxTok -> Maybe FxChain :=
-    fun (fuel : Nat) (tokens : List FxTok) =>
-      match st_chain_parts True bare_tail src ty fuel tokens with
+def fx_chain_parse (bare_tail : Bool) (src : String) (ty : String) : Nat -> List FxTok -> Maybe FxChain :=
+    fun (fuel : Nat) (tokens : List FxTok) => match st_chain_parts True bare_tail src ty fuel tokens with
       | Nothing => Nothing FxChain
       | Just parts => let (MkStChainParts elements stop after) := parts in
         Just FxChain (MkFxChain (map (List FxTok) String (fx_elem_text src) elements) stop after)
@@ -160,8 +126,7 @@ def fx_chain_elems (src : String) (ty : String) (fuel : Nat) (ts : List FxTok)
     (acc : List String) : Maybe (List String) :=
     match fx_chain_parse False src ty fuel ts with
     | Nothing => Nothing (List String)
-    | Just chain =>
-        let (MkFxChain elems _ after) := chain in
+    | Just chain => let (MkFxChain elems _ after) := chain in
         match after with
         | Cons _ _ => Nothing (List String)
         | Nil => Just(List String, append String (reverse_lin String acc) elems)
@@ -170,34 +135,25 @@ def fx_chain_elems (src : String) (ty : String) (fuel : Nat) (ts : List FxTok)
 
 -- Reversed prefix match of expected token texts against the reversed history.
 def fx_prev_matches : List FxTok -> List FxTok -> Maybe (List FxTok) :=
-  fix go (expected : List FxTok) (prev : List FxTok) : Maybe (List FxTok) :=
-    match expected with
+  fix go (expected : List FxTok) (prev : List FxTok) : Maybe (List FxTok) := match expected with
     | Nil => Just(List FxTok, prev)
-    | Cons e erest =>
-        match prev with
-        | Nil => Nothing (List FxTok)
-        | Cons p prest =>
-            if str_eq(fx_tok_text e, fx_tok_text p) then go erest prest else Nothing (List FxTok)
-        end
+    | Cons e erest => match prev with
+      | Nil => Nothing (List FxTok)
+      | Cons p prest => if str_eq(fx_tok_text e, fx_tok_text p) then go erest prest else Nothing (List FxTok)
+      end
     end;
 
 -- ": List T :=" immediately before the expression, so a bare literal is typed.
 def fx_annotated_list (prev : List FxTok) (ty_atom : List FxTok) : Bool :=
-    match prev with
-    | Nil => False
-    | Cons a prev2 =>
+    match prev with | Nil => False | Cons a prev2 =>
         if fx_is_word a ":=" then
           match fx_prev_matches(reverse_lin FxTok ty_atom, prev2) with
           | Nothing => False
-          | Just prev3 =>
-              match prev3 with
-              | Nil => False
-              | Cons l prev4 =>
-                  match prev4 with
-                  | Nil => False
-                  | Cons c _ => andb(fx_is_word l "List", fx_is_word c ":")
-                  end
-              end
+          | Just prev3 => match prev3 with
+            | Nil => False
+            | Cons l prev4 => match prev4 with
+              | Nil => False | Cons c _ => andb(fx_is_word l "List", fx_is_word c ":") end
+            end
           end
         else False
     end;
@@ -207,18 +163,15 @@ def fx_list_text (annotated : Bool) (ty : String) (elems : List String) : String
     if annotated then lit else str_cat3 "(" lit (str_cat3 " : List " ty ")");
 
 -- Span extended over enclosing parens when the rewrite is a single atom.
-def fx_strip_parens (prev : List FxTok) (after : List FxTok) (start : Nat) (stop : Nat)
-    : Pair Nat Nat :=
+def fx_strip_parens (prev : List FxTok) (after : List FxTok) (start : Nat) (stop : Nat) : Pair Nat Nat :=
     match prev with
     | Nil => MkPair Nat Nat start stop
-    | Cons p _ =>
-        match after with
-        | Nil => MkPair Nat Nat start stop
-        | Cons n _ =>
-            if andb(fx_is_word p "(", fx_is_word n ")") then
-              MkPair(Nat, Nat, fx_tok_start p, fx_tok_end n)
-            else MkPair Nat Nat start stop
-        end
+    | Cons p _ => match after with
+      | Nil => MkPair Nat Nat start stop
+      | Cons n _ =>
+          if andb(fx_is_word p "(", fx_is_word n ")") then MkPair(Nat, Nat, fx_tok_start p, fx_tok_end n)
+          else MkPair Nat Nat start stop
+      end
     end;
 
 -- An element touching either bracket of an enclosing list literal takes its
@@ -231,8 +184,7 @@ def fx_let_untyped (prev : List FxTok) : Maybe FxTok :=
     if let Cons a prev2 := prev then
       if let Cons name prev3 := prev2 then
         if let Cons l _ := prev3 then
-          if andb(fx_is_word a ":=", andb(fx_is_ident name, fx_is_word l "let")) then
-            Just FxTok name
+          if andb(fx_is_word a ":=", andb(fx_is_ident name, fx_is_word l "let")) then Just FxTok name
           else Nothing FxTok
         else Nothing FxTok
       else Nothing FxTok
@@ -246,8 +198,7 @@ def fx_list_edit (src : String) (t : FxTok) (prev : List FxTok) (after : List Fx
         let text : String := str_cat3 " : List " ty (str_concat(" := ", fx_list_text True ty elems)) in
         fx_edit1 (MkFxEdit (fx_tok_end name) stop text fx_rule_list (fx_tok_line t)
           (str_cat3 "constructor chain rewritten as typed binding" text ""))
-    | Nothing =>
-        let typed : Bool := orb(fx_annotated_list prev ty_atom, fx_in_list_literal prev after) in
+    | Nothing => let typed : Bool := orb(fx_annotated_list prev ty_atom, fx_in_list_literal prev after) in
         let text : String := fx_list_text typed ty elems in
         let span : Pair Nat Nat := fx_strip_parens prev after (fx_tok_start t) stop in
         fx_edit1 (MkFxEdit (fx_pair_fst span) (fx_pair_snd span) text fx_rule_list (fx_tok_line t)
@@ -258,22 +209,17 @@ def fx_list_edit (src : String) (t : FxTok) (prev : List FxTok) (after : List Fx
 def fx_cons_hit_fuel (fuel : Nat) (src : String) (t : FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit :=
     match st_atom rest with
     | Nothing => Nil FxEdit
-    | Just ty_at =>
-        let (MkPair ty_atom rest2) := ty_at in
+    | Just ty_at => let (MkPair ty_atom rest2) := ty_at in
         match st_atom rest2 with
         | Nothing => Nil FxEdit
-        | Just el_at =>
-            let (MkPair el_atom rest3) := el_at in
+        | Just el_at => let (MkPair el_atom rest3) := el_at in
             match st_atom rest3 with
             | Nothing => Nil FxEdit
-            | Just tl_at =>
-                let (MkPair tl_atom rest4) := tl_at in
+            | Just tl_at => let (MkPair tl_atom rest4) := tl_at in
                 match fx_chain_elems src (fx_toks_text src ty_atom) fuel
-                        (st_unparen tl_atom)
-                        ([fx_elem_text src el_atom] : List String) with
+                        (st_unparen tl_atom) ([fx_elem_text src el_atom] : List String) with
                 | Nothing => Nil FxEdit
-                | Just elems =>
-                    fx_list_edit src t prev rest4 ty_atom (fx_toks_end tl_atom) elems
+                | Just elems => fx_list_edit src t prev rest4 ty_atom (fx_toks_end tl_atom) elems
                 end
             end
         end
@@ -289,68 +235,54 @@ def fx_nil_hit (src : String) (t : FxTok) (rest : List FxTok) (prev : List FxTok
     if let Just ty_at := st_atom rest then
       let (MkPair ty_atom rest2) := ty_at in
       let bound : Bool := if let Just _ := fx_let_untyped prev then True else fx_annotated_list prev ty_atom in
-      if bound then fx_list_edit src t prev rest2 ty_atom (fx_toks_end ty_atom) (Nil String)
-      else Nil FxEdit
+      if bound then fx_list_edit src t prev rest2 ty_atom (fx_toks_end ty_atom) (Nil String) else Nil FxEdit
     else Nil FxEdit;
 
 -- Leaf of an S tower whose argument groups nest exactly.
 def fx_tower_leaf : Nat -> List FxTok -> Nat -> Maybe (Pair Nat FxTok) :=
-  fix go (fuel : Nat) (ts : List FxTok) (depth : Nat) : Maybe (Pair Nat FxTok) :=
-    match fuel with
+  fix go (fuel : Nat) (ts : List FxTok) (depth : Nat) : Maybe (Pair Nat FxTok) := match fuel with
     | Z => Nothing (Pair Nat FxTok)
-    | S fuel2 =>
-        match ts with
-        | Nil => Nothing (Pair Nat FxTok)
-        | Cons h rest =>
-            if fx_is_word h "S" then
-              match st_atom rest with
-              | Nothing => Nothing (Pair Nat FxTok)
-              | Just arg_at =>
-                  let (MkPair arg after) := arg_at in
-                  match after with
-                  | Nil => go(fuel2, st_unparen arg, S depth)
-                  | Cons _ _ => Nothing (Pair Nat FxTok)
-                  end
-              end
-            else
-              match rest with
-              | Cons _ _ => Nothing (Pair Nat FxTok)
-              | Nil =>
-                  if andb(fx_is_ident h, notb (fx_is_word h "S")) then
-                    Just(Pair Nat FxTok, MkPair Nat FxTok depth h)
-                  else Nothing (Pair Nat FxTok)
-              end
-        end
+    | S fuel2 => match ts with
+      | Nil => Nothing (Pair Nat FxTok)
+      | Cons h rest => if fx_is_word h "S" then
+          match st_atom rest with
+          | Nothing => Nothing (Pair Nat FxTok)
+          | Just arg_at => let (MkPair arg after) := arg_at in
+              match after with
+              | Nil => go(fuel2, st_unparen arg, S depth) | Cons _ _ => Nothing (Pair Nat FxTok) end
+          end
+        else match rest with
+          | Cons _ _ => Nothing (Pair Nat FxTok)
+          | Nil => if andb(fx_is_ident h, notb (fx_is_word h "S")) then
+              Just(Pair Nat FxTok, MkPair Nat FxTok depth h)
+            else Nothing (Pair Nat FxTok)
+          end
+      end
     end;
 
 def fx_pipes_s : Nat -> String -> String :=
   fix go (n : Nat) (acc : String) : String :=
-    match n with
-    | Z => acc
-    | S n2 => go(n2, str_concat acc " |> S")
-    end;
+    match n with | Z => acc | S n2 => go(n2, str_concat acc " |> S") end;
 
 def fx_peano_edit (t : FxTok) (prev : List FxTok) (after : List FxTok) (stop : Nat)
     (depth : Nat) (leaf : FxTok) : List FxEdit :=
     if ltb_nat depth fx_let_len then Nil FxEdit
+    else if fx_is_word leaf "Z" then
+      let span : Pair Nat Nat := fx_strip_parens prev after (fx_tok_start t) stop in
+      let text : String := show_nat depth in
+      fx_edit1 (MkFxEdit (fx_pair_fst span) (fx_pair_snd span) text fx_rule_peano
+        (fx_tok_line t) (str_cat3 "Peano tower rewritten as " text ""))
     else
-      if fx_is_word leaf "Z" then
-        let span : Pair Nat Nat := fx_strip_parens prev after (fx_tok_start t) stop in
-        let text : String := show_nat depth in
-        fx_edit1 (MkFxEdit (fx_pair_fst span) (fx_pair_snd span) text fx_rule_peano
-          (fx_tok_line t) (str_cat3 "Peano tower rewritten as " text ""))
-      else
-        let text : String := fx_pipes_s(depth, fx_tok_text leaf) in
-        fx_edit1 (MkFxEdit (fx_tok_start t) stop text fx_rule_peano (fx_tok_line t)
-          (str_cat3 "successor tower rewritten as " text ""));
+      let text : String := fx_pipes_s(depth, fx_tok_text leaf) in
+      fx_edit1 (MkFxEdit (fx_tok_start t) stop text fx_rule_peano (fx_tok_line t)
+        (str_cat3 "successor tower rewritten as " text ""));
 
 -- S (S (S Z)) -> 3;  S (S (S n)) -> n |> S |> S |> S
 def fx_succ_hit (t : FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit :=
     if let Just arg_at := st_atom rest then
       let (MkPair arg after) := arg_at in
       if let Just leaf_at := fx_tower_leaf(fx_fuel_small, st_unparen arg, S Z) then
-        let (MkPair depth leaf) := leaf_at in
-        fx_peano_edit t prev after (fx_toks_end arg) depth leaf
+        let (MkPair depth leaf) := leaf_at in fx_peano_edit t prev after (fx_toks_end arg) depth leaf
       else Nil FxEdit
     else Nil FxEdit;
 
@@ -360,34 +292,29 @@ def fx_reserved_aliases : List String :=
 
 def fx_capitalize (s : String) : Maybe String :=
     let c : Nat := str_head s in
-    if is_lower c then
-      Just(String, str_concat(str_of_codes ([sub c ch_space] : List Nat), str_tail s))
+    if is_lower c then Just(String, str_concat(str_of_codes ([sub c ch_space] : List Nat), str_tail s))
     else Nothing String;
 
 -- A bare occurrence of the alias anywhere except after "open" means the name
 -- also lives as an ordinary binder, so renaming would be ambiguous.
 def fx_alias_only_qualified (alias : String) : List FxTok -> Bool -> Bool :=
-  fix go (ts : List FxTok) (after_open : Bool) : Bool :=
-    match ts with
+  fix go (ts : List FxTok) (after_open : Bool) : Bool := match ts with
     | Nil => True
-    | Cons t rest =>
-        if andb(fx_is_word t alias, notb after_open) then False
-        else go(rest, orb(fx_is_word t "open", fx_is_word t "as"))
+    | Cons t rest => if andb(fx_is_word t alias, notb after_open) then False
+      else go(rest, orb(fx_is_word t "open", fx_is_word t "as"))
     end;
 
 def fx_alias_taken (fixed : String) (all : List FxTok) : Bool :=
     let dotted : String := str_concat fixed "." in
     any FxTok (fun (t : FxTok) =>
-      andb (fx_is_ident t)
-        (orb(str_eq(fx_tok_text t, fixed), str_starts(fx_tok_text t, dotted)))) all;
+      andb (fx_is_ident t) (orb(str_eq(fx_tok_text t, fixed), str_starts(fx_tok_text t, dotted)))) all;
 
 -- Every token that spells the alias, bare or as a qualifier prefix.
 def fx_alias_refs (alias : String) (fixed : String) (all : List FxTok) : List FxEdit :=
     let dotted : String := str_concat alias "." in
     let alias_len : Nat := str_len alias in
     let quoted_fixed : String := fx_quote fixed in
-    concat_map FxTok FxEdit
-      (fun (t : FxTok) =>
+    concat_map FxTok FxEdit (fun (t : FxTok) =>
         if fx_is_word t alias then
           fx_edit1 (MkFxEdit (fx_tok_start t) (fx_tok_end t) fixed fx_rule_alias (fx_tok_line t)
             (str_cat3("import alias ", fx_quote alias, str_concat(" renamed to ", quoted_fixed))))
@@ -397,54 +324,40 @@ def fx_alias_refs (alias : String) (fixed : String) (all : List FxTok) : List Fx
             let tail_text : String := str_slice text alias_len (sub(str_len text, alias_len)) in
             fx_edit1 (MkFxEdit (fx_tok_start t) (fx_tok_end t) (str_concat fixed tail_text)
               fx_rule_alias (fx_tok_line t)
-              (str_cat3 "qualified reference " (fx_quote text)
-                (str_concat(" follows alias ", quoted_fixed))))
-          else Nil FxEdit)
-      all;
+              (str_cat3 "qualified reference " (fx_quote text) (str_concat(" follows alias ", quoted_fixed))))
+          else Nil FxEdit) all;
 
 -- import "path" as alias;  with a lowercase alias  ->  PascalCase alias plus
 -- every qualified reference, when the new name is free in the file.
-def fx_alias_hit (all : List FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit :=
-    match rest with
+def fx_alias_hit (all : List FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit := match rest with
     | Nil => Nil FxEdit
-    | Cons alias_tok _ =>
-        match prev with
-        | Nil => Nil FxEdit
-        | Cons p _ =>
-            if andb(fx_is_kind p fx_k_str, fx_is_ident alias_tok) then
-              let alias : String := fx_tok_text alias_tok in
-              match fx_capitalize alias with
-              | Nothing => Nil FxEdit
-              | Just fixed =>
-                  if
-                    orb (elem String str_eq fixed fx_reserved_aliases)
-                        (orb (fx_alias_taken fixed all)
-                          (notb (fx_alias_only_qualified alias all False))) then
-                    Nil FxEdit
-                  else fx_alias_refs alias fixed all
-              end
-            else Nil FxEdit
-        end
+    | Cons alias_tok _ => match prev with
+      | Nil => Nil FxEdit
+      | Cons p _ => if andb(fx_is_kind p fx_k_str, fx_is_ident alias_tok) then
+          let alias : String := fx_tok_text alias_tok in
+          match fx_capitalize alias with | Nothing => Nil FxEdit | Just fixed =>
+              if orb (elem String str_eq fixed fx_reserved_aliases)
+                (orb (fx_alias_taken fixed all) (notb (fx_alias_only_qualified alias all False))) then
+                Nil FxEdit
+              else fx_alias_refs alias fixed all
+          end
+        else Nil FxEdit
+      end
     end;
 
 -- Depth-zero comma split of a bracket group's interior.
 def fx_split_top_go : List FxTok -> Nat -> List FxTok -> List (List FxTok) -> List (List FxTok) :=
-  fix go (ts : List FxTok) (depth : Nat) (cur : List FxTok) (acc : List (List FxTok))
-      : List (List FxTok) :=
+  fix go (ts : List FxTok) (depth : Nat) (cur : List FxTok) (acc : List (List FxTok)) : List (List FxTok) :=
     match ts with
     | Nil => reverse_lin(List FxTok, Cons(List FxTok, reverse_lin FxTok cur, acc))
-    | Cons t rest =>
-        if andb(eqNat depth Z, fx_is_word t ",") then
-          go(rest, depth, Nil FxTok, Cons(List FxTok, reverse_lin FxTok cur, acc))
-        else
-          if fx_opens_bracket t then go(rest, S depth, Cons FxTok t cur, acc)
-          else
-            if fx_closes_bracket t then go(rest, pred depth, Cons FxTok t cur, acc)
-            else go rest depth (Cons FxTok t cur) acc
+    | Cons t rest => if andb(eqNat depth Z, fx_is_word t ",") then
+        go(rest, depth, Nil FxTok, Cons(List FxTok, reverse_lin FxTok cur, acc))
+      else if fx_opens_bracket t then go(rest, S depth, Cons FxTok t cur, acc)
+      else if fx_closes_bracket t then go(rest, pred depth, Cons FxTok t cur, acc)
+      else go rest depth (Cons FxTok t cur) acc
     end;
 
-def fx_split_top (ts : List FxTok) : List (List FxTok) :=
-    fx_split_top_go(ts, Z, Nil FxTok, Nil (List FxTok));
+def fx_split_top (ts : List FxTok) : List (List FxTok) := fx_split_top_go(ts, Z, Nil FxTok, Nil (List FxTok));
 
 def fx_elem_is_string (el : List FxTok) : Bool :=
     if let Cons t rest := el then
@@ -456,68 +369,51 @@ def fx_elem_is_nat (el : List FxTok) : Bool :=
     else False;
 
 -- Element type of a literal whose elements are all strings or all naturals.
-def fx_literal_elem_type (elems : List (List FxTok)) : Maybe String :=
-    match elems with
+def fx_literal_elem_type (elems : List (List FxTok)) : Maybe String := match elems with
     | Nil => Nothing String
-    | Cons _ _ =>
-        if all (List FxTok) fx_elem_is_string elems then Just String "String"
-        else if all (List FxTok) fx_elem_is_nat elems then Just String "Nat" else Nothing String
+    | Cons _ _ => if all (List FxTok) fx_elem_is_string elems then Just String "String"
+      else if all (List FxTok) fx_elem_is_nat elems then Just String "Nat" else Nothing String
     end;
 
 -- let xs := ["a", "b"] in  ->  let xs : List String := ["a", "b"] in
 def fx_bracket_hit (t : FxTok) (rest : List FxTok) (prev : List FxTok) : List FxEdit :=
     match fx_let_untyped prev with
     | Nothing => Nil FxEdit
-    | Just name =>
-        match st_group_go rest Z ([t] : List FxTok) with
-        | Nothing => Nil FxEdit
-        | Just grp_at =>
-            let (MkPair grp _) := grp_at in
-            let interior : List FxTok := match grp with
-              | Nil => Nil FxTok
-              | Cons _ inner => init FxTok inner
-              end in
-            match fx_literal_elem_type (fx_split_top interior) with
-            | Nothing => Nil FxEdit
-            | Just ty =>
-                let offset : Nat := fx_tok_end name in
-                fx_edit1 (MkFxEdit offset offset
-                  (str_concat " : List " ty) fx_rule_list_type (fx_tok_line t)
-                  (str_cat3 "list literal binding " (fx_quote (fx_tok_text name))
-                    (str_cat3 " annotated as List " ty "")))
-            end
-        end
+    | Just name => match st_group_go rest Z ([t] : List FxTok) with
+      | Nothing => Nil FxEdit
+      | Just grp_at => let (MkPair grp _) := grp_at in
+          let interior : List FxTok := match grp with
+            | Nil => Nil FxTok | Cons _ inner => init FxTok inner end in
+          match fx_literal_elem_type (fx_split_top interior) with
+          | Nothing => Nil FxEdit
+          | Just ty => let offset : Nat := fx_tok_end name in
+              fx_edit1 (MkFxEdit offset offset (str_concat " : List " ty) fx_rule_list_type (fx_tok_line t)
+                (str_cat3 "list literal binding " (fx_quote (fx_tok_text name))
+                  (str_cat3 " annotated as List " ty "")))
+          end
+      end
     end;
 
 def fx_simple_at (src : String) (all : List FxTok) (c : Nat) (t : FxTok) (rest : List FxTok)
     (prev : List FxTok) (seen : List String) : FxHit :=
     if eqNat c fx_c_succ then MkFxHit(fx_succ_hit t rest prev, seen)
-    else
-      if eqNat c fx_c_open then
-        if fx_is_word t "[" then MkFxHit(fx_bracket_hit t rest prev, seen) else fx_no_hit seen
-      else
-        if eqNat c fx_c_semi then MkFxHit(fx_semi_hit t prev, seen)
-        else
-          if eqNat c fx_c_cons then MkFxHit(fx_cons_hit src t rest prev, seen)
-          else
-            if eqNat c fx_c_nil then MkFxHit(fx_nil_hit src t rest prev, seen)
-            else
-              if eqNat c fx_c_import then fx_import_hit src t rest seen
-              else
-                if eqNat c fx_c_as then MkFxHit(fx_alias_hit all rest prev, seen)
-                else if eqNat c fx_c_bind then MkFxHit(fx_do_bind_hit t prev, seen) else fx_no_hit seen;
+    else if eqNat c fx_c_open then
+      if fx_is_word t "[" then MkFxHit(fx_bracket_hit t rest prev, seen) else fx_no_hit seen
+    else if eqNat c fx_c_semi then MkFxHit(fx_semi_hit t prev, seen)
+    else if eqNat c fx_c_cons then MkFxHit(fx_cons_hit src t rest prev, seen)
+    else if eqNat c fx_c_nil then MkFxHit(fx_nil_hit src t rest prev, seen)
+    else if eqNat c fx_c_import then fx_import_hit src t rest seen
+    else if eqNat c fx_c_as then MkFxHit(fx_alias_hit all rest prev, seen)
+    else if eqNat c fx_c_bind then MkFxHit(fx_do_bind_hit t prev, seen) else fx_no_hit seen;
 
 def fx_simple_go (src : String) (all : List FxTok) : List FxTok -> List FxTok -> List String -> List FxEdit -> List FxEdit :=
-  fix go (ts : List FxTok) (prev : List FxTok) (seen : List String) (acc : List FxEdit)
-      : List FxEdit :=
+  fix go (ts : List FxTok) (prev : List FxTok) (seen : List String) (acc : List FxEdit) : List FxEdit :=
     match ts with
     | Nil => acc
-    | Cons t rest =>
-        let c : Nat := fx_tok_code t in
+    | Cons t rest => let c : Nat := fx_tok_code t in
         match c with
         | Z => go rest (Cons FxTok t prev) seen acc
-        | S _ =>
-            let (MkFxHit edits seen2) := fx_simple_at src all c t rest prev seen in
+        | S _ => let (MkFxHit edits seen2) := fx_simple_at src all c t rest prev seen in
             go(rest, Cons FxTok t prev, seen2, append FxEdit edits acc)
         end
     end;

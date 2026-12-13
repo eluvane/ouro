@@ -1,9 +1,7 @@
 -- Shared byte-level source operations for lexer, preprocessing and diagnostics.
 -- No parser, registry, filesystem or error policy belongs in this cone.
 
-import "../std/natx.ouro",
-  "../std/utf8_scalar.ouro",
-  "../std/listx.ouro";
+import "../std/natx.ouro", "../std/utf8_scalar.ouro", "../std/listx.ouro";
 
 -- Byte predicates run per character. Cache numeral values so generated code
 -- does not rebuild Peano literals on each comparison.
@@ -25,27 +23,20 @@ def source_ch_hash : Nat := 35;
 def source_ch_raw_r : Nat := 114;
 def source_ch_dash : Nat := 45;
 
-def source_is_ws (c : Nat) : Bool :=
-  match compareNat c source_ch_space with
-  | GT => False
-  | EQ => True
+def source_is_ws (c : Nat) : Bool := match compareNat c source_ch_space with
+  | GT => False | EQ => True
   | LT => match compareNat c source_ch_lf with
-    | EQ => True
-    | LT => eq_nat c source_ch_tab
-    | GT => eq_nat c source_ch_cr
-    end
+    | EQ => True | LT => eq_nat c source_ch_tab | GT => eq_nat c source_ch_cr end
   end;
 
-def source_is_digit (c : Nat) : Bool :=
-  andb(leb_nat source_ch_zero c, leb_nat c source_ch_nine);
+def source_is_digit (c : Nat) : Bool := andb(leb_nat source_ch_zero c, leb_nat c source_ch_nine);
 
 def source_is_alpha (c : Nat) : Bool :=
   if leb_nat c source_ch_upper_z then leb_nat source_ch_upper_a c
   else if leb_nat source_ch_lower_a c then leb_nat c source_ch_lower_z
   else False;
 
-def source_is_ident_start (c : Nat) : Bool :=
-  if source_is_alpha c then True else eq_nat c source_ch_under;
+def source_is_ident_start (c : Nat) : Bool := if source_is_alpha c then True else eq_nat c source_ch_under;
 
 def source_is_ident_char (c : Nat) : Bool :=
   if leb_nat c source_ch_upper_z then
@@ -62,102 +53,67 @@ def source_hex_digit (c : Nat) : Maybe Nat :=
   else Nothing Nat;
 
 -- Input begins at the opening brace after \u. Reject malformed scalar escapes.
-def source_unicode_braced (input : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
-  match input with
-  | Nil => Nothing (Pair (List Nat) (List Nat))
+def source_unicode_braced (input : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
+  match input with | Nil => Nothing (Pair (List Nat) (List Nat))
   | Cons brace rest =>
-      match eq_nat brace 123 with
-      | False => Nothing (Pair (List Nat) (List Nat))
-      | True =>
-          (fix digits (left : Nat) (xs : List Nat) (value : Nat) (seen : Bool)
-              : Maybe (Pair (List Nat) (List Nat)) :=
-            match xs with
-            | Nil => Nothing (Pair (List Nat) (List Nat))
-            | Cons c tail =>
-                match eq_nat c 125 with
-                | True =>
-                    match seen with
-                    | False => Nothing (Pair (List Nat) (List Nat))
-                    | True =>
-                        match utf8_scalar_checked value with
-                        | Nothing => Nothing (Pair (List Nat) (List Nat))
-                        | Just bytes => Just(Pair (List Nat) (List Nat),
-                            MkPair(List Nat, List Nat, bytes, tail))
-                        end
-                    end
-                | False =>
-                    match left with
-                    | Z => Nothing (Pair (List Nat) (List Nat))
-                    | S remaining =>
-                        match source_hex_digit c with
-                        | Nothing => Nothing (Pair (List Nat) (List Nat))
-                        | Just digit => digits remaining tail
-                            (add(mul 16 value, digit)) True
-                        end
-                    end
+      if eq_nat brace 123 then
+        (fix digits (left : Nat) (xs : List Nat) (value : Nat) (seen : Bool)
+            : Maybe (Pair (List Nat) (List Nat)) := match xs with
+          | Nil => Nothing (Pair (List Nat) (List Nat))
+          | Cons c tail =>
+              if eq_nat c 125 then
+                if seen then match utf8_scalar_checked value with
+                  | Nothing => Nothing (Pair (List Nat) (List Nat))
+                  | Just bytes => Just(Pair (List Nat) (List Nat),
+                      MkPair(List Nat, List Nat, bytes, tail))
+                  end
+                else Nothing (Pair (List Nat) (List Nat))
+              else match left with | Z => Nothing (Pair (List Nat) (List Nat))
+                | S remaining => match source_hex_digit c with
+                    | Nothing => Nothing (Pair (List Nat) (List Nat))
+                    | Just digit => digits remaining tail (add(mul 16 value, digit)) True end
                 end
-            end) 6 rest Z False
-      end
+          end) 6 rest Z False
+      else Nothing (Pair (List Nat) (List Nat))
   end;
 
 def source_string_escape_byte (byte : Nat) (acc : List Nat) : List Nat :=
-  match eq_nat byte 110 with
-  | True => Cons Nat source_ch_lf acc
-  | False => match eq_nat byte 116 with
-    | True => Cons Nat source_ch_tab acc
-    | False => match eq_nat byte 114 with
-      | True => Cons Nat source_ch_cr acc
-      | False => match orb(eq_nat byte source_ch_double_quote, eq_nat byte source_ch_backslash) with
-        | True => Cons Nat byte acc
-        | False => Cons Nat byte (Cons Nat source_ch_backslash acc)
-        end
-      end
-    end
-  end;
+  if eq_nat byte 110 then Cons Nat source_ch_lf acc
+  else if eq_nat byte 116 then Cons Nat source_ch_tab acc
+  else if eq_nat byte 114 then Cons Nat source_ch_cr acc
+  else if orb(eq_nat byte source_ch_double_quote, eq_nat byte source_ch_backslash) then Cons Nat byte acc
+  else Cons Nat byte (Cons Nat source_ch_backslash acc);
 
 def source_string_escape (byte : Nat) (src : List Nat) (acc : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
   let braced : Bool := match src with
-    | Nil => False
-    | Cons c _ => eq_nat c 123
+    | Nil => False | Cons c _ => eq_nat c 123
     end in
-  match andb(eq_nat byte 117, braced) with
-  | False => Just (Pair (List Nat) (List Nat))
-      (MkPair (List Nat) (List Nat) (source_string_escape_byte byte acc) src)
-  | True => match source_unicode_braced src with
+  if andb(eq_nat byte 117, braced) then match source_unicode_braced src with
     | Nothing => Nothing (Pair (List Nat) (List Nat))
-    | Just parsed => match parsed with
-      | MkPair bytes rest => Just (Pair (List Nat) (List Nat))
+    | Just parsed => let (MkPair bytes rest) := parsed in
+        Just (Pair (List Nat) (List Nat))
           (MkPair (List Nat) (List Nat) (append Nat (reverse Nat bytes) acc) rest)
-      end
     end
-  end;
+  else Just (Pair (List Nat) (List Nat))
+    (MkPair (List Nat) (List Nat) (source_string_escape_byte byte acc) src);
 
 -- Start after the opening quote. Return decoded bytes and the unconsumed suffix.
 def source_take_string : Nat -> List Nat -> List Nat -> Maybe (Pair (List Nat) (List Nat)) :=
-  fix scan (fuel : Nat) (src : List Nat) (acc : List Nat)
-      : Maybe (Pair (List Nat) (List Nat)) :=
-    match fuel with
-    | Z => Nothing (Pair (List Nat) (List Nat))
-    | S remaining => match src with
-      | Nil => Nothing (Pair (List Nat) (List Nat))
-      | Cons c rest => match eq_nat c source_ch_double_quote with
-        | True => Just (Pair (List Nat) (List Nat))
-            (MkPair (List Nat) (List Nat) (reverse_lin Nat acc) rest)
-        | False => match eq_nat c source_ch_backslash with
-          | False => scan remaining rest (Cons Nat c acc)
-          | True => match rest with
+  fix scan (fuel : Nat) (src : List Nat) (acc : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
+    match fuel with | Z => Nothing (Pair (List Nat) (List Nat))
+    | S remaining => match src with | Nil => Nothing (Pair (List Nat) (List Nat))
+      | Cons c rest =>
+          if eq_nat c source_ch_double_quote then
+            Just (Pair (List Nat) (List Nat)) (MkPair (List Nat) (List Nat) (reverse_lin Nat acc) rest)
+          else if eq_nat c source_ch_backslash then match rest with
             | Nil => Nothing (Pair (List Nat) (List Nat))
             | Cons escaped tail => match source_string_escape escaped tail acc with
               | Nothing => Nothing (Pair (List Nat) (List Nat))
-              | Just parsed => match parsed with
-                | MkPair next_acc after => scan remaining after next_acc
-                end
+              | Just parsed => let (MkPair next_acc after) := parsed in scan remaining after next_acc
               end
             end
-          end
-        end
+          else scan remaining rest (Cons Nat c acc)
       end
     end;
 
@@ -169,260 +125,170 @@ private def utf8_four_byte_lead_min : Nat := 240;
 private def utf8_four_byte_lead_max : Nat := 244;
 private def utf8_continuation_radix : Nat := 64;
 private def utf8_three_byte_scalar_min : Nat := mul 32 utf8_continuation_radix;
-private def utf8_four_byte_scalar_min : Nat :=
-  mul 16 (mul utf8_continuation_radix utf8_continuation_radix);
+private def utf8_four_byte_scalar_min : Nat := mul 16 (mul utf8_continuation_radix utf8_continuation_radix);
 
 -- Decode one canonical UTF-8 scalar, retaining the original byte tail.
 def source_scalar_cont : Nat -> List Nat -> Nat -> Nat -> Maybe (Pair Nat (List Nat)) :=
-  fix go (remaining : Nat) (src : List Nat) (value : Nat) (minimum : Nat)
-      : Maybe (Pair Nat (List Nat)) :=
+  fix go (remaining : Nat) (src : List Nat) (value : Nat) (minimum : Nat) : Maybe (Pair Nat (List Nat)) :=
     match remaining with
     | Z =>
-        match andb(leb_nat minimum value, utf8_scalar_valid value) with
-        | True => Just(Pair Nat (List Nat), MkPair Nat (List Nat) value src)
-        | False => Nothing (Pair Nat (List Nat))
-        end
-    | S left => match src with
-      | Nil => Nothing (Pair Nat (List Nat))
+        if andb(leb_nat minimum value, utf8_scalar_valid value) then
+          Just(Pair Nat (List Nat), MkPair Nat (List Nat) value src)
+        else Nothing (Pair Nat (List Nat))
+    | S left => match src with | Nil => Nothing (Pair Nat (List Nat))
       | Cons byte rest =>
-          match andb(leb_nat utf8_ascii_limit byte, ltb_nat byte utf8_continuation_limit) with
-          | False => Nothing (Pair Nat (List Nat))
-          | True => go left rest
-              (add(mul value utf8_continuation_radix, sub byte utf8_ascii_limit)) minimum
-          end
+          if andb(leb_nat utf8_ascii_limit byte, ltb_nat byte utf8_continuation_limit) then
+            go left rest (add(mul value utf8_continuation_radix, sub byte utf8_ascii_limit)) minimum
+          else Nothing (Pair Nat (List Nat))
       end
     end;
 
-def source_take_scalar (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
-  match src with
+def source_take_scalar (src : List Nat) : Maybe (Pair Nat (List Nat)) := match src with
   | Nil => Nothing (Pair Nat (List Nat))
   | Cons byte rest =>
-      if ltb_nat byte utf8_ascii_limit then
-        Just(Pair Nat (List Nat), MkPair Nat (List Nat) byte rest)
+      if ltb_nat byte utf8_ascii_limit then Just(Pair Nat (List Nat), MkPair Nat (List Nat) byte rest)
       else if ltb_nat byte utf8_three_byte_lead_min then
         if leb_nat utf8_two_byte_lead_min byte then
-          source_scalar_cont 1 rest
-            (sub byte utf8_continuation_limit) utf8_ascii_limit
+          source_scalar_cont 1 rest (sub byte utf8_continuation_limit) utf8_ascii_limit
         else Nothing (Pair Nat (List Nat))
       else if ltb_nat byte utf8_four_byte_lead_min then
-        source_scalar_cont 2 rest
-          (sub byte utf8_three_byte_lead_min) utf8_three_byte_scalar_min
+        source_scalar_cont 2 rest (sub byte utf8_three_byte_lead_min) utf8_three_byte_scalar_min
       else if leb_nat byte utf8_four_byte_lead_max then
-        source_scalar_cont 3 rest
-          (sub byte utf8_four_byte_lead_min) utf8_four_byte_scalar_min
+        source_scalar_cont 3 rest (sub byte utf8_four_byte_lead_min) utf8_four_byte_scalar_min
       else Nothing (Pair Nat (List Nat))
   end;
 
-def source_scalar_only (src : List Nat) : Maybe Nat :=
-  match source_take_scalar src with
+def source_scalar_only (src : List Nat) : Maybe Nat := match source_take_scalar src with
   | Nothing => Nothing Nat
-  | Just decoded => match decoded with
-    | MkPair value rest => match rest with
-      | Nil => Just Nat value
-      | Cons _ _ => Nothing Nat
-      end
-    end
+  | Just decoded => let (MkPair value rest) := decoded in
+      match rest with | Nil => Just Nat value | Cons _ _ => Nothing Nat end
   end;
 
-def source_char_escape (src : List Nat) : Maybe Nat :=
-  match src with
-  | Nil => Nothing Nat
+def source_char_escape (src : List Nat) : Maybe Nat := match src with | Nil => Nothing Nat
   | Cons byte rest =>
-      match eq_nat byte 117 with
-      | True => match source_unicode_braced rest with
+      if eq_nat byte 117 then match source_unicode_braced rest with
         | Nothing => Nothing Nat
-        | Just decoded => match decoded with
-          | MkPair bytes after => match after with
-            | Nil => source_scalar_only bytes
-            | Cons _ _ => Nothing Nat
-            end
-          end
+        | Just decoded => let (MkPair bytes after) := decoded in
+            match after with | Nil => source_scalar_only bytes | Cons _ _ => Nothing Nat end
         end
-      | False => match rest with
-        | Cons _ _ => Nothing Nat
+      else match rest with | Cons _ _ => Nothing Nat
         | Nil =>
-            match eq_nat byte 110 with
-            | True => Just Nat source_ch_lf
-            | False => match eq_nat byte 116 with
-              | True => Just Nat source_ch_tab
-              | False => match eq_nat byte 114 with
-                | True => Just Nat source_ch_cr
-                | False => match orb(eq_nat byte source_ch_quote,
-                    orb(eq_nat byte source_ch_double_quote,
-                        eq_nat byte source_ch_backslash)) with
-                  | True => Just Nat byte
-                  | False => Nothing Nat
-                  end
-                end
-              end
-            end
+            if eq_nat byte 110 then Just Nat source_ch_lf
+            else if eq_nat byte 116 then Just Nat source_ch_tab
+            else if eq_nat byte 114 then Just Nat source_ch_cr
+            else if orb(eq_nat byte source_ch_quote,
+                        orb(eq_nat byte source_ch_double_quote, eq_nat byte source_ch_backslash)) then
+              Just Nat byte
+            else Nothing Nat
         end
-      end
   end;
 
-def source_char_payload (src : List Nat) : Maybe Nat :=
-  match src with
-  | Nil => Nothing Nat
+def source_char_payload (src : List Nat) : Maybe Nat := match src with | Nil => Nothing Nat
   | Cons byte rest =>
-      match eq_nat byte source_ch_backslash with
-      | True => source_char_escape rest
-      | False => source_scalar_only src
-      end
+      if eq_nat byte source_ch_backslash then source_char_escape rest else source_scalar_only src
   end;
 
 -- A scalar spelling needs at most twelve bytes, including both quotes.
-def source_take_character (fuel : Nat) (src : List Nat)
-    : Maybe (Pair Nat (List Nat)) :=
-  match fuel with
-  | Z => Nothing (Pair Nat (List Nat))
-  | S remaining => match src with
-    | Nil => Nothing (Pair Nat (List Nat))
-    | Cons opening rest => match eq_nat opening source_ch_quote with
-      | False => Nothing (Pair Nat (List Nat))
-      | True =>
-          let budget : Nat := match leb_nat remaining 11 with
-            | True => remaining | False => 11 end in
+def source_take_character (fuel : Nat) (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
+  match fuel with | Z => Nothing (Pair Nat (List Nat))
+  | S remaining => match src with | Nil => Nothing (Pair Nat (List Nat))
+    | Cons opening rest =>
+        if eq_nat opening source_ch_quote then
+          let budget : Nat := if leb_nat remaining 11 then remaining else 11 in
           (fix body (left : Nat) (xs : List Nat) (escaped : Bool) (acc : List Nat)
-              : Maybe (Pair Nat (List Nat)) :=
-            match left with
+              : Maybe (Pair Nat (List Nat)) := match left with
             | Z => Nothing (Pair Nat (List Nat))
-            | S next => match xs with
-              | Nil => Nothing (Pair Nat (List Nat))
+            | S next => match xs with | Nil => Nothing (Pair Nat (List Nat))
               | Cons byte tail =>
-                  match orb(eq_nat byte source_ch_lf, eq_nat byte source_ch_cr) with
-                  | True => Nothing (Pair Nat (List Nat))
-                  | False => match andb(notb escaped, eq_nat byte source_ch_quote) with
-                    | True => match source_char_payload (reverse Nat acc) with
-                      | Nothing => Nothing (Pair Nat (List Nat))
-                      | Just value => Just(Pair Nat (List Nat), MkPair Nat (List Nat) value tail)
-                      end
-                    | False => body next tail
-                        (andb(notb escaped, eq_nat byte source_ch_backslash)) (Cons Nat byte acc)
-                    end
-                  end
+                  if orb(eq_nat byte source_ch_lf, eq_nat byte source_ch_cr) then
+                    Nothing (Pair Nat (List Nat))
+                  else if andb(notb escaped, eq_nat byte source_ch_quote) then
+                    match source_char_payload (reverse Nat acc) with
+                    | Nothing => Nothing (Pair Nat (List Nat))
+                    | Just value => Just(Pair Nat (List Nat), MkPair Nat (List Nat) value tail) end
+                  else body next tail
+                    (andb(notb escaped, eq_nat byte source_ch_backslash)) (Cons Nat byte acc)
               end
             end) budget rest False (Nil Nat)
-      end
+        else Nothing (Pair Nat (List Nat))
     end
   end;
 
 def source_bytes_equal : List Nat -> List Nat -> Bool := eq_nat_list;
 
 def source_starts : List Nat -> List Nat -> Bool :=
-  fix source_starts (pat : List Nat) (xs : List Nat) : Bool :=
-    match pat with
-    | Nil => True
-    | Cons p ps =>
-        match xs with
-        | Nil => False
-        | Cons x xs' =>
-            match eq_nat p x with
-            | True => source_starts ps xs'
-            | False => False
-            end
-        end
+  fix source_starts (pat : List Nat) (xs : List Nat) : Bool := match pat with | Nil => True
+    | Cons p ps => match xs with | Nil => False
+        | Cons x xs' => if eq_nat p x then source_starts ps xs' else False end
     end;
 
 def source_drop_prefix : List Nat -> List Nat -> List Nat :=
-  fix source_drop_prefix (pat : List Nat) (xs : List Nat) : List Nat :=
-    match pat with
+  fix source_drop_prefix (pat : List Nat) (xs : List Nat) : List Nat := match pat with
     | Nil => xs
-    | Cons _ ps =>
-        match xs with
-        | Nil => Nil Nat
-        | Cons _ xs' => source_drop_prefix ps xs'
-        end
+    | Cons _ ps => match xs with | Nil => Nil Nat | Cons _ xs' => source_drop_prefix ps xs' end
     end;
 
-private def source_raw_suffix : List Nat :=
-  [source_ch_hash, source_ch_double_quote];
+private def source_raw_suffix : List Nat := [source_ch_hash, source_ch_double_quote];
 
-def source_raw_prefix : List Nat :=
-  Cons Nat source_ch_raw_r source_raw_suffix;
+def source_raw_prefix : List Nat := Cons Nat source_ch_raw_r source_raw_suffix;
 
-def source_is_raw_start (src : List Nat) : Bool :=
-  source_starts source_raw_prefix src;
+def source_is_raw_start (src : List Nat) : Bool := source_starts source_raw_prefix src;
 
 def source_byte_prefix : List Nat := [98, source_ch_double_quote];
 
-def source_is_byte_start (src : List Nat) : Bool :=
-  source_starts source_byte_prefix src;
+def source_is_byte_start (src : List Nat) : Bool := source_starts source_byte_prefix src;
 
 -- Identifier primes remain part of their word; a consumed literal resets this context.
 def source_char_boundary (previous_ident : Bool) (src : List Nat) : Bool :=
-  match src with
-  | Nil => False
-  | Cons byte _ => andb(notb previous_ident, eq_nat byte source_ch_quote)
-  end;
+  match src with | Nil => False | Cons byte _ => andb(notb previous_ident, eq_nat byte source_ch_quote) end;
 
-def source_is_literal_start_after_head (previous_ident : Bool) (byte : Nat)
-    (rest : List Nat) : Bool :=
+def source_is_literal_start_after_head (previous_ident : Bool) (byte : Nat) (rest : List Nat) : Bool :=
   if eq_nat byte source_ch_double_quote then True
   else if eq_nat byte source_ch_raw_r then source_starts source_raw_suffix rest
   else if previous_ident then False
   else eq_nat byte source_ch_quote;
 
 def source_is_literal_start (previous_ident : Bool) (src : List Nat) : Bool :=
-  match src with
-  | Nil => False
-  | Cons byte rest => source_is_literal_start_after_head previous_ident byte rest
-  end;
+  match src with | Nil => False
+  | Cons byte rest => source_is_literal_start_after_head previous_ident byte rest end;
 
 -- Nothing leaves the scan unbounded; Just n allows exactly n source bytes.
-def source_raw_budget_step (budget : Maybe Nat) : Maybe (Maybe Nat) :=
-  match budget with
+def source_raw_budget_step (budget : Maybe Nat) : Maybe (Maybe Nat) := match budget with
   | Nothing => Just (Maybe Nat) (Nothing Nat)
-  | Just left =>
-      match left with
-      | Z => Nothing (Maybe Nat)
-      | S remaining => Just (Maybe Nat) (Just Nat remaining)
-      end
+  | Just left => match left with | Z => Nothing (Maybe Nat)
+      | S remaining => Just (Maybe Nat) (Just Nat remaining) end
   end;
 
 def source_raw_budget_has_byte (budget : Maybe Nat) : Bool :=
-  match budget with
-  | Nothing => True
-  | Just left => notb(eq_nat left Z)
-  end;
+  match budget with | Nothing => True | Just left => notb(eq_nat left Z) end;
 
 -- The only raw delimiter is r#"..."#. Backslashes and inner quotes are bytes.
 -- The lexer needs the body in source order. The preprocessor keeps the
 -- reversed spelling, including both delimiters, in its output accumulator.
 private def source_scan_raw (budget : Maybe Nat) (src : List Nat)
-    (initial : List Nat) (finish : List Nat -> List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
-  match source_is_raw_start src with
-  | False => Nothing (Pair(List Nat, List Nat))
-  | True =>
-      match source_raw_budget_step budget with
-      | Nothing => Nothing (Pair(List Nat, List Nat))
-      | Just after_r =>
-          match source_raw_budget_step after_r with
+    (initial : List Nat) (finish : List Nat -> List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
+  match source_is_raw_start src with | False => Nothing (Pair(List Nat, List Nat))
+  | True => match source_raw_budget_step budget with | Nothing => Nothing (Pair(List Nat, List Nat))
+      | Just after_r => match source_raw_budget_step after_r with
           | Nothing => Nothing (Pair(List Nat, List Nat))
-          | Just after_hash =>
-              match source_raw_budget_step after_hash with
+          | Just after_hash => match source_raw_budget_step after_hash with
               | Nothing => Nothing (Pair(List Nat, List Nat))
               | Just after_quote =>
                   (fix body (xs : List Nat) (left : Maybe Nat) (acc : List Nat)
-                      : Maybe (Pair (List Nat) (List Nat)) :=
-                    match xs with
+                      : Maybe (Pair (List Nat) (List Nat)) := match xs with
                     | Nil => Nothing (Pair(List Nat, List Nat))
-                    | Cons c rest =>
-                        match source_raw_budget_step left with
+                    | Cons c rest => match source_raw_budget_step left with
                         | Nothing => Nothing (Pair(List Nat, List Nat))
                         | Just after_c =>
                             let closes : Bool := if eq_nat c source_ch_double_quote then
                               source_starts ([source_ch_hash] : List Nat) rest else False in
-                            match closes with
-                            | True =>
-                                match source_raw_budget_has_byte after_c with
-                                | False => Nothing (Pair(List Nat, List Nat))
-                                | True => Just(Pair(List Nat, List Nat),
-                                    MkPair(List Nat, List Nat, finish acc,
-                                      source_drop_prefix ([source_ch_hash] : List Nat) rest))
-                                end
-                            | False => body rest after_c (Cons Nat c acc)
-                            end
+                            if closes then
+                              if source_raw_budget_has_byte after_c then
+                                Just(Pair(List Nat, List Nat),
+                                  MkPair(List Nat, List Nat, finish acc,
+                                    source_drop_prefix ([source_ch_hash] : List Nat) rest))
+                              else Nothing (Pair(List Nat, List Nat))
+                            else body rest after_c (Cons Nat c acc)
                         end
                     end) (source_drop_prefix source_raw_prefix src)
                       after_quote initial
@@ -431,125 +297,77 @@ private def source_scan_raw (budget : Maybe Nat) (src : List Nat)
       end
   end;
 
-def source_take_raw_with_budget (budget : Maybe Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_take_raw_with_budget (budget : Maybe Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_scan_raw budget src (Nil Nat) (reverse Nat);
 
-def source_take_raw_bounded (fuel : Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_take_raw_bounded (fuel : Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_take_raw_with_budget (Just Nat fuel) src;
 
-def source_take_raw (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_take_raw (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_take_raw_with_budget (Nothing Nat) src;
 
 def source_multiline_prefix : List Nat :=
   [source_ch_double_quote, source_ch_double_quote, source_ch_double_quote];
 
-def source_is_multiline_start (src : List Nat) : Bool :=
-  source_starts source_multiline_prefix src;
+def source_is_multiline_start (src : List Nat) : Bool := source_starts source_multiline_prefix src;
 
-def source_multiline_close (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
-  (fix scan (xs : List Nat) (indent : List Nat)
-      : Maybe (Pair (List Nat) (List Nat)) :=
-    match xs with
+def source_multiline_close (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
+  (fix scan (xs : List Nat) (indent : List Nat) : Maybe (Pair (List Nat) (List Nat)) := match xs with
     | Nil => Nothing (Pair (List Nat) (List Nat))
     | Cons c rest =>
-        match orb(eq_nat c source_ch_space, eq_nat c source_ch_tab) with
-        | True => scan rest (Cons Nat c indent)
-        | False =>
-            match source_is_multiline_start xs with
-            | False => Nothing (Pair (List Nat) (List Nat))
-            | True => Just (Pair (List Nat) (List Nat))
-                (MkPair (List Nat) (List Nat) (reverse Nat indent)
-                  (source_drop_prefix source_multiline_prefix xs))
-            end
-        end
+        if orb(eq_nat c source_ch_space, eq_nat c source_ch_tab) then scan rest (Cons Nat c indent)
+        else if source_is_multiline_start xs then Just (Pair (List Nat) (List Nat))
+            (MkPair (List Nat) (List Nat) (reverse Nat indent)
+              (source_drop_prefix source_multiline_prefix xs))
+        else Nothing (Pair (List Nat) (List Nat))
     end) src (Nil Nat);
 
-def source_multiline_line (src : List Nat)
-    : Pair (List Nat) (Pair (List Nat) (List Nat)) :=
-  (fix scan (xs : List Nat) (line : List Nat)
-      : Pair (List Nat) (Pair (List Nat) (List Nat)) :=
-    match xs with
+def source_multiline_line (src : List Nat) : Pair (List Nat) (Pair (List Nat) (List Nat)) :=
+  (fix scan (xs : List Nat) (line : List Nat) : Pair (List Nat) (Pair (List Nat) (List Nat)) := match xs with
     | Nil => MkPair (List Nat) (Pair (List Nat) (List Nat))
-        (reverse Nat line)
-        (MkPair (List Nat) (List Nat) (Nil Nat) (Nil Nat))
+        (reverse Nat line) (MkPair (List Nat) (List Nat) (Nil Nat) (Nil Nat))
     | Cons c rest =>
-        match eq_nat c source_ch_lf with
-        | True => MkPair (List Nat) (Pair (List Nat) (List Nat))
+        if eq_nat c source_ch_lf then MkPair (List Nat) (Pair (List Nat) (List Nat))
+            (reverse Nat line) (MkPair (List Nat) (List Nat) ([source_ch_lf] : List Nat) rest)
+        else if andb(eq_nat c source_ch_cr, source_starts ([source_ch_lf] : List Nat) rest) then
+          MkPair (List Nat) (Pair (List Nat) (List Nat))
             (reverse Nat line) (MkPair (List Nat) (List Nat)
-              ([source_ch_lf] : List Nat) rest)
-        | False =>
-            match andb(eq_nat c source_ch_cr,
-                source_starts ([source_ch_lf] : List Nat) rest) with
-            | True => MkPair (List Nat) (Pair (List Nat) (List Nat))
-                (reverse Nat line) (MkPair (List Nat) (List Nat)
-                  ([source_ch_cr, source_ch_lf] : List Nat)
-                  (source_drop_prefix ([source_ch_lf] : List Nat) rest))
-            | False => scan rest (Cons Nat c line)
-            end
-        end
+              ([source_ch_cr, source_ch_lf] : List Nat)
+              (source_drop_prefix ([source_ch_lf] : List Nat) rest))
+        else scan rest (Cons Nat c line)
     end) src (Nil Nat);
 
-def source_multiline_strip_line (indent : List Nat) (line : List Nat)
-    : Maybe (List Nat) :=
-  match line with
-  | Nil => Just (List Nat) (Nil Nat)
+def source_multiline_strip_line (indent : List Nat) (line : List Nat) : Maybe (List Nat) :=
+  match line with | Nil => Just (List Nat) (Nil Nat)
   | Cons _ _ =>
-      match source_starts indent line with
-      | True => Just (List Nat) (source_drop_prefix indent line)
-      | False => Nothing (List Nat)
-      end
+      if source_starts indent line then Just (List Nat) (source_drop_prefix indent line)
+      else Nothing (List Nat)
   end;
 
-def source_multiline_strip (indent : List Nat) (body : List Nat)
-    : Maybe (List Nat) :=
-  (fix go (fuel : Nat) (xs : List Nat) : Maybe (List Nat) :=
-    match fuel with
+def source_multiline_strip (indent : List Nat) (body : List Nat) : Maybe (List Nat) :=
+  (fix go (fuel : Nat) (xs : List Nat) : Maybe (List Nat) := match fuel with
     | Z => Nothing (List Nat)
-    | S remaining =>
-        match source_multiline_line xs with
-        | MkPair line suffix => match suffix with
-          | MkPair line_break tail =>
-              match source_multiline_strip_line indent line with
-              | Nothing => Nothing (List Nat)
-              | Just stripped =>
-                  match line_break with
-                  | Nil => Just (List Nat) stripped
-                  | Cons _ _ =>
-                      match go remaining tail with
-                      | Nothing => Nothing (List Nat)
-                      | Just after => Just (List Nat)
-                          (append Nat stripped (append Nat line_break after))
-                      end
-                  end
-              end
-          end
+    | S remaining => let (MkPair line suffix) := source_multiline_line xs in
+        let (MkPair line_break tail) := suffix in
+        match source_multiline_strip_line indent line with | Nothing => Nothing (List Nat)
+        | Just stripped => match line_break with | Nil => Just (List Nat) stripped
+            | Cons _ _ => match go remaining tail with | Nothing => Nothing (List Nat)
+                | Just after => Just (List Nat) (append Nat stripped (append Nat line_break after)) end
+            end
         end
     end) (S (length Nat body)) body;
 
-def source_multiline_without_final_break (reversed : List Nat) : List Nat :=
-  match reversed with
+def source_multiline_without_final_break (reversed : List Nat) : List Nat := match reversed with
   | Nil => Nil Nat
   | Cons last rest =>
-      match eq_nat last source_ch_lf with
-      | False => reversed
-      | True => match rest with
-        | Cons previous tail =>
-            match eq_nat previous source_ch_cr with
-            | True => tail
-            | False => rest
-            end
-        | Nil => Nil Nat
-        end
-      end
+      if eq_nat last source_ch_lf then match rest with
+        | Cons previous tail => if eq_nat previous source_ch_cr then tail else rest
+        | Nil => Nil Nat end
+      else reversed
   end;
 
 private def source_multiline_open (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
-  if source_is_multiline_start src then
-    match source_drop_prefix source_multiline_prefix src with
+  if source_is_multiline_start src then match source_drop_prefix source_multiline_prefix src with
     | Nil => Nothing (Pair Nat (List Nat))
     | Cons byte rest =>
         if eq_nat byte source_ch_lf then Just(Pair Nat (List Nat), MkPair Nat (List Nat) 4 rest)
@@ -561,13 +379,10 @@ private def source_multiline_open (src : List Nat) : Maybe (Pair Nat (List Nat))
 
 -- Byte extents include the delimiters, indentation, and final line break.
 -- Retain the original body alongside the dedented value for that projection.
-private def source_multiline_with (A : Type)
-    (emit : List Nat -> List Nat -> Nat -> List Nat -> A)
+private def source_multiline_with (A : Type) (emit : List Nat -> List Nat -> Nat -> List Nat -> A)
     (bounded : Bool) (fuel : Nat) (src : List Nat) : Maybe A :=
-  let fits (width : Nat) (remaining : Nat) : Bool :=
-    if bounded then leb_nat width remaining else True in
-  match source_multiline_open src with
-  | Nothing => Nothing A
+  let fits (width : Nat) (remaining : Nat) : Bool := if bounded then leb_nat width remaining else True in
+  match source_multiline_open src with | Nothing => Nothing A
   | Just opened => match opened with | MkPair opening body =>
       if fits opening fuel then
         (fix scan (xs : List Nat) (left : Nat) (reversed : List Nat) (at_line_start : Bool) : Maybe A :=
@@ -579,19 +394,15 @@ private def source_multiline_with (A : Type)
               if fits width left then
                 match source_multiline_strip indent (reverse Nat (source_multiline_without_final_break reversed)) with
                 | Nothing => Nothing A
-                | Just content => Just A (emit content tail (add opening width) reversed)
-                end
+                | Just content => Just A (emit content tail (add opening width) reversed) end
               else Nothing A
             end
           | Nothing => match left with
               | Z => if bounded then Nothing A else match xs with
                 | Nil => Nothing A
-                | Cons byte rest => scan rest Z (Cons Nat byte reversed) (eq_nat byte source_ch_lf)
-                end
-              | S next => match xs with
-                | Nil => Nothing A
-                | Cons byte rest => scan rest next (Cons Nat byte reversed) (eq_nat byte source_ch_lf)
-                end
+                | Cons byte rest => scan rest Z (Cons Nat byte reversed) (eq_nat byte source_ch_lf) end
+              | S next => match xs with | Nil => Nothing A
+                | Cons byte rest => scan rest next (Cons Nat byte reversed) (eq_nat byte source_ch_lf) end
               end
           end) body (sub fuel opening) (Nil Nat) True
       else Nothing A
@@ -602,12 +413,10 @@ private def source_multiline_value (content : List Nat) (tail : List Nat)
     (_delimiters : Nat) (_body : List Nat) : Pair (List Nat) (List Nat) :=
   MkPair (List Nat) (List Nat) content tail;
 
-def source_take_multiline_bounded (fuel : Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_take_multiline_bounded (fuel : Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_multiline_with (Pair (List Nat) (List Nat)) source_multiline_value True fuel src;
 
-def source_take_multiline (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_take_multiline (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_multiline_with (Pair (List Nat) (List Nat)) source_multiline_value False Z src;
 
 private def source_multiline_extent (src : List Nat) : Maybe (Pair Nat (List Nat)) :=
@@ -616,37 +425,24 @@ private def source_multiline_extent (src : List Nat) : Maybe (Pair Nat (List Nat
       MkPair Nat (List Nat) (add delimiters (length Nat body)) tail) False Z src;
 
 def source_is_comment_after_head (byte : Nat) (rest : List Nat) : Bool :=
-  match eq_nat byte source_ch_dash with
-  | False => False
-  | True => match rest with
-    | Nil => False
-    | Cons next _ => eq_nat next source_ch_dash
-    end
-  end;
+  if eq_nat byte source_ch_dash then
+    match rest with | Nil => False | Cons next _ => eq_nat next source_ch_dash end
+  else False;
 
 def source_is_comment (src : List Nat) : Bool :=
-  match src with
-  | Nil => False
-  | Cons byte rest => source_is_comment_after_head byte rest
-  end;
+  match src with | Nil => False | Cons byte rest => source_is_comment_after_head byte rest end;
 
 -- Keep comment bytes and physical line breaks, but hide literal bytes before
 -- line-based policy scans. Each output byte keeps its source offset.
 def source_mask_literal_byte (byte : Nat) : Nat :=
-  if orb(eq_nat byte source_ch_lf, eq_nat byte source_ch_cr) then byte
-  else source_ch_space;
+  if orb(eq_nat byte source_ch_lf, eq_nat byte source_ch_cr) then byte else source_ch_space;
 
 def source_emit_reversed (initial : List Nat) (input : List Nat) : List Nat :=
   (fix source_emit_reversed (xs : List Nat) (acc : List Nat) : List Nat :=
-    match xs with
-    | Nil => acc
-    | Cons c cs => source_emit_reversed(cs, Cons Nat c acc)
-    end) input initial;
+    match xs with | Nil => acc | Cons c cs => source_emit_reversed(cs, Cons Nat c acc) end) input initial;
 
 def source_mask_reversed (acc : List Nat) (src : List Nat) : List Nat :=
-  (fix go (xs : List Nat) (out : List Nat) : List Nat :=
-    match xs with
-    | Nil => out
+  (fix go (xs : List Nat) (out : List Nat) : List Nat := match xs with | Nil => out
     | Cons byte rest => go rest (Cons Nat (source_mask_literal_byte byte) out)
     end) src acc;
 
@@ -662,88 +458,50 @@ def source_mask_literals (src : List Nat) : List Nat :=
   let scan_chunk : Nat -> List Nat -> Nat -> Nat -> Bool -> Bool -> Bool
       -> List Nat -> SourceMaskProgress :=
     fix scan (fuel : Nat) (xs : List Nat) (previous : Nat)
-        (quote : Nat) (raw : Bool) (comment : Bool) (escaped : Bool)
-        (acc : List Nat) : SourceMaskProgress :=
-      match fuel with
-      | Z => SourceMaskMore xs previous quote raw comment escaped acc
-      | S remaining => match xs with
-        | Nil => SourceMaskDone acc
+        (quote : Nat) (raw : Bool) (comment : Bool) (escaped : Bool) (acc : List Nat) : SourceMaskProgress :=
+      match fuel with | Z => SourceMaskMore xs previous quote raw comment escaped acc
+      | S remaining => match xs with | Nil => SourceMaskDone acc
         | Cons byte rest =>
-            match comment with
-            | True => scan remaining rest byte Z False
-                (notb(eq_nat byte source_ch_lf)) False (Cons Nat byte acc)
-            | False => match raw with
-              | True =>
-                  match andb(eq_nat byte source_ch_double_quote,
-                      source_starts ([source_ch_hash] : List Nat) rest) with
-                  | True => scan remaining
-                      (source_drop_prefix ([source_ch_hash] : List Nat) rest)
-                      source_ch_hash Z False False False
-                      (Cons Nat source_ch_space (Cons Nat source_ch_space acc))
-                  | False => scan remaining rest byte Z True False False
-                      (Cons Nat (source_mask_literal_byte byte) acc)
-                  end
-              | False =>
-                  match eq_nat quote Z with
-                  | False =>
-                      let closing : Bool := andb(notb escaped, eq_nat byte quote) in
-                      let next_escape : Bool := andb(notb escaped,
-                        eq_nat byte source_ch_backslash) in
-                      scan remaining rest
-                        (match closing with | True => Z | False => byte end)
-                        (match closing with | True => Z | False => quote end)
-                        False False next_escape
-                        (Cons Nat (source_mask_literal_byte byte) acc)
-                  | True =>
-                      match source_is_comment xs with
-                      | True => scan remaining rest byte Z False True False
-                          (Cons Nat byte acc)
-                      | False => match source_is_multiline_start xs with
-                        | True => match source_multiline_extent xs with
-                          | Nothing => SourceMaskDone (source_mask_reversed acc xs)
-                          | Just parsed => match parsed with
-                            | MkPair width tail =>
-                                let consumed : List Nat := take Nat width xs in
-                                scan remaining tail source_ch_double_quote
-                                  Z False False False
-                                  (source_mask_reversed acc consumed)
-                            end
-                          end
-                        | False => match source_is_raw_start xs with
-                          | True => scan remaining
-                              (source_drop_prefix source_raw_prefix xs)
-                              source_ch_double_quote Z True False False
-                              (Cons Nat source_ch_space
-                                (Cons Nat source_ch_space
-                                  (Cons Nat source_ch_space acc)))
-                          | False =>
-                              let starts_quote : Bool :=
-                                match eq_nat byte source_ch_double_quote with
-                                | True => True
-                                | False => match eq_nat byte source_ch_quote with
-                                  | True => notb (source_is_ident_char previous)
-                                  | False => False
-                                  end
-                                end in
-                              match starts_quote with
-                              | True => scan remaining rest byte byte False False False
-                                  (Cons Nat source_ch_space acc)
-                              | False => scan remaining rest byte Z False False False
-                                  (Cons Nat byte acc)
-                              end
-                            end
-                        end
-                      end
-                  end
-              end
-            end
+            if comment then
+              scan remaining rest byte Z False (notb(eq_nat byte source_ch_lf)) False (Cons Nat byte acc)
+            else if raw then
+              if andb(eq_nat byte source_ch_double_quote,
+                      source_starts ([source_ch_hash] : List Nat) rest) then
+                scan remaining (source_drop_prefix ([source_ch_hash] : List Nat) rest)
+                  source_ch_hash Z False False False
+                  (Cons Nat source_ch_space (Cons Nat source_ch_space acc))
+              else scan remaining rest byte Z True False False (Cons Nat (source_mask_literal_byte byte) acc)
+            else if eq_nat quote Z then
+              if source_is_comment xs then scan remaining rest byte Z False True False (Cons Nat byte acc)
+              else if source_is_multiline_start xs then match source_multiline_extent xs with
+                | Nothing => SourceMaskDone (source_mask_reversed acc xs)
+                | Just parsed => let (MkPair width tail) := parsed in
+                    let consumed : List Nat := take Nat width xs in
+                    scan remaining tail source_ch_double_quote Z False False False
+                      (source_mask_reversed acc consumed)
+                end
+              else if source_is_raw_start xs then
+                scan remaining (source_drop_prefix source_raw_prefix xs)
+                  source_ch_double_quote Z True False False
+                  (Cons Nat source_ch_space (Cons Nat source_ch_space (Cons Nat source_ch_space acc)))
+              else
+                let starts_quote : Bool :=
+                  if eq_nat byte source_ch_double_quote then True
+                  else if eq_nat byte source_ch_quote then notb (source_is_ident_char previous)
+                  else False in
+                if starts_quote then
+                  scan remaining rest byte byte False False False (Cons Nat source_ch_space acc)
+                else scan remaining rest byte Z False False False (Cons Nat byte acc)
+            else
+              let closing : Bool := andb(notb escaped, eq_nat byte quote) in
+              let next_escape : Bool := andb(notb escaped, eq_nat byte source_ch_backslash) in
+              scan remaining rest (if closing then Z else byte) (if closing then Z else quote)
+                False False next_escape (Cons Nat (source_mask_literal_byte byte) acc)
         end
       end in
-  (fix resume (fuel : Nat) (progress : SourceMaskProgress) : List Nat :=
-    match progress with
+  (fix resume (fuel : Nat) (progress : SourceMaskProgress) : List Nat := match progress with
     | SourceMaskDone acc => source_emit_reversed (Nil Nat) acc
-    | SourceMaskMore xs previous quote raw comment escaped acc =>
-        match fuel with
+    | SourceMaskMore xs previous quote raw comment escaped acc => match fuel with
         | Z => source_emit_reversed (Nil Nat) acc
         | S remaining => resume remaining
             (scan_chunk source_mask_chunk_bytes xs previous quote raw comment escaped acc)
@@ -751,51 +509,32 @@ def source_mask_literals (src : List Nat) : List Nat :=
     end) (S (length Nat src)) (SourceMaskMore src Z Z False False False (Nil Nat));
 
 def source_word_end (src : List Nat) : Bool :=
-  match src with
-  | Nil => True
-  | Cons c _ =>
-      notb (source_is_ident_char c)
-  end;
+  match src with | Nil => True | Cons c _ => notb (source_is_ident_char c) end;
 
 def source_skip_line : List Nat -> List Nat :=
-  fix source_skip_line (xs : List Nat) : List Nat :=
-    match xs with
-    | Nil => Nil Nat
-    | Cons c rest =>
-        if eq_nat c source_ch_lf then xs else source_skip_line rest
-    end;
+  fix source_skip_line (xs : List Nat) : List Nat := match xs with | Nil => Nil Nat
+    | Cons c rest => if eq_nat c source_ch_lf then xs else source_skip_line rest end;
 
 def source_skip_quote_pos : List Nat -> Nat -> Nat -> Pair (List Nat) Nat :=
   fun (xs : List Nat) (quote : Nat) (pos : Nat) =>
     match andb(eq_nat quote source_ch_double_quote,
       source_starts ([source_ch_double_quote, source_ch_double_quote] : List Nat) xs) with
-    | True =>
-        match source_multiline_extent (Cons Nat source_ch_double_quote xs) with
-        | Nothing => MkPair (List Nat) Nat (Nil Nat)
-            (add pos (length Nat xs))
-        | Just parsed => match parsed with
-          | MkPair width tail =>
+    | True => match source_multiline_extent (Cons Nat source_ch_double_quote xs) with
+        | Nothing => MkPair (List Nat) Nat (Nil Nat) (add pos (length Nat xs))
+        | Just parsed => match parsed with | MkPair width tail =>
               -- The caller has already counted the first quote.
               MkPair (List Nat) Nat tail (add pos (sub width 1))
           end
         end
     | False =>
-        (fix go (remaining : List Nat) (at : Nat) : Pair (List Nat) Nat :=
-          match remaining with
+        (fix go (remaining : List Nat) (at : Nat) : Pair (List Nat) Nat := match remaining with
           | Nil => MkPair (List Nat) Nat (Nil Nat) at
           | Cons byte rest =>
-              match eq_nat byte quote with
-              | True => MkPair (List Nat) Nat rest (S at)
-              | False =>
-                  match eq_nat byte source_ch_backslash with
-                  | True =>
-                      match rest with
-                      | Nil => MkPair (List Nat) Nat (Nil Nat) (S at)
-                      | Cons _ rest2 => go rest2 (S (S at))
-                      end
-                  | False => go rest (S at)
-                  end
-              end
+              if eq_nat byte quote then MkPair (List Nat) Nat rest (S at)
+              else if eq_nat byte source_ch_backslash then match rest with
+                | Nil => MkPair (List Nat) Nat (Nil Nat) (S at)
+                | Cons _ rest2 => go rest2 (S (S at)) end
+              else go rest (S at)
           end) xs pos
     end;
 
@@ -803,55 +542,38 @@ def source_skip_string_pos (xs : List Nat) (pos : Nat) : Pair (List Nat) Nat :=
   source_skip_quote_pos xs source_ch_double_quote pos;
 
 def source_skip_string (xs : List Nat) : List Nat :=
-  match source_skip_string_pos xs Z with
-  | MkPair rest _ => rest
-  end;
+  let (MkPair rest _) := source_skip_string_pos xs Z in rest;
 
 -- Callers establish source_is_literal_start before skipping a character.
 -- Return the tail after each spelling. Malformed raw or multiline input remains opaque
 -- to source rewrites and is rejected by the production lexer.
 def source_skip_literal (src : List Nat) : List Nat :=
-  match source_is_multiline_start src with
-  | True => match source_take_multiline src with
+  if source_is_multiline_start src then match source_take_multiline src with
     | Nothing => Nil Nat
-    | Just parsed => match parsed with | MkPair _ tail => tail end
+    | Just parsed => let (MkPair _ tail) := parsed in tail
     end
-  | False => match src with
-    | Nil => Nil Nat
+  else match src with | Nil => Nil Nat
     | Cons c rest =>
-        match orb(eq_nat c source_ch_double_quote, eq_nat c source_ch_quote) with
-        | True => match source_skip_quote_pos rest c Z with | MkPair tail _ => tail end
-        | False =>
-            match source_is_raw_start src with
-            | False => src
-            | True => match source_take_raw src with
-              | Nothing => Nil Nat
-              | Just parsed => match parsed with | MkPair _ tail => tail end
-              end
-            end
-        end
-    end
-  end;
+        if orb(eq_nat c source_ch_double_quote, eq_nat c source_ch_quote) then
+          let (MkPair tail _) := source_skip_quote_pos rest c Z in tail
+        else if source_is_raw_start src then match source_take_raw src with
+          | Nothing => Nil Nat
+          | Just parsed => let (MkPair _ tail) := parsed in tail
+          end
+        else src
+    end;
 
-def source_skip_raw_pos (src : List Nat) (pos : Nat)
-    : Maybe (Pair (List Nat) Nat) :=
-  match source_take_raw src with
-  | Nothing => Nothing (Pair(List Nat, Nat))
-  | Just parsed => match parsed with
-    | MkPair bytes tail => Just(Pair(List Nat, Nat),
-        MkPair(List Nat, Nat, tail,
-          add pos (add(length Nat bytes, 5))))
-    end
+def source_skip_raw_pos (src : List Nat) (pos : Nat) : Maybe (Pair (List Nat) Nat) :=
+  match source_take_raw src with | Nothing => Nothing (Pair(List Nat, Nat))
+  | Just parsed => let (MkPair bytes tail) := parsed in
+      Just(Pair(List Nat, Nat), MkPair(List Nat, Nat, tail, add pos (add(length Nat bytes, 5))))
   end;
 
 def source_word_at (w : List Nat) (src : List Nat) : Bool :=
-  if source_starts w src then source_word_end (source_drop_prefix w src)
-  else False;
+  if source_starts w src then source_word_end (source_drop_prefix w src) else False;
 
 def source_skip_ws (src : List Nat) : List Nat :=
-  (fix go (xs : List Nat) (in_comment : Bool) : List Nat :=
-    match xs with
-    | Nil => Nil Nat
+  (fix go (xs : List Nat) (in_comment : Bool) : List Nat := match xs with | Nil => Nil Nat
     | Cons c rest =>
         if in_comment then go rest (notb (eq_nat c source_ch_lf))
         else if source_is_ws c then go rest False
@@ -860,16 +582,11 @@ def source_skip_ws (src : List Nat) : List Nat :=
     end) src False;
 
 def source_skip_ident : List Nat -> List Nat :=
-  fix source_skip_ident (xs : List Nat) : List Nat :=
-    match xs with
-    | Nil => Nil Nat
-    | Cons c rest =>
-        if source_is_ident_char c then source_skip_ident rest else xs
-    end;
+  fix source_skip_ident (xs : List Nat) : List Nat := match xs with | Nil => Nil Nat
+    | Cons c rest => if source_is_ident_char c then source_skip_ident rest else xs end;
 
 def source_take_ident (src : List Nat) : Pair (List Nat) (List Nat) :=
-  (fix go (xs : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) :=
-    match xs with
+  (fix go (xs : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) := match xs with
     | Nil => MkPair(List Nat, List Nat, reverse_lin Nat acc, Nil Nat)
     | Cons c rest =>
         if source_is_ident_char c then go(rest, Cons Nat c acc)
@@ -878,145 +595,92 @@ def source_take_ident (src : List Nat) : Pair (List Nat) (List Nat) :=
 
 def source_lookup_id :
     List (Pair (List Nat) Nat) -> List Nat -> Maybe Nat :=
-  fix source_lookup_id (xs : List (Pair (List Nat) Nat)) (key : List Nat) : Maybe Nat :=
-    match xs with
+  fix source_lookup_id (xs : List (Pair (List Nat) Nat)) (key : List Nat) : Maybe Nat := match xs with
     | Nil => Nothing Nat
-    | Cons p rest =>
-        match p with
-        | MkPair k v =>
-            match source_bytes_equal k key with
-            | True => Just Nat v
-            | False => source_lookup_id rest key
-            end
-        end
+    | Cons p rest => let (MkPair k v) := p in
+        if source_bytes_equal k key then Just Nat v else source_lookup_id rest key
     end;
 
 def source_skip_line_pos : List Nat -> Nat -> Pair (List Nat) Nat :=
-  fix go (xs : List Nat) (pos : Nat) : Pair (List Nat) Nat :=
-    match xs with
+  fix go (xs : List Nat) (pos : Nat) : Pair (List Nat) Nat := match xs with
     | Nil => MkPair(List Nat, Nat, Nil Nat, pos)
     | Cons byte rest =>
-        if eq_nat byte source_ch_lf then MkPair(List Nat, Nat, rest, S pos)
-        else go(rest, S pos)
+        if eq_nat byte source_ch_lf then MkPair(List Nat, Nat, rest, S pos) else go(rest, S pos)
     end;
 
-def source_copy_raw (acc : List Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_copy_raw (acc : List Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_scan_raw (Nothing Nat) src (source_emit_reversed acc source_raw_prefix)
     (fun (reversed : List Nat) => Cons Nat source_ch_hash (Cons Nat source_ch_double_quote reversed));
 
 def name_in (n : List Nat) : List (List Nat) -> Bool :=
-  fix name_in (xs : List (List Nat)) : Bool :=
-    match xs with
-    | Nil => False
-    | Cons y ys => match source_bytes_equal n y with
-      | True => True
-      | False => name_in ys
-      end
-    end;
+  fix name_in (xs : List (List Nat)) : Bool := match xs with | Nil => False
+    | Cons y ys => if source_bytes_equal n y then True else name_in ys end;
 
 -- Emit onto a shared reversed accumulator in one walk. Do not allocate a
 -- prefix list or compare the remaining file against the tail at each byte.
-def source_emit_until_lf (initial : List Nat) (input : List Nat)
-    : Pair (List Nat) (List Nat) :=
-  (fix go (xs : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) :=
-    match xs with
+def source_emit_until_lf (initial : List Nat) (input : List Nat) : Pair (List Nat) (List Nat) :=
+  (fix go (xs : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) := match xs with
     | Nil => MkPair(List Nat, List Nat, acc, Nil Nat)
     | Cons c rest =>
-        match eq_nat c source_ch_lf with
-        | True => MkPair(List Nat, List Nat, acc, xs)
-        | False => go(rest, Cons Nat c acc)
-        end
+        if eq_nat c source_ch_lf then MkPair(List Nat, List Nat, acc, xs) else go(rest, Cons Nat c acc)
     end) input initial;
 
 def source_emit_quote_body (quote : Nat) (initial : List Nat) (input : List Nat)
     : Pair (List Nat) (List Nat) :=
-  (fix go (xs : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) :=
-    match xs with
+  (fix go (xs : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) := match xs with
     | Nil => MkPair(List Nat, List Nat, acc, Nil Nat)
     | Cons c rest =>
-        match eq_nat c quote with
-        | True => MkPair(List Nat, List Nat, Cons Nat c acc, rest)
-        | False =>
-            match eq_nat c source_ch_backslash with
-            | True =>
-                match rest with
-                | Nil => MkPair(List Nat, List Nat, Cons Nat c acc, Nil Nat)
-                | Cons e rest2 => go(rest2, Cons Nat e (Cons Nat c acc))
-                end
-            | False => go(rest, Cons Nat c acc)
-            end
-        end
+        if eq_nat c quote then MkPair(List Nat, List Nat, Cons Nat c acc, rest)
+        else if eq_nat c source_ch_backslash then match rest with
+          | Nil => MkPair(List Nat, List Nat, Cons Nat c acc, Nil Nat)
+          | Cons e rest2 => go(rest2, Cons Nat e (Cons Nat c acc)) end
+        else go(rest, Cons Nat c acc)
     end) input initial;
 
-def source_emit_quoted_body (initial : List Nat) (input : List Nat)
-    : Pair (List Nat) (List Nat) :=
+def source_emit_quoted_body (initial : List Nat) (input : List Nat) : Pair (List Nat) (List Nat) :=
   source_emit_quote_body source_ch_double_quote initial input;
 
-def source_copy_quoted (acc : List Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
-  match src with
-  | Nil => Nothing (Pair(List Nat, List Nat))
+def source_copy_quoted (acc : List Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
+  match src with | Nil => Nothing (Pair(List Nat, List Nat))
   | Cons c rest =>
-      match eq_nat c source_ch_double_quote with
-      | False => Nothing (Pair(List Nat, List Nat))
-      | True =>
-          Just (Pair(List Nat, List Nat))
-            (source_emit_quoted_body(Cons Nat c acc, rest))
-      end
+      if eq_nat c source_ch_double_quote then
+        Just (Pair(List Nat, List Nat)) (source_emit_quoted_body(Cons Nat c acc, rest))
+      else Nothing (Pair(List Nat, List Nat))
   end;
 
 def source_copy_literal_at (previous_ident : Bool) (acc : List Nat) (src : List Nat)
     : Maybe (Pair (List Nat) (List Nat)) :=
-  match source_is_multiline_start src with
-  | True =>
-      match source_multiline_extent src with
-      | Nothing => Just (Pair (List Nat) (List Nat))
-          (MkPair (List Nat) (List Nat)
-            (source_emit_reversed acc src) (Nil Nat))
-      | Just parsed => match parsed with
-        | MkPair width tail =>
-            let consumed : List Nat := take Nat width src in
-            Just (Pair (List Nat) (List Nat))
-              (MkPair (List Nat) (List Nat)
-                (source_emit_reversed acc consumed) tail)
-        end
-      end
-  | False => match source_is_raw_start src with
-    | False => match source_char_boundary previous_ident src with
-      | False => source_copy_quoted acc src
-      | True => match src with
-        | Nil => Nothing (Pair(List Nat, List Nat))
-        | Cons opening rest => Just(Pair(List Nat, List Nat),
-            source_emit_quote_body opening (Cons Nat opening acc) rest)
-        end
-      end
-    | True =>
-        match source_copy_raw acc src with
-        | Just copied => Just(Pair(List Nat, List Nat), copied)
-        | Nothing => Just(Pair(List Nat, List Nat),
-            MkPair(List Nat, List Nat,
-              source_emit_reversed acc src, Nil Nat))
-        end
-      end
-  end;
+  if source_is_multiline_start src then match source_multiline_extent src with
+    | Nothing => Just (Pair (List Nat) (List Nat))
+        (MkPair (List Nat) (List Nat) (source_emit_reversed acc src) (Nil Nat))
+    | Just parsed => let (MkPair width tail) := parsed in
+        let consumed : List Nat := take Nat width src in
+        Just (Pair (List Nat) (List Nat))
+          (MkPair (List Nat) (List Nat) (source_emit_reversed acc consumed) tail)
+    end
+  else if source_is_raw_start src then match source_copy_raw acc src with
+    | Just copied => Just(Pair(List Nat, List Nat), copied)
+    | Nothing => Just(Pair(List Nat, List Nat),
+        MkPair(List Nat, List Nat, source_emit_reversed acc src, Nil Nat))
+    end
+  else if source_char_boundary previous_ident src then match src with
+    | Nil => Nothing (Pair(List Nat, List Nat))
+    | Cons opening rest => Just(Pair(List Nat, List Nat),
+        source_emit_quote_body opening (Cons Nat opening acc) rest)
+    end
+  else source_copy_quoted acc src;
 
-def source_copy_literal (acc : List Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_copy_literal (acc : List Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_copy_literal_at (match acc with | Nil => False | Cons byte _ => source_is_ident_char byte end) acc src;
 
 def source_copy_comment_or_literal_at (previous_ident : Bool) (acc : List Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
-  match src with
+    : Maybe (Pair (List Nat) (List Nat)) := match src with
   | Nil => Nothing (Pair(List Nat, List Nat))
   | Cons _ _ =>
-      match source_is_comment src with
-      | True => Just(Pair(List Nat, List Nat), source_emit_until_lf acc src)
-      | False => source_copy_literal_at previous_ident acc src
-      end
+      if source_is_comment src then Just(Pair(List Nat, List Nat), source_emit_until_lf acc src)
+      else source_copy_literal_at previous_ident acc src
   end;
 
-def source_copy_comment_or_string (acc : List Nat) (src : List Nat)
-    : Maybe (Pair (List Nat) (List Nat)) :=
+def source_copy_comment_or_string (acc : List Nat) (src : List Nat) : Maybe (Pair (List Nat) (List Nat)) :=
   source_copy_comment_or_literal_at
     (match acc with | Nil => False | Cons byte _ => source_is_ident_char byte end) acc src;

@@ -4,31 +4,22 @@
 
 -- @entry analyze_simplify
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro",
-  "ast.ouro",
-  "duplication.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro", "duplication.ouro";
 
 -- Interned ids of True, False, notb, andb, orb; Z when the unit never
 -- mentions the name, which matches no node.
 inductive SimpIds : Type :=
   | MkSimpIds : Nat -> Nat -> Nat -> Nat -> Nat -> SimpIds;
 
-def simp_true (i : SimpIds) : Nat :=
-    match i with | MkSimpIds t _ _ _ _ => t end;
+def simp_true (i : SimpIds) : Nat := let (MkSimpIds t _ _ _ _) := i in t;
 
-def simp_false (i : SimpIds) : Nat :=
-    match i with | MkSimpIds _ f _ _ _ => f end;
+def simp_false (i : SimpIds) : Nat := let (MkSimpIds _ f _ _ _) := i in f;
 
-def simp_notb (i : SimpIds) : Nat :=
-    match i with | MkSimpIds _ _ n _ _ => n end;
+def simp_notb (i : SimpIds) : Nat := let (MkSimpIds _ _ n _ _) := i in n;
 
-def simp_andb (i : SimpIds) : Nat :=
-    match i with | MkSimpIds _ _ _ a _ => a end;
+def simp_andb (i : SimpIds) : Nat := let (MkSimpIds _ _ _ a _) := i in a;
 
-def simp_orb (i : SimpIds) : Nat :=
-    match i with | MkSimpIds _ _ _ _ o => o end;
+def simp_orb (i : SimpIds) : Nat := let (MkSimpIds _ _ _ _ o) := i in o;
 
 -- Bool match returning its scrutinee (Z); Bool match negating its scrutinee
 -- (Z); arms that all share one body (arm count); lambda that only forwards
@@ -48,17 +39,15 @@ def simp_inil : List SimpIssue := [];
 
 def simp_one (i : SimpIssue) : List SimpIssue := Cons SimpIssue i simp_inil;
 
-def simp_append (xs : List SimpIssue) (ys : List SimpIssue) : List SimpIssue :=
-    append SimpIssue xs ys;
+def simp_append (xs : List SimpIssue) (ys : List SimpIssue) : List SimpIssue := append SimpIssue xs ys;
 
 def simp_two : Nat := 2;
 
 -- Id of a bare variable, through ascriptions; Z for anything else.
 def simp_body_is (target : Nat) (arms : List AstArm) (ctor : Nat) : Bool :=
-    match find AstArm (fun (m : AstArm) => eq_nat(ast_arm_ctor m, ctor)) arms with
-    | Nothing => False
-    | Just m => eq_nat(ast_var_or_zero (ast_arm_body m), target)
-    end;
+    if let Just m := find AstArm (fun (m : AstArm) => eq_nat(ast_arm_ctor m, ctor)) arms then
+      eq_nat(ast_var_or_zero (ast_arm_body m), target)
+    else False;
 
 -- Exactly the two Bool arms; identity when each returns its own
 -- constructor, negation when each returns the other. The definition of notb
@@ -67,42 +56,34 @@ def simp_bool_issues (ids : SimpIds) (self : Nat) (arms : List AstArm) : List Si
     let t : Nat := simp_true ids in
     let f : Nat := simp_false ids in
     if orb(eq_nat t Z, eq_nat f Z) then simp_inil
-    else
-      if eq_nat(length AstArm arms, simp_two) then
-        if andb(simp_body_is t arms t, simp_body_is f arms f) then simp_one (IBoolIdentity Z)
-        else
-          if andb(simp_body_is f arms t, simp_body_is t arms f) then
-            if eq_nat(self, simp_notb ids) then simp_inil else simp_one (IBoolNegation Z)
-          else simp_inil
-      else simp_inil;
+    else if eq_nat(length AstArm arms, simp_two) then
+      if andb(simp_body_is t arms t, simp_body_is f arms f) then simp_one (IBoolIdentity Z)
+      else if andb(simp_body_is f arms t, simp_body_is t arms f) then
+        if eq_nat(self, simp_notb ids) then simp_inil else simp_one (IBoolNegation Z)
+      else simp_inil
+    else simp_inil;
 
 -- A body that mentions one of its own pattern binders is not interchangeable
 -- with another arm's body even when the trees agree, because the same
 -- interned id is a different variable there.
 def simp_mentions_binders (m : AstArm) : Bool :=
-    any Nat (fun (id : Nat) =>
-      match id with
-      | Z => False
-      | S _ => ast_occurs(id, ast_arm_body m)
-      end) (ast_arm_binders m);
+    any Nat (fun (id : Nat) => if let Z := id then False else ast_occurs(id, ast_arm_body m))
+      (ast_arm_binders m);
 
 -- Stops at the first arm that differs: `all` and `andb` evaluate every
 -- operand, and comparing two large bodies walks both.
 def simp_rest_like (first : Ast) : List AstArm -> Bool :=
   fix go (arms : List AstArm) : Bool :=
-    match arms with
-    | Nil => True
-    | Cons m rest =>
-        if alpha_eq(first, ast_arm_body m) then if simp_mentions_binders m then False else go rest
-        else False
-    end;
+    if let Cons m rest := arms then
+      if alpha_eq(first, ast_arm_body m) then if simp_mentions_binders m then False else go rest
+      else False
+    else True;
 
 def simp_identical_issues (arms : List AstArm) : List SimpIssue :=
     if let Cons first rest := arms then
       if let Nil := rest then simp_inil
       else if simp_rest_like(ast_arm_body first, rest) then
-        if simp_mentions_binders first then simp_inil
-        else simp_one (IIdenticalArms (length AstArm arms))
+        if simp_mentions_binders first then simp_inil else simp_one (IIdenticalArms (length AstArm arms))
       else simp_inil
     else simp_inil;
 
@@ -110,29 +91,20 @@ def simp_identical_issues (arms : List AstArm) : List SimpIssue :=
 -- variables.
 def simp_tail_is_binders : List Ast -> List Nat -> Bool :=
   fix simp_tail_is_binders (args : List Ast) (ids : List Nat) : Bool :=
-    match args with
-    | Nil => match ids with | Nil => True | Cons _ _ => False end
-    | Cons a more =>
-        match ids with
-        | Nil => False
-        | Cons id ids2 =>
-            match id with
-            | Z => False
-            | S _ => andb(eq_nat(ast_var_or_zero a, id), simp_tail_is_binders more ids2)
-            end
-        end
-    end;
+    if let Cons a more := args then
+      if let Cons id ids2 := ids then
+        if let Z := id then False else andb(eq_nat(ast_var_or_zero a, id), simp_tail_is_binders more ids2)
+      else False
+    else if let Nil := ids then True else False;
 
-def simp_mentions_any (ids : List Nat) (a : Ast) : Bool :=
-    any Nat (fun (id : Nat) => ast_occurs id a) ids;
+def simp_mentions_any (ids : List Nat) (a : Ast) : Bool := any Nat (fun (id : Nat) => ast_occurs id a) ids;
 
 -- `| C x y => C T x y`: the body's spine is the arm's constructor, its leading
 -- arguments (type parameters) mention no binder, and the rest are the binders.
 def simp_rewraps (ctor_like : List Nat) (m : AstArm) : Bool :=
     if ast_head_is(ast_arm_ctor m, ast_arm_body m) then
       if any(Nat, fun (id : Nat) => mem Nat eq_nat id ctor_like, ast_arm_binders m) then False
-      else
-        let args : List Ast := ast_args (ast_arm_body m) in
+      else let args : List Ast := ast_args (ast_arm_body m) in
         let k : Nat := length(Nat, ast_arm_binders m) in
         let lead : Nat := sub(length Ast args, k) in
         andb (simp_tail_is_binders(drop Ast lead args, ast_arm_binders m))
@@ -143,14 +115,12 @@ def simp_rewraps (ctor_like : List Nat) (m : AstArm) : Bool :=
 def simp_rewrap_issues (ctor_like : List Nat) (arms : List AstArm) : List SimpIssue :=
     if let Cons _ rest := arms then
       if let Nil := rest then simp_inil
-      else if all AstArm (simp_rewraps ctor_like) arms then
-        simp_one (IRewrapIdentity (length AstArm arms))
+      else if all AstArm (simp_rewraps ctor_like) arms then simp_one (IRewrapIdentity (length AstArm arms))
       else simp_inil
     else simp_inil;
 
 def simp_atom (a : Ast) : Bool :=
-    orb (ast_is tag_var a)
-      (orb(ast_is tag_nat a, orb(ast_is tag_str a, ast_is tag_sort a)));
+    orb (ast_is tag_var a) (orb(ast_is tag_nat a, orb(ast_is tag_str a, ast_is tag_sort a)));
 
 -- Eliminating a match must not eliminate evaluation of an unknown call,
 -- perform, or workflow. Identity/rewrap rules retain the scrutinee once;
@@ -162,53 +132,27 @@ def simp_identical_safe (scrut : Ast) (arms : List AstArm) : List SimpIssue :=
 -- rules here read single-scrutinee matches only.
 def simp_match_issues (ids : SimpIds) (ctor_like : List Nat) (self : Nat) (scrut : Ast)
     (branches : Ast) : List SimpIssue :=
-    match ast_is tag_list scrut with
-    | True => simp_inil
-    | False =>
-        match ast_arms branches with
-        | Nothing => simp_inil
-        | Just arms =>
-            -- A Bool identity is also a rewrap; the specific rule wins.
-            match simp_bool_issues ids self arms with
-            | Nil => simp_append(simp_identical_safe scrut arms, simp_rewrap_issues ctor_like arms)
-            | Cons b _ => Cons SimpIssue b (simp_identical_safe scrut arms)
-            end
-        end
-    end;
+    if ast_is tag_list scrut then simp_inil
+    else if let Just arms := ast_arms branches then
+      -- A Bool identity is also a rewrap; the specific rule wins.
+      if let Cons b _ := simp_bool_issues ids self arms then Cons SimpIssue b (simp_identical_safe scrut arms)
+      else simp_append(simp_identical_safe scrut arms, simp_rewrap_issues ctor_like arms)
+    else simp_inil;
 
 -- Variables and literals applied to variables and literals: a spine that is
 -- cheap to evaluate once and carries no control flow of its own.
 def simp_atom_spine : Ast -> Bool :=
-  fix simp_atom_spine (a : Ast) : Bool :=
-    match a with
+  fix simp_atom_spine (a : Ast) : Bool := match a with
     | AApp f x => andb(simp_atom x, simp_atom_spine f)
-    | AAscribe e _ => simp_atom_spine e
-    | AVar _ => True
-    | AHole _ => False
-    | ASort _ => True
-    | ANatLit _ => True
-    | ARange _ _ _ => True
-    | AStr _ => True
-    | ALam _ _ _ => False
-    | APi _ _ _ => False
-    | ALet _ _ _ _ => False
-    | ABinder _ _ _ => False
-    | ANoBinder => False
-    | AFix _ _ _ _ => False
-    | ABranch _ _ _ _ => False
-    | ANoBranch => False
-    | AMatch _ _ => False
-    | AIf _ _ _ => False
-    | AIfLet _ _ _ _ _ => False
-    | ACoalesce _ _ => False
-    | APerform _ _ => False
-    | AHandle _ _ => False
-    | AClause _ _ _ _ => False
-    | ANoClause => False
-    | ADo _ => False
-    | AList _ => False
-    | AListSpread _ _ => False
-    | ANamedCall _ _ => False
+    | AAscribe e _ => simp_atom_spine e | AVar _ => True | AHole _ => False
+    | ASort _ => True | ANatLit _ => True | ARange _ _ _ => True | AStr _ => True
+    | ALam _ _ _ => False | APi _ _ _ => False | ALet _ _ _ _ => False
+    | ABinder _ _ _ => False | ANoBinder => False | AFix _ _ _ _ => False
+    | ABranch _ _ _ _ => False | ANoBranch => False | AMatch _ _ => False
+    | AIf _ _ _ => False | AIfLet _ _ _ _ _ => False | ACoalesce _ _ => False
+    | APerform _ _ => False | AHandle _ _ => False | AClause _ _ _ _ => False
+    | ANoClause => False | ADo _ => False | AList _ => False
+    | AListSpread _ _ => False | ANamedCall _ _ => False
     end;
 
 -- `fun x => f x` where f is an atom that never mentions x. A prefix
@@ -216,251 +160,152 @@ def simp_atom_spine : Ast -> Bool :=
 -- constructor head (`fun x => S x`) is the house style for `map`. A spine
 -- headed by an enclosing fix is exempt: passing the recursive name unapplied
 -- is a different program for the termination checker.
-def simp_eta_issue (recs : List Nat) (ctor_like : List Nat) (x : Nat) (body : Ast)
-    : List SimpIssue :=
-    match x with
-    | Z => simp_inil
-    | S _ =>
-        if let AApp f arg := ast_peel_ascribe body then
-          if eq_nat(ast_var_or_zero arg, x) then
-            match ast_args f with
-            | Cons _ _ => simp_inil
-            | Nil =>
-                if andb(simp_atom_spine f, notb (ast_occurs x f)) then
-                  match ast_app_head f with
-                  | Nothing => simp_inil
-                  | Just h =>
-                      if
-                        orb (mem Nat eq_nat h recs)
-                        (mem Nat eq_nat h ctor_like) then
-                        simp_inil
-                      else simp_one (IEtaLambda x)
-                  end
-                else simp_inil
-            end
+def simp_eta_issue (recs : List Nat) (ctor_like : List Nat) (x : Nat) (body : Ast) : List SimpIssue :=
+    if let Z := x then simp_inil
+    else if let AApp f arg := ast_peel_ascribe body then
+      if eq_nat(ast_var_or_zero arg, x) then
+        if let Cons _ _ := ast_args f then simp_inil
+        else if andb(simp_atom_spine f, notb (ast_occurs x f)) then
+          if let Just h := ast_app_head f then
+            if orb (mem Nat eq_nat h recs) (mem Nat eq_nat h ctor_like) then simp_inil
+            else simp_one (IEtaLambda x)
           else simp_inil
         else simp_inil
-    end;
+      else simp_inil
+    else simp_inil;
 
 def simp_is_call_of (h : Nat) (a : Ast) : Bool :=
-    match h with
-    | Z => False
-    | S _ => andb(ast_is(tag_app, ast_peel_ascribe a), ast_head_is h a)
-    end;
+    if let Z := h then False else andb(ast_is(tag_app, ast_peel_ascribe a), ast_head_is h a);
 
 -- `notb (notb e)`: reported once, at the outer application.
 def simp_double_not (ids : SimpIds) (a : Ast) : List SimpIssue :=
     if simp_is_call_of(simp_notb ids, a) then
-      match ast_args a with
-      | Nil => simp_inil
-      | Cons inner more =>
-          match more with
-          | Cons _ _ => simp_inil
-          | Nil =>
-              if simp_is_call_of(simp_notb ids, inner) then
-                match ast_args inner with
-                | Nil => simp_inil
-                | Cons _ rest =>
-                    match rest with
-                    | Nil => simp_one (IDoubleNot Z)
-                    | Cons _ _ => simp_inil
-                    end
-                end
-              else simp_inil
-          end
-      end
+      if let Cons inner more := ast_args a then
+        if let Cons _ _ := more then simp_inil
+        else if simp_is_call_of(simp_notb ids, inner) then
+          if let Cons _ rest := ast_args inner then
+            if let Nil := rest then simp_one (IDoubleNot Z) else simp_inil
+          else simp_inil
+        else simp_inil
+      else simp_inil
     else simp_inil;
 
 def simp_bool_lit (ids : SimpIds) (a : Ast) : Nat :=
     let v : Nat := ast_var_or_zero a in
-    match v with
-    | Z => Z
-    | S _ =>
-        if orb(eq_nat(v, simp_true ids), eq_nat(v, simp_false ids)) then v else Z
-    end;
+    if let Z := v then Z
+    else if orb(eq_nat(v, simp_true ids), eq_nat(v, simp_false ids)) then v else Z;
 
 def simp_first_lit (ids : SimpIds) : List Ast -> Nat :=
   fix simp_first_lit (args : List Ast) : Nat :=
-    match args with
-    | Nil => Z
-    | Cons a rest =>
-        match simp_bool_lit ids a with
-        | Z => simp_first_lit rest
-        | S n => S n
-        end
-    end;
+    if let Cons a rest := args then
+      if let S n := simp_bool_lit ids a then S n else simp_first_lit rest
+    else Z;
 
 -- Neutral operands retain the other argument once. Absorbing operands
 -- would erase its evaluation, so only atoms justify that recommendation.
 def simp_const_safe (ids : SimpIds) (op : Nat) (lit : Nat) (args : List Ast) : Bool :=
-    if
-      orb (andb(eq_nat(op, simp_andb ids), eq_nat(lit, simp_true ids)))
-      (andb(eq_nat(op, simp_orb ids), eq_nat(lit, simp_false ids))) then
-      True
+    if orb (andb(eq_nat(op, simp_andb ids), eq_nat(lit, simp_true ids)))
+        (andb(eq_nat(op, simp_orb ids), eq_nat(lit, simp_false ids))) then True
     else all Ast (fun (a : Ast) => simp_atom (ast_peel_ascribe a)) args;
 
 -- Saturated andb/orb with a True or False operand, without erasing an
 -- unknown computation.
 def simp_const_operand (ids : SimpIds) (a : Ast) : List SimpIssue :=
-    let op : Nat :=
-      if simp_is_call_of(simp_andb ids, a) then simp_andb ids
+    let op : Nat := if simp_is_call_of(simp_andb ids, a) then simp_andb ids
       else if simp_is_call_of(simp_orb ids, a) then simp_orb ids else Z in
-    match op with
-    | Z => simp_inil
-    | S _ =>
-        let args : List Ast := ast_args a in
-        if eq_nat(length Ast args, simp_two) then
-          match simp_first_lit ids args with
-          | Z => simp_inil
-          | S n =>
-              if simp_const_safe ids op (S n) args then simp_one (IConstBoolOperand(op, S n))
-              else simp_inil
-          end
+    if let Z := op then simp_inil
+    else let args : List Ast := ast_args a in
+      if eq_nat(length Ast args, simp_two) then
+        if let S n := simp_first_lit ids args then
+          if simp_const_safe ids op (S n) args then simp_one (IConstBoolOperand(op, S n)) else simp_inil
         else simp_inil
-    end;
+      else simp_inil;
 
 -- Interned spellings are not resolved symbols. A local declaration masks
 -- the configured helper only in the subtree where that declaration binds.
 def simp_hidden (shadowed : List Nat) (id : Nat) : Bool :=
-    match id with
-    | Z => False
-    | S _ => mem Nat eq_nat id shadowed
-    end;
+    if let Z := id then False else mem Nat eq_nat id shadowed;
 
-def simp_visible (shadowed : List Nat) (id : Nat) : Nat :=
-    if simp_hidden shadowed id then Z else id;
+def simp_visible (shadowed : List Nat) (id : Nat) : Nat := if simp_hidden shadowed id then Z else id;
 
 def simp_scoped_ids (shadowed : List Nat) (ids : SimpIds) : SimpIds :=
     MkSimpIds (simp_visible(shadowed, simp_true ids))
-      (simp_visible(shadowed, simp_false ids))
-      (simp_visible(shadowed, simp_notb ids))
-      (simp_visible(shadowed, simp_andb ids))
-      (simp_visible(shadowed, simp_orb ids));
+      (simp_visible(shadowed, simp_false ids)) (simp_visible(shadowed, simp_notb ids))
+      (simp_visible(shadowed, simp_andb ids)) (simp_visible(shadowed, simp_orb ids));
 
 -- Unlike a double negation, a boolean match need not mention notb at all.
 -- Keep that existing suggestion, but never introduce a locally hidden notb.
-def simp_scope_allows (ids : SimpIds) (shadowed : List Nat) (a : Ast) (i : SimpIssue) : Bool :=
-    match i with
+def simp_scope_allows (ids : SimpIds) (shadowed : List Nat) (a : Ast) (i : SimpIssue) : Bool := match i with
     | IBoolNegation _ => notb (simp_hidden(shadowed, simp_notb ids))
-    | IBoolIdentity _ => True
-    | IIdenticalArms _ => True
-    | IEtaLambda _ => True
-    | IDoubleNot _ => True
-    | IConstBoolOperand _ _ => True
+    | IBoolIdentity _ => True | IIdenticalArms _ => True | IEtaLambda _ => True
+    | IDoubleNot _ => True | IConstBoolOperand _ _ => True
     | IRewrapIdentity _ =>
-        if let AMatch _ branches := a then
-          notb (any(Nat, simp_hidden shadowed, ast_arm_ctors branches))
+        if let AMatch _ branches := a then notb (any(Nat, simp_hidden shadowed, ast_arm_ctors branches))
         else False
     end;
 
 def simp_node_issues (ids : SimpIds) (ctor_like : List Nat) (self : Nat)
-    (shadowed : List Nat) (recs : List Nat) (a : Ast) : List SimpIssue :=
-    match a with
-    | AMatch scrut branches =>
-        filter SimpIssue (simp_scope_allows ids shadowed a)
+    (shadowed : List Nat) (recs : List Nat) (a : Ast) : List SimpIssue := match a with
+    | AMatch scrut branches => filter SimpIssue (simp_scope_allows ids shadowed a)
           (simp_match_issues (simp_scoped_ids shadowed ids) ctor_like self scrut branches)
-    | AIf _ _ _ => simp_inil
-    | AIfLet _ _ _ _ _ => simp_inil
-    | ACoalesce _ _ => simp_inil
+    | AIf _ _ _ => simp_inil | AIfLet _ _ _ _ _ => simp_inil | ACoalesce _ _ => simp_inil
     | ALam x _ body => simp_eta_issue recs ctor_like x body
-    | AApp _ _ =>
-        let scoped : SimpIds := simp_scoped_ids shadowed ids in
+    | AApp _ _ => let scoped : SimpIds := simp_scoped_ids shadowed ids in
         simp_append(simp_double_not scoped a, simp_const_operand scoped a)
-    | AVar _ => simp_inil
-    | AHole _ => simp_inil
-    | ASort _ => simp_inil
-    | ANatLit _ => simp_inil
-    | ARange _ _ _ => simp_inil
-    | AStr _ => simp_inil
-    | APi _ _ _ => simp_inil
-    | ALet _ _ _ _ => simp_inil
-    | AAscribe _ _ => simp_inil
-    | ABinder _ _ _ => simp_inil
-    | ANoBinder => simp_inil
-    | AFix _ _ _ _ => simp_inil
-    | ABranch _ _ _ _ => simp_inil
-    | ANoBranch => simp_inil
-    | APerform _ _ => simp_inil
-    | AHandle _ _ => simp_inil
-    | AClause _ _ _ _ => simp_inil
-    | ANoClause => simp_inil
-    | ADo _ => simp_inil
-    | AList _ => simp_inil
-    | AListSpread _ _ => simp_inil
-    | ANamedCall _ _ => simp_inil
+    | AVar _ => simp_inil | AHole _ => simp_inil | ASort _ => simp_inil
+    | ANatLit _ => simp_inil | ARange _ _ _ => simp_inil | AStr _ => simp_inil
+    | APi _ _ _ => simp_inil | ALet _ _ _ _ => simp_inil | AAscribe _ _ => simp_inil
+    | ABinder _ _ _ => simp_inil | ANoBinder => simp_inil | AFix _ _ _ _ => simp_inil
+    | ABranch _ _ _ _ => simp_inil | ANoBranch => simp_inil | APerform _ _ => simp_inil
+    | AHandle _ _ => simp_inil | AClause _ _ _ _ => simp_inil | ANoClause => simp_inil
+    | ADo _ => simp_inil | AList _ => simp_inil | AListSpread _ _ => simp_inil | ANamedCall _ _ => simp_inil
     end;
 
 def simp_walk (ids : SimpIds) (ctor_like : List Nat) (self : Nat)
     (initial_shadowed : List Nat) : List Nat -> Ast -> List SimpIssue :=
   fun (initial_recs : List Nat) (root : Ast) =>
-    (fix simp_walk (fuel : Nat) (shadowed : List Nat) (recs : List Nat) (a : Ast)
-        : List SimpIssue :=
+    (fix simp_walk (fuel : Nat) (shadowed : List Nat) (recs : List Nat) (a : Ast) : List SimpIssue :=
       match fuel with
       | Z => simp_inil
-      | S remaining =>
-          let descend (hidden : List Nat) (rs : List Nat) (child : Ast) : List SimpIssue :=
+      | S remaining => let descend (hidden : List Nat) (rs : List Nat) (child : Ast) : List SimpIssue :=
               simp_walk remaining hidden rs child in
-          let here : List SimpIssue :=
-            simp_node_issues ids ctor_like self shadowed recs a in
-          let kids : List SimpIssue :=
-            match a with
-            | AVar _ => simp_inil
-            | AHole _ => simp_inil
-            | ASort _ => simp_inil
-            | ANatLit _ => simp_inil
-            | ARange _ _ _ => simp_inil
-            | AStr _ => simp_inil
-            | ANoBinder => simp_inil
-            | ANoBranch => simp_inil
-            | ANoClause => simp_inil
-            | AApp f x =>
-                simp_append(descend shadowed recs f, descend shadowed recs x)
+          let here : List SimpIssue := simp_node_issues ids ctor_like self shadowed recs a in
+          let kids : List SimpIssue := match a with
+            | AVar _ => simp_inil | AHole _ => simp_inil | ASort _ => simp_inil
+            | ANatLit _ => simp_inil | ARange _ _ _ => simp_inil | AStr _ => simp_inil
+            | ANoBinder => simp_inil | ANoBranch => simp_inil | ANoClause => simp_inil
+            | AApp f x => simp_append(descend shadowed recs f, descend shadowed recs x)
             | ALam id ann body =>
-                simp_append (descend shadowed recs ann)
-                  (descend (Cons Nat id shadowed) recs body)
+                simp_append (descend shadowed recs ann) (descend (Cons Nat id shadowed) recs body)
             | APi id dom cod =>
-                simp_append (descend shadowed recs dom)
-                  (descend (Cons Nat id shadowed) recs cod)
-            | ALet id ann value body =>
-                simp_append (descend shadowed recs ann)
-                  (simp_append (descend shadowed recs value)
-                    (descend (Cons Nat id shadowed) recs body))
-            | AAscribe value ty =>
-                simp_append(descend shadowed recs value, descend shadowed recs ty)
+                simp_append (descend shadowed recs dom) (descend (Cons Nat id shadowed) recs cod)
+            | ALet id ann value body => simp_append (descend shadowed recs ann)
+                  (simp_append (descend shadowed recs value) (descend (Cons Nat id shadowed) recs body))
+            | AAscribe value ty => simp_append(descend shadowed recs value, descend shadowed recs ty)
             | ABinder id ty rest =>
-                simp_append (descend shadowed recs ty)
-                  (descend (Cons Nat id shadowed) recs rest)
-            | AFix r binders ret body =>
-                let rs : List Nat := Cons Nat r recs in
+                simp_append (descend shadowed recs ty) (descend (Cons Nat id shadowed) recs rest)
+            | AFix r binders ret body => let rs : List Nat := Cons Nat r recs in
                 let recursive : List Nat := Cons Nat r shadowed in
                 let inner : List Nat := append Nat (ast_binder_ids binders) recursive in
                 simp_append (descend recursive rs binders)
                   (simp_append(descend inner rs ret, descend inner rs body))
-            | ABranch _ bound body rest =>
-                let locals : List Nat :=
+            | ABranch _ bound body rest => let locals : List Nat :=
                   filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) bound in
-                simp_append (descend (append Nat locals shadowed) recs body)
-                  (descend shadowed recs rest)
+                simp_append (descend (append Nat locals shadowed) recs body) (descend shadowed recs rest)
             | AMatch scrut branches =>
                 simp_append(descend shadowed recs scrut, descend shadowed recs branches)
-            | AIf condition yes no =>
-                simp_append (descend shadowed recs condition)
-                  (simp_append (descend shadowed recs yes)
-                    (descend shadowed recs no))
-            | AIfLet _ bound subject yes no =>
-                let locals : List Nat :=
+            | AIf condition yes no => simp_append (descend shadowed recs condition)
+                  (simp_append (descend shadowed recs yes) (descend shadowed recs no))
+            | AIfLet _ bound subject yes no => let locals : List Nat :=
                   filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) bound in
                 simp_append (descend shadowed recs subject)
-                  (simp_append (descend (append Nat locals shadowed) recs yes)
-                    (descend shadowed recs no))
+                  (simp_append (descend (append Nat locals shadowed) recs yes) (descend shadowed recs no))
             | ACoalesce operand fallback =>
                 simp_append(descend shadowed recs operand, descend shadowed recs fallback)
             | APerform _ args => concat_map Ast SimpIssue (descend shadowed recs) args
-            | AHandle value clauses =>
-                simp_append(descend shadowed recs value, descend shadowed recs clauses)
+            | AHandle value clauses => simp_append(descend shadowed recs value, descend shadowed recs clauses)
             | AClause _ bound body rest =>
-                simp_append (descend (append Nat bound shadowed) recs body)
-                  (descend shadowed recs rest)
+                simp_append (descend (append Nat bound shadowed) recs body) (descend shadowed recs rest)
             | ADo xs => concat_map Ast SimpIssue (descend shadowed recs) xs
             | AList xs => concat_map Ast SimpIssue (descend shadowed recs) xs
             | AListSpread _ _ => concat_map Ast SimpIssue (descend shadowed recs) (ast_children a)
@@ -473,12 +318,7 @@ def simp_walk (ids : SimpIds) (ctor_like : List Nat) (self : Nat)
 -- apart from binders; self: the definition's own name. The parameter
 -- telescope is the definition's signature and is not inspected; the body
 -- behind it is. Its binders still mask global helper spellings there.
-def analyze_simplify (ids : SimpIds) (ctor_like : List Nat) (self : Nat) (a : Ast)
-    : List SimpIssue :=
+def analyze_simplify (ids : SimpIds) (ctor_like : List Nat) (self : Nat) (a : Ast) : List SimpIssue :=
     let r : Nat := ast_root_fix a in
-    let recs : List Nat :=
-      match r with
-      | Z => Nil Nat
-      | S _ => [r]
-      end in
+    let recs : List Nat := if let Z := r then Nil Nat else [r] in
     simp_walk ids ctor_like self (append Nat (ast_params a) recs) recs (ast_core_body a);

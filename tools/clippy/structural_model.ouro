@@ -4,12 +4,8 @@
 -- This first slice deliberately does not infer imported types, call purity,
 -- indexed elimination, public ownership, or permission to edit an API.
 
-import "../quality/order.ouro",
-  "../quality/input_error.ouro",
-  "../../compiler/ast.ouro",
-  "../../compiler/semantic_scope.ouro",
-  "../../std/string_prims.ouro",
-  "../../std/listx.ouro";
+import "../quality/order.ouro", "../quality/input_error.ouro", "../../compiler/ast.ouro",
+  "../../compiler/semantic_scope.ouro", "../../std/string_prims.ouro", "../../std/listx.ouro";
 
 -- Named budgets used by the structural/semantic companion. Products of
 -- small literals keep C emit below clang's compound-literal nest limit;
@@ -45,31 +41,25 @@ inductive CgSFact : Type :=
   | CgSMatch : Nat -> Nat -> Nat -> Nat -> Maybe CgSAtom -> Bool -> CgSFact;
 
 def cg_s_node (fact : CgSFact) : Nat :=
-    match fact with
-    | CgSLet _ node _ _ _ _ => node
-    | CgSMatch _ node _ _ _ _ => node
-    end;
+    match fact with | CgSLet _ node _ _ _ _ => node | CgSMatch _ node _ _ _ _ => node end;
 
 -- The last two fields are the innermost enclosing token span and the span
 -- recorded for each fact node.
 inductive CgSState : Type :=
-  | MkCgSState : Nat -> Nat -> List CgSFact -> Maybe (Pair Nat Nat)
-      -> List (Pair Nat (Pair Nat Nat)) -> CgSState;
+  | MkCgSState :
+    Nat -> Nat -> List CgSFact -> Maybe (Pair Nat Nat) -> List (Pair Nat (Pair Nat Nat)) -> CgSState;
 
 def cg_s_walk0 : CgSState :=
     MkCgSState(1, 0, Nil CgSFact, Nothing (Pair Nat Nat), Nil (Pair(Nat, Pair Nat Nat)));
 
-def cg_s_fresh (s : CgSState) : Nat :=
-    match s with | MkCgSState n _ _ _ _ => n end;
+def cg_s_fresh (s : CgSState) : Nat := match s with | MkCgSState n _ _ _ _ => n end;
 
-def cg_s_nodes (s : CgSState) : Nat :=
-    match s with | MkCgSState _ n _ _ _ => n end;
+def cg_s_nodes (s : CgSState) : Nat := match s with | MkCgSState _ n _ _ _ => n end;
 
 def cg_s_facts (s : CgSState) : List CgSFact :=
     match s with | MkCgSState _ _ fs _ _ => reverse_lin CgSFact fs end;
 
-def cg_s_span (s : CgSState) : Maybe (Pair Nat Nat) :=
-    match s with | MkCgSState _ _ _ span _ => span end;
+def cg_s_span (s : CgSState) : Maybe (Pair Nat Nat) := match s with | MkCgSState _ _ _ span _ => span end;
 
 def cg_s_spans (s : CgSState) : List (Pair Nat (Pair Nat Nat)) :=
     match s with | MkCgSState _ _ _ _ table => table end;
@@ -82,8 +72,7 @@ def cg_s_tick (s : CgSState) : CgSState :=
 
 def cg_s_record (s : CgSState) (f : CgSFact) : CgSState :=
     let (MkCgSState n visited fs span table) := s in
-    MkCgSState n visited (Cons CgSFact f fs) span
-      (match span with
+    MkCgSState n visited (Cons CgSFact f fs) span (match span with
        | Nothing => table
        | Just range => Cons(Pair(Nat, Pair Nat Nat), MkPair(Nat, Pair Nat Nat, cg_s_node f, range), table)
        end);
@@ -95,22 +84,18 @@ def cg_s_lookup (name : Nat) : List CgSBinding -> Maybe CgSBinding :=
 def cg_s_bind (name : Nat) (kind : Maybe Nat) (env : List CgSBinding)
     (s : CgSState) : Pair (List CgSBinding) CgSState :=
     let (MkCgSState next visited fs span table) := s in
-    MkPair (List CgSBinding) CgSState
-      (Cons CgSBinding (MkCgSBinding name next kind) env)
+    MkPair (List CgSBinding) CgSState (Cons CgSBinding (MkCgSBinding name next kind) env)
       (MkCgSState (add next 1) visited fs span table);
 
-def cg_s_bind_names : List Nat -> List CgSBinding -> CgSState
-    -> Pair (List CgSBinding) CgSState :=
-  fix go (names : List Nat) (env : List CgSBinding) (s : CgSState)
-      : Pair (List CgSBinding) CgSState :=
+def cg_s_bind_names : List Nat -> List CgSBinding -> CgSState -> Pair (List CgSBinding) CgSState :=
+  fix go (names : List Nat) (env : List CgSBinding) (s : CgSState) : Pair (List CgSBinding) CgSState :=
     match names with
     | Nil => MkPair (List CgSBinding) CgSState env s
     | Cons name rest => let (MkPair env2 s2) := cg_s_bind name (Nothing Nat) env s in
       go rest env2 s2
     end;
 
-def cg_s_atom_equal (a : CgSAtom) (b : CgSAtom) : Bool :=
-    match a with
+def cg_s_atom_equal (a : CgSAtom) (b : CgSAtom) : Bool := match a with
     | CgSLocal _ x => if let CgSLocal _ y := (b : CgSAtom) then eq_nat x y else False
     | CgSNat x => if let CgSNat y := (b : CgSAtom) then eq_nat x y else False
     | CgSString x => if let CgSString y := (b : CgSAtom) then eq_nat x y else False
@@ -123,99 +108,53 @@ def cg_s_maybe_equal (a : Maybe CgSAtom) (b : Maybe CgSAtom) : Bool :=
       if let Just y := b then cg_s_atom_equal x y else False
     else False;
 
-def cg_s_enums (c : CgSCatalog) : List (Pair Nat (List Nat)) :=
-    match c with | MkCgSCatalog es _ => es end;
+def cg_s_enums (c : CgSCatalog) : List (Pair Nat (List Nat)) := match c with | MkCgSCatalog es _ => es end;
 
-def cg_s_ctors (c : CgSCatalog) : List (Pair Nat Nat) :=
-    match c with | MkCgSCatalog _ cs => cs end;
+def cg_s_ctors (c : CgSCatalog) : List (Pair Nat Nat) := match c with | MkCgSCatalog _ cs => cs end;
 
 -- A local constructor is eligible only if its declaration proves a closed,
 -- parameter-free enum. A name such as True, Left, Ok, or Error proves nothing.
-def cg_s_var_atom (c : CgSCatalog) (env : List CgSBinding) (n : Nat)
-    : Maybe CgSAtom :=
+def cg_s_var_atom (c : CgSCatalog) (env : List CgSBinding) (n : Nat) : Maybe CgSAtom :=
     match cg_s_lookup n env with
     | Just b => let (MkCgSBinding _ identity _) := b in
       Just(CgSAtom, CgSLocal n identity)
     | Nothing => match lookup Nat Nat eq_nat n (cg_s_ctors c) with
-      | Nothing => Nothing CgSAtom
-      | Just enum_id => Just(CgSAtom, CgSConstructor enum_id n)
-      end
+      | Nothing => Nothing CgSAtom | Just enum_id => Just(CgSAtom, CgSConstructor enum_id n) end
     end;
 
 def cg_s_peel_span_open : Expr -> Expr :=
-  fix peel (term : Expr) : Expr :=
-    match term with
-    | ESpan _ _ inner => peel inner
-    | EFallible _ _ _ _ => term
-    | EOpen _ inner => peel inner
-    | ENamedCall _ _ => term
-    | EVar _ => term
-    | EHole _ => term
-    | ESort _ => term
-    | ENat _ => term
-    | ERange _ _ _ => term
-    | EApp _ _ => term
-    | ELam _ _ _ => term
-    | EPi _ _ _ => term
-    | ELet _ _ _ _ => term
-    | EAscribe _ _ => term
-    | EMatch _ _ => term
-    | EIf _ _ _ => term
-    | EIfLet _ _ _ _ => term
-    | ECoalesce _ _ => term
-    | EFix _ _ _ _ => term
-    | EEffectRow _ _ => term
-    | EPerform _ _ => term
-    | EDo _ => term
-    | EHandle _ _ => term
-    | EBranch _ _ _ => term
-    | ENoBranch => term
-    | EBinder _ _ _ => term
-    | ENoBinder => term
-    | EMultiMatch _ _ => term
-    | EStr _ => term
-    | EDoBind _ _ => term
-    | EList _ => term
-    | EListSpread _ _ => term
+  fix peel (term : Expr) : Expr := match term with
+    | ESpan _ _ inner => peel inner | EFallible _ _ _ _ => term | EOpen _ inner => peel inner
+    | ENamedCall _ _ => term | EVar _ => term | EHole _ => term
+    | ESort _ => term | ENat _ => term | ERange _ _ _ => term
+    | EApp _ _ => term | ELam _ _ _ => term | EPi _ _ _ => term
+    | ELet _ _ _ _ => term | EAscribe _ _ => term | EMatch _ _ => term
+    | EIf _ _ _ => term | EIfLet _ _ _ _ => term | ECoalesce _ _ => term
+    | EFix _ _ _ _ => term | EEffectRow _ _ => term | EPerform _ _ => term
+    | EDo _ => term | EHandle _ _ => term | EBranch _ _ _ => term
+    | ENoBranch => term | EBinder _ _ _ => term | ENoBinder => term
+    | EMultiMatch _ _ => term | EStr _ => term | EDoBind _ _ => term
+    | EList _ => term | EListSpread _ _ => term
     end;
 
 -- No application, effect, ascription, or unknown global is called pure.
-def cg_s_atom (c : CgSCatalog) (env : List CgSBinding)
-    : Expr -> Maybe CgSAtom :=
-  fix cg_s_atom (e : Expr) : Maybe CgSAtom :=
-    match e with
-    | ESpan _ _ inner => cg_s_atom inner
-    | EFallible _ _ _ _ => Nothing CgSAtom
-    | EOpen _ inner => cg_s_atom inner
-    | ENamedCall _ _ => Nothing CgSAtom
+def cg_s_atom (c : CgSCatalog) (env : List CgSBinding) : Expr -> Maybe CgSAtom :=
+  fix cg_s_atom (e : Expr) : Maybe CgSAtom := match e with
+    | ESpan _ _ inner => cg_s_atom inner | EFallible _ _ _ _ => Nothing CgSAtom
+    | EOpen _ inner => cg_s_atom inner | ENamedCall _ _ => Nothing CgSAtom
     | EVar n => cg_s_var_atom c env n
-    | EHole _ => Nothing CgSAtom
-    | ESort _ => Nothing CgSAtom
+    | EHole _ => Nothing CgSAtom | ESort _ => Nothing CgSAtom
     | ENat n => Just(CgSAtom, CgSNat n)
-    | ERange _ _ _ => Nothing CgSAtom
-    | EApp _ _ => Nothing CgSAtom
-    | ELam _ _ _ => Nothing CgSAtom
-    | EPi _ _ _ => Nothing CgSAtom
-    | ELet _ _ _ _ => Nothing CgSAtom
-    | EAscribe _ _ => Nothing CgSAtom
-    | EMatch _ _ => Nothing CgSAtom
-    | EIf _ _ _ => Nothing CgSAtom
-    | EIfLet _ _ _ _ => Nothing CgSAtom
-    | ECoalesce _ _ => Nothing CgSAtom
-    | EFix _ _ _ _ => Nothing CgSAtom
-    | EEffectRow _ _ => Nothing CgSAtom
-    | EPerform _ _ => Nothing CgSAtom
-    | EDo _ => Nothing CgSAtom
-    | EHandle _ _ => Nothing CgSAtom
-    | EBranch _ _ _ => Nothing CgSAtom
-    | ENoBranch => Nothing CgSAtom
-    | EBinder _ _ _ => Nothing CgSAtom
-    | ENoBinder => Nothing CgSAtom
+    | ERange _ _ _ => Nothing CgSAtom | EApp _ _ => Nothing CgSAtom | ELam _ _ _ => Nothing CgSAtom
+    | EPi _ _ _ => Nothing CgSAtom | ELet _ _ _ _ => Nothing CgSAtom | EAscribe _ _ => Nothing CgSAtom
+    | EMatch _ _ => Nothing CgSAtom | EIf _ _ _ => Nothing CgSAtom | EIfLet _ _ _ _ => Nothing CgSAtom
+    | ECoalesce _ _ => Nothing CgSAtom | EFix _ _ _ _ => Nothing CgSAtom
+    | EEffectRow _ _ => Nothing CgSAtom | EPerform _ _ => Nothing CgSAtom | EDo _ => Nothing CgSAtom
+    | EHandle _ _ => Nothing CgSAtom | EBranch _ _ _ => Nothing CgSAtom | ENoBranch => Nothing CgSAtom
+    | EBinder _ _ _ => Nothing CgSAtom | ENoBinder => Nothing CgSAtom
     | EMultiMatch _ _ => Nothing CgSAtom
     | EStr n => Just(CgSAtom, CgSString n)
-    | EDoBind _ _ => Nothing CgSAtom
-    | EList _ => Nothing CgSAtom
-    | EListSpread _ _ => Nothing CgSAtom
+    | EDoBind _ _ => Nothing CgSAtom | EList _ => Nothing CgSAtom | EListSpread _ _ => Nothing CgSAtom
     end;
 
 def cg_s_type_name (c : CgSCatalog) (env : List CgSBinding) (n : Nat) : Maybe Nat :=
@@ -223,15 +162,13 @@ def cg_s_type_name (c : CgSCatalog) (env : List CgSBinding) (n : Nat) : Maybe Na
     else if let Just _ := lookup Nat (List Nat) eq_nat n (cg_s_enums c) then Just Nat n
     else Nothing Nat;
 
-def cg_s_expr_var : Expr -> Maybe Nat :=
-    fun (term : Expr) =>
+def cg_s_expr_var : Expr -> Maybe Nat := fun (term : Expr) =>
       if let EVar name := (cg_s_peel_span_open term : Expr) then Just Nat name else Nothing Nat;
 
 def cg_s_type_enum (c : CgSCatalog) (env : List CgSBinding) : Expr -> Maybe Nat :=
     fun (ty : Expr) => maybe_bind Nat Nat (cg_s_expr_var ty) (cg_s_type_name c env);
 
-def cg_s_annotation (c : CgSCatalog) (env : List CgSBinding) (ann : Maybe Expr)
-    : Maybe Nat :=
+def cg_s_annotation (c : CgSCatalog) (env : List CgSBinding) (ann : Maybe Expr) : Maybe Nat :=
     if let Just ty := ann then cg_s_type_enum c env ty else Nothing Nat;
 
 def cg_s_value_enum (c : CgSCatalog) (env : List CgSBinding) : Expr -> Maybe Nat :=
@@ -246,29 +183,23 @@ def cg_s_returns (name : Nat) : Expr -> Bool :=
 
 def cg_s_nullary_constructor_parent (decl : ScDecl) : Bool :=
     let (ScDeclOf _ _ kind parent signature _ _) := decl in
-    if eq_nat kind 3 then andb (eq_nat (sc_pi_arity signature) 0) (cg_s_returns parent signature)
-    else False;
+    if eq_nat kind 3 then andb (eq_nat (sc_pi_arity signature) 0) (cg_s_returns parent signature) else False;
 
-def cg_s_nullary_ctor (name : Nat) (p : Pair Nat Expr) : Bool :=
-    cg_s_returns(name, snd Nat Expr p);
+def cg_s_nullary_ctor (name : Nat) (p : Pair Nat Expr) : Bool := cg_s_returns(name, snd Nat Expr p);
 
 -- Count spelling identities once. Ambiguous local declarations never supply
 -- a constructor/type identity, even when their textual names look familiar.
-def cg_s_decl_ids (d : Decl) : List Nat :=
-    match d with
-    | DDef n _ _ _ _ => [n]
-    | DAxiom n _ => [n]
+def cg_s_decl_ids (d : Decl) : List Nat := match d with
+    | DDef n _ _ _ _ => [n] | DAxiom n _ => [n]
     | DInductive n _ _ cs _ => Cons Nat n (map(Pair Nat Expr, Nat, fst Nat Expr, cs))
     | DEffect n _ ops => Cons Nat n (map(Pair Nat Expr, Nat, fst Nat Expr, ops))
     | DImport _ => ([] : List Nat)
-    | DIntrinsic n _ _ _ => [n]
-    | DExtern n _ _ => [n]
+    | DIntrinsic n _ _ _ => [n] | DExtern n _ _ => [n]
     | DRepresentation _ _ => ([] : List Nat)
     end;
 
 def cg_s_duplicate_ids : List Nat -> List Nat :=
-  fix go (ids : List Nat) : List Nat :=
-    match ids with
+  fix go (ids : List Nat) : List Nat := match ids with
     | Nil => Nil Nat
     | Cons n rest => match rest with
       | Nil => Nil Nat
@@ -277,8 +208,7 @@ def cg_s_duplicate_ids : List Nat -> List Nat :=
     end;
 
 def cg_s_closed_sort : Expr -> Bool :=
-    fun (term : Expr) =>
-      if let ESort _ := (cg_s_peel_span_open term : Expr) then True else False;
+    fun (term : Expr) => if let ESort _ := (cg_s_peel_span_open term : Expr) then True else False;
 
 def cg_s_catalog (ds : List Decl) : CgSCatalog :=
     -- Only a structurally eligible enum needs duplicate spelling checks.
@@ -289,27 +219,21 @@ def cg_s_catalog (ds : List Decl) : CgSCatalog :=
           | Cons _ _ => Nil (Pair(Nat, List Nat))
           | Nil => if andb(cg_s_closed_sort kind, all (Pair Nat Expr) (cg_s_nullary_ctor n) ctors) then
               Cons (Pair(Nat, List Nat)) (MkPair Nat (List Nat) n
-                (map(Pair Nat Expr, Nat, fst Nat Expr, ctors)))
-                (Nil (Pair(Nat, List Nat)))
+                (map(Pair Nat Expr, Nat, fst Nat Expr, ctors))) (Nil (Pair(Nat, List Nat)))
             else Nil (Pair(Nat, List Nat))
           end
         else Nil (Pair(Nat, List Nat))) ds in
     match candidates with
     | Nil => MkCgSCatalog [] []
-    | Cons _ _ =>
-        let ambiguous : List Nat := cg_s_duplicate_ids
+    | Cons _ _ => let ambiguous : List Nat := cg_s_duplicate_ids
           (quality_sort Nat leb_nat (concat_map Decl Nat cg_s_decl_ids ds)) in
         let enums : List (Pair Nat (List Nat)) := match ambiguous with
           | Nil => candidates
-          | Cons _ _ =>
-              let unique (id : Nat) : Bool := notb (elem Nat eq_nat id ambiguous) in
-              filter (Pair(Nat, List Nat)) (fun (p : Pair Nat (List Nat)) =>
-                let (MkPair name ctors) := p in
+          | Cons _ _ => let unique (id : Nat) : Bool := notb (elem Nat eq_nat id ambiguous) in
+              filter (Pair(Nat, List Nat)) (fun (p : Pair Nat (List Nat)) => let (MkPair name ctors) := p in
                 if unique name then all Nat unique ctors else False) candidates
           end in
-        MkCgSCatalog enums
-          (concat_map (Pair(Nat, List Nat)) (Pair Nat Nat)
+        MkCgSCatalog enums (concat_map (Pair(Nat, List Nat)) (Pair Nat Nat)
             (fun (p : Pair Nat (List Nat)) => let (MkPair name ctors) := p in
-              map Nat (Pair Nat Nat)
-                (fun (ctor : Nat) => MkPair Nat Nat ctor name) ctors) enums)
+              map Nat (Pair Nat Nat) (fun (ctor : Nat) => MkPair Nat Nat ctor name) ctors) enums)
     end;

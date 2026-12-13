@@ -1,8 +1,6 @@
 -- Shared transfer helpers. The visitor is passed in; no helper reparses or
 -- walks an expression a second time to decide a rule.
-import "semantic_calls.ouro",
-  "../../std/listx.ouro",
-  "../../compiler/semantic_scope.ouro";
+import "semantic_calls.ouro", "../../std/listx.ouro", "../../compiler/semantic_scope.ouro";
 
 def cm_return (value : CmValue) (state : CmState) : Either QualityInputError (Pair CmValue CmState) :=
     Right(QualityInputError, Pair CmValue CmState, MkPair CmValue CmState value state);
@@ -29,27 +27,23 @@ def cm_visit_args
     end;
 
 def cm_visit_do
-    (visit : CmContext -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState))
-    (terminal : Bool) : List Expr -> CmContext -> CmState
-    -> Either QualityInputError (Pair CmValue CmState) :=
+  (visit : CmContext -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState))
+  (terminal : Bool) : List Expr -> CmContext -> CmState -> Either QualityInputError (Pair CmValue CmState) :=
   fix go (statements : List Expr) (ctx : CmContext) (state : CmState)
       : Either QualityInputError (Pair CmValue CmState) :=
     match statements with
     | Nil => cm_return(cm_unknown (cm_fresh state), state)
-    | Cons term rest =>
-        let last : Bool := match rest with | Nil => True | Cons _ _ => False end in
+    | Cons term rest => let last : Bool := match rest with | Nil => True | Cons _ _ => False end in
         match do_bind_of term with
         | Just binding => let (MkPair name action) := binding in
           match visit ctx False action state with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right step => let (MkPair value updated) := step in
             let unwrapped : CmValue := cm_unwrap_io(cm_fresh updated, value) in
-            let (MkPair bound next) :=
-              cm_bind name unwrapped ctx
+            let (MkPair bound next) := cm_bind name unwrapped ctx
                 (cm_execute(cm_fresh updated, unwrapped, cm_io_barrier(value, cm_tag 220 updated))) in
             go rest bound
-              (cm_event (CmFlowEvent (CmFlow (cm_fresh updated) 2
-                (cm_value_id unwrapped))) next)
+              (cm_event (CmFlowEvent (CmFlow (cm_fresh updated) 2 (cm_value_id unwrapped))) next)
           end
         | Nothing => match visit ctx (andb terminal last) term state with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
@@ -66,25 +60,22 @@ def cm_visit_do
 -- Pattern heads belong to the compiler constructor namespace (lower_env),
 -- not the executable local-variable namespace. Only that declaration's
 -- registered constructor role can establish a failure arm.
-def cm_pattern (unit : ClippySemanticUnit) (apis : CmApiIndex)
-    (ctx : CmContext) (ctor : Nat) (names : List Nat) (state : CmState)
-    : Either QualityInputError (Pair CmContext CmState) :=
+def cm_pattern (unit : ClippySemanticUnit) (apis : CmApiIndex) (ctx : CmContext) (ctor : Nat)
+    (names : List Nat) (state : CmState) : Either QualityInputError (Pair CmContext CmState) :=
     match cm_global_decl unit ctor with
     | Nothing => Left(QualityInputError, Pair CmContext CmState, QualityInvalidInput "unresolved pattern constructor")
     | Just decl => match eq_nat(sc_decl_kind decl, 3) with
       | False => Left(QualityInputError, Pair CmContext CmState, QualityInvalidInput "pattern is not a constructor declaration")
       | True => match cm_api_lookup_global unit ctor apis with
         | Nothing => Left(QualityInputError, Pair CmContext CmState, QualityInvalidInput "constructor metadata unavailable")
-        | Just api =>
-            let role : Nat := cm_contract_role (cm_api_contract api) in
+        | Just api => let role : Nat := cm_contract_role (cm_api_contract api) in
             let failed : Bool := andb(cm_subject_checked ctx, eq_nat role 10) in
             let selected : CmState := match andb(cm_subject_checked ctx, elem Nat eq_nat role [10,11]) with
               | False => state
               | True => cm_event (CmFlowEvent (CmFlow (cm_branch ctx) 22 role))
                   (cm_event(CmFlowEvent (CmFlow(cm_branch ctx, 23, cm_epoch state)), state))
               end in
-            Right QualityInputError (Pair CmContext CmState)
-              (cm_bind_names names failed
+            Right QualityInputError (Pair CmContext CmState) (cm_bind_names names failed
                 (match failed with
                  | True => cm_context_failure_epoch(cm_context_pattern ctx role, cm_epoch state)
                  | False => cm_context_pattern ctx role end)
@@ -93,9 +84,8 @@ def cm_pattern (unit : ClippySemanticUnit) (apis : CmApiIndex)
       end
     end;
 
-def cm_patterns (unit : ClippySemanticUnit) (apis : CmApiIndex)
-    : List (Pair Nat (List Nat)) -> CmContext -> CmState
-    -> Either QualityInputError (Pair CmContext CmState) :=
+def cm_patterns (unit : ClippySemanticUnit) (apis : CmApiIndex) : List (Pair Nat (List Nat))
+    -> CmContext -> CmState -> Either QualityInputError (Pair CmContext CmState) :=
   fix go (patterns : List (Pair Nat (List Nat))) (ctx : CmContext) (state : CmState)
       : Either QualityInputError (Pair CmContext CmState) :=
     match patterns with
@@ -110,8 +100,7 @@ def cm_patterns (unit : ClippySemanticUnit) (apis : CmApiIndex)
 
 def cm_visit_rows (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (visit : CmContext -> Bool -> Expr -> CmState -> Either QualityInputError (Pair CmValue CmState))
-    (ctx : CmContext) (terminal : Bool)
-    : List (Pair (List (Pair Nat (List Nat))) Expr) -> CmState
+    (ctx : CmContext) (terminal : Bool) : List (Pair (List (Pair Nat (List Nat))) Expr) -> CmState
     -> Either QualityInputError (Pair CmValue CmState) :=
   fix go (rows : List (Pair (List (Pair Nat (List Nat))) Expr)) (state : CmState)
       : Either QualityInputError (Pair CmValue CmState) :=
@@ -119,8 +108,7 @@ def cm_visit_rows (unit : ClippySemanticUnit) (apis : CmApiIndex)
     | Nil => cm_return(cm_unknown (cm_fresh state), cm_barrier (cm_tag 231 state))
     | Cons row rest => let (MkPair patterns body) := row in
       let branch : Nat := cm_fresh state in
-      match cm_patterns unit apis patterns
-          (cm_context_arm ctx branch False) (cm_next (cm_barrier state)) with
+      match cm_patterns unit apis patterns (cm_context_arm ctx branch False) (cm_next (cm_barrier state)) with
       | Left error => Left QualityInputError (Pair CmValue CmState) error
       | Right scoped => let (MkPair bound updated) := scoped in
         match visit bound terminal body updated with
@@ -141,15 +129,12 @@ def cm_visit_handlers (_unit : ClippySemanticUnit)
     match clauses with
     | Nil => cm_return(cm_unknown (cm_fresh state), cm_barrier state)
     | Cons clause rest => match clause with
-      | MkPair operation payload => match payload with
-        | MkPair names body =>
+      | MkPair operation payload => match payload with | MkPair names body =>
           -- `pure` is a reserved handler clause, not a global operation.
           -- Unknown effect ops still visit the clause body so analysis
           -- completes instead of aborting the selected file.
-          let (MkPair bound updated) :=
-            cm_bind_names names False
-              (cm_context_region(ctx, cm_fresh state))
-              (cm_next (cm_tag(operation, cm_barrier state))) in
+          let (MkPair bound updated) := cm_bind_names names False
+              (cm_context_region(ctx, cm_fresh state)) (cm_next (cm_tag(operation, cm_barrier state))) in
           match visit bound True body updated with
           | Left error => Left QualityInputError (Pair CmValue CmState) error
           | Right step => match step with | MkPair _ next => go rest next end

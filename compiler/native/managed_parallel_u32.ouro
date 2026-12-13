@@ -1,10 +1,5 @@
-import "managed_actions.ouro",
-  "managed_runtime_symbols.ouro",
-  "managed_model.ouro",
-  "lower_boundary.ouro",
-  "lower_raw.ouro",
-  "../module_parallel_worker.ouro",
-  "mir_gc.ouro";
+import "managed_actions.ouro", "managed_runtime_symbols.ouro", "managed_model.ouro",
+  "lower_boundary.ouro", "lower_raw.ouro", "../module_parallel_worker.ouro", "mir_gc.ouro";
 
 private def managed_parallel_u32_start_name : List Nat :=
     managed_runtime_symbol "parallel_thread_start_u32";
@@ -17,8 +12,7 @@ private def managed_parallel_u32_create_name : List Nat :=
 
 private def managed_parallel_u32_start_ids (entries : List Entry) : List Nat :=
     concat_map Entry Nat (fun (entry : Entry) => match lower_entry_primitive entry with
-      | Just binding => match binding with
-        | PrimitiveIntrinsicBinding primitive _ _ _ =>
+      | Just binding => match binding with | PrimitiveIntrinsicBinding primitive _ _ _ =>
             if primitive_id_equal primitive PrimitiveParallelU32Start then [lower_entry_id entry] else []
         | PrimitiveExternBinding _ => [] end
       | Nothing => [] end) entries;
@@ -37,23 +31,20 @@ private def managed_parallel_u32_type (entries : List Entry) (worker : Bool) : E
                 (primitive_type_ref PrimitiveUSizeType bindings))))));
 
 private def managed_parallel_u32_expected_import (binding : PrimitiveBinding) : Bool :=
-    match binding with
-    | PrimitiveIntrinsicBinding _ _ _ _ => False
+    match binding with | PrimitiveIntrinsicBinding _ _ _ _ => False
     | PrimitiveExternBinding external => match external with
       | CheckedExternOf _ abi library name _ gc => match abi, gc with
         | PrimitiveWin64, PrimitiveNoGc =>
             andb (pe_library_equal library lower_kernel_library)
               (pe_bytes_equal name (managed_runtime_symbol "CreateThread"))
-        | PrimitiveWin64, PrimitiveMayGc => False
-        | PrimitiveWin64Binary64, PrimitiveNoGc => False
+        | PrimitiveWin64, PrimitiveMayGc => False | PrimitiveWin64Binary64, PrimitiveNoGc => False
         | PrimitiveWin64Binary64, PrimitiveMayGc => False end end end;
 
 private def managed_parallel_u32_create (compiler : ManagedCompiler) (fuel : Nat) : Either NativeLowerError Nat :=
     let environment : CheckEnvironment := managed_compiler_environment compiler in
     lower_bind Nat Nat (managed_source_symbol_using (managed_compiler_program compiler) environment managed_parallel_u32_create_name)
       (fun (id : Nat) => match check_environment_lookup id environment with
-        | Just entry => match entry with
-          | MkBoundEntry _ annotation binding =>
+        | Just entry => match entry with | MkBoundEntry _ annotation binding =>
               lower_bind Unit Nat (lower_require (managed_parallel_u32_expected_import binding) (LowerMetadataMismatch id))
                 (fun (_ : Unit) => lower_bind CoreTerm Nat (managed_parallel_u32_type (managed_compiler_entries compiler) False)
                   (fun (expected : CoreTerm) => lower_bind CoreTerm Nat (lower_normalize fuel environment annotation)
@@ -114,8 +105,7 @@ private def managed_parallel_u32_call (compiler : ManagedCompiler) (worker : Nat
                   (fun (address : ManagedResult) => match address with | ManagedResultOf code ready =>
                     let arguments : List MirValue := [managed_bits MirRawPtr 0, managed_bits MirUSize 0,
                       code, data, managed_bits MirU32 0, output] in
-                    lower_bind ManagedResult ManagedResult
-                      (managed_fresh MirRawPtr (fun (local : Nat) =>
+                    lower_bind ManagedResult ManagedResult (managed_fresh MirRawPtr (fun (local : Nat) =>
                         MirCall MirNoGc (Just Nat local) (MirDirect create) arguments) ready)
                       (fun (spawned : ManagedResult) => match spawned with
                         | ManagedResultOf thread finished => managed_box_pointer compiler thread finished end)
@@ -149,10 +139,8 @@ private def managed_parallel_u32_raw_targets (worker : Nat) (instructions : List
 private def managed_parallel_u32_raw_graph (fuel : Nat) (functions : List MirFunction) (libraries : List MirLibrary)
     (worker : Nat) : Either NativeLowerError Unit :=
     (fix visit (remaining : Nat) (pending : List Nat) (seen : List Nat) : Either NativeLowerError Unit :=
-      match pending with
-      | Nil => Right NativeLowerError Unit MkUnit
-      | Cons candidate rest => match remaining with
-        | Z => Left NativeLowerError Unit LowerResourceExhausted
+      match pending with | Nil => Right NativeLowerError Unit MkUnit
+      | Cons candidate rest => match remaining with | Z => Left NativeLowerError Unit LowerResourceExhausted
         | S next => if mir_has candidate seen then visit next rest seen
           else let known : List Nat := Cons Nat candidate seen in
             match mir_find_function candidate functions with
@@ -171,8 +159,7 @@ private def managed_parallel_u32_raw_graph (fuel : Nat) (functions : List MirFun
                     (fun (targets : List Nat) => visit next (append Nat targets rest) known)) end
             end end end) fuel [worker] [];
 
-def managed_parallel_u32_worker (checked : CheckedProgram)
-    : Either NativeLowerError (Maybe Nat) :=
+def managed_parallel_u32_worker (checked : CheckedProgram) : Either NativeLowerError (Maybe Nat) :=
     match managed_parallel_u32_start_ids (checked_program_entries checked) with
     | Nil => Right NativeLowerError (Maybe Nat) (Nothing Nat)
     | Cons start _ => lower_bind Unit (Maybe Nat)
@@ -180,19 +167,14 @@ def managed_parallel_u32_worker (checked : CheckedProgram)
         (fun (_ : Unit) => lower_map Nat (Maybe Nat) (Just Nat) (managed_source_symbol checked managed_parallel_u32_worker_name)) end;
 
 def managed_parallel_u32_validate_worker (limits : MirLimits) (worker : Nat) (mir : MirProgram)
-    : Either NativeLowerError Unit :=
-    match mir with | MirProgramDef functions _ libraries _ =>
+    : Either NativeLowerError Unit := match mir with | MirProgramDef functions _ libraries _ =>
       match mir_find_function worker functions with
       | Nothing => Left NativeLowerError Unit (LowerUnknownGlobal worker)
       | Just _ => match limits with | MirLimitsWith _ _ flow =>
-          managed_parallel_u32_raw_graph flow functions libraries worker
-        end
-      end
-    end;
+          managed_parallel_u32_raw_graph flow functions libraries worker end end end;
 
 def managed_parallel_u32_validate (limits : MirLimits) (checked : CheckedProgram) (mir : MirProgram)
     : Either NativeLowerError Unit :=
     lower_bind (Maybe Nat) Unit (managed_parallel_u32_worker checked) (fun (worker : Maybe Nat) =>
-      match worker with
-      | Nothing => Right NativeLowerError Unit MkUnit
+      match worker with | Nothing => Right NativeLowerError Unit MkUnit
       | Just id => managed_parallel_u32_validate_worker limits id mir end);

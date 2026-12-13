@@ -1,12 +1,8 @@
 -- Token positions support source-origin diagnostics and tools that parse
 -- expressions with spans.
 
-import "lexer.ouro",
-  "parser_parse.ouro",
-  "parser_min.ouro",
-  "token.ouro",
-  "ast.ouro",
-  "../std/natx.ouro";
+import "lexer.ouro", "parser_parse.ouro", "parser_min.ouro", "token.ouro",
+  "ast.ouro", "../std/natx.ouro";
 
 -- Store the source byte count and two suffixes per token. The first suffix
 -- starts at the token, and the second starts after it. Both share the source.
@@ -16,14 +12,11 @@ inductive TokenSpans : Type :=
 inductive LexSpanned : Type :=
   | MkLexSpanned : LexResult -> TokenSpans -> LexSpanned;
 
-def lex_spanned_result (lexed : LexSpanned) : LexResult :=
-    match lexed with | MkLexSpanned result _ => result end;
+def lex_spanned_result (lexed : LexSpanned) : LexResult := let (MkLexSpanned result _) := lexed in result;
 
-def lex_spanned_tokens (lexed : LexSpanned) : TokenSpans :=
-    match lexed with | MkLexSpanned _ spans => spans end;
+def lex_spanned_tokens (lexed : LexSpanned) : TokenSpans := let (MkLexSpanned _ spans) := lexed in spans;
 
-def token_spans_none (total : Nat) : TokenSpans :=
-    MkTokenSpans(total, Nil (Pair(List Nat, List Nat)));
+def token_spans_none (total : Nat) : TokenSpans := MkTokenSpans(total, Nil (Pair(List Nat, List Nat)));
 
 def token_spans_eof (total : Nat) (marks : List (Pair (List Nat) (List Nat))) : TokenSpans :=
     MkTokenSpans total (reverse_lin (Pair(List Nat, List Nat))
@@ -35,24 +28,17 @@ def lex_spanned_walk (State : Type) (finish : State -> InternState)
     (next : Nat -> List Nat -> State -> LexerStep State) (total : Nat)
     : Nat -> List Nat -> State -> List Token -> List (Pair (List Nat) (List Nat)) -> LexSpanned :=
   fix go (fuel : Nat) (src : List Nat) (st : State) (acc : List Token)
-      (marks : List (Pair (List Nat) (List Nat))) : LexSpanned :=
-    match fuel with
-    | Z =>
-        match src with
+      (marks : List (Pair (List Nat) (List Nat))) : LexSpanned := match fuel with
+    | Z => match src with
         | Nil => MkLexSpanned(LexOk(reverse_lin(Token, Cons Token TEof acc), finish st), token_spans_eof total marks)
-        | Cons _ _ => MkLexSpanned(LexExhausted (finish st), token_spans_none total)
-        end
-    | S fuel' =>
-        match next fuel' src st with
+        | Cons _ _ => MkLexSpanned(LexExhausted (finish st), token_spans_none total) end
+    | S fuel' => match next fuel' src st with
         | LexerEnd st' =>
             MkLexSpanned(LexOk(reverse_lin(Token, Cons Token TEof acc), finish st'), token_spans_eof total marks)
         | LexerMalformed st' => MkLexSpanned(LexMalformed (finish st'), token_spans_none total)
         | LexerExhausted st' => MkLexSpanned(LexExhausted (finish st'), token_spans_none total)
         | LexerToken tok rest st' =>
-            let start : List Nat := match fuel' with
-              | Z => src
-              | S skip => skip_ws skip src
-              end in
+            let start : List Nat := match fuel' with | Z => src | S skip => skip_ws skip src end in
             go fuel' rest st' (Cons Token tok acc)
               (Cons(Pair(List Nat, List Nat), MkPair(List Nat, List Nat, start, rest), marks))
         end
@@ -60,8 +46,7 @@ def lex_spanned_walk (State : Type) (finish : State -> InternState)
 
 def lex_spanned_go (total : Nat) (fuel : Nat) (src : List Nat) (st : InternState)
     : List Token -> List (Pair (List Nat) (List Nat)) -> LexSpanned :=
-    lex_spanned_walk LexerIntern lexer_intern_state next_token_indexed
-      total fuel src (lexer_intern_from st);
+    lex_spanned_walk LexerIntern lexer_intern_state next_token_indexed total fuel src (lexer_intern_from st);
 
 def lex_spanned (fuel : Nat) (src : List Nat) (st : InternState) : LexSpanned :=
     lex_spanned_go(length Nat src, fuel, src, st, Nil Token, Nil (Pair(List Nat, List Nat)));
@@ -72,53 +57,38 @@ def lex_spanned_import (fuel : Nat) (src : List Nat) (st : InternState) : LexSpa
 
 def lex_import_observed (fuel : Nat) (src : List Nat) (state : InternState)
     : Pair LexResult (Maybe TokenSpans) :=
-  match lex_spanned_import fuel src state with | MkLexSpanned result spans =>
-    MkPair LexResult (Maybe TokenSpans) result (Just TokenSpans spans)
-  end;
+  let (MkLexSpanned result spans) := lex_spanned_import fuel src state in
+  MkPair LexResult (Maybe TokenSpans) result (Just TokenSpans spans);
 
 def token_mark : Nat -> List (Pair (List Nat) (List Nat)) -> Maybe (Pair (List Nat) (List Nat)) :=
   fix token_mark (index : Nat) (marks : List (Pair (List Nat) (List Nat)))
-      : Maybe (Pair (List Nat) (List Nat)) :=
-    match marks with
+      : Maybe (Pair (List Nat) (List Nat)) := match marks with
     | Nil => Nothing (Pair(List Nat, List Nat))
-    | Cons mark rest =>
-        match index with
-        | Z => Just(Pair(List Nat, List Nat), mark)
-        | S next => token_mark next rest
-        end
+    | Cons mark rest => match index with | Z => Just(Pair(List Nat, List Nat), mark)
+        | S next => token_mark next rest end
     end;
 
 -- Byte offsets [start, end) of the source covered by tokens [first, past).
 -- An empty range or a token index outside the stream has no position.
 def token_span_bytes (spans : TokenSpans) (first : Nat) (past : Nat) : Maybe (Pair Nat Nat) :=
-    match spans with
-    | MkTokenSpans byte_count marks =>
-        match ltb_nat first past with
-        | False => Nothing (Pair Nat Nat)
-        | True =>
-            match token_mark first marks with
-            | Nothing => Nothing (Pair Nat Nat)
-            | Just first_mark =>
-                match token_mark(sub past 1, marks) with
-                | Nothing => Nothing (Pair Nat Nat)
-                | Just last_mark =>
-                    Just (Pair Nat Nat) (MkPair Nat Nat
-                      (sub(byte_count, length(Nat, fst(List Nat, List Nat, first_mark))))
-                      (sub(byte_count, length(Nat, snd(List Nat, List Nat, last_mark)))))
-                end
-            end
-        end
-    end;
+    let (MkTokenSpans byte_count marks) := spans in
+    if ltb_nat first past then match token_mark first marks with
+      | Nothing => Nothing (Pair Nat Nat)
+      | Just first_mark => match token_mark(sub past 1, marks) with | Nothing => Nothing (Pair Nat Nat)
+          | Just last_mark => Just (Pair Nat Nat) (MkPair Nat Nat
+                (sub(byte_count, length(Nat, fst(List Nat, List Nat, first_mark))))
+                (sub(byte_count, length(Nat, snd(List Nat, List Nat, last_mark)))))
+          end
+      end
+    else Nothing (Pair Nat Nat);
 
 def expr_span_is (first : Nat) (past : Nat) (e : Expr) : Bool :=
     if let ESpan a b _ := (e : Expr) then andb(eqNat a first, eqNat b past) else False;
 
 -- Innermost token range under a chain of wrappers, then the unwrapped expression.
 def span_peel : Nat -> Maybe (Pair Nat Nat) -> Expr -> Pair (Maybe (Pair Nat Nat)) Expr :=
-  fix go (left : Nat) (current : Maybe (Pair Nat Nat)) (e : Expr)
-      : Pair (Maybe (Pair Nat Nat)) Expr :=
-    match left with
-    | Z => MkPair (Maybe (Pair Nat Nat)) Expr current e
+  fix go (left : Nat) (current : Maybe (Pair Nat Nat)) (e : Expr) : Pair (Maybe (Pair Nat Nat)) Expr :=
+    match left with | Z => MkPair (Maybe (Pair Nat Nat)) Expr current e
     | S less =>
         if let ESpan first past inner := (e : Expr) then
           go less (Just(Pair Nat Nat, MkPair Nat Nat first past)) inner
@@ -128,27 +98,19 @@ def span_peel : Nat -> Maybe (Pair Nat Nat) -> Expr -> Pair (Maybe (Pair Nat Nat
 -- One wrapper per distinct token range; a mode that ends where its child
 -- ends does not repeat the child's range.
 def span_expr (first : Nat) (past : Nat) (e : Expr) : Expr :=
-    match expr_span_is first past e with
-    | True => e
-    | False => ESpan first past e
-    end;
+    if expr_span_is first past e then e else ESpan first past e;
 
 def span_result (first : Nat) (result : ParseResult Value) : ParseResult Value :=
-    match result with
-    | PErr position => PErr Value position
-    | POk value toks past =>
-        match asExpr value with
-        | Nothing => result
-        | Just e => POk Value (VExpr (span_expr first past e)) toks past
-        end
+    match result with | PErr position => PErr Value position
+    | POk value toks past => match asExpr value with | Nothing => result
+        | Just e => POk Value (VExpr (span_expr first past e)) toks past end
     end;
 
 -- Keyword, paren and list modes start after their opening token, so
 -- MAtom records those ranges. Do statements must expose EDoBind directly.
 def parse_spanned : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value :=
   fix parse (fuel : Nat) (mode : Mode) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    match fuel with
-    | Z => PErr Value pos
+    match fuel with | Z => PErr Value pos
     | S fuel' =>
         let recur (_requested : Nat) (next_mode : Mode) (tokens : List Token)
               (position : Nat) (value : Value) : ParseResult Value :=
@@ -157,168 +119,109 @@ def parse_spanned : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Val
     end;
 
 def strip_spans : Expr -> Expr :=
-  fix strip_spans (e : Expr) : Expr :=
-    match e with
+  fix strip_spans (e : Expr) : Expr := match e with
     | ESpan _ _ inner => strip_spans inner
     | EOpen alias inner => EOpen alias (strip_spans inner)
-    | ENamedCall head rows =>
-        ENamedCall (strip_spans head)
+    | ENamedCall head rows => ENamedCall (strip_spans head)
           ((fix go (items : List (Pair Nat Expr)) : List (Pair Nat Expr) :=
-              match items with
-              | Nil => Nil (Pair Nat Expr)
-              | Cons row rest =>
-                  match row with
-                  | MkPair label value =>
-                      Cons (Pair Nat Expr)
-                        (MkPair Nat Expr label (strip_spans value)) (go rest)
-                  end
+              match items with | Nil => Nil (Pair Nat Expr)
+              | Cons row rest => let (MkPair label value) := row in
+                  Cons (Pair Nat Expr) (MkPair Nat Expr label (strip_spans value)) (go rest)
               end) rows)
-    | EVar n => EVar n
-    | EHole h => EHole h
-    | ESort u => ESort u
+    | EVar n => EVar n | EHole h => EHole h | ESort u => ESort u
     | ENat n => ENat n
     | ERange start stop inclusive => ERange start stop inclusive
     | EStr s => EStr s
     | EApp f a => EApp(strip_spans f, strip_spans a)
-    | ELam n ann body =>
-        ELam n
-          (match ann with
-           | Nothing => Nothing Expr
-           | Just ty => Just(Expr, strip_spans ty)
-           end : Maybe Expr)
+    | ELam n ann body => ELam n
+          (match ann with | Nothing => Nothing Expr | Just ty => Just(Expr, strip_spans ty) end
+            : Maybe Expr)
           (strip_spans body)
     | EPi n dom cod => EPi(n, strip_spans dom, strip_spans cod)
-    | ELet n ann value body =>
-        ELet n
-          (match ann with
-           | Nothing => Nothing Expr
-           | Just ty => Just(Expr, strip_spans ty)
-           end : Maybe Expr)
+    | ELet n ann value body => ELet n
+          (match ann with | Nothing => Nothing Expr | Just ty => Just(Expr, strip_spans ty) end
+            : Maybe Expr)
           (strip_spans value) (strip_spans body)
     | EAscribe term ty => EAscribe(strip_spans term, strip_spans ty)
     | EMatch scrut branches => EMatch(strip_spans scrut, strip_spans branches)
-    | EIf condition yes no =>
-        EIf(strip_spans condition, strip_spans yes, strip_spans no)
-    | EIfLet pattern subject yes no =>
-        EIfLet(pattern, strip_spans subject, strip_spans yes, strip_spans no)
-    | ECoalesce operand fallback =>
-        ECoalesce(strip_spans operand, strip_spans fallback)
+    | EIf condition yes no => EIf(strip_spans condition, strip_spans yes, strip_spans no)
+    | EIfLet pattern subject yes no => EIfLet(pattern, strip_spans subject, strip_spans yes, strip_spans no)
+    | ECoalesce operand fallback => ECoalesce(strip_spans operand, strip_spans fallback)
     | EFix n binders ret body => EFix(n, strip_spans binders, strip_spans ret, strip_spans body)
     | EEffectRow ty ops => EEffectRow(strip_spans ty, ops)
     | EPerform op args =>
-        EPerform op
-          ((fix go (xs : List Expr) : List Expr :=
-              match xs with
-              | Nil => Nil Expr
-              | Cons x rest => Cons(Expr, strip_spans x, go rest)
-              end) args)
+        EPerform op ((fix go (xs : List Expr) : List Expr :=
+          match xs with | Nil => Nil Expr | Cons x rest => Cons(Expr, strip_spans x, go rest) end) args)
     | EDo statements =>
-        EDo
-          ((fix go (xs : List Expr) : List Expr :=
-              match xs with
-              | Nil => Nil Expr
-              | Cons x rest => Cons(Expr, strip_spans x, go rest)
-              end) statements)
-    | EHandle comp clauses =>
-        EHandle (strip_spans comp)
+        EDo ((fix go (xs : List Expr) : List Expr :=
+          match xs with | Nil => Nil Expr
+          | Cons x rest => Cons(Expr, strip_spans x, go rest)
+          end) statements)
+    | EHandle comp clauses => EHandle (strip_spans comp)
           ((fix go (cs : List (Pair Nat (Pair (List Nat) Expr)))
-              : List (Pair Nat (Pair (List Nat) Expr)) :=
-              match cs with
+              : List (Pair Nat (Pair (List Nat) Expr)) := match cs with
               | Nil => Nil (Pair(Nat, Pair(List Nat, Expr)))
-              | Cons clause rest =>
-                  match clause with
-                  | MkPair op payload =>
-                      match payload with
-                      | MkPair names body =>
-                          Cons (Pair(Nat, Pair(List Nat, Expr)))
-                            (MkPair Nat (Pair(List Nat, Expr)) op
-                              (MkPair(List Nat, Expr, names, strip_spans body)))
-                            (go rest)
-                      end
-                  end
+              | Cons clause rest => let (MkPair op payload) := clause in
+                  let (MkPair names body) := payload in
+                  Cons (Pair(Nat, Pair(List Nat, Expr)))
+                    (MkPair Nat (Pair(List Nat, Expr)) op (MkPair(List Nat, Expr, names, strip_spans body)))
+                    (go rest)
               end) clauses)
     | EBranch pats body rest => EBranch(pats, strip_spans body, strip_spans rest)
     | ENoBranch => ENoBranch
     | EBinder n ty rest => EBinder(n, strip_spans ty, strip_spans rest)
     | ENoBinder => ENoBinder
-    | EMultiMatch scruts rows =>
-        EMultiMatch
+    | EMultiMatch scruts rows => EMultiMatch
           ((fix go (xs : List Expr) : List Expr :=
-              match xs with
-              | Nil => Nil Expr
+              match xs with | Nil => Nil Expr
               | Cons x rest => Cons(Expr, strip_spans x, go rest)
               end) scruts)
           ((fix go (rs : List (Pair (List (Pair Nat (List Nat))) Expr))
-              : List (Pair (List (Pair Nat (List Nat))) Expr) :=
-              match rs with
+              : List (Pair (List (Pair Nat (List Nat))) Expr) := match rs with
               | Nil => Nil (Pair(List (Pair(Nat, List Nat)), Expr))
-              | Cons row rest =>
-                  match row with
-                  | MkPair pats body =>
-                      Cons (Pair(List (Pair(Nat, List Nat)), Expr))
-                        (MkPair(List (Pair(Nat, List Nat)), Expr, pats, strip_spans body))
-                        (go rest)
-                  end
+              | Cons row rest => let (MkPair pats body) := row in
+                  Cons (Pair(List (Pair(Nat, List Nat)), Expr))
+                    (MkPair(List (Pair(Nat, List Nat)), Expr, pats, strip_spans body)) (go rest)
               end) rows)
     | EDoBind n rhs => EDoBind(n, strip_spans rhs)
     | EList elements =>
-        EList
-          ((fix go (xs : List Expr) : List Expr :=
-              match xs with
-              | Nil => Nil Expr
-              | Cons x rest => Cons(Expr, strip_spans x, go rest)
-              end) elements)
+        EList ((fix go (xs : List Expr) : List Expr :=
+          match xs with | Nil => Nil Expr | Cons x rest => Cons(Expr, strip_spans x, go rest) end) elements)
     | EListSpread elements tail =>
-        EListSpread
-          ((fix go (xs : List Expr) : List Expr :=
-              match xs with
-              | Nil => Nil Expr
-              | Cons x rest => Cons(Expr, strip_spans x, go rest)
-              end) elements) (strip_spans tail)
+        EListSpread ((fix go (xs : List Expr) : List Expr :=
+          match xs with | Nil => Nil Expr
+          | Cons x rest => Cons(Expr, strip_spans x, go rest)
+          end) elements) (strip_spans tail)
     | EFallible container failure success body =>
         EFallible (strip_spans container) failure success (strip_spans body)
     end;
 
 def strip_pair_spans : List (Pair Nat Expr) -> List (Pair Nat Expr) :=
-  fix strip_pair_spans (items : List (Pair Nat Expr)) : List (Pair Nat Expr) :=
-    match items with
+  fix strip_pair_spans (items : List (Pair Nat Expr)) : List (Pair Nat Expr) := match items with
     | Nil => Nil (Pair Nat Expr)
-    | Cons item rest =>
-        match item with
-        | MkPair name e =>
-            Cons(Pair Nat Expr, MkPair Nat Expr name (strip_spans e), strip_pair_spans rest)
-        end
+    | Cons item rest => let (MkPair name e) := item in
+        Cons(Pair Nat Expr, MkPair Nat Expr name (strip_spans e), strip_pair_spans rest)
     end;
 
-def strip_decl_spans (d : Decl) : Decl :=
-    match d with
+def strip_decl_spans (d : Decl) : Decl := match d with
     | DDef n ty body marked params =>
         DDef(n, strip_spans ty, strip_spans body, marked,
-          (fix go (items : List DefParam) : List DefParam :=
-            match items with
+          (fix go (items : List DefParam) : List DefParam := match items with
             | Nil => Nil DefParam
-            | Cons param rest =>
-                match param with
-                | DefParamOf label binder default =>
-                    Cons DefParam
-                      (DefParamOf label binder
-                        (match default with
-                         | Nothing => Nothing Expr
-                         | Just value => Just Expr (strip_spans value)
-                         end)) (go rest)
-                end
+            | Cons param rest => let (DefParamOf label binder default) := param in
+                Cons DefParam
+                  (DefParamOf label binder
+                    (match default with | Nothing => Nothing Expr
+                     | Just value => Just Expr (strip_spans value)
+                     end)) (go rest)
             end) params)
     | DAxiom n ty => DAxiom(n, strip_spans ty)
     | DInductive n params ty ctors marked =>
         DInductive(n, strip_pair_spans params, strip_spans ty, strip_pair_spans ctors, marked)
     | DEffect n ops handlers => DEffect(n, strip_pair_spans ops, strip_pair_spans handlers)
     | DImport n => DImport n
-    | DIntrinsic n ty key specialization =>
-        DIntrinsic n (strip_spans ty) key
-          (match specialization with
-           | Nothing => Nothing Expr
-           | Just value => Just(Expr, strip_spans value)
-           end)
+    | DIntrinsic n ty key specialization => DIntrinsic n (strip_spans ty) key
+          (match specialization with | Nothing => Nothing Expr
+           | Just value => Just(Expr, strip_spans value) end)
     | DExtern n ty metadata => DExtern n (strip_spans ty) metadata
-    | DRepresentation target key => DRepresentation target key
-    end;
+    | DRepresentation target key => DRepresentation target key end;

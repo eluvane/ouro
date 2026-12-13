@@ -3,10 +3,7 @@
 
 -- @entry extract_term
 
-import "../std/data.ouro",
-  "base.ouro",
-  "core.ouro",
-  "erasure.ouro",
+import "../std/data.ouro", "base.ouro", "core.ouro", "erasure.ouro",
   "jsir.ouro";
 
 -- CaseInfo/CoreTerm come from core.ouro, JsIR from jsir.ouro.
@@ -26,26 +23,13 @@ def next_name (n : Nat) : Nat := S n;
 -- type is Type). CConstruct carries the inductive parameter count, so erase
 -- exactly that prefix before retaining the constructor's runtime fields.
 def ctor_params_remaining : CoreTerm -> Nat :=
-  fix ctor_params_remaining (t : CoreTerm) : Nat :=
-    match t with
+  fix ctor_params_remaining (t : CoreTerm) : Nat := match t with
     | CConstruct _ _ nparams => nparams
-    | CApp f _ =>
-        match ctor_params_remaining f with
-        | Z => Z
-        | S remaining => remaining
-        end
-    | CRel _ => Z
-    | CSort _ => Z
-    | CPi _ _ => Z
-    | CLam _ _ => Z
-    | CLetIn _ _ _ => Z
-    | CConst _ => Z
-    | CInd _ => Z
-    | CStrBytes _ _ => Z
-    | CStrLit _ _ => Z
-    | CCase _ _ _ _ => Z
-    | CFix _ _ _ _ _ => Z
-    end;
+    | CApp f _ => if let S remaining := ctor_params_remaining f then remaining else Z
+    | CRel _ => Z | CSort _ => Z | CPi _ _ => Z
+    | CLam _ _ => Z | CLetIn _ _ _ => Z | CConst _ => Z
+    | CInd _ => Z | CStrBytes _ _ => Z | CStrLit _ _ => Z
+    | CCase _ _ _ _ => Z | CFix _ _ _ _ _ => Z end;
 
 inductive LamView : Type :=
   | NotLam : LamView
@@ -64,76 +48,40 @@ def view_lam (t : CoreTerm) : LamView :=
 -- Keep the structurally decreasing fuel before invariant type-global names.
 def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsIR :=
   fix extract_fuel_with (fuel : Nat) (type_globals : List Nat) (ns : Nat)
-      (ctx : List BEntry) (t : CoreTerm) : JsIR :=
-    match fuel with
+      (ctx : List BEntry) (t : CoreTerm) : JsIR := match fuel with
     | Z => JErr Z
-    | S fuel' =>
-        match t with
+    | S fuel' => match t with
         | CRel i =>
-            match nth_b ctx i with
-            | Nothing => JErr (S Z)
-            | Just b =>
-                match b with
-                | MkB name erased =>
-                    match erased with
-                    | True => JErr (S (S Z))
-                    | False => JVar name
-                    end
-                end
-            end
-        | CSort _ => JErr (3)
-        | CPi _ _ => JErr (4)
-        | CInd _ => JErr (5)
-        | CConst n => JGlob n
-        | CStrLit n _ => JStr n
-        | CStrBytes bytes _ => JStrBytes bytes
-        | CConstruct i j _ => JCtor i j (Nil JsIR)
+            if let Just b := nth_b ctx i then
+              let (MkB name erased) := b in
+              if erased then JErr (S (S Z)) else JVar name
+            else JErr (S Z)
+        | CSort _ => JErr (3) | CPi _ _ => JErr (4) | CInd _ => JErr (5)
+        | CConst n => JGlob n | CStrLit n _ => JStr n
+        | CStrBytes bytes _ => JStrBytes bytes | CConstruct i j _ => JCtor i j (Nil JsIR)
         | CLam ann body =>
-            match is_sort_ann ann with
-            | True =>
-                extract_fuel_with fuel' type_globals ns
-                  (Cons BEntry (MkB ns True) ctx) body
-            | False =>
-                JLam ns
-                  (extract_fuel_with fuel' type_globals (next_name ns)
-                    (Cons BEntry (MkB ns False) ctx) body)
-            end
+            if is_sort_ann ann then
+              extract_fuel_with fuel' type_globals ns (Cons BEntry (MkB ns True) ctx) body
+            else JLam ns (extract_fuel_with fuel' type_globals (next_name ns)
+                (Cons BEntry (MkB ns False) ctx) body)
         | CApp f a =>
-            match ctor_params_remaining f with
-            | S _ => extract_fuel_with fuel' type_globals ns ctx f
-            | Z =>
-                match is_type_arg_ctx_with type_globals a ctx with
-                | True => extract_fuel_with fuel' type_globals ns ctx f
-                | False =>
-                    JApp (extract_fuel_with fuel' type_globals ns ctx f)
-                      (extract_fuel_with fuel' type_globals ns ctx a)
-                end
-            end
+            if let S _ := ctor_params_remaining f then extract_fuel_with fuel' type_globals ns ctx f
+            else if is_type_arg_ctx_with type_globals a ctx then extract_fuel_with fuel' type_globals ns ctx f
+            else JApp (extract_fuel_with fuel' type_globals ns ctx f)
+                (extract_fuel_with fuel' type_globals ns ctx a)
         | CLetIn v ty body =>
-            match is_sort_ann ty with
-            | True =>
-                extract_fuel_with fuel' type_globals ns
-                  (Cons BEntry (MkB ns True) ctx) body
-            | False =>
-                JLet ns
-                  (extract_fuel_with fuel' type_globals (next_name ns) ctx v)
-                  (extract_fuel_with fuel' type_globals (next_name ns)
-                    (Cons BEntry (MkB ns False) ctx) body)
-            end
+            if is_sort_ann ty then
+              extract_fuel_with fuel' type_globals ns (Cons BEntry (MkB ns True) ctx) body
+            else JLet ns (extract_fuel_with fuel' type_globals (next_name ns) ctx v)
+                (extract_fuel_with fuel' type_globals (next_name ns) (Cons BEntry (MkB ns False) ctx) body)
         | CCase ci _p s bs =>
             -- Arities: leading JLams are ctor args (printer).
-            match ci with
-            | MkCaseInfo _ind _np arities =>
-                JSwitch (extract_fuel_with fuel' type_globals ns ctx s) arities
-                  ((fix go (xs : List CoreTerm) : List JsIR :=
-                      match xs with
-                      | Nil => Nil JsIR
-                      | Cons b xs' =>
-                          Cons JsIR
-                            (extract_fuel_with fuel' type_globals ns ctx b)
-                            (go xs')
-                      end) bs)
-            end
+            let (MkCaseInfo _ind _np arities) := ci in
+            JSwitch (extract_fuel_with fuel' type_globals ns ctx s) arities
+              ((fix go (xs : List CoreTerm) : List JsIR :=
+                  if let Cons b xs' := xs then
+                    Cons JsIR (extract_fuel_with fuel' type_globals ns ctx b) (go xs')
+                  else Nil JsIR) bs)
         | CFix _name _ra arity _ty body =>
             -- Binder order is independent of name interning. Advancing ns
             -- at each binder gives nested fixpoints IDs distinct from outer
@@ -141,37 +89,22 @@ def extract_fuel_with : Nat -> List Nat -> Nat -> List BEntry -> CoreTerm -> JsI
             let ctx1 : List BEntry := Cons BEntry (MkB ns False) ctx in
             let ns0 : Nat := next_name ns in
             (fix peel (peel_fuel : Nat) (remaining : Nat) (term : CoreTerm)
-                  (peel_ctx : List BEntry) (peel_ns : Nat)
-                  (params : List Nat) : JsIR :=
-                match peel_fuel with
-                | Z =>
-                    JFix ns (reverse Nat params)
+                  (peel_ctx : List BEntry) (peel_ns : Nat) (params : List Nat) : JsIR :=
+                if let S peel_fuel' := peel_fuel then
+                  if let S remaining' := remaining then
+                    if let IsLam ann body2 := view_lam term then
+                      if is_sort_ann ann then peel peel_fuel' remaining' body2
+                          (Cons BEntry (MkB peel_ns True) peel_ctx) (next_name peel_ns) params
+                      else peel peel_fuel' remaining' body2
+                          (Cons BEntry (MkB peel_ns False) peel_ctx)
+                          (next_name peel_ns) (Cons Nat peel_ns params)
+                    else JFix ns (reverse Nat params)
                       (extract_fuel_with fuel' type_globals peel_ns peel_ctx term)
-                | S peel_fuel' =>
-                    match remaining with
-                    | Z =>
-                        JFix ns (reverse Nat params)
-                          (extract_fuel_with fuel' type_globals peel_ns peel_ctx term)
-                    | S remaining' =>
-                        match view_lam term with
-                        | NotLam =>
-                            JFix ns (reverse Nat params)
-                              (extract_fuel_with fuel' type_globals peel_ns peel_ctx term)
-                        | IsLam ann body2 =>
-                            match is_sort_ann ann with
-                            | True =>
-                                peel peel_fuel' remaining' body2
-                                  (Cons BEntry (MkB peel_ns True) peel_ctx)
-                                  (next_name peel_ns) params
-                            | False =>
-                                peel peel_fuel' remaining' body2
-                                  (Cons BEntry (MkB peel_ns False) peel_ctx)
-                                  (next_name peel_ns)
-                                  (Cons Nat peel_ns params)
-                            end
-                        end
-                    end
-                end) fuel' arity body ctx1 ns0 (Nil Nat)
+                  else JFix ns (reverse Nat params)
+                    (extract_fuel_with fuel' type_globals peel_ns peel_ctx term)
+                else JFix ns (reverse Nat params)
+                  (extract_fuel_with fuel' type_globals peel_ns peel_ctx term))
+              fuel' arity body ctx1 ns0 (Nil Nat)
         end
     end;
 
@@ -181,41 +114,23 @@ def err_cpi : Nat := S err_csort;
 def err_cind : Nat := S err_cpi;
 
 def is_type_ir : JsIR -> Bool :=
-  fix is_type_ir (j : JsIR) : Bool :=
-    match j with
-    | JErr n =>
-        orb (eqNat n err_csort)
-          (orb(eqNat n err_cpi, eqNat n err_cind))
+  fix is_type_ir (j : JsIR) : Bool := match j with
+    | JErr n => orb (eqNat n err_csort) (orb(eqNat n err_cpi, eqNat n err_cind))
     | JApp f _ => is_type_ir f
-    | JVar _ => False
-    | JGlob _ => False
-    | JLam _ _ => False
-    | JCtor _ _ _ => False
-    | JSwitch _ _ _ => False
-    | JFix _ _ _ => False
-    | JLet _ _ _ => False
-    | JStr _ => False
-    | JStrBytes _ => False
-    end;
+    | JVar _ => False | JGlob _ => False | JLam _ _ => False
+    | JCtor _ _ _ => False | JSwitch _ _ _ => False | JFix _ _ _ => False
+    | JLet _ _ _ => False | JStr _ => False | JStrBytes _ => False end;
 
 def drop_type_prefix : List JsIR -> List JsIR :=
   fix drop_type_prefix (xs : List JsIR) : List JsIR :=
-    match xs with
-    | Nil => Nil JsIR
-    | Cons h t =>
-        match is_type_ir h with
-        | True => drop_type_prefix t
-        | False => xs
-        end
-    end;
+    if let Cons h t := xs then
+      if is_type_ir h then drop_type_prefix t else xs
+    else Nil JsIR;
 
 -- Consume the argument spine before the growing reconstructed base.
 def rebuild_apps : List JsIR -> JsIR -> JsIR :=
   fix rebuild_apps (args : List JsIR) (base : JsIR) : JsIR :=
-    match args with
-    | Nil => base
-    | Cons a rest => rebuild_apps(rest, JApp base a)
-    end;
+    if let Cons a rest := args then rebuild_apps(rest, JApp base a) else base;
 
 inductive NormMode : Type :=
   | NOne : JsIR -> NormMode
@@ -241,103 +156,56 @@ def normalize_unchanged (mode : NormMode) : NormVal :=
 -- @bound(steps <= 149)
 -- @bound(cyclo <= 56)
 def normalize_work : Nat -> NormMode -> NormVal :=
-  fix normalize_work (fuel : Nat) (m : NormMode) : NormVal :=
-    match fuel with
+  fix normalize_work (fuel : Nat) (m : NormMode) : NormVal := match fuel with
     | Z => normalize_unchanged m
-    | S fuel' =>
-        match m with
-        | NList xs =>
-            match xs with
-            | Nil => NVList (Nil JsIR)
+    | S fuel' => match m with
+        | NList xs => match xs with | Nil => NVList (Nil JsIR)
             | Cons h t =>
-                match normalize_work(fuel', NOne h) with
-                | NVOne h2 =>
-                    match normalize_work(fuel', NList t) with
-                    | NVList t2 => NVList (Cons JsIR h2 t2)
-                    | NVOne _ => NVList xs
-                    end
-                | NVList _ => NVList xs
-                end
+                if let NVOne h2 := normalize_work(fuel', NOne h) then
+                  if let NVList t2 := normalize_work(fuel', NList t) then NVList (Cons JsIR h2 t2)
+                  else NVList xs
+                else NVList xs
             end
-        | NOne j =>
-            match extract_collect_apps(j, Nil JsIR) with
-            | MkPair base spine =>
-                match normalize_work(fuel', NList spine) with
-                | NVList spine1 =>
-                    match base with
-                    | JCtor i t args =>
-                        match args with
-                        | Nil => NVOne (JCtor i t (drop_type_prefix spine1))
-                        | Cons _ _ =>
-                            match normalize_work(fuel', NList args) with
-                            | NVList args1 =>
-                                NVOne
-                                  (JCtor i t
-                                    (drop_type_prefix (append JsIR args1 spine1)))
-                            | NVOne _ => NVOne j
-                            end
-                        end
-                    | JGlob _ => normalize_rebuild spine1 base
-                    | JLam n body =>
-                        match normalize_work(fuel', NOne body) with
-                        | NVOne body2 =>
-                            NVOne
-                              (rebuild_apps (drop_type_prefix spine1)
-                                (JLam n body2))
-                        | NVList _ => NVOne j
-                        end
-                    | JLet n v body =>
-                        match normalize_work(fuel', NOne v) with
-                        | NVOne v2 =>
-                            match normalize_work(fuel', NOne body) with
-                            | NVOne body2 =>
-                                NVOne
-                                  (rebuild_apps (drop_type_prefix spine1)
-                                    (JLet n v2 body2))
-                            | NVList _ => NVOne j
-                            end
-                        | NVList _ => NVOne j
-                        end
-                    | JFix n ps body =>
-                        match normalize_work(fuel', NOne body) with
-                        | NVOne body2 =>
-                            NVOne
-                              (rebuild_apps (drop_type_prefix spine1)
-                                (JFix n ps body2))
-                        | NVList _ => NVOne j
-                        end
-                    | JSwitch s ars bs =>
-                        match normalize_work(fuel', NOne s) with
-                        | NVOne s2 =>
-                            match normalize_work(fuel', NList bs) with
-                            | NVList bs2 =>
-                                NVOne
-                                  (rebuild_apps (drop_type_prefix spine1)
-                                    (JSwitch s2 ars bs2))
-                            | NVOne _ => NVOne j
-                            end
-                        | NVList _ => NVOne j
-                        end
-                    | JVar _ => normalize_rebuild spine1 base
-                    | JErr _ => normalize_rebuild spine1 base
-                    | JStr _ => normalize_rebuild spine1 base
-                    | JStrBytes _ => normalize_rebuild spine1 base
-                    | JApp _ _ => normalize_rebuild spine1 base
-                    end
-                | NVOne _ => NVOne j
-                end
-            end
+        | NOne j => let (MkPair base spine) := extract_collect_apps(j, Nil JsIR) in
+            if let NVList spine1 := normalize_work(fuel', NList spine) then match base with
+              | JCtor i t args => match args with | Nil => NVOne (JCtor i t (drop_type_prefix spine1))
+                  | Cons _ _ =>
+                      if let NVList args1 := normalize_work(fuel', NList args) then
+                        NVOne (JCtor i t (drop_type_prefix (append JsIR args1 spine1)))
+                      else NVOne j
+                  end
+              | JGlob _ => normalize_rebuild spine1 base
+              | JLam n body =>
+                  if let NVOne body2 := normalize_work(fuel', NOne body) then
+                    NVOne (rebuild_apps (drop_type_prefix spine1) (JLam n body2))
+                  else NVOne j
+              | JLet n v body =>
+                  if let NVOne v2 := normalize_work(fuel', NOne v) then
+                    if let NVOne body2 := normalize_work(fuel', NOne body) then
+                      NVOne (rebuild_apps (drop_type_prefix spine1) (JLet n v2 body2))
+                    else NVOne j
+                  else NVOne j
+              | JFix n ps body =>
+                  if let NVOne body2 := normalize_work(fuel', NOne body) then
+                    NVOne (rebuild_apps (drop_type_prefix spine1) (JFix n ps body2))
+                  else NVOne j
+              | JSwitch s ars bs =>
+                  if let NVOne s2 := normalize_work(fuel', NOne s) then
+                    if let NVList bs2 := normalize_work(fuel', NList bs) then
+                      NVOne (rebuild_apps (drop_type_prefix spine1) (JSwitch s2 ars bs2))
+                    else NVOne j
+                  else NVOne j
+              | JVar _ => normalize_rebuild spine1 base | JErr _ => normalize_rebuild spine1 base
+              | JStr _ => normalize_rebuild spine1 base | JStrBytes _ => normalize_rebuild spine1 base
+              | JApp _ _ => normalize_rebuild spine1 base end
+            else NVOne j
         end
     end;
 
 def normalize_ir (fuel : Nat) (j : JsIR) : JsIR :=
-    match normalize_work(fuel, NOne j) with
-    | NVOne j2 => j2
-    | NVList _ => j
-    end;
+    if let NVOne j2 := normalize_work(fuel, NOne j) then j2 else j;
 
-def extract_fuel (fuel : Nat) (ns : Nat) (ctx : List BEntry)
-    (t : CoreTerm) : JsIR :=
+def extract_fuel (fuel : Nat) (ns : Nat) (ctx : List BEntry) (t : CoreTerm) : JsIR :=
   extract_fuel_with fuel (Nil Nat) ns ctx t;
 
 -- The budget includes each child and branch. A natural literal becomes a
@@ -345,32 +213,22 @@ def extract_fuel (fuel : Nat) (ns : Nat) (ctx : List BEntry)
 def extract_size : CoreTerm -> Nat :=
   fix extract_size (t : CoreTerm) : Nat :=
     S (match t with
-    | CRel _ => Z
-    | CSort _ => Z
+    | CRel _ => Z | CSort _ => Z
     | CPi a b => add(extract_size a, extract_size b)
     | CLam a b => add(extract_size a, extract_size b)
     | CApp f a => add(extract_size f, extract_size a)
     | CLetIn v ty b => add(extract_size v, add(extract_size ty, extract_size b))
-    | CConst _ => Z
-    | CInd _ => Z
-    | CConstruct _ _ _ => Z
-    | CStrBytes _ _ => Z
-    | CStrLit _ _ => Z
-    | CCase _ p s bs =>
-        add (extract_size p) (add (extract_size s)
+    | CConst _ => Z | CInd _ => Z | CConstruct _ _ _ => Z
+    | CStrBytes _ _ => Z | CStrLit _ _ => Z
+    | CCase _ p s bs => add (extract_size p) (add (extract_size s)
           ((fix sum (xs : List CoreTerm) : Nat :=
-            match xs with
-            | Nil => Z
-            | Cons b rest => add(extract_size b, sum rest)
-            end) bs))
-    | CFix _ _ _ ty body => add(extract_size ty, extract_size body)
-    end);
+            if let Cons b rest := xs then add(extract_size b, sum rest) else Z) bs))
+    | CFix _ _ _ ty body => add(extract_size ty, extract_size body) end);
 
 def extract_term_with (type_globals : List Nat) (t : CoreTerm) : JsIR :=
   let size : Nat := extract_size t in
   -- Normalization visits a node and its argument-list cell on each edge.
-  normalize_ir (S (add size size))
-    (extract_fuel_with size type_globals Z (Nil BEntry) t);
+  normalize_ir (S (add size size)) (extract_fuel_with size type_globals Z (Nil BEntry) t);
 
 -- @bound(nodes <= 24)
 -- @bound(depth <= 10)
@@ -379,5 +237,4 @@ def extract_term_with (type_globals : List Nat) (t : CoreTerm) : JsIR :=
 -- @bound(steps <= 10)
 -- @bound(cyclo <= 4)
 -- @minimal
-def extract_term (t : CoreTerm) : JsIR :=
-    extract_term_with(Nil Nat, t);
+def extract_term (t : CoreTerm) : JsIR := extract_term_with(Nil Nat, t);

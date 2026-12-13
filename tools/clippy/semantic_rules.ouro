@@ -1,17 +1,9 @@
 -- Consumers of the one shared fact build. No rule receives source text or
 -- reparses expressions. Sort/merge replaces global pairwise clone searches.
-import "semantic_definition.ouro",
-  "semantic_result_laws.ouro",
-  "semantic_result_paths.ouro",
-  "semantic_collections.ouro",
-  "semantic_quality.ouro",
-  "structural_model.ouro",
-  "structural_rules.ouro",
-  "../../compiler/semantic_scope.ouro",
-  "../../compiler/source_spans.ouro",
-  "../../compiler/source_name_index.ouro",
-  "../../std/collections.ouro",
-  "../../std/listx.ouro",
+import "semantic_definition.ouro", "semantic_result_laws.ouro", "semantic_result_paths.ouro",
+  "semantic_collections.ouro", "semantic_quality.ouro", "structural_model.ouro", "structural_rules.ouro",
+  "../../compiler/semantic_scope.ouro", "../../compiler/source_spans.ouro",
+  "../../compiler/source_name_index.ouro", "../../std/collections.ouro", "../../std/listx.ouro",
   "../../std/natx.ouro";
 
 def cm_region_key (call : ClippyCallFact) : String :=
@@ -49,8 +41,7 @@ private def cm_sorted_work (key : ClippyCallFact -> String) (selected : List Cli
           | False => prim_string_le ka kb end end end) keyed;
 
 private def cm_work_pair_evidence (a : ClippyCallFact) (b : ClippyCallFact) : List CmEvidence :=
-    let left_args : List CmValue := cm_call_args a in
-    let right_args : List CmValue := cm_call_args b in
+    let left_args : List CmValue := cm_call_args a in let right_args : List CmValue := cm_call_args b in
     [cm_known_fact(CmPureExpression, andb(cm_call_pure a, cm_call_pure b)),
      cm_known_fact(CmMeaningfulCost, andb(eq_nat(cm_call_cost a, 1), eq_nat(cm_call_cost b, 1))),
      cm_known_fact(CmSameArguments, cm_args_identity_equal left_args right_args),
@@ -63,16 +54,14 @@ private def cm_work_pair_evidence (a : ClippyCallFact) (b : ClippyCallFact) : Li
 -- execution region. Calls separated by effects/branches have different keys.
 def cm_repeated (decl : ScDecl) (owner : String) (kind : CmProofKind) (evidence : String)
     (key : ClippyCallFact -> String) (selected : List ClippyCallFact) : List CgSProof :=
-    (fix go (calls : List (Pair String ClippyCallFact)) : List CgSProof :=
-      match calls with
+    (fix go (calls : List (Pair String ClippyCallFact)) : List CgSProof := match calls with
       | Nil => []
       | Cons first rest => match rest with
         | Nil => []
         | Cons second _ => match first with | MkPair k1 a => match second with
           | MkPair k2 b => match prim_string_eq k1 k2 with
             | False => go rest
-            | True =>
-                let proof : CmSemanticProof := cm_proof_for kind decl (cm_call_node b)
+            | True => let proof : CmSemanticProof := cm_proof_for kind decl (cm_call_node b)
                   (cm_call_branch b) (cm_call_epoch b)
                   (Cons CmEvidence (cm_known_fact CmCalleeResolved True)
                     (cm_work_pair_evidence a b)) evidence in
@@ -95,8 +84,7 @@ private def cm_shared_prefix_zero_id (intern : InternState) (apis : CmApiIndex) 
     end;
 
 -- A forwarding summary can inherit a role. This rule needs the direct contracts.
-private def cm_shared_prefix_eligible (zero : Maybe Nat) (apis : CmApiIndex)
-    (call : ClippyCallFact) : Bool :=
+private def cm_shared_prefix_eligible (zero : Maybe Nat) (apis : CmApiIndex) (call : ClippyCallFact) : Bool :=
     let (CmCall _ callee _ _ role pure cost args _) := call in
     if orb(eq_nat role 40, eq_nat role 41) then
       if andb pure (eq_nat cost 1) then
@@ -111,8 +99,7 @@ private def cm_shared_prefix_eligible (zero : Maybe Nat) (apis : CmApiIndex)
           if orb(zero_count, cm_value_constant (cm_arg_at 2 args)) then False
           else match cm_api_lookup(callee, apis) with
             | Nothing => False
-            | Just api =>
-                let contract : CmContract := cm_api_contract api in
+            | Just api => let contract : CmContract := cm_api_contract api in
                 andb(eq_nat(cm_contract_role contract, role),
                   prim_string_eq(cm_contract_module contract, "std/data.ouro"))
             end
@@ -125,23 +112,20 @@ private def cm_shared_prefix_key (call : ClippyCallFact) : String :=
 
 private def cm_shared_prefix_proofs (zero : Maybe Nat) (apis : CmApiIndex)
     (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) : List CgSProof :=
-    let selected : List ClippyCallFact :=
-      filter ClippyCallFact (cm_shared_prefix_eligible zero apis) calls in
+    let selected : List ClippyCallFact := filter ClippyCallFact (cm_shared_prefix_eligible zero apis) calls in
     (fix go (remaining : List (Pair String ClippyCallFact)) (reported : Bool) : List CgSProof :=
       match remaining with
       | Nil => []
       | Cons first rest => match rest with
         | Nil => []
-        | Cons second _ =>
-            let (MkPair first_key first_call) := first in
+        | Cons second _ => let (MkPair first_key first_call) := first in
             let (MkPair second_key second_call) := second in
             if prim_string_eq first_key second_key then
               if orb (reported, eq_nat(cm_call_role first_call, cm_call_role second_call)) then go rest reported
               else
                 let proof : CmSemanticProof := cm_proof_for CmSharedPrefixProof decl (cm_call_node second_call)
                   (cm_call_branch second_call) (cm_call_epoch second_call)
-                  (append CmEvidence
-                    [cm_known_fact CmCalleeResolved True, cm_known_fact CmExactArity True]
+                  (append CmEvidence [cm_known_fact CmCalleeResolved True, cm_known_fact CmExactArity True]
                     (cm_work_pair_evidence first_call second_call))
                   "the resolved standard take and drop traverse the same list prefix with identical type, count, and list arguments in one effect-free region; consider sharing a single split traversal while preserving evaluation" in
                 append CgSProof (cm_render_proof decl owner proof) (go rest True)
@@ -170,21 +154,18 @@ def cm_nested_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     let role : Nat := cm_call_role outer in
     match cm_nested_kind role with
     | Nothing => []
-    | Just kind =>
-        let list_operation : Bool := eq_nat role 43 in
+    | Just kind => let list_operation : Bool := eq_nat role 43 in
         let arity : Nat := match list_operation with | True => 2 | False => 1 end in
         let consumed : CmValue := cm_last_value (cm_call_args outer) in
         let same_operation : Bool := andb (eq_nat(cm_call_callee inner, cm_call_callee outer))
-            (andb (eq_nat(cm_call_role inner, role))
-              (orb (notb list_operation)
+            (andb (eq_nat(cm_call_role inner, role)) (orb (notb list_operation)
                 (cm_law_same(cm_arg_at(0, cm_call_args inner), cm_arg_at(0, cm_call_args outer))))) in
         let law : CmRequirement := match eq_nat role 42 with
           | True => CmIdempotence | False => CmInvolution end in
         let cost_facts : List CmEvidence := match eq_nat role 37 with
           | True => []
           | False => [cm_known_fact CmMeaningfulCost
-              (andb (eq_nat(cm_call_cost inner, 1))
-                (andb (eq_nat(cm_call_cost outer, 1))
+              (andb (eq_nat(cm_call_cost inner, 1)) (andb (eq_nat(cm_call_cost outer, 1))
                   (notb (cm_value_constant (cm_last_value (cm_call_args inner))))))]
           end in
         let proof : CmSemanticProof := cm_proof_for kind decl (cm_call_node outer)
@@ -193,16 +174,13 @@ def cm_nested_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
              cm_known_fact CmKnownArguments
                (andb (all(CmValue, fun (value : CmValue) => andb(cm_value_known value, notb (cm_value_io value)), cm_call_args inner))
                  (all(CmValue, fun (value : CmValue) => andb(cm_value_known value, notb (cm_value_io value)), cm_call_args outer))),
-             cm_known_fact CmExactArity
-               (andb (eq_nat(length(CmValue, cm_call_args inner), arity))
+             cm_known_fact CmExactArity (andb (eq_nat(length(CmValue, cm_call_args inner), arity))
                  (eq_nat(length(CmValue, cm_call_args outer), arity))),
              cm_known_fact(CmPureExpression, andb(cm_call_pure inner, cm_call_pure outer)),
              cm_known_fact CmSameOperation same_operation,
-             cm_known_fact CmProducerLineage
-               (andb (eq_nat(cm_value_kind consumed, 6))
+             cm_known_fact CmProducerLineage (andb (eq_nat(cm_value_kind consumed, 6))
                  (andb(notb (cm_value_io consumed), eq_nat(cm_value_id consumed, cm_call_node inner)))),
-             cm_known_fact CmSameRegion
-               (andb (eq_nat(cm_call_branch inner, cm_call_branch outer))
+             cm_known_fact CmSameRegion (andb (eq_nat(cm_call_branch inner, cm_call_branch outer))
                  (eq_nat(cm_call_epoch inner, cm_call_epoch outer))),
              cm_known_fact law True]) (cm_nested_message role) in
         cm_render_proof decl owner proof
@@ -213,16 +191,14 @@ def cm_nested_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
 -- Result continuations and append use their exact subject slots.
 -- Ordinals identify nodes; their numeric order is not evaluation order.
 def cm_nested_value (call : ClippyCallFact) : CmValue :=
-    let role : Nat := cm_call_role call in
-    let args : List CmValue := cm_call_args call in
+    let role : Nat := cm_call_role call in let args : List CmValue := cm_call_args call in
     if cm_result_contract_role role then cm_arg_at(cm_result_subject_slot role, args)
     else
       let exact_append : Bool := if eq_nat role 21 then eq_nat(length CmValue args, 3) else False in
       if exact_append then cm_arg_at(1, args)
       else
         let last : CmValue := cm_last_value args in
-        if andb (elem Nat eq_nat role [35,36])
-            (notb (eq_nat(cm_value_kind last, 6))) then cm_arg_at(0, args)
+        if andb (elem Nat eq_nat role [35,36]) (notb (eq_nat(cm_value_kind last, 6))) then cm_arg_at(0, args)
         else last;
 
 def cm_nested_producer_value (value : CmValue) : Bool :=
@@ -230,11 +206,9 @@ def cm_nested_producer_value (value : CmValue) : Bool :=
 
 def cm_composition_proof (kind : CmProofKind) (decl : ScDecl) (owner : String)
     (outer : ClippyCallFact) (inner : ClippyCallFact)
-    (outer_arity : Nat) (inner_arity : Nat) (facts : List CmEvidence)
-    (message : String) : List CgSProof :=
+    (outer_arity : Nat) (inner_arity : Nat) (facts : List CmEvidence) (message : String) : List CgSProof :=
     let consumed : CmValue := cm_nested_value outer in
-    let known (value : CmValue) : Bool :=
-        andb(cm_value_known value, notb (cm_value_io value)) in
+    let known (value : CmValue) : Bool := andb(cm_value_known value, notb (cm_value_io value)) in
     cm_render_proof decl owner
       (cm_proof_for kind decl (cm_call_node outer) (cm_call_branch outer) (cm_call_epoch outer)
         (append CmEvidence
@@ -243,21 +217,18 @@ def cm_composition_proof (kind : CmProofKind) (decl : ScDecl) (owner : String)
            cm_known_fact CmKnownArguments
              (andb(all CmValue known (cm_call_args inner), all CmValue known (cm_call_args outer))),
            cm_known_fact(CmPureExpression, andb(cm_call_pure inner, cm_call_pure outer)),
-           cm_known_fact CmExactArity
-             (andb (eq_nat(length(CmValue, cm_call_args inner), inner_arity))
+           cm_known_fact CmExactArity (andb (eq_nat(length(CmValue, cm_call_args inner), inner_arity))
                (eq_nat(length(CmValue, cm_call_args outer), outer_arity))),
            cm_known_fact CmProducerLineage
              (andb(cm_nested_producer_value consumed, eq_nat(cm_value_id consumed, cm_call_node inner))),
-           cm_known_fact CmSameRegion
-             (andb (eq_nat(cm_call_branch inner, cm_call_branch outer))
+           cm_known_fact CmSameRegion (andb (eq_nat(cm_call_branch inner, cm_call_branch outer))
                (eq_nat(cm_call_epoch inner, cm_call_epoch outer)))] facts) message);
 
 def cm_result_composition_pair (decl : ScDecl) (owner : String)
     (outer : ClippyCallFact) (inner : ClippyCallFact) : List CgSProof :=
     match cm_result_composition_law outer inner with
     | Nothing => []
-    | Just law => match law with
-      | CmResultLawOf kind outer_arity inner_arity facts message =>
+    | Just law => match law with | CmResultLawOf kind outer_arity inner_arity facts message =>
           cm_composition_proof kind decl owner outer inner outer_arity inner_arity facts message
       end
     end;
@@ -269,8 +240,7 @@ def cm_length_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     (inner : ClippyCallFact) (temporary : Bool) : List CgSProof :=
     match eq_nat(cm_call_role inner, 43) with
     | True => cm_composition_proof CmLengthReverseProof decl owner outer inner 2 2
-        [cm_known_fact CmLengthPreserved True,
-         cm_known_fact CmAllocationAvoided temporary,
+        [cm_known_fact CmLengthPreserved True, cm_known_fact CmAllocationAvoided temporary,
          cm_known_fact(CmTypeArgumentsAgree, cm_composition_type 0 outer inner),
          cm_known_fact CmMeaningfulCost
            (andb (andb(eq_nat(cm_call_cost outer, 1), eq_nat(cm_call_cost inner, 1)))
@@ -292,8 +262,7 @@ def cm_count_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     (inner : ClippyCallFact) : List CgSProof :=
     match eq_nat(cm_call_role inner, 40) with
     | False => []
-    | True =>
-        let before : CmValue := cm_arg_at(1, cm_call_args inner) in
+    | True => let before : CmValue := cm_arg_at(1, cm_call_args inner) in
         let after : CmValue := cm_arg_at(1, cm_call_args outer) in
         let dominates : Bool := andb (cm_law_nat_le before after)
             (andb(notb (cm_law_nat 0 before), notb (cm_law_nat 0 after))) in
@@ -315,17 +284,14 @@ def cm_interval_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     (inner : ClippyCallFact) : List CgSProof :=
     match eq_nat(cm_call_role inner, 33) with
     | False => []
-    | True =>
-        let lo : CmValue := cm_arg_at(0, cm_call_args outer) in
+    | True => let lo : CmValue := cm_arg_at(0, cm_call_args outer) in
         let hi : CmValue := cm_arg_at(1, cm_call_args outer) in
         let lower : CmValue := cm_arg_at(0, cm_call_args inner) in
         let upper : CmValue := cm_arg_at(1, cm_call_args inner) in
         let ordered : Bool := andb(cm_law_nat_le lo hi, cm_law_nat_le lower upper) in
-        let contains : Bool := andb ordered
-            (andb(cm_law_nat_le lo lower, cm_law_nat_le upper hi)) in
+        let contains : Bool := andb ordered (andb(cm_law_nat_le lo lower, cm_law_nat_le upper hi)) in
         let disjoint : Bool := andb ordered
-            (orb (ltb_nat(cm_value_id hi, cm_value_id lower))
-              (ltb_nat(cm_value_id upper, cm_value_id lo))) in
+            (orb (ltb_nat(cm_value_id hi, cm_value_id lower)) (ltb_nat(cm_value_id upper, cm_value_id lo))) in
         match eq_nat(cm_call_role outer, 33) with
         | True => cm_composition_proof CmContainedClampProof decl owner outer inner 3 3
             [cm_known_fact(CmBoundsContainment, andb(contains, notb (cm_law_same lo hi)))]
@@ -341,24 +307,21 @@ def cm_interval_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
 
 def cm_constructor_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     (inner : ClippyCallFact) : List CgSProof :=
-    let role : Nat := cm_call_role outer in
-    let producer : Nat := cm_call_role inner in
+    let role : Nat := cm_call_role outer in let producer : Nat := cm_call_role inner in
     let type_agrees : Bool := cm_composition_type 0 outer inner in
     match eq_nat role 53 with
     | True => cm_composition_proof CmKnownMaybeDefaultProof decl owner outer inner 3 2
         [cm_known_fact(CmFixedConstructor, eq_nat producer 54),
          cm_known_fact CmTypeArgumentsAgree type_agrees]
         "the resolved Maybe default consumes a known Just constructor with the same payload type; its fallback cannot be selected, but eager fallback evaluation must still be preserved"
-    | False =>
-        let types : Bool := andb(type_agrees, cm_composition_type 1 outer inner) in
+    | False => let types : Bool := andb(type_agrees, cm_composition_type 1 outer inner) in
         match eq_nat role 51 with
         | True => cm_composition_proof CmKnownResultTestProof decl owner outer inner 3 3
             [cm_known_fact(CmFixedConstructor, elem Nat eq_nat producer [10,11]),
              cm_known_fact CmTypeArgumentsAgree types]
             "the resolved Result predicate consumes a known Left/Right constructor with matching error and payload types; the outcome is fixed, not an unchecked result test; preserve evaluation"
         | False => cm_composition_proof CmKnownResultDefaultProof decl owner outer inner 4 3
-            [cm_known_fact(CmFixedConstructor, eq_nat producer 11),
-             cm_known_fact CmTypeArgumentsAgree types]
+            [cm_known_fact(CmFixedConstructor, eq_nat producer 11), cm_known_fact CmTypeArgumentsAgree types]
             "the resolved Result default consumes a known Right constructor with matching types; its fallback cannot be selected, but eager fallback evaluation must still be preserved"
         end
     end;
@@ -372,8 +335,7 @@ def cm_extremum_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     match opposite with
     | False => []
     | True => cm_composition_proof CmExtremumAbsorptionProof decl owner outer inner 2 2
-        [cm_known_fact CmSameValue
-          (orb (cm_law_same(operand, cm_arg_at(0, cm_call_args inner)))
+        [cm_known_fact CmSameValue (orb (cm_law_same(operand, cm_arg_at(0, cm_call_args inner)))
             (cm_law_same(operand, cm_arg_at(1, cm_call_args inner))))]
         "opposite resolved Nat extrema share the outer operand: min x (max x y) and max x (min x y) return x; review the operands and preserve evaluation"
     end;
@@ -382,8 +344,7 @@ def cm_complement_pair (decl : ScDecl) (owner : String) (outer : ClippyCallFact)
     (inner : ClippyCallFact) : List CgSProof :=
     match eq_nat(cm_call_role inner, 37) with
     | False => []
-    | True =>
-        let first : CmValue := cm_arg_at(0, cm_call_args outer) in
+    | True => let first : CmValue := cm_arg_at(0, cm_call_args outer) in
         let last : CmValue := cm_arg_at(1, cm_call_args outer) in
         let other : CmValue := match cm_law_same(first, cm_nested_value outer) with
           | True => last | False => first end in
@@ -420,8 +381,7 @@ private def cm_nested_request (call : ClippyCallFact) : Maybe (Pair Nat ClippyCa
     else Nothing (Pair Nat ClippyCallFact);
 
 def cm_producers_at (id : Nat) : List ClippyCallFact -> List ClippyCallFact :=
-  fix advance (calls : List ClippyCallFact) : List ClippyCallFact :=
-    match calls with
+  fix advance (calls : List ClippyCallFact) : List ClippyCallFact := match calls with
     | Nil => []
     | Cons call rest => match ltb_nat(cm_call_node call, id) with
       | True => advance rest | False => calls end
@@ -432,31 +392,25 @@ def cm_producers_at (id : Nat) : List ClippyCallFact -> List ClippyCallFact :=
 -- existing binder facts, including aliases, and needs no expression walk.
 def cm_bound_producers (events : List CmEvent) : List Nat :=
     quality_sort Nat leb_nat
-      ((fix go (remaining : List CmEvent) : List Nat :=
-        match remaining with
+      ((fix go (remaining : List CmEvent) : List Nat := match remaining with
         | Nil => []
-        | Cons event rest =>
-            if let CmBindEvent binding := (event : CmEvent) then
+        | Cons event rest => if let CmBindEvent binding := (event : CmEvent) then
               let value : CmValue := cm_binding_value binding in
-              if eq_nat(cm_value_kind value, 6) then Cons(Nat, cm_value_id value, go rest)
-              else go rest
+              if eq_nat(cm_value_kind value, 6) then Cons(Nat, cm_value_id value, go rest) else go rest
             else go rest
         end) events);
 
 -- One sorted join serves both the built-in and collection-specific laws.
 -- The optional consumer never receives expressions or an event stream.
-def cm_nested_laws_using (decl : ScDecl) (owner : String)
-    (calls : List ClippyCallFact) (bound : List Nat)
+def cm_nested_laws_using (decl : ScDecl) (owner : String) (calls : List ClippyCallFact) (bound : List Nat)
     (extra : ClippyCallFact -> ClippyCallFact -> Bool -> List CgSProof) : List CgSProof :=
     let selected : List (Pair Nat ClippyCallFact) :=
         filter_map ClippyCallFact (Pair Nat ClippyCallFact) cm_nested_request calls in
     match selected with
     | Nil => []
-    | Cons _ _ =>
-        let requests : List (Pair Nat ClippyCallFact) := quality_sort (Pair Nat ClippyCallFact)
+    | Cons _ _ => let requests : List (Pair Nat ClippyCallFact) := quality_sort (Pair Nat ClippyCallFact)
             (fun (left : Pair Nat ClippyCallFact) (right : Pair Nat ClippyCallFact) =>
-              let (MkPair left_source left_call) := left in
-              let (MkPair right_source right_call) := right in
+              let (MkPair left_source left_call) := left in let (MkPair right_source right_call) := right in
               match eq_nat left_source right_source with
               | True => leb_nat(cm_call_node left_call, cm_call_node right_call)
               | False => leb_nat left_source right_source end) selected in
@@ -466,8 +420,7 @@ def cm_nested_laws_using (decl : ScDecl) (owner : String)
             (bindings : List Nat) : List CgSProof :=
           match pending with
           | Nil => []
-          | Cons request rest =>
-              let (MkPair source outer) := request in
+          | Cons request rest => let (MkPair source outer) := request in
               let remaining : List ClippyCallFact := cm_producers_at source available in
               let bound_tail : List Nat := cm_observations_at source bindings in
               let temporary : Bool := match bound_tail with
@@ -475,14 +428,12 @@ def cm_nested_laws_using (decl : ScDecl) (owner : String)
               let proofs : List CgSProof := match remaining with
                 | Nil => []
                 | Cons inner _ => match eq_nat(cm_call_node inner, source) with
-                  | True =>
-                      let additional : List CgSProof := extra outer inner temporary in
+                  | True => let additional : List CgSProof := extra outer inner temporary in
                       let quality : List CgSProof := cm_quality_pair
                           (fun (kind : CmProofKind) (outer_arity : Nat) (inner_arity : Nat)
                               (facts : List CmEvidence) (message : String) =>
                             cm_composition_proof kind decl owner outer inner
-                              outer_arity inner_arity facts message)
-                          outer inner temporary in
+                              outer_arity inner_arity facts message) outer inner temporary in
                       -- Prefer the direct-contract proof only after publication.
                       -- The role-based law remains available for other pairs.
                       let narrow_take : Bool := any CgSProof (fun (proof : CgSProof) =>
@@ -531,12 +482,9 @@ def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (apis : CmApiInd
     let required : List CgSProof := append CgSProof
         (cm_unobserved(decl, owner, checked, observed, Nothing Nat))
         (cm_unobserved_pure_parse(decl, owner, parsed, observed, Nothing Nat)) in
-    let paths : List CgSProof := cm_result_path_proofs
-        (cm_render_proof(decl, owner)) decl events calls in
-    append CgSProof (append CgSProof
-        (cm_findings decl owner events)
-        (append CgSProof paths
-          (nested(decl, owner, calls, cm_bound_producers events))))
+    let paths : List CgSProof := cm_result_path_proofs (cm_render_proof(decl, owner)) decl events calls in
+    append CgSProof (append CgSProof (cm_findings decl owner events)
+        (append CgSProof paths (nested(decl, owner, calls, cm_bound_producers events))))
       (append CgSProof required
         (append CgSProof (cm_repeated decl owner CmRepeatedWorkProof
           "the same registered pure conversion/parse/normalization consumes the same value in one effect-free region"
@@ -549,12 +497,10 @@ def cm_definition_proofs_using_join (unit : ClippySemanticUnit) (apis : CmApiInd
 -- Structural streams include signature and body. Only binder declarations
 -- and binder uses differ between exact and alpha streams.
 def cm_tokens (exact : Bool) (events : List CmEvent) : List Nat :=
-    (fix go (remaining : List CmEvent) : List Nat :=
-      match remaining with
+    (fix go (remaining : List CmEvent) : List Nat := match remaining with
       | Nil => []
       | Cons event rest => if let CmToken alpha spelling := (event : CmEvent) then
-          Cons Nat
-            (match exact with | True => spelling | False => alpha end) (go rest)
+          Cons Nat (match exact with | True => spelling | False => alpha end) (go rest)
         else go rest
       end) events;
 
@@ -562,13 +508,11 @@ inductive CmCloneRank : Type :=
   | CmCloneRankOf : Nat -> List Nat -> CmCloneRank;
 
 private def cm_clone_rank_carry : Nat -> Nat -> List Nat -> List Nat :=
-  fix finish (fuel : Nat) (carry : Nat) (digits : List Nat) : List Nat :=
-    match fuel with
+  fix finish (fuel : Nat) (carry : Nat) (digits : List Nat) : List Nat := match fuel with
     | Z => digits
     | S rest => match carry with
       | Z => digits
-      | S _ =>
-          let (MkPair next digit) := divmod_nat carry 131 in
+      | S _ => let (MkPair next digit) := divmod_nat carry 131 in
           finish rest next (Cons Nat digit digits)
       end
     end;
@@ -577,30 +521,25 @@ private def cm_clone_rank_carry : Nat -> Nat -> List Nat -> List Nat :=
 -- the sum from the low end keeps the carry independent of token position.
 def cm_clone_rank (tokens : List Nat) : CmCloneRank :=
     let (MkPair carry digits) := foldl Nat (Pair Nat (List Nat))
-      (fun (acc : Pair Nat (List Nat)) (token : Nat) =>
-        let (MkPair carry_in digits_in) := acc in
+      (fun (acc : Pair Nat (List Nat)) (token : Nat) => let (MkPair carry_in digits_in) := acc in
         let (MkPair next digit) := divmod_nat(add token carry_in, 131) in
         MkPair Nat (List Nat) next (Cons Nat digit digits_in))
       (MkPair Nat (List Nat) Z []) (reverse_lin Nat tokens) in
-    let significant : List Nat := drop_while Nat (eq_nat Z)
-      (cm_clone_rank_carry carry carry digits) in
+    let significant : List Nat := drop_while Nat (eq_nat Z) (cm_clone_rank_carry carry carry digits) in
     CmCloneRankOf (length Nat significant) significant;
 
 def cm_clone_rank_compare (left : CmCloneRank) (right : CmCloneRank) : Ordering :=
-    let (CmCloneRankOf left_len left_digits) := left in
-    let (CmCloneRankOf right_len right_digits) := right in
+    let (CmCloneRankOf left_len left_digits) := left in let (CmCloneRankOf right_len right_digits) := right in
     match compareNat left_len right_len with
     | EQ => source_name_compare left_digits right_digits
-    | LT => LT
-    | GT => GT
+    | LT => LT | GT => GT
     end;
 
 inductive CmClone : Type :=
   | CmCloneOf : CmCloneRank -> ScDecl -> List Nat -> List Nat -> CmClone;
 def cm_clone_key (item : CmClone) : CmCloneRank := match item with | CmCloneOf rank _ _ _ => rank end;
 def cm_clone_owner (item : CmClone) : Nat := match item with | CmCloneOf _ owner _ _ => sc_decl_name owner end;
-def cm_clone_decl (item : CmClone) : ScDecl :=
-    match item with | CmCloneOf _ decl _ _ => decl end;
+def cm_clone_decl (item : CmClone) : ScDecl := match item with | CmCloneOf _ decl _ _ => decl end;
 def cm_clone_alpha (item : CmClone) : List Nat := match item with | CmCloneOf _ _ alpha _ => alpha end;
 def cm_clone_exact (item : CmClone) : List Nat := match item with | CmCloneOf _ _ _ exact => exact end;
 
@@ -615,13 +554,11 @@ def cm_clone_le (a : CmClone) (b : CmClone) : Bool :=
 -- call-site purity proof (which includes a resolved higher-order callback).
 -- Unknown==unknown is not a contract comparison. Equality of full streams
 -- then binds both sides to the SAME declaration contracts and argument flow.
-def cm_clone_call_known (apis : CmApiIndex) (call : ClippyCallFact) : Bool :=
-    match cm_call_pure call with
+def cm_clone_call_known (apis : CmApiIndex) (call : ClippyCallFact) : Bool := match cm_call_pure call with
     | False => False
     | True => match cm_api_lookup(cm_call_callee call, apis) with
       | Nothing => False
-      | Just api => orb (eq_nat(sc_decl_kind (cm_api_decl api), 3))
-          (cs_complete (cm_api_summary api)) end
+      | Just api => orb (eq_nat(sc_decl_kind (cm_api_decl api), 3)) (cs_complete (cm_api_summary api)) end
     end;
 
 -- std/listx.all evaluates its recursive Boolean argument eagerly. A failed
@@ -632,15 +569,13 @@ def cm_clone_calls_known (apis : CmApiIndex) : List ClippyCallFact -> Bool :=
 
 -- These are eligibility checks, not truncated analysis. Every selected
 -- candidate still retains and compares its complete alpha and exact streams.
-def cm_has_two_calls (calls : List ClippyCallFact) : Bool :=
-    match calls with
+def cm_has_two_calls (calls : List ClippyCallFact) : Bool := match calls with
     | Nil => False
     | Cons _ rest => match rest with | Nil => False | Cons _ _ => True end
     end;
 
 def cm_has_tokens (needed : Nat) (events : List CmEvent) : Bool :=
-  (fix go (pending : List CmEvent) (remaining : Nat) : Bool :=
-    match remaining with
+  (fix go (pending : List CmEvent) (remaining : Nat) : Bool := match remaining with
     | Z => True
     | S less => match pending with
       | Nil => False
@@ -652,8 +587,7 @@ def cm_clone_candidate (unit : ClippySemanticUnit) (apis : CmApiIndex)
     (item : CmDefinition) (calls : List ClippyCallFact) : List CmClone :=
     match cm_has_two_calls calls with
     | False => []
-    | True =>
-      let decl : ScDecl := cm_definition_decl item in
+    | True => let decl : ScDecl := cm_definition_decl item in
       let boundary : Bool := if cm_definition_has_policy unit apis decl then True
         else if cm_boundary unit decl 1 then True else cm_boundary unit decl 3 in
       match boundary with
@@ -662,10 +596,8 @@ def cm_clone_candidate (unit : ClippySemanticUnit) (apis : CmApiIndex)
         | False => []
         | True => match cm_has_tokens(120, cm_definition_events item) with
           | False => []
-          | True =>
-              let alpha : List Nat := cm_tokens(False, cm_definition_events item) in
-              [CmCloneOf (cm_clone_rank alpha) decl alpha
-                (cm_tokens(True, cm_definition_events item))]
+          | True => let alpha : List Nat := cm_tokens(False, cm_definition_events item) in
+              [CmCloneOf (cm_clone_rank alpha) decl alpha (cm_tokens(True, cm_definition_events item))]
           end
         end
       end
@@ -675,8 +607,7 @@ def cm_clone_candidate (unit : ClippySemanticUnit) (apis : CmApiIndex)
 -- Sorting full streams inside rank collisions keeps equal streams adjacent
 -- without a global N-squared pairwise comparison or lossy collision handling.
 def cm_duplicate_proofs (unit : ClippySemanticUnit) : List CmClone -> List CgSProof :=
-  fix go (clones : List CmClone) : List CgSProof :=
-    match clones with
+  fix go (clones : List CmClone) : List CgSProof := match clones with
     | Nil => []
     | Cons first rest => match rest with
       | Nil => []
@@ -687,8 +618,7 @@ def cm_duplicate_proofs (unit : ClippySemanticUnit) : List CmClone -> List CgSPr
           | EQ =>
               let kind : String := match source_name_compare(cm_clone_exact first, cm_clone_exact second) with
                 | EQ => "exact structural" | LT => "alpha-equivalent" | GT => "alpha-equivalent" end in
-              let proof : CmSemanticProof := cm_proof_for CmDuplicateProof
-                (cm_clone_decl second) 0 0 0
+              let proof : CmSemanticProof := cm_proof_for CmDuplicateProof (cm_clone_decl second) 0 0 0
                 [cm_known_fact CmSameStructure True, cm_known_fact CmContractAgreement True]
                 (prim_string_concat kind (prim_string_concat " duplicate of "
                   (prim_string_concat (cm_name(cm_intern unit, cm_clone_owner first))
@@ -704,26 +634,22 @@ def cm_duplicate_proofs (unit : ClippySemanticUnit) : List CmClone -> List CgSPr
 -- definition's event graph. Reverse once to preserve declaration order and
 -- the stable tie order of equal clone keys. No output is emitted until the
 -- entire fold succeeds, so a late failure cannot publish partial findings.
-def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
-    : List ScDecl -> List (List CgSProof) -> List CmClone
-    -> CgSSpanCache -> Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
+def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex) : List ScDecl -> List (List CgSProof)
+    -> List CmClone -> CgSSpanCache -> Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
   let zero : Maybe Nat := cm_shared_prefix_zero_id (cm_intern unit) apis in
   fix go (decls : List ScDecl) (chunks : List (List CgSProof)) (clones : List CmClone)
       (cache : CgSSpanCache) : Either QualityInputError (Pair (List CgSProof) CgSSpanCache) :=
     match decls with
     | Nil => Right QualityInputError (Pair (List CgSProof) CgSSpanCache)
         (MkPair (List CgSProof) CgSSpanCache
-          (append CgSProof
-            (concat_map (List CgSProof) CgSProof (fun (chunk : List CgSProof) => chunk)
+          (append CgSProof (concat_map (List CgSProof) CgSProof (fun (chunk : List CgSProof) => chunk)
               (reverse_lin(List CgSProof, chunks)))
-            (cm_duplicate_proofs unit (quality_sort CmClone cm_clone_le
-              (reverse_lin CmClone clones)))) cache)
+            (cm_duplicate_proofs unit (quality_sort CmClone cm_clone_le (reverse_lin CmClone clones)))) cache)
     | Cons decl rest => match cm_build_definition unit apis decl with
       | Left error => Left QualityInputError (Pair (List CgSProof) CgSSpanCache) error
       | Right selected => match selected with
         | Nothing => go rest chunks clones cache
-        | Just item =>
-            let calls : List ClippyCallFact := cm_calls (cm_definition_events item) in
+        | Just item => let calls : List ClippyCallFact := cm_calls (cm_definition_events item) in
             let proofs : List CgSProof := cm_definition_proofs_using_join unit apis zero item calls
                 (cm_collection_laws_with_bindings apis) in
             let next_clones : List CmClone := foldl CmClone (List CmClone)
@@ -731,8 +657,7 @@ def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
                 clones (cm_clone_candidate unit apis item calls) in
             match proofs with
             | Nil => go rest chunks next_clones cache
-            | Cons _ _ =>
-                let spans : Maybe CgSSourceSpans := cg_s_root_span_map (cm_source unit) cache in
+            | Cons _ _ => let spans : Maybe CgSSourceSpans := cg_s_root_span_map (cm_source unit) cache in
                 let located : List CgSProof := cg_s_locate spans (cm_definition_spans item) proofs in
                 go rest (Cons (List CgSProof) located chunks) next_clones (CgSSpansReady spans)
             end
@@ -741,8 +666,7 @@ def cm_fold_root_proofs (unit : ClippySemanticUnit) (apis : CmApiIndex)
     end;
 
 -- Static declarations are validated once; source-specific binding stays below.
-def cm_contract_inventory_checked : Either QualityInputError Unit :=
-    cm_validate_contracts cm_contracts;
+def cm_contract_inventory_checked : Either QualityInputError Unit := cm_validate_contracts cm_contracts;
 
 private def cm_proofs_with_registry (unit : ClippySemanticUnit)
     (build_apis : Unit -> Either QualityInputError CmApiIndex)

@@ -6,10 +6,7 @@
 -- @entry analyze_symexec
 -- @entry sym_same_args
 
-import "../../std/data.ouro",
-  "../../std/listx.ouro",
-  "../../std/natx.ouro",
-  "ast.ouro";
+import "../../std/data.ouro", "../../std/listx.ouro", "../../std/natx.ouro", "ast.ouro";
 
 -- nested match where no arm can fire on the forced constructor (variable);
 -- arm whose constructor contradicts the path (arm ctor); recursive call that
@@ -21,40 +18,30 @@ inductive SymIssue : Type :=
 
 def sym_inil : List SymIssue := [];
 
-def sym_icons (i : SymIssue) (is : List SymIssue) : List SymIssue :=
-    Cons SymIssue i is;
+def sym_icons (i : SymIssue) (is : List SymIssue) : List SymIssue := Cons SymIssue i is;
 
-def sym_append (xs : List SymIssue) (ys : List SymIssue) : List SymIssue :=
-    append SymIssue xs ys;
+def sym_append (xs : List SymIssue) (ys : List SymIssue) : List SymIssue := append SymIssue xs ys;
 
-def sym_forced (pc : List (Pair Nat Nat)) (var : Nat) : Maybe Nat :=
-    lookup Nat Nat eq_nat var pc;
+def sym_forced (pc : List (Pair Nat Nat)) (var : Nat) : Maybe Nat := lookup Nat Nat eq_nat var pc;
 
 def sym_forget (ids : List Nat) (pc : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
-    filter (Pair Nat Nat)
-      (fun (p : Pair Nat Nat) => notb (mem Nat eq_nat (fst Nat Nat p) ids)) pc;
+    filter (Pair Nat Nat) (fun (p : Pair Nat Nat) => notb (mem Nat eq_nat (fst Nat Nat p) ids)) pc;
 
 -- Constructor-headed arms only; slots the unit cannot classify are ignored.
 def sym_arm_ok (ctor_like : List Nat) (forced : Nat) (ctor : Nat) : Bool :=
     orb(eq_nat ctor forced, notb (mem Nat eq_nat ctor ctor_like));
 
-def sym_arm_issues (ctor_like : List Nat) (var : Nat) (forced : Nat)
-    (branches : Ast) : List SymIssue :=
+def sym_arm_issues (ctor_like : List Nat) (var : Nat) (forced : Nat) (branches : Ast) : List SymIssue :=
     let arms : List Nat := ast_arm_ctors branches in
     if any Nat (sym_arm_ok ctor_like forced) arms then
       map Nat SymIssue (fun (c : Nat) => IUnsatArm c)
         (filter Nat (fun (c : Nat) => notb (sym_arm_ok ctor_like forced c)) arms)
-    else
-      match arms with
-      | Nil => sym_inil
-      | Cons _ _ => sym_icons(IContradiction var, sym_inil)
-      end;
+    else match arms with | Nil => sym_inil | Cons _ _ => sym_icons(IContradiction var, sym_inil) end;
 
 def sym_match_issues (ctor_like : List Nat) (pc : List (Pair Nat Nat))
     (scrut : Ast) (branches : Ast) : List SymIssue :=
     if let Just var := ast_var_id (ast_peel_ascribe scrut) then
-      if let Just forced := sym_forced pc var then sym_arm_issues ctor_like var forced branches
-      else sym_inil
+      if let Just forced := sym_forced pc var then sym_arm_issues ctor_like var forced branches else sym_inil
     else sym_inil;
 
 -- Arms extend the path condition for the scrutinised variable; binders that
@@ -62,30 +49,24 @@ def sym_match_issues (ctor_like : List Nat) (pc : List (Pair Nat Nat))
 def sym_arms (explore : Ast -> List (Pair Nat Nat) -> List SymIssue)
     (pc : List (Pair Nat Nat)) (scrut : Maybe Nat) : Ast -> List SymIssue :=
   fix sym_arms (b : Ast) : List SymIssue :=
-    if let ABranch ctor ids body rest := b then
-      let pc1 : List (Pair Nat Nat) := sym_forget ids pc in
-      let pc2 : List (Pair Nat Nat) :=
-        if let Just var := scrut then
+    if let ABranch ctor ids body rest := b then let pc1 : List (Pair Nat Nat) := sym_forget ids pc in
+      let pc2 : List (Pair Nat Nat) := if let Just var := scrut then
           if mem Nat eq_nat var ids then pc1 else Cons(Pair Nat Nat, MkPair Nat Nat var ctor, pc1)
         else pc1 in
       sym_append(explore body pc2, sym_arms rest)
     else sym_inil;
 
 -- Arguments of an application spine, outermost last.
-def sym_args : Ast -> List Ast :=
-    ast_args;
+def sym_args : Ast -> List Ast := ast_args;
 
 -- Every argument is the parameter in the same position; a name rebound on
 -- the way down (`shadowed`) is a different value even when the id matches.
 def sym_same_args (shadowed : List Nat) : List Nat -> List Ast -> Bool :=
-  fix sym_same_args (params : List Nat) (args : List Ast) : Bool :=
-    match params with
+  fix sym_same_args (params : List Nat) (args : List Ast) : Bool := match params with
     | Nil => match args with | Nil => True | Cons _ _ => False end
-    | Cons p ps =>
-        if let Cons a rest := args then
+    | Cons p ps => if let Cons a rest := args then
           if let Just id := ast_var_id (ast_peel_ascribe a) then
-            andb (eq_nat id p)
-              (andb(notb (mem Nat eq_nat id shadowed), sym_same_args ps rest))
+            andb (eq_nat id p) (andb(notb (mem Nat eq_nat id shadowed), sym_same_args ps rest))
           else False
         else False
     end;
@@ -94,48 +75,33 @@ def sym_same_args (shadowed : List Nat) : List Nat -> List Ast -> Bool :=
 -- Binders met on the way down shadow the parameters; an inner fix reusing
 -- the recursion name owns every call to it.
 def sym_repeats (r : Nat) (params : List Nat) (root : Ast) : Bool :=
-    (fix go (steps : Nat) (shadowed : List Nat) (a : Ast) : Bool :=
-      match steps with
+    (fix go (steps : Nat) (shadowed : List Nat) (a : Ast) : Bool := match steps with
       | Z => False
-      | S remaining =>
-          let descend (scope : List Nat) (child : Ast) : Bool := go remaining scope child in
+      | S remaining => let descend (scope : List Nat) (child : Ast) : Bool := go remaining scope child in
           match a with
-          | AApp _ _ =>
-              orb (andb(ast_head_is r a, sym_same_args shadowed params (sym_args a)))
+          | AApp _ _ => orb (andb(ast_head_is r a, sym_same_args shadowed params (sym_args a)))
                 (ast_any(descend shadowed, ast_children a))
           | ALam id ann body => orb(descend shadowed ann, descend(Cons Nat id shadowed, body))
           | APi id dom cod => orb(descend shadowed dom, descend(Cons Nat id shadowed, cod))
           | ALet id ann v body =>
               orb(descend shadowed ann, orb(descend shadowed v, descend(Cons Nat id shadowed, body)))
           | ABinder id ty rest => orb(descend shadowed ty, descend(Cons Nat id shadowed, rest))
-          | ABranch _ ids body rest =>
-              orb(descend(append Nat ids shadowed, body), descend shadowed rest)
-          | AClause _ ids body rest =>
-              orb(descend(append Nat ids shadowed, body), descend shadowed rest)
-          | AFix r2 binders ret body =>
-              if eq_nat r2 r then False
-              else
-                let inner : List Nat := append Nat (ast_binder_ids binders) shadowed in
+          | ABranch _ ids body rest => orb(descend(append Nat ids shadowed, body), descend shadowed rest)
+          | AClause _ ids body rest => orb(descend(append Nat ids shadowed, body), descend shadowed rest)
+          | AFix r2 binders ret body => if eq_nat r2 r then False
+              else let inner : List Nat := append Nat (ast_binder_ids binders) shadowed in
                 orb(descend shadowed binders, orb(descend inner ret, descend inner body))
-          | AVar _ => False
-          | AHole _ => False
-          | ASort _ => False
-          | ANatLit _ => False
-          | ARange _ _ _ => False
-          | AStr _ => False
+          | AVar _ => False | AHole _ => False | ASort _ => False
+          | ANatLit _ => False | ARange _ _ _ => False | AStr _ => False
           | AAscribe _ _ => ast_any(descend shadowed, ast_children a)
-          | ANoBinder => False
-          | ANoBranch => False
+          | ANoBinder => False | ANoBranch => False
           | AMatch _ _ => ast_any(descend shadowed, ast_children a)
           | AIf _ _ _ => ast_any(descend shadowed, ast_children a)
-          | AIfLet _ names subject yes no =>
-              orb (descend shadowed subject)
-                (orb (descend (append Nat names shadowed) yes)
-                  (descend shadowed no))
+          | AIfLet _ names subject yes no => orb (descend shadowed subject)
+                (orb (descend (append Nat names shadowed) yes) (descend shadowed no))
           | ACoalesce _ _ => ast_any(descend shadowed, ast_children a)
           | APerform _ _ => ast_any(descend shadowed, ast_children a)
-          | AHandle _ _ => ast_any(descend shadowed, ast_children a)
-          | ANoClause => False
+          | AHandle _ _ => ast_any(descend shadowed, ast_children a) | ANoClause => False
           | ADo _ => ast_any(descend shadowed, ast_children a)
           | AList _ => ast_any(descend shadowed, ast_children a)
           | AListSpread _ _ => ast_any(descend shadowed, ast_children a)
@@ -147,14 +113,11 @@ def sym_fix_issue (r : Nat) (binders : Ast) (body : Ast) : List SymIssue :=
     let params : List Nat := ast_binder_ids binders in
     match params with
     | Nil => sym_inil
-    | Cons _ _ =>
-        if sym_repeats r params body then sym_icons(INonterm r, sym_inil)
-        else sym_inil
+    | Cons _ _ => if sym_repeats r params body then sym_icons(INonterm r, sym_inil) else sym_inil
     end;
 
 -- A match, if, if-let or coalesce uses one fuel unit along the current path.
-def sym_explore (ctor_like : List Nat) : Nat -> Ast -> List (Pair Nat Nat)
-    -> List SymIssue :=
+def sym_explore (ctor_like : List Nat) : Nat -> Ast -> List (Pair Nat Nat) -> List SymIssue :=
   fun (initial_fuel : Nat) (root : Ast) (initial_pc : List (Pair Nat Nat)) =>
     (fix sym_explore (steps : Nat) (fuel : Nat) (a : Ast) (pc : List (Pair Nat Nat)) : List SymIssue :=
       match steps with
@@ -164,58 +127,38 @@ def sym_explore (ctor_like : List Nat) : Nat -> Ast -> List (Pair Nat Nat)
             sym_explore remaining next_fuel child next_pc in
           match fuel with
           | Z => sym_inil
-          | S fuel2 =>
-              match a with
-              | AMatch scrut branches =>
-                  sym_append (sym_match_issues ctor_like pc scrut branches)
+          | S fuel2 => match a with
+              | AMatch scrut branches => sym_append (sym_match_issues ctor_like pc scrut branches)
                     (sym_append (descend fuel2 scrut pc)
-                      (sym_arms (descend fuel2) pc
-                        (ast_var_id (ast_peel_ascribe scrut)) branches))
-              | AIf condition yes no =>
-                  sym_append (descend fuel2 condition pc)
+                      (sym_arms (descend fuel2) pc (ast_var_id (ast_peel_ascribe scrut)) branches))
+              | AIf condition yes no => sym_append (descend fuel2 condition pc)
                     (sym_append (descend fuel2 yes pc) (descend fuel2 no pc))
-              | AIfLet _ names subject yes no =>
-                  sym_append (descend fuel2 subject pc)
-                    (sym_append (descend fuel2 yes (sym_forget names pc))
-                      (descend fuel2 no pc))
-              | ACoalesce operand fallback =>
-                  sym_append(descend fuel2 operand pc, descend fuel2 fallback pc)
+              | AIfLet _ names subject yes no => sym_append (descend fuel2 subject pc)
+                    (sym_append (descend fuel2 yes (sym_forget names pc)) (descend fuel2 no pc))
+              | ACoalesce operand fallback => sym_append(descend fuel2 operand pc, descend fuel2 fallback pc)
               | AFix r binders ret body =>
-                  let pc2 : List (Pair Nat Nat) :=
-                    sym_forget(Cons Nat r (ast_binder_ids binders), pc) in
+                  let pc2 : List (Pair Nat Nat) := sym_forget(Cons Nat r (ast_binder_ids binders), pc) in
                   sym_append (sym_fix_issue r binders body)
                     (sym_append (descend fuel binders pc2)
                       (sym_append(descend fuel ret pc2, descend fuel body pc2)))
-              | ALam id ann body =>
-                  sym_append (descend fuel ann pc)
+              | ALam id ann body => sym_append (descend fuel ann pc)
                     (descend fuel body (sym_forget([id] : List Nat, pc)))
-              | ALet id ann v body =>
-                  sym_append (descend fuel ann pc)
-                    (sym_append (descend fuel v pc)
-                      (descend fuel body (sym_forget([id] : List Nat, pc))))
+              | ALet id ann v body => sym_append (descend fuel ann pc)
+                    (sym_append (descend fuel v pc) (descend fuel body (sym_forget([id] : List Nat, pc))))
               | AClause _ ids body rest =>
-                  sym_append (descend fuel body (sym_forget ids pc))
-                    (descend fuel rest pc)
-              | AVar _ => sym_inil
-              | AHole _ => sym_inil
-              | ASort _ => sym_inil
-              | ANatLit _ => sym_inil
-              | ARange _ _ _ => sym_inil
-              | AStr _ => sym_inil
+                  sym_append (descend fuel body (sym_forget ids pc)) (descend fuel rest pc)
+              | AVar _ => sym_inil | AHole _ => sym_inil | ASort _ => sym_inil
+              | ANatLit _ => sym_inil | ARange _ _ _ => sym_inil | AStr _ => sym_inil
               | AApp f x => sym_append(descend fuel f pc, descend fuel x pc)
               | APi _ dom cod => sym_append(descend fuel dom pc, descend fuel cod pc)
               | AAscribe e t => sym_append(descend fuel e pc, descend fuel t pc)
-              | ABinder _ ty rest =>
-                  sym_append(descend fuel ty pc, descend fuel rest pc)
+              | ABinder _ ty rest => sym_append(descend fuel ty pc, descend fuel rest pc)
               | ANoBinder => sym_inil
               | ABranch _ ids body rest =>
-                  sym_append (descend fuel body (sym_forget ids pc))
-                    (descend fuel rest pc)
+                  sym_append (descend fuel body (sym_forget ids pc)) (descend fuel rest pc)
               | ANoBranch => sym_inil
-              | APerform _ args =>
-                  concat_map Ast SymIssue (fun (arg : Ast) => descend fuel arg pc) args
-              | AHandle inner cls =>
-                  sym_append(descend fuel inner pc, descend fuel cls pc)
+              | APerform _ args => concat_map Ast SymIssue (fun (arg : Ast) => descend fuel arg pc) args
+              | AHandle inner cls => sym_append(descend fuel inner pc, descend fuel cls pc)
               | ANoClause => sym_inil
               | ADo xs => concat_map Ast SymIssue (fun (x : Ast) => descend fuel x pc) xs
               | AList xs => concat_map Ast SymIssue (fun (x : Ast) => descend fuel x pc) xs

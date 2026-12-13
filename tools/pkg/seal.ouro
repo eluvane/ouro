@@ -1,7 +1,6 @@
 -- Ouro.seal v1. Handwritten project form: blocks of key = value, no escapes.
 
-import "../../std/text.ouro",
-  "../../std/format.ouro";
+import "../../std/text.ouro", "../../std/format.ouro";
 
 inductive SealVal : Type :=
   | SealStr : String -> SealVal
@@ -27,125 +26,87 @@ def seal_ch_squote : Nat := 39;
 def seal_ch_under : Nat := 95;
 def seal_format_version : Nat := 1;
 
-def seal_rev (A : Type) (xs : List A) : List A :=
-    reverse_lin A xs;
+def seal_rev (A : Type) (xs : List A) : List A := reverse_lin A xs;
 
-def seal_keep (A : Type) (p : A -> Bool) (xs : List A) : List A :=
-    filter A p xs;
+def seal_keep (A : Type) (p : A -> Bool) (xs : List A) : List A := filter A p xs;
 
 def seal_val_text (v : SealVal) : String :=
-    match v with
-    | SealStr s => s
-    | SealNat n => show_nat n
-    | SealBool b => show_bool b
-    end;
+    match v with | SealStr s => s | SealNat n => show_nat n | SealBool b => show_bool b end;
 
-def seal_quote (s : String) : String :=
-    quote_str s;
+def seal_quote (s : String) : String := quote_str s;
 
-def seal_val_render (v : SealVal) : String :=
-    if let SealStr s := v then seal_quote s else seal_val_text v;
+def seal_val_render (v : SealVal) : String := if let SealStr s := v then seal_quote s else seal_val_text v;
 
 -- The scanned list decreases; the quote state may change at each character.
 def seal_cut_codes : List Nat -> Nat -> List Nat :=
   fix seal_cut_codes (cs : List Nat) (quote : Nat) : List Nat :=
     match cs with
     | Nil => Nil Nat
-    | Cons c rest =>
-        if eq_nat quote Z then
-          if eq_nat c seal_ch_hash then Nil Nat
-          else
-            match andb (eq_nat c seal_ch_dash)
-                    (match rest with
-                     | Nil => False
-                     | Cons n _ => eq_nat n seal_ch_dash
-                     end)
-            with
-            | True => Nil Nat
-            | False =>
-                if
-                  orb (eq_nat c seal_ch_dquote)
-                        (eq_nat c seal_ch_squote) then
-                  Cons Nat c (seal_cut_codes rest c)
-                else Cons Nat c (seal_cut_codes rest Z)
-            end
-        else
-          if eq_nat c quote then Cons Nat c (seal_cut_codes rest Z)
-          else Cons Nat c (seal_cut_codes rest quote)
+    | Cons c rest => if eq_nat quote Z then
+        if eq_nat c seal_ch_hash then Nil Nat
+        else match andb (eq_nat c seal_ch_dash)
+                  (match rest with | Nil => False | Cons n _ => eq_nat n seal_ch_dash end) with
+          | True => Nil Nat
+          | False => if orb (eq_nat c seal_ch_dquote) (eq_nat c seal_ch_squote) then
+              Cons Nat c (seal_cut_codes rest c)
+            else Cons Nat c (seal_cut_codes rest Z)
+          end
+      else if eq_nat c quote then Cons Nat c (seal_cut_codes rest Z)
+      else Cons Nat c (seal_cut_codes rest quote)
     end;
 
-def seal_cut_line (line : String) : String :=
-    str_trim (str_of_codes (seal_cut_codes(str_codes line, Z)));
+def seal_cut_line (line : String) : String := str_trim (str_of_codes (seal_cut_codes(str_codes line, Z)));
 
 def seal_ident_char (c : Nat) : Bool :=
-    orb (is_alpha c)
-      (orb (is_digit c)
-        (orb(eq_nat c seal_ch_under, eq_nat c seal_ch_dash)));
+    orb (is_alpha c) (orb (is_digit c) (orb(eq_nat c seal_ch_under, eq_nat c seal_ch_dash)));
 
-def seal_ident_start (c : Nat) : Bool :=
-    is_ident_start c;
+def seal_ident_start (c : Nat) : Bool := is_ident_start c;
 
 def seal_ident_ok (name : String) : Bool :=
     let cs : List Nat := str_codes name in
     match cs with
     | Nil => False
-    | Cons first rest =>
-        andb(seal_ident_start first, all Nat seal_ident_char rest)
+    | Cons first rest => andb(seal_ident_start first, all Nat seal_ident_char rest)
     end;
 
 def seal_parse_header (s : String) : Maybe Nat :=
     match str_words s with
     | Nil => Nothing Nat
-    | Cons w rest =>
-        match andb (str_eq w "seal")
-                (match rest with
-                 | Nil => False
-                 | Cons _ more =>
-                     match more with
-                     | Nil => True
-                     | Cons _ _ => False
-                     end
-                 end)
-        with
-        | False => Nothing Nat
-        | True =>
-            match rest with
-            | Nil => Nothing Nat
-            | Cons n _ =>
-                match str_parse_nat n with
-                | Nothing => Nothing Nat
-                | Just v =>
-                    if eq_nat v seal_format_version then Just Nat v else Nothing Nat
-                end
-            end
-        end
+    | Cons w rest => match andb (str_eq w "seal")
+              (match rest with
+               | Nil => False
+               | Cons _ more => match more with | Nil => True | Cons _ _ => False end
+               end) with
+      | False => Nothing Nat
+      | True => match rest with
+          | Nil => Nothing Nat
+          | Cons n _ => match str_parse_nat n with
+              | Nothing => Nothing Nat
+              | Just v => if eq_nat v seal_format_version then Just Nat v else Nothing Nat
+              end
+          end
+      end
     end;
 
 def seal_parse_string (s : String) : Maybe String :=
     if andb(str_starts s "\"", str_ends s "\"") then
       if leb_nat(2, str_len s) then
         let inner : String := str_slice(s, S Z, sub(str_len s, 2)) in
-        if orb(str_contains inner "\"", str_contains inner "\n") then Nothing String
-        else Just String inner
+        if orb(str_contains inner "\"", str_contains inner "\n") then Nothing String else Just String inner
       else Nothing String
     else Nothing String;
 
 def seal_parse_value (raw : String) : Maybe SealVal :=
     let s : String := str_trim raw in
     if str_null s then Nothing SealVal
-    else
-      match seal_parse_string s with
+    else match seal_parse_string s with
       | Just inner => Just(SealVal, SealStr inner)
-      | Nothing =>
-          if str_eq s "true" then Just(SealVal, SealBool True)
-          else
-            if str_eq s "false" then Just(SealVal, SealBool False)
-            else
-              match str_parse_nat s with
-              | Just n => Just(SealVal, SealNat n)
-              | Nothing =>
-                  if seal_ident_ok s then Just(SealVal, SealStr s) else Nothing SealVal
-              end
+      | Nothing => if str_eq s "true" then Just(SealVal, SealBool True)
+        else if str_eq s "false" then Just(SealVal, SealBool False)
+        else match str_parse_nat s with
+          | Just n => Just(SealVal, SealNat n)
+          | Nothing => if seal_ident_ok s then Just(SealVal, SealStr s) else Nothing SealVal
+          end
       end;
 
 private def seal_bound_value (key : String) (raw : String) : Maybe (Pair String SealVal) :=
@@ -157,11 +118,9 @@ private def seal_bound_value (key : String) (raw : String) : Maybe (Pair String 
 def seal_parse_binding (s : String) : Maybe (Pair String SealVal) :=
     match str_split_first s "=" with
     | Nothing => Nothing (Pair String SealVal)
-    | Just parts =>
-        let (MkPair key raw) := parts in
-        let k : String := str_trim key in
-        if seal_ident_ok k then seal_bound_value k raw
-        else Nothing (Pair String SealVal)
+    | Just parts => let (MkPair key raw) := parts in
+      let k : String := str_trim key in
+      if seal_ident_ok k then seal_bound_value k raw else Nothing (Pair String SealVal)
     end;
 
 def seal_package_name_char (byte : Nat) : Bool :=
@@ -172,8 +131,7 @@ def seal_package_name_ok (name : String) : Bool :=
     match str_codes name with
     | Nil => False
     | Cons first rest =>
-        andb (leb_nat (str_len name) 128)
-          (andb (is_alnum first) (andb (is_alnum (last Nat first rest))
+        andb (leb_nat (str_len name) 128) (andb (is_alnum first) (andb (is_alnum (last Nat first rest))
             (all Nat seal_package_name_char rest)))
     end;
 
@@ -181,193 +139,127 @@ private def seal_parse_dep_binding (line : String) (clean : String) : Maybe (Pai
     -- A dependency key can contain `--`. Cut comments after the key is known.
     match str_split_first line "=" with
     | Nothing => seal_parse_binding clean
-    | Just parts =>
-        let (MkPair raw_key raw_value) := parts in
-        let key : String := str_trim raw_key in
-        if seal_package_name_ok key then seal_bound_value key (seal_cut_line raw_value)
-        else seal_parse_binding clean
+    | Just parts => let (MkPair raw_key raw_value) := parts in
+      let key : String := str_trim raw_key in
+      if seal_package_name_ok key then seal_bound_value key (seal_cut_line raw_value)
+      else seal_parse_binding clean
     end;
 
 def seal_open_block (s : String) : Maybe String :=
     if str_ends s "{" then
-      let name : String :=
-        str_trim (str_slice s Z (sub(str_len s, 1))) in
+      let name : String := str_trim (str_slice s Z (sub(str_len s, 1))) in
       if seal_ident_ok name then Just String name else Nothing String
     else Nothing String;
 
-def seal_block_name (b : SealBlock) : String :=
-    let (MkSealBlock n _) := b in
-    n;
+def seal_block_name (b : SealBlock) : String := let (MkSealBlock n _) := b in n;
 
-def seal_block_fields (b : SealBlock) : List (Pair String SealVal) :=
-    let (MkSealBlock _ fs) := b in
-    fs;
+def seal_block_fields (b : SealBlock) : List (Pair String SealVal) := let (MkSealBlock _ fs) := b in fs;
 
-def seal_find_block (blocks : List SealBlock) (name : String)
-    : Maybe SealBlock :=
-    find SealBlock
-      (fun (b : SealBlock) => str_eq(seal_block_name b, name)) blocks;
+def seal_find_block (blocks : List SealBlock) (name : String) : Maybe SealBlock :=
+    find SealBlock (fun (b : SealBlock) => str_eq(seal_block_name b, name)) blocks;
 
-def seal_field (fields : List (Pair String SealVal)) (key : String)
-    : Maybe SealVal :=
-    match find (Pair String SealVal)
-            (fun (p : Pair String SealVal) =>
-              let (MkPair k _) := p in
-              str_eq k key)
-            fields with
+def seal_field (fields : List (Pair String SealVal)) (key : String) : Maybe SealVal :=
+    match find (Pair String SealVal) (fun (p : Pair String SealVal) =>
+      let (MkPair k _) := p in str_eq k key) fields with
     | Nothing => Nothing SealVal
-    | Just p =>
-        let (MkPair _ v) := p in
-        Just SealVal v
+    | Just p => let (MkPair _ v) := p in Just SealVal v
     end;
 
-def seal_field_text (fields : List (Pair String SealVal)) (key : String)
-    (fallback : String) : String :=
-    match seal_field fields key with
-    | Nothing => fallback
-    | Just v => seal_val_text v
-    end;
+def seal_field_text (fields : List (Pair String SealVal)) (key : String) (fallback : String) : String :=
+    match seal_field fields key with | Nothing => fallback | Just v => seal_val_text v end;
 
 def seal_step (st : SealParse) (line : String) : SealParse :=
     let s : String := seal_cut_line line in
     if str_null s then st
-    else
-      match st with
+    else match st with
       | SPFail => SPFail
-      | SPNeedHeader =>
-          match seal_parse_header s with
+      | SPNeedHeader => match seal_parse_header s with
           | Nothing => SPFail
           | Just v => SPReady(v, Nil SealBlock)
           end
-      | SPReady ver blocks =>
-          match seal_open_block s with
+      | SPReady ver blocks => match seal_open_block s with
           | Nothing => SPFail
-          | Just name =>
-              match seal_find_block blocks name with
+          | Just name => match seal_find_block blocks name with
               | Just _ => SPFail
-              | Nothing =>
-                  SPInBlock ver blocks name
-                    (Nil (Pair String SealVal))
+              | Nothing => SPInBlock ver blocks name (Nil (Pair String SealVal))
               end
           end
-      | SPInBlock ver blocks name fields =>
-          if str_eq s "}" then
-            SPReady ver
-              (Cons SealBlock
-                (MkSealBlock(name, seal_rev(Pair String SealVal, fields)))
-                blocks)
-          else
-            let binding : Maybe (Pair String SealVal) :=
-              if str_eq name "deps" then seal_parse_dep_binding line s
-              else seal_parse_binding s in
-            match binding with
-            | Nothing => SPFail
-            | Just bind =>
-                let (MkPair k _) := bind in
-                match seal_field fields k with
-                | Just _ => SPFail
-                | Nothing =>
-                    SPInBlock ver blocks name
-                      (Cons (Pair String SealVal) bind fields)
-                end
+      | SPInBlock ver blocks name fields => if str_eq s "}" then
+          SPReady ver (Cons SealBlock (MkSealBlock(name, seal_rev(Pair String SealVal, fields))) blocks)
+        else
+          let binding : Maybe (Pair String SealVal) :=
+            if str_eq name "deps" then seal_parse_dep_binding line s else seal_parse_binding s in
+          match binding with
+          | Nothing => SPFail
+          | Just bind => let (MkPair k _) := bind in
+            match seal_field fields k with
+            | Just _ => SPFail
+            | Nothing => SPInBlock ver blocks name (Cons (Pair String SealVal) bind fields)
             end
+          end
       end;
 
 def seal_finish (st : SealParse) : Maybe SealDoc :=
-    if let SPReady ver blocks := st then
-      Just(SealDoc, MkSealDoc(ver, seal_rev SealBlock blocks))
+    if let SPReady ver blocks := st then Just(SealDoc, MkSealDoc(ver, seal_rev SealBlock blocks))
     else Nothing SealDoc;
 
 def seal_parse (text : String) : Maybe SealDoc :=
-    seal_finish
-      (foldl String SealParse seal_step SPNeedHeader (str_lines text));
+    seal_finish (foldl String SealParse seal_step SPNeedHeader (str_lines text));
 
-def seal_doc_blocks (d : SealDoc) : List SealBlock :=
-    let (MkSealDoc _ blocks) := d in
-    blocks;
+def seal_doc_blocks (d : SealDoc) : List SealBlock := let (MkSealDoc _ blocks) := d in blocks;
 
-def seal_block_named (d : SealDoc) (name : String)
-    : List (Pair String SealVal) :=
+def seal_block_named (d : SealDoc) (name : String) : List (Pair String SealVal) :=
     match seal_find_block(seal_doc_blocks d, name) with
     | Nothing => Nil (Pair String SealVal)
     | Just b => seal_block_fields b
     end;
 
 def seal_binding_line (p : Pair String SealVal) : String :=
-    let (MkPair k v) := p in
-    str_cat4 "  " k " = " (seal_val_render v);
+    let (MkPair k v) := p in str_cat4 "  " k " = " (seal_val_render v);
 
 def seal_render_block (b : SealBlock) : String :=
     let (MkSealBlock name fields) := b in
     str_cat4 name " {\n"
-      (str_concat
-        (str_join "\n"
-          (map (Pair String SealVal) String seal_binding_line fields))
-        (match fields with
-         | Nil => ""
-         | Cons _ _ => "\n"
-         end))
-      "}\n";
+      (str_concat (str_join "\n" (map (Pair String SealVal) String seal_binding_line fields))
+        (match fields with | Nil => "" | Cons _ _ => "\n" end)) "}\n";
 
 def seal_render (d : SealDoc) : String :=
     let (MkSealDoc ver blocks) := d in
     str_cat3 (str_concat("seal ", show_nat ver)) "\n\n"
-      (str_join "\n"
-        (map SealBlock String seal_render_block blocks));
+      (str_join "\n" (map SealBlock String seal_render_block blocks));
 
 def seal_upsert_block (blocks : List SealBlock) (name : String)
     (fields : List (Pair String SealVal)) : List SealBlock :=
     let next : SealBlock := MkSealBlock name fields in
     match seal_find_block blocks name with
-    | Nothing =>
-        append SealBlock blocks ([next] : List SealBlock)
-    | Just _ =>
-        map SealBlock SealBlock
-          (fun (b : SealBlock) =>
-            if str_eq(seal_block_name b, name) then next else b)
-          blocks
+    | Nothing => append SealBlock blocks ([next] : List SealBlock)
+    | Just _ => map SealBlock SealBlock
+        (fun (b : SealBlock) => if str_eq(seal_block_name b, name) then next else b) blocks
     end;
 
-def seal_drop_block (blocks : List SealBlock) (name : String)
-    : List SealBlock :=
-    seal_keep SealBlock
-      (fun (b : SealBlock) => notb (str_eq(seal_block_name b, name)))
-      blocks;
+def seal_drop_block (blocks : List SealBlock) (name : String) : List SealBlock :=
+    seal_keep SealBlock (fun (b : SealBlock) => notb (str_eq(seal_block_name b, name))) blocks;
 
-def seal_pair (k : String) (v : String) : Pair String SealVal :=
-    MkPair String SealVal k (SealStr v);
+def seal_pair (k : String) (v : String) : Pair String SealVal := MkPair String SealVal k (SealStr v);
 
 def seal_project_fields (p_name : String) (p_version : String)
     (kept : List (Pair String SealVal)) : List (Pair String SealVal) :=
-    let rest : List (Pair String SealVal) :=
-      seal_keep (Pair String SealVal)
-        (fun (p : Pair String SealVal) =>
-          let (MkPair k _) := p in
-          notb (orb(str_eq k "name", str_eq k "version")))
-        kept in
+    let rest : List (Pair String SealVal) := seal_keep (Pair String SealVal)
+      (fun (p : Pair String SealVal) => let (MkPair k _) := p in
+        notb (orb(str_eq k "name", str_eq k "version"))) kept in
     Cons (Pair String SealVal) (seal_pair "name" p_name)
       (Cons(Pair String SealVal, seal_pair "version" p_version, rest));
 
-def seal_dep_field (d : Pair String String) : Pair String SealVal :=
-    let (MkPair k v) := d in
-    seal_pair k v;
+def seal_dep_field (d : Pair String String) : Pair String SealVal := let (MkPair k v) := d in seal_pair k v;
 
 def seal_put_identity (d : SealDoc) (p_name : String) (p_version : String)
     (deps : List (Pair String String)) (registry : String) : SealDoc :=
     let (MkSealDoc ver blocks) := d in
-    let with_project : List SealBlock :=
-      seal_upsert_block blocks "project"
-        (seal_project_fields p_name p_version
-          (seal_block_named d "project")) in
-    let with_deps : List SealBlock :=
-      seal_upsert_block with_project "deps"
-        (map (Pair String String) (Pair String SealVal)
-          seal_dep_field deps) in
-    let next : List SealBlock :=
-      if str_null registry then seal_drop_block with_deps "registry"
-      else
-        seal_upsert_block with_deps "registry"
-          (Cons (Pair String SealVal)
-            (seal_pair "source" registry)
-            (Nil (Pair String SealVal))) in
+    let with_project : List SealBlock := seal_upsert_block blocks "project"
+      (seal_project_fields p_name p_version (seal_block_named d "project")) in
+    let with_deps : List SealBlock := seal_upsert_block with_project "deps"
+      (map (Pair String String) (Pair String SealVal) seal_dep_field deps) in
+    let next : List SealBlock := if str_null registry then seal_drop_block with_deps "registry"
+      else seal_upsert_block with_deps "registry" (Cons (Pair String SealVal)
+        (seal_pair "source" registry) (Nil (Pair String SealVal))) in
     MkSealDoc ver next;

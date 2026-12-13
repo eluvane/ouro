@@ -1,17 +1,10 @@
 -- Resolve the loaded image once, then execute the fixed sibling with no shell.
 -- Hosted C-host suites set OURO_TEST_CHECK / OURO_PKG_CHECK /
 -- OURO_HOSTED_COMPILER_WRAPPER to scripts/ouro1.sh so coil.exe is not required.
-import "native_sibling_model.ouro",
-  "../std/executable.ouro",
-  "../std/io.ouro",
-  "../std/process.ouro";
+import "native_sibling_model.ouro", "../std/executable.ouro", "../std/io.ouro", "../std/process.ouro";
 
-def native_hosted_first (left : Maybe String) (right : IO (Maybe String))
-    : IO (Maybe String) :=
-    match left with
-    | Just path => io_pure(Maybe String, Just String path)
-    | Nothing => right
-    end;
+def native_hosted_first (left : Maybe String) (right : IO (Maybe String)) : IO (Maybe String) :=
+    match left with | Just path => io_pure(Maybe String, Just String path) | Nothing => right end;
 
 def native_hosted_compiler_wrapper : IO (Maybe String) :=
     do let! test_check := prim_env_get "OURO_TEST_CHECK";
@@ -21,21 +14,15 @@ def native_hosted_compiler_wrapper : IO (Maybe String) :=
 private def native_hosted_spec (path_source : IO (Maybe String))
     (make : String -> Pair String (List String)) : IO (Maybe (Pair String (List String))) :=
     do let! path := path_source;
-       io_pure (Maybe (Pair String (List String)))
-         (mapMaybe String (Pair String (List String)) make path)
+       io_pure (Maybe (Pair String (List String))) (mapMaybe String (Pair String (List String)) make path)
 
 def native_hosted_command (name : String) (arguments : List String)
     : IO (Maybe (Pair String (List String))) :=
-    if str_eq name "coil.exe" then
-      native_hosted_spec native_hosted_compiler_wrapper
-        (fun (path : String) => MkPair(String, List String, "sh", Cons String path arguments))
-    else
-      if str_eq name "ouro-fmt.exe" then
-        native_hosted_spec (prim_env_get "OURO_HOSTED_FMT")
-          (fun (path : String) => MkPair String (List String) path arguments)
-      else
-        io_pure (Maybe (Pair(String, List String)))
-          (Nothing (Pair(String, List String)));
+    if str_eq name "coil.exe" then native_hosted_spec native_hosted_compiler_wrapper
+      (fun (path : String) => MkPair(String, List String, "sh", Cons String path arguments))
+    else if str_eq name "ouro-fmt.exe" then native_hosted_spec (prim_env_get "OURO_HOSTED_FMT")
+      (fun (path : String) => MkPair String (List String) path arguments)
+    else io_pure (Maybe (Pair(String, List String))) (Nothing (Pair(String, List String)));
 
 def native_sibling_capture (limits : ProcessCaptureLimits) (name : String) (arguments : List String)
     (input : String) : IO (Either NativeSiblingError ProcResult) :=
@@ -48,17 +35,14 @@ def native_sibling_capture (limits : ProcessCaptureLimits) (name : String) (argu
               io_pure (Either NativeSiblingError ProcResult) (match captured with
                 | Left error => Left NativeSiblingError ProcResult
                     (NativeSiblingProcessError(command_program command, error))
-                | Right result => Right NativeSiblingError ProcResult
-                    (process_capture_proc_result result)
+                | Right result => Right NativeSiblingError ProcResult (process_capture_proc_result result)
                 end)
        end
 
 def native_sibling_run (limits : ProcessCaptureLimits) (name : String) (arguments : List String)
-    : IO (Either NativeSiblingError ProcResult) :=
-    match! native_hosted_command name arguments with
+    : IO (Either NativeSiblingError ProcResult) := match! native_hosted_command name arguments with
     | Just spec => let (MkPair program argv) := spec in
       do let! result := process_run_spec (command_spec program argv);
-         io_pure (Either NativeSiblingError ProcResult)
-           (Right NativeSiblingError ProcResult result)
+         io_pure (Either NativeSiblingError ProcResult) (Right NativeSiblingError ProcResult result)
     | Nothing => native_sibling_capture limits name arguments ""
     end

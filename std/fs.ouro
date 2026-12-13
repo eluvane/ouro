@@ -1,12 +1,10 @@
 -- Filesystem helpers expose raw runtime prims plus checked wrappers that return Either FsError A with stable error codes.
 
-import "io.ouro",
-  "pathx.ouro";
+import "io.ouro", "pathx.ouro";
 
 def fs_read (path : String) : IO String := prim_fs_read_file path;
 
-def fs_write (path : String) (content : String) : IO Unit :=
-    prim_fs_write_file path content;
+def fs_write (path : String) (content : String) : IO Unit := prim_fs_write_file path content;
 
 def fs_exists (path : String) : IO Bool := prim_fs_exists path;
 
@@ -18,70 +16,54 @@ def fs_mkdir_p (path : String) : IO Unit := prim_fs_mkdir path;
 
 def fs_remove (path : String) : IO Unit := prim_fs_remove path;
 
-def fs_copy (src : String) (dst : String) : IO Unit :=
-    prim_fs_copy_file src dst;
+def fs_copy (src : String) (dst : String) : IO Unit := prim_fs_copy_file src dst;
 
 -- Create the directory a file lives in before writing it.
 def fs_write_deep (path : String) (content : String) : IO Unit :=
-    io_bind Unit Unit (fs_mkdir_p (path_dirname path))
-      (fun (_ : Unit) => fs_write path content);
+    io_bind Unit Unit (fs_mkdir_p (path_dirname path)) (fun (_ : Unit) => fs_write path content);
 
 def fs_copy_deep (src : String) (dst : String) : IO Unit :=
-    io_bind Unit Unit (fs_mkdir_p (path_dirname dst))
-      (fun (_ : Unit) => fs_copy src dst);
+    io_bind Unit Unit (fs_mkdir_p (path_dirname dst)) (fun (_ : Unit) => fs_copy src dst);
 
 def fs_append (path : String) (extra : String) : IO Unit :=
-    io_bind String Unit (fs_read path)
-      (fun (old : String) => fs_write(path, str_concat old extra));
+    io_bind String Unit (fs_read path) (fun (old : String) => fs_write(path, str_concat old extra));
 
 def fs_read_lines (path : String) : IO (List String) :=
-    io_bind String (List String) (fs_read path)
-      (fun (text : String) => io_pure(List String, str_lines text));
+    io_bind String (List String) (fs_read path) (fun (text : String) => io_pure(List String, str_lines text));
 
-def fs_write_lines (path : String) (ls : List String) : IO Unit :=
-    fs_write(path, str_join "\n" ls);
+def fs_write_lines (path : String) (ls : List String) : IO Unit := fs_write(path, str_join "\n" ls);
 
 def fs_child (dir : String) (name : String) : String :=
-    let parts : List String := ([dir, name] : List String) in
-    path_join parts;
+    let parts : List String := ([dir, name] : List String) in path_join parts;
 
 -- Join the directory path with each entry name. Preserve the host entry order.
 def fs_list_paths (dir : String) : IO (List String) :=
     io_bind (List String) (List String) (fs_list dir)
-      (fun (names : List String) =>
-        io_pure (List String)
-          (map String String (fs_child dir) names));
+      (fun (names : List String) => io_pure (List String) (map String String (fs_child dir) names));
 
 -- The walk returns no partial list on budget exhaustion, unreadable paths,
 -- links, or reparse points.
 def fs_walk_go : Nat -> List String -> List String
     -> IO (Maybe (List String)) :=
-  fix fs_walk_go (left : Nat) (todo : List String) (rev : List String)
-      : IO (Maybe (List String)) :=
+  fix fs_walk_go (left : Nat) (todo : List String) (rev : List String) : IO (Maybe (List String)) :=
     match todo with
-    | Nil => io_pure (Maybe (List String))
-        (Just(List String, reverse String rev))
-    | Cons path rest =>
-        match left with
+    | Nil => io_pure (Maybe (List String)) (Just(List String, reverse String rev))
+    | Cons path rest => match left with
         | Z => io_pure(Maybe (List String), Nothing (List String))
         | S left2 =>
             do let! kind := prim_fs_kind path;
                match eq_nat(kind, S Z) with
                | True => fs_walk_go left2 rest (Cons String path rev)
-               | False =>
-                   match eq_nat(kind, S (S Z)) with
+               | False => match eq_nat(kind, S (S Z)) with
                    | False => io_pure(Maybe (List String), Nothing (List String))
                    | True =>
                        do let! readable := prim_fs_listable path;
                           match readable with
-                          | False => io_pure (Maybe (List String))
-                              (Nothing (List String))
+                          | False => io_pure (Maybe (List String)) (Nothing (List String))
                           | True =>
                               do let! kids := fs_list_paths path;
                                  fs_walk_go left2
-                                   (append String
-                                     (sort_insert String prim_string_le kids) rest)
-                                   rev
+                                   (append String (sort_insert String prim_string_le kids) rest) rev
                           end
                    end
                end
@@ -102,8 +84,7 @@ def fs_walk (root : String) : IO (List String) :=
 -- Only the .ouro files under a root, sorted is not promised.
 def fs_walk_ouro (root : String) : IO (List String) :=
     io_bind (List String) (List String) (fs_walk root)
-      (fun (files : List String) =>
-        io_pure(List String, filter String path_ends_ouro files));
+      (fun (files : List String) => io_pure(List String, filter String path_ends_ouro files));
 
 inductive FsError : Type :=
   | FsEmptyPath : FsError
@@ -112,26 +93,19 @@ inductive FsError : Type :=
   | FsExpectedDirectory : String -> FsError
   | FsOperationFailed : String -> String -> FsError;
 
-def fs_error_code (e : FsError) : String :=
-    match e with
-    | FsEmptyPath => "empty_path"
-    | FsMissing _ => "not_found"
-    | FsExpectedFile _ => "not_file"
-    | FsExpectedDirectory _ => "not_directory"
+def fs_error_code (e : FsError) : String := match e with
+    | FsEmptyPath => "empty_path" | FsMissing _ => "not_found"
+    | FsExpectedFile _ => "not_file" | FsExpectedDirectory _ => "not_directory"
     | FsOperationFailed _ _ => "operation_failed"
     end;
 
-def fs_error_path (e : FsError) : String :=
-    match e with
+def fs_error_path (e : FsError) : String := match e with
     | FsEmptyPath => ""
-    | FsMissing path => path
-    | FsExpectedFile path => path
-    | FsExpectedDirectory path => path
-    | FsOperationFailed _ path => path
+    | FsMissing path => path | FsExpectedFile path => path
+    | FsExpectedDirectory path => path | FsOperationFailed _ path => path
     end;
 
-def fs_error_message (e : FsError) : String :=
-    match e with
+def fs_error_message (e : FsError) : String := match e with
     | FsEmptyPath => "filesystem path is empty"
     | FsMissing path => str_concat "path not found: " path
     | FsExpectedFile path => str_concat "expected file: " path
@@ -139,15 +113,12 @@ def fs_error_message (e : FsError) : String :=
     | FsOperationFailed op path => str_cat4 "filesystem " op " failed: " path
     end;
 
-def fs_ok (A : Type) (x : A) : IO (Either FsError A) :=
-    io_pure(Either FsError A, Right FsError A x);
+def fs_ok (A : Type) (x : A) : IO (Either FsError A) := io_pure(Either FsError A, Right FsError A x);
 
-def fs_err (A : Type) (e : FsError) : IO (Either FsError A) :=
-    io_pure(Either FsError A, Left FsError A e);
+def fs_err (A : Type) (e : FsError) : IO (Either FsError A) := io_pure(Either FsError A, Left FsError A e);
 
 def fs_nonempty_path (path : String) : Either FsError Unit :=
-    if str_null path then Left FsError Unit FsEmptyPath
-    else Right FsError Unit MkUnit;
+    if str_null path then Left FsError Unit FsEmptyPath else Right FsError Unit MkUnit;
 
 -- No-follow classification; an OS query failure does not establish absence.
 inductive FsPathKind : Type :=
@@ -157,12 +128,10 @@ inductive FsPathKind : Type :=
   | FsUnsafeEntry : FsPathKind;
 
 -- Empty paths fail. Links, reparse points and unknown kinds remain unsafe.
-def fs_kind_checked (path : String) : IO (Either FsError FsPathKind) :=
-    match fs_nonempty_path path with
+def fs_kind_checked (path : String) : IO (Either FsError FsPathKind) := match fs_nonempty_path path with
     | Left e => fs_err FsPathKind e
     | Right _ =>
-        io_bind Nat (Either FsError FsPathKind) (prim_fs_kind path)
-          (fun (kind : Nat) =>
+        io_bind Nat (Either FsError FsPathKind) (prim_fs_kind path) (fun (kind : Nat) =>
             fs_ok FsPathKind
               (if eq_nat kind Z then FsPathUnavailable
                else if eq_nat kind (S Z) then FsRegularFile
@@ -171,11 +140,9 @@ def fs_kind_checked (path : String) : IO (Either FsError FsPathKind) :=
     end;
 
 def fs_is_file (path : String) : IO Bool :=
-    io_bind Bool Bool (fs_exists path)
-      (fun (exists : Bool) =>
+    io_bind Bool Bool (fs_exists path) (fun (exists : Bool) =>
         if exists then
-          io_bind Bool Bool (fs_is_dir path)
-            (fun (isdir : Bool) => io_pure(Bool, notb isdir))
+          io_bind Bool Bool (fs_is_dir path) (fun (isdir : Bool) => io_pure(Bool, notb isdir))
         else io_pure Bool False);
 
 def fs_file_exists (path : String) : IO Bool := fs_is_file path;
@@ -183,22 +150,17 @@ def fs_file_exists (path : String) : IO Bool := fs_is_file path;
 def fs_dir_exists (path : String) : IO Bool := fs_is_dir path;
 
 private def fs_check_path_kind (path : String) (matches_kind : Bool -> Bool)
-    (wrong_kind : String -> FsError) : IO (Either FsError Unit) :=
-    match fs_nonempty_path path with
+    (wrong_kind : String -> FsError) : IO (Either FsError Unit) := match fs_nonempty_path path with
     | Left e => fs_err Unit e
     | Right _ =>
-        io_bind Bool (Either FsError Unit) (fs_exists path)
-          (fun (exists : Bool) =>
+        io_bind Bool (Either FsError Unit) (fs_exists path) (fun (exists : Bool) =>
             if exists then
-              io_bind Bool (Either FsError Unit) (fs_is_dir path)
-                (fun (is_directory : Bool) =>
-                  if matches_kind is_directory then fs_ok Unit MkUnit
-                  else fs_err(Unit, wrong_kind path))
+              io_bind Bool (Either FsError Unit) (fs_is_dir path) (fun (is_directory : Bool) =>
+                  if matches_kind is_directory then fs_ok Unit MkUnit else fs_err(Unit, wrong_kind path))
             else fs_err(Unit, FsMissing path))
     end;
 
-def fs_check_file (path : String) : IO (Either FsError Unit) :=
-    fs_check_path_kind path notb FsExpectedFile;
+def fs_check_file (path : String) : IO (Either FsError Unit) := fs_check_path_kind path notb FsExpectedFile;
 
 def fs_check_dir (path : String) : IO (Either FsError Unit) :=
     fs_check_path_kind path (fun (is_directory : Bool) => is_directory) FsExpectedDirectory;
@@ -207,8 +169,7 @@ def fs_check_dir (path : String) : IO (Either FsError Unit) :=
 -- Partial bytes are never success; malformed text, guards and cleanup exit 73.
 def fs_read_checked (path : String) : IO (Either FsError String) :=
     io_bind (Either FsError Unit) (Either FsError String) (fs_check_file path)
-      (fun (ready : Either FsError Unit) =>
-        match ready with
+      (fun (ready : Either FsError Unit) => match ready with
         | Left e => fs_err String e
         | Right _ =>
             io_bind (Pair Nat String) (Either FsError String) (prim_fs_read_file_status path)
@@ -223,18 +184,12 @@ def fs_write_checked (path : String) (content : String) : IO (Either FsError Uni
     match fs_nonempty_path path with
     | Left e => fs_err Unit e
     | Right _ =>
-        io_bind Bool (Either FsError Unit) (fs_is_dir path)
-          (fun (isdir : Bool) =>
-            match isdir with
+        io_bind Bool (Either FsError Unit) (fs_is_dir path) (fun (isdir : Bool) => match isdir with
             | True => fs_err(Unit, FsExpectedFile path)
             | False =>
-                io_bind Unit (Either FsError Unit) (fs_mkdir_p (path_dirname path))
-                  (fun (_ : Unit) =>
-                    io_bind Unit (Either FsError Unit) (fs_write path content)
-                      (fun (_ : Unit) =>
-                        io_bind Bool (Either FsError Unit) (fs_is_file path)
-                          (fun (ok : Bool) =>
-                            match ok with
+                io_bind Unit (Either FsError Unit) (fs_mkdir_p (path_dirname path)) (fun (_ : Unit) =>
+                    io_bind Unit (Either FsError Unit) (fs_write path content) (fun (_ : Unit) =>
+                        io_bind Bool (Either FsError Unit) (fs_is_file path) (fun (ok : Bool) => match ok with
                             | True => fs_ok Unit MkUnit
                             | False => fs_err(Unit, FsOperationFailed "write" path)
                             end)))
@@ -243,21 +198,16 @@ def fs_write_checked (path : String) (content : String) : IO (Either FsError Uni
 
 def fs_append_checked (path : String) (extra : String) : IO (Either FsError Unit) :=
     io_bind (Either FsError String) (Either FsError Unit) (fs_read_checked path)
-      (fun (old : Either FsError String) =>
-        match old with
+      (fun (old : Either FsError String) => match old with
         | Left e => fs_err Unit e
         | Right text => fs_write_checked(path, str_concat text extra)
         end);
 
-def fs_mkdir_p_checked (path : String) : IO (Either FsError Unit) :=
-    match fs_nonempty_path path with
+def fs_mkdir_p_checked (path : String) : IO (Either FsError Unit) := match fs_nonempty_path path with
     | Left e => fs_err Unit e
     | Right _ =>
-        io_bind Unit (Either FsError Unit) (fs_mkdir_p path)
-          (fun (_ : Unit) =>
-            io_bind Bool (Either FsError Unit) (fs_is_dir path)
-              (fun (ok : Bool) =>
-                match ok with
+        io_bind Unit (Either FsError Unit) (fs_mkdir_p path) (fun (_ : Unit) =>
+            io_bind Bool (Either FsError Unit) (fs_is_dir path) (fun (ok : Bool) => match ok with
                 | True => fs_ok Unit MkUnit
                 | False => fs_err(Unit, FsOperationFailed "mkdir" path)
                 end))
@@ -265,8 +215,7 @@ def fs_mkdir_p_checked (path : String) : IO (Either FsError Unit) :=
 
 def fs_list_checked (path : String) : IO (Either FsError (List String)) :=
     io_bind (Either FsError Unit) (Either(FsError, List String)) (fs_check_dir path)
-      (fun (ready : Either FsError Unit) =>
-        match ready with
+      (fun (ready : Either FsError Unit) => match ready with
         | Left e => fs_err(List String, e)
         | Right _ =>
             io_bind (List String) (Either(FsError, List String)) (fs_list path)
@@ -275,20 +224,15 @@ def fs_list_checked (path : String) : IO (Either FsError (List String)) :=
 
 def fs_copy_checked (src : String) (dst : String) : IO (Either FsError Unit) :=
     io_bind (Either FsError Unit) (Either FsError Unit) (fs_check_file src)
-      (fun (ready : Either FsError Unit) =>
-        match ready with
+      (fun (ready : Either FsError Unit) => match ready with
         | Left e => fs_err Unit e
         | Right _ =>
             io_bind (Either FsError Unit) (Either FsError Unit) (fs_mkdir_p_checked (path_dirname dst))
-              (fun (made : Either FsError Unit) =>
-                match made with
+              (fun (made : Either FsError Unit) => match made with
                 | Left e => fs_err Unit e
                 | Right _ =>
-                    io_bind Unit (Either FsError Unit) (fs_copy src dst)
-                      (fun (_ : Unit) =>
-                        io_bind Bool (Either FsError Unit) (fs_is_file dst)
-                          (fun (ok : Bool) =>
-                            match ok with
+                    io_bind Unit (Either FsError Unit) (fs_copy src dst) (fun (_ : Unit) =>
+                        io_bind Bool (Either FsError Unit) (fs_is_file dst) (fun (ok : Bool) => match ok with
                             | True => fs_ok Unit MkUnit
                             | False => fs_err(Unit, FsOperationFailed "copy" dst)
                             end))
@@ -313,8 +257,7 @@ def fs_rename_checked (src : String) (dst : String) : IO (Either FsError Unit) :
                          match eq_nat status Z with
                          | True => fs_ok Unit MkUnit
                          | False => fs_err Unit
-                             (FsOperationFailed
-                               (str_concat("rename status=", prim_string_of_nat status)) dst)
+                             (FsOperationFailed (str_concat("rename status=", prim_string_of_nat status)) dst)
                          end
                   end
            end

@@ -6,14 +6,10 @@ inductive RecLocalParse : Type :=
       List Nat -> List Nat -> List Nat -> RecLocalParse;
 
 def source_prefix_before_tail (whole : List Nat) (tail : List Nat) : List Nat :=
-  (fix skip (remaining_tail : List Nat) (remaining_source : List Nat) : List Nat :=
-    match remaining_tail with
+  (fix skip (remaining_tail : List Nat) (remaining_source : List Nat) : List Nat := match remaining_tail with
     | Nil => take Nat (length Nat remaining_source) whole
     | Cons _ next_tail =>
-        match remaining_source with
-        | Nil => whole
-        | Cons _ next_source => skip next_tail next_source
-        end
+        match remaining_source with | Nil => whole | Cons _ next_source => skip next_tail next_source end
     end) tail whole;
 
 inductive RecLocalBoundary : Type :=
@@ -21,17 +17,10 @@ inductive RecLocalBoundary : Type :=
   | RecLocalBoundaryAt : List Nat -> List Nat -> List Nat -> RecLocalBoundary;
 
 def open_in_tail (after_open : List Nat) : Maybe (List Nat) :=
-  match source_take_ident (skip_ws_p after_open) with
-  | MkPair alias after_alias =>
-      match alias with
-      | Nil => Nothing (List Nat)
-      | Cons _ _ =>
-          match source_take_ident (skip_ws_p after_alias) with
-          | MkPair keyword after_in =>
-              if source_bytes_equal keyword (n2p 105 110) then Just (List Nat) after_in
-              else Nothing (List Nat)
-          end
-      end
+  let (MkPair alias after_alias) := source_take_ident (skip_ws_p after_open) in
+  match alias with | Nil => Nothing (List Nat)
+  | Cons _ _ => let (MkPair keyword after_in) := source_take_ident (skip_ws_p after_alias) in
+      if source_bytes_equal keyword (n2p 105 110) then Just (List Nat) after_in else Nothing (List Nat)
   end;
 
 def local_end_opener (name : List Nat) : Bool :=
@@ -39,650 +28,376 @@ def local_end_opener (name : List Nat) : Bool :=
     orb(source_bytes_equal name (n5p 109 97 116 99 104),
       source_bytes_equal name (n6p 104 97 110 100 108 101)));
 
-def local_fallible_after (after_let : List Nat) : Bool :=
-  match skip_ws_p after_let with
+def local_fallible_after (after_let : List Nat) : Bool := match skip_ws_p after_let with
   | Nil => False
-  | Cons marker rest =>
-      if eqNat marker 63 then
-          match skip_ws_p rest with
-          | Nil => False
-          | Cons opening _ => eqNat opening ch_lparen_p
-          end
-      else False
+  | Cons marker rest => if eqNat marker 63 then
+      match skip_ws_p rest with | Nil => False | Cons opening _ => eqNat opening ch_lparen_p end
+    else False
   end;
 
 def local_record_destructure_after (after_let : List Nat) : Bool :=
-  match matching_brace (skip_ws_p after_let) with
-  | Nothing => False
-  | Just braced => match braced with
-    | MkPair _ after_fields =>
-        match skip_ws_p after_fields with
-        | Nil => False
-        | Cons colon after_colon =>
-            if eqNat colon ch_colon_p then
-                match source_take_ident (skip_ws_p after_colon) with
-                | MkPair ty after_type =>
-                    match ty with
-                    | Nil => False
-                    | Cons _ _ =>
-                        source_starts (n2p ch_colon_p ch_eq_p)
-                          (skip_ws_p after_type)
-                    end
-                end
-            else False
-        end
-    end
+  match matching_brace (skip_ws_p after_let) with | Nothing => False
+  | Just braced => let (MkPair _ after_fields) := braced in
+      match skip_ws_p after_fields with | Nil => False
+      | Cons colon after_colon => if eqNat colon ch_colon_p then
+          let (MkPair ty after_type) := source_take_ident (skip_ws_p after_colon) in
+          match ty with | Nil => False
+          | Cons _ _ => source_starts (n2p ch_colon_p ch_eq_p) (skip_ws_p after_type) end
+        else False
+      end
   end;
 
 def take_local_boundary (input : List Nat) : RecLocalBoundary :=
   (fix go (fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : List Nat)
       (depth : Nat) (nested_lets : Nat) (end_depth : Nat) : RecLocalBoundary :=
-    match fuel with
-    | Z => RecLocalBoundaryNone
-    | S remaining =>
-        match xs with
-        | Nil => RecLocalBoundaryNone
-        | Cons c rest =>
-            match source_copy_comment_or_literal_at literal_prior acc xs with
-            | Just copied =>
-                match copied with
-                | MkPair next_acc next =>
-                    go remaining next False next_acc depth nested_lets end_depth
-                end
-            | Nothing =>
-                let outside_delimiters : Bool := eqNat depth Z in
-                match andb(outside_delimiters,
-                      andb(eqNat end_depth Z, eqNat c ch_semi_p)) with
-                | True =>
-                    match nested_lets with
-                    | Z =>
-                        RecLocalBoundaryAt (reverse Nat acc) (n1p ch_semi_p) rest
-                    | S _ =>
-                        go remaining rest (source_is_ident_char c) (Cons Nat c acc) depth nested_lets end_depth
-                    end
-                | False =>
-                    match source_is_ident_start c with
-                    | False =>
-                        go remaining rest (source_is_ident_char c) (Cons Nat c acc) (bump_depth c depth)
-                          nested_lets end_depth
-                    | True =>
-                        match source_take_ident xs with
-                        | MkPair name after =>
-                            let next_acc : List Nat := emit acc name in
-                            match outside_delimiters with
-                            | False =>
-                                go remaining after True next_acc depth nested_lets end_depth
-                            | True =>
-                                match end_depth with
-                                | S previous =>
-                                    match local_end_opener name with
-                                    | True =>
-                                        go remaining after True next_acc depth nested_lets
-                                          (S end_depth)
-                                    | False =>
-                                        match source_bytes_equal name w_end with
-                                        | True =>
-                                            go remaining after True next_acc depth nested_lets
-                                              previous
-                                        | False =>
-                                            go remaining after True next_acc depth nested_lets
-                                              end_depth
-                                        end
-                                    end
-                                | Z =>
-                                    match local_end_opener name with
-                                    | True =>
-                                        go remaining after True next_acc depth nested_lets (S Z)
-                                    | False =>
-                                        match source_bytes_equal name (n2p 105 110) with
-                                        | True =>
-                                            match nested_lets with
-                                            | Z => RecLocalBoundaryAt (reverse Nat acc)
-                                                (n2p 105 110) after
-                                            | S previous =>
-                                                go remaining after True next_acc depth previous Z
-                                            end
-                                        | False =>
-                                            match source_bytes_equal name
-                                                  (n4p 111 112 101 110) with
-                                            | True =>
-                                                match open_in_tail after with
-                                                | Just after_in =>
-                                                    go remaining after_in False
-                                                      (emit acc
-                                                        (source_prefix_before_tail xs after_in))
-                                                      depth nested_lets Z
-                                                | Nothing =>
-                                                    go remaining after True next_acc depth nested_lets Z
-                                                end
-                                            | False =>
-                                                match source_bytes_equal name w_let_p with
-                                                | False =>
-                                                    go remaining after True next_acc depth nested_lets Z
-                                                | True =>
-                                                    match local_fallible_after after with
-                                                    | True =>
-                                                        go remaining after True next_acc depth nested_lets Z
-                                                    | False =>
-                                                        match skip_ws_p after with
-                                                        | Cons brace _ =>
-                                                            match eqNat brace ch_lbrace_p with
-                                                            | True =>
-                                                                match local_record_destructure_after after with
-                                                                | True =>
-                                                                    go remaining after True next_acc depth
-                                                                      (S nested_lets) Z
-                                                                | False =>
-                                                                    go remaining after True next_acc depth
-                                                                      nested_lets Z
-                                                                end
-                                                            | False =>
-                                                                go remaining after True next_acc depth
-                                                                  (S nested_lets) Z
-                                                            end
-                                                        | Nil =>
-                                                            go remaining after True next_acc depth
-                                                              (S nested_lets) Z
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
+    match fuel with | Z => RecLocalBoundaryNone
+    | S remaining => match xs with | Nil => RecLocalBoundaryNone
+      | Cons c rest => match source_copy_comment_or_literal_at literal_prior acc xs with
+        | Just copied => let (MkPair next_acc next) := copied in
+            go remaining next False next_acc depth nested_lets end_depth
+        | Nothing => let outside_delimiters : Bool := eqNat depth Z in
+            if andb(outside_delimiters, andb(eqNat end_depth Z, eqNat c ch_semi_p)) then
+              match nested_lets with | Z => RecLocalBoundaryAt (reverse Nat acc) (n1p ch_semi_p) rest
+              | S _ => go remaining rest (source_is_ident_char c) (Cons Nat c acc)
+                  depth nested_lets end_depth
+              end
+            else
+              match source_is_ident_start c with
+              | False => go remaining rest (source_is_ident_char c) (Cons Nat c acc)
+                  (bump_depth c depth) nested_lets end_depth
+              | True => let (MkPair name after) := source_take_ident xs in
+                  let next_acc : List Nat := emit acc name in
+                  match outside_delimiters with
+                  | False => go remaining after True next_acc depth nested_lets end_depth
+                  | True => match end_depth with
+                    | S previous => if local_end_opener name then
+                        go remaining after True next_acc depth nested_lets (S end_depth)
+                      else if source_bytes_equal name w_end then
+                        go remaining after True next_acc depth nested_lets previous
+                      else go remaining after True next_acc depth nested_lets end_depth
+                    | Z => if local_end_opener name then
+                        go remaining after True next_acc depth nested_lets (S Z)
+                      else if source_bytes_equal name (n2p 105 110) then match nested_lets with
+                        | Z => RecLocalBoundaryAt (reverse Nat acc) (n2p 105 110) after
+                        | S previous => go remaining after True next_acc depth previous Z end
+                      else if source_bytes_equal name (n4p 111 112 101 110) then match open_in_tail after with
+                        | Just after_in => go remaining after_in False
+                            (emit acc (source_prefix_before_tail xs after_in))
+                            depth nested_lets Z
+                        | Nothing => go remaining after True next_acc depth nested_lets Z end
+                      else
+                        match source_bytes_equal name w_let_p with
+                        | False => go remaining after True next_acc depth nested_lets Z
+                        | True => if local_fallible_after after then
+                            go remaining after True next_acc depth nested_lets Z
+                          else
+                            match skip_ws_p after with
+                            | Cons brace _ => if eqNat brace ch_lbrace_p then
+                                if local_record_destructure_after after then
+                                  go remaining after True next_acc depth (S nested_lets) Z
+                                else go remaining after True next_acc depth nested_lets Z
+                              else go remaining after True next_acc depth (S nested_lets) Z
+                            | Nil => go remaining after True next_acc depth (S nested_lets) Z end
                         end
                     end
-                end
-            end
+                  end
+              end
         end
+      end
     end) (S (length Nat input)) input False (Nil Nat) Z Z Z;
 
 def parse_scoped_local (reg : RecReg) (current : List Nat)
     (aliases : ImpReg) (input : List Nat) : RecLocalParse :=
-  match source_take_ident (skip_ws_p input) with
-  | MkPair keyword after_let =>
-      match source_bytes_equal keyword w_let_p with
-      | False => RecLocalNone
-      | True =>
-          match source_take_ident (skip_ws_p after_let) with
-          | MkPair binder after_binder =>
-              match binder with
-              | Nil => RecLocalNone
-              | Cons _ _ =>
-                  match take_until_coloneq after_binder with
-                  | MkPair header assignment =>
-                      match assignment with
-                      | Nil => RecLocalNone
-                      | Cons colon after_colon =>
-                          match after_colon with
-                          | Nil => RecLocalNone
-                          | Cons equals rhs =>
-                              match andb(eqNat colon ch_colon_p, eqNat equals ch_eq_p) with
-                              | False => RecLocalNone
-                              | True =>
-                                  let expected : Maybe (Pair Nat (List Nat)) :=
-                                    match skip_ws_p header with
-                                    | Cons first ty =>
-                                        match eqNat first ch_colon_p with
-                                        | True => type_record_hint reg current aliases ty
-                                        | False => Nothing (Pair Nat (List Nat))
-                                        end
-                                    | Nil => Nothing (Pair Nat (List Nat))
-                                    end in
-                                  match take_local_boundary rhs with
-                                  | RecLocalBoundaryNone => RecLocalNone
-                                  | RecLocalBoundaryAt value separator body =>
-                                      RecLocalOk binder
-                                        (source_prefix_before_tail input rhs)
-                                        expected value separator body
-                                  end
-                              end
-                          end
-                      end
+  let (MkPair keyword after_let) := source_take_ident (skip_ws_p input) in
+  match source_bytes_equal keyword w_let_p with | False => RecLocalNone
+  | True => let (MkPair binder after_binder) := source_take_ident (skip_ws_p after_let) in
+      match binder with | Nil => RecLocalNone
+      | Cons _ _ => let (MkPair header assignment) := take_until_coloneq after_binder in
+          match assignment with | Nil => RecLocalNone
+          | Cons colon after_colon => match after_colon with | Nil => RecLocalNone
+            | Cons equals rhs => match andb(eqNat colon ch_colon_p, eqNat equals ch_eq_p) with
+              | False => RecLocalNone
+              | True =>
+                  let expected : Maybe (Pair Nat (List Nat)) := match skip_ws_p header with
+                    | Cons first ty =>
+                        if eqNat first ch_colon_p then type_record_hint reg current aliases ty
+                        else Nothing (Pair Nat (List Nat))
+                    | Nil => Nothing (Pair Nat (List Nat)) end in
+                  match take_local_boundary rhs with | RecLocalBoundaryNone => RecLocalNone
+                  | RecLocalBoundaryAt value separator body =>
+                      RecLocalOk binder (source_prefix_before_tail input rhs)
+                        expected value separator body
                   end
               end
+            end
           end
       end
   end;
 
 inductive RecAscription : Type :=
   | RecAscriptionNone : RecAscription
-  | RecAscriptionOk : List Nat -> List Nat -> Pair Nat (List Nat) ->
-      List Nat -> List Nat -> RecAscription;
+  | RecAscriptionOk : List Nat -> List Nat -> Pair Nat (List Nat) -> List Nat -> List Nat -> RecAscription;
 
-private def record_group_contents (fuel : Nat) (inside : List Nat)
-    : Pair (List Nat) (List Nat) :=
-  record_take_until (fun (_ : Bool) (byte : Nat) (_ : List Nat) => eqNat byte ch_rparen_p)
-    fuel inside;
+private def record_group_contents (fuel : Nat) (inside : List Nat) : Pair (List Nat) (List Nat) :=
+  record_take_until (fun (_ : Bool) (byte : Nat) (_ : List Nat) => eqNat byte ch_rparen_p) fuel inside;
 
 private def record_group_ascription (reg : RecReg) (current : List Nat)
-    (aliases : ImpReg) (before : List Nat) (content : List Nat) (tail : List Nat)
-    : RecAscription :=
+    (aliases : ImpReg) (before : List Nat) (content : List Nat) (tail : List Nat) : RecAscription :=
   -- The opening brace can follow a let prefix.
-  match any Nat (fun (byte : Nat) => eqNat byte ch_lbrace_p) content with
-  | False => RecAscriptionNone
-  | True =>
-      match take_until_char ch_colon_p content with
-      | MkPair value annotation =>
-          match annotation with
-          | Nil => RecAscriptionNone
-          | Cons _ ty =>
-              match matching_brace (skip_ws_p value) with
-              | Nothing => RecAscriptionNone
-              | Just braced =>
-                  match braced with
-                  | MkPair _ after_brace =>
-                      match skip_ws_p after_brace with
-                      | Cons _ _ => RecAscriptionNone
-                      | Nil =>
-                          match type_record_hint reg current aliases ty with
-                          | Nothing => RecAscriptionNone
-                          | Just ri =>
-                              RecAscriptionOk (append Nat before (n1p ch_lparen_p))
-                                value ri (append Nat annotation (n1p ch_rparen_p)) tail
-                          end
-                      end
-                  end
+  match any Nat (fun (byte : Nat) => eqNat byte ch_lbrace_p) content with | False => RecAscriptionNone
+  | True => let (MkPair value annotation) := take_until_char ch_colon_p content in
+      match annotation with | Nil => RecAscriptionNone
+      | Cons _ ty => match matching_brace (skip_ws_p value) with | Nothing => RecAscriptionNone
+        | Just braced => let (MkPair _ after_brace) := braced in
+            match skip_ws_p after_brace with | Cons _ _ => RecAscriptionNone
+            | Nil => match type_record_hint reg current aliases ty with | Nothing => RecAscriptionNone
+              | Just ri => RecAscriptionOk (append Nat before (n1p ch_lparen_p))
+                  value ri (append Nat annotation (n1p ch_rparen_p)) tail
               end
-          end
+            end
+        end
       end
   end;
 
 private def is_grouped_local_body (content : List Nat) : Bool :=
-  match word_at w_let_p (skip_ws_p content) with
-  | False => False
-  | True =>
-      match take_until_char ch_comma_p content with
-      | MkPair _ after_comma =>
-          match after_comma with
-          | Nil => True
-          | Cons _ _ => False
-          end
-      end
+  match word_at w_let_p (skip_ws_p content) with | False => False
+  | True => let (MkPair _ after_comma) := take_until_char ch_comma_p content in
+      match after_comma with | Nil => True | Cons _ _ => False end
   end;
 
-def projection_record_hint (reg : RecReg) (env : RecEnv)
-    (current : List Nat) (aliases : ImpReg)
-    (bare_atoms : List (List Nat)) (base : List Nat) (field : List Nat)
-    : Maybe (Pair Nat (List Nat)) :=
+def projection_record_hint (reg : RecReg) (env : RecEnv) (current : List Nat) (aliases : ImpReg)
+    (bare_atoms : List (List Nat)) (base : List Nat) (field : List Nat) : Maybe (Pair Nat (List Nat)) :=
   match record_marker_parts base with
-  | Nothing => match env_lookup env reg base with
-    | Nothing => Nothing (Pair Nat (List Nat))
-    | Just index => match reg with
-      | MkRecReg _ recs _ _ => match nth_rec recs index with
-        | Nothing => Nothing (Pair Nat (List Nat))
-        | Just info => match info with
-          | MkRecInfo _ record_name _ _ _ =>
-              match record_owner_qualifier reg current aliases bare_atoms
-                      index (acc_name record_name field) with
-              | Nothing => Nothing (Pair Nat (List Nat))
-              | Just qualifier => Just (Pair Nat (List Nat))
-                  (MkPair Nat (List Nat) index qualifier)
-              end
-          end
-        end
-      end
-    end
-  | Just parts => match parts with
-    | MkPair alias name =>
-        match record_alias_target current aliases alias with
-        | Nothing => Nothing (Pair Nat (List Nat))
-        | Just owner =>
-            match owned_global_rec reg owner name with
+  | Nothing => match env_lookup env reg base with | Nothing => Nothing (Pair Nat (List Nat))
+    | Just index => let (MkRecReg _ recs _ _) := reg in
+        match nth_rec recs index with | Nothing => Nothing (Pair Nat (List Nat))
+        | Just info => let (MkRecInfo _ record_name _ _ _) := info in
+            match record_owner_qualifier reg current aliases bare_atoms
+                    index (acc_name record_name field) with
             | Nothing => Nothing (Pair Nat (List Nat))
-            | Just index => match reg with
-              | MkRecReg _ recs _ _ =>
-                  match nth_rec recs index with
-                  | Nothing => Nothing (Pair Nat (List Nat))
-                  | Just info => match info with
-                    | MkRecInfo record_owner _ _ _ _ =>
-                        match source_bytes_equal record_owner owner with
-                        | False => Nothing (Pair Nat (List Nat))
-                        | True => Just (Pair Nat (List Nat))
-                            (MkPair Nat (List Nat) index
-                              (append Nat alias ([64] : List Nat)))
-                        end
-                    end
-                  end
-              end
+            | Just qualifier => Just (Pair Nat (List Nat)) (MkPair Nat (List Nat) index qualifier) end
+        end
+    end
+  | Just parts => let (MkPair alias name) := parts in
+      match record_alias_target current aliases alias with | Nothing => Nothing (Pair Nat (List Nat))
+      | Just owner => match owned_global_rec reg owner name with | Nothing => Nothing (Pair Nat (List Nat))
+        | Just index => let (MkRecReg _ recs _ _) := reg in
+            match nth_rec recs index with | Nothing => Nothing (Pair Nat (List Nat))
+            | Just info => let (MkRecInfo record_owner _ _ _ _) := info in
+                match source_bytes_equal record_owner owner with | False => Nothing (Pair Nat (List Nat))
+                | True => Just (Pair Nat (List Nat))
+                    (MkPair Nat (List Nat) index (append Nat alias ([64] : List Nat)))
+                end
             end
         end
-    end
+      end
   end;
 
 -- Nested expansion and suffix scans each consume an explicit input-sized bound.
 def rewrite_expr (reg : RecReg) (env : RecEnv)
-    (current : List Nat) (aliases : ImpReg)
-    (bare_atoms : List (List Nat))
-    (initial_expected : Maybe (Pair Nat (List Nat)))
-    (input : List Nat) : RewriteR :=
+    (current : List Nat) (aliases : ImpReg) (bare_atoms : List (List Nat))
+    (initial_expected : Maybe (Pair Nat (List Nat))) (input : List Nat) : RewriteR :=
   (fix rewrite_expr (depth_fuel : Nat) (current_env : RecEnv)
       (expected : Maybe (Pair Nat (List Nat))) (xs0 : List Nat) : RewriteR :=
-    match depth_fuel with
-    | Z => RwErr rec_code_malformed
-    | S depth_left =>
-        match parse_record_destructure reg current aliases xs0 with
+    match depth_fuel with | Z => RwErr rec_code_malformed
+    | S depth_left => match parse_record_destructure reg current aliases xs0 with
         | RecDestructureErr code => RwErr code
-        | RecDestructureOk ri ty selected after_assignment =>
-            match take_local_boundary after_assignment with
+        | RecDestructureOk ri ty selected after_assignment => match take_local_boundary after_assignment with
             | RecLocalBoundaryNone => RwErr rec_code_malformed
             | RecLocalBoundaryAt subject separator body =>
                 match andb(source_bytes_equal separator (n2p 105 110),
                     notb(source_bytes_equal (skip_ws_p subject) (Nil Nat))) with
                 | False => RwErr rec_code_malformed
-                | True =>
-                    match reg with
-                    | MkRecReg _ recs _ _ =>
-                        match nth_rec recs ri with
-                        | Nothing => RwErr rec_code_need_ty
-                        | Just info => match info with
-                          | MkRecInfo _ _ _ fields _ =>
-                              match rewrite_expr depth_left current_env
-                                  (record_index_hint (Just Nat ri)) subject with
-                              | RwErr code => RwErr code
-                              | RwOk rewritten_subject _ =>
-                                  let body_env : RecEnv := destructure_body_env
-                                    reg current aliases info fields selected current_env in
-                                  match rewrite_expr depth_left body_env expected body with
-                                  | RwErr code => RwErr code
-                                  | RwOk rewritten_body _ =>
-                                      match build_record_destructure reg current aliases bare_atoms
-                                          info ri xs0 ty selected rewritten_subject rewritten_body with
-                                      | RwErr code => RwErr code
-                                      | RwOk lowered _ =>
-                                          RwOk (append Nat
-                                            (source_prefix_before_tail xs0 (skip_ws_p xs0))
-                                            lowered, Nil Nat)
-                                      end
-                                  end
-                              end
-                          end
+                | True => let (MkRecReg _ recs _ _) := reg in
+                    match nth_rec recs ri with | Nothing => RwErr rec_code_need_ty
+                    | Just info => let (MkRecInfo _ _ _ fields _) := info in
+                        match rewrite_expr depth_left current_env
+                            (record_index_hint (Just Nat ri)) subject with
+                        | RwErr code => RwErr code
+                        | RwOk rewritten_subject _ =>
+                            let body_env : RecEnv := destructure_body_env
+                              reg current aliases info fields selected current_env in
+                            match rewrite_expr depth_left body_env expected body with
+                            | RwErr code => RwErr code
+                            | RwOk rewritten_body _ =>
+                                match build_record_destructure reg current aliases bare_atoms
+                                    info ri xs0 ty selected rewritten_subject rewritten_body with
+                                | RwErr code => RwErr code
+                                | RwOk lowered _ =>
+                                    RwOk (append Nat (source_prefix_before_tail xs0 (skip_ws_p xs0))
+                                      lowered, Nil Nat)
+                                end
+                            end
                         end
                     end
                 end
             end
-        | RecDestructureNone =>
-        match parse_scoped_local reg current aliases xs0 with
-        | RecLocalOk binder prefix binding_expected rhs separator body =>
-            match rewrite_expr depth_left current_env binding_expected rhs with
-            | RwErr code => RwErr code
-            | RwOk rewritten_rhs _ =>
-                let body_env : RecEnv :=
-                  match binding_expected with
-                  | Just hint => match hint with
-                    | MkPair ri _ => env_add current_env binder ri
-                    end
-                  | Nothing => env_mask current_env reg binder
-                  end in
-                match rewrite_expr depth_left body_env expected body with
-                | RwErr code => RwErr code
-                | RwOk rewritten_body _ =>
-                    RwOk(append Nat prefix
-                      (append Nat rewritten_rhs
-                        (append Nat separator rewritten_body)), Nil Nat)
-                end
-            end
-        | RecLocalNone =>
-        (fix go (scan_fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : List Nat) : RewriteR :=
-          match scan_fuel with
-          | Z => RwErr rec_code_malformed
-          | S scan_left =>
-              match xs with
-              | Nil => RwOk(reverse Nat acc, Nil Nat)
-              | Cons c rest =>
-                  match source_copy_comment_or_literal_at literal_prior acc xs with
-                  | Just p =>
-                      match p with
-                      | MkPair acc2 xs2 => go scan_left xs2 False acc2
-                      end
-                  | Nothing =>
-                      match eqNat c ch_lbrace_p with
-                      | True =>
-                          match matching_brace xs with
-                          | Nothing => RwErr rec_code_malformed
-                          | Just br =>
-                              match br with
-                              | MkPair body tail =>
-                                  let inner : List Nat := strip_braces body in
-                                  match record_trailing_lambda_parts inner with
-                                  | Just parts => match parts with
-                                    | MkPair binder body_expr =>
-                                        match rewrite_expr depth_left
-                                                (env_mask current_env reg binder)
-                                                (Nothing (Pair Nat (List Nat))) body_expr with
-                                        | RwErr code => RwErr code
-                                        | RwOk rewritten_body _ =>
-                                            let prefix : List Nat :=
-                                              source_prefix_before_tail inner body_expr in
-                                            let expanded : List Nat :=
-                                              Cons Nat ch_lbrace_p
-                                                (append Nat prefix
-                                                  (append Nat rewritten_body
-                                                    (n1p ch_rbrace_p))) in
-                                            go scan_left tail False (emit acc expanded)
-                                        end
-                                    end
-                                  | Nothing =>
-                                    let field_start : Bool := top_starts_record_field inner in
-                                    let is_update : Bool := match field_start with
-                                      | True => False
-                                      | False => top_has_with inner
-                                      end in
-                                    match is_update with
-                                  | True =>
-                                      let brace_expected : Maybe (Pair Nat (List Nat)) :=
-                                        match skip_ws_p (reverse Nat acc) with
-                                        | Nil => expected
-                                        | Cons _ _ => Nothing (Pair Nat (List Nat))
-                                        end in
-                                      match expand_record_update reg current aliases bare_atoms
-                                              (record_hint_index brace_expected)
-                                              inner xs0
-                                              (fun (m : Maybe Nat) (value : List Nat) =>
-                                                rewrite_expr depth_left current_env
-                                                  (record_index_hint m) value) with
-                                      | RwErr code => RwErr code
-                                      | RwOk update _ =>
-                                          match rewrite_expr depth_left current_env
-                                                  (Nothing (Pair Nat (List Nat))) update with
-                                          | RwErr code => RwErr code
-                                          | RwOk expanded _ =>
-                                              go scan_left tail False (emit acc expanded)
-                                          end
-                                      end
-                                  | False =>
-                                      let literal : Bool := match field_start with
-                                        | True => True
-                                        | False => top_has_assign inner
-                                        end in
-                                      match literal with
-                                      | False => go scan_left tail False (emit acc body)
-                                      | True =>
-                                          let brace_expected : Maybe (Pair Nat (List Nat)) :=
-                                            match skip_ws_p (reverse Nat acc) with
-                                            | Nil => expected
-                                            | Cons _ _ => Nothing (Pair Nat (List Nat))
-                                            end in
-                                          match brace_expected with
-                                          | Nothing => RwErr rec_code_need_ty
-                                          | Just hint => match hint with
-                                            | MkPair ri _qualifier =>
-                                              match reg with
-                                              | MkRecReg _ recs _ _ =>
-                                                  match nth_rec recs ri with
-                                                  | Nothing => RwErr rec_code_need_ty
-                                                  | Just info =>
-                                                      match info with
-                                                      | MkRecInfo _ _ ctor fs _ =>
-                                                          match record_generated_name reg current aliases
-                                                                  bare_atoms ri ctor with
-                                                          | Nothing => RwErr rec_code_need_ty
-                                                          | Just owned_ctor => match fill_literal fs
-                                                                  owned_ctor inner
-                                                                  (fun (idx : Nat) (value : List Nat) =>
-                                                                    match update_field_type fs idx with
-                                                                    | Nothing => RwErr rec_code_unknown
-                                                                    | Just ty =>
-                                                                        rewrite_expr depth_left current_env
-                                                                          (record_field_type_hint reg current
-                                                                            aliases info ty) value
-                                                                    end) with
-                                                          | RwErr e => RwErr e
-                                                          | RwOk lit _ =>
-                                                              match rewrite_expr depth_left current_env
-                                                                      (Nothing (Pair Nat (List Nat))) lit with
-                                                              | RwErr e => RwErr e
-                                                              | RwOk lit2 _ =>
-                                                                  go scan_left tail False (emit acc lit2)
-                                                              end
-                                                          end
-                                                          end
-                                                      end
-                                                  end
-                                              end
-                                            end
-                                          end
-                                      end
-                                  end
-                                  end
-                              end
-                          end
-                      | False =>
-                          match eqNat c ch_lparen_p with
-                          | True =>
-                              -- Each outer step consumes at least one source byte.
-                              match record_group_contents scan_left rest with
-                              | MkPair content closing =>
-                                  match closing with
-                                  | Nil => go scan_left rest False (Cons Nat c acc)
-                                  | Cons _ tail =>
-                                      match record_group_ascription reg current aliases (Nil Nat) content tail with
-                                      | RecAscriptionOk prefix value hint annotation after_ascription =>
-                                          match rewrite_expr depth_left current_env
-                                                  (Just (Pair Nat (List Nat)) hint) value with
-                                          | RwErr code => RwErr code
-                                          | RwOk rewritten _ =>
-                                              go scan_left after_ascription False
-                                                (emit acc (append Nat prefix
-                                                  (append Nat rewritten annotation)))
-                                          end
-                                      | RecAscriptionNone =>
-                                          match is_grouped_local_body content with
-                                          | False => go scan_left rest False (Cons Nat c acc)
-                                          | True =>
-                                              let group_expected : Maybe (Pair Nat (List Nat)) :=
-                                                match skip_ws_p (reverse Nat acc) with
-                                                | Nil => expected
-                                                | Cons _ _ => Nothing (Pair Nat (List Nat))
-                                                end in
-                                              match rewrite_expr depth_left current_env
-                                                    group_expected content with
-                                              | RwErr code => RwErr code
-                                              | RwOk rewritten _ =>
-                                                  let wrapped : List Nat :=
-                                                    Cons Nat c
-                                                      (append Nat rewritten (n1p ch_rparen_p)) in
-                                                  go scan_left tail False (emit acc wrapped)
-                                              end
-                                          end
-                                      end
-                                  end
-                              end
-                          | False =>
-                          match source_is_ident_start c with
-                          | True =>
-                              match record_take_atom xs with
-                              | MkPair id after =>
-                                  match source_bytes_equal id w_let_p with
-                                  | True =>
-                                      match skip_ws_p after with
-                                      | Cons brace _ =>
-                                          match eqNat brace ch_lbrace_p with
-                                          | True =>
-                                              match take_until_char ch_lbrace_p after with
-                                              | MkPair trivia block_start =>
-                                                  match matching_brace block_start with
-                                                  | Nothing => RwErr rec_code_malformed
-                                                  | Just block =>
-                                                      match block with
-                                                      | MkPair body tail =>
-                                                          let block_expected : Maybe (Pair Nat (List Nat)) :=
-                                                            match skip_ws_p (reverse Nat acc) with
-                                                            | Nil => expected
-                                                            | Cons _ _ => Nothing (Pair Nat (List Nat))
-                                                            end in
-                                                          match rewrite_expr depth_left current_env block_expected
-                                                                  (strip_braces body) with
-                                                          | RwErr code => RwErr code
-                                                          | RwOk inner _ =>
-                                                              let a1 : List Nat := emit(emit acc id, trivia) in
-                                                              let a2 : List Nat := emit
-                                                                (Cons Nat ch_lbrace_p a1) inner in
-                                                              go scan_left tail False
-                                                                (Cons Nat ch_rbrace_p a2)
-                                                          end
-                                                      end
-                                                  end
-                                              end
-                                          | False => go scan_left after True (emit acc id)
-                                          end
-                                      | Nil => go scan_left after True (emit acc id)
-                                      end
-                                  | False =>
-                                  match after with
-                                  | Cons d after2 =>
-                                      match eqNat d ch_dot_p with
-                                      | True =>
-                                          match source_take_ident after2 with
-                                          | MkPair fld after3 =>
-                                              match fld with
-                                              | Nil => RwErr rec_code_proj
-                                              | Cons _ _ =>
-                                                  match projection_record_hint reg current_env
-                                                      current aliases bare_atoms id fld with
-                                                  | Nothing => RwErr rec_code_proj
-                                                  | Just hint => match hint with
-                                                    | MkPair ri qualifier =>
-                                                      match reg with
-                                                      | MkRecReg _ recs _ _ =>
-                                                          match nth_rec recs ri with
-                                                          | Nothing => RwErr rec_code_proj
-                                                          | Just info =>
-                                                              match info with
-                                                              | MkRecInfo _ rname _ rfs _ =>
-                                                                  match find_field_idx
-                                                                          fld rfs with
-                                                                  | Nothing =>
-                                                                      RwErr rec_code_proj
-                                                                  | Just _ =>
-                                                                      let a1 : List Nat :=
-                                                                        emit acc
-                                                                          (append Nat qualifier
-                                                                            (acc_name rname fld)) in
-                                                                      go scan_left after3 True
-                                                                        (emit(Cons Nat ch_space_p a1, id))
-                                                                  end
-                                                              end
-                                                          end
-                                                      end
-                                                    end
-                                                  end
-                                              end
-                                          end
-                                      | False => go scan_left after True (emit acc id)
-                                      end
-                                  | Nil => go scan_left after True (emit acc id)
-                                  end
-                                  end
-                              end
-                          | False => go scan_left rest (source_is_ident_char c) (Cons Nat c acc)
-                          end
-                          end
-                      end
+        | RecDestructureNone => match parse_scoped_local reg current aliases xs0 with
+          | RecLocalOk binder prefix binding_expected rhs separator body =>
+              match rewrite_expr depth_left current_env binding_expected rhs with | RwErr code => RwErr code
+              | RwOk rewritten_rhs _ =>
+                  let body_env : RecEnv := match binding_expected with
+                    | Just hint => let (MkPair ri _) := hint in env_add current_env binder ri
+                    | Nothing => env_mask current_env reg binder end in
+                  match rewrite_expr depth_left body_env expected body with | RwErr code => RwErr code
+                  | RwOk rewritten_body _ => RwOk(append Nat prefix (append Nat rewritten_rhs
+                      (append Nat separator rewritten_body)), Nil Nat)
                   end
               end
-          end) (S (length Nat xs0)) xs0 False (Nil Nat)
-        end
-        end
+          | RecLocalNone =>
+            (fix go (scan_fuel : Nat) (xs : List Nat) (literal_prior : Bool) (acc : List Nat) : RewriteR :=
+              match scan_fuel with | Z => RwErr rec_code_malformed
+              | S scan_left => match xs with | Nil => RwOk(reverse Nat acc, Nil Nat)
+                  | Cons c rest => match source_copy_comment_or_literal_at literal_prior acc xs with
+                      | Just p => let (MkPair acc2 xs2) := p in go scan_left xs2 False acc2
+                      | Nothing =>
+                          if eqNat c ch_lbrace_p then match matching_brace xs with
+                            | Nothing => RwErr rec_code_malformed
+                            | Just br => let (MkPair body tail) := br in
+                                let inner : List Nat := strip_braces body in
+                                match record_trailing_lambda_parts inner with
+                                | Just parts => let (MkPair binder body_expr) := parts in
+                                  match rewrite_expr depth_left (env_mask current_env reg binder)
+                                      (Nothing (Pair Nat (List Nat))) body_expr with
+                                  | RwErr code => RwErr code
+                                  | RwOk rewritten_body _ =>
+                                      let prefix : List Nat := source_prefix_before_tail inner body_expr in
+                                      let expanded : List Nat := Cons Nat ch_lbrace_p
+                                        (append Nat prefix (append Nat rewritten_body (n1p ch_rbrace_p))) in
+                                      go scan_left tail False (emit acc expanded)
+                                  end
+                                | Nothing => let field_start : Bool := top_starts_record_field inner in
+                                  let is_update : Bool := if field_start then False else top_has_with inner in
+                                  if is_update then
+                                    let brace_expected : Maybe (Pair Nat (List Nat)) :=
+                                      match skip_ws_p (reverse Nat acc) with | Nil => expected
+                                      | Cons _ _ => Nothing (Pair Nat (List Nat)) end in
+                                    match expand_record_update reg current aliases bare_atoms
+                                            (record_hint_index brace_expected) inner xs0
+                                            (fun (m : Maybe Nat) (value : List Nat) =>
+                                              rewrite_expr depth_left current_env
+                                                (record_index_hint m) value) with
+                                    | RwErr code => RwErr code
+                                    | RwOk update _ => match rewrite_expr depth_left current_env
+                                        (Nothing (Pair Nat (List Nat))) update with
+                                      | RwErr code => RwErr code
+                                      | RwOk expanded _ => go scan_left tail False (emit acc expanded) end
+                                    end
+                                  else
+                                    let literal : Bool :=
+                                      if field_start then True else top_has_assign inner in
+                                    match literal with | False => go scan_left tail False (emit acc body)
+                                    | True =>
+                                        let brace_expected : Maybe (Pair Nat (List Nat)) :=
+                                          match skip_ws_p (reverse Nat acc) with | Nil => expected
+                                          | Cons _ _ => Nothing (Pair Nat (List Nat)) end in
+                                        match brace_expected with | Nothing => RwErr rec_code_need_ty
+                                        | Just hint => let (MkPair ri _qualifier) := hint in
+                                            let (MkRecReg _ recs _ _) := reg in
+                                            match nth_rec recs ri with | Nothing => RwErr rec_code_need_ty
+                                            | Just info => let (MkRecInfo _ _ ctor fs _) := info in
+                                                match record_generated_name reg current aliases
+                                                        bare_atoms ri ctor with
+                                                | Nothing => RwErr rec_code_need_ty
+                                                | Just owned_ctor => match fill_literal fs
+                                                        owned_ctor inner
+                                                        (fun (idx : Nat) (value : List Nat) =>
+                                                          match update_field_type fs idx with
+                                                          | Nothing => RwErr rec_code_unknown
+                                                          | Just ty => rewrite_expr depth_left current_env
+                                                              (record_field_type_hint reg current
+                                                                aliases info ty) value
+                                                          end) with
+                                                  | RwErr e => RwErr e
+                                                  | RwOk lit _ => match rewrite_expr depth_left current_env
+                                                      (Nothing (Pair Nat (List Nat))) lit with
+                                                    | RwErr e => RwErr e
+                                                    | RwOk lit2 _ => go scan_left tail False (emit acc lit2)
+                                                    end
+                                                  end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                          else if eqNat c ch_lparen_p then
+                            -- Each outer step consumes at least one source byte.
+                            let (MkPair content closing) := record_group_contents scan_left rest in
+                            match closing with | Nil => go scan_left rest False (Cons Nat c acc)
+                            | Cons _ tail => match record_group_ascription reg current aliases (Nil Nat)
+                                content tail with
+                              | RecAscriptionOk prefix value hint annotation after_ascription =>
+                                  match rewrite_expr depth_left current_env
+                                          (Just (Pair Nat (List Nat)) hint) value with
+                                  | RwErr code => RwErr code
+                                  | RwOk rewritten _ => go scan_left after_ascription False
+                                      (emit acc (append Nat prefix (append Nat rewritten annotation)))
+                                  end
+                              | RecAscriptionNone => match is_grouped_local_body content with
+                                | False => go scan_left rest False (Cons Nat c acc)
+                                | True =>
+                                    let group_expected : Maybe (Pair Nat (List Nat)) :=
+                                      match skip_ws_p (reverse Nat acc) with | Nil => expected
+                                      | Cons _ _ => Nothing (Pair Nat (List Nat)) end in
+                                    match rewrite_expr depth_left current_env
+                                          group_expected content with
+                                    | RwErr code => RwErr code
+                                    | RwOk rewritten _ =>
+                                        let wrapped : List Nat :=
+                                          Cons Nat c (append Nat rewritten (n1p ch_rparen_p)) in
+                                        go scan_left tail False (emit acc wrapped)
+                                    end
+                                end
+                              end
+                            end
+                          else if source_is_ident_start c then
+                            let (MkPair id after) := record_take_atom xs in
+                            if source_bytes_equal id w_let_p then match skip_ws_p after with
+                              | Cons brace _ => if eqNat brace ch_lbrace_p then
+                                  let (MkPair trivia block_start) := take_until_char ch_lbrace_p after in
+                                  match matching_brace block_start with | Nothing => RwErr rec_code_malformed
+                                  | Just block => let (MkPair body tail) := block in
+                                      let block_expected : Maybe (Pair Nat (List Nat)) :=
+                                        match skip_ws_p (reverse Nat acc) with | Nil => expected
+                                        | Cons _ _ => Nothing (Pair Nat (List Nat)) end in
+                                      match rewrite_expr depth_left current_env
+                                          block_expected (strip_braces body) with
+                                      | RwErr code => RwErr code
+                                      | RwOk inner _ => let a1 : List Nat := emit(emit acc id, trivia) in
+                                          let a2 : List Nat := emit (Cons Nat ch_lbrace_p a1) inner in
+                                          go scan_left tail False (Cons Nat ch_rbrace_p a2)
+                                      end
+                                  end
+                                else go scan_left after True (emit acc id)
+                              | Nil => go scan_left after True (emit acc id) end
+                            else
+                              match after with
+                              | Cons d after2 => if eqNat d ch_dot_p then
+                                  let (MkPair fld after3) := source_take_ident after2 in
+                                  match fld with | Nil => RwErr rec_code_proj
+                                  | Cons _ _ => match projection_record_hint reg current_env
+                                      current aliases bare_atoms id fld with
+                                    | Nothing => RwErr rec_code_proj
+                                    | Just hint => let (MkPair ri qualifier) := hint in
+                                        let (MkRecReg _ recs _ _) := reg in
+                                        match nth_rec recs ri with | Nothing => RwErr rec_code_proj
+                                        | Just info => let (MkRecInfo _ rname _ rfs _) := info in
+                                            match find_field_idx fld rfs with | Nothing => RwErr rec_code_proj
+                                            | Just _ =>
+                                                let a1 : List Nat := emit acc
+                                                  (append Nat qualifier (acc_name rname fld)) in
+                                                go scan_left after3 True (emit(Cons Nat ch_space_p a1, id))
+                                            end
+                                        end
+                                    end
+                                  end
+                                else go scan_left after True (emit acc id)
+                              | Nil => go scan_left after True (emit acc id) end
+                          else go scan_left rest (source_is_ident_char c) (Cons Nat c acc)
+                      end
+                  end
+              end) (S (length Nat xs0)) xs0 False (Nil Nat)
+            end
+          end
     end) (S (length Nat input)) env initial_expected input;

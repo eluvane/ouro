@@ -2,10 +2,7 @@
 
 -- @entry main
 
-import "families.ouro",
-  "model_types.ouro",
-  "../../std/args.ouro",
-  "../quality/source.ouro";
+import "families.ouro", "model_types.ouro", "../../std/args.ouro", "../quality/source.ouro";
 
 -- Structured-family flags are parsed so the shared command line stays valid;
 -- ouro-analyze-drive acts on them.
@@ -25,21 +22,17 @@ def analyze_bools : List String := append String host_bools drive_bools;
 
 def analyze_args_valid (argv : List String) (a : Args) : Bool :=
   andb (args_argv_options_complete analyze_bools argv)
-    (andb (all String (fun (name : String) => str_set_mem name analyze_bools)
-      (args_flags a))
+    (andb (all String (fun (name : String) => str_set_mem name analyze_bools) (args_flags a))
       (all String (fun (name : String) =>
-        orb(str_eq name "scope", str_eq name "api-baseline"))
-        (map_keys(String, args_opts a))));
+        orb(str_eq name "scope", str_eq name "api-baseline")) (map_keys(String, args_opts a))));
 
 inductive AnalyzeFlag : Type :=
   | FlagCore : Nat -> AnalyzeFlag
   | FlagExtra : Nat -> AnalyzeFlag
   | FlagAllFamilies : AnalyzeFlag;
 
-def apply_analyze_flag (o : AOpts) (flag : AnalyzeFlag) : AOpts :=
-  match flag with
-  | FlagCore bit => o_set o bit
-  | FlagExtra bit => o_set_x o bit
+def apply_analyze_flag (o : AOpts) (flag : AnalyzeFlag) : AOpts := match flag with
+  | FlagCore bit => o_set o bit | FlagExtra bit => o_set_x o bit
   | FlagAllFamilies => o_set(o_set(o_set o b_dead, b_light), b_heavy)
   end;
 
@@ -61,21 +54,15 @@ def analyze_flag_of (name : String) : Maybe AnalyzeFlag :=
   lookup String AnalyzeFlag str_eq name analyze_flag_rows;
 
 def add_flag (o : AOpts) (name : String) : AOpts :=
-  match analyze_flag_of name with
-  | Nothing => o
-  | Just flag => apply_analyze_flag o flag
-  end;
+  match analyze_flag_of name with | Nothing => o | Just flag => apply_analyze_flag o flag end;
 
 def opts_from_args (a : Args) : AOpts :=
-  let o0 : AOpts :=
-    match args_opt a "api-baseline" with
-    | Nothing => opts_off
-    | Just p => o_set_base opts_off p
+  let o0 : AOpts := match args_opt a "api-baseline" with
+    | Nothing => opts_off | Just p => o_set_base opts_off p
     end in
   foldl String AOpts add_flag o0 (args_flags a);
 
-def analyze_path_from_host (p : String) : String :=
-  quality_normalize_path p;
+def analyze_path_from_host (p : String) : String := quality_normalize_path p;
 
 def keep_path (o : AOpts) (p : String) : Bool :=
   if (o_fix o) then True else notb (is_fixture (analyze_path_from_host p));
@@ -88,113 +75,74 @@ def analyze_read_fail (path : String) (e : FsError) : IO Unit :=
   do eprintln (str_cat3 path ": " (fs_error_message e));
      exit 1
 
-def load_acc (path : String) : IO (Either QualityInputError FileAcc) :=
-  match! quality_read_file path with
-  | Left e => io_pure (Either QualityInputError FileAcc)
-      (Left QualityInputError FileAcc e)
-  | Right text =>
-      match extract_file path text with
-      | Right acc => io_pure (Either QualityInputError FileAcc)
-          (Right QualityInputError FileAcc acc)
-      | Left error =>
-          match error with
-          | ExtractHeaderError line =>
-              io_pure (Either QualityInputError FileAcc)
-                (Left QualityInputError FileAcc
-                  (QualityInvalidInput
-                    (str_cat4 path ":" (str_of_nat line)
-                      ": malformed or unterminated API signature")))
-          | ExtractImportError import_error =>
-            let (ImportScanFailure byte) := import_error in
+def load_acc (path : String) : IO (Either QualityInputError FileAcc) := match! quality_read_file path with
+  | Left e => io_pure (Either QualityInputError FileAcc) (Left QualityInputError FileAcc e)
+  | Right text => match extract_file path text with
+      | Right acc => io_pure (Either QualityInputError FileAcc) (Right QualityInputError FileAcc acc)
+      | Left error => match error with
+          | ExtractHeaderError line => io_pure (Either QualityInputError FileAcc)
+                (Left QualityInputError FileAcc (QualityInvalidInput
+                    (str_cat4 path ":" (str_of_nat line) ": malformed or unterminated API signature")))
+          | ExtractImportError import_error => let (ImportScanFailure byte) := import_error in
             let (MkPair line col) := import_scan_place text byte in
             io_pure (Either QualityInputError FileAcc)
-              (Left QualityInputError FileAcc
-                (QualityInvalidInput
+              (Left QualityInputError FileAcc (QualityInvalidInput
                   (str_cat4 path ":" (str_of_nat line)
-                    (str_cat3 ":" (str_of_nat col)
-                      ": malformed import declaration"))))
+                    (str_cat3 ":" (str_of_nat col) ": malformed import declaration"))))
           end
       end
   end
 
 def stamp_acc (i : Nat) (acc : FileAcc) : FileAcc :=
   MkFileAcc (FileAcc_file acc)
-    (map AEdge AEdge
-      (fun (e : AEdge) =>
-        MkAEdge i (AEdge_dst e) (AEdge_target e)
-          (AEdge_line e) (AEdge_col e)
-          (AEdge_allow_layer e) (AEdge_allow_trust e))
-      (FileAcc_edges acc))
-    (map ADecl ADecl
-      (fun (d : ADecl) =>
-        MkADecl (ADecl_name d) i (ADecl_line d) (ADecl_col d)
+    (map AEdge AEdge (fun (e : AEdge) => MkAEdge i (AEdge_dst e) (AEdge_target e)
+          (AEdge_line e) (AEdge_col e) (AEdge_allow_layer e) (AEdge_allow_trust e)) (FileAcc_edges acc))
+    (map ADecl ADecl (fun (d : ADecl) => MkADecl (ADecl_name d) i (ADecl_line d) (ADecl_col d)
           (ADecl_kind d) (ADecl_is_entry d) (ADecl_is_public_api d)
           (ADecl_is_api_checked d) (ADecl_is_axiom d) (ADecl_is_export d)
-          (ADecl_certain_dead d) (ADecl_ns d) (ADecl_owner d)
-          (ADecl_sig_hash d))
-      (FileAcc_decls acc))
+          (ADecl_certain_dead d) (ADecl_ns d) (ADecl_owner d) (ADecl_sig_hash d)) (FileAcc_decls acc))
     (FileAcc_last_ind acc) (FileAcc_entries acc) (FileAcc_exports acc)
     (FileAcc_src acc) (FileAcc_lines acc) (FileAcc_supp_lines acc);
 
 def resolve_edges (files : List AFile) : List AEdge -> List AEdge :=
-  map AEdge AEdge
-    (fun (e : AEdge) =>
-      MkAEdge (AEdge_src e) (find_file_ix(AEdge_target e, files))
-        (AEdge_target e) (AEdge_line e) (AEdge_col e)
-        (AEdge_allow_layer e) (AEdge_allow_trust e));
+  map AEdge AEdge (fun (e : AEdge) => MkAEdge (AEdge_src e) (find_file_ix(AEdge_target e, files))
+        (AEdge_target e) (AEdge_line e) (AEdge_col e) (AEdge_allow_layer e) (AEdge_allow_trust e));
 
 def owner_of_file (file : Nat) (decls : List ADecl) : String :=
-  (fix go (ds : List ADecl) : String :=
-    match ds with
+  (fix go (ds : List ADecl) : String := match ds with
     | Nil => "_"
-    | Cons d rest =>
-        if andb(eq_nat(ADecl_file d, file), eq_nat(ADecl_kind d, kind_def)) then
+    | Cons d rest => if andb(eq_nat(ADecl_file d, file), eq_nat(ADecl_kind d, kind_def)) then
           if (ADecl_is_entry d) then (ADecl_name d)
-          else
-            let nxt : String := go rest in
+          else let nxt : String := go rest in
             if str_eq nxt "_" then (ADecl_name d) else nxt
         else go rest
     end) decls;
 
-def enrich (accs : List FileAcc) (decls0 : List ADecl)
-    : Pair (List ADecl) (List ARef) :=
+def enrich (accs : List FileAcc) (decls0 : List ADecl) : Pair (List ADecl) (List ARef) :=
   let n0 : Nat := length ADecl decls0 in
   let references : AnalyzeReferences := analyze_prepare_references decls0 in
-  (fix go (as_ : List FileAcc) (i : Nat)
-      (ds : List ADecl) (rs : List ARef)
-      : Pair (List ADecl) (List ARef) :=
-    match as_ with
+  (fix go (as_ : List FileAcc) (i : Nat) (ds : List ADecl) (rs : List ARef)
+      : Pair (List ADecl) (List ARef) := match as_ with
     | Nil => MkPair(List ADecl, List ARef, ds, rs)
     | Cons acc rest =>
-        let lines : List (List Nat) := split_on(ch_lf,
-          source_mask_literals (str_codes (FileAcc_src acc))) in
+        let lines : List (List Nat) := split_on(ch_lf, source_mask_literals (str_codes (FileAcc_src acc))) in
         let md : ADecl := module_decl(i, AFile_path (FileAcc_file acc)) in
-        let sh : List (Pair String Nat) :=
-          shadowed_in lines in
-        let br : List ADecl :=
-          branch_decls i (owner_of_file i decls0) lines sh in
+        let sh : List (Pair String Nat) := shadowed_in lines in
+        let br : List ADecl := branch_decls i (owner_of_file i decls0) lines sh in
         let rs1 : List ARef := refs_for_file_indexed i lines references in
-        let mid : Nat :=
-          add(n0, length ADecl ds) in
+        let mid : Nat := add(n0, length ADecl ds) in
         let rs2 : List ARef :=
-          (fix ln (xs : List ADecl) (j : Nat) (a : List ARef) : List ARef :=
-            match xs with
+          (fix ln (xs : List ADecl) (j : Nat) (a : List ARef) : List ARef := match xs with
             | Nil => a
             | Cons d decl_rest =>
-                if eq_nat(ADecl_file d, i) then
-                  ln decl_rest (S j)
-                    (Cons ARef (MkARef j mid) a)
+                if eq_nat(ADecl_file d, i) then ln decl_rest (S j) (Cons ARef (MkARef j mid) a)
                 else ln decl_rest (S j) a
             end) decls0 Z rs1 in
-        go rest (S i)
-          (append ADecl ds (Cons ADecl md br))
-          (append ARef rs rs2)
+        go rest (S i) (append ADecl ds (Cons ADecl md br)) (append ARef rs rs2)
     end) accs Z (Nil ADecl) (Nil ARef);
 
-def extra_facts (o : AOpts) (accs : List FileAcc) (decls0 : List ADecl)
-    : Pair (List ADecl) (List ARef) :=
-  if orb(o_dead o, o_dump o) then enrich accs decls0
-  else MkPair(List ADecl, List ARef, Nil ADecl, Nil ARef);
+def extra_facts (o : AOpts) (accs : List FileAcc) (decls0 : List ADecl) : Pair (List ADecl) (List ARef) :=
+  if orb(o_dead o, o_dump o) then enrich accs decls0 else MkPair(List ADecl, List ARef, Nil ADecl, Nil ARef);
 
 def diag_lt (files : List AFile) (a : ADiag) (b : ADiag) : Bool :=
   let pa : String := AFile_path (file_at(ADiag_file a, files)) in
@@ -207,15 +155,12 @@ def diag_lt (files : List AFile) (a : ADiag) (b : ADiag) : Bool :=
   else str_lt pa pb;
 
 def sort_diags (files : List AFile) : List ADiag -> List ADiag :=
-  fix sort_diags (xs : List ADiag) : List ADiag :=
-    match xs with
+  fix sort_diags (xs : List ADiag) : List ADiag := match xs with
     | Nil => Nil ADiag
     | Cons x rest =>
-        (fix ins (ys : List ADiag) : List ADiag :=
-          match ys with
+        (fix ins (ys : List ADiag) : List ADiag := match ys with
           | Nil => ([x] : List ADiag)
-          | Cons y yr =>
-              if diag_lt files x y then Cons ADiag x ys else Cons ADiag y (ins yr)
+          | Cons y yr => if diag_lt files x y then Cons ADiag x ys else Cons ADiag y (ins yr)
           end) (sort_diags rest)
     end;
 
@@ -236,11 +181,9 @@ def kind_label_rows : List (Pair Nat String) :=
 def kind_label (k : Nat) (fallback : String) : String :=
   lookup Nat String eq_nat k kind_label_rows ?? fallback;
 
-def kind_name (k : Nat) : String :=
-  kind_label k "def";
+def kind_name (k : Nat) : String := kind_label k "def";
 
-def fact_fam (k : Nat) : String :=
-  kind_label k "declaration";
+def fact_fam (k : Nat) : String := kind_label k "declaration";
 
 def count_kind (k : Nat) (decls : List ADecl) : Nat :=
   count_if ADecl (fun (d : ADecl) => eq_nat(ADecl_kind d, k)) decls;
@@ -249,122 +192,87 @@ def dump_decl_rows (files : List AFile) (d : ADecl) : List String :=
   let p : String := AFile_path (file_at(ADecl_file d, files)) in
   let ex : Nat := match (ADecl_is_export d) with | True => S Z | False => Z end in
   let en : Nat := match (ADecl_is_entry d) with | True => S Z | False => Z end in
-  let row : String :=
-    str_cat4 "FACT " (fact_fam (ADecl_kind d)) " "
-      (str_cat4 p ":" (str_of_nat (ADecl_line d))
-        (str_cat4 ":" (str_of_nat (ADecl_col d)) " name="
+  let row : String := str_cat4 "FACT " (fact_fam (ADecl_kind d)) " "
+      (str_cat4 p ":" (str_of_nat (ADecl_line d)) (str_cat4 ":" (str_of_nat (ADecl_col d)) " name="
           (str_cat4 (ADecl_name d) " kind=" (kind_name (ADecl_kind d))
             (str_cat4 " export=" (str_of_nat ex) " entry="
               (str_cat4 (str_of_nat en) " ns=" (ADecl_ns d)
                 (if str_null (ADecl_owner d) then "" else str_concat(" owner=", ADecl_owner d))))))) in
   if andb(ADecl_is_export d, eq_nat(ADecl_kind d, kind_def)) then
     Cons String row
-      (singleton String
-        (str_cat4 "FACT export " p ":"
+      (singleton String (str_cat4 "FACT export " p ":"
           (str_cat4 (str_of_nat (ADecl_line d)) ":" (str_of_nat (ADecl_col d))
             (str_cat4(" name=", ADecl_name d, " ns=", ADecl_ns d)))))
   else singleton String row;
 
-def dump_ref_rows (files : List AFile) (decls : List ADecl) (r : ARef)
-    : List String :=
+def dump_ref_rows (files : List AFile) (decls : List ADecl) (r : ARef) : List String :=
   match decl_at(ARef_src r, decls) with
   | Nothing => Nil String
-  | Just s =>
-      match decl_at(ARef_dst r, decls) with
+  | Just s => match decl_at(ARef_dst r, decls) with
       | Nothing => Nil String
-      | Just d =>
-          singleton String
-            (str_cat4 "FACT reference "
-              (AFile_path (file_at(ADecl_file s, files))) ":"
+      | Just d => singleton String
+            (str_cat4 "FACT reference " (AFile_path (file_at(ADecl_file s, files))) ":"
               (str_cat4 (str_of_nat (ADecl_line s)) " " (ADecl_name s)
                 (str_cat4 " -> " (AFile_path (file_at(ADecl_file d, files))) ":"
                   (str_cat3(str_of_nat (ADecl_line d), " ", ADecl_name d)))))
       end
   end;
 
-def dump_facts (files : List AFile) (decls : List ADecl) (refs : List ARef)
-    : List String :=
-  let rows : List String :=
-    concat_map ADecl String
-      (fun (d : ADecl) => dump_decl_rows files d) decls in
-  let rrows : List String :=
-    concat_map ARef String
-      (fun (r : ARef) => dump_ref_rows files decls r) refs in
+def dump_facts (files : List AFile) (decls : List ADecl) (refs : List ARef) : List String :=
+  let rows : List String := concat_map ADecl String (fun (d : ADecl) => dump_decl_rows files d) decls in
+  let rrows : List String := concat_map ARef String (fun (r : ARef) => dump_ref_rows files decls r) refs in
   let ndef : Nat := count_kind kind_def decls in
   let nctor : Nat := count_kind kind_ctor decls in
   let nmod : Nat := count_kind kind_module decls in
   let nbr : Nat := count_kind kind_branch decls in
   let nexp : Nat := count_if ADecl ADecl_is_export decls in
-  append String rows
-    (append String rrows
+  append String rows (append String rrows
       ([str_cat4 "FACT_SUMMARY decls=" (str_of_nat (length ADecl decls))
           " defs="
           (str_cat4 (str_of_nat ndef) " constructors=" (str_of_nat nctor)
             (str_cat4 " modules=" (str_of_nat nmod) " branches="
               (str_cat4 (str_of_nat nbr) " exports=" (str_of_nat nexp)
-                (str_cat3 " refs=" (str_of_nat (length ARef refs))
-                  " typed_asts=0"))))] : List String));
+                (str_cat3 " refs=" (str_of_nat (length ARef refs)) " typed_asts=0"))))] : List String));
 
-def tok (on : Bool) (yes : String) (no : String) : String :=
-  match on with | True => yes | False => no end;
+def tok (on : Bool) (yes : String) (no : String) : String := match on with | True => yes | False => no end;
 
 def banner (o : AOpts) (files : List AFile) (edges : List AEdge)
-    (decls : List ADecl) (refs : List ARef) (supps : List ASupp)
-    (okbase : Bool) : String :=
+    (decls : List ADecl) (refs : List ARef) (supps : List ASupp) (okbase : Bool) : String :=
   let nexp : Nat := count_if ADecl ADecl_is_export decls in
   let nfiles : String := str_of_nat (length AFile files) in
   let strict : Bool := o_strict o in
-  let p1 : String :=
-    str_cat4 "ANALYZE_OK profile="
-      (match strict with | True => "strict" | False => "standard" end)
-      " files=" nfiles in
-  let p2 : String :=
-    str_cat4 p1 " imports=" (str_of_nat (length AEdge edges))
+  let p1 : String := str_cat4 "ANALYZE_OK profile="
+      (match strict with | True => "strict" | False => "standard" end) " files=" nfiles in
+  let p2 : String := str_cat4 p1 " imports=" (str_of_nat (length AEdge edges))
       (str_concat(" decls=", str_of_nat (length ADecl decls))) in
   let p3 : String :=
-    str_cat4 p2 " refs=" (str_of_nat (length ARef refs))
-      (str_concat(" exports=", str_of_nat nexp)) in
-  let p4 : String :=
-    str_cat4 p3 " constructors=" (str_of_nat (count_kind kind_ctor decls))
+    str_cat4 p2 " refs=" (str_of_nat (length ARef refs)) (str_concat(" exports=", str_of_nat nexp)) in
+  let p4 : String := str_cat4 p3 " constructors=" (str_of_nat (count_kind kind_ctor decls))
       (str_concat(" modules=", nfiles)) in
-  let p5 : String :=
-    str_cat4 p4 " branches=" (str_of_nat (count_kind kind_branch decls))
+  let p5 : String := str_cat4 p4 " branches=" (str_of_nat (count_kind kind_branch decls))
       (str_concat(" suppressions=", str_of_nat (length ASupp supps))) in
-  let p6 : String :=
-    str_concat p5
+  let p6 : String := str_concat p5
       " strict-diagnostics=0\nANALYZE_FACTS architecture=graph suppressions=parsed deadcode=" in
-  let p7 : String :=
-    str_cat4 p6 (tok (o_dead o) "typed" "typed-facts")
+  let p7 : String := str_cat4 p6 (tok (o_dead o) "typed" "typed-facts")
       " api_surface=" (tok okbase "baseline" "baseline-required") in
-  let p8 : String :=
-    str_cat4 p7 " format="
-      (tok(strict, "strict-subset", tok (on_fmt o) "opt-in" "facts-only"))
-      " trust=" in
+  let p8 : String := str_cat4 p7 " format="
+      (tok(strict, "strict-subset", tok (on_fmt o) "opt-in" "facts-only")) " trust=" in
   str_cat3 p8 (tok (on_trust o) "effects-taint-import" "effects-taint-required")
     " structured=ouro-analyze-drive";
 
 def emit_ok (o : AOpts) (files : List AFile) (edges : List AEdge)
-    (decls : List ADecl) (refs : List ARef) (supps : List ASupp)
-    (okbase : Bool) : IO Unit :=
+    (decls : List ADecl) (refs : List ARef) (supps : List ASupp) (okbase : Bool) : IO Unit :=
   println (banner o files edges decls refs supps okbase)
 
 def emit_diags (files : List AFile) : List ADiag -> IO Unit :=
-  io_foreach ADiag
-    (fun (d : ADiag) =>
-      if ADiag_hidden d then io_unit else println (show_diag files d));
+  io_foreach ADiag (fun (d : ADiag) => if ADiag_hidden d then io_unit else println (show_diag files d));
 
-def count_shown (xs : List ADiag) : Nat :=
-  count_if ADiag
-    (fun (d : ADiag) => notb (ADiag_hidden d))
-    xs;
+def count_shown (xs : List ADiag) : Nat := count_if ADiag (fun (d : ADiag) => notb (ADiag_hidden d)) xs;
 
-def stamp_all (accs0 : List FileAcc) : List FileAcc :=
-  match accs0 with
+def stamp_all (accs0 : List FileAcc) : List FileAcc := match accs0 with
   | Nil => Nil FileAcc
-  | Cons first rest =>
-      Cons FileAcc first
-        ((fix go (xs : List FileAcc) (i : Nat) : List FileAcc :=
-          match xs with
+  | Cons first rest => Cons FileAcc first
+        ((fix go (xs : List FileAcc) (i : Nat) : List FileAcc := match xs with
           | Nil => Nil FileAcc
           | Cons a more => Cons(FileAcc, stamp_acc i a, go(more, S i))
           end) rest (S Z))
@@ -377,78 +285,54 @@ def edges_of (files : List AFile) (accs : List FileAcc) : List AEdge :=
   resolve_edges(files, concat_map FileAcc AEdge FileAcc_edges accs);
 
 def decls_of (accs : List FileAcc) : List ADecl :=
-  concat_map FileAcc ADecl
-    (fun (a : FileAcc) => reverse(ADecl, FileAcc_decls a))
-    accs;
+  concat_map FileAcc ADecl (fun (a : FileAcc) => reverse(ADecl, FileAcc_decls a)) accs;
 
 def scan_acc_diags (accs : List FileAcc)
     (one : Nat -> FileAcc -> List ADiag) (acc : List ADiag) : List ADiag :=
-  (fix go (xs : List FileAcc) (i : Nat) (a : List ADiag) : List ADiag :=
-    match xs with
+  (fix go (xs : List FileAcc) (i : Nat) (a : List ADiag) : List ADiag := match xs with
     | Nil => a
-    | Cons file_acc rest =>
-        go(rest, S i, append ADiag a (one i file_acc))
+    | Cons file_acc rest => go(rest, S i, append ADiag a (one i file_acc))
     end) accs Z acc;
 
 def scan_supps (accs : List FileAcc) : List ASupp :=
-  (fix go (xs : List FileAcc) (i : Nat) (acc : List ASupp) : List ASupp :=
-    match xs with
+  (fix go (xs : List FileAcc) (i : Nat) (acc : List ASupp) : List ASupp := match xs with
     | Nil => acc
-    | Cons file_acc rest =>
-        go rest (S i)
-          (append ASupp acc
-            (collect_supps i
-              (reverse (Pair(Nat, List Nat))
-                (FileAcc_supp_lines file_acc))))
+    | Cons file_acc rest => go rest (S i)
+          (append ASupp acc (collect_supps i (reverse (Pair(Nat, List Nat)) (FileAcc_supp_lines file_acc))))
     end) accs Z (Nil ASupp);
 
 def add_api (o : AOpts) (files : List AFile) (decls : List ADecl)
     (base : List ABase) (d0 : List ADiag) : List ADiag :=
-  match base with
-  | Nil => d0
-  | Cons _ _ => append ADiag d0 (api_diags files decls base (o_base o))
-  end;
+  match base with | Nil => d0 | Cons _ _ => append ADiag d0 (api_diags files decls base (o_base o)) end;
 
 def add_dead (o : AOpts) (files : List AFile) (decls : List ADecl)
     (refs : List ARef) (d : List ADiag) : List ADiag :=
   if (o_dead o) then append ADiag d (dead_diags files decls refs) else d;
 
-def add_fmt (o : AOpts) (accs : List FileAcc) (d : List ADiag)
-    : List ADiag :=
+def add_fmt (o : AOpts) (accs : List FileAcc) (d : List ADiag) : List ADiag :=
   if orb(o_strict o, on_fmt o) then
-    scan_acc_diags accs
-      (fun (i : Nat) (acc : FileAcc) =>
+    scan_acc_diags accs (fun (i : Nat) (acc : FileAcc) =>
         if (o_strict o) then
-          fmt_scan "error" "CRLF" "trailing whitespace" "tab"
-            (on_fmt o) i (FileAcc_lines acc)
+          fmt_scan "error" "CRLF" "trailing whitespace" "tab" (on_fmt o) i (FileAcc_lines acc)
         else fmt_enable_scan(i, FileAcc_lines acc)) d
   else d;
 
-def add_trust (o : AOpts) (files : List AFile) (edges : List AEdge)
-    (d : List ADiag) : List ADiag :=
+def add_trust (o : AOpts) (files : List AFile) (edges : List AEdge) (d : List ADiag) : List ADiag :=
   if on_trust o then append ADiag d (trust_diags files edges) else d;
 
 def collect_diags (o : AOpts) (files : List AFile) (edges : List AEdge)
-    (decls : List ADecl) (refs : List ARef) (accs : List FileAcc)
-    (base : List ABase) : List ADiag :=
+    (decls : List ADecl) (refs : List ARef) (accs : List FileAcc) (base : List ABase) : List ADiag :=
   if o_arch o then arch_diags files edges
-  else
-    let arch : List ADiag :=
-      if o_local o then Nil ADiag else arch_diags files edges in
-    add_trust o files edges
-      (add_fmt o accs
-        (add_dead o files decls refs
-          (add_api o files decls base arch)));
+  else let arch : List ADiag := if o_local o then Nil ADiag else arch_diags files edges in
+    add_trust o files edges (add_fmt o accs (add_dead o files decls refs (add_api o files decls base arch)));
 
 def exit_err : IO Unit := exit (S Z);
 
-def maybe_dump (o : AOpts) (files : List AFile) (decls : List ADecl)
-    (refs : List ARef) : IO Unit :=
+def maybe_dump (o : AOpts) (files : List AFile) (decls : List ADecl) (refs : List ARef) : IO Unit :=
   if (o_dump o) then io_foreach String println (dump_facts files decls refs) else io_unit;
 
 def emit_ok_exit (o : AOpts) (files : List AFile) (edges : List AEdge)
-    (decls : List ADecl) (refs : List ARef) (supps : List ASupp)
-    (okbase : Bool) : IO Unit :=
+    (decls : List ADecl) (refs : List ARef) (supps : List ASupp) (okbase : Bool) : IO Unit :=
   do maybe_dump o files decls refs;
      emit_ok o files edges decls refs supps okbase
 
@@ -460,103 +344,79 @@ def emit_err_exit (o : AOpts) (files : List AFile) (decls : List ADecl)
 
 def emit_result (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (supps : List ASupp)
-    (ordered : List ADiag) (okbase : Bool) : IO Unit :=
-  match count_shown ordered with
+    (ordered : List ADiag) (okbase : Bool) : IO Unit := match count_shown ordered with
   | Z => emit_ok_exit o files edges decls refs supps okbase
   | S _ => emit_err_exit o files decls refs ordered
   end;
 
 def finish_pair (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls : List ADecl) (refs : List ARef) (okbase : Bool)
-    (pair : Pair (List ASupp) (List ADiag)) : IO Unit :=
-  let (MkPair supps diags0) := pair in
+    (pair : Pair (List ASupp) (List ADiag)) : IO Unit := let (MkPair supps diags0) := pair in
   emit_result o files edges decls refs supps
-    (sort_diags(files, append ADiag diags0 (supp_diags files supps)))
-    okbase;
+    (sort_diags(files, append ADiag diags0 (supp_diags files supps))) okbase;
 
 def emit_db (o : AOpts) (files : List AFile) (edges : List AEdge)
-    (decls : List ADecl) (refs : List ARef) (accs : List FileAcc)
-    (base : List ABase) : IO Unit :=
+    (decls : List ADecl) (refs : List ARef) (accs : List FileAcc) (base : List ABase) : IO Unit :=
   finish_pair o files edges decls refs (notb (nullb ABase base))
-    (apply_supps (scan_supps accs)
-      (collect_diags o files edges decls refs accs base));
+    (apply_supps (scan_supps accs) (collect_diags o files edges decls refs accs base));
 
 def take_extra (o : AOpts) (files : List AFile) (edges : List AEdge)
     (decls0 : List ADecl) (accs : List FileAcc) (base : List ABase)
     (extra : Pair (List ADecl) (List ARef)) : IO Unit :=
-  let (MkPair more refs0) := extra in
-  emit_db o files edges (append ADecl decls0 more) refs0 accs base;
+  let (MkPair more refs0) := extra in emit_db o files edges (append ADecl decls0 more) refs0 accs base;
 
-def run_db (o : AOpts) (_paths : List String) (accs0 : List FileAcc)
-    (base : List ABase) : IO Unit :=
+def run_db (o : AOpts) (_paths : List String) (accs0 : List FileAcc) (base : List ABase) : IO Unit :=
   let accs : List FileAcc := stamp_all accs0 in
   let files : List AFile := files_of accs in
   let edges : List AEdge := edges_of files accs in
   let decls0 : List ADecl := decls_of accs in
-  take_extra o files edges decls0 accs base
-    (extra_facts o accs decls0);
+  take_extra o files edges decls0 accs base (extra_facts o accs decls0);
 
-def decls_need_base (decls : List ADecl) : Bool :=
-  any ADecl ADecl_is_api_checked decls;
+def decls_need_base (decls : List ADecl) : Bool := any ADecl ADecl_is_api_checked decls;
 
 def accs_need_base (accs : List FileAcc) : Bool :=
-  any FileAcc (fun (acc : FileAcc) => decls_need_base (FileAcc_decls acc))
-    accs;
+  any FileAcc (fun (acc : FileAcc) => decls_need_base (FileAcc_decls acc)) accs;
 
-def gather_paths (o : AOpts) (scopes : List String)
-    : IO (Either QualityInputError (List String)) :=
+def gather_paths (o : AOpts) (scopes : List String) : IO (Either QualityInputError (List String)) :=
   quality_inventory quality_skip_dir (keep_path o) scopes;
 
-def load_accs (paths : List String) (acc : List FileAcc)
-    : IO (Either QualityInputError (List FileAcc)) :=
-  (fix go (remaining : List String) (rev : List FileAcc)
-      : IO (Either QualityInputError (List FileAcc)) :=
+def load_accs (paths : List String) (acc : List FileAcc) : IO (Either QualityInputError (List FileAcc)) :=
+  (fix go (remaining : List String) (rev : List FileAcc) : IO (Either QualityInputError (List FileAcc)) :=
     match remaining with
-    | Nil =>
-        io_pure (Either(QualityInputError, List FileAcc))
-          (Right QualityInputError (List FileAcc)
-            (append FileAcc acc (reverse FileAcc rev)))
-    | Cons path rest =>
-      match! load_acc path with
-      | Left e => io_pure (Either(QualityInputError, List FileAcc))
-          (Left QualityInputError (List FileAcc) e)
+    | Nil => io_pure (Either(QualityInputError, List FileAcc))
+          (Right QualityInputError (List FileAcc) (append FileAcc acc (reverse FileAcc rev)))
+    | Cons path rest => match! load_acc path with
+      | Left e => io_pure (Either(QualityInputError, List FileAcc)) (Left QualityInputError (List FileAcc) e)
       | Right file_acc => go(rest, Cons FileAcc file_acc rev)
       end
     end) paths (Nil FileAcc);
 
-def load_analysis_base (o : AOpts) (accs : List FileAcc)
-    : IO (List ABase) :=
+def load_analysis_base (o : AOpts) (accs : List FileAcc) : IO (List ABase) :=
   (if accs_need_base accs then
     if str_null (o_base o) then io_pure(List ABase, Nil ABase)
     else
       do let! ex := fs_exists (o_base o);
-         if ex then
-           match! fs_read_checked (o_base o) with
-           | Left e =>
-             do analyze_read_fail(o_base o, e);
-                io_pure(List ABase, Nil ABase)
+         if ex then match! fs_read_checked (o_base o) with
+           | Left e => do analyze_read_fail(o_base o, e);
+                          io_pure(List ABase, Nil ABase)
            | Right text => io_pure(List ABase, load_baseline_text text)
            end
          else io_pure(List ABase, Nil ABase)
   else io_pure(List ABase, Nil ABase));
 
-def run_scopes (o : AOpts) (scopes : List String) : IO Unit :=
-  match! gather_paths o scopes with
+def run_scopes (o : AOpts) (scopes : List String) : IO Unit := match! gather_paths o scopes with
   | Left e => analyze_input_fail e
-  | Right paths =>
-      match! load_accs(paths, Nil FileAcc) with
+  | Right paths => match! load_accs(paths, Nil FileAcc) with
       | Left e => analyze_input_fail e
-      | Right accs =>
-          do let! base := load_analysis_base o accs;
-             run_db o paths accs base
+      | Right accs => do let! base := load_analysis_base o accs;
+            run_db o paths accs base
       end
   end
 
 -- Args validates the command line and owns flags/single-value options. Its
 -- option map retains only one value, so collect every validated scope here.
 def analyze_scope_values : List String -> List String :=
-  fix go (words : List String) : List String :=
-    match words with
+  fix go (words : List String) : List String := match words with
     | Nil => Nil String
     | Cons word rest =>
         if str_eq word "--" then Nil String
@@ -572,8 +432,7 @@ def scopes_of (a : Args) (argv : List String) : List String :=
   let scopes : List String := append(String, analyze_scope_values (tail String argv), args_positional a) in
   if let Nil := scopes then default_scopes else scopes;
 
-def finalize_opts (o : AOpts) : AOpts :=
-  if andb(o_fix o, notb (o_bexp o)) then o_clear_base o else o;
+def finalize_opts (o : AOpts) : AOpts := if andb(o_fix o, notb (o_bexp o)) then o_clear_base o else o;
 
 def start (argv : List String) : IO Unit :=
   let a : Args := args_of_argv_bools analyze_bools argv in

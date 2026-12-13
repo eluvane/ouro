@@ -1,23 +1,14 @@
 -- Compiler-owned integration for explicitly declared primitive identities.
 -- The registry describes signatures; ordinary Core checking owns conversion.
 
-import "file_elab_term.ouro",
-  "primitive_registry.ouro",
-  "../std/types.ouro",
-  "primitive_model.ouro",
-  "file_check_model.ouro",
-  "file_check_environment.ouro",
-  "file_elab_core.ouro",
-  "primitive_contracts.ouro",
-  "file_check_result.ouro",
+import "file_elab_term.ouro", "primitive_registry.ouro", "../std/types.ouro",
+  "primitive_model.ouro", "file_check_model.ouro", "file_check_environment.ouro",
+  "file_elab_core.ouro", "primitive_contracts.ouro", "file_check_result.ouro",
   "primitive_registry_base.ouro";
 
 def check_from_primitive (A : Type) (result : Either PrimitiveError A) : CheckResult A :=
-    match result with
-    | Right value => CheckOk A value
-    | Left failure =>
-        match failure with
-        | PrimitiveResourceExhausted => CheckErr A CheckResourceLimit
+    match result with | Right value => CheckOk A value
+    | Left failure => match failure with | PrimitiveResourceExhausted => CheckErr A CheckResourceLimit
         | PrimitiveUnknownKey => CheckErr(A, CheckPrimitiveFailure failure)
         | PrimitiveMissingType _ => CheckErr(A, CheckPrimitiveFailure failure)
         | PrimitiveDuplicateType _ => CheckErr(A, CheckPrimitiveFailure failure)
@@ -37,52 +28,39 @@ def check_from_primitive (A : Type) (result : Either PrimitiveError A) : CheckRe
         | PrimitiveSpecializationRequired => CheckErr(A, CheckPrimitiveFailure failure)
         | PrimitiveUnexpectedSpecialization => CheckErr(A, CheckPrimitiveFailure failure)
         | PrimitiveInvalidConversion => CheckErr(A, CheckPrimitiveFailure failure)
-        | PrimitiveInvalidLayout _ => CheckErr(A, CheckPrimitiveFailure failure)
-        end
+        | PrimitiveInvalidLayout _ => CheckErr(A, CheckPrimitiveFailure failure) end
     end;
 
 def primitive_environment : List Entry -> List PrimitiveResolved :=
-  fix collect (entries : List Entry) : List PrimitiveResolved :=
-    match entries with
+  fix collect (entries : List Entry) : List PrimitiveResolved := match entries with
     | Nil => Nil PrimitiveResolved
-    | Cons entry rest =>
-        match entry with
-        | MkEntry _ _ _ => collect rest
-        | MkIndEntry _ _ => collect rest
-        | MkRoleEntry _ => collect rest
-        | MkBoundEntry name typ binding =>
-            match binding with
+    | Cons entry rest => match entry with
+        | MkEntry _ _ _ => collect rest | MkIndEntry _ _ => collect rest | MkRoleEntry _ => collect rest
+        | MkBoundEntry name typ binding => match binding with
             | PrimitiveIntrinsicBinding id _ _ _ =>
                 Cons(PrimitiveResolved, PrimitiveResolvedAs name id typ, collect rest)
-            | PrimitiveExternBinding _ => collect rest
-            end
+            | PrimitiveExternBinding _ => collect rest end
         end
     end;
 
 -- Called only with already checked type syntax. Conversion never invokes
 -- native code, including operations classified as pure by the runtime.
 def primitive_normalizer_indexed (sig : CheckEnvironment) (fuel : Nat) (term : CoreTerm)
-    : Either PrimitiveError CoreTerm :=
-    match normalize_checked_indexed fuel sig term with
+    : Either PrimitiveError CoreTerm := match normalize_checked_indexed fuel sig term with
     | Normalized normal => Right PrimitiveError CoreTerm normal
     | NormalizeExhausted => Left PrimitiveError CoreTerm PrimitiveResourceExhausted
-    | NormalizeMalformed _ => Left PrimitiveError CoreTerm PrimitiveUnsupportedAbiType
-    end;
+    | NormalizeMalformed _ => Left PrimitiveError CoreTerm PrimitiveUnsupportedAbiType end;
 
 -- The registry has its own bounded workload. A larger module budget must not
 -- reject a declaration that fits this bound; actual exhaustion still propagates.
 def primitive_check_budget (fuel : Nat) : Nat :=
-    match compiler_le_nat fuel primitive_max_fuel with
-    | True => fuel
-    | False => primitive_max_fuel
-    end;
+    match compiler_le_nat fuel primitive_max_fuel with | True => fuel | False => primitive_max_fuel end;
 
 -- Preserve the checked, fully normalized specialization for native lowering.
 -- A later consumer must not recover its type by interpreting the source key.
 def primitive_normalized_specialization_indexed (fuel : Nat) (sig : CheckEnvironment)
     (specialization : Maybe CoreTerm) : CheckResult (Maybe CoreTerm) :=
-    match specialization with
-    | Nothing => CheckOk(Maybe CoreTerm, Nothing CoreTerm)
+    match specialization with | Nothing => CheckOk(Maybe CoreTerm, Nothing CoreTerm)
     | Just annotation => check_map CoreTerm (Maybe CoreTerm)
         (fun (normal : CoreTerm) => Just CoreTerm normal)
         (check_from_normalize(CoreTerm, normalize_checked_indexed fuel sig annotation))
@@ -94,11 +72,9 @@ def primitive_checked_intrinsic_indexed (fuel : Nat) (sig : CheckEnvironment)
     let earlier : List PrimitiveResolved := primitive_environment (check_environment_entries sig) in
     let registry_fuel : Nat := primitive_check_budget fuel in
     check_bind PrimitiveId PrimitiveBinding (check_from_primitive(PrimitiveId, primitive_decode registry_fuel key))
-      (fun (id : PrimitiveId) =>
-        check_bind (Maybe CoreTerm) PrimitiveBinding
+      (fun (id : PrimitiveId) => check_bind (Maybe CoreTerm) PrimitiveBinding
           (primitive_normalized_specialization_indexed registry_fuel sig specialization)
-          (fun (normal : Maybe CoreTerm) =>
-            check_bind CoreTerm PrimitiveBinding
+          (fun (normal : Maybe CoreTerm) => check_bind CoreTerm PrimitiveBinding
               (check_from_primitive CoreTerm
                 (primitive_expected_signature registry_fuel (primitive_normalizer_indexed sig) earlier roles id normal))
               (fun (expected : CoreTerm) =>

@@ -3,9 +3,7 @@
 -- using ordinary conversion. The normalizer callback is bounded/pure and must
 -- not execute machine or Runtime operations. Pure String normalization is
 -- compiler-owned and operates on checked byte literals. Errors propagate.
-import "primitive_registry_base.ouro",
-  "../std/types.ouro",
-  "primitive_model.ouro",
+import "primitive_registry_base.ouro", "../std/types.ouro", "primitive_model.ouro",
   "primitive_contracts.ouro";
 
 def primitive_named_identity (name : Nat) : List PrimitiveResolved -> Maybe PrimitiveId :=
@@ -28,8 +26,7 @@ def primitive_closed_type (fuel : Nat) (term : CoreTerm) : Either PrimitiveError
     (fix scan (remaining : Nat) (pending : List CoreTerm) : Either PrimitiveError Unit :=
       match pending with | Nil => Right PrimitiveError Unit MkUnit
       | Cons current rest => match remaining with | Z => Left PrimitiveError Unit PrimitiveResourceExhausted
-        | S next => match current with
-          | CRel _ => Left PrimitiveError Unit PrimitiveDependentAbi
+        | S next => match current with | CRel _ => Left PrimitiveError Unit PrimitiveDependentAbi
           | CSort _ => scan next rest | CConst _ => scan next rest | CInd _ => scan next rest
           | CPi a b => scan(next, Cons CoreTerm a (Cons CoreTerm b rest))
           | CApp a b => scan(next, Cons CoreTerm a (Cons CoreTerm b rest))
@@ -102,8 +99,7 @@ def primitive_abi_value : Nat -> (Nat -> CoreTerm -> Either PrimitiveError CoreT
 -- The callback returns fully normalized checked types. No machine opcode or
 -- runtime action is interpreted. Both the source signature and its derived
 -- scalar ABI signature remain tied to the same registered type identities.
-def primitive_resolve_signature (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_resolve_signature (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (signature : CoreTerm) : Either PrimitiveError PrimitiveAbiSignature :=
     primitive_bind Unit PrimitiveAbiSignature (primitive_validate_context fuel normalize bindings roles)
@@ -119,35 +115,27 @@ private def primitive_resolve_extern_abi (key : List Nat) : Either PrimitiveErro
       Right PrimitiveError PrimitiveAbi PrimitiveWin64Binary64
     else Left PrimitiveError PrimitiveAbi PrimitiveUnsupportedAbi;
 
-private def primitive_is_binary64_carrier (value : PrimitiveAbiValue) : Bool :=
-    match value with
+private def primitive_is_binary64_carrier (value : PrimitiveAbiValue) : Bool := match value with
     | PrimitiveAbiWord word => primitive_word_equal PrimitiveWordU64 word
-    | PrimitiveAbiPointer _ => False
-    | PrimitiveAbiFunction _ => False end;
+    | PrimitiveAbiPointer _ => False | PrimitiveAbiFunction _ => False end;
 
 private def primitive_binary64_args : Nat -> List PrimitiveAbiValue -> Bool :=
-  fix check (remaining : Nat) (args : List PrimitiveAbiValue) : Bool :=
-    match args with
+  fix check (remaining : Nat) (args : List PrimitiveAbiValue) : Bool := match args with
     | Nil => True
-    | Cons value rest => match remaining with
-      | Z => False
+    | Cons value rest => match remaining with | Z => False
       | S next => andb (primitive_is_binary64_carrier value) (check next rest) end end;
 
 private def primitive_validate_extern_abi (abi : PrimitiveAbi) (signature : PrimitiveAbiSignature)
-    : Either PrimitiveError Unit :=
-    match abi with
+    : Either PrimitiveError Unit := match abi with
     | PrimitiveWin64 => Right PrimitiveError Unit MkUnit
     | PrimitiveWin64Binary64 => match signature with | PrimitiveAbiSignatureOf args result =>
         let supported : Bool := match args, result with
           | Cons first rest, Just returned => andb (primitive_is_binary64_carrier first)
               (andb (primitive_binary64_args 3 rest) (primitive_is_binary64_carrier returned))
-          | Nil, Just _ => False
-          | Nil, Nothing => False
-          | Cons _ _, Nothing => False end in
+          | Nil, Just _ => False | Nil, Nothing => False | Cons _ _, Nothing => False end in
         primitive_require supported PrimitiveUnsupportedAbiType end end;
 
-def primitive_check_extern (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_check_extern (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (request : ExternRequest) (signature : CoreTerm) : Either PrimitiveError CheckedExtern :=
     match request with | ExternRequestOf target abi dll symbol variadic gc =>
@@ -165,8 +153,7 @@ def primitive_check_extern (fuel : Nat)
                     (fun (_ : Unit) => CheckedExternOf PrimitiveWindowsX64 checked_abi dll symbol checked gc)
                     (primitive_validate_extern_abi checked_abi checked))))))) end;
 
-def primitive_call_expected (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_call_expected (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding) (signature : CoreTerm)
     : Either PrimitiveError CoreTerm :=
     primitive_bind CoreTerm CoreTerm (normalize fuel signature) (fun (normal : CoreTerm) =>
@@ -177,8 +164,7 @@ def primitive_call_expected (fuel : Nat)
 -- Scalar raw storage shares the ABI classifier: managed objects, closures,
 -- dependent values and proof terms have no implicit machine representation.
 -- A pointer's pointee stays descriptive; loading a pointer never loads that object.
-def primitive_storage_expected (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_storage_expected (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (id : PrimitiveId) (storage : CoreTerm) : Either PrimitiveError CoreTerm :=
     primitive_bind CoreTerm CoreTerm (normalize fuel storage) (fun (normal : CoreTerm) =>
@@ -187,8 +173,7 @@ def primitive_storage_expected (fuel : Nat)
           primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRawPtrType bindings)
             (fun (pointer : CoreTerm) =>
               primitive_bind CoreTerm CoreTerm (primitive_type_ref PrimitiveRuntimeType bindings)
-                (fun (runtime : CoreTerm) =>
-                  match primitive_id_equal id PrimitiveRawLoad with
+                (fun (runtime : CoreTerm) => match primitive_id_equal id PrimitiveRawLoad with
                   | True => Right PrimitiveError CoreTerm (CPi(CApp pointer normal, CApp runtime normal))
                   | False => match primitive_id_equal id PrimitiveRawStore with
                     | False => Left PrimitiveError CoreTerm PrimitiveUnexpectedSpecialization
@@ -359,8 +344,7 @@ private def primitive_parallel_u32_expected (bindings : List PrimitiveResolved) 
 
 def primitive_expected_fixed (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (id : PrimitiveId) : Either PrimitiveError CoreTerm :=
-    match id with
-    | PrimitiveU8Type => Right PrimitiveError CoreTerm (CSort 0)
+    match id with | PrimitiveU8Type => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveU32Type => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveU64Type => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveI32Type => Right PrimitiveError CoreTerm (CSort 0)
@@ -437,8 +421,7 @@ def primitive_expected_fixed (bindings : List PrimitiveResolved) (roles : List P
           (fun (string : CoreTerm) => primitive_map CoreTerm CoreTerm (fun (natural : CoreTerm) =>
             CPi(natural, CApp runtime string)) (primitive_role_ref PrimitiveNatRole roles))) end;
 
-def primitive_expected_signature (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_expected_signature (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (id : PrimitiveId) (specialization : Maybe CoreTerm) : Either PrimitiveError CoreTerm :=
     primitive_bind Unit CoreTerm (primitive_validate_context fuel normalize bindings roles)
@@ -448,14 +431,12 @@ def primitive_expected_signature (fuel : Nat)
           | True => primitive_call_expected fuel normalize bindings roles signature
           | False => match orb(primitive_id_equal id PrimitiveRawLoad, primitive_id_equal id PrimitiveRawStore) with
             | True => primitive_storage_expected fuel normalize bindings roles id signature
-            | False => Left PrimitiveError CoreTerm PrimitiveUnexpectedSpecialization
-            end
+            | False => Left PrimitiveError CoreTerm PrimitiveUnexpectedSpecialization end
           end
         end);
 
 def primitive_abi_core (bindings : List PrimitiveResolved) (value : PrimitiveAbiValue)
-    : Either PrimitiveError CoreTerm :=
-    match value with
+    : Either PrimitiveError CoreTerm := match value with
     | PrimitiveAbiWord word => primitive_type_ref(primitive_word_type word, bindings)
     | PrimitiveAbiPointer pointee => primitive_map CoreTerm CoreTerm (fun (pointer : CoreTerm) => CApp pointer pointee)
         (primitive_type_ref PrimitiveRawPtrType bindings)
@@ -466,8 +447,7 @@ def primitive_abi_size (value : PrimitiveAbiValue) : Nat :=
     match value with | PrimitiveAbiWord word => primitive_word_size word
     | PrimitiveAbiPointer _ => 8 | PrimitiveAbiFunction _ => 8 end;
 
-def primitive_validate_layout (fuel : Nat)
-    (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
+def primitive_validate_layout (fuel : Nat) (normalize : Nat -> CoreTerm -> Either PrimitiveError CoreTerm)
     (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (layout : PrimitiveRawLayout) : Either PrimitiveError PrimitiveCheckedLayout :=
     primitive_bind Unit PrimitiveCheckedLayout (primitive_fuel fuel) (fun (_ : Unit) =>

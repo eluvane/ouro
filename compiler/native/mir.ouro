@@ -1,12 +1,7 @@
 -- Whole-program MIR validation. Code generation rechecks the public input;
 -- constructing the MirChecked wrapper by hand cannot bypass this boundary.
-import "mir_gc.ouro",
-  "../../std/types.ouro",
-  "mir_model.ouro",
-  "x64.ouro",
-  "pe_model.ouro",
-  "mir_types.ouro",
-  "mir_flow.ouro";
+import "mir_gc.ouro", "../../std/types.ouro", "mir_model.ouro",
+  "x64.ouro", "pe_model.ouro", "mir_types.ouro", "mir_flow.ouro";
 
 def mir_spend (A : Type) : Nat -> List A -> Either MirError Nat :=
   fix mir_spend (fuel : Nat) (items : List A) : Either MirError Nat :=
@@ -92,14 +87,10 @@ def mir_check_bounds (limits : MirLimits) (program : MirProgram) : Either MirErr
 def mir_merge_ids (make_error : Nat -> MirError) (left : List Nat) (right : List Nat)
     : Either MirError (List Nat) :=
     (fix go (fuel : Nat) (a : List Nat) (b : List Nat) : Either MirError (List Nat) :=
-      match a, b with
-      | Nil, Nil => Right(MirError, List Nat, [] : List Nat)
-      | Nil, Cons _ _ => Right MirError (List Nat) b
-      | Cons _ _, Nil => Right MirError (List Nat) a
-      | Cons x xs, Cons y ys => match fuel with
-        | Z => Left MirError (List Nat) MirResourceExhausted
-        | S next => match compareNat x y with
-          | EQ => Left(MirError, List Nat, make_error x)
+      match a, b with | Nil, Nil => Right(MirError, List Nat, [] : List Nat)
+      | Nil, Cons _ _ => Right MirError (List Nat) b | Cons _ _, Nil => Right MirError (List Nat) a
+      | Cons x xs, Cons y ys => match fuel with | Z => Left MirError (List Nat) MirResourceExhausted
+        | S next => match compareNat x y with | EQ => Left(MirError, List Nat, make_error x)
           | LT => mapRight MirError (List Nat) (List Nat)
               (fun (tail : List Nat) => Cons Nat x tail) (go next xs b)
           | GT => mapRight MirError (List Nat) (List Nat)
@@ -137,12 +128,10 @@ def mir_check_data (object : MirData) : Either MirError Unit :=
         (MirInvalidData id) end;
 
 private def mir_check_extern_signature (external : MirExtern) : Either MirError Unit :=
-    match external with
-    | MirExternDef _ _ _ _ => Right MirError Unit MkUnit
+    match external with | MirExternDef _ _ _ _ => Right MirError Unit MkUnit
     | MirExternBinary64Def _ id _ signature => match signature with | MirSignatureOf args result =>
         mir_require (andb (notb (nullb MirType args))
-          (andb (leb_nat (length MirType args) 4)
-            (andb (all MirType (mir_type_equal MirU64) args)
+          (andb (leb_nat (length MirType args) 4) (andb (all MirType (mir_type_equal MirU64) args)
               (match result with | Just ty => mir_type_equal MirU64 ty | Nothing => False end))))
           (MirInvalidCall id) end end;
 
@@ -155,29 +144,23 @@ def mir_check_libraries : List MirLibrary -> Either MirError Unit :=
             | MirLibraryDef other_name _ => pe_library_equal name other_name end) rest)) (MirInvalidName 0),
           -- A matching earlier name would have failed its own check.
           (fix check_externs (pending : List MirExtern) : Either MirError Unit :=
-            match pending with
-            | Nil => Right MirError Unit MkUnit
-            | Cons external tail =>
-              let id : Nat := mir_extern_id external in
+            match pending with | Nil => Right MirError Unit MkUnit
+            | Cons external tail => let id : Nat := mir_extern_id external in
               let label : List Nat := mir_extern_name external in
-              match pe_name_valid label with
-              | False => Left MirError Unit (MirInvalidName id)
+              match pe_name_valid label with | False => Left MirError Unit (MirInvalidName id)
               | True =>
                 match find MirExtern (fun (other : MirExtern) => pe_bytes_equal label (mir_extern_name other)) tail with
                 | Nothing => match mir_check_extern_signature external with
                   | Left err => Left MirError Unit err | Right _ => check_externs tail end
-                | Just _ => Left MirError Unit (MirInvalidName id)
-                end
-              end
-            end) externs,
+                | Just _ => Left MirError Unit (MirInvalidName id) end
+            end end) externs,
           mir_check_libraries rest] : List (Either MirError Unit)) end end;
 
 -- Block, instruction, and operand charges bound local lookups. A short
 -- check can keep the list lookup without indexing unused declarations.
 private def mir_linear_local_lookup_budget : Nat := 32;
 
-def mir_check_function_with
-    (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
+def mir_check_function_with (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
     (check_flow : Nat -> Nat -> List Nat -> List Nat -> List MirBlock -> Either MirError Unit)
     (program : MirProgram) (flow : Nat) (function : MirFunction) : Either MirError Unit :=
     match function with | MirFunctionDef id name args remaining result entry blocks =>
@@ -191,8 +174,7 @@ def mir_check_function_with
         run_unit (fun (_ : Unit) => match mir_count_blocks blocks mir_linear_local_lookup_budget with
           | Right _ => mir_each MirBlock (mir_check_block_types program locals id result block_ids) blocks
           | Left _ => mir_check_blocks_types_indexed program locals id result block_ids blocks
-          end)]
-        : List (Either MirError Unit)) with
+          end)] : List (Either MirError Unit)) with
       | Left err => Left MirError Unit err
       | Right _ => check_flow flow entry (map MirLocal Nat mir_local_id args) ids blocks end end;
 
@@ -208,8 +190,7 @@ def mir_check_entry (program : MirProgram) : Either MirError Unit :=
 
 -- A host may reclaim one function check's temporaries through this pure
 -- callback. Bounds, global checks and function traversal remain here.
-def mir_check_program_with
-    (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
+def mir_check_program_with (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
     (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
     match mir_check_bounds limits program with | Left err => Left MirError Unit err | Right _ =>
       match program with | MirProgramDef functions objects libraries _ => match limits with | MirLimitsWith _ _ flow =>
@@ -225,8 +206,7 @@ def mir_check_program_with
 def mir_check_program (limits : MirLimits) (program : MirProgram) : Either MirError Unit :=
     mir_check_program_with mir_check_function limits program;
 
-def mir_validate_with
-    (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
+def mir_validate_with (check_function : MirProgram -> Nat -> MirFunction -> Either MirError Unit)
     (limits : MirLimits) (program : MirProgram) : Either MirError MirCheckedProgram :=
     match mir_check_program_with check_function limits program with | Left err => Left MirError MirCheckedProgram err | Right _ =>
       match limits with | MirLimitsWith _ _ flow => match mir_gc_infer flow program with

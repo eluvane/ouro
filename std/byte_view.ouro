@@ -20,184 +20,130 @@ private inductive IndexedByteViewStorage (size : Nat) : Type :=
 def ByteView (size : Nat) : Type := IndexedByteViewStorage size;
 
 private def byte_view_nat_drop_four (value : Nat) : Nat :=
-    match value with
-    | Z => Z
-    | S first => match first with
-      | Z => Z
-      | S second => match second with
-        | Z => Z
-        | S third => match third with | Z => Z | S rest => rest end
-        end
-      end
-    end;
+    if let S first := value then
+      if let S second := first then
+        if let S third := second then
+          if let S rest := third then rest else Z
+        else Z
+      else Z
+    else Z;
 
 private def byte_view_nat_drop_power : Nat -> Nat -> Nat :=
     fix drop (power : Nat) (value : Nat) : Nat :=
-      match value with
-      | Z => Z
-      | S rest => match power with
-        | Z => rest
-        | S lower => match lower with
-          | Z => match rest with | Z => Z | S next => next end
-          | S next => match next with
-            | Z => byte_view_nat_drop_four value
-            | S _ => drop lower (drop lower value)
-            end
-          end
-        end
-      end;
+      if let S rest := value then
+        if let S lower := power then
+          if let S next := lower then
+            if let Z := next then byte_view_nat_drop_four value else drop lower (drop lower value)
+          else if let S next := rest then next else Z
+        else rest
+      else Z;
 
 -- Zero means the value is below 2^power.
 -- A successor carries the remainder after subtracting 2^power.
 private def byte_view_before_power : Nat -> Nat -> Nat :=
     fix drop (power : Nat) (value : Nat) : Nat :=
-      match value with
-      | Z => Z
-      | S _ => match power with
-        | Z => value
-        | S lower => drop lower (byte_view_nat_drop_power lower value)
-        end
-      end;
+      if let Z := value then Z
+      else if let S lower := power then drop lower (byte_view_nat_drop_power lower value)
+      else value;
 
 private def byte_view_low_powers : Nat -> Nat -> List Nat :=
     fix split (power : Nat) (value : Nat) : List Nat :=
-      match value with
-      | Z => []
-      | S _ => match power with
-        | Z => [Z]
-        | S lower => match byte_view_before_power power value with
-          | Z => split lower value
-          | S rest => Cons Nat power (split lower rest)
-          end
-        end
-      end;
+      if let Z := value then []
+      else if let S lower := power then
+        if let S rest := byte_view_before_power power value then Cons Nat power (split lower rest)
+        else split lower value
+      else [Z];
 
 private def byte_view_powers (value : Nat) : Maybe (List Nat) :=
-    match byte_view_before_power 14 value with
-    | Z => Just (List Nat) (byte_view_low_powers 13 value)
-    | S rest => match rest with
-      | Z => Just (List Nat) [14]
-      | S _ => Nothing (List Nat)
-      end
-    end;
+    if let S rest := byte_view_before_power 14 value then
+      if let Z := rest then Just (List Nat) [14] else Nothing (List Nat)
+    else Just (List Nat) (byte_view_low_powers 13 value);
 
 private def byte_view_subtract : List Nat -> Nat -> Maybe Nat :=
     fix subtract (powers : List Nat) (value : Nat) : Maybe Nat :=
-      match powers with
-      | Nil => Just Nat value
-      | Cons power rest => match byte_view_before_power power value with
-        | Z => Nothing Nat
-        | S remainder => subtract rest remainder
-        end
-      end;
+      if let Cons power rest := powers then
+        if let S remainder := byte_view_before_power power value then subtract rest remainder
+        else Nothing Nat
+      else Just Nat value;
 
 private def byte_view_add_offset (origin : List Nat) (offset : List Nat) : Maybe (List Nat) :=
-    match origin with
-    | Nil => Just (List Nat) offset
-    | Cons _ _ => match offset with
-      | Nil => Just (List Nat) origin
-      | Cons _ _ => byte_view_powers (byte_position_of_powers offset (byte_position_of_powers origin Z))
-      end
-    end;
+    if let Nil := origin then Just (List Nat) offset
+    else if let Nil := offset then Just (List Nat) origin
+    else byte_view_powers (byte_position_of_powers offset (byte_position_of_powers origin Z));
 
 private def byte_view_drop_four (input : List Nat) : List Nat :=
-    match input with
-    | Nil => input
-    | Cons _ first => match first with
-      | Nil => first
-      | Cons _ second => match second with
-        | Nil => second
-        | Cons _ third => match third with | Nil => third | Cons _ rest => rest end
-        end
-      end
-    end;
+    if let Cons _ first := input then
+      if let Cons _ second := first then
+        if let Cons _ third := second then
+          if let Cons _ rest := third then rest else third
+        else second
+      else first
+    else input;
 
 private def byte_view_drop_power : Nat -> List Nat -> List Nat :=
     fix drop (power : Nat) (input : List Nat) : List Nat :=
-      match power with
-      | Z => match input with | Nil => input | Cons _ rest => rest end
-      | S lower => match lower with
-        | Z => match input with
-          | Nil => input
-          | Cons _ first => match first with | Nil => first | Cons _ rest => rest end
-          end
-        | S next => match next with
-          | Z => byte_view_drop_four input
-          | S _ => drop lower (drop lower input)
-          end
-        end
-      end;
+      if let S lower := power then
+        if let S next := lower then
+          if let Z := next then byte_view_drop_four input else drop lower (drop lower input)
+        else if let Cons _ first := input then
+          if let Cons _ rest := first then rest else first
+        else input
+      else if let Cons _ rest := input then rest else input;
 
 private def byte_view_seek : List Nat -> List Nat -> List Nat :=
     fix seek (powers : List Nat) (pending : List Nat) : List Nat :=
-      match powers with
-      | Nil => pending
-      | Cons power rest => seek rest (byte_view_drop_power power pending)
-      end;
+      if let Cons power rest := powers then seek rest (byte_view_drop_power power pending) else pending;
 
 def byte_view_from_list (input : List Nat) : Either ByteValidationError CheckedByteView :=
     match byte_validate_16k input with
     | Left error => Left ByteValidationError CheckedByteView error
-    | Right extent => match byte_view_powers extent with
-      | Nothing => Left ByteValidationError CheckedByteView (ByteValidationInputLimit extent)
-      | Just span => Right ByteValidationError CheckedByteView
-          (ByteViewOf input (MkPair (List Nat) (List Nat) [] span))
-      end
+    | Right extent =>
+      if let Just span := byte_view_powers extent then
+        Right ByteValidationError CheckedByteView (ByteViewOf input (MkPair (List Nat) (List Nat) [] span))
+      else Left ByteValidationError CheckedByteView (ByteValidationInputLimit extent)
     end;
 
 def byte_view_length (view : CheckedByteView) : Nat :=
-    match view with | ByteViewOf _ range =>
-      match range with | MkPair _ length_powers => byte_position_of_powers length_powers Z end
-    end;
+    let (ByteViewOf _ range) := view in
+    let (MkPair _ length_powers) := range in byte_position_of_powers length_powers Z;
 
 def byte_view_slice (view : CheckedByteView) (offset : Nat) (count : Nat) : Either ByteViewError CheckedByteView :=
     let (ByteViewOf owner range) := view in
     let (MkPair start_powers length_powers) := range in
     let extent : Nat := byte_position_of_powers length_powers Z in
     let error : ByteViewError := ByteViewSliceOutOfBounds offset count extent in
-    match byte_view_powers offset with
-    | Nothing => Left ByteViewError CheckedByteView error
-    | Just offset_powers => match byte_view_subtract offset_powers extent with
-      | Nothing => Left ByteViewError CheckedByteView error
-      | Just remaining => match byte_view_powers count with
-        | Nothing => Left ByteViewError CheckedByteView error
-        | Just count_powers => match byte_view_subtract count_powers remaining with
-          | Nothing => Left ByteViewError CheckedByteView error
-          | Just _ => match byte_view_add_offset start_powers offset_powers with
-            | Nothing => Left ByteViewError CheckedByteView error
-            | Just absolute_powers => Right ByteViewError CheckedByteView
+    if let Just offset_powers := byte_view_powers offset then
+      if let Just remaining := byte_view_subtract offset_powers extent then
+        if let Just count_powers := byte_view_powers count then
+          if let Just _ := byte_view_subtract count_powers remaining then
+            if let Just absolute_powers := byte_view_add_offset start_powers offset_powers then
+              Right ByteViewError CheckedByteView
                 (ByteViewOf owner (MkPair (List Nat) (List Nat) absolute_powers count_powers))
-            end
-          end
-        end
-      end
-    end;
+            else Left ByteViewError CheckedByteView error
+          else Left ByteViewError CheckedByteView error
+        else Left ByteViewError CheckedByteView error
+      else Left ByteViewError CheckedByteView error
+    else Left ByteViewError CheckedByteView error;
 
 def byte_view_slice_exact (view : CheckedByteView) (offset : Nat) (count : Nat)
-    : Either ByteViewError (ByteView count) :=
-    match byte_view_slice view offset count with
+    : Either ByteViewError (ByteView count) := match byte_view_slice view offset count with
     | Left error => Left ByteViewError (ByteView count) error
     | Right slice => Right ByteViewError (ByteView count) (IndexedByteViewValue count slice)
     end;
 
 def byte_view_as_checked (size : Nat) (view : ByteView size) : CheckedByteView :=
-    match view with | IndexedByteViewValue checked => checked end;
+    let (IndexedByteViewValue checked) := view in checked;
 
 def byte_view_read (view : CheckedByteView) (index : Nat) : Either ByteViewError Nat :=
     let (ByteViewOf owner range) := view in
     let (MkPair start_powers length_powers) := range in
     let extent : Nat := byte_position_of_powers length_powers Z in
     let error : ByteViewError := ByteViewIndexOutOfBounds index extent in
-    match byte_view_powers index with
-    | Nothing => Left ByteViewError Nat error
-    | Just index_powers => match byte_view_subtract index_powers extent with
-      | Nothing => Left ByteViewError Nat error
-      | Just remaining => match remaining with
-        | Z => Left ByteViewError Nat error
-        | S _ => match byte_view_seek index_powers (byte_view_seek start_powers owner) with
-          | Nil => Left ByteViewError Nat error
-          | Cons byte _ => Right ByteViewError Nat byte
-          end
-        end
-      end
-    end;
+    if let Just index_powers := byte_view_powers index then
+      if let Just remaining := byte_view_subtract index_powers extent then
+        if let Z := remaining then Left ByteViewError Nat error
+        else if let Cons byte _ := byte_view_seek index_powers (byte_view_seek start_powers owner) then
+          Right ByteViewError Nat byte
+        else Left ByteViewError Nat error
+      else Left ByteViewError Nat error
+    else Left ByteViewError Nat error;
