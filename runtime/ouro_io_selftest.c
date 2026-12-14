@@ -151,6 +151,120 @@ static ouro_v *invalid_loop_condition(ouro_env *env, ouro_v *state)
 	return ouro_apply(ouro_io_prim_req("ouro.runtime.pure"), ouro_nat(256));
 }
 
+enum scalar_expectation { SCALAR_BITS, SCALAR_TRUE, SCALAR_FALSE, SCALAR_JUST, SCALAR_NOTHING };
+
+static int scalar_result_matches(ouro_v *result, enum scalar_expectation shape, uint64_t expected)
+{
+	uint64_t actual;
+	if (result == NULL)
+		return 0;
+	if (shape == SCALAR_TRUE || shape == SCALAR_FALSE)
+		return result->n == 0 && result->tag == (shape == SCALAR_FALSE);
+	if (shape == SCALAR_NOTHING)
+		return result->tag == 0 && result->n == 0;
+	if (shape == SCALAR_JUST) {
+		if (result->tag != 1 || result->n != 1)
+			return 0;
+		result = OURO_F(result, 0);
+	}
+	return ouro_nat_to_u64(result, &actual) && actual == expected;
+}
+
+static int scalar_operations_check(void)
+{
+	static const struct {
+		const char *key;
+		uint64_t left, right;
+		enum scalar_expectation shape;
+		uint64_t expected;
+	} binary[] = {
+		{"ouro.i8.add.wrap", 127, 1, SCALAR_BITS, 128},
+		{"ouro.i8.mul.wrap", 128, 2, SCALAR_BITS, 0},
+		{"ouro.i8.shr", 0x80, 9, SCALAR_BITS, 0xc0},
+		{"ouro.i8.shl", 1, 16, SCALAR_BITS, 1},
+		{"ouro.i8.lt", 128, 127, SCALAR_TRUE, 0},
+		{"ouro.i8.add.checked", 127, 1, SCALAR_NOTHING, 0},
+		{"ouro.i8.sub.checked", 128, 1, SCALAR_NOTHING, 0},
+		{"ouro.i8.mul.checked", 192, 2, SCALAR_JUST, 128},
+		{"ouro.i16.div.checked", 0xfff9, 3, SCALAR_JUST, 0xfffe},
+		{"ouro.i16.rem.checked", 0xfff9, 3, SCALAR_JUST, 0xffff},
+		{"ouro.i16.rem.checked", 7, 0xfffd, SCALAR_JUST, 1},
+		{"ouro.i16.xor", 0x5500, 0x5050, SCALAR_BITS, 0x0550},
+		{"ouro.u16.shr", 0x8000, 17, SCALAR_BITS, 0x4000},
+		{"ouro.u16.lt", UINT16_MAX, 0, SCALAR_FALSE, 0},
+		{"ouro.u16.eq", UINT16_MAX, UINT16_MAX, SCALAR_TRUE, 0},
+		{"ouro.u16.add.checked", UINT16_MAX, 1, SCALAR_NOTHING, 0},
+		{"ouro.u16.sub.checked", 0, 1, SCALAR_NOTHING, 0},
+		{"ouro.u16.mul.checked", 256, 256, SCALAR_NOTHING, 0},
+		{"ouro.u16.div.checked", UINT16_MAX, 0, SCALAR_NOTHING, 0},
+		{"ouro.i64.and", UINT64_MAX, UINT64_C(1) << 63, SCALAR_BITS, UINT64_C(1) << 63},
+		{"ouro.i64.or", UINT64_C(1) << 63, 1, SCALAR_BITS, (UINT64_C(1) << 63) + 1},
+		{"ouro.i64.sub.wrap", 0, 1, SCALAR_BITS, UINT64_MAX},
+		{"ouro.i64.shr", UINT64_C(1) << 63, 63, SCALAR_BITS, UINT64_MAX},
+		{"ouro.i64.mul.checked", UINT64_C(1) << 63, UINT64_MAX, SCALAR_NOTHING, 0},
+		{"ouro.i64.div.checked", UINT64_C(1) << 63, UINT64_MAX, SCALAR_NOTHING, 0},
+		{"ouro.i64.rem.checked", UINT64_C(1) << 63, UINT64_MAX, SCALAR_NOTHING, 0},
+		{"ouro.i64.div.checked", UINT64_C(1) << 63, 2, SCALAR_JUST, UINT64_C(3) << 62},
+		{"ouro.f32.add", 0x3f800000, 0x33800000, SCALAR_BITS, 0x3f800000},
+		{"ouro.f32.sub", 0x40800000, 0x3fc00000, SCALAR_BITS, 0x40200000},
+		{"ouro.f32.mul", 0xbf800000, 0, SCALAR_BITS, 0x80000000},
+		{"ouro.f32.div", 0x3fc00000, 0x40000000, SCALAR_BITS, 0x3f400000},
+		{"ouro.f32.div", 0x3f800000, 0x80000000, SCALAR_BITS, 0xff800000},
+		{"ouro.f32.eq", 0x7fc00001, 0x7fc00001, SCALAR_FALSE, 0},
+		{"ouro.f32.lt", 0xbf800000, 0x80000000, SCALAR_TRUE, 0},
+		{"ouro.f64.add", UINT64_C(0x3ff0000000000000), UINT64_C(0x3cb0000000000000),
+		 SCALAR_BITS, UINT64_C(0x3ff0000000000001)},
+		{"ouro.f64.div", UINT64_C(0x4008000000000000), UINT64_C(0x4000000000000000),
+		 SCALAR_BITS, UINT64_C(0x3ff8000000000000)},
+		{"ouro.f64.div", UINT64_C(0xbff0000000000000), 0, SCALAR_BITS, UINT64_C(0xfff0000000000000)},
+		{"ouro.f64.eq", 0, UINT64_C(0x8000000000000000), SCALAR_TRUE, 0},
+		{"ouro.f64.lt", 0, UINT64_C(0x7ff8000012345678), SCALAR_FALSE, 0}
+	};
+	static const struct {
+		const char *key;
+		uint64_t bits;
+		enum scalar_expectation shape;
+		uint64_t expected;
+	} unary[] = {
+		{"ouro.i8.from_nat.checked", 127, SCALAR_JUST, 127},
+		{"ouro.i8.from_nat.checked", 128, SCALAR_NOTHING, 0},
+		{"ouro.i16.from_nat.checked", 32768, SCALAR_NOTHING, 0},
+		{"ouro.u16.from_nat.checked", UINT16_MAX, SCALAR_JUST, UINT16_MAX},
+		{"ouro.i32.from_nat.checked", INT32_MAX, SCALAR_JUST, INT32_MAX},
+		{"ouro.i64.from_nat.checked", INT64_MAX, SCALAR_JUST, INT64_MAX},
+		{"ouro.i64.from_nat.checked", UINT64_C(1) << 63, SCALAR_NOTHING, 0},
+		{"ouro.i64.to_nat.bits", UINT64_MAX, SCALAR_BITS, UINT64_MAX},
+		{"ouro.convert.i8.i32.sext", 0x80, SCALAR_BITS, UINT32_C(0xffffff80)},
+		{"ouro.convert.i16.i32.sext", 0xffff, SCALAR_BITS, UINT32_MAX},
+		{"ouro.convert.i32.i64.sext", 0x80000000, SCALAR_BITS, UINT64_C(0xffffffff80000000)},
+		{"ouro.convert.u16.u32.zext", UINT16_MAX, SCALAR_BITS, UINT16_MAX},
+		{"ouro.convert.u32.f32.reinterpret", 0x80000000, SCALAR_BITS, 0x80000000},
+		{"ouro.convert.f32.u32.reinterpret", 0x7fa00007, SCALAR_BITS, 0x7fa00007},
+		{"ouro.convert.u64.f64.reinterpret", UINT64_C(0x7ff0000000000001),
+		 SCALAR_BITS, UINT64_C(0x7ff0000000000001)},
+		{"ouro.convert.f64.u64.reinterpret", UINT64_C(0x8000000000000000),
+		 SCALAR_BITS, UINT64_C(0x8000000000000000)},
+		{"ouro.convert.i32.f32.float", 16777217, SCALAR_BITS, 0x4b800000},
+		{"ouro.convert.i32.f64.float", 0xfffffffe, SCALAR_BITS, UINT64_C(0xc000000000000000)}
+	};
+	size_t i;
+	for (i = 0; i < sizeof binary / sizeof binary[0]; i++) {
+		ouro_v *partial = ouro_apply(ouro_io_prim_req(binary[i].key), ouro_nat_u64(binary[i].left));
+		ouro_v *result = ouro_apply(partial, ouro_nat_u64(binary[i].right));
+		if (!scalar_result_matches(result, binary[i].shape, binary[i].expected))
+			return fail(binary[i].key);
+	}
+	for (i = 0; i < sizeof unary / sizeof unary[0]; i++) {
+		ouro_v *result = ouro_apply(ouro_io_prim_req(unary[i].key), ouro_nat_u64(unary[i].bits));
+		if (!scalar_result_matches(result, unary[i].shape, unary[i].expected))
+			return fail(unary[i].key);
+	}
+	if (ouro_io_prim("ouro.f32.add.wrap") || ouro_io_prim("ouro.f64.to_nat.bits") ||
+	    ouro_io_prim("ouro.i64.div") || ouro_io_prim("ouro.convert.f32.i32.float"))
+		return fail("invalid numeric operation accepted");
+	return 0;
+}
+
 static int runtime_operations_check(void)
 {
 	ouro_v *action;
@@ -225,6 +339,8 @@ static int runtime_operations_check(void)
 	result = ouro_apply(ouro_io_prim_req("ouro.u32.to_nat.bits"), value);
 	if (!ouro_nat_to_u64(result, &wide) || wide != UINT32_MAX)
 		return fail("U32 to Nat conversion lost the high bit");
+	if (scalar_operations_check() != 0)
+		return 1;
 	loop_tests = 0;
 	loop_steps = 0;
 	action = loop_action(3);
@@ -2182,6 +2298,11 @@ int main(int argc, char **argv)
 		w = ouro_apply(ouro_io_prim_req("ouro.u32.add.wrap"), ouro_nat_u64(UINT64_C(4294967296)));
 		(void)ouro_apply(w, ouro_nat(0));
 		return fail("invalid U32 addition returned");
+	}
+	if (argc == 2 && strcmp(argv[1], "--invalid-f32") == 0) {
+		w = ouro_apply(ouro_io_prim_req("ouro.f32.add"), ouro_nat_u64(UINT64_C(1) << 32));
+		(void)ouro_apply(w, ouro_nat(0));
+		return fail("invalid F32 addition returned");
 	}
 	if (argc == 2 && strcmp(argv[1], "--invalid-loop") == 0) {
 		w = ouro_apply(ouro_io_prim_req("ouro.runtime.loop"), ouro_nat(0));

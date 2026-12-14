@@ -482,7 +482,7 @@ def _source_scope_contracts(digests: Mapping[str, FileDigest]) -> dict:
     }
 
 
-def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = False,
+def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = False, bridge2: bool = False,
                         parse_bytes: ImportBytesParser | None = None
                         ) -> Tuple[Dict[str, List[str]], Dict[str, FileDigest], str]:
     unit_graph, captured = capture_unit_inputs([root for _tag, _mod, root, _file in FRONTEND_TUS],
@@ -529,6 +529,7 @@ def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = Fal
         {
             "kind": "ouro.frontend.full.v5",
             "historical_bridge": historical_bridge,
+            "bridge2": bridge2,
             "fuel": fuel,
             "tus": [
                 {
@@ -549,10 +550,11 @@ def all_frontend_inputs(ouro1: Path, fuel: str, *, historical_bridge: bool = Fal
 
 
 def _tu_key_inputs(tag: str, mod: str, root: str, units: Sequence[str], digests: Mapping[str, FileDigest], fuel: str,
-                   *, historical_bridge: bool, close_exports: bool = False) -> dict:
+                   *, historical_bridge: bool, bridge2: bool = False, close_exports: bool = False) -> dict:
     return {
         "kind": "ouro.frontend-tu.v5",
         "historical_bridge": historical_bridge,
+        "bridge2": bridge2,
         "tag": tag,
         "module": mod,
         "root": root,
@@ -774,18 +776,21 @@ def emit_one(
     units: Sequence[str],
     digests: Mapping[str, FileDigest],
     historical_bridge: bool = False,
+    bridge2: bool = False,
     close_exports: bool = False,
     parse_bytes: ImportBytesParser | None = None,
     stdin: int | None = None,
     _checked_c: bytes | None = None,
 ) -> TuReport:
+    if bridge2 and (historical_bridge or cache_enabled or _checked_c is not None):
+        raise RuntimeError("bridge2 requires uncached emission by the first bridge")
     t = Timer()
     if parse_bytes is None:
         parse_bytes = SMC.cached_import_parser()
     bindings = _tu_scope_bindings(root, units, digests, historical_bridge=historical_bridge,
                                   parse_bytes=parse_bytes)
     inputs = _tu_key_inputs(tag, mod, root, units, digests, fuel, historical_bridge=historical_bridge,
-                            close_exports=close_exports)
+                            bridge2=bridge2, close_exports=close_exports)
     key = hash_json({**inputs, **bindings})
     lookup = inputs["lower_ctor_lookup"]
     def_info = lookup["selected"] and lookup["def_info"]
@@ -869,7 +874,7 @@ def emit_one(
         for unit in units:
             cmd.extend(["--unit", unit])
         env = dict(os.environ)
-        if historical_bridge:
+        if historical_bridge or bridge2:
             env.pop("OURO_EMIT_SCOPED_ARITHMETIC", None)
         else:
             env["OURO_EMIT_SCOPED_ARITHMETIC"] = "1"
@@ -890,7 +895,7 @@ def emit_one(
     if not has_export_table:
         raise RuntimeError(f"emit {root} module={mod} missing export table {mod}")
     if raw_output is not None:
-        text = decode_source_text(raw_output, errors="strict" if historical_bridge else "replace")
+        text = decode_source_text(raw_output, errors="strict" if historical_bridge or bridge2 else "replace")
         del raw_output
         export_index = ScopedExportIndex()
         scoped = has_packed_scopes(text, export_index)
@@ -902,8 +907,9 @@ def emit_one(
             return static_index
 
         if not historical_bridge:
+            # The first bridge emits bound getters. Check their exact form before packing bridge2.
             text = packer.hook_prelude_arithmetic(text, units, canonical_units, root, lookup_sources, mod,
-                                                   static_index=current_static_index())
+                                                   installed=bridge2, static_index=current_static_index())
         if pure_scopes and not scoped:
             text = packer.hook_module_pure_scopes(text, tuple(units), mod, static_index=current_static_index())
         if lookup["selected"]:
@@ -1014,14 +1020,18 @@ def regenerate(
     report_path: Optional[Path],
     jobs: int,
     historical_bridge: bool = False,
+    bridge2: bool = False,
     wait_for_abi_slot: Callable[[], bytes] | None = None,
     parse_bytes: ImportBytesParser | None = None,
     checked_pipeline: CheckedPipelineEmission | None = None,
 ) -> dict:
     total = Timer()
     manifest = work / "frontend-regeneration.json"
-    if checked_pipeline is not None and (cache_enabled or historical_bridge or manifest.exists() or out_c.exists()):
+    if checked_pipeline is not None and (
+            cache_enabled or historical_bridge or bridge2 or manifest.exists() or out_c.exists()):
         raise RuntimeError("checked pipeline C requires a fresh cache-disabled current frontend")
+    if bridge2 and (cache_enabled or historical_bridge or manifest.exists() or out_c.exists()):
+        raise RuntimeError("bridge2 requires a fresh cache-disabled frontend")
     work.mkdir(parents=True, exist_ok=True)
     # A parent budget or cgroup limit still applies without host RAM throttling.
     worker_memory_mib = env_int("OURO_FRONTEND_WORKER_MB", 1024)
@@ -1045,7 +1055,7 @@ def regenerate(
     if parse_bytes is None:
         parse_bytes = SMC.cached_import_parser()
     unit_graph, digests, signature = all_frontend_inputs(ouro1, fuel, historical_bridge=historical_bridge,
-                                                         parse_bytes=parse_bytes)
+                                                         bridge2=bridge2, parse_bytes=parse_bytes)
     pipeline_units = unit_graph.get(PIPELINE_TU[2], ())
     checked_c = (_checked_pipeline_bytes(checked_pipeline, pipeline_units, digests, fuel)
                  if checked_pipeline is not None else None)
@@ -1179,7 +1189,7 @@ def regenerate(
         checked = {"_checked_c": checked_c} if spec == PIPELINE_TU and checked_c is not None else {}
         return emit_one(ouro1=ouro1, fuel=fuel, work=work, cache_enabled=cache_enabled, tu_cache=tu_cache,
                         tag=tag, mod=mod, root=root, file_name=file_name, units=unit_graph[root],
-                        digests=digests, historical_bridge=historical_bridge, close_exports=True,
+                        digests=digests, historical_bridge=historical_bridge, bridge2=bridge2, close_exports=True,
                         parse_bytes=parse_bytes, stdin=child_stdin, **checked)
 
     scheduled = specs

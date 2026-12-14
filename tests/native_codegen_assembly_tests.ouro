@@ -133,7 +133,8 @@ def assembly_test_negative : List Test :=
 private def assembly_test_shift (typ : MirType) (direction : MirBinary) (count : MirValue)
     : Either NativeCodegenError CodegenEncoded :=
     let program : MirProgram := MirProgramDef [] [] [] 0 in
-    let slots : List CodegenSlot := [CodegenSlotAt 0 typ 40, CodegenSlotAt 1 typ 32, CodegenSlotAt 2 MirU32 48] in
+    let (CodegenFrameOf _ slots) := codegen_slot_layout
+      [MirLocalDef 1 typ, MirLocalDef 0 typ, MirLocalDef 2 MirU32] 32 in
     match codegen_instruction program slots 0 0 (MirBinaryOp 0 direction (MirUse 1) count) with
     | Left error => Left NativeCodegenError CodegenEncoded error
     | Right atoms => codegen_assemble atoms 0 0 end;
@@ -144,22 +145,25 @@ private def assembly_test_shift_count (word : X64Word32) : MirValue :=
 private def assembly_test_shifts : List Test :=
     [assembly_test_encoded "Literal U8 left shift masks to three bits"
         (assembly_test_shift MirU8 MirShl (assembly_test_shift_count (pe_word32 9)))
-        [72,139,68,36,32,209,224,129,224,255,0,0,0,72,137,68,36,40] [] [],
+        [15,182,68,36,36,209,224,136,68,36,37] [] [],
       assembly_test_encoded "Literal U8 right shift by eight saves the unshifted byte"
         (assembly_test_shift MirU8 MirShr (assembly_test_shift_count (pe_word32 8)))
-        [72,139,68,36,32,129,224,255,0,0,0,72,137,68,36,40] [] [],
+        [15,182,68,36,36,136,68,36,37] [] [],
+      assembly_test_encoded "Literal I16 right shift by 17 sign extends the loaded word before SAR by one"
+        (assembly_test_shift MirI16 MirShr (assembly_test_shift_count (pe_word32 17)))
+        [15,183,68,36,36,72,15,191,192,209,248,102,137,68,36,38] [] [],
       assembly_test_encoded "Literal I32 right shift by 33 uses SAR by one"
         (assembly_test_shift MirI32 MirShr (assembly_test_shift_count (pe_word32 33)))
-        [72,139,68,36,32,209,248,137,192,72,137,68,36,40] [] [],
+        [139,68,36,32,209,248,137,68,36,36] [] [],
       assembly_test_encoded "Literal U32 right shift masks a full-width count"
         (assembly_test_shift MirU32 MirShr (assembly_test_shift_count (X64Bytes32 255 255 255 255)))
-        [72,139,68,36,32,193,232,31,137,192,72,137,68,36,40] [] [],
+        [139,68,36,32,193,232,31,137,68,36,36] [] [],
       assembly_test_encoded "Literal U64 left shift by 100 uses a 64-bit operand"
         (assembly_test_shift MirU64 MirShl (assembly_test_shift_count (pe_word32 100)))
         [72,139,68,36,32,72,193,224,36,72,137,68,36,40] [] [],
       assembly_test_encoded "Local U8 right shift loads CL and masks to three bits"
         (assembly_test_shift MirU8 MirShr (MirUse 2))
-        [72,139,68,36,32,72,139,76,36,48,129,225,7,0,0,0,211,232,129,224,255,0,0,0,72,137,68,36,40] [] [],
+        [15,182,68,36,36,139,76,36,32,129,225,7,0,0,0,211,232,136,68,36,37] [] [],
       assembly_test_error CodegenEncoded "An invalid high count byte still fails encoding"
         (assembly_test_shift MirU64 MirShl (assembly_test_shift_count (X64Bytes32 0 0 256 0))) "byte:256"];
 
@@ -177,13 +181,16 @@ private def assembly_test_block_bytes (slots : List CodegenSlot) (instructions :
 
 private def assembly_test_branch (ty : MirType) (successor : List MirInstruction)
     : Either NativeCodegenError CodegenEncoded :=
-    assembly_test_block_bytes [CodegenSlotAt 0 ty 32, CodegenSlotAt 1 ty 40, CodegenSlotAt 2 MirU8 48]
+    let (CodegenFrameOf _ slots) := codegen_slot_layout
+      [MirLocalDef 0 ty, MirLocalDef 1 ty, MirLocalDef 2 MirU8] 32 in
+    assembly_test_block_bytes slots
       [MirCompare 2 MirLess (MirUse 0) (MirUse 1)] (MirBranch (MirUse 2) 1 2) successor;
 
 private def assembly_test_indexed_binary (operation : MirBinary) (left : Nat)
     : Either NativeCodegenError CodegenEncoded :=
-    assembly_test_block_bytes
-      [CodegenSlotAt 0 MirRawPtr 32, CodegenSlotAt 1 MirUSize 40, CodegenSlotAt 2 MirU32 48, CodegenSlotAt 3 MirU32 56]
+    let (CodegenFrameOf _ slots) := codegen_slot_layout
+      [MirLocalDef 0 MirRawPtr, MirLocalDef 1 MirUSize, MirLocalDef 2 MirU32, MirLocalDef 3 MirU32] 32 in
+    assembly_test_block_bytes slots
       [MirLoadAt 3 (MirUse 0) (MirUse 1), MirBinaryOp 2 operation (MirUse left) (MirUse 3)] (MirJump 1) [];
 
 private def assembly_test_scratch : List Test :=
@@ -192,23 +199,23 @@ private def assembly_test_scratch : List Test :=
         [72,139,68,36,32,76,139,84,36,40,76,57,208,15,130,5,0,0,0,233,1,0,0,0,195,15,11] [] [],
       assembly_test_encoded "A signed comparison branches on signed 32-bit flags"
         (assembly_test_branch MirI32 [])
-        [72,139,68,36,32,76,139,84,36,40,68,57,208,15,140,5,0,0,0,233,1,0,0,0,195,15,11] [] [],
+        [139,68,36,32,68,139,84,36,36,68,57,208,15,140,5,0,0,0,233,1,0,0,0,195,15,11] [] [],
       assembly_test_encoded "A comparison read by a successor stays in its slot"
         (assembly_test_branch MirUSize [MirMove 2 (MirUse 2)])
         [72,139,68,36,32,76,139,84,36,40,76,57,208,184,0,0,0,0,15,130,5,0,0,0,233,5,0,0,0,184,1,0,0,0,
-          129,224,255,0,0,0,72,137,68,36,48,72,139,68,36,48,129,248,0,0,0,0,15,133,5,0,0,0,233,1,0,0,0,195,15,11] [] [],
+          136,68,36,48,15,182,68,36,48,129,248,0,0,0,0,15,133,5,0,0,0,233,1,0,0,0,195,15,11] [] [],
       assembly_test_encoded "An indexed U32 word feeds the adjacent sum from R10D"
         (assembly_test_indexed_binary MirAdd 2)
-        [72,139,68,36,32,76,139,84,36,40,70,139,20,16,72,139,68,36,48,68,1,208,137,192,72,137,68,36,48,
+        [72,139,68,36,32,76,139,84,36,40,70,139,20,16,139,68,36,48,68,1,208,137,68,36,48,
           233,0,0,0,0,195,15,11] [] [],
       assembly_test_encoded "An indexed U32 word feeds the adjacent XOR from R10D"
         (assembly_test_indexed_binary MirXor 2)
-        [72,139,68,36,32,76,139,84,36,40,70,139,20,16,72,139,68,36,48,68,49,208,137,192,72,137,68,36,48,
+        [72,139,68,36,32,76,139,84,36,40,70,139,20,16,139,68,36,48,68,49,208,137,68,36,48,
           233,0,0,0,0,195,15,11] [] [],
       assembly_test_encoded "An indexed U32 word read by both operands stays in its slot"
         (assembly_test_indexed_binary MirAdd 3)
-        [72,139,68,36,32,76,139,84,36,40,66,139,4,16,137,192,72,137,68,36,56,72,139,68,36,56,76,139,84,36,56,
-          68,1,208,137,192,72,137,68,36,48,233,0,0,0,0,195,15,11] [] [],
+        [72,139,68,36,32,76,139,84,36,40,66,139,4,16,137,68,36,52,139,68,36,52,68,139,84,36,52,
+          68,1,208,137,68,36,48,233,0,0,0,0,195,15,11] [] [],
       assembly_test_encoded "The selector uses the first type and offset for each sparse slot ID"
         (assembly_test_block_bytes
           [CodegenSlotAt 70000 MirUSize 32, CodegenSlotAt 90000 MirUSize 40, CodegenSlotAt 2 MirU8 48,

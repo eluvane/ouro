@@ -92,7 +92,29 @@ LOCAL_COMPOSED_SOURCES = {**COMPOSED_MODULE_SOURCES, **{
     path: (REPO / path).read_text(encoding="utf-8")
     for path in ("compiler/core.ouro", PACKER.LOWER_LOCAL_LOOKUP_OWNER)}}
 COMPOSED_ARITHMETIC_GETTERS = (("add", 71), ("mul", 81), ("compareNat", 91), ("eqNat", 41),
-                               ("length", 101), ("append", 111), ("sub", 141))
+                               ("length", 101), ("append", 111), ("sub", 141), ("memNat", 161))
+
+
+def mem_nat_helpers(gid: int, eq_gid: int) -> str:
+    thunks = (
+        (f"1_0_0_{gid}_", "ouro_ctor(1,0,0)"),
+        (f"1_0_0_2_0_0_{gid}_", "ouro_ctor(0,0,0)"),
+        (f"2_0_0_2_0_0_{gid}_", "ouro_app(ouro_get(env,3),ouro_get(env,0))"),
+    )
+    functions = (
+        (f"0_2_0_0_{gid}_", f"ouro_case(ouro_app(ouro_app(ouro_g{eq_gid}(),ouro_get(env,4)),"
+         "ouro_get(env,1)),2,(ouro_v *[]){"
+         f"ouro_thunk(ouro_t1_0_0_2_0_0_{gid}_,env),ouro_thunk(ouro_t2_0_0_2_0_0_{gid}_,env)}})"),
+        (f"2_0_0_{gid}_", f"ouro_clos(ouro_f0_2_0_0_{gid}_,env)"),
+        (f"0_{gid}_", "ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
+         f"ouro_thunk(ouro_t1_0_0_{gid}_,env),ouro_clos(ouro_f2_0_0_{gid}_,env)}})"),
+        (f"{gid}_", f"ouro_fix(ouro_f0_{gid}_,env)"),
+    )
+    return ("".join(f"static ouro_v *ouro_t{suffix}(ouro_env *env,ouro_v *arg){{"
+                    f"(void)arg;(void)env;return {body};}}\n" for suffix, body in thunks)
+            + "".join(f"static ouro_v *ouro_f{suffix}(ouro_env *env0,ouro_v *arg){{"
+                      f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {body};}}\n"
+                      for suffix, body in functions))
 
 
 def append_helpers(gid):
@@ -134,7 +156,8 @@ def composed_module_source(module="", *, qualified=True, scopes=False, local=Fal
                 ("add", 71, "std/prelude.ouro"), ("mul", 81, "std/prelude.ouro"),
                 ("compareNat", 91, "std/data.ouro"), ("length", 101, "std/prelude.ouro"),
                 ("append", 111, "std/prelude.ouro"), ("elem", 121, "std/data.ouro"),
-                ("orb", 131, "std/prelude.ouro"), ("sub", 141, "std/prelude.ouro"))
+                ("orb", 131, "std/prelude.ouro"), ("sub", 141, "std/prelude.ouro"),
+                ("memNat", 161, "compiler/base.ouro"))
     if local:
         bindings += (("lookup_local", 151, PACKER.LOWER_LOCAL_LOOKUP_OWNER),)
     units = LOCAL_COMPOSED_UNITS if local else COMPOSED_MODULE_UNITS
@@ -143,7 +166,9 @@ def composed_module_source(module="", *, qualified=True, scopes=False, local=Fal
     if scopes:
         rows.append(("module_invalid_maps", 61))
     text = export_source(rows, module,
-                         arities={31: 3, 41: 2, 61: 3, 71: 2, 81: 2, 91: 2, 101: 1, 111: 2, 121: 3, 131: 2, 141: 2, 151: 2})
+                         arities={31: 3, 41: 2, 61: 3, 71: 2, 81: 2, 91: 2, 101: 1, 111: 2, 121: 3, 131: 2, 141: 2, 151: 2, 161: 2})
+    text = re.sub(r"^static ouro_v \*ouro_f(?:0_)?161_\([^\n]*\n", "", text, flags=re.MULTILINE)
+    text = text.replace("static ouro_v *ouro_c161;", mem_nat_helpers(161, 41) + "static ouro_v *ouro_c161;", 1)
     text = re.sub(r"^static ouro_v \*ouro_f(?:0_){0,2}121_\([^\n]*\n", "", text, flags=re.MULTILINE)
     text = text.replace("static ouro_v *ouro_c121;", elem_helpers(121, 131) + "static ouro_v *ouro_c121;", 1)
     text = re.sub(r"^static ouro_v \*ouro_f(?:0_)?111_\([^\n]*\n", "", text, flags=re.MULTILINE)
@@ -1127,7 +1152,7 @@ class LowerLocalLookupSourceControls(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.hook(aliased, units=LOCAL_COMPOSED_UNITS, sources=LOCAL_COMPOSED_SOURCES, installed=True)
         for malformed in (bound, aliased.replace('return "elem_scope";', 'return "unknown_scope";'),
-                          aliased.replace("case 13:return ouro_g121();", "case 13:return ouro_g41();"),
+                          aliased.replace("case 14:return ouro_g121();", "case 14:return ouro_g41();"),
                           aliased.replace("case 0:return ouro_g51();", "case 0:return ouro_g31();")):
             with self.subTest(malformed=malformed[-250:]), self.assertRaises(RuntimeError):
                 current_native_scoped_original(malformed, LOCAL_COMPOSED_UNITS, LOCAL_COMPOSED_UNITS,

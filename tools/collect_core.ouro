@@ -89,8 +89,8 @@ def collect_imports_scan (string_fuel : Nat) : Nat -> List Nat -> List String ->
               | False => scan remaining rest paths
               | True => scan remaining (source_skip_ident rest) paths
               end
-            | True => let (MkPair name after) := source_take_ident source in
-                match source_bytes_equal name w_import with
+            | True => let after : List Nat := source_skip_ident rest in
+                match source_word_at w_import source with
                 | False => scan remaining after paths
                 | True => match skip_ws_i after with
                   | Nil => scan remaining after paths
@@ -274,11 +274,11 @@ private def collect_path_parent (base : String) : String :=
     else directory;
 
 private def collect_path_from_parent (parent : String) (spelling : String) : String :=
-    collect_path_normalize (str_cat3 parent "/" spelling);
+    str_cat3 parent "/" spelling;
 
 def collect_path_resolve (base : String) (spelling : String) : String :=
     if path_is_abs spelling then collect_path_normalize spelling
-    else collect_path_from_parent (collect_path_parent base) spelling;
+    else collect_path_normalize (collect_path_from_parent (collect_path_parent base) spelling);
 
 def add_unit (path : String) (seen : List String) : List String :=
   if elem String str_eq path seen then seen else append String seen (singleton String path);
@@ -293,7 +293,7 @@ private def collect_dependencies (State : Type) (walk : State -> String -> IO (E
         | Nil => io_pure (Either String State) (Right String State current)
         | Cons dependency rest =>
             let (MkPair next_parent resolved) := if path_is_abs dependency then
-                MkPair (Maybe String) String parent (collect_path_normalize dependency)
+                MkPair (Maybe String) String parent dependency
               else match parent with
                 | Just directory =>
                     MkPair (Maybe String) String parent (collect_path_from_parent directory dependency)
@@ -312,7 +312,8 @@ private def collect_dependencies (State : Type) (walk : State -> String -> IO (E
 def collect_after (walk : List String -> List String -> String -> IO Col)
   (seen : List String) (vis : List String) (path : String) (src : String) : IO Col :=
   match! collect_dependencies (List String)
-    (fun (current : List String) (dependency : String) => match! walk current vis dependency with
+    (fun (current : List String) (dependency : String) =>
+      match! walk current vis (collect_path_normalize dependency) with
       | ColErr error => io_pure (Either String (List String)) (Left String (List String) error)
       | ColOk paths => io_pure (Either String (List String)) (Right String (List String) paths)
       end) seen path src with
@@ -360,7 +361,10 @@ private def collect_visit (State : Type) (reader : String -> IO (Either CollectR
           | Left error => io_pure (Either String State) (Left String State error)
           | Right source => let active : List String := Cons String path visiting in
               match! collect_dependencies State
-                (fun (current : State) (dependency : String) => visit remaining current active dependency)
+                (fun (current : State) (dependency : String) =>
+                  -- Visit normalizes its input. Removing dot segments can expose a drive prefix.
+                  visit remaining current active
+                    (if str_contains dependency ":" then collect_path_normalize dependency else dependency))
                 state path source with
               | Left error => io_pure (Either String State) (Left String State error)
               | Right completed => io_pure (Either String State)

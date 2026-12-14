@@ -377,6 +377,13 @@ the shared tag-0 nullary. It allocates the table on first use in the static
 bank. Each cell keeps its original tag, arity and child pointer, including
 when another inductive type uses the same constructor layout.
 
+For standalone C programs the Ouro emitter can write a closed chain of eight
+or more such constructors as a single `ouro_ctor_chain` call. The helper
+builds the same cells with `ouro_ctor`. The emitter checks the full chain,
+including the nullary base, within the original expression fuel. It does
+not infer a Nat type from the tags. Named bootstrap modules and browser
+emission retain the expanded form.
+
 Static cells are immutable and never released, so the runtime remembers the
 packed value of a successor chain rooted in the static bank. At most 1 MiB of
 such values is built in the static bank; past that bound, a result that needs
@@ -674,17 +681,26 @@ convergence and fuel. Accelerated function emission runs that same
 liveness check first for managed-root
 functions, preserving unknown-edge and convergence-budget failures.
 
-The [block selector](../compiler/native/codegen_ops.ouro) and the C host
-each prepare `codegen_live_instructions` for one frame and its liveness
-facts. The resulting closure captures the managed root IDs. When roots
-exist, each block checks its successors and propagates the first missing
-fact. Scalar frames receive empty live sets.
-The host retains that closure across block calls within the function.
-It copies each complete annotation result or error back to the caller
-before releasing the block's temporary allocations.
-`codegen_clear_dead_roots` prepares one store per managed slot in frame
-order. Each safepoint filters these stores against its own live set in
-a nested context. If all roots are live it emits no clearing instructions.
+The [Win64 block selector](../compiler/native/codegen_ops.ouro) and the C
+host use `codegen_block_instructions` for one frame and its liveness facts.
+When roots exist, each block checks its successors and propagates the
+first missing fact. Scalar frames receive empty live sets. The host retains
+the closure across block calls within the function. It copies each complete
+annotation result or error to the caller before releasing temporary storage.
+
+At block entry every managed slot may hold a pointer. Before a safepoint,
+the selector schedules every such slot outside the live set for clearing.
+Only live slots may still hold pointers after that clear. Every instruction
+with a managed destination adds it to the candidate set, including the
+result of the safepoint itself. This preserves the old value of a destination
+also read as a call argument. No assumption about cleared slots crosses
+a block boundary.
+
+The host delegates both entry initialization and safepoint clearing to
+the [Ouro root emitter](../compiler/native/codegen_roots.ouro).
+`codegen_clear_planned_roots` selects managed slots in frame order.
+The loop uses volatile R10 as an index and RAX as zero. Each indexed
+store covers one selected slot. A live slot or gap ends the run.
 
 The `codegen_instruction` wrapper covers managed allocation and managed
 context instructions. Unrecognized instruction shapes fall back to the
@@ -747,6 +763,13 @@ The installer requires the canonical Nat shape and representation and Bool
 constructors `True`, `False` in that order with the `ouro.bool` representation.
 Closures without that source owner do not receive this equality binding.
 
+The same owner supplies `memNat`. The installer verifies the typed source,
+the captured Nat followed by the List, and the seven generated helpers,
+including the call to that owner's `eqNat`. Only this definition can use the
+existing C membership operation. During lowering it can consult the current
+expression's index for the exact constant or inductive name list. Other
+queries use the normal List search. No index survives the expression.
+
 The same producer entry point also binds the canonical `std/prelude.ouro`
 `length` declaration to the existing C List length operation. This separate
 List contract requires the exact body and sole `std/types.ouro` import, the
@@ -790,6 +813,12 @@ change checker acceptance or establish native toolchain independence.
 The separately pinned historical bootstrap bridge retains its archived
 arithmetic bindings. Its regeneration mode has distinct cache keys and is not
 exposed by the current tool or frontend CLI.
+When that bridge builds `bridge2`, it emits the bound Nat and List getters
+directly. The driver disables frontend caching and requires that neither
+the output C file nor the regeneration manifest exists. It checks the
+source owners and exact bound getters, including `memNat`, and
+rejects leftover helpers. Current frontend emission still requires the raw
+`memNat` body and its seven helpers.
 
 ### Runtime calls and filesystem operations
 
@@ -824,9 +853,13 @@ the same checked-body, complete-pointee and matching-contract requirements.
 C host filesystem read/write and string `of_char_codes` are length-based
 temporary adapters for native PE emission.
 The temporary C host also executes the checked Runtime pure, bind and loop
-operations, checked Nat-to-U8/U32/U64 conversion and wrapping U8 subtraction.
-These adapters preserve deferred, reusable actions and reject malformed loop
-flags; they do not implement Windows extern calls or authorize programs.
+operations and the pure [numeric operations](architecture.md#machine-words).
+The new integer bindings validate operand widths and represent signed values
+by their unsigned bits. Floating-point bindings rely on the host's binary32
+and binary64 arithmetic. The checker validates primitive identities and
+signatures. These operations add no kernel reduction rules. The adapters
+preserve deferred actions and reject malformed loop flags. Windows externs
+remain outside the C host.
 
 Windows handle validity, size queries, binary transfers, reparse attributes,
 truncation and close results remain runtime assumptions. The write guard

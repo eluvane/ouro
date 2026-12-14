@@ -82,21 +82,20 @@ def taint_expr (t : TaintIds) : Ast -> List Nat -> TaintFlow := fun (root : Ast)
               MkFlow (flow_tainted re) (flow_reported re) (taint_append(flow_issues re, flow_issues rt))
           | AApp f x => let rf : TaintFlow := descend f env in
               let rx : TaintFlow := descend x env in
-              let hit : Bool := if let Just hid := ast_app_head f then
-                  andb (mem Nat eq_nat hid (taint_sinks t)) (andb(flow_tainted rx, notb (flow_reported rf)))
-                else False in
+              let sink : Maybe Nat := if andb(flow_tainted rx, notb (flow_reported rf)) then
+                  ast_app_head f else Nothing Nat in
+              let hit : Bool := if let Just hid := sink then mem Nat eq_nat hid (taint_sinks t) else False in
               let sink_issues : List TaintIssue := if hit then
-                  if let Just hid := ast_app_head f then taint_sink_issues hid x else taint_inil
+                  if let Just hid := sink then taint_sink_issues hid x else taint_inil
                 else taint_inil in
               MkFlow (orb(flow_tainted rf, flow_tainted rx)) (orb(hit, flow_reported rf))
                 (taint_append(flow_issues rf, taint_append(flow_issues rx, sink_issues)))
           | ANamedCall head rows => let values : List Ast := map (Pair Nat Ast) Ast (snd Nat Ast) rows in
               let rf : TaintFlow := descend head env in
               let rx : TaintFlow := taint_fold(fun (value : Ast) => descend value env, values) in
-              let sink : Maybe Nat := ast_app_head head in
-              let hit : Bool := if let Just hid := sink then
-                  andb (mem Nat eq_nat hid (taint_sinks t)) (andb(flow_tainted rx, notb (flow_reported rf)))
-                else False in
+              let sink : Maybe Nat := if andb(flow_tainted rx, notb (flow_reported rf)) then
+                  ast_app_head head else Nothing Nat in
+              let hit : Bool := if let Just hid := sink then mem Nat eq_nat hid (taint_sinks t) else False in
               let sink_issues : List TaintIssue := if let Just hid := sink then
                   if hit then
                     if ast_any(fun (value : Ast) => ast_is tag_hole value, values) then
@@ -141,11 +140,8 @@ def taint_expr (t : TaintIds) : Ast -> List Nat -> TaintFlow := fun (root : Ast)
           end
       end) (ast_size root) root initial_env;
 
-def taint_vars : Ast -> List Nat := fun (root : Ast) =>
-    (fix taint_vars (fuel : Nat) (a : Ast) : List Nat :=
-      if let S remaining := fuel then let descend (child : Ast) : List Nat := taint_vars remaining child in
-        if let Just id := ast_var_id a then [id] else concat_map Ast Nat descend (ast_children a)
-      else Nil Nat) (ast_size root) root;
+def taint_vars : Ast -> List Nat :=
+    ast_collect Nat (fun (a : Ast) => if let AVar id := a then [id] else Nil Nat);
 
 -- Distinct secret ids the tree mentions, in first-occurrence order.
 def taint_secrets_in (t : TaintIds) (a : Ast) : List Nat :=

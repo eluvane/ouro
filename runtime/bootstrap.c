@@ -282,7 +282,7 @@ static ouro_v *names_list(const struct core_body *bodies, ouro_v **orig_ids,
 }
 
 static ouro_v *export_pieces_chunk(ouro_v **ids, int start, int count,
-				   ouro_v *dummy)
+				   ouro_v *ir)
 {
 	ouro_v *list = ouro_ctor(0, 0, 0);
 	int i;
@@ -290,7 +290,7 @@ static ouro_v *export_pieces_chunk(ouro_v **ids, int start, int count,
 		ouro_v *pair[2];
 		ouro_v *cell[2];
 		pair[0] = ids[start + i];
-		pair[1] = dummy;
+		pair[1] = ir;
 		cell[0] = ouro_ctor(0, 2, pair);
 		cell[1] = list;
 		list = ouro_ctor(1, 2, cell);
@@ -1145,6 +1145,7 @@ int main(int argc, char **argv)
 		ouro_v *metadata;
 		ouro_v *prepare_cores;
 		ouro_v *emit_g;
+		int module_emission = mod[0] != 0 || emit_browser_u64;
 		ouro_v *emit_f;
 		ouro_v *emit_ex_names;
 		ouro_v *emit_ex_vals;
@@ -1240,8 +1241,12 @@ int main(int argc, char **argv)
 
 		extract_with = find_in("extract_term_with", ouro_export_count_be(),
 				       ouro_export_name_be, ouro_export_value_be);
-		emit_g = find_in("emit_global", ouro_export_count_be(),
-				 ouro_export_name_be, ouro_export_value_be);
+		if (module_emission)
+			emit_g = find_in("emit_globals", ouro_export_count_be(),
+					 ouro_export_name_be, ouro_export_value_be);
+		else
+			emit_g = find_in("emit_global", ouro_export_count_be(),
+					 ouro_export_name_be, ouro_export_value_be);
 		emit_f = find_in("emit_fwd", ouro_export_count_be(),
 			      ouro_export_name_be, ouro_export_value_be);
 		emit_ex_names = find_in("emit_export_names", ouro_export_count_be(),
@@ -1305,6 +1310,7 @@ int main(int argc, char **argv)
 			      (strcmp(nm, "add") == 0 || strcmp(nm, "mul") == 0 ||
 			       strcmp(nm, "sub") == 0 ||
 			       strcmp(nm, "compareNat") == 0 || strcmp(nm, "eqNat") == 0 ||
+			       strcmp(nm, "memNat") == 0 ||
 			       strcmp(nm, "length") == 0 || strcmp(nm, "append") == 0)) &&
 			    !(g_ntype > 0 && is_fast_shape_mismatch(nm))) {
 				unsigned long gid = as_nat(ids[i]);
@@ -1316,21 +1322,24 @@ int main(int argc, char **argv)
 			}
 			{
 				ouro_v *ir;
-				ouro_v *g1;
 				ouro_v *chunk;
 				ir = ouro_apply(ouro_apply(extract_with, type_ids_v),
 					      bodies[i].term);
 				if (g_ntype > 0 || g_str_base > 0)
 					ir = rewrite_jsir(ir);
-				g1 = ouro_apply(emit_g, ids[i]);
-				if (g1 == 0 || g1->tag != OURO_TAG_CLOS) {
-					fprintf(stderr,
-						"ouro1: emit_global id[%d] not a function\n",
-						i);
-					backend_failed = 1;
-					goto backend_done;
+				if (module_emission) {
+					chunk = ouro_apply(emit_g, export_pieces_chunk(ids, i, 1, ir));
+				} else {
+					ouro_v *g1 = ouro_apply(emit_g, ids[i]);
+					if (g1 == 0 || g1->tag != OURO_TAG_CLOS) {
+						fprintf(stderr,
+							"ouro1: emit_global id[%d] not a function\n",
+							i);
+						backend_failed = 1;
+						goto backend_done;
+					}
+					chunk = ouro_apply(g1, ir);
 				}
-				chunk = ouro_apply(g1, ir);
 				ouro_write_codes(chunk, stdout);
 				ouro_heap_reset();
 			}

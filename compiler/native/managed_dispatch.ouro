@@ -1,0 +1,276 @@
+-- Keep checked Core identities through closure conversion and case lowering.
+-- Only the full driver imports process, HTTP, temporary file and heap services.
+import "managed_word.ouro", "managed_string_lists.ouro", "managed_string_replace.ouro",
+  "managed_string_split.ouro", "managed_string_decimal.ouro", "managed_stdio.ouro",
+  "managed_stdin.ouro", "managed_startup.ouro", "managed_time.ouro", "managed_fs_copy.ouro",
+  "managed_files.ouro", "managed_files_status.ouro", "managed_directories.ouro", "managed_realpath.ouro",
+  "managed_fs_rename.ouro", "managed_fs_replace.ouro", "managed_model.ouro", "../primitive_model.ouro",
+  "lower_model.ouro", "managed_strings.ouro", "managed_string_access.ouro", "managed_string_sum.ouro",
+  "managed_string_search.ouro", "managed_actions.ouro", "managed_raw.ouro", "managed_fs_kind.ouro",
+  "managed_fs_predicates.ouro", "managed_fs_mutations.ouro", "managed_parallel_u32.ouro", "managed_terms_common.ouro",
+  "managed_fast_nat.ouro", "managed_fast_nat_mul.ouro", "managed_nat_arithmetic.ouro",
+  "managed_extern.ouro", "managed_u32_worker.ouro", "mir_model.ouro", "../file_check_model.ouro",
+  "../file_check_environment.ouro", "../file_elab_lookup.ouro", "managed_closures.ouro", "../erasure.ouro",
+  "lower_types.ouro", "managed_case.ouro", "managed_nat_shapes.ouro", "managed_join_shape.ouro",
+  "managed_string_join.ouro";
+
+def ManagedPrimitiveCall : Type :=
+    ManagedCompiler -> ManagedStep -> ManagedScope -> Nat -> PrimitiveId -> Maybe CoreTerm ->
+      List CoreTerm -> ManagedState -> Either NativeLowerError ManagedResult;
+
+def ManagedIntrinsicValue : Type := ManagedCompiler -> PrimitiveId -> ManagedState -> Either NativeLowerError ManagedResult;
+
+def managed_primitive_with (service : Unit -> Either NativeLowerError ManagedResult)
+    (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (primitive : PrimitiveId) (specialization : Maybe CoreTerm) (arguments : List CoreTerm) (state : ManagedState)
+    : Either NativeLowerError ManagedResult := match primitive with
+    | PrimitiveWordOperation word operation => managed_word_operation compiler step scope word operation arguments state
+    | PrimitiveWordConversion from into operation => managed_word_conversion compiler step scope from into operation arguments state
+    | PrimitiveWordFromNat word => managed_word_from_nat compiler step scope fuel word arguments state
+    | PrimitiveU8Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveU32Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveU64Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveI32Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveI8Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveI16Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveU16Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveI64Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveF32Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveF64Type => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveUSizeType => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveRawPtrType => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveRuntimeType => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveRawFnType => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveStringType => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveWordToNat word => managed_word_to_nat compiler step scope word arguments state
+    | PrimitiveStringOperation operation => match operation with
+      | PrimitiveStringConcat => managed_string_binary_values step scope (managed_string_concat_values compiler) arguments state
+      | PrimitiveStringEqual => managed_string_equality compiler step scope fuel arguments state
+      | PrimitiveStringLength => managed_string_unary step scope (managed_string_length_value compiler) arguments state
+      | PrimitiveStringByteAt => managed_string_binary_values step scope (managed_string_byte_at_value compiler) arguments state
+      | PrimitiveStringSlice => managed_string_ternary step scope (managed_string_slice_value compiler) arguments state
+      | PrimitiveStringOfNat => managed_string_unary step scope (managed_string_of_nat_value compiler) arguments state
+      | PrimitiveStringToCodes => managed_string_unary step scope (managed_string_to_codes_value compiler) arguments state
+      | PrimitiveStringOfCodes => managed_string_unary step scope (managed_string_of_codes_value compiler) arguments state
+      | PrimitiveStringStarts => managed_string_binary_values step scope (managed_string_starts_values compiler) arguments state
+      | PrimitiveStringEnds => managed_string_binary_values step scope (managed_string_ends_values compiler) arguments state
+      | PrimitiveStringContains => managed_string_binary_values step scope (managed_string_contains_values compiler) arguments state
+      | PrimitiveStringIndex => managed_string_binary_values step scope (managed_string_index_values compiler) arguments state
+      | PrimitiveStringSplit => managed_string_binary_values step scope (managed_string_split_values compiler) arguments state
+      | PrimitiveStringReplace => managed_string_ternary step scope (managed_string_replace_values compiler) arguments state
+      | PrimitiveStringLessEqual => managed_string_binary_values step scope (managed_string_less_equal_values compiler) arguments state
+      | PrimitiveStringTokens => managed_string_unary step scope (managed_string_tokens_value compiler) arguments state end
+    | PrimitiveStringSumU32 => managed_string_ternary step scope (managed_string_sum_u32_value compiler) arguments state
+    | PrimitiveErasedApply => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveErasedFunction => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveParallelU32Start => managed_parallel_u32_primitive compiler step scope fuel arguments state
+    | PrimitiveRuntimePure => managed_runtime_pure compiler step scope arguments state
+    | PrimitiveRuntimeBind => managed_runtime_bind compiler step scope arguments state
+    | PrimitiveRuntimeLoop => managed_runtime_loop compiler step scope arguments state
+    | PrimitiveRawNull => managed_raw_null compiler arguments state
+    | PrimitiveRawLoad => managed_raw_storage compiler step scope fuel specialization False arguments state
+    | PrimitiveRawStore => managed_raw_storage compiler step scope fuel specialization True arguments state
+    | PrimitiveRawAddWrap => managed_raw_add compiler step scope arguments state
+    | PrimitiveRawCast => managed_raw_cast compiler step scope arguments state
+    | PrimitiveRawToBits => managed_raw_bits compiler step scope False arguments state
+    | PrimitiveRawFromBits => managed_raw_bits compiler step scope True arguments state
+    | PrimitiveFnCall => managed_fn_call compiler step scope fuel specialization arguments state
+    | PrimitiveStdoutWrite => managed_stdio_primitive compiler step scope ManagedStdoutWrite arguments state
+    | PrimitiveStderrWrite => managed_stdio_primitive compiler step scope ManagedStderrWrite arguments state
+    | PrimitiveStdoutFlush => managed_stdio_primitive compiler step scope ManagedStdoutFlush arguments state
+    | PrimitiveProcessExit => managed_stdio_primitive compiler step scope ManagedProcessExit arguments state
+    | PrimitiveArgv => managed_startup_primitive compiler step scope False arguments state
+    | PrimitiveEnvGet => managed_startup_primitive compiler step scope True arguments state
+    | PrimitiveTimeNow => managed_time_primitive compiler arguments state
+    | PrimitiveManagedAllocatedRequestedBytes => service MkUnit
+    | PrimitiveFileKind => managed_fs_kind_primitive compiler step scope arguments state
+    | PrimitiveFileExists => managed_fs_predicate_primitive compiler step scope False arguments state
+    | PrimitiveFileIsDirectory => managed_fs_predicate_primitive compiler step scope True arguments state
+    | PrimitiveDirectoryCreate => managed_fs_mutation_primitive compiler step scope True arguments state
+    | PrimitivePathRemove => managed_fs_mutation_primitive compiler step scope False arguments state
+    | PrimitiveFileCopy => managed_copy_primitive compiler step scope arguments state
+    | PrimitiveFileRename => managed_rename_primitive compiler step scope arguments state
+    | PrimitiveFileReplace => managed_replace_primitive compiler step scope arguments state
+    | PrimitiveFileRealpath => managed_realpath_primitive compiler step scope arguments state
+    | PrimitiveFileTemp => service MkUnit
+    | PrimitiveFileTempIn => service MkUnit
+    | PrimitiveProcessBounded => service MkUnit
+    | PrimitiveProcessBoundedAt => service MkUnit
+    | PrimitiveProcessInherit => service MkUnit
+    | PrimitiveProcessCapture => service MkUnit
+    | PrimitiveHttpPost => service MkUnit
+    | PrimitiveLoopbackServe => Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive primitive)
+    | PrimitiveStdinReadLine => managed_stdin_primitive compiler step scope False arguments state
+    | PrimitiveStdinReadBytes => managed_stdin_primitive compiler step scope True arguments state
+    | PrimitiveFileRead => managed_file_primitive compiler step scope False arguments state
+    | PrimitiveFileReadStatus => managed_file_read_status_primitive compiler step scope arguments state
+    | PrimitiveFileWrite => managed_file_primitive compiler step scope True arguments state
+    | PrimitiveDirectoryList => managed_directory_primitive compiler step scope False arguments state
+    | PrimitiveDirectoryListable => managed_directory_primitive compiler step scope True arguments state end;
+
+def managed_bound_value_with (host : ManagedIntrinsicValue)
+    (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat)
+    (id : Nat) (annotation : CoreTerm) (binding : PrimitiveBinding) (state : ManagedState)
+    : Either NativeLowerError ManagedResult := match binding with
+    | PrimitiveIntrinsicBinding primitive _ _ _ => match managed_string_primitive_arity primitive with
+      | Just _ => managed_eta_value compiler step fuel id annotation state
+      | Nothing => match orb (primitive_id_equal primitive PrimitiveFnCall)
+          (orb (primitive_id_equal primitive PrimitiveFileRename) (primitive_id_equal primitive PrimitiveFileReplace)) with
+        | True => managed_eta_value compiler step fuel id annotation state
+        | False => host compiler primitive state end end
+    | PrimitiveExternBinding _ => match lower_find_contract(id, managed_compiler_raw compiler) with
+      | Nothing => Left NativeLowerError ManagedResult (LowerInvalidCall id)
+      | Just contract => match contract with | LowerContractOf _ _ parameters result _ =>
+        match lower_type_action result with
+        | False => Left NativeLowerError ManagedResult (LowerInvalidCall id)
+        | True => managed_external_value compiler contract parameters ([] : List MirValue) state
+        end end end end;
+
+def managed_global_value_with (host : ManagedIntrinsicValue)
+    (compiler : ManagedCompiler) (step : ManagedStep) (fuel : Nat)
+    (id : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    match check_environment_lookup id (managed_compiler_environment compiler) with
+    | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
+    | Just entry => match entry with
+      | MkEntry _ _ body => match body with
+        | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
+        | Just _ => managed_fresh MirManagedPtr (fun (local : Nat) =>
+            MirCall(MirMayGc, Just Nat local, MirDirect (managed_global_symbol compiler id), [] : List MirValue)) (managed_request_global id state) end
+      | MkBoundEntry _ annotation binding => managed_bound_value_with host compiler step fuel id annotation binding state
+      | MkIndEntry _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 7)
+      | MkRoleEntry _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 7) end end;
+
+def managed_spine_global_with (invoke : ManagedPrimitiveCall)
+    (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (global : Pair Nat (List CoreTerm)) (ordinary : Unit -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let id : Nat := fst Nat (List CoreTerm) global in
+    let arguments : List CoreTerm := snd Nat (List CoreTerm) global in
+    match check_environment_lookup id (managed_compiler_environment compiler) with
+      | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
+      | Just entry => match lower_entry_primitive entry with
+        | Nothing => match lower_find_contract(id, managed_compiler_raw compiler) with
+          | Nothing => managed_u32_worker_call compiler step scope fuel entry arguments
+              (fun (_ : Unit) => managed_named_application compiler step scope fuel entry arguments
+                (fun (primitive : PrimitiveId) =>
+                  invoke compiler step scope fuel primitive (Nothing CoreTerm) arguments state)
+                ordinary state) state
+          | Just contract => match managed_contract_saturated contract arguments with
+            | False => ordinary MkUnit
+            | True => managed_raw_contract_call compiler step scope contract arguments state end end
+        | Just binding => match binding with
+          | PrimitiveIntrinsicBinding primitive _ _ specialization =>
+              let partial : Either NativeLowerError Bool := match primitive_id_equal primitive PrimitiveFnCall with
+                | True => lower_fn_partial fuel (managed_compiler_environment compiler) specialization arguments
+                | False => Right NativeLowerError Bool (managed_partial_string_application primitive arguments) end in
+              lower_bind Bool ManagedResult partial (fun (pending : Bool) => match pending with
+                | True => ordinary MkUnit
+                | False => invoke compiler step scope fuel primitive specialization arguments state end)
+          | PrimitiveExternBinding _ => match lookup_type(id, managed_compiler_entries compiler) with
+            | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
+            | Just annotation => managed_external compiler step scope fuel id annotation binding arguments state end end end end;
+
+def managed_apply_spine_with (invoke : ManagedPrimitiveCall)
+    (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope) (fuel : Nat)
+    (spine : Pair CoreTerm (List CoreTerm)) (application : Pair CoreTerm CoreTerm)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let function : CoreTerm := fst CoreTerm CoreTerm application in
+    let argument : CoreTerm := snd CoreTerm CoreTerm application in
+    let ordinary (_ : Unit) : Either NativeLowerError ManagedResult :=
+      match managed_erased_argument compiler scope argument with | True => step scope function state
+      | False => managed_application compiler step scope function argument state end in
+    match spine with | MkPair head arguments => match lower_term_view head with
+    | LowerConstructorTerm family index parameters =>
+        managed_constructor_application compiler step scope fuel family index parameters arguments state
+    | LowerGlobalTerm id => managed_spine_global_with invoke compiler step scope fuel
+        (MkPair Nat (List CoreTerm) id arguments) ordinary state
+    | LowerLambdaTerm _ _ => managed_binary_nat_application compiler fuel function argument
+        (fun (_ : Unit) => managed_noescape_application compiler step scope fuel head arguments ordinary state) state
+    | LowerLocalTerm _ => ordinary MkUnit
+    | LowerApplyTerm _ _ => ordinary MkUnit | LowerLetTerm _ _ _ => ordinary MkUnit
+    | LowerCaseTerm _ _ _ _ => ordinary MkUnit | LowerOtherTerm _ => ordinary MkUnit end end;
+
+def managed_expression_with (host : ManagedIntrinsicValue) (invoke : ManagedPrimitiveCall)
+    (compiler : ManagedCompiler) : Nat -> ManagedStep :=
+  fix expression (fuel : Nat) (scope : ManagedScope) (term : CoreTerm) (state : ManagedState)
+      : Either NativeLowerError ManagedResult :=
+    match fuel with | Z => Left NativeLowerError ManagedResult LowerResourceExhausted
+    | S next => let step : ManagedStep := fun (environment : ManagedScope) (body : CoreTerm) (current : ManagedState) =>
+        expression next environment body current in
+      match term with
+      | CRel index => match compiler_nth (Maybe MirValue) scope index with
+        | Nothing => Left NativeLowerError ManagedResult (LowerUnboundLocal index)
+        | Just binding => match binding with | Nothing => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 0)
+          | Just value => Right NativeLowerError ManagedResult (ManagedResultOf value state) end end
+      | CLam annotation body => match is_sort_ann annotation with
+        | True => step (Cons(Maybe MirValue, Nothing MirValue, scope)) body state
+        | False => managed_compile_closure compiler step scope body False state end
+      | CLetIn value annotation body => match is_sort_ann annotation with
+        | True => step (Cons(Maybe MirValue, Nothing MirValue, scope)) body state
+        | False => lower_bind ManagedResult ManagedResult (step scope value state)
+            (fun (bound : ManagedResult) => match bound with | ManagedResultOf actual after =>
+              step (Cons(Maybe MirValue, Just MirValue actual, scope)) body after end) end
+      | CApp function argument => lower_bind (Pair(CoreTerm, List CoreTerm)) ManagedResult
+          (lower_spine next term ([] : List CoreTerm)) (fun (spine : Pair CoreTerm (List CoreTerm)) =>
+            managed_apply_spine_with invoke compiler step scope next spine (MkPair CoreTerm CoreTerm function argument) state)
+      | CConst id => managed_global_value_with host compiler step next id state
+      | CConstruct family index parameters => managed_constructor_application compiler step scope next family index parameters ([] : List CoreTerm) state
+      | CCase info _ scrutinee branches => managed_case_expression compiler step next scope info scrutinee branches state
+          (fun (_ : Unit) => match next with | Z => Nothing (Either NativeLowerError ManagedResult)
+           | S inner => managed_condition compiler
+              (fun (bindings : ManagedScope) (operand : CoreTerm) (before : ManagedState) =>
+                expression inner bindings operand before) scope inner scrutinee state end)
+      | CFix _ _ _ _ body => managed_fix compiler step next
+          (Cons(Maybe MirValue, Just(MirValue, managed_bits MirManagedPtr 0), scope)) body state
+      | CSort _ => Left NativeLowerError ManagedResult (LowerUnsupportedType term)
+      | CPi _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedType term)
+      | CInd _ => Left NativeLowerError ManagedResult (LowerUnsupportedType term)
+      | CStrLit _ _ => Left NativeLowerError ManagedResult (LowerUnsupportedTerm 11)
+      | CStrBytes bytes _ => managed_string_literal compiler bytes state end end;
+
+-- The multiplication leaf specializes exact checked bodies. Division and
+-- remainder use ordinary lowering in this path.
+def managed_global_expression_with (expression : ManagedCompiler -> Nat -> ManagedStep)
+    (compiler : ManagedCompiler) (fuel : Nat) (id : Nat)
+    (body : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    match check_environment_type id (managed_compiler_environment compiler) with
+    | Nothing => Left NativeLowerError ManagedResult (LowerUnknownGlobal id)
+    | Just annotation => if managed_join_recognize compiler fuel annotation body then
+        managed_fast_nat_binary_value compiler (managed_string_join_values compiler) 2 ([] : List MirValue) state
+      else lower_bind (Maybe ManagedNatOperation) ManagedResult
+        (managed_nat_recognize (managed_compiler_entries compiler) fuel id annotation body)
+        (fun (operation : Maybe ManagedNatOperation) => match operation with
+          | Nothing => managed_fast_nat_mul_global compiler (expression compiler fuel)
+              fuel id annotation body state
+          | Just selected => managed_fast_nat_value compiler selected 2 ([] : List MirValue) state end) end;
+
+def managed_global_function_with
+    (lower_body : CoreTerm -> ManagedState -> Either NativeLowerError ManagedResult)
+    (compiler : ManagedCompiler) (fuel : Nat) (id : Nat) (state : ManagedState)
+    : Either NativeLowerError ManagedState :=
+    let parent : Maybe Nat := native_origins_parent (managed_origins state) in
+    lower_bind (List Nat) ManagedState
+      (lower_label(checked_program_intern (managed_compiler_program compiler), id))
+      (fun (name : List Nat) => lower_bind CoreTerm ManagedState (managed_global_body compiler fuel id)
+        (fun (body : CoreTerm) => lower_map ManagedResult ManagedState (fun (result : ManagedResult) => match result with
+          | ManagedResultOf value after => managed_with_origin_parent
+              (managed_add_function
+                (managed_finish_function (managed_global_symbol compiler id) name ([] : List MirLocal) value after) after)
+              parent end)
+          (lower_body body
+            (managed_with_origin_parent (managed_with_flow(state, lower_empty_state 0)) (Just Nat id)))));
+
+-- The caller may reclaim a completed global's temporary work. Pending order,
+-- fuel and checked body compilation remain in this loop.
+def managed_compile_globals
+    (lower_global : ManagedCompiler -> Nat -> Nat -> ManagedState -> Either NativeLowerError ManagedState)
+    (run_global : (Unit -> Either NativeLowerError ManagedState) -> Either NativeLowerError ManagedState)
+    (compiler : ManagedCompiler) (body_fuel : Nat)
+    : Nat -> ManagedState -> Either NativeLowerError ManagedState :=
+  fix compile_globals (fuel : Nat) (state : ManagedState) : Either NativeLowerError ManagedState :=
+    match state with | ManagedStateOf symbol functions data pending known flow origins => match pending with
+      | Nil => Right NativeLowerError ManagedState state
+      | Cons id rest => match fuel with | Z => Left NativeLowerError ManagedState LowerResourceExhausted
+        | S next => lower_bind ManagedState ManagedState (run_global (fun (_ : Unit) =>
+              lower_global compiler body_fuel id (ManagedStateOf symbol functions data rest known flow origins)))
+            (fun (after : ManagedState) => compile_globals next after) end end end;

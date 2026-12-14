@@ -1,10 +1,60 @@
 -- Pure reader laws; the only IO is the normal test report.
 import "native_pe_inspect_fixtures.ouro",
+  "native_pe_section_adapter.ouro",
   "../std/test.ouro";
+
+private def native_pe_section_case (name : String) (image : String) (start : Nat) (size : Nat)
+    (offset : Nat) (expected : Maybe String) : Test :=
+    match immutable_u8_view image start size with
+    | Left _ => test_fail name "invalid test view"
+    | Right view => match native_pe_decode_section view offset with
+      | Left error => match error with
+        | ImmutableViewOutOfBounds => match expected with
+          | Nothing => test_ok name
+          | Just _ => test_fail name "valid section rejected"
+          end
+        | ImmutableViewMisaligned => test_fail name "byte view required alignment"
+        | ImmutableViewUnrepresentableLength => test_fail name "unexpected length error"
+        end
+      | Right header => match expected with
+        | Nothing => test_fail name "incomplete section accepted"
+        | Just fields =>
+            let (NativePeSectionHeaderOf virtual_size rva raw_size raw_start) := header in
+            let words : List U32 := [virtual_size, rva, raw_size, raw_start] in
+            assert_eq name (str_join " " (map U32 String
+              (fun (word : U32) => str_of_nat (native_pe_section_word word)) words)) fields
+        end
+      end
+    end;
+
+private def native_pe_section_laws : List Test :=
+    let distinct : String := str_cat3 ".dataXYZ"
+      (str_of_codes [120, 86, 52, 18, 1, 0, 0, 128, 255, 255, 255, 255, 4, 3, 2, 1])
+      (native_pe_probe_zeros 16) in
+    let fields : Maybe String := Just String "305419896 2147483649 4294967295 16909060" in
+    let odd : String := str_concat "!" distinct in
+    [ native_pe_section_case "manual PE section" native_pe_probe_image 0 1024 328
+        (Just String "512 4096 512 512")
+    , native_pe_section_case "exact 40-byte record" distinct 0 40 0 fields
+    , native_pe_section_case "odd section offset" odd 0 41 1 fields
+    , native_pe_section_case "odd view start" odd 1 40 0 fields
+    , native_pe_section_case "empty section view" "" 0 0 0 (Nothing String)
+    , native_pe_section_case "truncated record" (str_slice distinct 0 39) 0 39 0 (Nothing String)
+    , native_pe_section_case "39 bytes in view" distinct 0 39 0 (Nothing String)
+    , native_pe_section_case "39 bytes remaining" distinct 0 40 1 (Nothing String)
+    , native_pe_section_case "offset at end" distinct 0 40 40 (Nothing String)
+    , native_pe_section_case "offset past end" distinct 0 40 41 (Nothing String)
+    ];
 
 def native_pe_probe_rejected (name : String) (image : String) (expected : String) : Test :=
     match native_pe_inspect_imports image with
-    | Left error => assert_eq name (native_pe_inspect_error_code error) expected
+    | Left error => match native_pe_view_imports image with
+      | Right _ => test_fail name "byte view accepted malformed PE"
+      | Left other =>
+          let actual : String := native_pe_inspect_error_code error in
+          if str_eq actual expected then assert_eq name (native_pe_inspect_error_code other) expected
+          else assert_eq name actual expected
+      end
     | Right _ => test_fail name "malformed PE accepted"
     end;
 
@@ -106,6 +156,11 @@ def native_pe_probe_import_laws : List Test :=
 
 def native_pe_probe_positive_laws : List Test :=
     [ assert_true("read exact DLL and symbols", native_pe_probe_matches native_pe_probe_image native_pe_probe_expected)
+    , assert_true "byte view reads exact DLL and symbols"
+        (match native_pe_view_imports native_pe_probe_image with
+         | Left _ => False
+         | Right imports => native_pe_probe_imports_equal imports native_pe_probe_expected
+         end)
     , assert_true "DLL spelling is case-insensitive"
         (native_pe_probe_matches(native_pe_probe_patch native_pe_probe_image (add(mul 2 256, 88)) "KERNEL32.DLL", native_pe_probe_expected))
     , assert_true "OriginalFirstThunk zero falls back to IAT"
@@ -133,5 +188,5 @@ def native_pe_probe_positive_laws : List Test :=
 
 -- @entry main
 def main : IO Unit :=
-    test_run (append Test native_pe_probe_header_laws
-      (append Test native_pe_probe_import_laws native_pe_probe_positive_laws));
+    test_run (append Test native_pe_section_laws (append Test native_pe_probe_header_laws
+      (append Test native_pe_probe_import_laws native_pe_probe_positive_laws)));

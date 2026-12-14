@@ -23,6 +23,14 @@ inductive ManagedState : Type :=
 inductive ManagedResult : Type :=
   | ManagedResultOf : MirValue -> ManagedState -> ManagedResult;
 
+def managed_then (result : Either NativeLowerError ManagedResult)
+    (next : MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    : Either NativeLowerError ManagedResult :=
+    match result with
+    | Left err => Left NativeLowerError ManagedResult err
+    | Right item => let (ManagedResultOf value state) := item in next value state
+    end;
+
 inductive ManagedFields : Type :=
   | ManagedFieldsOf : List MirValue -> ManagedState -> ManagedFields;
 
@@ -148,7 +156,9 @@ def managed_global_symbol (compiler : ManagedCompiler) (source_id : Nat) : Nat :
 
 def managed_word_kind (word : PrimitiveWord) : Nat :=
     match word with | PrimitiveWordU8 => 9 | PrimitiveWordU32 => 10 | PrimitiveWordU64 => 11
-    | PrimitiveWordI32 => 12 | PrimitiveWordUSize => 13 end;
+    | PrimitiveWordI32 => 12 | PrimitiveWordUSize => 13
+    | PrimitiveWordI8 => 18 | PrimitiveWordI16 => 19 | PrimitiveWordU16 => 20
+    | PrimitiveWordI64 => 21 | PrimitiveWordF32 => 22 | PrimitiveWordF64 => 23 end;
 
 def managed_bits (typ : MirType) (value : Nat) : MirValue :=
     MirBits(typ, X64Words64(pe_word32 value, codegen_zero));
@@ -259,16 +269,14 @@ def managed_require_equal (left : MirValue) (right : MirValue) (state : ManagedS
     lower_bind ManagedResult ManagedState (managed_compare MirEqual left right state)
       (fun (result : ManagedResult) => match result with | ManagedResultOf condition next => managed_guard condition next end);
 
-def managed_scope_erasure (scope : ManagedScope) : List BEntry :=
-    map (Maybe MirValue) BEntry (fun (binding : Maybe MirValue) => MkB 0 (match binding with
-      | Nothing => True | Just _ => False end)) scope;
-
 def managed_erased_argument (compiler : ManagedCompiler) (scope : ManagedScope) (argument : CoreTerm) : Bool :=
-    is_type_arg_ctx_with(managed_compiler_types compiler, argument, managed_scope_erasure scope);
+    is_type_arg_by (managed_compiler_types compiler) (fun (index : Nat) =>
+      match compiler_nth (Maybe MirValue) scope index with
+      | Nothing => False | Just binding => match binding with | Nothing => True | Just _ => False end end) argument;
 
 def managed_values (scope : ManagedScope) : List MirValue :=
-    concat_map (Maybe MirValue) MirValue (fun (binding : Maybe MirValue) => match binding with
-      | Nothing => ([] : List MirValue) | Just value => ([value] : List MirValue) end) scope;
+    foldr (Maybe MirValue) (List MirValue) (fun (binding : Maybe MirValue) (values : List MirValue) =>
+      match binding with | Nothing => values | Just value => Cons MirValue value values end) [] scope;
 
 def managed_store_fields (base : MirValue) : List MirValue -> Nat -> ManagedState -> ManagedState :=
   fix store_fields (values : List MirValue) (offset : Nat) (state : ManagedState) : ManagedState :=
@@ -298,15 +306,24 @@ def managed_expect_descriptor (compiler : ManagedCompiler) (kind : Nat) (value :
           (fun (expected : ManagedResult) => match expected with | ManagedResultOf wanted after =>
             managed_require_equal descriptor wanted after end) end);
 
+private def managed_word_descriptor (compiler : ManagedCompiler) (kind : Nat) (state : ManagedState) : ManagedState :=
+    if ltb_nat kind 18 then state else
+      let id : Nat := managed_descriptor compiler kind in
+      match state with | ManagedStateOf _ _ data _ _ _ _ =>
+        if any MirData (fun (item : MirData) => eqNat (mir_data_id item) id) data then state
+        else managed_add_data (MirDataDef id False (mir_managed_descriptor_bytes kind)) state end;
+
 def managed_box_word (compiler : ManagedCompiler) (word : PrimitiveWord) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
+    let kind : Nat := managed_word_kind word in
     lower_map ManagedResult ManagedResult (fun (allocated : ManagedResult) => match allocated with
       | ManagedResultOf base next => ManagedResultOf(base, managed_emit(MirStore base (codegen_disp 32) value, next)) end)
-      (managed_allocate_value compiler (managed_word_kind word) 40 state);
+      (managed_allocate_value compiler kind 40 (managed_word_descriptor compiler kind state));
 
 def managed_unbox_word (compiler : ManagedCompiler) (word : PrimitiveWord) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler (managed_word_kind word) value state)
+    let kind : Nat := managed_word_kind word in
+    lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler kind value (managed_word_descriptor compiler kind state))
       (fun (next : ManagedState) => managed_load (lower_word word) value 32 next);
 
 def managed_constructor (compiler : ManagedCompiler) (family : Nat) (tag : MirValue)
@@ -322,31 +339,31 @@ def managed_constructor (compiler : ManagedCompiler) (family : Nat) (tag : MirVa
 def managed_boolean (compiler : ManagedCompiler) (condition : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveBoolRole))
-      (fun (family : Nat) => lower_bind ManagedResult ManagedResult (managed_convert MirUSize MirZeroExtend condition state)
-        (fun (extended : ManagedResult) => match extended with | ManagedResultOf value next =>
-          lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub (managed_bits MirUSize 1) value next)
-            (fun (tag : ManagedResult) => match tag with | ManagedResultOf ordinal after =>
-              managed_constructor compiler family ordinal ([] : List MirValue) after end) end));
+      (fun (family : Nat) => managed_then (managed_convert MirUSize MirZeroExtend condition state)
+        (fun value next =>
+          managed_then (managed_binary MirUSize MirSub (managed_bits MirUSize 1) value next)
+            (fun ordinal after =>
+              managed_constructor compiler family ordinal ([] : List MirValue) after)));
 
 def managed_unbox_boolean (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveBoolRole))
       (fun (family : Nat) => lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 1 value state)
-        (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 32 checked)
-          (fun (loaded_family : ManagedResult) => match loaded_family with | ManagedResultOf actual next =>
+        (fun (checked : ManagedState) => managed_then (managed_load MirUSize value 32 checked)
+          (fun actual next =>
             lower_bind ManagedState ManagedResult (managed_require_equal actual (managed_bits MirUSize family) next)
-              (fun (family_checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 48 family_checked)
-                (fun (loaded_count : ManagedResult) => match loaded_count with | ManagedResultOf count after_count =>
+              (fun (family_checked : ManagedState) => managed_then (managed_load MirUSize value 48 family_checked)
+                (fun count after_count =>
                   lower_bind ManagedState ManagedResult (managed_require_equal count (managed_bits MirUSize 0) after_count)
-                    (fun (count_checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 40 count_checked)
-                      (fun (loaded_tag : ManagedResult) => match loaded_tag with | ManagedResultOf tag after_tag =>
-                        lower_bind ManagedResult ManagedResult (managed_compare MirLess tag (managed_bits MirUSize 2) after_tag)
-                          (fun (range : ManagedResult) => match range with | ManagedResultOf valid after_range =>
+                    (fun (count_checked : ManagedState) => managed_then (managed_load MirUSize value 40 count_checked)
+                      (fun tag after_tag =>
+                        managed_then (managed_compare MirLess tag (managed_bits MirUSize 2) after_tag)
+                          (fun valid after_range =>
                             lower_bind ManagedState ManagedResult (managed_guard valid after_range)
-                              (fun (tag_checked : ManagedState) => lower_bind ManagedResult ManagedResult
-                                (managed_binary MirUSize MirSub (managed_bits MirUSize 1) tag tag_checked)
-                                (fun (boolean : ManagedResult) => match boolean with | ManagedResultOf bits after =>
-                                  managed_convert MirU8 MirNarrow bits after end)) end) end)) end)) end)));
+                              (fun (tag_checked : ManagedState) =>
+                                managed_then (managed_binary MirUSize MirSub (managed_bits MirUSize 1) tag tag_checked)
+                                (fun bits after =>
+                                  managed_convert MirU8 MirNarrow bits after))))))))));
 
 def managed_capture_scope : ManagedScope -> Nat -> ManagedState
     -> Either NativeLowerError (Pair ManagedScope ManagedState) :=
@@ -371,33 +388,31 @@ def managed_capture_scope : ManagedScope -> Nat -> ManagedState
 def managed_emit_callable (compiler : ManagedCompiler) (kind : Nat) (code : Nat) (recursive : Bool)
     (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let capture_count : Nat := length MirValue captures in
-    lower_bind ManagedResult ManagedResult (managed_allocate_value compiler 2 (add(40, mul 8 capture_count)) state)
-      (fun (allocated_env : ManagedResult) => match allocated_env with | ManagedResultOf environment next =>
+    managed_then (managed_allocate_value compiler 2 (add(40, mul 8 capture_count)) state)
+      (fun environment next =>
         let saved : ManagedState := managed_store_fields environment captures 40
           (managed_emit(MirStore(environment, codegen_disp 32, managed_bits MirUSize capture_count), next)) in
-        lower_bind ManagedResult ManagedResult (managed_allocate_value compiler kind 48 saved)
-          (fun (allocated_closure : ManagedResult) => match allocated_closure with | ManagedResultOf closure after =>
-            lower_map ManagedResult ManagedResult (fun (address : ManagedResult) => match address with
-              | ManagedResultOf pointer ready => let complete : ManagedState := managed_emit_all
-                  ([MirStore closure (codegen_disp 32) pointer, MirStore closure (codegen_disp 40) environment] : List MirInstruction) ready in
-                ManagedResultOf closure (match recursive with | False => complete
-                  | True => managed_emit(MirStore environment (codegen_disp 40) closure, complete) end) end)
-              (managed_address code after) end) end);
+        managed_then (managed_allocate_value compiler kind 48 saved) (fun closure after =>
+          lower_map ManagedResult ManagedResult (fun (address : ManagedResult) => match address with
+            | ManagedResultOf pointer ready => let complete : ManagedState := managed_emit_all
+                ([MirStore closure (codegen_disp 32) pointer, MirStore closure (codegen_disp 40) environment] : List MirInstruction) ready in
+              ManagedResultOf closure (match recursive with | False => complete
+                | True => managed_emit(MirStore environment (codegen_disp 40) closure, complete) end) end)
+            (managed_address code after)));
 
 def managed_invoke (compiler : ManagedCompiler) (kind : Nat) (closure : MirValue) (argument : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler kind closure state)
-      (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirRawPtr closure 32 checked)
-        (fun (code : ManagedResult) => match code with | ManagedResultOf pointer next =>
-          lower_bind ManagedResult ManagedResult (managed_load MirManagedPtr closure 40 next)
-            (fun (capture : ManagedResult) => match capture with | ManagedResultOf environment ready =>
-              managed_fresh MirManagedPtr (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
-                (MirIndirect(MirSignatureOf([MirManagedPtr, MirManagedPtr] : List MirType, Just MirType MirManagedPtr), pointer))
-                ([environment, argument] : List MirValue)) ready end) end));
+      (fun (checked : ManagedState) => managed_then (managed_load MirRawPtr closure 32 checked)
+        (fun pointer next =>
+          managed_then (managed_load MirManagedPtr closure 40 next) (fun environment ready =>
+            managed_fresh MirManagedPtr (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
+              (MirIndirect(MirSignatureOf([MirManagedPtr, MirManagedPtr] : List MirType, Just MirType MirManagedPtr), pointer))
+              ([environment, argument] : List MirValue)) ready)));
 
 def ManagedActionBody : Type := List MirValue -> ManagedState -> Either NativeLowerError ManagedResult;
 
-def managed_action (compiler : ManagedCompiler) (captures : List MirValue)
+def managed_callable (compiler : ManagedCompiler) (kind : Nat) (name : List Nat) (captures : List MirValue)
     (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let caller : LowerState := managed_flow state in
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_symbol state)
@@ -406,13 +421,32 @@ def managed_action (compiler : ManagedCompiler) (captures : List MirValue)
           (managed_capture_scope (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
             (managed_with_flow(reserved, lower_empty_state 2)))
           (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
-            lower_bind ManagedResult ManagedResult (body(managed_values environment, entered))
-              (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf value after =>
-                let function : MirFunction := managed_finish_function symbol
-                  ([111,117,114,111,95,109,97,110,97,103,101,100,95,97,99,116,105,111,110] : List Nat)
-                  ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
-                managed_emit_callable compiler 5 symbol False captures
-                  (managed_with_flow(managed_add_function function after, caller)) end) end) end);
+            managed_then (body(managed_values environment, entered)) (fun value after =>
+              let function : MirFunction := managed_finish_function symbol name
+                ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
+              managed_emit_callable compiler kind symbol False captures
+                (managed_with_flow(managed_add_function function after, caller))) end) end);
+
+def managed_action (compiler : ManagedCompiler) (captures : List MirValue)
+    (body : ManagedActionBody) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_callable compiler 5
+      ([111,117,114,111,95,109,97,110,97,103,101,100,95,97,99,116,105,111,110] : List Nat) captures body state;
+
+def managed_unary (compiler : ManagedCompiler) (name : List Nat)
+    (body : MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_callable compiler 3 name [] (fun (_ : List MirValue) (entered : ManagedState) =>
+      body (MirUse 1) entered) state;
+
+def managed_partial_one (compiler : ManagedCompiler) (name : List Nat) (capture : MirValue)
+    (body : MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    managed_callable compiler 3 name [capture] (fun (values : List MirValue) (entered : ManagedState) =>
+      match values with
+      | Cons first rest => if let Nil := rest then body first (MirUse 1) entered
+          else Left NativeLowerError ManagedResult (LowerInvalidCall 0)
+      | Nil => Left NativeLowerError ManagedResult (LowerInvalidCall 0)
+      end) state;
 
 def managed_action_pure (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

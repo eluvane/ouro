@@ -4886,35 +4886,43 @@ static ouro_v *codegen_scoped_apply(ouro_env *env, ouro_v *argument)
 static ouro_v *cli_facts(ouro_env *env, ouro_v *facts)
 {
 	ouro_v *args[] = {ouro_get(env, 0), facts};
-	ouro_v *annotate = context_call(g_raw_live_ins, 2, args);
+	ouro_v *annotate = context_call(ouro_get(env, 1), 2, args);
 	return ouro_clos(codegen_scoped_apply, ouro_cons(annotate, 0));
 }
 
 static ouro_v *cli_slots(ouro_env *env, ouro_v *slots)
 {
-	(void)env;
-	return ouro_clos(cli_facts, ouro_cons(slots, 0));
+	return ouro_clos(cli_facts, ouro_cons(slots, env));
+}
+
+ouro_v *ouro_wrap_codegen_block_instructions(ouro_v *raw)
+{
+	return ouro_clos(cli_slots, ouro_cons(raw, 0));
 }
 
 ouro_v *ouro_wrap_codegen_live_instructions(ouro_v *raw)
 {
 	g_raw_live_ins = raw;
-	return ouro_clos(cli_slots, 0);
+	return ouro_wrap_codegen_block_instructions(raw);
 }
 
 static ouro_v *g_raw_clear_roots;
 
 static ouro_v *cdroot_slots(ouro_env *env, ouro_v *slots)
 {
-	ouro_v *clear = context_call(g_raw_clear_roots, 1, &slots);
-	(void)env;
+	ouro_v *clear = context_call(ouro_get(env, 0), 1, &slots);
 	return ouro_clos(codegen_scoped_apply, ouro_cons(clear, 0));
+}
+
+ouro_v *ouro_wrap_codegen_clear_planned_roots(ouro_v *raw)
+{
+	return ouro_clos(cdroot_slots, ouro_cons(raw, 0));
 }
 
 ouro_v *ouro_wrap_codegen_clear_dead_roots(ouro_v *raw)
 {
 	g_raw_clear_roots = raw;
-	return ouro_clos(cdroot_slots, 0);
+	return ouro_wrap_codegen_clear_planned_roots(raw);
 }
 
 static ouro_v *g_raw_cgi;
@@ -5053,9 +5061,33 @@ static ouro_v *cgn_mov(int bits64, int dst, int src)
 	return cgn_atom(ouro_ctor(2, 3, f));
 }
 
+enum {
+	CGN_U8, CGN_U32, CGN_U64, CGN_I32, CGN_USIZE, CGN_RAW_PTR, CGN_MANAGED_PTR,
+	CGN_I8, CGN_I16, CGN_U16, CGN_I64, CGN_F32, CGN_F64
+};
+
 static int cgn_bits64(int ty)
 {
-	return ty == 2 || ty >= 4;
+	return ty == CGN_U64 || ty == CGN_USIZE || ty == CGN_RAW_PTR
+		|| ty == CGN_MANAGED_PTR || ty == CGN_I64 || ty == CGN_F64;
+}
+
+static ouro_v *cgn_mem_load(int ty, int reg, ouro_v *addr)
+{
+	if (ty == CGN_U8 || ty == CGN_I8)
+		return cgn_atom(ouro_ctor(5, 2, (ouro_v *[]){ cgn_unit(reg), addr }));
+	if (ty == CGN_U16 || ty == CGN_I16)
+		return cgn_atom(ouro_ctor(38, 2, (ouro_v *[]){ cgn_unit(reg), addr }));
+	return cgn_load(cgn_bits64(ty), reg, addr);
+}
+
+static ouro_v *cgn_mem_store(int ty, ouro_v *addr, int reg)
+{
+	if (ty == CGN_U8 || ty == CGN_I8)
+		return cgn_atom(ouro_ctor(6, 2, (ouro_v *[]){ addr, cgn_unit(reg) }));
+	if (ty == CGN_U16 || ty == CGN_I16)
+		return cgn_atom(ouro_ctor(39, 2, (ouro_v *[]){ addr, cgn_unit(reg) }));
+	return cgn_store(cgn_bits64(ty), addr, reg);
 }
 
 typedef struct {
@@ -5146,9 +5178,9 @@ static int cgn_slot(cgn_frame_slots *slots, unsigned long id, unsigned long *off
 		return -1;
 	item = slots->entries[lo].value;
 	/* An invalid first match still requires fallback, even if a later slot is valid. */
-	if (OURO_F(item, 1) == 0 || x64enc_dec_nat(OURO_F(item, 2), off) != 0)
+	if (x64enc_dec_unit(OURO_F(item, 1), CGN_F64, ty) != 0
+	    || x64enc_dec_nat(OURO_F(item, 2), off) != 0)
 		return -1;
-	*ty = OURO_F(item, 1)->tag;
 	return 0;
 }
 
@@ -5166,22 +5198,26 @@ static ouro_v *cgn_load_value(cgn_frame_slots *slots, int reg, ouro_v *value)
 			return 0;
 		if (cgn_slot(slots, id, &off, &ty) != 0)
 			return 0;
-		return cgn_one(cgn_load(1, reg, cgn_base(4, off)));
+		return cgn_one(cgn_mem_load(ty, reg, cgn_base(4, off)));
 	}
 	if (value->tag == 1 && value->n >= 2) {
 		ouro_v *word = OURO_F(value, 1);
 		ouro_v *f[2];
 
-		if (OURO_F(value, 0) == 0)
+		if (x64enc_dec_unit(OURO_F(value, 0), CGN_F64, &ty) != 0
+		    || word == 0 || word->tag != 0 || word->n != 2)
 			return 0;
-		ty = OURO_F(value, 0)->tag;
 		f[0] = cgn_unit(reg);
 		if (cgn_bits64(ty)) {
-			f[1] = word;
-			return cgn_one(cgn_atom(ouro_ctor(1, 2, f)));
+			unsigned long high[4];
+
+			if (x64enc_dec_word32(OURO_F(word, 1), high) != 0)
+				return 0;
+			if (!x64enc_disp_zero(high)) {
+				f[1] = word;
+				return cgn_one(cgn_atom(ouro_ctor(1, 2, f)));
+			}
 		}
-		if (word == 0 || word->n < 1)
-			return 0;
 		f[1] = OURO_F(word, 0);
 		return cgn_one(cgn_atom(ouro_ctor(0, 2, f)));
 	}
@@ -5190,13 +5226,7 @@ static ouro_v *cgn_load_value(cgn_frame_slots *slots, int reg, ouro_v *value)
 
 static ouro_v *cgn_save_off(int ty, unsigned long off, int reg)
 {
-	ouro_v *store = cgn_one(cgn_store(1, cgn_base(4, off), reg));
-
-	if (ty == 0)
-		return cgn_cat(cgn_one(cgn_arith_imm(0, 2, reg, 255UL)), store);
-	if (ty == 1 || ty == 3)
-		return cgn_cat(cgn_one(cgn_mov(0, reg, reg)), store);
-	return store;
+	return cgn_one(cgn_mem_store(ty, cgn_base(4, off), reg));
 }
 
 static ouro_v *cgn_save(cgn_frame_slots *slots, unsigned long id, int reg)
@@ -5319,30 +5349,14 @@ static int cgn_has_extern(ouro_v *program, unsigned long id)
 	return found;
 }
 
-static ouro_v *cgn_mem_load(int ty, ouro_v *addr)
-{
-	if (ty == 0)
-		return cgn_atom(ouro_ctor(5, 2, (ouro_v *[]){ cgn_unit(0), addr }));
-	return cgn_load(cgn_bits64(ty), 0, addr);
-}
-
-static ouro_v *cgn_mem_store(int ty, ouro_v *addr)
-{
-	if (ty == 0)
-		return cgn_atom(ouro_ctor(6, 2, (ouro_v *[]){ addr, cgn_unit(0) }));
-	return cgn_store(cgn_bits64(ty), addr, 0);
-}
-
 static ouro_v *cgn_value_ty(cgn_frame_slots *slots, ouro_v *value, int *ty)
 {
 	unsigned long off;
 
 	if (value == 0)
 		return 0;
-	if (value->tag == 1 && value->n >= 1 && OURO_F(value, 0) != 0) {
-		*ty = OURO_F(value, 0)->tag;
-		return value;
-	}
+	if (value->tag == 1 && value->n >= 1)
+		return x64enc_dec_unit(OURO_F(value, 0), CGN_F64, ty) == 0 ? value : 0;
 	if (value->tag == 0 && value->n >= 1) {
 		unsigned long id;
 
@@ -5406,7 +5420,7 @@ static ouro_v *cgn_site_label(unsigned long block, unsigned long site,
 
 static int cgn_cond(int ty, int cmp)
 {
-	int signed_i32 = ty == 3;
+	int signed_i32 = ty == CGN_I32;
 
 	if (cmp == 0)
 		return 4;
@@ -5447,14 +5461,13 @@ static int cgn_fn_has_roots(ouro_v *fn)
 		int step;
 
 		while ((step = host_list_next_g(&stack, &depth, &capacity, &cursor, &item)) > 0) {
-			ouro_v *type;
+			int ty;
 
 			if (item == 0 || item->tag != 0 || item->n != 2)
 				goto fail;
-			type = OURO_F(item, 1);
-			if (type == 0 || type->n != 0 || type->tag < 0 || type->tag > 6)
+			if (x64enc_dec_unit(OURO_F(item, 1), CGN_F64, &ty) != 0)
 				goto fail;
-			if (type->tag == 6)
+			if (ty == CGN_MANAGED_PTR)
 				roots = 1;
 		}
 		if (step < 0)
@@ -5792,7 +5805,7 @@ static ouro_v *cgn_division(int ty, int rem, unsigned long block,
 			    unsigned long site)
 {
 	int bits64 = cgn_bits64(ty);
-	int signed_i32 = ty == 3;
+	int signed_i32 = ty == CGN_I32;
 	ouro_v *nonzero = cgn_site_label(block, site, 0);
 	ouro_v *safe = cgn_site_label(block, site, 1);
 	ouro_v *a;
@@ -5860,9 +5873,9 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			/* Use the same literal shift selection in both producers. */
 			if (shift && right != 0 && right->tag == 1
 			    && right->n >= 2 && OURO_F(right, 0) != 0
-			    && OURO_F(right, 0)->tag == 1)
+			    && OURO_F(right, 0)->tag == CGN_U32)
 				return 0;
-			if (cgn_slot(slots, id, &off, &ty) != 0)
+			if (cgn_slot(slots, id, &off, &ty) != 0 || ty >= CGN_I8)
 				return 0;
 			a = cgn_load_value(slots, 0, OURO_F(ins, 2));
 			b = cgn_load_value(slots, rreg, right);
@@ -5890,12 +5903,12 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 						cgn_bits64(ty), arith[op], 0, 10)));
 				}
 			} else {
-				unsigned long mask = ty == 0 ? 7UL : (cgn_bits64(ty) ? 63UL : 31UL);
+				unsigned long mask = ty == CGN_U8 ? 7UL : (cgn_bits64(ty) ? 63UL : 31UL);
 				ouro_v *f[3];
 
 				atoms = cgn_cat(atoms, cgn_one(cgn_arith_imm(0, 2, 1, mask)));
 				f[0] = cgn_unit(cgn_bits64(ty) ? 1 : 0);
-				f[1] = cgn_unit(op == 9 && ty == 3 ? 2 : (op == 8 ? 0 : 1));
+				f[1] = cgn_unit(op == 9 && ty == CGN_I32 ? 2 : (op == 8 ? 0 : 1));
 				f[2] = cgn_unit(0);
 				atoms = cgn_cat(atoms, cgn_one(cgn_atom(ouro_ctor(16, 3, f))));
 			}
@@ -5905,7 +5918,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 		if (ins->n < 4 || OURO_F(ins, 1) == 0
 		    || x64enc_dec_nat(OURO_F(ins, 0), &id) != 0)
 			return 0;
-		if (cgn_value_ty(slots, OURO_F(ins, 2), &ty) == 0)
+		if (cgn_value_ty(slots, OURO_F(ins, 2), &ty) == 0 || ty >= CGN_I8)
 			return 0;
 		{
 			int cond = cgn_cond(ty, OURO_F(ins, 1)->tag);
@@ -5931,18 +5944,21 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			parts[5] = cgn_atom(ouro_ctor(0, 2, imm));
 			atoms = cgn_cat(a, cgn_cat(b, cgasm_list(parts, 6)));
 			atoms = cgn_cat(atoms, cgn_one(ouro_ctor(1, 1, &fin)));
-			return cgn_right(cgn_cat(atoms, cgn_save(slots, id, 0)));
+			b = cgn_save(slots, id, 0);
+			return b == 0 ? 0 : cgn_right(cgn_cat(atoms, b));
 		}
 	case 3:
 		if (ins->n < 3 || x64enc_dec_nat(OURO_F(ins, 0), &id) != 0)
 			return 0;
 		a = cgn_load_value(slots, 0, OURO_F(ins, 2));
 		b = cgn_save(slots, id, 0);
-		if (a == 0 || b == 0 || OURO_F(ins, 1) == 0)
+		if (a == 0 || b == 0 || OURO_F(ins, 1) == 0 || OURO_F(ins, 1)->tag > 5)
 			return 0;
 		if (OURO_F(ins, 1)->tag == 2) {
 			ouro_v *f[2];
 
+			if (cgn_value_ty(slots, OURO_F(ins, 2), &ty) == 0 || ty != CGN_I32)
+				return 0;
 			f[0] = cgn_unit(0);
 			f[1] = cgn_unit(0);
 			a = cgn_cat(a, cgn_one(cgn_atom(ouro_ctor(7, 2, f))));
@@ -5957,7 +5973,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 		if (a == 0)
 			return 0;
 		return cgn_right(cgn_cat(a, cgn_cat(
-			cgn_one(cgn_mem_load(ty, cgn_base_disp(0, OURO_F(ins, 2)))),
+			cgn_one(cgn_mem_load(ty, 0, cgn_base_disp(0, OURO_F(ins, 2)))),
 			cgn_save_off(ty, off, 0))));
 	case 5:
 		if (ins->n < 3)
@@ -5969,7 +5985,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 		if (a == 0 || b == 0)
 			return 0;
 		return cgn_right(cgn_cat(a, cgn_cat(b, cgn_one(
-			cgn_mem_store(ty, cgn_base_disp(10, OURO_F(ins, 1)))))));
+			cgn_mem_store(ty, cgn_base_disp(10, OURO_F(ins, 1)), 0)))));
 	case 6:
 		if (ins->n < 3 || x64enc_dec_nat(OURO_F(ins, 0), &id) != 0)
 			return 0;
@@ -5980,7 +5996,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 		if (a == 0 || b == 0)
 			return 0;
 		return cgn_right(cgn_cat(a, cgn_cat(b, cgn_cat(
-			cgn_one(cgn_mem_load(ty, cgn_indexed(0, 10))),
+			cgn_one(cgn_mem_load(ty, 0, cgn_indexed(0, 10))),
 			cgn_save_off(ty, off, 0)))));
 	case 7:
 		if (ins->n < 3)
@@ -5993,7 +6009,7 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 		if (a == 0 || b == 0 || atoms == 0)
 			return 0;
 		return cgn_right(cgn_cat(a, cgn_cat(b, cgn_cat(atoms, cgn_one(
-			cgn_mem_store(ty, cgn_indexed(10, 11)))))));
+			cgn_mem_store(ty, cgn_indexed(10, 11), 0))))));
 	case 8:
 		if (ins->n < 2 || x64enc_dec_nat(OURO_F(ins, 0), &id) != 0
 		    || x64enc_dec_nat(OURO_F(ins, 1), &off) != 0)
@@ -6017,11 +6033,11 @@ static ouro_v *cgi_try(ouro_v *program, cgn_frame_slots *slots, ouro_v *blockv,
 			return 0;
 		a = cgn_load_value(slots, 0, OURO_F(ins, 1));
 		b = cgn_load_value(slots, 10, OURO_F(ins, 2));
-		if (a == 0 || b == 0)
+		atoms = cgn_save(slots, id, 0);
+		if (a == 0 || b == 0 || atoms == 0)
 			return 0;
 		return cgn_right(cgn_cat(a, cgn_cat(b, cgn_cat(
-			cgn_one(cgn_arith_reg(1, 0, 0, 10)),
-			cgn_save(slots, id, 0)))));
+			cgn_one(cgn_arith_reg(1, 0, 0, 10)), atoms))));
 	case 10:
 		if (ins->n < 4)
 			return 0;
@@ -6193,7 +6209,7 @@ static ouro_v *cgn_lea(int reg, ouro_v *addr)
 static int cgb_is_root_slot(ouro_v *slot)
 {
 	return slot != 0 && slot->n >= 2 && OURO_F(slot, 1) != 0
-		&& OURO_F(slot, 1)->tag == 6;
+		&& OURO_F(slot, 1)->tag == CGN_MANAGED_PTR;
 }
 
 static int cgb_slot_roots(cgn_frame_slots *slots)
@@ -6649,12 +6665,12 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 			return part;
 		}
 	}
-	/* Without roots the callback adds an empty live set to every instruction. */
+	/* A scalar frame has no roots to clear at any safepoint. */
 	needs_annotations = slots->roots != CGN_ROOTS_SCALAR_FRAME || block->tag != 0
 		|| block->n != 3 || !cons_list;
 	if (needs_annotations) {
 		if (blocks->annotate == 0)
-			blocks->annotate = ouro_apply(ouro_apply(FIND(lo, "codegen_live_instructions"),
+			blocks->annotate = ouro_apply(ouro_apply(FIND(lo, "codegen_block_instructions"),
 				slots->source), facts);
 		part = ouro_apply(blocks->annotate, block);
 		if (part != 0 && part->tag == 0 && part->n == 1) {
@@ -6716,7 +6732,7 @@ static ouro_v *cgb_emit_block(ouro_v *program, cgn_frame_slots *slots, ouro_v *a
 		    || (ins->tag == 10 && ins->n >= 1
 			&& OURO_F(ins, 0) != 0 && OURO_F(ins, 0)->tag == 1))) {
 			if (blocks->clear_roots == 0)
-				blocks->clear_roots = ouro_apply(FIND(lo, "codegen_clear_dead_roots"),
+				blocks->clear_roots = ouro_apply(FIND(lo, "codegen_clear_planned_roots"),
 					slots->source);
 			part = ouro_apply(blocks->clear_roots, OURO_F(annotation, 1));
 			atoms = cgn_cat(atoms, part);
@@ -6816,23 +6832,21 @@ static ouro_v *cgn_movimm32(int reg, unsigned long imm)
 
 static int cgb_is_scalar_slot(ouro_v *slot)
 {
-	ouro_v *type;
+	int ty;
 
 	if (slot == 0 || slot->tag != 0 || slot->n != 3)
 		return 0;
-	type = OURO_F(slot, 1);
-	return type != 0 && type->n == 0 && type->tag >= 0 && type->tag < 6;
+	return x64enc_dec_unit(OURO_F(slot, 1), CGN_F64, &ty) == 0 && ty != CGN_MANAGED_PTR;
 }
 
 static ouro_v *cgb_zero_roots(cgn_frame_slots *slots)
 {
 	ouro_v **items = 0;
-	ouro_v *out = 0;
 	int n = 0;
 	int cons_list;
 	int i;
 	int roots = 0;
-	int scalar_frame = 1;
+	int valid_scalars = 1;
 
 	if (host_list_collect(slots->source, &items, &n, &cons_list) != 0) {
 		free(items);
@@ -6842,28 +6856,27 @@ static ouro_v *cgb_zero_roots(cgn_frame_slots *slots)
 		unsigned long off;
 
 		if (!cgb_is_root_slot(items[i])) {
-			scalar_frame = scalar_frame && cgb_is_scalar_slot(items[i]);
+			valid_scalars = valid_scalars && cgb_is_scalar_slot(items[i]);
 			continue;
 		}
-		if (!roots) {
-			out = cgn_one(cgn_movimm32(0, 0UL));
-			roots = 1;
-		}
-		if (items[i]->n < 3)
-			continue;
-		if (x64enc_dec_nat(OURO_F(items[i], 2), &off) != 0) {
+		if (items[i]->tag != 0 || items[i]->n != 3
+		    || OURO_F(items[i], 1)->n != 0
+		    || x64enc_dec_nat(OURO_F(items[i], 2), &off) != 0) {
 			free(items);
 			return 0;
 		}
-		out = cgn_cat(out, cgn_one(cgn_store(1, cgn_base(4, off), 0)));
+		roots = 1;
 	}
 	free(items);
-	slots->roots = CGN_ROOTS_ABSENT;
-	if (roots)
+	if (roots) {
+		if (!valid_scalars)
+			return 0;
 		slots->roots = CGN_ROOTS_PRESENT;
-	else if (scalar_frame && cons_list)
-		slots->roots = CGN_ROOTS_SCALAR_FRAME;
-	return roots ? out : ouro_ctor(0, 0, 0);
+		return ouro_apply(ouro_apply(FIND(lo, "codegen_clear_dead_roots"),
+			slots->source), ouro_ctor(0, 0, 0));
+	}
+	slots->roots = valid_scalars && cons_list ? CGN_ROOTS_SCALAR_FRAME : CGN_ROOTS_ABSENT;
+	return ouro_ctor(0, 0, 0);
 }
 
 static ouro_v *cgb_spill(cgn_frame_slots *slots, unsigned long allocation, ouro_v *args)
@@ -7997,6 +8010,16 @@ ouro_v *ouro_wrap_codegen_parts(ouro_v *raw)
 }
 
 ouro_v *ouro_wrap_codegen_live_instructions(ouro_v *raw)
+{
+	return raw;
+}
+
+ouro_v *ouro_wrap_codegen_block_instructions(ouro_v *raw)
+{
+	return raw;
+}
+
+ouro_v *ouro_wrap_codegen_clear_planned_roots(ouro_v *raw)
 {
 	return raw;
 }

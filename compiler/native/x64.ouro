@@ -80,6 +80,10 @@ inductive X64Shift : Type :=
   | X64ShiftRight : X64Shift
   | X64ShiftArithmeticRight : X64Shift;
 
+inductive X64FloatOperation : Type :=
+  | X64FloatAdd : X64FloatOperation | X64FloatSub : X64FloatOperation
+  | X64FloatMul : X64FloatOperation | X64FloatDiv : X64FloatOperation;
+
 inductive X64Signedness : Type :=
   | X64Unsigned : X64Signedness
   | X64Signed : X64Signedness;
@@ -149,7 +153,14 @@ inductive X64Instruction : Type :=
   | X64Movsd : X64XmmRegister -> X64XmmRegister -> X64Instruction
   | X64MovsdLoad : X64XmmRegister -> X64Address -> X64Instruction
   | X64MovsdStore : X64Address -> X64XmmRegister -> X64Instruction
-  | X64Addsd : X64XmmRegister -> X64XmmRegister -> X64Instruction;
+  | X64Addsd : X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64Load16Zero : X64Register -> X64Address -> X64Instruction
+  | X64Store16 : X64Address -> X64Register -> X64Instruction
+  | X64SignExtend8 : X64Register -> X64Register -> X64Instruction
+  | X64SignExtend16 : X64Register -> X64Register -> X64Instruction
+  | X64FloatBinary : X64Width -> X64FloatOperation -> X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64FloatCompare : X64Width -> X64XmmRegister -> X64XmmRegister -> X64Instruction
+  | X64I32ToFloat : X64Width -> X64XmmRegister -> X64Register -> X64Instruction;
 
 inductive X64EncodeError : Type :=
   | X64ByteOutOfRange : Nat -> X64EncodeError
@@ -306,10 +317,18 @@ private def x64_sse_modrm (width : X64Width) (prefix : Nat) (opcode : Nat)
     mapRight X64EncodeError (List Nat) (List Nat) (Cons Nat prefix)
       (x64_modrm_instruction width ([15, opcode] : List Nat) (x64_xmm_register_code reg) 0 operand);
 
+private def x64_sse_register_bytes (opcode : Nat) (dest source : X64XmmRegister) : List Nat :=
+    [15, opcode, x64_register_modrm (x64_xmm_register_code dest) (x64_xmm_register_code source)];
+
 private def x64_sse_registers (prefix : Nat) (opcode : Nat)
     (dest : X64XmmRegister) (source : X64XmmRegister) : Either X64EncodeError (List Nat) :=
-    Right X64EncodeError (List Nat) ([prefix, 15, opcode,
-      x64_register_modrm (x64_xmm_register_code dest) (x64_xmm_register_code source)] : List Nat);
+    Right X64EncodeError (List Nat) (Cons Nat prefix (x64_sse_register_bytes opcode dest source));
+
+private def x64_float_prefix (width : X64Width) : Nat :=
+    match width with | X64Bits32 => 243 | X64Bits64 => 242 end;
+
+private def x64_float_opcode (op : X64FloatOperation) : Nat :=
+    match op with | X64FloatAdd => 88 | X64FloatSub => 92 | X64FloatMul => 89 | X64FloatDiv => 94 end;
 
 def x64_arithmetic_group (operation : X64Arithmetic) : Nat :=
     match operation with
@@ -372,6 +391,11 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
     | X64Store width address source => x64_register_instruction(width, [137] : List Nat, source, X64MemoryOperand address)
     | X64Load8Zero dest address => x64_register_instruction(X64Bits32, [15, 182] : List Nat, dest, X64MemoryOperand address)
     | X64Store8 address source => x64_byte_store address source
+    | X64Load16Zero dest address => x64_register_instruction X64Bits32 [15, 183] dest (X64MemoryOperand address)
+    | X64Store16 address source => mapRight X64EncodeError (List Nat) (List Nat) (Cons Nat 102)
+        (x64_register_instruction X64Bits32 [137] source (X64MemoryOperand address))
+    | X64SignExtend8 dest source => x64_register_instruction X64Bits64 [15, 190] dest (X64RegisterOperand source)
+    | X64SignExtend16 dest source => x64_register_instruction X64Bits64 [15, 191] dest (X64RegisterOperand source)
     | X64SignExtend32 dest source => x64_register_instruction(X64Bits64, [99] : List Nat, dest, X64RegisterOperand source)
     | X64TestMemory8 address immediate => x64_with_immediate
         (x64_modrm_instruction X64Bits32 ([246] : List Nat) 0 0 (X64MemoryOperand address))
@@ -414,6 +438,11 @@ def x64_encode (instruction : X64Instruction) : Either X64EncodeError (List Nat)
     | X64MovsdLoad dest address => x64_sse_modrm X64Bits32 242 16 dest (X64MemoryOperand address)
     | X64MovsdStore address source => x64_sse_modrm X64Bits32 242 17 source (X64MemoryOperand address)
     | X64Addsd dest source => x64_sse_registers 242 88 dest source
+    | X64FloatBinary width op dest source => x64_sse_registers (x64_float_prefix width) (x64_float_opcode op) dest source
+    | X64FloatCompare width left right => match width with
+      | X64Bits32 => Right X64EncodeError (List Nat) (x64_sse_register_bytes 46 left right)
+      | X64Bits64 => x64_sse_registers 102 46 left right end
+    | X64I32ToFloat width dest source => x64_sse_modrm X64Bits32 (x64_float_prefix width) 42 dest (X64RegisterOperand source)
     end;
 
 -- Encoding a block fails as a whole; callers never receive a successful prefix

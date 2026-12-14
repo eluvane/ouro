@@ -2,6 +2,7 @@
 -- order. Production generation uses the same bounded continuation entry points.
 import "../compiler/native/codegen.ouro",
   "native_mir_fixtures.ouro",
+  "native_live_fixtures.ouro",
   "../std/test.ouro",
   "native_call_site_words.ouro";
 
@@ -115,14 +116,98 @@ def phase_completed_step : Test :=
           | Left _, Right _ => test_fail "Stepping completed preparation preserves its full image" "original write failed"
           | Right _, Left _ => test_fail "Stepping completed preparation preserves its full image" "stepped write failed" end end end end;
 
+private def phase_optimized (program : MirProgram) : Either MirError MirProgram :=
+    match mir_validate mir_default_limits program with
+    | Left error => Left MirError MirProgram error
+    | Right checked => codegen_optimize mir_default_limits checked end;
+
+private def phase_reachable_functions : Test :=
+    let name : String := "Win64 keeps the address-taken recursive pair in order and removes the unreachable cycle" in
+    let call (id : Nat) : MirInstruction := gc_test_call MirMayGc id in
+    let signature : MirSignature := MirSignatureOf [] mir_fixture_void in
+    let indirect : MirInstruction := MirCall MirMayGc mir_fixture_no_dest (MirIndirect signature (MirUse 0)) [] in
+    let functions : List MirFunction :=
+      [gc_test_body 8 [call 3], gc_test_body 4 [call 5], gc_test_body 9 [MirAddress 0 8, indirect],
+       gc_test_body 5 [call 4], gc_test_body 3 [call 3, call 8]] in
+    match phase_optimized (MirProgramDef functions [] [] 9) with
+    | Left error => test_fail name (mir_test_error_text error)
+    | Right optimized => let (MirProgramDef live _ _ entry) := optimized in
+        assert_true name (andb (eq_nat entry 9) (pe_bytes_equal (map MirFunction Nat mir_function_id live) [8, 9, 3])) end;
+
+private def phase_reachable_imports : Test :=
+    let name : String := "Win64 retains live DLLs and their direct and address-taken imports in declaration order" in
+    let signature : MirSignature := MirSignatureOf [] mir_fixture_void in
+    let symbol (id : Nat) (label : String) : MirExtern := MirExternDef MirNoGc id (str_codes label) signature in
+    let libraries : List MirLibrary :=
+      [MirLibraryDef (str_codes "z.dll") [symbol 41 "Last"],
+       MirLibraryDef (str_codes "dead.dll") [symbol 30 "Dead"],
+       MirLibraryDef (str_codes "a.dll") [symbol 23 "Addressed", symbol 22 "Unused", symbol 21 "Direct"]] in
+    let call (id : Nat) : MirInstruction := gc_test_call MirMayGc id in
+    let functions : List MirFunction := [gc_test_body 1 [call 21, MirAddress 0 23, call 41],
+      gc_test_body 2 [call 30, MirAddress 0 22]] in
+    let imported (external : MirExtern) : String :=
+      str_cat3 (str_of_codes (mir_extern_name external)) "@" (str_of_nat (mir_extern_id external)) in
+    let row (library : MirLibrary) : String := let (MirLibraryDef label externs) := library in
+      str_cat3 (str_of_codes label) "=" (str_join "," (map MirExtern String imported externs)) in
+    match phase_optimized (MirProgramDef functions [] libraries 1) with
+    | Left error => test_fail name (mir_test_error_text error)
+    | Right optimized => let (MirProgramDef _ _ live _) := optimized in
+        assert_eq name (str_join " " (map MirLibrary String row live)) "z.dll=Last@41 a.dll=Addressed@23,Direct@21" end;
+
+private def phase_reachable_allocation : Test :=
+    let name : String := "Win64 retains the allocator, collector, descriptor and unreferenced data" in
+    let heap : MirProgram := gc_test_heap [gc_test_allocate] [] [] [gc_test_body 5 []] MirNoGc in
+    let (MirProgramDef functions objects libraries entry) := heap in
+    let data : List MirData := Cons MirData (MirDataDef 101 True [42]) objects in
+    match phase_optimized (MirProgramDef functions data libraries entry) with
+    | Left error => test_fail name (mir_test_error_text error)
+    | Right optimized => assert_true name (pe_bytes_equal (mir_global_ids optimized) [1, 10, 11, 101, 100]) end;
+
+private def phase_reject_invalid_dead_function : Test :=
+    let name : String := "Win64 rejects an invalid jump in an unreachable function before optimization" in
+    let program : MirProgram := MirProgramDef [gc_test_body 1 [], phase_bad_function 2 72] [] [] 1 in
+    match codegen_program mir_default_limits program with
+    | Right _ => test_fail name "invalid MIR emitted"
+    | Left problem => if let NativeMirError error := (problem : NativeCodegenError) then
+        assert_eq name (mir_test_error_text error) "unknown-block:72"
+      else test_fail name "expected MIR validation failure" end;
+
+private def phase_root_plan (name : String) (block : MirBlock) (facts : List MirBlockFact)
+    (expected : List (List Nat)) : Test :=
+    match codegen_block_instructions live_test_slots facts block with
+    | Left _ => test_fail name "root planning failed"
+    | Right annotated =>
+      let actual : List (List Nat) := concat_map (Pair MirInstruction (List Nat)) (List Nat)
+        (fun (item : Pair MirInstruction (List Nat)) => let (MkPair instruction clear) := item in
+          if mir_live_safepoint instruction then [clear] else []) annotated in
+      assert_true name (live_test_set_lists actual expected) end;
+
+private def phase_root_plans : List Test :=
+    let collect : MirInstruction := gc_test_call MirMayGc 21 in
+    let update : MirInstruction := MirCall MirMayGc (Just Nat 0) (MirDirect 22) [MirUse 0] in
+    let result : MirInstruction := MirCall MirNoGc (Just Nat 2) (MirDirect 23) [] in
+    [phase_root_plan "Win64 clears an unused allocation result once, after allocation"
+      (MirBlockDef 0 [collect, collect, gc_test_allocate, collect, collect] MirTrap) []
+      [[0,2,3],[],[],[2],[]],
+     phase_root_plan "Win64 retains an argument through a call that overwrites it"
+      (MirBlockDef 0 [collect, update, collect] MirTrap) [] [[2,3],[],[0]],
+     phase_root_plan "Win64 clears roots written by moves, loads and NoGc calls but skips raw pointers"
+      (MirBlockDef 0 [collect, MirMove 2 (MirUse 0), collect, result,
+        MirLoad 3 (MirUse 1) (codegen_disp 0), MirMove 1 (MirUse 1), collect] MirTrap) []
+      [[2,3],[0,2],[2,3]],
+     phase_root_plan "Win64 starts each block with unknown roots and keeps backedge operands"
+      (MirBlockDef 5 [collect, collect] (MirJump 5)) [MirFact 5 [3]] [[0,2],[]]];
+
 def native_codegen_phase_tests : List Test :=
+    append Test phase_root_plans
     [phase_same_image "Incremental control code retains every image byte" mir_fixture_control,
       phase_same_image "Incremental arithmetic retains every image byte" mir_fixture_arithmetic,
       phase_same_image "Incremental memory code retains every image byte" mir_fixture_memory,
       phase_same_image "Incremental calls retain fixups, root slots and return PCs" mir_fixture_calls,
       phase_same_image "Incremental stack probes retain image and unwind metadata" mir_fixture_large,
       phase_same_image "Incremental imports retain exact PE tables" mir_fixture_stdout,
-      phase_one_step, phase_reject_short_driver, phase_first_failure, phase_completed_step];
+      phase_one_step, phase_reject_short_driver, phase_first_failure, phase_completed_step,
+      phase_reachable_functions, phase_reachable_imports, phase_reachable_allocation, phase_reject_invalid_dead_function];
 
 -- @entry main
 def main : IO Unit := test_run native_codegen_phase_tests

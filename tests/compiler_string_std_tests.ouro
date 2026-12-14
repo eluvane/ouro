@@ -1,5 +1,7 @@
 -- Original public String names keep their C-transition ASCII behavior.
 import "../std/test.ouro";
+import "../std/stringx.ouro" as StringExtra exposing (str_drop, str_lt);
+import "../std/text.ouro" as Text exposing (str_between);
 
 def std_string_codes_exact (codes : List Nat) : Bool :=
     match codes with
@@ -45,6 +47,23 @@ def std_string_laws : List Test :=
         (str_join(":", prim_string_tokens "  alpha beta  ")) "alpha:beta"
     , assert_eq "transparent String and operation aliases execute"
         (std_string_alias "typed-" "String") "typed-String"
+    , assert_eq "rtrim preserves leading space, NUL and UTF-8 before trailing CRLF"
+        (str_rtrim " \u{0}\u{e9}\r\n") " \u{0}\u{e9}"
+    , assert_eq "rtrim consumes a string made of whitespace" (str_rtrim " \t\r\n") ""
+    , assert_eq "rtrim preserves whitespace before a final NUL" (str_rtrim " \u{0}") " \u{0}"
+    , assert_eq "drop counts bytes within a UTF-8 sequence"
+        (StringExtra.str_drop "\u{e9}\u{0}X" 1) (str_of_codes ([169, 0, 88] : List Nat))
+    , assert_eq "drop beyond the final byte returns empty" (StringExtra.str_drop "abc" 4) ""
+    , assert_true "strict order compares unsigned bytes after NUL"
+        (StringExtra.str_lt "a\u{0}z" "a\u{0}\u{e9}")
+    , assert_true "strict order distinguishes equal strings from proper prefixes"
+        (andb (notb (StringExtra.str_lt "ab" "ab")) (StringExtra.str_lt "a" "ab"))
+    , assert_eq "between uses the first closing delimiter after the opening delimiter"
+        (fromMaybe String "missing" (Text.str_between ">ab<<\u{e9}>tail>" "<<" ">")) "\u{e9}"
+    , assert_eq "between accepts an empty closing delimiter"
+        (fromMaybe String "missing" (Text.str_between "head<tail" "<" "")) ""
+    , assert_true "between rejects an absent closing delimiter"
+        (if let Nothing := Text.str_between "head<tail" "<" ">" then True else False)
     ];
 
 -- @entry main

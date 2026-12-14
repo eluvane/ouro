@@ -2,6 +2,20 @@
 
 import "compiler_refine_result_fixtures.ouro";
 
+private def refine_spine_input (head : CoreTerm) : CoreTerm :=
+    CApp(CApp(CApp head refine_result_zero, refine_result_zero), refine_result_zero);
+
+private def refine_spine_result (fuel : Nat) (term : CoreTerm) : CheckResult CoreTerm :=
+    let ternary : CoreTerm := CPi refine_result_nat (CPi refine_result_nat refine_result_function) in
+    let dependent : CoreTerm :=
+        CPi(CSort 0, CPi(CRel 0, CPi(CPi(CRel 1, CRel 2), CPi(CRel 2, CRel 3)))) in
+    let signature : List Entry := Cons Entry (MkEntry 91 ternary (Nothing CoreTerm))
+        (Cons Entry (MkEntry 92 dependent (Nothing CoreTerm)) refine_result_sig) in
+    refine_term_checked fuel signature refine_result_no_ctx (Nothing CoreTerm) term;
+
+private def refine_dependent_call (annotation : CoreTerm) : CoreTerm :=
+    CApp(CApp(CApp(CConst 92, refine_result_nat), refine_result_zero), CLam(annotation, CRel 0));
+
 def refine_result_flow_laws : List RefineResultLaw :=
     [ MkRefineResultLaw "unannotated lambda needs an expected function type"
         (refine_result_has_kind CoreTerm 2
@@ -27,6 +41,19 @@ def refine_result_flow_laws : List RefineResultLaw :=
     , MkRefineResultLaw "application preserves malformed function-type reduction"
         (refine_result_has_kind CoreTerm 4
           (refine_apply refine_result_copy 100 refine_result_bad_environment refine_result_no_scope (CConst 90) (CSort 0)))
+    , MkRefineResultLaw "application spine accepts the first sufficient inference budget"
+        (refine_result_matches (refine_spine_input (CConst 91))
+          (refine_spine_result 8 (refine_spine_input (CConst 91))))
+    , MkRefineResultLaw "application spine preserves exhaustion on its longest prefix"
+        (refine_result_has_kind CoreTerm 1 (refine_spine_result 7 (refine_spine_input (CConst 91))))
+    , MkRefineResultLaw "unknown head precedes exhaustion on a longer application prefix"
+        (refine_result_has_kind CoreTerm 3 (refine_spine_result 4 (refine_spine_input (CConst 999))))
+    , MkRefineResultLaw "a dependent prefix supplies the final lambda domain"
+        (refine_result_matches (refine_dependent_call refine_result_nat)
+          (refine_spine_result 100 (refine_dependent_call (CInd 0))))
+    , MkRefineResultLaw "a synthetic lambda inside the prefix still receives its domain"
+        (refine_result_matches (CApp(refine_dependent_call refine_result_nat, refine_result_zero))
+          (refine_spine_result 100 (CApp(refine_dependent_call (CInd 0), refine_result_zero))))
     , MkRefineResultLaw "applied synthetic lambda preserves argument inference exhaustion"
         (refine_result_has_kind CoreTerm 1
           (refine_application refine_result_copy 0 refine_result_no_environment refine_result_no_scope

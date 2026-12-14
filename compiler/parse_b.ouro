@@ -289,20 +289,14 @@ def parse_b_pattern (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseR
 
 def parse_b_pattern_vars (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
     (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-  match tokenIsIdent (peek toks) with
-  | Just _ni => bindParseResult Nat Value (expect_ident toks pos)
-        (fun (n : Nat) (toks2 : List Token) (pos2 : Nat) =>
-          bindValue (List Nat) asListNat (parse fuel' MPatternVars toks2 pos2 extra)
-            (fun (ns : List Nat) (toks3 : List Token) (pos3 : Nat) => okListNat (Cons Nat n ns) toks3 pos3))
-  | Nothing => match tokenIsHole (peek toks) with
-      | Just m => match m with
-          | Nothing => bindParseResult Unit Value (expect_tag tagHole toks pos)
-                (fun (_u : Unit) (toks2 : List Token) (pos2 : Nat) =>
-                  bindValue (List Nat) asListNat (parse fuel' MPatternVars toks2 pos2 extra)
-                    (fun (ns : List Nat) (toks3 : List Token) (pos3 : Nat) =>
-                      okListNat (Cons Nat Z ns) toks3 pos3))
-          | Just _mi => okListNat (Nil Nat) toks pos end
-      | Nothing => okListNat (Nil Nat) toks pos end
+  match toks with
+  | Nil => okListNat (Nil Nat) toks pos
+  | Cons token rest => match tokenIsBinderName token with
+      | Nothing => okListNat (Nil Nat) toks pos
+      | Just name => bindValue (List Nat) asListNat (parse fuel' MPatternVars rest (S pos) extra)
+          (fun (names : List Nat) (tail : List Token) (past : Nat) =>
+            okListNat (Cons Nat name names) tail past)
+      end
   end;
 
 def parse_b_patterns (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
@@ -383,7 +377,7 @@ def parse_b_do_exprs (parse : Nat -> Mode -> List Token -> Nat -> Value -> Parse
   bindValue Expr asExpr (parse fuel' MDoStmt toks pos extra) cont4;
 
 def parse_b_do_prefix (earlier_rev : List Expr) (last : Expr) : Expr :=
-  if let Cons _ _ := earlier_rev then EDo (append Expr (reverse Expr earlier_rev) (list1_expr last))
+  if let Cons _ _ := earlier_rev then EDo (rev_append Expr earlier_rev (list1_expr last))
   else last;
 
 -- A semicolon belongs to do only when another statement can start after it.

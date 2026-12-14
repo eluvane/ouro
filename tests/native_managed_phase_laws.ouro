@@ -4,6 +4,7 @@ import "../compiler/native/managed_terms.ouro",
   "../compiler/driver.ouro",
   "../std/word.ouro";
 import "native_binary_nat_literal_fixtures.ouro",
+  "native_join_fixtures.ouro",
   "native_noescape_closure_fixtures.ouro",
   "native_word_checked_fixtures.ouro",
   "native_string_sum_fixtures.ouro",
@@ -338,8 +339,46 @@ def managed_lookup_checked_source (_ : Unit) : Bool :=
                          (andb (pe_bytes_equal [symbol, length MirFunction functions, length MirData data, length Nat pending] [78, 1, 0, 0])
                            (pe_bytes_equal known [10, 20])) end end end)) end end end end end;
 
+private def managed_lookup_roles (_ : Unit) : Bool :=
+    let role (id : Nat) : Entry := MkRoleEntry (PrimitiveRoleOf PrimitiveNatRole
+      (PrimitiveInductiveOf id 0 0 (CSort 0) [])) in
+    let entries : List Entry := [MkEntry 5 (CSort 0) (Nothing CoreTerm), role 7, role 9] in
+    match lower_role_identity entries PrimitiveNatRole with
+    | Left _ => False
+    | Right id => all Bool (fun (b : Bool) => b)
+        [eqNat id 7, lower_is_role entries (CInd 9) PrimitiveNatRole,
+         notb (lower_is_role entries (CConst 7) PrimitiveNatRole),
+         notb (lower_is_role entries (CInd 5) PrimitiveNatRole),
+         managed_lookup_error Nat 4 0 (lower_role_identity entries PrimitiveBoolRole)]
+    end;
+
+private def managed_lookup_spine (_ : Unit) : Bool :=
+    let term : CoreTerm := CApp (CApp (CConst 7) (CRel 1)) (CRel 2) in
+    let probe (fuel : Nat) : Either NativeLowerError (Pair CoreTerm (List CoreTerm)) :=
+      lower_spine fuel term [CRel 3] in
+    match probe 3 with
+    | Left _ => False
+    | Right spine => let (MkPair head args) := spine in
+        andb (managed_lookup_error (Pair CoreTerm (List CoreTerm)) 0 0 (probe 2))
+          (andb (eqNat (length CoreTerm args) 3)
+            (managed_lookup_body_as (CApp term (CRel 3)) (Right NativeLowerError CoreTerm (mk_app head args))))
+    end;
+
+private def managed_lookup_scope (_ : Unit) : Bool :=
+    let compiler : ManagedCompiler := managed_lookup_raw [] in
+    let scope : List (Maybe MirValue) := [Just MirValue (MirUse 4), Nothing MirValue, Just MirValue (MirUse 8)] in
+    let erased : CoreTerm -> Bool := managed_erased_argument compiler scope in
+    let ids : List Nat := map MirValue Nat (fun (value : MirValue) =>
+      match value with | MirUse id => id | MirBits _ _ => 0 end) (managed_values scope) in
+    all Bool (fun (b : Bool) => b)
+      [erased (CApp (CRel 1) (CRel 0)), notb (erased (CApp (CRel 0) (CRel 1))),
+       notb (erased (CRel 3)), erased (CSort 0), pe_bytes_equal ids [4, 8]];
+
 def managed_lookup_tests (_ : Unit) : List StartupTest :=
-    [startup_test_assert "global lookup retains the first bodyless duplicate and reverses with source order" (managed_lookup_duplicates MkUnit),
+    [startup_test_assert "role lookup and membership preserve distinct duplicate rules" (managed_lookup_roles MkUnit),
+     startup_test_assert "application spines retain argument order and exact fuel" (managed_lookup_spine MkUnit),
+     startup_test_assert "erased scope entries retain indices and captured values retain order" (managed_lookup_scope MkUnit),
+     startup_test_assert "global lookup retains the first bodyless duplicate and reverses with source order" (managed_lookup_duplicates MkUnit),
      startup_test_assert "bound and inductive duplicates preserve body and expression fuel priority" (managed_lookup_bound_and_inductive MkUnit),
      startup_test_assert "roles and constructor reservations never replace a standalone global" (managed_lookup_reserved MkUnit),
      startup_test_assert "global lookup preserves wide and Peano-built IDs and exact missing payloads" (managed_lookup_numeric MkUnit),
@@ -534,7 +573,7 @@ def managed_phase_tests (split_tests : List StartupTest) : List StartupTest :=
       startup_test_eq "callback failure is preserved before global body evaluation" (managed_phase_probe 3) "callback",
       startup_test_eq "forcing callback preserves first pending metadata failure" (managed_phase_probe 4) "first",
       startup_test_eq "ordinary wrapper preserves first pending metadata failure" (managed_phase_probe 5) "first"]
-      (append StartupTest split_tests
+      (append StartupTest (append StartupTest split_tests (native_join_tests MkUnit))
         (append StartupTest (native_string_sum_tests MkUnit)
           (append StartupTest (checked_word_tests MkUnit)
             (append StartupTest (native_u32_worker_tests MkUnit)

@@ -1,6 +1,22 @@
 -- Lazy creation, real partial block release, empty destruction and allocation-failure ownership.
 import "budget_common.ouro";
 
+private def gc_scalar_descriptors (anchor : USize) : Bool :=
+    let zero : USize := usize_sub anchor anchor in
+    let one : USize := managed_one anchor in
+    let two : USize := usize_add one one in
+    let five : USize := usize_add (usize_add two two) one in
+    let bytes : USize := managed_word_offset five in
+    let sixteen : USize := managed_word_offset two in
+    let eighteen : USize := usize_add sixteen two in
+    let limit : USize := managed_word_offset (usize_add two one) in
+    raw_bool_and (raw_bool_not (managed_descriptor_shape sixteen bytes zero zero zero))
+      (raw_bool_and (raw_bool_not (managed_descriptor_shape (usize_add sixteen one) bytes zero zero zero))
+        (raw_bool_and (managed_descriptor_shape eighteen bytes zero zero zero)
+          (raw_bool_and (managed_descriptor_shape (usize_sub limit one) bytes zero zero zero)
+            (raw_bool_and (raw_bool_not (managed_descriptor_shape limit bytes zero zero zero))
+              (raw_bool_not (managed_descriptor_shape eighteen bytes zero one one))))));
+
 def main : Runtime U32 :=
     runtime_bind (RawPtr U8) U32 gc_test_context (fun (context : RawPtr U8) =>
       runtime_bind USize U32 (raw_to_bits U8 context) (fun (anchor : USize) =>
@@ -15,7 +31,8 @@ def main : Runtime U32 :=
     let minimum : USize := usize_shift_left(one, raw_size_to_u32 (usize_add(eight, usize_add eight four))) in
     let enormous : USize := usize_shift_left(one, raw_size_to_u32 (usize_sub(managed_word_offset eight, one))) in
     runtime_bind USize U32 (managed_read_word context owner) (fun (initial_owner : USize) =>
-    runtime_bind Unit U32 (managed_require(usize_equal initial_owner zero, anchor)) (fun (starts_uncreated : Unit) =>
+    runtime_bind Unit U32 (managed_require(raw_bool_and (gc_scalar_descriptors anchor)
+      (usize_equal initial_owner zero), anchor)) (fun (starts_uncreated : Unit) =>
     runtime_bind (RawPtr U8) U32 (raw_add U8 context (managed_word_offset (usize_add(managed_word_offset four, five)))) (fun (descriptor : (RawPtr U8)) =>
     runtime_bind Unit U32 (gc_budget_set context minimum anchor) (fun (seeded : Unit) =>
     runtime_bind Bool U32 (managed_descriptor_valid context descriptor enormous) (fun (huge_valid : Bool) =>

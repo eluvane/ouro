@@ -48,10 +48,11 @@ static ouro_v *ouro_fGID_(ouro_env *env0,ouro_v *arg){ouro_env *env=ouro_cons(ar
 
 append_helpers = lookup_controls.append_helpers
 elem_helpers = lookup_controls.elem_helpers
+mem_nat_helpers = lookup_controls.mem_nat_helpers
 
 
 def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow=False,
-                      comparison=False, equality=False, elem_scoped=False, drop=False):
+                      comparison=False, equality=False, elem_scoped=False, drop=False, raw_mem_nat=False):
     bindings = [("add", 31), ("mul", 41)]
     if comparison or equality:
         bindings.append(("compareNat", 71))
@@ -67,14 +68,18 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
     if drop:
         bindings.append(("drop", DROP_GID))
         owners["drop"] = 2
+    if equality:
+        bindings.append(("memNat", 92))
+        owners["memNat"] = 3
     rows = [(f"_ouro_m_{owners[name]}_{name}" if qualified else name, gid + offset)
             for name, gid in bindings]
     if shadow:
         if drop:
             rows.append(("drop", 311 + offset))
+        elif equality:
+            rows.extend((("eqNat", 101 + offset), ("memNat", 102 + offset)))
         else:
-            rows.append(("eqNat", 101 + offset) if equality else
-                        ("compareNat", 81 + offset) if comparison else ("add", 51 + offset))
+            rows.append(("compareNat", 81 + offset) if comparison else ("add", 51 + offset))
     text = export_source(rows, module, arities={gid: 1 if name.endswith("length") else 3 if name.endswith("elem") else 2
                                               for name, gid in rows})
     if comparison or equality:
@@ -88,6 +93,11 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
                                 f"ouro_c{elem_gid}=ouro_wrap_elem_scope(ouro_clos(ouro_f{elem_gid}_,env))", 1)
             text = text.replace('#include "ouro_rt.h"\n', '#include "ouro_rt.h"\n'
                                 + "ouro_v *ouro_wrap_elem_scope(ouro_v *raw);\n", 1)
+    if equality:
+        gid = 92 + offset
+        text = re.sub(rf"^static ouro_v \*ouro_f(?:0_)?{gid}_\([^\n]*\n", "", text, flags=re.MULTILINE)
+        text = text.replace(f"static ouro_v *ouro_c{gid};",
+                            mem_nat_helpers(gid, 91 + offset) + f"static ouro_v *ouro_c{gid};", 1)
     gid = 171 + offset
     text = re.sub(rf"^static ouro_v \*ouro_f(?:0_)?{gid}_\([^\n]*\n", "", text,
                   flags=re.MULTILINE)
@@ -104,7 +114,7 @@ def arithmetic_source(module="", *, qualified=True, offset=0, fast=False, shadow
                             f"ouro_c{gid}=ouro_fix(ouro_f{gid}_,env);", 1)
     if fast:
         for name, unshifted in bindings:
-            if name in ("elem", "orb"):
+            if name in ("elem", "orb") or (name == "memNat" and raw_mem_nat):
                 continue
             gid = unshifted + offset
             initializer = "fix" if name in ("append", "drop") else "clos"
@@ -896,9 +906,15 @@ class CanonicalNatEqualityControls(unittest.TestCase):
             with self.subTest(module=module, qualified=qualified):
                 raw = arithmetic_source(module, qualified=qualified, offset=offset, equality=True)
                 fast = arithmetic_source(module, qualified=qualified, offset=offset, equality=True, fast=True)
+                historical = arithmetic_source(module, qualified=qualified, offset=offset, equality=True,
+                                               fast=True, raw_mem_nat=True)
                 self.assertEqual(equality_hook(raw, module=module), fast)
-                self.assertEqual(equality_hook(fast, module=module), fast)
+                self.assertEqual(equality_hook(historical, module=module), fast)
                 self.assertEqual(equality_hook(fast, module=module, installed=True), fast)
+                with self.assertRaises(RuntimeError):
+                    equality_hook(fast, module=module)
+                with self.assertRaises(RuntimeError):
+                    equality_hook(historical, module=module, installed=True)
                 with self.assertRaises(RuntimeError):
                     equality_hook(raw, module=module, installed=True)
         raw = arithmetic_source(equality=True).replace("ouro_clos(ouro_f91_,env)",
@@ -906,22 +922,30 @@ class CanonicalNatEqualityControls(unittest.TestCase):
         self.assertEqual(equality_hook(raw), arithmetic_source(equality=True, fast=True))
         units = EQUALITY_UNITS[:-1]
         bodies = {name: EQUALITY_SOURCES[name] for name in units}
-        raw = arithmetic_source(equality=True).replace('"_ouro_m_3_eqNat"', '"eqNat"')
-        expected = arithmetic_source(equality=True, fast=True).replace('"_ouro_m_3_eqNat"', '"eqNat"')
+        raw = arithmetic_source(equality=True).replace('"_ouro_m_3_', '"')
+        expected = arithmetic_source(equality=True, fast=True).replace('"_ouro_m_3_', '"')
         self.assertEqual(equality_hook(raw, units=units, canonical=units, sources=bodies), expected)
-        bodies = {**EQUALITY_SOURCES, UNITS[-1]: EQUALITY_SOURCES[UNITS[-1]]
-                  + "def eqNat : Nat -> Nat -> Bool := fun n m => False;\n"}
+        homonyms = ("def eqNat : Nat -> Nat -> Bool := fun n m => False;\n",
+                    "def memNat (x : Nat) (xs : List Nat) : Bool := True;\n")
+        bodies = {**EQUALITY_SOURCES, UNITS[-1]: EQUALITY_SOURCES[UNITS[-1]] + "".join(homonyms)}
         raw = arithmetic_source(equality=True, shadow=True)
-        self.assertEqual(equality_hook(raw, sources=bodies),
-                         arithmetic_source(equality=True, shadow=True, fast=True))
+        result = equality_hook(raw, sources=bodies)
+        self.assertEqual(result, arithmetic_source(equality=True, shadow=True, fast=True))
+        self.assertIn("ouro_c102=ouro_clos(ouro_f102_,env)", result)
+        self.assertEqual(equality_hook(result, sources=bodies, installed=True), result)
+        for declaration in homonyms:
+            with self.subTest(shadow=declaration), self.assertRaises(RuntimeError):
+                equality_hook(arithmetic_source(equality=True, qualified=False),
+                              sources={**EQUALITY_SOURCES, UNITS[-1]: EQUALITY_SOURCES[UNITS[-1]] + declaration})
         with self.assertRaises(RuntimeError):
-            equality_hook(arithmetic_source(equality=True, qualified=False), sources=bodies)
-        bodies = {**COMPARE_SOURCES, UNITS[-1]: COMPARE_SOURCES[UNITS[-1]]
-                  + "def eqNat : Nat -> Nat -> Bool := fun n m => False;\n"}
-        raw = arithmetic_source(equality=True).replace('"_ouro_m_3_eqNat"', '"eqNat"')
+            equality_hook(raw.replace(mem_nat_helpers(92, 91), mem_nat_helpers(92, 101)), sources=bodies)
+        bodies = {**COMPARE_SOURCES, UNITS[-1]: COMPARE_SOURCES[UNITS[-1]] + "".join(homonyms)}
+        raw = arithmetic_source(equality=True).replace('"_ouro_m_3_', '"')
         result = comparison_hook(raw, sources=bodies)
         self.assertIn("ouro_c91=ouro_clos(ouro_f91_,env)", result)
         self.assertNotIn('ouro_fast("eqNat")', result)
+        self.assertIn(mem_nat_helpers(92, 91), result)
+        self.assertNotIn('ouro_fast("memNat")', result)
         self.assertEqual(comparison_hook(result, sources=bodies, installed=True), result)
         self.assertNotIn(packer.NAT_EQUALITY_OWNER,
                          packer.prelude_arithmetic_source_paths(COMPARE_UNITS))
@@ -931,10 +955,16 @@ class CanonicalNatEqualityControls(unittest.TestCase):
 
     def test_equality_source_layout_and_generated_family_drift(self):
         raw = arithmetic_source(equality=True)
+        fast = arithmetic_source(equality=True, fast=True)
         changes = (
             ("compiler/base.ouro", "def eqNat", "private def eqNat"),
             ("compiler/base.ouro", "| Z => True", "| Z => False"),
             ("compiler/base.ouro", "eqNat n' m'", "eqNat m' n'"),
+            ("compiler/base.ouro", "def memNat", "private def memNat"),
+            ("compiler/base.ouro", "def memNat (x : Nat)", "def memNat (x : Bool)"),
+            ("compiler/base.ouro", "xs with | Nil => False", "xs with | Nil => True"),
+            ("compiler/base.ouro", "match eqNat x y", "match eqNat y x"),
+            ("compiler/base.ouro", "=> memNat ys end", "=> memNat xs end"),
             ("compiler/base.ouro", 'import "../std/data.ouro";', 'import "../std/prelude.ouro";'),
             ("std/types.ouro", "| True : Bool\n  | False : Bool",
              "| False : Bool\n  | True : Bool"),
@@ -944,9 +974,10 @@ class CanonicalNatEqualityControls(unittest.TestCase):
         )
         for owner, old, new in changes:
             self.assertIn(old, EQUALITY_SOURCES[owner])
-            with self.subTest(owner=owner, change=new), self.assertRaises(RuntimeError):
-                equality_hook(raw, sources={**EQUALITY_SOURCES,
-                    owner: EQUALITY_SOURCES[owner].replace(old, new, 1)})
+            sources = {**EQUALITY_SOURCES, owner: EQUALITY_SOURCES[owner].replace(old, new, 1)}
+            for text, installed in ((raw, False), (fast, True)):
+                with self.subTest(owner=owner, change=new, installed=installed), self.assertRaises(RuntimeError):
+                    equality_hook(text, sources=sources, installed=installed)
         for owner, _kind, name, expected in packer.NAT_EQUALITY_SOURCE_SHAPES:
             with self.subTest(duplicate=name), self.assertRaises(RuntimeError):
                 equality_hook(raw, sources={**EQUALITY_SOURCES,
@@ -970,13 +1001,48 @@ class CanonicalNatEqualityControls(unittest.TestCase):
             self.assertNotEqual(text, raw)
             with self.assertRaises(RuntimeError):
                 equality_hook(text)
-        fast = arithmetic_source(equality=True, fast=True)
         with self.assertRaises(RuntimeError):
             equality_hook(fast.replace('ouro_fast("eqNat")', 'ouro_fast("compareNat")', 1),
                           installed=True)
         self.assertEqual(equality_hook(raw, sources={**EQUALITY_SOURCES,
             packer.NAT_EQUALITY_OWNER: "-- eqNat trivia\n" + EQUALITY_SOURCES[packer.NAT_EQUALITY_OWNER]}),
             fast)
+
+    def check_bridge2_arithmetic(self, options):
+        module = options["mod"]
+        bound = arithmetic_source(module, qualified=False, equality=True, fast=True)
+        output = options["work"] / "bridge2.c"
+        uncached = {**options, "file_name": output.name, "cache_enabled": False, "close_exports": True}
+
+        def emit_mock(_command, **kwargs):
+            kwargs["stdout"].write(emission.encode())
+            return SimpleNamespace(returncode=0)
+
+        with (patch.dict(os.environ, {"OURO_EMIT_SCOPED_ARITHMETIC": "inherited"}),
+              patch.object(regen.subprocess, "run", side_effect=emit_mock) as calls):
+            emission = bound
+            with self.assertRaisesRegex(RuntimeError, "requires uncached emission"):
+                regen.emit_one(**options, bridge2=True)
+            calls.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "membership fast getter in raw emission"):
+                regen.emit_one(**uncached)
+            self.assertFalse(output.exists())
+            archived = regen.emit_one(**uncached, bridge2=True)
+            self.assertNotIn("OURO_EMIT_SCOPED_ARITHMETIC", calls.call_args.kwargs["env"])
+            self.assertEqual(output.read_text(encoding="utf-8"), bound)
+            for emission in (
+                bound.replace('ouro_fast("memNat")', 'ouro_fast("eqNat")', 1),
+                arithmetic_source(module, qualified=False, equality=True, fast=True, raw_mem_nat=True),
+                bound + mem_nat_helpers(92, 91),
+            ):
+                self.assertNotEqual(emission, bound)
+                with self.assertRaises(RuntimeError):
+                    regen.emit_one(**uncached, bridge2=True)
+                self.assertEqual(output.read_text(encoding="utf-8"), bound)
+            emission = arithmetic_source(module, qualified=False, equality=True)
+            current = regen.emit_one(**uncached)
+            self.assertNotEqual(archived.key, current.key)
+            self.assertEqual(output.read_text(encoding="utf-8"), bound)
 
     def test_equality_source_bound_cache_and_exact_readback(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1007,22 +1073,25 @@ class CanonicalNatEqualityControls(unittest.TestCase):
                 _graph, inputs, signature = regen.all_frontend_inputs(seed, "16000")
                 binding = regen.prelude_arithmetic_binding(root, units, inputs)
                 self.assertIn(packer.NAT_EQUALITY_OWNER, [item["path"] for item in binding["inputs"]])
+                self.assertNotEqual(signature, regen.all_frontend_inputs(seed, "16000", bridge2=True)[2])
                 options = dict(ouro1=seed, fuel="16000", work=work, cache_enabled=True,
                                tu_cache=repo / "cache", tag="pa", mod=module, root=root,
                                file_name="pa.c", units=units, digests=inputs)
+                self.check_bridge2_arithmetic(options)
                 calls = stack.enter_context(patch.object(regen.subprocess, "run", side_effect=emit_mock))
                 cold, warm = regen.emit_one(**options), regen.emit_one(**options)
                 self.assertEqual((cold.cache, warm.cache, calls.call_count), ("miss", "hit", 1))
                 expected = arithmetic_source(module, equality=True, fast=True)
                 self.assertEqual((work / "pa.c").read_text(encoding="utf-8"), expected)
                 cache = repo / "cache" / (module + "_" + cold.key + ".c")
-                cache.write_text(expected.replace('ouro_fast("eqNat")', 'ouro_fast("mul")', 1),
-                                 encoding="utf-8")
-                regen.record_cached_output(cache, cold.key)
                 previous = (work / "pa.c").read_bytes()
-                with self.assertRaises(RuntimeError):
-                    regen.emit_one(**options)
-                self.assertEqual((work / "pa.c").read_bytes(), previous)
+                for name in ("eqNat", "memNat"):
+                    cache.write_text(expected.replace(f'ouro_fast("{name}")', 'ouro_fast("mul")', 1),
+                                     encoding="utf-8")
+                    regen.record_cached_output(cache, cold.key)
+                    with self.subTest(cache=name), self.assertRaises(RuntimeError):
+                        regen.emit_one(**options)
+                    self.assertEqual((work / "pa.c").read_bytes(), previous)
                 source = repo / packer.NAT_EQUALITY_OWNER
                 stamp = source.stat()
                 source.write_bytes(source.read_bytes() + b"\n-- SOURCE equality binding trivia\n")
@@ -1043,6 +1112,78 @@ class CanonicalNatEqualityControls(unittest.TestCase):
         result = lookup_controls.ModuleLookupSourceControls().hook(source)
         self.assertIn('ouro_c41=ouro_fast("eqNat")', result)
         self.assertEqual(lookup_controls.ModuleLookupSourceControls().hook(result, installed=True), result)
+
+
+class CanonicalNatMembershipControls(unittest.TestCase):
+    def test_membership_requires_complete_helper_family_and_exact_arguments(self):
+        raw = arithmetic_source(equality=True)
+        family = mem_nat_helpers(92, 91)
+        helpers = family.splitlines(keepends=True)
+        self.assertEqual(len(helpers), 7)
+        self.assertIn(family, raw)
+        for helper in helpers:
+            name = re.search(r"\*(ouro_[ft][0-9_]+)\(", helper).group(1)
+            for change in ("", helper + helper, helper.replace("ouro_v *arg)", "ouro_v *arg,ouro_v *extra)")):
+                with self.subTest(helper=name, change=change), self.assertRaises(RuntimeError):
+                    equality_hook(raw.replace(helper, change, 1))
+            with self.subTest(external=name), self.assertRaises(RuntimeError):
+                equality_hook(raw + f"ouro_v *other(void){{return {name}(0,0);}}\n")
+        for old, new in (
+            ("ouro_ctor(1,0,0)", "ouro_ctor(0,0,0)"),
+            ("ouro_ctor(0,0,0)", "ouro_ctor(1,0,0)"),
+            ("ouro_get(env,3)", "ouro_get(env,4)"),
+            ("ouro_get(env,3),ouro_get(env,0)", "ouro_get(env,3),ouro_get(env,1)"),
+            ("ouro_g91()", "ouro_g71()"),
+            ("ouro_get(env,4)),ouro_get(env,1)", "ouro_get(env,1)),ouro_get(env,4)"),
+            ("ouro_thunk(ouro_t1_0_0_2_0_0_92_", "ouro_thunk(ouro_t2_0_0_2_0_0_92_"),
+            ("ouro_clos(ouro_f0_2_0_0_92_", "ouro_fix(ouro_f0_2_0_0_92_"),
+            ("ouro_case(ouro_get(env,0),2,", "ouro_case(ouro_get(env,1),2,"),
+            ("ouro_fix(ouro_f0_92_,env)", "ouro_clos(ouro_f0_92_,env)"),
+        ):
+            self.assertIn(old, family)
+            with self.subTest(change=new), self.assertRaises(RuntimeError):
+                equality_hook(raw.replace(family, family.replace(old, new, 1), 1))
+
+    def test_membership_getter_identity_and_installed_readback(self):
+        raw = arithmetic_source(equality=True)
+        fast = arithmetic_source(equality=True, fast=True)
+        self.assertIn("ouro_c92=ouro_clos(ouro_f92_,env)", raw)
+        self.assertIn('ouro_c92=ouro_fast("memNat")', fast)
+        for text in (
+            raw.replace('"_ouro_m_3_memNat"', '"_ouro_m_2_memNat"'),
+            raw.replace('"_ouro_m_3_memNat"', '"_ouro_m_03_memNat"'),
+            raw.replace("return ouro_g92();", "return ouro_g91();"),
+            raw.replace("ouro_c92=ouro_clos", "ouro_c92=ouro_fix"),
+            raw.replace("ouro_c92=ouro_clos(ouro_f92_", "ouro_c92=ouro_clos(ouro_f91_"),
+            raw + "static ouro_v *ouro_g92_d2(void){return ouro_c92;}\n",
+            raw + "static ouro_v *ouro_c92_d2;\n",
+            raw + "static ouro_v *ouro_t1_0_0_92__d2(ouro_env *env,ouro_v *arg){return arg;}\n",
+        ):
+            self.assertNotEqual(text, raw)
+            with self.assertRaises(RuntimeError):
+                equality_hook(text)
+        backend = arithmetic_source("_be", equality=True, fast=True)
+        self.assertEqual(equality_hook(backend, module="_be", installed=True), backend)
+        for text in (
+            fast.replace('ouro_fast("memNat")', 'ouro_fast("eqNat")'),
+            fast.replace("return ouro_c92;", "return ouro_c91;"),
+            fast + mem_nat_helpers(92, 91),
+            fast + "ouro_v *other(void){return ouro_t1_0_0_92_(0,0);}\n",
+        ):
+            self.assertNotEqual(text, fast)
+            with self.assertRaises(RuntimeError):
+                equality_hook(text, installed=True)
+
+    def test_membership_rejects_unbound_and_duplicate_fast_calls(self):
+        extra = '\nouro_v *other(void){return ouro_fast ( "memNat" );}\n'
+        for installed in (False, True):
+            with self.subTest(owner=False, installed=installed), self.assertRaises(RuntimeError):
+                comparison_hook(arithmetic_source(comparison=True, fast=installed) + extra, installed=installed)
+            with self.subTest(owner=True, installed=installed), self.assertRaises(RuntimeError):
+                equality_hook(arithmetic_source(equality=True, fast=installed) + extra, installed=installed)
+            only = (UNITS[-1],)
+            with self.subTest(routes=False, installed=installed), self.assertRaises(RuntimeError):
+                hook(extra, units=only, canonical=only, sources={only[0]: ""}, installed=installed)
 
 
 class PreludeListLengthControls(unittest.TestCase):
@@ -1199,7 +1340,7 @@ class PreludeListAppendControls(unittest.TestCase):
         result = equality_hook(arithmetic_source(equality=True))
         self.assertEqual(result, arithmetic_source(equality=True, fast=True))
         self.assertEqual(re.findall(r'ouro_fast\("([^"\n]+)"\)', result),
-                         ["add", "mul", "compareNat", "eqNat", "length", "append", "sub"])
+                         ["add", "mul", "compareNat", "eqNat", "length", "append", "sub", "memNat"])
         units = UNITS[:-1]
         sources = {name: SOURCES[name] for name in units}
         self.assertEqual(hook(arithmetic_source(qualified=False), units=units, canonical=units, sources=sources),

@@ -47,6 +47,8 @@ check_binary64 binary64
 check_binary64 binary64-abi --abi-cc "$cc"
 "$producer" tests/native_managed/source_browser_u64.ouro "$work/browser-u64.exe"
 check_exit "$work/browser-u64.exe" 42
+"$producer" tests/native_managed/source_numeric_types.ouro "$work/numeric-types.exe"
+check_exit "$work/numeric-types.exe" 42
 "$cc" -std=c11 -O1 -I runtime tests/browser/u64_runtime_test.c runtime/ouro_rt.c \
     runtime/browser/u64.c -o "$work/browser-u64-runtime.exe"
 check_exit "$work/browser-u64-runtime.exe" 0

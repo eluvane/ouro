@@ -36,17 +36,11 @@ def module_export_cache (units : List SrcUnit) (reached : List Nat)
     end) reached (Nil ModuleExports);
 
 def module_has_selected_rules : List ModuleRule -> Bool :=
-  fix go (rules : List ModuleRule) : Bool := match rules with | Nil => False
-    | Cons rule rest => match rule with | ModuleSelected _ _ => True
-      | ModulePlain _ => go rest | ModuleGrant _ _ _ => go rest
-      | ModuleFieldGrant _ _ _ => go rest end
-    end;
+  any ModuleRule (fun (rule : ModuleRule) => if let ModuleSelected _ _ := rule then True else False);
 
 def module_has_reached_selection (reached : List Nat) : List ModuleAliasUnit -> Bool :=
-  fix go (units : List ModuleAliasUnit) : Bool := match units with | Nil => False
-    | Cons unit rest => let (MkModuleAliasUnit owner _ rules) := unit in
-      if andb(memNat owner reached, module_has_selected_rules rules) then True else go rest
-    end;
+  any ModuleAliasUnit (fun (unit : ModuleAliasUnit) => let (MkModuleAliasUnit owner _ rules) := unit in
+    if memNat owner reached then module_has_selected_rules rules else False);
 
 def module_alias_target (alias : List Nat) : List (Pair (List Nat) Nat) -> Maybe Nat :=
   module_find_alias_target alias;
@@ -56,12 +50,10 @@ def module_open_members (current : Nat) (target : Nat) (st : InternState) (rules
   let direct : List (Pair Nat Nat) := match module_selected_for target rules with
     | Nothing => module_owned_exports target members
     | Just selectors => module_selected_exports st target selectors members end in
-  (fix go (remaining : List (Pair Nat Nat)) : List (Pair Nat Nat) := match remaining with
-    | Nil => Nil (Pair Nat Nat)
-    | Cons item rest => let (MkPair short symbol) := item in
-      match module_member current short members with | Just _ => go rest
-      | Nothing => Cons (Pair Nat Nat) (MkPair Nat Nat short symbol) (go rest) end
-    end) direct;
+  filter (Pair Nat Nat) (fun (item : Pair Nat Nat) =>
+    if let Nothing := module_member current (fst Nat Nat item) members then True else False) direct;
+
+def module_export_names : List (Pair Nat Nat) -> List Nat := map (Pair Nat Nat) Nat (fst Nat Nat);
 
 def module_open_ctors (units : List SrcUnit) (target : Nat) (members : List ModuleMember)
     (refs : List (Pair Nat Nat)) : List Nat := match findUnit target units with
@@ -74,8 +66,7 @@ def module_open_ctors (units : List SrcUnit) (target : Nat) (members : List Modu
           end) (module_ctor_names decls) in
       filter Nat (fun (name : Nat) => match module_lookup name refs with
         | Nothing => False | Just symbol => memNat symbol symbols
-        end) (map (Pair Nat Nat) Nat (fun (item : Pair Nat Nat) =>
-          match item with | MkPair short _ => short end) refs)
+        end) (module_export_names refs)
   end;
 
 def module_opens_for (units : List SrcUnit) (st : InternState) (current : Nat) (rules : List ModuleRule)
@@ -151,11 +142,9 @@ def module_scope_decision (owner : Nat) (name : Nat) (members : List ModuleMembe
     (exports : List (Pair Nat Nat)) : ModuleDecision :=
   match module_member owner name members with | Just symbol => ModuleFound symbol
   | Nothing =>
-      (fix go (rows : List (Pair Nat Nat)) (choice : ModuleDecision) : ModuleDecision := match rows with
-        | Nil => choice
-        | Cons item rest => let (MkPair short symbol) := item in
-          if eqNat short name then go rest (module_add_decision choice symbol) else go rest choice
-        end) exports ModuleAbsent
+      foldl (Pair Nat Nat) ModuleDecision (fun (choice : ModuleDecision) (item : Pair Nat Nat) =>
+        let (MkPair short symbol) := item in
+        if eqNat short name then module_add_decision choice symbol else choice) ModuleAbsent exports
   end;
 
 def module_field_decision (units : List SrcUnit)
@@ -182,32 +171,12 @@ def module_all_names (members : List ModuleMember) : List Nat :=
       | Nothing => go rest (Cons Nat short seen) (source_name_index_insert key Z index) end
     end) members (Nil Nat) SourceNameIndexEmpty;
 
-def module_export_names : List (Pair Nat Nat) -> List Nat :=
-  fix go (exports : List (Pair Nat Nat)) : List Nat := match exports with | Nil => Nil Nat
-    | Cons item rest => let (MkPair short _) := item in Cons Nat short (go rest)
-    end;
-
 def module_exports_symbol (symbol : Nat) : List (Pair Nat Nat) -> Bool :=
-  fix go (exports : List (Pair Nat Nat)) : Bool := match exports with | Nil => False
-    | Cons item rest => let (MkPair _ candidate) := item in
-      if eqNat symbol candidate then True else go rest
-    end;
+  any (Pair Nat Nat) (fun (item : Pair Nat Nat) => eqNat symbol (snd Nat Nat item));
 
 def module_foreign_private_symbol (current : Nat) (symbol : Nat) : List ModuleMember -> Bool :=
-  fix go (members : List ModuleMember) : Bool := match members with | Nil => False
-    | Cons item rest => let (MkModuleMember owner _ target public) := item in
-      if andb(eqNat target symbol, andb(notb(eqNat owner current), notb(public))) then True else go rest
-    end;
-
-private def module_collect_unique_names : List Nat -> List Nat -> SourceNameIndex
-    -> Pair (List Nat) SourceNameIndex :=
-  fix go (remaining : List Nat) (names : List Nat)
-      (index : SourceNameIndex) : Pair (List Nat) SourceNameIndex :=
-    match remaining with | Nil => MkPair (List Nat) SourceNameIndex names index
-    | Cons name rest => let key : List Nat := [name] in
-      match source_name_index_lookup key index with | Just _ => go rest names index
-      | Nothing => go rest (Cons Nat name names) (source_name_index_insert key Z index) end
-    end;
+  any ModuleMember (fun (item : ModuleMember) => let (MkModuleMember owner _ target public) := item in
+    andb(eqNat target symbol, andb(notb(eqNat owner current), notb public)));
 
 def module_unique_names (first : List Nat) (second : List Nat) : List Nat :=
   let (MkPair names _) := module_collect_unique_names (append Nat (reverse Nat second) first)
@@ -230,11 +199,9 @@ def module_scope_maps (owner : Nat) (names : List Nat) (members : List ModuleMem
     (exports : List (Pair Nat Nat)) : ModuleMaps :=
   let heads : List (Pair Nat Nat) := module_heads owner names members in
   let local_index : SourceNameIndex :=
-    (fix collect (rows : List (Pair Nat Nat)) (index : SourceNameIndex) : SourceNameIndex := match rows with
-      | Nil => index
-      | Cons item rest => let (MkPair short symbol) := item in
-        collect rest (source_name_index_insert [short] symbol index)
-      end) heads SourceNameIndexEmpty in
+    foldl (Pair Nat Nat) SourceNameIndex (fun (index : SourceNameIndex) (item : Pair Nat Nat) =>
+      let (MkPair short symbol) := item in source_name_index_insert [short] symbol index)
+      SourceNameIndexEmpty heads in
   let exports_from : List (Pair Nat Nat) -> SourceNameIndex -> SourceNameIndex ->
       Pair SourceNameIndex SourceNameIndex :=
     fix collect (rows : List (Pair Nat Nat)) (symbols : SourceNameIndex)
@@ -286,11 +253,8 @@ private def module_is_marker (name : List Nat) : Bool := match name with
 
 def module_marker_ids (st : InternState) : List (Pair (List Nat) Nat) :=
   let (MkIntern identifiers _ _ _) := st in
-  (fix go (rows : List (Pair (List Nat) Nat)) : List (Pair (List Nat) Nat) := match rows with
-    | Nil => Nil (Pair(List Nat, Nat))
-    | Cons item rest => let (MkPair spelling _) := item in
-      if module_is_marker spelling then Cons (Pair(List Nat) Nat) item (go rest) else go rest
-    end) identifiers;
+  filter (Pair (List Nat) Nat) (fun (item : Pair (List Nat) Nat) =>
+    module_is_marker (fst (List Nat) Nat item)) identifiers;
 
 -- A source-only entry has no imported unit bodies to resolve. It still must
 -- reject a qualified marker in a declaration or binder before its existing
@@ -303,8 +267,7 @@ def module_source_guard (fuel : Nat) (aliases : ImpReg)
   | Nil => ROk (List Decl) decls
   | Cons _ _ =>
       let marker_ids : List Nat :=
-        map (Pair(List Nat, Nat)) Nat (fun (item : Pair (List Nat) Nat) =>
-            match item with | MkPair _ id => id end) (module_marker_ids st) in
+        map (Pair (List Nat) Nat) Nat (snd (List Nat) Nat) (module_marker_ids st) in
       match marker_ids with | Nil => ROk (List Decl) decls
       | Cons _ _ =>
           match module_rewrite_decls_with_opens fuel
@@ -396,11 +359,9 @@ private def module_bare_ctors_using (indexed : Maybe SourceNameIndex) (units : L
     (members : List ModuleMember) (refs : List (Pair Nat Nat))
     (errors : List (Pair Nat Nat)) (names : List Nat) : List Nat :=
   let pairs_from (rows : List (Pair Nat Nat)) : SourceNameIndex :=
-    (fix collect (remaining : List (Pair Nat Nat)) (index : SourceNameIndex) : SourceNameIndex :=
-      match remaining with | Nil => index
-      | Cons row rest => let (MkPair key value) := (row : Pair Nat Nat) in
-        collect rest (source_name_index_insert [add key Z] value index)
-      end) rows SourceNameIndexEmpty in
+    foldl (Pair Nat Nat) SourceNameIndex (fun (index : SourceNameIndex) (row : Pair Nat Nat) =>
+      let (MkPair key value) := row in source_name_index_insert [add key Z] value index)
+      SourceNameIndexEmpty rows in
   match names with | Nil => Nil Nat
   | Cons _ _ => let error_index : SourceNameIndex := pairs_from errors in
     let eligible : List Nat :=
@@ -412,19 +373,14 @@ private def module_bare_ctors_using (indexed : Maybe SourceNameIndex) (units : L
       let symbol_for (name : Nat) : Nat := match source_name_index_lookup [add name Z] ref_index with
         | Just symbol => symbol | Nothing => name end in
       let select (ctor_symbols : SourceNameIndex) : List Nat :=
-        (fix go (remaining : List Nat) : List Nat := match remaining with | Nil => Nil Nat
-          | Cons name rest => let tail : List Nat := go rest in
-            match source_name_index_lookup [add (symbol_for name) Z] ctor_symbols with
-            | Just _ => Cons Nat name tail
-            | Nothing => tail end
-          end) eligible in
+        filter Nat (fun (name : Nat) =>
+          if let Just _ := source_name_index_lookup [add (symbol_for name) Z] ctor_symbols then True else False)
+          eligible in
       match indexed with | Just ctor_symbols => select ctor_symbols
       | Nothing =>
           let wanted : SourceNameIndex :=
-            (fix collect (remaining : List Nat) (index : SourceNameIndex) : SourceNameIndex :=
-              match remaining with | Nil => index
-              | Cons name rest => collect rest (source_name_index_insert [add (symbol_for name) Z] Z index)
-              end) eligible SourceNameIndexEmpty in
+            foldl Nat SourceNameIndex (fun (index : SourceNameIndex) (name : Nat) =>
+              source_name_index_insert [add (symbol_for name) Z] Z index) SourceNameIndexEmpty eligible in
           let first_members : List ModuleMember :=
             (fix collect (rows : List ModuleMember) (seen : SourceNameIndex)
                 (selected : List ModuleMember) : List ModuleMember :=
@@ -443,17 +399,12 @@ private def module_bare_ctors_using (indexed : Maybe SourceNameIndex) (units : L
           | Nil => Nil Nat
           | Cons _ _ =>
               let owners : SourceNameIndex :=
-                (fix collect (rows : List ModuleMember) (index : SourceNameIndex) : SourceNameIndex :=
-                  match rows with | Nil => index
-                  | Cons item rest => let (MkModuleMember owner _ _ _) := item in
-                    collect rest (source_name_index_insert [add owner Z] Z index)
-                  end) first_members SourceNameIndexEmpty in
+                foldl ModuleMember SourceNameIndex (fun (index : SourceNameIndex) (item : ModuleMember) =>
+                  let (MkModuleMember owner _ _ _) := item in source_name_index_insert [add owner Z] Z index)
+                  SourceNameIndexEmpty first_members in
               let add_ctors (owner : Nat) (decls : List Decl) (index : SourceNameIndex) : SourceNameIndex :=
-                (fix collect (remaining : List Nat) (known : SourceNameIndex) : SourceNameIndex :=
-                  match remaining with | Nil => known
-                  | Cons short rest => collect rest
-                      (source_name_index_insert [add owner Z, add short Z] Z known)
-                  end) (module_ctor_names decls) index in
+                foldl Nat SourceNameIndex (fun (known : SourceNameIndex) (short : Nat) =>
+                  source_name_index_insert [add owner Z, add short Z] Z known) index (module_ctor_names decls) in
               let ctor_pairs : SourceNameIndex :=
                 (fix collect (rows : List SrcUnit) (seen : SourceNameIndex)
                     (index : SourceNameIndex) : SourceNameIndex :=
@@ -469,13 +420,11 @@ private def module_bare_ctors_using (indexed : Maybe SourceNameIndex) (units : L
                     end
                   end) units SourceNameIndexEmpty SourceNameIndexEmpty in
               let ctor_symbols : SourceNameIndex :=
-                (fix collect (rows : List ModuleMember) (index : SourceNameIndex) : SourceNameIndex :=
-                  match rows with | Nil => index
-                  | Cons item rest => let (MkModuleMember owner short symbol _) := item in
-                    match source_name_index_lookup [add owner Z, add short Z] ctor_pairs with
-                    | Nothing => collect rest index
-                    | Just _ => collect rest (source_name_index_insert [add symbol Z] Z index) end
-                  end) first_members SourceNameIndexEmpty in
+                foldl ModuleMember SourceNameIndex (fun (index : SourceNameIndex) (item : ModuleMember) =>
+                  let (MkModuleMember owner short symbol _) := item in
+                  match source_name_index_lookup [add owner Z, add short Z] ctor_pairs with
+                  | Nothing => index | Just _ => source_name_index_insert [add symbol Z] Z index end)
+                  SourceNameIndexEmpty first_members in
               select ctor_symbols
           end
       end

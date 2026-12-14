@@ -45,12 +45,11 @@ def managed_replace_query (compiler : ManagedCompiler) (source : MirValue) (sour
     lower_bind CoreTerm ManagedResult (managed_replace_expected compiler) (fun (expected : CoreTerm) =>
       lower_bind LowerContract ManagedResult
         (managed_runtime_contract compiler primitive_default_fuel managed_replace_name expected)
-        (fun (contract : LowerContract) => lower_bind ManagedResult ManagedResult
-          (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
+        (fun (contract : LowerContract) => managed_then (managed_fresh MirU32 (fun (local : Nat) => MirCall MirMayGc (Just Nat local)
             (MirDirect (lower_contract_id contract))
             ([source, source_units, stage, stage_units, backup, backup_units] : List MirValue)) state)
-          (fun (replaced : ManagedResult) => match replaced with | ManagedResultOf status next =>
-            managed_nat_from_word compiler PrimitiveWordU32 status next end)));
+          (fun status next =>
+            managed_nat_from_word compiler PrimitiveWordU32 status next)));
 
 def managed_replace_stage (compiler : ManagedCompiler) (backup : MirValue) (source : MirValue)
     (source_units : MirValue) (scope : ManagedStartupScope) (stage : MirValue) (stage_units : MirValue)
@@ -75,11 +74,8 @@ def managed_replace_captured (compiler : ManagedCompiler) (values : List MirValu
 def managed_replace_primitive (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_three ManagedResult arguments (fun (source : CoreTerm) (stage : CoreTerm) (backup : CoreTerm) =>
-      lower_bind ManagedResult ManagedResult (step scope source state)
-        (fun (original : ManagedResult) => match original with | ManagedResultOf from next =>
-          lower_bind ManagedResult ManagedResult (step scope stage next)
-            (fun (candidate : ManagedResult) => match candidate with | ManagedResultOf to after =>
-              lower_bind ManagedResult ManagedResult (step scope backup after)
-                (fun (saved : ManagedResult) => match saved with | ManagedResultOf recovery entered =>
-                  managed_action compiler ([from, to, recovery] : List MirValue)
-                    (managed_replace_captured compiler) entered end) end) end));
+      managed_then (step scope source state) (fun from next =>
+        managed_then (step scope stage next) (fun to after =>
+          managed_then (step scope backup after) (fun recovery entered =>
+            managed_action compiler ([from, to, recovery] : List MirValue)
+              (managed_replace_captured compiler) entered))));

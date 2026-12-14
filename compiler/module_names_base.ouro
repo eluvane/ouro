@@ -58,19 +58,29 @@ def module_open_constructors (opened : List (Pair Nat Nat))
         match module_lookup name opened with | Just _ => False | Nothing => True end) visible);
 
 -- This index stores each canonical key as both [key] and its value.
--- Scalar comparison preserves the singleton ordering used by overlap checks.
-private def module_try_add_key (key : Nat) : SourceNameIndex -> Maybe SourceNameIndex :=
-  fix insert (tree : SourceNameIndex) : Maybe SourceNameIndex := match tree with
-    | SourceNameIndexEmpty => Just SourceNameIndex
-        (source_name_index_node [key] key SourceNameIndexEmpty SourceNameIndexEmpty)
-    | SourceNameIndexNode _ spelling current left right => match compareNat key current with
-      | EQ => Nothing SourceNameIndex
-      | LT => match insert left with | Nothing => Nothing SourceNameIndex
-        | Just child => Just SourceNameIndex (source_name_index_balance spelling current child right)
-        end
-      | GT => match insert right with | Nothing => Nothing SourceNameIndex
-        | Just child => Just SourceNameIndex (source_name_index_balance spelling current left child)
-        end
+-- Empty signals a duplicate. Insertion never shrinks the child. If it stays
+-- below the old parent height, no rotation or height update is needed.
+private def module_try_add_key (key : Nat) : SourceNameIndex -> SourceNameIndex :=
+  fix insert (tree : SourceNameIndex) : SourceNameIndex := match tree with
+    | SourceNameIndexEmpty => SourceNameIndexNode 1 [key] key SourceNameIndexEmpty SourceNameIndexEmpty
+    | SourceNameIndexNode height spelling current left right => match compareNat key current with
+      | EQ => SourceNameIndexEmpty
+      | LT => let child : SourceNameIndex := insert left in
+          match child with | SourceNameIndexEmpty => SourceNameIndexEmpty
+          | SourceNameIndexNode size _ _ _ _ =>
+              if compiler_lt_nat size height then SourceNameIndexNode height spelling current child right
+              else if compiler_lt_nat (S (source_name_index_height right)) size then
+                source_name_index_left_heavy spelling current child right
+              else SourceNameIndexNode (S size) spelling current child right
+          end
+      | GT => let child : SourceNameIndex := insert right in
+          match child with | SourceNameIndexEmpty => SourceNameIndexEmpty
+          | SourceNameIndexNode size _ _ _ _ =>
+              if compiler_lt_nat size height then SourceNameIndexNode height spelling current left child
+              else if compiler_lt_nat (S (source_name_index_height left)) size then
+                source_name_index_right_heavy spelling current left child
+              else SourceNameIndexNode (S size) spelling current left child
+          end
       end
     end;
 
@@ -80,9 +90,10 @@ private def module_map_keys : List (Pair Nat Nat) -> Pair SourceNameIndex (Maybe
     | Nil => MkPair SourceNameIndex (Maybe Nat) SourceNameIndexEmpty (Nothing Nat)
     | Cons row rest => let (MkPair seen duplicate) := collect rest in
       let (MkPair key _) := row in
-      match module_try_add_key (add key Z) seen with
-      | Nothing => MkPair SourceNameIndex (Maybe Nat) seen (Just Nat key)
-      | Just updated => MkPair SourceNameIndex (Maybe Nat) updated duplicate end
+      let updated : SourceNameIndex := module_try_add_key (add key Z) seen in
+      match updated with
+      | SourceNameIndexEmpty => MkPair SourceNameIndex (Maybe Nat) seen (Just Nat key)
+      | SourceNameIndexNode _ _ _ _ _ => MkPair SourceNameIndex (Maybe Nat) updated duplicate end
     end;
 
 def module_duplicate_key : List (Pair Nat Nat) -> Maybe Nat :=
@@ -211,19 +222,15 @@ private inductive ModulePatternHeadView : Type :=
 -- the lowerer would treat a qualified non-constructor as a pattern binder.
 private def module_pattern_head_view (refs : List (Pair Nat Nat))
     (errors : List (Pair Nat Nat)) (markers : List Nat)
-    (constructors : List Nat) (binders : List (Pair Nat Nat))
+    (constructors : List Nat) (_binders : List (Pair Nat Nat))
     (head : Nat) (vars : List Nat) : ResolveResult ModulePatternHeadView :=
     match module_lookup head errors with | Just code => RErr ModulePatternHeadView code head
     | Nothing => let known_ctor : Bool := memNat head constructors in
-      if andb(memNat head markers, notb known_ctor) then RErr ModulePatternHeadView 8 head
-      else if known_ctor then
-        module_result_bind Unit ModulePatternHeadView (module_check_names markers vars) (fun (_ : Unit) =>
-            module_result_map Nat ModulePatternHeadView
-              (fun (qualified : Nat) => MkModulePatternHeadView qualified vars True)
-              (module_ref_with_binders refs errors binders (Nil Nat) head))
-      else module_result_map Unit ModulePatternHeadView
-          (fun (_ : Unit) => MkModulePatternHeadView head (Cons Nat head vars) False)
-          (module_check_names markers (Cons Nat head vars))
+      let scope : List Nat := if known_ctor then vars else Cons Nat head vars in
+      module_result_map Unit ModulePatternHeadView
+        (fun (_ : Unit) => MkModulePatternHeadView
+          (if known_ctor then module_head refs head else head) scope known_ctor)
+        (module_check_names markers scope)
     end;
 
 def module_pattern_head_with_binders (refs : List (Pair Nat Nat))

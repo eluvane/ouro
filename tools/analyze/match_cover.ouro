@@ -87,43 +87,15 @@ def cover_arms (fs : List (Pair Nat Nat)) (arms : List (Pair Nat Bool)) : List M
       else inil
     else inil;
 
-def match_walk_list (walk : Ast -> List MatchIssue) : List Ast -> List MatchIssue :=
-  concat_map Ast MatchIssue walk;
-
 -- expr_adapt keeps multi-scrutinee rows under an AList scrutinee; their
 -- first-column constructors are not a coverage witness.
 def is_multi_scrutinee (s : Ast) : Bool := ast_is tag_list s;
 
-def walk_ast (fs : List (Pair Nat Nat)) (ctor_like : List Nat) : Ast -> List MatchIssue := fun (root : Ast) =>
-    (fix walk_ast (fuel : Nat) (a : Ast) : List MatchIssue := match fuel with
-      | Z => inil
-      | S remaining => let descend (child : Ast) : List MatchIssue := walk_ast remaining child in
-          match a with
-          | AMatch s branches => let cover : List MatchIssue :=
-                if is_multi_scrutinee s then inil else cover_arms(fs, arms_ast ctor_like branches) in
-              appendI(cover, appendI(descend s, descend branches))
-          | AIf condition yes no => appendI(descend condition, appendI(descend yes, descend no))
-          | AIfLet _ _ subject yes no => appendI(descend subject, appendI(descend yes, descend no))
-          | ACoalesce operand fallback => appendI(descend operand, descend fallback)
-          | AApp f x => appendI(descend f, descend x)
-          | ALam _ ann body => appendI(descend ann, descend body)
-          | APi _ dom cod => appendI(descend dom, descend cod)
-          | ALet _ ann v body => appendI(descend ann, appendI(descend v, descend body))
-          | AAscribe e t => appendI(descend e, descend t)
-          | ABinder _ ty rest => appendI(descend ty, descend rest)
-          | AFix _ binders ret body => appendI(descend binders, appendI(descend ret, descend body))
-          | ABranch _ _ body rest => appendI(descend body, descend rest)
-          | AHandle inner cls => appendI(descend inner, descend cls)
-          | AClause _ _ body rest => appendI(descend body, descend rest)
-          | ADo xs => match_walk_list descend xs | APerform _ args => match_walk_list descend args
-          | AList xs => match_walk_list descend xs
-          | AListSpread _ _ => match_walk_list descend (ast_children a)
-          | ANamedCall _ _ => match_walk_list descend (ast_children a)
-          | AStr _ => inil | AVar _ => inil | AHole _ => inil
-          | ASort _ => inil | ANatLit _ => inil | ARange _ _ _ => inil
-          | ANoBinder => inil | ANoBranch => inil | ANoClause => inil
-          end
-      end) (ast_size root) root;
+def walk_ast (fs : List (Pair Nat Nat)) (ctor_like : List Nat) : Ast -> List MatchIssue :=
+    ast_collect MatchIssue (fun (a : Ast) =>
+      if let AMatch scrut branches := a then
+        if is_multi_scrutinee scrut then inil else cover_arms(fs, arms_ast ctor_like branches)
+      else inil);
 
 -- ctor_like: ids that name constructors, including imported ones the unit
 -- cannot see as DInductive.

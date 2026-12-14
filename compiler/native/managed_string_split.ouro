@@ -7,25 +7,21 @@ import "managed_string_lists.ouro", "mir_model.ouro", "managed_model.ouro", "x64
 
 def managed_string_separator (fits : MirValue) (separator : MirValue) (byte : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirEqual byte separator state)
-      (fun (compared : ManagedResult) => match compared with | ManagedResultOf same next =>
-        managed_binary MirU8 MirAnd fits same next end);
+    managed_then (managed_compare MirEqual byte separator state) (fun same next =>
+      managed_binary MirU8 MirAnd fits same next);
 
 -- This inventory is exactly string_nf_whitespace: VT and FF are not spaces.
 def managed_string_whitespace (byte : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirEqual byte (managed_bits MirU8 9) state)
-      (fun (tab : ManagedResult) => match tab with | ManagedResultOf is_tab next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirEqual byte (managed_bits MirU8 10) next)
-          (fun (line : ManagedResult) => match line with | ManagedResultOf is_line after_line =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirOr is_tab is_line after_line)
-              (fun (first : ManagedResult) => match first with | ManagedResultOf either after_first =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirEqual byte (managed_bits MirU8 13) after_first)
-                  (fun (carriage : ManagedResult) => match carriage with | ManagedResultOf is_carriage after_carriage =>
-                    lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirOr either is_carriage after_carriage)
-                      (fun (second : ManagedResult) => match second with | ManagedResultOf control after_second =>
-                        lower_bind ManagedResult ManagedResult (managed_compare MirEqual byte (managed_bits MirU8 32) after_second)
-                          (fun (space : ManagedResult) => match space with | ManagedResultOf is_space after_space =>
-                            managed_binary MirU8 MirOr control is_space after_space end) end) end) end) end) end);
+    managed_then (managed_compare MirEqual byte (managed_bits MirU8 9) state) (fun is_tab next =>
+      managed_then (managed_compare MirEqual byte (managed_bits MirU8 10) next) (fun is_line after_line =>
+        managed_then (managed_binary MirU8 MirOr is_tab is_line after_line) (fun either after_first =>
+          managed_then (managed_compare MirEqual byte (managed_bits MirU8 13) after_first)
+            (fun is_carriage after_carriage =>
+              managed_then (managed_binary MirU8 MirOr either is_carriage after_carriage)
+                (fun control after_second =>
+                  managed_then (managed_compare MirEqual byte (managed_bits MirU8 32) after_second)
+                    (fun is_space after_space =>
+                      managed_binary MirU8 MirOr control is_space after_space))))));
 
 -- The caller proves start <= end <= length, hence count <= length - start.
 -- The old list is read after slice allocation; the slice is read after Cons
@@ -70,31 +66,30 @@ def managed_string_scan_parts (compiler : ManagedCompiler) (value : MirValue)
     (delimiter : MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
     (empty : Bool) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveListRole))
-      (fun (family : Nat) => lower_bind ManagedResult ManagedResult (managed_string_size compiler value state)
-        (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf length next =>
-          lower_bind ManagedResult ManagedResult (managed_constructor compiler family (managed_bits MirUSize 0) ([] : List MirValue) next)
-            (fun (nil : ManagedResult) => match nil with | ManagedResultOf tail after_nil =>
-              lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_nil)
-                (fun (position : Pair Nat ManagedState) => match position with | MkPair index after_index =>
-                  lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_index)
-                    (fun (boundary : Pair Nat ManagedState) => match boundary with | MkPair last after_last =>
-                      lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after_last)
-                        (fun (list : Pair Nat ManagedState) => match list with | MkPair result after_result =>
-                          let initialized : ManagedState := managed_emit_all
-                            ([MirMove index length, MirMove last length, MirMove result tail] : List MirInstruction) after_result in
-                          lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
-                            (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
-                              lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual (MirUse index) (managed_bits MirUSize 0)
-                                (managed_with_flow(initialized, lower_switch_block header (MirJump header) flow)))
-                                (fun (tested : ManagedResult) => match tested with | ManagedResultOf running after_test =>
-                                  lower_bind ManagedState ManagedResult
-                                    (managed_string_scan_step compiler family value delimiter empty index last result
-                                      (managed_switch_block body (MirBranch running body finish) after_test))
-                                    (fun (after_body : ManagedState) => lower_map ManagedState ManagedResult
-                                      (fun (finished : ManagedState) => ManagedResultOf(MirUse result, finished))
-                                      (managed_string_prepend_selected compiler family value (managed_bits MirUSize 0)
-                                        (MirUse last) result empty (managed_switch_block finish (MirJump header) after_body)))
-                                  end) end) end) end) end) end) end));
+      (fun (family : Nat) => managed_then (managed_string_size compiler value state) (fun length next =>
+        managed_then (managed_constructor compiler family (managed_bits MirUSize 0) ([] : List MirValue) next)
+          (fun tail after_nil =>
+            lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_nil)
+              (fun (position : Pair Nat ManagedState) => match position with | MkPair index after_index =>
+                lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize after_index)
+                  (fun (boundary : Pair Nat ManagedState) => match boundary with | MkPair last after_last =>
+                    lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirManagedPtr after_last)
+                      (fun (list : Pair Nat ManagedState) => match list with | MkPair result after_result =>
+                        let initialized : ManagedState := managed_emit_all
+                          ([MirMove index length, MirMove last length, MirMove result tail] : List MirInstruction) after_result in
+                        lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
+                          (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
+                            managed_then (managed_compare MirNotEqual (MirUse index) (managed_bits MirUSize 0)
+                              (managed_with_flow(initialized, lower_switch_block header (MirJump header) flow)))
+                              (fun running after_test =>
+                                lower_bind ManagedState ManagedResult
+                                  (managed_string_scan_step compiler family value delimiter empty index last result
+                                    (managed_switch_block body (MirBranch running body finish) after_test))
+                                  (fun (after_body : ManagedState) => lower_map ManagedState ManagedResult
+                                    (fun (finished : ManagedState) => ManagedResultOf(MirUse result, finished))
+                                    (managed_string_prepend_selected compiler family value (managed_bits MirUSize 0)
+                                      (MirUse last) result empty (managed_switch_block finish (MirJump header) after_body)))
+                               ) end) end) end) end))));
 
 def managed_string_split_body (compiler : ManagedCompiler) (value : MirValue) (separator : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

@@ -4,20 +4,44 @@
 import "codegen_model.ouro", "image_types.ouro", "mir_model.ouro", "x64.ouro",
   "mir_managed.ouro", "pe_model.ouro";
 
+private def codegen_root_stores : Nat -> Nat -> List CodegenAtom -> List CodegenAtom :=
+  fix stores (count : Nat) (offset : Nat) (tail : List CodegenAtom) : List CodegenAtom :=
+    match count with | Z => tail
+    | S rest => Cons CodegenAtom (CodegenInstruction
+        (X64Store X64Bits64 (X64Base X64Rsp (codegen_disp offset)) X64Rax))
+        (stores rest (add 8 offset) tail) end;
+
+-- Keep out-of-range displacements visible to the encoder. The indexed MOV
+-- preserves the zero flag from SUB. The backedge includes the JNE itself.
+private def codegen_root_run (start last count : Nat) (tail : List CodegenAtom) : List CodegenAtom :=
+    if andb (leb_nat 8 count) (leb_nat last pe_max_rva) then
+      let step : X64Instruction := X64ArithmeticImm32 X64Bits32 X64Subtract X64R10 (pe_word32 1) in
+      let store : X64Instruction :=
+        X64Store X64Bits64 (X64Indexed X64Rsp X64R10 X64Scale8 (codegen_disp start)) X64Rax in
+      match x64_encode_block [step, store, X64JumpIf X64NotEqual (codegen_disp 0)] with
+      | Left _ => codegen_root_stores count start tail
+      | Right bytes => append CodegenAtom (codegen_raw [X64MovImm32 X64R10 (pe_word32 count), step, store,
+          X64JumpIf X64NotEqual (codegen_relative 0 (length Nat bytes))]) tail end
+    else codegen_root_stores count start tail;
+
+def codegen_clear_root_slots (roots : List NativeRootSlot) : List CodegenAtom :=
+    match roots with | Nil => [] | Cons first rest =>
+      let (NativeRootAt _ offset) := first in
+      let body : List CodegenAtom :=
+        (fix runs (remaining : List NativeRootSlot) (start : Nat) (last : Nat) (count : Nat) : List CodegenAtom :=
+          match remaining with | Nil => codegen_root_run start last count []
+          | Cons root tail => let (NativeRootAt _ next) := root in
+            if eq_nat next (add 8 last) then runs tail start next (S count)
+            else codegen_root_run start last count (runs tail next next 1) end) rest offset offset 1 in
+      Cons CodegenAtom (CodegenInstruction (X64MovImm32 X64Rax codegen_zero)) body end;
+
 -- This runs before argument loading. Every managed operand of a MayGc call
 -- is in the live set, including an old destination value read by that call.
 def codegen_clear_dead_roots (slots : List CodegenSlot) : List Nat -> List CodegenAtom :=
-    let stores : List (Pair Nat CodegenAtom) := map NativeRootSlot (Pair Nat CodegenAtom)
-      (fun (root : NativeRootSlot) => match root with | NativeRootAt id offset =>
-        MkPair Nat CodegenAtom id (CodegenInstruction
-          (X64Store X64Bits64 (X64Base(X64Rsp, codegen_disp offset)) X64Rax)) end) (codegen_root_slots slots) in
-    fun (live : List Nat) =>
-      let dead : List CodegenAtom := foldr (Pair Nat CodegenAtom) (List CodegenAtom)
-        (fun (store : Pair Nat CodegenAtom) (rest : List CodegenAtom) => match store with
-          | MkPair id atom => match mir_has id live with
-            | True => rest | False => Cons CodegenAtom atom rest end end) ([] : List CodegenAtom) stores in
-      match dead with | Nil => dead | Cons _ _ =>
-        Cons CodegenAtom (CodegenInstruction (X64MovImm32 X64Rax codegen_zero)) dead end;
+    let roots : List NativeRootSlot := codegen_root_slots slots in
+    fun (live : List Nat) => codegen_clear_root_slots (match live with | Nil => roots
+      | Cons _ _ => filter NativeRootSlot
+          (fun (root : NativeRootSlot) => let (NativeRootAt id _) := root in notb (mir_has id live)) roots end);
 
 private def codegen_with_shadow_symbol (A : Type) (program : MirProgram) (id : Nat)
     (emit : Nat -> Nat -> A) : Either NativeCodegenError A :=
@@ -27,9 +51,13 @@ private def codegen_with_shadow_symbol (A : Type) (program : MirProgram) (id : N
       | Just index => let runtime_id : Nat := codegen_runtime_id program in
         Right NativeCodegenError A (emit runtime_id (add(S runtime_id, index))) end end;
 
+private def codegen_has_root_slot : List CodegenSlot -> Bool :=
+    any CodegenSlot (fun (slot : CodegenSlot) => match slot with
+      | CodegenSlotAt _ ty _ => mir_type_equal ty MirManagedPtr end);
+
 def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
     (slots : List CodegenSlot) : Either NativeCodegenError (List CodegenAtom) :=
-    match codegen_root_slots slots with | Nil => codegen_ready ([] : List CodegenAtom) | Cons _ _ =>
+    match codegen_has_root_slot slots with | False => codegen_ready ([] : List CodegenAtom) | True =>
       codegen_with_shadow_symbol (List CodegenAtom) program id (fun (runtime_id : Nat) (descriptor : Nat) =>
         let offset : Nat := sub allocation 24 in
         codegen_join ([
@@ -46,7 +74,7 @@ def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
 
 def codegen_shadow_leave (program : MirProgram) (allocation : Nat) (slots : List CodegenSlot)
     (block : Nat) (site : Nat) : List CodegenAtom :=
-    match codegen_root_slots slots with | Nil => ([] : List CodegenAtom) | Cons _ _ =>
+    match codegen_has_root_slot slots with | False => ([] : List CodegenAtom) | True =>
       let offset : Nat := sub allocation 24 in
       let valid : CodegenLabel := CodegenSiteLabel block site 16 in
       codegen_join ([

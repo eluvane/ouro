@@ -10,10 +10,13 @@ def n65536 : Nat := mul n256 n256;
 def n4096 : Nat := mul n256 16;
 def n262144 : Nat := mul n65536 4;
 
-def hex_encode_byte (b : Nat) : List Nat :=
-  let q : Nat := mod_nat b n256 in ([hex_digit (div_nat q 16), hex_digit (mod_nat b 16)] : List Nat);
+private def hex_prepend_byte (value : Nat) (tail : List Nat) : List Nat :=
+    let (MkPair high low) := divmod_nat (mod_nat value n256) 16 in
+    Cons Nat (hex_digit high) (Cons Nat (hex_digit low) tail);
 
-def hex_encode : List Nat -> List Nat := concat_map Nat Nat hex_encode_byte;
+def hex_encode_byte (b : Nat) : List Nat := hex_prepend_byte b [];
+
+def hex_encode : List Nat -> List Nat := foldr Nat (List Nat) hex_prepend_byte [];
 
 def hex_encode_str (s : String) : String := str_of_codes (hex_encode (str_codes s));
 
@@ -220,10 +223,15 @@ private def bytes_write_word (width : Nat) (little_endian : Bool) (input : Check
       | Nothing => Left BytesError CheckedBytes (BytesWordOverflow offset)
       | Just big_endian =>
           let payload : List Nat := if little_endian then reverse_lin Nat big_endian else big_endian in
-          let values : List Nat := bytes_to_list input in
-          let prefix : List Nat := take Nat offset values in
-          let suffix : List Nat := drop Nat (add offset width) values in
-          Right BytesError CheckedBytes (CheckedBytesList extent (append Nat prefix (append Nat payload suffix)))
+          let updated : List Nat := (fix replace (skip : Nat) (pending : List Nat) : List Nat :=
+            match skip with
+            | Z => append Nat payload (drop Nat width pending)
+            | S rest => match pending with
+              | Nil => payload
+              | Cons byte tail => Cons Nat byte (replace rest tail)
+              end
+            end) offset (bytes_to_list input) in
+          Right BytesError CheckedBytes (CheckedBytesList extent updated)
       end
     else Left BytesError CheckedBytes (BytesOutOfBounds offset);
 

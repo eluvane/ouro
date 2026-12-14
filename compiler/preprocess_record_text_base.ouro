@@ -193,16 +193,22 @@ def record_bare_atoms (src : List Nat) : List (List Nat) :=
           else
             match source_is_ident_start c with
             | False => go remaining rest (source_is_ident_char c) in_record acc
-            | True => let (MkPair atom after) := record_take_atom xs in
-                let next_record : Bool :=
-                  if source_bytes_equal atom w_record then True
-                  else if source_bytes_equal atom w_end then False else in_record in
-                let next : List Nat := match andb(in_record, source_bytes_equal atom w_constructor) with
-                  | False => after
-                  | True => let (MkPair _ tail) := source_take_ident (skip_ws_p after) in tail
-                  end in
-                match record_marker_parts atom with | Just _ => go remaining next True next_record acc
-                | Nothing => go remaining next True next_record (Cons (List Nat) atom acc) end
+            | True => let (MkPair name after) := source_take_ident xs in
+                let bare (atom : List Nat) (tail : List Nat) : List (List Nat) :=
+                  let next_record : Bool :=
+                    if source_bytes_equal atom w_record then True
+                    else if source_bytes_equal atom w_end then False else in_record in
+                  let next : List Nat := if in_record then
+                    if source_bytes_equal atom w_constructor then source_skip_ident (skip_ws_p tail) else tail
+                    else tail in
+                  go remaining next True next_record (Cons (List Nat) atom acc) in
+                match after with | Nil => bare name after
+                | Cons mark suffix => if eqNat mark 64 then
+                    let has_member : Bool := match suffix with
+                      | Nil => False | Cons first _ => source_is_ident_char first end in
+                    if has_member then go remaining (source_skip_ident suffix) True in_record acc
+                    else bare (append Nat name [mark]) suffix
+                  else bare name after end
             end
       end
     end) (S (length Nat src)) src False False (Nil (List Nat));

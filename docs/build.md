@@ -995,6 +995,12 @@ managed-context instructions. Unknown shapes fall back to the generated
 closures. The wrappers control memory use and execution time. Acceptance
 stays with the checker.
 
+For Win64, the C host calls `codegen_block_instructions` to plan root
+clearing and `codegen_clear_planned_roots` to emit each safepoint's stores.
+It calls `codegen_clear_dead_roots` with an empty live set on entry.
+The [root clearing contract](tcb.md#mir-budgets-and-validation-order)
+describes the lifetime of these calls and their results.
+
 Per-global lowering clones only new phase cells onto the permanent bank.
 This avoids copying the whole checked program for every declaration.
 Managed lowering shares one canonical lookup environment across runtime
@@ -1126,6 +1132,27 @@ Check the `status` field. `PASS` means the commands returned their expected
 exit codes. If `sh` is unavailable, the harness exits zero with `SKIP` and
 records no measurements. Base performance claims on
 [comparable measurements](code_optimization.md#measure-the-effect).
+
+### PE section reader comparison
+
+On Windows x86-64, build the [comparison program](../tests/native_managed/pe_section_bench.ouro)
+once and run both readers against the same 1,024-byte PE fixture.
+
+```sh
+sh scripts/ouro1.sh build tests/native_managed/pe_section_bench.ouro --out _build/pe-section-bench.exe
+./_build/pe-section-bench.exe base 64
+./_build/pe-section-bench.exe view 64
+```
+
+`base` uses the ordinary section reader. `view` uses the
+[byte view decoder](../tools/test/native_pe_section.ouro). Each run checks
+the expected DLL and symbols on every iteration and prints the completed
+count. Both commands above should print `64`. Warm up both modes, alternate
+their order and compare median wall times including process startup.
+Measure allocations separately. Count calls from the executable to
+`HeapAlloc` for one and two iterations of each mode. The difference includes
+one inspection and its import check. It excludes fixed startup costs and
+does not measure peak memory.
 
 ### Core conversion experiment
 

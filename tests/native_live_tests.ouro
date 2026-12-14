@@ -1,6 +1,49 @@
 import "native_live_summary_tests.ouro";
 
+private def live_test_packed_frame : Test :=
+    let name : String := "Win64 packed locals end before the shadow frame and only managed slots are cleared" in
+    let function : MirFunction := MirFunctionDef 1 [108] [MirLocalDef 0 MirU8, MirLocalDef 1 MirManagedPtr]
+      [MirLocalDef 2 MirU16, MirLocalDef 3 MirRawPtr, MirLocalDef 4 MirU32,
+        MirLocalDef 5 MirManagedPtr, MirLocalDef 6 MirU8]
+      (Nothing MirType) 0 [MirBlockDef 0 [] (MirReturn (Nothing MirValue))] in
+    let (CodegenFrameOf allocation slots) := codegen_frame function in
+    let offsets : List Nat := map CodegenSlot Nat
+      (fun (slot : CodegenSlot) => match slot with | CodegenSlotAt _ _ offset => offset end) slots in
+    let descriptor : Bool := match codegen_shadow_data [function] 20 with
+      | Nil => False
+      | Cons object rest => let (MirDataDef _ _ bytes) := object in
+          andb (nullb MirData rest) (pe_bytes_equal bytes [2,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0,40,0,0,0,0,0,0,0]) end in
+    match codegen_assemble (codegen_clear_dead_roots slots [1]) 0 0 with
+    | Left _ => test_fail name "clear encoding failed"
+    | Right encoded => let (CodegenEncodedParts bytes _ _) := encoded in
+      assert_true name (andb (eq_nat allocation 88) (andb (pe_bytes_equal offsets [62,32,60,48,56,40,63])
+        (andb descriptor (pe_bytes_equal bytes [184,0,0,0,0,72,137,68,36,40])))) end;
+
+-- Sparse IDs keep adjacent addresses distinct from consecutive local IDs.
+private def live_test_clear_bytes (start : Nat) (words live : List Nat) : Either NativeCodegenError CodegenEncoded :=
+    let slots : List CodegenSlot := map Nat CodegenSlot
+      (fun (word : Nat) => CodegenSlotAt (mul 2 word) MirManagedPtr (add start (mul 8 word))) words in
+    codegen_assemble (codegen_clear_dead_roots slots live) 0 0;
+
+private def live_test_clear_run (name : String) (start : Nat) (words live expected : List Nat) : Test :=
+    match live_test_clear_bytes start words live with
+    | Left _ => test_fail name "clear encoding failed"
+    | Right encoded => let (CodegenEncodedParts bytes fixups calls) := encoded in
+        assert_true name (andb (pe_bytes_equal bytes expected)
+          (andb (nullb PeFixup fixups) (nullb NativeCallSite calls))) end;
+
+private def live_test_clear_overflow : Test :=
+    let name : String := "A clear loop cannot hide an out-of-range final root offset" in
+    match live_test_clear_bytes (sub (S pe_max_rva) 56) [0,1,2,3,4,5,6,7] [] with
+    | Right _ => test_fail name "invalid displacement accepted"
+    | Left err => assert_true name
+        (if let NativeEncodingError cause := (err : NativeCodegenError) then
+           if let X64DisplacementOutOfRange := (cause : X64EncodeError) then True else False
+         else False) end;
+
 def live_tests : List Test :=
+    let split_clears : List Nat := [184,0,0,0,0,72,137,68,36,32,65,186,9,0,0,0,65,129,234,1,0,0,0,
+      74,137,68,212,48,15,133,238,255,255,255] in
     let pap_loop : List MirBlock := [
       MirBlockDef 0 [MirMove(1, MirUse 0)] (MirJump 1),
       MirBlockDef 1 [MirManagedAlloc 2 100 101 102 (mir_fixture_nat MirUSize 40),
@@ -66,6 +109,17 @@ def live_tests : List Test :=
     assert_true("Foreign or indirect MayGc calls are safepoints", mir_live_safepoint (gc_test_indirect MirMayGc)),
     assert_true("A verified NoGc call needs no root clearing", notb (mir_live_safepoint (gc_test_call MirNoGc 20))),
     assert_true("Ordinary managed moves are not safepoints", notb (mir_live_safepoint (MirMove(0, MirUse 1)))),
+    live_test_packed_frame,
+    live_test_clear_run "Seven dead roots use separate stores" 32 [0,1,2,3,4,5,6] []
+      [184,0,0,0,0,72,137,68,36,32,72,137,68,36,40,72,137,68,36,48,72,137,68,36,56,
+        72,137,68,36,64,72,137,68,36,72,72,137,68,36,80],
+    live_test_clear_run "Eight dead roots use a counted loop" 32 [0,1,2,3,4,5,6,7] []
+      [184,0,0,0,0,65,186,8,0,0,0,65,129,234,1,0,0,0,74,137,68,212,32,15,133,238,255,255,255],
+    live_test_clear_run "A wide displacement keeps the loop backedge on the decrement" 128 [0,1,2,3,4,5,6,7] []
+      [184,0,0,0,0,65,186,8,0,0,0,65,129,234,1,0,0,0,74,137,132,212,128,0,0,0,15,133,235,255,255,255],
+    live_test_clear_run "The loop skips a live root" 32 [0,1,2,3,4,5,6,7,8,9,10] [2] split_clears,
+    live_test_clear_run "The loop skips a gap in root addresses" 32 [0,2,3,4,5,6,7,8,9,10] [] split_clears,
+    live_test_clear_overflow,
     live_test_clears "Dead managed slots have exact zero-store bytes while raw and live slots are untouched" [2]
       [184,0,0,0,0,72,137,68,36,32,72,137,68,36,56],
     live_test_clears "An empty live set clears every managed slot in frame order" []

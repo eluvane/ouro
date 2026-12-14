@@ -1,5 +1,9 @@
 import "compiler_primitive_registry_fixtures.ouro";
 
+private def pr_added_integer_specs : List (Pair PrimitiveWord String) :=
+    [MkPair PrimitiveWord String PrimitiveWordI8 "i8", MkPair PrimitiveWord String PrimitiveWordI16 "i16",
+     MkPair PrimitiveWord String PrimitiveWordU16 "u16", MkPair PrimitiveWord String PrimitiveWordI64 "i64"];
+
 def pr_operation_tests : List Test :=
     concat_map (Pair PrimitiveWord String) Test
       (fun (word_spec : Pair PrimitiveWord String) => match word_spec with | MkPair word name =>
@@ -7,7 +11,7 @@ def pr_operation_tests : List Test :=
           (map (Pair PrimitiveWordOp String) Test (fun (op_spec : Pair PrimitiveWordOp String) => match op_spec with | MkPair op op_name =>
             pr_signature(str_cat4 "signature " name "." op_name, PrimitiveWordOperation word op, pr_word_signature word op) end) pr_op_specs)
           ([pr_signature(str_concat "from Nat " name, PrimitiveWordFromNat word, CPi(CInd 40, CApp(CInd 44, pr_word_type word))),
-            pr_signature(str_concat "to Nat " name, PrimitiveWordToNat word, CPi(pr_word_type word, CInd 40))] : List Test) end) pr_word_specs;
+            pr_signature(str_concat "to Nat " name, PrimitiveWordToNat word, CPi(pr_word_type word, CInd 40))] : List Test) end) (append (Pair PrimitiveWord String) pr_word_specs pr_added_integer_specs);
 
 def pr_conversion_tests : List Test :=
     concat_map (Pair PrimitiveWord String) Test
@@ -23,7 +27,8 @@ def pr_conversion_tests : List Test :=
                 | True => pr_signature name id (CPi (pr_word_type source)
                     (match mode with | PrimitiveConvertChecked => CApp(CInd 44, pr_word_type dest)
                      | PrimitiveNarrowWrap => pr_word_type dest | PrimitiveZeroExtend => pr_word_type dest
-                     | PrimitiveSignExtend => pr_word_type dest | PrimitiveReinterpret => pr_word_type dest end)) end end) pr_conv_specs end) pr_word_specs end) pr_word_specs;
+                     | PrimitiveSignExtend => pr_word_type dest | PrimitiveReinterpret => pr_word_type dest
+                     | PrimitiveIntToFloat => pr_word_type dest end)) end end) pr_conv_specs end) pr_word_specs end) pr_word_specs;
 
 def pr_context (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding) : Either PrimitiveError Unit :=
     primitive_validate_context primitive_default_fuel pr_nf bindings roles;
@@ -244,6 +249,48 @@ def pr_resolve (signature : CoreTerm) : Either PrimitiveError PrimitiveAbiSignat
 
 def pr_reject_abi_value (name : String) (typ : CoreTerm) (err : PrimitiveError) : Test :=
     pr_error PrimitiveAbiSignature name err (pr_resolve (CPi(typ, pr_runtime (CConst 11))));
+
+private def pr_numeric_registry_tests : List Test :=
+    let key (id : PrimitiveId) (name : String) : Test := pr_key_test (MkPair PrimitiveId String id name) in
+    let invalid (name : String) : Test := pr_error PrimitiveId name PrimitiveUnknownKey
+      (primitive_decode primitive_default_fuel (str_codes name)) in
+    let f32 : CoreTerm := pr_word_type PrimitiveWordF32 in
+    let f64 : CoreTerm := pr_word_type PrimitiveWordF64 in
+    [key PrimitiveI8Type "ouro.i8", key PrimitiveI16Type "ouro.i16", key PrimitiveU16Type "ouro.u16",
+     key PrimitiveI64Type "ouro.i64", key PrimitiveF32Type "ouro.f32", key PrimitiveF64Type "ouro.f64",
+     key (PrimitiveWordOperation PrimitiveWordI8 PrimitiveShiftRight) "ouro.i8.shr",
+     key (PrimitiveWordOperation PrimitiveWordI16 PrimitiveMulChecked) "ouro.i16.mul.checked",
+     key (PrimitiveWordOperation PrimitiveWordU16 PrimitiveShiftLeft) "ouro.u16.shl",
+     key (PrimitiveWordOperation PrimitiveWordI64 PrimitiveRemChecked) "ouro.i64.rem.checked",
+     key (PrimitiveWordOperation PrimitiveWordF32 PrimitiveAddWrap) "ouro.f32.add",
+     key (PrimitiveWordOperation PrimitiveWordF32 PrimitiveSubWrap) "ouro.f32.sub",
+     key (PrimitiveWordOperation PrimitiveWordF64 PrimitiveMulWrap) "ouro.f64.mul",
+     key (PrimitiveWordOperation PrimitiveWordF64 PrimitiveFloatDiv) "ouro.f64.div",
+     key (PrimitiveWordOperation PrimitiveWordF32 PrimitiveWordEqual) "ouro.f32.eq",
+     key (PrimitiveWordOperation PrimitiveWordF64 PrimitiveWordLess) "ouro.f64.lt",
+     key (PrimitiveWordConversion PrimitiveWordI32 PrimitiveWordF32 PrimitiveIntToFloat) "ouro.convert.i32.f32.float",
+     key (PrimitiveWordConversion PrimitiveWordU32 PrimitiveWordF32 PrimitiveReinterpret) "ouro.convert.u32.f32.reinterpret",
+     pr_signature "convert signed byte to signed word" (PrimitiveWordConversion PrimitiveWordI8 PrimitiveWordI64 PrimitiveSignExtend)
+       (CPi (pr_word_type PrimitiveWordI8) (pr_word_type PrimitiveWordI64)),
+     pr_signature "convert I32 to binary64" (PrimitiveWordConversion PrimitiveWordI32 PrimitiveWordF64 PrimitiveIntToFloat)
+       (CPi (CConst 13) f64),
+     pr_signature "F32 arithmetic returns F32" (PrimitiveWordOperation PrimitiveWordF32 PrimitiveAddWrap) (CPi f32 (CPi f32 f32)),
+     pr_signature "F64 comparison returns Bool" (PrimitiveWordOperation PrimitiveWordF64 PrimitiveWordLess) (CPi f64 (CPi f64 (CInd 41))),
+     pr_signature "F64 bit carrier" (PrimitiveWordConversion PrimitiveWordF64 PrimitiveWordU64 PrimitiveReinterpret)
+       (CPi f64 (CConst 12)),
+     invalid "ouro.f32.xor", invalid "ouro.f64.add.checked", invalid "ouro.f32.add.wrap",
+     invalid "ouro.f64.from_nat.checked", invalid "ouro.i64.div", invalid "ouro.convert.f32.u64.reinterpret",
+     pr_error CoreTerm "reject float shifts by identity" PrimitiveUnknownKey
+       (pr_expected (PrimitiveWordOperation PrimitiveWordF32 PrimitiveShiftLeft)),
+     pr_error CoreTerm "reject floating to_nat by identity" PrimitiveUnknownKey (pr_expected (PrimitiveWordToNat PrimitiveWordF64)),
+     pr_error CoreTerm "reject float conversion to an integer" PrimitiveInvalidConversion
+       (pr_expected (PrimitiveWordConversion PrimitiveWordF32 PrimitiveWordI32 PrimitiveIntToFloat)),
+     pr_reject_abi_value "foreign float argument" f32 PrimitiveUnsupportedAbiType,
+     pr_error PrimitiveAbiSignature "foreign float result" PrimitiveUnsupportedAbiType (pr_resolve (pr_runtime f64)),
+     pr_reject_abi_value "nested foreign float argument" (pr_function (CPi f32 (pr_runtime (CConst 11)))) PrimitiveUnsupportedAbiType,
+     pr_abi_result "foreign narrow and signed integers" "word5,word6,word7 -> word8"
+       (pr_resolve (CPi (pr_word_type PrimitiveWordI8) (CPi (pr_word_type PrimitiveWordI16)
+         (CPi (pr_word_type PrimitiveWordU16) (pr_runtime (pr_word_type PrimitiveWordI64))))))];
 
 def pr_abi_tests : List Test :=
     [pr_abi_result "zero-argument external" " -> word1" (pr_resolve (pr_runtime (CConst 11))),
@@ -754,7 +801,7 @@ def pr_file_copy_tests : List Test :=
 def main : IO Unit :=
     test_run (foldr (List Test) (List Test) (fun (tests : List Test) (tail : List Test) => append Test tests tail) (Nil Test)
       ([map (Pair PrimitiveId String) Test pr_key_test pr_all_specs, pr_operation_tests, pr_conversion_tests,
-        pr_context_tests, pr_binding_name_tests, pr_template_tests, pr_abi_tests, pr_extern_tests, pr_binary64_extern_tests, pr_layout_tests, pr_misc_tests, pr_additional_tests, pr_storage_tests, pr_stdio_tests, pr_startup_tests, pr_time_tests, pr_stdin_tests, pr_file_tests, pr_fs_kind_tests, pr_fs_predicate_tests, pr_directory_tests, pr_fs_mutation_tests, pr_file_copy_tests,
+        pr_context_tests, pr_numeric_registry_tests, pr_binding_name_tests, pr_template_tests, pr_abi_tests, pr_extern_tests, pr_binary64_extern_tests, pr_layout_tests, pr_misc_tests, pr_additional_tests, pr_storage_tests, pr_stdio_tests, pr_startup_tests, pr_time_tests, pr_stdin_tests, pr_file_tests, pr_fs_kind_tests, pr_fs_predicate_tests, pr_directory_tests, pr_fs_mutation_tests, pr_file_copy_tests,
         map PrimitiveStringOp Test (fun (op : PrimitiveStringOp) => pr_signature "String predicate signature"
           (PrimitiveStringOperation op) (CPi(CConst 18, CPi(CConst 18, CInd 41))))
           ([PrimitiveStringEqual, PrimitiveStringStarts, PrimitiveStringEnds, PrimitiveStringContains, PrimitiveStringLessEqual] : List PrimitiveStringOp),

@@ -139,11 +139,35 @@ def structural_test_hint_shadowed_let : Bool :=
     | Just hint => if let SSort level := (hint : Surface) then eqNat level 1 else False
     end;
 
+private def structural_test_wide_match : Bool :=
+    let indices : List Nat :=
+      (fix enumerate (remaining : Nat) (index : Nat) : List Nat := match remaining with
+        | Z => Nil Nat | S next => Cons Nat index (enumerate next (S index))
+        end) 32 Z in
+    let family : List CtorInfo := map Nat CtorInfo
+      (fun (index : Nat) => MkCtorInfo (add 100 index) 7 index 0 index 0) indices in
+    let ctors : List CtorInfo := Cons CtorInfo (MkCtorInfo 80 9 0 0 4 0) family in
+    let env : LowerEnv := MkLowerEnv [] [] ctors empty_special_ids [] [] [] in
+    let rows : List (Pair Nat Surface) := foldl Nat (List (Pair Nat Surface))
+      (fun (rest : List (Pair Nat Surface)) (index : Nat) =>
+        Cons (Pair Nat Surface) (MkPair Nat Surface (add 100 index) (SVar index)) rest) [] indices in
+    let actual : Surface :=
+      finish_match env (Just Surface (SVar 5)) (SVar 3) (ReadyMatch 7 0 [] (SInd 7)) rows in
+    compiler_test_surface_equal 20 actual
+      (SCase (MkCaseInfo 7 0 indices) (SLam 0 (SInd 7) (SVar 5)) (SVar 3)
+        (map Nat Surface (fun (index : Nat) => SVar index) indices));
+
 def structural_test_match_order : List Test :=
     let ctors : List CtorInfo :=
       [MkCtorInfo 40 9 0 0 4 0, MkCtorInfo 50 7 1 0 2 0,
        MkCtorInfo 51 7 1 0 3 0, MkCtorInfo 40 7 0 0 1 0] in
     let env : LowerEnv := MkLowerEnv [] [] ctors empty_special_ids [] [] [] in
+    let roles : LowerEnv := MkLowerEnv [] []
+      [MkCtorInfo 41 8 0 0 0 0, MkCtorInfo 42 8 1 0 0 0, MkCtorInfo 43 2 0 0 0 0,
+       MkCtorInfo 44 3 0 0 4 0, MkCtorInfo 45 2 1 0 1 0]
+      [0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 3, 8, 0, 0, 0] [] [] [] in
+    let zero : Surface := SConstruct 2 0 0 in
+    let one : Surface := SApp (SConstruct 2 1 0) zero in
     let rows : List (Pair Nat Surface) :=
       [MkPair Nat Surface 51 (SVar 61), MkPair Nat Surface 50 (SVar 62),
        MkPair Nat Surface 40 (SVar 63)] in
@@ -152,8 +176,28 @@ def structural_test_match_order : List Test :=
     let expected (arities : List Nat) (bodies : List Surface) : Surface :=
       SCase (MkCaseInfo 7 0 arities) (SLam 0 (SInd 7) (SVar 5)) (SVar 3) bodies in
     let same : Surface -> Surface -> Bool := compiler_test_surface_equal 20 in
-    [ assert_true "packed match keeps the first branch per index and skips shadowed names"
+    [ assert_true "packed match orders 32 reversed branches with their declared arities"
+        structural_test_wide_match
+    , assert_true "arity search keeps the first duplicate and treats a missing index as zero"
+        (arities_match_ind 7 [1, 2, 0] ctors)
+    , assert_true "arity search falls back at the first disordered index after an ordered prefix"
+        (arities_match_ind 7 [1, 0, 3]
+          [MkCtorInfo 50 7 0 0 1 0, MkCtorInfo 51 7 0 0 4 0, MkCtorInfo 52 7 2 0 3 0])
+    , assert_true "arity search rejects an extra row after a matching prefix"
+        (notb (arities_match_ind 8 [0] (env_ctors roles)))
+    , assert_true "Nat selection skips a repeated family and accepts interleaved rows"
+        (same (lower_nat_env roles 1) one)
+    , assert_true "range roles preserve constructor indices and the inclusive bound"
+        (same (vsurf_or_hole (lower_xvrange roles 0 1 True))
+          (SApp (SApp (SApp (SApp (SConstruct 3 0 0) zero) one) one) (SConstruct 8 1 0)))
+    , assert_true "if accepts a two-constructor Bool role and preserves branch order"
+        (same (vsurf_or_hole (lower_run 8 roles (Just Surface (SInd 2)) (Nothing Nat) []
+          (LExpr (EIf (EVar 41) (ENat 0) (ENat 1)))))
+          (SCase (MkCaseInfo 8 0 [0, 0]) (SLam 0 (SInd 8) (SInd 2)) (SConstruct 8 0 0) [zero, one]))
+    , assert_true "packed match keeps the first branch per index and skips shadowed names"
         (same (lower rows) (expected [1, 2, 0] [SHole 0, SVar 61, SHole 0]))
+    , assert_true "packed match reserves every constructor slot for an incomplete branch list"
+        (same (lower [MkPair Nat Surface 50 (SVar 62)]) (expected [1, 2, 0] [SHole 0, SVar 62, SHole 0]))
     , assert_true "unknown first branch keeps source order and raw arity"
         (same (lower (Cons (Pair Nat Surface) (MkPair Nat Surface 80 (SVar 64)) rows))
           (expected [80, 3, 2, 4] [SVar 64, SVar 61, SVar 62, SVar 63]))
@@ -193,6 +237,13 @@ def structural_test_lower_hints : List Test :=
     , assert_true "exhausted hint traversal rejects a complete type"
         (surface_hint_has_placeholder
           ([] : List (Pair Nat Surface)) 0 (SSort 0))
+    , assert_true "hint traversal checks late case branches and effect arguments"
+        (surface_hint_has_placeholder [] 5
+          (SCase (MkCaseInfo 9 0 [0, 0]) (SSort 0) (SInd 9)
+            [SInd 9, SPerform 4 [SInd 9, SHole 7]]))
+    , assert_true "hint traversal keeps nested binders in scope at the fuel boundary"
+        (notb (surface_hint_has_placeholder [] 4
+          (SLet 7 (SInd 9) (SSort 0) (SFix 8 0 1 (SVar 7) (SApp (SVar 8) (SVar 7))))))
     , assert_true "shadowed let retains its existing substituted hint"
         structural_test_hint_shadowed_let
     , assert_true "expected Pi domain can type an unannotated lambda local"
@@ -463,6 +514,14 @@ def structural_test_implicit : List Test :=
             structural_implicit_repeated_fields
             ([Nothing Surface, Just(Surface, SInd 9)]
               : List (Maybe Surface))))
+    , assert_true "a bad first hint still blocks inference from a later direct field"
+        (structural_test_absent (List Surface)
+          (structural_implicit_value_prefix [] structural_implicit_later_ctor [7]
+            structural_implicit_later_fields [Just Surface (SHole 2), Just Surface (SInd 9)]))
+    , assert_true "a bad later hint keeps an earlier reliable parameter"
+        (structural_implicit_first_ind
+          (structural_implicit_value_prefix [] structural_implicit_repeated_ctor [7]
+            structural_implicit_repeated_fields [Just Surface (SInd 9), Just Surface (SHole 2)]) 9)
     , assert_true "unknown inductive value type cannot supply a parameter"
         (structural_test_absent (List Surface)
           (structural_implicit_value_prefix
@@ -1078,6 +1137,15 @@ def structural_test_eapp : List Test :=
     let no_expected : Maybe Surface := Nothing Surface in
     let no_self : Maybe Nat := Nothing Nat in
     let locals : List (Pair Nat Surface) := [MkPair Nat Surface 40 (SInd 9)] in
+    let inspect (fuel : Nat) (_env : LowerEnv) (hint : Maybe Surface) (_self : Maybe Nat)
+          (_scope : List (Pair Nat Surface)) (mode : LowerMode) : LowerVal :=
+        if let LExpr expr := (mode : LowerMode) then
+          if let ESpan _ _ _ := (expr : Expr) then VSurf (hint ?? SSort fuel)
+          else VSurf (SConst 31)
+        else VSurf hole0 in
+    let probe (head : Nat) (argument : Expr) : Surface :=
+        vsurf_or_hole (lower_xvapp inspect 30 structural_app_env expected no_self locals
+          (EVar head) (ESpan 1 2 argument)) in
     let same (env : LowerEnv) (hint : Maybe Surface) (self : Maybe Nat)
           (scope : List (Pair Nat Surface)) (f : Expr) (a : Expr) : Bool :=
         structural_app_equivalent 30 env hint self scope f a in
@@ -1101,6 +1169,13 @@ def structural_test_eapp : List Test :=
         (same structural_app_env expected no_self locals (EVar 12) (EVar 40))
     , assert_true "EApp unmarked function remains an ordinary call"
         (same structural_app_env expected no_self locals (EVar 31) (EVar 40))
+    , assert_true "EApp skips the local hint and preserves the argument span and fuel"
+        (compiler_test_surface_equal 100 (probe 31 (EVar 40)) (SApp (SConst 31) (SSort 30)))
+    , assert_true "EApp skips the literal hint after implicit insertion"
+        (compiler_test_surface_equal 100 (probe 13 (ENat 1))
+          (SApp (SApp (SConstruct 10 4 1) (SInd 9)) (SSort 30)))
+    , assert_true "EApp keeps the domain hint for a global constructor argument"
+        (compiler_test_surface_equal 100 (probe 31 (EVar 11)) (SApp (SConst 31) (SInd 9)))
     , assert_true "EApp missing function signature retains unresolved insertion"
         (same structural_app_env expected no_self locals (EVar 32) (EVar 40))
     , assert_true "EApp missing function metadata retains an ordinary constant"

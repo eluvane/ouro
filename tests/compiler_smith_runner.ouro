@@ -11,22 +11,22 @@ def smith_ok (seed : Nat) (name : String) : IO Unit :=
 def smith_assert (seed : Nat) (name : String) (result : Maybe String) : IO Unit :=
     match result with | Nothing => smith_ok seed name | Just reason => smith_fail seed name reason end;
 
-def smith_run_domains (seed : Nat) (depth : Nat) (entries : List Entry) : Nat -> Nat -> IO Unit :=
+def smith_run_domains (seed : Nat) (depth : Nat) (sig : CheckEnvironment) : Nat -> Nat -> IO Unit :=
   fix run (remaining : Nat) (family : Nat) : IO Unit :=
     match remaining with
     | Z => io_unit
     | S rest => do
         let witness : SmithWitness := smith_domain seed depth (property_seed seed family) family in
-        smith_assert(seed, str_concat("domain=", str_of_nat family), smith_positive entries witness);
+        smith_assert(seed, str_concat("domain=", str_of_nat family), smith_positive sig witness);
         run(rest, S family)
     end;
 
-def smith_run_operations (seed : Nat) (entries : List Entry) : List (Pair String SmithWitness) -> IO Unit :=
+def smith_run_operations (seed : Nat) (sig : CheckEnvironment) : List (Pair String SmithWitness) -> IO Unit :=
   fix run (cases : List (Pair String SmithWitness)) : IO Unit :=
     match cases with
     | Nil => io_unit
     | Cons current rest => match current with
-        | MkPair name witness => do smith_assert seed name (smith_positive entries witness); run rest
+        | MkPair name witness => do smith_assert seed name (smith_positive sig witness); run rest
         end
     end;
 
@@ -37,7 +37,7 @@ def smith_run_relations (seed : Nat) (entries : List Entry) : List SmithRelation
     | Cons current rest => do smith_assert(seed, smith_relation_name current, smith_relation_check entries current); run rest
     end;
 
-def smith_run_definitions (seed : Nat) (entries : List Entry) : List SmithDefinition -> IO Unit :=
+def smith_run_definitions (seed : Nat) (sig : CheckEnvironment) : List SmithDefinition -> IO Unit :=
   fix run (definitions : List SmithDefinition) : IO Unit :=
     match definitions with
     | Nil => io_unit
@@ -49,9 +49,9 @@ def smith_run_definitions (seed : Nat) (entries : List Entry) : List SmithDefini
                     (str_concat " references=" (property_nats
                       (filter Nat (fun (global : Nat) => andb(notb (ltb_nat global 400), ltb_nat global 416))
                         (property_globals (smith_witness_term witness))))))
-                    (smith_positive entries witness);
+                    (smith_positive sig witness);
                    smith_assert seed (str_concat("delta=", str_of_nat name))
-                    (smith_normal "normalize-constant" expected (normalize_checked smith_fuel entries (CConst name))
+                    (smith_normal "normalize-constant" expected (normalize_checked_indexed smith_fuel sig (CConst name))
                       (fun (_normal : CoreTerm) => Nothing String));
                    println (str_cat4("forms seed=", str_of_nat seed, " selected=", property_nats forms));
                    run rest
@@ -105,9 +105,10 @@ def smith_run_seed (seed : Nat) (depth : Nat) (max_defs : Nat) : IO Unit :=
         | DeclarationsErr name phase failure => smith_fail seed "environment"
             (str_cat4(str_of_nat name, ":", compiler_test_phase_name phase, str_concat(":", smith_fault failure)))
         | DeclarationsOk entries =>
-            do smith_run_domains seed depth entries smith_domain_count 0;
-               smith_run_definitions seed entries definitions;
-               smith_run_operations seed entries (smith_operation_cases seed);
+            let sig : CheckEnvironment := check_environment_from_entries entries in
+            do smith_run_domains seed depth sig smith_domain_count 0;
+               smith_run_definitions seed sig definitions;
+               smith_run_operations seed sig (smith_operation_cases seed);
                smith_run_relations seed entries (smith_relations seed);
                smith_run_declaration_controls seed entries;
                smith_run_negatives seed entries (smith_negative_cases seed);

@@ -48,6 +48,7 @@ HOST_MAINS = {
 NATIVE_LIVE_GC_CASES = ("escaping_collect", "pap_reuse_collect", "pap_plateau")
 NATIVE_LIVE_CASES = ("live-reclaim", "live-calls", "live-high-descriptor", *NATIVE_LIVE_GC_CASES)
 NATIVE_LIVE_SYMBOLS = {"kernel32.dll": ("HeapCreate", "HeapAlloc", "HeapFree", "HeapDestroy")}
+MANAGED_KERNEL32_SYMBOLS = (*NATIVE_LIVE_SYMBOLS["kernel32.dll"], "VirtualAlloc", "VirtualFree", "ExitProcess")
 HEAP_OBSERVER_CASES = (
     ("allocated-freed", "tests/native_gc/heap_requested_bytes.ouro", 42, ""),
     ("deferred-reused", "tests/native_managed/source_heap_observer_reused.ouro", 42, "HEAP_OBSERVER_REUSED\n"),
@@ -64,19 +65,12 @@ HEAP_OBSERVER_METRIC = "currently-allocated-managed-requested-bytes"
 RAW_FN_VALUES = "tests/native_managed/source_raw_fn_values.ouro"
 RAW_FN_CASES = (("deferred", "tests/native_managed/source_raw_fn_deferred.ouro", ""),
                 ("stdio", "tests/native_managed/source_raw_fn_stdio.ouro", "B\nA\0Z\nC\0Z\nD\n"))
-RAW_FN_IMPORTS = ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
+RAW_FN_IMPORTS = ("kernel32.dll",)
 FILE_STATUS_FAULT_ENTRY = "tests/native_managed/source_file_read_status_fault.ouro"
 FILE_STATUS_FAULT_CASES = ((0, "0", 42), (8, "5", 42), (9, "5", 42), (10, "5", 42),
                            (11, "38", 42), (12, "0", 73), (13, "0", 73), (14, "0", 73),
                            (15, "5", 42), (16, "0", 42), (17, "0", 73), (18, "0", 73))
-FILE_STATUS_FAULT_IMPORTS = ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
-FILE_STATUS_FAULT_SYMBOLS = {
-    "kernel32.dll": ("VirtualAlloc", "VirtualFree", "HeapCreate", "HeapAlloc", "HeapFree", "HeapDestroy",
-                     "CreateFileW", "ReadFile", "GetFileSizeEx", "CloseHandle", "MultiByteToWideChar",
-                     "GetLastError", "FlushFileBuffers", "ExitProcess", "GetCommandLineW", "LocalFree",
-                     "WideCharToMultiByte", "GetStdHandle", "WriteFile"),
-    "shell32.dll": ("CommandLineToArgvW",),
-}
+FILE_STATUS_FAULT_IMPORTS = ("kernel32.dll", "shell32.dll")
 FILE_STATUS_FAULT_BYTES = bytes((65, 0, 255, 128, 10, 13, 90))
 SUPERVISOR_INPUTS = (
     "scripts/frontend_host_suite.py", "scripts/frontend_native_process.py", "scripts/frontend_native_fs_create.py",
@@ -411,6 +405,19 @@ def native_live_image(path, mode):
                                         NATIVE_LIVE_SYMBOLS if mode in NATIVE_LIVE_GC_CASES else None)
 
 
+def exact_import_symbols(image, expected):
+    symbols = image.get("import_symbols")
+    return (isinstance(symbols, dict) and symbols.keys() == expected.keys()
+            and all(isinstance(names, list) and all(isinstance(name, str) for name in names)
+                    and sorted(names) == sorted(expected[library]) for library, names in symbols.items()))
+
+
+def inspect_fixture_image(path, imports, symbols):
+    image = direct_process.inspect_image(path, imports, symbols)
+    direct_process.require(exact_import_symbols(image, symbols), "native PE import symbols differ: " + str(path))
+    return image
+
+
 def lineage_receipt_sha256(path: Path, expected: dict, diagnostic: str) -> str:
     contents = path.read_bytes()
     direct_process.require(json.loads(decode_source_text(contents)) == expected, diagnostic)
@@ -527,8 +534,12 @@ def heap_observer_lineage(work, before, built):
 
 
 def heap_observer_image(path, case):
-    imports = RAW_FN_IMPORTS if case == "deferred-reused" else ("kernel32.dll",)
-    return direct_process.inspect_image(path, imports, NATIVE_LIVE_SYMBOLS)
+    symbols = MANAGED_KERNEL32_SYMBOLS
+    if case == "allocated-freed":
+        symbols += ("GetLastError", "HeapLock", "HeapUnlock", "HeapWalk", "VirtualQuery")
+    elif case == "deferred-reused":
+        symbols += ("GetStdHandle", "WriteFile")
+    return inspect_fixture_image(path, ("kernel32.dll",), {"kernel32.dll": symbols})
 
 
 def heap_observer_streams(work, case, result):
@@ -683,10 +694,10 @@ def raw_fn_source_snapshot(*, parse_bytes: ImportBytesParser | None = None,
 
 
 def native_raw_fn_image(path, case):
-    symbols = {"kernel32.dll": ("GetModuleHandleA", "GetProcAddress", "VirtualAlloc", "VirtualFree",
-                               "HeapCreate", "HeapAlloc", "HeapFree", "HeapDestroy", "ExitProcess",
-                               *({"deferred": ("TlsAlloc", "TlsSetValue", "TlsGetValue", "TlsFree"), "stdio": ("GetStdHandle", "WriteFile")}[case]))}
-    return direct_process.inspect_image(path, RAW_FN_IMPORTS, symbols)
+    case_symbols = {"deferred": ("TlsAlloc", "TlsSetValue", "TlsGetValue", "TlsFree"),
+                    "stdio": ("GetStdHandle", "WriteFile")}
+    symbols = (*MANAGED_KERNEL32_SYMBOLS, "GetModuleHandleA", "GetProcAddress", *case_symbols[case])
+    return inspect_fixture_image(path, RAW_FN_IMPORTS, {"kernel32.dll": symbols})
 
 
 def native_raw_fn_lineage(work, before, built):
@@ -943,6 +954,21 @@ def verify_file_status_fault_emission(result, mode, output):
         raise ValueError(f"{details}\n{stderr}" if stderr else details)
 
 
+def file_status_fault_symbols(mode):
+    # raw_windows_startup_close shares the argv and environment cleanup paths.
+    # raw_windows_file_control shares the close and flush paths.
+    kernel32 = (*MANAGED_KERNEL32_SYMBOLS, "CloseHandle", "FlushFileBuffers", "GetLastError",
+                "GetCommandLineW", "LocalFree", "FreeEnvironmentStringsW", "MultiByteToWideChar", "WideCharToMultiByte")
+    if mode != 8:
+        kernel32 += ("CreateFileW",)
+    if mode not in (9, 18):
+        kernel32 += ("GetFileSizeEx",)
+    if mode not in (10, 11, 12, 17):
+        # raw_windows_file_transfer contains both Win32 calls.
+        kernel32 += ("ReadFile", "WriteFile")
+    return {"kernel32.dll": kernel32, "shell32.dll": ("CommandLineToArgvW",)}
+
+
 def verify_file_status_fault_report(report, lineage):
     direct_process.require(report.get("kind") == KIND + ".file-status-fault" and report.get("status") == "pass"
                            and report.get("execution_backend") == "direct-windows-pe"
@@ -976,7 +1002,6 @@ def verify_file_status_fault_report(report, lineage):
         cwd = directory / f"mode-{mode}"
         image, emission, result = row.get("image", {}), row.get("emission", {}), row.get("runtime", {})
         verify_file_status_fault_result(result, mode)
-        symbols = image.get("import_symbols", {})
         direct_process.require(type(row.get("mode")) is int and row["mode"] == mode
                                and row.get("status_argument") == status and type(row.get("exit")) is int and row["exit"] == code
                                and row.get("path") == str(output) and row.get("cwd") == str(cwd)
@@ -987,9 +1012,7 @@ def verify_file_status_fault_report(report, lineage):
                                and image.get("machine") == "x86_64" and image.get("imports") == list(FILE_STATUS_FAULT_IMPORTS)
                                and type(image.get("bytes")) is int and 64 <= image["bytes"] <= 256 * 1024 * 1024
                                and re.fullmatch(r"[0-9a-f]{64}", str(image.get("sha256"))) is not None
-                               and isinstance(symbols, dict)
-                               and all(set(names).issubset(symbols.get(library, []))
-                                       for library, names in FILE_STATUS_FAULT_SYMBOLS.items())
+                               and exact_import_symbols(image, file_status_fault_symbols(mode))
                                and emission.get("status") == "ok" and type(emission.get("returncode")) is int
                                and emission["returncode"] == 0 and emission.get("stderr") == ""
                                and emission.get("stdout") == f"FRONTEND_CODEGEN_SELFTEST: passed file-read-status {mode}\n"
@@ -1007,8 +1030,8 @@ def verify_file_status_fault_artifacts(work, report):
         direct_process.require(path.stat().st_size == len(FILE_STATUS_FAULT_BYTES)
                                and path.read_bytes() == FILE_STATUS_FAULT_BYTES and sha256_file(path) == row["input_sha256"],
                                "file status fault input bytes changed")
-        direct_process.require(direct_process.inspect_image(Path(row["path"]), FILE_STATUS_FAULT_IMPORTS,
-                               FILE_STATUS_FAULT_SYMBOLS) == row["image"], "file status fault PE changed")
+        image = inspect_fixture_image(Path(row["path"]), FILE_STATUS_FAULT_IMPORTS, file_status_fault_symbols(row["mode"]))
+        direct_process.require(image == row["image"], "file status fault PE changed")
 
 
 def run_file_status_faults(work, run, build_timeout, probe_timeout, verify_inputs, before, built):
@@ -1057,7 +1080,7 @@ def run_file_status_faults(work, run, build_timeout, probe_timeout, verify_input
             direct_process.require(not output.exists(), "file status fault output already exists")
             emission = run(f"file-status-{mode}-emit", [lineage["producer"], "file-read-status", str(mode), str(output)], build_timeout)
             verify_file_status_fault_emission(emission, mode, output)
-            image = direct_process.inspect_image(output, FILE_STATUS_FAULT_IMPORTS, FILE_STATUS_FAULT_SYMBOLS)
+            image = inspect_fixture_image(output, FILE_STATUS_FAULT_IMPORTS, file_status_fault_symbols(mode))
             row = {"mode": mode, "status_argument": status, "path": str(output), "image": image,
                    "cwd": str(cwd), "input_path": str(input_path), "input_sha256": digest,
                    "input_bytes": list(FILE_STATUS_FAULT_BYTES), "counter_verification": "file_fault_exit_checks_expected",

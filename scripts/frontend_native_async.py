@@ -26,7 +26,7 @@ SLEEP = "runtime/platform/windows_sleep.ouro"
 VARIANTS = ("original", "milliseconds", "flag")
 FAULTS = {"milliseconds": ("u32_from_nat windows_sleep_milliseconds_per_second", "Nothing U32"),
           "flag": ("u8_from_nat 1", "Nothing U8")}
-IMPORTS = ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
+IMPORTS = ("kernel32.dll", "shell32.dll")
 VALUES = ("millisecond-constant", "loop-flag-constant", "last-finite-word",
           "infinite-word-recognized-not-called", "over-u32-conversion-rejected",
           "over-u64-conversion-rejected", "wide32-seconds-preserved", "wide64-seconds-preserved")

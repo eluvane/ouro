@@ -49,8 +49,9 @@ def implicit_ctor_head_resolved (env : LowerEnv) (name : Nat)
   | SConstruct family index nparams => match lookup_ctor(name, env_ctors env) with
       | Nothing => Nothing (Pair CtorInfo (List Expr))
       | Just ctor =>
-          match andb(eqNat family (ctor_indId ctor),
-                andb(eqNat index (ctor_idx ctor), eqNat nparams (ctor_nparams ctor))) with
+          let (MkCtorInfo _ stored_family stored_index stored_nparams _ _) := ctor in
+          match andb(eqNat family stored_family,
+                andb(eqNat index stored_index, eqNat nparams stored_nparams)) with
           | False => Nothing (Pair CtorInfo (List Expr))
           | True => Just (Pair CtorInfo (List Expr)) (MkPair CtorInfo (List Expr) ctor args) end
       end
@@ -99,7 +100,7 @@ def implicit_apply_exprs
     (head : Surface) (args : List Expr) : Surface :=
   (fix go (rest : List Expr) (function : Surface) : Surface := match rest with
     | Nil => function
-    | Cons argument tail => let expected : Maybe Surface := surface_argument_expected env locals function in
+    | Cons argument tail => let expected : Maybe Surface := lower_argument_expected env locals function argument in
         let value : Surface := vsurf_or_hole (lower_run fuel env expected fixSelf locals (LExpr argument)) in
         go tail (SApp function value)
     end) args head;
@@ -254,21 +255,23 @@ def implicit_arg_hints
         Cons (Maybe Surface) (surface_type_hint env locals fuel1k value) (go tail)
     end) args;
 
-def implicit_record_field_hint (env : LowerEnv) (locals : List (Pair Nat Surface)) (names : List Nat)
+private def implicit_record_checked_field (names : List Nat)
     (known : List (Pair Nat Surface)) (domain : Surface) (hint : Surface) : Maybe (List (Pair Nat Surface)) :=
   match implicit_field_direct_name domain with | Nothing => Just (List (Pair Nat Surface)) known
   | Just param => match memNat(param, names) with | False => Just (List (Pair Nat Surface)) known
-      | True => match implicit_candidate_reliable env locals hint with
-          | False => Just (List (Pair Nat Surface)) known
-          | True => match lookup_local param known with
-              | Nothing => Just (List (Pair Nat Surface)) (cons_local param hint known)
-              | Just prior => match implicit_hints_agree prior hint with
-                  | True => Just (List (Pair Nat Surface)) known
-                  | False => Nothing (List (Pair Nat Surface)) end
-              end
+      | True => match lookup_local param known with
+          | Nothing => Just (List (Pair Nat Surface)) (cons_local param hint known)
+          | Just prior => match implicit_hints_agree prior hint with
+              | True => Just (List (Pair Nat Surface)) known
+              | False => Nothing (List (Pair Nat Surface)) end
           end
       end
   end;
+
+def implicit_record_field_hint (env : LowerEnv) (locals : List (Pair Nat Surface)) (names : List Nat)
+    (known : List (Pair Nat Surface)) (domain : Surface) (hint : Surface) : Maybe (List (Pair Nat Surface)) :=
+  if implicit_candidate_reliable env locals hint then implicit_record_checked_field names known domain hint
+  else Just (List (Pair Nat Surface)) known;
 
 def implicit_collect_field_hints (env : LowerEnv) (locals : List (Pair Nat Surface)) (ctor : CtorInfo)
     (names : List Nat) (signature : Surface) (hints : List (Maybe Surface))
@@ -284,11 +287,15 @@ def implicit_collect_field_hints (env : LowerEnv) (locals : List (Pair Nat Surfa
                 | Nothing => match first with | True => Nothing (List (Pair Nat Surface))
                     | False => go tail codomain known False end
                 | Just candidate =>
-                    match andb(first, notb(implicit_candidate_reliable env locals candidate)) with
-                    | True => Nothing (List (Pair Nat Surface))
-                    | False => match implicit_record_field_hint env locals names known domain candidate with
-                        | Nothing => Nothing (List (Pair Nat Surface))
-                        | Just updated => go tail codomain updated False end
+                    let update : Maybe (List (Pair Nat Surface)) :=
+                      if first then
+                        if implicit_candidate_reliable env locals candidate then
+                          implicit_record_checked_field names known domain candidate
+                        else Nothing (List (Pair Nat Surface))
+                      else implicit_record_field_hint env locals names known domain candidate in
+                    match update with
+                    | Nothing => Nothing (List (Pair Nat Surface))
+                    | Just updated => go tail codomain updated False
                     end
                 end
             end

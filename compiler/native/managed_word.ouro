@@ -7,9 +7,8 @@ import "managed_raw.ouro", "managed_model.ouro", "../primitive_model.ouro", "low
 
 def managed_word_argument (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (term : CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (step scope term state)
-      (fun (boxed : ManagedResult) => match boxed with | ManagedResultOf unboxed after_box =>
-        managed_unbox_word compiler word unboxed after_box end);
+    managed_then (step scope term state) (fun unboxed after_box =>
+      managed_unbox_word compiler word unboxed after_box);
 
 def managed_word_optional_with (compiler : ManagedCompiler) (optional : Nat) (word : PrimitiveWord)
     (fits : MirValue) (payload : ManagedState -> Either NativeLowerError ManagedResult)
@@ -18,19 +17,16 @@ def managed_word_optional_with (compiler : ManagedCompiler) (optional : Nat) (wo
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair cell next =>
         lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow next))
           (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt yes no finish flow =>
-            lower_bind ManagedResult ManagedResult
-              (payload (managed_switch_block(yes, MirBranch fits yes no, managed_with_flow next flow)))
-              (fun (computed : ManagedResult) => match computed with | ManagedResultOf bits after_payload =>
-                lower_bind ManagedResult ManagedResult (managed_box_word compiler word bits after_payload)
-                  (fun (boxed : ManagedResult) => match boxed with | ManagedResultOf value after_box =>
-                    lower_bind ManagedResult ManagedResult
-                      (managed_constructor compiler optional (managed_bits MirUSize 1) ([value] : List MirValue) after_box)
-                      (fun (present : ManagedResult) => match present with | ManagedResultOf just after_just =>
-                        lower_map ManagedResult ManagedResult (fun (absent : ManagedResult) => match absent with
-                          | ManagedResultOf nothing after_nothing => ManagedResultOf (MirUse cell)
-                              (managed_switch_block(finish, MirJump finish, managed_emit(MirMove cell nothing, after_nothing))) end)
-                          (managed_constructor compiler optional (managed_bits MirUSize 0) ([] : List MirValue)
-                            (managed_switch_block(no, MirJump finish, managed_emit(MirMove cell just, after_just)))) end) end) end) end) end);
+            managed_then (payload (managed_switch_block(yes, MirBranch fits yes no, managed_with_flow next flow)))
+              (fun bits after_payload =>
+                managed_then (managed_box_word compiler word bits after_payload) (fun value after_box =>
+                  managed_then (managed_constructor compiler optional (managed_bits MirUSize 1) ([value] : List MirValue) after_box)
+                    (fun just after_just =>
+                      lower_map ManagedResult ManagedResult (fun (absent : ManagedResult) => match absent with
+                        | ManagedResultOf nothing after_nothing => ManagedResultOf (MirUse cell)
+                            (managed_switch_block(finish, MirJump finish, managed_emit(MirMove cell nothing, after_nothing))) end)
+                        (managed_constructor compiler optional (managed_bits MirUSize 0) ([] : List MirValue)
+                          (managed_switch_block(no, MirJump finish, managed_emit(MirMove cell just, after_just))))))) end) end);
 
 def managed_nat_optional (compiler : ManagedCompiler) (optional : Nat) (word : PrimitiveWord)
     (fits : MirValue) (bits : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
@@ -39,53 +35,44 @@ def managed_nat_optional (compiler : ManagedCompiler) (optional : Nat) (word : P
 
 -- Overflow flips the result sign relative to the left operand. For addition,
 -- this requires equal operand signs. For subtraction, the signs must differ.
-private def managed_i32_add_sub_fits (subtract : Bool) (left : MirValue) (right : MirValue)
+private def managed_signed_add_sub_fits (typ : MirType) (subtract : Bool) (left : MirValue) (right : MirValue)
     (result : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let right_reference : MirValue := if subtract then left else result in
-    lower_bind ManagedResult ManagedResult (managed_binary MirI32 MirXor left result state)
-      (fun (changed : ManagedResult) => match changed with | ManagedResultOf changed_sign next =>
-        lower_bind ManagedResult ManagedResult (managed_binary MirI32 MirXor right right_reference next)
-          (fun (related : ManagedResult) => match related with | ManagedResultOf related_sign after =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirI32 MirAnd changed_sign related_sign after)
-              (fun (overflow : ManagedResult) => match overflow with | ManagedResultOf bits checked =>
-                managed_compare MirGreaterEqual bits (managed_bits MirI32 0) checked end) end) end);
+    managed_then (managed_binary typ MirXor left result state) (fun changed_sign next =>
+      managed_then (managed_binary typ MirXor right right_reference next) (fun related_sign after =>
+        managed_then (managed_binary typ MirAnd changed_sign related_sign after) (fun bits checked =>
+          managed_compare MirGreaterEqual bits (managed_bits typ 0) checked)));
 
 private def managed_word_add_sub_checked (compiler : ManagedCompiler) (word : PrimitiveWord) (subtract : Bool)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let typ : MirType := lower_word word in
     let operation : MirBinary := if subtract then MirSub else MirAdd in
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveMaybeRole))
-      (fun (optional : Nat) => lower_bind ManagedResult ManagedResult (managed_binary typ operation left right state)
-        (fun (computed : ManagedResult) => match computed with | ManagedResultOf bits next =>
-          lower_bind ManagedResult ManagedResult
-            (if let MirI32 := (typ : MirType) then managed_i32_add_sub_fits subtract left right bits next
-             else if subtract then managed_compare MirGreaterEqual left right next
-             else managed_compare MirGreaterEqual bits left next)
-            (fun (compared : ManagedResult) => match compared with | ManagedResultOf fits after =>
-              managed_nat_optional compiler optional word fits bits after end) end));
+      (fun (optional : Nat) => managed_then (managed_binary typ operation left right state) (fun bits next =>
+        managed_then (if primitive_word_signed word then managed_signed_add_sub_fits typ subtract left right bits next
+           else if subtract then managed_compare MirGreaterEqual left right next
+           else managed_compare MirGreaterEqual bits left next) (fun fits after =>
+            managed_nat_optional compiler optional word fits bits after)));
 
 def managed_usize_add_checked (compiler : ManagedCompiler) (left : MirValue) (right : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     managed_word_add_sub_checked compiler PrimitiveWordUSize False left right state;
 
--- Products of two U8, U32, or I32 values fit in 64 bits.
--- MirU64 holds the two's-complement bits for signed products.
+-- Twice the operand width holds the full product, including signed
+-- products represented in two's complement.
 private def managed_word_mul_narrow (compiler : ManagedCompiler) (optional : Nat) (word : PrimitiveWord)
     (extension : MirConversion) (left : MirValue) (right : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_convert MirU64 extension left state)
-      (fun (first : ManagedResult) => match first with | ManagedResultOf wide_left next =>
-        lower_bind ManagedResult ManagedResult (managed_convert MirU64 extension right next)
-          (fun (second : ManagedResult) => match second with | ManagedResultOf wide_right after =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU64 MirMul wide_left wide_right after)
-              (fun (product : ManagedResult) => match product with | ManagedResultOf wide_product computed =>
-                lower_bind ManagedResult ManagedResult (managed_convert (lower_word word) MirNarrow wide_product computed)
-                  (fun (narrowed : ManagedResult) => match narrowed with | ManagedResultOf bits truncated =>
-                    lower_bind ManagedResult ManagedResult (managed_convert MirU64 extension bits truncated)
-                      (fun (extended : ManagedResult) => match extended with | ManagedResultOf restored ready =>
-                        lower_bind ManagedResult ManagedResult (managed_compare MirEqual wide_product restored ready)
-                          (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits checked =>
-                            managed_nat_optional compiler optional word fits bits checked end) end) end) end) end) end);
+    let width : Nat := primitive_word_bits word in
+    let wide : MirType := if eqNat width 8 then MirU16 else if eqNat width 16 then MirU32 else MirU64 in
+    managed_then (managed_convert wide extension left state) (fun wide_left next =>
+      managed_then (managed_convert wide extension right next) (fun wide_right after =>
+        managed_then (managed_binary wide MirMul wide_left wide_right after) (fun wide_product computed =>
+          managed_then (managed_convert (lower_word word) MirNarrow wide_product computed)
+            (fun bits truncated =>
+              managed_then (managed_convert wide extension bits truncated) (fun restored ready =>
+                managed_then (managed_compare MirEqual wide_product restored ready) (fun fits checked =>
+                  managed_nat_optional compiler optional word fits bits checked))))));
 
 -- Zero and one always fit as right factors. For larger factors, the unsigned
 -- quotient is the greatest left factor with a representable product.
@@ -94,86 +81,99 @@ def managed_word_mul_wide_fits (typ : MirType) (left : MirValue) (right : MirVal
     let maximum : MirValue := MirBits typ (X64Words64 (X64Bytes32 255 255 255 255) (X64Bytes32 255 255 255 255)) in
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU8 state)
       (fun (fresh : Pair Nat ManagedState) => match fresh with | MkPair fits next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirGreater right (managed_bits typ 1) next)
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf needs_check after =>
-            lower_map ManagedState ManagedResult (fun (checked : ManagedState) => ManagedResultOf (MirUse fits) checked)
-              (managed_nat_when needs_check (fun (entered : ManagedState) =>
-                lower_bind ManagedResult ManagedState (managed_binary typ MirDiv maximum right entered)
-                  (fun (quotient : ManagedResult) => match quotient with | ManagedResultOf bound ready =>
-                    lower_map ManagedResult ManagedState (fun (compared : ManagedResult) => match compared with
-                      | ManagedResultOf valid compared_state => managed_emit(MirMove fits valid, compared_state) end)
-                      (managed_compare MirLessEqual left bound ready) end))
-                (managed_emit(MirMove fits (managed_bits MirU8 1), after))) end) end);
+        managed_then (managed_compare MirGreater right (managed_bits typ 1) next) (fun needs_check after =>
+          lower_map ManagedState ManagedResult (fun (checked : ManagedState) => ManagedResultOf (MirUse fits) checked)
+            (managed_nat_when needs_check (fun (entered : ManagedState) =>
+              lower_bind ManagedResult ManagedState (managed_binary typ MirDiv maximum right entered)
+                (fun (quotient : ManagedResult) => match quotient with | ManagedResultOf bound ready =>
+                  lower_map ManagedResult ManagedState (fun (compared : ManagedResult) => match compared with
+                    | ManagedResultOf valid compared_state => managed_emit(MirMove fits valid, compared_state) end)
+                    (managed_compare MirLessEqual left bound ready) end))
+              (managed_emit(MirMove fits (managed_bits MirU8 1), after)))) end);
 
 private def managed_word_mul_wide (compiler : ManagedCompiler) (optional : Nat) (word : PrimitiveWord)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let typ : MirType := lower_word word in
-    lower_bind ManagedResult ManagedResult (managed_word_mul_wide_fits typ left right state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits after =>
-        managed_word_optional_with compiler optional word fits (managed_binary typ MirMul left right) after end);
+    managed_then (managed_word_mul_wide_fits typ left right state) (fun fits after =>
+      managed_word_optional_with compiler optional word fits (managed_binary typ MirMul left right) after);
+
+private def managed_signed_div_rem_fits (word : PrimitiveWord) (left : MirValue) (right : MirValue) (nonzero : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    let minimum : MirValue := MirBits (lower_word word) (managed_word_bound_bits word 0 128) in
+    let negative_one : MirValue := MirBits (lower_word word) (managed_word_bound_bits word 255 255) in
+    managed_then (managed_compare MirNotEqual left minimum state) (fun not_minimum next =>
+      managed_then (managed_compare MirNotEqual right negative_one next) (fun not_negative_one after =>
+        managed_then (managed_binary MirU8 MirOr not_minimum not_negative_one after) (fun fitting checked =>
+          managed_binary MirU8 MirAnd nonzero fitting checked)));
+
+private def managed_word_div_rem_guard (word : PrimitiveWord) (left : MirValue) (right : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    let compared : Either NativeLowerError ManagedResult := managed_compare MirNotEqual right (managed_bits (lower_word word) 0) state in
+    if primitive_word_signed word then lower_bind ManagedResult ManagedResult compared
+      (fun (tested : ManagedResult) => match tested with | ManagedResultOf nonzero next =>
+        managed_signed_div_rem_fits word left right nonzero next end)
+    else compared;
+
+private def managed_i64_mul_checked (compiler : ManagedCompiler) (optional : Nat) (left right : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_binary MirI64 MirMul left right state)
+      (fun (multiplied : ManagedResult) => let (ManagedResultOf product next) := multiplied in
+        lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirU8 next)
+          (fun (fresh : Pair Nat ManagedState) => let (MkPair fits ready) := fresh in
+            let verify (entered : ManagedState) : Either NativeLowerError ManagedState :=
+              lower_map ManagedResult ManagedState (fun (divided : ManagedResult) =>
+                let (ManagedResultOf quotient after) := divided in managed_emit (MirCompare fits MirEqual quotient left) after)
+                (managed_binary MirI64 MirDiv product right entered) in
+            lower_bind ManagedResult ManagedResult (managed_word_div_rem_guard PrimitiveWordI64 product right
+              (managed_emit (MirCompare fits MirEqual right (managed_bits MirI64 0)) ready))
+              (fun (guard : ManagedResult) => let (ManagedResultOf safe checked) := guard in
+                lower_bind ManagedState ManagedResult (managed_nat_when safe verify checked)
+                  (fun (after : ManagedState) =>
+                    managed_nat_optional compiler optional PrimitiveWordI64 (MirUse fits) product after))));
 
 private def managed_word_mul_checked (compiler : ManagedCompiler) (word : PrimitiveWord) (left : MirValue)
     (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveMaybeRole))
-      (fun (optional : Nat) => match word with
-        | PrimitiveWordU8 => managed_word_mul_narrow compiler optional word MirZeroExtend left right state
-        | PrimitiveWordU32 => managed_word_mul_narrow compiler optional word MirZeroExtend left right state
-        | PrimitiveWordI32 => managed_word_mul_narrow compiler optional word MirSignExtend left right state
-        | PrimitiveWordU64 => managed_word_mul_wide compiler optional word left right state
-        | PrimitiveWordUSize => managed_word_mul_wide compiler optional word left right state end);
-
-private def managed_i32_div_rem_fits (left : MirValue) (right : MirValue) (nonzero : MirValue)
-    (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    let minimum : MirValue := MirBits MirI32 (X64Words64 (X64Bytes32 0 0 0 128) codegen_zero) in
-    let negative_one : MirValue := MirBits MirI32 (X64Words64 (X64Bytes32 255 255 255 255) codegen_zero) in
-    lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual left minimum state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf not_minimum next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual right negative_one next)
-          (fun (compared : ManagedResult) => match compared with | ManagedResultOf not_negative_one after =>
-            lower_bind ManagedResult ManagedResult (managed_binary MirU8 MirOr not_minimum not_negative_one after)
-              (fun (fits : ManagedResult) => match fits with | ManagedResultOf fitting checked =>
-                managed_binary MirU8 MirAnd nonzero fitting checked end) end) end);
-
-private def managed_word_div_rem_guard (typ : MirType) (left : MirValue) (right : MirValue) (state : ManagedState)
-    : Either NativeLowerError ManagedResult :=
-    let compared : Either NativeLowerError ManagedResult := managed_compare MirNotEqual right (managed_bits typ 0) state in
-    if let MirI32 := (typ : MirType) then lower_bind ManagedResult ManagedResult compared
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf nonzero next =>
-        managed_i32_div_rem_fits left right nonzero next end)
-    else compared;
+      (fun (optional : Nat) =>
+        if eqNat (primitive_word_bits word) 64 then
+          if primitive_word_signed word then managed_i64_mul_checked compiler optional left right state
+          else managed_word_mul_wide compiler optional word left right state
+        else managed_word_mul_narrow compiler optional word
+          (if primitive_word_signed word then MirSignExtend else MirZeroExtend) left right state);
 
 -- Division and remainder can trap. The guard must execute before either.
 private def managed_word_div_rem_checked (compiler : ManagedCompiler) (word : PrimitiveWord) (operation : MirBinary)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     let typ : MirType := lower_word word in
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveMaybeRole))
-      (fun (optional : Nat) => lower_bind ManagedResult ManagedResult (managed_word_div_rem_guard typ left right state)
-        (fun (compared : ManagedResult) => match compared with | ManagedResultOf fits next =>
-          managed_word_optional_with compiler optional word fits (managed_binary typ operation left right) next end));
+      (fun (optional : Nat) => managed_then (managed_word_div_rem_guard word left right state) (fun fits next =>
+        managed_word_optional_with compiler optional word fits (managed_binary typ operation left right) next));
 
 def managed_usize_to_u32_checked (compiler : ManagedCompiler) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveMaybeRole))
       (fun (optional : Nat) =>
         let maximum : MirValue := MirBits(MirUSize, X64Words64(X64Bytes32 255 255 255 255, codegen_zero)) in
-        lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual value maximum state)
-          (fun (compared : ManagedResult) => match compared with | ManagedResultOf fits next =>
-            lower_bind ManagedResult ManagedResult (managed_convert MirU32 MirNarrow value next)
-              (fun (converted : ManagedResult) => match converted with | ManagedResultOf bits after =>
-                managed_nat_optional compiler optional PrimitiveWordU32 fits bits after end) end));
+        managed_then (managed_compare MirLessEqual value maximum state) (fun fits next =>
+          managed_then (managed_convert MirU32 MirNarrow value next) (fun bits after =>
+            managed_nat_optional compiler optional PrimitiveWordU32 fits bits after)));
+
+private def managed_word_compare (operation : PrimitiveWordOp)
+    : MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult :=
+    managed_compare (if let PrimitiveWordEqual := operation then MirEqual else MirLess);
 
 def managed_word_result (compiler : ManagedCompiler) (word : PrimitiveWord) (operation : PrimitiveWordOp)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    if notb (primitive_word_op_valid word operation) then
+      Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation))
+    else
     let ordinary (_ : Unit) : Either NativeLowerError ManagedResult := match primitive_word_comparison operation with
-      | True => lower_bind ManagedResult ManagedResult (managed_compare
-          (if let PrimitiveWordEqual := (operation : PrimitiveWordOp) then MirEqual else MirLess) left right state)
-          (fun (compared : ManagedResult) => match compared with | ManagedResultOf condition after =>
-            managed_boolean compiler condition after end)
+      | True => managed_then (managed_word_compare operation left right state) (fun condition after =>
+            managed_boolean compiler condition after)
       | False => lower_bind MirBinary ManagedResult (lower_binary_operation word operation)
-          (fun (binary : MirBinary) => lower_bind ManagedResult ManagedResult
-            (managed_binary (lower_word word) binary left right state)
-            (fun (computed : ManagedResult) => match computed with | ManagedResultOf value after =>
-              managed_box_word compiler word value after end)) end in
+          (fun (binary : MirBinary) => managed_then (managed_binary (lower_word word) binary left right state)
+            (fun value after =>
+              managed_box_word compiler word value after)) end in
     match operation with
     | PrimitiveAddChecked => managed_word_add_sub_checked compiler word False left right state
     | PrimitiveSubChecked => managed_word_add_sub_checked compiler word True left right state
@@ -181,23 +181,35 @@ def managed_word_result (compiler : ManagedCompiler) (word : PrimitiveWord) (ope
     | PrimitiveDivChecked => managed_word_div_rem_checked compiler word MirDiv left right state
     | PrimitiveRemChecked => managed_word_div_rem_checked compiler word MirRem left right state
     | PrimitiveAddWrap => ordinary MkUnit | PrimitiveSubWrap => ordinary MkUnit | PrimitiveMulWrap => ordinary MkUnit
+    | PrimitiveFloatDiv => ordinary MkUnit
     | PrimitiveBitAnd => ordinary MkUnit | PrimitiveBitOr => ordinary MkUnit | PrimitiveBitXor => ordinary MkUnit
     | PrimitiveShiftLeft => ordinary MkUnit | PrimitiveShiftRight => ordinary MkUnit
     | PrimitiveWordEqual => ordinary MkUnit | PrimitiveWordLess => ordinary MkUnit end;
 
+private def managed_word_operands (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (word : PrimitiveWord) (right_word : PrimitiveWord)
+    (consume : MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult)
+    (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
+      (fun (pair : Pair CoreTerm CoreTerm) => match pair with | MkPair a b =>
+        managed_then (managed_word_argument compiler step scope word a state) (fun first next =>
+          managed_then (managed_word_argument compiler step scope right_word b next) (fun second after =>
+            consume first second after)) end);
+
+def managed_word_condition (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
+    (word : PrimitiveWord) (operation : PrimitiveWordOp) (arguments : List CoreTerm) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    if primitive_word_comparison operation then
+      managed_word_operands compiler step scope word word (managed_word_compare operation) arguments state
+    else Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordOperation word operation));
+
 def managed_word_operation (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (operation : PrimitiveWordOp) (arguments : List CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind (Pair CoreTerm CoreTerm) ManagedResult (lower_pair CoreTerm arguments)
-      (fun (pair : Pair CoreTerm CoreTerm) => match pair with | MkPair a b =>
-        let shift : Bool := orb (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftLeft))
-          (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftRight)) in
-        lower_bind ManagedResult ManagedResult (managed_word_argument compiler step scope word a state)
-          (fun (left : ManagedResult) => match left with | ManagedResultOf first next =>
-            lower_bind ManagedResult ManagedResult
-              (managed_word_argument compiler step scope (match shift with | True => PrimitiveWordU32 | False => word end) b next)
-              (fun (right : ManagedResult) => match right with | ManagedResultOf second after =>
-                managed_word_result compiler word operation first second after end) end) end);
+    let shift : Bool := orb (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftLeft))
+      (primitive_id_equal(PrimitiveWordOperation word operation, PrimitiveWordOperation word PrimitiveShiftRight)) in
+    managed_word_operands compiler step scope word (if shift then PrimitiveWordU32 else word)
+      (managed_word_result compiler word operation) arguments state;
 
 def managed_word_conversion (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (from : PrimitiveWord) (into : PrimitiveWord) (conversion : PrimitiveConversion)
@@ -205,32 +217,31 @@ def managed_word_conversion (compiler : ManagedCompiler) (step : ManagedStep) (s
     match primitive_id_equal (PrimitiveWordConversion from into conversion)
         (PrimitiveWordConversion PrimitiveWordUSize PrimitiveWordU32 PrimitiveConvertChecked) with
     | True => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments)
-        (fun (term : CoreTerm) => lower_bind ManagedResult ManagedResult (managed_word_argument compiler step scope from term state)
-          (fun (argument : ManagedResult) => match argument with | ManagedResultOf value next =>
-            managed_usize_to_u32_checked compiler value next end))
+        (fun (term : CoreTerm) => managed_then (managed_word_argument compiler step scope from term state)
+          (fun value next =>
+            managed_usize_to_u32_checked compiler value next))
     | False => lower_bind MirConversion ManagedResult (lower_conversion_operation from into conversion)
       (fun (operation : MirConversion) => lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments)
-        (fun (term : CoreTerm) => lower_bind ManagedResult ManagedResult (managed_word_argument compiler step scope from term state)
-          (fun (argument : ManagedResult) => match argument with | ManagedResultOf value next =>
-            lower_bind ManagedResult ManagedResult (managed_convert (lower_word into) operation value next)
-              (fun (converted : ManagedResult) => match converted with | ManagedResultOf result after =>
-                managed_box_word compiler into result after end) end))) end;
+        (fun (term : CoreTerm) => managed_then (managed_word_argument compiler step scope from term state)
+          (fun value next =>
+            managed_then (managed_convert (lower_word into) operation value next) (fun result after =>
+              managed_box_word compiler into result after)))) end;
 
 def managed_word_from_dynamic_nat (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (optional : Nat) (word : PrimitiveWord) (term : CoreTerm) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (step scope term state)
-      (fun (evaluated : ManagedResult) => match evaluated with | ManagedResultOf natural next =>
-        lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler word natural next)
-          (fun (converted : ManagedNatWordResult) => match converted with | ManagedNatWordOf fits bits after =>
-            managed_nat_optional compiler optional word fits bits after end) end);
+    managed_then (step scope term state) (fun natural next =>
+      lower_bind ManagedNatWordResult ManagedResult (managed_nat_checked_word compiler word natural next)
+        (fun (converted : ManagedNatWordResult) => match converted with | ManagedNatWordOf fits bits after =>
+          managed_nat_optional compiler optional word fits bits after end));
 
 -- Compact syntactic literals retain the checked word fast path. All other
 -- checked Nat terms are evaluated through the arbitrary-precision ABI.
 def managed_word_from_nat (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (fuel : Nat) (word : PrimitiveWord)
     (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    let entries : List Entry := managed_compiler_entries compiler in
+    if primitive_word_float word then Left NativeLowerError ManagedResult (LowerUnsupportedPrimitive (PrimitiveWordFromNat word))
+    else let entries : List Entry := managed_compiler_entries compiler in
     lower_bind Nat ManagedResult (lower_role_identity entries PrimitiveNatRole) (fun (natural : Nat) =>
       lower_bind Nat ManagedResult (lower_role_identity entries PrimitiveMaybeRole) (fun (optional : Nat) =>
         lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments) (fun (term : CoreTerm) =>
@@ -240,13 +251,12 @@ def managed_word_from_nat (compiler : ManagedCompiler) (step : ManagedStep) (sco
               | Just value => lower_bind Unit ManagedResult (lower_require(leb_nat value pe_max_rva, LowerResourceExhausted))
                   (fun (_ : Unit) => match lower_nat_word(word, LowerNatBits(X64Words64(pe_word32 value, codegen_zero), False)) with
               | Nothing => managed_constructor compiler optional (managed_bits MirUSize 0) ([] : List MirValue) state
-              | Just bits => lower_bind ManagedResult ManagedResult (managed_box_word compiler word bits state)
-                  (fun (boxed : ManagedResult) => match boxed with | ManagedResultOf boxed_value next =>
-                    managed_constructor compiler optional (managed_bits MirUSize 1) ([boxed_value] : List MirValue) next end) end) end))));
+              | Just bits => managed_then (managed_box_word compiler word bits state) (fun boxed_value next =>
+                    managed_constructor compiler optional (managed_bits MirUSize 1) ([boxed_value] : List MirValue) next) end) end))));
 
 def managed_word_to_nat (compiler : ManagedCompiler) (step : ManagedStep) (scope : ManagedScope)
     (word : PrimitiveWord) (arguments : List CoreTerm) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind CoreTerm ManagedResult (lower_single CoreTerm arguments)
-      (fun (term : CoreTerm) => lower_bind ManagedResult ManagedResult (managed_word_argument compiler step scope word term state)
-        (fun (unboxed : ManagedResult) => match unboxed with | ManagedResultOf value next =>
-          managed_nat_from_word compiler word value next end));
+      (fun (term : CoreTerm) => managed_then (managed_word_argument compiler step scope word term state)
+        (fun value next =>
+          managed_nat_from_word compiler word value next));

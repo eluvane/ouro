@@ -1,22 +1,7 @@
 import "sysv_call.ouro", "codegen_ops.ouro";
 
--- Slots and the trailing shadow header belong to the same checked frame.
--- Root offsets retain the managed runtime's 32-byte minimum.
 def sysv_managed_frame (function : MirFunction) : Either SysvCallError CodegenFrame :=
-    match mir_function_has_roots function with | False => sysv_frame function
-    | True => match function with | MirFunctionDef _ _ args locals _ _ blocks =>
-      let count : Nat := foldr MirBlock Nat (fun (block : MirBlock) (other : Nat) =>
-        match block with | MirBlockDef _ instructions _ =>
-          maxNat other (foldr MirInstruction Nat (fun (instruction : MirInstruction) (n : Nat) =>
-            maxNat n (codegen_call_arity instruction)) 0 instructions) end) 0 blocks in
-      let outgoing : Nat := maxNat 32 (mul (sub count 6) 8) in
-      let all_locals : List MirLocal := append MirLocal args locals in
-      let occupied : Nat := add (add outgoing (mul 8 (length MirLocal all_locals))) 24 in
-      let allocation : Nat := sub (pe_align 16 (add occupied 8)) 8 in
-      match ltb_nat allocation sysv_frame_allocation_limit with
-      | False => Left SysvCallError CodegenFrame (SysvFrameTooLarge allocation)
-      | True => Right SysvCallError CodegenFrame
-          (CodegenFrameOf allocation (codegen_slots all_locals outgoing)) end end end;
+    sysv_frame_layout function (mir_function_has_roots function);
 
 -- Descriptor IDs advance for rootless functions as well as rooted functions.
 def sysv_managed_shadow_data : List MirFunction -> Nat -> Either SysvCallError (List MirData) :=

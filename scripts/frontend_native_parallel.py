@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from frontend_native_process import CAPTURE, IMPORTS, inspect_image, kernel, require, wait_pid
+from frontend_native_process import ARGV_IMPORTS, inspect_image, kernel, require, wait_pid
 from repo_support import sha256_file, write_json_atomic
 
 
@@ -85,7 +85,7 @@ def main():
     options = parser.parse_args()
     require(os.name == "nt", "Win64 is required for the parallel-process fixture")
     original = options.binary.resolve(strict=True)
-    image = inspect_image(original, IMPORTS[CAPTURE], {"kernel32.dll": (
+    image = inspect_image(original, ARGV_IMPORTS, {"kernel32.dll": (
         "CreateJobObjectW", "CreateProcessW", "GetTickCount64", "WaitForSingleObject",
     )})
     require("CreateThread" not in image["import_symbols"]["kernel32.dll"], "fixture imports a worker thread API")

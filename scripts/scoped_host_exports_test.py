@@ -1070,8 +1070,11 @@ class ScopedHostExports(unittest.TestCase):
 
     def test_closed_inventory_and_existing_full_hooks(self):
         aliases = [alias for alias, _name, _owners in FLAT_HOST_EXPORT_ROUTES]
-        self.assertEqual(len(aliases), 201)
-        self.assertEqual(len(set(aliases)), 201)
+        self.assertEqual(len(aliases), 203)
+        self.assertEqual(len(set(aliases)), 203)
+        for name in ("codegen_block_instructions", "codegen_clear_planned_roots"):
+            self.assertIn(name, FLAT_FRONTEND_REQUIRED)
+            self.assertIn((name, "ouro_wrap_" + name, ("compiler/native/codegen_ops.ouro",)), native.HOST_HOOKS)
         excerpt = ("source_failure_excerpt", "source_failure_excerpt", ("compiler/source_failure_excerpt.ouro",))
         self.assertIn(excerpt, FLAT_HOST_EXPORT_ROUTES)
         self.assertIn(("_pl", *excerpt), PACKED_FRONTEND_EXPORT_ROUTES)

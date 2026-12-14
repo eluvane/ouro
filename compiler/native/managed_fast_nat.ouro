@@ -5,23 +5,21 @@ import "managed_closures.ouro", "managed_nat_binary.ouro", "managed_nat_shapes.o
 
 def managed_fast_nat_equal (compiler : ManagedCompiler) (family : Nat) (order : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual order (managed_bits MirUSize 1) state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf different next =>
-        lower_bind ManagedResult ManagedResult (managed_convert MirUSize MirZeroExtend different next)
-          (fun (converted : ManagedResult) => match converted with | ManagedResultOf tag after =>
-            managed_constructor compiler family tag ([] : List MirValue) after end) end);
+    managed_then (managed_compare MirNotEqual order (managed_bits MirUSize 1) state) (fun different next =>
+      managed_then (managed_convert MirUSize MirZeroExtend different next) (fun tag after =>
+        managed_constructor compiler family tag ([] : List MirValue) after));
 
 def managed_fast_nat_result (compiler : ManagedCompiler) (operation : ManagedNatOperation)
     (left : MirValue) (right : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     match operation with
     | ManagedNatAdd => managed_nat_binary_body compiler False left right state
     | ManagedNatSubtract => managed_nat_binary_body compiler True left right state
-    | ManagedNatEqual family => lower_bind ManagedResult ManagedResult (managed_nat_compare_body compiler left right state)
-        (fun (compared : ManagedResult) => match compared with | ManagedResultOf order next =>
-          managed_fast_nat_equal compiler family order next end)
-    | ManagedNatCompare family => lower_bind ManagedResult ManagedResult (managed_nat_compare_body compiler left right state)
-        (fun (compared : ManagedResult) => match compared with | ManagedResultOf order next =>
-          managed_constructor compiler family order ([] : List MirValue) next end) end;
+    | ManagedNatEqual family => managed_then (managed_nat_compare_body compiler left right state)
+      (fun order next =>
+          managed_fast_nat_equal compiler family order next)
+    | ManagedNatCompare family => managed_then (managed_nat_compare_body compiler left right state)
+      (fun order next =>
+          managed_constructor compiler family order ([] : List MirValue) next) end;
 
 def ManagedNatBinaryStep : Type :=
     MirValue -> MirValue -> ManagedState -> Either NativeLowerError ManagedResult;
@@ -47,14 +45,13 @@ def managed_fast_nat_binary_value (compiler : ManagedCompiler) (step : ManagedNa
               (managed_capture_scope (map(MirValue, Maybe MirValue, Just MirValue, captures)) 0
                 (managed_with_flow(reserved, lower_empty_state 2)))
               (fun (captured : Pair ManagedScope ManagedState) => match captured with | MkPair environment entered =>
-                lower_bind ManagedResult ManagedResult
-                  (partial rest (append(MirValue, managed_values environment, [MirUse 1] : List MirValue)) entered)
-                  (fun (compiled : ManagedResult) => match compiled with | ManagedResultOf value after =>
+                managed_then (partial rest (append(MirValue, managed_values environment, [MirUse 1] : List MirValue)) entered)
+                  (fun value after =>
                     let function : MirFunction := managed_finish_function symbol
                       ([111,117,114,111,95,110,97,116,95,98,105,110,97,114,121] : List Nat)
                       ([MirLocalDef 0 MirManagedPtr, MirLocalDef 1 MirManagedPtr] : List MirLocal) value after in
                     managed_emit_callable compiler 3 symbol False captures
-                      (managed_with_flow(managed_add_function function after, caller)) end) end) end) end;
+                      (managed_with_flow(managed_add_function function after, caller))) end) end) end;
 
 def managed_fast_nat_value (compiler : ManagedCompiler) (operation : ManagedNatOperation)
     (remaining : Nat) (captures : List MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=

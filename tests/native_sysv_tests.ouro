@@ -46,8 +46,8 @@ def sysv_test_offset (name : String) (index : Nat) (base : Nat) (expected : List
     | Right disp => match x64_displacement_bytes disp with | Left _ => test_fail name "displacement rejected"
       | Right bytes => assert_true name (pe_bytes_equal bytes expected) end end;
 
-def sysv_test_many_locals (count : Nat) : MirProgram :=
-    sysv_fixture_program [sysv_fixture_body 1 [] (sysv_fixture_args count MirU64) (Just MirType MirU32) []
+def sysv_test_many_locals (count : Nat) (ty : MirType) : MirProgram :=
+    sysv_fixture_program [sysv_fixture_body 1 [] (sysv_fixture_args count ty) (Just MirType MirU32) []
       (MirReturn (Just MirValue (sysv_fixture_word MirU32 42)))];
 
 def sysv_test_with_data : MirProgram :=
@@ -119,7 +119,7 @@ def sysv_test_laws : List Test :=
      assert_true "SysV register lookup has no clamp fallback"
        (match sysv_argument_register 6 with | Nothing => True | Just _ => False end),
      sysv_test_frame "SysV zero-argument frame has no four home slots" sysv_fixture_entry 8 0,
-     sysv_test_frame "SysV eight-argument caller reserves only two stack arguments" (sysv_fixture_caller False) 56 16,
+     sysv_test_frame "SysV eight-argument caller packs locals after two stack arguments" (sysv_fixture_caller False) 40 16,
      sysv_test_offset "SysV seventh outgoing argument starts at RSP" 6 0 [0,0,0,0],
      sysv_test_offset "SysV eighth outgoing argument is RSP+8" 7 0 [8,0,0,0],
      sysv_test_offset "SysV seventh incoming argument skips frame and return address" 6 48 [48,0,0,0],
@@ -134,14 +134,16 @@ def sysv_test_laws : List Test :=
        (match sysv_stack_offset 5 0 with
         | Left problem => if let SysvArgumentOutOfRange value := (problem : SysvCallError) then eq_nat value 5 else False
         | Right _ => False end),
+     assert_true "SysV accepts 512 byte locals within one page"
+       (match linux_codegen_program mir_default_limits (sysv_test_many_locals 512 MirU8) with | Left _ => False | Right _ => True end),
      assert_true "SysV 4088-byte frame is still accepted by the full checked producer"
-       (match linux_codegen_program mir_default_limits (sysv_test_many_locals 511) with | Left _ => False | Right _ => True end),
+       (match linux_codegen_program mir_default_limits (sysv_test_many_locals 511 MirU64) with | Left _ => False | Right _ => True end),
      sysv_test_error (List Nat) "SysV frame crossing 4096 is a typed ABI rejection"
        (fun (error : LinuxCodegenError) => if let LinuxSysvRejected id problem := error then
            andb (eq_nat id 1)
            (if let SysvFrameTooLarge size := (problem : SysvCallError) then eq_nat size 4104 else False)
          else False)
-       (linux_codegen_program mir_default_limits (sysv_test_many_locals 512)),
+       (linux_codegen_program mir_default_limits (sysv_test_many_locals 512 MirU64)),
      sysv_test_mir_error "MIR call arity rejection precedes Linux encoding"
        (fun (error : MirError) => if let MirInvalidCall id := error then eq_nat id 1 else False) sysv_test_bad_call,
      sysv_test_mir_error "MIR indirect NoGc annotation remains a strict failure"

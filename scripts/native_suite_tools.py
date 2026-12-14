@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import sys
 
-from frontend_native_process import inspect_image, require
+from frontend_native_process import ARGV_IMPORTS, ARGV_TEMP_IMPORTS, inspect_image, require
 
 TOOLS = {
     "lsp": ("coil.exe", "ouro-fmt.exe", "ouro-lsp.exe", "ouro-native-build.exe"),
@@ -21,7 +21,14 @@ TOOLS = {
     "test": ("coil.exe", "ouro-test.exe"),
     "samples": ("coil.exe", "ouro-test.exe"),
 }
-IMPORTS = ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
+IMPORTS = {
+    "coil.exe": ARGV_IMPORTS,
+    "ouro-fmt.exe": ARGV_TEMP_IMPORTS,
+    "ouro-lsp.exe": ARGV_TEMP_IMPORTS,
+    "ouro-native-build.exe": ARGV_TEMP_IMPORTS,
+    "ouro-pkg.exe": ARGV_TEMP_IMPORTS,
+    "ouro-test.exe": ARGV_TEMP_IMPORTS,
+}
 
 
 def snapshot(directory: Path, suite: str) -> dict:
@@ -33,7 +40,7 @@ def snapshot(directory: Path, suite: str) -> dict:
         binary = (directory / name).resolve(strict=True)
         require(binary.is_file() and binary.parent == directory,
                 "native candidate is not a regular sibling image: " + name)
-        images[name] = {"path": str(binary), "image": inspect_image(binary, IMPORTS)}
+        images[name] = {"path": str(binary), "image": inspect_image(binary, IMPORTS[name])}
     return {"kind": "ouro.prebuilt-suite-candidates.v1", "suite": suite,
             "source_bound": False, "native_bootstrap": False, "images": images}
 

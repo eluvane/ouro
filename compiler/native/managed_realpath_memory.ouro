@@ -19,18 +19,16 @@ def managed_realpath_call (compiler : ManagedCompiler) (helper : ManagedRealpath
 
 def managed_realpath_missing (compiler : ManagedCompiler) (scope : ManagedFileScope) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_string_allocate compiler (managed_bits MirUSize 0) state)
-      (fun (empty : ManagedResult) => match empty with | ManagedResultOf value next =>
-        managed_file_complete compiler scope value next end);
+    managed_then (managed_string_allocate compiler (managed_bits MirUSize 0) state) (fun value next =>
+      managed_file_complete compiler scope value next);
 
 -- Only status one represents ordinary OS unavailability. Contract failures,
 -- malformed text and incomplete reads terminate after complete scoped cleanup.
 def managed_realpath_status (compiler : ManagedCompiler) (scope : ManagedFileScope) (status : MirValue)
     (body : ManagedState -> Either NativeLowerError ManagedResult) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual status (managed_bits MirU32 1) state)
-      (fun (tested : ManagedResult) => match tested with | ManagedResultOf valid next =>
-        lower_bind ManagedState ManagedResult (managed_file_require compiler scope valid next)
-          (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_startup_zero status checked)
-            (fun (compared : ManagedResult) => match compared with | ManagedResultOf success after =>
-              managed_string_choose MirManagedPtr success body (managed_realpath_missing compiler scope) after end)) end);
+    managed_then (managed_compare MirLessEqual status (managed_bits MirU32 1) state) (fun valid next =>
+      lower_bind ManagedState ManagedResult (managed_file_require compiler scope valid next)
+        (fun (checked : ManagedState) => managed_then (managed_startup_zero status checked)
+          (fun success after =>
+            managed_string_choose MirManagedPtr success body (managed_realpath_missing compiler scope) after)));

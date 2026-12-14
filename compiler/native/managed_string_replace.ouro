@@ -5,18 +5,17 @@ import "managed_string_search.ouro", "mir_model.ouro", "managed_model.ouro",
   "../file_check_environment.ouro", "../file_check_model.ouro", "../primitive_model.ouro",
   "managed_strings.ouro", "managed_string_access.ouro", "lower_loop.ouro", "managed_string_ops.ouro";
 
-def managed_string_match_at (input : MirValue) (length : MirValue) (pattern : MirValue)
-    (width : MirValue) (index : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub length index state)
-      (fun (remaining : ManagedResult) => match remaining with | ManagedResultOf available next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual width available next)
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits after =>
-            managed_string_choose MirU8 fits
-              (fun (selected : ManagedState) => lower_bind ManagedResult ManagedResult
-                (managed_binary MirUSize MirAdd index (managed_bits MirUSize 40) selected)
-                (fun (at : ManagedResult) => match at with | ManagedResultOf offset ready =>
-                  managed_bytes_equal input offset pattern (managed_bits MirUSize 40) width ready end))
-              (managed_string_value (managed_bits MirU8 0)) after end) end);
+def managed_string_match_at (input pattern width word_limit last index : MirValue)
+    (state : ManagedState) : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual index last state)
+      (fun (tested : ManagedResult) => let (ManagedResultOf fits after) := tested in
+        let start : MirValue := managed_bits MirUSize 40 in
+        managed_string_choose MirU8 fits
+          (fun (selected : ManagedState) => lower_bind ManagedResult ManagedResult
+            (managed_binary MirUSize MirAdd index start selected)
+            (fun (at : ManagedResult) => let (ManagedResultOf offset ready) := at in
+              managed_bytes_equal_with_limit input offset pattern start width word_limit ready))
+          (managed_string_value (managed_bits MirU8 0)) after);
 
 def managed_string_rewrite_copy (source : MirValue) (start : MirValue) (count : MirValue)
     (target : Maybe MirValue) (written : MirValue) (state : ManagedState) : Either NativeLowerError ManagedState :=
@@ -31,20 +30,17 @@ def managed_string_rewrite_copy (source : MirValue) (start : MirValue) (count : 
 def managed_string_rewrite_piece (source : MirValue) (start : MirValue) (count : MirValue)
     (consumed : MirValue) (index : Nat) (written : Nat) (target : Maybe MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirAdd (MirUse written) count state)
-      (fun (added : ManagedResult) => match added with | ManagedResultOf total next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirGreaterEqual total (MirUse written) next)
-          (fun (tested : ManagedResult) => match tested with | ManagedResultOf fits after =>
-            lower_bind ManagedState ManagedResult (managed_guard fits after)
-              (fun (checked : ManagedState) => lower_map ManagedState ManagedResult
-                (fun (copied : ManagedState) => ManagedResultOf (MirUse written) (managed_emit_all
-                  ([MirBinaryOp index MirAdd (MirUse index) consumed, MirMove written total] : List MirInstruction) copied))
-                (managed_string_rewrite_copy source start count target (MirUse written) checked)) end) end);
+    managed_then (managed_binary MirUSize MirAdd (MirUse written) count state) (fun total next =>
+      managed_then (managed_compare MirGreaterEqual total (MirUse written) next) (fun fits after =>
+        lower_bind ManagedState ManagedResult (managed_guard fits after)
+          (fun (checked : ManagedState) => lower_map ManagedState ManagedResult
+            (fun (copied : ManagedState) => ManagedResultOf (MirUse written) (managed_emit_all
+              ([MirBinaryOp index MirAdd (MirUse index) consumed, MirMove written total] : List MirInstruction) copied))
+            (managed_string_rewrite_copy source start count target (MirUse written) checked))));
 
--- width is nonzero and each input advance is bounded by the remaining input.
--- Nothing performs only checked counting; Just target copies the same pieces.
-def managed_string_replace_scan (input : MirValue) (length : MirValue) (pattern : MirValue)
-    (width : MirValue) (replacement : MirValue) (replacement_size : MirValue)
+-- Both passes use the same last start and rounded word limit.
+-- Nothing counts checked output bytes. Just target copies the same pieces.
+def managed_string_replace_scan (input length pattern width word_limit last replacement replacement_size : MirValue)
     (target : Maybe MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind (Pair Nat ManagedState) ManagedResult (managed_fresh_local MirUSize state)
       (fun (position : Pair Nat ManagedState) => match position with | MkPair index after_position =>
@@ -54,12 +50,12 @@ def managed_string_replace_scan (input : MirValue) (length : MirValue) (pattern 
               ([MirMove(index, managed_bits MirUSize 0), MirMove(written, managed_bits MirUSize 0)] : List MirInstruction) after_output in
             lower_bind LowerLoopBlocks ManagedResult (lower_loop_blocks (managed_flow initialized))
               (fun (labels : LowerLoopBlocks) => match labels with | LowerLoopAt header body finish flow =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirLess (MirUse index) length
+                managed_then (managed_compare MirLess (MirUse index) length
                   (managed_with_flow(initialized, lower_switch_block header (MirJump header) flow)))
-                  (fun (tested : ManagedResult) => match tested with | ManagedResultOf running next =>
-                    lower_bind ManagedResult ManagedResult (managed_string_match_at input length pattern width (MirUse index)
+                  (fun running next =>
+                    managed_then (managed_string_match_at input pattern width word_limit last (MirUse index)
                       (managed_switch_block body (MirBranch running body finish) next))
-                      (fun (matched : ManagedResult) => match matched with | ManagedResultOf equal after_match =>
+                      (fun equal after_match =>
                         lower_map ManagedResult ManagedResult (fun (piece : ManagedResult) => match piece with
                           | ManagedResultOf _ after_piece => ManagedResultOf (MirUse written)
                               (managed_switch_block finish (MirJump header) after_piece) end)
@@ -67,32 +63,42 @@ def managed_string_replace_scan (input : MirValue) (length : MirValue) (pattern 
                             (managed_string_rewrite_piece replacement (managed_bits MirUSize 0) replacement_size
                               width index written target)
                             (managed_string_rewrite_piece input (MirUse index) (managed_bits MirUSize 1)
-                              (managed_bits MirUSize 1) index written target) after_match) end) end) end) end) end);
+                              (managed_bits MirUSize 1) index written target) after_match))) end) end) end);
 
+-- The caller checks 0 < width <= length before the subtraction.
 def managed_string_replace_nonempty (compiler : ManagedCompiler) (input : MirValue) (length : MirValue)
     (pattern : MirValue) (width : MirValue) (replacement : MirValue) (replacement_size : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_string_replace_scan input length pattern width replacement replacement_size (Nothing MirValue) state)
-      (fun (counted : ManagedResult) => match counted with | ManagedResultOf size next =>
-        lower_bind ManagedResult ManagedResult (managed_string_allocate compiler size next)
-          (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf result after =>
-            lower_bind ManagedResult ManagedResult
-              (managed_string_replace_scan input length pattern width replacement replacement_size (Just MirValue result) after)
-              (fun (copied : ManagedResult) => match copied with | ManagedResultOf written ready =>
-                lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf result finish)
-                  (managed_require_equal written size ready) end) end) end);
+    lower_bind ManagedResult ManagedResult (managed_binary MirUSize MirSub length width state)
+      (fun (bound : ManagedResult) => let (ManagedResultOf last next) := bound in
+        lower_bind ManagedResult ManagedResult (managed_bytes_word_limit width next)
+          (fun (limit : ManagedResult) => let (ManagedResultOf word_limit ready) := limit in
+            let scan : Maybe MirValue -> ManagedState -> Either NativeLowerError ManagedResult :=
+              managed_string_replace_scan input length pattern width word_limit last replacement replacement_size in
+            lower_bind ManagedResult ManagedResult (scan (Nothing MirValue) ready)
+              (fun (counted : ManagedResult) => let (ManagedResultOf size after_count) := counted in
+                lower_bind ManagedResult ManagedResult (managed_string_allocate compiler size after_count)
+                  (fun (allocated : ManagedResult) => let (ManagedResultOf result after) := allocated in
+                    lower_bind ManagedResult ManagedResult (scan (Just MirValue result) after)
+                      (fun (copied : ManagedResult) => let (ManagedResultOf written checked) := copied in
+                        lower_map ManagedState ManagedResult (fun (finish : ManagedState) => ManagedResultOf result finish)
+                          (managed_require_equal written size checked))))));
+
+private def managed_string_replace_possible (length width : MirValue) (state : ManagedState)
+    : Either NativeLowerError ManagedResult :=
+    lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual width (managed_bits MirUSize 0) state)
+      (fun (tested : ManagedResult) => let (ManagedResultOf nonempty next) := tested in
+        lower_bind ManagedResult ManagedResult (managed_compare MirLessEqual width length next)
+          (fun (bounded : ManagedResult) => let (ManagedResultOf fits after) := bounded in
+            managed_binary MirU8 MirAnd nonempty fits after));
 
 def managed_string_replace_values (compiler : ManagedCompiler) (input : MirValue) (pattern : MirValue)
     (replacement : MirValue) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult (managed_string_size compiler input state)
-      (fun (first : ManagedResult) => match first with | ManagedResultOf length next =>
-        lower_bind ManagedResult ManagedResult (managed_string_size compiler pattern next)
-          (fun (second : ManagedResult) => match second with | ManagedResultOf width after =>
-            lower_bind ManagedResult ManagedResult (managed_string_size compiler replacement after)
-              (fun (third : ManagedResult) => match third with | ManagedResultOf replacement_size ready =>
-                lower_bind ManagedResult ManagedResult (managed_compare MirEqual width (managed_bits MirUSize 0) ready)
-                  (fun (tested : ManagedResult) => match tested with | ManagedResultOf empty after_test =>
-                    managed_string_choose MirManagedPtr empty (managed_string_value input)
-                      (managed_string_replace_nonempty compiler input length pattern width replacement replacement_size) after_test
-                    end) end) end) end);
+    managed_then (managed_string_size compiler input state) (fun length next =>
+      managed_then (managed_string_size compiler pattern next) (fun width after =>
+        managed_then (managed_string_size compiler replacement after) (fun replacement_size ready =>
+          managed_then (managed_string_replace_possible length width ready) (fun possible after_test =>
+            managed_string_choose MirManagedPtr possible
+              (managed_string_replace_nonempty compiler input length pattern width replacement replacement_size)
+              (managed_string_value input) after_test
+             ))));

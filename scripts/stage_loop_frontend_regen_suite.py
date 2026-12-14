@@ -45,7 +45,7 @@ def write_fake_ouro1(path: Path) -> None:
 import os, sys
 sys.path.insert(0, "scripts")
 import pack_frontend as packer
-from frontend_lower_lookup_test import append_helpers, elem_helpers
+from frontend_lower_lookup_test import append_helpers, elem_helpers, mem_nat_helpers
 from scoped_host_export_routes import PACKED_FRONTEND_EXPORT_ROUTES
 args = sys.argv[1:]
 mod = ""
@@ -123,6 +123,8 @@ if definitions:
             print(append_helpers(gid), end="")
         elif name == "elem":
             print(elem_helpers(gid, gids["orb"]), end="")
+        elif name == "memNat":
+            print(mem_nat_helpers(gid, gids["eqNat"]), end="")
         else:
             for step in reversed(range(arity)):
                 suffix = "0_" * step + f"{gid}_"
@@ -360,6 +362,7 @@ def check_checked_pipeline_emission(tmp: Path, repo: Path, seed: Path, baseline_
             reject(replace(emission, path=tmp / "absent"), "checked pipeline C is not a regular file")
             reject(emission, "requires a fresh cache-disabled current frontend", cache_enabled=True)
             reject(emission, "requires a fresh cache-disabled current frontend", historical_bridge=True)
+            reject(emission, "requires a fresh cache-disabled current frontend", bridge2=True)
             assert not output.exists()
 
             bad = tmp / "no-pipeline-export.c"

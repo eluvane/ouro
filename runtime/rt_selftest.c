@@ -990,7 +990,13 @@ static void check_wide_naturals(void)
 		ouro_v *previous = nat_binary("sub", bound, ouro_nat(1));
 		ouro_v *ordered = nat_binary("compareNat", bound, previous);
 		ouro_v *successor = ouro_ctor(1, 1, &previous);
+		ouro_v *items = ouro_ctor(1, 2, (ouro_v *[]){successor, ouro_ctor(0, 0, 0)});
 		ouro_v *branches[2];
+		if (nat_binary("memNat", bound, items) != ouro_ctor(0, 0, 0) ||
+		    nat_binary("memNat", ouro_nat(0), items) != ouro_ctor(1, 0, 0)) {
+			fprintf(stderr, "rt_selftest: membership at 2^%u\n", bits);
+			exit(1);
+		}
 		if (ordered == 0 || ordered->tag != 2 || ordered->n != 0) {
 			fprintf(stderr, "rt_selftest: Nat 2^%u overflowed\n", bits);
 			exit(1);
@@ -1337,13 +1343,16 @@ static void check_unary_chain_cache(void)
 	}
 	limit = successor_chain(zero, 255);
 	before = ouro_heap_total_alloc_bytes();
-	if (successor_chain(zero, 255) != limit || ouro_heap_total_alloc_bytes() != before ||
+	if (ouro_ctor_chain(0) != zero || ouro_ctor_chain(1) != one ||
+	    ouro_ctor_chain(255) != limit || successor_chain(zero, 255) != limit ||
+	    ouro_heap_total_alloc_bytes() != before ||
 	    nat_depth(limit) != 255 || ouro_clone_perm_deep(limit) != limit) {
 		fputs("rt_selftest: repeated unary chain was not shared\n", stderr);
 		exit(1);
 	}
 	beyond = ouro_ctor(1, 1, &limit);
-	if (beyond == ouro_ctor(1, 1, &limit) || OURO_F(beyond, 0) != limit ||
+	if (OURO_F(ouro_ctor_chain(256), 0) != limit ||
+	    beyond == ouro_ctor(1, 1, &limit) || OURO_F(beyond, 0) != limit ||
 	    nat_depth(beyond) != 256) {
 		fputs("rt_selftest: unary chain cache exceeded its limit\n", stderr);
 		exit(1);

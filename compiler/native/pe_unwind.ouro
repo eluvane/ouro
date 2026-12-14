@@ -4,6 +4,7 @@
 
 import "pe_model.ouro", "image_types.ouro", "x64.ouro";
 import "pe_fixups.ouro" as Fixup exposing (PeSymbolIndex, pe_symbol_index_from_symbols, pe_symbol_index_lookup);
+import "../source_name_index.ouro" as Unwind;
 
 inductive PePushInfo : Type :=
   | PePushInfoData : List Nat -> List Nat -> Nat -> PePushInfo;
@@ -193,18 +194,27 @@ def pe_entry_rva (name : Nat) : List PeFunctionInfo -> Either PeError Nat :=
     | Cons info rest => let (PeFunctionInfoData key start _ _ _) := info in
       if eq_nat key name then Right PeError Nat start else pe_entry_rva rest end;
 
-def pe_encode_function_tables : List PeFunctionInfo -> Nat -> PeFunctionTables :=
-  fix pe_encode_function_tables (functions : List PeFunctionInfo) (unwind_rva : Nat) : PeFunctionTables :=
-    match functions with
+def pe_encode_function_tables (functions : List PeFunctionInfo) (unwind_rva : Nat) : PeFunctionTables :=
+  (fix encode (remaining : List PeFunctionInfo) (cursor : Nat) (seen : Unwind.SourceNameIndex) : PeFunctionTables :=
+    match remaining with
     | Nil => PeFunctionTablesData([] : List Nat, [] : List Nat, [] : List Nat, [] : List PeFunctionAddress)
     | Cons info rest => let (PeFunctionInfoData name start end_rva label metadata) := info in
+      let shared : Maybe Nat := Unwind.source_name_index_lookup metadata seen in
+      let record_rva : Nat := fromMaybe Nat cursor shared in
+      let bytes : List Nat := match shared with | Nothing => metadata | Just _ => [] end in
+      let next : Unwind.SourceNameIndex := match shared with
+        | Nothing => Unwind.source_name_index_insert metadata cursor seen | Just _ => seen end in
       let (PeFunctionTablesData pdata xdata names addresses) :=
-        pe_encode_function_tables(rest, add(unwind_rva, length Nat metadata)) in
+        encode rest (add(cursor, length Nat bytes)) next in
+      let start_bytes : List Nat := pe_le32 start in
+      let end_bytes : List Nat := pe_le32 end_rva in
       PeFunctionTablesData
-        (pe_join ([pe_le32 start, pe_le32 end_rva, pe_le32 unwind_rva, pdata] : List (List Nat)))
-        (append Nat metadata xdata)
-        (pe_join ([pe_le32 name, pe_le32 start, pe_le32 end_rva, pe_le32 (length Nat label), pe_pad 4 label, names] : List (List Nat)))
-        (Cons PeFunctionAddress (PeFunctionAt name start end_rva label) addresses) end;
+        (foldr (List Nat) (List Nat) (append Nat) pdata [start_bytes, end_bytes, pe_le32 record_rva])
+        (append Nat bytes xdata)
+        (foldr (List Nat) (List Nat) (append Nat) names
+          [pe_le32 name, start_bytes, end_bytes, pe_le32 (length Nat label), pe_pad 4 label])
+        (Cons PeFunctionAddress (PeFunctionAt name start end_rva label) addresses) end)
+    functions unwind_rva Unwind.SourceNameIndexEmpty;
 
 def pe_function_map_header (count : Nat) : List Nat :=
     pe_join ([([79, 85, 82, 79, 77, 65, 80, 0] : List Nat), pe_le32 1, pe_le32 count] : List (List Nat));

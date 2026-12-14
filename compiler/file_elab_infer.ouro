@@ -345,16 +345,16 @@ def infer_inductive_indexed (sig : CheckEnvironment) (name : Nat) : CheckResult 
 
 def infer_constructor_indexed (sig : CheckEnvironment) (ind : Nat) (index : Nat) (nparams : Nat)
     : CheckResult CoreTerm :=
-    check_bind IndDecl CoreTerm
-      (check_from_maybe(IndDecl, CheckMalformedCore (CheckUnknownInductive ind), check_environment_ind ind sig))
-      (fun (decl : IndDecl) =>
-        let (MkIndDecl _ params _indices _sort ctors) := decl in
-        check_bind Unit CoreTerm
-          (check_require(eqNat(nparams, length Param params), CheckMalformedCore CheckConstructorParameters))
-          (fun (_parameters : Unit) => check_bind Ctor CoreTerm
-            (check_from_maybe Ctor (CheckMalformedCore (CheckUnknownConstructor ind index))
-              (compiler_nth Ctor ctors index))
-            (fun (ctor : Ctor) => let (MkCtor _ typ) := ctor in CheckOk CoreTerm typ)));
+    match check_environment_ind ind sig with
+    | Nothing => CheckErr CoreTerm (CheckMalformedCore (CheckUnknownInductive ind))
+    | Just decl => let (MkIndDecl _ params _ _ ctors) := decl in
+        if eqNat(nparams, length Param params) then
+          match compiler_nth Ctor ctors index with
+          | Nothing => CheckErr CoreTerm (CheckMalformedCore (CheckUnknownConstructor ind index))
+          | Just ctor => let (MkCtor _ typ) := ctor in CheckOk CoreTerm typ
+          end
+        else CheckErr CoreTerm (CheckMalformedCore CheckConstructorParameters)
+    end;
 
 def infer_fix (infer : CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm)
     (fuel : Nat) (sig : CheckEnvironment) (ctx : List CoreTerm)
@@ -436,12 +436,19 @@ def infer_deferred : Nat -> Nat -> CheckEnvironment -> List CoreTerm -> Nat -> L
               infer_deferred next_guard limit next_sig next_ctx Z (Nil CoreTerm) next_goal in
           let infer : CheckEnvironment -> List CoreTerm -> InferGoal -> CheckResult CoreTerm := descend fuel' in
           match goal with
-          | IGTerm term => match let_parts term with
-              | Just parts => let (MkLetParts value annotation body) := parts in
-                  infer_deferred next_guard fuel' sig ctx count values (IGLet value annotation body)
-              | Nothing => let_bodies_result CoreTerm count
-                  (infer_term infer fuel' sig ctx (subst_many count values term))
-              end
+          | IGTerm term =>
+              if let CLetIn value annotation body := (term : CoreTerm) then
+                infer_deferred next_guard fuel' sig ctx count values (IGLet value annotation body)
+              -- A constructor has no local references. Keep both budget checks from the IGCtor step.
+              else if let CConstruct ind index nparams := (term : CoreTerm) then match next_guard with
+                | Z => CheckErr CoreTerm CheckResourceLimit
+                | S _ => match fuel' with
+                    | Z => CheckErr CoreTerm CheckResourceLimit
+                    | S _ => infer_constructor_indexed sig ind index nparams
+                    end
+                end
+              else let_bodies_result CoreTerm count
+                (infer_term infer fuel' sig ctx (subst_many count values term))
           | IGPi domain codomain => infer_pi infer fuel' sig ctx domain codomain
           | IGLam annotation body => infer_lambda infer fuel' sig ctx annotation body
           | IGApp function argument => infer_application descend fuel' sig ctx function argument

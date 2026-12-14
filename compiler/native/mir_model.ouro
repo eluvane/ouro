@@ -5,12 +5,14 @@ import "pe_model.ouro", "../base.ouro", "../file_check_environment.ouro", "../..
 inductive MirType : Type :=
   | MirU8 : MirType | MirU32 : MirType | MirU64 : MirType
   | MirI32 : MirType | MirUSize : MirType
-  | MirRawPtr : MirType | MirManagedPtr : MirType;
+  | MirRawPtr : MirType | MirManagedPtr : MirType
+  | MirI8 : MirType | MirI16 : MirType | MirU16 : MirType | MirI64 : MirType
+  | MirF32 : MirType | MirF64 : MirType;
 
 inductive MirLocal : Type :=
   | MirLocalDef : Nat -> MirType -> MirLocal;
 
--- Integer literals contain their exact bit pattern. Pointer literals are null.
+-- Numeric literals contain their exact bit pattern. Pointer literals are null.
 inductive MirValue : Type :=
   | MirUse : Nat -> MirValue
   | MirBits : MirType -> X64Word64 -> MirValue;
@@ -18,8 +20,9 @@ inductive MirValue : Type :=
 inductive MirSignature : Type :=
   | MirSignatureOf : List MirType -> Maybe MirType -> MirSignature;
 
--- Arithmetic wraps to the destination width. Div/rem trap on zero, and I32
--- also traps on MIN/-1. Shift counts are masked by width-1, including U8.
+-- Integer arithmetic wraps to the destination width. Integer div/rem trap
+-- on zero and signed MIN/-1. Shift counts are masked by width-1.
+-- F32 and F64 arithmetic rounds to the destination format.
 inductive MirBinary : Type :=
   | MirAdd : MirBinary | MirSub : MirBinary | MirMul : MirBinary
   | MirAnd : MirBinary | MirOr : MirBinary | MirXor : MirBinary
@@ -31,12 +34,13 @@ inductive MirComparison : Type :=
   | MirLess : MirComparison | MirLessEqual : MirComparison
   | MirGreater : MirComparison | MirGreaterEqual : MirComparison;
 
--- Conversion names make bit loss and extension explicit. Raw addresses may
--- cross only the USize boundary; managed root kinds cannot be reinterpreted.
+-- Raw addresses cross only the USize boundary. Floating-point bit casts
+-- use the unsigned integer of the same width.
 inductive MirConversion : Type :=
   | MirNarrow : MirConversion | MirZeroExtend : MirConversion
   | MirSignExtend : MirConversion | MirReinterpret : MirConversion
-  | MirRawToBits : MirConversion | MirRawFromBits : MirConversion;
+  | MirRawToBits : MirConversion | MirRawFromBits : MirConversion
+  | MirIntToFloat : MirConversion;
 
 -- NoGc forbids managed allocation and entering the collector. A foreign
 -- NoGc declaration remains an explicit unsafe ABI contract.
@@ -133,14 +137,40 @@ def native_compiler_limits : MirLimits := MirLimitsWith pe_byte3_place pe_byte3_
 
 def mir_type_code (ty : MirType) : Nat :=
     match ty with | MirU8 => 0 | MirU32 => 1 | MirU64 => 2 | MirI32 => 3
-    | MirUSize => 4 | MirRawPtr => 5 | MirManagedPtr => 6 end;
+    | MirUSize => 4 | MirRawPtr => 5 | MirManagedPtr => 6
+    | MirI8 => 7 | MirI16 => 8 | MirU16 => 9 | MirI64 => 10 | MirF32 => 11 | MirF64 => 12 end;
 
 def mir_type_equal (a : MirType) (b : MirType) : Bool := eq_nat(mir_type_code a, mir_type_code b);
-def mir_integer (ty : MirType) : Bool := ltb_nat(mir_type_code ty, 5);
-def mir_pointer (ty : MirType) : Bool := notb (mir_integer ty);
+def mir_type_signed (ty : MirType) : Bool :=
+    match ty with
+    | MirI8 => True | MirI16 => True | MirI32 => True | MirI64 => True
+    | MirU8 => False | MirU16 => False | MirU32 => False | MirU64 => False | MirUSize => False
+    | MirF32 => False | MirF64 => False | MirRawPtr => False | MirManagedPtr => False end;
+def mir_type_float (ty : MirType) : Bool :=
+    orb (mir_type_equal ty MirF32) (mir_type_equal ty MirF64);
+def mir_pointer (ty : MirType) : Bool :=
+    if let MirRawPtr := ty then True else if let MirManagedPtr := ty then True else False;
+def mir_integer (ty : MirType) : Bool :=
+    match ty with
+    | MirI8 => True | MirU8 => True | MirI16 => True | MirU16 => True
+    | MirI32 => True | MirU32 => True | MirI64 => True | MirU64 => True | MirUSize => True
+    | MirF32 => False | MirF64 => False | MirRawPtr => False | MirManagedPtr => False end;
 def mir_type_bits (ty : MirType) : Nat :=
-    match ty with | MirU8 => 8 | MirU32 => 32 | MirI32 => 32
-    | MirU64 => 64 | MirUSize => 64 | MirRawPtr => 64 | MirManagedPtr => 64 end;
+    match ty with | MirI8 => 8 | MirU8 => 8 | MirI16 => 16 | MirU16 => 16
+    | MirU32 => 32 | MirI32 => 32 | MirF32 => 32
+    | MirU64 => 64 | MirI64 => 64 | MirF64 => 64 | MirUSize => 64
+    | MirRawPtr => 64 | MirManagedPtr => 64 end;
+
+def mir_type_bytes (ty : MirType) : Nat :=
+    match ty with | MirI8 => 1 | MirU8 => 1 | MirI16 => 2 | MirU16 => 2
+    | MirU32 => 4 | MirI32 => 4 | MirF32 => 4
+    | MirU64 => 8 | MirI64 => 8 | MirF64 => 8 | MirUSize => 8
+    | MirRawPtr => 8 | MirManagedPtr => 8 end;
+
+def mir_signature_uses_float (signature : MirSignature) : Bool :=
+    let (MirSignatureOf args result) := signature in
+    if any MirType mir_type_float args then True else
+      match result with | Nothing => False | Just ty => mir_type_float ty end;
 
 def mir_local_id (local : MirLocal) : Nat := match local with | MirLocalDef id _ => id end;
 def mir_local_type (local : MirLocal) : MirType := match local with | MirLocalDef _ ty => ty end;
@@ -281,7 +311,9 @@ def mir_managed_prefix (kind : Nat) : Nat :=
       match andb(leb_nat 3 kind, leb_nat kind 5) with | True => 48 | False => 40 end end;
 
 def mir_managed_descriptor_bytes (kind : Nat) : List Nat :=
-    match andb(leb_nat 1 kind, leb_nat kind 15) with | False => ([] : List Nat) | True =>
+    let valid : Bool := if leb_nat kind 15 then leb_nat 1 kind
+      else andb (leb_nat 18 kind) (leb_nat kind 23) in
+    match valid with | False => ([] : List Nat) | True =>
       let start : Nat := match eq_nat kind 1 with | True => 56 | False =>
         match leb_nat kind 5 with | True => 40 | False => 0 end end in
       let mode : Nat := match leb_nat kind 2 with | True => 2 | False =>

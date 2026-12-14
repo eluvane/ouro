@@ -49,11 +49,17 @@ def primitive_abi_unit (roles : List PrimitiveRoleBinding) (term : CoreTerm) : B
 def primitive_function_with (fuel : Nat) (bindings : List PrimitiveResolved) (roles : List PrimitiveRoleBinding)
     (value_type : Nat -> CoreTerm -> Either PrimitiveError PrimitiveAbiValue)
     (signature : CoreTerm) : Either PrimitiveError PrimitiveAbiSignature :=
+    let register (budget : Nat) (typ : CoreTerm) : Either PrimitiveError PrimitiveAbiValue :=
+      primitive_bind PrimitiveAbiValue PrimitiveAbiValue (value_type budget typ) (fun (value : PrimitiveAbiValue) =>
+        if let PrimitiveAbiWord word := value then
+          if primitive_word_float word then Left PrimitiveError PrimitiveAbiValue PrimitiveUnsupportedAbiType
+          else Right PrimitiveError PrimitiveAbiValue value
+        else Right PrimitiveError PrimitiveAbiValue value) in
     (fix walk (remaining : Nat) (term : CoreTerm) : Either PrimitiveError PrimitiveAbiSignature :=
       match remaining with | Z => Left PrimitiveError PrimitiveAbiSignature PrimitiveResourceExhausted
       | S next => match primitive_shape term with
         | PrimitiveShapePair tag a b => match eqNat tag 4 with
-          | True => primitive_bind PrimitiveAbiValue PrimitiveAbiSignature (value_type next a)
+          | True => primitive_bind PrimitiveAbiValue PrimitiveAbiSignature (register next a)
               (fun (arg : PrimitiveAbiValue) => primitive_map PrimitiveAbiSignature PrimitiveAbiSignature
                 (fun (tail : PrimitiveAbiSignature) => match tail with | PrimitiveAbiSignatureOf args result =>
                   PrimitiveAbiSignatureOf(Cons PrimitiveAbiValue arg args, result) end) (walk next b))
@@ -64,7 +70,7 @@ def primitive_function_with (fuel : Nat) (bindings : List PrimitiveResolved) (ro
                   (PrimitiveAbiSignatureOf(Nil PrimitiveAbiValue, Nothing PrimitiveAbiValue))
               | False => primitive_map PrimitiveAbiValue PrimitiveAbiSignature
                   (fun (result : PrimitiveAbiValue) => PrimitiveAbiSignatureOf (Nil PrimitiveAbiValue)
-                    (Just PrimitiveAbiValue result)) (value_type next b) end end end
+                    (Just PrimitiveAbiValue result)) (register next b) end end end
         | PrimitiveShapeAtom _ _ => Left PrimitiveError PrimitiveAbiSignature PrimitiveRuntimeResultRequired
         | PrimitiveShapeOther => Left PrimitiveError PrimitiveAbiSignature PrimitiveRuntimeResultRequired end end) fuel signature;
 
@@ -348,6 +354,12 @@ def primitive_expected_fixed (bindings : List PrimitiveResolved) (roles : List P
     | PrimitiveU32Type => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveU64Type => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveI32Type => Right PrimitiveError CoreTerm (CSort 0)
+    | PrimitiveI8Type => Right PrimitiveError CoreTerm (CSort 0)
+    | PrimitiveI16Type => Right PrimitiveError CoreTerm (CSort 0)
+    | PrimitiveU16Type => Right PrimitiveError CoreTerm (CSort 0)
+    | PrimitiveI64Type => Right PrimitiveError CoreTerm (CSort 0)
+    | PrimitiveF32Type => Right PrimitiveError CoreTerm (CSort 0)
+    | PrimitiveF64Type => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveUSizeType => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveStringType => Right PrimitiveError CoreTerm (CSort 0)
     | PrimitiveRawPtrType => Right PrimitiveError CoreTerm (CPi(CSort 0, CSort 0))
@@ -370,16 +382,16 @@ def primitive_expected_fixed (bindings : List PrimitiveResolved) (roles : List P
         (CPi(CSort 0, CPi(CPi(CRel 0, CSort 0),
           CPi(CPi(CRel 1, CApp(CRel 1, CRel 0)), CPi(CRel 2, CApp(CRel 2, CRel 0))))))
     | PrimitiveParallelU32Start => primitive_parallel_u32_expected bindings
-    | PrimitiveRuntimePure => primitive_runtime_expected bindings id
-    | PrimitiveRuntimeBind => primitive_runtime_expected bindings id
-    | PrimitiveRuntimeLoop => primitive_runtime_expected bindings id
-    | PrimitiveRawNull => primitive_raw_expected bindings roles id
+    | PrimitiveRuntimePure => primitive_runtime_pure_expected bindings
+    | PrimitiveRuntimeBind => primitive_runtime_bind_expected bindings
+    | PrimitiveRuntimeLoop => primitive_runtime_loop_expected bindings
+    | PrimitiveRawNull => primitive_raw_null_expected bindings
     | PrimitiveRawLoad => Left PrimitiveError CoreTerm PrimitiveSpecializationRequired
     | PrimitiveRawStore => Left PrimitiveError CoreTerm PrimitiveSpecializationRequired
-    | PrimitiveRawAddWrap => primitive_raw_expected bindings roles id
-    | PrimitiveRawCast => primitive_raw_expected bindings roles id
-    | PrimitiveRawToBits => primitive_raw_expected bindings roles id
-    | PrimitiveRawFromBits => primitive_raw_expected bindings roles id
+    | PrimitiveRawAddWrap => primitive_raw_add_wrap_expected bindings
+    | PrimitiveRawCast => primitive_raw_cast_expected bindings
+    | PrimitiveRawToBits => primitive_raw_to_bits_expected bindings
+    | PrimitiveRawFromBits => primitive_raw_from_bits_expected bindings
     | PrimitiveFnCall => Left PrimitiveError CoreTerm PrimitiveSpecializationRequired
     | PrimitiveStdoutWrite => primitive_runtime_argument_expected bindings roles (primitive_type_ref PrimitiveStringType bindings)
     | PrimitiveStderrWrite => primitive_runtime_argument_expected bindings roles (primitive_type_ref PrimitiveStringType bindings)

@@ -103,6 +103,17 @@ void ouro_rt_warmup(void);
 
 /* Nullary constructors and short unary chains can share immutable cells. */
 ouro_v *ouro_ctor(int tag, int n, ouro_v **fields);
+
+static inline ouro_v *ouro_ctor_chain(unsigned long depth)
+{
+	ouro_v *value = ouro_ctor(0, 0, 0);
+	while (depth != 0) {
+		value = ouro_ctor(1, 1, &value);
+		depth--;
+	}
+	return value;
+}
+
 ouro_v *ouro_clos(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);
 /* Self-referential closure: the value is pushed onto its own environment. */
 ouro_v *ouro_fix(ouro_v *(*fn)(ouro_env *, ouro_v *), ouro_env *env);

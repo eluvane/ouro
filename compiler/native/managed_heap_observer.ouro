@@ -1,5 +1,5 @@
 -- Capture accounting before Nat/Maybe boxing, only when the Runtime action runs.
-import "managed_stdio.ouro", "managed_runtime_symbols.ouro", "managed_actions.ouro", "managed_nat.ouro";
+import "managed_model.ouro", "managed_stdio.ouro", "managed_runtime_symbols.ouro", "managed_actions.ouro", "managed_nat.ouro";
 
 def managed_heap_observer_name : List Nat :=
     managed_runtime_symbol "raw_managed_allocated_requested_bytes";
@@ -23,18 +23,13 @@ def managed_heap_observer_roots (compiler : ManagedCompiler) (fuel : Nat)
 
 def managed_heap_observer_body (compiler : ManagedCompiler) (query : Nat)
     (family : Nat) (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_fresh MirRawPtr (fun (local : Nat) => MirManagedContext local) state)
-      (fun (context : ManagedResult) => match context with | ManagedResultOf pointer next =>
-        lower_bind ManagedResult ManagedResult
-          (managed_fresh MirUSize (fun (local : Nat) => MirCall MirNoGc (Just Nat local)
-            (MirDirect query) ([pointer] : List MirValue)) next)
-          (fun (sample : ManagedResult) => match sample with | ManagedResultOf bytes after =>
-            lower_bind ManagedResult ManagedResult
-              (managed_nat_from_word compiler PrimitiveWordUSize bytes after)
-              (fun (boxed : ManagedResult) => match boxed with | ManagedResultOf natural ready =>
-                managed_constructor compiler family (managed_bits MirUSize 1) ([natural] : List MirValue) ready
-              end) end) end);
+    managed_then (managed_fresh MirRawPtr (fun (local : Nat) => MirManagedContext local) state)
+      (fun pointer next =>
+        managed_then (managed_fresh MirUSize (fun (local : Nat) => MirCall MirNoGc (Just Nat local)
+            (MirDirect query) ([pointer] : List MirValue)) next) (fun bytes after =>
+            managed_then (managed_nat_from_word compiler PrimitiveWordUSize bytes after) (fun natural ready =>
+              managed_constructor compiler family (managed_bits MirUSize 1) ([natural] : List MirValue) ready
+             )));
 
 def managed_heap_observer_action (compiler : ManagedCompiler) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=

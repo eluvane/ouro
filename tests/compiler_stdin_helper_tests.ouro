@@ -28,32 +28,14 @@ def stdin_helper_source (mode : Nat) : String :=
                   | False => "def raw_windows_stdin (buffer : Pointer Byte) (capacity : Size) (count : Pointer Word) : Effect Word := pure Word zero;"
                   end end end end end end end);
 
-def stdin_helper_compiler (program : CheckedProgram) (contracts : List LowerContract) : ManagedCompiler :=
-    managed_helper_test_compiler program contracts;
-
-def stdin_helper_contracts (mode : Nat) (contract : LowerContract) : List LowerContract :=
-    managed_helper_test_contracts PrimitiveStdinReadBytes mode contract;
-
-def stdin_helper_resolve (mode : Nat) (program : CheckedProgram) : Either NativeLowerError Nat :=
-    managed_helper_test_resolve mode (managed_stdin_reader_name)
-      (fun (compiler : ManagedCompiler) => managed_stdin_reader_expected compiler)
-      (stdin_helper_contracts mode) program;
-
-def stdin_helper_probe (mode : Nat) : String :=
-    managed_helper_test_probe (stdin_helper_source mode) (stdin_helper_resolve mode);
+def stdin_helper_probe : Nat -> String :=
+    managed_helper_test_probe stdin_helper_source
+      (managed_helper_test_resolve PrimitiveStdinReadBytes managed_stdin_reader_name
+        managed_stdin_reader_expected);
 
 def main : IO Unit :=
-    startup_test_run
-      [startup_test_eq "checked stdin body links the same raw definition" (stdin_helper_probe 0) "linked",
-       startup_test_eq "stdin helper accepts normalized pointer, word and Runtime aliases" (stdin_helper_probe 1) "linked",
-       startup_test_eq "checked body without compiled raw contract is rejected" (stdin_helper_probe 2) "call",
-       startup_test_eq "another raw contract ID cannot authorize the helper" (stdin_helper_probe 3) "call",
-       startup_test_eq "same raw ID with different Core contract is rejected" (stdin_helper_probe 4) "metadata",
-       startup_test_eq "primitive binding cannot replace a compiled helper body" (stdin_helper_probe 5) "body",
-       startup_test_eq "stdin count storage must point to U32" (stdin_helper_probe 6) "metadata",
-       startup_test_eq "stdin buffer must point to bytes" (stdin_helper_probe 10) "metadata",
-       startup_test_eq "stdin capacity must preserve USize" (stdin_helper_probe 11) "metadata",
-       startup_test_eq "stdin raw result must preserve Runtime U32" (stdin_helper_probe 12) "metadata",
-       startup_test_eq "a helper axiom cannot supply an implementation" (stdin_helper_probe 7) "body",
-       startup_test_eq "helper normalization preserves fuel failure" (stdin_helper_probe 8) "resource",
-       startup_test_eq "a foreign declaration cannot masquerade as a checked helper body" (stdin_helper_probe 9) "body"];
+    startup_test_run (managed_helper_test_cases "stdin" stdin_helper_probe
+      [MkPair Nat String 6 "stdin count storage must point to U32",
+       MkPair Nat String 10 "stdin buffer must point to bytes",
+       MkPair Nat String 11 "stdin capacity must preserve USize",
+       MkPair Nat String 12 "stdin raw result must preserve Runtime U32"]);

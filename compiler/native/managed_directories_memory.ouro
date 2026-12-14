@@ -125,11 +125,10 @@ def managed_directory_cleanup (compiler : ManagedCompiler) (scope : ManagedDirec
     match scope with | ManagedDirectoryScopeOf buffers owner => match owner with
       | Nothing => managed_startup_release_all compiler buffers (managed_bits MirU8 1) state
       | Just pair => match pair with | MkPair close value =>
-          lower_bind ManagedResult ManagedResult (managed_directory_call compiler close ([value] : List MirValue) state)
-            (fun (closed : ManagedResult) => match closed with | ManagedResultOf status next =>
-              lower_bind ManagedResult ManagedResult (managed_startup_zero status next)
-                (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-                  managed_startup_release_all compiler buffers okay after end) end) end end end;
+          managed_then (managed_directory_call compiler close ([value] : List MirValue) state)
+            (fun status next =>
+              managed_then (managed_startup_zero status next) (fun okay after =>
+                managed_startup_release_all compiler buffers okay after)) end end end;
 
 def managed_directory_require (compiler : ManagedCompiler) (scope : ManagedDirectoryScope)
     (condition : MirValue) (state : ManagedState) : Either NativeLowerError ManagedState :=
@@ -154,21 +153,18 @@ def managed_directory_status (compiler : ManagedCompiler) (scope : ManagedDirect
 def managed_directory_buffer (compiler : ManagedCompiler) (scope : ManagedDirectoryScope) (bytes : MirValue)
     (body : MirValue -> ManagedDirectoryScope -> ManagedState -> Either NativeLowerError ManagedResult)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
-    lower_bind ManagedResult ManagedResult
-      (managed_directory_call compiler ManagedDirectoryAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
-      (fun (allocated : ManagedResult) => match allocated with | ManagedResultOf buffer next =>
-        lower_bind ManagedResult ManagedResult (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next)
-          (fun (checked : ManagedResult) => match checked with | ManagedResultOf okay after =>
-            lower_bind ManagedState ManagedResult (managed_directory_require compiler scope okay after)
-              (body(buffer, managed_directory_own buffer scope)) end) end);
+    managed_then (managed_directory_call compiler ManagedDirectoryAllocate ([bytes, managed_bits MirUSize 8] : List MirValue) state)
+      (fun buffer next =>
+        managed_then (managed_compare MirNotEqual buffer (managed_bits MirRawPtr 0) next) (fun okay after =>
+          lower_bind ManagedState ManagedResult (managed_directory_require compiler scope okay after)
+            (body(buffer, managed_directory_own buffer scope))));
 
 def managed_directory_complete (compiler : ManagedCompiler) (scope : ManagedDirectoryScope) (value : MirValue)
     (state : ManagedState) : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (managed_stdio_exit_symbol compiler) (fun (exit : Nat) =>
-      lower_bind ManagedResult ManagedResult (managed_directory_cleanup compiler scope state)
-        (fun (cleaned : ManagedResult) => match cleaned with | ManagedResultOf okay next =>
-          lower_map ManagedState ManagedResult (fun (finished : ManagedState) => ManagedResultOf value finished)
-            (managed_stdio_require exit okay next) end));
+      managed_then (managed_directory_cleanup compiler scope state) (fun okay next =>
+        lower_map ManagedState ManagedResult (fun (finished : ManagedState) => ManagedResultOf value finished)
+          (managed_stdio_require exit okay next)));
 
 -- Alias for managed_source. The body resolves when this file is selected
 -- because managed_fs_copy is a keep-import.

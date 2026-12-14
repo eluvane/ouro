@@ -126,12 +126,13 @@ def perf_accum_slots (ids : PerfIds) (ctor_like : List Nat) (r : Nat)
 
 def perf_accum_issues (ids : PerfIds) (ctor_like : List Nat) (r : Nat) (binders : Ast)
     (body : Ast) : List PerfIssue :=
-    let params : List Nat := ast_binder_ids binders in
-    match params with
-    | Nil => perf_inil
-    | Cons _ _ => concat_map Ast PerfIssue
+    if orb (nullb Nat (perf_appends ids)) (nullb Nat (perf_ctors ids)) then perf_inil
+    else let params : List Nat := ast_binder_ids binders in
+      match params with
+      | Nil => perf_inil
+      | Cons _ _ => concat_map Ast PerfIssue
           (fun (call : Ast) => perf_accum_slots ids ctor_like r params (ast_args call)) (perf_calls r body)
-    end;
+      end;
 
 def perf_is_length (ids : PerfIds) (bound : List Nat) (a : Ast) : Bool := match perf_length ids with
     | Z => False
@@ -556,61 +557,35 @@ def perf_literal_issue (thresh : Nat) (recs : List Nat) (n : Nat) : List PerfIss
         if andb(leb_nat thresh n, ltb_nat perf_byte_max n) then perf_one (ILiteralInLoop r n) else perf_inil
     end;
 
+private def perf_node_issues (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (cons_head : Nat)
+    (bound : List Nat) (recs : List Nat) (a : Ast) : List PerfIssue := match a with
+    | ANatLit n => perf_literal_issue thresh recs n
+    | ARange start stop _ => perf_append (perf_literal_issue thresh recs start) (perf_literal_issue thresh recs stop)
+    | AApp _ _ => perf_append (perf_length_compare ids bound a) (perf_strict_operand ids recs a)
+    | AFix r binders _ body => let repeated_length : List PerfIssue := match cons_head with
+          | Z => perf_inil
+          | S _ => match perf_remeasured_tail (perf_length ids) cons_head bound r binders body with
+            | Nothing => perf_inil | Just parameter => perf_one (IRepeatedTailLength r parameter)
+            end
+          end in
+        perf_append (perf_accum_issues ids ctor_like r binders body) repeated_length
+    | AMatch scrut branches => perf_length_scrut ids bound scrut branches
+    | AVar _ => perf_inil | AHole _ => perf_inil | ASort _ => perf_inil | AStr _ => perf_inil
+    | ALam _ _ _ => perf_inil | APi _ _ _ => perf_inil | ALet _ _ _ _ => perf_inil
+    | AAscribe _ _ => perf_inil | ABinder _ _ _ => perf_inil | ANoBinder => perf_inil
+    | ABranch _ _ _ _ => perf_inil | ANoBranch => perf_inil | AIf _ _ _ => perf_inil
+    | AIfLet _ _ _ _ _ => perf_inil | ACoalesce _ _ => perf_inil | APerform _ _ => perf_inil
+    | AHandle _ _ => perf_inil | AClause _ _ _ _ => perf_inil | ANoClause => perf_inil
+    | ADo _ => perf_inil | AList _ => perf_inil | AListSpread _ _ => perf_inil | ANamedCall _ _ => perf_inil
+    end;
+
 -- Value-position walk with the enclosing fixes innermost first. Types and
 -- annotations are skipped: literals there are erased, not rebuilt.
 private def perf_walk (ids : PerfIds) (ctor_like : List Nat) (thresh : Nat) (cons_head : Nat)
     (initial_bound : List Nat) : List Nat -> Ast -> List PerfIssue :=
   fun (initial_recs : List Nat) (root : Ast) =>
-    (fix perf_walk (fuel : Nat) (recs : List Nat) (bound : List Nat) (a : Ast) : List PerfIssue :=
-      match fuel with
-      | Z => perf_inil
-      | S remaining => let descend (next_recs : List Nat) (names : List Nat) (child : Ast) : List PerfIssue :=
-            perf_walk remaining next_recs names child in
-          match a with
-          | ANatLit n => perf_literal_issue thresh recs n
-          | ARange start stop _inclusive => perf_append (perf_literal_issue thresh recs start) (perf_literal_issue thresh recs stop)
-          | AVar _ => perf_inil | AHole _ => perf_inil | ASort _ => perf_inil | AStr _ => perf_inil
-          | AApp f x => perf_append (perf_length_compare ids bound a)
-                (perf_append (perf_strict_operand ids recs a)
-                  (perf_append(descend recs bound f, descend recs bound x)))
-          | ALam id _ body => descend recs (Cons Nat id bound) body
-          | APi _ _ _ => perf_inil
-          | ALet id _ v body => perf_append (descend recs bound v) (descend recs (Cons Nat id bound) body)
-          | AAscribe e _ => descend recs bound e
-          | ABinder _ _ _ => perf_inil | ANoBinder => perf_inil
-          | AFix r binders _ body => let repeated_length : List PerfIssue := match cons_head with
-                | Z => perf_inil
-                | S _ => match perf_remeasured_tail (perf_length ids) cons_head bound r binders body with
-                  | Nothing => perf_inil | Just parameter => perf_one (IRepeatedTailLength r parameter)
-                  end
-                end in
-              perf_append (perf_accum_issues ids ctor_like r binders body)
-                (perf_append repeated_length (descend (Cons Nat r recs)
-                  (append Nat (ast_binder_ids binders) (Cons Nat r bound)) body))
-          | ABranch _ names body rest => let locals : List Nat :=
-                filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) names in
-              perf_append (descend recs (append Nat locals bound) body) (descend recs bound rest)
-          | ANoBranch => perf_inil
-          | AMatch scrut branches => perf_append (perf_length_scrut ids bound scrut branches)
-                (perf_append(descend recs bound scrut, descend recs bound branches))
-          | AIf condition yes no => perf_append (descend recs bound condition)
-                (perf_append (descend recs bound yes) (descend recs bound no))
-          | AIfLet _ names subject yes no => let locals : List Nat :=
-                filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) names in
-              perf_append (descend recs bound subject)
-                (perf_append (descend recs (append Nat locals bound) yes) (descend recs bound no))
-          | ACoalesce operand fallback => perf_append(descend recs bound operand, descend recs bound fallback)
-          | APerform _ args => concat_map Ast PerfIssue (descend recs bound) args
-          | AHandle inner cls => perf_append(descend recs bound inner, descend recs bound cls)
-          | AClause _ names body rest =>
-              perf_append (descend recs (append Nat names bound) body) (descend recs bound rest)
-          | ANoClause => perf_inil
-          | ADo xs => concat_map Ast PerfIssue (descend recs bound) xs
-          | AList xs => concat_map Ast PerfIssue (descend recs bound) xs
-          | AListSpread _ _ => concat_map Ast PerfIssue (descend recs bound) (ast_children a)
-          | ANamedCall _ _ => concat_map Ast PerfIssue (descend recs bound) (ast_children a)
-          end
-      end) (ast_size root) initial_recs initial_bound root;
+    ast_collect_scoped PerfIssue False ctor_like (perf_node_issues ids ctor_like thresh cons_head)
+      (ast_size root) initial_bound initial_recs root;
 
 def perf_root_fix : Ast -> Ast := ast_peel_definition;
 

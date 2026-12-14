@@ -1,0 +1,127 @@
+import "source_values.ouro", "../../runtime/numeric_types.ouro", "source_checks.ouro";
+
+private def numeric_i8 (zero one : U32) : Bool :=
+    if let Just maximum := i8_from_nat 127 then
+      if let Just unit := i8_from_nat 1 then
+        let minimum : I8 := i8_add maximum unit in
+        let negative_one : I32 := i32_sub (u32_to_i32 zero) (u32_to_i32 one) in
+        source_all
+          [i8_less minimum maximum, i8_equal (i8_sub minimum unit) maximum,
+           i32_less (i8_to_i32 minimum) negative_one, source_absent I8 (i8_from_nat 128),
+           source_absent I8 (i8_mul_checked minimum (i8_add minimum maximum)),
+           match i8_mul_checked minimum unit with | Nothing => False | Just product => i8_equal product minimum end,
+           source_absent I8 (i8_add_checked maximum unit), i8_equal minimum (u8_to_i8 (i8_to_u8 minimum))]
+      else False
+    else False;
+
+private def numeric_i16 (zero one shift : U32) : Bool :=
+    if let Just unit := u16_from_nat 1 then
+      let high : U16 := u16_shift_left unit shift in
+      let maximum : U16 := u16_sub (u16_sub unit unit) unit in
+      let minimum : I16 := u16_to_i16 high in
+      let negative_one : I16 := u16_to_i16 maximum in
+      source_all
+        [u32_equal (u16_to_u32 high) (u32_shift_left one shift), u16_less high maximum,
+         u32_equal (u16_to_u32 (u16_add maximum unit)) zero, u16_equal (u16_shift_right high shift) unit,
+         i16_less minimum negative_one, i16_equal (i16_shift_right minimum shift) negative_one,
+         i32_equal (i16_to_i32 negative_one) (i32_sub (u32_to_i32 zero) (u32_to_i32 one)),
+         source_absent I16 (i16_mul_checked minimum negative_one),
+         match i16_mul_checked negative_one negative_one with
+         | Nothing => False | Just product => i16_equal product (u16_to_i16 unit) end,
+         source_absent U16 (u16_mul_checked high (u16_add unit unit)),
+         match u16_mul_checked maximum unit with | Nothing => False | Just product => u16_equal product maximum end,
+         source_absent I16 (i16_from_nat (u16_to_nat_bits high)), source_absent U16 (u16_add_checked maximum unit)]
+    else False;
+
+private def numeric_i64 (zero one shift : U32) : Bool :=
+    let origin : I64 := i32_to_i64 (u32_to_i32 zero) in
+    let unit : I64 := i32_to_i64 (u32_to_i32 one) in
+    let minimum : I64 := i64_shift_left unit shift in
+    let maximum : I64 := i64_sub minimum unit in
+    let negative_one : I64 := i64_sub origin unit in
+    source_all
+      [i64_less minimum negative_one, i64_less origin maximum, i64_equal (i64_add maximum unit) minimum,
+       i64_equal (i64_shift_right minimum shift) negative_one, i64_equal (u64_to_i64 (i64_to_u64 minimum)) minimum,
+       source_absent I64 (i64_div_checked minimum negative_one), source_absent I64 (i64_mul_checked minimum negative_one),
+       source_absent I64 (i64_mul_checked negative_one minimum),
+       match i64_mul_checked minimum unit with | Nothing => False | Just product => i64_equal product minimum end];
+
+private def numeric_shift_distance (limit offset : U32) : U32 := u32_sub limit offset;
+
+-- Nested right operands keep all four unboxed left operands live across the call.
+private def numeric_mixed_call (byte : I8) (half : U16) (word : I32) (wide : I64) (shift : U32) : I64 :=
+    i64_add wide
+      (let difference : I32 := i32_sub word
+        (let top : U16 := u16_shift_right half
+          (let sign : I8 := i8_shift_right byte (numeric_shift_distance shift (i32_to_u32 word)) in
+           i32_to_u32 (i8_to_i32 sign)) in
+         u32_to_i32 (u16_to_u32 top)) in
+       i32_to_i64 difference);
+
+private def numeric_mixed_slots (one shift : U32) : Bool :=
+    if let Just byte_unit := i8_from_nat 1 then
+      if let Just half_unit := u16_from_nat 1 then
+        let byte : I8 := i8_shift_left byte_unit shift in
+        let half : U16 := u16_shift_left half_unit shift in
+        let word : I32 := u32_to_i32 (u32_shift_left one shift) in
+        let wide : I64 := i64_shift_left (i32_to_i64 (u32_to_i32 one)) shift in
+        let result : I64 := numeric_mixed_call byte half word wide shift in
+        let maximum : U32 := u32_sub (i32_to_u32 word) one in
+        i64_equal result (i64_add wide (u64_to_i64 (u32_to_u64 maximum)))
+      else False
+    else False;
+
+private def numeric_f32 (zero one : U32) : Bool :=
+    if let Just exponent := u32_from_nat 63 then
+      if let Just shift := u32_from_nat 24 then
+        let origin : F32 := i32_to_f32 (u32_to_i32 zero) in
+        let unit : F32 := i32_to_f32 (u32_to_i32 one) in
+        let two : F32 := f32_add unit unit in
+        let half : F32 := f32_div unit two in
+        let bits : U32 := u32_shift_left exponent shift in
+        let nan : F32 := f32_div origin origin in
+        let large : F32 := i32_to_f32 (u32_to_i32 (u32_shift_left one shift)) in
+        let negative : I32 := i32_sub (u32_to_i32 zero) (u32_to_i32 one) in
+        source_all
+          [u32_equal (f32_to_bits half) bits, f32_equal half (f32_from_bits bits),
+           f32_equal half (f32_ratio (u32_to_i32 one) (u32_to_i32 (source_add one one))),
+           f32_equal (f32_mul half two) unit, f32_less (f32_sub half unit) origin,
+           f32_equal (f32_add large unit) large, f32_equal (i32_to_f32 negative) (f32_sub origin unit),
+           notb (f32_equal nan nan), notb (f32_less nan origin), notb (f32_less origin nan),
+           f32_less unit (f32_div unit origin)]
+      else False
+    else False;
+
+private def numeric_f64 (zero one sign_shift : U32) : Bool :=
+    if let Just mantissa := u32_from_nat 52 then
+      if let Just ten := u32_from_nat 10 then
+        let origin : F64 := i32_to_f64 (u32_to_i32 zero) in
+        let unit : F64 := i32_to_f64 (u32_to_i32 one) in
+        let two : U32 := source_add one one in
+        let half : F64 := f64_ratio (u32_to_i32 one) (u32_to_i32 two) in
+        let exponent : U32 := u32_sub (u32_shift_left one ten) two in
+        let expected : USize := usize_shift_left (raw_u32_to_size exponent) mantissa in
+        let negative_zero : F64 := f64_from_bits (usize_to_u64 (usize_shift_left (raw_u32_to_size one) sign_shift)) in
+        let nan : F64 := f64_div origin origin in
+        let negative : I32 := i32_sub (u32_to_i32 zero) (u32_to_i32 one) in
+        source_all
+          [usize_equal (u64_to_usize (f64_to_bits half)) expected, f64_equal half (f64_from_bits (usize_to_u64 expected)),
+           f64_equal (f64_mul half (f64_add unit unit)) unit, f64_less (f64_sub half unit) origin,
+           f64_equal (i32_to_f64 negative) (f64_sub origin unit),
+           f64_equal negative_zero origin, f64_less (f64_div unit negative_zero) origin,
+           notb (f64_equal nan nan), notb (f64_less nan origin), notb (f64_less origin nan)]
+      else False
+    else False;
+
+def main : Runtime U32 :=
+    runtime_bind U32 U32 source_zero (fun (zero : U32) =>
+      if let Just first := u32_from_nat 1 then
+        if let Just shift15 := u32_from_nat 15 then
+          if let Just shift63 := u32_from_nat 63 then
+            let one : U32 := source_add zero first in
+            runtime_pure U32 (source_answer zero (source_all
+              [numeric_i8 zero one, numeric_i16 zero one shift15, numeric_i64 zero one shift63,
+               numeric_mixed_slots one (source_add zero shift63), numeric_f32 zero one, numeric_f64 zero one shift63]))
+          else runtime_pure U32 zero
+        else runtime_pure U32 zero
+      else runtime_pure U32 zero);

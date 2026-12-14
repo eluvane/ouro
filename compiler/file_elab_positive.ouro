@@ -286,18 +286,26 @@ private def positive_replay_add_global (entry : Entry) (tree : EntryIndex) : Ent
 
 -- A fresh insertion always yields a node. Empty signals a duplicate without
 -- allocating a replacement path or a result wrapper at each level.
+-- AVL insertion cannot reduce the child height. If it stays below the old
+-- parent height, the parent keeps its height and needs no rotation.
 private def positive_replay_insert_fresh (key : Nat) (value : EntryIndexValue) : EntryIndex -> EntryIndex :=
     let canonical_key : Nat := add key Z in
     fix insert (tree : EntryIndex) : EntryIndex := match tree with
       | EntryIndexEmpty => entry_index_node canonical_key value EntryIndexEmpty EntryIndexEmpty
-      | EntryIndexNode _ current stored left right => match compareNat canonical_key current with
+      | EntryIndexNode height current stored left right => match compareNat canonical_key current with
           | EQ => EntryIndexEmpty
           | LT => let updated : EntryIndex := insert left in
               match updated with | EntryIndexEmpty => EntryIndexEmpty
-              | EntryIndexNode _ _ _ _ _ => entry_index_balance current stored updated right end
+              | EntryIndexNode child_height _ _ _ _ =>
+                  if compiler_lt_nat child_height height then EntryIndexNode height current stored updated right
+                  else entry_index_balance current stored updated right
+              end
           | GT => let updated : EntryIndex := insert right in
               match updated with | EntryIndexEmpty => EntryIndexEmpty
-              | EntryIndexNode _ _ _ _ _ => entry_index_balance current stored left updated end
+              | EntryIndexNode child_height _ _ _ _ =>
+                  if compiler_lt_nat child_height height then EntryIndexNode height current stored left updated
+                  else entry_index_balance current stored left updated
+              end
           end
       end;
 

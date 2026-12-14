@@ -82,9 +82,6 @@ MODES = ("basic", "stdin", "reuse", "deferred", "timeout", "stdout-cap", "stderr
          "cwd", "cwd-reuse", "cwd-deferred", "cwd-invalid", "cwd-missing", "cwd-timeout",
          "cwd-stdout-cap", "cwd-stderr-cap", "cwd-oversized", "scratch-recovery",
          "tree-timeout", "hard-terminate", "cwd-tree-timeout", "cwd-hard-terminate")
-IMPORTS = {API: ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
-           CAPTURE: ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll"),
-           DENIED: ("kernel32.dll",)}
 
 
 def rejection_entry(name):
@@ -241,6 +238,24 @@ RELEASE_MODEL_NAMES = (
     "native-release/stream-closed-stage-describes-exact-bytes",
 )
 RELEASE_STREAM_ENTRY = "tests/native_managed/release_stream.ouro"
+KERNEL_IMPORTS = ("kernel32.dll",)
+ARGV_IMPORTS = ("kernel32.dll", "shell32.dll")
+ARGV_TEMP_IMPORTS = ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
+IMPORTS = {
+    API: KERNEL_IMPORTS,
+    CAPTURE: ARGV_TEMP_IMPORTS,
+    DENIED: KERNEL_IMPORTS,
+    CLI_ENTRIES[0]: ARGV_IMPORTS,
+    CLI_ENTRIES[1]: ARGV_IMPORTS,
+    CLI_ENTRIES[2]: KERNEL_IMPORTS,
+    TOOLCHAIN_ENTRIES[0]: KERNEL_IMPORTS,
+    TOOLCHAIN_ENTRIES[1]: KERNEL_IMPORTS,
+    TOOLCHAIN_ENTRIES[2]: ARGV_TEMP_IMPORTS,
+    TOOLCHAIN_CHILD: ARGV_IMPORTS,
+    RELEASE_ENTRIES[0]: KERNEL_IMPORTS,
+    RELEASE_ENTRIES[1]: ARGV_IMPORTS,
+    RELEASE_STREAM_ENTRY: ARGV_IMPORTS,
+}
 RELEASE_STREAM_SYMBOLS = {"kernel32.dll": (*RELEASE_SYMBOLS["kernel32.dll"], "CreateFileW", "ReadFile",
                                          "FlushFileBuffers", "GetFileSizeEx", "GetFileInformationByHandleEx",
                                          "CloseHandle")}
@@ -325,7 +340,7 @@ def verify_cli_spec(spec, directory, *, parse_bytes: ImportBytesParser | None = 
         row = images[entry]
         logical = output.relative_to(ROOT).as_posix()
         units = lineage["runtime_inputs"]["closures"][entry]
-        require(row.get("path") == logical and row.get("image") == inspect_image(output, IMPORTS[API])
+        require(row.get("path") == logical and row.get("image") == inspect_image(output, IMPORTS[entry])
                 and row.get("emission", {}).get("argv") == [lineage["producer"], entry, logical, *units],
                 "public CLI emission or image differs: " + entry)
         verify_native_raw_fn_emission(row["emission"], logical, len(units))
@@ -578,7 +593,7 @@ def run_cli_section(producer, work, run, build_timeout, probe_timeout, verify_in
         verify_inputs()
         require(cli_lineage(work, parse_bytes=parse_bytes) == lineage, "public CLI producer/source lineage changed")
         for entry, row in spec["images"].items():
-            require(inspect_image(ROOT / row["path"], IMPORTS[API]) == row["image"], "public CLI image changed: " + entry)
+            require(inspect_image(ROOT / row["path"], IMPORTS[entry]) == row["image"], "public CLI image changed: " + entry)
 
     try:
         for entry, name in zip(CLI_ENTRIES, CLI_NAMES, strict=True):
@@ -589,7 +604,7 @@ def run_cli_section(producer, work, run, build_timeout, probe_timeout, verify_in
                          [str(producer), entry, logical, *lineage["runtime_inputs"]["closures"][entry]], build_timeout)
             emission = asdict(result)
             verify_native_raw_fn_emission(emission, logical, len(lineage["runtime_inputs"]["closures"][entry]))
-            spec["images"][entry] = {"path": logical, "image": inspect_image(output, IMPORTS[API]), "emission": emission}
+            spec["images"][entry] = {"path": logical, "image": inspect_image(output, IMPORTS[entry]), "emission": emission}
             unchanged()
         laws = run("public-cli-laws", [str(ROOT / spec["images"][CLI_ENTRIES[2]]["path"])], probe_timeout)
         expected = ("".join("PRECISION_OK " + name + "\n" for name in spec["law_names"])
@@ -650,10 +665,10 @@ def toolchain_law_names():
     return source_law_names("toolchain")
 
 
-def source_law_image(path, section):
-    if section == "release-stage":
-        return inspect_image(path, IMPORTS[API], RELEASE_SYMBOLS)
-    return inspect_image(path, IMPORTS[API])
+def source_law_image(path, entry):
+    if entry in RELEASE_ENTRIES:
+        return inspect_image(path, IMPORTS[entry], RELEASE_SYMBOLS)
+    return inspect_image(path, IMPORTS[entry])
 
 
 def source_law_plan(section, images, work, entry):
@@ -747,7 +762,7 @@ def verify_source_law_report(report, work, section, *, parse_bytes: ImportBytesP
         logical = (directory / "images" / (Path(entry).stem + ".exe")).relative_to(ROOT).as_posix()
         row = images[entry]
         units = lineage["runtime_inputs"]["closures"][entry]
-        require(row.get("path") == logical and row.get("image") == source_law_image(ROOT / logical, section)
+        require(row.get("path") == logical and row.get("image") == source_law_image(ROOT / logical, entry)
                 and row.get("emission", {}).get("argv") == [lineage["producer"], entry, logical, *units],
                 section + " emission or image differs: " + entry)
         verify_native_raw_fn_emission(row["emission"], logical, len(units))
@@ -810,7 +825,7 @@ def run_source_law_section(section, producer, work, run, build_timeout, probe_ti
         verify_inputs()
         require(cli_lineage(work, parse_bytes=parse_bytes) == lineage, section + " producer/source lineage changed")
         for entry, row in report["images"].items():
-            require(source_law_image(ROOT / row["path"], section) == row["image"],
+            require(source_law_image(ROOT / row["path"], entry) == row["image"],
                     section + " image changed: " + entry)
 
     try:
@@ -822,7 +837,7 @@ def run_source_law_section(section, producer, work, run, build_timeout, probe_ti
             result = run(section + "-emit-" + output.stem, [str(producer), entry, logical, *units], build_timeout)
             emission = asdict(result)
             verify_native_raw_fn_emission(emission, logical, len(units))
-            report["images"][entry] = {"path": logical, "image": source_law_image(output, section), "emission": emission}
+            report["images"][entry] = {"path": logical, "image": source_law_image(output, entry), "emission": emission}
             unchanged()
         (directory / "unrelated cwd 雪").mkdir()
         fixture = directory / "io inputs 雪"
@@ -979,7 +994,7 @@ def release_stream_image(path):
     require(path.is_file() and not path.is_symlink()
             and not (getattr(path.lstat(), "st_file_attributes", 0) & 0x400),
             "native release stream PE is absent or redirected")
-    return inspect_image(path, IMPORTS[API], RELEASE_STREAM_SYMBOLS)
+    return inspect_image(path, IMPORTS[RELEASE_STREAM_ENTRY], RELEASE_STREAM_SYMBOLS)
 
 
 def verify_release_stream_row(row, work, case):

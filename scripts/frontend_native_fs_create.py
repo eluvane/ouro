@@ -35,7 +35,7 @@ API_CASES = (
     "cleanup-retains-created-claim", "cleanup-retains-create-refusal", "cleanup-retains-conversion-failure",
     "cleanup-claim-survives-another-cleanup-error",
 )
-IMPORTS = ("advapi32.dll", "bcrypt.dll", "kernel32.dll", "shell32.dll")
+IMPORTS = {API: ("kernel32.dll",), PROBE: ("kernel32.dll", "shell32.dll")}
 KERNEL_SYMBOLS = {"kernel32.dll": ("CreateDirectoryW", "MultiByteToWideChar", "VirtualAlloc", "VirtualFree")}
 REFUSED = b"FS_CREATE_REFUSED fs_create_dir_create created=0\n"
 READY = b"FS_CREATE_READY\n"
@@ -57,7 +57,7 @@ def source_snapshot(*, parse_bytes: ImportBytesParser | None = None, read_source
 
 
 def inspect_entry(path, entry):
-    return inspect_image(path, IMPORTS, KERNEL_SYMBOLS if entry == PROBE else None)
+    return inspect_image(path, IMPORTS[entry], KERNEL_SYMBOLS if entry == PROBE else None)
 
 
 def verify_api_result(result):

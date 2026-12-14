@@ -1441,6 +1441,8 @@ static int check_codegen_timing(void)
 	ouro_v *mir = probe_mir(0, 0);
 	ouro_v *functions = OURO_F(mir, 0);
 	ouro_v *prototype = OURO_F(functions, 0);
+	ouro_v *block = OURO_F(OURO_F(prototype, 6), 0);
+	ouro_v *calls = nil();
 	ouro_v *image;
 	unsigned long id;
 
@@ -1454,9 +1456,14 @@ static int check_codegen_timing(void)
 		fields[1] = codes(name);
 		for (i = 2; i < 7; i++)
 			fields[i] = OURO_F(prototype, i);
+		calls = cons(ouro_ctor(10, 4, (ouro_v *[]){
+			nil(), nil(), ouro_ctor(0, 1, &fields[0]), nil()}), calls);
 		functions = ouro_ctor(OURO_TAG_CAT, 2,
 			(ouro_v *[]){functions, cons(ouro_ctor(0, 7, fields), nil())});
 	}
+	/* Only the entry calls the other probes. Keep all 72 functions reachable. */
+	OURO_F(prototype, 6) = cons(ouro_ctor(0, 3, (ouro_v *[]){
+		OURO_F(block, 0), calls, OURO_F(block, 2)}), nil());
 	OURO_F(mir, 0) = functions;
 	ouro_fe_set_progress(0);
 	n1_timing_reset(1);

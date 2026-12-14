@@ -2,6 +2,7 @@ import "../compiler/native/managed_terms.ouro",
   "../compiler/native/mir_live.ouro",
   "compiler_startup_test_support.ouro",
   "native_nat_test_support.ouro";
+import "../std/collections.ouro" exposing (list_traverse_maybe);
 
 private def noescape_fixture_source : String :=
     "inductive Cell : Type := | Leaf : Cell | Join : Cell -> Cell -> Cell;
@@ -9,6 +10,11 @@ private def noescape_fixture_source : String :=
      def second_cell : Cell := Join Leaf Leaf;
      def saturated_call : Cell :=
        (fun (left : Cell) (right : Cell) => Join right left) first_cell second_cell;
+     def swapped (left : Cell) (right : Cell) : Cell := Join right left;
+     def named_call : Cell := swapped first_cell second_cell;
+     def named_partial : Cell -> Cell := swapped first_cell;
+     def choose_cell (value : Cell) : Cell := match value with | Leaf => value | Join left _ => left end;
+     def case_call : Cell := choose_cell second_cell;
      def caller_bindings : Cell :=
        let left : Cell := first_cell in let right : Cell := second_cell in
        (fun (left : Cell) (right : Cell) => let saved : Cell := right in Join saved left) left right;
@@ -18,7 +24,36 @@ private def noescape_fixture_source : String :=
      def partial_call : Cell -> Cell := (fun (left : Cell) (right : Cell) => Join right left) first_cell;
      def capturing_call : Cell :=
        let saved : Cell := first_cell in (fun (value : Cell) => Join saved value) second_cell;
-     def erased_call : Cell := (fun (Kind : Type) (value : Kind) => value) Cell first_cell;";
+     def erased_call : Cell := (fun (Kind : Type) (value : Kind) => value) Cell first_cell;
+     inductive Nat : Type := | Z : Nat | S : Nat -> Nat;
+     representation Nat := \"ouro.nat\";
+     inductive Bool : Type := | True : Bool | False : Bool;
+     representation Bool := \"ouro.bool\";
+     intrinsic String : Type := \"ouro.string\";
+     intrinsic prim_string_slice : String -> Nat -> Nat -> String := \"ouro.string.slice\";
+     intrinsic prim_string_eq : String -> String -> Bool := \"ouro.string.eq\";
+     def str_slice (s : String) (i : Nat) (n : Nat) : String := prim_string_slice s i n;
+     def str_eq (a : String) (b : String) : Bool := prim_string_eq a b;
+     def text : String := \"abcd\";
+     def start : Nat := S Z;
+     def count : Nat := S (S Z);
+     def pat : String := \"bc\";
+     def returned_slice : String := str_slice text start count;
+     def wrapped_eq : Bool := str_eq text pat;
+     def direct_slice_eq : Bool := prim_string_eq (prim_string_slice text start count) pat;
+     def wrapped_slice_eq : Bool := str_eq (str_slice text start count) pat;
+     def direct_if : Cell := if prim_string_eq text pat then first_cell else second_cell;
+     def wrapped_match : Cell := match str_eq text pat with
+       | True => first_cell | False => second_cell end;
+     def slice_if : Cell := if str_eq (str_slice text start count) pat then first_cell else second_cell;
+     def stored_if : Cell := if wrapped_eq then first_cell else second_cell;
+     intrinsic Word : Type := \"ouro.u32\";
+     intrinsic word_equal : Word -> Word -> Bool := \"ouro.u32.eq\";
+     intrinsic word_less : Word -> Word -> Bool := \"ouro.u32.lt\";
+     def word_if (left right : Word) : Cell := if word_equal left right then first_cell else second_cell;
+     def word_match (left right : Word) : Cell := match word_less left right with
+       | True => first_cell | False => second_cell end;
+     def returned_word_eq (left right : Word) : Bool := word_equal left right;";
 
 private def noescape_fixture_fuel : Nat := mul 100 160;
 
@@ -51,6 +86,64 @@ private def noescape_fixture_boxes (compiler : ManagedCompiler) (name : String) 
           orb (eqNat descriptor (managed_descriptor compiler 2)) (eqNat descriptor (managed_descriptor compiler 3))) allocs in
         pe_bytes_equal boxes expected
     end;
+
+-- Global accessors take no arguments. Nat validation helpers take the value.
+-- Zero marks an indirect call. Global symbols start at 32 or above.
+private def noescape_fixture_target (instruction : MirInstruction) : List Nat :=
+    if let MirCall _ _ target args := (instruction : MirInstruction) then
+      match target with
+      | MirDirect symbol => if nullb MirValue args then [symbol] else []
+      | MirIndirect _ _ => [0]
+      end
+    else [];
+
+private def noescape_fixture_layout (compiler : ManagedCompiler) (functions : List MirFunction)
+    (operands : List String) (indirect : Bool) (allocations : List Nat) : Bool :=
+    let program : CheckedProgram := managed_compiler_program compiler in
+    if let Just ids := list_traverse_maybe String Nat (compiler_test_name program) operands then
+      let globals : List Nat := map Nat Nat (managed_global_symbol compiler) ids in
+      let calls : List Nat := if indirect then append Nat globals [0] else globals in
+      let instructions : List MirInstruction := concat_map MirFunction MirInstruction noescape_fixture_instructions functions in
+      andb (pe_bytes_equal (concat_map MirInstruction Nat noescape_fixture_target instructions) calls)
+        (pe_bytes_equal (concat_map MirInstruction Nat noescape_fixture_allocation instructions)
+          (map Nat Nat (managed_descriptor compiler) allocations))
+    else False;
+
+private def noescape_fixture_shape (compiler : ManagedCompiler) (name : String) (operands : List String)
+    (indirect : Bool) (allocations : List Nat) : Bool :=
+    match noescape_fixture_functions compiler name with
+    | Nothing => False
+    | Just functions => noescape_fixture_layout compiler functions operands indirect allocations
+    end;
+
+private def noescape_fixture_selects (first second : Nat) (function : MirFunction) : Bool :=
+    let (MirFunctionDef _ _ _ _ _ _ blocks) := function in
+    let arm (target : Nat) (symbol : Nat) : Bool :=
+        any MirBlock (fun (block : MirBlock) =>
+          let (MirBlockDef label instructions _) := block in
+          if eqNat label target then
+            pe_bytes_equal (concat_map MirInstruction Nat noescape_fixture_target instructions) [symbol]
+          else False) blocks in
+    any MirBlock (fun (block : MirBlock) =>
+      let (MirBlockDef _ _ terminator) := block in
+      if let MirBranch _ yes no := (terminator : MirTerminator) then andb (arm yes first) (arm no second)
+      else False) blocks;
+
+private def noescape_fixture_branch (compiler : ManagedCompiler) (name : String)
+    (operands : List String) (allocations : List Nat) : Bool :=
+    let program : CheckedProgram := managed_compiler_program compiler in
+    if let Just first := compiler_test_name program "first_cell" then
+      if let Just second := compiler_test_name program "second_cell" then
+        match noescape_fixture_functions compiler name with
+        | Nothing => False
+        | Just functions =>
+            andb (noescape_fixture_layout compiler functions
+                (append String operands ["first_cell", "second_cell"]) False allocations)
+              (any MirFunction (noescape_fixture_selects
+                (managed_global_symbol compiler first) (managed_global_symbol compiler second)) functions)
+        end
+      else False
+    else False;
 
 private def noescape_fixture_trace (event : Pair MirInstruction (List Nat)) : List Nat :=
     let (MkPair instruction live) := event in
@@ -101,7 +194,36 @@ def native_noescape_closure_tests (_ : Unit) : List StartupTest :=
     | CErr _ => [startup_test_assert "checked noescape closure fixture" False]
     | COk program =>
         let compiler : ManagedCompiler := nat_test_compiler program in
+        let slice_args : List String := ["text", "start", "count"] in
+        let compared : List String := append String slice_args ["pat"] in
         [startup_test_assert "literal call roots ordered operands without allocating closures" (noescape_fixture_order compiler "saturated_call"),
+         startup_test_assert "named call roots ordered operands and reverses the constructor fields" (noescape_fixture_order compiler "named_call"),
+         startup_test_assert "partial named application invokes the original closure"
+           (noescape_fixture_shape compiler "named_partial" ["swapped", "first_cell"] True []),
+         startup_test_assert "named function with a case body retains ordinary application"
+           (noescape_fixture_shape compiler "case_call" ["choose_cell", "second_cell"] True []),
+         startup_test_assert "returned slice allocates its string without calling a wrapper"
+           (noescape_fixture_shape compiler "returned_slice" slice_args False [6]),
+         startup_test_assert "string equality wrapper allocates only its boolean result"
+           (noescape_fixture_shape compiler "wrapped_eq" ["text", "pat"] False [1]),
+         startup_test_assert "primitive slice equality evaluates operands once in order and allocates only the result"
+           (noescape_fixture_shape compiler "direct_slice_eq" compared False [1]),
+         startup_test_assert "wrapped slice equality evaluates operands once in order and allocates only the result"
+           (noescape_fixture_shape compiler "wrapped_slice_eq" compared False [1]),
+         startup_test_assert "primitive string equality branches without boxing Bool"
+           (noescape_fixture_branch compiler "direct_if" ["text", "pat"] []),
+         startup_test_assert "matching str_eq branches without boxing Bool"
+           (noescape_fixture_branch compiler "wrapped_match" ["text", "pat"] []),
+         startup_test_assert "slice equality branches without allocating a slice or Bool"
+           (noescape_fixture_branch compiler "slice_if" compared []),
+         startup_test_assert "a stored comparison still reads its boxed Bool"
+           (noescape_fixture_shape compiler "stored_if" ["wrapped_eq", "first_cell", "second_cell"] False []),
+         startup_test_assert "word equality branches with only the parameter closures"
+           (noescape_fixture_branch compiler "word_if" [] [2,3,2,3]),
+         startup_test_assert "word less-than branches with only the parameter closures"
+           (noescape_fixture_branch compiler "word_match" [] [2,3,2,3]),
+         startup_test_assert "a returned word comparison keeps the boxed Bool"
+           (noescape_fixture_shape compiler "returned_word_eq" [] False [2,3,2,3,1]),
          startup_test_assert "literal operands resolve in caller scope and retain binder order" (noescape_fixture_order compiler "caller_bindings"),
          startup_test_assert "ordinary indirect application retains both closure stages" (noescape_fixture_boxes compiler "ordinary_call" [2,3,2,3]),
          startup_test_assert "partial literal application retains both closure stages" (noescape_fixture_boxes compiler "partial_call" [2,3,2,3]),

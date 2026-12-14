@@ -192,15 +192,29 @@ def parse_number (chars : List Nat) : Maybe Nat := match chars with | Nil => Not
 
 -- The import-aware lexer accepts `@` inside preprocessed names. Ordinary
 -- lexer entry points keep the source identifier grammar.
-def take_import_ident : Nat -> List Nat -> List Nat -> Pair (List Nat) (List Nat) :=
-  fix go (fuel : Nat) (src : List Nat) (acc : List Nat) : Pair (List Nat) (List Nat) := match fuel with
-    | Z => MkPair(List Nat, List Nat, reverse_lin Nat acc, src)
+-- Only take_import_ident needs a truncated prefix in source order.
+private inductive LexerImportWord : Type :=
+  | LexerImportComplete : List Nat -> List Nat -> LexerImportWord
+  | LexerImportTruncatedRev : List Nat -> List Nat -> LexerImportWord;
+
+private def lexer_scan_import_ident : Nat -> List Nat -> List Nat -> LexerImportWord :=
+  fix go (fuel : Nat) (src : List Nat) (acc : List Nat) : LexerImportWord := match fuel with
+    | Z => let continuation : Bool := match src with | Nil => False
+        | Cons next _ => if source_is_ident_char next then True else eqNat next ch_at end in
+        if continuation then LexerImportTruncatedRev acc src else LexerImportComplete (reverse_lin Nat acc) src
     | S remaining => match src with
-      | Nil => MkPair(List Nat, List Nat, reverse_lin Nat acc, Nil Nat)
+      | Nil => LexerImportComplete (reverse_lin Nat acc) src
       | Cons c rest => if source_is_ident_char c then go remaining rest (Cons Nat c acc)
         else if eqNat c ch_at then go remaining rest (Cons Nat c acc)
-        else MkPair(List Nat, List Nat, reverse_lin Nat acc, src)
+        else LexerImportComplete (reverse_lin Nat acc) src
       end
+    end;
+
+def take_import_ident : Nat -> List Nat -> List Nat -> Pair (List Nat) (List Nat) :=
+  fun (fuel : Nat) (src : List Nat) (acc : List Nat) =>
+    match lexer_scan_import_ident fuel src acc with
+    | LexerImportComplete name tail => MkPair(List Nat, List Nat, name, tail)
+    | LexerImportTruncatedRev bytes tail => MkPair(List Nat, List Nat, reverse_lin Nat bytes, tail)
     end;
 
 def take_digits : Nat -> List Nat -> List Nat -> Pair (List Nat) (List Nat) :=
@@ -376,16 +390,16 @@ def lexer_tok_nat_or_ident (State : Type)
 def lexer_tok_import_ident (State : Type)
     (intern_ident_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat)
     (st : State) : LexerStep State :=
-  let (MkPair name src') := take_import_ident(fuel', Cons Nat c rest, Nil Nat) in
-  let continuation : Bool := match src' with | Nil => False
-    | Cons next _ => if source_is_ident_char next then True else eqNat next ch_at end in
-  if continuation then LexerExhausted State st
-  else if source_bytes_equal name kw_chars_open then LexerToken State (TKeyword kwOpen) src' st
-  else match classify_ident name with | Just tok => LexerToken State tok src' st
-    | Nothing => match try_type_token name with | Just tok => LexerToken State tok src' st
-      | Nothing => let (MkPair id st') := intern_ident_fn st name in LexerToken State (TIdent id) src' st'
+  match lexer_scan_import_ident fuel' (Cons Nat c rest) (Nil Nat) with
+  | LexerImportTruncatedRev _ _ => LexerExhausted State st
+  | LexerImportComplete name src' =>
+    if source_bytes_equal name kw_chars_open then LexerToken State (TKeyword kwOpen) src' st
+    else match classify_ident name with | Just tok => LexerToken State tok src' st
+      | Nothing => match try_type_token name with | Just tok => LexerToken State tok src' st
+        | Nothing => let (MkPair id st') := intern_ident_fn st name in LexerToken State (TIdent id) src' st'
+        end
       end
-    end;
+  end;
 
 def lexer_next_token_char (State : Type) (intern_ident_fn : State -> List Nat -> Pair Nat State)
     (intern_string_fn : State -> List Nat -> Pair Nat State) (fuel' : Nat) (c : Nat) (rest : List Nat) (st : State) : LexerStep State :=

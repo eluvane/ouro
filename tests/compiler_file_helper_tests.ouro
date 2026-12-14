@@ -19,28 +19,10 @@ def file_helper_source (mode : Nat) : String :=
           | True => "def raw_windows_file_read (stream : AliasPointer Byte) (buffer : AliasPointer Byte) (bytes : Size) (count : AliasPointer AliasWord) : Deferred AliasWord := pure Word zero;"
           | False => "def raw_windows_file_read (stream : Pointer Byte) (buffer : Pointer Byte) (bytes : Size) (count : Pointer Word) : Effect Word := pure Word zero;" end end end);
 
-def file_helper_compiler (program : CheckedProgram) (contracts : List LowerContract) : ManagedCompiler :=
-    managed_helper_test_compiler program contracts;
-
-def file_helper_contracts (mode : Nat) (contract : LowerContract) : List LowerContract :=
-    managed_helper_test_contracts PrimitiveFileRead mode contract;
-
-def file_helper_resolve (mode : Nat) (program : CheckedProgram) : Either NativeLowerError Nat :=
-    managed_helper_test_resolve mode (managed_file_helper_name ManagedFileRead)
-      (fun (compiler : ManagedCompiler) => managed_file_expected compiler ManagedFileRead)
-      (file_helper_contracts mode) program;
-
-def file_helper_probe (mode : Nat) : String :=
-    managed_helper_test_probe (file_helper_source mode) (file_helper_resolve mode);
+def file_helper_probe : Nat -> String :=
+    managed_helper_test_probe file_helper_source
+      (managed_helper_test_resolve PrimitiveFileRead (managed_file_helper_name ManagedFileRead)
+        (fun (compiler : ManagedCompiler) => managed_file_expected compiler ManagedFileRead));
 
 def main : IO Unit :=
-    startup_test_run
-      [startup_test_eq "checked file body links the same raw definition" (file_helper_probe 0) "linked",
-       startup_test_eq "file helper accepts normalized pointer, word and Runtime aliases" (file_helper_probe 1) "linked",
-       startup_test_eq "checked body without compiled raw contract is rejected" (file_helper_probe 2) "call",
-       startup_test_eq "another raw contract ID cannot authorize the helper" (file_helper_probe 3) "call",
-       startup_test_eq "same raw ID with different Core contract is rejected" (file_helper_probe 4) "metadata",
-       startup_test_eq "primitive binding cannot replace a compiled helper body" (file_helper_probe 5) "body",
-       startup_test_eq "a helper axiom cannot supply an implementation" (file_helper_probe 7) "body",
-       startup_test_eq "helper normalization preserves fuel failure" (file_helper_probe 8) "resource",
-       startup_test_eq "a foreign declaration cannot masquerade as a checked helper body" (file_helper_probe 9) "body"];
+    startup_test_run (managed_helper_test_cases "file" file_helper_probe []);

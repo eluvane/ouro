@@ -213,31 +213,36 @@ def check_expansion_local_value (definitions : List (Maybe CoreTerm)) (value : C
       else value
     else value;
 
+-- The C backend allocates closures for local helpers even on leaf terms.
 def check_expansion_children (work : CheckExpansionWork)
     (pending : List CheckExpansionWork) : List CheckExpansionWork := match work with
-    | CheckExpansionTerm definitions depth copies term =>
-        let child (value : CoreTerm) (rest : List CheckExpansionWork) : List CheckExpansionWork :=
-          Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies value) rest in
-        let bound (value : CoreTerm) (rest : List CheckExpansionWork) : List CheckExpansionWork :=
-          Cons CheckExpansionWork
-            (CheckExpansionTerm (Cons (Maybe CoreTerm) (Nothing CoreTerm) definitions) depth copies value) rest in
-        match term with
+    | CheckExpansionTerm definitions depth copies term => match term with
         | CRel index =>
             if compiler_le_nat depth index then
               Cons CheckExpansionWork (CheckExpansionLookup definitions (sub index depth) copies)
                 pending
             else pending
-        | CPi domain body => child domain (bound body pending)
-        | CLam annotation body => child annotation (bound body pending)
-        | CApp function argument => child function (child argument pending)
-        | CLetIn value annotation body => child value (child annotation
+        | CPi domain body => Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies domain)
+            (Cons CheckExpansionWork (CheckExpansionTerm
+              (Cons (Maybe CoreTerm) (Nothing CoreTerm) definitions) depth copies body) pending)
+        | CLam annotation body => Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies annotation)
+            (Cons CheckExpansionWork (CheckExpansionTerm
+              (Cons (Maybe CoreTerm) (Nothing CoreTerm) definitions) depth copies body) pending)
+        | CApp function argument => Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies function)
+            (Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies argument) pending)
+        | CLetIn value annotation body => Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies value)
+            (Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies annotation)
               (Cons CheckExpansionWork
                 (CheckExpansionTerm (Cons (Maybe CoreTerm)
                   (Just CoreTerm (check_expansion_local_value definitions value)) definitions) depth copies body)
                 pending))
-        | CFix _ _ _ annotation body => child annotation (bound body pending)
-        | CCase _ predicate scrutinee branches => child predicate (child scrutinee
-            (Cons CheckExpansionWork (CheckExpansionTerms definitions depth copies branches) pending))
+        | CFix _ _ _ annotation body => Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies annotation)
+            (Cons CheckExpansionWork (CheckExpansionTerm
+              (Cons (Maybe CoreTerm) (Nothing CoreTerm) definitions) depth copies body) pending)
+        | CCase _ predicate scrutinee branches =>
+            Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies predicate)
+              (Cons CheckExpansionWork (CheckExpansionTerm definitions depth copies scrutinee)
+                (Cons CheckExpansionWork (CheckExpansionTerms definitions depth copies branches) pending))
         | CSort _ => pending | CConst _ => pending | CInd _ => pending
         | CConstruct _ _ _ => pending | CStrLit _ _ => pending | CStrBytes _ _ => pending end
     | CheckExpansionTerms definitions depth copies terms => match terms with | Nil => pending

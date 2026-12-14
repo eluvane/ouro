@@ -99,13 +99,45 @@ def mir_fixture_arithmetic_ops : List MirInstruction := flatten MirInstruction (
     mir_fixture_assert_ops(MirCompare(1, MirNotEqual, mir_fixture_nat MirRawPtr 0, mir_fixture_nat MirRawPtr 0), 1, mir_fixture_nat MirU8 0)]
       : List (List MirInstruction));
 
+private def mir_fixture_scalar_ops : List MirInstruction :=
+    let bits32 (ty : MirType) (word : X64Word32) : MirValue := mir_fixture_bits ty word codegen_zero in
+    let f64 (high : X64Word32) : MirValue := mir_fixture_bits MirF64 codegen_zero high in
+    let f32_one : MirValue := bits32 MirF32 (X64Bytes32 0 0 128 63) in
+    let f32_boundary : MirValue := bits32 MirF32 (X64Bytes32 0 0 128 75) in
+    let f32_nan : MirValue := bits32 MirF32 (X64Bytes32 0 0 192 127) in
+    flatten MirInstruction [
+      mir_fixture_assert_ops (MirBinaryOp 6 MirShr (mir_fixture_nat MirI8 128) (mir_fixture_nat MirU32 9))
+        6 (mir_fixture_nat MirI8 192),
+      mir_fixture_assert_ops (MirBinaryOp 6 MirDiv (mir_fixture_nat MirI8 249) (mir_fixture_nat MirI8 2))
+        6 (mir_fixture_nat MirI8 253),
+      mir_fixture_assert_ops (MirConvert 7 MirSignExtend (MirUse 6)) 7 (bits32 MirI16 (X64Bytes32 253 255 0 0)),
+      mir_fixture_assert_ops (MirBinaryOp 8 MirAdd (bits32 MirU16 (X64Bytes32 255 255 0 0)) (mir_fixture_nat MirU16 1))
+        8 (mir_fixture_nat MirU16 0),
+      mir_fixture_assert_ops (MirConvert 9 MirSignExtend (MirUse 7))
+        9 (mir_fixture_bits MirI64 (X64Bytes32 253 255 255 255) (X64Bytes32 255 255 255 255)),
+      mir_fixture_assert_ops (MirCompare 1 MirLess (MirUse 9) (mir_fixture_nat MirI64 0)) 1 (mir_fixture_nat MirU8 1),
+      mir_fixture_assert_ops (MirBinaryOp 10 MirAdd f32_boundary f32_one) 10 f32_boundary,
+      mir_fixture_assert_ops (MirConvert 10 MirIntToFloat (mir_fixture_i32 (X64Bytes32 255 255 255 255)))
+        10 (bits32 MirF32 (X64Bytes32 0 0 128 191)),
+      mir_fixture_assert_ops (MirBinaryOp 11 MirDiv (f64 (X64Bytes32 0 0 240 63)) (f64 (X64Bytes32 0 0 0 64)))
+        11 (f64 (X64Bytes32 0 0 224 63)),
+      mir_fixture_assert_ops (MirCompare 1 MirLess f32_nan f32_one) 1 (mir_fixture_nat MirU8 0),
+      mir_fixture_assert_ops (MirCompare 1 MirEqual f32_nan f32_nan) 1 (mir_fixture_nat MirU8 0),
+      mir_fixture_assert_ops (MirCompare 1 MirNotEqual f32_nan f32_nan) 1 (mir_fixture_nat MirU8 1),
+      mir_fixture_assert_ops (MirConvert 10 MirReinterpret (bits32 MirU32 (X64Bytes32 0 0 0 128)))
+        10 (mir_fixture_nat MirF32 0),
+      mir_fixture_assert_ops (MirConvert 2 MirReinterpret (MirUse 10)) 2 (bits32 MirU32 (X64Bytes32 0 0 0 128))];
+
 def mir_fixture_arithmetic : MirProgram := mir_fixture_program (mir_fixture_assert_function
-    ([MirLocalDef 1 MirU8, MirLocalDef 2 MirU32, MirLocalDef 3 MirU64, MirLocalDef 4 MirI32, MirLocalDef 5 MirUSize] : List MirLocal)
-    mir_fixture_arithmetic_ops);
+    [MirLocalDef 1 MirU8, MirLocalDef 2 MirU32, MirLocalDef 3 MirU64, MirLocalDef 4 MirI32,
+     MirLocalDef 5 MirUSize, MirLocalDef 6 MirI8, MirLocalDef 7 MirI16, MirLocalDef 8 MirU16,
+     MirLocalDef 9 MirI64, MirLocalDef 10 MirF32, MirLocalDef 11 MirF64]
+    (append MirInstruction mir_fixture_arithmetic_ops mir_fixture_scalar_ops));
 
 def mir_fixture_memory : MirProgram := MirProgramDef
     ([mir_fixture_assert_function
-      ([MirLocalDef 10 MirRawPtr, MirLocalDef 11 MirRawPtr, MirLocalDef 12 MirU8, MirLocalDef 13 MirU32, MirLocalDef 14 MirU64] : List MirLocal)
+      [MirLocalDef 10 MirRawPtr, MirLocalDef 11 MirRawPtr, MirLocalDef 12 MirU8, MirLocalDef 13 MirU32,
+       MirLocalDef 14 MirU64, MirLocalDef 15 MirI16]
       (flatten MirInstruction ([
         ([MirAddress 10 200, MirStore(MirUse 10, codegen_disp 0, mir_fixture_nat MirU8 42)] : List MirInstruction),
         mir_fixture_assert_ops(MirLoad(12, MirUse 10, codegen_disp 0), 12, mir_fixture_nat MirU8 42),
@@ -116,6 +148,11 @@ def mir_fixture_memory : MirProgram := MirProgramDef
           MirPointerAdd(11, MirUse 10, mir_fixture_nat MirUSize 8)] : List MirInstruction),
         mir_fixture_assert_ops(MirLoad(14, MirUse 11, codegen_disp 0), 14, mir_fixture_bits(MirU64, pe_word32 42, X64Bytes32 1 2 3 4)),
         mir_fixture_assert_ops(MirLoad(13, MirUse 11, X64Backward (pe_word32 4)), 13, mir_fixture_u32 (X64Bytes32 33 67 101 135)),
+        [MirStoreAt (MirUse 10) (mir_fixture_nat MirUSize 5) (mir_fixture_bits MirI16 (X64Bytes32 1 128 0 0) codegen_zero)],
+        mir_fixture_assert_ops (MirLoadAt 15 (MirUse 10) (mir_fixture_nat MirUSize 5))
+          15 (mir_fixture_bits MirI16 (X64Bytes32 1 128 0 0) codegen_zero),
+        mir_fixture_assert_ops (MirLoad 13 (MirUse 10) (codegen_disp 4))
+          13 (mir_fixture_u32 (X64Bytes32 33 1 128 135)),
         ([MirAddress 10 201] : List MirInstruction),
         mir_fixture_assert_ops(MirLoad(12, MirUse 10, codegen_disp 0), 12, mir_fixture_nat MirU8 21)] : List (List MirInstruction)))]
       : List MirFunction)
@@ -150,6 +187,27 @@ def mir_fixture_managed : MirFunction := MirFunctionDef 4 ([114, 111, 111, 116] 
       ([MirMove(1, MirUse 0), MirCall(MirMayGc, Just Nat 2, MirDirect 3, [] : List MirValue)] : List MirInstruction)
       (MirReturn (Just(MirValue, MirUse 1)))] : List MirBlock);
 
+private def mir_fixture_mixed_args : MirFunction :=
+    MirFunctionDef 5 [109, 105, 120, 101, 100]
+      [MirLocalDef 0 MirU8, MirLocalDef 1 MirI8, MirLocalDef 2 MirU16, MirLocalDef 3 MirU32,
+       MirLocalDef 4 MirU8, MirLocalDef 5 MirI8, MirLocalDef 6 MirI16, MirLocalDef 7 MirU64]
+      mir_fixture_assert_locals (Just MirType MirU8) 0
+      [MirBlockDef 0 (flatten MirInstruction [
+        -- Keep adjacent arguments live across 4-, 2- and 1-byte stores.
+        [MirMove 91 (mir_fixture_nat MirU8 1),
+         MirBinaryOp 3 MirAdd (MirUse 3) (mir_fixture_nat MirU32 1),
+         MirBinaryOp 2 MirAdd (MirUse 2) (mir_fixture_nat MirU16 1),
+         MirBinaryOp 4 MirAdd (MirUse 4) (mir_fixture_nat MirU8 1)],
+        mir_fixture_expect (MirUse 0) (mir_fixture_nat MirU8 181),
+        mir_fixture_expect (MirUse 1) (mir_fixture_nat MirI8 215),
+        mir_fixture_expect (MirUse 2) (mir_fixture_bits MirU16 (X64Bytes32 35 193 0 0) codegen_zero),
+        mir_fixture_expect (MirUse 3) (mir_fixture_u32 (X64Bytes32 68 85 102 153)),
+        mir_fixture_expect (MirUse 4) (mir_fixture_nat MirU8 242),
+        mir_fixture_expect (MirUse 5) (mir_fixture_nat MirI8 129),
+        mir_fixture_expect (MirUse 6) (mir_fixture_bits MirI16 (X64Bytes32 119 136 0 0) codegen_zero),
+        mir_fixture_expect (MirUse 7) (mir_fixture_bits MirU64 (X64Bytes32 1 2 3 4) (X64Bytes32 5 6 7 8))])
+        (MirReturn (Just MirValue (MirUse 91)))];
+
 def mir_fixture_calls : MirProgram := MirProgramDef
     ([mir_fixture_assert_function
       ([MirLocalDef 10 MirU64, MirLocalDef 11 MirU64, MirLocalDef 12 MirRawPtr,
@@ -169,8 +227,15 @@ def mir_fixture_calls : MirProgram := MirProgramDef
         mir_fixture_expect(MirUse 13, MirUse 14),
         mir_fixture_assert_ops(MirCompare(90, MirGreater, MirUse 13, mir_fixture_nat MirU32 0), 90, mir_fixture_nat MirU8 1),
         mir_fixture_assert_ops (MirCall(MirMayGc, Just Nat 15, MirDirect 4, [mir_fixture_nat MirManagedPtr 0] : List MirValue)) 15
-          (mir_fixture_nat MirManagedPtr 0)] : List (List MirInstruction))),
-      mir_fixture_sum, mir_fixture_clobber, mir_fixture_managed] : List MirFunction)
+          (mir_fixture_nat MirManagedPtr 0),
+        mir_fixture_assert_ops (MirCall MirMayGc (Just Nat 90) (MirDirect 5)
+          [mir_fixture_nat MirU8 181, mir_fixture_nat MirI8 215,
+           mir_fixture_bits MirU16 (X64Bytes32 34 193 0 0) codegen_zero, mir_fixture_u32 (X64Bytes32 67 85 102 153),
+           mir_fixture_nat MirU8 241, mir_fixture_nat MirI8 129,
+           mir_fixture_bits MirI16 (X64Bytes32 119 136 0 0) codegen_zero,
+           mir_fixture_bits MirU64 (X64Bytes32 1 2 3 4) (X64Bytes32 5 6 7 8)]) 90 (mir_fixture_nat MirU8 1)]
+        : List (List MirInstruction))),
+      mir_fixture_sum, mir_fixture_clobber, mir_fixture_managed, mir_fixture_mixed_args] : List MirFunction)
     ([] : List MirData) ([mir_fixture_kernel ([mir_fixture_pid] : List MirExtern)] : List MirLibrary) 1;
 
 def mir_fixture_large_locals : List MirLocal :=

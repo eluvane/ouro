@@ -74,6 +74,11 @@ def sysvm_test_eight : MirFunction :=
     sysvm_test_function 4 (sysv_fixture_args 8 MirManagedPtr) []
       [MirCall(MirMayGc, Nothing Nat, MirDirect 7, replicate MirValue (sysvm_test_word MirU64 0) 8)];
 
+def sysvm_test_packed : MirFunction :=
+    sysvm_test_function 4
+      [MirLocalDef 0 MirU8,MirLocalDef 1 MirManagedPtr,MirLocalDef 2 MirU16,MirLocalDef 3 MirManagedPtr,
+       MirLocalDef 4 MirU32,MirLocalDef 5 MirI32,MirLocalDef 6 MirI8,MirLocalDef 7 MirI16] [] [];
+
 def sysvm_test_pair : MirFunction :=
     sysvm_test_function 2 [] [MirLocalDef 0 MirManagedPtr,MirLocalDef 1 MirUSize] [];
 
@@ -164,6 +169,8 @@ def sysvm_test_laws : List Test :=
        [[0,6,32],[1,6,40],[2,6,48],[3,6,56],[4,6,64],[5,6,72]],
      sysvm_test_frame "Eight managed arguments separate outgoing stack slots and roots" sysvm_test_eight 120
        [[0,6,32],[1,6,40],[2,6,48],[3,6,56],[4,6,64],[5,6,72],[6,6,80],[7,6,88]],
+     sysvm_test_frame "SysV packs narrow arguments between aligned roots and the shadow header" sysvm_test_packed 88
+       [[0,0,60],[1,6,32],[2,9,56],[3,6,40],[4,1,48],[5,3,52],[6,7,61],[7,8,58]],
      sysvm_test_frame "Rooted callers keep all outgoing stack argument storage"
        (sysvm_test_function 4 (sysv_fixture_args 8 MirManagedPtr) []
          [MirCall(MirMayGc, Nothing Nat, MirDirect 7, replicate MirValue (sysvm_test_word MirU64 0) 11)]) 136
@@ -187,6 +194,17 @@ def sysvm_test_laws : List Test :=
        [72,137,248,72,137,68,36,32,72,137,240,72,137,68,36,40,72,137,208,72,137,68,36,48,
         72,137,200,72,137,68,36,56,76,137,192,72,137,68,36,64,76,137,200,72,137,68,36,72,
         72,139,132,36,128,0,0,0,72,137,68,36,80,72,139,132,36,136,0,0,0,72,137,68,36,88],
+     sysvm_test_spill "SysV spills register and stack arguments at their local widths" sysvm_test_packed
+       [72,137,248,136,68,36,60,72,137,240,72,137,68,36,32,72,137,208,102,137,68,36,56,
+        72,137,200,72,137,68,36,40,76,137,192,137,68,36,48,76,137,200,137,68,36,52,
+        72,139,68,36,96,136,68,36,61,72,139,68,36,104,102,137,68,36,58],
+     match sysv_managed_frame sysvm_test_packed with
+     | Left _ => test_fail "SysV widens packed arguments for outgoing ABI slots" "frame rejected"
+     | Right frame => match frame with | CodegenFrameOf _ slots =>
+         sysvm_test_atoms "SysV widens packed arguments for outgoing ABI slots"
+           (sysv_arguments slots [MirUse 4,MirUse 5,MirUse 6,MirUse 7] 4)
+           [139,68,36,48,73,137,192,139,68,36,52,73,137,193,
+            15,182,68,36,61,72,137,4,36,15,183,68,36,58,72,137,68,36,8] [] [] end end,
      match sysv_managed_frame sysvm_test_eight with | Left _ => test_fail "Outgoing arguments preserve their source slots" "frame rejected"
      | Right frame => match frame with | CodegenFrameOf _ slots => sysvm_test_atoms "Outgoing arguments preserve their source slots"
          (sysv_arguments slots (map Nat MirValue MirUse [0,1,2,3,4,5,6,7]) 0)
@@ -210,6 +228,9 @@ def sysvm_test_laws : List Test :=
      match mir_validate mir_default_limits sysvm_test_program with
      | Left _ => test_fail "Descriptor fixture satisfies complete MIR and GC checks" "mir rejected"
      | Right _ => test_ok "Descriptor fixture satisfies complete MIR and GC checks" end,
+     sysvm_test_data "SysV shadow descriptors include only aligned roots from packed frames"
+       (sysv_managed_shadow_data [sysvm_test_packed] 7)
+       [[7,0,2,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0,40,0,0,0,0,0,0,0]],
      sysvm_test_data "Mixed frames keep original function-index descriptor IDs and exact root offsets"
        (sysv_managed_shadow_data [sysvm_test_function 1 [] [] [],sysvm_test_pair,
          sysvm_test_function 3 [] [] [],sysvm_test_six] 7)

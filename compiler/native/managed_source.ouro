@@ -1,6 +1,6 @@
 -- Internal source entry for ordinary managed values. Every imported declaration
 -- is checked and replayed before the raw runtime dependency graph is selected.
-import "managed_terms.ouro", "lower_source.ouro", "../file_elab_lookup.ouro", "lower_model.ouro",
+import "managed_terms.ouro", "managed_terms_common.ouro", "lower_source.ouro", "../file_elab_lookup.ouro", "lower_model.ouro",
   "mir_model.ouro", "managed_model.ouro", "mir.ouro", "../file_check_model.ouro",
   "../file_check_environment.ouro", "../checked_program_output.ouro", "../primitive_model.ouro",
   "managed_stdio.ouro", "managed_startup_memory.ouro", "managed_files_memory.ouro", "managed_fs_replace.ouro",
@@ -24,28 +24,6 @@ def managed_validate_parts (limits : MirLimits) (parts : ManagedProgramParts)
       | Right annotated => lower_map Unit NativeLoweredProgram
           (fun (_ : Unit) => NativeLoweredOf checked contracts annotated)
           (managed_parallel_u32_validate limits checked annotated) end end;
-
-def managed_core_globals : Nat -> CoreTerm -> Either NativeLowerError (List Nat) :=
-  fix references (fuel : Nat) (term : CoreTerm) : Either NativeLowerError (List Nat) :=
-    match fuel with | Z => Left NativeLowerError (List Nat) LowerResourceExhausted
-    | S next => let both (a : CoreTerm) (b : CoreTerm) : Either NativeLowerError (List Nat) :=
-        lower_bind (List Nat) (List Nat) (references next a)
-          (fun (left : List Nat) => lower_map(List Nat, List Nat, append Nat left, references next b)) in
-      match term with | CConst id => Right(NativeLowerError, List Nat, [id] : List Nat)
-      | CLam _ body => references next body
-      | CApp function argument => both function argument | CLetIn value _ body => both value body
-      | CFix _ _ _ _ body => references next body
-      | CCase _ _ scrutinee branches => lower_bind (List Nat) (List Nat) (references next scrutinee)
-          (fun (head : List Nat) => lower_map (List Nat) (List Nat) (append Nat head)
-            ((fix arms (pending : List CoreTerm) : Either NativeLowerError (List Nat) :=
-              match pending with | Nil => Right(NativeLowerError, List Nat, [] : List Nat)
-              | Cons branch rest => lower_bind (List Nat) (List Nat) (references next branch)
-                  (fun (ids : List Nat) => lower_map(List Nat, List Nat, append Nat ids, arms rest)) end) branches))
-      | CRel _ => Right(NativeLowerError, List Nat, [] : List Nat) | CSort _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CPi _ _ => Right(NativeLowerError, List Nat, [] : List Nat) | CInd _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CConstruct _ _ _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CStrLit _ _ => Right(NativeLowerError, List Nat, [] : List Nat)
-      | CStrBytes _ _ => Right(NativeLowerError, List Nat, [] : List Nat) end end;
 
 def managed_raw_reachable_indexed (environment : CheckEnvironment) (body_fuel : Nat)
     (fuel : Nat) (pending : List Nat) (seen : List Nat) : Either NativeLowerError (List Nat) :=
@@ -145,20 +123,19 @@ def managed_entry_unit (compiler : ManagedCompiler) (value : MirValue) (state : 
     : Either NativeLowerError ManagedResult :=
     lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveUnitRole))
       (fun (family : Nat) => lower_bind ManagedState ManagedResult (managed_expect_descriptor compiler 1 value state)
-        (fun (checked : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 8 checked)
-          (fun (size : ManagedResult) => match size with | ManagedResultOf bytes next =>
-            lower_bind ManagedState ManagedResult (managed_require_equal bytes (managed_bits MirUSize 56) next)
-              (fun (sized : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 32 sized)
-                (fun (kind : ManagedResult) => match kind with | ManagedResultOf actual after_family =>
-                  lower_bind ManagedState ManagedResult (managed_require_equal actual (managed_bits MirUSize family) after_family)
-                    (fun (known : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 40 known)
-                      (fun (loaded : ManagedResult) => match loaded with | ManagedResultOf tag after_tag =>
-                        lower_bind ManagedState ManagedResult (managed_require_equal tag (managed_bits MirUSize 0) after_tag)
-                          (fun (tagged : ManagedState) => lower_bind ManagedResult ManagedResult (managed_load MirUSize value 48 tagged)
-                            (fun (fields : ManagedResult) => match fields with | ManagedResultOf count after_count =>
-                              lower_map ManagedState ManagedResult
-                                (fun (finished : ManagedState) => ManagedResultOf(managed_bits MirU32 0, finished))
-                                (managed_require_equal count (managed_bits MirUSize 0) after_count) end)) end)) end)) end)));
+        (fun (checked : ManagedState) => managed_then (managed_load MirUSize value 8 checked) (fun bytes next =>
+          lower_bind ManagedState ManagedResult (managed_require_equal bytes (managed_bits MirUSize 56) next)
+            (fun (sized : ManagedState) => managed_then (managed_load MirUSize value 32 sized)
+              (fun actual after_family =>
+                lower_bind ManagedState ManagedResult (managed_require_equal actual (managed_bits MirUSize family) after_family)
+                  (fun (known : ManagedState) => managed_then (managed_load MirUSize value 40 known)
+                    (fun tag after_tag =>
+                      lower_bind ManagedState ManagedResult (managed_require_equal tag (managed_bits MirUSize 0) after_tag)
+                        (fun (tagged : ManagedState) => managed_then (managed_load MirUSize value 48 tagged)
+                          (fun count after_count =>
+                            lower_map ManagedState ManagedResult
+                              (fun (finished : ManagedState) => ManagedResultOf(managed_bits MirU32 0, finished))
+                              (managed_require_equal count (managed_bits MirUSize 0) after_count))))))))));
 
 def managed_entry_status (compiler : ManagedCompiler) (typ : LowerType) (value : MirValue) (state : ManagedState)
     : Either NativeLowerError ManagedResult :=
@@ -169,10 +146,9 @@ def managed_entry_value (compiler : ManagedCompiler) (action : Bool) (value : Mi
     : Either NativeLowerError ManagedResult :=
     match action with | False => Right NativeLowerError ManagedResult (ManagedResultOf value state)
     | True => lower_bind Nat ManagedResult (lower_role_identity(managed_compiler_entries compiler, PrimitiveUnitRole))
-        (fun (unit : Nat) => lower_bind ManagedResult ManagedResult
-          (managed_constructor compiler unit (managed_bits MirUSize 0) ([] : List MirValue) state)
-          (fun (argument : ManagedResult) => match argument with | ManagedResultOf supplied after =>
-            managed_invoke compiler 5 value supplied after end)) end;
+        (fun (unit : Nat) => managed_then (managed_constructor compiler unit (managed_bits MirUSize 0) ([] : List MirValue) state)
+          (fun supplied after =>
+            managed_invoke compiler 5 value supplied after)) end;
 
 def managed_entry_adapter (compiler : ManagedCompiler) (fuel : Nat) (entry : Nat) (typ : LowerType) (state : ManagedState)
     : Either NativeLowerError ManagedState :=

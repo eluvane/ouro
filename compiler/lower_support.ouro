@@ -4,7 +4,7 @@
 -- @entry lower_expr_env
 -- @entry lower_expr_env2
 
-import "lower_env.ouro";
+import "lower_env.ouro", "ast.ouro";
 
 def map_bodies : List (Pair Nat Surface) -> List Surface :=
   fix map_bodies (xs : List (Pair Nat Surface)) : List Surface :=
@@ -38,8 +38,10 @@ def from_maybe_expr (m : Maybe Expr) : Expr := m ?? ESort Z;
 def hole_of_maybe (m : Maybe Nat) : Surface := if let Just n := m then SHole n else hole0;
 
 def count_ctors_ind (indId : Nat) : List CtorInfo -> Nat :=
+    let same_family : Nat -> Bool := eqNat indId in
     fix go (cs : List CtorInfo) : Nat := match cs with | Nil => Z
-      | Cons c cs' => if eqNat(ctor_indId c, indId) then S (go cs') else go cs' end;
+      | Cons c cs' => let (MkCtorInfo _ family _ _ _ _) := c in
+          if same_family family then S (go cs') else go cs' end;
 
 def arity_at (indId : Nat) (idx : Nat) : List CtorInfo -> Nat :=
     fix go (cs : List CtorInfo) : Nat := match cs with | Nil => Z
@@ -53,8 +55,8 @@ def nparams_of_ind (indId : Nat) : List CtorInfo -> Nat :=
     fix go (cs : List CtorInfo) : Nat := match cs with | Nil => Z
       | Cons c cs' => if eqNat(ctor_indId c, indId) then ctor_nparams c else go cs' end;
 
-def bodies_in_ctor_order (env : LowerEnv) (indId : Nat) (pairs : List (Pair Nat Surface)) : List Surface :=
-    let ctors : List CtorInfo := env_ctors env in
+private def ordered_match_bodies (ctors : List CtorInfo) (indId : Nat) (count : Nat)
+    (pairs : List (Pair Nat Surface)) : List Surface :=
     -- A constructor in another family can shadow the same name.
     let indexed : List (Pair Nat Surface) := foldr (Pair Nat Surface) (List (Pair Nat Surface))
         (fun (row : Pair Nat Surface) (rest : List (Pair Nat Surface)) =>
@@ -67,13 +69,25 @@ def bodies_in_ctor_order (env : LowerEnv) (indId : Nat) (pairs : List (Pair Nat 
     (fix go (remaining : Nat) (index : Nat) : List Surface := match remaining with
       | Z => Nil Surface
       | S rest => Cons Surface (fromMaybe Surface hole0 (lookup_local index indexed)) (go rest (S index))
-      end) (count_ctors_ind indId ctors) Z;
+      end) count Z;
+
+def bodies_in_ctor_order (env : LowerEnv) (indId : Nat) (pairs : List (Pair Nat Surface)) : List Surface :=
+    let ctors : List CtorInfo := env_ctors env in
+    ordered_match_bodies ctors indId (count_ctors_ind indId ctors) pairs;
 
 def arities_in_ctor_order (env : LowerEnv) (indId : Nat) : List Nat :=
-    let n : Nat := count_ctors_ind(indId, env_ctors env) in
-    (fix go (fuel : Nat) (idx : Nat) : List Nat := match fuel with | Z => Nil Nat
-        | S fuel' => Cons(Nat, arity_at indId idx (env_ctors env), go(fuel', S idx))
-        end) n Z;
+    let same_family : Nat -> Bool := eqNat indId in
+    let family : List CtorInfo := filter CtorInfo (fun (ctor : CtorInfo) =>
+      let (MkCtorInfo _ owner _ _ _ _) := ctor in same_family owner) (env_ctors env) in
+    (fix go (rows : List CtorInfo) (index : Nat) (ordered : Bool) : List Nat := match rows with
+      | Nil => Nil Nat
+      | Cons ctor rest =>
+          -- After the first index mismatch, an earlier row can shadow
+          -- a later constructor even if its index matches its position.
+          let direct : Bool := if ordered then eqNat (ctor_idx ctor) index else False in
+          let arity : Nat := if direct then ctor_arity ctor else arity_at indId index family in
+          Cons Nat arity (go rest (S index) direct)
+      end) family Z True;
 
 def arities_match_at (indId : Nat) (ctors : List CtorInfo) : List Nat -> Nat -> Bool :=
     fix go (ars : List Nat) (idx : Nat) : Bool := match ars with | Nil => True
@@ -81,17 +95,35 @@ def arities_match_at (indId : Nat) (ctors : List CtorInfo) : List Nat -> Nat -> 
       end;
 
 def arities_match_ind (indId : Nat) (brArs : List Nat) (ctors : List CtorInfo) : Bool :=
-    if eqNat(count_ctors_ind indId ctors, length Nat brArs) then arities_match_at indId ctors brArs Z
-    else False;
+    (fix scan (rows : List CtorInfo) (expected : List Nat) (index : Nat) : Bool :=
+      match expected with
+      | Nil => eqNat (count_ctors_ind indId rows) Z
+      | Cons arity tail => match rows with
+          | Nil => False
+          | Cons ctor rest =>
+              if eqNat (ctor_indId ctor) indId then
+                if eqNat (ctor_idx ctor) index then
+                  if eqNat (ctor_arity ctor) arity then scan rest tail (S index) else False
+                -- The consumed prefix has only smaller indices. Search the suffix
+                -- in source order so the first duplicate still wins.
+                else if eqNat (count_ctors_ind indId rows) (length Nat expected) then
+                  arities_match_at indId rows expected index
+                else False
+              else scan rest expected index
+          end
+      end) ctors brArs Z;
 
 def find_matching_ind (brArs : List Nat) (ctors : List CtorInfo) : Maybe (Pair Nat Nat) :=
-    (fix go (cs : List CtorInfo) : Maybe (Pair Nat Nat) := match cs with
+    (fix go (cs : List CtorInfo) (previous : Maybe Nat) : Maybe (Pair Nat Nat) := match cs with
         | Nil => Nothing (Pair Nat Nat)
         | Cons c cs' => let iid : Nat := ctor_indId c in
-            if arities_match_ind iid brArs ctors then
-              Just (Pair Nat Nat) (MkPair Nat Nat iid (nparams_of_ind iid ctors))
-            else go cs'
-        end) ctors;
+            -- Each check uses the full table. Only the first row of a family can win.
+            let repeated : Bool := match previous with | Nothing => False | Just prior => eqNat prior iid end in
+            if repeated then go cs' previous
+            else if arities_match_ind iid brArs ctors then
+              Just (Pair Nat Nat) (MkPair Nat Nat iid (ctor_nparams c))
+            else go cs' (Just Nat iid)
+        end) ctors (Nothing Nat);
 
 def nat_constructs_env (env : LowerEnv) : Pair Surface Surface :=
     let natArs : List Nat := ([Z, S Z] : List Nat) in
@@ -105,33 +137,6 @@ def lower_nat_env (env : LowerEnv) (n0 : Nat) : Surface :=
 
 def case_ind_nparams (env : LowerEnv) (brArs : List Nat) : Pair Nat Nat :=
     find_matching_ind(brArs, env_ctors env) ?? MkPair Nat Nat Z Z;
-
--- Prefer scrut local type (arity table alone confuses InternState vs Pair).
-def case_ind_nparams_for (env : LowerEnv) (scrut : Expr) (locals : List (Pair Nat Surface)) (brArs : List Nat) : Pair Nat Nat :=
-  (fix go (subject : Expr) : Pair Nat Nat := match subject with
-    | ESpan _ _ inner => go inner | EFallible _ _ _ _ => case_ind_nparams env brArs
-    | EOpen _ inner => go inner | ENamedCall _ _ => case_ind_nparams env brArs
-    | EVar n =>
-        if let Just ty := lookup_local n locals then
-          if let Just ip := peel_ind_apps ty then
-            let (MkPair iid _ps) := ip in MkPair Nat Nat iid (nparams_of_ind(iid, env_ctors env))
-          else case_ind_nparams env brArs
-        else case_ind_nparams env brArs
-    | EHole _ => case_ind_nparams env brArs | ESort _ => case_ind_nparams env brArs
-    | ENat _ => case_ind_nparams env brArs | ERange _ _ _ => case_ind_nparams env brArs
-    | EStr _ => case_ind_nparams env brArs | EApp _ _ => case_ind_nparams env brArs
-    | ELam _ _ _ => case_ind_nparams env brArs | EPi _ _ _ => case_ind_nparams env brArs
-    | ELet _ _ _ _ => case_ind_nparams env brArs | EAscribe _ _ => case_ind_nparams env brArs
-    | EMatch _ _ => case_ind_nparams env brArs | EIf _ _ _ => case_ind_nparams env brArs
-    | EIfLet _ _ _ _ => case_ind_nparams env brArs | ECoalesce _ _ => case_ind_nparams env brArs
-    | EFix _ _ _ _ => case_ind_nparams env brArs | EEffectRow _ _ => case_ind_nparams env brArs
-    | EPerform _ _ => case_ind_nparams env brArs | EDo _ => case_ind_nparams env brArs
-    | EDoBind _ _ => case_ind_nparams env brArs | EList _ => case_ind_nparams env brArs
-    | EListSpread _ _ => case_ind_nparams env brArs | EHandle _ _ => case_ind_nparams env brArs
-    | EBranch _ _ _ => case_ind_nparams env brArs | ENoBranch => case_ind_nparams env brArs
-    | EBinder _ _ _ => case_ind_nparams env brArs | ENoBinder => case_ind_nparams env brArs
-    | EMultiMatch _ _ => case_ind_nparams env brArs
-    end) scrut;
 
 inductive LowerMode : Type :=
   | LExpr : Expr -> LowerMode
@@ -204,6 +209,26 @@ def app_function_expected (function : Expr) (er : Maybe Surface) : Maybe Surface
       if let Just result := er then Just(Surface, SPi Z (SInd Z) result) else Nothing Surface
     else er;
 
+-- A local always resolves to SVar. A global may need the domain to infer its implicit prefix.
+private def argument_needs_expected : Expr -> List (Pair Nat Surface) -> Bool :=
+  fix needs (argument : Expr) (locals : List (Pair Nat Surface)) : Bool := match argument with
+    | ESpan _ _ inner => needs inner locals
+    | EVar name => match lookup_local name locals with | Just _ => False | Nothing => True end
+    | EHole _ => False | ESort _ => False | ENat _ => False | ERange _ _ _ => False | EStr _ => False
+    | EApp _ _ => True | ELam _ _ _ => True | EPi _ _ _ => True
+    | ELet _ _ _ _ => True | EAscribe _ _ => True | EMatch _ _ => True
+    | EIf _ _ _ => True | EIfLet _ _ _ _ => True | ECoalesce _ _ => True
+    | EFix _ _ _ _ => True | EEffectRow _ _ => True | EPerform _ _ => True
+    | EDo _ => True | EDoBind _ _ => True | EList _ => True | EListSpread _ _ => True
+    | EHandle _ _ => True | EBranch _ _ _ => True | ENoBranch => True
+    | EBinder _ _ _ => True | ENoBinder => True | EMultiMatch _ _ => True
+    | EFallible _ _ _ _ => True | EOpen _ _ => True | ENamedCall _ _ => True end;
+
+def lower_argument_expected (env : LowerEnv) (locals : List (Pair Nat Surface))
+    (function : Surface) (argument : Expr) : Maybe Surface :=
+    if argument_needs_expected argument locals then surface_argument_expected env locals function
+    else Nothing Surface;
+
 -- Names in the expected codomain must not capture the replacement lambda name.
 -- Exhaustion is treated as a collision, so lowering can request an annotation.
 def surface_mentions_name (fuel : Nat) (name : Nat) (term : Surface) : Bool :=
@@ -255,50 +280,6 @@ def peel_er_lam (er : Maybe Surface) : Maybe Surface :=
     if let Just r := er then
       if let SPi _ _ cod := r then Just Surface cod else Nothing Surface
     else Nothing Surface;
-
-def match_family_params (indId : Nat) (scrut : Expr) (locals : List (Pair Nat Surface)) : Pair (List Surface) Surface :=
-  (fix go (subject : Expr) : Pair (List Surface) Surface := match subject with
-    | ESpan _ _ inner => go inner
-    | EFallible _ _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EOpen _ inner => go inner
-    | ENamedCall _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EVar n => match lookup_local n locals with
-        | Just ty => match peel_ind_apps ty with
-            | Just ip => match ip with
-                | MkPair iid ps => match eqNat iid indId with
-                    | True => MkPair(List Surface, Surface, ps, apply_params indId ps)
-                    | False => MkPair(List Surface, Surface, Nil Surface, SInd indId) end
-                end
-            | Nothing => MkPair(List Surface, Surface, Nil Surface, SInd indId) end
-        | Nothing => MkPair(List Surface, Surface, Nil Surface, SInd indId) end
-    | EHole _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ESort _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ENat _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ERange _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EApp _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ELam _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EPi _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ELet _ _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EAscribe _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EMatch _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EIf _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EIfLet _ _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ECoalesce _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EFix _ _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EEffectRow _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EPerform _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EDo _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EDoBind _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EList _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EListSpread _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EHandle _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EBranch _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ENoBranch => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EBinder _ _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | ENoBinder => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EMultiMatch _ _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    | EStr _ => MkPair(List Surface, Surface, Nil Surface, SInd indId)
-    end) scrut;
 
 -- Views collapse non-node ctors to one terminator (shallow lower_run).
 inductive ExprView : Type :=
@@ -427,39 +408,31 @@ inductive MatchSetup : Type :=
   | NoMatchSetup : MatchSetup
   | ReadyMatch : Nat -> Nat -> List Surface -> Surface -> MatchSetup;
 
-def prepare_match (env : LowerEnv) (scrut : Expr) (locals : List (Pair Nat Surface)) (keys : List (Pair Nat Surface)) : MatchSetup :=
-    match keys with
-    | Nil => (fix go (subject : Expr) : MatchSetup :=
-        match subject with
-        | ESpan _ _ inner => go inner | EFallible _ _ _ _ => NoMatchSetup
-        | EOpen _ inner => go inner | ENamedCall _ _ => NoMatchSetup
-        | EVar n => match lookup_local n locals with | Nothing => NoMatchSetup
-            | Just ty => match peel_ind_apps ty with | Nothing => NoMatchSetup
-                | Just ip => match ip with
-                    | MkPair indId _params => match match_family_params indId subject locals with
-                        | MkPair params family =>
-                            ReadyMatch indId (nparams_of_ind(indId, env_ctors env)) params family
-                        end
-                    end
-                end
-            end
-        | EHole _ => NoMatchSetup | ESort _ => NoMatchSetup | ENat _ => NoMatchSetup
-        | ERange _ _ _ => NoMatchSetup | EStr _ => NoMatchSetup | EApp _ _ => NoMatchSetup
-        | ELam _ _ _ => NoMatchSetup | EPi _ _ _ => NoMatchSetup | ELet _ _ _ _ => NoMatchSetup
-        | EAscribe _ _ => NoMatchSetup | EMatch _ _ => NoMatchSetup | EIf _ _ _ => NoMatchSetup
-        | EIfLet _ _ _ _ => NoMatchSetup | ECoalesce _ _ => NoMatchSetup
-        | EFix _ _ _ _ => NoMatchSetup | EEffectRow _ _ => NoMatchSetup
-        | EPerform _ _ => NoMatchSetup | EDo _ => NoMatchSetup | EDoBind _ _ => NoMatchSetup
-        | EList _ => NoMatchSetup | EListSpread _ _ => NoMatchSetup
-        | EHandle _ _ => NoMatchSetup | EBranch _ _ _ => NoMatchSetup
-        | ENoBranch => NoMatchSetup | EBinder _ _ _ => NoMatchSetup | ENoBinder => NoMatchSetup
-        | EMultiMatch _ _ => NoMatchSetup
-        end) scrut
-    | Cons _ _ => let indNp : Pair Nat Nat := match ind_from_branch_pairs env keys with | Just p => p
-          | Nothing => case_ind_nparams_for env scrut locals (surface_names keys) end in
-        match indNp with
-        | MkPair indId nparams => match match_family_params indId scrut locals with
-            | MkPair params family => ReadyMatch indId nparams params family end
+def prepare_match (env : LowerEnv) (scrut : Expr) (locals : List (Pair Nat Surface))
+    (keys : List (Pair Nat Surface)) : MatchSetup :=
+    let local : Maybe (Pair Nat (List Surface)) := match expr_as_var scrut with
+      | Nothing => Nothing (Pair Nat (List Surface))
+      | Just name => match lookup_local name locals with
+          | Nothing => Nothing (Pair Nat (List Surface))
+          | Just ty => peel_ind_apps ty end
+      end in
+    let ready (indId nparams : Nat) (params : List Surface) : MatchSetup :=
+      ReadyMatch indId nparams params (apply_params indId params) in
+    -- Different families can share branch arities. Prefer an explicit constructor, then the local type.
+    match ind_from_branch_pairs env keys with
+    | Just branch =>
+        let (MkPair indId nparams) := branch in
+        let params : List Surface := match local with
+          | Nothing => Nil Surface
+          | Just app => let (MkPair actual args) := app in
+              if eqNat actual indId then args else Nil Surface end in
+        ready indId nparams params
+    | Nothing => match local with
+        | Just app => let (MkPair indId params) := app in
+            ready indId (nparams_of_ind indId (env_ctors env)) params
+        | Nothing => if let Nil := keys then NoMatchSetup
+            else let (MkPair indId nparams) := case_ind_nparams env (surface_names keys) in
+              ReadyMatch indId nparams (Nil Surface) (SInd indId)
         end
     end;
 
@@ -468,11 +441,12 @@ def finish_match (env : LowerEnv) (expected : Maybe Surface) (scrut : Surface) (
     | ReadyMatch indId nparams params _family =>
         let packed : Bool :=
           match ind_from_branch_pairs env pairs with | Just _ => True | Nothing => False end in
-        let bodies : List Surface := match packed with | True => bodies_in_ctor_order env indId pairs
-          | False => map_bodies pairs end in
         let arities : List Nat := match packed with
           | True => arities_in_ctor_order env indId | False => map_arities_env env pairs
           end in
+        let bodies : List Surface := match packed with
+          | True => ordered_match_bodies (env_ctors env) indId (length Nat arities) pairs
+          | False => map_bodies pairs end in
         let result : Surface := ret_or_ind expected indId in
         SCase (MkCaseInfo indId nparams arities) (mk_match_motive indId nparams params result) scrut bodies
     end;

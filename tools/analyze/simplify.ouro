@@ -264,55 +264,8 @@ def simp_node_issues (ids : SimpIds) (ctor_like : List Nat) (self : Nat)
 def simp_walk (ids : SimpIds) (ctor_like : List Nat) (self : Nat)
     (initial_shadowed : List Nat) : List Nat -> Ast -> List SimpIssue :=
   fun (initial_recs : List Nat) (root : Ast) =>
-    (fix simp_walk (fuel : Nat) (shadowed : List Nat) (recs : List Nat) (a : Ast) : List SimpIssue :=
-      match fuel with
-      | Z => simp_inil
-      | S remaining => let descend (hidden : List Nat) (rs : List Nat) (child : Ast) : List SimpIssue :=
-              simp_walk remaining hidden rs child in
-          let here : List SimpIssue := simp_node_issues ids ctor_like self shadowed recs a in
-          let kids : List SimpIssue := match a with
-            | AVar _ => simp_inil | AHole _ => simp_inil | ASort _ => simp_inil
-            | ANatLit _ => simp_inil | ARange _ _ _ => simp_inil | AStr _ => simp_inil
-            | ANoBinder => simp_inil | ANoBranch => simp_inil | ANoClause => simp_inil
-            | AApp f x => simp_append(descend shadowed recs f, descend shadowed recs x)
-            | ALam id ann body =>
-                simp_append (descend shadowed recs ann) (descend (Cons Nat id shadowed) recs body)
-            | APi id dom cod =>
-                simp_append (descend shadowed recs dom) (descend (Cons Nat id shadowed) recs cod)
-            | ALet id ann value body => simp_append (descend shadowed recs ann)
-                  (simp_append (descend shadowed recs value) (descend (Cons Nat id shadowed) recs body))
-            | AAscribe value ty => simp_append(descend shadowed recs value, descend shadowed recs ty)
-            | ABinder id ty rest =>
-                simp_append (descend shadowed recs ty) (descend (Cons Nat id shadowed) recs rest)
-            | AFix r binders ret body => let rs : List Nat := Cons Nat r recs in
-                let recursive : List Nat := Cons Nat r shadowed in
-                let inner : List Nat := append Nat (ast_binder_ids binders) recursive in
-                simp_append (descend recursive rs binders)
-                  (simp_append(descend inner rs ret, descend inner rs body))
-            | ABranch _ bound body rest => let locals : List Nat :=
-                  filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) bound in
-                simp_append (descend (append Nat locals shadowed) recs body) (descend shadowed recs rest)
-            | AMatch scrut branches =>
-                simp_append(descend shadowed recs scrut, descend shadowed recs branches)
-            | AIf condition yes no => simp_append (descend shadowed recs condition)
-                  (simp_append (descend shadowed recs yes) (descend shadowed recs no))
-            | AIfLet _ bound subject yes no => let locals : List Nat :=
-                  filter Nat (fun (id : Nat) => notb (mem Nat eq_nat id ctor_like)) bound in
-                simp_append (descend shadowed recs subject)
-                  (simp_append (descend (append Nat locals shadowed) recs yes) (descend shadowed recs no))
-            | ACoalesce operand fallback =>
-                simp_append(descend shadowed recs operand, descend shadowed recs fallback)
-            | APerform _ args => concat_map Ast SimpIssue (descend shadowed recs) args
-            | AHandle value clauses => simp_append(descend shadowed recs value, descend shadowed recs clauses)
-            | AClause _ bound body rest =>
-                simp_append (descend (append Nat bound shadowed) recs body) (descend shadowed recs rest)
-            | ADo xs => concat_map Ast SimpIssue (descend shadowed recs) xs
-            | AList xs => concat_map Ast SimpIssue (descend shadowed recs) xs
-            | AListSpread _ _ => concat_map Ast SimpIssue (descend shadowed recs) (ast_children a)
-            | ANamedCall _ _ => concat_map Ast SimpIssue (descend shadowed recs) (ast_children a)
-            end in
-          simp_append here kids
-      end) (ast_size root) initial_shadowed initial_recs root;
+    ast_collect_scoped SimpIssue True ctor_like (simp_node_issues ids ctor_like self)
+      (ast_size root) initial_shadowed initial_recs root;
 
 -- ctor_like: ids spelt with a capital, so refined pattern slots are told
 -- apart from binders; self: the definition's own name. The parameter
