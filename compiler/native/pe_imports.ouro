@@ -2,6 +2,7 @@
 -- Input library/function order is preserved; timestamps and hints are zero.
 
 import "pe_model.ouro", "../../std/natx.ouro";
+import "nat_index.ouro" as Index;
 
 inductive PeImportTable : Type :=
   | PeImportTableData : List Nat -> List (Pair Nat Nat) -> Nat -> Nat -> Nat -> PeImportTable;
@@ -57,12 +58,18 @@ def pe_validate_libraries : List PeLibrary -> Either PeError Unit :=
       else Left PeError Unit PeInvalidName end;
 
 def pe_validate_import_ids : List PeImport -> Either PeError Unit :=
-  fix pe_validate_import_ids (imports : List PeImport) : Either PeError Unit :=
-    match imports with | Nil => Right PeError Unit MkUnit
-    | Cons item rest => let name : Nat := pe_import_id item in
-      match elem PeImport
-          (fun (left : PeImport) (right : PeImport) => eq_nat (pe_import_id left) (pe_import_id right)) item rest with
-      | True => Left PeError Unit (PeDuplicateImport name) | False => pe_validate_import_ids rest end end;
+  fun (imports : List PeImport) =>
+    -- An earlier repeated ID takes precedence over any duplicate in its suffix.
+    let (MkPair _ duplicate) := foldr PeImport (Pair (Index.NatIndex Unit) (Maybe Nat))
+      (fun (item : PeImport) (suffix : Pair (Index.NatIndex Unit) (Maybe Nat)) =>
+        let (MkPair seen later) := suffix in
+        let name : Nat := pe_import_id item in
+        match Index.nat_index_lookup Unit seen name with
+        | Nothing => MkPair (Index.NatIndex Unit) (Maybe Nat) (Index.nat_index_set Unit name MkUnit seen) later
+        | Just _ => MkPair (Index.NatIndex Unit) (Maybe Nat) seen (Just Nat name) end)
+      (MkPair (Index.NatIndex Unit) (Maybe Nat) (Index.NatIndexEmpty Unit) (Nothing Nat)) imports in
+    match duplicate with | Nothing => Right PeError Unit MkUnit
+    | Just name => Left PeError Unit (PeDuplicateImport name) end;
 
 def pe_import_name_size (item : PeImport) : Nat :=
     match item with | PeNamedImport _ name => pe_align(2, add(3, length Nat name)) end;

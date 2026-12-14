@@ -1342,7 +1342,7 @@ sys.path.insert(0, "scripts")
 import native_tool_build as native
 from pathlib import Path
 from scoped_host_export_routes import FLAT_HOST_EXPORT_ROUTES
-from frontend_lower_lookup_test import append_helpers, elem_helpers
+from frontend_lower_lookup_test import append_helpers, elem_helpers, mem_nat_helpers
 with Path(os.environ["FAKE_EMIT_LOG"]).open("a") as log:
     log.write("emit\\n")
 source = "".join(Path(p).read_text() for p in sys.argv if p.endswith(".ouro"))
@@ -1403,6 +1403,8 @@ for index, name in enumerate(names):
         getters.append(append_helpers(gid))
     elif name == "elem_scope":
         getters.append(elem_helpers(gid, 10 + names.index("orb")))
+    elif name == "memNat":
+        getters.append(mem_nat_helpers(gid, 10 + names.index("eqNat")))
     elif name in pure_arities:
         arity = pure_arities[name]
         for step in reversed(range(arity)):

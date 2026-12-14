@@ -287,8 +287,16 @@ def whnf_checked_worker (fuel : Nat) (sig : CheckEnvironment) (term : CoreTerm) 
               | Z => False
               | S next => match head with | CApp prefix _ => spine_fits next prefix
                   | CRel _ => True | CInd _ => True | CConstruct _ _ _ => True
+                  -- No entry gives an empty String lookup. A matching axiom
+                  -- blocks older String bindings. Neither has a body to unfold.
+                  | CConst name => match check_environment_lookup name sig with
+                      | Nothing => True
+                      | Just entry =>
+                          if let MkEntry current _ body := (entry : Entry) then
+                            if let Nothing := (body : Maybe CoreTerm) then eqNat current name else False
+                          else False end
                   | CSort _ => False | CPi _ _ => False | CLam _ _ => False
-                  | CLetIn _ _ _ => False | CConst _ => False | CCase _ _ _ _ => False
+                  | CLetIn _ _ _ => False | CCase _ _ _ _ => False
                   | CFix _ _ _ _ _ => False | CStrBytes _ _ => False | CStrLit _ _ => False end
               end) remaining function
         end
@@ -395,11 +403,14 @@ def eq_term_list (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
 def eq_term_construct (i : Nat) (j : Nat) (np : Nat) (i2 : Nat) (j2 : Nat) (np2 : Nat) : Bool :=
     andb(eqNat i i2, andb(eqNat j j2, eqNat np np2));
 
+-- A direct match avoids two continuation closures per pair on the C backend.
 def eq_term_two
   (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool) (fuel : Nat) (a : CoreTerm) (b : CoreTerm)
   (a2 : CoreTerm) (b2 : CoreTerm) : NormalizeResult Bool :=
-    normalize_and_then (eq_term fuel a a2)
-      (fun (_matched : Unit) => eq_term fuel b b2);
+    match eq_term fuel a a2 with
+    | Normalized equal => if equal then eq_term fuel b b2 else Normalized Bool False
+    | NormalizeExhausted => NormalizeExhausted Bool
+    | NormalizeMalformed fault => NormalizeMalformed Bool fault end;
 
 def eq_term_let (eq_term : Nat -> CoreTerm -> CoreTerm -> NormalizeResult Bool)
   (fuel : Nat) (v : CoreTerm) (ty : CoreTerm) (body : CoreTerm)

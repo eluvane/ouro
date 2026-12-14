@@ -17,13 +17,15 @@ def lower_xvvar
     let resolved : Surface := resolve_var_fix env fixSelf locals n in
     -- Local names must reduce even when the remaining fuel is unknown.
     match resolved with
-    | SConstruct _ _ _ =>
-        match lower_implicit_constructor_head lower_run fuel' env er fixSelf locals
-            (match fuel' with | Z => Nothing (Pair CtorInfo (List Expr))
-             | S _ => implicit_ctor_head_resolved env n (Nil Expr) resolved
-             end) with
-        | InferredCtor term => VSurf term
-        | NoMarkedCtor => VSurf resolved | MarkedCtorWithoutHint => VSurf resolved end
+    | SConstruct _ _ nparams => match nparams with
+        | Z => VSurf resolved
+        | S _ => match lower_implicit_constructor_head lower_run fuel' env er fixSelf locals
+              (match fuel' with | Z => Nothing (Pair CtorInfo (List Expr))
+               | S _ => implicit_ctor_head_resolved env n (Nil Expr) resolved
+               end) with
+            | InferredCtor term => VSurf term
+            | NoMarkedCtor => VSurf resolved | MarkedCtorWithoutHint => VSurf resolved end
+        end
     | SConst _ =>
         -- Without arguments or an expected type, no implicit prefix can be inferred.
         match er with | Nothing => VSurf resolved
@@ -180,11 +182,13 @@ def lower_xvapp
         match spine with
         | MkPair name args => let resolved : Surface := resolve_var_fix env fixSelf locals name in
             match resolved with
-            | SConstruct _ _ _ =>
-                match lower_implicit_constructor_head lower_run fuel' env er fixSelf locals
-                    (implicit_ctor_head_resolved env name args resolved) with
-                | InferredCtor term => VSurf term | NoMarkedCtor => ordinary_app er
-                | MarkedCtorWithoutHint => ordinary_app (Nothing Surface) end
+            | SConstruct _ _ nparams => match nparams with
+                | Z => ordinary_app er
+                | S _ => match lower_implicit_constructor_head lower_run fuel' env er fixSelf locals
+                      (implicit_ctor_head_resolved env name args resolved) with
+                    | InferredCtor term => VSurf term | NoMarkedCtor => ordinary_app er
+                    | MarkedCtorWithoutHint => ordinary_app (Nothing Surface) end
+                end
             | SConst _ =>
                 match lower_implicit_function_head lower_run fuel' env er fixSelf locals
                     (implicit_def_head_resolved env name args resolved) with

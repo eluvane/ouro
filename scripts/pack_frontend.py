@@ -295,12 +295,21 @@ def eqNat : Nat -> Nat -> Bool :=
     end;
 """),
 )
+NAT_MEMBERSHIP_SOURCE_SHAPES = (
+    (NAT_EQUALITY_OWNER, "def", "memNat", """
+def memNat (x : Nat) : List Nat -> Bool :=
+  fix memNat (xs : List Nat) : Bool := match xs with | Nil => False
+    | Cons y ys => match eqNat x y with | True => True | False => memNat ys end
+    end;
+"""),
+)
 PRELUDE_ARITHMETIC_ROUTES = (
     ("add", PRELUDE_ARITHMETIC_OWNER),
     ("mul", PRELUDE_ARITHMETIC_OWNER),
     ("sub", PRELUDE_ARITHMETIC_OWNER),
     ("compareNat", NAT_COMPARE_OWNER),
     ("eqNat", NAT_EQUALITY_OWNER),
+    ("memNat", NAT_EQUALITY_OWNER),
 )
 PRELUDE_LIST_LENGTH_ROUTE = ("length", PRELUDE_ARITHMETIC_OWNER, 1)
 PRELUDE_LIST_LENGTH_SOURCE_SHAPES = (
@@ -899,6 +908,7 @@ def prelude_arithmetic_source_contract(sources, *, token_cache=None):
         if NAT_COMPARE_OWNER not in sources:
             raise RuntimeError("Nat equality comparison source is missing")
         require_source_shapes(sources, NAT_EQUALITY_SOURCE_SHAPES, "Nat equality", token_cache=token_cache)
+        require_source_shapes(sources, NAT_MEMBERSHIP_SOURCE_SHAPES, "Nat membership", token_cache=token_cache)
         values = token_cache[NAT_EQUALITY_OWNER].values
         expected, _comments = lex('import "../std/data.ouro";', "ouro")
         prefix = [token.value for token in expected]
@@ -909,6 +919,29 @@ def prelude_arithmetic_source_contract(sources, *, token_cache=None):
 def _curry_helper_body(function, result):
     return (f"static ouro_v *{function}(ouro_env *env0,ouro_v *arg){{"
             f"ouro_env *env=ouro_cons(arg,env0);(void)env;return {result};}}")
+
+
+def _membership_helper_bodies(gid, equality):
+    nil = f"ouro_t1_0_0_{gid}_"
+    cons = f"ouro_f2_0_0_{gid}_"
+    found = f"ouro_t1_0_0_2_0_0_{gid}_"
+    search = f"ouro_t2_0_0_2_0_0_{gid}_"
+    thunks = {nil: "ouro_ctor(1,0,0)", found: "ouro_ctor(0,0,0)",
+              search: "ouro_app(ouro_get(env,3),ouro_get(env,0))"}
+    results = {
+        f"ouro_f{gid}_": f"ouro_fix(ouro_f0_{gid}_,env)",
+        f"ouro_f0_{gid}_": ("ouro_case(ouro_get(env,0),2,(ouro_v *[]){"
+                            f"ouro_thunk({nil},env),ouro_clos({cons},env)}})"),
+        cons: f"ouro_clos(ouro_f0_2_0_0_{gid}_,env)",
+        f"ouro_f0_2_0_0_{gid}_": (f"ouro_case(ouro_app(ouro_app({equality}(),ouro_get(env,4)),"
+                                  "ouro_get(env,1)),2,(ouro_v *[]){"
+                                  f"ouro_thunk({found},env),ouro_thunk({search},env)}})"),
+    }
+    bodies = {function: _curry_helper_body(function, value) for function, value in results.items()}
+    for function, value in thunks.items():
+        bodies[function] = (f"static ouro_v *{function}(ouro_env *env,ouro_v *arg){{"
+                            f"(void)arg;(void)env;return {value};}}")
+    return bodies
 
 
 def _list_drop_helper_bodies(gid):
@@ -933,7 +966,7 @@ def _list_drop_helper_bodies(gid):
 
 def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                            module="", *, installed=False, static_index: StaticSymbolIndex | None = None):
-    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|length|append|drop)"\s*\)'
+    fast_pattern = r'\bouro_fast\s*\(\s*"(add|mul|sub|compareNat|eqNat|memNat|length|append|drop)"\s*\)'
     value_routes = (*PRELUDE_ARITHMETIC_ROUTES, PRELUDE_LIST_LENGTH_ROUTE[:2],
                     PRELUDE_LIST_APPEND_ROUTE[:2])
     if not module and PE_UNWIND_OWNER in units:
@@ -988,6 +1021,8 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
         removed_families.append(family)
         helpers = helpers_by_getter[gid]
         already_fast = text.count(fast) == 1
+        if name == "memNat" and already_fast and not installed:
+            raise RuntimeError("unexpected canonical Nat membership fast getter in raw emission")
         if name == "drop" and already_fast and not installed:
             raise RuntimeError("unexpected canonical list drop fast getter in raw emission")
         if already_fast and not helpers:
@@ -996,8 +1031,12 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
             raise RuntimeError("noncanonical installed canonical Nat/List fast value getter " + name)
         header, tail = _getter_envelope(getter, cache)
         if not already_fast:
-            initializer = (re.escape(f"ouro_fix(ouro_f{gid}_,env)") if name in ("append", "drop") else
-                           rf"ouro_(?:clos|fix)\(ouro_f{re.escape(gid)}_,env\)")
+            if name in ("append", "drop"):
+                initializer = re.escape(f"ouro_fix(ouro_f{gid}_,env)")
+            elif name == "memNat":
+                initializer = re.escape(f"ouro_clos(ouro_f{gid}_,env)")
+            else:
+                initializer = rf"ouro_(?:clos|fix)\(ouro_f{re.escape(gid)}_,env\)"
             raw = unique(re.escape(header) + initializer
                          + re.escape(tail), name + " getter", symbol=getter)
             replacements.append((raw.start(), raw.end(), fast))
@@ -1016,6 +1055,8 @@ def hook_prelude_arithmetic(text, units, canonical_units, entry, sources,
                     f"ouro_clos(ouro_f1_0_{gid}_,env),ouro_clos(ouro_f2_0_{gid}_,env)}})"),
             }
             exact_bodies = {function: _curry_helper_body(function, result) for function, result in expected.items()}
+        elif name == "memNat":
+            exact_bodies = _membership_helper_bodies(gid, getters["eqNat"])
         elif name == "drop":
             exact_bodies = _list_drop_helper_bodies(gid)
         else:

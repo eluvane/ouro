@@ -11,15 +11,21 @@ def parse_a_expr (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResu
 
 def parse_a_coalesce (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    bindValue Expr asExpr (parse fuel' MPipe toks pos extra)
-      (fun (lhs : Expr) (tail : List Token) (position : Nat) =>
-        if is_coalesce (peek tail) then match tail with
-          | Nil => PErr Value position
-          | Cons _ rest => bindValue Expr asExpr (parse fuel' MCoalesce rest (S position) extra)
-                (fun (rhs : Expr) (after : List Token) (end_pos : Nat) =>
-                  okExpr (ECoalesce lhs rhs) after end_pos)
+    let parsed : ParseResult Value := parse fuel' MPipe toks pos extra in
+    match parsed with
+    | PErr _ => parsed
+    | POk value tail position =>
+        if let VExpr lhs := (value : Value) then match tail with
+          | Nil => parsed
+          | Cons token rest =>
+              if is_coalesce token then
+                bindValue Expr asExpr (parse fuel' MCoalesce rest (S position) extra)
+                  (fun (rhs : Expr) (after : List Token) (end_pos : Nat) =>
+                    okExpr (ECoalesce lhs rhs) after end_pos)
+              else parsed
           end
-        else okExpr lhs tail position);
+        else PErr Value position
+    end;
 
 -- One arm per Mode, so the branch count is the size of the mode table.
 -- @bound(cyclo <= 132)
@@ -177,20 +183,25 @@ def parse_a_call_trailing_lambda (parse : Nat -> Mode -> List Token -> Nat -> Va
 
 def parse_a_apptail (parse : Nat -> Mode -> List Token -> Nat -> Value -> ParseResult Value)
   (fuel' : Nat) (toks : List Token) (pos : Nat) (extra : Value) : ParseResult Value :=
-    match asExpr extra with | Nothing => PErr Value pos
-    | Just head => match toks with | Nil => okExpr head toks pos
-        | Cons token tail =>
-            if is_atom_start token then
-              if is_lparen token then
-                bindValue Expr asExpr (parse_a_call_arguments parse fuel' head tail (S pos) extra)
-                  (fun (applied : Expr) (after : List Token) (next : Nat) =>
-                    parse_a_call_trailing_lambda parse fuel' applied after next extra)
-              else bindValue Expr asExpr (parse fuel' MAtom toks pos extra)
-                  (fun (a : Expr) (toks3 : List Token) (pos3 : Nat) =>
-                    parse fuel' MAppTail toks3 pos3 (VExpr (EApp head a)))
-            else okExpr head toks pos
-        end
-    end;
+    if let VExpr head := (extra : Value) then match toks with
+      | Nil => POk Value extra toks pos
+      | Cons token tail =>
+          if is_atom_start token then
+            let call_group : Bool := is_lparen token in
+            let parsed : ParseResult Value :=
+              if call_group then parse_a_call_arguments parse fuel' head tail (S pos) extra
+              else parse fuel' MAtom toks pos extra in
+            match parsed with
+            | PErr _ => parsed
+            | POk value rest past =>
+                if let VExpr term := (value : Value) then
+                  if call_group then parse_a_call_trailing_lambda parse fuel' term rest past extra
+                  else parse fuel' MAppTail rest past (VExpr (EApp head term))
+                else PErr Value past
+            end
+          else POk Value extra toks pos
+      end
+    else PErr Value pos;
 
 def parse_a_range_endpoint (start : Nat) (inclusive : Bool)
     (toks : List Token) (pos : Nat) : ParseResult Value :=

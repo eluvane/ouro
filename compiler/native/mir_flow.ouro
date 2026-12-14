@@ -88,17 +88,18 @@ private def mir_expand_block (edges : NatIndex (List Nat)) (state : Pair EntryIn
     match nat_index_lookup (List Nat) edges id with | Nothing => state
     | Just targets => foldl Nat (Pair EntryIndex (List Nat)) mir_discover_target state targets end;
 
--- The enclosing unit check observes only membership. No callback can
--- replace a frontier here. The final level still spends a convergence step.
-private def mir_declared_reachable (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
-    match fuel with | Z => Left MirError Unit MirResourceExhausted
+-- Validation and pruning observe only membership. No callback can replace
+-- a frontier here. The final level still spends a convergence step.
+private def mir_visit_reachable (A : Type) (fuel : Nat) (entry : Nat) (blocks : List MirBlock)
+    (finish : (Nat -> Bool) -> List MirBlock -> Either MirError A) : Either MirError A :=
+    match fuel with | Z => Left MirError A MirResourceExhausted
     | S _ => let edges : NatIndex (List Nat) := mir_successor_index blocks in
-      (fix visit (remaining : Nat) (seen : EntryIndex) (frontier : List Nat) : Either MirError Unit :=
-        match remaining with | Z => Left MirError Unit MirResourceExhausted
+      (fix visit (remaining : Nat) (seen : EntryIndex) (frontier : List Nat) : Either MirError A :=
+        match remaining with | Z => Left MirError A MirResourceExhausted
         | S next => match foldl Nat (Pair EntryIndex (List Nat)) (mir_expand_block edges)
                 (MkPair EntryIndex (List Nat) seen []) frontier with
             | MkPair updated pending => match pending with
-              | Nil => mir_require_reached (fun (id : Nat) =>
+              | Nil => finish (fun (id : Nat) =>
                   match entry_index_lookup id updated with | Nothing => False | Just _ => True end) blocks
               | Cons _ _ => visit next updated pending end end
         end) fuel (entry_index_reserve entry EntryIndexEmpty) [entry] end;
@@ -106,10 +107,9 @@ private def mir_declared_reachable (fuel : Nat) (entry : Nat) (blocks : List Mir
 -- CFG rewrites can use the same reachability check before publishing new blocks.
 def mir_reachable_blocks (fuel : Nat) (entry : Nat) (blocks : List MirBlock)
     : Either MirError (List MirBlock) :=
-    mapRight MirError (List Nat) (List MirBlock) (fun (reached : List Nat) =>
-      let contains : Nat -> Bool := mir_id_membership reached in
-      filter MirBlock (fun (block : MirBlock) => contains (mir_block_id block)) blocks)
-      (mir_reachable_ids_with (fun (work : Unit -> List Nat) => work MkUnit) fuel entry blocks);
+    mir_visit_reachable (List MirBlock) fuel entry blocks
+      (fun (contains : Nat -> Bool) (ordered : List MirBlock) => Right MirError (List MirBlock)
+        (filter MirBlock (fun (block : MirBlock) => contains (mir_block_id block)) ordered));
 
 private def mir_precedes (target : Nat) (block : MirBlock) : Bool :=
     match block with | MirBlockDef _ _ term => match term with
@@ -282,7 +282,7 @@ def mir_check_block_uses (facts : List MirBlockFact) : MirBlock -> Either MirErr
 private def mir_check_flow_by (run_unit : (Unit -> Either MirError Unit) -> Either MirError Unit)
     (solve : Unit -> Either MirError (List MirBlockFact))
     (fuel : Nat) (entry : Nat) (blocks : List MirBlock) : Either MirError Unit :=
-    match run_unit (fun (_ : Unit) => mir_declared_reachable fuel entry blocks) with
+    match run_unit (fun (_ : Unit) => mir_visit_reachable Unit fuel entry blocks mir_require_reached) with
     | Left err => Left MirError Unit err
     | Right _ => match solve MkUnit with | Left err => Left MirError Unit err
       | Right facts => run_unit (fun (_ : Unit) =>

@@ -51,9 +51,13 @@ private def codegen_with_shadow_symbol (A : Type) (program : MirProgram) (id : N
       | Just index => let runtime_id : Nat := codegen_runtime_id program in
         Right NativeCodegenError A (emit runtime_id (add(S runtime_id, index))) end end;
 
+private def codegen_has_root_slot : List CodegenSlot -> Bool :=
+    any CodegenSlot (fun (slot : CodegenSlot) => match slot with
+      | CodegenSlotAt _ ty _ => mir_type_equal ty MirManagedPtr end);
+
 def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
     (slots : List CodegenSlot) : Either NativeCodegenError (List CodegenAtom) :=
-    match codegen_root_slots slots with | Nil => codegen_ready ([] : List CodegenAtom) | Cons _ _ =>
+    match codegen_has_root_slot slots with | False => codegen_ready ([] : List CodegenAtom) | True =>
       codegen_with_shadow_symbol (List CodegenAtom) program id (fun (runtime_id : Nat) (descriptor : Nat) =>
         let offset : Nat := sub allocation 24 in
         codegen_join ([
@@ -70,7 +74,7 @@ def codegen_shadow_enter (program : MirProgram) (id : Nat) (allocation : Nat)
 
 def codegen_shadow_leave (program : MirProgram) (allocation : Nat) (slots : List CodegenSlot)
     (block : Nat) (site : Nat) : List CodegenAtom :=
-    match codegen_root_slots slots with | Nil => ([] : List CodegenAtom) | Cons _ _ =>
+    match codegen_has_root_slot slots with | False => ([] : List CodegenAtom) | True =>
       let offset : Nat := sub allocation 24 in
       let valid : CodegenLabel := CodegenSiteLabel block site 16 in
       codegen_join ([

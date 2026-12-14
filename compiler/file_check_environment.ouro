@@ -44,11 +44,11 @@ def entry_index_right_heavy (key : Nat) (value : EntryIndexValue)
 
 def entry_index_balance (key : Nat) (value : EntryIndexValue)
     (left : EntryIndex) (right : EntryIndex) : EntryIndex :=
-    if compiler_lt_nat(S (entry_index_height right), entry_index_height left) then
-      entry_index_left_heavy key value left right
-    else if compiler_lt_nat(S (entry_index_height left), entry_index_height right) then
-      entry_index_right_heavy key value left right
-    else entry_index_node key value left right;
+    let lh : Nat := entry_index_height left in
+    let rh : Nat := entry_index_height right in
+    if compiler_lt_nat(S rh, lh) then entry_index_left_heavy key value left right
+    else if compiler_lt_nat(S lh, rh) then entry_index_right_heavy key value left right
+    else EntryIndexNode (S (maxNat lh rh)) key value left right;
 
 -- Normalize a possibly Peano-built ID once, so comparisons inside the tree
 -- do not repeatedly decode its unary prefix in the extracted runtime.
@@ -172,9 +172,17 @@ def check_environment_const (name : Nat) (environment : CheckEnvironment) : Mayb
       else Nothing CoreTerm) tree;
 
 def check_environment_ind (name : Nat) (environment : CheckEnvironment) : Maybe IndDecl :=
-    if let Just entry := check_environment_lookup name environment then
-      if let MkIndEntry _ declaration := entry then Just IndDecl declaration else Nothing IndDecl
-    else Nothing IndDecl;
+    let (MkCheckEnvironment _ tree) := environment in
+    let canonical_name : Nat := add name Z in
+    (fix lookup (index : EntryIndex) : Maybe IndDecl :=
+      if let EntryIndexNode _ current value left right := index then
+        match compareNat canonical_name current with
+        | EQ =>
+            if let EntryIndexActual entry := value then
+              if let MkIndEntry _ declaration := entry then Just IndDecl declaration else Nothing IndDecl
+            else Nothing IndDecl
+        | LT => lookup left | GT => lookup right end
+      else Nothing IndDecl) tree;
 
 inductive IndexedDeclarationResult : Type :=
   | IndexedDeclarationsOk : CheckEnvironment -> IndexedDeclarationResult

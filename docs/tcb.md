@@ -377,6 +377,13 @@ the shared tag-0 nullary. It allocates the table on first use in the static
 bank. Each cell keeps its original tag, arity and child pointer, including
 when another inductive type uses the same constructor layout.
 
+For standalone C programs the Ouro emitter can write a closed chain of eight
+or more such constructors as a single `ouro_ctor_chain` call. The helper
+builds the same cells with `ouro_ctor`. The emitter checks the full chain,
+including the nullary base, within the original expression fuel. It does
+not infer a Nat type from the tags. Named bootstrap modules and browser
+emission retain the expanded form.
+
 Static cells are immutable and never released, so the runtime remembers the
 packed value of a successor chain rooted in the static bank. At most 1 MiB of
 such values is built in the static bank; past that bound, a result that needs
@@ -755,6 +762,13 @@ body and sole `std/data.ouro` import also bind the existing C equality.
 The installer requires the canonical Nat shape and representation and Bool
 constructors `True`, `False` in that order with the `ouro.bool` representation.
 Closures without that source owner do not receive this equality binding.
+
+The same owner supplies `memNat`. The installer verifies the typed source,
+the captured Nat followed by the List, and the seven generated helpers,
+including the call to that owner's `eqNat`. Only this definition can use the
+existing C membership operation. During lowering it can consult the current
+expression's index for the exact constant or inductive name list. Other
+queries use the normal List search. No index survives the expression.
 
 The same producer entry point also binds the canonical `std/prelude.ouro`
 `length` declaration to the existing C List length operation. This separate

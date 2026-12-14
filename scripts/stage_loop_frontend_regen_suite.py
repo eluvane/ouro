@@ -45,7 +45,7 @@ def write_fake_ouro1(path: Path) -> None:
 import os, sys
 sys.path.insert(0, "scripts")
 import pack_frontend as packer
-from frontend_lower_lookup_test import append_helpers, elem_helpers
+from frontend_lower_lookup_test import append_helpers, elem_helpers, mem_nat_helpers
 from scoped_host_export_routes import PACKED_FRONTEND_EXPORT_ROUTES
 args = sys.argv[1:]
 mod = ""
@@ -123,6 +123,8 @@ if definitions:
             print(append_helpers(gid), end="")
         elif name == "elem":
             print(elem_helpers(gid, gids["orb"]), end="")
+        elif name == "memNat":
+            print(mem_nat_helpers(gid, gids["eqNat"]), end="")
         else:
             for step in reversed(range(arity)):
                 suffix = "0_" * step + f"{gid}_"

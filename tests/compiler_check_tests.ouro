@@ -612,6 +612,14 @@ def checker_core_tests : List CheckerTest :=
     let whnf_neutral_spine (head : CoreTerm) : Bool :=
       let term : CoreTerm := CApp(CApp(head, CSort 0), CRel 1) in
       whnf_boundary 2 term term in
+    let environment : CheckEnvironment := check_environment_from_entries checker_test_signature in
+    let deferred (guard : Nat) (fuel : Nat) (term : CoreTerm) : CheckResult CoreTerm :=
+      infer_deferred guard fuel environment (Nil CoreTerm) 1 ([checker_test_zero] : List CoreTerm) (IGTerm term) in
+    let deferred_fault (term : CoreTerm) (accept : CheckCoreFault -> Bool) : Bool :=
+      match deferred 2 2 term with
+      | CheckOk _ => False
+      | CheckErr failure => if let CheckMalformedCore fault := (failure : CheckFailure) then accept fault else False
+      end in
     [ checker_test_assert "fix names do not affect conversion" checker_test_fix_alpha
     , checker_test_accept "accept fix with first recursive argument"
         (checker_test_with (FDef 50 checker_test_fix_pair_type (checker_test_fix_pair 50 0 2)))
@@ -664,6 +672,21 @@ def checker_core_tests : List CheckerTest :=
           else False)
     , checker_test_assert "structural equality exhaustion rejects"
         (notb (eqTerm(0, CRel 0, CRel 0)))
+    , checker_test_assert "constructor inference requires both budgets before lookup"
+        (andb (checker_test_resource_failure CoreTerm (deferred 1 2 checker_test_zero))
+          (checker_test_resource_failure CoreTerm (deferred 2 1 (CConstruct 10 2 0))))
+    , checker_test_assert "constructor inference returns the declared type with two steps"
+        (if let CheckOk actual := (deferred 2 2 checker_test_zero : CheckResult CoreTerm) then
+          eqTerm 4 actual checker_test_nat else False)
+    , checker_test_assert "constructor parameter errors precede index errors"
+        (deferred_fault (CConstruct 10 2 1) (fun (fault : CheckCoreFault) =>
+          if let CheckConstructorParameters := fault then True else False))
+    , checker_test_assert "unknown constructor preserves the family and index"
+        (deferred_fault (CConstruct 10 2 0) (fun (fault : CheckCoreFault) =>
+          if let CheckUnknownConstructor family index := fault then andb(eqNat family 10, eqNat index 2) else False))
+    , checker_test_assert "deferred local errors retain the original variable index"
+        (deferred_fault (CRel 3) (fun (fault : CheckCoreFault) =>
+          if let CheckUnboundVariable index := fault then eqNat index 3 else False))
     , checker_test_assert "direct sort projection preserves zero-fuel resource failure"
         (checker_test_resource_failure Nat (check_sort_indexed 0 check_environment_empty (CSort 37)))
     , checker_test_assert "direct sort projection preserves zero and nonzero levels with one fuel"

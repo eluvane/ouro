@@ -70,6 +70,8 @@ def mir_reach_graph_family : Bool :=
           mir_reach_terms) mir_reach_terms) mir_reach_terms;
 
 def native_mir_reachability_tests : List Test :=
+    let mixed : List MirBlock := [mir_reach_block 2 MirTrap, mir_reach_block 0 (MirJump 1),
+      mir_reach_block 3 MirTrap, mir_reach_block 0 (MirJump 2), mir_reach_block 1 MirTrap] in
     [mir_reach_same "Reachability retains every fuel boundary on a forward path" 0 mir_reach_linear,
       mir_reach_same "Reachability retains every fuel boundary with reversed blocks" 0 (reverse MirBlock mir_reach_linear),
       mir_reach_same "Reachability preserves diamond joins" 0 mir_reach_diamond,
@@ -92,6 +94,12 @@ def native_mir_reachability_tests : List Test :=
       mir_reach_same "Reachability keeps arbitrary-input empty graph behavior" 9 ([] : List MirBlock),
       mir_reach_same "Reachability keeps arbitrary-input absent entry behavior" 9 mir_reach_linear,
       mir_reach_same "Reachability preserves a self loop" 7 ([mir_reach_block(7, MirJump 7)] : List MirBlock),
+      assert_true "Pruning charges the final convergence step"
+        (match mir_reachable_blocks 1 0 mixed with | Left err => str_eq (mir_test_error_text err) "resource"
+          | Right _ => False end),
+      assert_true "Pruning keeps duplicate blocks and both sets of successors in source order"
+        (match mir_reachable_blocks 2 0 mixed with | Left _ => False
+          | Right kept => pe_bytes_equal (map MirBlock Nat mir_block_id kept) [2, 0, 0, 1] end),
       assert_true "Reachability matches 64 graphs, both block orders, two entries and nine fuels" mir_reach_graph_family,
       assert_eq "Reachability still spends the final convergence step"
         (mir_reach_result_text (mir_reachable 3 0 mir_reach_linear)) "resource",

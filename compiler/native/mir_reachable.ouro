@@ -50,9 +50,14 @@ def mir_reachable_program (limits : MirLimits) (checked : MirCheckedProgram) : E
     | Right seen =>
       let live (id : Nat) : Bool := match entry_index_lookup id seen with | Nothing => False | Just _ => True end in
       let keep (function : MirFunction) : Bool := live (mir_function_id function) in
-      if andb (all MirFunction keep functions) (all MirLibrary (fun (library : MirLibrary) =>
-          let (MirLibraryDef _ externs) := library in all MirExtern (fun (item : MirExtern) => live (mir_extern_id item)) externs) libraries)
-      then Right MirError (Maybe MirProgram) (Nothing MirProgram)
-      else Right MirError (Maybe MirProgram) (Just MirProgram
-        (MirProgramDef (filter MirFunction keep functions) objects
-          (concat_map MirLibrary MirLibrary (mir_keep_imports live) libraries) entry)) end;
+      let all_functions_live : Bool := all MirFunction keep functions in
+      let unchanged : Bool := if all_functions_live then
+        all MirLibrary (fun (library : MirLibrary) =>
+          let (MirLibraryDef _ externs) := library in
+          all MirExtern (fun (item : MirExtern) => live (mir_extern_id item)) externs) libraries
+        else False in
+      if unchanged then Right MirError (Maybe MirProgram) (Nothing MirProgram)
+      else
+        let kept : List MirFunction := if all_functions_live then functions else filter MirFunction keep functions in
+        Right MirError (Maybe MirProgram) (Just MirProgram
+          (MirProgramDef kept objects (concat_map MirLibrary MirLibrary (mir_keep_imports live) libraries) entry)) end;

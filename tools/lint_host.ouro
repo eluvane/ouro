@@ -179,8 +179,7 @@ def starts_uscore (cs : List Nat) : Bool := match cs with | Nil => False | Cons 
 def is_discard (st : InternState) (id : Nat) : Bool := orb(eqNat id Z, starts_uscore (name_codes_of st id));
 
 -- An unbound name is imported when the cone knows it and this file does not
--- declare it. Both lists are consulted per warning instead of materialising
--- their difference, which re-harvested the file once per known name.
+-- declare it.
 def keep_warn (st : InternState) (fields : List String)
     (known : List String) (local_names : List String) (w : Warning) : Bool := match w with
     | WUnbound n => let cs : List Nat := name_codes_of st n in
@@ -433,6 +432,20 @@ def prep_codes_with_imports (src : List Nat) : Pair ImpReg LintPrep :=
 
 def prep_codes (src : List Nat) : LintPrep := snd ImpReg LintPrep (prep_codes_with_imports src);
 
+-- Within one file, every WUnbound for the same ID has the same verdict.
+-- Cache only rejected IDs so repeated diagnostics keep their original order.
+private def lint_filter_warnings (keep : Warning -> Bool) (warnings : List Warning) : List Warning :=
+  (fix walk (pending : List Warning) (hidden : List Nat) : List Warning := match pending with
+    | Nil => wnil
+    | Cons warning rest =>
+        if let WUnbound id := warning then
+          if memIds hidden id then walk rest hidden
+          else if keep warning then wcons warning (walk rest hidden)
+          else walk rest (ncons id hidden)
+        else if keep warning then wcons warning (walk rest hidden)
+        else walk rest hidden
+    end) warnings (Nil Nat);
+
 -- known: bare names from the import cone and exact qualified names from each
 -- direct alias target. ctor_names follows the same identity distinction.
 -- Constructors are not `def` names, so keep_warn must see them as imported
@@ -449,7 +462,7 @@ def lint_lines (path : String) (src : String) (known : List String)
             let (MkLintLocalSymbols local_names rec_fields local_ctors) := harvest_local_symbols src in
             let imported : List String := append String known (append String ctor_names local_ctors) in
             map Warning String (show_warn path src st)
-              (filter Warning (keep_warn st rec_fields imported local_names)
+              (lint_filter_warnings (keep_warn st rec_fields imported local_names)
                 (lint_decls(st, file_scope st ds ctor_names, Nil Nat, ds)))
         end
     end;

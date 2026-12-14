@@ -152,14 +152,30 @@ def module_ctor_names : List Decl -> List Nat :=
         else go rest
     end;
 
+-- A fresh key always produces a node. Empty signals a duplicate so the
+-- caller can keep the original index without rebuilding the search path.
+private def module_insert_fresh_key (key : List Nat) : SourceNameIndex -> SourceNameIndex :=
+  fix insert (tree : SourceNameIndex) : SourceNameIndex := match tree with
+    | SourceNameIndexEmpty => source_name_index_node key Z SourceNameIndexEmpty SourceNameIndexEmpty
+    | SourceNameIndexNode _ current stored left right => match source_name_compare key current with
+      | EQ => SourceNameIndexEmpty
+      | LT => let updated : SourceNameIndex := insert left in
+          match updated with | SourceNameIndexEmpty => SourceNameIndexEmpty
+          | SourceNameIndexNode _ _ _ _ _ => source_name_index_balance current stored updated right end
+      | GT => let updated : SourceNameIndex := insert right in
+          match updated with | SourceNameIndexEmpty => SourceNameIndexEmpty
+          | SourceNameIndexNode _ _ _ _ _ => source_name_index_balance current stored left updated end
+      end
+    end;
+
 def module_collect_unique_names : List Nat -> List Nat -> SourceNameIndex
     -> Pair (List Nat) SourceNameIndex :=
   fix go (remaining : List Nat) (names : List Nat)
       (index : SourceNameIndex) : Pair (List Nat) SourceNameIndex :=
     match remaining with | Nil => MkPair (List Nat) SourceNameIndex names index
-    | Cons name rest => let key : List Nat := [name] in
-      match source_name_index_lookup key index with | Just _ => go rest names index
-      | Nothing => go rest (Cons Nat name names) (source_name_index_insert key Z index) end
+    | Cons name rest => let updated : SourceNameIndex := module_insert_fresh_key [name] index in
+      match updated with | SourceNameIndexEmpty => go rest names index
+      | SourceNameIndexNode _ _ _ _ _ => go rest (Cons Nat name names) updated end
     end;
 
 def module_visible_ctors (units : List SrcUnit) (paths : List Nat) : List Nat :=
@@ -175,10 +191,9 @@ def module_seed_names (owner : Nat) (names : List Nat)
     (initial : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
   (fix go (xs : List Nat) (seen : SourceNameIndex) (acc : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
     match xs with | Nil => acc
-    | Cons name rest => let key : List Nat := [name] in
-      match source_name_index_lookup key seen with | Just _ => go rest seen acc
-      | Nothing => go rest (source_name_index_insert key Z seen)
-            (Cons (Pair Nat Nat) (MkPair Nat Nat owner name) acc)
+    | Cons name rest => let updated : SourceNameIndex := module_insert_fresh_key [name] seen in
+      match updated with | SourceNameIndexEmpty => go rest seen acc
+      | SourceNameIndexNode _ _ _ _ _ => go rest updated (Cons (Pair Nat Nat) (MkPair Nat Nat owner name) acc)
       end
     end) names SourceNameIndexEmpty initial;
 
@@ -380,9 +395,9 @@ def module_duplicate_units (units : List SrcUnit) : Maybe Nat :=
   (fix go (remaining : List SrcUnit) (seen : SourceNameIndex) : Maybe Nat := match remaining with
     | Nil => Nothing Nat
     | Cons unit rest => let (MkSrcUnit path _) := unit in
-      let key : List Nat := [path] in
-      match source_name_index_lookup key seen with | Just _ => Just Nat path
-      | Nothing => go rest (source_name_index_insert key Z seen) end
+      let updated : SourceNameIndex := module_insert_fresh_key [path] seen in
+      match updated with | SourceNameIndexEmpty => Just Nat path
+      | SourceNameIndexNode _ _ _ _ _ => go rest updated end
     end) units SourceNameIndexEmpty;
 
 def module_ordinal (owner : Nat) : List Nat -> Maybe Nat :=
@@ -712,9 +727,8 @@ def module_unique_exports (rows : List (Pair Nat Nat)) : List (Pair Nat Nat) :=
       (index : SourceNameIndex) : List (Pair Nat Nat) :=
     match pending_rows with | Nil => seen
     | Cons item rest => let (MkPair short symbol) := item in
-      let key : List Nat := [short, symbol] in
-      match source_name_index_lookup key index with | Just _ => go rest seen index
-      | Nothing => go rest (Cons (Pair Nat Nat) (MkPair Nat Nat short symbol) seen)
-          (source_name_index_insert key Z index)
+      let updated : SourceNameIndex := module_insert_fresh_key [short, symbol] index in
+      match updated with | SourceNameIndexEmpty => go rest seen index
+      | SourceNameIndexNode _ _ _ _ _ => go rest (Cons (Pair Nat Nat) item seen) updated
       end
     end) rows (Nil (Pair Nat Nat)) SourceNameIndexEmpty;

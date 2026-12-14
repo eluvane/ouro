@@ -253,7 +253,27 @@ def c_escape_bytes : List Nat -> List Nat :=
   fix escape (bytes : List Nat) : List Nat :=
     match bytes with | Nil => [34, 41] | Cons byte rest => c_escape_octet_into byte (escape rest) end;
 
-def emit_work (budget : Nat) (mode : EMode) : List Nat :=
+-- Each unary constructor spends one expression step and one argument step.
+-- The nullary base also needs an expression step. Short chains stay inline.
+def c_chain_length : Nat -> JsIR -> Nat -> Maybe Nat :=
+  fix scan (fuel : Nat) (term : JsIR) (depth : Nat) : Maybe Nat :=
+    match fuel with | Z => Nothing Nat
+    | S next => if let JCtor _ tag fields := term then match fields with
+        | Nil => if compiler_lt_nat depth 8 then Nothing Nat
+            else if eqNat tag Z then Just Nat depth else Nothing Nat
+        | Cons child tail => match tail with
+            | Cons _ _ => Nothing Nat
+            | Nil => if eqNat tag 1 then match next with
+                | Z => Nothing Nat | S rest => scan rest child (S depth) end
+              else Nothing Nat
+            end
+        end
+      else Nothing Nat
+    end;
+
+def c_chain_prefix : List Nat := [111, 117, 114, 111, 95, 99, 116, 111, 114, 95, 99, 104, 97, 105, 110, 40];
+
+def emit_work_for (compact : Bool) (budget : Nat) (mode : EMode) : List Nat :=
   (fix emit (fuel : Nat) (m : EMode) (ordinary_head : Bool) : List Nat :=
     match fuel with
     | Z => c_fuel
@@ -289,12 +309,22 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
                     let unary_tag_one : Bool :=
                       match as0 with | Nil => eqNat tag 1 | Cons _ _ => False end in
                     if unary_tag_one then
-                      let argument : List Nat :=
-                        match fuel' with
-                        | Z => c_fuel
-                        | S remaining => emit remaining (EIr stack (prepend_c_path Z path) a0) False
-                        end in
-                      append Nat c_unary_ctor_one_prefix (append Nat argument c_arr_end)
+                      -- Scan only the outer constructor. A failed scan leaves the
+                      -- whole run on the original path, including any fuel error.
+                      let chain : Maybe Nat :=
+                        if compact then if ordinary_head then Nothing Nat else c_chain_length fuel j Z
+                        else Nothing Nat in
+                      match chain with
+                      | Just depth => append Nat c_chain_prefix (append Nat (showNat depth) c_rparen)
+                      | Nothing =>
+                          let argument : List Nat := match fuel' with
+                            | Z => c_fuel
+                            | S remaining =>
+                                let nested : Bool := if let JCtor _ _ _ := (a0 : JsIR) then True else False in
+                                emit remaining (EIr stack (prepend_c_path Z path) a0) nested
+                            end in
+                          append Nat c_unary_ctor_one_prefix (append Nat argument c_arr_end)
+                      end
                     else
                       append Nat c_ctor
                         (append Nat (showNat tag)
@@ -382,6 +412,8 @@ def emit_work (budget : Nat) (mode : EMode) : List Nat :=
         end
     end) budget mode False;
 
+def emit_work : Nat -> EMode -> List Nat := emit_work_for False;
+
 def big_fuel : Nat := mul(mul(mul ten ten, mul ten ten), mul ten ten);
 
 -- A fix parameter chain binds exactly like nested lambdas, so emit_defs_work
@@ -398,7 +430,7 @@ inductive DMode : Type :=
   | DList : List Nat -> List Nat -> Nat -> List JsIR -> DMode
   | DBranches : List Nat -> List Nat -> Nat -> List JsIR -> DMode;
 
-def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
+def emit_defs_for (render : Nat -> EMode -> List Nat) (budget : Nat) (mode : DMode) : List Nat :=
   (fix emit (fuel : Nat) (m : DMode) (ordinary_head : Bool) : List Nat :=
     match fuel with
     | Z => c_fuel
@@ -412,7 +444,7 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                 let inner : List Nat := Cons Nat n stack in
                 let bpath : List Nat := prepend_c_path Z path in
                 append Nat (emit fuel' (DIr inner bpath body) False)
-                  (emit_fn(path, emit_work(big_fuel, EIr inner bpath body)))
+                  (emit_fn(path, render(big_fuel, EIr inner bpath body)))
             | JLet n val body =>
                 let inner : List Nat := Cons Nat n stack in
                 let bpath : List Nat := prepend_c_path (S Z) path in
@@ -420,7 +452,7 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                   (emit fuel' (DIr stack (prepend_c_path Z path) val) False)
                   (append Nat (emit fuel' (DIr inner bpath body) False)
                     (emit_fn path
-                      (emit_work(big_fuel, EIr inner bpath body))))
+                      (render(big_fuel, EIr inner bpath body))))
             | JApp f a =>
                 let constructor : Maybe JsIR := if ordinary_head then Nothing JsIR else reshape_ctor_app j in
                 match constructor with
@@ -477,12 +509,14 @@ def emit_defs_work (budget : Nat) (mode : DMode) : List Nat :=
                     append Nat
                       (emit fuel' (DIr stack branch_path x) False)
                       (append Nat
-                        (emit_tfn branch_path (emit_work(big_fuel, EIr stack branch_path x)))
+                        (emit_tfn branch_path (render(big_fuel, EIr stack branch_path x)))
                         (emit fuel' (DBranches stack path (S i) xs') False))
                 end
             end
         end
     end) budget mode False;
+
+def emit_defs_work : Nat -> DMode -> List Nat := emit_defs_for emit_work;
 
 def emit_fwd (id : Nat) : List Nat := append Nat c_fwd_g (append Nat (showNat id) c_fwd_end);
 
@@ -493,22 +527,26 @@ def emit_fwds : List (Pair Nat JsIR) -> List Nat :=
     end;
 
 -- Root path is the global id, so function names cannot collide across pieces.
-def emit_global (id : Nat) (ir : JsIR) : List Nat :=
+def emit_global_for (render : Nat -> EMode -> List Nat) (id : Nat) (ir : JsIR) : List Nat :=
     let shown : List Nat := showNat id in
     let root : List Nat := append Nat shown (s1 95) in
-    append Nat (emit_defs_work(big_fuel, DIr (Nil Nat) root ir))
+    append Nat (emit_defs_for render big_fuel (DIr (Nil Nat) root ir))
       (append Nat c_cache (append Nat shown
           (append Nat c_semi_lf (append Nat c_fwd_g
               (append Nat shown (append Nat c_g_open
                   (append Nat shown (append Nat c_g_mid
                       (append Nat shown (append Nat c_g_eq
-                          (append Nat (emit_work(big_fuel, EIr (Nil Nat) root ir))
+                          (append Nat (render(big_fuel, EIr (Nil Nat) root ir))
                             (append Nat c_g_ret (append Nat shown c_g_end)))))))))))));
+
+-- A standalone C program uses the runtime helper. Module batches keep the
+-- exact expressions expected by the bootstrap bridge and browser emitter.
+def emit_global : Nat -> JsIR -> List Nat := emit_global_for (emit_work_for True);
 
 def emit_globals : List (Pair Nat JsIR) -> List Nat :=
   fix emit_globals (pieces : List (Pair Nat JsIR)) : List Nat := match pieces with
     | Nil => Nil Nat
-    | Cons p ps => match p with | MkPair id ir => append(Nat, emit_global id ir, emit_globals ps) end
+    | Cons p ps => match p with | MkPair id ir => append Nat (emit_global_for emit_work id ir) (emit_globals ps) end
     end;
 
 def lookup_name : List (Pair Nat (List Nat)) -> Nat -> List Nat :=

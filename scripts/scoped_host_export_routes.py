@@ -1,6 +1,7 @@
 BACKEND_EXPORT_ROUTES = (
     ("extract_term_with", "extract_term_with", ("compiler/extract.ouro",)),
     ("emit_global", "emit_global", ("compiler/print_c.ouro",)),
+    ("emit_globals", "emit_globals", ("compiler/print_c.ouro",)),
     ("emit_fwd", "emit_fwd", ("compiler/print_c.ouro",)),
     ("emit_export_names", "emit_export_names", ("compiler/print_c.ouro",)),
     ("emit_export_vals", "emit_export_vals", ("compiler/print_c.ouro",)),

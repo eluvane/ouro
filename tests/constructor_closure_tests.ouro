@@ -351,6 +351,23 @@ private def closure_test_unary_constructor_fuel : Bool :=
         "/*fuel*/undefined/*fuel*/undefined")
         (closure_test_application_fuel 3 ctor "ouro_ctor(1,1,(ouro_v *[]){ouro_g8()})" ""));
 
+private def closure_test_compact_chain : Bool :=
+    let chain : Nat -> JsIR -> JsIR :=
+      fix build (depth : Nat) (base : JsIR) : JsIR := match depth with
+        | Z => base | S rest => JCtor depth 1 [build rest base] end in
+    let zero : JsIR := JCtor 5 0 [] in
+    let render (compact : Bool) (fuel : Nat) (term : JsIR) : String :=
+      prim_string_of_char_codes (emit_work_for compact fuel (EIr [] [] term)) in
+    let unchanged (fuel : Nat) (term : JsIR) : Bool :=
+      prim_string_eq (render True fuel term) (render False fuel term) in
+    let eight : JsIR := chain 8 zero in
+    andb (prim_string_eq (render True 17 eight) "ouro_ctor_chain(8)")
+      (andb (unchanged 16 eight)
+        (andb (unchanged 15 (chain 7 zero))
+          (andb (unchanged 20 (chain 8 (JLam 10 (JVar 10))))
+            (andb (unchanged 20 (chain 8 (JCtor 5 2 [])))
+              (unchanged 20 (chain 8 (JCtor 5 1 [zero, zero])))))));
+
 private def closure_test_unary_constructor_path : Bool :=
     let ctor : JsIR := JCtor 0 1 [JCtor 0 1 [JLam 10 (JVar 10)]] in
     closure_test_application_fuel 6 ctor
@@ -405,6 +422,7 @@ def closure_test_laws : List ClosureLaw :=
     , ClosureLawResult "application C walks preserve fuel boundaries" closure_test_application_fuel_laws
     , ClosureLawResult "unary constructor C bytes preserve fuel boundaries" closure_test_unary_constructor_fuel
     , ClosureLawResult "nested unary constructors preserve closure paths" closure_test_unary_constructor_path
+    , ClosureLawResult "compact constructor chains preserve fuel, tags, arity and paths" closure_test_compact_chain
     , ClosureLawResult "C byte literals preserve octal digits and embedded NUL" closure_test_literal_c_laws
     , ClosureLawResult "a standalone C octet has no literal terminator"
         (prim_string_eq (prim_string_of_char_codes (c_escape_octet 255)) "\\377")
