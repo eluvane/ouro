@@ -1,16 +1,20 @@
 # Build and bootstrap
 
-The Python driver builds the current compiler from the repository's pinned
-C seed and Ouro sources. The checker runs as an Ouro program. The
-bootstrap still requires a host C compiler. Active builds and validation
-run without OCaml, opam, or Dune.
+To build the compiler for the first time, follow
+[Getting started](getting_started.md#build-the-bootstrap-toolchain).
+The [Python driver](../scripts/ouro_build.py) builds it from the pinned C
+seed and Ouro sources. The checker runs as an Ouro program. Bootstrap
+requires a host C compiler. Active builds and validation run without
+OCaml, opam or Dune.
 
-- For a first build, follow [Getting started](getting_started.md#build-the-bootstrap-toolchain).
-- To change [output paths](#entry-points) or limit [bootstrap workers](#bootstrap-workers-and-memory),
-  use the [build configuration](#configuration).
-- To investigate a build, check the [bootstrap reports](#bootstrap-reports)
-  and [cache model](#cache-model).
-- To verify or update generated files, follow [Generated artifacts and stage loop](#generated-artifacts-and-stage-loop).
+| Task | Where to start |
+| --- | --- |
+| Select outputs or limit workers | [Entry points](#entry-points), [configuration](#configuration) and [memory limits](#bootstrap-workers-and-memory) |
+| Trace compiler generation | [Five stages](#five-bootstrap-stages) and [pinned recovery inputs](#pinned-recovery-inputs) |
+| Diagnose an unexpected rebuild | [Bootstrap reports](#bootstrap-reports) and [cache keys](#cache-model) |
+| Compare compiler stages | [Stage loop and artifact checks](#generated-artifacts-and-stage-loop) |
+| Update generated documentation | [API regeneration](#regenerate-the-api-reference) |
+| Compare workloads | [Memory reports](#memory-reports) and [benchmarks](#benchmarks) |
 
 ## Entry points
 
@@ -295,9 +299,10 @@ protocol in [`lsp_suite.sh`](../scripts/lsp_suite.sh). Each session initialized,
 opened a valid buffer, changed it to an unknown-name error, restored it, closed
 it, and shut down. Assertions required the full-sync capability, four ordered
 diagnostic notifications (empty, `CHECK_FAIL`, empty, empty), matching URI,
-shutdown response, empty stderr, exit 0, and scratch-file removal. Checking
-used the frozen `scripts/ouro1.sh`, collector, and compiler with fuel `16000`.
-Git Bash must be able to create its process pipes: three preceding sandboxed
+shutdown response, empty stderr, exit 0, and scratch-file removal.
+
+Checking used the frozen `scripts/ouro1.sh`, collector, and compiler with fuel
+`16000`. Git Bash must be able to create its process pipes: three preceding sandboxed
 sessions could not launch the driver and emitted empty diagnostics for the
 invalid buffer; those failed runs are excluded from the successful range.
 
@@ -405,44 +410,53 @@ The worker count defaults to `auto`. Override it with `--jobs` or
 `OURO_JOBS`. Hosted compiler builds resolve the available CPU and memory
 budget before computing bootstrap keys.
 
-The transitional compiler bootstrap runs C0, bridge, bridge2, P1, and P2
-in order. Inside each stage, C builds and split frontend generation use the
-configured worker count. `--jobs 19` requests at most nineteen workers for
-each parallel step. The driver caps the request at 20 workers and applies the
-parent slot limit, CPU count, process affinity and whole-CPU Linux cgroup quota.
-Bootstrap freezes this request. Before each parallel step, it also checks
-available memory. On Linux it uses the smallest remaining allowance across
-the process's cgroup and its ancestors. Standalone scheduling reserves up to
-1024 MiB of headroom. A parent allocation already includes this reserve. A
-hard budget below 3072 MiB fails the bootstrap. The planner reserves
-512 MiB per additional C worker and 1 GiB per additional frontend worker.
-Concurrent source checks use a shared Windows job budget. On POSIX each check
-reserves its full 3 GiB allowance. The frontend retains memory-aware pool
-throttling. `--jobs 1` retains serial execution.
+The five stages run in order. Within each stage, C compilation and split
+frontend generation can use multiple workers. The driver caps a request
+such as `--jobs 19` at the smallest of the requested count, 20, the parent
+slot limit, CPU count, process affinity and whole-CPU Linux cgroup quota.
+Use `--jobs 1` for serial execution.
+
+Bootstrap fixes the CPU request, then checks available memory before each
+parallel step. On Linux it uses the smallest remaining allowance across
+the process's cgroup and its ancestors. A hard budget below 3072 MiB fails
+the bootstrap. Standalone scheduling reserves up to 1024 MiB of headroom.
+A parent allocation already includes this reserve.
+
+| Work | Memory reservation |
+| --- | --- |
+| Each additional C worker | 512 MiB |
+| Each additional frontend worker | 1 GiB, with further throttling based on available memory |
+| Concurrent source checks on Windows | Shared job budget |
+| Each source check on POSIX | Full 3 GiB allowance |
 
 ### Source checks and emission order
 
 Independent source checks run in parallel, with one CPU slot per check. P2
 combines compiler and acceptance source checks in one group. The coordinator
 writes results in source order and waits for the checks before starting emission.
+
 P1 keeps the checked program for `tests/compiler_abi_tests.ouro` in memory.
 With at least two source-check slots, it also retains the checked
 `compiler/pipeline.ouro` program for the `_pl` frontend unit. After each
 `CHECK_OK`, `--emit-c-after-checks` waits for ASCII `1` on stdin. The
-coordinator sends permission after every root is accepted. With two slots,
-ordinary checks share the second slot before the pipeline check starts.
+coordinator sends permission after every root is accepted.
+
+With two slots, ordinary checks share the second slot before the pipeline check starts.
 With one slot, `_pl` uses the ordinary translation-unit emission path.
+
 The ABI builder and frontend generator verify the C digest, producer, fuel,
 and ordered source hashes before using either result. The frontend generator
 applies the usual export checks and packs every unit for the P1/P2 comparison.
+
 The native ABI build and successor generation can run concurrently when the
 shared CPU and memory budget can fit both. ABI laws run after the checks
 and the ABI build. If the frontend allocation has 1 GiB for another worker,
 the P2 frontend queue can take one CPU slot after the ABI
 laws pass. With two requested slots this requires at least 7168 MiB for the
 two lanes. A running translation unit continues while the next unit starts.
-Report rows and the first reported failure keep the
-serial order of checks, ABI build and laws, frontend, backend, and link. Stage
+
+Report rows and the first reported failure keep the serial order of checks,
+ABI build and laws, frontend, backend, and link. Stage
 barriers remain serial. Frontend tasks start with
 the largest source closures; C compilation starts with the largest input files.
 Generated frontend modules over 1 MiB compile as pieces of about 512 KiB; a
@@ -454,11 +468,14 @@ Packing, linker inputs and report rows keep their original order.
 
 Every source check and serial command retains its 3 GiB memory limit and
 900-second timeout. The P2 ABI check, wait, emission and native build share
-one 900-second deadline from the start of the ABI check. On Windows, each
-parallel step also has a shared process-tree commit limit of 3 GiB plus the
+one 900-second deadline from the start of the ABI check.
+
+On Windows, each parallel step also has a shared process-tree commit limit of 3 GiB plus the
 planning estimate for each additional worker. Nested jobs retain each source
 check's limit inside that shared budget. Concurrent emission and ABI build
-share the phase allocation. The report's `requested_workers` field records the
+share the phase allocation.
+
+The report's `requested_workers` field records the
 frozen request; `workers` and `parallel_memory_mib` record the initial selection.
 Command rows record `workers`, `memory_mib`, `started_s` and `finished_s`, with
 `shared_memory_mib` for parallel source checks. A frontend command with
@@ -543,11 +560,14 @@ second handwritten stdlib unit list; missing units remain bootstrap failures.
 The [bootstrap input manifest](../compiler/bootstrap/c-bootstrap-v1.json) lists
 58 historical Ouro sources and two five-file runtime sets. It pins the
 size and SHA-256 of all 68 files, the archive and the committed stage0 pair.
-The C0 runtime matches that seed. The manifest's `syntax_refresh` records the
-reviewed parser backport that lets the bridge read current
-[ergonomic syntax](language/ergonomic_syntax.md), with its patch and member hashes.
-Its `lowering_refresh` records the composed Nat/ascription lowerer update with
-the exact source slices, original-to-Nat-to-ascription patches, and member hashes.
+The C0 runtime matches that seed.
+
+The manifest's `syntax_refresh` records the reviewed parser backport that lets the
+bridge read current [ergonomic syntax](language/ergonomic_syntax.md), with its
+patch and member hashes. Its `lowering_refresh` records the composed
+Nat/ascription lowerer update with the exact source slices,
+original-to-Nat-to-ascription patches, and member hashes.
+
 The historical checker, runtime, and stage0 pair retain their previous bytes.
 The lineage also records earlier seed and compatibility changes. These pinned
 inputs stay separate from the current source snapshot and its acceptance checks
@@ -765,12 +785,15 @@ checks a completion record and the binary hash before reuse, including reuse
 at another output path. Source timestamps are only launcher startup hints.
 Changing content with a preserved timestamp invalidates the build-tool key;
 changing only a timestamp does not require recompilation.
+
 Successful C emission has a separate receipt that also binds the ordered unit
 closure, build configuration, and emission modes. A later C compilation or link
 failure can retain that emission. Reuse rechecks its complete hash and installed
 host hooks before building shards, objects, and the final binary. This receipt
 does not replace the completed tool receipt; `--check` still rejects an
-unfinished build. The build report records this decision as `emission_cache`.
+unfinished build.
+
+The build report records this decision as `emission_cache`.
 The lint suite always invokes this receipt check before running its binary,
 including when only a build helper or a transitive import has changed.
 The builder also prepares every required companion beside the parent tool.
@@ -783,10 +806,12 @@ Each installed tool has a `.sources` manifest and a `.build.json` receipt with
 its cache decision, input hashes, and elapsed time. `--batch-report PATH` writes
 JSON to a new path or replaces a previous preparation report, and rejects the
 `.ouro` suffix on the requested or resolved path. `OURO_CACHE=0` or the
-driver's `--no-cache` forces fresh emission, compilation, and linking. Native
-tool builds take the C worker count from `--jobs` or the resolved configuration.
-The local scheduler bounds this count by the CPU and memory it assigns. An
-automatic standalone build accounts for available memory, with 2560 MiB for
+driver's `--no-cache` forces fresh emission, compilation, and linking.
+
+Native tool builds take the C worker count from `--jobs` or the resolved configuration.
+The local scheduler bounds this count by the CPU and memory it assigns.
+
+An automatic standalone build accounts for available memory, with 2560 MiB for
 the build driver and 512 MiB per worker. When available memory is unknown, it
 uses at most two workers. An explicit standalone `--jobs` sets the worker
 count. External memory and timeout limits still apply.
@@ -891,10 +916,11 @@ sh scripts/stage_loop.sh --promote
 
 ### Regenerate the API reference
 
-After changing a standard-library API or its generator, regenerate the
-committed pages in `docs/api/`. This command builds the documentation tool,
-writes the generated pages, and records suite output in `_build/doc_suite/`
-by default.
+When signatures, extracted comments or the [renderer](../tools/doc/model.ouro)
+change, regenerate the complete reference. The command builds the tool and
+replaces the tracked module pages and index in `docs/api/`. Preserve any
+needed local edits in the source or generator first. The default report
+directory is `_build/doc_suite/`.
 
 ```sh
 sh scripts/doc_suite.sh --regen
@@ -937,12 +963,14 @@ C-hosted `native-build` links the same `frontend_link` functions and routes
 `compile_checked_units_with_origin` through them. It passes the checked
 program directly to lowering. On a check failure, the driver renders an
 excerpt from the input files it already collected.
+
 The curried entry isolates compilation banks from the caller and copies its
 result and diagnostic metadata back into the caller's restored allocation
 context before freeing those banks. Caller closures and earlier results retain
-their existing lifetimes across later compilations. The focused
-[`frontend_link_selftest.c`](../runtime/frontend_link_selftest.c) probes cover
-caller output arguments, retained results, typed failures, nested contexts,
+their existing lifetimes across later compilations.
+
+The focused [`frontend_link_selftest.c`](../runtime/frontend_link_selftest.c)
+probes cover caller output arguments, retained results, typed failures, nested contexts,
 allocation-context restoration, and exact declaration replay under the shared
 memory limit. The compiler and PR gates remain required.
 
@@ -1010,10 +1038,13 @@ processes with a short inter-file pause; structured families use the same
 bounded path instead of retaining every source unit in one runtime arena.
 Global dead-code, duplication, trust, fact-dump, heavy, and all-family modes
 fail before starting when a scope exceeds the local safety limit. Narrow the
-scope for local work. Structured profiles also reject individual source files
+scope for local work.
+
+Structured profiles also reject individual source files
 larger than 40 KiB because the extracted frontend retains its arena for the
 process lifetime. Split a larger source, or use
 `OURO_ANALYZE_ALLOW_UNBOUNDED=1` only on a dedicated high-memory host.
+
 The production sweep uses one native process per file and allows larger sources.
 The memory suite uses the same opt-in to measure the largest production source
 under the `analyzer-drive-largest-file` budget in `quality/memory_budgets.json`.
@@ -1041,11 +1072,13 @@ Memory regressions belong in measured reports with the exact command, input,
 host, and peak RSS. Declaration-aware root checking adds a bounded second
 frontend pass to native check cases; its budgets include that measured cost.
 Raising a budget is not a substitute for fixing lifetime or growth bugs.
+
 The memory suite first builds the selected native tools with the separate
 3 GiB, 900-second preparation limit and records each build in
 `preparation.json`. Compilation failure blocks the suite. Existing execution
 RSS limits and wrapper-install cases then run unchanged; a cold native emitter
 is not charged to a formatter or analyzer execution budget.
+
 Preparation includes the measured formatter/analyzer install destinations and
 the formatter suite's own images, warming the checked content cache even when
 only installed tools were imported. Selecting one of those install cases still

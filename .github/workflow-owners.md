@@ -1,6 +1,8 @@
 # Review ownership
 
-Use the affected area to identify the review role.
+Match each affected area to its reviewer. Changes to triggers, permissions,
+cache publication, external actions or release publication require supply-chain
+review.
 
 | Area | Review role |
 | --- | --- |
@@ -14,6 +16,4 @@ Use the affected area to identify the review role.
 | RFCs, compatibility, public docs | Language or project maintainer |
 | Issue forms and community metadata | Triage and project maintainer |
 
-Follow [the procedure for adding a blocking gate](../docs/ci.md#adding-a-gate).
-Changes to triggers, permissions, cache publication, external actions, or
-release publication require supply-chain review.
+For a new blocking check, follow the [gate registration procedure](../docs/ci.md#adding-a-gate).

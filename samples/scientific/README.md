@@ -1,20 +1,16 @@
 # Typed external-tool execution
 
-This example shows how to pass typed inputs to an external process and
-construct a typed output after checking the process result. It uses ordinary
-Ouro library code.
+The runner accepts a typed invocation and returns either an error or
+evidence that the process exited successfully and produced an output file.
+Use a dedicated output path. The runner attempts to remove any existing file
+there before launch.
 
 ## Flow
 
-```text
-typed input
-  -> typed tool specification
-  -> typed invocation
-  -> external process
-  -> captured execution record
-  -> successful stage evidence
-  -> typed output with provenance
-```
+An invocation pairs typed inputs with a tool specification. The runner
+checks the invocation, records the process result and checks the output
+path. A stage can then use evidence of success to construct a typed output
+with provenance.
 
 | Module | Responsibility |
 | --- | --- |
@@ -33,8 +29,8 @@ The runner records the declared tool and version, ordered arguments and
 parameters, environment and determinism declarations, input identities, output
 contract, exit status, and stdout/stderr metadata.
 
-Use a dedicated output path. After validating the invocation, `runExternalTool`
-attempts to remove any existing file there. It refuses to launch if
+After validating the invocation and attempting to clear the output path,
+`runExternalTool` refuses to launch if
 `fs_file_exists` still reports a file. After a successful exit, it checks
 the path again. A file must be present to return `Right`. These checks
 cannot establish who wrote the file if another process shares the path.
@@ -68,8 +64,9 @@ correctness. Constructors remain public, so callers can construct evidence
 directly. The type indices distinguish stages but cannot certify that a caller
 used the runner.
 
-It is not a scheduler, workflow DSL, container runtime, cache, provenance
-database, or distributed executor.
+Scheduling, isolation, caching and persistence are outside the runner's scope.
+
+## Check the runner
 
 After [building the toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain),
 check the runner and its imports from the repository root in a POSIX-compatible
@@ -81,7 +78,5 @@ sh scripts/ouro1.sh check samples/scientific/external_tool.ouro
 
 Expect `CHECK_OK`. The [module checker](../../docs/tooling.md#check-and-evaluate)
 does not launch the external process. The [sample suite](../../docs/ci.md#validation-matrix)
-checks these four library modules and runs their fixture programs.
-
-The domain-specific examples are in
-[`samples/bioinformatics/`](../bioinformatics/README.md).
+checks these four library modules and runs the
+[domain fixtures](../bioinformatics/README.md).

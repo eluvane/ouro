@@ -1,6 +1,6 @@
 # std/byte_view.ouro
 
-Declarations: 9.
+[Module index](README.md) · 9 declarations
 
 ## inductive ByteViewError
 

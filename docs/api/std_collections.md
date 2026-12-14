@@ -2,7 +2,7 @@
 
 Practical collection helpers layered over the small prelude/listx core.
 
-Declarations: 26.
+[Module index](README.md) · 26 declarations
 
 ## def nth_maybe
 

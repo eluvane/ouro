@@ -2,7 +2,7 @@
 
 Parse and print JSON. Prefixed helper names reduce collisions in plain imports.
 
-Declarations: 40.
+[Module index](README.md) · 40 declarations
 
 ## inductive ParseR
 

@@ -2,7 +2,7 @@
 
 Sorted maps make generated tool output byte-reproducible; traversal order is key order.
 
-Declarations: 18.
+[Module index](README.md) · 18 declarations
 
 ## def Map
 

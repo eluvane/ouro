@@ -2,7 +2,7 @@
 
 Word32 bit ops. Standalone emit binds the same names through ouro_fast. The bodies also run in tools emitted without these bindings.
 
-Declarations: 15.
+[Module index](README.md) · 15 declarations
 
 ## def n32
 

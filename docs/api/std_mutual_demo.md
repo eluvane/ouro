@@ -2,7 +2,7 @@
 
 Mutually dependent even/odd evidence encoded as one indexed family.
 
-Declarations: 7.
+[Module index](README.md) · 7 declarations
 
 ## inductive Parity
 

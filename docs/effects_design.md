@@ -1,9 +1,13 @@
 # Effects and IO
 
-Use `IO A` for a program that interacts with the host and returns a value
-of type `A`. [Experimental handlers](#experimental-handlers) support a
-separate, restricted source rewrite. The compiler checks the resulting
-Core declarations and their imports without executing host operations.
+An `IO A` value describes a host action that returns an `A` when run.
+Checking a program validates the resulting Core declarations and their
+imports without performing those actions.
+
+- To sequence actions or handle a failure, start with [IO programs](#io-programs).
+- For files, streams or processes, check the [runtime support for your host](#runtime-surface).
+- For HTTP clients and loopback services, see [networking](#networking).
+- For the restricted source rewrite behind `perform` and `handle`, see [experimental handlers](#experimental-handlers).
 
 ## IO programs
 
@@ -154,8 +158,10 @@ The transitional C file host preserves file-content bytes by length, and
 String equality compares the full byte sequence, including bytes after NUL.
 Reads reject empty or NUL-containing paths, nonregular files, failed opens,
 sizes beyond the packed String limit, seeks, allocation, incomplete reads and
-failed closes with status 73. An empty String therefore denotes a successful
-empty read. C writes return Unit only after a successful direct open,
+failed closes with status 73. An empty `String` therefore denotes a successful
+empty read.
+
+C writes return `Unit` only after a successful direct open,
 complete byte transfer and close. A null converted path, an open/preparation
 failure, a failed or short transfer, and a failed close terminate with
 status 73. Failed transfers still attempt to close the file and can leave a
@@ -213,7 +219,9 @@ adapter checks source/stage owner and primary-group equality, and prepares the
 source attributes on the stage. Creation time, the DACL and its inheritance
 protection, and existing named streams follow the Windows replacement contract.
 Supported attribute bits are hidden, system, archive, normal, temporary and
-not-content-indexed. Read-only, reparse, sparse, compressed, encrypted, offline
+not-content-indexed.
+
+Read-only, reparse, sparse, compressed, encrypted, offline
 and other unsupported attribute modes are refused. The DACL's auto-inherited
 descriptor flag can be normalized by Windows while its ACEs and protection
 remain unchanged. Owner/group descriptors are bounded to 256 bytes each;

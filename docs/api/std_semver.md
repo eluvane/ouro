@@ -2,7 +2,7 @@
 
 Semver is intentionally partial: prerelease/build metadata is rejected rather than guessed. Range parsing is longest-operator-first so >= and <= are not split as single-character ops.
 
-Declarations: 29.
+[Module index](README.md) · 29 declarations
 
 ## inductive Semver
 

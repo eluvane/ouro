@@ -1,8 +1,9 @@
 # Roadmap
 
-The [native toolchain contract](design.md#native-toolchain-contract) sets the
-goal of a standalone Ouro release. The stages below define what each part of
-the transition must demonstrate.
+Ouro can emit native Windows programs, but building the compiler still
+requires a C toolchain. The [milestones](#transition-stages) describe how
+to reach a [standalone release](design.md#native-toolchain-contract).
+Each target needs its own [acceptance evidence](#acceptance-and-compatibility).
 
 ## Current direction
 
@@ -11,16 +12,17 @@ Python Core replay. The [transition baseline](build.md#native-transition-baselin
 records the recovery revision, earlier host dependencies and measurements.
 
 [Program builds](tooling.md#native-program-compile) can emit a Windows
-x86-64 PE32+ executable directly. Building the compiler still requires a
-[C bootstrap](build.md#c-bootstrap). Required build and validation steps
-depend on [host tools](build.md#native-transition-dependency-owners).
+x86-64 PE32+ executable directly. The [compiler bootstrap](build.md#c-bootstrap)
+and required validation still depend on [host tools](build.md#native-transition-dependency-owners).
+
 The [experimental Linux backend](architecture.md#experimental-linux-backend)
 can emit freestanding ELF64 images for a scalar subset. A Linux runtime,
 CLI target selection and a native seed remain outside that subset.
 
 ## Transition stages
 
-P0–P11 identify transition milestones. The C bootstrap also uses the names
+The table gives acceptance criteria for P0–P11. A stage number alone does
+not indicate completion. The C bootstrap also uses the names
 P1 and P2 for two successive compiler builds. It compares their generated
 frontend and backend C. P7 requires a separate comparison of complete
 unsigned native images.

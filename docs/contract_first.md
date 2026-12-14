@@ -1,21 +1,22 @@
 # Contract-first development
 
-Define required behavior, select and validate the checks for it, then change
-the implementation. Complete the task when the final revision satisfies the
-applicable mandatory contracts and the recorded results show what was checked.
-
-This standard applies to automated development in Ouro when the maintainer
+Apply this standard to automated development in Ouro when the maintainer
 directs its use, including subsequent development tasks in the repository.
 It supplements the [repository automation policy](../AGENTS.md),
 [contributor workflow](../CONTRIBUTING.md) and product specifications.
-Follow the permissions and scope of the task. During handoff or context
-recovery, carry forward this standard's location, the agreed requirements
-and scope, and the state of their contracts.
+Stay within the task's permissions and scope.
 
-For a small fix, start with the [contract record](#contract-record-template)
-and the [development workflow](#development-workflow). The
-[import example](#example-of-an-import-regression) separates the checker
-law from the end-to-end test needed to cover the same requirement.
+Define the required behavior and validate the checks before changing the
+implementation. Complete the task when the final revision satisfies the
+mandatory contracts and the recorded results show what was checked.
+
+For a small fix, begin with the [contract record](#contract-record-template)
+and follow the [development workflow](#development-workflow). The
+[import regression](#example-of-an-import-regression) shows why a checker
+law and an end-to-end test can both be necessary.
+
+During handoff or context recovery, preserve the location of this standard,
+the agreed requirements and scope, and the state of their contracts.
 
 `MUST` and `MUST NOT` express requirements. A departure from `SHOULD` requires
 a recorded reason and an assessment of its consequences. `MAY` permits a
@@ -260,19 +261,19 @@ Get approval before materially expanding scope or editing outside an agreed
 file list. Report dependencies blocked by scope and continue independent
 authorized work.
 
-Discuss changes to syntax, typechecking, acceptance, the checker or trusted
-boundary, `Ouro.seal`, `Ouro.lock`, the package CLI, Core artifacts,
-compatibility-sensitive commands, and bootstrap policy before implementation.
-Use the RFC process for substantial decisions about the language, trust
-boundary, compatibility, packages, runtime, or repository architecture.
-Include the alternatives and migration consequences reviewers need.
-Small bug fixes, internal refactors, documentation corrections, and work
-that implements an accepted contract are exempt from the RFC process.
-Follow the applicable scope and trust approval requirements in each case.
-Record the chosen behavior and its material compatibility and trust effects
-when seeking the maintainer's approval.
-[Choose a change](../CONTRIBUTING.md#choose-a-change) ·
-[Ouro RFC process](rfc/README.md)
+Before implementation, [discuss changes](../CONTRIBUTING.md#choose-a-change)
+to syntax, typechecking, acceptance, the checker or trusted boundary,
+`Ouro.seal`, `Ouro.lock`, the package CLI, Core artifacts,
+compatibility-sensitive commands and bootstrap policy.
+
+Follow the [RFC process](rfc/README.md#process) for substantial decisions
+about the language, trust boundary, compatibility, packages, runtime or
+repository architecture. Include alternatives and migration consequences.
+Small fixes, internal refactors, documentation corrections and work that
+implements an accepted contract do not require an RFC.
+
+Scope and trust approval requirements still apply. When seeking approval,
+record the chosen behavior and its material compatibility and trust effects.
 
 ## Ouro subsystem contracts
 

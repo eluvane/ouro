@@ -1,66 +1,45 @@
-# Typed bioinformatics examples
+# Typechecking bioinformatics fixtures
 
-These fixtures represent bioinformatics workflow states as Ouro types. They
-use the [external-tool layer](../scientific/README.md) to check process
-outcomes and the compatibility of declared stage inputs. The sample suite
-runs fixture executables locally.
+These compiler fixtures use type indices to distinguish declared input,
+output and process states. They exercise type compatibility on local fixture
+data. They do not parse scientific files or verify sample identity,
+biological assumptions or scientific results.
 
 ## RNA-seq slice
 
-`hela_rnaseq.ouro` models:
-
-```text
-unchecked paired-end human FASTQ
-  -> validation process
-  -> validated FASTQ
-  -> alignment against GRCh38
-  -> unsorted, unindexed GRCh38 BAM
-```
-
-The sample preserves the declared input identities and process record in the
-derived artifact provenance.
+[`hela_rnaseq.ouro`](hela_rnaseq.ouro) distinguishes unchecked and validated
+paired-end human FASTQ values. Its output type records an unsorted,
+unindexed GRCh38 BAM. The derived artifact retains the declared input
+identities and the process record.
 
 ## Variant-calling slice
 
-`variant_calling.ouro` models:
-
-```text
-coordinate-sorted, indexed GRCh38 BAM
-  + GRCh38 reference
-  -> variant-calling process
-  -> raw GRCh38 VCF
-  -> filtering process
-  -> filtered GRCh38 VCF
-```
+[`variant_calling.ouro`](variant_calling.ouro) distinguishes raw and
+filtered GRCh38 VCF values. Its input types record the reference build
+and the sort and index states of the BAM.
 
 ## Checked states
 
-The shared model distinguishes, among other indices:
+The [shared types](bio.ouro) distinguish the following states.
 
-- human and mouse organisms;
-- GRCh37, GRCh38, and GRCm39 genome builds;
-- single-end and paired-end reads;
-- unchecked and validated FASTQ;
-- unsorted/sorted and unindexed/indexed BAM;
-- samples-by-genes and cells-by-genes expression matrices;
-- raw and normalized expression;
-- raw and filtered VCF.
+| Property | Values represented in the fixtures |
+| --- | --- |
+| Organism | Human or mouse |
+| Genome build | GRCh37, GRCh38 or GRCm39 |
+| FASTQ | Single-end or paired-end, unchecked or validated |
+| BAM | Sorted or unsorted, indexed or unindexed |
+| Expression matrix | Samples or cells by genes, raw or normalized |
+| VCF | Raw or filtered |
 
-Negative fixtures demonstrate that the typechecker rejects combinations such as
-unchecked reads at alignment, mismatched genome builds, unindexed BAM input,
-double normalization, filtered VCF passed to the filtering stage, and evidence
-from the wrong process stage.
+Negative fixtures cover unchecked reads, mismatched builds, missing indexes,
+repeated normalization or filtering, and evidence from a different stage.
 
 ## What the examples establish
 
-The [process boundary](../scientific/README.md#process-boundary) controls
-construction of successful stage evidence; the indices above check domain
-compatibility.
-
-The examples do not parse FASTQ, BAM, VCF, GTF, reference, or matrix contents.
-They do not verify biological assumptions, sample identity, or scientific
-correctness. Process and reproducibility limits are defined in the
-[reusable layer](../scientific/README.md#identity-and-reproducibility).
+The [external-tool runner](../scientific/README.md#process-boundary) checks
+process outcomes. Its evidence types distinguish stages, but their public
+constructors also allow callers to create values directly. See the
+[limits on reproducibility](../scientific/README.md#identity-and-reproducibility).
 
 ## Run the suite
 

@@ -1,18 +1,19 @@
 # Core artifacts and checked snapshots
 
-Use `ouro.checked-program.v1` to compare what the compiler checked before
-and after a source transformation. The [archived JSON format](#archived-json-format)
-describes inputs to the retired replay tools. Neither format can be loaded
-as an accepted program.
+Use a checked snapshot to compare source transformations. Use the
+[archived JSON format](#archived-json-format) only to interpret historical
+replay fixtures. Neither format can be loaded as an accepted program.
 
 ## Current checked snapshot
 
-Run `check` with [`--emit-checked-program`](tooling.md#check-and-evaluate)
-for each input with the same compiler and fuel. Use separate output paths
-and compare the entire files only if both commands succeed. The
-[C driver](../runtime/bootstrap.c) serializes the program before opening
-the destination. A failed check or serialization can leave an older file
-in place. A failed write or close can leave incomplete output.
+A failed check or serialization can leave an older file in place. A failed
+write or close can leave incomplete output. The [C driver](../runtime/bootstrap.c)
+serializes the program before opening the destination.
+
+1. Choose separate output paths for the original and transformed sources.
+2. Run [`check --emit-checked-program`](tooling.md#check-and-evaluate)
+   on each source with the same compiler and fuel.
+3. Compare the entire files only if both commands succeed.
 
 The [Ouro serializer](../compiler/checked_program_output.ouro) writes two
 ASCII lines, each terminated by LF. The first is `ouro.checked-program.v1`.

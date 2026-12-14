@@ -2,7 +2,7 @@
 
 Workspace, temp-path, backup, and file workflow helpers.
 
-Declarations: 23.
+[Module index](README.md) · 23 declarations
 
 ## inductive Workspace
 

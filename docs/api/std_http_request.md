@@ -1,6 +1,6 @@
 # std/http_request.ouro
 
-Declarations: 4.
+[Module index](README.md) · 4 declarations
 
 ## inductive HttpRequestError
 

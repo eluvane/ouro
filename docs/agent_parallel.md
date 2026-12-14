@@ -1,14 +1,15 @@
-# Parallel agent lanes for language work
+# Coordinate parallel work on Ouro
 
-Use this workflow for authorized parallel work. Each lane has one outcome,
-one owner and an exact set of files it can change. The coordinator manages
-reservations and Git integration on local `main` by default. Follow the
+Use this workflow only for authorized parallel work. Give each task one
+outcome, one owner and an exact set of files. The coordinator reserves
+paths and integrates changes on local `main` by default. Follow the
 [repository automation policy](../AGENTS.md#collaboration-and-integration)
-for worktrees, integration and publication. Issues, PRs, branches and
-remote coordination require maintainer authorization.
+for worktrees and publication. Issues, pull requests, branches and remote
+coordination require maintainer authorization.
 
-Keep at most ten unfinished engineering tasks, including reserved, running,
-validating, under review, ready, and blocked tasks. Count each until integration
+Keep at most ten unfinished engineering tasks. Count each task from
+reservation through execution, validation, review and integration.
+Ready and blocked tasks still count. Release a slot only after integration
 or explicit cancellation.
 
 ## 1. Start and replenish the queue

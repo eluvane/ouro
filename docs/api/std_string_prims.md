@@ -2,7 +2,7 @@
 
 Shared checked String identities, without IO or platform dependencies. Analyzer cores and the runtime import the same declarations so their cones can be combined without duplicate String or primitive declarations.
 
-Declarations: 17.
+[Module index](README.md) · 17 declarations
 
 ## intrinsic String
 

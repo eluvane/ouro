@@ -2,7 +2,7 @@
 
 Accessibility stays projection-only until the termination checker accepts nested Acc recursion.
 
-Declarations: 7.
+[Module index](README.md) · 7 declarations
 
 ## inductive Unit
 

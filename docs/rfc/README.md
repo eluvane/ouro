@@ -1,15 +1,18 @@
 # Ouro RFCs
 
-Use an RFC to record a substantial decision about the language, trust
-boundary, compatibility, packages, runtime, or repository architecture.
-Include the alternatives and migration consequences that reviewers need to
-evaluate the decision.
-
-Use the [RFC index](#index) to find a decision. This page also records
-[systems design decisions](#systems-design-decisions) and
-[RFC 0006 on browser extension libraries](#rfc-0006-browser-extension-libraries).
+Look up a decision in the [RFC index](#index), the
+[systems design decisions](#systems-design-decisions) or the
+[browser extension proposal](#rfc-0006-browser-extension-libraries).
+Check the [reference for this revision](../README.md) for implemented behavior.
+A proposal may have an experimental implementation. An accepted decision may
+describe an earlier or narrower implementation.
 
 ## Process
+
+Use an RFC for a substantial change to the language, trust boundary,
+compatibility, packages, runtime or repository architecture. Small fixes,
+internal refactors, documentation corrections and work already specified by
+an accepted contract do not need an RFC.
 
 1. Copy the [RFC template](0000-template.md) to the next available number.
    The [index](#index) includes RFCs recorded on this page.
@@ -22,24 +25,16 @@ Use the [RFC index](#index) to find a decision. This page also records
 5. Link the implementation pull requests and the reference pages for the
    behavior they implement.
 
-Small bug fixes, internal refactors, documentation corrections, and behavior
-already fixed by an accepted contract do not need an RFC.
-
 ## Index
 
 | RFC | Status | Topic |
 | --- | --- | --- |
 | [0001](0001-strict-syntax-cleanup.md) | Accepted | Strict project syntax and quality policy |
 | [0002](0002-kernel-core-artifact.md) | Superseded | Archived kernel core-artifact schema |
-| [0003](0003-ouro-std-http-async-crypto.md) | Accepted | Word, crypto, HTTP-message, and sequential sleep library slice |
+| [0003](0003-ouro-std-http-async-crypto.md) | Accepted | Word operations, cryptography, HTTP messages and sequential sleep |
 | [0004](0004-module-identity.md) | Proposed | Source module identity and import names |
 | [0005](0005-performance-execution-contracts.md) | Accepted | Proof relevance, affine buffers, and specialized Win64 execution |
 | [0006](#rfc-0006-browser-extension-libraries) | Proposed | Experimental WebAssembly libraries for browser extensions |
-
-Status records the design decision. A proposed RFC may already have an
-experimental implementation. An accepted RFC can describe a narrower or
-earlier implementation than the current one. Check the [canonical
-reference](../README.md), source, and tests for the behavior in this revision.
 
 ## Systems design decisions
 
@@ -300,10 +295,12 @@ rejection fixtures. The browser source collector reaches Win64 dependencies
 through the `std/string.ouro` import of `std/runtime.ouro`. Ordinary imports
 of `std/bytes.ouro`, `std/jsonrpc.ouro`, and `std/crypto.ouro` exceed its
 32-file limit. A direct import of `std/string_prims.ouro` fits the limit.
-Ouro accepts a call to `prim_string_length` on a string selected at runtime.
+
+The [String fixture](../../tests/browser/unsupported_wasm_string_length.ouro)
+passes checking with a call to `prim_string_length` on a string selected at runtime.
 The browser driver has no executable binding for it, and Clang reports
 `unsupported browser String primitive ouro.string.length`.
-[String fixture](../../tests/browser/unsupported_wasm_string_length.ouro)
+
 Extensions can import the portable `std/byte_validation.ouro` directly.
 Its balanced traversal checks the octet range and returns the exact length
 or first error offset. The packaged module validated all 16,384 elements
@@ -377,8 +374,9 @@ and outputs. With `--locked`, the builder requires a trusted version 2
 `Ouro.lock` and verifies each imported package tree. A native-installed package
 built successfully in this mode and the builder rejected a modified binary
 asset in the vendor tree. Repeated and relocated locked builds on the same
-Windows host produced identical artifacts and receipts. A Windows rollback
-test restored both previous package directories and the original lock after
+Windows host produced identical artifacts and receipts.
+
+A Windows rollback test restored both previous package directories and the original lock after
 replacement of `Ouro.lock` failed. A fresh copy of a completed installation
 with two binary packages passed `verify --sha256`. Verification rejected
 a changed asset in a separate copy and refused the project with a publication

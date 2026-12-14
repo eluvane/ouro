@@ -2,7 +2,7 @@
 
 Path helpers use POSIX spelling because package and doc artifacts store slash paths.
 
-Declarations: 27.
+[Module index](README.md) · 27 declarations
 
 ## def path_sep
 

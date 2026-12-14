@@ -4,21 +4,16 @@
 - Authors: Ouro maintainers
 - Created: 2026-08-20
 
-This RFC records the retired JSON replay interface. The archived schema
-preserves the original format. See
-[checked snapshots and retained contracts](../kernel_core_artifact.md) for
-the compiler-owned checking path.
-
 ## Summary
 
-The independent kernel replay tools consumed a single versioned JSON format,
-`ouro.kernel-core-artifact.v1`. It carried candidate declarations from an
-untrusted Core producer to the replay tools. The compiler now emits
-[`ouro.checked-program.v1`](../kernel_core_artifact.md#current-checked-snapshot)
-for comparison after checking succeeds.
+The retired kernel replay tools read candidate declarations from
+`ouro.kernel-core-artifact.v1`, a versioned JSON format for untrusted Core.
+Generated C, caches, frontend syntax trees and module artifacts were outside
+that format.
 
-Generated C, compiler caches, frontend ASTs, and module artifacts were outside
-the replay format. Reuse confers no checking authority.
+The compiler now emits a [checked snapshot](../kernel_core_artifact.md#current-checked-snapshot)
+for comparison after checking succeeds. Neither format grants acceptance
+when reused.
 
 ## Motivation
 
@@ -58,7 +53,7 @@ and kernel checking from a fresh environment.
 ## Validation and documentation
 
 The original validation plan covered the schema, host validator, artifact
-emission, positive and negative corpus, and kernel replay. Today the
+emission, positive and negative cases, and kernel replay. The
 [retained laws](../../tests/compiler_retained_tests.ouro) exercise semantic
 contracts in Ouro. See [compiler checking](../kernel_design.md) and the
 [trusted computing base](../tcb.md) for current acceptance rules.

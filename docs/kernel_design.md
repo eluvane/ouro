@@ -1,10 +1,15 @@
 # Compiler checking
 
-The [declaration checker](../compiler/file_elab.ouro) checks an ordered list
-of Core declarations. It returns the complete environment or the first
-failure. The frontend, program builds, evaluation, compiler-source builds and
-LSP use this checker. The independent OCaml and Python replay tools are
-[retired](kernel_core_artifact.md#archived-json-format).
+The [declaration checker](../compiler/file_elab.ouro) takes an ordered
+list of Core declarations. It returns a complete environment or the first
+failure. The frontend, program builds, evaluation, compiler builds and
+language server share this checker. The independent OCaml and Python
+[replay tools](kernel_core_artifact.md#archived-json-format) are retired.
+
+For a new caller, choose an [entry point](#entry-points-and-results) and
+supply the complete import closure. For a failing check, start with
+[the rejection](#reading-a-rejection), then check [resource limits](#resource-limits)
+and the [regression commands](#regression-commands).
 
 ## Core and declarations
 

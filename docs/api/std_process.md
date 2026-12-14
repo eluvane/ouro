@@ -2,7 +2,7 @@
 
 Small process/CLI helpers are wrappers over std/io and std/args.
 
-Declarations: 55.
+[Module index](README.md) · 55 declarations
 
 ## inductive ProcessError
 

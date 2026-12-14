@@ -1,26 +1,26 @@
 # Stability and compatibility
 
-Ouro is pre-1.0 research software. Check these compatibility rules before
-upgrading code, package files, or tool automation.
+Ouro is pre-1.0 research software. The `0.x` series permits
+[breaking changes](#what-counts-as-breaking). Before upgrading, check the
+[policy for each interface](#current-promises) and the
+[import migration guide](#import-migration).
 
 ## Versioning
 
-Release tags and shared version files are defined in [Releasing](releasing.md#version).
-
-During the `0.x` series, breaking changes are allowed. A breaking user-visible
-change must be documented in its canonical page, covered by tests or fixtures, and
-accompanied by migration guidance. A substantial language or trust-boundary
-change also needs an RFC.
+[Releasing](releasing.md#version) identifies release tags and shared version
+files. For each breaking user-visible change, update the canonical page,
+add tests or fixtures, and explain how to migrate. Substantial language or
+trust-boundary changes also need an [RFC](rfc/README.md#process).
 
 ## Current promises
 
 | Surface | Pre-1.0 policy |
 | --- | --- |
 | Kernel/core acceptance | Changes are deliberate, tested against valid and invalid corpora, and documented with the trust boundary. |
-| Surface syntax and semantics | May evolve; examples, diagnostics, formatter behavior, and docs move with the change. |
-| Standard library | Module names and signatures may change; generated API pages and samples are updated together. |
+| Surface syntax and semantics | May evolve. Update examples, diagnostics, formatting and documentation together. |
+| Standard library | Module names and signatures may change. Update generated API pages and samples together. |
 | CLI and tools | Commands may evolve. The [focused validation suites](ci.md#validation-matrix) cover tool behavior. The [documentation gate](ci.md#documentation-and-repository-checks) covers repository paths, links, and selected examples. |
-| Diagnostic codes | Stable codes are preferred within a release line; replacements are recorded when a code changes. |
+| Diagnostic codes | Prefer stable codes within a release line. Record replacements when a code changes. |
 | Package files | `Ouro.seal` and `Ouro.lock` are experimental and may require migration. |
 | Core artifact schema | A breaking encoding receives a new version identifier rather than silent reinterpretation. |
 | Generated bootstrap artifacts | Internal implementation inputs, not a user API. |
@@ -33,15 +33,14 @@ trusted components are also part of this policy.
 
 ## Experimental areas
 
-The following areas are especially likely to change before 1.0:
+Before 1.0, expect changes in these areas.
 
-- effect-handler syntax and semantics;
-- package and registry conventions;
-- LSP behavior and editor integration;
-- runtime and IO breadth;
-- module and import ergonomics;
-- self-hosting and bootstrap artifacts;
-- generated-development and synthesis interfaces.
+- Effect handlers and runtime IO
+- Package formats and registry conventions
+- Language server and editor integration
+- Modules and imports
+- Self-hosting and bootstrap artifacts
+- Code generation and synthesis interfaces
 
 ## Import migration
 

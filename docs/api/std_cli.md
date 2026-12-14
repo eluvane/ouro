@@ -2,7 +2,7 @@
 
 Typed command-line helpers built on std/args and std/text.
 
-Declarations: 18.
+[Module index](README.md) · 18 declarations
 
 ## inductive CliError
 

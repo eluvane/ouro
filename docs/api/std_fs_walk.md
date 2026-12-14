@@ -2,7 +2,7 @@
 
 Detailed checked-walk status for security-sensitive inventory callers.
 
-Declarations: 7.
+[Module index](README.md) · 7 declarations
 
 ## inductive FsWalkResult
 

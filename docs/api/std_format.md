@@ -2,7 +2,7 @@
 
 Formatting helpers avoid giant Nat literals so extraction stays within small fuel bounds.
 
-Declarations: 22.
+[Module index](README.md) · 22 declarations
 
 ## def show_nat
 

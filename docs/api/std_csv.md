@@ -2,7 +2,7 @@
 
 Quoted fields can contain commas and use doubled quotes for literal quotes. `csv_parse` splits on line feeds before handling quotes, so input rows must fit on one line. `csv_print` encloses fields that contain line feeds in quotes.
 
-Declarations: 20.
+[Module index](README.md) · 20 declarations
 
 ## inductive CsvCell
 

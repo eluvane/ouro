@@ -2,7 +2,7 @@
 
 Parse long options and single-dash flags. `--` ends option parsing. A bare long option listed in `bools` is a flag and leaves the next word for separate parsing.
 
-Declarations: 24.
+[Module index](README.md) · 24 declarations
 
 ## inductive Args
 

@@ -1,13 +1,15 @@
-# Demo samples
+# Run the IO demos
 
 Each demo defines `main : IO Unit`. The matching `.stdin` file supplies
-input and the `.golden` file records the program's stdout. Run the executable
-directly when comparing output. The [hosted `run FILE.ouro` command](../../docs/tooling.md#native-program-compile)
-also prints the executable path.
+input and the `.golden` file records expected stdout.
 
-Start with [Getting started](../../docs/getting_started.md#run-a-native-program)
-to build and run [`01_hello.ouro`](01_hello.ouro). Then run the echo demo
-from the repository root in a POSIX-compatible shell on Windows x86-64.
+## Run the echo program
+
+First [build and run the hello program](../../docs/getting_started.md#run-a-native-program).
+Then use a POSIX-compatible shell in the repository root on Windows x86-64.
+Run the executable directly to compare stdout. The
+[hosted `run` command](../../docs/tooling.md#native-program-compile) also
+prints the executable path.
 
 ```sh
 sh scripts/ouro1.sh build samples/demo/02_io_echo.ouro
@@ -15,8 +17,11 @@ sh scripts/ouro1.sh build samples/demo/02_io_echo.ouro
 ```
 
 [`02_io_echo.ouro`](02_io_echo.ouro) reads `alpha` and prints
-[`echo=alpha`](02_io_echo.golden). Trace how the next three demos obtain
-the value they print.
+[`echo=alpha`](02_io_echo.golden).
+
+## Compare bindings and handlers
+
+Use each program's own `.stdin` file when repeating the exercise.
 
 | Program | Source of the value | Expected stdout |
 | --- | --- | --- |

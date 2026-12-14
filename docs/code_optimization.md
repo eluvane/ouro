@@ -2,13 +2,14 @@
 
 Version 1.0
 
-Use this standard when designing, reviewing, or optimizing code. Target a cost
-that matters to a defined workload. Preserve behavior and verify the effect
-with evidence appropriate to the claim.
+Start with a workload and an observable cost. Identify the behavior the
+change must preserve, then choose a [measurement](#measure-the-effect)
+that can distinguish an improvement from variation between runs.
 
-For Ouro, start with the [implemented optimizations and their contracts](research/optimization_contracts.md).
-The [source-check measurements](research/cold_conversion.md) show how to
-separate work inside a compiler operation from the cost of the full command.
+For Ouro, look up the [optimization and its contract](research/optimization_contracts.md).
+The [source-check measurements](research/cold_conversion.md#whole-check-measurements)
+illustrate a common pitfall. Deciding most conversion calls did not
+consistently reduce the time required to check an entire module.
 
 `MUST` and `MUST NOT` express requirements. `SHOULD` expresses a preferred
 practice that requires a reason to depart from. `MAY` permits a choice when the
@@ -154,13 +155,15 @@ semantics. Connection reuse requires limits, state cleanup, and recovery.
 
 ### Concurrency and parallelism
 
-Use parallel work when tasks can run independently and their cost can justify
-scheduling, synchronization, and data exchange. Unbounded parallelism
-requires specific justification. Check available CPUs, whether
-work waits on I/O, task size, contention, critical sections, and competing
-work. Bound concurrency and queues according to available resources. Define
-backpressure and cancellation, and test for races, deadlocks, and starvation.
-Measure both throughput and tail latency if either can affect the workload.
+Run tasks in parallel when they can proceed independently and the expected
+gain justifies scheduling, synchronization and data exchange. Check available
+CPUs, time spent waiting on I/O, task size, contention, critical sections
+and competing work.
+
+Bound concurrency and queues to fit available resources. Unbounded parallelism
+requires specific justification. Define backpressure and cancellation.
+Test for races, deadlocks and starvation. Measure both throughput and tail
+latency if either can affect the workload.
 
 Before removing or narrowing a lock, establish which state and operations it
 protects. Evaluate a lock-free design against the same correctness and

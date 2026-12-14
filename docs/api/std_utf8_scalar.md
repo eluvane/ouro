@@ -2,7 +2,7 @@
 
 Pure UTF-8 encoding shared by source literals and JSON decoding.
 
-Declarations: 3.
+[Module index](README.md) · 3 declarations
 
 ## def utf8_scalar_valid
 

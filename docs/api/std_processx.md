@@ -2,7 +2,7 @@
 
 Typed command specs, checked execution helpers, and shell-free plan rendering.
 
-Declarations: 29.
+[Module index](README.md) · 29 declarations
 
 ## inductive CommandSpec
 

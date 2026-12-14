@@ -2,7 +2,7 @@
 
 Shared data declarations and checked representation identities. This module has no executable helpers or runtime/platform imports.
 
-Declarations: 8.
+[Module index](README.md) · 8 declarations
 
 ## inductive Nat
 

@@ -1,15 +1,8 @@
 # Contributing to Ouro
 
-Use this workflow to propose changes to the language, runtime, tools, or
-documentation.
-
-## Set up the repository
-
-For code changes, start with the [build requirements](docs/getting_started.md#requirements)
-and [bootstrap procedure](docs/getting_started.md#build-the-bootstrap-toolchain).
-See [Build and bootstrap](docs/build.md) for cache and build configuration.
-For a prose edit, you can run the [Markdown check](#documentation-and-compatibility)
-with Git and Python before building Ouro.
+Start with a focused change and choose the
+[checks for the affected area](docs/ci.md#validation-matrix). Read the
+[contribution terms](#license-and-contribution-terms) before submitting.
 
 ## Choose a change
 
@@ -21,6 +14,14 @@ Discuss changes to syntax, typechecking, the checker or trusted boundary,
 `Ouro.seal`/`Ouro.lock`, package CLI behavior, core artifacts, compatibility
 sensitive commands, or bootstrap policy before implementation. Substantial
 language and trust decisions belong in an [RFC](docs/rfc/README.md).
+
+## Set up the repository
+
+For prose changes, start with Git and Python and run the
+[Markdown check](#documentation-and-compatibility). For code or executable
+examples, check the [build requirements](docs/getting_started.md#requirements)
+and [build the bootstrap toolchain](docs/getting_started.md#build-the-bootstrap-toolchain).
+See [Build and bootstrap](docs/build.md) for configuration and cache locations.
 
 ## Build and test
 
@@ -44,9 +45,9 @@ python3 -B scripts/docs_text_gate.py
 
 This checks local link paths and compares the README example with
 [`nat.ouro`](samples/examples/nat.ouro). Check heading anchors separately.
-For changed commands or examples, also run the affected example and the
-[relevant suite](docs/ci.md#validation-matrix). The text check does not
-execute code blocks.
+The text check does not execute code blocks. For changes to commands or
+examples, run the affected example and the
+[documentation example checks](docs/ci.md#documentation-and-repository-checks).
 
 Update tests or fixtures and the canonical documentation in the same pull
 request as a user-visible change. Describe the resulting behavior for the
@@ -55,10 +56,12 @@ release notes. Provide migration guidance for breaking changes under the
 
 ## Generated artifacts
 
-Do not hand-edit generated C in `compiler/stage0/` or generated API pages in
-`docs/api/`. [Build](docs/build.md#generated-artifacts-and-stage-loop) owns stage
-promotion, hash updates, API regeneration, and the rule that `_build/` and
-`_cache/` remain local outputs.
+Keep `_build/` and `_cache/` local. Do not hand-edit generated files.
+
+- For `docs/api/`, change the source comments or generator, then
+  [regenerate and check the API reference](docs/build.md#regenerate-the-api-reference).
+- For `compiler/stage0/`, follow the [stage comparison and promotion procedure](docs/build.md#generated-artifacts-and-stage-loop),
+  including its approval and hash requirements.
 
 ## Sensitive areas
 
@@ -84,8 +87,8 @@ artifacts for bona fide upstream review must identify their contribution-only
 purpose and the official upstream project; they are not general-use releases or
 independent products. Identify third-party material and its license terms.
 
-Each pull request or accompanying submission message must include this
-acknowledgment; submissions without it must not be merged:
+Include the following acknowledgment in each pull request or accompanying
+submission message. Submissions without it must not be merged.
 
 > I have read and accept Sections 9 and 10 of the Mother of Licenses 1.0 for this
 > contribution. I own the submitted material or am authorized to grant the

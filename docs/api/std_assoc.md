@@ -2,7 +2,7 @@
 
 Association lists preserve insertion order; callers supply equality.
 
-Declarations: 22.
+[Module index](README.md) · 22 declarations
 
 ## def assoc_empty
 

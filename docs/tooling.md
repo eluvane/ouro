@@ -1,7 +1,9 @@
-# Tooling
+# Ouro command reference
 
+Use the hosted launchers for a source checkout. For a standalone Windows
+installation, start with the [native tool setup](#standalone-native-tools).
 After [building the bootstrap toolchain](getting_started.md#build-the-bootstrap-toolchain),
-run the `sh` examples from the checkout root in a POSIX-compatible shell
+run hosted examples from the checkout root in a POSIX-compatible shell
 unless a command specifies another directory.
 
 | Launcher | When to use it |
@@ -18,7 +20,9 @@ unless a command specifies another directory.
 ## Check and evaluate
 
 Use the [natural-number example](../samples/examples/nat.ouro) to check a
-module, inspect its dependency order and evaluate two terms.
+module, inspect its dependency order and evaluate two terms. For `eval`,
+the source directory must be writable. The wrapper creates a temporary
+source file beside the input and runs the compiled program on the host.
 
 ```sh
 sh scripts/ouro1.sh check samples/examples/nat.ouro
@@ -49,20 +53,21 @@ the source unchanged.
 scope, emits C, and runs the resulting program with the C runtime. The two
 examples print four and six as `Nat` constructors. The default result type
 is `Nat`. Use `--type TYPE` for another type and `--fuel N` to override the
-evaluation command's default compiler budget of `2000`. The wrapper creates
-a temporary source file beside the input, so that directory must be writable.
+evaluation command's default compiler budget of `2000`.
 
-For compiler diagnostics and transformation tests, use `check` to write the
-complete checked program.
+For transformation tests, write a
+[checked snapshot](kernel_core_artifact.md#current-checked-snapshot)
+to a dedicated output file. This can overwrite the destination. Use the
+snapshot only after a successful check. An earlier file may survive a
+failed check and a write failure can leave partial output.
 
 ```sh
 sh scripts/ouro1.sh check samples/examples/nat.ouro --emit-checked-program _build/nat.checked
 ```
 
-The internal `ouro.checked-program.v1` output is a deterministic, byte-preserving
-diagnostic stream. Serialization errors fail before opening the file.
-`compiler/checked_program_output.ouro` owns its format. The
-[legacy JSON replay format](kernel_core_artifact.md) is archived.
+The [serializer](../compiler/checked_program_output.ouro) writes
+`ouro.checked-program.v1`. For the retired JSON replay format, see the
+[archive](kernel_core_artifact.md#archived-json-format).
 
 ## Native program compile
 
@@ -299,10 +304,13 @@ Ouro sources and the C sources and headers Clang reported for each
 translation unit. The builder hashes those inputs before compilation,
 checks the compiler's dependency list,
 and rechecks their bytes before linking. It also rechecks the prepared tool
-executables before publishing. Each publication attempt checks the recorded
-build scripts, loader, byte bridge template and requested ABI when present.
-Subprocesses use a restricted environment, and Clang uses explicit flags
-with default configuration files disabled. A detected change fails the build.
+executables before publishing.
+
+Each publication attempt checks the recorded build scripts, loader, byte bridge
+template and requested ABI when present. Subprocesses use a restricted
+environment, and Clang uses explicit flags with default configuration files
+disabled. A detected change fails the build.
+
 The C input paths identify generated files, runtime sources, SDK files, or
 Clang resources. Consumers accept compiler receipts up to 1 MiB. The
 [browser target proposal](rfc/README.md#rfc-0006-browser-extension-libraries)
@@ -408,12 +416,14 @@ directories. Its parent must already exist. The application directory contains
 `popup.html`, `popup.mjs`, `background.mjs` and `app.json`. Set the extension
 name and version in `app.json` and list any extra local assets there. For
 example, `{"name":"Unsigned integer maximum","version":"1.0.0","assets":["popup.css"]}`
-includes the popup stylesheet. The packager verifies the compiler receipt,
-the ABI and the exact loader, generates the Manifest V3 background entry for
-the selected browser, and records the package hashes in `build.json`. This
-profile requests zero browser or host permissions. The package's
-`manifest.json` is the browser manifest. Keep the separate compiler receipt
-in `_build/browser-maximum` for [browser checks](ci.md#checked-browser-wasm-build)
+includes the popup stylesheet.
+
+The packager verifies the compiler receipt, the ABI and the exact loader,
+generates the Manifest V3 background entry for the selected browser, and records
+the package hashes in `build.json`. This profile requests zero browser or host
+permissions. The package's `manifest.json` is the browser manifest. Keep the
+separate compiler receipt in `_build/browser-maximum` for
+[browser checks](ci.md#checked-browser-wasm-build)
 and the inventory command below.
 
 Select `"adapters": ["dom"]` in `app.json` to use `bindTextForm` from
@@ -668,27 +678,32 @@ Nested groups and declaration parameter lists keep their existing layout.
 
 ## Autofixer
 
+Preview the changes first. `--check` reports pending edits and suggestions
+without writing. Use `--write` only after reviewing the preview. It replaces
+the source in place and leaves suggestions that need review on stderr.
+Directory selection follows the [formatter rules](#formatter).
+
 ```sh
 sh scripts/ouro1.sh fix samples/demo/01_hello.ouro
 sh scripts/ouro1.sh fix --check samples/demo/01_hello.ouro
 sh scripts/ouro1.sh fix --write samples/demo/01_hello.ouro
 ```
 
-Directory selection follows the [formatter](#formatter) rules above.
+`fix` applies mechanical lint fixes to a positional token stream until the
+rules produce no changes. It preserves comments, string contents and
+unaffected formatting. It leaves constructs that do not match a rule's
+expected shape unchanged.
 
-`fix` rewrites the mechanical part of what the linter reports. It works on a
-positional token stream of the original text, so comments, string bodies, and
-untouched formatting survive, and it reruns its rules until nothing changes.
-Without a mode flag it prints the fixed text. `--check` exits 1 for pending
-edits or suggestions that need review. It reports them on stderr as
-`path:line: rule: message`. `--write` saves automatic edits and prints them
-on stdout. It leaves review suggestions on stderr. When a construct does
-not match the expected shape exactly, the fixer leaves it alone.
-When the candidate differs from the input, review locations use
-`path (candidate):line` to refer to the rewritten and formatted text.
-Unknown options, conflicting `--check`/`--write`, and mixed selftest/file modes
-exit `2` before reading or changing source files. Use `--` before a filename
-that starts with a dash.
+| Mode | Output and status |
+| --- | --- |
+| No mode flag | Print the corrected text on stdout. |
+| `--check` | Report `path:line: rule: message` on stderr. Exit 1 for pending edits or suggestions that need review. |
+| `--write` | Save automatic edits and print them on stdout. Report review suggestions on stderr. |
+
+When the candidate differs from the input, `path (candidate):line` refers
+to the rewritten and formatted text. Unknown options, conflicting modes
+and mixed selftest/file modes exit 2 before reading or changing source
+files. Use `--` before a filename that starts with a dash.
 
 A prepared `ouro-fix` executable runs its rewrite rules directly, without
 a Python wrapper or fallback. The former `scripts/syntax_quality_fix.py`
@@ -849,8 +864,10 @@ sh scripts/ouro1.sh doc --out _build/api std/io.ouro
 sh scripts/ouro1.sh doc --check --out _build/api std/io.ouro
 ```
 
-The first command writes `std_io.md` and `README.md`. The second compares
-both files with the expected text without rewriting them. `--files-from LIST`
+The first command writes the module page `std_io.md` and the index
+`README.md`. Each page links back to the index and reports the number of
+declarations found in that file. The second command compares both files
+with the expected text without rewriting them. `--files-from LIST`
 appends one source path per nonempty line to the positional inputs. A missing
 source or unreadable list fails the command.
 

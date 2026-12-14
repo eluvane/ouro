@@ -1,9 +1,16 @@
-# Releasing
+# Release packages and verification
 
-The [release workflow](../.github/workflows/ouro-release.yml) packages a
-C-hosted compiler for each host below. Choose the archive for the machine
-that will run the compiler. [Verify the download](#verify-a-downloaded-archive)
-before extraction.
+To use a release, choose the archive for the host that will run the compiler.
+[Verify the download](#verify-a-downloaded-archive) before extracting it.
+Every package contains a C-hosted compiler. The default
+[native program target](tooling.md#native-program-compile) is Windows x86-64
+PE regardless of the compiler host.
+
+To prepare a release, check the [version](#version), run the
+[candidate checks](#release-candidate-checks), then follow the
+[packaging](#build-release-files) and [publication](#github-release)
+procedures. The [workflow](../.github/workflows/ouro-release.yml) uses
+these platform names and runners.
 
 | Platform | Host | Workflow runner |
 | --- | --- | --- |
@@ -24,10 +31,8 @@ file invokes the compiler directly, so shell commands such as `eval` are
 unavailable. The wrapper can build additional tools on first use. Keep the
 [host build prerequisites](getting_started.md#requirements) available.
 
-The default [native program target](tooling.md#native-program-compile) is
-Windows x86-64 PE on every host. The experimental
-[WebAssembly library target](tooling.md#browser-library-build) needs its
-own tools. Platform code signing and formal verification are outside the
+The experimental [WebAssembly library target](tooling.md#browser-library-build)
+needs its own tools. Platform code signing and formal verification are outside the
 release contract.
 
 ## Version
@@ -220,9 +225,10 @@ carry the change history.
 
 ## Verify a downloaded archive
 
-Use GitHub CLI to fetch the attestation and verify the downloaded `.tar.zst`
-or `.zip` before extracting it. Replace the example filename with the archive
-for your version and platform.
+For an attested version or snapshot, use GitHub CLI with network access
+to fetch the attestation. In a POSIX-compatible shell, change to the
+download directory and replace the example filename with the archive for
+your version and platform. Stop before extraction if verification fails.
 
 ```sh
 gh attestation verify ouro-0.1.0-linux.tar.zst --repo eluvane/ouro \

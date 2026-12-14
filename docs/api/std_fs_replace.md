@@ -1,6 +1,6 @@
 # std/fs_replace.ouro
 
-Declarations: 3.
+[Module index](README.md) · 3 declarations
 
 ## intrinsic prim_fs_replace_file
 

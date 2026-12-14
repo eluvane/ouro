@@ -1,9 +1,15 @@
 # Design goals
 
-Ouro is an experimental dependently typed programming language. The goal is
-a standalone native toolchain that checks handwritten and generated programs
-by the same rules. See [Syntax](syntax.md) and [Tooling](tooling.md) for
-the forms and commands available today.
+The design goal is a standalone native toolchain that checks handwritten
+and generated programs by the same rules. The
+[native toolchain contract](#native-toolchain-contract) defines release
+requirements. The [systems foundation](#proposed-systems-foundation) is a
+proposal.
+
+For the implementation in this checkout, see the
+[retained features and limits](#retained-slice-and-experimental-limits),
+[syntax reference](syntax.md) and [command reference](tooling.md).
+Building the compiler still requires a [C bootstrap](build.md#c-bootstrap).
 
 ## Language direction
 
@@ -20,7 +26,8 @@ requirements from research on synthesis and metaprogramming.
 
 ## Native toolchain contract
 
-The following path defines the target for a standalone release.
+A standalone release must take source through checked Core to an executable
+image with an Ouro runtime. Windows x86-64 is the first target.
 
 ```text
 Ouro source and imports
@@ -37,9 +44,8 @@ before they enter a checked environment. Generators, caches, effect lowering,
 and tooling cannot bypass that boundary. Unsupported input, exhausted resources,
 and cancellation are errors, never successful checks.
 
-Windows x86-64 is the first standalone release target. Ouro must generate
-machine code, manage symbols, fixups, imports and relocations, and write
-the PE32+ image directly.
+On Windows x86-64, Ouro must generate machine code, manage symbols, fixups,
+imports and relocations, and write the PE32+ image directly.
 
 The standard native path must not generate C, LLVM IR or Wasm, invoke an
 external assembler or linker, or embed a foreign code-generation library.
@@ -257,11 +263,13 @@ machine a failed operation leaves memory and permissions unchanged. Future
 operations with a partial externally visible result must specify that result
 and the remaining permissions. Arithmetic overflow in checked operations,
 allocation failure, invalid layout, unsupported target operations and limit
-exhaustion have defined outcomes. An explicit trap terminates execution at its
-specified point. In an unsafe program, accessing dead or out-of-bounds
-storage, violating exclusivity or alignment, forming a value from invalid
-bits, and violating a call or foreign memory contract are outside the
-specified behavior. A raw cast without access has its own bit-level contract.
+exhaustion have defined outcomes.
+
+An explicit trap terminates execution at its specified point. In an unsafe
+program, accessing dead or out-of-bounds storage, violating exclusivity or
+alignment, forming a value from invalid bits, and violating a call or foreign
+memory contract are outside the specified behavior. A raw cast without access has
+its own bit-level contract.
 
 ### Resource use and captures
 
@@ -461,11 +469,10 @@ build and CI guides. Follow the contributor policy for user-facing changes.
 
 ## Non-goals
 
-Ouro is not currently:
+Ouro remains experimental. It lacks a mature theorem-proving ecosystem
+and does not claim production readiness as a systems or application
+language. The compiler and runtime have no formal verification guarantee.
 
-- a production-ready replacement for an established systems or application
-  language;
-- a proof assistant with a mature theorem-proving ecosystem;
-- a formally verified compiler or runtime;
-- a general workflow engine, container platform, or scientific framework;
-- a language that treats generated code as trusted without ordinary typechecking.
+General workflow orchestration, container management and scientific
+frameworks are outside the language's scope. Generated code must pass
+ordinary typechecking.

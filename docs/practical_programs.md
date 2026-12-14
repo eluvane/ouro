@@ -1,8 +1,10 @@
 # Practical Ouro programs
 
-These samples show how to read stdin and files, parse configuration and data,
-validate arguments, and run child processes. Their building blocks are listed
-in the [standard-library module guide](practical_stdlib.md#modules).
+Build a program for the C host and compare its output with a checked-in
+fixture. Start with [stdin](#count-text-from-stdin), a
+[configuration file](#look-up-keys-in-a-file) or a
+[numeric report](#sum-numeric-fields). These programs use small inputs
+within the [standard-library limits](practical_stdlib.md#current-limits).
 
 ## Runnable examples
 
@@ -77,6 +79,7 @@ sum=10
 
 Use the same build command with the source and output names changed.
 The two workspace examples write to fixed locations under `_build/`.
+Preserve any files you need in those directories before running them.
 
 | Program | Inputs and behavior |
 | --- | --- |
@@ -93,15 +96,16 @@ The [example gallery](../samples/examples/README.md) indexes the other
 samples. The [application walkthrough](practical_application_surface.md)
 combines JSON, CSV, configuration, file, and process operations in one CLI.
 
-## Test path
+## How the sample suite checks these programs
 
 The [sample registry](../tools/test/sample_cases.ouro) selects the three
 `practical_*` programs for typechecking. The [sample suite](ci.md#validation-matrix)
 also builds and runs each of the six `workflow_*` programs, checks its exit
 status, and compares stdout with the committed `.golden` file.
 
-See [Anvil](ouro_smith.md) for generated properties and
-[the CI validation matrix](ci.md#validation-matrix) for API documentation checks.
+See [Anvil](ouro_smith.md) for generated properties and the
+[API regeneration procedure](build.md#regenerate-the-api-reference) for
+signature checks.
 
 ## Current limits
 

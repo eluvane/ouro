@@ -2,7 +2,7 @@
 
 Result-style helpers over Either; Right is success and Left is the typed error.
 
-Declarations: 19.
+[Module index](README.md) · 19 declarations
 
 ## def result_ok
 

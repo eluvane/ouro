@@ -2,7 +2,7 @@
 
 Use the alias `Rec` to qualify a type and value and to open names locally.
 
-Declarations: 2.
+[Module index](README.md) · 2 declarations
 
 ## def demo_origin
 

@@ -1,6 +1,6 @@
 # std/byte_cursor.ouro
 
-Declarations: 13.
+[Module index](README.md) · 13 declarations
 
 ## inductive ByteOrder
 

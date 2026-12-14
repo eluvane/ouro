@@ -2,7 +2,7 @@
 
 Practical JSON object/array getters and schema-lite decoders.
 
-Declarations: 29.
+[Module index](README.md) · 29 declarations
 
 ## def jsonx_null
 

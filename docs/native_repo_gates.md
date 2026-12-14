@@ -1,18 +1,19 @@
 # Native repository gates
 
-Use the repository gate to check documentation, project metadata, workflow
-policy, or host-script retirement. Use the CI runner to group checks and
-record their commands and results. The [local PR profile](ci.md#local-profiles)
-remains the reference for full PR validation. Hosted GitHub reachability
-requires a separate probe.
+Choose the repository gate to check documentation, project metadata,
+workflow policy or host-script retirement. Choose the CI runner to group
+checks and collect logs. The two launchers give the name `pr-native`
+[different scopes](#explicit-execution-paths).
+
+Use the [local PR profile](ci.md#local-profiles) for full PR validation.
+Hosted GitHub reachability requires a separate probe.
 
 ## Explicit execution paths
 
 Run the [shell commands](ci.md#ouro-native-control-plane-displacement)
 from the repository root with Git and the [build prerequisites](getting_started.md#requirements).
-Both launchers can build their tools even for `--list`. Listing prints the
-selection without running the checks. Compare the two `pr-native` selections
-before choosing a runner.
+Compare the selected checks with `--list`. Both launchers can build their
+tools while listing. Neither executes the selected checks in this mode.
 
 ```sh
 sh scripts/ouro_repo_gate.sh --profile pr-native --list

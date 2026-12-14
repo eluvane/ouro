@@ -2,7 +2,7 @@
 
 SHA-256 digests and HMAC-SHA256 message authentication in Ouro. Both use the 32-bit operations in `std/word.ouro`.
 
-Declarations: 47.
+[Module index](README.md) · 47 declarations
 
 ## def n64
 

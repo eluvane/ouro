@@ -6,19 +6,16 @@
 
 ## Summary
 
-This decision applies a restricted syntax and quality profile to
-project-owned Ouro source. The profile favors forms the compiler and tools
-can check consistently. Stable diagnostics and fixtures identify what the
-profile rejects and where it permits migration debt.
+The project profile can reject new uses of a discouraged form while the
+parser still accepts it. Stable diagnostics identify violations. A
+[migration manifest](../../quality/strict_debt_manifest.json) limits
+existing debt.
 
 ## Motivation
 
-Keeping old and new spellings indefinitely increases formatter, analyzer,
-documentation, and maintenance cost. Immediate parser removal is also risky
-when the bootstrap compiler and project source must migrate together.
-
-A repository profile can block new uses of a discouraged form while the
-parser still accepts it during migration.
+Supporting multiple spellings indefinitely adds work to the formatter,
+analyzer and documentation. Removing syntax immediately can break the
+bootstrap compiler before project sources have migrated.
 
 ## Decision
 
@@ -49,9 +46,8 @@ External experiments can use the `baseline` profile. See
 [levels and profiles](../quality.md#levels-and-profiles) for the scope of
 `project`, `strict`, `compiler`, and `release`.
 
-The [migration debt manifest](../../quality/strict_debt_manifest.json)
-caps existing findings. The gate rejects debt growth and requires a lower
-cap when debt shrinks. The [structural gate](../quality.md#repository-structural-gate)
+The gate rejects debt growth and requires a lower cap when debt shrinks. The
+[structural gate](../quality.md#repository-structural-gate)
 has no debt allowance. Removing a form from the parser requires a separate
 compatibility decision.
 

@@ -1,8 +1,14 @@
-# Tutorial
+# Check and evaluate your first Ouro modules
 
-After [building the toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain),
-work through these six independent modules in order. Use a POSIX-compatible
-shell in the repository root.
+Start with an identity function and finish with an effect handler.
+Along the way, compare a successful check with the diagnostic for a missing
+definition.
+
+[Build the toolchain](../../docs/getting_started.md#build-the-bootstrap-toolchain)
+and use a POSIX-compatible shell in the repository root. Each lesson is a
+separate module. Evaluation also needs write access to `samples/tutorial/`.
+
+## Lessons
 
 | File | Topic |
 | --- | --- |
@@ -13,24 +19,29 @@ shell in the repository root.
 | [`05_fix.ouro`](05_fix.ouro) | Match both `Nat` constructors to compute a predecessor. |
 | [`06_effects.ouro`](06_effects.ouro) | Handle `Ask` by resuming once with `"Ouro"`. |
 
-Check lesson 2, then evaluate one of its definitions.
+## Check a definition and inspect its value
+
+Check lesson 2, then ask the evaluator for `two`.
 
 ```sh
 sh scripts/ouro1.sh check samples/tutorial/02_nat.ouro
 sh scripts/ouro1.sh eval samples/tutorial/02_nat.ouro --print two
 ```
 
-Look for `CHECK_OK` from the checker and two applications of `S` to `Z`
-from the evaluator. Use the same `check` command with each lesson's path.
+The checker prints `CHECK_OK`. The evaluator prints `S (S Z) : Nat`.
+To check another lesson, replace the path in the first command.
 
-Lesson 4 deliberately leaves a definition incomplete.
+## Read the missing goal diagnostic
+
+Lesson 4 leaves `?goal` in the body of `hole_demo`. This check should fail.
 
 ```sh
 sh scripts/ouro1.sh check samples/tutorial/04_holes.ouro
 ```
 
-Expect a nonzero exit and `OURO-HOLE-001`. Continue with lesson 5.
-Lesson 6 handles the operation in a pure expression. Compare it with the
+Look for `OURO-HOLE-001` and a nonzero exit status. In lesson 5, compare
+how `pred` handles zero and a successor. In lesson 6, follow the value
+`"Ouro"` through the continuation `k`. Compare that pure expression with the
 [IO handler demo](../demo/05_effect_handler.ouro) and read the
 [experimental handler limits](../../docs/effects_design.md#experimental-handlers).
 

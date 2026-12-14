@@ -2,7 +2,7 @@
 
 Record literals and field projections for a point with two `Nat` coordinates.
 
-Declarations: 6.
+[Module index](README.md) · 6 declarations
 
 ## inductive Nat
 

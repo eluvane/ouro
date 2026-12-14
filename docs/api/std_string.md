@@ -2,7 +2,7 @@
 
 String operations delegate byte semantics to trusted runtime primitives.
 
-Declarations: 36.
+[Module index](README.md) · 36 declarations
 
 ## def str_len
 

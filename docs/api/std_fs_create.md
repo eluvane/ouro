@@ -1,6 +1,6 @@
 # std/fs_create.ouro
 
-Declarations: 1.
+[Module index](README.md) · 1 declaration
 
 ## def fs_create_dir_exclusive_checked
 

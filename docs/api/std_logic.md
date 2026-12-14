@@ -2,7 +2,7 @@
 
 Empty has no constructors; branchless matches are the kernel coverage case for contradiction.
 
-Declarations: 15.
+[Module index](README.md) · 15 declarations
 
 ## inductive Empty
 

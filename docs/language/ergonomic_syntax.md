@@ -1,9 +1,9 @@
-# Ergonomic syntax
+# Ouro shorthand and type inference
 
-Use this page to expand a shorthand expression or find the annotation it
-needs. The [syntax reference](../syntax.md) introduces the underlying
-forms. Fragments here assume the types and values shown are in scope.
-In expansion examples, `==` separates two ways of writing the same term.
+Choose a shorthand below to see how it expands and when an explicit type
+is required. The [syntax reference](../syntax.md) defines the underlying
+forms. Examples assume the referenced names are in scope. In expansion
+pairs, `==` separates equivalent terms. Read the two sides separately.
 
 | Task | Shorthand | Fallback |
 | --- | --- | --- |
@@ -15,8 +15,8 @@ In expansion examples, `==` separates two ways of writing the same term.
 
 ## Grouped imports
 
-These are alternative layouts for imports from a file at the repository
-root. The second group uses a final comma.
+Both examples import the same two modules from a file at the repository
+root. The multiline example includes a final comma.
 
 ```ouro
 import "std/io.ouro", "std/string.ouro";
@@ -574,11 +574,15 @@ With a known nominal result type, update checks the base as that record type,
 binds it once, then binds changed values in source order. It constructs the new
 record in declaration field order, reading omitted fields from the bound base.
 Unknown and repeated fields are errors. A bare update name without `:=` is not
-an assignment. Paths through nominal record fields, such as
+an assignment.
+
+Paths through nominal record fields, such as
 `{ person with address.city := next_city, address.zip := next_zip }`, rebuild
 each affected nested record. Sibling paths are accepted; exact duplicates and
 ancestor/descendant overlaps are errors. Changed right-hand sides are bound
-once in source order. A typed local binding, record-valued field, or explicit
+once in source order.
+
+A typed local binding, record-valued field, or explicit
 literal ascription `({ city := next_city, zip := saved_zip } : Address)` supplies a nominal
 expected type for that value. It does not infer a type for arbitrary call
 arguments. Updates without nominal context and dependent record fields remain
@@ -614,9 +618,10 @@ end
 `let?` is contextual syntax after `let`; `result` and `maybe` remain ordinary
 identifiers. The header gives the whole result type and names its failure and
 success constructors **in that order**. The type must be a direct application
-of a checked two-constructor inductive family. A Result-shaped family has
-`E` and `A` parameters, with one-argument failure and success constructors;
-a Maybe-shaped family has an `A` parameter, a nullary failure constructor,
+of a checked two-constructor inductive family.
+
+A Result-shaped family has `E` and `A` parameters, with one-argument failure and
+success constructors; a Maybe-shaped family has an `A` parameter, a nullary failure constructor,
 and a one-argument success constructor. The header's order defines the roles;
 the names are resolved as actual constructors, even when a local term binder
 uses the same spelling. The declared order and constructor spelling do not
@@ -706,8 +711,8 @@ Lint, strict quality, and analyzer import inventories read every operand,
 including multiline groups. Malformed import scans return an input error.
 The [bootstrap bridge](../build.md#c-bootstrap) supports grouped imports,
 calls, and helpers without rewriting the current source snapshot. Compiler
-bootstrap inputs do not use list trailing commas or spreads; the new parser
-accepts them after bootstrapping.
+bootstrap inputs omit trailing commas and spreads in lists. The resulting
+parser accepts both forms.
 
 Verify live LSP ranges and navigation separately from parser behavior. The
 dedicated parser, formatter, frontend/security, Shed, bootstrap, and PR gates

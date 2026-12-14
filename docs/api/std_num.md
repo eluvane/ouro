@@ -2,7 +2,7 @@
 
 Numeric helpers for small data-processing programs.
 
-Declarations: 21.
+[Module index](README.md) · 21 declarations
 
 ## def nat_eq
 

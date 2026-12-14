@@ -1,10 +1,15 @@
 # RFC NNNN: Title
 
+Replace `NNNN` and `Title` with the next available [RFC number](README.md#index)
+and a short decision title. Fill in the authors and creation date. Identify
+related RFCs when one decision replaces another. Remove these instructions
+before submitting.
+
 - Status: proposed
-- Authors:
-- Created:
-- Supersedes:
-- Superseded by:
+- Authors: [names]
+- Created: [YYYY-MM-DD]
+- Supersedes: [RFC number or none]
+- Superseded by: [RFC number or none]
 
 ## Summary
 
@@ -38,9 +43,9 @@ Record credible alternatives and why they were not selected.
 
 ## Validation
 
-Link the relevant [checks](../ci.md#validation-matrix) and fixtures. Describe
-what should succeed and what must fail. Separate acceptance criteria from
-observations and identify any gaps in the evidence.
+Link the [checks](../ci.md#validation-matrix) and fixtures for each affected
+contract. State which inputs must succeed and which must fail. Record observed
+results and remaining gaps separately from the acceptance criteria.
 
 ## Documentation
 

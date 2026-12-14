@@ -2,7 +2,7 @@
 
 Finite Nat ranges as bounded pull sources.
 
-Declarations: 12.
+[Module index](README.md) · 12 declarations
 
 ## inductive NatRangeBound
 

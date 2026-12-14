@@ -1,4 +1,4 @@
-# RFC 0003: Word, crypto, HTTP-message, and sequential sleep library slice
+# RFC 0003: Word operations, cryptography, HTTP messages and sequential sleep
 
 - Status: accepted
 - Authors: Ouro maintainers
@@ -6,16 +6,15 @@
 
 ## Summary
 
-The original library change added word operations, SHA-256 and HMAC,
-HTTP/1.0 messages, and sequential sleep. The
-[current runtime](#current-runtime) uses a different HTTP transport.
+The decision placed 32-bit word operations in the runtime and kept SHA-256,
+HMAC-SHA256 and the HTTP/1.0 codecs in Ouro. It also added sequential
+sleep. The [HTTP transport](#current-runtime) has since changed.
 
 ## Motivation
 
-Peano arithmetic made the 32-bit operations needed for SHA-256 expensive.
-Accelerating those operations in the runtime let Ouro implement the
-higher-level algorithms and codecs without moving entire crypto and
-networking libraries into the host.
+SHA-256 uses many 32-bit operations. Implementing them with Peano arithmetic
+was expensive. Accelerating these primitives let the library implement the
+algorithms in Ouro and limit host dependencies.
 
 ## Decision
 

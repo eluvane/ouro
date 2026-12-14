@@ -2,7 +2,7 @@
 
 Practical table transforms layered over header-aware CSV tables.
 
-Declarations: 14.
+[Module index](README.md) · 14 declarations
 
 ## def tablex_filter_rows
 

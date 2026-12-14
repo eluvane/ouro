@@ -1,6 +1,6 @@
 # std/fs_create_model.ouro
 
-Declarations: 9.
+[Module index](README.md) · 9 declarations
 
 ## inductive FsCreateDirError
 

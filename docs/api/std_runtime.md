@@ -2,7 +2,7 @@
 
 Runtime surface: checked String identities and composable Runtime actions. Streams, exit, startup, clock and binary files have checked native adapters.
 
-Declarations: 34.
+[Module index](README.md) · 34 declarations
 
 ## axiom prim_json_string_parse
 

@@ -1,8 +1,9 @@
 # Getting started
 
-Build the compiler, typecheck a module and evaluate an expression on the
-build host. The [native program exercise](#run-a-native-program) also needs
-an environment that can run Windows x86-64 executables.
+Build Ouro from the checked-in bootstrap inputs, check a module, and
+evaluate `add four two` on the build host. The optional
+[native program exercise](#run-a-native-program) requires a host that can
+run Windows x86-64 executables.
 
 ## Requirements
 
@@ -47,14 +48,16 @@ with `sh scripts/ouro1.sh config show`.
 
 ## Check a module
 
+Check the [natural numbers module](../samples/tutorial/02_nat.ouro) without
+running it.
+
 ```sh
 sh scripts/ouro1.sh check samples/tutorial/02_nat.ouro
 ```
 
 `check` prints `CHECK_OK` on stdout when the module and its imports pass
-typechecking. It does not execute the program. Import paths are relative to
-the file containing the import. To inspect the dependency order for a
-module with imports, run the collector separately.
+typechecking. Import paths are relative to the importing file. To inspect
+dependency order, run the collector on a module with imports.
 
 ```sh
 sh scripts/ouro1.sh collect samples/demo/01_hello.ouro
@@ -66,24 +69,24 @@ including any `OURO-*` code, with the input and command.
 
 ## Evaluate an expression
 
+Use a writable source directory. The wrapper creates a temporary file beside
+the [addition example](../samples/examples/nat.ouro), then compiles the
+checked program to C, links it with the host runtime and runs it.
+
 ```sh
 sh scripts/ouro1.sh eval samples/examples/nat.ouro --print four
 sh scripts/ouro1.sh eval samples/examples/nat.ouro --eval 'add four two'
 ```
 
-`--print` selects the declaration `four`. `--eval` uses an expression in the
-same [module](../samples/examples/nat.ouro). The two commands print these
-values on stdout, in order.
+`--print` selects the declaration `four`. `--eval` evaluates an expression
+in the same module. Expect these values on stdout, in order.
 
 ```text
 S (S (S (S Z))) : Nat
 S (S (S (S (S (S Z))))) : Nat
 ```
 
-The wrapper adds a temporary definition beside the source file, so the
-source directory must be writable. The result type defaults to `Nat`.
-Pass `--type TYPE` for another result type. The wrapper compiles the checked
-program to C, links it with the host runtime and runs it. The
+The result type defaults to `Nat`. Pass `--type TYPE` for another type. The
 `EVAL_BACKEND` line goes to stderr. See [check and evaluate](tooling.md#check-and-evaluate)
 for the difference between evaluation and typechecking.
 
@@ -129,6 +132,10 @@ See the [native build command reference](tooling.md#native-program-compile)
 for target and output options.
 
 ## Format, test, and document code
+
+Use `--out` for a local documentation preview. Without it, `doc` writes
+to the [committed API directory](tooling.md#documentation-generator) and
+replaces its index with one for the supplied modules.
 
 ```sh
 sh scripts/ouro1.sh fmt --check samples/demo/01_hello.ouro

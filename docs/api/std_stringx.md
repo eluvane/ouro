@@ -2,7 +2,7 @@
 
 Tool-facing string helpers keep ordering and splitting deterministic across hosts.
 
-Declarations: 20.
+[Module index](README.md) · 20 declarations
 
 ## def str_take
 

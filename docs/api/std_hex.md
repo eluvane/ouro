@@ -1,6 +1,6 @@
 # std/hex.ouro
 
-Declarations: 3.
+[Module index](README.md) · 3 declarations
 
 ## inductive HexDecodeError
 

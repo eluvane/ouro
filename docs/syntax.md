@@ -1,8 +1,8 @@
 # Surface syntax
 
-Use this page to read and write Ouro modules. For a first program, follow
-[Getting started](getting_started.md). To see how shorthand expands and
-where inference stops, see [Ergonomic syntax](language/ergonomic_syntax.md).
+Each file defines a module. Start with [a checked example](getting_started.md#check-a-module)
+or choose a language form below. For an equivalent expansion or a missing
+type annotation, see [shorthand and type inference](language/ergonomic_syntax.md).
 
 | Task | Reference |
 | --- | --- |
@@ -509,14 +509,17 @@ representation Natural := "ouro.nat";
 The target uses ordinary import alias and local-open resolution. The checker
 checks the inductive's shape and rejects duplicate role assignments. The
 role keys are `ouro.nat`, `ouro.bool`, `ouro.unit`, `ouro.list`,
-`ouro.maybe`, `ouro.pair`, `ouro.range-bound`, and `ouro.range`. The bound
-role requires a zero-parameter, zero-index inductive with two nullary
+`ouro.maybe`, `ouro.pair`, `ouro.range-bound`, and `ouro.range`.
+
+The bound role requires a zero-parameter, zero-index inductive with two nullary
 constructors. The range role requires a zero-parameter, zero-index inductive
 with one constructor of type `Nat -> Nat -> Nat -> RangeBound -> Range`. Its `Nat` and
-bound fields must use the registered nominal families. Parsing retains
-unknown keys for checker diagnostics. Exactly one quoted key and a final `;` are required; a type
-signature or expression body is not part of this annotation. `representation`
-is a reserved keyword, and the target remains a reference for facts and lint.
+bound fields must use the registered nominal families.
+
+Parsing retains unknown keys for checker diagnostics. Exactly one quoted key and a
+final `;` are required; a type signature or expression body is not part of this
+annotation. `representation` is a reserved keyword, and the target remains a
+reference for facts and lint.
 
 The standard library and raw runtime use the same registered data types.
 `IO A` is a transparent alias of `Runtime A`; `io_pure`, `io_bind`, and `do`
@@ -590,8 +593,9 @@ With the nominal `Nat`, `NatRangeBound`, and `NatRange` representations from
 inclusive range. The two endpoints must be `Nat` literals in this syntax;
 variables and explicit step magnitudes use `nat_range_exclusive`,
 `nat_range_inclusive`, and `nat_range_by`. Both literal forms construct a
-step-one `NatRange`, including descending or equal endpoints. Whitespace may
-surround the separator; `..=` is one token. A missing endpoint, a nonliteral
+step-one `NatRange`, including descending or equal endpoints.
+
+Whitespace may surround the separator; `..=` is one token. A missing endpoint, a nonliteral
 endpoint, or a chained separator is rejected. The compiler resolves the
 registered nominal roles and ordinary constructor types, so same-spelled
 unregistered declarations cannot receive a range literal. See
@@ -739,12 +743,13 @@ do not resolve it.
 Inference uses a bounded first-element hint. A free local type name
 shadowed by a later binding also needs an explicit `List A`
 annotation so the earlier type is not rebound under the later name.
-Heterogeneous lists are rejected. A nonempty list may end with a comma;
-`[]` remains the empty spelling. List literals lower to the standard `Nil`
-and `Cons` constructors, and the compiler checks every element against the
-selected type. For colliding `List` declarations, the literal context follows
-the family registered as `ouro.list`. An unrelated same-spelled family needs
-its explicit `Nil` and `Cons` constructors, and its values retain their
+Heterogeneous lists are rejected.
+
+A nonempty list may end with a comma; `[]` remains the empty spelling. List
+literals lower to the standard `Nil` and `Cons` constructors, and the compiler
+checks every element against the selected type. For colliding `List` declarations,
+the literal context follows the family registered as `ouro.list`. An unrelated
+same-spelled family needs its explicit `Nil` and `Cons` constructors, and its values retain their
 nominal type.
 
 A final `..` can reuse an existing list as the tail:
@@ -814,7 +819,9 @@ requires the value and record declaration to belong directly to that aliased
 file. If `A` declares a value whose record type comes from another file, call
 the accessor from the file that declares the record. An unqualified local value
 or bare record type backed by an imported record also uses that record's alias
-when available. Without an alias, record sugar retains the existing short
+when available.
+
+Without an alias, record sugar retains the existing short
 name when unambiguous. If a local binder or explicit use has the same short
 name, the compiler attaches an internal record-owner reference to the generated
 constructor or accessor. The ordinary `preprocess_records` text-only helper
@@ -827,12 +834,15 @@ source or unit entry point instead.
 The expected annotation supplies the nominal record type and the compiler checks
 both the base and changed field values against it. Multiple changed fields are
 bound in source order; constructor arguments follow declaration order. An
-unknown or repeated field is rejected. A path such as
-`{ user with address.city := next_city, address.zip := next_zip }` updates
+unknown or repeated field is rejected.
+
+A path such as `{ user with address.city := next_city, address.zip := next_zip }` updates
 fields inside a nominal record field. Sibling paths are allowed; repeated paths
 and a path paired with its ancestor are rejected. The base and changed values
 are bound once in source order, while reconstructed constructor fields follow
-declaration order. A typed local binding, a record-valued field, or an explicit
+declaration order.
+
+A typed local binding, a record-valued field, or an explicit
 literal ascription such as `({ x := Z, y := Z } : Point)` supplies the expected
 nominal type for its own value. That type does not flow into unrelated function
 arguments. Updates without a known nominal result type and dependent record
@@ -846,12 +856,13 @@ a type declared there, a unique plain import, a selected local rename, and an
 original member qualified by that file's own alias. A same-spelled alias or
 type in the updating file cannot change the annotation. The generated name is
 limited to that field annotation; it does not expose a hidden constructor,
-accessor, or type name to source code. Each nested record field is resolved
-against its declaring record's owner, and reconstruction still requires the
-necessary record members to be visible to the updating file. Compound and
-dependent field types remain unsupported for generated imported annotations.
-Nested paths through a type alias that reduces to a record still need a direct
-nominal record field type. An ambiguous or hidden owner binding is rejected.
+accessor, or type name to source code.
+
+Each nested record field is resolved against its declaring record's owner, and
+reconstruction still requires the necessary record members to be visible to the
+updating file. Compound and dependent field types remain unsupported for generated
+imported annotations. Nested paths through a type alias that reduces to a record
+still need a direct nominal record field type. An ambiguous or hidden owner binding is rejected.
 
 General record patterns, anonymous records, row polymorphism, subtyping, and
 overloaded field resolution are not implemented.
@@ -930,7 +941,9 @@ The final statement supplies the block's result. For `IO A`, use an
 action of type `IO A`. Use `let!` only inside `do`. The parser recognizes
 the older `<-` spelling, but the strict project profile rejects it.
 
-Use `match!` to run one `IO` action and match its result directly:
+Use `match!` to run an action once and match its result. For example,
+`report_env` prints the value of an environment variable or `unset` if
+the variable is absent.
 
 ```ouro
 import "std/io.ouro";
@@ -956,15 +969,15 @@ for a complete example and the limits of this rewrite.
 
 ## Comments and declarations
 
-Line comments begin with `--`:
+Line comments start with `--` and extend to the end of the line.
 
 ```ouro
 -- A normal comment.
 -- @entry main
 ```
 
-`-- @entry` marks a root for repository analyzers; it does not change the term's
-type.
+`-- @entry` marks a root for repository analyzers. The term's type stays
+the same.
 
 Use `;` at the end of top-level declarations. It is optional after a
 definition, axiom, inductive, effect, or import without a trailing comma. A
