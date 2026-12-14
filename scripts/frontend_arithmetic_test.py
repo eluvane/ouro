@@ -1035,6 +1035,7 @@ class CanonicalNatEqualityControls(unittest.TestCase):
                 arithmetic_source(module, qualified=False, equality=True, fast=True, raw_mem_nat=True),
                 bound + mem_nat_helpers(92, 91),
             ):
+                self.assertNotEqual(emission, bound)
                 with self.assertRaises(RuntimeError):
                     regen.emit_one(**uncached, bridge2=True)
                 self.assertEqual(output.read_text(encoding="utf-8"), bound)
